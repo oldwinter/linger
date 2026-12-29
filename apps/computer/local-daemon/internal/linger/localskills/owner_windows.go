@@ -249,17 +249,17 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 	return file, info, nil
 }
 
-func (d *skillDir) hasRegularFile(name string) bool {
+func (d *skillDir) statChildAttributes(name string) (uint32, bool) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) {
-		return false
+		return 0, false
 	}
 	ntName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	rawConn, err := d.file.SyscallConn()
 	if err != nil {
-		return false
+		return 0, false
 	}
 	var (
 		handle  windows.Handle
@@ -288,14 +288,24 @@ func (d *skillDir) hasRegularFile(name string) bool {
 		)
 		runtime.KeepAlive(ntName)
 	}); controlErr != nil || openErr != nil {
-		return false
+		return 0, false
 	}
 	defer windows.CloseHandle(handle)
 	var byHandle windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &byHandle); err != nil {
-		return false
+		return 0, false
 	}
-	return byHandle.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0
+	return byHandle.FileAttributes, true
+}
+
+func (d *skillDir) hasRegularFile(name string) bool {
+	attrs, ok := d.statChildAttributes(name)
+	return ok && attrs&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+func (d *skillDir) hasLinkEntry(name string) bool {
+	attrs, ok := d.statChildAttributes(name)
+	return ok && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {

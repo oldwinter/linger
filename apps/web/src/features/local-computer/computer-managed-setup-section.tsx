@@ -636,8 +636,10 @@ function ManagedProgressPanel({
             role="progressbar"
           >
             <div
-              className="h-full rounded-full bg-primary transition-[width] duration-200"
-              style={{ width: `${Math.max(4, percent ?? 25)}%` }}
+              className="ui-progress-fill bg-primary"
+              style={{
+                transform: `scaleX(${Math.max(4, percent ?? 25) / 100})`,
+              }}
             />
           </div>
           {!showHeader ? (

@@ -3,6 +3,7 @@ package discovery
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -112,6 +113,363 @@ func TestRelayPairingURIVPNBackwardCompatibilityAndValidation(t *testing.T) {
 		}
 		if strings.Contains(string(decoded), `"vpn"`) {
 			t.Fatalf("expected omitted vpn key when empty, got %s", string(decoded))
+		}
+	})
+
+	t.Run("hybrid lan+vpn, vpn+relay, and lan+vpn+relay payloads preserve all vpn endpoints", func(t *testing.T) {
+		vpnEndpoints := []string{"ws://10.66.0.5:48220", "wss://vpn-hidden.example.net:48220"}
+		combos := []struct {
+			name    string
+			payload RelayPairingPayload
+			wantLAN []string
+			wantRel []string
+		}{
+			{
+				name: "lan+vpn",
+				payload: RelayPairingPayload{
+					Version: 1,
+					Name:    "Hybrid LAN+VPN",
+					HostKey: hostKey,
+					Invite:  "inv_hyb_1",
+					LAN:     []string{"ws://192.168.1.55:48220"},
+					VPN:     vpnEndpoints,
+				},
+				wantLAN: []string{"ws://192.168.1.55:48220"},
+			},
+			{
+				name: "vpn+relay",
+				payload: RelayPairingPayload{
+					Version: 1,
+					Name:    "Hybrid VPN+Relay",
+					HostKey: hostKey,
+					Invite:  "inv_hyb_2",
+					Relay:   "wss://relay.linger.example/ws",
+					VPN:     vpnEndpoints,
+				},
+				wantRel: []string{"wss://relay.linger.example/ws"},
+			},
+			{
+				name: "lan+vpn+relay",
+				payload: RelayPairingPayload{
+					Version: 1,
+					Name:    "Full Hybrid",
+					HostKey: hostKey,
+					Invite:  "inv_hyb_3",
+					Relay:   "wss://relay.linger.example/ws",
+					LAN:     []string{"ws://192.168.1.55:48220"},
+					VPN:     vpnEndpoints,
+				},
+				wantLAN: []string{"ws://192.168.1.55:48220"},
+				wantRel: []string{"wss://relay.linger.example/ws"},
+			},
+		}
+
+		for _, tc := range combos {
+			t.Run(tc.name, func(t *testing.T) {
+				uri, err := FormatRelayPairingURI(tc.payload)
+				if err != nil {
+					t.Fatalf("FormatRelayPairingURI(%s): %v", tc.name, err)
+				}
+				parsed, err := ParseRelayPairingURI(uri)
+				if err != nil {
+					t.Fatalf("ParseRelayPairingURI(%s): %v", tc.name, err)
+				}
+				if !slices.Equal(parsed.VPNEndpoints(), vpnEndpoints) {
+					t.Fatalf("VPNEndpoints = %v, want %v", parsed.VPNEndpoints(), vpnEndpoints)
+				}
+				if len(tc.wantLAN) > 0 && !slices.Equal(parsed.LANEndpoints(), tc.wantLAN) {
+					t.Fatalf("LANEndpoints = %v, want %v", parsed.LANEndpoints(), tc.wantLAN)
+				}
+				if len(tc.wantRel) > 0 && !slices.Equal(parsed.RelayURLs(), tc.wantRel) {
+					t.Fatalf("RelayURLs = %v, want %v", parsed.RelayURLs(), tc.wantRel)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects malformed json types and invalid ports while matching explicit empty relays precedence", func(t *testing.T) {
+		encodeRaw := func(raw string) string {
+			return "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString([]byte(raw))
+		}
+
+		// Non-array relays with valid vpn must fail closed.
+		nonArrayRelays := encodeRaw(`{"v":1,"name":"Bad Relays","host_key":"` + hostKey + `","invite":"inv_1","relays":123,"vpn":["ws://10.66.0.5:48220"]}`)
+		if _, err := ParseRelayPairingURI(nonArrayRelays); err == nil {
+			t.Fatalf("expected non-array relays payload to be rejected")
+		}
+
+		// Explicit empty relays array takes precedence over legacy singular relay.
+		emptyRelaysWithVPN := encodeRaw(`{"v":1,"name":"VPN Override","host_key":"` + hostKey + `","invite":"inv_2","relays":[],"relay":"wss://legacy.example.com","vpn":["ws://10.66.0.5:48220"]}`)
+		parsed, err := ParseRelayPairingURI(emptyRelaysWithVPN)
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI(empty relays + vpn): %v", err)
+		}
+		if len(parsed.RelayURLs()) != 0 {
+			t.Fatalf("RelayURLs = %v, want empty when explicit relays=[]", parsed.RelayURLs())
+		}
+		if !slices.Equal(parsed.VPNEndpoints(), []string{"ws://10.66.0.5:48220"}) {
+			t.Fatalf("VPNEndpoints = %v", parsed.VPNEndpoints())
+		}
+
+		// Explicit empty relays with only legacy relay and no lan/vpn must fail closed.
+		emptyRelaysOnly := encodeRaw(`{"v":1,"name":"No Routes","host_key":"` + hostKey + `","invite":"inv_3","relays":[],"relay":"wss://legacy.example.com"}`)
+		if _, err := ParseRelayPairingURI(emptyRelaysOnly); err == nil {
+			t.Fatalf("expected explicit empty relays without lan/vpn to fail closed")
+		}
+
+		// Invalid ports (:0, :65536, empty trailing :) must be rejected across vpn, lan, and relay.
+		badPorts := []string{
+			"ws://10.66.0.5:0",
+			"ws://10.66.0.5:65536",
+			"ws://10.66.0.5:",
+			"ws://[::1]:",
+			"ws://[::1]:0",
+			"ws://10.66.0.5:abc",
+		}
+		for _, badURL := range badPorts {
+			if err := ValidateRelayURL(badURL); err == nil {
+				t.Errorf("ValidateRelayURL(%q) succeeded, want error", badURL)
+			}
+			uri := encodeRaw(`{"v":1,"name":"Bad Port","host_key":"` + hostKey + `","invite":"inv_port","vpn":["` + badURL + `"]}`)
+			if _, err := ParseRelayPairingURI(uri); err == nil {
+				t.Errorf("ParseRelayPairingURI with bad vpn port %q succeeded, want error", badURL)
+			}
+		}
+	})
+}
+
+func TestRelayPairingURIBatchSecurityConflictsNullElementsAndEmptyRelaysRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	hostKey := makeKey(1)
+	keyA := makeKey(41)
+	keyB := makeKey(81)
+	pinA := relaytransport.ComputeSPKIPin([]byte("relay-spki-pin-A"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("relay-spki-pin-B"))
+
+	encodeRaw := func(raw string) string {
+		return "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString([]byte(raw))
+	}
+
+	t.Run("conflicting SPKI pins across canonical aliases fail closed regardless of list order", func(t *testing.T) {
+		orders := [][]RelayEndpoint{
+			{
+				{ID: "r1", URL: "wss://relay.example.com", SPKIPins: []string{pinA}},
+				{ID: "r2", URL: "wss://relay.example.com:443", SPKIPins: []string{pinB}},
+			},
+			{
+				{ID: "r2", URL: "wss://relay.example.com:443", SPKIPins: []string{pinB}},
+				{ID: "r1", URL: "wss://relay.example.com", SPKIPins: []string{pinA}},
+			},
+		}
+		for idx, relays := range orders {
+			rawBytes, err := json.Marshal(RelayPairingPayload{
+				Version: 1,
+				Name:    "Conflict Pins",
+				HostKey: hostKey,
+				Invite:  "inv_conflict_pins",
+				Relays:  relays,
+			})
+			if err != nil {
+				t.Fatalf("order %d marshal: %v", idx, err)
+			}
+			uri := "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString(rawBytes)
+			if _, err := ParseRelayPairingURI(uri); !errors.Is(err, relaytransport.ErrConflictingRelaySPKIPins) {
+				t.Fatalf("order %d ParseRelayPairingURI err = %v, want ErrConflictingRelaySPKIPins", idx, err)
+			}
+
+			direct := RelayPairingPayload{
+				Version: 1,
+				Name:    "Conflict Pins",
+				HostKey: hostKey,
+				Invite:  "inv_conflict_pins",
+				Relays:  relays,
+			}
+			if _, err := FormatRelayPairingURI(direct); !errors.Is(err, relaytransport.ErrConflictingRelaySPKIPins) {
+				t.Fatalf("order %d FormatRelayPairingURI err = %v, want ErrConflictingRelaySPKIPins", idx, err)
+			}
+			if _, _, err := direct.ExtractRelaySecurity(); !errors.Is(err, relaytransport.ErrConflictingRelaySPKIPins) {
+				t.Fatalf("order %d ExtractRelaySecurity err = %v, want ErrConflictingRelaySPKIPins", idx, err)
+			}
+			if pins := direct.RelaySPKIPins(); pins != nil {
+				t.Fatalf("order %d RelaySPKIPins() = %v, want nil on conflict", idx, pins)
+			}
+		}
+	})
+
+	t.Run("conflicting static public keys across canonical aliases fail closed regardless of list order", func(t *testing.T) {
+		orders := [][]RelayEndpoint{
+			{
+				{ID: "r1", URL: "wss://relay.example.com", StaticPublicKey: keyA},
+				{ID: "r2", URL: "wss://relay.example.com.:443", StaticPublicKey: keyB},
+			},
+			{
+				{ID: "r2", URL: "wss://relay.example.com.:443", StaticPublicKey: keyB},
+				{ID: "r1", URL: "wss://relay.example.com", StaticPublicKey: keyA},
+			},
+		}
+		for idx, relays := range orders {
+			rawBytes, err := json.Marshal(RelayPairingPayload{
+				Version: 1,
+				Name:    "Conflict Keys",
+				HostKey: hostKey,
+				Invite:  "inv_conflict_keys",
+				Relays:  relays,
+			})
+			if err != nil {
+				t.Fatalf("order %d marshal: %v", idx, err)
+			}
+			uri := "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString(rawBytes)
+			if _, err := ParseRelayPairingURI(uri); !errors.Is(err, relaytransport.ErrConflictingRelayStaticKey) {
+				t.Fatalf("order %d ParseRelayPairingURI err = %v, want ErrConflictingRelayStaticKey", idx, err)
+			}
+
+			direct := RelayPairingPayload{
+				Version: 1,
+				Name:    "Conflict Keys",
+				HostKey: hostKey,
+				Invite:  "inv_conflict_keys",
+				Relays:  relays,
+			}
+			if _, err := FormatRelayPairingURI(direct); !errors.Is(err, relaytransport.ErrConflictingRelayStaticKey) {
+				t.Fatalf("order %d FormatRelayPairingURI err = %v, want ErrConflictingRelayStaticKey", idx, err)
+			}
+			if keys := direct.RelayStaticPublicKeys(); keys != nil {
+				t.Fatalf("order %d RelayStaticPublicKeys() = %v, want nil on conflict", idx, keys)
+			}
+		}
+	})
+
+	t.Run("identical pins and static keys across canonical aliases succeed and deduplicate", func(t *testing.T) {
+		payload := RelayPairingPayload{
+			Version: 1,
+			Name:    "Dedup Relays",
+			HostKey: hostKey,
+			Invite:  "inv_dedup_ok",
+			Relays: []RelayEndpoint{
+				{ID: "r1", URL: "wss://relay.example.com", SPKIPins: []string{pinA, pinB}, StaticPublicKey: keyA},
+				{ID: "r2", URL: "https://RELAY.EXAMPLE.COM.:443/", SPKIPins: []string{"sha256//" + pinB, pinA}, StaticPublicKey: keyA},
+			},
+		}
+		uri, err := FormatRelayPairingURI(payload)
+		if err != nil {
+			t.Fatalf("FormatRelayPairingURI identical aliases: %v", err)
+		}
+		parsed, err := ParseRelayPairingURI(uri)
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI identical aliases: %v", err)
+		}
+		pins, keys, err := parsed.ExtractRelaySecurity()
+		if err != nil {
+			t.Fatalf("ExtractRelaySecurity: %v", err)
+		}
+		if len(pins) != 1 || !slices.Equal(pins["wss://relay.example.com"], []string{pinA, pinB}) {
+			t.Fatalf("pins = %v, want single canonical entry [%s %s]", pins, pinA, pinB)
+		}
+		if len(keys) != 1 || keys["wss://relay.example.com"] != keyA {
+			t.Fatalf("keys = %v, want single canonical entry %s", keys, keyA)
+		}
+	})
+
+	t.Run("rejects null array elements while allowing field-level null optional arrays", func(t *testing.T) {
+		rejectedPayloads := []struct {
+			name string
+			json string
+		}{
+			{"lan_only_null", `{"v":1,"name":"Null LAN","host_key":"` + hostKey + `","invite":"inv_1","lan":[null],"vpn":["ws://10.66.0.5:48220"]}`},
+			{"lan_mixed_null", `{"v":1,"name":"Mixed LAN","host_key":"` + hostKey + `","invite":"inv_2","lan":["ws://192.168.1.55:48220",null],"vpn":["ws://10.66.0.5:48220"]}`},
+			{"relays_only_null", `{"v":1,"name":"Null Relays","host_key":"` + hostKey + `","invite":"inv_3","relays":[null],"vpn":["ws://10.66.0.5:48220"]}`},
+			{"relays_mixed_null", `{"v":1,"name":"Mixed Relays","host_key":"` + hostKey + `","invite":"inv_4","relays":[{"url":"wss://relay.example.com"},null],"vpn":["ws://10.66.0.5:48220"]}`},
+			{"vpn_only_null", `{"v":1,"name":"Null VPN","host_key":"` + hostKey + `","invite":"inv_5","lan":["ws://192.168.1.55:48220"],"vpn":[null]}`},
+			{"vpn_mixed_null", `{"v":1,"name":"Mixed VPN","host_key":"` + hostKey + `","invite":"inv_6","lan":["ws://192.168.1.55:48220"],"vpn":["ws://10.66.0.5:48220",null]}`},
+			{"spki_pins_null_elem", `{"v":1,"name":"Null Pin","host_key":"` + hostKey + `","invite":"inv_7","relays":[{"url":"wss://relay.example.com","spki_pins":[null]}]}`},
+		}
+		for _, tc := range rejectedPayloads {
+			if _, err := ParseRelayPairingURI(encodeRaw(tc.json)); err == nil {
+				t.Errorf("%s: ParseRelayPairingURI succeeded, want rejection for null array element", tc.name)
+			}
+		}
+
+		acceptedPayloads := []struct {
+			name string
+			json string
+		}{
+			{"field_lan_null", `{"v":1,"name":"Omitted LAN","host_key":"` + hostKey + `","invite":"inv_ok_1","lan":null,"vpn":["ws://10.66.0.5:48220"]}`},
+			{"field_relays_null", `{"v":1,"name":"Omitted Relays","host_key":"` + hostKey + `","invite":"inv_ok_2","relays":null,"relay":"wss://legacy.example.com","vpn":["ws://10.66.0.5:48220"]}`},
+			{"field_vpn_null", `{"v":1,"name":"Omitted VPN","host_key":"` + hostKey + `","invite":"inv_ok_3","lan":["ws://192.168.1.55:48220"],"vpn":null}`},
+		}
+		for _, tc := range acceptedPayloads {
+			if _, err := ParseRelayPairingURI(encodeRaw(tc.json)); err != nil {
+				t.Errorf("%s: ParseRelayPairingURI failed unexpectedly for field-level null: %v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("FormatRelayPairingURI preserves explicit empty relays vs nil through round-trip", func(t *testing.T) {
+		raw := `{"v":1,"name":"OfficeMac","host_key":"` + hostKey + `","invite":"inv_rt_empty","vpn":["ws://10.66.0.5:48220"],"relays":[],"relay":"wss://legacy.example.com"}`
+		parsed1, err := ParseRelayPairingURI(encodeRaw(raw))
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI(1): %v", err)
+		}
+		if parsed1.Relays == nil || len(parsed1.RelayURLs()) != 0 {
+			t.Fatalf("parsed1 Relays=%#v RelayURLs=%v, want non-nil empty Relays and empty RelayURLs", parsed1.Relays, parsed1.RelayURLs())
+		}
+
+		formatted, err := FormatRelayPairingURI(parsed1)
+		if err != nil {
+			t.Fatalf("FormatRelayPairingURI: %v", err)
+		}
+		wireBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(formatted, "lingerx://pair?d="))
+		if err != nil {
+			t.Fatalf("decode formatted wire JSON: %v", err)
+		}
+		if !strings.Contains(string(wireBytes), `"relays":[]`) {
+			t.Fatalf("formatted wire JSON missing explicit empty relays array: %s", string(wireBytes))
+		}
+
+		parsed2, err := ParseRelayPairingURI(formatted)
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI(2): %v", err)
+		}
+		if parsed2.Relays == nil || len(parsed2.RelayURLs()) != 0 {
+			t.Fatalf("round-trip lost explicit empty relays: Relays=%#v RelayURLs=%v", parsed2.Relays, parsed2.RelayURLs())
+		}
+		if !slices.Equal(parsed2.VPNEndpoints(), []string{"ws://10.66.0.5:48220"}) {
+			t.Fatalf("round-trip VPNEndpoints = %v", parsed2.VPNEndpoints())
+		}
+
+		// Omitted nil Relays still omits "relays" on the wire and falls back to legacy relay.
+		nilURI, err := FormatRelayPairingURI(RelayPairingPayload{
+			Version: 1,
+			Name:    "LegacyFallback",
+			HostKey: hostKey,
+			Invite:  "inv_rt_nil",
+			Relay:   "wss://legacy.example.com",
+			Relays:  nil,
+		})
+		if err != nil {
+			t.Fatalf("FormatRelayPairingURI(nil relays): %v", err)
+		}
+		nilWire, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(nilURI, "lingerx://pair?d="))
+		if err != nil {
+			t.Fatalf("decode nil relays wire JSON: %v", err)
+		}
+		if strings.Contains(string(nilWire), `"relays"`) {
+			t.Fatalf("expected nil Relays to omit relays field on wire, got %s", string(nilWire))
+		}
+		parsedNil, err := ParseRelayPairingURI(nilURI)
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI(nil relays): %v", err)
+		}
+		if parsedNil.Relays != nil || !slices.Equal(parsedNil.RelayURLs(), []string{"wss://legacy.example.com"}) {
+			t.Fatalf("nil Relays round-trip = Relays:%#v RelayURLs:%v", parsedNil.Relays, parsedNil.RelayURLs())
 		}
 	})
 }

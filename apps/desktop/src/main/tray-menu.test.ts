@@ -2670,7 +2670,7 @@ describe("trayMenu consolidated Keep Awake & Memory submenus (Plan A, Full & Gat
     expect(standaloneEn[0]).toMatchObject({
       kind: "label",
       label: "Standalone Gateway · Running :23333",
-      sublabel: "Zero local database · Local models only",
+      sublabel: "Local models only",
     });
     const allItems = flattenItems(standaloneEn);
     expect(allItems).toContainEqual({

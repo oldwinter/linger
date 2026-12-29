@@ -81,6 +81,7 @@ type Options struct {
 	// a background backfill in flight.
 	StartupBackfillPending bool
 	RuntimeDiagnostics     json.RawMessage
+	PluginInventory        *wire.PluginInventory
 	WorkspaceGrants        json.RawMessage
 	// WorkspaceGrantRoots maps grant_id to its authorized host RootPath for
 	// sandboxed local capability RPCs such as Routine prechecks.
@@ -235,6 +236,8 @@ type Options struct {
 	// by prefix warm-up so matching Runs align their <skills> block before the
 	// static-prefix boundary.
 	PinnedMinimalSkills *native.PinnedMinimalSkillsCache
+	// Plugin configures and probes locally trusted external ACP 1.0 CLI plugins.
+	Plugin PluginManager
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -350,7 +353,8 @@ type Daemon struct {
 	byokConcurrency atomic.Bool
 	// byokDisplayName holds whether the current Agent Service declared
 	// serviceFeatureByokDisplayName in its welcome.
-	byokDisplayName atomic.Bool
+	byokDisplayName  atomic.Bool
+	selfHostedModels atomic.Bool
 	// directPiModelSource holds whether the current Agent Service declared
 	// serviceFeatureDirectPiModelSource in its welcome.
 	directPiModelSource atomic.Bool
@@ -536,6 +540,9 @@ type Daemon struct {
 	// browserPairing holds whether the current Agent Service declared
 	// serviceFeatureBrowserPairing in its welcome.
 	browserPairing atomic.Bool
+	// localPlugins holds whether the current Agent Service declared
+	// serviceFeaturePlugins in its welcome.
+	localPlugins atomic.Bool
 	// runnerDraining holds whether the current Agent Service declared
 	// serviceFeatureRunnerDraining in its welcome.
 	runnerDraining atomic.Bool
@@ -604,6 +611,7 @@ type Daemon struct {
 	externalGateway          *ExternalGatewayService
 	gitGateway               *GitGatewayService
 	modelSource              ModelSourceManager
+	localPlugin              PluginManager
 	systemTelemetry          SystemTelemetryProvider
 	localAiControl           *LocalAiController
 	telemetryTracker         *telemetry.Tracker
@@ -636,18 +644,20 @@ type Daemon struct {
 	ttsStreamsWG     sync.WaitGroup
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
-	welcomeBootstrapMu              sync.Mutex
-	welcomeBootstrapCancel          context.CancelFunc
-	welcomeBootstrapGen             uint64
-	welcomeRefreshStagger           time.Duration
-	operationWG                     sync.WaitGroup
-	inputWG                         sync.WaitGroup
-	preparationWG                   sync.WaitGroup
-	roomWarmupWG                    sync.WaitGroup
-	warmupRoomPrefix                func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
-	probeRoomWarmupCaps             func(ctx context.Context, model string) localmodels.RoomWarmupPlan
-	roomWarmupDebounce              time.Duration
-	roomWarmupTimeout               time.Duration
+	welcomeBootstrapMu     sync.Mutex
+	welcomeBootstrapCancel context.CancelFunc
+	welcomeBootstrapGen    uint64
+	welcomeRefreshStagger  time.Duration
+	operationWG            sync.WaitGroup
+	inputWG                sync.WaitGroup
+	preparationWG          sync.WaitGroup
+	roomWarmupWG           sync.WaitGroup
+	warmupRoomPrefix       func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	probeRoomWarmupCaps    func(ctx context.Context, model string) localmodels.RoomWarmupPlan
+	roomWarmupDebounce     time.Duration
+	roomWarmupTimeout      time.Duration
+	// roomWarmupMu is strictly a leaf lock protecting Layer-2 Room prefix warm-up
+	// state; never acquire another lock while holding roomWarmupMu.
 	roomWarmupMu                    sync.Mutex
 	roomWarmupClosed                bool
 	roomWarmupGen                   uint64
@@ -679,6 +689,7 @@ type Daemon struct {
 	displayName                     string
 	runtimes                        []string
 	runtimeDiagnostics              json.RawMessage
+	pluginInventory                 *wire.PluginInventory
 	antigravityAccountKeyHash       string
 	antigravityState                antigravityIdentityState
 	hasAntigravityPendingCredGen    bool
@@ -860,6 +871,7 @@ func New(options Options) (*Daemon, error) {
 		localMedia:                     localMedia,
 		ttsStreams:                     make(map[string]*ttsStreamEntry),
 		modelSource:                    options.ModelSource,
+		localPlugin:                    options.Plugin,
 		downloadSourceFile:             options.DownloadSourceFile,
 		legacyDownloadSourceFile:       options.LegacyDownloadSourceFile,
 		downloadSourceEnv:              options.DownloadSourceEnv,
@@ -875,6 +887,7 @@ func New(options Options) (*Daemon, error) {
 		displayName:                    options.DisplayName,
 		runtimes:                       append([]string(nil), options.Runtimes...),
 		runtimeDiagnostics:             append(json.RawMessage(nil), options.RuntimeDiagnostics...),
+		pluginInventory:                options.PluginInventory,
 		antigravityAccountKeyHash:      strings.TrimSpace(options.AntigravityAccountKeyHash),
 		antigravityState:               antigravityIdentityStateFromJSON(options.RuntimeDiagnostics, options.AntigravityAccountKeyHash),
 		workspaceGrants:                append(json.RawMessage(nil), options.WorkspaceGrants...),

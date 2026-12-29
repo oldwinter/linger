@@ -376,6 +376,11 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   const hasRelayUrl = Boolean(relayUrl);
   const hasCompanionSync = Boolean(status.companion_configured);
   const canSyncRelay = !status.air_gapped && hasCompanionSync;
+  const relaySummaryText = hasRelayUrl
+    ? relayUrl
+    : canSyncRelay
+      ? t(r.relayAwaitingSync)
+      : t(m.relayLocalOnly);
   const syncDisabled = !canSyncRelay || mutations.syncRelay.isPending;
   const syncDisabledHint =
     !status.air_gapped && !hasCompanionSync
@@ -743,19 +748,32 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       </header>
 
       {status.air_gapped ? (
-        <div data-trust-airgap-banner="true">
+        <div
+          className="[--app-card-info-text:var(--composer-send-queue-foreground)]"
+          data-trust-airgap-banner="true"
+        >
           <FormFeedback tone="info">{t(m.airGapBanner)}</FormFeedback>
         </div>
       ) : null}
 
       {feedback ? (
-        <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
+        <div
+          className={cn(
+            feedback.tone === "info" &&
+              "[--app-card-info-text:var(--composer-send-queue-foreground)]",
+          )}
+        >
+          <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
+        </div>
       ) : null}
 
       <section className="grid gap-3 rounded-2xl border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.hostIdLabel)}</p>
-          <p className="min-w-0 font-mono text-xs text-foreground [overflow-wrap:anywhere]">
+          <p
+            className="min-w-0 font-mono text-xs text-foreground [overflow-wrap:anywhere]"
+            title={status.identity?.host_id || undefined}
+          >
             {status.identity?.host_id || "—"}
           </p>
           <p className="min-w-0 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
@@ -765,8 +783,15 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
         </div>
         <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.relayLabel)}</p>
-          <p className="truncate font-mono text-xs text-foreground">
-            {relayUrl || t(m.relayLocalOnly)}
+          <p
+            className={cn(
+              "min-w-0 text-xs text-foreground [overflow-wrap:anywhere]",
+              hasRelayUrl && "font-mono",
+            )}
+            data-trust-relay-summary="true"
+            title={relaySummaryText}
+          >
+            {relaySummaryText}
           </p>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:col-span-2">
@@ -876,7 +901,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                 />
                 {latestInvite.invite_code ? (
                   <div className="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-                    <code className="min-w-0 flex-1 truncate text-xs text-foreground">
+                    <code
+                      className="min-w-0 flex-1 truncate text-xs text-foreground"
+                      title={latestInvite.invite_code}
+                    >
                       {latestInvite.invite_code}
                     </code>
                     <Button
@@ -918,7 +946,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                         key={inv.id}
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-medium text-foreground">
+                          <p
+                            className="truncate font-medium text-foreground"
+                            title={inv.label || inv.id}
+                          >
                             {inv.label || inv.id}
                           </p>
                           <p className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -1157,7 +1188,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                           {ex.disclosure_summary}
                         </span>
                       </div>
-                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      <p
+                        className="truncate font-mono text-[11px] text-muted-foreground"
+                        title={`${t(m.payloadHashLabel)}: ${ex.payload_sha256}`}
+                      >
                         {t(m.payloadHashLabel)}: {ex.payload_sha256}
                       </p>
                     </div>

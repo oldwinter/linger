@@ -1,3 +1,4 @@
+import type { ChannelExchange } from "./local-channel.js";
 import { randomBytes } from "node:crypto";
 
 import { isRecord } from "@linger/service-kit";
@@ -18,17 +19,19 @@ import {
   syncNodeAirgapState,
 } from "../airgap-runtime.js";
 import { hasBearerToken } from "@linger/service-kit/node";
-import type { ChannelPairingProvider, PairingPollResult } from "./adapter.js";
+import {
+  InvalidPairingInput,
+  type ChannelPairingProvider,
+  type PairingPollResult,
+} from "./adapter.js";
 import { readChannelsConfig, type ChannelsConfig } from "./config.js";
+import { channelPlugins, type ChannelPlugin } from "./plugins.js";
 import {
   createDefaultChannelProviderRegistry,
   type ChannelProviderRegistry,
 } from "./providers/registry.js";
-import {
-  ChannelSupervisor,
-  isSupportedChannelProvider,
-  type AdapterFactory,
-} from "./supervisor.js";
+import { closeSelfHostedDispatchers } from "./providers/selfhosted-url.js";
+import { ChannelSupervisor, type AdapterFactory } from "./supervisor.js";
 import {
   HttpChannelsTeamHubClient,
   type ChannelsTeamHubClient,
@@ -50,7 +53,9 @@ export interface ChannelsServiceOptions {
   readonly teamHub?: ChannelsTeamHubClient;
   readonly registry?: ChannelProviderRegistry;
   readonly pairingProviders?: readonly ChannelPairingProvider[];
+  readonly plugins?: readonly ChannelPlugin[];
   readonly createAdapter?: AdapterFactory;
+  readonly exchangeChannel?: ChannelExchange;
   readonly fetchImpl?: typeof fetch;
   /**
    * When true, external IM outbound stays fail-closed until TeamHub's
@@ -124,10 +129,18 @@ async function readJsonBody(
 function formatPairingResponse(
   result: PairingPollResult,
 ): Record<string, unknown> {
+  const challenge =
+    result.challenge ??
+    (result.status === "need_verify_code"
+      ? { type: "code" }
+      : result.qrCodeUrl
+        ? { type: "qr", value: result.qrCodeUrl }
+        : undefined);
   return {
     pairing_id: result.pairingId,
     provider: result.provider,
     status: result.status,
+    ...(challenge ? { challenge } : {}),
     ...(result.qrCodeUrl ? { qr_code_url: result.qrCodeUrl } : {}),
     ...(result.errorCode ? { error_code: result.errorCode } : {}),
     ...(result.credentials ? { credentials: result.credentials } : {}),
@@ -141,18 +154,28 @@ export async function startChannelsService(
 ): Promise<ChannelsServiceHandle> {
   const config = options.config ?? readChannelsConfig(process.env);
   const registry = options.registry ?? createDefaultChannelProviderRegistry();
-  const pairingProviders = new Map<string, ChannelPairingProvider>();
   const providerDeps = {
     logger: options.logger,
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
   };
-  const providers =
+  const plugins =
+    options.plugins ??
+    (await channelPlugins(
+      options.logger,
+      options.fetchImpl ?? fetch,
+      options.exchangeChannel,
+    ));
+  const pluginFor = (id: string) =>
+    plugins.find((plugin) => plugin.matches(id));
+  const pairingProviders = new Map<string, ChannelPairingProvider>();
+  const customPairingProviders =
     options.pairingProviders ??
     registry
       .list()
+      .filter((plugin) => !pluginFor(plugin.provider))
       .map((plugin) => plugin.createPairingProvider?.(providerDeps))
       .filter((p): p is ChannelPairingProvider => Boolean(p));
-  for (const provider of providers) {
+  for (const provider of customPairingProviders) {
     pairingProviders.set(provider.provider, provider);
   }
 
@@ -173,9 +196,17 @@ export async function startChannelsService(
         logger: options.logger,
         registry,
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        ...(options.createAdapter
-          ? { createAdapter: options.createAdapter }
-          : {}),
+        cleanup: async (binding) =>
+          pluginFor(binding.provider)?.cleanup?.(binding) ?? false,
+        createAdapter:
+          options.createAdapter ??
+          (options.registry && !options.plugins
+            ? (binding) =>
+                registry.createAdapter(binding, providerDeps) ??
+                pluginFor(binding.provider)?.createAdapter(binding)
+            : (binding) =>
+                pluginFor(binding.provider)?.createAdapter(binding) ??
+                registry.createAdapter(binding, providerDeps)),
         ...(intentLedgerPath ? { intentLedgerPath } : {}),
       })
     : undefined;
@@ -187,6 +218,7 @@ export async function startChannelsService(
   let airgapSyncInFlight: Promise<void> | undefined;
   let serviceStarted = false;
   let serviceStopped = false;
+  const shutdownController = new AbortController();
 
   if (requireAirgapSync && getNodeAirgapSnapshot().source === "default") {
     setNodeAirgapSyncState("pending");
@@ -297,6 +329,11 @@ export async function startChannelsService(
     const url = new URL(request.url);
     const pathname = url.pathname;
 
+    if (pathname === CHANNELS_PREFIX + "/plugins" && request.method === "GET")
+      return Response.json(
+        plugins.flatMap((p) => (p.manifest ? [p.manifest] : [])),
+      );
+
     if (pathname === RECONCILE_PATH && request.method === "POST") {
       const activeBindings = supervisor ? await supervisor.reconcile() : 0;
       return Response.json({ active_bindings: activeBindings });
@@ -374,12 +411,21 @@ export async function startChannelsService(
         "auth",
       );
       if (blocked) return blocked;
-      try {
-        const result = await plugin.testConnection(
-          body.credentials,
-          cfg,
-          providerDeps,
+      if (serviceStopped || shutdownController.signal.aborted) {
+        return errorResponse(
+          503,
+          "CHANNEL_TEST_UNAVAILABLE",
+          "Channels service is stopping",
         );
+      }
+      const testSignal = request.signal
+        ? AbortSignal.any([shutdownController.signal, request.signal])
+        : shutdownController.signal;
+      try {
+        const result = await plugin.testConnection(body.credentials, cfg, {
+          ...providerDeps,
+          signal: testSignal,
+        });
         return Response.json({
           ok: result.ok,
           ...(result.botId ? { bot_id: result.botId } : {}),
@@ -416,27 +462,31 @@ export async function startChannelsService(
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return parsed.response;
       const body = parsed.value;
-      if (
-        !isRecord(body) ||
-        typeof body.provider !== "string" ||
-        !isSupportedChannelProvider(body.provider)
-      ) {
+      const providerId =
+        isRecord(body) && typeof body.provider === "string"
+          ? body.provider
+          : undefined;
+      const pairingProvider = providerId
+        ? pairingProviders.get(providerId)
+        : undefined;
+      const plugin = providerId ? pluginFor(providerId) : undefined;
+      if (!isRecord(body) || !providerId || (!pairingProvider && !plugin)) {
         return errorResponse(
           400,
           "CHANNEL_PROVIDER_UNSUPPORTED",
           "Unsupported IM channel provider",
         );
       }
-      const provider = pairingProviders.get(body.provider);
-      if (!provider) {
-        return errorResponse(
-          503,
-          "CHANNEL_UNAVAILABLE",
-          "Pairing provider is unavailable",
-        );
-      }
       try {
-        const started = await provider.startPairing();
+        const started = pairingProvider
+          ? await pairingProvider.startPairing()
+          : await plugin!.start(providerId, body.target);
+        if (!started)
+          return errorResponse(
+            503,
+            "CHANNEL_UNAVAILABLE",
+            "Pairing provider is unavailable",
+          );
         return Response.json(formatPairingResponse(started), { status: 201 });
       } catch (err) {
         if (err instanceof AirgapBlockedError) {
@@ -447,7 +497,7 @@ export async function startChannelsService(
           );
         }
         options.logger.log("warn", "channels.pairing_start_failed", {
-          provider: body.provider,
+          provider: providerId,
           error: String(err),
         });
         return errorResponse(
@@ -485,15 +535,46 @@ export async function startChannelsService(
             pairingId,
             body.verify_code,
           );
-          if (result) {
-            return Response.json(formatPairingResponse(result));
-          }
+          if (result) return Response.json(formatPairingResponse(result));
         } catch (err) {
           if (err instanceof AirgapBlockedError) {
             return errorResponse(
               403,
               "AIRGAP_BLOCKED",
               "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+            );
+          }
+          if (err instanceof InvalidPairingInput) {
+            return errorResponse(
+              400,
+              "INVALID_REQUEST",
+              "Invalid or stale pairing input",
+            );
+          }
+          throw err;
+        }
+      }
+      for (const provider of plugins) {
+        if (!provider.submitVerifyCode) continue;
+        try {
+          const result = await provider.submitVerifyCode(
+            pairingId,
+            body.verify_code,
+          );
+          if (result) return Response.json(formatPairingResponse(result));
+        } catch (err) {
+          if (err instanceof AirgapBlockedError) {
+            return errorResponse(
+              403,
+              "AIRGAP_BLOCKED",
+              "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+            );
+          }
+          if (err instanceof InvalidPairingInput) {
+            return errorResponse(
+              400,
+              "INVALID_REQUEST",
+              "Invalid or stale pairing input",
             );
           }
           throw err;
@@ -517,6 +598,23 @@ export async function startChannelsService(
       for (const provider of pairingProviders.values()) {
         try {
           const result = await provider.pollPairing(pairingId);
+          if (result) {
+            return Response.json(formatPairingResponse(result));
+          }
+        } catch (err) {
+          if (err instanceof AirgapBlockedError) {
+            return errorResponse(
+              403,
+              "AIRGAP_BLOCKED",
+              "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+            );
+          }
+          throw err;
+        }
+      }
+      for (const provider of plugins) {
+        try {
+          const result = await provider.poll(pairingId);
           if (result) {
             return Response.json(formatPairingResponse(result));
           }
@@ -574,6 +672,11 @@ export async function startChannelsService(
     },
     stopping() {
       serviceStopped = true;
+      if (!shutdownController.signal.aborted) {
+        shutdownController.abort(
+          new DOMException("Channels service stopping.", "AbortError"),
+        );
+      }
       if (airgapSyncTimer) {
         clearInterval(airgapSyncTimer);
         airgapSyncTimer = undefined;
@@ -582,6 +685,11 @@ export async function startChannelsService(
     },
     async stop() {
       serviceStopped = true;
+      if (!shutdownController.signal.aborted) {
+        shutdownController.abort(
+          new DOMException("Channels service stopped.", "AbortError"),
+        );
+      }
       if (airgapSyncTimer) {
         clearInterval(airgapSyncTimer);
         airgapSyncTimer = undefined;
@@ -589,7 +697,11 @@ export async function startChannelsService(
       offAirgap();
       offModules();
       unmount();
-      await supervisor?.stop();
+      try {
+        await supervisor?.stop();
+      } finally {
+        await closeSelfHostedDispatchers();
+      }
     },
   };
 }

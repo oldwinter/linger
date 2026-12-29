@@ -20,6 +20,7 @@ import { TOOL_APPROVAL_FEATURE_ID } from "../agent-features/tool-approval/index.
 import { inboxInputFact } from "../agent-features/inbox-source/accepted-fact.js";
 import type {
   ContextBootstrap,
+  ContextInstructionFacts,
   FeatureSubmitOptions,
   FeatureSubmitResult,
   MaintenanceAction,
@@ -99,6 +100,13 @@ import type {
   ResolvedAgentIdentity,
   RunCancellationStatus,
 } from "./types.js";
+
+const defaultInstructionFacts: ContextInstructionFacts = {
+  connectedApps: true,
+  connectedAppKeys: [],
+  connectableAppKeys: [],
+  instructionTier: DEFAULT_CLOUD_INSTRUCTION_TIER,
+};
 
 export type ContextRuntimeStateFactory<TRuntimeSettings> = (input: {
   readonly ref: ExecutionContextRef;
@@ -451,12 +459,12 @@ export class ContextExecutor<TRuntimeSettings> {
     // connected app commands.
     this.#runtimeAgent = Object.freeze(
       snapshotConfiguration(
-        instructedAgent(composed, this.#ghost.agent, this.record, {
-          connectedApps: true,
-          connectedAppKeys: [],
-          connectableAppKeys: [],
-          instructionTier: DEFAULT_CLOUD_INSTRUCTION_TIER,
-        }),
+        instructedAgent(
+          composed,
+          this.#ghost.agent,
+          this.record,
+          defaultInstructionFacts,
+        ),
       ),
     );
     this.#runtimeLogger = this.#runtimeLogger.child({
@@ -2027,7 +2035,6 @@ export class ContextExecutor<TRuntimeSettings> {
     explicitWakeLocalModel = false,
   ): Promise<void> {
     const state = this.#requireState();
-    const agent = this.#runtimeAgent!;
     const features = this.features;
     const wakeLocalModel =
       this.#preparation === null &&
@@ -2047,6 +2054,24 @@ export class ContextExecutor<TRuntimeSettings> {
         ? captureAuthBoundary(state)
         : Promise.resolve(undefined),
     ]);
+    const profile =
+      this.ref.kind === "meta" && this.identity.agentType === "general"
+        ? state.bindPiPromptProfile?.(this.#runtimeAgent!, previousSession)
+        : undefined;
+    const render = (facts: ContextInstructionFacts) =>
+      instructedAgent(
+        features,
+        this.#ghost.agent,
+        this.record,
+        profile ? { ...facts, sessionAgentName: profile.name } : facts,
+      );
+    const agent = profile
+      ? {
+          ...render(defaultInstructionFacts),
+          name: profile.name,
+          instructions: profile.instructions,
+        }
+      : this.#runtimeAgent!;
     const startedAt = Date.now();
     const activationId = randomUUID();
     this.#log("info", "runtime.activation.started", {
@@ -2151,8 +2176,7 @@ export class ContextExecutor<TRuntimeSettings> {
         // feature declares `onRunBeforeStop`.
         ...(features.hasRunStopHooks ? { stopHook: true as const } : {}),
         renderDeveloperInstructions: (facts) =>
-          instructedAgent(features, this.#ghost.agent, this.record, facts)
-            .developerInstructions,
+          render(facts).developerInstructions,
         activationId,
         ...(wakeLocalModel ? { wakeLocalModel: true } : {}),
         ...(onLoadingLocalModel ? { onLoadingLocalModel } : {}),

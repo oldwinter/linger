@@ -11,6 +11,7 @@ import type { Translate } from "@/i18n/language";
 
 import { localModelsMessages as m } from "./local-models.messages";
 import { contextThousands } from "./local-models-rules";
+import { sanitizeByokDisplayName } from "./locmodel-ux-lingerx/byok-alias-helpers";
 import type {
   ModelSourceRuntime,
   ModelSourceStatus,
@@ -183,6 +184,82 @@ export function parseByokFullUrl(
     protocol,
     runtime: "pi",
   };
+}
+
+/** Independent Kit and standard discovery share one origin and the /v1 API root. */
+export function parseHostedUrl(raw: string) {
+  const parsed = parseByokFullUrl(raw);
+  if (
+    !parsed ||
+    parsed.path !== DEFAULT_BYOK_PATH ||
+    parsed.protocol !== "openai-chat"
+  )
+    return null;
+  // DNS resolution and the private-network HTTP policy belong to the
+  // Computer making the request, just as they do for BYOK.
+  return parsed;
+}
+
+export interface ByokDraftState {
+  aliasIntent?: "clear" | "set";
+  audio?: boolean;
+  apiKey: string;
+  displayName?: string;
+  editing: boolean;
+  modelId: string;
+  urlValue: string;
+}
+
+export function savedEndpoint(
+  status: ModelSourceStatus,
+  hosted: boolean,
+): ModelSourceStatus["byok"] {
+  if (!hosted) {
+    return status.byok ?? { configured: false, key_saved: false };
+  }
+  return (
+    status.self_hosted?.endpoint ?? { configured: false, key_saved: false }
+  );
+}
+
+export function initialByokDraft(
+  status: ModelSourceStatus,
+  hosted = false,
+): ByokDraftState {
+  const saved = savedEndpoint(status, hosted);
+  const initialUrl = hosted ? (saved.base_url ?? "") : formatByokFullUrl(saved);
+  const initialModelId = saved.model_id ?? "";
+  const initialDisplayName = hosted ? "" : (saved.display_name ?? "");
+  const hasSavedConfig = Boolean(
+    saved.configured && initialUrl && initialModelId,
+  );
+  return {
+    ...(hosted ? { audio: status.self_hosted?.audio ?? false } : {}),
+    apiKey: "",
+    ...(hosted ? {} : { displayName: initialDisplayName }),
+    editing: !hasSavedConfig,
+    modelId: initialModelId,
+    urlValue: initialUrl,
+  };
+}
+
+export function isByokDraftDirty(
+  draft: ByokDraftState,
+  status: ModelSourceStatus,
+  hosted = false,
+): boolean {
+  if (!draft.editing) return false;
+  const baseline = initialByokDraft(status, hosted);
+  return (
+    draft.urlValue !== baseline.urlValue ||
+    draft.modelId !== baseline.modelId ||
+    draft.apiKey !== baseline.apiKey ||
+    draft.audio !== baseline.audio ||
+    (!hosted &&
+      (Boolean(draft.aliasIntent) ||
+        sanitizeByokDisplayName(draft.displayName) !==
+          sanitizeByokDisplayName(baseline.displayName)))
+  );
 }
 
 /** A context window as the BYOK form shows it. */

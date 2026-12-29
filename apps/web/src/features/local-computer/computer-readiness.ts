@@ -36,7 +36,7 @@ export const appOrder: readonly TeamHubLocalRuntimeType[] = [
  * Pi is Linger-managed for Local Models and BYOK only and is configured under
  * Settings › Models rather than as an external subscription app.
  */
-export const subscriptionAppOrder: readonly TeamHubLocalRuntimeType[] = [
+export const subscriptionAppOrder = [
   "claude",
   "codex",
   "antigravity",
@@ -45,7 +45,7 @@ export const subscriptionAppOrder: readonly TeamHubLocalRuntimeType[] = [
   "opencode",
   "hermes",
   "dsh",
-];
+] as const;
 
 export const appDescriptions = {
   claude: computersMessages.descriptionClaude,
@@ -57,6 +57,7 @@ export const appDescriptions = {
   opencode: computersMessages.descriptionOpencode,
   hermes: computersMessages.descriptionHermes,
   dsh: dshSettingsMessages.descriptionDsh,
+  acp: computersMessages.descriptionAcp,
 } satisfies Record<TeamHubLocalRuntimeType, Message<string>>;
 
 export const runtimeStatusLabels = {
@@ -102,9 +103,18 @@ const firstComputerVersion: Partial<Record<TeamHubLocalRuntimeType, string>> = {
 
 /** Whether the Computer's Linger can run the app once it is installed. */
 export function appSupported(
-  computer: Pick<LocalComputer, "daemon_version" | "runtimes">,
+  computer: Pick<
+    LocalComputer,
+    "daemon_version" | "runtimes" | "local_plugins"
+  >,
   app: TeamHubLocalRuntimeType,
 ): boolean {
+  // An empty inventory confirms support even when no plugins are installed.
+  if (app === "acp")
+    return (
+      computer.local_plugins !== undefined ||
+      computer.runtimes.some((runtime) => runtime.type === app)
+    );
   const first = firstComputerVersion[app];
   if (!first || !computer.daemon_version) return true;
   // A build between releases may run it before its version says so.
@@ -143,7 +153,7 @@ export function preferredComputerRuntime(
   if (anotherMeRuntime) return anotherMeRuntime;
   let best: TeamHubLocalRuntimeType | undefined;
   let bestCount = 0;
-  for (const app of appOrder) {
+  for (const app of [...appOrder, "acp" as const]) {
     const count = counts.get(app) ?? 0;
     if (count > bestCount) {
       best = app;
@@ -170,7 +180,9 @@ export function computerReadiness(
   const ready =
     (preferredRuntime && appStatus(computer, preferredRuntime) === "ready"
       ? preferredRuntime
-      : undefined) ?? firstApp(computer, "ready", appOrder);
+      : undefined) ??
+    firstApp(computer, "ready", appOrder) ??
+    (appStatus(computer, "acp") === "ready" ? "acp" : undefined);
   if (ready) return { kind: "ready", app: ready };
   const signIn = firstApp(
     computer,

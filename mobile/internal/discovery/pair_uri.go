@@ -4,6 +4,7 @@
 package discovery
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -100,49 +101,114 @@ func (p RelayPairingPayload) RelayURLs() []string {
 	return out
 }
 
-// RelaySPKIPins returns the normalized URL -> SPKI pins map advertised in the
-// pairing URI's relay list, skipping endpoints with no pins.
-func (p RelayPairingPayload) RelaySPKIPins() map[string][]string {
-	var out map[string][]string
-	for _, r := range relaytransport.AdvertisedRelays(p.Relays, p.Relay) {
-		if len(r.SPKIPins) == 0 {
-			continue
-		}
-		key := relaytransport.NormalizeRelayEndpointKey(r.URL)
-		if key == "" {
-			continue
-		}
-		if out == nil {
-			out = map[string][]string{}
-		}
-		out[key] = append([]string(nil), r.SPKIPins...)
+type strictNonNullStringSlice []string
+
+func (s *strictNonNullStringSlice) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*s = nil
+		return nil
 	}
-	return out
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawElems); err != nil {
+		return err
+	}
+	out := make([]string, 0, len(rawElems))
+	for _, elem := range rawElems {
+		elemTrim := bytes.TrimSpace(elem)
+		if bytes.Equal(elemTrim, []byte("null")) {
+			return errors.New("discovery: endpoint array must not contain null elements")
+		}
+		var str string
+		if err := json.Unmarshal(elemTrim, &str); err != nil {
+			return err
+		}
+		out = append(out, str)
+	}
+	*s = out
+	return nil
+}
+
+type strictNonNullRelaySlice []RelayEndpoint
+
+func (s *strictNonNullRelaySlice) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*s = nil
+		return nil
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawElems); err != nil {
+		return err
+	}
+	out := make([]RelayEndpoint, 0, len(rawElems))
+	for _, elem := range rawElems {
+		elemTrim := bytes.TrimSpace(elem)
+		if bytes.Equal(elemTrim, []byte("null")) {
+			return errors.New("discovery: relays array must not contain null elements")
+		}
+		var ep RelayEndpoint
+		if err := json.Unmarshal(elemTrim, &ep); err != nil {
+			return err
+		}
+		out = append(out, ep)
+	}
+	*s = out
+	return nil
+}
+
+type wireParseRelayPairingPayload struct {
+	Version   int                      `json:"v"`
+	Name      string                   `json:"name"`
+	HostKey   string                   `json:"host_key"`
+	Invite    string                   `json:"invite"`
+	ExpiresAt string                   `json:"expires_at,omitempty"`
+	Relay     string                   `json:"relay,omitempty"`
+	Relays    strictNonNullRelaySlice  `json:"relays,omitempty"`
+	LAN       strictNonNullStringSlice `json:"lan,omitempty"`
+	VPN       strictNonNullStringSlice `json:"vpn,omitempty"`
+}
+
+type wireFormatRelayPairingPayload struct {
+	Version   int              `json:"v"`
+	Name      string           `json:"name"`
+	HostKey   string           `json:"host_key"`
+	Invite    string           `json:"invite"`
+	ExpiresAt string           `json:"expires_at,omitempty"`
+	Relay     string           `json:"relay,omitempty"`
+	Relays    *[]RelayEndpoint `json:"relays,omitempty"`
+	LAN       []string         `json:"lan,omitempty"`
+	VPN       []string         `json:"vpn,omitempty"`
+}
+
+// ExtractRelaySecurity extracts validated per-endpoint SPKI pin lists and
+// canonical Ed25519 static public keys from the payload's advertised relays,
+// failing closed if equivalent endpoint aliases carry conflicting pins or keys.
+func (p RelayPairingPayload) ExtractRelaySecurity() (map[string][]string, map[string]string, error) {
+	return relaytransport.ExtractRelaySecurityBatch(relaytransport.AdvertisedRelays(p.Relays, p.Relay))
+}
+
+// RelaySPKIPins returns the normalized URL -> SPKI pins map advertised in the
+// pairing URI's relay list, skipping endpoints with no pins. Returns nil if the
+// relay list contains conflicting pins for the same canonical endpoint.
+func (p RelayPairingPayload) RelaySPKIPins() map[string][]string {
+	pins, _, err := p.ExtractRelaySecurity()
+	if err != nil {
+		return nil
+	}
+	return pins
 }
 
 // RelayStaticPublicKeys returns the normalized URL -> canonical base64url
 // 32-byte Ed25519 static identity public key map advertised in the pairing
-// URI's relay list, skipping endpoints with no pinned static key.
+// URI's relay list, skipping endpoints with no pinned static key. Returns nil
+// if the relay list contains conflicting keys for the same canonical endpoint.
 func (p RelayPairingPayload) RelayStaticPublicKeys() map[string]string {
-	var out map[string]string
-	for _, r := range relaytransport.AdvertisedRelays(p.Relays, p.Relay) {
-		staticKey := strings.TrimSpace(r.StaticPublicKey)
-		if staticKey == "" {
-			continue
-		}
-		key := relaytransport.NormalizeRelayEndpointKey(r.URL)
-		if key == "" {
-			continue
-		}
-		if decoded, err := relaytransport.ParseKey(staticKey); err == nil {
-			staticKey = relaytransport.EncodeKey(decoded)
-		}
-		if out == nil {
-			out = map[string]string{}
-		}
-		out[key] = staticKey
+	_, keys, err := p.ExtractRelaySecurity()
+	if err != nil {
+		return nil
 	}
-	return out
+	return keys
 }
 
 // LANEndpoints returns direct RFC 1918 / loopback LAN Noise WebSocket URLs.
@@ -276,9 +342,20 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 			return RelayPairingPayload{}, fmt.Errorf("discovery: decode relay pairing data: %w", err)
 		}
 	}
-	var payload RelayPairingPayload
-	if err := json.Unmarshal(decoded, &payload); err != nil {
+	var wire wireParseRelayPairingPayload
+	if err := json.Unmarshal(decoded, &wire); err != nil {
 		return RelayPairingPayload{}, fmt.Errorf("discovery: parse relay pairing JSON: %w", err)
+	}
+	payload := RelayPairingPayload{
+		Version:   wire.Version,
+		Name:      wire.Name,
+		HostKey:   wire.HostKey,
+		Invite:    wire.Invite,
+		ExpiresAt: wire.ExpiresAt,
+		Relay:     wire.Relay,
+		Relays:    []RelayEndpoint(wire.Relays),
+		LAN:       []string(wire.LAN),
+		VPN:       []string(wire.VPN),
 	}
 	if payload.Version != CompanionProtocolVersion {
 		return RelayPairingPayload{}, fmt.Errorf("discovery: unsupported relay pairing version %d", payload.Version)
@@ -301,6 +378,9 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 		if err := validateAndNormalizeRelayEndpoint(&payload.Relays[i]); err != nil {
 			return RelayPairingPayload{}, err
 		}
+	}
+	if _, _, err := relaytransport.ExtractRelaySecurityBatch(payload.Relays); err != nil {
+		return RelayPairingPayload{}, err
 	}
 	payload.Relay = strings.TrimRight(strings.TrimSpace(payload.Relay), "/")
 	if payload.Relay != "" {
@@ -372,6 +452,9 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 			relaysCopy[i] = r
 		}
 		p.Relays = relaysCopy
+		if _, _, err := relaytransport.ExtractRelaySecurityBatch(p.Relays); err != nil {
+			return "", err
+		}
 	}
 	p.Relay = strings.TrimRight(strings.TrimSpace(p.Relay), "/")
 	if p.Relay != "" {
@@ -401,7 +484,21 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 	if len(p.RelayURLs()) == 0 && len(p.LAN) == 0 && len(p.VPN) == 0 {
 		return "", errors.New("discovery: relay pairing payload requires at least one endpoint")
 	}
-	raw, err := json.Marshal(p)
+	wire := wireFormatRelayPairingPayload{
+		Version:   p.Version,
+		Name:      p.Name,
+		HostKey:   p.HostKey,
+		Invite:    p.Invite,
+		ExpiresAt: p.ExpiresAt,
+		Relay:     p.Relay,
+		LAN:       p.LAN,
+		VPN:       p.VPN,
+	}
+	if p.Relays != nil {
+		relays := p.Relays
+		wire.Relays = &relays
+	}
+	raw, err := json.Marshal(wire)
 	if err != nil {
 		return "", err
 	}
@@ -415,7 +512,8 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 }
 
 // ValidateRelayURL checks that raw is a valid ws://, wss://, http://, or
-// https:// endpoint with a host and no embedded credentials.
+// https:// endpoint with a host, optional valid port (1..65535), and no
+// embedded credentials.
 func ValidateRelayURL(raw string) error {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -426,11 +524,47 @@ func ValidateRelayURL(raw string) error {
 	default:
 		return fmt.Errorf("discovery: unsupported relay URL scheme %q", parsed.Scheme)
 	}
-	if parsed.Host == "" {
+	if parsed.Host == "" || parsed.Hostname() == "" {
 		return errors.New("discovery: relay URL is missing host")
 	}
 	if parsed.User != nil {
 		return errors.New("discovery: relay URL must not contain userinfo")
+	}
+	if err := validateRelayURLPort(parsed.Host); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRelayURLPort(authority string) error {
+	var afterHost string
+	if strings.HasPrefix(authority, "[") {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx < 0 {
+			return errors.New("discovery: relay URL has unclosed IPv6 literal")
+		}
+		afterHost = authority[closeIdx+1:]
+	} else if colonIdx := strings.IndexByte(authority, ':'); colonIdx >= 0 {
+		afterHost = authority[colonIdx:]
+	}
+	if afterHost == "" {
+		return nil
+	}
+	if !strings.HasPrefix(afterHost, ":") {
+		return fmt.Errorf("discovery: relay URL has invalid authority %q", authority)
+	}
+	portPart := afterHost[1:]
+	if portPart == "" {
+		return errors.New("discovery: relay URL has empty port")
+	}
+	for i := 0; i < len(portPart); i++ {
+		if portPart[i] < '0' || portPart[i] > '9' {
+			return fmt.Errorf("discovery: relay URL has non-numeric port %q", portPart)
+		}
+	}
+	port, err := strconv.Atoi(portPart)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("discovery: relay URL port %q out of range 1..65535", portPart)
 	}
 	return nil
 }

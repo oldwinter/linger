@@ -134,13 +134,13 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 	return file, info, nil
 }
 
-func (d *skillDir) hasRegularFile(name string) bool {
+func (d *skillDir) statChild(name string) (unix.Stat_t, bool) {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
-		return false
+		return unix.Stat_t{}, false
 	}
 	rawConn, err := d.file.SyscallConn()
 	if err != nil {
-		return false
+		return unix.Stat_t{}, false
 	}
 	var (
 		stat    unix.Stat_t
@@ -154,9 +154,19 @@ func (d *skillDir) hasRegularFile(name string) bool {
 			}
 		}
 	}); controlErr != nil || statErr != nil {
-		return false
+		return unix.Stat_t{}, false
 	}
-	return (stat.Mode & unix.S_IFMT) == unix.S_IFREG
+	return stat, true
+}
+
+func (d *skillDir) hasRegularFile(name string) bool {
+	stat, ok := d.statChild(name)
+	return ok && (stat.Mode&unix.S_IFMT) == unix.S_IFREG
+}
+
+func (d *skillDir) hasLinkEntry(name string) bool {
+	stat, ok := d.statChild(name)
+	return ok && (stat.Mode&unix.S_IFMT) == unix.S_IFLNK
 }
 
 func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {

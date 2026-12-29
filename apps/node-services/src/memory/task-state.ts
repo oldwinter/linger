@@ -1,8 +1,15 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
-import { writeAtomicJsonFile } from "./fs-utils.js";
+import { canonicalRealFile, UnsafeDirectoryError } from "./filesystem-lock.js";
+import {
+  readSafeDirectoryEntries,
+  removeSafeRegularFile,
+  safeRegularFileExists,
+  writeAtomicJsonFile,
+} from "./fs-utils.js";
 import { SESSION_ID_PATTERN } from "./session-source.js";
+
+const UNSAFE_TASK_STATE_MESSAGE = "Unsafe Memory task state path";
 
 export interface MemoryTaskState {
   clearWikiPending(
@@ -24,27 +31,34 @@ export interface MemoryTaskState {
 
 export const filesystemMemoryTaskState: MemoryTaskState = {
   async clearWikiPending(memoryRoot, date, subjectKey) {
-    await fs.rm(wikiPendingPath(memoryRoot, date, subjectKey), {
-      force: true,
+    await removeSafeRegularFile(wikiPendingPath(memoryRoot, date, subjectKey), {
+      rootDir: memoryRoot,
+      ignoreMissing: true,
+      errorMessage: UNSAFE_TASK_STATE_MESSAGE,
     });
     if (!subjectKey) {
-      for (const file of await subjectPendingFiles(memoryRoot, date))
-        await fs.unlink(file);
+      for (const file of await subjectPendingFiles(memoryRoot, date)) {
+        await removeSafeRegularFile(file, {
+          rootDir: memoryRoot,
+          ignoreMissing: true,
+          errorMessage: UNSAFE_TASK_STATE_MESSAGE,
+        });
+      }
     }
   },
 
   async hasWikiPending(memoryRoot, date, subjectKey) {
-    try {
-      await fs.access(wikiPendingPath(memoryRoot, date, subjectKey));
-      return true;
-    } catch (error) {
-      if (isNodeError(error, "ENOENT"))
-        return (
-          !subjectKey &&
-          (await subjectPendingFiles(memoryRoot, date)).length > 0
-        );
-      throw error;
-    }
+    const exists = await safeRegularFileExists(
+      wikiPendingPath(memoryRoot, date, subjectKey),
+      {
+        rootDir: memoryRoot,
+        errorMessage: UNSAFE_TASK_STATE_MESSAGE,
+      },
+    );
+    if (exists) return true;
+    return (
+      !subjectKey && (await subjectPendingFiles(memoryRoot, date)).length > 0
+    );
   },
 
   async markWikiPending(memoryRoot, date, subjectKey) {
@@ -86,17 +100,35 @@ async function subjectPendingFiles(
     "wiki-pending",
     date,
   );
-  try {
-    return (await fs.readdir(directory, { withFileTypes: true }))
-      .filter(
-        (entry) =>
-          entry.isFile() &&
-          SESSION_ID_PATTERN.test(entry.name.slice(0, -5)) &&
-          entry.name.endsWith(".json"),
-      )
-      .map((entry) => path.join(directory, entry.name));
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return [];
-    throw error;
+  const listing = await readSafeDirectoryEntries(
+    memoryRoot,
+    directory,
+    UNSAFE_TASK_STATE_MESSAGE,
+  );
+  if (!listing) return [];
+  const files: string[] = [];
+  for (const entry of listing.entries) {
+    if (
+      !entry.name.endsWith(".json") ||
+      !SESSION_ID_PATTERN.test(entry.name.slice(0, -5))
+    ) {
+      continue;
+    }
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      throw new UnsafeDirectoryError(UNSAFE_TASK_STATE_MESSAGE);
+    }
+    const candidate = path.join(listing.canonicalDir, entry.name);
+    try {
+      const canonical = await canonicalRealFile(
+        candidate,
+        UNSAFE_TASK_STATE_MESSAGE,
+        listing.canonicalDir,
+      );
+      files.push(canonical.path);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) continue;
+      throw error;
+    }
   }
+  return files;
 }

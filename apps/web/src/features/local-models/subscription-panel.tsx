@@ -16,10 +16,7 @@ import {
 import { LocalRuntimeAuthenticationGuidance } from "@/features/local-computer/local-runtime-authentication-guidance";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { useInterfaceMode as useLocalModelsInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import type {
-  TeamHubLocalComputerPage,
-  TeamHubLocalRuntimeType,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -43,7 +40,7 @@ import type {
 import { AntigravityAccountsCard } from "./antigravity-accounts-card";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
-type SubscriptionRuntime = Exclude<TeamHubLocalRuntimeType, "pi">;
+type SubscriptionRuntime = Exclude<ModelSourceStatus["runtime"], "pi">;
 
 const SUBSCRIPTION_RUNTIMES: readonly SubscriptionRuntime[] = [
   "claude",

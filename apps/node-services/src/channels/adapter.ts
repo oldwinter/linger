@@ -6,6 +6,8 @@ import type { InboundChannelReaction } from "./reaction-approval-lingerx.js";
 
 export type { InboundChannelReaction };
 
+export type ChannelManifest = NodeComponents["schemas"]["IMChannelPlugin"];
+export type AuthChallenge = NodeComponents["schemas"]["IMChannelAuthChallenge"];
 export type ChannelProvider = components["schemas"]["IMChannelProvider"];
 export type ChannelRuntimeStatus =
   components["schemas"]["IMChannelRuntimeStatus"];
@@ -14,7 +16,9 @@ export type ChannelPairingStatus =
 
 export interface ChannelCapabilities {
   readonly maxTextChars: number;
+  readonly maxMediaBytes?: number;
   readonly supportsTyping: boolean;
+  readonly media?: readonly ("image" | "file")[];
   /**
    * When true, outbound-delivery persists per-chunk/card progress and only
    * advances outbound_room_seq after all chunks, cards, and media succeed so
@@ -96,6 +100,7 @@ export interface OutboundChannelMessage {
   readonly text: string;
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
+  readonly deliveryPart?: string;
   readonly signal?: AbortSignal;
   /**
    * Optional per-attempt authorization/liveness check enforced by adapters
@@ -122,6 +127,7 @@ export interface OutboundChannelMedia {
   readonly bytes: Uint8Array;
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
+  readonly deliveryPart?: string;
   readonly signal?: AbortSignal;
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   /**
@@ -498,10 +504,12 @@ export interface ChannelAdapter {
 /** Alias exported for multi-provider plugin architecture clarity. */
 export type ImChannelAdapter = ChannelAdapter;
 
+export class InvalidPairingInput extends Error {}
 export interface PairingPollResult {
   readonly pairingId: string;
   readonly provider: ChannelProvider;
   readonly status: ChannelPairingStatus;
+  readonly challenge?: AuthChallenge;
   readonly qrCodeUrl?: string;
   readonly errorCode?: string;
   readonly credentials?: Record<string, unknown>;
@@ -517,4 +525,14 @@ export interface ChannelPairingProvider {
     pairingId: string,
     verifyCode: string,
   ): Promise<PairingPollResult | undefined>;
+}
+
+export function channelCapabilities(
+  manifest: Pick<ChannelManifest, "capabilities" | "max_text_chars">,
+): ChannelCapabilities {
+  return {
+    maxTextChars: manifest.max_text_chars,
+    supportsTyping: manifest.capabilities.includes("typing"),
+    media: manifest.capabilities.filter((c) => c === "image" || c === "file"),
+  };
 }

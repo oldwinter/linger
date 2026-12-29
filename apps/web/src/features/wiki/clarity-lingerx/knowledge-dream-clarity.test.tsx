@@ -7,11 +7,21 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { PersonalMomentsEdition } from "@/features/personal-pulse/queries";
+import {
+  clearTeamHubQueries,
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
+
+import type {
+  PersonalMomentsEdition,
+  PersonalPulseDreamCurationStatus,
+} from "@/features/personal-pulse/queries";
+import { personalPulseV2Messages as v2m } from "@/features/personal-pulse/v2-lingerx/personal-pulse-v2.messages";
 import { LivePanelBlockView } from "@/features/pinned-widgets/live-panel-blocks";
 import { LivePanelCard } from "@/features/pinned-widgets/live-panel-card";
 import type { PinnedWidget } from "@/features/pinned-widgets/pinned-widgets-api";
@@ -54,6 +64,42 @@ function hasLoneSurrogate(value: string): boolean {
     }
   }
   return false;
+}
+
+function makeCurationStatus(
+  overrides: Partial<PersonalPulseDreamCurationStatus> = {},
+): PersonalPulseDreamCurationStatus {
+  return {
+    active_proactive_rules: 2,
+    auto_nightly_enabled: true,
+    clues_count: 2,
+    dreaming_rules: [
+      {
+        id: "rule_1",
+        source: "learned",
+        status: "active",
+        text: "Keep weekly notes concise",
+      },
+      {
+        id: "rule_2",
+        source: "learned",
+        status: "active",
+        text: "Group architecture notes under ADRs",
+      },
+      {
+        id: "rule_3",
+        source: "learned",
+        status: "shadow",
+        text: "Remind before archiving stale runbooks",
+      },
+    ],
+    generating: false,
+    last_synthesized_at: "2026-12-20T06:00:00.000Z",
+    local_morning_hour: 7,
+    shadow_proactive_rules: 1,
+    timezone: "UTC",
+    ...overrides,
+  };
 }
 
 function makeEdition(
@@ -137,13 +183,32 @@ function makeInterfaceContextValue(simple: boolean): InterfaceContextValue {
   } as unknown as InterfaceContextValue;
 }
 
-function createQueryClient() {
-  return new QueryClient({
+function createQueryClient(options?: { readonly seedAuth?: boolean }) {
+  const client = new QueryClient({
     defaultOptions: {
       mutations: { retry: false },
       queries: { retry: false },
     },
   });
+  if (options?.seedAuth !== false) {
+    client.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acc_wiki_default",
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess_wiki_default",
+    });
+    client.setQueryData(teamHubIdentityQueryKey, {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: "Wiki User",
+        email: "wiki@example.test",
+        id: "acc_wiki_default",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    });
+  }
+  return client;
 }
 
 function makeMockVaultClient(): {
@@ -498,6 +563,22 @@ describe("dream-curation-model pure functions", () => {
       expect(active.latestSnapshotAssetCount).toBe(14);
       expect(active.latestSnapshotNote).toContain("distilled 4 workspace");
     }
+    const activeFromStatus = deriveDreamCurationSummary({
+      curationStatus: makeCurationStatus({
+        auto_nightly_enabled: false,
+        dreaming_rules:
+          null as unknown as PersonalPulseDreamCurationStatus["dreaming_rules"],
+      }),
+      snapshots: makeSnapshots(),
+    });
+    expect(activeFromStatus.kind).toBe("active");
+    if (activeFromStatus.kind === "active") {
+      expect(activeFromStatus.activeRuleCount).toBe(2);
+      expect(activeFromStatus.shadowRuleCount).toBe(1);
+      expect(activeFromStatus.cluesCount).toBe(2);
+      expect(activeFromStatus.autoNightlyEnabled).toBe(false);
+      expect(activeFromStatus.localMorningHour).toBe(7);
+    }
   });
 });
 
@@ -536,12 +617,21 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     };
   }
 
-  it("renders Simple active state with calm dot, plain language, zero jargon, and read-only link", async () => {
+  it("renders Simple active state via /dream-curation-status with calm dot, plain language, zero /moments calls, and read-only link", async () => {
     const runtime = createTestTeamHubRuntime();
+    let momentsCalls = 0;
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      () => {
+        momentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots(),
@@ -553,10 +643,14 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     expect(card.tagName).toBe("SECTION");
     expect(card).not.toHaveAttribute("role", "status");
     expect(within(card).queryByRole("status")).toBeNull();
+    expect(momentsCalls).toBe(0);
 
     const dot = card.querySelector("[data-calm-status='online']");
     expect(dot).not.toBeNull();
     expect(card).toHaveTextContent(translate(m.simpleRunningTitle));
+    expect(card).toHaveTextContent(
+      translate(v2m.wikiDreamAutoNightlySchedule, { time: "07:00" }),
+    );
     expect(card.textContent).not.toMatch(
       /dreaming_rules|clues_count|nightly_dreaming/i,
     );
@@ -575,8 +669,8 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots(),
@@ -611,12 +705,44 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     expect(rulesLink).not.toHaveAttribute("data-voice-risk");
   });
 
+  it("renders paused schedule and handles Go null dreaming_rules cleanly when auto_nightly_enabled is false", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          active_proactive_rules: 1,
+          auto_nightly_enabled: false,
+          clues_count: 0,
+          dreaming_rules:
+            null as unknown as PersonalPulseDreamCurationStatus["dreaming_rules"],
+          shadow_proactive_rules: 0,
+        }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
+      makeSnapshots({ items: [], total_count: 0 }),
+    );
+
+    renderCard({ runtime, simple: true, tenantId: "ten_1" });
+
+    const card = await screen.findByTestId("wiki-dream-curation-card");
+    expect(card).toHaveTextContent(translate(v2m.wikiDreamAutoNightlyPaused));
+    expect(within(card).queryByRole("status")).toBeNull();
+  });
+
   it("renders gentle quiet_empty standby state when both endpoints return zero activity", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition({ clues_count: 0, dreaming_rules: [] }),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          active_proactive_rules: 0,
+          clues_count: 0,
+          dreaming_rules: [],
+          shadow_proactive_rules: 0,
+        }),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots({ items: [], total_count: 0 }),
@@ -634,8 +760,8 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       teamHubErrorResponse(500, "INTERNAL", "Snapshots offline"),
@@ -655,8 +781,8 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => teamHubErrorResponse(500, "INTERNAL", "Moments offline"),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => teamHubErrorResponse(500, "INTERNAL", "Status offline"),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       teamHubErrorResponse(404, "NOT_FOUND", "Snapshots unavailable"),
@@ -677,28 +803,31 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
 
   it("never flashes stale tenant-a metrics when switching to tenant-b", async () => {
     const runtime = createTestTeamHubRuntime();
-    let resolveTenantBMoments: ((val: PersonalMomentsEdition) => void) | null =
-      null;
+    let resolveTenantBStatus:
+      | ((val: PersonalPulseDreamCurationStatus) => void)
+      | null = null;
     let resolveTenantBSnapshots:
       | ((val: RecoverySnapshotListResponse) => void)
       | null = null;
 
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
       ({ params }) => {
         if (params.tenantId === "tenant-a") {
-          return makeEdition({
+          return makeCurationStatus({
+            active_proactive_rules: 3,
             clues_count: 5,
             dreaming_rules: [
               { id: "r1", source: "learned", status: "active", text: "A1" },
               { id: "r2", source: "learned", status: "active", text: "A2" },
               { id: "r3", source: "learned", status: "active", text: "A3" },
             ],
+            shadow_proactive_rules: 0,
           });
         }
-        return new Promise<PersonalMomentsEdition>((resolve) => {
-          resolveTenantBMoments = resolve;
+        return new Promise<PersonalPulseDreamCurationStatus>((resolve) => {
+          resolveTenantBStatus = resolve;
         });
       },
     );
@@ -749,13 +878,18 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     expect(screen.queryByText("3 active rules")).toBeNull();
 
     await waitFor(() => {
-      expect(resolveTenantBMoments).not.toBeNull();
+      expect(resolveTenantBStatus).not.toBeNull();
       expect(resolveTenantBSnapshots).not.toBeNull();
     });
 
     await act(async () => {
-      resolveTenantBMoments?.(
-        makeEdition({ clues_count: 0, dreaming_rules: [] }),
+      resolveTenantBStatus?.(
+        makeCurationStatus({
+          active_proactive_rules: 0,
+          clues_count: 0,
+          dreaming_rules: [],
+          shadow_proactive_rules: 0,
+        }),
       );
       resolveTenantBSnapshots?.(makeSnapshots({ items: [], total_count: 0 }));
     });
@@ -784,8 +918,8 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
     });
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots(),
@@ -1102,5 +1236,457 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
         expect.objectContaining({ trigger: undefined }),
       );
     });
+  });
+
+  it("R3 P1-3: isolates Wiki DreamCurationCard nightly-snapshots across same-tenant account switches under StrictMode, remount, and clearTeamHubQueries with 0 Moments calls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount = "acc-a";
+    let wikiMomentsCalls = 0;
+    let snapshotCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => {
+        wikiMomentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          local_morning_hour: currentAccount === "acc-a" ? 7 : 11,
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/recovery/snapshots",
+      () => {
+        snapshotCalls += 1;
+        return makeSnapshots({
+          items: [
+            {
+              asset_count: currentAccount === "acc-a" ? 4 : 9,
+              assets_summary: [],
+              composite_sha256: "b".repeat(64),
+              created_at: "2026-12-27T03:05:00.000Z",
+              id: `snap_${currentAccount}`,
+              note:
+                currentAccount === "acc-a"
+                  ? "Account A private planning note"
+                  : "Account B fresh planning note",
+              pinned: false,
+              redaction_count: 0,
+              scope: "workspace",
+              total_bytes: 12000,
+              trigger: "nightly_dreaming",
+            },
+          ],
+        });
+      },
+    );
+
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acc-a",
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess-a",
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: "Account A",
+        email: "a@example.test",
+        id: "acc-a",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    });
+
+    const renderCard = () =>
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <InterfaceContext.Provider
+                value={makeInterfaceContextValue(false)}
+              >
+                <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                  <DreamCurationCard tenantId={tenantId} />
+                </MemoryRouter>
+              </InterfaceContext.Provider>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+    const viewA = renderCard();
+    expect(
+      await screen.findByText("Account A private planning note"),
+    ).toBeVisible();
+    const callsAfterA = snapshotCalls;
+    expect(callsAfterA).toBeGreaterThanOrEqual(1);
+    viewA.unmount();
+
+    // Switch to Account B via clearTeamHubQueries + new session/identity -> MUST refetch snapshots
+    currentAccount = "acc-b";
+    act(() => {
+      clearTeamHubQueries(queryClient);
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "acc-b",
+        created_at: "2026-12-27T00:00:00Z",
+        expires_at: "2027-01-27T00:00:00Z",
+        id: "sess-b",
+      });
+      queryClient.setQueryData(teamHubIdentityQueryKey, {
+        account: {
+          created_at: "2026-12-01T00:00:00Z",
+          display_name: "Account B",
+          email: "b@example.test",
+          id: "acc-b",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        actors: [],
+      });
+    });
+
+    const viewB = renderCard();
+    expect(
+      await screen.findByText("Account B fresh planning note"),
+    ).toBeVisible();
+    expect(screen.queryByText("Account A private planning note")).toBeNull();
+    expect(snapshotCalls).toBeGreaterThan(callsAfterA);
+    expect(wikiMomentsCalls).toBe(0);
+    viewB.unmount();
+  });
+
+  it("R4 P1-3: mounted cache clear with delayed authentication never retains Account A private snapshot note once Account B hydrates and keeps wikiMomentsCalls at 0", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount: "acc-a" | "acc-b" = "acc-a";
+    let snapshotCalls = 0;
+    let wikiMomentsCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => {
+        wikiMomentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          local_morning_hour: currentAccount === "acc-a" ? 7 : 11,
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/recovery/snapshots",
+      () => {
+        snapshotCalls += 1;
+        return makeSnapshots({
+          items: [
+            {
+              asset_count: currentAccount === "acc-a" ? 4 : 9,
+              assets_summary: [],
+              composite_sha256: "b".repeat(64),
+              created_at: "2026-12-27T07:00:00.000Z",
+              id: `snap_${currentAccount}_${snapshotCalls}`,
+              note:
+                currentAccount === "acc-a"
+                  ? "Private note A"
+                  : "Fresh note for Account B",
+              pinned: false,
+              redaction_count: 0,
+              scope: "workspace",
+              total_bytes: 8000,
+              trigger: "nightly_dreaming",
+            },
+          ],
+        });
+      },
+    );
+
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acc-a",
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess-a",
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: "Account A",
+        email: "a@example.test",
+        id: "acc-a",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    });
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={makeInterfaceContextValue(false)}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                <DreamCurationCard tenantId={tenantId} />
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Private note A")).toBeVisible();
+    const callsBeforeClear = snapshotCalls;
+
+    // Mounted cache clear WITHOUT immediately hydrating Account B (delayed auth)
+    act(() => {
+      queryClient.clear();
+    });
+    // Account A's note must disappear and NOT reload pre-auth while awaiting principal
+    await waitFor(() => {
+      expect(screen.queryByText("Private note A")).toBeNull();
+    });
+
+    // Now Account B hydrates later on the SAME mounted card
+    currentAccount = "acc-b";
+    act(() => {
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "acc-b",
+        created_at: "2026-12-27T00:00:00Z",
+        expires_at: "2027-01-27T00:00:00Z",
+        id: "sess-b",
+      });
+      queryClient.setQueryData(teamHubIdentityQueryKey, {
+        account: {
+          created_at: "2026-12-01T00:00:00Z",
+          display_name: "Account B",
+          email: "b@example.test",
+          id: "acc-b",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        actors: [],
+      });
+    });
+
+    expect(await screen.findByText("Fresh note for Account B")).toBeVisible();
+    expect(screen.queryByText("Private note A")).toBeNull();
+    expect(snapshotCalls).toBeGreaterThan(callsBeforeClear);
+    expect(wikiMomentsCalls).toBe(0);
+    view.unmount();
+  });
+
+  it("R5 P1-3: enforces order-independent post-clear boundaries across both insertion orders, 2 consecutive clear cycles, and blocks cold unowned Wiki reads with 0 Moments calls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount: "acc-a" | "acc-b" | "acc-c" = "acc-a";
+    let snapshotCalls = 0;
+    let statusCalls = 0;
+    let wikiMomentsCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => {
+        wikiMomentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => {
+        statusCalls += 1;
+        return makeCurationStatus({
+          local_morning_hour:
+            currentAccount === "acc-a"
+              ? 7
+              : currentAccount === "acc-b"
+                ? 11
+                : 15,
+        });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/recovery/snapshots",
+      () => {
+        snapshotCalls += 1;
+        const note =
+          currentAccount === "acc-a"
+            ? "Note for A"
+            : currentAccount === "acc-b"
+              ? "Note for B"
+              : "Note for C";
+        return makeSnapshots({
+          items: [
+            {
+              asset_count: 5,
+              assets_summary: [],
+              composite_sha256: "c".repeat(64),
+              created_at: "2026-12-27T07:00:00.000Z",
+              id: `snap_${currentAccount}_${snapshotCalls}`,
+              note,
+              pinned: false,
+              redaction_count: 0,
+              scope: "workspace",
+              total_bytes: 8000,
+              trigger: "nightly_dreaming",
+            },
+          ],
+        });
+      },
+    );
+
+    const seedAccount = (
+      qc: QueryClient,
+      accountId: "acc-a" | "acc-b" | "acc-c",
+      sessionId: string,
+    ) => {
+      qc.setQueryData(teamHubSessionQueryKey, {
+        account_id: accountId,
+        created_at: "2026-12-27T00:00:00Z",
+        expires_at: "2027-01-27T00:00:00Z",
+        id: sessionId,
+      });
+      qc.setQueryData(teamHubIdentityQueryKey, {
+        account: {
+          created_at: "2026-12-01T00:00:00Z",
+          display_name: accountId,
+          email: `${accountId}@example.test`,
+          id: accountId,
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        actors: [],
+      });
+    };
+
+    // Order 1: Mount Wiki BEFORE any auth queries exist (sentinel inserted FIRST)
+    const qcOrder1 = createQueryClient({ seedAuth: false });
+    const view1 = render(
+      <StrictMode>
+        <QueryClientProvider client={qcOrder1}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={makeInterfaceContextValue(false)}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                <DreamCurationCard tenantId={tenantId} />
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Cold unowned client MUST NOT issue private Wiki reads before auth resolves
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(statusCalls).toBe(0);
+    expect(snapshotCalls).toBe(0);
+    expect(screen.queryByTestId("wiki-dream-curation-card")).toBeNull();
+
+    // Hydrate Account A -> loads Note for A
+    currentAccount = "acc-a";
+    act(() => {
+      seedAccount(qcOrder1, "acc-a", "sess-a1");
+    });
+    expect(await screen.findByText("Note for A")).toBeVisible();
+    const callsAfterA1 = snapshotCalls;
+
+    // 1st queryClient.clear() (sentinel removed BEFORE A in insertion order!)
+    act(() => {
+      qcOrder1.clear();
+    });
+    await waitFor(() => expect(screen.queryByText("Note for A")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterA1);
+
+    // Hydrate Account B -> loads Note for B
+    currentAccount = "acc-b";
+    act(() => {
+      seedAccount(qcOrder1, "acc-b", "sess-b1");
+    });
+    expect(await screen.findByText("Note for B")).toBeVisible();
+    expect(screen.queryByText("Note for A")).toBeNull();
+    const callsAfterB1 = snapshotCalls;
+    expect(callsAfterB1).toBeGreaterThan(callsAfterA1);
+
+    // 2nd consecutive queryClient.clear() on the SAME continuously mounted Wiki card!
+    act(() => {
+      qcOrder1.clear();
+    });
+    await waitFor(() => expect(screen.queryByText("Note for B")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterB1);
+
+    // Hydrate Account C -> loads Note for C
+    currentAccount = "acc-c";
+    act(() => {
+      seedAccount(qcOrder1, "acc-c", "sess-c1");
+    });
+    expect(await screen.findByText("Note for C")).toBeVisible();
+    expect(screen.queryByText("Note for B")).toBeNull();
+    expect(snapshotCalls).toBeGreaterThan(callsAfterB1);
+    view1.unmount();
+
+    // Order 2: Auth seeded BEFORE Wiki mounts -> 2 consecutive clearTeamHubQueries cycles
+    currentAccount = "acc-a";
+    const qcOrder2 = createQueryClient({ seedAuth: false });
+    seedAccount(qcOrder2, "acc-a", "sess-a2");
+    const view2 = render(
+      <StrictMode>
+        <QueryClientProvider client={qcOrder2}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={makeInterfaceContextValue(false)}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                <DreamCurationCard tenantId={tenantId} />
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("Note for A")).toBeVisible();
+    const callsAfterA2 = snapshotCalls;
+
+    // 1st clearTeamHubQueries() (cleaners run BEFORE removeQueries!)
+    act(() => {
+      clearTeamHubQueries(qcOrder2);
+    });
+    await waitFor(() => expect(screen.queryByText("Note for A")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterA2);
+
+    currentAccount = "acc-b";
+    act(() => {
+      seedAccount(qcOrder2, "acc-b", "sess-b2");
+    });
+    expect(await screen.findByText("Note for B")).toBeVisible();
+    const callsAfterB2 = snapshotCalls;
+    expect(callsAfterB2).toBeGreaterThan(callsAfterA2);
+
+    // 2nd consecutive clearTeamHubQueries() on the same continuously mounted card
+    act(() => {
+      clearTeamHubQueries(qcOrder2);
+    });
+    await waitFor(() => expect(screen.queryByText("Note for B")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterB2);
+
+    currentAccount = "acc-c";
+    act(() => {
+      seedAccount(qcOrder2, "acc-c", "sess-c2");
+    });
+    expect(await screen.findByText("Note for C")).toBeVisible();
+    expect(snapshotCalls).toBeGreaterThan(callsAfterB2);
+    expect(wikiMomentsCalls).toBe(0);
+    view2.unmount();
   });
 });

@@ -6,7 +6,10 @@ import dev.oldwinter.lingerx.core.NativePackUiState
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URI
+import java.net.URL
 import java.util.Locale
 
 /**
@@ -1158,19 +1161,62 @@ object LoopbackUrlGuard {
     private val allowedHosts = setOf("127.0.0.1", "localhost", "::1", "[::1]")
 
     fun validateAndNormalize(raw: String, defaultPort: Int): String? {
+        if (defaultPort !in 1..65535) return null
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.code < 0x20 || it.code == 0x7F }) return null
         val withScheme = if (trimmed.contains("://")) trimmed else "http://$trimmed"
         val uri = runCatching { URI(withScheme) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
         if (scheme != "http" && scheme != "https") return null
+        val rawAuthority = uri.rawAuthority ?: return null
+        if (uri.rawUserInfo != null || rawAuthority.contains('@')) return null
         val host = uri.host?.lowercase(Locale.US) ?: return null
         if (host !in allowedHosts) return null
-        val port = if (uri.port > 0) uri.port else defaultPort
-        if (port !in 1..65535) return null
+
+        val portSuffix = if (rawAuthority.startsWith("[")) {
+            val closeBracket = rawAuthority.indexOf(']')
+            if (closeBracket < 0) return null
+            val afterBracket = rawAuthority.substring(closeBracket + 1)
+            when {
+                afterBracket.isEmpty() -> null
+                afterBracket.startsWith(":") -> afterBracket.substring(1)
+                else -> return null
+            }
+        } else {
+            val colonIdx = rawAuthority.indexOf(':')
+            if (colonIdx < 0) null else rawAuthority.substring(colonIdx + 1)
+        }
+
+        val port = if (portSuffix == null) {
+            if (uri.port != -1) return null
+            defaultPort
+        } else {
+            if (portSuffix.isEmpty() || !portSuffix.all { it in '0'..'9' }) return null
+            val parsedPort = portSuffix.toIntOrNull() ?: return null
+            if (parsedPort !in 1..65535 || uri.port != parsedPort) return null
+            parsedPort
+        }
+
         val hostFormatted = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
         val cleanPath = uri.rawPath.orEmpty().trimEnd('/')
         return "$scheme://$hostFormatted:$port$cleanPath"
+    }
+
+    internal fun openLoopbackConnection(
+        url: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): HttpURLConnection {
+        val parsedPort = runCatching { URI(url).port }.getOrDefault(-1)
+        if (validateAndNormalize(url, parsedPort) == null) {
+            throw IllegalArgumentException("Loopback connection URL rejected")
+        }
+        return (URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+        }
     }
 
     fun isStrictLoopback(raw: String): Boolean = validateAndNormalize(raw, 8080) != null

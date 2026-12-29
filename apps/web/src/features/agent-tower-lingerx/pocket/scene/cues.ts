@@ -69,6 +69,9 @@ export class DeskCues {
   private baseline = -Infinity;
   private completed = new Map<string, number>();
   private fallbacks = new Set<T.Group>();
+  get active() {
+    return this.bows.size > 0 || this.pair !== undefined;
+  }
   clear() {
     this.bows.clear();
     this.pair = undefined;

@@ -45,6 +45,11 @@ export interface MessageSkillOption {
   localRuntime?: string;
   /** Local native origin (e.g. "user", "antigravity", plugin name). */
   localOrigin?: string;
+  /**
+   * Set for Local Computer plugin skills that execute directly on the Computer
+   * without a cloud TeamHub database `agent_skill_registrations` row.
+   */
+  localOnly?: boolean;
   manifestVersion: string;
   name: string;
   skillId: string;
@@ -385,7 +390,7 @@ export function findMessageSkillQuery(
       start,
     };
   }
-  if (options?.directAgent) {
+  if (options?.directAgent?.kind === "agent") {
     return {
       agent: options.directAgent,
       atLineStart,
@@ -658,10 +663,11 @@ export function activeSkillReferences(
   return activeReferences;
 }
 
-function findNearestMentionedAgent(
+export function findNearestMentionedAgent(
   body: string,
   mentions: TeamHubActorRef[],
   mentionTokens?: Readonly<Record<string, string>>,
+  defaultAgent?: TeamHubActorRef,
 ) {
   const actorsByToken = new Map(
     mentions.flatMap((actor) =>
@@ -670,7 +676,7 @@ function findNearestMentionedAgent(
       ),
     ),
   );
-  let nearestActor: TeamHubActorRef | null = null;
+  let nearestActor: TeamHubActorRef | null = defaultAgent ?? null;
   for (const match of findTeamHubMessageTokenMatches(
     body,
     actorsByToken.keys(),

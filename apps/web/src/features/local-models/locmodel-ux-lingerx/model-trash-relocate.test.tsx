@@ -989,4 +989,31 @@ describe("ModelStorageRelocateCard flow", () => {
     });
     expect(button).toHaveProperty("disabled", true);
   });
+
+  it("handles synchronous throws from cancelRelocateModels without unhandled rejections and unlocks retry", async () => {
+    const api = fakeApi(baseSnapshot);
+    render(<ModelStorageRelocateCard apiOverride={api} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Move models folder" }),
+    );
+    expect(
+      await screen.findByText(/Another drive \u2014 files are copied/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Start move" }));
+    const cancelBtn = await screen.findByRole("button", {
+      name: "Cancel move",
+    });
+
+    vi.mocked(api.cancelRelocateModels!)
+      .mockClear()
+      .mockImplementationOnce(() => {
+        throw new Error("sync cancel error");
+      });
+
+    fireEvent.click(cancelBtn);
+    fireEvent.click(cancelBtn);
+    await waitFor(() =>
+      expect(api.cancelRelocateModels).toHaveBeenCalledTimes(2),
+    );
+  });
 });

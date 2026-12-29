@@ -214,7 +214,7 @@ func newR5TestFixture(t *testing.T, initialVersion, initialEmail, initialKeyHash
 	}
 
 	controller := &controlController{daemon: localDaemon, diagnostics: initial.Diagnostics}
-	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial.Diagnostics, 1)
+	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial, 1)
 	if err != nil {
 		cancelRun()
 		closeOnce.Do(func() { close(release) })

@@ -884,3 +884,42 @@ it("renders runtime health probes and offers a manual re-check", () => {
   );
   expect(onRefreshStatus).toHaveBeenCalledOnce();
 });
+
+it("shows locked credentials before prompting for setup", () => {
+  render(
+    <ComputerDetail
+      agents={[]}
+      onRemove={vi.fn()}
+      tenantId="tenant-1"
+      computer={{
+        computer_id: "desktop",
+        display_name: "Desktop",
+        status: "online",
+        upgrade_required: false,
+        active_operations: 0,
+        workspace_grants: [],
+        runtimes: [],
+        local_plugins: [
+          {
+            id: "sample",
+            name: "Sample",
+            capabilities: ["runtime"],
+            enabled: false,
+            installed: true,
+            status: "error",
+            source: "local",
+            error_code: "PLUGIN_CREDENTIALS_LOCKED",
+            allowed_env: [
+              { key: "TOKEN", label: "Token", secret: true, required: true },
+            ],
+            configured_env_keys: [],
+            models: [],
+          },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByTitle("Sample")).toHaveTextContent(
+    "Credentials unavailable",
+  );
+});

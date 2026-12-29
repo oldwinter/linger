@@ -14,12 +14,26 @@
 // - Security hygiene: Never passes dictated text in CLI arguments (`argv`);
 //   all child spawns pass explicit `windowsHide: true`.
 
-import { execFile } from "node:child_process";
+import {
+  execFile,
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
 import type { GlobalDictationClipboard } from "./memory-buffer.js";
 
 const PROBE_TIMEOUT_MS = 1_500;
 const INJECT_TIMEOUT_MS = 2_500;
+// Windows PowerShell 5.1 cold CLR + UIAutomationClient load routinely takes
+// 2-6s on real hardware; use an 8s cold/one-shot budget and a 2.5s warm budget.
+export const WINDOWS_PROBE_COLD_TIMEOUT_MS = 8_000;
+export const WINDOWS_PROBE_WARM_TIMEOUT_MS = 2_500;
+export const WINDOWS_INJECT_TIMEOUT_MS = 8_000;
+export const WINDOWS_UIA_WORKER_IDLE_TTL_MS = 90_000;
+const WINDOWS_UIA_WORKER_SHUTDOWN_GRACE_MS = 500;
+const MAX_WORKER_LINE_BYTES = 256 * 1024;
 const DEFAULT_RESTORE_RETRY_ATTEMPTS = 2;
 const DEFAULT_RESTORE_RETRY_DELAY_MS = 15;
 
@@ -34,6 +48,7 @@ export type GlobalDictationFocusStatus =
 export interface GlobalDictationFocusProbeResult {
   readonly status: GlobalDictationFocusStatus;
   readonly isSecureInput: boolean;
+  readonly editable?: boolean;
   readonly appName?: string;
   readonly role?: string;
   readonly detail?: string;
@@ -46,6 +61,7 @@ export interface GlobalDictationPlatformProbe {
   probeFocusTarget(
     signal?: AbortSignal,
   ): Promise<GlobalDictationFocusProbeResult>;
+  dispose?(): void | Promise<void>;
 }
 
 export type GlobalDictationInjectFailureReason =
@@ -85,6 +101,12 @@ export type HiddenExecFileFn = (
   timeoutMs: number,
   signal?: AbortSignal,
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
+export type PlatformProbeSpawnImpl = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => ChildProcess;
 
 const MAC_SECURE_ROLES = new Set([
   "axsecuretextfield",
@@ -191,6 +213,22 @@ function delayMs(ms: number): Promise<void> {
   });
 }
 
+function stripUtf8Bom(raw: string): string {
+  return raw
+    .replace(/^\uFEFF+/, "")
+    .trim()
+    .replace(/^\uFEFF+/, "");
+}
+
+function windowsProbeError(detail: string): GlobalDictationFocusProbeResult {
+  return {
+    status: "probe_error",
+    isSecureInput: true,
+    editable: false,
+    detail,
+  };
+}
+
 /**
  * Pure parser for macOS secure-input & focused AX role JSON output.
  * Fails closed (`isSecureInput: true`, `status: "probe_error"`) on any
@@ -201,7 +239,7 @@ export function parseMacFocusProbeOutput(
 ): GlobalDictationFocusProbeResult {
   let parsed: Record<string, unknown>;
   try {
-    const candidate: unknown = JSON.parse(rawStdout.trim());
+    const candidate: unknown = JSON.parse(stripUtf8Bom(rawStdout));
     if (
       !candidate ||
       typeof candidate !== "object" ||
@@ -310,25 +348,17 @@ export function parseWindowsFocusProbeOutput(
 ): GlobalDictationFocusProbeResult {
   let parsed: Record<string, unknown>;
   try {
-    const candidate: unknown = JSON.parse(rawStdout.trim());
+    const candidate: unknown = JSON.parse(stripUtf8Bom(rawStdout));
     if (
       !candidate ||
       typeof candidate !== "object" ||
       Array.isArray(candidate)
     ) {
-      return {
-        status: "probe_error",
-        isSecureInput: true,
-        detail: "Unexpected Windows UIA probe payload.",
-      };
+      return windowsProbeError("Unexpected Windows UIA probe payload.");
     }
     parsed = candidate as Record<string, unknown>;
   } catch {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Failed to parse Windows UIA focus probe output.",
-    };
+    return windowsProbeError("Failed to parse Windows UIA focus probe output.");
   }
 
   const appName =
@@ -344,32 +374,44 @@ export function parseWindowsFocusProbeOutput(
     return {
       status: "secure_field",
       isSecureInput: true,
+      editable: false,
       ...(appName ? { appName } : {}),
       ...(role ? { role } : {}),
       detail: "Focused Windows control is a password field.",
     };
   }
 
-  if (parsed.hasFocus === false) {
+  if (parsed.isPassword !== false) {
+    return windowsProbeError("Ambiguous Windows UIA password-field state.");
+  }
+
+  if (typeof parsed.hasFocus !== "boolean") {
+    return windowsProbeError("Ambiguous Windows UIA focus state.");
+  }
+
+  if (typeof parsed.editable !== "boolean") {
+    return windowsProbeError("Ambiguous Windows UIA editable state.");
+  }
+
+  if (!parsed.hasFocus) {
+    if (parsed.editable) {
+      return windowsProbeError(
+        "Contradictory Windows UIA focus and editable state.",
+      );
+    }
     return {
       status: "no_focus",
       isSecureInput: false,
+      editable: false,
       detail: "No focused Windows control.",
     };
   }
 
-  if (parsed.isPassword !== false) {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Ambiguous Windows UIA password-field state.",
-    };
-  }
-
-  if (parsed.editable !== true) {
+  if (!parsed.editable) {
     return {
       status: "not_editable",
       isSecureInput: false,
+      editable: false,
       ...(appName ? { appName } : {}),
       ...(role ? { role } : {}),
       detail: "Focused Windows element is not editable.",
@@ -379,6 +421,7 @@ export function parseWindowsFocusProbeOutput(
   return {
     status: "editable",
     isSecureInput: false,
+    editable: true,
     ...(appName ? { appName } : {}),
     ...(role ? { role } : {}),
   };
@@ -393,7 +436,7 @@ export function parseLinuxFocusProbeOutput(
 ): GlobalDictationFocusProbeResult {
   let parsed: Record<string, unknown>;
   try {
-    const candidate: unknown = JSON.parse(rawStdout.trim());
+    const candidate: unknown = JSON.parse(stripUtf8Bom(rawStdout));
     if (
       !candidate ||
       typeof candidate !== "object" ||
@@ -491,7 +534,7 @@ export type AtomicPasteOutcome =
 export function parseAtomicPasteOutput(rawStdout: string): AtomicPasteOutcome {
   let parsed: Record<string, unknown>;
   try {
-    const candidate: unknown = JSON.parse(rawStdout.trim());
+    const candidate: unknown = JSON.parse(stripUtf8Bom(rawStdout));
     if (
       !candidate ||
       typeof candidate !== "object" ||
@@ -695,7 +738,16 @@ function Test-LingerEditableElement($target) {
 }
 `.trim();
 
-const WINDOWS_UIA_PROBE_PS = `
+// Force UTF-8 across redirected stdin/stdout and PowerShell pipeline encoding
+// so non-ASCII window titles (such as CJK on CP936 locales) are never garbled.
+const WINDOWS_PS_UTF8_PREAMBLE = [
+  "try { [Console]::InputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
+  "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
+  "$OutputEncoding = [System.Text.Encoding]::UTF8",
+].join("\n");
+
+export const WINDOWS_UIA_PROBE_PS = `
+${WINDOWS_PS_UTF8_PREAMBLE}
 Add-Type -AssemblyName UIAutomationClient | Out-Null
 ${WINDOWS_UIA_EDITABLE_HELPER_PS}
 try {
@@ -721,12 +773,58 @@ try {
 `.trim();
 
 /**
+ * Persistent single-flight Windows UIA focus probe worker script: loads
+ * `UIAutomationClient` once at startup, accepts newline-delimited `probe:<id>`
+ * commands on UTF-8 stdin, writes one flushed UTF-8 JSON line per probe, and
+ * exits cleanly on `exit` or stdin EOF so the OS never retains an orphan.
+ */
+export const WINDOWS_UIA_WORKER_PS = `
+${WINDOWS_PS_UTF8_PREAMBLE}
+Add-Type -AssemblyName UIAutomationClient | Out-Null
+${WINDOWS_UIA_EDITABLE_HELPER_PS}
+function Invoke-LingerFocusProbeJson([string]$reqId) {
+  try {
+    $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -eq $el) {
+      return (@{ reqId = $reqId; hasFocus = $false; isPassword = $false; editable = $false } | ConvertTo-Json -Compress)
+    }
+    $cur = $el.Current
+    $isPassword = [bool]$cur.IsPassword
+    $ctrlType = $cur.ControlType.ProgrammaticName
+    $editable = (-not $isPassword) -and (Test-LingerEditableElement $el)
+    return (@{
+      reqId = $reqId
+      hasFocus = $true
+      isPassword = $isPassword
+      editable = $editable
+      controlType = $ctrlType
+      appName = $cur.Name
+    } | ConvertTo-Json -Compress)
+  } catch {
+    return (@{ reqId = $reqId; hasFocus = $true; isPassword = $true; editable = $false; error = 'probe_failed' } | ConvertTo-Json -Compress)
+  }
+}
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $cmd = $line.Trim().TrimStart([char]0xFEFF)
+  if ($cmd -eq 'exit') { break }
+  if ($cmd -match '^probe:([A-Za-z0-9_-]+)$') {
+    $json = Invoke-LingerFocusProbeJson $Matches[1]
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+  }
+}
+`.trim();
+
+/**
  * Atomic Windows UIA + SendKeys paste script: re-verifies
  * `AutomationElement.FocusedElement.Current.IsPassword` AND editable focus
  * (`Test-LingerEditableElement`) in the SAME process immediately prior to
  * `SendWait('^v')`.
  */
-const WINDOWS_ATOMIC_PASTE_PS = `
+export const WINDOWS_ATOMIC_PASTE_PS = `
+${WINDOWS_PS_UTF8_PREAMBLE}
 Add-Type -AssemblyName UIAutomationClient | Out-Null
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
 ${WINDOWS_UIA_EDITABLE_HELPER_PS}
@@ -846,10 +944,697 @@ except Exception:
     print(json.dumps({"unavailable": True}))
 `.trim();
 
+interface QueuedProbeTask {
+  readonly signal?: AbortSignal;
+  readonly resolve: (result: GlobalDictationFocusProbeResult) => void;
+  cancelled: boolean;
+  onAbort?: () => void;
+}
+
+interface PendingWorkerRequest {
+  readonly reqId: string;
+  readonly signal?: AbortSignal;
+  readonly resolve: (result: GlobalDictationFocusProbeResult) => void;
+  settled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  onAbort?: () => void;
+}
+
+interface ActiveWorkerInstance {
+  readonly child: ChildProcess;
+  readonly decoder: StringDecoder;
+  readonly onProcessExit: () => void;
+  warm: boolean;
+  exited: boolean;
+  terminating: boolean;
+  lineBuffer: string;
+  activeRequest: PendingWorkerRequest | null;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  killGraceTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface WindowsUiaProbeWorkerOptions {
+  readonly spawnImpl?: PlatformProbeSpawnImpl;
+  readonly coldTimeoutMs: number;
+  readonly warmTimeoutMs: number;
+  readonly idleTtlMs: number;
+}
+
+class WindowsUiaProbeWorker {
+  readonly #spawnImpl: PlatformProbeSpawnImpl;
+  readonly #coldTimeoutMs: number;
+  readonly #warmTimeoutMs: number;
+  readonly #idleTtlMs: number;
+  readonly #queue: QueuedProbeTask[] = [];
+  readonly #shuttingDown = new Set<ActiveWorkerInstance>();
+
+  #worker: ActiveWorkerInstance | null = null;
+  #inFlight = false;
+  #disposed = false;
+  #nextReqId = 0;
+
+  constructor(options: WindowsUiaProbeWorkerOptions) {
+    this.#spawnImpl = options.spawnImpl ?? spawn;
+    this.#coldTimeoutMs = Math.max(1, Math.round(options.coldTimeoutMs));
+    this.#warmTimeoutMs = Math.max(1, Math.round(options.warmTimeoutMs));
+    this.#idleTtlMs = Math.max(1, Math.round(options.idleTtlMs));
+  }
+
+  probe(signal?: AbortSignal): Promise<GlobalDictationFocusProbeResult> {
+    if (this.#disposed) {
+      return Promise.resolve(
+        windowsProbeError("Windows UI Automation probe worker was disposed."),
+      );
+    }
+    if (signal?.aborted) {
+      return Promise.resolve(
+        windowsProbeError("Windows UI Automation secure field check aborted."),
+      );
+    }
+
+    return new Promise((resolve) => {
+      const task: QueuedProbeTask = {
+        ...(signal ? { signal } : {}),
+        resolve,
+        cancelled: false,
+      };
+      if (signal) {
+        const onAbort = (): void => {
+          if (task.cancelled) return;
+          task.cancelled = true;
+          const idx = this.#queue.indexOf(task);
+          if (idx !== -1) {
+            this.#queue.splice(idx, 1);
+          }
+          task.resolve(
+            windowsProbeError(
+              "Windows UI Automation secure field check aborted.",
+            ),
+          );
+        };
+        task.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.#queue.push(task);
+      this.#drainQueue();
+    });
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    const queued = this.#queue.splice(0);
+    for (const task of queued) {
+      if (task.signal && task.onAbort) {
+        task.signal.removeEventListener("abort", task.onAbort);
+        task.onAbort = undefined;
+      }
+      if (!task.cancelled) {
+        task.cancelled = true;
+        task.resolve(
+          windowsProbeError("Windows UI Automation probe worker was disposed."),
+        );
+      }
+    }
+    const active = this.#worker;
+    if (active) {
+      this.#terminateWorkerImmediately(
+        active,
+        windowsProbeError("Windows UI Automation probe worker was disposed."),
+        { sendExitBeforeKill: true, releaseListeners: true },
+      );
+    }
+    for (const closing of [...this.#shuttingDown]) {
+      this.#forceKillClosingWorker(closing, closing.terminating);
+    }
+  }
+
+  #drainQueue(): void {
+    if (this.#inFlight) return;
+    while (this.#queue.length > 0) {
+      const task = this.#queue.shift()!;
+      if (task.signal && task.onAbort) {
+        task.signal.removeEventListener("abort", task.onAbort);
+        task.onAbort = undefined;
+      }
+      if (task.cancelled) {
+        continue;
+      }
+      if (task.signal?.aborted) {
+        task.cancelled = true;
+        task.resolve(
+          windowsProbeError(
+            "Windows UI Automation secure field check aborted.",
+          ),
+        );
+        continue;
+      }
+      if (this.#disposed) {
+        task.cancelled = true;
+        task.resolve(
+          windowsProbeError("Windows UI Automation probe worker was disposed."),
+        );
+        continue;
+      }
+      this.#inFlight = true;
+      this.#executeTask(task);
+      return;
+    }
+  }
+
+  #finishTask(): void {
+    this.#inFlight = false;
+    if (this.#queue.length > 0) {
+      this.#drainQueue();
+      return;
+    }
+    const current = this.#worker;
+    if (current && !current.exited && !this.#disposed) {
+      this.#armIdleTimer(current);
+    }
+  }
+
+  #hasChildExited(instance: ActiveWorkerInstance): boolean {
+    return (
+      instance.exited ||
+      instance.child.exitCode !== null ||
+      instance.child.signalCode != null
+    );
+  }
+
+  #isWorkerUsable(instance: ActiveWorkerInstance): boolean {
+    if (this.#hasChildExited(instance)) return false;
+    const child = instance.child;
+    if (child.killed) return false;
+    if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+      return false;
+    }
+    if (!child.stdout || child.stdout.destroyed || child.stdout.readableEnded) {
+      return false;
+    }
+    return true;
+  }
+
+  #ensureWorker(): ActiveWorkerInstance | null {
+    if (this.#worker) {
+      if (this.#isWorkerUsable(this.#worker)) {
+        return this.#worker;
+      }
+      this.#terminateWorkerImmediately(this.#worker);
+    }
+
+    let child: ChildProcess;
+    try {
+      child = this.#spawnImpl(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          WINDOWS_UIA_WORKER_PS,
+        ],
+        {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        },
+      );
+    } catch {
+      return null;
+    }
+
+    if (!child.stdin || !child.stdout) {
+      try {
+        child.stdin?.end();
+      } catch {
+        // Ignore stdin close error on incomplete spawn handle.
+      }
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill error on incomplete spawn handle.
+      }
+      return null;
+    }
+
+    const instance: ActiveWorkerInstance = {
+      child,
+      decoder: new StringDecoder("utf8"),
+      onProcessExit: () => {
+        try {
+          child.kill();
+        } catch {
+          // Process may have already exited.
+        }
+      },
+      warm: false,
+      exited: false,
+      terminating: false,
+      lineBuffer: "",
+      activeRequest: null,
+    };
+
+    process.once("exit", instance.onProcessExit);
+    child.stderr?.on("error", () => {
+      this.#handleStreamError(
+        instance,
+        "Windows UI Automation probe worker stderr error.",
+      );
+    });
+    child.stderr?.resume?.();
+    child.stdin.on("error", () => {
+      this.#handleStreamError(
+        instance,
+        "Windows UI Automation probe worker stdin error.",
+      );
+    });
+    child.stdout.on("error", () => {
+      this.#handleStreamError(
+        instance,
+        "Windows UI Automation probe worker stdout error.",
+      );
+    });
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      this.#handleStdoutData(instance, chunk);
+    });
+    child.stdout.on("end", () => {
+      this.#handleStdoutClosed(
+        instance,
+        "Windows UI Automation probe worker closed stdout unexpectedly.",
+      );
+    });
+    child.stdout.on("close", () => {
+      this.#handleStdoutClosed(
+        instance,
+        "Windows UI Automation probe worker closed stdout unexpectedly.",
+      );
+    });
+    child.on("error", () => {
+      this.#handleChildError(
+        instance,
+        "Windows UI Automation probe worker failed to execute.",
+      );
+    });
+    child.on("exit", () => {
+      instance.exited = true;
+      this.#handleWorkerExited(
+        instance,
+        "Windows UI Automation probe worker exited unexpectedly.",
+      );
+    });
+    child.on("close", () => {
+      instance.exited = true;
+      this.#handleWorkerExited(
+        instance,
+        "Windows UI Automation probe worker closed unexpectedly.",
+      );
+    });
+
+    this.#worker = instance;
+    return instance;
+  }
+
+  #executeTask(task: QueuedProbeTask): void {
+    const instance = this.#ensureWorker();
+    if (!instance) {
+      task.resolve(
+        windowsProbeError(
+          "Windows UI Automation probe worker failed to start.",
+        ),
+      );
+      this.#finishTask();
+      return;
+    }
+
+    this.#clearIdleTimer(instance);
+    const timeoutMs = instance.warm ? this.#warmTimeoutMs : this.#coldTimeoutMs;
+    const reqId = String(++this.#nextReqId);
+
+    const req: PendingWorkerRequest = {
+      reqId,
+      ...(task.signal ? { signal: task.signal } : {}),
+      resolve: task.resolve,
+      settled: false,
+    };
+    instance.activeRequest = req;
+
+    req.timer = setTimeout(() => {
+      this.#terminateWorkerImmediately(
+        instance,
+        windowsProbeError(
+          "Windows UI Automation secure field check timed out.",
+        ),
+      );
+    }, timeoutMs);
+    req.timer.unref?.();
+
+    if (task.signal) {
+      req.onAbort = () => {
+        this.#terminateWorkerImmediately(
+          instance,
+          windowsProbeError(
+            "Windows UI Automation secure field check aborted.",
+          ),
+        );
+      };
+      task.signal.addEventListener("abort", req.onAbort, { once: true });
+    }
+
+    try {
+      instance.child.stdin!.write(`probe:${reqId}\n`);
+    } catch {
+      this.#terminateWorkerImmediately(
+        instance,
+        windowsProbeError(
+          "Windows UI Automation probe worker stdin write failed.",
+        ),
+      );
+    }
+  }
+
+  #handleStdoutData(
+    instance: ActiveWorkerInstance,
+    chunk: Buffer | string,
+  ): void {
+    if (this.#worker !== instance) return;
+    const text =
+      typeof chunk === "string"
+        ? chunk
+        : Buffer.isBuffer(chunk)
+          ? instance.decoder.write(chunk)
+          : instance.decoder.write(Buffer.from(chunk));
+    if (!text) return;
+
+    instance.lineBuffer += text;
+    if (
+      Buffer.byteLength(instance.lineBuffer, "utf8") > MAX_WORKER_LINE_BYTES
+    ) {
+      instance.lineBuffer = "";
+      this.#terminateWorkerImmediately(
+        instance,
+        windowsProbeError(
+          "Windows UI Automation probe output exceeded maximum size.",
+        ),
+      );
+      return;
+    }
+
+    for (;;) {
+      const newlineIdx = instance.lineBuffer.indexOf("\n");
+      if (newlineIdx === -1) return;
+      const rawLine = instance.lineBuffer.slice(0, newlineIdx);
+      instance.lineBuffer = instance.lineBuffer.slice(newlineIdx + 1);
+      const cleaned = stripUtf8Bom(rawLine);
+      if (!cleaned) continue;
+
+      const req = instance.activeRequest;
+      if (!req) {
+        this.#terminateWorkerImmediately(instance);
+        return;
+      }
+
+      let candidate: unknown;
+      try {
+        candidate = JSON.parse(cleaned);
+      } catch {
+        this.#terminateWorkerImmediately(
+          instance,
+          windowsProbeError("Failed to parse Windows UIA focus probe output."),
+        );
+        return;
+      }
+      if (
+        !candidate ||
+        typeof candidate !== "object" ||
+        Array.isArray(candidate)
+      ) {
+        this.#terminateWorkerImmediately(
+          instance,
+          windowsProbeError("Unexpected Windows UIA probe payload."),
+        );
+        return;
+      }
+      const parsedObj = candidate as Record<string, unknown>;
+      if (
+        !Object.hasOwn(parsedObj, "reqId") ||
+        typeof parsedObj.reqId !== "string" ||
+        parsedObj.reqId !== req.reqId
+      ) {
+        this.#terminateWorkerImmediately(
+          instance,
+          windowsProbeError("Windows UIA focus probe response ID mismatch."),
+        );
+        return;
+      }
+
+      const result = parseWindowsFocusProbeOutput(cleaned);
+      if (result.status === "probe_error") {
+        this.#terminateWorkerImmediately(instance, result);
+        return;
+      }
+
+      // If unsolicited trailing bytes already follow this response, recycle
+      // the worker before the next probe dispatches so stale bytes cannot
+      // bleed into subsequent requests.
+      const hasUnexpectedTrailing =
+        stripUtf8Bom(instance.lineBuffer).length > 0;
+      instance.warm = true;
+      if (hasUnexpectedTrailing) {
+        this.#terminateWorkerImmediately(instance);
+      }
+      this.#settleActiveRequest(instance, result);
+      return;
+    }
+  }
+
+  #handleStreamError(instance: ActiveWorkerInstance, detail: string): void {
+    if (this.#worker === instance || instance.activeRequest !== null) {
+      this.#terminateWorkerImmediately(instance, windowsProbeError(detail));
+      return;
+    }
+    if (
+      !this.#hasChildExited(instance) &&
+      !instance.terminating &&
+      !this.#shuttingDown.has(instance)
+    ) {
+      this.#terminateWorkerImmediately(instance);
+    }
+  }
+
+  #handleStdoutClosed(instance: ActiveWorkerInstance, detail: string): void {
+    // Flush any pending multi-byte UTF-8 state on stream termination.
+    instance.decoder.end();
+    instance.lineBuffer = "";
+    if (this.#hasChildExited(instance)) {
+      this.#handleWorkerExited(instance, detail);
+      return;
+    }
+    if (this.#worker === instance || instance.activeRequest !== null) {
+      this.#terminateWorkerImmediately(instance, windowsProbeError(detail));
+      return;
+    }
+    // Keep any already-closing worker tracked in `#shuttingDown` with its exit
+    // listener and kill grace timer intact until the child actually exits or
+    // `dispose()` force-kills it.
+  }
+
+  #handleChildError(instance: ActiveWorkerInstance, detail: string): void {
+    const neverSpawned = instance.child.pid === undefined;
+    if (this.#worker === instance || instance.activeRequest !== null) {
+      this.#terminateWorkerImmediately(instance, windowsProbeError(detail), {
+        releaseListeners: neverSpawned,
+      });
+      return;
+    }
+    if (!this.#hasChildExited(instance) && !instance.terminating) {
+      this.#terminateWorkerImmediately(instance, undefined, {
+        releaseListeners: neverSpawned,
+      });
+    } else if (neverSpawned) {
+      this.#handleWorkerExited(instance, detail);
+    }
+  }
+
+  #handleWorkerExited(instance: ActiveWorkerInstance, detail: string): void {
+    this.#clearIdleTimer(instance);
+    if (instance.killGraceTimer !== undefined) {
+      clearTimeout(instance.killGraceTimer);
+      instance.killGraceTimer = undefined;
+    }
+    this.#shuttingDown.delete(instance);
+    process.off("exit", instance.onProcessExit);
+    if (this.#worker === instance) {
+      this.#worker = null;
+    }
+    // Flush any pending multi-byte UTF-8 state on process exit.
+    instance.decoder.end();
+    instance.lineBuffer = "";
+    this.#closeWorkerStdin(instance, false);
+    if (!instance.terminating && instance.activeRequest) {
+      this.#settleActiveRequest(instance, windowsProbeError(detail));
+    }
+  }
+
+  #settleActiveRequest(
+    instance: ActiveWorkerInstance,
+    result: GlobalDictationFocusProbeResult,
+  ): void {
+    const req = instance.activeRequest;
+    if (!req || req.settled) return;
+    req.settled = true;
+    instance.activeRequest = null;
+    if (req.timer !== undefined) {
+      clearTimeout(req.timer);
+      req.timer = undefined;
+    }
+    if (req.signal && req.onAbort) {
+      req.signal.removeEventListener("abort", req.onAbort);
+      req.onAbort = undefined;
+    }
+    req.resolve(result);
+    this.#finishTask();
+  }
+
+  #armIdleTimer(instance: ActiveWorkerInstance): void {
+    this.#clearIdleTimer(instance);
+    instance.idleTimer = setTimeout(() => {
+      instance.idleTimer = undefined;
+      this.#shutdownIdleWorker(instance);
+    }, this.#idleTtlMs);
+    instance.idleTimer.unref?.();
+  }
+
+  #clearIdleTimer(instance: ActiveWorkerInstance): void {
+    if (instance.idleTimer !== undefined) {
+      clearTimeout(instance.idleTimer);
+      instance.idleTimer = undefined;
+    }
+  }
+
+  #closeWorkerStdin(
+    instance: ActiveWorkerInstance,
+    sendExitCommand: boolean,
+  ): void {
+    const stdin = instance.child.stdin;
+    if (!stdin || stdin.destroyed) return;
+    if (sendExitCommand && stdin.writable && !stdin.writableEnded) {
+      try {
+        stdin.write("exit\n");
+      } catch {
+        // Ignore stdin write errors during shutdown.
+      }
+    }
+    if (!stdin.writableEnded) {
+      try {
+        stdin.end();
+      } catch {
+        // Ignore stdin shutdown errors.
+      }
+    }
+  }
+
+  #shutdownIdleWorker(instance: ActiveWorkerInstance): void {
+    if (this.#worker !== instance || instance.activeRequest !== null) {
+      return;
+    }
+    this.#worker = null;
+    if (this.#hasChildExited(instance)) {
+      process.off("exit", instance.onProcessExit);
+      return;
+    }
+    this.#shuttingDown.add(instance);
+    this.#closeWorkerStdin(instance, true);
+    if (this.#hasChildExited(instance)) {
+      return;
+    }
+    instance.killGraceTimer = setTimeout(() => {
+      this.#forceKillClosingWorker(instance);
+    }, WINDOWS_UIA_WORKER_SHUTDOWN_GRACE_MS);
+    instance.killGraceTimer.unref?.();
+  }
+
+  #forceKillClosingWorker(
+    instance: ActiveWorkerInstance,
+    escalate = false,
+  ): void {
+    instance.terminating = true;
+    if (instance.killGraceTimer !== undefined) {
+      clearTimeout(instance.killGraceTimer);
+      instance.killGraceTimer = undefined;
+    }
+    this.#shuttingDown.delete(instance);
+    process.off("exit", instance.onProcessExit);
+    this.#closeWorkerStdin(instance, false);
+    if (!this.#hasChildExited(instance)) {
+      try {
+        if (escalate && instance.child.killed) {
+          instance.child.kill("SIGKILL");
+        } else {
+          instance.child.kill();
+        }
+      } catch {
+        // Process may already have exited.
+      }
+    }
+  }
+
+  #terminateWorkerImmediately(
+    instance: ActiveWorkerInstance,
+    activeResult?: GlobalDictationFocusProbeResult,
+    options: {
+      readonly sendExitBeforeKill?: boolean;
+      readonly releaseListeners?: boolean;
+    } = {},
+  ): void {
+    instance.terminating = true;
+    this.#clearIdleTimer(instance);
+    if (this.#worker === instance) {
+      this.#worker = null;
+    }
+    instance.decoder.end();
+    instance.lineBuffer = "";
+    this.#closeWorkerStdin(instance, options.sendExitBeforeKill === true);
+
+    if (!this.#hasChildExited(instance) && !instance.child.killed) {
+      try {
+        instance.child.kill();
+      } catch {
+        // Process may already have exited.
+      }
+    }
+
+    if (this.#hasChildExited(instance) || options.releaseListeners) {
+      if (instance.killGraceTimer !== undefined) {
+        clearTimeout(instance.killGraceTimer);
+        instance.killGraceTimer = undefined;
+      }
+      this.#shuttingDown.delete(instance);
+      process.off("exit", instance.onProcessExit);
+    } else {
+      // Retain the child until it exits or dispose() runs so a premature
+      // stdout EOF or slow-exiting process is never dropped while still alive.
+      this.#shuttingDown.add(instance);
+      if (instance.killGraceTimer === undefined) {
+        instance.killGraceTimer = setTimeout(() => {
+          this.#forceKillClosingWorker(instance, true);
+        }, WINDOWS_UIA_WORKER_SHUTDOWN_GRACE_MS);
+        instance.killGraceTimer.unref?.();
+      }
+    }
+
+    if (activeResult !== undefined && instance.activeRequest) {
+      this.#settleActiveRequest(instance, activeResult);
+    }
+  }
+}
+
 export interface DefaultPlatformProbeOptions {
   readonly platform?: NodeJS.Platform;
   readonly execCommand?: HiddenExecFileFn;
+  readonly spawnImpl?: PlatformProbeSpawnImpl;
   readonly timeoutMs?: number;
+  readonly warmTimeoutMs?: number;
+  readonly idleTtlMs?: number;
 }
 
 export function createDefaultPlatformProbe(
@@ -891,33 +1676,63 @@ export function createDefaultPlatformProbe(
   }
 
   if (platform === "win32") {
+    const windowsColdTimeoutMs =
+      options.timeoutMs ?? WINDOWS_PROBE_COLD_TIMEOUT_MS;
+    // Preserve one-shot execution when a caller injects a custom execCommand
+    // without spawnImpl; otherwise run the warm persistent UIA worker so
+    // CLR + UIAutomationClient only pay the cold-start cost once.
+    if (options.execCommand && !options.spawnImpl) {
+      return {
+        platform,
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        async probeFocusTarget(signal) {
+          try {
+            const { stdout } = await execCommand(
+              "powershell.exe",
+              [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                WINDOWS_UIA_PROBE_PS,
+              ],
+              windowsColdTimeoutMs,
+              signal,
+            );
+            return parseWindowsFocusProbeOutput(stdout);
+          } catch {
+            return windowsProbeError(
+              "Windows UI Automation secure field check failed closed.",
+            );
+          }
+        },
+        dispose() {
+          // One-shot command runner holds no persistent process.
+        },
+      };
+    }
+
+    const windowsWarmTimeoutMs =
+      options.warmTimeoutMs ??
+      Math.min(windowsColdTimeoutMs, WINDOWS_PROBE_WARM_TIMEOUT_MS);
+    const worker = new WindowsUiaProbeWorker({
+      ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
+      coldTimeoutMs: windowsColdTimeoutMs,
+      warmTimeoutMs: windowsWarmTimeoutMs,
+      idleTtlMs: options.idleTtlMs ?? WINDOWS_UIA_WORKER_IDLE_TTL_MS,
+    });
+
     return {
       platform,
       secureInputProbeSupported: true,
       textInjectionSupported: true,
-      async probeFocusTarget(signal) {
-        try {
-          const { stdout } = await execCommand(
-            "powershell.exe",
-            [
-              "-NoProfile",
-              "-NonInteractive",
-              "-ExecutionPolicy",
-              "Bypass",
-              "-Command",
-              WINDOWS_UIA_PROBE_PS,
-            ],
-            timeoutMs,
-            signal,
-          );
-          return parseWindowsFocusProbeOutput(stdout);
-        } catch {
-          return {
-            status: "probe_error",
-            isSecureInput: true,
-            detail: "Windows UI Automation secure field check failed closed.",
-          };
-        }
+      probeFocusTarget(signal) {
+        return worker.probe(signal);
+      },
+      dispose() {
+        worker.dispose();
       },
     };
   }
@@ -978,7 +1793,9 @@ export function createDefaultTextInjector(
   const platform = options.platform ?? process.platform;
   const clipboard = options.clipboard;
   const execCommand = options.execCommand ?? runHiddenExecFile;
-  const timeoutMs = options.timeoutMs ?? INJECT_TIMEOUT_MS;
+  const timeoutMs =
+    options.timeoutMs ??
+    (platform === "win32" ? WINDOWS_INJECT_TIMEOUT_MS : INJECT_TIMEOUT_MS);
   const restoreRetryAttempts = Math.max(
     0,
     options.restoreRetryAttempts ?? DEFAULT_RESTORE_RETRY_ATTEMPTS,

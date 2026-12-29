@@ -179,11 +179,8 @@ export function RoomDeleteDialog({
           values={{ name: room.name }}
         />
       }
-      onClose={() => {
-        if (!closingLocked) {
-          onClose();
-        }
-      }}
+      closeDisabled={closingLocked}
+      onClose={onClose}
       size="sm"
       title={t(m.deleteRoom)}
       footer={

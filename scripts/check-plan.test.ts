@@ -124,6 +124,8 @@ describe("CI outputs", () => {
       "apps/teamhub/migrations/00898_voice_settings.sql",
       "apps/teamhub/internal/platform/migrations/migrations.go",
       "apps/teamhub/tests/integration/fresh_postgres_migration_test.go",
+      "apps/teamhub/tests/integration/local_plugin_migration_test.go",
+      "apps/teamhub/internal/store/queries/im_channels.sql",
       "apps/teamhub/tests/integration/repository_path_test.go",
       "apps/teamhub/tests/testsupport/database/control.go",
       "apps/teamhub/scripts/with-test-database.sh",
@@ -284,6 +286,20 @@ describe("CI outputs", () => {
       expect(outputs["node-services"]).toBe("false");
     }
   });
+
+  it("runs the daemon-backed import suite for changes on either side", () => {
+    for (const file of [
+      "apps/desktop/src/main/local-plugins.ts",
+      "apps/desktop/src/main/local-plugins.test.ts",
+      "apps/desktop/src/main/plugin-manifest.ts",
+      "apps/desktop/src/main/plugin-archive.ts",
+      "apps/computer/local-daemon/internal/plugins/manifest.go",
+    ]) {
+      expect(ci([file])["computer-go"], file).toBe("true");
+      expect(local([file]), file).toContain("check-computer");
+    }
+    expect(ci(["apps/desktop/src/main/index.ts"])["computer-go"]).toBe("false");
+  });
 });
 
 describe("local plan", () => {
@@ -427,6 +443,18 @@ describe("local plan", () => {
     expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
   });
 
+  it("tests the channel helper when the guide, packaging or example changes", () => {
+    for (const file of [
+      "README.md",
+      "bundle-channel.mjs",
+      "channel-stdio.mjs",
+      "channel-stdio.test.mjs",
+    ]) {
+      expect(local([`examples/plugins/${file}`])).toContain(
+        "check-scripts-fast",
+      );
+    }
+  });
   it("runs check-scripts-fast for verify-linger script changes", () => {
     const file =
       ".agents/skills/verify-linger/scripts/verify-network-faults.mjs";

@@ -15,6 +15,7 @@ import {
 import { errorMessage } from "@linger/service-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -200,7 +201,10 @@ export function LocalCredentialVaultSection({
 
   useEffect(() => {
     if (highlight && sectionRef.current?.scrollIntoView) {
-      sectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+      sectionRef.current.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "start",
+      });
     }
   }, [highlight]);
 

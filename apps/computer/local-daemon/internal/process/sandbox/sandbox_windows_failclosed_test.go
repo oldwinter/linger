@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -75,6 +74,7 @@ func assertUnreadableDirOutcome(t *testing.T, label string, applyPaths []string,
 }
 
 func TestWindowsSandboxUnreadableDirectoryWithWritableChildFailsClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	sid, err := privatefs.CurrentSID()
 	if err != nil {
 		t.Fatalf("CurrentSID: %v", err)
@@ -134,6 +134,7 @@ func TestWindowsSandboxUnreadableDirectoryWithWritableChildFailsClosed(t *testin
 }
 
 func TestWindowsSandboxAccessDeniedInspectionAndTraversalAlwaysFailClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	goodFile := filepath.Join(root, "good.txt")
 	if err := os.WriteFile(goodFile, []byte("good"), 0o600); err != nil {
@@ -180,7 +181,7 @@ func TestWindowsSandboxAccessDeniedInspectionAndTraversalAlwaysFailClosed(t *tes
 	// (inspectPinnedCandidate -> openPinnedWindowsTargetFn).
 	origOpenTarget := openPinnedWindowsTargetFn
 	openPinnedWindowsTargetFn = func(rawPath string, access uint32) (*pinnedWindowsTarget, error) {
-		if strings.EqualFold(filepath.Clean(rawPath), filepath.Clean(parentDir)) {
+		if matchesWindowsTestPath(rawPath, parentDir) {
 			return nil, &os.PathError{Op: "open target", Path: rawPath, Err: windows.ERROR_ACCESS_DENIED}
 		}
 		return origOpenTarget(rawPath, access)
@@ -192,7 +193,7 @@ func TestWindowsSandboxAccessDeniedInspectionAndTraversalAlwaysFailClosed(t *tes
 	// 2. collectProtectedDescendants hits ERROR_ACCESS_DENIED opening root dir.
 	origOpenChild := openChildHandleUnderPinnedParentFn
 	openChildHandleUnderPinnedParentFn = func(childPath string, isDirHint bool, parentHandle windows.Handle, parentPath string, access uint32) (windows.Handle, childHandleInfo, bool, error) {
-		if strings.EqualFold(filepath.Clean(childPath), filepath.Clean(parentDir)) {
+		if matchesWindowsTestPath(childPath, parentDir) {
 			return 0, childHandleInfo{}, false, &os.PathError{Op: "open target", Path: childPath, Err: windows.ERROR_ACCESS_DENIED}
 		}
 		return origOpenChild(childPath, isDirHint, parentHandle, parentPath, access)
@@ -202,7 +203,7 @@ func TestWindowsSandboxAccessDeniedInspectionAndTraversalAlwaysFailClosed(t *tes
 
 	// 3. collectProtectedDescendants hits ERROR_ACCESS_DENIED opening nested subdir.
 	openChildHandleUnderPinnedParentFn = func(childPath string, isDirHint bool, parentHandle windows.Handle, parentPath string, access uint32) (windows.Handle, childHandleInfo, bool, error) {
-		if strings.EqualFold(filepath.Clean(childPath), filepath.Clean(nestedSub)) {
+		if matchesWindowsTestPath(childPath, nestedSub) {
 			return 0, childHandleInfo{}, false, &os.PathError{Op: "open target", Path: childPath, Err: windows.ERROR_ACCESS_DENIED}
 		}
 		return origOpenChild(childPath, isDirHint, parentHandle, parentPath, access)

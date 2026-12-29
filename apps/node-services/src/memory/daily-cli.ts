@@ -1,17 +1,18 @@
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
 import { isNodeError, isRecord } from "@linger/service-kit";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { isMainModule } from "../paths.js";
 import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
-import { withDirectoryLock } from "./filesystem-lock.js";
+import { canonicalRealFile, withDirectoryLock } from "./filesystem-lock.js";
+import { UNSAFE_MEMORY_READ_MESSAGE } from "./fs-safe-paths.js";
 import {
   collectionJsonOptions,
   ensureSafeMemoryDirectory,
   readRecoverableJsonFile,
+  readSafeTextFile,
   walkFiles,
   writeAtomicJsonFile,
   writeTextFile,
@@ -178,8 +179,14 @@ async function runDailyForSubject(
     async (error: unknown) => {
       if (!(error instanceof ModelCallError) || error.kind !== "timed_out")
         throw error;
-      const stats = await fs.stat(collectionPath).catch(() => undefined);
-      throw new DailyModelDeadlineError(stats?.size ?? null, error);
+      const canonical = await canonicalRealFile(
+        collectionPath,
+        UNSAFE_MEMORY_READ_MESSAGE,
+      ).catch(() => undefined);
+      throw new DailyModelDeadlineError(
+        canonical ? Number(canonical.stat.size) : null,
+        error,
+      );
     },
   );
   console.log(`Applied daily output: ${dayRead.dailyPath}`);
@@ -230,7 +237,7 @@ async function refreshDailyTracking(options: DailyOptions): Promise<void> {
     if ([".md", ".markdown"].includes(path.extname(file)))
       files.push({
         path: logicalMemoryPath(options.memoryRoot, subjectKey, file),
-        content: await fs.readFile(file, "utf8"),
+        content: await readSafeTextFile(file, { rootDir: options.memoryRoot }),
       });
   }
   const sorted = files.sort((a, b) => a.path.localeCompare(b.path));
@@ -432,9 +439,9 @@ async function collectDaily(
     memorySubjectKey,
     date,
   )) {
-    const content = await fs.readFile(
+    const content = await readSafeTextFile(
       memoryFilePath(memoryRoot, memorySubjectKey, ...file.split("/").slice(1)),
-      "utf8",
+      { rootDir: memoryRoot },
     );
     sessionFiles.push({
       path: wxy(content) ?? file,
@@ -489,7 +496,7 @@ async function readPocketNoteFile(
   return {
     // Cite the TeamHub page, like Session sources, not the local staging file.
     path: `teamhub://pocket-notes/${date}`,
-    content: await fs.readFile(filePath, "utf8"),
+    content: await readSafeTextFile(filePath, { rootDir: memoryRoot }),
   };
 }
 
@@ -509,7 +516,7 @@ async function readPreviousDailyFiles(
     return [
       {
         path: logicalMemoryPath(memoryRoot, memorySubjectKey, filePath),
-        content: await fs.readFile(filePath, "utf8"),
+        content: await readSafeTextFile(filePath, { rootDir: memoryRoot }),
       },
     ];
   } catch (error) {
@@ -574,9 +581,9 @@ export async function dailyPrompt(
   schema: Record<string, unknown>;
 }> {
   const template = (
-    await fs.readFile(
+    await readSafeTextFile(
       path.join(promptRoot, "sync", "daily", "daily-summary.md"),
-      "utf8",
+      { rootDir: promptRoot },
     )
   ).trim();
   const instructions = `${template}\n\n${DAILY_SOURCE_REFERENCE_NOTE}\n\n${renderSyncPolicyBoundary("daily")}`;
@@ -629,7 +636,7 @@ async function prepareDailyOutput(
   return checkDailyReport(
     options,
     collection,
-    await fs.readFile(outputPath, "utf8"),
+    await readSafeTextFile(outputPath, { rootDir: options.memoryRoot }),
   );
 }
 

@@ -151,10 +151,15 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		}
 		if spec.Model != "" && !result.ModelLoadFailed &&
 			(classified.Code == "model_unavailable" || (classified.Code == "model_not_offered" && result.ModelRejected)) {
+			rejectedModel := spec.Model
+			if spec.PluginID != "" {
+				// The catalog lists a plugin model under its plugin's ID.
+				rejectedModel = spec.RequestedModel
+			}
 			if d.onModelUnavailableWithSnapshot != nil && active != nil && active.hasRejectionSnapshot {
-				d.onModelUnavailableWithSnapshot(spec.Provider, spec.Model, active.rejectionSnapshot)
+				d.onModelUnavailableWithSnapshot(spec.Provider, rejectedModel, active.rejectionSnapshot)
 			} else if d.onModelUnavailable != nil {
-				d.onModelUnavailable(spec.Provider, spec.Model)
+				d.onModelUnavailable(spec.Provider, rejectedModel)
 			}
 		}
 		if classified.Code == "authentication_required" {
@@ -681,7 +686,7 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 	}
 	var session map[string]any
 	switch spec.Provider {
-	case "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
+	case "codex", "antigravity", "acp", "gemini", "cursor", "opencode", "hermes", "dsh":
 		session = map[string]any{"threadId": sessionID}
 	case "claude", "pi":
 		session = map[string]any{"provider": spec.Provider, "sessionId": sessionID, "lingerMaterialized": true}

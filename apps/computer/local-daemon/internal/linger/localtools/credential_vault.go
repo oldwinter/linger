@@ -1203,12 +1203,33 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 	// 2. Check idle pooled userChromeSessions (survive across Agent turns while
 	// waiting for the human to fill the Secure Form card). When agentID is set,
 	// strictly require s.agentID == agentID so one Agent can never hijack
-	// another Agent's browser session.
+	// another Agent's browser session. Evict non-reusable idle sessions under
+	// m.mu and close them outside m.mu.
+	var staleUser []*userChromeSession
+	var staleAgent []*agentBrowserSession
+	closeStale := func() {
+		for _, s := range staleUser {
+			m.closeStrayUserChrome(s)
+		}
+		for _, s := range staleAgent {
+			m.closeStrayAgentBrowser(s)
+		}
+	}
+
 	m.mu.Lock()
 	var userSess *userChromeSession
 	eligibleUserCount := 0
-	for _, s := range m.userChromeSessions {
-		if s == nil || s.inUse || s.client == nil || s.client.closed() || s.client.isRelayClosed() {
+	for key, s := range m.userChromeSessions {
+		if s == nil || s.inUse {
+			continue
+		}
+		if !s.client.reusable() || s.client.isRelayClosed() {
+			if s.idle != nil {
+				s.idle.Stop()
+				s.idle = nil
+			}
+			delete(m.userChromeSessions, key)
+			staleUser = append(staleUser, s)
 			continue
 		}
 		if agentID != "" {
@@ -1232,12 +1253,14 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 			userSess.idle.Stop()
 		}
 		m.mu.Unlock()
+		closeStale()
 		return &secureFormTarget{userSess.client, nil, userSess.agentID}, func() {
 			_ = m.releaseUserChrome(userSess, true)
 		}, nil
 	}
 	if agentID == "" && eligibleUserCount > 1 {
 		m.mu.Unlock()
+		closeStale()
 		return nil, nil, errors.New("ambiguous active browser sessions without agent_id")
 	}
 
@@ -1245,8 +1268,17 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 	// (or a single unambiguous idle session when agentID is empty).
 	var agentSess *agentBrowserSession
 	eligibleAgentCount := 0
-	for _, s := range m.agentBrowserSessions {
-		if s == nil || s.inUse || s.client == nil || s.client.closed() || s.proxy == nil || s.proxy.isUnknown() {
+	for key, s := range m.agentBrowserSessions {
+		if s == nil || s.inUse {
+			continue
+		}
+		if !s.client.reusable() || s.proxy == nil || s.proxy.isUnknown() {
+			if s.idle != nil {
+				s.idle.Stop()
+				s.idle = nil
+			}
+			delete(m.agentBrowserSessions, key)
+			staleAgent = append(staleAgent, s)
 			continue
 		}
 		if agentID != "" {
@@ -1270,6 +1302,7 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 			agentSess.idle.Stop()
 		}
 		m.mu.Unlock()
+		closeStale()
 		agentSess.proxy.resume()
 		return &secureFormTarget{agentSess.client, nil, agentSess.agentID}, func() {
 			_ = agentSess.proxy.pause()
@@ -1277,6 +1310,7 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 		}, nil
 	}
 	m.mu.Unlock()
+	closeStale()
 	return nil, nil, errors.New("no active browser session")
 }
 

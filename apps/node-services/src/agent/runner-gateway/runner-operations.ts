@@ -820,7 +820,10 @@ export class RunnerOperations {
         ) {
           if (
             connection.awaitingPostWelcomeDshSync &&
-            operation.start.runtime_type === "dsh" &&
+            (connection.deferredPostWelcomeRuntimes?.has(
+              operation.start.runtime_type,
+            ) ??
+              operation.start.runtime_type === "dsh") &&
             !retainedByDaemon.has(operation.start.operation_id)
           ) {
             // A mixed-environment Daemon withholds DSH catalog/active_operations

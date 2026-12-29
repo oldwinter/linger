@@ -208,32 +208,19 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
 		return false
 	}
-	parentPath := filepath.Dir(path)
-	parentInfo, err := os.Lstat(parentPath)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "parent_stat", "error", err)
-		}
+	cleanPath := filepath.Clean(path)
+	if strings.HasPrefix(filepath.ToSlash(cleanPath), "//") {
+		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
 		return false
 	}
-	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) || !hasTrustedWritePermissions(parentPath, parentInfo) {
-		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_parent")
+	parentPath := filepath.Dir(cleanPath)
+	release, ok := pinTrustedInstallerLock(parentPath, cleanPath)
+	if !ok {
 		return false
 	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false
-	}
-	if err != nil {
-		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "stat", "error", err)
-		return false
-	}
-	if !singleLinkRegularFile(info) || !ownedByCurrentUser(info) || !hasTrustedLockFilePermissions(parentPath, parentInfo, path, info) {
-		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_file")
-		return false
-	}
+	defer release()
 	// mode=rw never creates the file. Escape "%" so SQLite URI decoding preserves literal percent signs.
-	uriPath := strings.ReplaceAll(filepath.ToSlash(path), "%", "%25")
+	uriPath := strings.ReplaceAll(filepath.ToSlash(cleanPath), "%", "%25")
 	db, err := sql.Open("sqlite", "file:"+uriPath+"?mode=rw&_pragma=busy_timeout(0)")
 	if err != nil {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "open", "error", err)

@@ -57,7 +57,7 @@ func TestDiscoverClaudeSkillsReadsPersonalAndInstalledPluginTrees(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	skills, err := DiscoverClaudeSkills(configHome)
+	skills, err := DiscoverClaudeSkills(configHome, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestDiscoverClaudeSkillsSkipsUnusableFrontmatter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	skills, err := DiscoverClaudeSkills(configHome)
+	skills, err := DiscoverClaudeSkills(configHome, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestSyncClaudeSkillsLinksUnderTheInvocableName(t *testing.T) {
 	configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
 	source := writeSkill(t, filepath.Join(configHome, "skills", "directory-name"), "frontmatter-name", "Names differ")
 
-	names, err := SyncClaudeSkills(configRoot, configHome, platform)
+	names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestSyncClaudeSkillsYieldsToTheAuthorizedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	names, err := SyncClaudeSkills(configRoot, configHome, platform)
+	names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestSyncClaudeSkillsRemovesEntriesThatNoLongerExist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	names, err := SyncClaudeSkills(configRoot, configHome, platform)
+	names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,4 +195,18 @@ func jsonString(value string) string {
 		encoded = append(encoded, character)
 	}
 	return string(append(encoded, '"'))
+}
+
+func TestCustomClaudeHomeRetainsComputerPluginSkills(t *testing.T) {
+	home := t.TempDir()
+	custom := t.TempDir()
+	pluginRoot := t.TempDir()
+	writeSkill(t, filepath.Join(home, ".linger", "active-skills", "stale"), "stale", "Other Computer")
+	writeSkill(t, filepath.Join(pluginRoot, "sample"), "sample", "Plugin")
+	writeSkill(t, filepath.Join(custom, "skills", "personal"), "personal", "User")
+	env := map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": custom}
+	names, err := ConfigureClaudeContextHome(t.TempDir(), t.TempDir(), pluginRoot, env, nil)
+	if err != nil || !equalStrings(names, []string{"personal", "sample"}) {
+		t.Fatalf("inherited %v: %v", names, err)
+	}
 }

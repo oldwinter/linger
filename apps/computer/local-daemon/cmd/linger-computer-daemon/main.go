@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -38,6 +39,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/plugins"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/proactive"
 	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
@@ -54,6 +56,12 @@ import (
 func main() {
 	maybeDispatchLocalCLI()
 	closeInheritedFDs()
+	if len(os.Args) == 2 && os.Args[1] == "--acp-mcp-stdio" {
+		if err := native.ServeACPMCPStdio(os.Getenv("LINGER_ACP_MCP_ENDPOINT"), os.Stdin, os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	// On Windows, OAuth login sets BROWSER to this executable with
 	// LINGER_OAUTH_CAPTURE_FILE so CLIs invoke a native .exe without cmd.exe
 	// quoting or Node EINVAL failures.
@@ -98,6 +106,23 @@ func main() {
 		os.Exit(code)
 	}
 	maybeDispatchFileOrganizer()
+	if len(os.Args) == 2 && os.Args[1] == "plugin-manifest" || len(os.Args) == 3 && os.Args[1] == "plugin-metadata" {
+		var data []byte
+		var err error
+		if os.Args[1] == "plugin-metadata" {
+			data, err = plugins.PackageMetadata(os.Args[2])
+		} else {
+			data, err = plugins.ImportManifest(os.Stdin)
+		}
+		if err != nil {
+			_, _ = os.Stderr.WriteString(err.Error())
+			os.Exit(1)
+		}
+		if _, err := os.Stdout.Write(data); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	// Stateless one-shot model-source CLI used by the Desktop shell and installer.
 	if len(os.Args) >= 2 && os.Args[1] == "model-source" {
 		os.Exit(runModelSourceCLI(context.Background(), os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdin, os.Stdout))
@@ -461,16 +486,41 @@ func run(args []string) (resultErr error) {
 			Environment:           currentProviderEnvironment(),
 		}
 	}
-	shapeDiscovered := func(result provider.DiscoveryResult) provider.DiscoveryResult {
+	terminalCache := provider.NewTerminalEnvironmentCache()
+	pluginChanges := make(chan struct{}, 1)
+	pluginRefresh := make(chan struct{}, 1)
+	acpEnabled := computer.EnabledRuntimes == nil || slices.Contains(computer.EnabledRuntimes, "acp")
+	nodeExecutable := ""
+	if toolInstallation != nil {
+		nodeExecutable = toolInstallation.NodePath
+	}
+	localPlugins := plugins.NewManager(plugins.Options{
+		NodePath:       nodeExecutable,
+		ComputerID:     computer.ComputerID,
+		DisableACP:     !acpEnabled,
+		StateDirectory: computer.StateDirectory,
+		TempBase:       operationTempBase,
+		Environment: func() map[string]string {
+			return terminalCache.Resolve(context.Background(), currentProviderEnvironment(), false)
+		},
+		OnChanged: func(context.Context) {
+			// Publish revocations immediately, even during an unrelated probe.
+			signalPluginChange(pluginChanges)
+			signalPluginChange(pluginRefresh)
+		},
+	})
+	defer localPlugins.Close()
+	shapeDiscovered := func(result provider.DiscoveryResult, snapshot plugins.Snapshot) provider.DiscoveryResult {
 		result.Diagnostics = localModels.WithRemoteCapabilities(result.Diagnostics)
 		effectiveEnv := currentProviderEnvironment()
-		return shapeDiscoveredResultWithEnv(result, localModelsStateDir, baseProviderEnvironment, effectiveEnv, piCatalog, localModels.Snapshot())
+		shaped := shapeDiscoveredResultWithEnv(result, localModelsStateDir, baseProviderEnvironment, effectiveEnv, piCatalog, localModels.Snapshot())
+		snapshot.Preferred = computer.PreferredRuntime == "acp"
+		return withPluginInventory(shaped, snapshot, acpEnabled)
 	}
-	terminalCache := provider.NewTerminalEnvironmentCache()
 	discover := func(ctx context.Context, options provider.DiscoveryOptions) (provider.DiscoveryResult, error) {
 		result, err := terminalCache.Discover(ctx, options)
 		if err == nil {
-			result = shapeDiscovered(result)
+			result = shapeDiscovered(result, localPlugins.CurrentSnapshot())
 		}
 		return result, err
 	}
@@ -498,7 +548,7 @@ func run(args []string) (resultErr error) {
 		}
 		rawDiscovered = applyStartupAntigravityLKGCache(rawDiscovered, providerEnvironment, antigravityLKGCache)
 	}
-	discovered := shapeDiscovered(rawDiscovered)
+	discovered := shapeDiscovered(rawDiscovered, localPlugins.StartupSnapshot(context.Background()))
 	if !standaloneGateway {
 		discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
 	}
@@ -536,7 +586,8 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	localSkills, err := localskills.Open(localskills.Options{
-		HomeDirectory: environment["HOME"], CodexHome: environment["CODEX_HOME"], PiAgentDir: environment["PI_CODING_AGENT_DIR"], CurrentUID: os.Getuid(),
+		PluginSkillRoot: func() string { return localPlugins.ActiveSkills().Root },
+		HomeDirectory:   environment["HOME"], CodexHome: environment["CODEX_HOME"], PiAgentDir: environment["PI_CODING_AGENT_DIR"], CurrentUID: os.Getuid(),
 	})
 	if err != nil {
 		return err
@@ -552,7 +603,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	initialRoots := managedPiRoots.Refresh(providerEnvironment)
-	providers, runtimes := providerInstallations(discovered, providerEnvironment, localModelsStateDir)
+	providers, runtimes := providerInstallations(discovered, providerEnvironment, localModelsStateDir, localPlugins)
 	syncManagedPiCompactionThresholds(providerEnvironment, providers["pi"].ContextWindows, initialRoots, withPiSettingsSync)
 	providerCatalog := lingercontext.NewProviderCatalog(providers)
 	workspaceGrants := make(map[string]lingercontext.WorkspaceGrant)
@@ -763,7 +814,7 @@ func run(args []string) (resultErr error) {
 		computer,
 		rejectedModels,
 		runtimes,
-		discovered.Diagnostics,
+		discovered,
 		runtimeObservationRevision,
 	)
 	if err != nil {
@@ -867,9 +918,21 @@ func run(args []string) (resultErr error) {
 			providerCatalog,
 			controller,
 			inventory,
+			localPlugins,
 		)
 	}
+	audioSelector := localModels.RemoteAudioSelector()
 	onModelSourceApplied = func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
+		if next := localModels.RemoteAudioSelector(); next != audioSelector || next != "" {
+			audioSelector = next
+			// Publish both lists from the newly authorized destination.
+			go func() {
+				refresh, stop := context.WithTimeout(context.WithoutCancel(applyCtx), 15*time.Second)
+				defer stop()
+				localSpeech.Refresh(refresh)
+				localTts.Refresh(refresh)
+			}()
+		}
 		activeDaemon.Load().InvalidateRoomPrefixWarmups()
 		localModels.RefreshAsync()
 		var catalogs map[string][]localmodels.RuntimeModelOption
@@ -1038,10 +1101,12 @@ func run(args []string) (resultErr error) {
 			}
 		},
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
-		Runtimes:               runtimes,
-		EnabledRuntimes:        computer.EnabledRuntimes,
-		StartupBackfillPending: len(backfillRuntimes) > 0 && !parsed.gatewayOnly,
-		RuntimeDiagnostics:     diagnostics, WorkspaceGrants: encodedGrants,
+		Runtimes:                       runtimes,
+		EnabledRuntimes:                computer.EnabledRuntimes,
+		StartupBackfillPending:         len(backfillRuntimes) > 0 && !parsed.gatewayOnly,
+		RuntimeDiagnostics:             diagnostics,
+		PluginInventory:                discovered.PluginInventory,
+		WorkspaceGrants:                encodedGrants,
 		WorkspaceGrantRoots:            workspaceGrants,
 		StateDirectory:                 computer.StateDirectory,
 		RuntimeHomeRoot:                filepath.Join(computer.StateDirectory, "runtime-homes"),
@@ -1119,6 +1184,7 @@ func run(args []string) (resultErr error) {
 		ModelSource:     modelSource,
 		SystemTelemetry: telemetryCollector, TelemetryTracker: telemetryCollector.Tracker(),
 		RuntimeSetup: runtimeSetup,
+		Plugin:       localPlugins,
 		LookupDSHRuntime: func(ctx context.Context) (string, string, map[string]string, bool, error) {
 			installed, ok, err := providerCatalog.Lookup(ctx, "dsh")
 			if err != nil {
@@ -1328,24 +1394,32 @@ func run(args []string) (resultErr error) {
 			defer fullSubsystemsWG.Done()
 			localDaemon.StartHerdrCoreUXLoops(subCtx)
 		}()
+		refreshAllowed := func() bool {
+			return runtimeRefreshAllowed(localDaemon.GatewayState())
+		}
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
+			monitorPlugins(subCtx, localPlugins, pluginRefresh, pluginChanges, refreshAllowed)
+		}()
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
 			err := provider.MonitorRuntimeDiagnostics(subCtx, provider.RuntimeMonitorOptions{
-				Initial:               rawDiscovered,
-				InitialPublished:      &discovered,
-				BackfillRuntimes:      backfillRuntimes,
-				Discovery:             currentDiscoveryOptions(),
-				ResolveDiscovery:      currentDiscoveryOptions,
-				TerminalEnvironment:   terminalCache,
-				Shape:                 shapeDiscovered,
+				Initial:             rawDiscovered,
+				InitialPublished:    &discovered,
+				BackfillRuntimes:    backfillRuntimes,
+				Discovery:           currentDiscoveryOptions(),
+				ResolveDiscovery:    currentDiscoveryOptions,
+				TerminalEnvironment: terminalCache,
+				Shape: func(result provider.DiscoveryResult) provider.DiscoveryResult {
+					return shapeDiscovered(result, localPlugins.CurrentSnapshot())
+				},
 				RefreshInterval:       runtimeMonitorRefreshInterval,
 				FullRefreshEveryTicks: runtimeMonitorFullRefreshEveryTicks,
 				ReadyRefreshInterval:  runtimeMonitorReadyRefreshInterval,
 				BeforePeriodicRefresh: modelSource.RefreshAutomaticByokWindow,
-				RefreshAllowed: func() bool {
-					return runtimeRefreshAllowed(localDaemon.GatewayState())
-				},
+				RefreshAllowed:        refreshAllowed,
 				FullRefreshAllowed: func() bool {
 					return localDaemon.ActiveOperationCount() == 0
 				},
@@ -1357,6 +1431,7 @@ func run(args []string) (resultErr error) {
 				HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
 				CatalogLKGCache:               antigravityLKGCache,
 				Refresh:                       runtimeRefresh,
+				Reshape:                       pluginChanges,
 				RefreshRuntime:                runtimeRefreshTarget,
 				CheckCredentials:              startAntigravityCredentialCheckChannel(subCtx, currentProviderEnvironment),
 				OnCredentialsChanged:          antigravityCredentialsChangedHandler(localDaemon, inventory),
@@ -2071,6 +2146,35 @@ const (
 	runtimeMonitorReadyRefreshInterval  = 15 * time.Minute
 )
 
+func signalPluginChange(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// Discovery owns its own clock. The Runtime monitor only reads the last
+// publication, so a slow tool listing cannot delay built-in diagnostics.
+func monitorPlugins(ctx context.Context, manager *plugins.Manager, refresh <-chan struct{}, changed chan<- struct{}, allowed func() bool) {
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-refresh:
+		case <-tick.C:
+		}
+		if allowed() && ctx.Err() == nil {
+			before := manager.CurrentSnapshot()
+			after := manager.MonitorSnapshot(ctx)
+			if before.PluginInventory != after.PluginInventory || before.Status != after.Status {
+				signalPluginChange(changed)
+			}
+		}
+	}
+}
+
 // runtimeRefreshAllowed stops periodic CLI probes once the daemon is parked in
 // a terminal Gateway state or intentionally slimmed in gateway-only mode.
 func runtimeRefreshAllowed(gatewayState string) bool {
@@ -2090,6 +2194,7 @@ func applyRuntimeDiscovery(
 	providerCatalog *lingercontext.ProviderCatalog,
 	controller *controlController,
 	inventory *runtimeInventory,
+	acpManagers ...*plugins.Manager,
 ) error {
 	next = inventory.preserveInconclusiveIdentities(next)
 	previousDiagnostics := inventory.diagnosticsSnapshot()
@@ -2102,14 +2207,14 @@ func applyRuntimeDiscovery(
 	} else {
 		next.Diagnostics = provider.EnrichRuntimeDiagnostics(publishCtx, next.Diagnostics, trigger)
 	}
-	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
+	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir, acpManagers...)
 	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)
 	inventory.confirmAntigravityAfterCatalog(next.Diagnostics)
 	if controller != nil {
 		controller.UpdateDiagnostics(next.Diagnostics)
 	}
-	previousDiagnostics, published, pubErr := inventory.publishIfChangedWithPrevious(publishCtx, nextRuntimes, next.Diagnostics)
+	previousDiagnostics, published, pubErr := inventory.publishIfChangedWithPrevious(publishCtx, nextRuntimes, next)
 	if published && pubErr == nil {
 		logChangedRuntimeDiagnostics(previousDiagnostics, next.Diagnostics)
 	}
@@ -2198,15 +2303,20 @@ type runtimeInventory struct {
 	publishedGateway            []byte
 	publishedDiagnostics        []provider.RuntimeDiagnostic
 	publishedAntigravityKeyHash string
+	plugins                     *wire.PluginInventory
+	publishedPlugins            *wire.PluginInventory
 }
 
-func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, diagnostics []provider.RuntimeDiagnostic, revision uint64) (*runtimeInventory, error) {
+func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, initial provider.DiscoveryResult, revision uint64) (*runtimeInventory, error) {
+	diagnostics := initial.Diagnostics
 	inventory := &runtimeInventory{
-		computer:    computer,
-		rejected:    rejected,
-		runtimes:    slices.Clone(runtimes),
-		diagnostics: slices.Clone(diagnostics),
-		revision:    revision,
+		computer:         computer,
+		rejected:         rejected,
+		runtimes:         slices.Clone(runtimes),
+		diagnostics:      slices.Clone(diagnostics),
+		plugins:          initial.PluginInventory,
+		publishedPlugins: initial.PluginInventory,
+		revision:         revision,
 	}
 	payload, err := inventory.gatewayPayloadLocked(diagnostics)
 	if err != nil {
@@ -2281,12 +2391,13 @@ func (i *runtimeInventory) diagnosticsSnapshot() []provider.RuntimeDiagnostic {
 	return slices.Clone(i.diagnostics)
 }
 
-func (i *runtimeInventory) publishIfChanged(ctx context.Context, runtimes []string, diagnostics []provider.RuntimeDiagnostic) (bool, error) {
-	_, published, err := i.publishIfChangedWithPrevious(ctx, runtimes, diagnostics)
+func (i *runtimeInventory) publishIfChanged(ctx context.Context, runtimes []string, next provider.DiscoveryResult) (bool, error) {
+	_, published, err := i.publishIfChangedWithPrevious(ctx, runtimes, next)
 	return published, err
 }
 
-func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, runtimes []string, diagnostics []provider.RuntimeDiagnostic) ([]provider.RuntimeDiagnostic, bool, error) {
+func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, runtimes []string, next provider.DiscoveryResult) ([]provider.RuntimeDiagnostic, bool, error) {
+	diagnostics := next.Diagnostics
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	nextGateway, err := i.gatewayPayloadLocked(diagnostics)
@@ -2295,12 +2406,13 @@ func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, run
 	}
 	clonedRuntimes := slices.Clone(runtimes)
 	clonedDiagnostics := slices.Clone(diagnostics)
-	if !i.hasDirtyDaemonInventory && i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
+	if !i.hasDirtyDaemonInventory && i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) && reflect.DeepEqual(i.publishedPlugins, next.PluginInventory) {
+		i.plugins = next.PluginInventory
 		i.syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes, clonedDiagnostics)
 		return nil, false, nil
 	}
 	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
-	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
+	i.runtimes, i.diagnostics, i.plugins = clonedRuntimes, clonedDiagnostics, next.PluginInventory
 	if err := i.publishLocked(ctx, !antigravityObservationCached(clonedDiagnostics)); err != nil {
 		return nil, false, err
 	}
@@ -2341,7 +2453,7 @@ func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh b
 			return err
 		}
 		i.revision++
-		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh); err != nil {
+		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh, i.plugins); err != nil {
 			i.hasDirtyDaemonInventory = true
 			return err
 		}
@@ -2352,6 +2464,7 @@ func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh b
 	i.publishedGateway = gatewayPayload
 	i.publishedDiagnostics = slices.Clone(i.diagnostics)
 	i.publishedAntigravityKeyHash = nextAntigravityKeyHash
+	i.publishedPlugins = i.plugins
 	return nil
 }
 
@@ -2384,6 +2497,15 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 		files["antigravity"] = filepath.Join(antigravityAppData, "antigravity-oauth-token")
 	}
 	return files
+}
+
+// A Skill or connector alone must never register a disabled ACP runtime.
+func withPluginInventory(result provider.DiscoveryResult, snapshot plugins.Snapshot, acpEnabled bool) provider.DiscoveryResult {
+	if acpEnabled && (len(result.Diagnostics) == 0 || snapshot.HasRuntime) {
+		result = provider.MergeRuntimeDiagnostics(result.Diagnostics, []provider.RuntimeDiagnostic{snapshot.RuntimeDiagnostic})
+	}
+	result.PluginInventory = snapshot.PluginInventory
+	return result
 }
 
 func runtimeObservations(computer computerconfig.Config, diagnostics []provider.RuntimeDiagnostic, revision uint64) []transport.RegistrationObservation {
@@ -2424,7 +2546,11 @@ func modelRuntimeLookup(providerCatalog *lingercontext.ProviderCatalog) func(con
 	}
 }
 
-func providerInstallations(discovered provider.DiscoveryResult, environment map[string]string, localModelsStateDir string) (map[string]lingercontext.ProviderInstallation, []string) {
+func providerInstallations(discovered provider.DiscoveryResult, environment map[string]string, localModelsStateDir string, acpManagers ...*plugins.Manager) (map[string]lingercontext.ProviderInstallation, []string) {
+	var acpManager *plugins.Manager
+	if len(acpManagers) > 0 {
+		acpManager = acpManagers[0]
+	}
 	providers := make(map[string]lingercontext.ProviderInstallation, len(discovered.Installations))
 	runtimes := make([]string, 0, len(discovered.Installations))
 	for runtimeType, diagnostic := range discovered.Installations {
@@ -2444,7 +2570,7 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 			}
 		}
 		gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, runtimeType)
-		providers[runtimeType] = lingercontext.ProviderInstallation{
+		installation := lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
 			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
 			AntigravityLoginSource: diagnostic.AntigravityLoginSource,
@@ -2455,6 +2581,28 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),
 		}
+		if acpManager != nil {
+			installation.PluginSkills = acpManager.ActiveSkills
+		}
+		if runtimeType == "acp" && acpManager != nil {
+			installation.ResolveModelHarness = func(model string) (lingercontext.HarnessExecution, bool) {
+				execSpec, ok := acpManager.ResolveModelExecution(model, runtimeEnvironment)
+				if !ok {
+					return lingercontext.HarnessExecution{}, false
+				}
+				return lingercontext.HarnessExecution{
+					CheckPluginGrant: execSpec.CheckPluginGrant,
+					PluginID:         execSpec.PluginID,
+					PluginName:       execSpec.PluginName,
+					ExecutablePath:   execSpec.ExecutablePath,
+					EntryPath:        execSpec.EntryPath,
+					LaunchArgs:       execSpec.LaunchArgs,
+					Environment:      execSpec.Environment,
+					RawModel:         execSpec.RawModel,
+				}, true
+			}
+		}
+		providers[runtimeType] = installation
 		runtimes = append(runtimes, runtimeType)
 	}
 	sort.Strings(runtimes)
@@ -2879,9 +3027,8 @@ func shapeDiscoveredResultWithEnv(
 	snapshot *wire.LocalModelsSnapshot,
 ) provider.DiscoveryResult {
 	source := localmodels.ReadOverlay(localModelsStateDir)
-	byokCreds, _ := localmodels.LoadByokCredentials(localModelsStateDir)
 	managedProbe := localmodels.GatewayRuntime(effectiveEnvironment, localModelsStateDir, "pi")
-	diagnostics := piCatalog.MergeWithContext(result.Diagnostics, source, byokCreds.PiCapabilities(), snapshot, localModelsStateDir, baseEnvironment, managedProbe)
+	diagnostics := piCatalog.MergeWithContext(result.Diagnostics, source, localmodels.EndpointCapabilities(localModelsStateDir), snapshot, localModelsStateDir, baseEnvironment, managedProbe)
 	return provider.DiscoveryResult{
 		Diagnostics:   diagnostics,
 		Installations: provider.InstallationsFromDiagnostics(diagnostics),

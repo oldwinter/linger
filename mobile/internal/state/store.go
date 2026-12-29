@@ -229,6 +229,8 @@ type AppStore struct {
 	relayPendingCode            string
 	routeDiag                   relaytransport.RouteDiagnostics
 	lastCommittedRouteSeq       uint64
+	lastWelcomeInstallSeq       uint64
+	welcomePersistMu            sync.Mutex
 	preferredRouteSaveSeqByHost map[string]uint64
 	companionCloudStatus        *companion.ReadOnlySummary
 	pushStatus                  pushbridge.Status
@@ -1458,6 +1460,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.relayPendingCode = ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.lastCommittedRouteSeq = 0
+	s.lastWelcomeInstallSeq = 0
 	s.mu.Unlock()
 
 	invokeCancelFuncs(orgCancels)
@@ -1492,6 +1495,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	case config.HostModeRelay:
 		mode = api.AuthModeRelay
 	}
+	var clientPtr atomic.Pointer[api.Client]
 	client, err := api.NewClient(api.ClientConfig{
 		BaseURL:               profile.PrimaryURL,
 		FallbackURL:           profile.TailscaleURL,
@@ -1527,8 +1531,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		OnRTTUpdated: func(rtt time.Duration) {
 			s.handleRTTUpdated(myGen, rtt)
 		},
-		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			s.mergeRelayWelcome(hostID, myGen, profile.AddedAt, w)
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+			_ = s.mergeRelayWelcomeWithSecurity(hostID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w, sec)
 		},
 		OnRelayRevoked: func(err error) {
 			s.handleRelayRevokedForPairing(hostID, myGen, profile.HostPublicKey, profile.AddedAt, err)
@@ -1550,6 +1554,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		return err
 	}
+	clientPtr.Store(client)
 
 	// Probe 3-tier failover (LAN -> Tailscale -> Noise_XK E2EE Relay) whenever
 	// Tailscale, Relay, or pure Noise_XK Relay mode is configured.
@@ -1866,6 +1871,7 @@ func (s *AppStore) disconnectLocked() {
 	s.activeVia, s.activeRouteTier, s.activeEndpoint = "", "", ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.lastCommittedRouteSeq = 0
+	s.lastWelcomeInstallSeq = 0
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
 	s.mu.Unlock()

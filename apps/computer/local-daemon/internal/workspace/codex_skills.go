@@ -52,9 +52,10 @@ const (
 	maxCodexSkillConfigRules      = 4096
 	codexUnwalkedDepth            = maxCodexSkillWalkDepth + 2
 
-	codexSourcePriorityUser   = 1
-	codexSourcePriorityCodex  = 2
-	codexSourcePriorityPlugin = 3
+	codexSourcePriorityUser         = 1
+	codexSourcePriorityLingerPlugin = 2
+	codexSourcePriorityCodex        = 3
+	codexSourcePriorityPlugin       = 4
 
 	codexManagedSkillLinkPrefix = "linger-local-"
 	codexManagedSkillHashLen    = 24
@@ -176,7 +177,11 @@ type codexSkillSyncResult struct {
 // duplicate sources, and disabled Skills do not consume the 256 enabled-Skill
 // budget. When more than 256 unique enabled Skills exist, the top 256 are
 // returned in deterministic priority order alongside all disabled Skills.
-func DiscoverCodexSkills(sharedHome, userHome string) ([]CodexSkill, error) {
+func DiscoverCodexSkills(sharedHome, userHome string, pluginRoots ...string) ([]CodexSkill, error) {
+	pluginRoot := ""
+	if len(pluginRoots) > 0 {
+		pluginRoot = pluginRoots[0]
+	}
 	var rawConfig []byte
 	if sharedHome != "" {
 		var err error
@@ -188,7 +193,7 @@ func DiscoverCodexSkills(sharedHome, userHome string) ([]CodexSkill, error) {
 			return nil, ErrCodexConfigUnreadable
 		}
 	}
-	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, "", rawConfig)
+	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, "", pluginRoot, rawConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -1327,7 +1332,7 @@ func inspectConfinedManifestState(canonicalDir, fallbackDirName string) (confine
 	return confinedManifestInspection{state: manifestRegularValid, info: statInfo, size: statInfo.Size(), headSHA: headSHA, parsedName: parsedName, contentSHA: hex.EncodeToString(contentSum[:]), meta: meta, dirNamed: nameFromDir, valid: valid}, nil
 }
 
-func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir string, rawConfig []byte) (codexSkillCatalog, error) {
+func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, pluginRoot string, rawConfig []byte) (codexSkillCatalog, error) {
 	if int64(len(rawConfig)) > maxCodexConfigBytes {
 		return codexSkillCatalog{}, ErrCodexConfigLimitExceeded
 	}
@@ -1359,6 +1364,14 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir string
 			scopeLabel:     "~/.agents/skills",
 			sourcePriority: codexSourcePriorityUser,
 			isNativeRoot:   true,
+		})
+	}
+	if filepath.IsAbs(pluginRoot) {
+		roots = append(roots, codexSkillRoot{
+			dir:            pluginRoot,
+			source:         "plugin",
+			scopeLabel:     "plugin skills",
+			sourcePriority: codexSourcePriorityLingerPlugin,
 		})
 	}
 	if sharedHome != "" {
@@ -3057,7 +3070,7 @@ func formatCodexRulesDigest(entries []projectedSkillRuleEntry) string {
 // collisions and ordinary files/directories) are never removed. On any error,
 // daemon-owned links are cleaned up and all errors (including cleanup errors)
 // are joined and returned so callers fail closed.
-func syncCodexSkills(skillsRoot *os.Root, target, sharedHome, userHome, workingDir string, rawConfig []byte, logger *slog.Logger) (result codexSkillSyncResult, retErr error) {
+func syncCodexSkills(skillsRoot *os.Root, target, sharedHome, userHome, workingDir, pluginRoot string, rawConfig []byte, logger *slog.Logger) (result codexSkillSyncResult, retErr error) {
 	defer func() {
 		if retErr != nil {
 			if cleanErr := cleanupProjectedCodexSkills(skillsRoot, logger); cleanErr != nil {
@@ -3066,7 +3079,7 @@ func syncCodexSkills(skillsRoot *os.Root, target, sharedHome, userHome, workingD
 		}
 	}()
 
-	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, rawConfig)
+	catalog, err := discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, pluginRoot, rawConfig)
 	if err != nil {
 		return codexSkillSyncResult{}, err
 	}

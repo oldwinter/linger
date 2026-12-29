@@ -42,6 +42,8 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   hideSystemInstructions: "Hide system instructions",
   neverRedlinesHeading: "Never boundaries",
   permanentRulesHeading: "Saved permanent rules",
+  pluginSkills: "Plugin skills",
+  managePluginSkills: "Manage",
 
   // Where the Agent runs.
   runtimeConfiguration: "Runtime configuration",

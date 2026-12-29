@@ -482,6 +482,14 @@ describe("LocalSkillsPanel metadata honesty, source localization, and Library pi
       expect(screen.queryByText("/projected-sync")).toBeNull();
       expect(screen.getByText("2 / 8")).toBeVisible();
 
+      // Search owns disclosure while filtering. Clearing restores the prior choice.
+      expect(screen.queryByRole("button", { name: /Studio Mac/ })).toBeNull();
+      fireEvent.change(filterInput, { target: { value: "" } });
+      expect(
+        screen.getByRole("button", { name: /Studio Mac/ }),
+      ).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByText("/secret-local")).toBeNull();
+
       // Raw backend source tokens still match when filtering.
       fireEvent.change(filterInput, { target: { value: "repo" } });
       expect(await screen.findByText("/repo-guide")).toBeVisible();
