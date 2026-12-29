@@ -395,6 +395,365 @@ describe("DesktopUpdateEntry cold-start sheet handoff", () => {
     expect(screen.queryByText("Unable to Check for Updates")).toBeNull();
   });
 
+  it("re-reads getState() after a silent Check Again while unhydrated, stays ready on reopen, and does not let a late re-read overwrite a newer live onState", async () => {
+    // Part A: Initial getState() rejects -> Check Again resolves silently without onState
+    // (same-version staged ready update) -> post-check getState() hydrates ready and persists on reopen.
+    const first = createDeferredRuntime();
+    let checkCompleted = false;
+    const getStateA = vi.fn(async (): Promise<DesktopUpdateState> => {
+      if (!checkCompleted) {
+        throw new Error("IPC_BOOT_FAILURE");
+      }
+      return {
+        kind: "ready",
+        version: "0.4.0",
+        scope: "shell",
+      };
+    });
+    const checkA = vi.fn(async () => {
+      checkCompleted = true;
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      update: {
+        getState: getStateA,
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: () => () => undefined,
+        check: checkA,
+        install: vi.fn(async () => undefined),
+      },
+    };
+
+    const viewA = render(
+      <StrictMode>
+        <DesktopUpdateEntry runtimeComponent={first.DeferredRuntime} />
+      </StrictMode>,
+    );
+    expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    await first.release();
+
+    const errorDialog = await screen.findByRole("dialog", {
+      name: "Unable to Check for Updates",
+    });
+    expect(
+      within(errorDialog).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "check-failed");
+    const initialGetStateCalls = getStateA.mock.calls.length;
+
+    fireEvent.click(
+      within(errorDialog).getByRole("button", { name: "Check Again" }),
+    );
+
+    const readyDialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    expect(checkA).toHaveBeenCalledTimes(1);
+    expect(getStateA).toHaveBeenCalledTimes(initialGetStateCalls + 1);
+    expect(
+      within(readyDialog).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "ready");
+    expect(
+      within(readyDialog).getByRole("button", { name: "Update Now" }),
+    ).toBeEnabled();
+
+    // Closing and reopening the sheet preserves the recovered ready state.
+    fireEvent(readyDialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    act(() => {
+      expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    });
+    const reopenedDialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    expect(
+      within(reopenedDialog).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "ready");
+    viewA.unmount();
+
+    // Part B: Race guard — if a valid live onState push arrives while post-check getState()
+    // is still in flight, the late getState() resolution must NOT overwrite the live snapshot.
+    const second = createDeferredRuntime();
+    let checkCompletedB = false;
+    let resolvePostCheckState!: (state: DesktopUpdateState) => void;
+    let pushStateB: ((next: DesktopUpdateState) => void) | undefined;
+    const getStateB = vi.fn(() => {
+      if (!checkCompletedB) {
+        return Promise.reject(new Error("IPC_BOOT_FAILURE"));
+      }
+      return new Promise<DesktopUpdateState>((resolve) => {
+        resolvePostCheckState = resolve;
+      });
+    });
+    const checkB = vi.fn(async () => {
+      checkCompletedB = true;
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      update: {
+        getState: getStateB,
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushStateB = cb;
+          return () => {
+            pushStateB = undefined;
+          };
+        },
+        check: checkB,
+        install: vi.fn(async () => undefined),
+      },
+    };
+
+    const viewB = render(
+      <StrictMode>
+        <DesktopUpdateEntry runtimeComponent={second.DeferredRuntime} />
+      </StrictMode>,
+    );
+    expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    await second.release();
+
+    const errorDialogB = await screen.findByRole("dialog", {
+      name: "Unable to Check for Updates",
+    });
+    const initialCallsB = getStateB.mock.calls.length;
+
+    fireEvent.click(
+      within(errorDialogB).getByRole("button", { name: "Check Again" }),
+    );
+    await waitFor(() =>
+      expect(getStateB).toHaveBeenCalledTimes(initialCallsB + 1),
+    );
+
+    act(() => {
+      pushStateB?.({
+        kind: "downloading",
+        version: "0.4.1",
+        scope: "shell",
+      });
+    });
+    await screen.findByRole("dialog", { name: "LingerX 0.4.1" });
+
+    await act(async () => {
+      resolvePostCheckState({
+        kind: "ready",
+        version: "0.4.0",
+        scope: "shell",
+      });
+    });
+
+    const liveDialogB = screen.getByRole("dialog", { name: "LingerX 0.4.1" });
+    expect(
+      within(liveDialogB).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "downloading");
+    viewB.unmount();
+
+    // Part C: If post-check getState() returns an invalid payload, stay cleanly in check-failed.
+    const third = createDeferredRuntime();
+    let checkCompletedC = false;
+    const getStateC = vi.fn(async () => {
+      if (!checkCompletedC) {
+        throw new Error("IPC_BOOT_FAILURE");
+      }
+      return { kind: "bogus" } as unknown as DesktopUpdateState;
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      update: {
+        getState: getStateC,
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => {
+          checkCompletedC = true;
+        }),
+        install: vi.fn(async () => undefined),
+      },
+    };
+
+    render(
+      <StrictMode>
+        <DesktopUpdateEntry runtimeComponent={third.DeferredRuntime} />
+      </StrictMode>,
+    );
+    expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    await third.release();
+
+    const errorDialogC = await screen.findByRole("dialog", {
+      name: "Unable to Check for Updates",
+    });
+    const initialCallsC = getStateC.mock.calls.length;
+    const retryButton = within(errorDialogC).getByRole("button", {
+      name: "Check Again",
+    });
+    fireEvent.click(retryButton);
+
+    await waitFor(() =>
+      expect(getStateC).toHaveBeenCalledTimes(initialCallsC + 1),
+    );
+    await waitFor(() => expect(retryButton).toBeEnabled());
+    expect(
+      within(errorDialogC).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "check-failed");
+    expect(screen.queryByText(/up to date/i)).toBeNull();
+  });
+
+  it("rejects malformed DesktopUpdateState payloads from getState() and ignores malformed onState() pushes without clobbering or suppressing valid state", async () => {
+    // Part A: Malformed initial getState() ({} and { kind: "bogus" }) renders check-failed, never "up to date".
+    for (const malformed of [{}, { kind: "bogus" }]) {
+      const runtime = createDeferredRuntime();
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        version: "0.3.12",
+        platform: "darwin",
+        update: {
+          getState: vi.fn(
+            async () => malformed as unknown as DesktopUpdateState,
+          ),
+          getInfo: vi.fn(async () => ({
+            shellVersion: "0.3.12",
+            appVersion: "0.3.12",
+            channel: "stable",
+          })),
+          onState: () => () => undefined,
+          check: vi.fn(async () => undefined),
+          install: vi.fn(async () => undefined),
+        },
+      };
+
+      const view = render(
+        <StrictMode>
+          <DesktopUpdateEntry runtimeComponent={runtime.DeferredRuntime} />
+        </StrictMode>,
+      );
+      expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+      await runtime.release();
+
+      const errorDialog = await screen.findByRole("dialog", {
+        name: "Unable to Check for Updates",
+      });
+      expect(
+        within(errorDialog).getByTestId("desktop-update-sheet-inner"),
+      ).toHaveAttribute("data-state", "check-failed");
+      expect(screen.queryByText(/up to date/i)).toBeNull();
+      view.unmount();
+    }
+
+    // Part B: Malformed onState() pushes do not mark hydration ready, do not suppress
+    // a pending valid getState(), and do not clobber an established valid state.
+    const runtimeB = createDeferredRuntime();
+    const pendingStateResolvers: Array<(state: DesktopUpdateState) => void> =
+      [];
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      update: {
+        getState: vi.fn(
+          () =>
+            new Promise<DesktopUpdateState>((resolve) => {
+              pendingStateResolvers.push(resolve);
+            }),
+        ),
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+      },
+    };
+
+    render(
+      <StrictMode>
+        <DesktopUpdateEntry runtimeComponent={runtimeB.DeferredRuntime} />
+      </StrictMode>,
+    );
+    expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    await runtimeB.release();
+
+    const loadingInner = await screen.findByTestId(
+      "desktop-update-sheet-inner",
+    );
+    expect(loadingInner).toHaveAttribute("data-state", "checking");
+
+    // Malformed onState pushes while getState() is pending must be ignored completely.
+    act(() => {
+      pushState?.({} as unknown as DesktopUpdateState);
+      pushState?.({ kind: "bogus" } as unknown as DesktopUpdateState);
+      pushState?.({ kind: "toString" } as unknown as DesktopUpdateState);
+      pushState?.([] as unknown as DesktopUpdateState);
+      pushState?.(null as unknown as DesktopUpdateState);
+    });
+    expect(screen.getByTestId("desktop-update-sheet-inner")).toHaveAttribute(
+      "data-state",
+      "checking",
+    );
+    expect(screen.queryByText(/up to date/i)).toBeNull();
+
+    // Pending valid getState() still hydrates cleanly because invalid onState was ignored.
+    await act(async () => {
+      for (const resolve of pendingStateResolvers.splice(0)) {
+        resolve({
+          kind: "ready",
+          version: "0.4.2",
+          scope: "shell",
+        });
+      }
+    });
+    const readyDialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.2",
+    });
+    expect(
+      within(readyDialog).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "ready");
+
+    // Malformed onState pushes after valid ready state must not clobber ready.
+    act(() => {
+      pushState?.({} as unknown as DesktopUpdateState);
+      pushState?.({ kind: "bogus" } as unknown as DesktopUpdateState);
+    });
+    expect(
+      within(screen.getByRole("dialog", { name: "LingerX 0.4.2" })).getByTestId(
+        "desktop-update-sheet-inner",
+      ),
+    ).toHaveAttribute("data-state", "ready");
+
+    // Subsequent valid onState still updates cleanly.
+    act(() => {
+      pushState?.({
+        kind: "downloading",
+        version: "0.4.3",
+        scope: "shell",
+      });
+    });
+    const downloadingDialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.3",
+    });
+    expect(
+      within(downloadingDialog).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "downloading");
+  });
+
   it("reports false for mode=sheet when desktop update bridge is absent", () => {
     const { container } = render(<DesktopUpdateEntry />);
     expect(container).toBeEmptyDOMElement();

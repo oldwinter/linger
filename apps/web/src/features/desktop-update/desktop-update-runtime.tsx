@@ -95,6 +95,31 @@ const ORB_CIRCUMFERENCE = 2 * Math.PI * ORB_RADIUS;
 const COMPLETED_TOAST_AUTO_DISMISS_MS = 8_000;
 const UP_TO_DATE_TOAST_AUTO_DISMISS_MS = 4_000;
 
+const DESKTOP_UPDATE_STATE_KIND_MAP = {
+  idle: true,
+  checking: true,
+  downloading: true,
+  ready: true,
+  waiting: true,
+  installing: true,
+  available: true,
+  failed: true,
+} as const satisfies Record<DesktopUpdateState["kind"], true>;
+
+const DESKTOP_UPDATE_STATE_KINDS = new Set<string>(
+  Object.keys(DESKTOP_UPDATE_STATE_KIND_MAP),
+);
+
+function isValidDesktopUpdateState(
+  value: unknown,
+): value is DesktopUpdateState {
+  return (
+    isRecord(value) &&
+    typeof value.kind === "string" &&
+    DESKTOP_UPDATE_STATE_KINDS.has(value.kind)
+  );
+}
+
 function readDesktopHost(): DesktopShellUpdateHost | undefined {
   return typeof window === "undefined"
     ? undefined
@@ -346,6 +371,41 @@ export function DesktopUpdateRuntime({
   const [initialStateHydration, setInitialStateHydration] = useState<
     "pending" | "ready" | "failed"
   >(() => (api ? "pending" : "ready"));
+  const initialStateHydrationRef = useRef<"pending" | "ready" | "failed">(
+    api ? "pending" : "ready",
+  );
+  const liveStateVersionRef = useRef(0);
+  const stateReadSeqRef = useRef(0);
+  const updateInitialStateHydration = useCallback(
+    (next: "pending" | "ready" | "failed") => {
+      initialStateHydrationRef.current = next;
+      setInitialStateHydration(next);
+    },
+    [],
+  );
+  const applyStateSnapshot = useCallback(
+    (next: DesktopUpdateState) => {
+      const previousKind = stateRef.current?.kind;
+      if (next.kind === "downloading" && previousKind !== "downloading") {
+        downloadEpochRef.current += 1;
+        canceledDownloadEpochRef.current = null;
+        setCancelDownloadRequested(false);
+      } else if (next.kind !== "downloading") {
+        canceledDownloadEpochRef.current = null;
+        setCancelDownloadRequested(false);
+      }
+      stateRef.current = next;
+      setState(next);
+      updateInitialStateHydration("ready");
+      if (next.kind === "idle" && sheetCheckTrackingRef.current) {
+        sheetCheckTrackingRef.current = false;
+        setSheetCheckedAt(new Date().toISOString());
+      } else if (next.kind !== "checking") {
+        sheetCheckTrackingRef.current = false;
+      }
+    },
+    [updateInitialStateHydration],
+  );
   const [deferredUpgrade, setDeferredUpgrade] =
     useState<DeferredBackgroundUpgradeState | null>(null);
   const [confirmForceSwitch, setConfirmForceSwitch] = useState(false);
@@ -604,45 +664,43 @@ export function DesktopUpdateRuntime({
         })
         .catch(() => undefined);
     };
-    let receivedLiveState = false;
+    const initialReadSeq = ++stateReadSeqRef.current;
+    const liveVersionAtMount = liveStateVersionRef.current;
     void api
       .getState()
       .then((next) => {
-        if (!active || receivedLiveState) return;
-        if (!next || typeof next !== "object") {
+        if (
+          !active ||
+          stateReadSeqRef.current !== initialReadSeq ||
+          liveStateVersionRef.current !== liveVersionAtMount
+        ) {
+          return;
+        }
+        if (!isValidDesktopUpdateState(next)) {
           if (stateRef.current === undefined) {
-            setInitialStateHydration("failed");
+            updateInitialStateHydration("failed");
           }
           return;
         }
-        const previousKind = stateRef.current?.kind;
-        if (next.kind === "downloading" && previousKind !== "downloading") {
-          downloadEpochRef.current += 1;
-          canceledDownloadEpochRef.current = null;
-          setCancelDownloadRequested(false);
-        } else if (next.kind !== "downloading") {
-          canceledDownloadEpochRef.current = null;
-          setCancelDownloadRequested(false);
-        }
-        stateRef.current = next;
-        setState(next);
-        setInitialStateHydration("ready");
-        if (next.kind === "idle" && sheetCheckTrackingRef.current) {
-          sheetCheckTrackingRef.current = false;
-          setSheetCheckedAt(new Date().toISOString());
-        }
+        applyStateSnapshot(next);
       })
       .catch(() => {
-        if (!active || receivedLiveState) return;
+        if (
+          !active ||
+          stateReadSeqRef.current !== initialReadSeq ||
+          liveStateVersionRef.current !== liveVersionAtMount
+        ) {
+          return;
+        }
         if (stateRef.current === undefined) {
-          setInitialStateHydration("failed");
+          updateInitialStateHydration("failed");
         }
       });
     refreshInfo();
     const off = api.onState((next) => {
-      if (!active || !next || typeof next !== "object") return;
-      receivedLiveState = true;
-      setInitialStateHydration("ready");
+      if (!active || !isValidDesktopUpdateState(next)) return;
+      liveStateVersionRef.current += 1;
+      updateInitialStateHydration("ready");
       const previous = stateRef.current;
       const previousKind = previous?.kind;
       const prevIdentity = updateStateTargetIdentity(previous);
@@ -767,7 +825,13 @@ export function DesktopUpdateRuntime({
       offOpenPanel?.();
       offDeferred?.();
     };
-  }, [api, handleStateChange, openPanelAndClearToast]);
+  }, [
+    api,
+    applyStateSnapshot,
+    handleStateChange,
+    openPanelAndClearToast,
+    updateInitialStateHydration,
+  ]);
 
   useEffect(() => {
     if (!api) return;
@@ -1385,12 +1449,53 @@ export function DesktopUpdateRuntime({
         : undefined,
     [api, runSheetAction],
   );
+  const runCheckWithHydrationRecovery = useCallback(async () => {
+    if (!api) return;
+    const liveVersionBeforeCheck = liveStateVersionRef.current;
+    await api.check();
+    if (
+      !runtimeMountedRef.current ||
+      liveStateVersionRef.current !== liveVersionBeforeCheck ||
+      initialStateHydrationRef.current === "ready"
+    ) {
+      return;
+    }
+    const readSeq = ++stateReadSeqRef.current;
+    try {
+      const snapshot = await api.getState();
+      if (
+        !runtimeMountedRef.current ||
+        stateReadSeqRef.current !== readSeq ||
+        liveStateVersionRef.current !== liveVersionBeforeCheck
+      ) {
+        return;
+      }
+      if (!isValidDesktopUpdateState(snapshot)) {
+        if (stateRef.current === undefined) {
+          updateInitialStateHydration("failed");
+        }
+        return;
+      }
+      applyStateSnapshot(snapshot);
+    } catch {
+      if (
+        !runtimeMountedRef.current ||
+        stateReadSeqRef.current !== readSeq ||
+        liveStateVersionRef.current !== liveVersionBeforeCheck
+      ) {
+        return;
+      }
+      if (stateRef.current === undefined) {
+        updateInitialStateHydration("failed");
+      }
+    }
+  }, [api, applyStateSnapshot, updateInitialStateHydration]);
   const handleCheck = useCallback(() => {
     if (sheetActionInFlightRef.current || !api) return;
     setJustUpdatedVersion(null);
     sheetCheckTrackingRef.current = true;
-    void runSheetAction(() => api.check());
-  }, [api, runSheetAction]);
+    void runSheetAction(runCheckWithHydrationRecovery);
+  }, [api, runCheckWithHydrationRecovery, runSheetAction]);
   const handleRetryDownload = useCallback(() => {
     if (sheetActionInFlightRef.current || !api) return;
     setJustUpdatedVersion(null);
@@ -1403,8 +1508,8 @@ export function DesktopUpdateRuntime({
       return;
     }
     sheetCheckTrackingRef.current = true;
-    void runSheetAction(() => api.check());
-  }, [api, runSheetAction]);
+    void runSheetAction(runCheckWithHydrationRecovery);
+  }, [api, runCheckWithHydrationRecovery, runSheetAction]);
   const handleDismissRollback = useCallback(() => {
     setInfo((prev) => (prev ? { ...prev, rollbackNotice: undefined } : prev));
     void api?.dismissRollbackNotice?.().catch(() => undefined);
