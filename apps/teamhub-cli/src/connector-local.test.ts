@@ -4,6 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import * as commandErrors from "./command-errors.js";
+import { localGeneration } from "./connector-local.js";
+import { ConnectorRuntime } from "./connector-runtime.js";
+import { CliError } from "./errors.js";
+import { createTeamHubClient } from "./http-client.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 
 const pngBytes = Buffer.from(
@@ -719,7 +723,14 @@ describe("video-gen --provider local", () => {
     );
   }
 
-  it.each(["it's.mp4", "back\\slash.mp4"])(
+  it.each([
+    "it's.mp4",
+    "a&calc.mp4",
+    "%TEMP%.mp4",
+    "a;id.mp4",
+    "$(id).mp4",
+    "a!var!.mp4",
+  ])(
     "drops an unsafe output from the resume command for %s",
     async (output) => {
       const f = await createLocalMediaFixture((url) =>
@@ -733,6 +744,161 @@ describe("video-gen --provider local", () => {
         next_command: resume,
       });
       expect(failed.rawStderr).not.toContain("--output");
+    },
+  );
+
+  it.each([
+    "C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-win\\snow.mp4",
+    "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\linger-123\\snow.mp4",
+    "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4",
+    "C:\\PROGRA~1\\App\\out.mp4",
+    "C:\\Users\\Alice Smith\\My Videos\\snow fall.mp4",
+    "\\\\fileserver\\share\\snow.mp4",
+  ])(
+    "preserves explicit single-quoted Windows output %s in resumableVideoError across platforms",
+    async (winOutput) => {
+      for (const failureMode of ["poll-timeout", "artifact-503"] as const) {
+        const client = createTeamHubClient(
+          {
+            url: "https://teamhub.example",
+            token: "th_agent_local_test",
+            identityKey: "local-win-test",
+          },
+          {
+            fetch: async (url) => {
+              const target =
+                typeof url === "string"
+                  ? url
+                  : url instanceof URL
+                    ? url.href
+                    : url.url;
+              if (failureMode === "poll-timeout") {
+                throw new DOMException("test", "TimeoutError");
+              }
+              if (target.endsWith(artifact)) {
+                return new Response(null, { status: 503 });
+              }
+              return Response.json(completed);
+            },
+          },
+        );
+        const input = {
+          provider: "local",
+          type: "video",
+          mode: "job",
+          model,
+          jobIds: [job],
+          output: winOutput,
+          _account: {
+            connection_id: "local",
+            app_key: "local",
+            display_name: "Local Computer",
+            identity_label: "local",
+          },
+          _bindings: [],
+        };
+        const runtime = new ConnectorRuntime(input, {
+          client,
+          cwd: "C:\\Users\\Administrator\\work",
+          stateRoot: "C:\\Users\\Administrator\\state",
+        });
+
+        let caught: unknown;
+        try {
+          await localGeneration.execute(input, runtime);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught, failureMode).toBeInstanceOf(CliError);
+        if (!(caught instanceof CliError)) {
+          throw new Error(`Expected CliError for ${failureMode}`);
+        }
+        const expectedNext = `${resume} --output '${winOutput}'`;
+        const formatted = commandErrors.formatCommandError(caught, {
+          command: "video-gen",
+        });
+        expect(formatted.details, failureMode).toMatchObject({
+          request_id: job,
+          next_command: expectedNext,
+        });
+        expect(formatted.suggested_command, failureMode).toBe(expectedNext);
+        expect(
+          commandErrors.renderCommandError(formatted),
+          failureMode,
+        ).toContain(`Next: ${expectedNext}`);
+      }
+    },
+  );
+
+  it.each([
+    "C:\\Users\\a&calc\\snow.mp4",
+    "C:\\Users\\%TEMP%\\snow.mp4",
+    "C:\\Users\\a'b\\snow.mp4",
+    'C:\\Users\\a"b\\snow.mp4',
+    "C:\\Users\\a!var!\\snow.mp4",
+    "C:\\Users\\a;id\\snow.mp4",
+    "C:\\Users\\a~b\\snow.mp4",
+    "~/secret.mp4",
+    "~root/secret.mp4",
+    "C:\\Users\\out\\",
+    `C:\\Users\\Administrator\\AppData\\Local\\Temp\\${"a".repeat(450)}\\snow.mp4`,
+  ])(
+    "drops malicious or overlong Windows output %s while preserving the safe job-only resume command",
+    async (badWinOutput) => {
+      const client = createTeamHubClient(
+        {
+          url: "https://teamhub.example",
+          token: "th_agent_local_test",
+          identityKey: "local-win-test",
+        },
+        {
+          fetch: async () => {
+            throw new DOMException("test", "TimeoutError");
+          },
+        },
+      );
+      const input = {
+        provider: "local",
+        type: "video",
+        mode: "job",
+        model,
+        jobIds: [job],
+        output: badWinOutput,
+        _account: {
+          connection_id: "local",
+          app_key: "local",
+          display_name: "Local Computer",
+          identity_label: "local",
+        },
+        _bindings: [],
+      };
+      const runtime = new ConnectorRuntime(input, {
+        client,
+        cwd: "C:\\Users\\Administrator\\work",
+        stateRoot: "C:\\Users\\Administrator\\state",
+      });
+
+      let caught: unknown;
+      try {
+        await localGeneration.execute(input, runtime);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      if (!(caught instanceof CliError)) {
+        throw new Error(`Expected CliError for ${badWinOutput}`);
+      }
+      const formatted = commandErrors.formatCommandError(caught, {
+        command: "video-gen",
+      });
+      expect(formatted.details).toMatchObject({
+        request_id: job,
+        next_command: resume,
+      });
+      expect(formatted.suggested_command).toBe(resume);
+      expect(commandErrors.renderCommandError(formatted)).not.toContain(
+        "--output",
+      );
     },
   );
 
