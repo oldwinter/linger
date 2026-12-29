@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,6 +99,7 @@ func clonePassthroughRequest(r *http.Request, bodyConsumed bool) *http.Request {
 	if bodyConsumed {
 		outReq.Body = http.NoBody
 		outReq.ContentLength = 0
+		outReq.GetBody = nil
 	}
 	return outReq
 }
@@ -130,32 +132,106 @@ type readOnlyBodyPeekResult struct {
 	err error
 }
 
+// mayHaveUnreadRequestBody reports whether r may still carry unread body bytes
+// on the wire so early HTTP rejections can set Connection: close before
+// WriteHeader and skip net/http's pre-reply body drain loop.
+func mayHaveUnreadRequestBody(r *http.Request) bool {
+	return r != nil && (r.ContentLength != 0 || len(r.TransferEncoding) > 0 || (r.Body != nil && r.Body != http.NoBody))
+}
+
+// isReverseProxyNoopCloseBody reports whether body is net/http/httputil's
+// unexported noopCloseReader wrapper. ReverseProxy wraps non-zero-length
+// outbound bodies in noopCloseReader so RoundTrip cannot close the inbound
+// body; calling Close therefore cannot interrupt a blocked peek Read.
+func isReverseProxyNoopCloseBody(body io.ReadCloser) bool {
+	if body == nil {
+		return false
+	}
+	t := reflect.TypeOf(body)
+	return t != nil && t.Kind() == reflect.Pointer &&
+		t.Elem().PkgPath() == "net/http/httputil" &&
+		t.Elem().Name() == "noopCloseReader"
+}
+
+// PrepareServerReadOnlyRequest enforces the Privacy Airlock read-only body
+// boundary before an HTTP server handler forwards a GET, HEAD, or OPTIONS
+// request into an httputil.ReverseProxy. Empty server requests
+// (ContentLength == 0 and no Transfer-Encoding) are normalized on a shallow
+// clone to http.NoBody without reading or mutating r. Framed or streaming
+// read-only requests fail closed immediately with Connection: close and zero
+// body reads so ReverseProxy's noopCloseReader never reaches
+// AirlockRoundTripper with a stalled read-only body.
+func PrepareServerReadOnlyRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	if r == nil || !isSafeReadOnlyMethod(r.Method) {
+		return r, false
+	}
+	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		if r.Body != nil && r.Body != http.NoBody {
+			cp := *r
+			cp.Body = http.NoBody
+			cp.ContentLength = 0
+			cp.GetBody = nil
+			return &cp, false
+		}
+		return r, false
+	}
+	w.Header().Set("Connection", "close")
+	if r.ContentLength <= 0 && r.Context().Err() != nil {
+		http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
+		return nil, true
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(HeaderAirlockAction, string(ActionBlock))
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = io.WriteString(w, `{"error":{"code":"PRIVACY_AIRLOCK_BODY_NOT_ALLOWED","message":"Read-only HTTP methods must not carry a request body while Privacy Airlock is active."}}`)
+	return nil, true
+}
+
 // checkReadOnlyBody checks whether a GET, HEAD, or OPTIONS request carries any
 // non-empty request body bytes without mutating r.Body and while honoring
 // r.Context() cancellation/deadlines on unknown-length streaming bodies.
-// On a real net/http.Server (http.ServerContextKey != nil), every normal empty
-// read-only request arrives with r.Body == http.NoBody and passes immediately;
-// any chunked or unknown-length streaming body on GET/HEAD/OPTIONS fails closed
-// before peeking so ServeHTTP never spawns an uninterruptible Read goroutine,
-// never mutates socket deadlines, and never triggers net/http's synchronous
-// body.Close() drain loop.
+// On a real net/http.Server (http.ServerContextKey != nil), empty read-only
+// requests (ContentLength == 0 and no Transfer-Encoding, including HTTP/1.1
+// headerless/CL=0, HTTP/2 END_STREAM, and middleware-wrapped CL=0 readers)
+// pass immediately with consumedEOF=true so the downstream clone normalizes
+// Body to http.NoBody without reading r.Body; any framed or chunked read-only
+// body fails closed before peeking so ServeHTTP never spawns an uninterruptible
+// Read goroutine, never mutates socket deadlines, and never triggers net/http's
+// synchronous body.Close() drain loop.
 func checkReadOnlyBody(isHandler bool, r *http.Request) (hasBody bool, consumedEOF bool, closeConn bool, peekDone <-chan struct{}, ctxErr error) {
 	if r == nil || !isSafeReadOnlyMethod(r.Method) {
 		return false, false, false, nil, nil
 	}
 	ctx := r.Context()
 	isServer := isHandler && ctx.Value(http.ServerContextKey) != nil
+	if isServer {
+		if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+			return false, true, false, nil, nil
+		}
+		if r.ContentLength <= 0 {
+			if err := ctx.Err(); err != nil {
+				return false, false, true, nil, err
+			}
+		}
+		return true, false, true, nil, nil
+	}
 	if r.ContentLength > 0 {
-		return true, false, isServer, nil, nil
+		return true, false, false, nil, nil
 	}
 	if r.Body == nil || r.Body == http.NoBody {
+		if len(r.TransferEncoding) > 0 {
+			if err := ctx.Err(); err != nil {
+				return false, false, false, nil, err
+			}
+			return true, false, false, nil, nil
+		}
 		return false, false, false, nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return false, false, false, nil, err
 	}
-	if isServer {
-		return true, false, true, nil, nil
+	if len(r.TransferEncoding) > 0 || isReverseProxyNoopCloseBody(r.Body) {
+		return true, false, false, nil, nil
 	}
 	body := r.Body
 	resCh := make(chan readOnlyBodyPeekResult, 1)
@@ -210,11 +286,25 @@ func handleReadOnlyBodyTimeout(w http.ResponseWriter, r *http.Request, peekDone 
 	http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
 }
 
-func (c *airlockCore) writeBoundaryRejection(w http.ResponseWriter, boundary httpBoundaryResult) {
-	if boundary.closeConn {
+func (c *airlockCore) writeBoundaryRejection(w http.ResponseWriter, r *http.Request, boundary httpBoundaryResult) {
+	if boundary.closeConn || (!boundary.bodyConsumed && mayHaveUnreadRequestBody(r)) {
 		w.Header().Set("Connection", "close")
 	}
 	c.writeRejection(w, boundary.inspected, boundary.rej)
+}
+
+func (c *airlockCore) writeRequestRejection(w http.ResponseWriter, r *http.Request, inspected *inspectedRequest, rej *airlockRejection) {
+	if mayHaveUnreadRequestBody(r) {
+		w.Header().Set("Connection", "close")
+	}
+	c.writeRejection(w, inspected, rej)
+}
+
+func writeBadPayloadRejection(w http.ResponseWriter, r *http.Request) {
+	if mayHaveUnreadRequestBody(r) {
+		w.Header().Set("Connection", "close")
+	}
+	http.Error(w, "invalid privacy airlock payload", http.StatusBadRequest)
 }
 
 // guardHTTPBoundary enforces transport-level Privacy Airlock invariants across

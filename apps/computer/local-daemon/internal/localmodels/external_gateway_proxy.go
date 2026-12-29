@@ -397,6 +397,10 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				return fmt.Errorf("upstream redirect (%d) is not allowed", resp.StatusCode)
 			}
+			if resp.StatusCode >= 400 && resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.ActionBlock) &&
+				resp.Request != nil && (resp.Request.ContentLength != 0 || len(resp.Request.TransferEncoding) > 0) {
+				resp.Header.Set("Connection", "close")
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -407,7 +411,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			// raw upstream transport errors never leak to sandboxed clients.
 			if isUpstreamTimeoutError(err) {
 				writeExternalGatewayJSONError(
-					w,
+					w, r,
 					http.StatusGatewayTimeout,
 					ExternalGatewayErrUpstreamUnavailable,
 					"Local model gateway timed out.",
@@ -416,7 +420,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			}
 			if errors.Is(err, context.Canceled) {
 				writeExternalGatewayJSONError(
-					w,
+					w, r,
 					http.StatusBadGateway,
 					ExternalGatewayErrUpstreamUnavailable,
 					"Local model gateway request was interrupted.",
@@ -424,7 +428,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 				return
 			}
 			writeExternalGatewayJSONError(
-				w,
+				w, r,
 				http.StatusServiceUnavailable,
 				ExternalGatewayErrUpstreamUnavailable,
 				"Local model gateway is unreachable.",
@@ -435,6 +439,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 	server := &http.Server{
 		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { p.serveHTTP(w, r, revProxy) }),
 		ReadHeaderTimeout: 30 * time.Second,
+		ReadTimeout:       30 * time.Second,
 	}
 	p.server = server
 	go func() {
@@ -652,27 +657,27 @@ func (p *ExternalGatewayProxy) Close() {
 
 func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request, revProxy *httputil.ReverseProxy) {
 	if !isExternalGatewayLoopbackHost(r.Host, p.boundPort) {
-		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Forbidden host.")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Forbidden host.")
 		return
 	}
 	if len(r.Header.Values("Origin")) > 0 {
-		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Cross-origin requests are not allowed.")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Cross-origin requests are not allowed.")
 		return
 	}
 	if isBrowserFetchRequest(r) {
-		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Browser fetch requests are not allowed.")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Browser fetch requests are not allowed.")
 		return
 	}
 
 	rawPath := r.URL.EscapedPath()
 	if hasUnsafeProxyPathSyntax(rawPath) || hasUnsafeProxyPathSyntax(r.RequestURI) {
-		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Path traversal or encoded slashes are not allowed.")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Path traversal or encoded slashes are not allowed.")
 		return
 	}
 
 	if rawPath == "/health" {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeProxyMethodNotAllowed(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -688,12 +693,12 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	if !ok {
-		writeExternalGatewayJSONError(w, http.StatusUnauthorized, "EXTGW_UNAUTHORIZED", "Missing or malformed operation capability token.")
+		writeExternalGatewayJSONError(w, r, http.StatusUnauthorized, "EXTGW_UNAUTHORIZED", "Missing or malformed operation capability token.")
 		return
 	}
 	lease, valid := p.lookupLease(candidateToken)
 	if !valid {
-		writeExternalGatewayJSONError(w, http.StatusUnauthorized, "EXTGW_UNAUTHORIZED", "Operation capability token is invalid or revoked.")
+		writeExternalGatewayJSONError(w, r, http.StatusUnauthorized, "EXTGW_UNAUTHORIZED", "Operation capability token is invalid or revoked.")
 		return
 	}
 
@@ -702,7 +707,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	if airgap.Enabled() {
 		airgap.RecordBlocked(&networkactivity.Device, lease.activity, "gateway", "prompt", "localhost")
 		writeExternalGatewayJSONError(
-			w,
+			w, r,
 			http.StatusForbidden,
 			airgap.ErrorCodeCloudModelBlocked,
 			"Air-Gapped Mode is active: external cloud model gateways are blocked. Switch to a local model to continue.",
@@ -715,7 +720,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	// Hard-block dangerous Magpie management, native passthrough, usage exfiltration/
 	// injection, and MCP hub endpoints before any other dispatch.
 	if isForbiddenMagpiePath(strippedPath) {
-		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Requested gateway management endpoint is blocked.")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Requested gateway management endpoint is blocked.")
 		return
 	}
 
@@ -726,7 +731,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 			w.Header().Set(privacy.HeaderAirlockAction, string(privacy.ActionBlock))
 			w.Header().Set(privacy.HeaderSessionID, lease.vaultSessionID)
 			writeExternalGatewayJSONError(
-				w,
+				w, r,
 				http.StatusForbidden,
 				ExternalGatewayErrAirlockUnsupportedProtocol,
 				"Privacy Airlock does not yet support the Gemini wire protocol; forwarding blocked fail-closed.",
@@ -734,7 +739,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		writeExternalGatewayJSONError(
-			w,
+			w, r,
 			http.StatusForbidden,
 			ExternalGatewayErrUnsupportedProtocol,
 			"The Gemini wire protocol is not enabled on the local gateway proxy.",
@@ -750,7 +755,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	switch strippedPath {
 	case "/v1/models":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeProxyMethodNotAllowed(w, r)
 			return
 		}
 		// Reject ?kind=all (case-insensitive, e.g. ?KIND=all) or any non-chat kind
@@ -759,7 +764,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		if r.URL.RawQuery != "" {
 			q, parseErr := url.ParseQuery(r.URL.RawQuery)
 			if parseErr != nil {
-				writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Malformed query parameters are not allowed on this proxy.")
+				writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Malformed query parameters are not allowed on this proxy.")
 				return
 			}
 			for key, vals := range q {
@@ -767,7 +772,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 					for _, kindVal := range vals {
 						norm := strings.ToLower(strings.TrimSpace(kindVal))
 						if norm != "" && norm != "chat" {
-							writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Non-chat model kinds are disabled on this proxy.")
+							writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Non-chat model kinds are disabled on this proxy.")
 							return
 						}
 					}
@@ -778,21 +783,21 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		family = extgwProtoOpenAI
 	case "/v1/chat/completions":
 		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeProxyMethodNotAllowed(w, r)
 			return
 		}
 		wireProto = privacy.ProtocolOpenAIChat
 		family = extgwProtoOpenAI
 	case "/v1/responses":
 		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeProxyMethodNotAllowed(w, r)
 			return
 		}
 		wireProto = privacy.ProtocolOpenAIResponses
 		family = extgwProtoOpenAI
 	case "/v1/messages", "/v1/messages/count_tokens":
 		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeProxyMethodNotAllowed(w, r)
 			return
 		}
 		// Exact query whitelist for Claude Code Anthropic beta calls (?beta=true);
@@ -812,14 +817,14 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 			w.Header().Set(privacy.HeaderAirlockAction, string(privacy.ActionBlock))
 			w.Header().Set(privacy.HeaderSessionID, lease.vaultSessionID)
 			writeExternalGatewayJSONError(
-				w,
+				w, r,
 				http.StatusForbidden,
 				ExternalGatewayErrAirlockUnsupportedProtocol,
 				"Unrecognized gateway endpoint blocked fail-closed while Privacy Airlock is active.",
 			)
 			return
 		}
-		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Endpoint is not on the local gateway proxy whitelist.")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Endpoint is not on the local gateway proxy whitelist.")
 		return
 	}
 
@@ -846,6 +851,19 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	cleanReq.URL.RawPath = ""
 	cleanReq.URL.RawQuery = rawQuery
 	cleanReq.RequestURI = ""
+	if airlockActive {
+		if cfg := p.airlock.AirlockConfig(); cfg == nil || cfg.Policy == nil || cfg.Policy.Config().Mode != privacy.PolicyModeOff {
+			if (cleanReq.Method == http.MethodGet || cleanReq.Method == http.MethodHead || cleanReq.Method == http.MethodOptions) &&
+				(cleanReq.ContentLength != 0 || len(cleanReq.TransferEncoding) > 0) && r.Context().Err() == nil {
+				p.emitBlockedAudit(lease.vaultSessionID, strippedPath, "readonly_method_body_not_allowed")
+			}
+			var handled bool
+			cleanReq, handled = privacy.PrepareServerReadOnlyRequest(w, cleanReq)
+			if handled {
+				return
+			}
+		}
+	}
 	revProxy.ServeHTTP(w, cleanReq)
 }
 
@@ -1046,7 +1064,8 @@ func isGeminiGatewayPath(path string) bool {
 	return lower == "/v1beta" || strings.HasPrefix(lower, "/v1beta/")
 }
 
-func writeExternalGatewayJSONError(w http.ResponseWriter, status int, code, message string) {
+func writeExternalGatewayJSONError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	closeProxyConnIfUnread(w, r)
 	body, _ := json.Marshal(map[string]any{
 		"error": map[string]any{
 			"code":    code,

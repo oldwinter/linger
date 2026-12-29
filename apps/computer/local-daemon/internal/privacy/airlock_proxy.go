@@ -883,7 +883,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if boundary.rej != nil {
-		h.core.writeBoundaryRejection(w, boundary)
+		h.core.writeBoundaryRejection(w, r, boundary)
 		return
 	}
 	proto := h.core.resolveWireProtocol(r)
@@ -893,17 +893,17 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		inspected, rej := h.core.rejectUnsupportedProtocol(r)
-		h.core.writeRejection(w, inspected, rej)
+		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 
 	inspected, rej, err := h.core.inspectAndRewriteRequest(r.Context(), r, proto)
 	if err != nil {
-		http.Error(w, "invalid privacy airlock payload", http.StatusBadRequest)
+		writeBadPayloadRejection(w, r)
 		return
 	}
 	if rej != nil {
-		h.core.writeRejection(w, inspected, rej)
+		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 

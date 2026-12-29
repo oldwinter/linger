@@ -3,12 +3,15 @@ package privacy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -652,6 +655,333 @@ func TestAirlockIssue3120R7SyntheticNoopSetReadDeadlineClosesBodyPromptly(t *tes
 			if nw.deadlineCalls.Load() != 0 || tracker.closed.Load() != 1 || tracker.inRead.Load() != 0 || upstreamCalls.Load() != 0 {
 				t.Fatalf("%s synthetic noop deadline: deadlineCalls=%d closed=%d inRead=%d upstreamCalls=%d, want 0/1/0/0",
 					method, nw.deadlineCalls.Load(), tracker.closed.Load(), tracker.inRead.Load(), upstreamCalls.Load())
+			}
+		})
+	}
+}
+
+func TestAirlockIssue3120R9EmptyHTTP1AndHTTP2ReadOnlyNormalized(t *testing.T) {
+	t.Parallel()
+
+	type variant struct {
+		name      string
+		useHTTP2  bool
+		wrapBody  bool
+		wantProto int
+	}
+	variants := []variant{
+		{"http1_unwrapped", false, false, 1},
+		{"http1_wrapped_cl0", false, true, 1},
+		{"http2_unwrapped_end_stream", true, false, 2},
+		{"http2_wrapped_end_stream", true, true, 2},
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			for _, v := range variants {
+				t.Run(v.name, func(t *testing.T) {
+					t.Parallel()
+
+					var upstreamCalls atomic.Int32
+					var gotProtoMajor atomic.Int32
+					var downstreamBodyOK atomic.Bool
+					var origBodyPreserved atomic.Bool
+					var readsStarted atomic.Int32
+					var activeReads atomic.Int32
+					var closedCount atomic.Int32
+
+					airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						upstreamCalls.Add(1)
+						gotProtoMajor.Store(int32(r.ProtoMajor))
+						downstreamBodyOK.Store(r.Body == http.NoBody && r.ContentLength == 0 && r.GetBody == nil)
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						if r.Method != http.MethodHead {
+							_, _ = io.WriteString(w, `{"ok":true}`)
+						}
+					}), AirlockConfig{
+						Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+						Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+						Vault:    NewVault(VaultConfig{}),
+					})
+
+					srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						targetReq := r
+						var tracker *r3ReadDoneTracker
+						if v.wrapBody {
+							tracker = &r3ReadDoneTracker{ReadCloser: r.Body}
+							cp := *r
+							cp.Body = tracker
+							targetReq = &cp
+						}
+						origBody := targetReq.Body
+						airlock.ServeHTTP(w, targetReq)
+						origBodyPreserved.Store(targetReq.Body == origBody)
+						if tracker != nil {
+							readsStarted.Store(tracker.readsStarted.Load())
+							activeReads.Store(tracker.inRead.Load())
+							closedCount.Store(tracker.closed.Load())
+						}
+					}))
+					srv.EnableHTTP2 = true
+					srv.StartTLS()
+					defer srv.Close()
+
+					tr := srv.Client().Transport.(*http.Transport).Clone()
+					if v.useHTTP2 {
+						tr.ForceAttemptHTTP2 = true
+					} else {
+						tr.ForceAttemptHTTP2 = false
+						tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+						if tr.TLSClientConfig != nil {
+							tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+							tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+						}
+					}
+					defer tr.CloseIdleConnections()
+					client := &http.Client{Transport: tr}
+
+					req, err := http.NewRequest(method, srv.URL+"/v1/models", nil)
+					if err != nil {
+						t.Fatalf("new req: %v", err)
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						t.Fatalf("client.Do: %v", err)
+					}
+					_, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+
+					if resp.StatusCode != http.StatusOK {
+						t.Fatalf("%s/%s: status=%d, want 200", method, v.name, resp.StatusCode)
+					}
+					if int(gotProtoMajor.Load()) != v.wantProto {
+						t.Fatalf("%s/%s: ProtoMajor=%d, want %d", method, v.name, gotProtoMajor.Load(), v.wantProto)
+					}
+					if !downstreamBodyOK.Load() || !origBodyPreserved.Load() || upstreamCalls.Load() != 1 {
+						t.Fatalf("%s/%s: downstreamBodyOK=%v origPreserved=%v upstreamCalls=%d, want true/true/1",
+							method, v.name, downstreamBodyOK.Load(), origBodyPreserved.Load(), upstreamCalls.Load())
+					}
+					if readsStarted.Load() != 0 || activeReads.Load() != 0 || closedCount.Load() != 0 {
+						t.Fatalf("%s/%s: reads=%d active=%d closed=%d, want 0/0/0",
+							method, v.name, readsStarted.Load(), activeReads.Load(), closedCount.Load())
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("http2_nonempty_and_streaming_readonly_still_blocked_403", func(t *testing.T) {
+		t.Parallel()
+		var upstreamCalls atomic.Int32
+		var readsStarted atomic.Int32
+		airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}), AirlockConfig{
+			Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:    NewVault(VaultConfig{}),
+		})
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tracker := &r3ReadDoneTracker{ReadCloser: r.Body}
+			cp := *r
+			cp.Body = tracker
+			airlock.ServeHTTP(w, &cp)
+			readsStarted.Add(tracker.readsStarted.Load())
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		defer srv.Close()
+
+		tr := srv.Client().Transport.(*http.Transport).Clone()
+		tr.ForceAttemptHTTP2 = true
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr}
+
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", strings.NewReader("secret"))
+		if err != nil {
+			t.Fatalf("new http2 nonempty GET: %v", err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("http2 nonempty GET: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || resp.ProtoMajor != 2 || upstreamCalls.Load() != 0 || readsStarted.Load() != 0 {
+			t.Fatalf("http2 nonempty GET: status=%d proto=%d upstream=%d reads=%d, want 403/2/0/0",
+				resp.StatusCode, resp.ProtoMajor, upstreamCalls.Load(), readsStarted.Load())
+		}
+	})
+}
+
+func TestAirlockIssue3120R9EarlyRejectionsSetConnectionCloseNoDrainDelay(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		extraHdr   string
+		wantStatus int
+	}{
+		{"stalled_chunked_get_inference_405", http.MethodGet, "/v1/chat/completions", "", http.StatusMethodNotAllowed},
+		{"stalled_chunked_post_bad_ct_415", http.MethodPost, "/v1/chat/completions", "Content-Type: text/plain\r\n", http.StatusUnsupportedMediaType},
+		{"stalled_chunked_post_bad_ce_415", http.MethodPost, "/v1/chat/completions", "Content-Type: application/json\r\nContent-Encoding: gzip\r\n", http.StatusUnsupportedMediaType},
+		{"stalled_chunked_post_unknown_403", http.MethodPost, "/v1/unknown", "Content-Type: application/json\r\n", http.StatusForbidden},
+		{"stalled_chunked_get_models_403", http.MethodGet, "/v1/models", "", http.StatusForbidden},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var upstreamCalls atomic.Int32
+			var readsStarted atomic.Int32
+			var activeReads atomic.Int32
+			airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}), AirlockConfig{
+				Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+				Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+				Vault:    NewVault(VaultConfig{}),
+			})
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tracker := &r3ReadDoneTracker{ReadCloser: r.Body}
+				cp := *r
+				cp.Body = tracker
+				airlock.ServeHTTP(w, &cp)
+				readsStarted.Store(tracker.readsStarted.Load())
+				activeReads.Store(tracker.inRead.Load())
+			}))
+			srv.Config.ReadTimeout = 450 * time.Millisecond
+			srv.Start()
+			defer srv.Close()
+
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			rawReq := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\n%sTransfer-Encoding: chunked\r\n\r\n",
+				tc.method, tc.path, srv.Listener.Addr().String(), tc.extraHdr)
+			start := time.Now()
+			if _, err := io.WriteString(conn, rawReq); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: tc.method})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("ReadResponse after %v: %v", elapsed, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = conn.Close()
+
+			if resp.StatusCode != tc.wantStatus || !resp.Close {
+				t.Fatalf("%s: status=%d resp.Close=%v (Connection=%q), want %d/true",
+					tc.name, resp.StatusCode, resp.Close, resp.Header.Get("Connection"), tc.wantStatus)
+			}
+			if elapsed >= 100*time.Millisecond {
+				t.Fatalf("%s: took %v (want < 100ms with 450ms server ReadTimeout and no peer EOF)", tc.name, elapsed)
+			}
+			if readsStarted.Load() != 0 || activeReads.Load() != 0 || upstreamCalls.Load() != 0 {
+				t.Fatalf("%s: reads=%d active=%d upstream=%d, want 0/0/0",
+					tc.name, readsStarted.Load(), activeReads.Load(), upstreamCalls.Load())
+			}
+		})
+	}
+}
+
+func TestAirlockIssue3120R9ReverseProxyNoopCloseReaderPipePromptFailClosed(t *testing.T) {
+	t.Parallel()
+
+	targetURL, err := url.Parse("http://upstream.example.invalid")
+	if err != nil {
+		t.Fatalf("parse target: %v", err)
+	}
+	newRP := func(upstreamCalls *atomic.Int32) *httputil.ReverseProxy {
+		rt := NewAirlockRoundTripper(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamCalls.Add(1)
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+			}, nil
+		}), AirlockConfig{
+			Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:    NewVault(VaultConfig{}),
+		})
+		return &httputil.ReverseProxy{
+			Transport: rt,
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(targetURL)
+			},
+		}
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			// 1. Stalled io.Pipe with ContentLength=-1 through httputil.ReverseProxy
+			// (wrapped in *httputil.noopCloseReader) must fail closed immediately
+			// without spawning a peek read or waiting 280ms for external pipe EOF.
+			var blockedCalls atomic.Int32
+			rp := newRP(&blockedCalls)
+			pr, pw := io.Pipe()
+			stopPipe := make(chan struct{})
+			pipeDone := make(chan struct{})
+			go func() {
+				defer close(pipeDone)
+				timer := time.NewTimer(280 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-stopPipe:
+				}
+				_ = pw.Close()
+			}()
+			defer func() {
+				close(stopPipe)
+				<-pipeDone
+			}()
+
+			tracker := &r3ReadDoneTracker{ReadCloser: pr}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+			req := httptest.NewRequest(method, "http://proxy.local/v1/models", tracker).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			rp.ServeHTTP(rec, req)
+			elapsed := time.Since(start)
+
+			if rec.Code != http.StatusForbidden || elapsed >= 100*time.Millisecond {
+				t.Fatalf("%s reverseproxy stalled pipe: status=%d elapsed=%v, want 403/<100ms", method, rec.Code, elapsed)
+			}
+			if tracker.readsStarted.Load() != 0 || tracker.inRead.Load() != 0 || blockedCalls.Load() != 0 {
+				t.Fatalf("%s reverseproxy stalled pipe: reads=%d active=%d upstream=%d, want 0/0/0",
+					method, tracker.readsStarted.Load(), tracker.inRead.Load(), blockedCalls.Load())
+			}
+
+			// 2. Normal empty read-only request (ContentLength==0) passes 200 OK.
+			var okCalls atomic.Int32
+			okRP := newRP(&okCalls)
+			okRec := httptest.NewRecorder()
+			okRP.ServeHTTP(okRec, httptest.NewRequest(method, "http://proxy.local/v1/models", nil))
+			if okRec.Code != http.StatusOK || okCalls.Load() != 1 {
+				t.Fatalf("%s reverseproxy empty: status=%d upstream=%d, want 200/1", method, okRec.Code, okCalls.Load())
 			}
 		})
 	}
