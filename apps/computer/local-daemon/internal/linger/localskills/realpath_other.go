@@ -18,3 +18,7 @@ func resolveCanonicalPath(path string) (string, error) {
 func isDirectoryJunction(_ string, _ os.FileInfo) bool {
 	return false
 }
+
+func lstatSkillPath(path string) (os.FileInfo, error) {
+	return os.Lstat(path)
+}
