@@ -1987,8 +1987,8 @@ func (b *OMLXBackend) resolveServedModelID(modelID string) string {
 	return trimmed
 }
 
-// IsModelPinned reports whether the last oMLX snapshot observed modelID (wire
-// or served) with pinned / is_pinned enabled.
+// IsModelPinned reports whether the last oMLX snapshot observed modelID (chat
+// wire ID or exact served ID) with pinned / is_pinned enabled.
 func (b *OMLXBackend) IsModelPinned(modelID string) bool {
 	if b == nil {
 		return false
@@ -1998,12 +1998,10 @@ func (b *OMLXBackend) IsModelPinned(modelID string) bool {
 		return false
 	}
 	b.mu.Lock()
-	pinned := b.pinnedModels[trimmed]
-	if !pinned {
-		if served := b.servedModels[trimmed]; served != "" {
-			pinned = b.pinnedModels[served]
-		}
+	if served := b.servedModels[trimmed]; served != "" {
+		trimmed = served
 	}
+	pinned := b.pinnedModels[trimmed]
 	b.mu.Unlock()
 	return pinned
 }
@@ -5648,9 +5646,7 @@ type omlxAuxPinState struct {
 }
 
 type omlxAuxPinCandidate struct {
-	servedID  string
-	wireID    string
-	sizeBytes uint64
+	servedID string
 }
 
 type omlxRankedAuxPinCandidate struct {
@@ -6031,9 +6027,6 @@ func (b *OMLXBackend) pinAuxiliaryModelsForSnapshot(
 		reqDone()
 		if b.finishAuxPinAttempt(snapGen, snapExited, baseURL, cand.servedID, claimSeq, outcome, b.auxPinNow()) && pinnedByID != nil {
 			pinnedByID[cand.servedID] = true
-			if cand.wireID != "" {
-				pinnedByID[cand.wireID] = true
-			}
 		}
 	}
 }
@@ -7371,9 +7364,6 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		wireID := normalizeOMLXWireModelID(servedID)
 		if entry.Pinned {
 			pinnedByID[servedID] = true
-			if wireID != "" {
-				pinnedByID[wireID] = true
-			}
 		}
 		if entry.ConfigModelType != "" {
 			configTypes[servedID] = entry.ConfigModelType
@@ -7442,9 +7432,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 				size := entry.effectiveMemoryBytes(entry.Loaded)
 				if size > 0 && size <= omlxMaxPinnedAuxModelBytes {
 					pinCandidates = append(pinCandidates, omlxAuxPinCandidate{
-						servedID:  servedID,
-						wireID:    wireID,
-						sizeBytes: size,
+						servedID: servedID,
 					})
 				}
 			}
@@ -7647,13 +7635,6 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 	}
 
-	for i := range pinCandidates {
-		if w := pinCandidates[i].wireID; w != "" {
-			if chatServed, collision := servedByWireID[w]; collision && chatServed != pinCandidates[i].servedID {
-				pinCandidates[i].wireID = ""
-			}
-		}
-	}
 	// Best-effort pin newly discovered lightweight (<= 2 GiB) embedding/reranker
 	// models within a bounded per-snapshot budget and generation-scoped retry
 	// state so LLM prefill never evicts them into cold reloads.

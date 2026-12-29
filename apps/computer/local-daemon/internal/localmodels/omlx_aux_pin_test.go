@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1284,81 +1285,180 @@ func TestOMLXAuxPinSwitchingProtocolsUpgradeClosesImmediatelyWithoutBlocking(t *
 func TestOMLXAuxPinRetryTargetsExactCatalogServedIDDespiteWireAliasCollision(t *testing.T) {
 	t.Parallel()
 
-	const (
-		llmServedID = "team/alpha"
-		embServedID = "team--alpha"
-		catalog     = `{"models":[` +
-			`{"id":"` + llmServedID + `","model_type":"llm","loaded":true,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000},` +
-			`{"id":"` + embServedID + `","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":500000000}` +
-			`]}`
-	)
+	cases := []struct {
+		name         string
+		chatServedID string
+		auxServedID  string
+		chatPinned   bool
+	}{
+		{
+			name:         "aux_served_id_matches_chat_wire_id",
+			chatServedID: "team/alpha",
+			auxServedID:  "team--alpha",
+			chatPinned:   false,
+		},
+		{
+			name:         "chat_served_id_matches_aux_wire_id",
+			chatServedID: "team--alpha",
+			auxServedID:  "team/alpha",
+			chatPinned:   false,
+		},
+		{
+			name:         "distinct_slash_ids_share_normalized_wire_id",
+			chatServedID: "team/a--b",
+			auxServedID:  "team--a/b",
+			chatPinned:   false,
+		},
+		{
+			name:         "non_colliding_control",
+			chatServedID: "team/alpha",
+			auxServedID:  "team/embed",
+			chatPinned:   false,
+		},
+		{
+			name:         "genuinely_pinned_chat_control",
+			chatServedID: "team/alpha",
+			auxServedID:  "team--alpha",
+			chatPinned:   true,
+		},
+	}
 
-	clock := newTestClock(time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC))
-	var (
-		mu           sync.Mutex
-		escapedPaths []string
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut {
-			_, _ = io.Copy(io.Discard, r.Body)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			clock := newTestClock(time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC))
+			wantPutPath := "/admin/api/models/" + url.PathEscape(tc.auxServedID) + "/settings"
+			wantUnloadPath := "/admin/api/models/" + url.PathEscape(tc.chatServedID) + "/unload"
+
+			var (
+				mu           sync.Mutex
+				escapedPaths []string
+				unloadPaths  []string
+				auxPinned    bool
+				chatLoaded   = true
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPut:
+					_, _ = io.Copy(io.Discard, r.Body)
+					mu.Lock()
+					escapedPaths = append(escapedPaths, r.URL.EscapedPath())
+					callNum := len(escapedPaths)
+					if callNum >= 2 {
+						auxPinned = true
+					}
+					mu.Unlock()
+					if callNum == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+					_, _ = io.Copy(io.Discard, r.Body)
+					mu.Lock()
+					unloadPaths = append(unloadPaths, r.URL.EscapedPath())
+					chatLoaded = false
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/health":
+						_, _ = io.WriteString(w, `{"status":"ok"}`)
+					case "/v1/models/status":
+						mu.Lock()
+						curAuxPinned := auxPinned
+						curChatLoaded := chatLoaded
+						mu.Unlock()
+						_, _ = fmt.Fprintf(w,
+							`{"models":[{"id":%q,"model_type":"llm","loaded":%t,"is_pinned":%t,"max_model_len":32768,"actual_size":5800000000},{"id":%q,"model_type":"embedding","loaded":true,"is_pinned":%t,"actual_size":500000000}]}`,
+							tc.chatServedID,
+							curChatLoaded,
+							tc.chatPinned,
+							tc.auxServedID,
+							curAuxPinned,
+						)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			backend, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				APIKey:           "sk-aux-pin-alias",
+				TotalMemoryBytes: 24 << 30,
+				Now:              clock.Now,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			lib := New(Options{
+				Backends:       []LocalModelBackend{backend},
+				StateDirectory: t.TempDir(),
+			})
+			t.Cleanup(func() {
+				lib.Close()
+				_ = backend.Close(context.Background())
+			})
+
+			ctx := context.Background()
+			var chatWireID string
+			for step := 1; step <= 3; step++ {
+				snap := lib.Refresh(ctx)
+				if len(snap.Models) != 1 || snap.Models[0].State != "loaded" {
+					t.Fatalf("Refresh %d snapshot = %+v, want 1 loaded chat model", step, snap)
+				}
+				chatWireID = snap.Models[0].ID
+				if gotServed := backend.resolveServedModelID(chatWireID); gotServed != tc.chatServedID {
+					t.Fatalf("Refresh %d resolveServedModelID(%q) = %q, want %q", step, chatWireID, gotServed, tc.chatServedID)
+				}
+				if got := backend.IsModelPinned(tc.chatServedID); got != tc.chatPinned {
+					t.Fatalf("Refresh %d IsModelPinned(chatServed=%q) = %v, want %v", step, tc.chatServedID, got, tc.chatPinned)
+				}
+				if got := backend.IsModelPinned(chatWireID); got != tc.chatPinned {
+					t.Fatalf("Refresh %d IsModelPinned(chatWire=%q) = %v, want %v", step, chatWireID, got, tc.chatPinned)
+				}
+				if tc.auxServedID != chatWireID {
+					wantAuxPinned := step >= 2
+					if got := backend.IsModelPinned(tc.auxServedID); got != wantAuxPinned {
+						t.Fatalf("Refresh %d IsModelPinned(auxServed=%q) = %v, want %v", step, tc.auxServedID, got, wantAuxPinned)
+					}
+				}
+				wantCanUnload := !tc.chatPinned
+				if got := lib.CanUnloadIdle(chatWireID); got != wantCanUnload {
+					t.Fatalf("Refresh %d CanUnloadIdle(%q) = %v, want %v", step, chatWireID, got, wantCanUnload)
+				}
+				clock.Advance(3 * time.Second)
+			}
+
 			mu.Lock()
-			escapedPaths = append(escapedPaths, r.URL.EscapedPath())
-			callNum := len(escapedPaths)
+			gotPaths := append([]string(nil), escapedPaths...)
 			mu.Unlock()
-			if callNum == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
+			if len(gotPaths) != 2 || gotPaths[0] != wantPutPath || gotPaths[1] != wantPutPath {
+				t.Fatalf("PUT escaped paths = %v, want [%s %s]", gotPaths, wantPutPath, wantPutPath)
+			}
+
+			report := lib.UnloadIdleModels(ctx, chatWireID)
+			if tc.chatPinned {
+				if report.Confirmed != 0 || report.Failed != 1 || len(report.Failures) != 1 || report.Failures[0].Code != "model_pinned" {
+					t.Fatalf("UnloadIdleModels on pinned chat = %+v, want model_pinned failure", report)
+				}
 				return
 			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/health":
-			_, _ = io.WriteString(w, `{"status":"ok"}`)
-		case "/v1/models/status":
-			_, _ = io.WriteString(w, catalog)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	backend, err := NewOMLXBackend(OMLXConfig{
-		BaseURL:          srv.URL,
-		APIKey:           "sk-aux-pin-alias",
-		TotalMemoryBytes: 24 << 30,
-		Now:              clock.Now,
-	})
-	if err != nil {
-		t.Fatalf("NewOMLXBackend: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = backend.Close(context.Background())
-	})
-
-	if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
-		t.Fatalf("Snapshot 1: %v", err)
-	}
-	clock.Advance(2100 * time.Millisecond)
-	if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
-		t.Fatalf("Snapshot 2: %v", err)
-	}
-
-	const wantPath = "/admin/api/models/team--alpha/settings"
-	mu.Lock()
-	gotPaths := append([]string(nil), escapedPaths...)
-	mu.Unlock()
-	if len(gotPaths) != 2 || gotPaths[0] != wantPath || gotPaths[1] != wantPath {
-		t.Fatalf("PUT escaped paths = %v, want [%s %s]", gotPaths, wantPath, wantPath)
-	}
-	if backend.IsModelPinned(llmServedID) {
-		t.Fatalf("expected large LLM %q to remain unpinned", llmServedID)
-	}
-
-	// Verify wire-ID alias resolution still works for callers supplying wire IDs directly.
-	if gotServed := backend.resolveServedModelID(embServedID); gotServed != llmServedID {
-		t.Fatalf("resolveServedModelID(%q) = %q, want %q", embServedID, gotServed, llmServedID)
+			if report.Confirmed != 1 || report.Failed != 0 {
+				t.Fatalf("UnloadIdleModels on unpinned chat = %+v, want Confirmed=1 Failed=0", report)
+			}
+			mu.Lock()
+			gotUnloads := append([]string(nil), unloadPaths...)
+			mu.Unlock()
+			if len(gotUnloads) != 1 || gotUnloads[0] != wantUnloadPath {
+				t.Fatalf("unload escaped paths = %v, want [%s]", gotUnloads, wantUnloadPath)
+			}
+		})
 	}
 }
 
@@ -1557,10 +1657,15 @@ func TestOMLXAuxPinLockContentionClampsRemainingBudgetAndReleasesExpiredClaim(t 
 			},
 		})
 
-		var tick int
+		var (
+			tick               int
+			sawRegisteredClaim bool
+		)
 		startLock := make(chan struct{})
 		locked := make(chan struct{})
+		doneLock := make(chan struct{})
 		go func() {
+			defer close(doneLock)
 			<-startLock
 			backend.mu.Lock()
 			close(locked)
@@ -1569,9 +1674,21 @@ func TestOMLXAuxPinLockContentionClampsRemainingBudgetAndReleasesExpiredClaim(t 
 		}()
 		backend.now = func() time.Time {
 			tick++
-			if tick == 2 {
+			switch tick {
+			case 2:
+				preWait := clock.Now()
 				close(startLock)
 				<-locked
+				return preWait
+			case 3:
+				backend.mu.Lock()
+				st := backend.auxPinStates["slow-A"]
+				sawRegisteredClaim = st != nil &&
+					st.inFlight &&
+					st.lastAttemptSeq == 1 &&
+					backend.auxPinSeq == 1 &&
+					len(backend.inflightCancels) == 1
+				backend.mu.Unlock()
 			}
 			return clock.Now()
 		}
@@ -1584,6 +1701,10 @@ func TestOMLXAuxPinLockContentionClampsRemainingBudgetAndReleasesExpiredClaim(t 
 			[]omlxAuxPinCandidate{{servedID: "slow-A"}, {servedID: "fast-B"}},
 			map[string]bool{},
 		)
+		<-doneLock
+		if tick != 3 || !sawRegisteredClaim {
+			t.Fatalf("expected post-lock sample after claim registration (tick=%d sawRegisteredClaim=%v)", tick, sawRegisteredClaim)
+		}
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("expected 0 PUT dispatches when lock wait exhausted budget, got %d", got)
 		}
@@ -1594,6 +1715,108 @@ func TestOMLXAuxPinLockContentionClampsRemainingBudgetAndReleasesExpiredClaim(t 
 		backend.mu.Unlock()
 		if stateLen != 0 || seq != 0 || inflightLen != 0 {
 			t.Fatalf("expired claim left state behind: len(auxPinStates)=%d auxPinSeq=%d len(inflightCancels)=%d", stateLen, seq, inflightLen)
+		}
+	})
+
+	t.Run("expired_lock_wait_restores_prior_retryable_state", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newTestClock(time.Date(2026, 12, 29, 13, 45, 0, 0, time.UTC))
+		var calls atomic.Int32
+		backend := newAuxPinTestBackend(t, clock, &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				return jsonOMLXTestResponse(req, http.StatusOK, catalog), nil
+			},
+			putSettingsFn: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					return jsonOMLXTestResponse(req, http.StatusServiceUnavailable, ""), nil
+				}
+				return jsonOMLXTestResponse(req, http.StatusNoContent, ""), nil
+			},
+		})
+
+		backend.pinAuxiliaryModelsForSnapshot(
+			context.Background(),
+			0,
+			nil,
+			backend.baseURL,
+			[]omlxAuxPinCandidate{{servedID: "slow-A"}},
+			map[string]bool{},
+		)
+		backend.mu.Lock()
+		if backend.auxPinStates["slow-A"] == nil {
+			backend.mu.Unlock()
+			t.Fatal("expected initial retryable state for slow-A")
+		}
+		prevState := *backend.auxPinStates["slow-A"]
+		prevSeq := backend.auxPinSeq
+		backend.mu.Unlock()
+
+		clock.Advance(3 * time.Second)
+
+		var (
+			tick               int
+			sawRegisteredClaim bool
+		)
+		startLock := make(chan struct{})
+		locked := make(chan struct{})
+		doneLock := make(chan struct{})
+		go func() {
+			defer close(doneLock)
+			<-startLock
+			backend.mu.Lock()
+			close(locked)
+			clock.Advance(1050 * time.Millisecond)
+			backend.mu.Unlock()
+		}()
+		backend.now = func() time.Time {
+			tick++
+			switch tick {
+			case 2:
+				preWait := clock.Now()
+				close(startLock)
+				<-locked
+				return preWait
+			case 3:
+				backend.mu.Lock()
+				st := backend.auxPinStates["slow-A"]
+				sawRegisteredClaim = st != nil &&
+					st.inFlight &&
+					st.lastAttemptSeq == prevSeq+1 &&
+					backend.auxPinSeq == prevSeq+1 &&
+					len(backend.inflightCancels) == 1
+				backend.mu.Unlock()
+			}
+			return clock.Now()
+		}
+
+		backend.pinAuxiliaryModelsForSnapshot(
+			context.Background(),
+			0,
+			nil,
+			backend.baseURL,
+			[]omlxAuxPinCandidate{{servedID: "slow-A"}},
+			map[string]bool{},
+		)
+		<-doneLock
+		if tick != 3 || !sawRegisteredClaim {
+			t.Fatalf("expected post-lock sample after retryable claim registration (tick=%d sawRegisteredClaim=%v)", tick, sawRegisteredClaim)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected 0 new PUT dispatches when retry lock wait exhausted budget, total=%d", got)
+		}
+		backend.mu.Lock()
+		st := backend.auxPinStates["slow-A"]
+		var gotState omlxAuxPinState
+		if st != nil {
+			gotState = *st
+		}
+		seq := backend.auxPinSeq
+		inflightLen := len(backend.inflightCancels)
+		backend.mu.Unlock()
+		if st == nil || gotState != prevState || seq != prevSeq || inflightLen != 0 {
+			t.Fatalf("expired retry claim altered state: got=%+v want=%+v seq=%d/%d inflightCancels=%d",
+				gotState, prevState, seq, prevSeq, inflightLen)
 		}
 	})
 }
