@@ -1,0 +1,240 @@
+package privacy
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type r3ZeroReadThenTailBody struct {
+	emptyReads int
+	payload    byte
+	hasPayload bool
+	reads      int
+	closed     atomic.Int32
+}
+
+func (b *r3ZeroReadThenTailBody) Read(p []byte) (int, error) {
+	if b.reads < b.emptyReads {
+		b.reads++
+		return 0, nil
+	}
+	if b.hasPayload {
+		b.hasPayload = false
+		if len(p) == 0 {
+			return 0, nil
+		}
+		p[0] = b.payload
+		return 1, nil
+	}
+	return 0, io.EOF
+}
+
+func (b *r3ZeroReadThenTailBody) Close() error {
+	b.closed.Add(1)
+	return nil
+}
+
+type r3ReadDoneTracker struct {
+	io.ReadCloser
+	inRead   atomic.Int32
+	readDone chan struct{}
+}
+
+func (b *r3ReadDoneTracker) Read(p []byte) (int, error) {
+	b.inRead.Add(1)
+	defer func() {
+		b.inRead.Add(-1)
+		select {
+		case b.readDone <- struct{}{}:
+		default:
+		}
+	}()
+	return b.ReadCloser.Read(p)
+}
+
+func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			var upstreamCalls atomic.Int32
+			var handlerDurNs atomic.Int64
+			readDone := make(chan struct{}, 1)
+			var activeReads atomic.Int32
+			airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}), AirlockConfig{
+				Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+				Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+				Vault:    NewVault(VaultConfig{}),
+			})
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(r.Context(), 30*time.Millisecond)
+				defer cancel()
+				tracker := &r3ReadDoneTracker{ReadCloser: r.Body, readDone: readDone}
+				wrappedReq := r.WithContext(ctx)
+				wrappedReq.Body = tracker
+				airlock.ServeHTTP(w, wrappedReq)
+				activeReads.Store(tracker.inRead.Load())
+				handlerDurNs.Store(time.Since(start).Nanoseconds())
+			}))
+			defer srv.Close()
+
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatalf("dial server: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			rawReq := fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
+				method, srv.Listener.Addr().String())
+			start := time.Now()
+			if _, err := io.WriteString(conn, rawReq); err != nil {
+				t.Fatalf("write headers: %v", err)
+			}
+
+			// Delay the chunked EOF well past the 30ms server deadline so any
+			// synchronous server r.Body.Close() drain would stall for ~320ms.
+			stopEOF := make(chan struct{})
+			eofDone := make(chan struct{})
+			go func() {
+				defer close(eofDone)
+				timer := time.NewTimer(350 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					_, _ = io.WriteString(conn, "0\r\n\r\n")
+				case <-stopEOF:
+				}
+			}()
+			defer func() {
+				close(stopEOF)
+				<-eofDone
+			}()
+
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			resp, readErr := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
+			elapsed := time.Since(start)
+			if readErr != nil {
+				t.Fatalf("HTTP/1.1 %s ReadResponse error after %v: %v", method, elapsed, readErr)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != http.StatusRequestTimeout {
+				t.Fatalf("HTTP/1.1 %s status=%d, want 408", method, resp.StatusCode)
+			}
+			if !resp.Close {
+				t.Fatalf("HTTP/1.1 %s resp.Close=false (Connection=%q), want true", method, resp.Header.Get("Connection"))
+			}
+			if elapsed >= 150*time.Millisecond {
+				t.Fatalf("HTTP/1.1 %s 408 took %v (want < 150ms, well before 350ms EOF)", method, elapsed)
+			}
+			if hDur := time.Duration(handlerDurNs.Load()); hDur >= 150*time.Millisecond {
+				t.Fatalf("HTTP/1.1 %s ServeHTTP took %v (want < 150ms)", method, hDur)
+			}
+			select {
+			case <-readDone:
+			case <-time.After(100 * time.Millisecond):
+				t.Fatalf("HTTP/1.1 %s peek goroutine did not exit promptly after timeout", method)
+			}
+			if activeReads.Load() != 0 {
+				t.Fatalf("HTTP/1.1 %s activeReads=%d after ServeHTTP, want 0 (no goroutine leak)", method, activeReads.Load())
+			}
+			if upstreamCalls.Load() != 0 {
+				t.Fatalf("HTTP/1.1 %s upstreamCalls=%d, want 0", method, upstreamCalls.Load())
+			}
+			t.Logf("HTTP/1.1 %s 408 arrived in %v (handler=%v, resp.Close=%v)", method, elapsed, time.Duration(handlerDurNs.Load()), resp.Close)
+		})
+	}
+}
+
+func TestAirlockIssue3120R3ConsecutiveEmptyReadsCapMatchesStdlib(t *testing.T) {
+	t.Parallel()
+
+	newCfg := func() AirlockConfig {
+		return AirlockConfig{
+			Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:    NewVault(VaultConfig{}),
+		}
+	}
+
+	cases := []struct {
+		name       string
+		emptyReads int
+		hasPayload bool
+		wantStatus int
+		wantCalls  int32
+	}{
+		{"8_empty_reads_then_eof_200", 8, false, http.StatusOK, 1},
+		{"100_empty_reads_then_eof_200", 100, false, http.StatusOK, 1},
+		{"101_empty_reads_broken_reader_403", 101, false, http.StatusForbidden, 0},
+		{"50_empty_reads_then_byte_403", 50, true, http.StatusForbidden, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+				var hCalls atomic.Int32
+				h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}), newCfg())
+				hBody := &r3ZeroReadThenTailBody{emptyReads: tc.emptyReads, payload: 'x', hasPayload: tc.hasPayload}
+				hReq := httptest.NewRequest(method, "/v1/models", hBody)
+				hReq.ContentLength = -1
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, hReq)
+				if rec.Code != tc.wantStatus || hCalls.Load() != tc.wantCalls || hReq.Body != hBody {
+					t.Fatalf("handler %s: code=%d calls=%d origBody=%v, want %d/%d/true",
+						method, rec.Code, hCalls.Load(), hReq.Body == hBody, tc.wantStatus, tc.wantCalls)
+				}
+
+				var rtCalls atomic.Int32
+				rt := NewAirlockRoundTripper(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					rtCalls.Add(1)
+					if r.Body != nil {
+						_ = r.Body.Close()
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+					}, nil
+				}), newCfg())
+				rtBody := &r3ZeroReadThenTailBody{emptyReads: tc.emptyReads, payload: 'x', hasPayload: tc.hasPayload}
+				rtReq, err := http.NewRequestWithContext(context.Background(), method, "https://api.example.com/v1/models", rtBody)
+				if err != nil {
+					t.Fatalf("new RT req: %v", err)
+				}
+				rtReq.ContentLength = -1
+				resp, rtErr := rt.RoundTrip(rtReq)
+				if rtErr != nil {
+					t.Fatalf("RT %s error: %v", method, rtErr)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != tc.wantStatus || rtCalls.Load() != tc.wantCalls || rtReq.Body != rtBody || rtBody.closed.Load() != 1 {
+					t.Fatalf("RT %s: status=%d calls=%d origBody=%v closed=%d, want %d/%d/true/1",
+						method, resp.StatusCode, rtCalls.Load(), rtReq.Body == rtBody, rtBody.closed.Load(), tc.wantStatus, tc.wantCalls)
+				}
+			}
+		})
+	}
+}

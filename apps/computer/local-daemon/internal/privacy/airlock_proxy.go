@@ -879,10 +879,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	boundary := h.core.guardHTTPBoundary(r)
 	if boundary.ctxErr != nil {
-		if r.Body != nil {
-			_ = r.Body.Close()
-		}
-		http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
+		handleReadOnlyBodyTimeout(w, boundary.peekDone)
 		return
 	}
 	if boundary.rej != nil {

@@ -10,7 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
+
+const maxReadOnlyBodyConsecutiveEmptyReads = 100
 
 // httpBoundaryResult captures the outcome of transport-level Airlock checks.
 type httpBoundaryResult struct {
@@ -18,6 +21,7 @@ type httpBoundaryResult struct {
 	rej          *airlockRejection
 	bodyConsumed bool
 	ctxErr       error
+	peekDone     <-chan struct{}
 }
 
 type onceReadCloser struct {
@@ -121,25 +125,31 @@ type readOnlyBodyPeekResult struct {
 // checkReadOnlyBody checks whether a GET, HEAD, or OPTIONS request carries any
 // non-empty request body bytes without mutating r.Body and while honoring
 // r.Context() cancellation/deadlines on unknown-length streaming bodies.
-func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, ctxErr error) {
+func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, peekDone <-chan struct{}, ctxErr error) {
 	if r == nil || !isSafeReadOnlyMethod(r.Method) {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	if r.ContentLength > 0 {
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	ctx := r.Context()
 	if err := ctx.Err(); err != nil {
-		return false, false, err
+		return false, false, nil, err
 	}
 	body := r.Body
 	resCh := make(chan readOnlyBodyPeekResult, 1)
+	doneCh := make(chan struct{})
 	go func() {
+		defer close(doneCh)
 		var peek [1]byte
-		for range 8 {
+		for range maxReadOnlyBodyConsecutiveEmptyReads + 1 {
+			if ctx.Err() != nil {
+				resCh <- readOnlyBodyPeekResult{n: 0, err: ctx.Err()}
+				return
+			}
 			n, err := body.Read(peek[:])
 			if n > 0 || err != nil {
 				resCh <- readOnlyBodyPeekResult{n: n, err: err}
@@ -151,18 +161,35 @@ func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, ctxErr 
 	select {
 	case res := <-resCh:
 		if res.n > 0 {
-			return true, false, nil
+			return true, false, doneCh, nil
 		}
 		if errors.Is(res.err, io.EOF) {
-			return false, true, nil
+			return false, true, doneCh, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return false, false, err
+			return false, false, doneCh, err
 		}
-		return true, false, nil
+		return true, false, doneCh, nil
 	case <-ctx.Done():
-		return false, false, ctx.Err()
+		return false, false, doneCh, ctx.Err()
 	}
+}
+
+// handleReadOnlyBodyTimeout aborts a stalled HTTP/1.1 read-only body peek and
+// returns HTTP 408 with Connection: close without synchronously triggering
+// net/http's body.Close() drain loop.
+func handleReadOnlyBodyTimeout(w http.ResponseWriter, peekDone <-chan struct{}) {
+	w.Header().Set("Connection", "close")
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Unix(1, 0)); err == nil && peekDone != nil {
+		timer := time.NewTimer(10 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-peekDone:
+		case <-timer.C:
+		}
+	}
+	http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
 }
 
 // guardHTTPBoundary enforces transport-level Privacy Airlock invariants across
@@ -185,9 +212,9 @@ func (c *airlockCore) guardHTTPBoundary(r *http.Request) httpBoundaryResult {
 		)
 		return httpBoundaryResult{inspected: inspected, rej: rej}
 	}
-	hasBody, bodyConsumed, ctxErr := checkReadOnlyBody(r)
+	hasBody, bodyConsumed, peekDone, ctxErr := checkReadOnlyBody(r)
 	if ctxErr != nil {
-		return httpBoundaryResult{ctxErr: ctxErr}
+		return httpBoundaryResult{ctxErr: ctxErr, peekDone: peekDone}
 	}
 	if hasBody {
 		inspected, rej := c.buildGuardRejection(
