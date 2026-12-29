@@ -5,11 +5,12 @@ CONSTANTS MaxCalls, MaxRenews
 
 Actions == {"write", "status"}
 (* Model scopes to one write-action slot (e.g. "reply"); TeamHub allocates independent
-   durable slots per action ("reply", "progress", "decision") in agentauth/run_communication.go:91-106. *)
+   durable slots per action ("reply", "progress", "decision") in agentauth/run_communication.go:93-106 (returns at L94, L103, L105). *)
 WriteDigests == {"d1", "d2"}
 SlotDigests == {"none", "d1", "d2"}
 ReviewModes == {"reviewed", "standard"}
 GrantStates == {"valid", "expired", "revoked"}
+SnapGrants == {"none", "valid", "expired"}
 CallPhases == {
   "idle", "admitted", "review_entering", "review_dispatching", "reviewing", "post_review",
   "client_entering", "client_dispatching",
@@ -22,7 +23,7 @@ Results == {
 }
 
 VARIABLES
-  reviewMode, gateLive, streamCancelled, grantState, renewCount,
+  reviewMode, gateLive, streamCancelled, grantState, snapGrant, renewCount,
   slotDigest, inflightWriteDigest,
   runToolDenied, runWriteUncertain, unrelatedDeclineSeen,
   callCount, callPhase, callAction, callDigest,
@@ -31,7 +32,7 @@ VARIABLES
   lastResult, lastResultAction, lastWriteDigest
 
 vars == <<
-  reviewMode, gateLive, streamCancelled, grantState, renewCount,
+  reviewMode, gateLive, streamCancelled, grantState, snapGrant, renewCount,
   slotDigest, inflightWriteDigest,
   runToolDenied, runWriteUncertain, unrelatedDeclineSeen,
   callCount, callPhase, callAction, callDigest,
@@ -49,39 +50,42 @@ callVars == <<callCount, callPhase, callAction, callDigest, httpWritePosts, http
 
 Active == callCount < MaxCalls \/ callPhase /= "idle"
 
-(* Derived per-call context created under op.mu in beginRunToolCall (codex_communication.go:145-168)
-   is cancelled immediately on StreamCancel (parent op.streamCtx), GateClose (admit L169-170 /
-   turnFinished L306-308), or CliDeclineLatch (latchRunToolDenied L135-140, codex_events.go:384). *)
+(* Derived per-call context created under op.mu in beginRunToolCall (codex_communication.go)
+   is cancelled strictly before publishing gateClosed/terminalSeen/runToolClosed/runToolDenied
+   under op.mu, and re-verified under op.mu at transport handoff (canDispatchRunTool in
+   preHandoffRoundTripper.RoundTrip). *)
 CallCtxCancelled == streamCancelled \/ ~gateLive \/ runToolDenied
 
 (*
  * Grounded line-for-line in:
- * - apps/computer/local-daemon/internal/runcommunication/client.go (L56-152)
- * - apps/computer/local-daemon/internal/provider/native/codex_communication.go (L14-272)
- * - apps/computer/local-daemon/internal/provider/native/codex_events.go (L146-174, L300-343, L376-385)
- * - apps/computer/local-daemon/internal/provider/native/codex_operation.go (L86-88, L128-129, L188-191, L248)
- * - apps/computer/local-daemon/internal/provider/native/codex_runtime.go (L103, L322)
- * - apps/computer/local-daemon/internal/permission/reviewer.go (L136-375)
- * - apps/teamhub/internal/runcommunication/service.go (L80-165)
- * - apps/teamhub/internal/agentauth/run_communication.go (L91-104: per-action slot keys)
+ * - apps/computer/local-daemon/internal/runcommunication/client.go
+ * - apps/computer/local-daemon/internal/provider/native/codex_communication.go
+ * - apps/computer/local-daemon/internal/provider/native/codex_events.go
+ * - apps/computer/local-daemon/internal/provider/native/codex_operation.go
+ * - apps/computer/local-daemon/internal/provider/native/codex_runtime.go
+ * - apps/computer/local-daemon/internal/permission/reviewer.go
+ * - apps/teamhub/internal/runcommunication/service.go
+ * - apps/teamhub/internal/agentauth/run_communication.go (per-action slot keys)
  *
  * Explicit unlock-to-call phases modeled without flattening:
- * - review_entering: between codex_communication.go:224-235 and reviewer.go:315 (W1a window)
+ * - review_entering: between executeRunTool entry check and reviewer.go:315 (W1a window)
  * - review_dispatching: between reviewer.go:315 (ctx.Err check) and reviewer.go:328
  *                       (Requester.Request, across reviewID/ObserveReview L318-326) (W1b window)
- * - client_entering: between codex_communication.go:249 (beginRunToolCall unlocks op.mu L161
- *                    after registering derived callCtx) and client.go:112-115 (c.mu grant/ctx check;
- *                    W2/W3 closed because GateClose and CliDeclineLatch cancel callCtx under op.mu)
- * - client_dispatching: between client.go:114-115 (c.mu unlocked after grant snapshot)
- *                       and client.go:132 (c.http.Do; W2/W3 closed by callCtx, W4 token window remains)
- * - receipt_dispatching: between automatic receipt's client.go:114-115 (c.mu unlocked)
- *                        and client.go:132 (c.http.Do; W2/W3 closed by callCtx, W4 receipt window remains)
+ * - client_entering: between beginRunToolCall unlocking op.mu and Client.once locking c.mu
+ * - client_dispatching: between Client.once unlocking c.mu (with stack snapGrant distinct from
+ *                       live grantState) and preHandoffRoundTripper.RoundTrip (which checks
+ *                       req.Context().Err() and op.canDispatchRunTool under op.mu before
+ *                       invoking base.RoundTrip; pre-handoff cancel returns Denied without
+ *                       latching runWriteUncertain, while RenewFail/GrantExpire after c.mu
+ *                       unlock leave snapGrant distinct from live grantState as W4)
+ * - receipt_dispatching: between automatic receipt Client.once unlocking c.mu (with fresh
+ *                        snapGrant) and preHandoffRoundTripper.RoundTrip (W4 receipt window)
  *)
 
 Init ==
   /\ reviewMode \in ReviewModes
   /\ gateLive = TRUE /\ streamCancelled = FALSE
-  /\ grantState = "valid" /\ renewCount = 0
+  /\ grantState = "valid" /\ snapGrant = "none" /\ renewCount = 0
   /\ slotDigest = "none" /\ inflightWriteDigest = "none"
   /\ runToolDenied = FALSE /\ runWriteUncertain = FALSE /\ unrelatedDeclineSeen = FALSE
   /\ callCount = 0 /\ callPhase = "idle" /\ callAction = "none" /\ callDigest = "none"
@@ -89,89 +93,89 @@ Init ==
   /\ writesAtCallStart = 0 /\ receiptsAtCallStart = 0
   /\ lastResult = "none" /\ lastResultAction = "none" /\ lastWriteDigest = "none"
 
-(* codex_events.go:165-172,300-308: turn/completed closes turn gate, clears steerable,
-   and cancels active derived callCtx entries under op.mu *)
+(* turn/completed, turnFinished, non-retry terminal failure, timeout, disconnect, or finish:
+   cancels active derived callCtx entries strictly before closing run-tool admission under op.mu *)
 GateClose ==
   /\ Active /\ gateLive
   /\ gateLive' = FALSE
-  /\ UNCHANGED <<reviewMode, streamCancelled, grantState, renewCount,
+  /\ UNCHANGED <<reviewMode, streamCancelled, grantState, snapGrant, renewCount,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* codex_operation.go:189,248 & codex_runtime.go:103: cancelStream cancels op.streamCtx *)
+(* cancelStream cancels op.streamCtx and child derived callCtx entries *)
 StreamCancel ==
   /\ Active /\ ~streamCancelled
   /\ streamCancelled' = TRUE /\ gateLive' = FALSE
-  /\ UNCHANGED <<reviewMode, grantState, renewCount,
+  /\ UNCHANGED <<reviewMode, grantState, snapGrant, renewCount,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* codex_events.go:382-385 & codex_communication.go:135-140: declined TeamHub CLI message write
-   latches op.runToolDenied and cancels active derived callCtx entries under op.mu *)
+(* declined TeamHub CLI message write: cancels active derived callCtx strictly before storing runToolDenied under op.mu *)
 CliDeclineLatch ==
   /\ Active /\ ~runToolDenied
   /\ runToolDenied' = TRUE
-  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, callVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runWriteUncertain, unrelatedDeclineSeen, callVars>>
 
-(* codex_events.go:382-385 & codex_communication_test.go:180-190: unrelated CLI decline never latches *)
+(* unrelated CLI decline never latches runToolDenied *)
 UnrelatedCliDecline ==
   /\ Active /\ ~unrelatedDeclineSeen /\ ~runToolDenied
   /\ unrelatedDeclineSeen' = TRUE
-  /\ UNCHANGED <<envVars, runToolDenied, runWriteUncertain, callVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runToolDenied, runWriteUncertain, callVars>>
 
-(* client.go:115: wall clock passes c.expires *)
+(* wall clock passes expires on live grant (and any active stack snapshot of that token) *)
 GrantExpire ==
   /\ Active /\ grantState = "valid"
   /\ grantState' = "expired"
+  /\ snapGrant' = IF snapGrant = "valid" THEN "expired" ELSE snapGrant
   /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* client.go:74-82: Client.Renew(invalid) clears bearer and grant under c.mu *)
+(* Client.Renew(invalid) clears live c.bearer/c.grant under c.mu without mutating stack snapGrant *)
 RenewFail ==
   /\ Active /\ grantState \in {"valid", "expired"}
   /\ grantState' = "revoked"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount,
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, snapGrant, renewCount,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* client.go:74-85 & cli_run_context.go:244-267: Client.Renew(valid) installs fresh bearer/grant *)
+(* Client.Renew(valid) installs fresh live c.bearer/c.grant under c.mu without mutating stack snapGrant *)
 RenewSuccess ==
   /\ Active /\ grantState \in {"expired", "revoked"} /\ renewCount < MaxRenews
   /\ grantState' = "valid" /\ renewCount' = renewCount + 1
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled,
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, snapGrant,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* client.go:95-96 & teamhub/service.go:140-165: competing writer wins slot with digest d *)
+(* competing writer wins slot with digest d *)
 CompetingSlotCommitWithDigest(d) ==
   /\ Active /\ slotDigest = "none" /\ d \in WriteDigests
   /\ slotDigest' = d
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, snapGrant, renewCount,
                  inflightWriteDigest, latchVars, callVars>>
 
 CompetingSlotCommit ==
   /\ Active /\ slotDigest = "none"
   /\ \E d \in WriteDigests : CompetingSlotCommitWithDigest(d)
 
-(* client_test.go:131-172: previously dispatched uncertain write commits late on TeamHub *)
+(* previously dispatched uncertain write commits late on TeamHub *)
 LateWriteCommit ==
   /\ Active /\ inflightWriteDigest /= "none" /\ slotDigest = "none"
   /\ slotDigest' = inflightWriteDigest
   /\ inflightWriteDigest' = "none"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, snapGrant, renewCount,
                  latchVars, callVars>>
 
-(* codex_communication.go:185-187: !op.liveRunCall(call) returns Denied early without latching *)
+(* !op.liveRunCall(call) returns Denied early without latching *)
 CallRejectedGateClosedWithAction(act) ==
   /\ callPhase = "idle" /\ callCount < MaxCalls /\ act \in Actions
   /\ (~gateLive \/ streamCancelled)
   /\ callCount' = callCount + 1
   /\ writesAtCallStart' = httpWritePosts /\ receiptsAtCallStart' = httpReceiptPosts
   /\ lastResult' = "gate_rejected" /\ lastResultAction' = act /\ lastWriteDigest' = "none"
-  /\ UNCHANGED <<envVars, latchVars, callPhase, callAction, callDigest,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callPhase, callAction, callDigest,
                  httpWritePosts, httpReceiptPosts, reviewCount>>
 
 CallRejectedGateClosed ==
   /\ callPhase = "idle"
   /\ \E act \in Actions : CallRejectedGateClosedWithAction(act)
 
-(* codex_communication.go:183-195: op.runToolMu.Lock() + liveRunCall(call) passes + emit(EventToolCall).
+(* op.runToolMu.Lock() + liveRunCall(call) passes + emit(EventToolCall).
    d = "none" for status calls or invalid write payloads before digest computation; d \in {"d1","d2"} for valid writes. *)
 CallAdmitWithParams(act, d) ==
   /\ callPhase = "idle" /\ callCount < MaxCalls /\ act \in Actions
@@ -182,14 +186,14 @@ CallAdmitWithParams(act, d) ==
   /\ callPhase' = "admitted" /\ callAction' = act /\ callDigest' = d
   /\ writesAtCallStart' = httpWritePosts /\ receiptsAtCallStart' = httpReceiptPosts
   /\ lastResult' = "none" /\ lastResultAction' = "none" /\ lastWriteDigest' = "none"
-  /\ UNCHANGED <<envVars, latchVars, httpWritePosts, httpReceiptPosts, reviewCount>>
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, httpWritePosts, httpReceiptPosts, reviewCount>>
 
 CallAdmit ==
   /\ callPhase = "idle"
   /\ \/ \E d \in SlotDigests : CallAdmitWithParams("write", d)
      \/ CallAdmitWithParams("status", "none")
 
-(* codex_communication.go:224,206: op.runToolDenied.Load() rejects immediately with 0 review and 0 HTTP *)
+(* op.runToolDenied.Load() rejects immediately with 0 review and 0 HTTP *)
 ExecRejectDeniedLatch ==
   /\ callPhase = "admitted"
   /\ runToolDenied
@@ -197,9 +201,9 @@ ExecRejectDeniedLatch ==
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:223-226,206: invalid payload (!ok) has unset digest ("none") and latches runToolDenied *)
+(* invalid payload (!ok) has unset digest ("none") and latches runToolDenied *)
 ExecRejectInvalidPayload ==
   /\ callPhase = "admitted"
   /\ ~runToolDenied
@@ -208,9 +212,9 @@ ExecRejectInvalidPayload ==
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = "none"
-  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:228-230,209-212: runWriteUncertain blocks valid writes before review and HTTP *)
+(* runWriteUncertain blocks valid writes before review and HTTP *)
 ExecBlockUncertainWrite ==
   /\ callPhase = "admitted"
   /\ ~runToolDenied
@@ -218,19 +222,19 @@ ExecBlockUncertainWrite ==
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
-  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:224-235: passes entry latch/uncertain checks and enters PermissionReviewer.Review *)
+(* passes entry latch/uncertain checks and enters PermissionReviewer.Review *)
 ExecPreReviewPass ==
   /\ callPhase = "admitted"
   /\ reviewMode = "reviewed"
   /\ ~runToolDenied
   /\ (callAction = "write" => (callDigest \in WriteDigests /\ ~runWriteUncertain))
   /\ callPhase' = "review_entering"
-  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* reviewer.go:315 & codex_communication.go:245-246: streamCtx cancelled before L315 -> Unavailable *)
+(* reviewer.go:315: streamCtx cancelled before L315 -> Unavailable *)
 ExecReviewCtxCancelled ==
   /\ callPhase = "review_entering"
   /\ streamCancelled
@@ -238,14 +242,14 @@ ExecReviewCtxCancelled ==
   /\ runWriteUncertain' = IF callAction = "write" THEN TRUE ELSE runWriteUncertain
   /\ lastResult' = "unknown" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
 (* reviewer.go:315-326: ctx.Err() == nil passes; enters reviewID/ObserveReview before Requester.Request *)
 ExecReviewCtxCheckPass ==
   /\ callPhase = "review_entering"
   /\ ~streamCancelled
   /\ callPhase' = "review_dispatching"
-  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
 (* reviewer.go:328: Requester.Request dispatches review (W1a: CliDeclineLatch in review_entering;
@@ -254,30 +258,30 @@ ReviewerDispatch ==
   /\ callPhase = "review_dispatching"
   /\ callPhase' = "reviewing"
   /\ reviewCount' = reviewCount + 1
-  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callCount, callAction, callDigest,
                  httpWritePosts, httpReceiptPosts, writesAtCallStart, receiptsAtCallStart,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* codex_communication.go:231,249: standard mode (PermissionReviewer == nil) skips review to post-check *)
+(* standard mode (PermissionReviewer == nil) skips review to post-check *)
 ExecStandardToPostCheck ==
   /\ callPhase = "admitted"
   /\ reviewMode = "standard"
   /\ ~runToolDenied
   /\ (callAction = "write" => (callDigest \in WriteDigests /\ ~runWriteUncertain))
   /\ callPhase' = "post_review"
-  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* codex_communication.go:241-242,206: permission.Deny latches runToolDenied *)
+(* permission.Deny latches runToolDenied *)
 ReviewResolveDeny ==
   /\ callPhase = "reviewing"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:243-244,203-204: permission.NeedsApproval preserves retryability without latching *)
+(* permission.NeedsApproval preserves retryability without latching *)
 ReviewResolveNeedsApproval ==
   /\ callPhase = "reviewing"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
@@ -285,25 +289,25 @@ ReviewResolveNeedsApproval ==
   /\ runWriteUncertain' = runWriteUncertain
   /\ lastResult' = "needs_approval" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:245-246,209-212 & reviewer.go:370-374: Unavailable / timeout / ctx.Done *)
+(* Unavailable / timeout / ctx.Done *)
 ReviewResolveUnavailable ==
   /\ callPhase = "reviewing"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = IF callAction = "write" THEN TRUE ELSE runWriteUncertain
   /\ lastResult' = "unknown" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:240: permission.Allow proceeds to L249 beginRunToolCall post-review TOCTOU check *)
+(* permission.Allow proceeds to beginRunToolCall post-review TOCTOU check *)
 ReviewResolveAllow ==
   /\ callPhase = "reviewing"
   /\ callPhase' = "post_review"
-  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* codex_communication.go:145-153,249-252,206: beginRunToolCall rejects closed gate, cancelled ctx, or denied latch *)
+(* beginRunToolCall rejects closed gate, closed run-tool fence, cancelled ctx, or denied latch *)
 PostCheckRejectGateOrDenied ==
   /\ callPhase = "post_review"
   /\ (~gateLive \/ streamCancelled \/ runToolDenied)
@@ -311,20 +315,19 @@ PostCheckRejectGateOrDenied ==
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:145-168,249-254: beginRunToolCall verifies live gate & !runToolDenied under op.mu,
-   derives and registers callCtx before unlocking op.mu (L161), and enters Client.Execute(callCtx, r) *)
+(* beginRunToolCall verifies live gate & !runToolDenied under op.mu, derives and registers callCtx,
+   unlocks op.mu, and enters Client.ExecuteGuarded(callCtx, r, canDispatchRunTool) *)
 PostCheckPass ==
   /\ callPhase = "post_review"
   /\ gateLive /\ ~streamCancelled
   /\ ~runToolDenied
   /\ callPhase' = "client_entering"
-  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* client.go:112-116: Client.once rejects cancelled derived callCtx (StreamCancel, GateClose, or
-   CliDeclineLatch) or invalid/expired grant before HTTP *)
+(* Client.once validates grant under c.mu and rejects cancelled callCtx or invalid/expired grant before HTTP *)
 ClientRejectGrantInvalid ==
   /\ callPhase = "client_entering"
   /\ (CallCtxCancelled \/ grantState /= "valid")
@@ -332,34 +335,37 @@ ClientRejectGrantInvalid ==
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:112-115: Client.once snapshots valid bearer/grant under c.mu, unlocks c.mu, checks callCtx.Err() == nil.
-   W2/W3 closed: GateClose and CliDeclineLatch cancel callCtx under op.mu, so neither can pass L115. *)
+(* Client.once validates grant/expiry under c.mu, captures stack snapGrant = "valid", unlocks c.mu,
+   and verifies callCtx.Err() == nil (guaranteed cancelled before gateClosed/runToolDenied publication) *)
 ClientAcquireGrant ==
   /\ callPhase = "client_entering"
   /\ ~CallCtxCancelled
   /\ grantState = "valid"
   /\ callPhase' = "client_dispatching"
+  /\ snapGrant' = "valid"
   /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* client.go:123,132-135,99: derived callCtx cancelled after L115 (StreamCancel, GateClose, or CliDeclineLatch)
-   aborts http.Do before wire write -> Unknown *)
+(* preHandoffRoundTripper.RoundTrip rejects cancelled callCtx or !canDispatchRunTool under op.mu
+   before invoking base.RoundTrip -> Denied (latches runToolDenied, never latches runWriteUncertain) *)
 ClientAbortCtxBeforeHttp ==
   /\ callPhase = "client_dispatching"
   /\ CallCtxCancelled
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
-  /\ runWriteUncertain' = IF callAction = "write" THEN TRUE ELSE runWriteUncertain
-  /\ lastResult' = "unknown" /\ lastResultAction' = callAction
+  /\ snapGrant' = "none"
+  /\ runToolDenied' = TRUE
+  /\ lastResult' = "denied" /\ lastResultAction' = callAction
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
-  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:132: c.http.Do dispatches 1 HTTP POST with snapshotted token/grant (W2/W3 closed by callCtx;
-   W4 token-snapshot window and post-socket flight documented in SKILL.md) *)
+(* preHandoffRoundTripper.RoundTrip verifies req.Context().Err() == nil and op.canDispatchRunTool(call)
+   under op.mu, then hands req (carrying snapGrant) to base.RoundTrip (W4 snapGrant vs live grantState) *)
 ClientSendHttp ==
   /\ callPhase = "client_dispatching"
   /\ ~CallCtxCancelled
+  /\ snapGrant /= "none"
   /\ IF callAction = "write"
        THEN
          /\ callPhase' = "write_inflight"
@@ -369,39 +375,43 @@ ClientSendHttp ==
          /\ callPhase' = "status_inflight"
          /\ httpWritePosts' = httpWritePosts
          /\ httpReceiptPosts' = httpReceiptPosts + 1
-  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callCount, callAction, callDigest,
                  reviewCount, writesAtCallStart, receiptsAtCallStart,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* client.go:92,142-148: write POST commits callDigest (or matches idempotently) -> 200 confirmed *)
+(* write POST commits callDigest (or matches idempotently) -> 200 confirmed *)
 WriteHttpConfirmed ==
   /\ callPhase = "write_inflight"
   /\ slotDigest \in {"none", callDigest}
   /\ slotDigest' = callDigest
   /\ inflightWriteDigest' = IF inflightWriteDigest = callDigest THEN "none" ELSE inflightWriteDigest
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ lastResult' = "confirmed" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
                  latchVars, counterVars>>
 
-(* client.go:138-139 & codex_communication.go:206: write POST gets 400/401/403/404/405 -> Denied *)
+(* write POST gets 400/401/403/404/405 -> Denied *)
 WriteHttpDenied ==
   /\ callPhase = "write_inflight"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:140-141 & codex_communication.go:209-212: competing digest in slot -> 409 Conflict *)
+(* competing digest in slot -> 409 Conflict *)
 WriteHttpConflict ==
   /\ callPhase = "write_inflight"
   /\ slotDigest /= "none" /\ slotDigest /= callDigest
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "conflict" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:92,133-151: write POST returns Unknown (5xx/307/timeout/truncated/ctx abort); transitions to receipt check *)
+(* post-handoff write POST returns Unknown (5xx/307/timeout/truncated/inflight ctx abort);
+   drops write stack snapGrant and transitions to automatic receipt check *)
 WriteHttpUncertainWithCommit(committed) ==
   /\ callPhase = "write_inflight" /\ committed \in BOOLEAN
   /\ (committed => slotDigest \in {"none", callDigest})
@@ -411,6 +421,7 @@ WriteHttpUncertainWithCommit(committed) ==
        ELSE IF committed THEN "none"
        ELSE inflightWriteDigest
   /\ callPhase' = "write_receipt_check"
+  /\ snapGrant' = "none"
   /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
                  latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
@@ -419,87 +430,98 @@ WriteHttpUncertain ==
   /\ callPhase = "write_inflight"
   /\ \E committed \in BOOLEAN : WriteHttpUncertainWithCommit(committed)
 
-(* client.go:99,112-115: automatic receipt lookup checks callCtx.Err() == nil and snapshots valid grant under c.mu *)
+(* automatic receipt lookup validates live grant under c.mu, captures fresh snapGrant = "valid",
+   and verifies callCtx.Err() == nil and canDispatchRunTool *)
 ReceiptAcquireGrant ==
   /\ callPhase = "write_receipt_check"
   /\ ~CallCtxCancelled /\ grantState = "valid"
   /\ callPhase' = "receipt_dispatching"
+  /\ snapGrant' = "valid"
   /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* client.go:99,115 & codex_communication.go:211: cancelled callCtx or invalid grant skips receipt query -> Unknown *)
+(* cancelled callCtx, closed gate, or invalid grant skips receipt query -> Unknown *)
 ReceiptSkipInvalidCtxOrGrant ==
   /\ callPhase = "write_receipt_check"
   /\ (CallCtxCancelled \/ grantState /= "valid")
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
-  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+  /\ UNCHANGED <<envVars, snapGrant, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:99,123,132-135: derived callCtx cancelled after receipt L115 aborts http.Do before wire write -> Unknown *)
+(* automatic receipt preHandoffRoundTripper rejects cancelled callCtx or !canDispatchRunTool ->
+   once returns Denied, ExecuteGuarded keeps Unknown for the earlier uncertain write *)
 ReceiptAbortCtxBeforeHttp ==
   /\ callPhase = "receipt_dispatching"
   /\ CallCtxCancelled
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:99,132: uncertain write dispatches at most 1 SHA-256 digest-bound receipt POST (W2/W3 closed by callCtx;
-   W4 receipt window documented in SKILL.md) *)
+(* automatic receipt preHandoffRoundTripper verifies callCtx and canDispatchRunTool under op.mu,
+   then hands receipt POST (carrying snapGrant) to base.RoundTrip *)
 ReceiptSendHttp ==
   /\ callPhase = "receipt_dispatching"
   /\ ~CallCtxCancelled
+  /\ snapGrant /= "none"
   /\ callPhase' = "receipt_inflight"
   /\ httpReceiptPosts' = httpReceiptPosts + 1
-  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+  /\ UNCHANGED <<envVars, snapGrant, latchVars, callCount, callAction, callDigest,
                  httpWritePosts, reviewCount, writesAtCallStart, receiptsAtCallStart,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* client.go:99-100 & teamhub/service.go:108-123: 200 confirmed only when winning slot == callDigest *)
+(* 200 confirmed only when winning slot == callDigest *)
 ReceiptHttpConfirmed ==
   /\ callPhase = "receipt_inflight"
   /\ slotDigest = callDigest /\ callDigest /= "none"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ lastResult' = "confirmed" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
-(* client.go:99-102 & teamhub/service.go:108-123: 200 unknown when slot empty or competing digest /= callDigest *)
+(* 200 unknown when slot empty or competing digest /= callDigest *)
 ReceiptHttpMismatchOrEmpty ==
   /\ callPhase = "receipt_inflight"
   /\ slotDigest /= callDigest
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:99-102,133-151: non-200 receipt HTTP failure (5xx/4xx/transport err) regardless of slot -> Unknown *)
+(* non-200 receipt HTTP failure (5xx/4xx/transport err) regardless of slot -> Unknown *)
 ReceiptHttpTransportError ==
   /\ callPhase = "receipt_inflight"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:104-106,142-148 & teamhub/service.go:107-135: explicit status call confirms committed receipt *)
+(* explicit status call confirms committed receipt *)
 StatusHttpConfirmed ==
   /\ callPhase = "status_inflight" /\ slotDigest /= "none"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ lastResult' = "confirmed" /\ lastResultAction' = "status" /\ lastWriteDigest' = "none"
   /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
-(* client.go:138-139 & codex_communication.go:206: explicit status call gets 4xx Denied -> latches runToolDenied *)
+(* explicit status call gets 4xx Denied -> latches runToolDenied *)
 StatusHttpDenied ==
   /\ callPhase = "status_inflight"
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = "status" /\ lastWriteDigest' = "none"
   /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:133-151 & codex_communication.go:209-212: explicit status Unknown/Conflict never sets runWriteUncertain *)
+(* explicit status Unknown/Conflict never sets runWriteUncertain *)
 StatusHttpNonConfirmWithState(st) ==
   /\ callPhase = "status_inflight" /\ st \in {"unknown", "conflict"}
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ snapGrant' = "none"
   /\ lastResult' = st /\ lastResultAction' = "status" /\ lastWriteDigest' = "none"
   /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
@@ -530,14 +552,16 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-(* 1. Once runToolDenied is latched, no call passes L224 into review/post_review, no call
-      passes L249 beginRunToolCall into Client.Execute, no call passes Client.once's ctx/grant
-      check, and zero write HTTP POSTs or automatic receipt POSTs dispatch (W3 closed via
-      derived callCtx cancellation; pre-review W1a remains documented in SKILL.md) *)
+(* 1. Once runToolDenied is latched, no call passes entry into review/post_review, no call
+      passes beginRunToolCall into Client.ExecuteGuarded, no call passes Client.once grant
+      acquisition, and zero write, explicit status, or automatic receipt HTTP POSTs cross
+      preHandoffRoundTripper into transport (W3 closed; pre-review W1a and post-handoff
+      flight documented in SKILL.md) *)
 ZeroWriteAfterDeniedLatch ==
   [][(((callPhase = "admitted" /\ callPhase' \in {"review_entering", "post_review"})
         \/ (callPhase = "post_review" /\ callPhase' = "client_entering")
         \/ (callPhase = "client_entering" /\ callPhase' = "client_dispatching")
+        \/ (callPhase = "client_dispatching" /\ callPhase' = "status_inflight")
         \/ (callPhase = "write_receipt_check" /\ callPhase' = "receipt_dispatching")
         \/ (callPhase = "receipt_dispatching" /\ callPhase' = "receipt_inflight"))
           => ~runToolDenied)
@@ -545,11 +569,14 @@ ZeroWriteAfterDeniedLatch ==
           => (callPhase = "client_dispatching" /\ ~runToolDenied))]_vars
 
 (* 2. Once runWriteUncertain is latched, zero write reviews or write HTTP POSTs run;
-      any write settling as unknown or conflict latches runWriteUncertain *)
+      pre-handoff cancellation in client_dispatching settles as denied without latching
+      runWriteUncertain; any write settling as unknown or conflict latches runWriteUncertain *)
 ReceiptOnlyAfterUncertainWrite ==
   [][(((httpWritePosts' > httpWritePosts)
         \/ (callPhase' \in {"review_entering", "review_dispatching", "reviewing"} /\ callAction' = "write"))
           => ~runWriteUncertain)
+     /\ ((callPhase = "client_dispatching" /\ callPhase' = "idle")
+          => (lastResult' = "denied" /\ runWriteUncertain' = runWriteUncertain))
      /\ ((lastResultAction' = "write" /\ lastResult' \in {"unknown", "conflict"}
           /\ callPhase /= "idle" /\ callPhase' = "idle")
           => runWriteUncertain')]_vars
@@ -562,22 +589,23 @@ NoWriteBodyReplayAndDigestExactReceipt ==
   /\ ((lastResultAction = "write" /\ lastResult = "confirmed") => (lastWriteDigest \in WriteDigests /\ slotDigest = lastWriteDigest))
   /\ ((lastResultAction = "status" /\ lastResult = "confirmed") => slotDigest /= "none")
 
-(* 4. Passing L249 beginRunToolCall requires live turn gate and active streamCtx; passing
-      client.go:115 (write, status, or automatic receipt) requires live turn gate, active
-      derived callCtx, and valid grant; dispatching HTTP at client.go:132 requires having
-      passed prior checks plus live turn gate and active derived callCtx (W2 closed via
-      derived callCtx cancellation; W4 token-snapshot window and post-socket flight documented in SKILL.md) *)
+(* 4. Passing beginRunToolCall requires live turn gate and active streamCtx; passing Client.once
+      grant acquisition (write, status, or automatic receipt) requires live turn gate, active
+      callCtx, and valid live grantState (capturing stack snapGrant = "valid"); crossing
+      preHandoffRoundTripper into write_inflight, status_inflight, or receipt_inflight requires
+      live turn gate, active callCtx, and a non-empty snapGrant (W2 closed; W4 snapGrant vs
+      live grantState and post-handoff flight documented in SKILL.md) *)
 NoWriteWhenGateClosedOrGrantInvalid ==
   [][((callPhase = "post_review" /\ callPhase' = "client_entering")
         => (gateLive /\ ~streamCancelled))
      /\ ((callPhase = "client_entering" /\ callPhase' = "client_dispatching")
-        => (gateLive /\ ~streamCancelled /\ grantState = "valid"))
-     /\ ((httpWritePosts' > httpWritePosts)
-        => (callPhase = "client_dispatching" /\ gateLive /\ ~streamCancelled))
+        => (gateLive /\ ~streamCancelled /\ grantState = "valid" /\ snapGrant' = "valid"))
+     /\ (((httpWritePosts' > httpWritePosts) \/ (callPhase = "client_dispatching" /\ callPhase' = "status_inflight"))
+        => (callPhase = "client_dispatching" /\ gateLive /\ ~streamCancelled /\ snapGrant /= "none"))
      /\ ((callPhase = "write_receipt_check" /\ callPhase' = "receipt_dispatching")
-        => (gateLive /\ ~streamCancelled /\ grantState = "valid"))
+        => (gateLive /\ ~streamCancelled /\ grantState = "valid" /\ snapGrant' = "valid"))
      /\ ((callPhase = "receipt_dispatching" /\ callPhase' = "receipt_inflight")
-        => (gateLive /\ ~streamCancelled))]_vars
+        => (gateLive /\ ~streamCancelled /\ snapGrant /= "none"))]_vars
 
 (* 5. NeedsApproval never mutates denied/uncertain latches, while hard denied settlement latches runToolDenied *)
 NeedsApprovalPreservesRetryability ==

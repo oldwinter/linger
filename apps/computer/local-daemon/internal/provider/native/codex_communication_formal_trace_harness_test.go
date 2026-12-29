@@ -39,6 +39,7 @@ type formalTraceStep struct {
 	GateLive             bool   `json:"gateLive"`
 	StreamCancelled      bool   `json:"streamCancelled"`
 	GrantState           string `json:"grantState"`
+	SnapGrant            string `json:"snapGrant"`
 	RenewCount           int    `json:"renewCount"`
 	SlotDigest           string `json:"slotDigest"`
 	InflightWriteDigest  string `json:"inflightWriteDigest"`
@@ -118,6 +119,7 @@ type runtimeSnapshot struct {
 	gateLive             bool
 	streamCancelled      bool
 	grantState           string
+	snapGrant            string
 	renewCount           int
 	slotDigest           string
 	inflightWriteDigest  string
@@ -132,6 +134,7 @@ type runtimeSnapshot struct {
 type formalTraceHarness struct {
 	t                      *testing.T
 	reviewMode, grantState string
+	snapGrant              string
 	standard               bool
 	useSynctest            bool
 	tokenTTL               time.Duration
@@ -269,6 +272,7 @@ func newFormalTraceHarnessOpts(t *testing.T, reviewMode string, reviewTimeout, t
 		inflightWriteDigest:  "none",
 		httpArrived:          make(chan formalHTTPArrival, 4),
 		grantState:           "valid",
+		snapGrant:            "none",
 		callPhase:            "idle",
 		callAction:           "none",
 		callDigest:           "none",
@@ -584,6 +588,7 @@ func (h *formalTraceHarness) captureSnapshot() runtimeSnapshot {
 		gateLive:             h.op.liveRunCall(h.probeCall()),
 		streamCancelled:      h.op.streamCtx.Err() != nil,
 		grantState:           h.grantState,
+		snapGrant:            h.snapGrant,
 		renewCount:           h.renewCount,
 		slotDigest:           h.slot(),
 		inflightWriteDigest:  h.inflightWriteDigest,
@@ -600,7 +605,7 @@ func (h *formalTraceHarness) recordAtSnapshot(action, stepAction, digest string,
 	h.steps = append(h.steps, formalTraceStep{
 		Action: action, StepAction: stepAction, Digest: digest, Committed: committed, HTTPState: httpState,
 		ReviewMode: h.reviewMode, GateLive: snap.gateLive,
-		StreamCancelled: snap.streamCancelled, GrantState: snap.grantState, RenewCount: snap.renewCount,
+		StreamCancelled: snap.streamCancelled, GrantState: snap.grantState, SnapGrant: snap.snapGrant, RenewCount: snap.renewCount,
 		SlotDigest: snap.slotDigest, InflightWriteDigest: snap.inflightWriteDigest,
 		RunToolDenied: snap.denied, RunWriteUncertain: snap.uncertain,
 		UnrelatedDeclineSeen: snap.unrelatedDeclineSeen,
@@ -679,6 +684,9 @@ func (h *formalTraceHarness) grantExpire() {
 		h.t.Fatal("virtual clock failed to advance past token expiry")
 	}
 	h.grantState = "expired"
+	if h.snapGrant == "valid" {
+		h.snapGrant = "expired"
+	}
 	h.record("GrantExpire", "", "", nil, "")
 }
 

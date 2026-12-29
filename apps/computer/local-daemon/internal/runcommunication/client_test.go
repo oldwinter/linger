@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,4 +180,94 @@ func TestRenewCannotChangeRunReviewPolicy(t *testing.T) {
 	if c.Standard() || c.Renew(issued) || c.bearer != "" || c.grant != "" {
 		t.Fatal("renewal changed the review mode")
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestExecuteGuardedPreHandoffCancelReturnsDeniedWithoutUncertain(t *testing.T) {
+	t.Parallel()
+	t.Run("pre_handoff_allowSend_false", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		c := New(runTokenFixture("http://127.0.0.1:1"))
+		c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"state":"confirmed"}`))}, nil
+		})
+		got := c.ExecuteGuarded(t.Context(), Request{Action: "reply", Text: "Blocked before transport"}, func() bool { return false })
+		if got != Denied || calls.Load() != 0 {
+			t.Fatalf("got %q calls=%d, want denied calls=0", got, calls.Load())
+		}
+	})
+
+	t.Run("pre_handoff_ctx_canceled_before_transport", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		c := New(runTokenFixture("http://127.0.0.1:1"))
+		c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"state":"confirmed"}`))}, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		got := c.ExecuteGuarded(ctx, Request{Action: "reply", Text: "Canceled at handoff"}, func() bool {
+			cancel()
+			return false
+		})
+		if got != Denied || calls.Load() != 0 {
+			t.Fatalf("got %q calls=%d, want denied calls=0", got, calls.Load())
+		}
+	})
+
+	t.Run("post_handoff_inflight_ctx_cancel_returns_unknown", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		arrived := make(chan struct{})
+		c := New(runTokenFixture("http://127.0.0.1:1"))
+		c.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			close(arrived)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan State, 1)
+		go func() {
+			done <- c.ExecuteGuarded(ctx, Request{Action: "reply", Text: "In flight"}, func() bool { return true })
+		}()
+		select {
+		case <-arrived:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for RoundTrip handoff")
+		}
+		cancel()
+		select {
+		case got := <-done:
+			if got != Unknown || calls.Load() != 1 {
+				t.Fatalf("got %q calls=%d, want unknown calls=1", got, calls.Load())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for ExecuteGuarded to settle")
+		}
+	})
+
+	t.Run("receipt_pre_handoff_refusal_preserves_unknown", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		var allowCount atomic.Int32
+		c := New(runTokenFixture("http://127.0.0.1:1"))
+		c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
+		})
+		got := c.ExecuteGuarded(t.Context(), Request{Action: "reply", Text: "Uncertain write"}, func() bool {
+			return allowCount.Add(1) == 1
+		})
+		if got != Unknown || calls.Load() != 1 {
+			t.Fatalf("got %q calls=%d, want unknown calls=1", got, calls.Load())
+		}
+	})
 }

@@ -113,7 +113,7 @@ func (call codexRunCall) request() (runcommunication.Request, bool) {
 }
 
 func (op *codexOperation) liveRunCallLocked(c codexRunCall) bool {
-	return op.gateArmed && !op.gateClosed && op.gateTurn == c.TurnID && op.turnID == c.TurnID && op.steerable && !op.terminalSeen
+	return op.gateArmed && !op.gateClosed && !op.runToolClosed && op.gateTurn == c.TurnID && op.turnID == c.TurnID && op.steerable && !op.terminalSeen
 }
 
 func (op *codexOperation) liveRunCall(c codexRunCall) bool {
@@ -132,11 +132,31 @@ func (op *codexOperation) cancelActiveRunToolsLocked() {
 	}
 }
 
+func (op *codexOperation) closeRunToolsLocked() {
+	op.cancelActiveRunToolsLocked()
+	op.runToolClosed = true
+}
+
+func (op *codexOperation) closeRunTools() {
+	op.mu.Lock()
+	op.closeRunToolsLocked()
+	op.mu.Unlock()
+}
+
 func (op *codexOperation) latchRunToolDenied() {
 	op.mu.Lock()
-	op.runToolDenied.Store(true)
 	op.cancelActiveRunToolsLocked()
+	op.runToolDenied.Store(true)
 	op.mu.Unlock()
+}
+
+func (op *codexOperation) canDispatchRunTool(c codexRunCall) bool {
+	if op.streamCtx == nil || op.streamCtx.Err() != nil || op.proc == nil || op.proc.currentOp() != op || op.proc.boundThread() != c.ThreadID {
+		return false
+	}
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.streamCtx.Err() == nil && op.liveRunCallLocked(c) && !op.runToolDenied.Load()
 }
 
 // beginRunToolCall atomically rechecks the live turn gate and denied latch under
@@ -251,7 +271,9 @@ func (op *codexOperation) executeRunTool(call codexRunCall) runToolResult {
 		return runToolResult{state: runcommunication.Denied}
 	}
 	defer releaseCall()
-	return runToolResult{state: op.spec.Communication.Execute(callCtx, r)}
+	return runToolResult{state: op.spec.Communication.ExecuteGuarded(callCtx, r, func() bool {
+		return op.canDispatchRunTool(call)
+	})}
 }
 
 func (p *codexProcess) answerRunCall(op *codexOperation, id json.RawMessage, params json.RawMessage) {

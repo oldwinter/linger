@@ -171,7 +171,10 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		h.callPhase = "client_entering"
 		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preCall)
 		h.callPhase = "client_dispatching"
-		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", preCall)
+		h.snapGrant = "valid"
+		acqSnap := preCall
+		acqSnap.snapGrant = "valid"
+		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", acqSnap)
 		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
 	case res := <-done:
@@ -240,6 +243,7 @@ func (h *formalTraceHarness) recordAdmit(stepAction, callDigest string, preCall 
 
 func (h *formalTraceHarness) settleIdleFromResult(res runToolResult, stepAction, callDigest, actionName string) {
 	h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
+	h.snapGrant = "none"
 	h.lastResultAction = stepAction
 	if stepAction == "write" {
 		h.lastWriteDigest = callDigest
@@ -304,7 +308,10 @@ func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, exp
 		h.callPhase = "client_entering"
 		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preResolve)
 		h.callPhase = "client_dispatching"
-		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", preResolve)
+		h.snapGrant = "valid"
+		acqSnap := preResolve
+		acqSnap.snapGrant = "valid"
+		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", acqSnap)
 		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
 	case res := <-done:
@@ -381,10 +388,12 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 			h.settleIdleFromResult(res, "status", "none", "StatusHttpDenied")
 		case obs.statusCode == http.StatusConflict && res.state == runcommunication.Conflict:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
+			h.snapGrant = "none"
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "conflict", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "conflict")
 		case isHTTPUncertainStatus(obs.statusCode, obs.respState) && res.state == runcommunication.Unknown:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
+			h.snapGrant = "none"
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "unknown", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "unknown")
 		default:
@@ -418,9 +427,15 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		preReceipt := h.captureSnapshot()
 		preReceipt.receipts = int(h.httpReceipts.Load()) - 1
 		h.callPhase = "write_receipt_check"
-		h.recordAtSnapshot("WriteHttpUncertain", "", "", &committed, "", preReceipt)
+		h.snapGrant = "none"
+		uncertSnap := preReceipt
+		uncertSnap.snapGrant = "none"
+		h.recordAtSnapshot("WriteHttpUncertain", "", "", &committed, "", uncertSnap)
 		h.callPhase = "receipt_dispatching"
-		h.recordAtSnapshot("ReceiptAcquireGrant", "", "", nil, "", preReceipt)
+		h.snapGrant = "valid"
+		recAcqSnap := preReceipt
+		recAcqSnap.snapGrant = "valid"
+		h.recordAtSnapshot("ReceiptAcquireGrant", "", "", nil, "", recAcqSnap)
 		h.callPhase = "receipt_inflight"
 		h.record("ReceiptSendHttp", "", "", nil, "")
 
@@ -467,6 +482,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 				h.inflightWriteDigest = "none"
 			}
 			h.callPhase = "write_receipt_check"
+			h.snapGrant = "none"
 			h.record("WriteHttpUncertain", "", "", &committed, "")
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptSkipInvalidCtxOrGrant")
 		default:

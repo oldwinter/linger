@@ -21,6 +21,7 @@ StateMatches(e) ==
   /\ gateLive' = e.gateLive
   /\ streamCancelled' = e.streamCancelled
   /\ grantState' = e.grantState
+  /\ snapGrant' = e.snapGrant
   /\ renewCount' = e.renewCount
   /\ slotDigest' = e.slotDigest
   /\ inflightWriteDigest' = e.inflightWriteDigest

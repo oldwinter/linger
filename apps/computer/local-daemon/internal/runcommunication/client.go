@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -84,35 +85,62 @@ func (c *Client) Renew(issued clicredential.IssuedRunToken) bool {
 	return true
 }
 
+var errCanceledBeforeTransport = errors.New("run communication canceled before transport handoff")
+
+type preHandoffRoundTripper struct {
+	base      http.RoundTripper
+	allowSend func() bool
+}
+
+func (t preHandoffRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Context().Err() != nil || (t.allowSend != nil && !t.allowSend()) {
+		return nil, errCanceledBeforeTransport
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
 // Execute sends one action and verifies an uncertain write with one receipt query. Never replay
 // its body, including on redirects, timeout, truncated JSON or server errors.
 func (c *Client) Execute(ctx context.Context, r Request) State {
+	return c.ExecuteGuarded(ctx, r, nil)
+}
+
+// ExecuteGuarded behaves like Execute and also re-verifies allowSend immediately
+// before handing each HTTP request to the underlying RoundTripper. Pre-handoff
+// cancellations or allowSend refusals return Denied without marking delivery uncertain.
+func (c *Client) ExecuteGuarded(ctx context.Context, r Request, allowSend func() bool) State {
 	switch r.Action {
 	case "reply", "progress", "decision":
-		if state := c.once(ctx, r); state != Unknown {
+		if state := c.once(ctx, r, allowSend); state != Unknown {
 			return state
 		}
 		// A simultaneous, differently worded call may have won the same slot.
 		// Only a matching request digest confirms this particular write.
 		raw, err := json.Marshal(r)
 		digest := sha256.Sum256(raw)
-		if err == nil && ctx.Err() == nil && c.once(ctx, Request{Action: "status", Receipt: r.Action, Digest: hex.EncodeToString(digest[:])}) == Confirmed {
+		if err == nil && ctx.Err() == nil && (allowSend == nil || allowSend()) &&
+			c.once(ctx, Request{Action: "status", Receipt: r.Action, Digest: hex.EncodeToString(digest[:])}, allowSend) == Confirmed {
 			return Confirmed
 		}
 		return Unknown
 	case "status":
 		if r.Text == "" && r.Options == nil {
-			return c.once(ctx, r)
+			return c.once(ctx, r, allowSend)
 		}
 	}
 	return Denied
 }
 
-func (c *Client) once(ctx context.Context, r Request) State {
+func (c *Client) once(ctx context.Context, r Request, allowSend func() bool) State {
 	c.mu.Lock()
 	token, grant, expires := c.bearer, c.grant, c.expires
+	valid := token != "" && grant != "" && time.Now().Before(expires)
 	c.mu.Unlock()
-	if ctx.Err() != nil || token == "" || grant == "" || !time.Now().Before(expires) {
+	if !valid || ctx.Err() != nil {
 		return Denied
 	}
 	body, err := json.Marshal(r)
@@ -129,8 +157,13 @@ func (c *Client) once(ctx context.Context, r Request) State {
 	req.Header.Set("X-TeamHub-Run-Grant", grant)
 	req.Header.Set("X-TeamHub-Expected-Tenant-Id", c.profile.TenantID)
 	req.Header.Set("X-TeamHub-Expected-Agent-Id", c.profile.AgentID)
-	res, err := c.http.Do(req)
+	hc := *c.http
+	hc.Transport = preHandoffRoundTripper{base: c.http.Transport, allowSend: allowSend}
+	res, err := hc.Do(req)
 	if err != nil {
+		if errors.Is(err, errCanceledBeforeTransport) {
+			return Denied
+		}
 		return Unknown
 	}
 	defer res.Body.Close()

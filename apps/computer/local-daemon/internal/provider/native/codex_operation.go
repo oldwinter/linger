@@ -125,6 +125,7 @@ type codexOperation struct {
 	steerable       bool
 	terminalSeen    bool
 	terminalAborted bool
+	runToolClosed   bool
 	runToolSeq      uint64
 	runToolCancels  map[uint64]context.CancelFunc
 	turnErr         string
@@ -303,6 +304,7 @@ func (op *codexOperation) timeoutFailure(marker string, budget time.Duration) co
 		op.mu.Unlock()
 		return failure
 	}
+	op.closeRunToolsLocked()
 	retryErr, retryDiag := op.lastRetryErr, op.lastRetryDiag
 	if op.turnDiag.empty() && !retryDiag.empty() {
 		op.turnDiag = retryDiag
@@ -326,6 +328,7 @@ func codexGenericDiagnostic(diagnostics RuntimeFailureDiagnostics) bool {
 func (op *codexOperation) recordTurnFailure(message, failureCode string, diagnostics RuntimeFailureDiagnostics) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
+	op.closeRunToolsLocked()
 	if codexGenericDiagnostic(diagnostics) && !op.lastRetryDiag.empty() {
 		if retryCode := op.lastRetryDiag.FailureCode(); retryCode != "" {
 			diagnostics = op.lastRetryDiag
@@ -656,6 +659,7 @@ func (op *codexOperation) waitTurn(ctx context.Context) codexFailure {
 				return op.terminalFailure()
 			default:
 			}
+			op.closeRunTools()
 			if ctx.Err() != nil {
 				return op.contextFailure(ctx)
 			}

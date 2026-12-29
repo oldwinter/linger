@@ -166,8 +166,8 @@ func (op *codexOperation) admit(method, turnID, errorTurnID string) bool {
 		if turnID != op.gateTurn {
 			return false
 		}
+		op.closeRunToolsLocked()
 		op.gateClosed = true
-		op.cancelActiveRunToolsLocked()
 		return true
 	}
 	return turnID == "" || turnID == op.gateTurn
@@ -303,9 +303,9 @@ func (op *codexOperation) turnFinished(n *codexNotification) {
 		op.mu.Unlock()
 		return
 	}
+	op.closeRunToolsLocked()
 	op.terminalSeen = true
 	op.steerable = false
-	op.cancelActiveRunToolsLocked()
 	status := n.Turn.Status
 	if status == "failed" {
 		message := "Codex turn failed"
