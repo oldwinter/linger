@@ -1757,6 +1757,167 @@ class DetachDmgMountTest(unittest.TestCase):
                         self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
                         self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
 
+    def test_flush_skips_popen_and_releases_reaper_when_reaper_start_exhausts_budget(self):
+        # 1.0s budget, 0.69s already elapsed (0.31s > 0.30s reserve before acquire), then
+        # reaper thread startup consumes 0.02s (0.29s <= reserve) or 0.31s (0.0s left):
+        # MUST make 0 Popen calls and release the active reaper reservation back to 0.
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        os.makedirs(mountpoint, exist_ok=True)
+        real_mp = os.path.realpath(mountpoint)
+        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)])
+        empty_info = _plist_bytes({"images": []})
+        real_start = threading.Thread.start
+
+        for start_delay in (0.02, 0.31):
+            with self.subTest(start_delay=start_delay):
+                clock = {"now": 100.0}
+                popen_calls = []
+                reaper_starts = [0]
+                detached = [False]
+
+                def delayed_reaper_start(thread_self):
+                    if getattr(thread_self, "name", "") == "linger-dmg-reaper":
+                        reaper_starts[0] += 1
+                        clock["now"] += start_delay
+                    return real_start(thread_self)
+
+                def fake_run(cmd, **kwargs):
+                    if cmd == ["hdiutil", "info", "-plist"]:
+                        return _completed(cmd, stdout=empty_info if detached[0] else attached_info)
+                    if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                        clock["now"] += 0.69  # Leaves 0.31s (> 0.30s reserve) before sync
+                        return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+                    if cmd == ["hdiutil", "detach", "-force", "/dev/disk22"]:
+                        detached[0] = True
+                        return _completed(cmd, returncode=0, stdout=b'"disk22" ejected.\n')
+                    raise AssertionError(f"Unexpected command: {cmd}")
+
+                with (
+                    mock.patch.object(threading.Thread, "start", delayed_reaper_start),
+                    mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(
+                        self.mac.subprocess,
+                        "Popen",
+                        side_effect=lambda *a, **kw: popen_calls.append(a),
+                    ),
+                    mock.patch.object(
+                        self.mac.shutil,
+                        "which",
+                        side_effect=lambda name: "/bin/sync" if name == "sync" else None,
+                    ),
+                    mock.patch.object(sys, "stderr", io.StringIO()),
+                ):
+                    if start_delay == 0.02:
+                        # 0.29s still remains after skipping sync -> -force detaches cleanly
+                        self.mac._detach_dmg_mount(
+                            mountpoint,
+                            image_path=dmg_path,
+                            device="/dev/disk22",
+                            attempts=1,
+                            force_attempts=1,
+                            max_total_seconds=1.0,
+                            monotonic_fn=lambda: clock["now"],
+                            sleep_fn=lambda s: clock.__setitem__("now", clock["now"] + s),
+                        )
+                    else:
+                        # 0.0s remains after skipping sync -> budget exhausted before -force
+                        with self.assertRaises(self.mac._UnconfirmedDmgDetachError):
+                            self.mac._detach_dmg_mount(
+                                mountpoint,
+                                image_path=dmg_path,
+                                device="/dev/disk22",
+                                attempts=1,
+                                force_attempts=1,
+                                max_total_seconds=1.0,
+                                monotonic_fn=lambda: clock["now"],
+                                sleep_fn=lambda s: clock.__setitem__("now", clock["now"] + s),
+                            )
+
+                self.assertEqual(reaper_starts[0], 1)
+                self.assertEqual(popen_calls, [])
+                with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                    self.assertEqual(self.mac._DEFERRED_REAPER_ACTIVE_USERS, 0)
+                self.mac._wait_for_deferred_reapers(timeout=2.0)
+                with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                    self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
+                    self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
+
+    def test_diagnostic_skips_popen_and_releases_reaper_when_reaper_start_exhausts_budget(self):
+        # 1.0s budget, 0.69s already elapsed before lsof diagnostic (0.31s > 0.30s reserve),
+        # then reaper thread startup consumes 0.02s (0.29s <= reserve) or 0.31s (0.0s left):
+        # MUST make 0 Popen calls, report budget-exhausted diagnostics, and release reaper to 0.
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        os.makedirs(mountpoint, exist_ok=True)
+        real_mp = os.path.realpath(mountpoint)
+        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)])
+        real_start = threading.Thread.start
+
+        for start_delay in (0.02, 0.31):
+            with self.subTest(start_delay=start_delay):
+                clock = {"now": 200.0}
+                popen_calls = []
+                reaper_starts = [0]
+
+                def delayed_reaper_start(thread_self):
+                    if getattr(thread_self, "name", "") == "linger-dmg-reaper":
+                        reaper_starts[0] += 1
+                        clock["now"] += start_delay
+                    return real_start(thread_self)
+
+                def fake_run(cmd, **kwargs):
+                    if cmd == ["hdiutil", "info", "-plist"]:
+                        return _completed(cmd, stdout=attached_info)
+                    if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                        return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+                    if cmd == ["hdiutil", "detach", "-force", "/dev/disk22"]:
+                        clock["now"] += 0.69  # Leaves 0.31s (> 0.30s reserve) before lsof
+                        return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+                    raise AssertionError(f"Unexpected command: {cmd}")
+
+                with (
+                    mock.patch.object(threading.Thread, "start", delayed_reaper_start),
+                    mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(
+                        self.mac.subprocess,
+                        "Popen",
+                        side_effect=lambda *a, **kw: popen_calls.append(a),
+                    ),
+                    mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+                    mock.patch.object(
+                        self.mac.shutil,
+                        "which",
+                        side_effect=lambda name: "/usr/sbin/lsof" if name == "lsof" else None,
+                    ),
+                    mock.patch.object(self.mac, "_flush_filesystem_buffers"),
+                    mock.patch.object(sys, "stderr", io.StringIO()),
+                ):
+                    with self.assertRaises(self.mac._UnconfirmedDmgDetachError) as ctx:
+                        self.mac._detach_dmg_mount(
+                            mountpoint,
+                            image_path=dmg_path,
+                            device="/dev/disk22",
+                            attempts=1,
+                            force_attempts=1,
+                            max_total_seconds=1.0,
+                            monotonic_fn=lambda: clock["now"],
+                            sleep_fn=lambda s: clock.__setitem__("now", clock["now"] + s),
+                        )
+
+                self.assertEqual(reaper_starts[0], 1)
+                self.assertEqual(popen_calls, [])
+                self.assertIn(
+                    "diagnostics skipped: detach time budget exhausted",
+                    str(ctx.exception),
+                )
+                with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                    self.assertEqual(self.mac._DEFERRED_REAPER_ACTIVE_USERS, 0)
+                self.mac._wait_for_deferred_reapers(timeout=2.0)
+                with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                    self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
+                    self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
+
     def test_slow_flush_subprocess_aborts_within_detach_budget_and_reaps_child(self):
         # Simulate a slow 3s `sync` under a 1.0s detach budget using a real executable
         # script and real subprocess.Popen: detach must abort + reap the flush child
@@ -2583,7 +2744,7 @@ class DetachDmgMountTest(unittest.TestCase):
         # Case 3a: lsof timeout hitting read_deadline (4.7s of 5.0s, leaving 0.3s reap
         # reserve) kills and reaps via bounded wait within deadline.
         hanging_proc = _FakePopen(stdout_bytes=b"", hang=True)
-        ticks_within = iter([0.0, 0.0, 4.7, 4.7, 4.7])
+        ticks_within = iter([0.0, 0.0, 0.0, 4.7, 4.7])
         with mock.patch.object(self.mac.subprocess, "Popen", return_value=hanging_proc):
             out, note = self.mac._run_bounded_diagnostic_command(
                 ["lsof", "-nP", "+f", "--", real_mp],
@@ -2599,7 +2760,7 @@ class DetachDmgMountTest(unittest.TestCase):
         # Case 3b: lsof timeout after deadline already passed (6.0s > 5.0s, remaining <= 0)
         # kills and polls non-blockingly without issuing a blocking wait() past deadline.
         overrun_proc = _FakePopen(stdout_bytes=b"", hang=True)
-        ticks_past = iter([0.0, 0.0, 6.0, 6.0, 6.0])
+        ticks_past = iter([0.0, 0.0, 0.0, 6.0, 6.0])
         with mock.patch.object(self.mac.subprocess, "Popen", return_value=overrun_proc):
             out_past, note_past = self.mac._run_bounded_diagnostic_command(
                 ["lsof", "-nP", "+f", "--", real_mp],

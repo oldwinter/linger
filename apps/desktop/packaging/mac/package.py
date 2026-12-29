@@ -1748,6 +1748,8 @@ def _flush_filesystem_buffers(
 
     completed = False
     try:
+        if (work_deadline - monotonic()) <= 0:
+            return False
         try:
             proc = subprocess.Popen(
                 [sync_bin],
@@ -2197,6 +2199,8 @@ def _run_bounded_diagnostic_command(
     truncated = False
     timed_out = False
     try:
+        if (read_deadline - monotonic()) <= 0:
+            return "", "diagnostics skipped: detach time budget exhausted"
         try:
             proc = subprocess.Popen(
                 cmd,
