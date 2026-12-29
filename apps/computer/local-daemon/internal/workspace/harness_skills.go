@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -125,11 +126,11 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") {
+			if strings.HasPrefix(entry.Name(), ".") || isUnsafeSkillEntryNameForOS(runtime.GOOS, entry.Name()) {
 				continue
 			}
 			entryPath := filepath.Join(root, entry.Name())
-			entryInfo, lstatErr := os.Lstat(entryPath)
+			entryInfo, lstatErr := lstatSkillPath(entryPath)
 			if lstatErr != nil {
 				if isPermissionError(lstatErr) {
 					return ErrSkillDirectoryUnreadable
@@ -154,7 +155,7 @@ func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessS
 			if !isWithinAnyCanonicalRoot(allowedCanonicalRoots, canonicalDir) {
 				continue
 			}
-			dirInfo, err := os.Stat(canonicalDir)
+			dirInfo, err := statSkillPath(canonicalDir)
 			if err != nil {
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
@@ -220,7 +221,7 @@ func isWithinAnyCanonicalRoot(roots []string, target string) bool {
 }
 
 func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error) {
-	dirRoot, err := os.OpenRoot(canonicalDir)
+	dirRoot, err := openSkillRoot(canonicalDir)
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, false, err

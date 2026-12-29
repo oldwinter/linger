@@ -402,18 +402,19 @@ func TestWindowsSkillScanTrailingSpaceJunction(t *testing.T) {
 		if err := json.Unmarshal(rawOutcome, &scanned); err != nil {
 			t.Fatal(err)
 		}
-		if scanned.Outcome != wire.OutcomeSucceeded {
-			t.Fatalf("scan outcome = %+v, want succeeded", scanned)
+		if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
+			t.Fatalf("scan outcome = %+v, want succeeded with 2 items (zero duplicates)", scanned)
 		}
 		byName := make(map[string]Candidate, len(scanned.Items))
 		for _, item := range scanned.Items {
 			byName[item.Name] = item
 		}
-		if safeSub, ok := byName["sub"]; !ok || safeSub.Importability != "ready" {
-			t.Fatalf("expected harmless sibling sub ready, got %+v", byName)
+		if safeSub, ok := byName["sub"]; !ok || safeSub.Importability != "ready" || safeSub.NativeSource != "user" || safeSub.NativeEnabled == nil || !*safeSub.NativeEnabled {
+			t.Fatalf("expected harmless sibling sub ready with intact native metadata, got %+v", byName)
 		}
 		if badSub, ok := byName["sub "]; !ok || badSub.Importability != "unsupported" || badSub.ErrorCode != "LOCAL_SKILL_UNSAFE_PATH" ||
-			badSub.Description != unsafeCandidateDescription || badSub.ManifestExcerpt != "" {
+			badSub.Description != unsafeCandidateDescription || badSub.ManifestExcerpt != "" ||
+			badSub.NativeSource != "" || badSub.NativeEnabled != nil {
 			t.Fatalf("expected literal trailing-space junction rejected safely, got %+v", byName)
 		}
 	})

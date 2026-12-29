@@ -22,3 +22,7 @@ func isDirectoryJunction(_ string, _ os.FileInfo) bool {
 func lstatSkillPath(path string) (os.FileInfo, error) {
 	return os.Lstat(path)
 }
+
+func openSkillRoot(root string) (*os.Root, error) {
+	return os.OpenRoot(root)
+}
