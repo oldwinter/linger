@@ -44,6 +44,50 @@ func mustLayoutToken(t *testing.T, layout Layout) string {
 	return tok
 }
 
+// osContentionProbeContext wraps a parent context and expires with
+// context.DeadlineExceeded strictly AFTER withExclusiveFileLockCtx calls Done()
+// following a real unsuccessful non-blocking OS lock attempt (EWOULDBLOCK /
+// EAGAIN on POSIX or ERROR_LOCK_VIOLATION on Windows). Because
+// withExclusiveFileLockCtx checks only ctx.Err() before the OS lock syscall and
+// calls ctx.Done() only inside its post-contention poll select, armed Done()
+// proves an actual unsuccessful OS lock attempt occurred on all platforms.
+type osContentionProbeContext struct {
+	context.Context
+	armed              atomic.Bool
+	contentionObserved atomic.Bool
+	done               chan struct{}
+	expireOnce         sync.Once
+}
+
+func newOSContentionProbeContext(parent context.Context) *osContentionProbeContext {
+	return &osContentionProbeContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *osContentionProbeContext) arm() {
+	c.armed.Store(true)
+}
+
+func (c *osContentionProbeContext) Done() <-chan struct{} {
+	if c.armed.Load() {
+		c.expireOnce.Do(func() {
+			c.contentionObserved.Store(true)
+			close(c.done)
+		})
+		return c.done
+	}
+	return c.Context.Done()
+}
+
+func (c *osContentionProbeContext) Err() error {
+	if c.contentionObserved.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
 // TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry proves
 // [P2-2], [P2-3], [P3-1], [P3-2], [P3-4], and [R20 P2-02]:
 //  1. Local layout lock acquisition honors ctx cancellation immediately ([P3-1]).
@@ -170,17 +214,21 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		t.Fatalf("post-save token mismatch against second instance GetSnapshot: put=%q get=%q", tok1, got)
 	}
 
-	// 1. [R22 P3-1] Observed live OS file-lock contention between independent
-	//    *Service instances sharing DataRoot, with bounded timeouts on every wait
+	// 1. [R22/R23 P3-1 / N1] Observed live OS file-lock contention between
+	//    independent *Service instances sharing DataRoot, with bounded waits
 	//    and explicit failure if any holder timeout fires:
 	//    - svcA acquires the exclusive OS file lock and holds it until releaseA.
 	//    - svcB enters withExclusiveFileLockCtx and blocks on the OS lock.
-	//    - svcProbe enters withExclusiveFileLockCtx (signaling probeEnteringFileLock
-	//      before blocking on the OS lock) with a generous 150ms deadline, MUST fail
-	//      with context.DeadlineExceeded while svcA holds the lock, and MUST NOT
-	//      acquire the lock while svcA holds it!
+	//    - A direct non-blocking OS lock probe on layoutPath AND a 3rd
+	//      independent *Service instance (svcProbe) both run with live
+	//      osContentionProbeContext (armed ONLY before OS lock entry, expiring
+	//      strictly after an actual unsuccessful OS lock syscall triggers
+	//      post-contention Done()), proving real OS lock rejection while svcA
+	//      holds the lock.
 	//    - Releasing svcA lets svcB enter strictly afterward and fail cleanly
-	//      with LayoutConflictError carrying svcA's exact post-save token!
+	//      with LayoutConflictError carrying svcA's exact post-save token,
+	//      followed by an uncontended post-release OS lock probe succeeding
+	//      immediately without observing contention.
 	aAcquired := make(chan struct{})
 	bEnteringFileLock := make(chan struct{})
 	bAcquired := make(chan struct{})
@@ -240,9 +288,32 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		t.Fatalf("[P3-1] timed out waiting for svcB to enter file-lock acquisition")
 	}
 
-	// Prove live OS file-lock contention while svcA holds the lock: a 3rd
-	// independent *Service instance signals entry into OS file-lock acquisition
-	// BEFORE timing out with DeadlineExceeded (and never acquires the lock!).
+	// [R23 N1] Prove live OS file-lock contention while svcA holds the lock:
+	// (a) Direct OS lock probe on layoutPath observes an actual unsuccessful
+	//     non-blocking OS lock attempt (contentionObserved == true) before
+	//     returning DeadlineExceeded without acquiring the lock.
+	layoutPath := svcA.store.layoutPath(scope.TenantID, scope.AccountID)
+	directProbeCtx := newOSContentionProbeContext(ctx)
+	directProbeCtx.arm()
+	var directProbeAcquired atomic.Bool
+	directProbeErr := withExclusiveFileLockCtx(directProbeCtx, layoutPath, func() error {
+		directProbeAcquired.Store(true)
+		return nil
+	})
+	if !errors.Is(directProbeErr, context.DeadlineExceeded) {
+		t.Fatalf("[N1] expected direct OS lock contention probe to return DeadlineExceeded, got: %v", directProbeErr)
+	}
+	if !directProbeCtx.contentionObserved.Load() {
+		t.Fatalf("[N1] direct OS lock probe exited without observing real OS lock contention")
+	}
+	if directProbeAcquired.Load() {
+		t.Fatalf("[N1] direct OS lock probe unexpectedly acquired lock while svcA held it")
+	}
+
+	// (b) A 3rd independent *Service instance arms osContentionProbeContext
+	//     strictly on OS lock entry (after its own semaphore) and observes real
+	//     OS lock contention inside SaveLayoutConditional before returning
+	//     DeadlineExceeded without acquiring the lock!
 	svcProbe := New(Config{
 		Reader:   sharedReader,
 		DataRoot: sharedRoot,
@@ -250,14 +321,14 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	})
 	probeEnteringFileLock := make(chan struct{})
 	var probeAcquired atomic.Bool
+	probeCtx := newOSContentionProbeContext(ctx)
 	svcProbe.store.onLayoutLockBeforeFileLock = func() {
+		probeCtx.arm()
 		close(probeEnteringFileLock)
 	}
 	svcProbe.store.onLayoutLockAcquiredHook = func() {
 		probeAcquired.Store(true)
 	}
-	probeCtx, probeCancel := context.WithTimeout(ctx, 150*time.Millisecond)
-	defer probeCancel()
 	probeDone := make(chan error, 1)
 	go func() {
 		_, _, err := svcProbe.SaveLayoutConditional(probeCtx, scope, cloneLayout(seedLayout), SaveLayoutConditionalOptions{
@@ -278,6 +349,9 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	}
 	if !errors.Is(probeErr, context.DeadlineExceeded) {
 		t.Fatalf("[P3-1] expected live OS file-lock contention probe to time out with DeadlineExceeded, got: %v", probeErr)
+	}
+	if !probeCtx.contentionObserved.Load() {
+		t.Fatalf("[N1] svcProbe returned DeadlineExceeded without observing real OS file-lock contention")
 	}
 	if probeAcquired.Load() {
 		t.Fatalf("[P3-1] svcProbe unexpectedly acquired OS file lock while svcA held it")
@@ -310,6 +384,22 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	svcA.store.onLayoutLockAcquiredHook = nil
 	svcB.store.onLayoutLockBeforeFileLock = nil
 	svcB.store.onLayoutLockAcquiredHook = nil
+
+	// [R23 N1] After svcA and svcB release the lock, an armed OS lock probe on
+	// layoutPath acquires immediately on the first non-blocking attempt without
+	// hitting post-contention Done().
+	postReleaseCtx := newOSContentionProbeContext(ctx)
+	postReleaseCtx.arm()
+	var postReleaseAcquired atomic.Bool
+	if postErr := withExclusiveFileLockCtx(postReleaseCtx, layoutPath, func() error {
+		postReleaseAcquired.Store(true)
+		return nil
+	}); postErr != nil {
+		t.Fatalf("[N1] expected post-release OS lock probe to succeed, got: %v", postErr)
+	}
+	if !postReleaseAcquired.Load() || postReleaseCtx.contentionObserved.Load() {
+		t.Fatalf("[N1] unexpected post-release OS lock probe state: acquired=%v contention=%v", postReleaseAcquired.Load(), postReleaseCtx.contentionObserved.Load())
+	}
 
 	if saveErrA != nil {
 		t.Fatalf("[P3-04] expected svcA to win deterministically, got error: %v", saveErrA)

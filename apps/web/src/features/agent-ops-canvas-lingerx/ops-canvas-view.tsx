@@ -784,6 +784,24 @@ function OpsCanvasWorkspace({
     [],
   );
 
+  // R23 [F8]: Register an active tenant-scoped error consumer so conflicts
+  // latched across unmount/remount or in-flight PUT settlement ALWAYS route
+  // to the mounted replacement view instead of an unmounted view's callback.
+  useEffect(() => {
+    if (readOnly) return undefined;
+    const requestedTenantId = tenantId;
+    return syncStore.registerErrorConsumer((err) => {
+      if (
+        !mountedRef.current ||
+        activeTenantRef.current !== requestedTenantId
+      ) {
+        return false;
+      }
+      reportActionError(err);
+      return true;
+    });
+  }, [readOnly, reportActionError, syncStore, tenantId]);
+
   const nodes = useMemo(
     () =>
       Array.isArray(snapshot?.nodes)
@@ -1060,7 +1078,9 @@ function OpsCanvasWorkspace({
             activeTenantRef.current === requestedTenantId
           ) {
             reportActionError(err);
+            return true;
           }
+          return false;
         },
         queryClient,
         stageSize: stageSizeRef.current,
@@ -1137,7 +1157,9 @@ function OpsCanvasWorkspace({
           activeTenantRef.current === requestedTenantId
         ) {
           reportActionError(err);
+          return true;
         }
+        return false;
       },
       queryClient,
       stageSize: stageSizeRef.current,
@@ -1278,7 +1300,9 @@ function OpsCanvasWorkspace({
           activeTenantRef.current === requestedTenantId
         ) {
           reportActionError(err);
+          return true;
         }
+        return false;
       };
 
       if (dropped && draggedNode && memberRef && effectiveZones.length > 0) {

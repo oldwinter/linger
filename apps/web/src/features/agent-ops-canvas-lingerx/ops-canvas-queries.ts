@@ -34,6 +34,7 @@ import {
   type CachedSnapshotTokenProvenance,
   OpsCanvasPreconditionUnresolvedError,
   type ParsedOpsCanvasETag,
+  computeRawCanvasPersistenceSignature,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
   isTenantEverTokenized,
@@ -795,7 +796,25 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
         queryClient,
         tenantId,
       );
+      const prevCacheBeforeWrite =
+        queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(tenantId),
+        );
+      // R23 [F5]: Verify full projection identity and absence of external
+      // replacement BEFORE binding `ackProvenance` onto the merged cache entry!
+      const prevExactBoundProvenance = prevCacheBeforeWrite
+        ? resolveSnapshotBoundProvenance(
+            queryClient,
+            tenantId,
+            prevCacheBeforeWrite,
+          )
+        : null;
+      const prevStoreExternallyInvalidated = Boolean(
+        store?.isProvenanceInvalidatedByExternalWrite(),
+      );
       let retainedNewerCachedLayout = false;
+      let cacheTopologyOrIdentityReplaced =
+        !prevExactBoundProvenance || prevStoreExternallyInvalidated;
       const nextCached = queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => {
@@ -817,6 +836,14 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
             retainedNewerCachedLayout = true;
             return current;
           }
+          if (
+            normalizedBase &&
+            current !== context?.baseSnapshot &&
+            computeRawCanvasPersistenceSignature(normalizedBase) !==
+              computeRawCanvasPersistenceSignature(normalizedCurrent)
+          ) {
+            cacheTopologyOrIdentityReplaced = true;
+          }
           return { ...normalizedCurrent, layout };
         },
       );
@@ -825,21 +852,30 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       if (retainedNewerCachedLayout) {
         return;
       }
-      const nextToken = parsedETag.kind === "strong" ? parsedETag.token : null;
+      const canBindAckProvenance = !cacheTopologyOrIdentityReplaced;
+      const nextToken =
+        canBindAckProvenance && parsedETag.kind === "strong"
+          ? parsedETag.token
+          : null;
       store?.advanceWriteEpoch(layout, nextToken);
+      if (!canBindAckProvenance) {
+        store?.invalidateTokenProvenance();
+      }
       if (nextCached) {
         const wasTokenized =
           prevQueryState.everTokenized ||
           isTenantEverTokenized(queryClient, tenantId);
         let ackProvenance: CachedSnapshotTokenProvenance | null = null;
-        if (parsedETag.kind === "strong") {
-          ackProvenance = { kind: "tokenized", token: parsedETag.token };
-        } else if (
-          parsedETag.kind === "absent" &&
-          !wasTokenized &&
-          prevQueryState.provenance?.kind === "tokenless"
-        ) {
-          ackProvenance = { kind: "tokenless" };
+        if (canBindAckProvenance) {
+          if (parsedETag.kind === "strong") {
+            ackProvenance = { kind: "tokenized", token: parsedETag.token };
+          } else if (
+            parsedETag.kind === "absent" &&
+            !wasTokenized &&
+            prevQueryState.provenance?.kind === "tokenless"
+          ) {
+            ackProvenance = { kind: "tokenless" };
+          }
         }
         recordQuerySnapshotTokenProvenance(
           queryClient,
