@@ -278,19 +278,23 @@ public actor MockCoreBridge: CoreBridgeClient {
 
         switch type {
         case "prefs.setTheme":
-            if let raw = payload?.objectValue?["theme"] {
-                guard case .string(let next) = raw else {
-                    return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid theme type")
-                }
-                prefs.theme = Self.normalizeThemePreference(next)
+            guard let decoded = Self.decodeMockPayload(
+                payload,
+                as: MockSetThemePayload.self,
+                emptyDefault: MockSetThemePayload(theme: nil)
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid theme payload")
             }
+            prefs.theme = Self.normalizeThemePreference(decoded.theme ?? "")
         case "prefs.setLanguage":
-            if let raw = payload?.objectValue?["language"] {
-                guard case .string(let next) = raw else {
-                    return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid language type")
-                }
-                prefs.language = Self.normalizeLanguagePreference(next)
+            guard let decoded = Self.decodeMockPayload(
+                payload,
+                as: MockSetLanguagePayload.self,
+                emptyDefault: MockSetLanguagePayload(language: nil)
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid language payload")
             }
+            prefs.language = Self.normalizeLanguagePreference(decoded.language ?? "")
         case "prefs.setHaptics":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.hapticsDisabled = !enabled }
         case "prefs.setBiometric":
@@ -298,36 +302,25 @@ public actor MockCoreBridge: CoreBridgeClient {
         case "prefs.setComposerReturnSends":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
         case "prefs.update":
-            // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:1380`):
-            // reject wrong JSON field types with INVALID_PAYLOAD without mutating prefs,
-            // decode a fresh AppPreferences replacement payload normalizing absent/invalid
-            // theme and language strings to "system", and preserve existing `prefs.activeHostId`.
-            let obj: [String: JSONValue]
-            switch payload {
-            case nil, .null:
-                obj = [:]
-            case .object(let map):
-                obj = map
-            default:
+            // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:179,1380`):
+            // decode against a strict Decodable mirror of Go `config.AppPreferences` (including
+            // nested `edge_ai`, `updates`, and `world_radio` structs) so wrong JSON types reject
+            // with INVALID_PAYLOAD without mutating prefs, absent/null theme and language normalize
+            // to "system", and existing `prefs.activeHostId` is preserved.
+            guard let decoded = Self.decodeMockPayload(
+                payload,
+                as: MockAppPreferencesUpdatePayload.self,
+                emptyDefault: MockAppPreferencesUpdatePayload()
+            ) else {
                 return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update payload")
             }
-            guard let themeRaw = Self.decodeOptionalStringField(obj["theme"]),
-                  let languageRaw = Self.decodeOptionalStringField(obj["language"]),
-                  let hapticsDisabled = Self.decodeOptionalBoolField(obj["haptics_disabled"]),
-                  let biometricLock = Self.decodeOptionalBoolField(obj["biometric_lock"]),
-                  let compactMode = Self.decodeOptionalBoolField(obj["compact_mode"]),
-                  let composerReturnSends = Self.decodeOptionalBoolField(obj["composer_return_sends"]),
-                  Self.decodeOptionalStringField(obj["active_host_id"]) != nil
-            else {
-                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update field type")
-            }
             prefs = AppPreferencesDTO(
-                theme: Self.normalizeThemePreference(themeRaw ?? ""),
-                language: Self.normalizeLanguagePreference(languageRaw ?? ""),
-                hapticsDisabled: hapticsDisabled ?? false,
-                biometricLock: biometricLock ?? false,
-                compactMode: compactMode ?? false,
-                composerReturnSends: composerReturnSends ?? false,
+                theme: Self.normalizeThemePreference(decoded.theme ?? ""),
+                language: Self.normalizeLanguagePreference(decoded.language ?? ""),
+                hapticsDisabled: decoded.hapticsDisabled ?? false,
+                biometricLock: decoded.biometricLock ?? false,
+                compactMode: decoded.compactMode ?? false,
+                composerReturnSends: decoded.composerReturnSends ?? false,
                 activeHostId: prefs.activeHostId
             )
         case "lifecycle.setBiometricLocked":
@@ -925,23 +918,163 @@ public actor MockCoreBridge: CoreBridgeClient {
         }
     }
 
-    private static func decodeOptionalStringField(_ value: JSONValue?) -> String?? {
-        switch value {
-        case nil, .null:
-            return .some(nil)
-        case .string(let s):
-            return .some(s)
-        default:
-            return nil
+    private struct MockSetThemePayload: Decodable {
+        let theme: String?
+    }
+
+    private struct MockSetLanguagePayload: Decodable {
+        let language: String?
+    }
+
+    private struct MockEdgeAIPreferencesPayload: Decodable {
+        let enabled: Bool?
+        let backend: String?
+        let bridgeURL: String?
+        let maxMemoryMB: Int?
+        let minBatteryPercent: Int?
+        let thermalGuard: String?
+        let secretGuardMode: String?
+        let voiceStructureDisabled: Bool?
+        let hybridSearchDisabled: Bool?
+        let decisionTriageDisabled: Bool?
+        let draftGuardDisabled: Bool?
+        let emergencyAssistDisabled: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case enabled
+            case backend
+            case bridgeURL = "bridge_url"
+            case maxMemoryMB = "max_memory_mb"
+            case minBatteryPercent = "min_battery_percent"
+            case thermalGuard = "thermal_guard"
+            case secretGuardMode = "secret_guard_mode"
+            case voiceStructureDisabled = "voice_structure_disabled"
+            case hybridSearchDisabled = "hybrid_search_disabled"
+            case decisionTriageDisabled = "decision_triage_disabled"
+            case draftGuardDisabled = "draft_guard_disabled"
+            case emergencyAssistDisabled = "emergency_assist_disabled"
         }
     }
 
-    private static func decodeOptionalBoolField(_ value: JSONValue?) -> Bool?? {
-        switch value {
+    private struct MockUpdatePreferencesPayload: Decodable {
+        let autoCheckDisabled: Bool?
+        let skippedVersion: String?
+        let lastCheckedAtUnix: Int64?
+        let etag: String?
+
+        enum CodingKeys: String, CodingKey {
+            case autoCheckDisabled = "auto_check_disabled"
+            case skippedVersion = "skipped_version"
+            case lastCheckedAtUnix = "last_checked_at_unix"
+            case etag
+        }
+    }
+
+    private struct MockWorldRadioFavoritePayload: Decodable {
+        let stationUUID: String?
+        let name: String?
+        let countryCode: String?
+        let city: String?
+        let lat: Double?
+        let lon: Double?
+        let streamURL: String?
+        let httpsReady: Bool?
+        let languages: [String]?
+        let tags: [String]?
+        let bitrate: Int?
+        let codec: String?
+        let savedAtMs: Int64?
+
+        enum CodingKeys: String, CodingKey {
+            case stationUUID = "station_uuid"
+            case name
+            case countryCode = "country_code"
+            case city
+            case lat
+            case lon
+            case streamURL = "stream_url"
+            case httpsReady = "https_ready"
+            case languages
+            case tags
+            case bitrate
+            case codec
+            case savedAtMs = "saved_at_ms"
+        }
+    }
+
+    private struct MockWorldRadioPreferencesPayload: Decodable {
+        let favorites: [MockWorldRadioFavoritePayload]?
+        let exploredCountries: [String]?
+        let skipKnownLanguages: [String]?
+        let languageFilterMode: String?
+        let whitelistLanguages: [String]?
+        let globeTheme: String?
+        let autoRoamMinutes: Int?
+        let totalListenMinutes: Int?
+        let customStations: [MockWorldRadioFavoritePayload]?
+
+        enum CodingKeys: String, CodingKey {
+            case favorites
+            case exploredCountries = "explored_countries"
+            case skipKnownLanguages = "skip_known_languages"
+            case languageFilterMode = "language_filter_mode"
+            case whitelistLanguages = "whitelist_languages"
+            case globeTheme = "globe_theme"
+            case autoRoamMinutes = "auto_roam_minutes"
+            case totalListenMinutes = "total_listen_minutes"
+            case customStations = "custom_stations"
+        }
+    }
+
+    private struct MockAppPreferencesUpdatePayload: Decodable {
+        let theme: String?
+        let language: String?
+        let biometricLock: Bool?
+        let compactMode: Bool?
+        let hapticsDisabled: Bool?
+        let composerReturnSends: Bool?
+        let activeHostId: String?
+        let edgeAI: MockEdgeAIPreferencesPayload?
+        let updates: MockUpdatePreferencesPayload?
+        let worldRadio: MockWorldRadioPreferencesPayload?
+
+        init() {
+            self.theme = nil
+            self.language = nil
+            self.biometricLock = nil
+            self.compactMode = nil
+            self.hapticsDisabled = nil
+            self.composerReturnSends = nil
+            self.activeHostId = nil
+            self.edgeAI = nil
+            self.updates = nil
+            self.worldRadio = nil
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case theme
+            case language
+            case biometricLock = "biometric_lock"
+            case compactMode = "compact_mode"
+            case hapticsDisabled = "haptics_disabled"
+            case composerReturnSends = "composer_return_sends"
+            case activeHostId = "active_host_id"
+            case edgeAI = "edge_ai"
+            case updates
+            case worldRadio = "world_radio"
+        }
+    }
+
+    private static func decodeMockPayload<T: Decodable>(
+        _ payload: JSONValue?,
+        as type: T.Type,
+        emptyDefault: T
+    ) -> T? {
+        switch payload {
         case nil, .null:
-            return .some(nil)
-        case .bool(let b):
-            return .some(b)
+            return emptyDefault
+        case .object:
+            return try? payload?.decode(type)
         default:
             return nil
         }

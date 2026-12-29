@@ -539,6 +539,33 @@ class OfflineWorkspaceBannerPolicyTest {
             classifyOfflineBannerDetail("api 502 UNKNOWN: synthetic"),
         )
 
+        // Codex R4 P3-1: structured non-connectivity API codes MUST NOT fall through to prose scanning,
+        // and unstructured prose numeric status matching MUST require word boundaries.
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("api 404 NOT_FOUND: Room 4031 not found"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("""api 400 INVALID_PAYLOAD: ["timeout"]"""),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("Room 4031 not found"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("Ticket 14012 unavailable"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.DNS_UNREACHABLE,
+            classifyOfflineBannerDetail("api 503 SERVICE_UNAVAILABLE: no such host"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.CONNECTION_REFUSED,
+            classifyOfflineBannerDetail("api 502 BAD_GATEWAY: connection refused"),
+        )
+
         // Codex R2 P3-1: wrapped API errors retain non-NONE category BOTH before and after sanitizeCoreErrorMessage stripping
         val rawUnreachable = "api 503 HOST_UNREACHABLE: Desktop did not respond in time."
         assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, classifyOfflineBannerDetail(rawUnreachable))
@@ -690,6 +717,51 @@ class OfflineWorkspaceBannerPolicyTest {
         assertEquals(
             BannerToastContent.SafeText("Couldn't sync that change. Try again."),
             resolveBannerToastContent(action404.bannerError, action404.bannerErrorOrigin, action404.bannerErrorDetailKind),
+        )
+
+        // Codex R4 P3-1: structured non-connectivity API codes containing prose digits/keywords still use fallback/GenericFallback
+        val action404Room4031 = LingerUiState().withUntrustedBannerError(
+            rawMessage = "api 404 NOT_FOUND: Room 4031 not found",
+            fallbackTrustedMessage = "Couldn't sync that change. Try again.",
+        )
+        assertEquals(BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE, action404Room4031.bannerErrorOrigin)
+        assertEquals(OfflineBannerDetailKind.NONE, action404Room4031.bannerErrorDetailKind)
+        assertEquals(
+            BannerToastContent.SafeText("Couldn't sync that change. Try again."),
+            resolveBannerToastContent(
+                action404Room4031.bannerError,
+                action404Room4031.bannerErrorOrigin,
+                action404Room4031.bannerErrorDetailKind,
+            ),
+        )
+        assertEquals(
+            BannerToastContent.GenericFallback,
+            resolveBannerToastContent(
+                rawBannerError = "api 404 NOT_FOUND: Room 4031 not found",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
+
+        val action400TimeoutProse = LingerUiState().withUntrustedBannerError(
+            rawMessage = """api 400 INVALID_PAYLOAD: ["timeout"]""",
+            fallbackTrustedMessage = "Couldn't sync that change. Try again.",
+        )
+        assertEquals(BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE, action400TimeoutProse.bannerErrorOrigin)
+        assertEquals(OfflineBannerDetailKind.NONE, action400TimeoutProse.bannerErrorDetailKind)
+        assertEquals(
+            BannerToastContent.SafeText("Couldn't sync that change. Try again."),
+            resolveBannerToastContent(
+                action400TimeoutProse.bannerError,
+                action400TimeoutProse.bannerErrorOrigin,
+                action400TimeoutProse.bannerErrorDetailKind,
+            ),
+        )
+        assertEquals(
+            BannerToastContent.GenericFallback,
+            resolveBannerToastContent(
+                rawBannerError = """api 400 INVALID_PAYLOAD: ["timeout"]""",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
         )
 
         val action401 = LingerUiState().withUntrustedBannerError(

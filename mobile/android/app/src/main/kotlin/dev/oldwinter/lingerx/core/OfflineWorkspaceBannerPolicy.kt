@@ -163,6 +163,16 @@ private val FORBIDDEN_HOST_LABEL_PREFIXES: List<String> = listOf(
 private val LEADING_API_ERROR_RE = Regex("""(?i)^api\s+(\d{3})(?:\s+([A-Za-z][A-Za-z0-9_]*))?\s*(?::|$)""")
 private val LEADING_CANONICAL_CODE_RE = Regex("""^([A-Z][A-Z0-9_]{2,})\s*:""")
 private val LEADING_HTTP_STATUS_RE = Regex("""(?i)^(?:http\s+)?(\d{3})\b""")
+private val AUTH_STATUS_CODE_WORD_RE = Regex("""\b(?:401|403)\b""")
+private val GENERIC_WRAPPER_PREFIX_CODES: Set<String> = setOf(
+    "ERROR",
+    "WARNING",
+    "DETAILS",
+    "FAILED",
+    "FAILURE",
+    "SERVICE_UNAVAILABLE",
+    "BAD_GATEWAY",
+)
 private val SECRET_OR_SENSITIVE_RE = Regex(
     """(?i)(?:\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{4,}|(?:token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie|set-cookie|x-api-key|session[_-]?id|sig|signature|code|request[_-]?id|key)\s*[:=]|"password"|"secret"|"token"|-----BEGIN\s+[A-Z ]*KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\b(?:sk-|ghp_|gho_|ghu_|glpat-|xox[baprs]-|lingertok_)[A-Za-z0-9_-]+)""",
 )
@@ -259,21 +269,38 @@ fun sanitizeHostDisplayLabel(rawHostName: String?): String? {
     return collapsed
 }
 
+/**
+ * Classifies authoritative leading structured HTTP/API error prefixes.
+ * Returns:
+ * - A specific [OfflineBannerDetailKind] when the structured status/code maps to a known
+ *   connectivity/auth category;
+ * - [OfflineBannerDetailKind.NONE] when the input has an authoritative structured non-connectivity
+ *   API status/code (e.g. `api 404 NOT_FOUND:`, `api 400 INVALID_PAYLOAD:`) so untrusted trailing
+ *   prose is NEVER scanned and cannot false-match keywords or digits;
+ * - `null` when no authoritative structured prefix is present (or it is a generic gateway wrapper
+ *   like `503 SERVICE_UNAVAILABLE` / `502 BAD_GATEWAY`), permitting unstructured prose fallback.
+ */
 private fun classifyStructuredErrorPrefix(text: String): OfflineBannerDetailKind? {
     var httpStatus: Int? = null
     var errorCode: String? = null
+    var hasStructuredApiPrefix = false
+    var hasCanonicalCodePrefix = false
+    var hasHttpStatusPrefix = false
 
     val apiMatch = LEADING_API_ERROR_RE.find(text)
     if (apiMatch != null) {
+        hasStructuredApiPrefix = true
         httpStatus = apiMatch.groupValues[1].toIntOrNull()
         errorCode = apiMatch.groupValues[2].takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT)
     } else {
         val codeMatch = LEADING_CANONICAL_CODE_RE.find(text)
         if (codeMatch != null) {
+            hasCanonicalCodePrefix = true
             errorCode = codeMatch.groupValues[1].uppercase(Locale.ROOT)
         } else {
             val httpMatch = LEADING_HTTP_STATUS_RE.find(text)
             if (httpMatch != null) {
+                hasHttpStatusPrefix = true
                 httpStatus = httpMatch.groupValues[1].toIntOrNull()
             }
         }
@@ -309,11 +336,27 @@ private fun classifyStructuredErrorPrefix(text: String): OfflineBannerDetailKind
         }
     }
 
-    return when (httpStatus) {
-        401, 403 -> OfflineBannerDetailKind.AUTH_REQUIRED
-        408, 504 -> OfflineBannerDetailKind.TIMEOUT
-        else -> null
+    when (httpStatus) {
+        401, 403 -> return OfflineBannerDetailKind.AUTH_REQUIRED
+        408, 504 -> return OfflineBannerDetailKind.TIMEOUT
     }
+
+    if (hasStructuredApiPrefix) {
+        val isGenericGatewayWrapper = (httpStatus == 503 && (errorCode == null || errorCode == "SERVICE_UNAVAILABLE")) ||
+            (httpStatus == 502 && (errorCode == null || errorCode == "BAD_GATEWAY"))
+        return if (isGenericGatewayWrapper) null else OfflineBannerDetailKind.NONE
+    }
+    if (hasCanonicalCodePrefix) {
+        return if (errorCode != null && errorCode in GENERIC_WRAPPER_PREFIX_CODES) {
+            null
+        } else {
+            OfflineBannerDetailKind.NONE
+        }
+    }
+    if (hasHttpStatusPrefix) {
+        return if (httpStatus == 502 || httpStatus == 503) null else OfflineBannerDetailKind.NONE
+    }
+    return null
 }
 
 /**
@@ -321,7 +364,8 @@ private fun classifyStructuredErrorPrefix(text: String): OfflineBannerDetailKind
  * Always fails closed to [OfflineBannerDetailKind.NONE] on JSON blobs/arrays, credentials,
  * query strings, non-transport URL schemes, or unrecognized text.
  * Parses authoritative leading HTTP/API status and error-code prefixes FIRST so structured
- * codes always take precedence over free-form trailing prose.
+ * codes always take precedence over free-form trailing prose and non-connectivity API codes
+ * never fall through to prose scanning.
  */
 fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
     val text = raw?.trim().orEmpty()
@@ -342,9 +386,10 @@ fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
     return when {
         "tls" in lower || "x509" in lower || "certificate" in lower || "ssl" in lower || "spki" in lower ->
             OfflineBannerDetailKind.TLS_ERROR
-        "401" in lower || "403" in lower || "unauthorized" in lower || "unauthenticated" in lower ||
-            "auth_required" in lower || "session_expired" in lower || "forbidden" in lower ||
-            "sign in again" in lower || "re-authenticate" in lower || "session expired" in lower ->
+        AUTH_STATUS_CODE_WORD_RE.containsMatchIn(lower) || "unauthorized" in lower ||
+            "unauthenticated" in lower || "auth_required" in lower || "session_expired" in lower ||
+            "forbidden" in lower || "sign in again" in lower || "re-authenticate" in lower ||
+            "session expired" in lower ->
             OfflineBannerDetailKind.AUTH_REQUIRED
         "no such host" in lower || "unknownhost" in lower || "dns" in lower ||
             "host_unreachable" in lower || "unreachable" in lower || "no route to host" in lower ||
