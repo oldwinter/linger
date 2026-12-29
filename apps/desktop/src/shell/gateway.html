@@ -53,7 +53,7 @@
       }
 
       @media (prefers-color-scheme: dark) {
-        :root:not([data-theme="light"]) {
+        :root:not([data-theme]) {
           --bg: #0e1014;
           --sidebar: #13151a;
           --surface: #181b22;
@@ -212,7 +212,7 @@
 
       /* Reserve both action slots while reading the local configuration. */
       #btn-airgap-top {
-        min-inline-size: 9.5em;
+        min-inline-size: 12.25em;
       }
 
       #btn-return-full {
@@ -422,19 +422,8 @@
 
       .sidebar-foot {
         padding: 10px;
-        border-radius: 10px;
-        background: var(--surface);
-        border: 1px solid var(--border);
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
         font-size: 11.5px;
         color: var(--muted);
-      }
-
-      .sidebar-foot strong {
-        color: var(--ink);
-        font-size: 12px;
       }
 
       /* Content area */
@@ -894,6 +883,19 @@
         cursor: progress;
       }
 
+      @media (prefers-reduced-motion: no-preference) {
+        .seg-btn {
+          transition: transform 120ms ease;
+        }
+        .seg-btn:active:not(:disabled, [aria-disabled="true"]) {
+          transform: scale(0.97);
+        }
+      }
+
+      .switching-theme :is(.btn, .nav-item, .switch) {
+        transition: none;
+      }
+
       /* Modal */
       .modal-backdrop {
         position: fixed;
@@ -1013,16 +1015,12 @@
         .service-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
         }
-        .memory-capsule {
+        .memory-capsule,
+        .mode-pill {
           display: none;
         }
         .content {
           padding: 16px;
-        }
-      }
-      @media (max-width: 779px) {
-        .mode-pill {
-          display: none;
         }
       }
       @media (max-width: 640px) {
@@ -1194,11 +1192,8 @@
             </button>
           </nav>
 
-          <div class="sidebar-foot">
-            <strong id="sidebar-daemon-state">Daemon · Local Only</strong>
-            <span id="sidebar-version" data-t="brandSubtitle"
-              >Local models and API gateway</span
-            >
+          <div class="sidebar-foot" id="sidebar-version" data-t="brandSubtitle">
+            Local models and API gateway
           </div>
         </aside>
 
@@ -1763,9 +1758,16 @@
               <div class="card">
                 <div class="row-item">
                   <div class="row-meta">
-                    <strong data-t="settingsThemeLabel">Appearance</strong>
+                    <strong id="theme-label" data-t="settingsThemeLabel"
+                      >Appearance</strong
+                    >
                   </div>
-                  <div class="segmented" id="theme-segmented">
+                  <div
+                    class="segmented"
+                    id="theme-segmented"
+                    role="group"
+                    aria-labelledby="theme-label"
+                  >
                     <button
                       type="button"
                       class="seg-btn"
@@ -1840,8 +1842,8 @@
                       >Air-Gapped Mode</strong
                     >
                     <div class="subtext" data-t="settingsAirgapDesc">
-                      Hard-lock outbound network access to 127.0.0.1 loopback
-                      and pause LAN listeners.
+                      Block external connections and pause model downloads and
+                      LAN sharing. You can still use models on this computer.
                     </div>
                   </div>
                   <button
@@ -2315,6 +2317,14 @@
           el.classList.remove("hidden");
           if (state.toastTimer) clearTimeout(state.toastTimer);
           state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2200);
+          return state.toastTimer;
+        }
+
+        function dismissToast(timer) {
+          if (!timer || timer !== state.toastTimer) return;
+          clearTimeout(timer);
+          state.toastTimer = null;
+          $("toast").classList.add("hidden");
         }
 
         function formatBytes(bytes) {
@@ -2352,18 +2362,42 @@
           }
         }
 
-        function applyTheme(theme) {
+        const initialTheme = document.documentElement.dataset.theme ?? "system";
+        const themeChoices = [];
+        let themeErrorTimer;
+        let paletteFrame;
+        function switchPalette() {
+          // Paint foregrounds and backgrounds together, then restore the
+          // hover transitions. A second change restarts the frame boundary.
+          if (!window.requestAnimationFrame) return;
           const root = document.documentElement;
+          root.classList.add("switching-theme");
+          cancelAnimationFrame(paletteFrame);
+          paletteFrame = requestAnimationFrame(() => {
+            paletteFrame = requestAnimationFrame(() => {
+              root.classList.remove("switching-theme");
+            });
+          });
+        }
+        window
+          .matchMedia?.("(prefers-color-scheme: dark)")
+          .addEventListener("change", () => {
+            if (!document.documentElement.dataset.theme) switchPalette();
+          });
+        function renderTheme() {
+          const theme =
+            themeChoices.at(-1)?.theme ?? state.settings?.theme ?? initialTheme;
+          const root = document.documentElement;
+          if ((root.dataset.theme ?? "system") !== theme) switchPalette();
           if (theme === "light" || theme === "dark" || theme === "black") {
             root.dataset.theme = theme;
           } else {
             delete root.dataset.theme;
           }
           for (const btn of document.querySelectorAll("[data-theme-val]")) {
-            btn.classList.toggle(
-              "active",
-              btn.getAttribute("data-theme-val") === (theme || "system"),
-            );
+            const selected = btn.getAttribute("data-theme-val") === theme;
+            btn.classList.toggle("active", selected);
+            btn.setAttribute("aria-pressed", String(selected));
           }
         }
 
@@ -2818,7 +2852,7 @@
             ? t("statusChecking")
             : airgapEnabled
               ? t("airgapActive")
-              : t("airgapToggle");
+              : t("settingsAirgapLabel");
 
           const awakeBtn = $("btn-power-awake-top");
           const awakeLabel = $("power-awake-top-label");
@@ -4035,7 +4069,7 @@
         function renderSettingsSection() {
           const cfg = state.settings;
           if (!cfg) return;
-          applyTheme(cfg.theme);
+          renderTheme();
           $("switch-auto-start").setAttribute(
             "aria-checked",
             String(cfg.autoStartGateway !== false),
@@ -4356,6 +4390,7 @@
 
         async function bootstrap() {
           try {
+            renderTheme();
             renderTopBar();
             refreshUnsettledControls();
             const [settingsRes, powerAwakeRes] = await Promise.allSettled([
@@ -5065,20 +5100,26 @@
         for (const btn of themeButtons) {
           btn.addEventListener("click", async () => {
             const theme = btn.getAttribute("data-theme-val");
-            if (!theme) return;
-            await runLockedAction(
-              "settings-theme",
-              async () => {
-                const next = await api.settings.update({ theme });
-                if (next && typeof next === "object") {
-                  state.settings = next;
-                }
-              },
-              {
-                controls: themeButtons,
-                onSettled: () => renderSettingsSection(),
-              },
-            );
+            if (!theme || btn.getAttribute("aria-pressed") === "true") return;
+            // Local writes are synchronous, but replies wait on gateway
+            // status. Keep earlier choices until a newer one is confirmed.
+            const choice = { theme };
+            dismissToast(themeErrorTimer);
+            themeChoices.push(choice);
+            renderTheme();
+            try {
+              await api.settings.update({ theme });
+              const index = themeChoices.indexOf(choice);
+              if (index > 0) themeChoices.splice(0, index);
+            } catch {
+              const index = themeChoices.indexOf(choice);
+              if (index < 0) return;
+              themeChoices.splice(index, 1);
+              if (index === themeChoices.length) {
+                renderTheme();
+                themeErrorTimer = showToast(t("settingsThemeFailed"), true);
+              }
+            }
           });
         }
         const langButtons = Array.from(
@@ -5109,8 +5150,10 @@
               await api.settings.update(request);
             } catch {
               if (pendingLanguage === request) {
-                showToast(t("settingsLanguageFailed"), true);
-                languageErrorTimer = state.toastTimer;
+                languageErrorTimer = showToast(
+                  t("settingsLanguageFailed"),
+                  true,
+                );
               }
             } finally {
               if (pendingLanguage === request) {
@@ -5301,11 +5344,10 @@
           // reading daemon status. A reversal can start immediately.
           if (payload.language === pendingLanguage?.language)
             pendingLanguage = null;
-          if (languageErrorTimer === state.toastTimer) {
-            clearTimeout(languageErrorTimer);
-            $("toast").classList.add("hidden");
-          }
+          dismissToast(languageErrorTimer);
           renderStaticMessages(payload);
+          if (themeErrorTimer && themeErrorTimer === state.toastTimer)
+            $("toast").textContent = t("settingsThemeFailed");
           renderLanguageChoice();
           state.revealedKey = null;
           state.docsRevealedKey = null;

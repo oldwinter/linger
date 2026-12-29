@@ -22,6 +22,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   document.documentElement.innerHTML = "";
   document.documentElement.lang = "";
+  document.documentElement.classList.remove("switching-theme");
+  delete document.documentElement.dataset.theme;
 });
 
 async function mountGateway(lanBaseUrls?: string[]) {
@@ -79,6 +81,115 @@ async function mountGateway(lanBaseUrls?: string[]) {
       receive!(resolvePageMessages(gatewayMessages, language)),
   };
 }
+
+it("keeps the last theme and keyboard focus when replies arrive out of order", async () => {
+  const { update, settings, switchTo } = await mountGateway();
+  const light = document.querySelector<HTMLButtonElement>(
+    '[data-theme-val="light"]',
+  )!;
+  const dark = document.querySelector<HTMLButtonElement>(
+    '[data-theme-val="dark"]',
+  )!;
+  let finishFirst!: (value: typeof settings) => void;
+  update.mockReturnValueOnce(
+    new Promise<typeof settings>((resolve) => {
+      finishFirst = resolve;
+    }),
+  );
+  update.mockResolvedValueOnce(settings);
+  light.focus();
+  light.click();
+  expect(document.activeElement).toBe(light);
+  expect(document.documentElement.dataset.theme).toBe("light");
+  expect(light.getAttribute("aria-pressed")).toBe("true");
+  switchTo("zh-CN");
+  expect(document.documentElement.dataset.theme).toBe("light");
+  dark.focus();
+  dark.click();
+  dark.click();
+  expect(update.mock.calls).toEqual([
+    [{ theme: "light" }],
+    [{ theme: "dark" }],
+  ]);
+  await vi.advanceTimersByTimeAsync(0);
+  finishFirst({ ...settings, theme: "light" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(dark);
+  expect(dark.getAttribute("aria-pressed")).toBe("true");
+  expect(light.getAttribute("aria-pressed")).toBe("false");
+  expect(document.documentElement.dataset.theme).toBe("dark");
+});
+
+it("falls back to the earlier choice while its successful save is waiting for gateway status", async () => {
+  const { update, settings } = await mountGateway();
+  let finishFirst!: (value: typeof settings) => void;
+  update
+    .mockReturnValueOnce(
+      new Promise<typeof settings>((resolve) => {
+        finishFirst = resolve;
+      }),
+    )
+    .mockRejectedValueOnce(new Error("write failed"));
+  const light = document.querySelector<HTMLButtonElement>(
+    '[data-theme-val="light"]',
+  )!;
+  const dark = document.querySelector<HTMLButtonElement>(
+    '[data-theme-val="dark"]',
+  )!;
+  light.click();
+  dark.focus();
+  dark.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.documentElement.dataset.theme).toBe("light");
+  expect(document.activeElement).toBe(dark);
+  finishFirst({ ...settings, theme: "light" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(light.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("restores the saved theme on a rejected change without moving focus", async () => {
+  const { update, switchTo } = await mountGateway();
+  switchTo("zh-CN");
+  const black = document.querySelector<HTMLButtonElement>(
+    '[data-theme-val="black"]',
+  )!;
+  update.mockRejectedValueOnce(new Error("write failed"));
+  black.focus();
+  black.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(black);
+  expect(black.getAttribute("aria-pressed")).toBe("false");
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(document.querySelector("#toast")?.textContent).toBe(
+    zhCN.gatewayConsole.settingsThemeFailed,
+  );
+  switchTo("en");
+  expect(document.querySelector("#toast")?.textContent).toBe(
+    "Could not save the theme. Try again.",
+  );
+  update.mockResolvedValueOnce({ theme: "black" });
+  black.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.querySelector("#toast")?.classList.contains("hidden")).toBe(
+    true,
+  );
+  expect(document.documentElement.dataset.theme).toBe("black");
+});
+
+it("uses the same mode label in both places without a permanent local-only claim", async () => {
+  const { switchTo } = await mountGateway(["http://192.0.2.1:23333/v1"]);
+  for (const language of ["en", "zh-CN"] as const) {
+    switchTo(language);
+    expect(document.querySelector(".sidebar-foot")?.textContent).not.toContain(
+      "Local Only",
+    );
+    const button = document.querySelector("#btn-airgap-top")!;
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    expect(button.textContent?.trim()).toBe(
+      document.querySelector("#settings-airgap-label")?.textContent?.trim(),
+    );
+  }
+});
 
 it("translates cached endpoint and LAN labels without replacing copy buttons", async () => {
   const { switchTo } = await mountGateway(["http://192.0.2.1:23333/v1"]);
