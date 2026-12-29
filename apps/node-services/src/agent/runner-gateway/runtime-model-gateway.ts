@@ -71,6 +71,9 @@ function modelCallFailure(error: unknown): unknown {
       const failure = modelInvokeFailure(
         error.readiness.runtimeType,
         error.readiness.availability,
+        error.readiness.computerId !== undefined
+          ? { computerId: error.readiness.computerId }
+          : undefined,
       );
       if (failure) return failure;
     }
