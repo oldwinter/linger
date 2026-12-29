@@ -104,6 +104,9 @@ type Service struct {
 	baseCtx     context.Context
 	baseCancel  context.CancelFunc
 	bgWG        sync.WaitGroup
+	// lifecycleMu also protects in-session drafts and their expiry timers.
+	calendarDrafts    map[calendarScope]*calendarDraft
+	calendarConnector *liveCalendarConnector
 	// slackSelfDMsMu guards slackSelfDMs, a bounded TTL cache of each Slack
 	// connection's DM with its own user.
 	slackSelfDMsMu sync.Mutex
@@ -230,6 +233,9 @@ func (s *Service) Close() {
 	}
 	s.lifecycleMu.Lock()
 	s.closed = true
+	for scope := range s.calendarDrafts {
+		s.removeCalendarDraftLocked(scope)
+	}
 	cancel := s.baseCancel
 	s.canvasDraftSyncsMu.Lock()
 	for id, entry := range s.canvasDraftSyncs {
