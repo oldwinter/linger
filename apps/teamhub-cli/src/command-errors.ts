@@ -301,6 +301,9 @@ const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/u;
 const WINDOWS_DRIVE_FORWARD_SLASH_RE = /^[A-Za-z]:\//u;
 const WINDOWS_DRIVE_COLON_RE = /^[A-Za-z]:/u;
 const UNC_OR_DEVICE_PREFIX_RE = /^[\\/]{2}/u;
+const SAFE_URI_TOKEN_RE =
+  /^(?:https?|linger|teamhub):\/\/[A-Za-z0-9][^\s\\~]*$/u;
+const UNSAFE_URI_SCHEME_RE = /^(?:javascript|data|vbscript):/iu;
 const WINDOWS_SHORT_NAME_SEGMENT_RE =
   /^[A-Za-z0-9_-]{1,6}~[1-9][0-9]{0,5}(?:\.[A-Za-z0-9_-]{1,3})?$/u;
 const PATH_VALUE_FLAGS = new Set([
@@ -361,6 +364,15 @@ function hasUnsafePathSegment(
   }
 
   if (candidate.includes(":")) {
+    if (UNSAFE_URI_SCHEME_RE.test(candidate)) {
+      return true;
+    }
+    if (candidate.includes("://")) {
+      // Allow only explicit non-filesystem URI schemes on non-path arguments,
+      // with a non-empty authority and no leading/trailing spaces, backslashes,
+      // or tildes.
+      return isPathValue || !SAFE_URI_TOKEN_RE.test(rawValue);
+    }
     // Inside single-quoted tokens or explicit path-flag values, colons are
     // valid ONLY as a Windows drive-letter prefix (C:\... or C:/...) with zero
     // additional NTFS ADS colons.
@@ -506,11 +518,13 @@ function parseSuggestedCommandTokens(
  * within 500 characters, contains no control/format/non-ASCII-whitespace/shell
  * metacharacters or PowerShell Unicode quotes/dashes, uses balanced
  * token-delimited quotes, rejects UNC/device/root-relative paths and NTFS ADS
- * or drive-relative colons, permits `\` strictly inside single-quoted local
- * paths (never unquoted, never inside double quotes, never immediately before
- * a closing single quote, and never alongside `"` inside single quotes), and
- * permits `~` strictly inside valid Windows 8.3 short-name path segments within
- * single-quoted tokens (e.g. `RUNNER~1`, `ADMINI~1`, `PROGRA~1`).
+ * or drive-relative colons, preserves explicit non-filesystem URI-scheme
+ * arguments (`https://`, `http://`, `linger://`, `teamhub://`) on non-path
+ * flags, permits `\` strictly inside single-quoted local paths (never unquoted,
+ * never inside double quotes, never immediately before a closing single quote,
+ * and never alongside `"` inside single quotes), and permits `~` strictly
+ * inside valid Windows 8.3 short-name path segments within single-quoted tokens
+ * (e.g. `RUNNER~1`, `ADMINI~1`, `PROGRA~1`).
  */
 export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;

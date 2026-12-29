@@ -640,6 +640,67 @@ it("rejects UNC, Windows device, root-relative, NTFS ADS, and drive-relative col
   }
 });
 
+it("preserves safe non-filesystem URI-scheme arguments while rejecting unsafe schemes and path-flag URIs", () => {
+  const safeUriCommands = [
+    "teamhub github read 'https://github.com/octo-org/api/pull/42'",
+    "teamhub connector read 'https://linear.app/team/issue/ENG-123'",
+    "teamhub connector read https://github.com/octo-org/api/pull/42",
+    "teamhub connector read 'http://localhost:8080/status'",
+    "teamhub connector read http://localhost:8080/status",
+    "teamhub connector read 'https://en.wikipedia.org/wiki/Foo:Bar'",
+    "teamhub docs get 'linger://resources/workspace'",
+    "teamhub wiki propose --source 'teamhub://room/room_0123456789abcdef'",
+    "teamhub connector read --url='https://github.com/octo-org/api/pull/42'",
+    "teamhub connector read --url=https://github.com/octo-org/api/pull/42",
+  ];
+  for (const command of safeUriCommands) {
+    expect(sanitizeSuggestedCommand(command), command).toBe(command);
+  }
+
+  const githubReadCommand =
+    "teamhub github read 'https://github.com/octo-org/api/pull/42'";
+  const formatted = formatCommandError(
+    new CliError("invalid_input", "Use the full pull request URL.", {
+      next_command: githubReadCommand,
+    }),
+    { command: "github read" },
+  );
+  expect(formatted.details?.next_command).toBe(githubReadCommand);
+  expect(formatted.suggested_command).toBe(githubReadCommand);
+  expect(renderCommandError(formatted)).toContain(`Next: ${githubReadCommand}`);
+
+  const rejectedUriCommands = [
+    "teamhub connector read 'file:///C:/Users/a.txt:evil.exe'",
+    "teamhub connector read file:///C:/Users/a.txt:evil.exe",
+    "teamhub connector read file:///etc/passwd",
+    "teamhub connector read 'smb://attacker/share/payload.exe'",
+    "teamhub connector read smb://attacker/share/payload.exe",
+    'teamhub connector read "smb://attacker/share/payload.exe"',
+    "teamhub connector read 'cifs://attacker/share/payload.exe'",
+    "teamhub connector read 'ftp://attacker/payload.exe'",
+    "teamhub connector read 'javascript:void0'",
+    "teamhub connector read javascript:void0",
+    "teamhub connector read 'data:text/plain,hi'",
+    "teamhub connector read data:text/plain,hi",
+    "teamhub connector read 'https://attacker/share\\evil.exe'",
+    "teamhub connector read 'https://attacker/~root'",
+    "teamhub video-gen --output 'https://example.com/snow.mp4'",
+    "teamhub video-gen --output='https://example.com/snow.mp4'",
+    "teamhub video-gen --output https://example.com/snow.mp4",
+    "teamhub video-gen --output=https://example.com/snow.mp4",
+    "teamhub image-gen --file image=https://example.com/a.png",
+    "teamhub connector read 'https://'",
+    "teamhub connector read https://",
+    "teamhub connector read 'https:///C:/a.txt:evil.exe'",
+    "teamhub connector read 'https:////attacker/share'",
+    "teamhub connector read ' https://github.com/octo-org/api/pull/42'",
+    "teamhub connector read 'https://github.com/octo-org/api/pull/42 '",
+  ];
+  for (const command of rejectedUriCommands) {
+    expect(sanitizeSuggestedCommand(command), command).toBeUndefined();
+  }
+});
+
 it("preserves valid optional flags in meetings speakers set 409 suggestions when display_name is unsanitizable", () => {
   const conflict = new CliError(
     "version_conflict",
