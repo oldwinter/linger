@@ -463,6 +463,7 @@ export function createDesktopLocalVaultsHost(options: {
     requestDaemon,
     userDataDir: options.userData,
     pickDirectory: pickDirectoryCreatable,
+    resolveStateDirectory: resolveDaemonStateDir,
   });
 
   return {

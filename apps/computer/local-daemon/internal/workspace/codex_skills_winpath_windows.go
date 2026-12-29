@@ -43,3 +43,14 @@ func openSkillRoot(dir string) (*os.Root, error) {
 	}
 	return os.OpenRoot(extDir)
 }
+
+func removeAllSkillPath(path string) error {
+	if path == "" {
+		return nil
+	}
+	extPath, err := win32ExtendedPath(path)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(extPath)
+}

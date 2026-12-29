@@ -32,6 +32,35 @@ const (
 	maxSelectedDownloadFileLen     = 256
 	defaultOMLXWave2Timeout        = 3 * time.Second
 	maxOMLXWave2Timeout            = 5 * time.Second
+
+	// OM6 benchmark bounds and SSE safety caps.
+	DefaultOMLXBenchPromptTokens = 512
+	MinOMLXBenchPromptTokens     = 32
+	MaxOMLXBenchPromptTokens     = 16384
+	DefaultOMLXBenchOutputTokens = 128
+	MinOMLXBenchOutputTokens     = 16
+	MaxOMLXBenchOutputTokens     = 2048
+	DefaultOMLXBenchRuns         = 3
+	MinOMLXBenchRuns             = 1
+	MaxOMLXBenchRuns             = 10
+	maxOMLXBenchHTTPBodyBytes    = 8 << 10
+	maxOMLXBenchSSEEventBytes    = 64 << 10
+	maxOMLXBenchSSEEvents        = 4096
+	defaultOMLXBenchMaxDuration  = 5 * time.Minute
+	defaultOMLXBenchHeaderWait   = 10 * time.Second
+	defaultOMLXBenchCancelWait   = 2 * time.Second
+
+	// OM6 usage history bounds.
+	DefaultOMLXUsageWindow    = "24h"
+	DefaultOMLXUsageLimit     = 100
+	MinOMLXUsageLimit         = 1
+	MaxOMLXUsageLimit         = 500
+	maxOMLXUsageModels        = 64
+	maxOMLXUsageResponseBytes = 256 << 10
+
+	// OM7 additional aliases bounds.
+	MaxOMLXAdditionalAliases = 16
+	MaxOMLXAliasLen          = 128
 )
 
 // Cache clear scopes exposed by oMLX v0.8.9+.
@@ -69,13 +98,53 @@ const (
 	OMLXDegradeReasonReadOnlyExternalEngine = "readonly_external_engine"
 	OMLXDegradeReasonModelNotOMLX           = "model_not_omlx"
 	OMLXDegradeReasonAmbiguousModelOwner    = "ambiguous_model_owner"
+	OMLXDegradeReasonBusyActiveChat         = "busy_active_chat"
+	OMLXDegradeReasonBenchAlreadyRunning    = "bench_already_running"
+	OMLXDegradeReasonPerRequestLoRAUnsupp   = "per_request_lora_unsupported"
 )
 
 var (
 	// ErrReadOnlyExternalEngine indicates a controlled oMLX admin write (such
-	// as hot-cache/clear or ssd-cache/clear) was refused because the target
-	// oMLX instance is an external read-only attached engine.
+	// as hot-cache/clear, ssd-cache/clear, bench/start, or alias load/unload)
+	// was refused because the target oMLX instance is an external read-only
+	// attached engine.
 	ErrReadOnlyExternalEngine = errors.New("external read-only oMLX engine cannot be mutated by LingerX")
+
+	// ErrOMLXBusyActiveChat indicates a local benchmark was refused before
+	// starting because a foreground chat or inference request is active.
+	ErrOMLXBusyActiveChat = errors.New("cannot start local benchmark while foreground chat or inference is active")
+
+	// ErrOMLXBenchAlreadyRunning indicates a second concurrent benchmark was
+	// refused because one benchmark is already executing on this oMLX engine.
+	ErrOMLXBenchAlreadyRunning = errors.New("a local benchmark is already running on this oMLX instance")
+
+	// ErrInvalidOMLXBenchParams indicates benchmark parameters failed strict
+	// validation (negative values, malformed identifiers, or oversized input).
+	ErrInvalidOMLXBenchParams = errors.New("invalid omlx benchmark parameters")
+
+	// ErrOMLXBenchStreamOverflow indicates an upstream benchmark SSE stream
+	// exceeded per-event byte or total event count caps.
+	ErrOMLXBenchStreamOverflow = errors.New("omlx benchmark SSE stream exceeded safety limits")
+
+	// ErrInvalidOMLXUsageQuery indicates GET /v1/local-models/omlx/usage
+	// received an unsupported window, limit, or model_id query parameter.
+	ErrInvalidOMLXUsageQuery = errors.New("invalid omlx usage query parameter")
+
+	// ErrInvalidOMLXAdditionalAliases indicates additional_aliases contained
+	// malformed, reserved, colliding, or disallowed alias identifiers.
+	ErrInvalidOMLXAdditionalAliases = errors.New("invalid additional_aliases entry")
+
+	// ErrDuplicateOMLXAlias indicates additional_aliases contained duplicate
+	// entries (case-insensitive).
+	ErrDuplicateOMLXAlias = errors.New("duplicate additional_aliases entry")
+
+	// ErrTooManyOMLXAliases indicates additional_aliases exceeded the maximum
+	// allowed count (MaxOMLXAdditionalAliases).
+	ErrTooManyOMLXAliases = errors.New("additional_aliases exceeds maximum allowed count")
+
+	// ErrInvalidOMLXLoRAAdapter indicates a per-request or preset LoRA adapter
+	// identifier or path failed strict security and containment validation.
+	ErrInvalidOMLXLoRAAdapter = errors.New("invalid omlx lora adapter identifier or path")
 
 	// ErrInvalidOMLXModelPathSegment indicates a model identifier failed strict
 	// single-segment URL path validation (empty, traversal, slash/percent,

@@ -18,8 +18,10 @@ const (
 	McpFailureReasonTimeout            = "timeout"
 	McpFailureReasonCredentialsMissing = "credentials_missing"
 	McpFailureReasonPolicyBlocked      = "policy_blocked"
+	McpFailureReasonToolsChanged       = "tools_changed"
 
-	DefaultMcpSettingsRoute = "/settings/services#mcp"
+	DefaultMcpSettingsRoute             = "/settings/services#mcp"
+	DefaultMcpToolsChangedSettingsRoute = "/settings/mcp"
 
 	maxMcpDiagnosisServers       = 20
 	maxMcpServerIDRunes          = 64
@@ -70,6 +72,8 @@ func CanonicalMcpFailureDetail(reason string) string {
 		return "MCP server timed out while starting"
 	case McpFailureReasonPolicyBlocked:
 		return "MCP server is blocked by policy"
+	case McpFailureReasonToolsChanged:
+		return "MCP server tools changed and require approval"
 	default:
 		return "MCP server failed to start"
 	}
@@ -254,7 +258,7 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 				explicitIDs[baseID] = struct{}{}
 			}
 			serverID := allocateUniqueMcpServerID(baseID, usedIDs)
-			retryable := srv.Retryable && srv.Reason != McpFailureReasonPolicyBlocked
+			retryable := srv.Retryable && srv.Reason != McpFailureReasonPolicyBlocked && srv.Reason != McpFailureReasonToolsChanged
 			if retryable {
 				anyRetryable = true
 			}
@@ -268,6 +272,14 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 		}
 		normalized.Servers = servers
 		normalized.Retryable = normalized.Retryable && anyRetryable
+		if strings.TrimSpace(input.SettingsRoute) == "" {
+			for _, srv := range servers {
+				if srv.Reason == McpFailureReasonToolsChanged {
+					normalized.SettingsRoute = DefaultMcpToolsChangedSettingsRoute
+					break
+				}
+			}
+		}
 		return normalized, nil
 	default:
 		return nil, ErrInvalid
@@ -276,7 +288,7 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 
 func validMcpFailureReason(reason string) bool {
 	switch reason {
-	case McpFailureReasonStartFailed, McpFailureReasonTimeout, McpFailureReasonCredentialsMissing, McpFailureReasonPolicyBlocked:
+	case McpFailureReasonStartFailed, McpFailureReasonTimeout, McpFailureReasonCredentialsMissing, McpFailureReasonPolicyBlocked, McpFailureReasonToolsChanged:
 		return true
 	default:
 		return false

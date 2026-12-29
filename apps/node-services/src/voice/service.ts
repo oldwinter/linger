@@ -19,13 +19,8 @@ import {
   modelPackagesRoot,
 } from "../model-packages.js";
 import { mirrorHome } from "../paths.js";
-import { readLocalArenaOmlxDescriptor } from "../local-arena/omlx-runtime.js";
-import {
-  assertLoopbackUrl,
-  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
-  normalizeLoopbackChatCompletionsUrl,
-} from "../local-arena/types.js";
 import { proxyVoiceBridge, VOICE_BRIDGE_PATH } from "./bridge-proxy.js";
+import { resolveCompanionLocalLlmEnv } from "./companion-local-llm-env.js";
 import {
   proxyVoiceCompanionRequest,
   VOICE_COMPANION_PREFIX,
@@ -50,7 +45,6 @@ import {
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 import {
   createSingleFlightProbe,
-  hasAsciiControlChars,
   isRedirectResponse,
   readResponseTextBounded,
   resolveCompanionLocalTtsEnv,
@@ -91,75 +85,8 @@ export interface VoiceWorkerActivation {
 }
 
 export { resolveCompanionLocalAsrEnv } from "./companion-asr-relay.js";
+export { resolveCompanionLocalLlmEnv } from "./companion-local-llm-env.js";
 export type { ResolvedVoiceRuntime } from "./runtime-probe.js";
-
-/**
- * Resolves loopback-only local LLM environment variables for the offline Voice
- * Companion worker without placing plaintext API keys in logs or activation
- * digests. Explicit env overrides win; otherwise the daemon-written
- * `omlx-runtime.json` descriptor path and loopback base URL are forwarded so
- * the worker reads Bearer credentials directly from disk and handles key
- * rotation automatically.
- */
-export function resolveCompanionLocalLlmEnv(
-  env: NodeJS.ProcessEnv,
-): Record<string, string> {
-  const result: Record<string, string> = {};
-  let descriptorFile = "";
-  for (const key of [
-    "LINGER_OMLX_DESCRIPTOR_FILE",
-    "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE",
-    "OMLX_RUNTIME_DESCRIPTOR_FILE",
-  ] as const) {
-    const candidate = env[key]?.trim();
-    if (candidate && !hasAsciiControlChars(candidate)) {
-      descriptorFile = candidate;
-      break;
-    }
-  }
-  if (descriptorFile) {
-    result.LINGER_OMLX_DESCRIPTOR_FILE = descriptorFile;
-  }
-
-  const explicitCandidates = [
-    env.VOICE_LOCAL_LLM_URL?.trim(),
-    env.LINGER_LOCAL_INFERENCE_URL?.trim(),
-    env.OMLX_BASE_URL?.trim(),
-  ];
-  for (const candidate of explicitCandidates) {
-    if (!candidate) continue;
-    try {
-      result.VOICE_LOCAL_LLM_URL =
-        normalizeLoopbackChatCompletionsUrl(candidate).toString();
-      return result;
-    } catch {
-      // Ignore non-loopback or malformed overrides and continue fallback chain.
-    }
-  }
-
-  if (descriptorFile) {
-    const descriptor = readLocalArenaOmlxDescriptor(
-      descriptorFile,
-      assertLoopbackUrl,
-    );
-    if (descriptor?.baseUrl) {
-      try {
-        assertLoopbackUrl(descriptor.baseUrl);
-        result.VOICE_LOCAL_LLM_URL = normalizeLoopbackChatCompletionsUrl(
-          descriptor.baseUrl,
-        ).toString();
-        return result;
-      } catch {
-        // Ignore invalid descriptor URL and fall back to default loopback oMLX.
-      }
-    }
-    // Forward default loopback URL even when the daemon has not written
-    // omlx-runtime.json yet so HttpLoopbackLlmClient picks it up on demand.
-    result.VOICE_LOCAL_LLM_URL = DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
-  }
-
-  return result;
-}
 
 /**
  * Computes which voice workers should run and the sanitized provider env each

@@ -12,15 +12,18 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useParams } from "react-router";
 
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useDocumentVisibility } from "@/features/live-studio/queries";
+import {
+  useDocumentVisibility,
+  usePrefersReducedMotion,
+} from "@/features/live-studio/queries";
 import type { StudioApprovalDrawer as ApprovalDrawerComponent } from "@/features/live-studio/studio-approval-drawer";
-import type { LiveStudioAgentEntry } from "@/features/live-studio/types";
 import {
   needsYouInboxQueryKey,
   useNeedsYouInbox,
@@ -31,7 +34,6 @@ import {
   type TeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
-import { isImeComposition } from "@/lib/ime";
 
 import { OpsCanvasConflictBar } from "./ops-canvas-conflict-bar";
 import { OpsCanvasHandoffApprovalCard } from "./ops-canvas-handoff-approval-card";
@@ -57,14 +59,14 @@ import { OpsCanvasHandoffWireLayer } from "./ops-canvas-handoff-wire-layer";
 import { OpsCanvasHud } from "./ops-canvas-hud";
 import { OpsCanvasMobileOutline } from "./ops-canvas-mobile-outline";
 import {
+  areGroupGeometriesEqual,
+  areNodeGeometriesEqual,
   computeAutoLayout,
   detectLocalCycle,
   isCompletableNodeKind,
   isNodeNeedingAttention,
-  mergeNodeGeometries,
-  normalizeLens,
-  prepareLayoutUpdatePayload,
   projectNodes,
+  safeStringArray,
   truncateCodePoints,
 } from "./ops-canvas-model";
 import {
@@ -75,13 +77,18 @@ import {
   useCreateOpsCanvasQueueAfter,
   useLegacyOpsCanvasFallback,
   useOpsCanvasSnapshot,
-  useSaveOpsCanvasLayout,
 } from "./ops-canvas-queries";
-import { OpsCanvasStage } from "./ops-canvas-stage";
 import {
-  OpsCanvasZoneContextPopover,
-  type OpsCanvasZoneContextTarget,
-} from "./ops-canvas-zone-context-popover";
+  OpsCanvasStage,
+  type OpsCanvasHandoffOverlayRenderContext,
+} from "./ops-canvas-stage";
+import {
+  type StagedOrdinaryGroupOp,
+  getOpsCanvasTenantSyncStore,
+  normalizeOpsCanvasSnapshot,
+  sameViewport,
+} from "./ops-canvas-sync-store";
+import { OpsCanvasZoneContextPopover } from "./ops-canvas-zone-context-popover";
 import { OpsCanvasZoneDialog } from "./ops-canvas-zone-dialog";
 import { OpsCanvasZoneInspector } from "./ops-canvas-zone-inspector";
 import {
@@ -89,17 +96,16 @@ import {
   computeNodeZoneMembershipDiff,
   isProjectZoneGroupId,
   nodeToZoneMember,
-  reconcileZoneCanvasFrames,
-  safeActiveZones,
 } from "./ops-canvas-zone-model";
 import {
-  useAddOpsCanvasZoneMember,
+  opsCanvasMobileOutlineQueryKey,
+  opsCanvasMountedContextPrefixQueryKey,
+  opsCanvasZonesPrefixQueryKey,
   useArchiveOpsCanvasZone,
   useCreateOpsCanvasZone,
   useDeleteOpsCanvasZone,
   useOpsCanvasMobileOutline,
   usePauseOpsCanvasZone,
-  useRemoveOpsCanvasZoneMember,
   useResumeOpsCanvasZone,
   useUpdateOpsCanvasZone,
 } from "./ops-canvas-zone-queries";
@@ -110,17 +116,15 @@ import type {
   OpsCanvasActionError,
   OpsCanvasGroupContextExtension,
   OpsCanvasGroupGeometry,
-  OpsCanvasHandoffApprovalTarget,
-  OpsCanvasHandoffDraft,
   OpsCanvasHandoffRunReceipt,
   OpsCanvasHandoffWire,
   OpsCanvasHandoffWireExtension,
   OpsCanvasLens,
   OpsCanvasNode,
   OpsCanvasNodeGeometry,
-  OpsCanvasPendingWire,
   OpsCanvasProjectZone,
   OpsCanvasProjectedNode,
+  OpsCanvasSnapshotResponse,
   OpsCanvasStageSize,
   OpsCanvasViewport,
   OpsCanvasZoneMemberKind,
@@ -142,396 +146,18 @@ import {
   isPointInsideGroup,
   zoomViewportAroundPoint,
 } from "./ops-canvas-viewport";
+import {
+  INITIAL_OVERLAY_STATE,
+  buildApprovalAgentEntry,
+  handleOpsCanvasWindowKeyDown,
+  opsCanvasOverlayReducer,
+  useIsMobileViewport,
+} from "./ops-canvas-view-state";
 
 export interface OpsCanvasViewProps {
   readonly StudioApprovalDrawer: typeof ApprovalDrawerComponent;
   readonly handoffWireExtension?: OpsCanvasHandoffWireExtension;
   readonly groupContextExtension?: OpsCanvasGroupContextExtension;
-}
-
-interface ApprovalDrawerTarget {
-  readonly nodeId: string;
-  readonly decisionId: string | null;
-  readonly agent: LiveStudioAgentEntry;
-}
-
-interface HandoffApprovalSession {
-  readonly target: OpsCanvasHandoffApprovalTarget;
-  readonly snapshotWire: OpsCanvasHandoffWire;
-  readonly snapshotRun: OpsCanvasHandoffRunReceipt;
-}
-
-interface ZoneConfirmAction {
-  readonly kind: "pause" | "archive" | "delete";
-  readonly zone: OpsCanvasProjectZone;
-}
-
-interface OpsCanvasOverlayState {
-  readonly pendingWire: OpsCanvasPendingWire | null;
-  readonly handoffDraft: OpsCanvasHandoffDraft | null;
-  readonly handoffConfigError: OpsCanvasActionError | null;
-  readonly inspectingWireId: string | null;
-  readonly inspectorError: OpsCanvasActionError | null;
-  readonly approvalTarget: ApprovalDrawerTarget | null;
-  readonly handoffApprovalSession: HandoffApprovalSession | null;
-  readonly handoffApprovalError: OpsCanvasActionError | null;
-  readonly cutConfirmWire: OpsCanvasHandoffWire | null;
-  readonly cutConfirmError: string | null;
-  readonly zoneCreateOpen: boolean;
-  readonly zoneCreateError: OpsCanvasActionError | null;
-  readonly inspectingZoneId: string | null;
-  readonly zoneInspectorError: OpsCanvasActionError | null;
-  readonly contextInspectTarget: OpsCanvasZoneContextTarget | null;
-  readonly zoneConfirmAction: ZoneConfirmAction | null;
-  readonly zoneConfirmError: string | null;
-}
-
-const INITIAL_OVERLAY_STATE: OpsCanvasOverlayState = {
-  approvalTarget: null,
-  contextInspectTarget: null,
-  cutConfirmError: null,
-  cutConfirmWire: null,
-  handoffApprovalError: null,
-  handoffApprovalSession: null,
-  handoffConfigError: null,
-  handoffDraft: null,
-  inspectingWireId: null,
-  inspectingZoneId: null,
-  inspectorError: null,
-  pendingWire: null,
-  zoneConfirmAction: null,
-  zoneConfirmError: null,
-  zoneCreateError: null,
-  zoneCreateOpen: false,
-  zoneInspectorError: null,
-};
-
-type OpsCanvasOverlayAction =
-  | { readonly type: "open_pending_wire"; readonly wire: OpsCanvasPendingWire }
-  | { readonly type: "close_pending_wire" }
-  | {
-      readonly type: "open_handoff_draft";
-      readonly draft: OpsCanvasHandoffDraft;
-    }
-  | { readonly type: "close_handoff_draft" }
-  | {
-      readonly type: "set_handoff_config_error";
-      readonly error: OpsCanvasActionError | null;
-    }
-  | { readonly type: "open_inspector"; readonly wireId: string }
-  | { readonly type: "close_inspector" }
-  | {
-      readonly type: "set_inspector_error";
-      readonly error: OpsCanvasActionError | null;
-    }
-  | {
-      readonly type: "open_standard_approval";
-      readonly target: ApprovalDrawerTarget;
-    }
-  | { readonly type: "close_standard_approval" }
-  | {
-      readonly type: "open_handoff_approval";
-      readonly session: HandoffApprovalSession;
-    }
-  | { readonly type: "close_handoff_approval" }
-  | {
-      readonly type: "set_handoff_approval_error";
-      readonly error: OpsCanvasActionError | null;
-    }
-  | { readonly type: "open_cut_confirm"; readonly wire: OpsCanvasHandoffWire }
-  | { readonly type: "close_cut_confirm" }
-  | { readonly type: "set_cut_confirm_error"; readonly error: string | null }
-  | { readonly type: "wire_deleted"; readonly wireId: string }
-  | { readonly type: "open_zone_create" }
-  | { readonly type: "close_zone_create" }
-  | {
-      readonly type: "set_zone_create_error";
-      readonly error: OpsCanvasActionError | null;
-    }
-  | { readonly type: "open_zone_inspector"; readonly zoneId: string }
-  | { readonly type: "close_zone_inspector" }
-  | {
-      readonly type: "set_zone_inspector_error";
-      readonly error: OpsCanvasActionError | null;
-    }
-  | {
-      readonly type: "open_context_popover";
-      readonly target: OpsCanvasZoneContextTarget;
-    }
-  | { readonly type: "close_context_popover" }
-  | {
-      readonly type: "open_zone_confirm";
-      readonly confirm: ZoneConfirmAction;
-    }
-  | { readonly type: "close_zone_confirm" }
-  | { readonly type: "set_zone_confirm_error"; readonly error: string | null }
-  | { readonly type: "zone_removed"; readonly zoneId: string };
-
-function opsCanvasOverlayReducer(
-  state: OpsCanvasOverlayState,
-  action: OpsCanvasOverlayAction,
-): OpsCanvasOverlayState {
-  switch (action.type) {
-    case "open_pending_wire":
-      return {
-        ...state,
-        handoffConfigError: null,
-        handoffDraft: null,
-        pendingWire: action.wire,
-      };
-    case "close_pending_wire":
-      return { ...state, pendingWire: null };
-    case "open_handoff_draft":
-      return {
-        ...state,
-        approvalTarget: null,
-        contextInspectTarget: null,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-        handoffConfigError: null,
-        handoffDraft: action.draft,
-        inspectingWireId: null,
-        inspectingZoneId: null,
-        inspectorError: null,
-        pendingWire: null,
-        zoneCreateError: null,
-        zoneCreateOpen: false,
-        zoneInspectorError: null,
-      };
-    case "close_handoff_draft":
-      return { ...state, handoffConfigError: null, handoffDraft: null };
-    case "set_handoff_config_error":
-      return { ...state, handoffConfigError: action.error };
-    case "open_inspector":
-      return {
-        ...state,
-        approvalTarget: null,
-        contextInspectTarget: null,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-        handoffConfigError: null,
-        handoffDraft: null,
-        inspectingWireId: action.wireId,
-        inspectingZoneId: null,
-        inspectorError: null,
-        zoneCreateError: null,
-        zoneCreateOpen: false,
-        zoneInspectorError: null,
-      };
-    case "close_inspector":
-      return { ...state, inspectingWireId: null, inspectorError: null };
-    case "set_inspector_error":
-      return { ...state, inspectorError: action.error };
-    case "open_standard_approval":
-      return {
-        ...state,
-        approvalTarget: action.target,
-        contextInspectTarget: null,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-        handoffConfigError: null,
-        handoffDraft: null,
-        inspectingWireId: null,
-        inspectingZoneId: null,
-        inspectorError: null,
-        zoneCreateError: null,
-        zoneCreateOpen: false,
-        zoneInspectorError: null,
-      };
-    case "close_standard_approval":
-      return { ...state, approvalTarget: null };
-    case "open_handoff_approval":
-      return {
-        ...state,
-        approvalTarget: null,
-        contextInspectTarget: null,
-        handoffApprovalError: null,
-        handoffApprovalSession: action.session,
-        handoffConfigError: null,
-        handoffDraft: null,
-        inspectingWireId: null,
-        inspectingZoneId: null,
-        inspectorError: null,
-        zoneCreateError: null,
-        zoneCreateOpen: false,
-        zoneInspectorError: null,
-      };
-    case "close_handoff_approval":
-      return {
-        ...state,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-      };
-    case "set_handoff_approval_error":
-      return { ...state, handoffApprovalError: action.error };
-    case "open_cut_confirm":
-      return { ...state, cutConfirmError: null, cutConfirmWire: action.wire };
-    case "close_cut_confirm":
-      return { ...state, cutConfirmError: null, cutConfirmWire: null };
-    case "set_cut_confirm_error":
-      return { ...state, cutConfirmError: action.error };
-    case "wire_deleted":
-      return {
-        ...state,
-        cutConfirmError: null,
-        cutConfirmWire: null,
-        handoffApprovalError:
-          state.handoffApprovalSession?.target.wireId === action.wireId
-            ? null
-            : state.handoffApprovalError,
-        handoffApprovalSession:
-          state.handoffApprovalSession?.target.wireId === action.wireId
-            ? null
-            : state.handoffApprovalSession,
-        inspectingWireId:
-          state.inspectingWireId === action.wireId
-            ? null
-            : state.inspectingWireId,
-        inspectorError:
-          state.inspectingWireId === action.wireId
-            ? null
-            : state.inspectorError,
-      };
-    case "open_zone_create":
-      return {
-        ...state,
-        approvalTarget: null,
-        contextInspectTarget: null,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-        handoffConfigError: null,
-        handoffDraft: null,
-        inspectingWireId: null,
-        inspectingZoneId: null,
-        inspectorError: null,
-        zoneCreateError: null,
-        zoneCreateOpen: true,
-        zoneInspectorError: null,
-      };
-    case "close_zone_create":
-      return { ...state, zoneCreateError: null, zoneCreateOpen: false };
-    case "set_zone_create_error":
-      return { ...state, zoneCreateError: action.error };
-    case "open_zone_inspector":
-      return {
-        ...state,
-        approvalTarget: null,
-        contextInspectTarget: null,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-        handoffConfigError: null,
-        handoffDraft: null,
-        inspectingWireId: null,
-        inspectingZoneId: action.zoneId,
-        inspectorError: null,
-        zoneCreateError: null,
-        zoneCreateOpen: false,
-        zoneInspectorError: null,
-      };
-    case "close_zone_inspector":
-      return { ...state, inspectingZoneId: null, zoneInspectorError: null };
-    case "set_zone_inspector_error":
-      return { ...state, zoneInspectorError: action.error };
-    case "open_context_popover":
-      return {
-        ...state,
-        approvalTarget: null,
-        contextInspectTarget: action.target,
-        handoffApprovalError: null,
-        handoffApprovalSession: null,
-        handoffConfigError: null,
-        handoffDraft: null,
-        inspectingWireId: null,
-        inspectingZoneId: null,
-        inspectorError: null,
-        zoneCreateError: null,
-        zoneCreateOpen: false,
-        zoneInspectorError: null,
-      };
-    case "close_context_popover":
-      return { ...state, contextInspectTarget: null };
-    case "open_zone_confirm":
-      return {
-        ...state,
-        zoneConfirmAction: action.confirm,
-        zoneConfirmError: null,
-      };
-    case "close_zone_confirm":
-      return { ...state, zoneConfirmAction: null, zoneConfirmError: null };
-    case "set_zone_confirm_error":
-      return { ...state, zoneConfirmError: action.error };
-    case "zone_removed":
-      return {
-        ...state,
-        inspectingZoneId:
-          state.inspectingZoneId === action.zoneId
-            ? null
-            : state.inspectingZoneId,
-        zoneConfirmAction:
-          state.zoneConfirmAction?.zone.zoneId === action.zoneId
-            ? null
-            : state.zoneConfirmAction,
-        zoneConfirmError:
-          state.zoneConfirmAction?.zone.zoneId === action.zoneId
-            ? null
-            : state.zoneConfirmError,
-        zoneInspectorError:
-          state.inspectingZoneId === action.zoneId
-            ? null
-            : state.zoneInspectorError,
-      };
-  }
-}
-
-function useIsMobileViewport(): boolean {
-  const [isMobile, setIsMobile] = useState<boolean>(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    ) {
-      return false;
-    }
-    return window.matchMedia("(max-width: 767.98px)").matches;
-  });
-
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    ) {
-      return undefined;
-    }
-    const media = window.matchMedia("(max-width: 767.98px)");
-    const sync = () => setIsMobile(media.matches);
-    sync();
-    if (typeof media.addEventListener === "function") {
-      media.addEventListener("change", sync);
-      return () => media.removeEventListener("change", sync);
-    }
-    return undefined;
-  }, []);
-
-  return isMobile;
-}
-
-function buildApprovalAgentEntry(
-  node: OpsCanvasNode,
-  displayName: string,
-  fallbackRole: string,
-): LiveStudioAgentEntry {
-  return {
-    actor_id: node.agentId || node.id,
-    avatar_key: "",
-    compacting: false,
-    decision_id: node.approvalId,
-    display_name: displayName,
-    error_streak: 0,
-    role: fallbackRole,
-    room_id: node.roomId,
-    state: "needs_you",
-    updated_at: node.updatedAt,
-    work_item_id: node.taskId,
-  };
 }
 
 /**
@@ -565,6 +191,7 @@ function OpsCanvasWorkspace({
   const t = useT();
   const queryClient = useQueryClient();
   const visible = useDocumentVisibility();
+  const reducedMotion = usePrefersReducedMotion();
   const simple = useInterfaceMode()?.simple ?? true;
   const isMobile = useIsMobileViewport();
 
@@ -578,8 +205,16 @@ function OpsCanvasWorkspace({
     simple,
   );
   const snapshot = readOnly ? fallbackSnapshot : snapshotQuery.data;
+  const syncStore = useMemo(
+    () => getOpsCanvasTenantSyncStore(queryClient, tenantId),
+    [queryClient, tenantId],
+  );
+  const syncVersion = useSyncExternalStore(
+    useCallback((cb) => syncStore.subscribe(cb), [syncStore]),
+    useCallback(() => syncStore.getVersion(), [syncStore]),
+    useCallback(() => syncStore.getVersion(), [syncStore]),
+  );
 
-  const saveLayoutMutation = useSaveOpsCanvasLayout(tenantId);
   const createQueueMutation = useCreateOpsCanvasQueueAfter(tenantId);
   const cancelQueueMutation = useCancelOpsCanvasQueueAfter(tenantId);
   const createHandoffMutation = useCreateOpsCanvasHandoffWire(tenantId);
@@ -597,8 +232,6 @@ function OpsCanvasWorkspace({
   const createZoneMutation = useCreateOpsCanvasZone(tenantId);
   const updateZoneMutation = useUpdateOpsCanvasZone(tenantId);
   const deleteZoneMutation = useDeleteOpsCanvasZone(tenantId);
-  const addZoneMemberMutation = useAddOpsCanvasZoneMember(tenantId);
-  const removeZoneMemberMutation = useRemoveOpsCanvasZoneMember(tenantId);
   const pauseZoneMutation = usePauseOpsCanvasZone(tenantId);
   const resumeZoneMutation = useResumeOpsCanvasZone(tenantId);
   const archiveZoneMutation = useArchiveOpsCanvasZone(tenantId);
@@ -607,6 +240,7 @@ function OpsCanvasWorkspace({
   const [viewport, setViewport] = useState<OpsCanvasViewport>(
     OPS_CANVAS_DEFAULT_VIEWPORT,
   );
+  const [viewportFlightToken, setViewportFlightToken] = useState(0);
   const [stageSize, setStageSize] = useState<OpsCanvasStageSize>(
     OPS_CANVAS_DEFAULT_STAGE_SIZE,
   );
@@ -639,10 +273,19 @@ function OpsCanvasWorkspace({
   const [cancellingRuleId, setCancellingRuleId] = useState<string | null>(null);
 
   const workspaceRef = useRef<HTMLElement>(null);
+  const stageViewportFlushRef = useRef<
+    | ((options?: {
+        readonly wheelOnly?: boolean;
+        readonly cancelFlightSilently?: boolean;
+      }) => OpsCanvasViewport | null)
+    | null
+  >(null);
   const mountedRef = useRef(true);
   const activeTenantRef = useRef(tenantId);
   const isDraggingRef = useRef(false);
   const pendingRemoteSyncRef = useRef(false);
+  const lastSyncedSnapshotRef = useRef<OpsCanvasSnapshotResponse | null>(null);
+  const lastSyncedVersionRef = useRef<number>(-1);
   const initializedLayoutRef = useRef(false);
   const redLightIndexRef = useRef(0);
   const groupSeqRef = useRef(0);
@@ -658,15 +301,68 @@ function OpsCanvasWorkspace({
   const zoneMemberInFlightRef = useRef(new Set<string>());
   const zoneLifecycleInFlightRef = useRef(false);
   const saveZoneInFlightRef = useRef(new Set<string>());
-  const pendingDragCoordsRef = useRef(
-    new Map<string, { readonly x: number; readonly y: number }>(),
-  );
   const observedPendingDecisionIdsRef = useRef(new Set<string>());
   const stageSizeRef = useRef(stageSize);
   const geometriesRef = useRef(geometries);
   const groupsRef = useRef(groups);
   const viewportRef = useRef(viewport);
   const lensRef = useRef(lens);
+
+  // P2-03: Only mark viewport dirty in the QueryClient-scoped store when
+  // viewport genuinely changes (stationary clicks never mark viewport dirty).
+  const handleStageViewportChange = useCallback(
+    (nextViewport: OpsCanvasViewport) => {
+      const prev = viewportRef.current;
+      if (sameViewport(prev, nextViewport)) {
+        return;
+      }
+      syncStore.recordViewport(nextViewport, prev);
+      viewportRef.current = nextViewport;
+      setViewport(nextViewport);
+    },
+    [syncStore],
+  );
+
+  // P2-04, R4-17 & F13: Synchronously flush any pending stage wheel debounce /
+  // flight before HUD actions build or persist layout payloads.
+  const flushStageViewport = useCallback(
+    (options?: {
+      readonly wheelOnly?: boolean;
+      readonly cancelFlightSilently?: boolean;
+    }): OpsCanvasViewport => {
+      const flushed = stageViewportFlushRef.current?.(options);
+      if (flushed && !sameViewport(viewportRef.current, flushed)) {
+        syncStore.recordViewport(flushed, viewportRef.current);
+        viewportRef.current = flushed;
+        setViewport(flushed);
+        return flushed;
+      }
+      return viewportRef.current;
+    },
+    [syncStore],
+  );
+
+  const flyViewportTo = useCallback(
+    (
+      next:
+        | OpsCanvasViewport
+        | ((current: OpsCanvasViewport) => OpsCanvasViewport),
+    ) => {
+      // R4-17 & F13: Cancel any superseded in-flight camera glide silently
+      // (without committing its un-progressed start coordinates!), and flush
+      // pending wheel debounces only when computing a relative updater zoom.
+      const current = flushStageViewport({
+        cancelFlightSilently: true,
+        wheelOnly: typeof next === "function",
+      });
+      const resolved = typeof next === "function" ? next(current) : next;
+      syncStore.recordViewport(resolved, current);
+      viewportRef.current = resolved;
+      setViewport(resolved);
+      setViewportFlightToken((token) => token + 1);
+    },
+    [flushStageViewport, syncStore],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -701,6 +397,24 @@ function OpsCanvasWorkspace({
     },
     [],
   );
+
+  // R23 [F8]: Register an active tenant-scoped error consumer so conflicts
+  // latched across unmount/remount or in-flight PUT settlement ALWAYS route
+  // to the mounted replacement view instead of an unmounted view's callback.
+  useEffect(() => {
+    if (readOnly) return undefined;
+    const requestedTenantId = tenantId;
+    return syncStore.registerErrorConsumer((err) => {
+      if (
+        !mountedRef.current ||
+        activeTenantRef.current !== requestedTenantId
+      ) {
+        return false;
+      }
+      reportActionError(err);
+      return true;
+    });
+  }, [readOnly, reportActionError, syncStore, tenantId]);
 
   const nodes = useMemo(
     () =>
@@ -763,8 +477,9 @@ function OpsCanvasWorkspace({
   }, [handoffWires]);
 
   const activeZones = useMemo(
-    () => safeActiveZones(snapshot?.zones),
-    [snapshot?.zones],
+    () => (snapshot ? syncStore.getEffectiveZones(snapshot) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- syncVersion notifies on in-flight zone intent changes
+    [snapshot, syncStore, syncVersion],
   );
   const activeZonesById = useMemo(() => {
     const map = new Map<string, OpsCanvasProjectZone>();
@@ -873,83 +588,88 @@ function OpsCanvasWorkspace({
     [projectedNodes],
   );
 
-  // Sync layout from remote snapshot when not actively dragging.
-  // Reads stageSize via ref so window resize or sidebar collapse never overwrites local layout.
-  const applyRemoteSnapshotLayout = useCallback(
-    (forceInit: boolean) => {
-      if (!snapshot) return;
-      const nextLens = forceInit
-        ? normalizeLens(snapshot.layout?.viewMode)
-        : lensRef.current;
-      const merged = mergeNodeGeometries(
-        nodes,
-        edges,
-        conflicts,
-        snapshot.layout?.nodes,
-        nextLens,
+  const getLatestSnapshot = useCallback(():
+    | OpsCanvasSnapshotResponse
+    | undefined => {
+    if (!readOnly) {
+      const cached = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
       );
-      if (pendingDragCoordsRef.current.size > 0) {
-        for (const [dragId, pos] of pendingDragCoordsRef.current.entries()) {
-          const existing = merged.get(dragId);
-          if (existing) {
-            merged.set(dragId, { ...existing, x: pos.x, y: pos.y });
-          }
-        }
-      }
-      geometriesRef.current = merged;
-      setGeometries(merged);
-      const safeGroups = Array.isArray(snapshot.layout?.groups)
-        ? snapshot.layout.groups
-            .filter((group): group is OpsCanvasGroupGeometry =>
-              Boolean(
-                group &&
-                typeof group === "object" &&
-                typeof group.id === "string",
-              ),
-            )
-            .map((group) => ({
-              ...group,
-              label: typeof group.label === "string" ? group.label : "",
-            }))
-        : [];
-      const nextViewportForReconcile = forceInit
-        ? snapshot.layout?.viewport
-          ? clampViewportForUi(snapshot.layout.viewport)
-          : merged.size > 0
-            ? computeFitViewport(
-                [...merged.values()],
-                stageSizeRef.current,
-                128,
-              )
-            : viewportRef.current
-        : viewportRef.current;
+      if (cached) return normalizeOpsCanvasSnapshot(cached);
+    }
+    return snapshot ? normalizeOpsCanvasSnapshot(snapshot) : undefined;
+  }, [queryClient, readOnly, snapshot, tenantId]);
 
-      const reconciledGroups = reconcileZoneCanvasFrames(
-        activeZones,
-        nodes,
-        safeGroups,
-        merged,
-        nextViewportForReconcile,
-        stageSizeRef.current,
-      );
-      groupsRef.current = reconciledGroups;
-      setGroups(reconciledGroups);
-      if (forceInit) {
-        setLens(nextLens);
-        if (snapshot.layout?.viewport) {
-          setViewport(clampViewportForUi(snapshot.layout.viewport));
-        } else if (merged.size > 0) {
-          setViewport(
-            computeFitViewport([...merged.values()], stageSizeRef.current, 128),
-          );
-        }
+  // P1-01: Live rebased zone frames derived directly from the freshest snapshot +
+  // syncStore deltas so mid-drag SSE zone expansions immediately update drop preview.
+  const liveZoneFrames = useMemo(() => {
+    if (!snapshot) return groups;
+    const projected = syncStore.projectLayout(snapshot, {
+      fallbackLens: lens,
+      fallbackViewport: viewport,
+      forceInit: false,
+      includeSpeculative: true,
+      stageSize,
+    });
+    return projected.reconciledGroups;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- syncVersion re-projects on store updates
+  }, [groups, lens, snapshot, stageSize, syncStore, syncVersion, viewport]);
+
+  const applyRemoteSnapshotLayout = useCallback(
+    (forceInit: boolean, overrideSnapshot?: OpsCanvasSnapshotResponse) => {
+      const targetSnapshot = overrideSnapshot ?? getLatestSnapshot();
+      if (!targetSnapshot) return;
+      // R7-04: Never feed local drag projection calls into remote-snapshot
+      // reconciliation (QueryCache & queryFn already observe authoritative
+      // snapshots); only seed baselines once if mounted against pre-cached data.
+      syncStore.hydrateIfUnseeded(targetSnapshot);
+      const projected = syncStore.projectLayout(targetSnapshot, {
+        fallbackLens: lensRef.current,
+        fallbackViewport: viewportRef.current,
+        forceInit,
+        includeSpeculative: true,
+        stageSize: stageSizeRef.current,
+      });
+      lastSyncedSnapshotRef.current = targetSnapshot;
+      lastSyncedVersionRef.current = syncStore.getVersion();
+
+      if (
+        forceInit ||
+        !areNodeGeometriesEqual(geometriesRef.current, projected.merged)
+      ) {
+        geometriesRef.current = projected.merged;
+        setGeometries(projected.merged);
+      }
+      if (
+        forceInit ||
+        !areGroupGeometriesEqual(groupsRef.current, projected.reconciledGroups)
+      ) {
+        groupsRef.current = projected.reconciledGroups;
+        setGroups(projected.reconciledGroups);
+      }
+      if (
+        forceInit ||
+        !sameViewport(viewportRef.current, projected.effectiveViewport)
+      ) {
+        viewportRef.current = projected.effectiveViewport;
+        setViewport(projected.effectiveViewport);
+      }
+      if (forceInit || lensRef.current !== projected.effectiveLens) {
+        lensRef.current = projected.effectiveLens;
+        setLens(projected.effectiveLens);
       }
     },
-    [activeZones, conflicts, edges, nodes, snapshot],
+    [getLatestSnapshot, syncStore],
   );
 
   useEffect(() => {
     if (!snapshot) return;
+    if (
+      snapshot === lastSyncedSnapshotRef.current &&
+      syncVersion === lastSyncedVersionRef.current
+    ) {
+      return;
+    }
     if (isDraggingRef.current) {
       pendingRemoteSyncRef.current = true;
       return;
@@ -957,7 +677,45 @@ function OpsCanvasWorkspace({
     const firstInit = !initializedLayoutRef.current;
     initializedLayoutRef.current = true;
     applyRemoteSnapshotLayout(firstInit);
-  }, [applyRemoteSnapshotLayout, snapshot]);
+    // R4-06, R6-03 & R8-05: On warm remount onto a failed-resync-guarded store,
+    // kick one authoritative recovery GET immediately; otherwise resume any
+    // queued PUT paused during eviction when the queue is not busy.
+    if (!readOnly && !syncStore.isQueueBusy()) {
+      const requestedTenantId = tenantId;
+      const putContext = {
+        client: runtime.client,
+        fallbackLens: lensRef.current,
+        fallbackViewport: viewportRef.current,
+        onError: (err: OpsCanvasActionError) => {
+          if (
+            mountedRef.current &&
+            activeTenantRef.current === requestedTenantId
+          ) {
+            reportActionError(err);
+            return true;
+          }
+          return false;
+        },
+        queryClient,
+        stageSize: stageSizeRef.current,
+      };
+      if (firstInit && syncStore.isBlockedByResyncFailure()) {
+        syncStore.recoverBlockedResyncOnMount(putContext);
+      } else if (syncStore.hasPendingPut()) {
+        syncStore.resumePendingPutIfNeeded(putContext);
+      }
+    }
+  }, [
+    applyRemoteSnapshotLayout,
+    queryClient,
+    readOnly,
+    reportActionError,
+    runtime.client,
+    snapshot,
+    syncStore,
+    syncVersion,
+    tenantId,
+  ]);
 
   // Auto-close approval drawer cleanly when snapshot transitions the node out of attention
   // or when a tracked pending decisionId disappears from an error-free inbox (including -> []).
@@ -999,280 +757,291 @@ function OpsCanvasWorkspace({
     snapshot,
   ]);
 
-  const persistLayout = useCallback(
-    (
-      nextGeometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
-      nextGroups: readonly OpsCanvasGroupGeometry[],
-      nextViewport: OpsCanvasViewport,
-      nextLens: OpsCanvasLens,
-    ) => {
-      if (readOnly) return;
-      const prepared = prepareLayoutUpdatePayload(
-        nextGeometries,
-        nextGroups,
-        nextViewport,
-        nextLens,
-      );
-      if (!prepared.ok) {
-        reportActionError({
-          code:
-            prepared.reason === "payload_too_large"
-              ? "OPS_CANVAS_PAYLOAD_TOO_LARGE"
-              : "OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED",
-        });
-        return;
-      }
-      saveLayoutMutation.mutate(prepared.payload, {
-        onError: (err) => reportActionError(extractOpsCanvasError(err)),
-      });
-    },
-    [readOnly, reportActionError, saveLayoutMutation],
-  );
+  const persistLayout = useCallback(() => {
+    if (readOnly) return;
+    const requestedTenantId = tenantId;
+    const liveVp = flushStageViewport();
+    syncStore.scheduleLayoutPut({
+      client: runtime.client,
+      fallbackLens: lensRef.current,
+      fallbackViewport: liveVp,
+      onError: (err) => {
+        if (
+          mountedRef.current &&
+          activeTenantRef.current === requestedTenantId
+        ) {
+          reportActionError(err);
+          return true;
+        }
+        return false;
+      },
+      queryClient,
+      stageSize: stageSizeRef.current,
+    });
+  }, [
+    flushStageViewport,
+    queryClient,
+    readOnly,
+    reportActionError,
+    runtime.client,
+    syncStore,
+    tenantId,
+  ]);
 
   const handleDragStateChange = useCallback(
     (dragging: boolean, committed = false) => {
       isDraggingRef.current = dragging;
-      if (!dragging && pendingRemoteSyncRef.current) {
+      if (!dragging && pendingRemoteSyncRef.current && !committed) {
         pendingRemoteSyncRef.current = false;
-        // When a drag committed, let the PUT /layout mutation own reconciliation
-        // instead of snapping the freshly moved node back to a stale SSE snapshot.
-        if (!committed) {
-          applyRemoteSnapshotLayout(false);
-        }
+        applyRemoteSnapshotLayout(false);
       }
     },
     [applyRemoteSnapshotLayout],
   );
 
-  const handleMoveNode = useCallback((nodeId: string, x: number, y: number) => {
-    setGeometries((current) => {
-      const prev = current.get(nodeId);
-      if (!prev) return current;
-      const next = new Map(current);
+  const handleMoveNode = useCallback(
+    (nodeId: string, x: number, y: number) => {
+      syncStore.bumpNodeGen(nodeId);
+      const prev = geometriesRef.current.get(nodeId);
+      if (!prev || (prev.x === x && prev.y === y)) return;
+      const next = new Map(geometriesRef.current);
       next.set(nodeId, { ...prev, x, y });
-      return next;
-    });
-  }, []);
+      geometriesRef.current = next;
+      setGeometries(next);
+    },
+    [syncStore],
+  );
 
   const handleMoveNodeEnd = useCallback(
     (
       nodeId: string,
-      previousGeometry?: { readonly x: number; readonly y: number },
+      _previousGeometry?: { readonly x: number; readonly y: number },
+      renderedCardMetrics?: {
+        readonly width: number;
+        readonly height: number;
+      },
     ) => {
-      const latestGeom = geometriesRef.current.get(nodeId);
-      const compact = isCompactZoom(viewportRef.current.zoom);
-      const cardW = compact
-        ? OPS_CANVAS_COMPACT_WIDTH
-        : OPS_CANVAS_DETAIL_WIDTH;
-      const cardH = compact
-        ? OPS_CANVAS_COMPACT_HEIGHT
-        : OPS_CANVAS_DETAIL_HEIGHT;
+      const opGen = syncStore.bumpNodeGen(nodeId);
+      const liveVp = flushStageViewport();
+      const latestSnapshot = getLatestSnapshot();
+      const latestProjected = latestSnapshot
+        ? syncStore.projectLayout(latestSnapshot, {
+            fallbackLens: lensRef.current,
+            fallbackViewport: liveVp,
+            forceInit: false,
+            includeSpeculative: true,
+            stageSize: stageSizeRef.current,
+          })
+        : null;
 
-      let nextGroups = groupsRef.current;
-      if (latestGeom && groupsRef.current.length > 0) {
-        const centerX = latestGeom.x + cardW / 2;
-        const centerY = latestGeom.y + cardH / 2;
-        let changed = false;
-        nextGroups = groupsRef.current.map((group) => {
-          if (activeZonesById.has(group.id) || isProjectZoneGroupId(group.id)) {
-            return group;
+      // F03: If SSE deleted this node while dragging, abort without resurrecting it.
+      if (latestProjected && !latestProjected.liveNodeIds.has(nodeId)) {
+        pendingRemoteSyncRef.current = false;
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return null;
+      }
+
+      const dropped = geometriesRef.current.get(nodeId);
+      const latestGroups =
+        latestProjected?.reconciledGroups ?? groupsRef.current;
+      const effectiveZones = latestSnapshot
+        ? syncStore.getEffectiveZones(latestSnapshot)
+        : activeZones;
+      const liveZonesById = new Map<string, OpsCanvasProjectZone>();
+      for (const zone of effectiveZones) {
+        liveZonesById.set(zone.zoneId, zone);
+      }
+
+      const compactFallback = isCompactZoom(liveVp.zoom);
+      const cardW =
+        renderedCardMetrics?.width ??
+        (compactFallback ? OPS_CANVAS_COMPACT_WIDTH : OPS_CANVAS_DETAIL_WIDTH);
+      const cardH =
+        renderedCardMetrics?.height ??
+        (compactFallback
+          ? OPS_CANVAS_COMPACT_HEIGHT
+          : OPS_CANVAS_DETAIL_HEIGHT);
+
+      // R4-09 & F10: Compute dependent ordinary-group membership ops strictly
+      // against CONFIRMED ordinary-group state (`includeSpeculative: false`) so
+      // repeated drops inside an overlapping Zone + ordinary group while POST
+      // is held NEVER diff against optimistic membership and discard the staged add!
+      const confirmedProjected = latestSnapshot
+        ? syncStore.projectLayout(latestSnapshot, {
+            fallbackLens: lensRef.current,
+            fallbackViewport: liveVp,
+            forceInit: false,
+            includeSpeculative: false,
+            stageSize: stageSizeRef.current,
+          })
+        : null;
+      const confirmedGroups =
+        confirmedProjected?.reconciledGroups ?? latestGroups;
+      const ordinaryGroupOps: StagedOrdinaryGroupOp[] = [];
+      if (dropped && confirmedGroups.length > 0) {
+        const centerX = dropped.x + cardW / 2;
+        const centerY = dropped.y + cardH / 2;
+        for (const group of confirmedGroups) {
+          if (liveZonesById.has(group.id) || isProjectZoneGroupId(group.id)) {
+            continue;
           }
-          const members = new Set(group.nodeIds ?? []);
+          const members = new Set(safeStringArray(group.nodeIds));
           const inside = isPointInsideGroup(centerX, centerY, group);
           if (inside && !members.has(nodeId)) {
-            members.add(nodeId);
-            changed = true;
-            return { ...group, nodeIds: [...members] };
+            ordinaryGroupOps.push({
+              action: "add",
+              groupId: group.id,
+              nodeId,
+            });
+          } else if (!inside && members.has(nodeId)) {
+            ordinaryGroupOps.push({
+              action: "remove",
+              groupId: group.id,
+              nodeId,
+            });
           }
-          if (!inside && members.has(nodeId)) {
-            members.delete(nodeId);
-            changed = true;
-            return { ...group, nodeIds: [...members] };
-          }
-          return group;
-        });
-        if (changed) {
-          groupsRef.current = nextGroups;
-          setGroups(nextGroups);
         }
       }
 
-      const draggedNode = projectedById.get(nodeId)?.node;
+      const draggedNode =
+        latestProjected?.targetNodes.find((item) => item.id === nodeId) ??
+        projectedById.get(nodeId)?.node;
       const memberRef = nodeToZoneMember(draggedNode);
-      if (latestGeom && draggedNode && memberRef && activeZones.length > 0) {
+      const requestedTenantId = tenantId;
+      const makeScopedErrorHandler = () => (err: OpsCanvasActionError) => {
+        if (
+          mountedRef.current &&
+          activeTenantRef.current === requestedTenantId
+        ) {
+          reportActionError(err);
+          return true;
+        }
+        return false;
+      };
+
+      if (dropped && draggedNode && memberRef && effectiveZones.length > 0) {
         const diff = computeNodeZoneMembershipDiff(
           draggedNode,
-          { x: latestGeom.x + cardW / 2, y: latestGeom.y + cardH / 2 },
-          activeZones,
-          nextGroups,
+          { x: dropped.x + cardW / 2, y: dropped.y + cardH / 2 },
+          effectiveZones,
+          latestGroups,
         );
         if (
           !readOnly &&
           (diff.enteredZoneIds.length > 0 || diff.leftZoneIds.length > 0)
         ) {
-          const requestedTenantId = tenantId;
-          const droppedPos = { x: latestGeom.x, y: latestGeom.y };
-          const isStillCurrent = () =>
-            mountedRef.current && activeTenantRef.current === requestedTenantId;
-          const rollbackNodePosition = () => {
-            if (!previousGeometry) return;
-            const prev = geometriesRef.current.get(nodeId);
-            if (!prev) return;
-            const next = new Map(geometriesRef.current);
-            next.set(nodeId, {
-              ...prev,
-              x: previousGeometry.x,
-              y: previousGeometry.y,
-            });
-            geometriesRef.current = next;
-            setGeometries(next);
-          };
-
-          const enteredToRun: string[] = [];
-          const leftToRun: string[] = [];
-          const lockedKeys: string[] = [];
-
-          for (const zoneId of diff.enteredZoneIds) {
-            const lockKey = `${zoneId}:${memberRef.kind}:${memberRef.id}`;
-            if (zoneMemberInFlightRef.current.has(lockKey)) continue;
-            zoneMemberInFlightRef.current.add(lockKey);
-            lockedKeys.push(lockKey);
-            enteredToRun.push(zoneId);
-          }
-
-          for (const zoneId of diff.leftZoneIds) {
-            const lockKey = `${zoneId}:${memberRef.kind}:${memberRef.id}`;
-            if (zoneMemberInFlightRef.current.has(lockKey)) continue;
-            zoneMemberInFlightRef.current.add(lockKey);
-            lockedKeys.push(lockKey);
-            leftToRun.push(zoneId);
-          }
-
-          if (enteredToRun.length > 0 || leftToRun.length > 0) {
-            pendingDragCoordsRef.current.set(nodeId, droppedPos);
-            reportActionError(null);
-            void (async () => {
-              const succeededEnteredZoneIds: string[] = [];
-              let totalMounted = 0;
-              let totalRevoked = 0;
-              const rollbackOnFailure = async (err: unknown) => {
-                // Best-effort rollback of any newly-entered mount before reverting position.
-                if (succeededEnteredZoneIds.length > 0) {
-                  await Promise.allSettled(
-                    succeededEnteredZoneIds.map((enteredId) =>
-                      removeZoneMemberMutation.mutateAsync({
-                        member: memberRef,
-                        tenantId: requestedTenantId,
-                        zoneId: enteredId,
-                      }),
-                    ),
-                  );
-                }
-                pendingDragCoordsRef.current.delete(nodeId);
-                if (!isStillCurrent()) return;
-                rollbackNodePosition();
-                reportActionError(extractOpsCanvasError(err));
-              };
-              try {
-                // Phase 1: Mount newly entered zones FIRST; abort before revoking
-                // any left zone if a target zone rejects (e.g. HTTP 409).
-                const enterResults = await Promise.allSettled(
-                  enteredToRun.map(async (zoneId) => {
-                    const res = await addZoneMemberMutation.mutateAsync({
-                      member: memberRef,
-                      tenantId: requestedTenantId,
-                      zoneId,
-                    });
-                    return { res, zoneId };
-                  }),
-                );
-                let firstEnterError: unknown = null;
-                for (const outcome of enterResults) {
-                  if (outcome.status === "fulfilled") {
-                    succeededEnteredZoneIds.push(outcome.value.zoneId);
-                    totalMounted += outcome.value.res?.mountedRefCount ?? 0;
-                    totalRevoked += outcome.value.res?.revokedRefCount ?? 0;
-                  } else if (firstEnterError === null) {
-                    firstEnterError = outcome.reason;
-                  }
-                }
-                if (firstEnterError !== null) {
-                  await rollbackOnFailure(firstEnterError);
-                  return;
-                }
-
-                // Phase 2: Only after ALL enters succeed, revoke left zones.
-                const leaveResults = await Promise.all(
-                  leftToRun.map((zoneId) =>
-                    removeZoneMemberMutation.mutateAsync({
-                      member: memberRef,
-                      tenantId: requestedTenantId,
-                      zoneId,
-                    }),
-                  ),
-                );
-                for (const res of leaveResults) {
-                  totalMounted += res?.mountedRefCount ?? 0;
-                  totalRevoked += res?.revokedRefCount ?? 0;
-                }
-
-                pendingDragCoordsRef.current.delete(nodeId);
-                if (!isStillCurrent()) return;
-                if (totalMounted > 0) {
-                  setStatusNotice(
-                    t(m.zoneNoticeMemberMounted, { count: totalMounted }),
-                  );
-                } else if (totalRevoked > 0) {
-                  setStatusNotice(
-                    t(m.zoneNoticeMemberRevoked, { count: totalRevoked }),
-                  );
-                }
-                const nextGeoms = new Map(geometriesRef.current);
-                const existing = nextGeoms.get(nodeId);
-                if (existing) {
-                  nextGeoms.set(nodeId, {
-                    ...existing,
-                    x: droppedPos.x,
-                    y: droppedPos.y,
-                  });
-                  geometriesRef.current = nextGeoms;
-                  setGeometries(nextGeoms);
-                }
-                persistLayout(
-                  geometriesRef.current,
-                  groupsRef.current,
-                  viewportRef.current,
-                  lensRef.current,
-                );
-              } catch (err: unknown) {
-                await rollbackOnFailure(err);
-              } finally {
-                for (const lockKey of lockedKeys) {
-                  zoneMemberInFlightRef.current.delete(lockKey);
-                }
+          reportActionError(null);
+          pendingRemoteSyncRef.current = false;
+          // R4-07/08/09/12/16: Delegate enter, leave-only, and cross-zone drops
+          // to the unified per-member serializer with atomic position + ordinary-group staging!
+          syncStore.runZoneMembershipDrop({
+            client: runtime.client,
+            droppedPos: { x: dropped.x, y: dropped.y },
+            enteredZoneIds: diff.enteredZoneIds,
+            fallbackLens: lensRef.current,
+            fallbackViewport: liveVp,
+            leftZoneIds: diff.leftZoneIds,
+            member: memberRef,
+            nodeGen: opGen,
+            nodeId,
+            onError: makeScopedErrorHandler(),
+            onInvalidate: () => {
+              void Promise.all([
+                queryClient.invalidateQueries({
+                  exact: true,
+                  queryKey: opsCanvasSnapshotQueryKey(requestedTenantId),
+                }),
+                queryClient.invalidateQueries({
+                  exact: true,
+                  queryKey: opsCanvasMobileOutlineQueryKey(requestedTenantId),
+                }),
+                queryClient.invalidateQueries({
+                  queryKey: opsCanvasZonesPrefixQueryKey(requestedTenantId),
+                }),
+                queryClient.invalidateQueries({
+                  queryKey:
+                    opsCanvasMountedContextPrefixQueryKey(requestedTenantId),
+                }),
+              ]);
+            },
+            onNotice: ({ mounted, revoked }) => {
+              if (
+                !mountedRef.current ||
+                activeTenantRef.current !== requestedTenantId
+              ) {
+                return;
               }
-            })();
-            return;
-          }
+              if (mounted > 0) {
+                setStatusNotice(
+                  t(m.zoneNoticeMemberMounted, { count: mounted }),
+                );
+              } else if (revoked > 0) {
+                setStatusNotice(
+                  t(m.zoneNoticeMemberRevoked, { count: revoked }),
+                );
+              }
+            },
+            ordinaryGroupOps,
+            queryClient,
+            stageSize: stageSizeRef.current,
+          });
+          applyRemoteSnapshotLayout(false, latestSnapshot);
+          return geometriesRef.current.get(nodeId) ?? null;
         }
       }
 
-      persistLayout(
-        geometriesRef.current,
-        nextGroups,
-        viewportRef.current,
-        lensRef.current,
-      );
+      // R4-08: If this node still has an unresolved zone membership transition
+      // in flight (e.g. dragged again inside Alpha while POST Alpha is pending),
+      // keep the new position & ordinary-group edits strictly speculative so
+      // unconfirmed coordinates are NEVER written to a layout PUT before confirmation!
+      if (
+        !readOnly &&
+        dropped &&
+        syncStore.hasActiveMembershipTransitionForNode(nodeId, memberRef)
+      ) {
+        syncStore.updateSpeculativePlacement(nodeId, {
+          fallbackLens: lensRef.current,
+          fallbackViewport: liveVp,
+          member: memberRef,
+          nodeGen: opGen,
+          onError: makeScopedErrorHandler(),
+          ordinaryGroupOps,
+          stageSize: stageSizeRef.current,
+          x: dropped.x,
+          y: dropped.y,
+        });
+        pendingRemoteSyncRef.current = false;
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return geometriesRef.current.get(nodeId) ?? null;
+      }
+
+      for (const op of ordinaryGroupOps) {
+        syncStore.recordOrdinaryGroupMemberChange(
+          op.groupId,
+          op.nodeId,
+          op.action,
+        );
+      }
+      if (dropped) {
+        syncStore.recordNodePos(nodeId, dropped.x, dropped.y);
+      }
+      pendingRemoteSyncRef.current = false;
+      applyRemoteSnapshotLayout(false, latestSnapshot);
+      persistLayout();
+      return geometriesRef.current.get(nodeId) ?? null;
     },
     [
       activeZones,
-      activeZonesById,
-      addZoneMemberMutation,
+      applyRemoteSnapshotLayout,
+      flushStageViewport,
+      getLatestSnapshot,
       persistLayout,
       projectedById,
+      queryClient,
       readOnly,
-      removeZoneMemberMutation,
       reportActionError,
+      runtime.client,
+      syncStore,
       t,
       tenantId,
     ],
@@ -1294,49 +1063,198 @@ function OpsCanvasWorkspace({
       groupsRef.current = nextGroups;
       setGroups(nextGroups);
       if (memberPositions.size > 0) {
-        setGeometries((current) => {
-          const next = new Map(current);
-          for (const [memberId, pos] of memberPositions.entries()) {
-            const existing = next.get(memberId);
-            if (existing) {
-              next.set(memberId, { ...existing, x: pos.x, y: pos.y });
-            }
+        const nextGeoms = new Map(geometriesRef.current);
+        for (const [memberId, pos] of memberPositions.entries()) {
+          syncStore.bumpNodeGen(memberId);
+          const existing = nextGeoms.get(memberId);
+          if (existing) {
+            nextGeoms.set(memberId, { ...existing, x: pos.x, y: pos.y });
           }
-          return next;
-        });
+        }
+        geometriesRef.current = nextGeoms;
+        setGeometries(nextGeoms);
       }
+    },
+    [syncStore],
+  );
+
+  const handleMoveGroupEnd = useCallback(
+    (
+      groupId: string,
+      committedMove?: {
+        readonly x: number;
+        readonly y: number;
+        readonly memberPositions: ReadonlyMap<
+          string,
+          { readonly x: number; readonly y: number }
+        >;
+      },
+    ): ReadonlyMap<
+      string,
+      { readonly x: number; readonly y: number }
+    > | null => {
+      const liveVp = flushStageViewport();
+      const latestSnapshot = getLatestSnapshot();
+      const liveMemberIds = latestSnapshot
+        ? syncStore.resolveLiveGroupMemberIds(
+            latestSnapshot,
+            groupId,
+            stageSizeRef.current,
+            liveVp,
+            lensRef.current,
+          )
+        : null;
+
+      // F03 / P2-01: Abort cleanly if SSE deleted the group/zone while dragging
+      // and return `null` so Stage synchronously restores pre-drag DOM transforms.
+      if (latestSnapshot && liveMemberIds === null) {
+        pendingRemoteSyncRef.current = false;
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return null;
+      }
+
+      const localGroup = groupsRef.current.find((g) => g.id === groupId);
+      const targetX = committedMove?.x ?? localGroup?.x;
+      const targetY = committedMove?.y ?? localGroup?.y;
+
+      if (targetX !== undefined && targetY !== undefined) {
+        syncStore.recordGroupPos(groupId, targetX, targetY);
+      }
+
+      // F03 / P1-03 / R4-08 / F08: Apply member offsets ONLY to confirmed live
+      // members; keep any member with an unresolved zone membership transition
+      // strictly speculative (never writing unconfirmed positions or speculative
+      // zone memberships to persisted layout PUTs!).
+      if (committedMove) {
+        const latestNodeById = new Map<string, OpsCanvasNode>();
+        for (const item of latestSnapshot?.nodes ?? []) {
+          latestNodeById.set(item.id, item);
+        }
+        for (const [memberId, pos] of committedMove.memberPositions.entries()) {
+          const memberNode =
+            latestNodeById.get(memberId) ?? projectedById.get(memberId)?.node;
+          const memberRef = nodeToZoneMember(memberNode);
+          if (
+            syncStore.hasActiveMembershipTransitionForNode(memberId, memberRef)
+          ) {
+            const nextGen = syncStore.bumpNodeGen(memberId);
+            syncStore.updateSpeculativePlacement(memberId, {
+              fallbackLens: lensRef.current,
+              fallbackViewport: liveVp,
+              member: memberRef,
+              nodeGen: nextGen,
+              stageSize: stageSizeRef.current,
+              x: pos.x,
+              y: pos.y,
+            });
+            continue;
+          }
+          if (liveMemberIds && !liveMemberIds.has(memberId)) {
+            continue;
+          }
+          syncStore.bumpNodeGen(memberId);
+          syncStore.recordNodePos(memberId, pos.x, pos.y);
+        }
+      }
+
+      pendingRemoteSyncRef.current = false;
+      applyRemoteSnapshotLayout(false, latestSnapshot);
+      persistLayout();
+      // P2-01: Return authoritative final member positions so Stage resets any
+      // SSE-rejected member's imperative DOM transform synchronously.
+      return geometriesRef.current;
+    },
+    [
+      applyRemoteSnapshotLayout,
+      flushStageViewport,
+      getLatestSnapshot,
+      persistLayout,
+      projectedById,
+      syncStore,
+    ],
+  );
+
+  const handleResizeGroup = useCallback(
+    (groupId: string, width: number, height: number) => {
+      const prev = groupsRef.current.find((group) => group.id === groupId);
+      if (!prev || (prev.width === width && prev.height === height)) return;
+      const nextGroups = groupsRef.current.map((group) =>
+        group.id === groupId ? { ...group, height, width } : group,
+      );
+      groupsRef.current = nextGroups;
+      setGroups(nextGroups);
     },
     [],
   );
 
-  const handleMoveGroupEnd = useCallback(() => {
-    persistLayout(
-      geometriesRef.current,
-      groupsRef.current,
-      viewportRef.current,
-      lensRef.current,
-    );
-  }, [persistLayout]);
+  const handleResizeGroupEnd = useCallback(
+    (
+      groupId: string,
+      committedSize?: { readonly width: number; readonly height: number },
+    ) => {
+      const liveVp = flushStageViewport();
+      const latestSnapshot = getLatestSnapshot();
+      const liveMemberIds = latestSnapshot
+        ? syncStore.resolveLiveGroupMemberIds(
+            latestSnapshot,
+            groupId,
+            stageSizeRef.current,
+            liveVp,
+            lensRef.current,
+          )
+        : null;
+
+      // F03: Abort cleanly if SSE deleted the group/zone while resizing.
+      if (latestSnapshot && liveMemberIds === null) {
+        pendingRemoteSyncRef.current = false;
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return;
+      }
+
+      const localGroup = groupsRef.current.find((g) => g.id === groupId);
+      const targetW = committedSize?.width ?? localGroup?.width;
+      const targetH = committedSize?.height ?? localGroup?.height;
+      if (targetW !== undefined && targetH !== undefined) {
+        syncStore.recordGroupSize(groupId, targetW, targetH);
+      }
+
+      pendingRemoteSyncRef.current = false;
+      applyRemoteSnapshotLayout(false, latestSnapshot);
+      persistLayout();
+    },
+    [
+      applyRemoteSnapshotLayout,
+      flushStageViewport,
+      getLatestSnapshot,
+      persistLayout,
+      syncStore,
+    ],
+  );
+
+  const handleKeyboardResizeGroup = useCallback(
+    (groupId: string, width: number, height: number) => {
+      if (readOnly) return;
+      handleResizeGroup(groupId, width, height);
+      handleResizeGroupEnd(groupId, { height, width });
+    },
+    [handleResizeGroup, handleResizeGroupEnd, readOnly],
+  );
 
   const handleCreateGroup = useCallback(() => {
     if (readOnly) return;
+    // P2-04: Flush any pending wheel debounce so New Group centers & persists live zoom
+    const liveVp = flushStageViewport();
     const index = groupsRef.current.length + 1;
     groupSeqRef.current += 1;
     const cascadeOffset = ((index - 1) % 6) * 28;
     const worldCenterX = clampCoordinate(
       Math.round(
-        (stageSize.width / 2 - viewportRef.current.x) /
-          viewportRef.current.zoom -
-          220 +
-          cascadeOffset,
+        (stageSize.width / 2 - liveVp.x) / liveVp.zoom - 220 + cascadeOffset,
       ),
     );
     const worldCenterY = clampCoordinate(
       Math.round(
-        (stageSize.height / 2 - viewportRef.current.y) /
-          viewportRef.current.zoom -
-          140 +
-          cascadeOffset,
+        (stageSize.height / 2 - liveVp.y) / liveVp.zoom - 140 + cascadeOffset,
       ),
     );
     const newGroup: OpsCanvasGroupGeometry = {
@@ -1348,16 +1266,20 @@ function OpsCanvasWorkspace({
       height: 300,
       nodeIds: [],
     };
+    syncStore.recordGroupCreate(newGroup);
     const nextGroups = [...groupsRef.current, newGroup];
     groupsRef.current = nextGroups;
     setGroups(nextGroups);
-    persistLayout(
-      geometriesRef.current,
-      nextGroups,
-      viewportRef.current,
-      lensRef.current,
-    );
-  }, [persistLayout, readOnly, stageSize.height, stageSize.width, t]);
+    persistLayout();
+  }, [
+    flushStageViewport,
+    persistLayout,
+    readOnly,
+    stageSize.height,
+    stageSize.width,
+    syncStore,
+    t,
+  ]);
 
   const handleSaveZone = useCallback(
     (zoneId: string, patch: UpdateOpsCanvasProjectZoneRequest) => {
@@ -1458,33 +1380,57 @@ function OpsCanvasWorkspace({
         mountedRef.current && activeTenantRef.current === requestedTenantId;
       setZoneMemberBusyKey(lockKey);
       dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
-      addZoneMemberMutation.mutate(
-        { member, tenantId: requestedTenantId, zoneId },
-        {
-          onError: (err) => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({
-              error: extractOpsCanvasError(err),
-              type: "set_zone_inspector_error",
-            });
-          },
-          onSettled: () => {
-            zoneMemberInFlightRef.current.delete(lockKey);
-            if (!isStillCurrent()) return;
-            setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
-          },
-          onSuccess: (res) => {
-            if (!isStillCurrent()) return;
-            setStatusNotice(
-              t(m.zoneNoticeMemberMounted, {
-                count: res?.mountedRefCount ?? 0,
+      // R4-12: Route Inspector add-member through the exact same QueryClient-scoped
+      // per-member desired-state serializer used by canvas drag transitions.
+      void syncStore
+        .enqueueInspectorZoneMemberMutation({
+          client: runtime.client,
+          desired: "present",
+          member,
+          onInvalidate: () => {
+            void Promise.all([
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasSnapshotQueryKey(requestedTenantId),
               }),
-            );
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasMobileOutlineQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey: opsCanvasZonesPrefixQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey:
+                  opsCanvasMountedContextPrefixQueryKey(requestedTenantId),
+              }),
+            ]);
           },
-        },
-      );
+          queryClient,
+          zoneId,
+        })
+        .then((res) => {
+          if (!isStillCurrent()) return;
+          setStatusNotice(
+            t(m.zoneNoticeMemberMounted, {
+              count: res.mounted,
+            }),
+          );
+        })
+        .catch((err: unknown) => {
+          if (!isStillCurrent()) return;
+          dispatchOverlay({
+            error: extractOpsCanvasError(err),
+            type: "set_zone_inspector_error",
+          });
+        })
+        .finally(() => {
+          zoneMemberInFlightRef.current.delete(lockKey);
+          if (!isStillCurrent()) return;
+          setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
+        });
     },
-    [addZoneMemberMutation, readOnly, t, tenantId],
+    [queryClient, readOnly, runtime.client, syncStore, t, tenantId],
   );
 
   const handleRemoveZoneMember = useCallback(
@@ -1500,33 +1446,56 @@ function OpsCanvasWorkspace({
         mountedRef.current && activeTenantRef.current === requestedTenantId;
       setZoneMemberBusyKey(lockKey);
       dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
-      removeZoneMemberMutation.mutate(
-        { member, tenantId: requestedTenantId, zoneId },
-        {
-          onError: (err) => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({
-              error: extractOpsCanvasError(err),
-              type: "set_zone_inspector_error",
-            });
-          },
-          onSettled: () => {
-            zoneMemberInFlightRef.current.delete(lockKey);
-            if (!isStillCurrent()) return;
-            setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
-          },
-          onSuccess: (res) => {
-            if (!isStillCurrent()) return;
-            setStatusNotice(
-              t(m.zoneNoticeMemberRevoked, {
-                count: res?.revokedRefCount ?? 0,
+      // R4-12: Route Inspector remove-member through the unified per-member serializer.
+      void syncStore
+        .enqueueInspectorZoneMemberMutation({
+          client: runtime.client,
+          desired: "absent",
+          member,
+          onInvalidate: () => {
+            void Promise.all([
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasSnapshotQueryKey(requestedTenantId),
               }),
-            );
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasMobileOutlineQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey: opsCanvasZonesPrefixQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey:
+                  opsCanvasMountedContextPrefixQueryKey(requestedTenantId),
+              }),
+            ]);
           },
-        },
-      );
+          queryClient,
+          zoneId,
+        })
+        .then((res) => {
+          if (!isStillCurrent()) return;
+          setStatusNotice(
+            t(m.zoneNoticeMemberRevoked, {
+              count: res.revoked,
+            }),
+          );
+        })
+        .catch((err: unknown) => {
+          if (!isStillCurrent()) return;
+          dispatchOverlay({
+            error: extractOpsCanvasError(err),
+            type: "set_zone_inspector_error",
+          });
+        })
+        .finally(() => {
+          zoneMemberInFlightRef.current.delete(lockKey);
+          if (!isStillCurrent()) return;
+          setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
+        });
     },
-    [readOnly, removeZoneMemberMutation, t, tenantId],
+    [queryClient, readOnly, runtime.client, syncStore, t, tenantId],
   );
 
   const handleResumeZone = useCallback(
@@ -1721,62 +1690,74 @@ function OpsCanvasWorkspace({
         handleSaveZone(groupId, { title: nextLabel });
         return;
       }
+      syncStore.recordGroupLabel(groupId, nextLabel);
       const nextGroups = groupsRef.current.map((group) =>
         group.id === groupId ? { ...group, label: nextLabel } : group,
       );
       groupsRef.current = nextGroups;
       setGroups(nextGroups);
-      persistLayout(
-        geometriesRef.current,
-        nextGroups,
-        viewportRef.current,
-        lensRef.current,
-      );
+      persistLayout();
     },
-    [activeZonesById, handleSaveZone, persistLayout, readOnly],
+    [activeZonesById, handleSaveZone, persistLayout, readOnly, syncStore],
   );
 
   const handleDeleteEmptyGroup = useCallback(
     (groupId: string) => {
       if (readOnly) return;
       const target = groupsRef.current.find((group) => group.id === groupId);
-      if (!target || (target.nodeIds && target.nodeIds.length > 0)) return;
+      if (!target || safeStringArray(target.nodeIds).length > 0) return;
+      syncStore.recordGroupDelete(groupId);
       const nextGroups = groupsRef.current.filter(
         (group) => group.id !== groupId,
       );
       groupsRef.current = nextGroups;
       setGroups(nextGroups);
-      persistLayout(
-        geometriesRef.current,
-        nextGroups,
-        viewportRef.current,
-        lensRef.current,
-      );
+      persistLayout();
     },
-    [persistLayout, readOnly],
+    [persistLayout, readOnly, syncStore],
   );
 
   const handleAutoArrange = useCallback(
     (nextLens: OpsCanvasLens = lensRef.current) => {
+      // R4-17 & F13: Silently cancel any active camera flight or wheel debounce
+      // BEFORE computing and installing the fit viewport so persistLayout()
+      // saves the computed fit target directly without restoring old flight state.
+      flushStageViewport({ cancelFlightSilently: true });
       const arranged = computeAutoLayout(nodes, edges, conflicts, nextLens);
       const nextViewport = computeFitViewport(
         [...arranged.values()],
         stageSize,
         104,
       );
+      for (const [id, geom] of arranged.entries()) {
+        syncStore.bumpNodeGen(id);
+        syncStore.recordNodePos(id, geom.x, geom.y);
+      }
+      geometriesRef.current = arranged;
       setGeometries(arranged);
-      setViewport(nextViewport);
-      persistLayout(arranged, groupsRef.current, nextViewport, nextLens);
+      flyViewportTo(nextViewport);
+      persistLayout();
     },
-    [conflicts, edges, nodes, persistLayout, stageSize],
+    [
+      conflicts,
+      edges,
+      flushStageViewport,
+      flyViewportTo,
+      nodes,
+      persistLayout,
+      stageSize,
+      syncStore,
+    ],
   );
 
   const handleLensChange = useCallback(
     (nextLens: OpsCanvasLens) => {
+      syncStore.recordLens(nextLens, lensRef.current);
+      lensRef.current = nextLens;
       setLens(nextLens);
       handleAutoArrange(nextLens);
     },
-    [handleAutoArrange],
+    [handleAutoArrange, syncStore],
   );
 
   const openStandardDecisionDrawer = useCallback(
@@ -1869,10 +1850,10 @@ function OpsCanvasWorkspace({
       const geom = geometriesRef.current.get(nodeId);
       setSelectedNodeId(nodeId);
       if (geom) {
-        setViewport(computeFlightViewport(geom, stageSize, 1));
+        flyViewportTo(computeFlightViewport(geom, stageSize, 1));
       }
     },
-    [stageSize],
+    [flyViewportTo, stageSize],
   );
 
   const handleRedLightFlight = useCallback(() => {
@@ -1882,10 +1863,10 @@ function OpsCanvasWorkspace({
     const target = needsYouNodes[index]!;
     const geom = geometriesRef.current.get(target.node.id);
     if (geom) {
-      setViewport(computeFlightViewport(geom, stageSize, 1));
+      flyViewportTo(computeFlightViewport(geom, stageSize, 1));
     }
     handleOpenApproval(target.node.id);
-  }, [handleOpenApproval, needsYouNodes, stageSize]);
+  }, [flyViewportTo, handleOpenApproval, needsYouNodes, stageSize]);
 
   const submitQueueAfter = useCallback(
     (waitForNodeId: string, queuedNodeId: string) => {
@@ -2340,7 +2321,7 @@ function OpsCanvasWorkspace({
 
   const handleZoomBy = useCallback(
     (deltaMultiplier: number) => {
-      setViewport((current) =>
+      flyViewportTo((current) =>
         zoomViewportAroundPoint(
           current,
           current.zoom * deltaMultiplier,
@@ -2349,11 +2330,11 @@ function OpsCanvasWorkspace({
         ),
       );
     },
-    [stageSize.height, stageSize.width],
+    [flyViewportTo, stageSize.height, stageSize.width],
   );
 
   const handleCenterZoom = useCallback(() => {
-    setViewport((current) =>
+    flyViewportTo((current) =>
       zoomViewportAroundPoint(
         current,
         1,
@@ -2361,134 +2342,43 @@ function OpsCanvasWorkspace({
         stageSize.height / 2,
       ),
     );
-  }, [stageSize.height, stageSize.width]);
+  }, [flyViewportTo, stageSize.height, stageSize.width]);
 
   const handleFitAll = useCallback(() => {
-    setViewport(
+    flyViewportTo(
       computeFitViewport([...geometriesRef.current.values()], stageSize, 104),
     );
-  }, [stageSize]);
+  }, [flyViewportTo, stageSize]);
 
   // Keyboard shortcuts: +, -, 0, N, arrows, Escape.
   // Never hijacks system modifiers (Cmd/Ctrl/Alt), form fields, or external modals.
   const handleWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (isImeComposition(event) || event.defaultPrevented) return;
-
-    if (typeof document !== "undefined") {
-      const externalDialogs = document.querySelectorAll(
-        '[aria-modal="true"], [role="dialog"], dialog[open]',
-      );
-      for (const dialog of externalDialogs) {
-        if (!workspaceRef.current?.contains(dialog)) {
-          return;
-        }
-      }
-    }
-
-    if (cutConfirmWire || zoneConfirmAction) return;
-
-    const target = event.target;
-    const isEditableTarget =
-      target instanceof Element &&
-      (target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        (target instanceof HTMLElement && target.isContentEditable) ||
-        Boolean(
-          target.closest('input, textarea, select, [contenteditable="true"]'),
-        ));
-
-    if (event.key === "Escape") {
-      if (zoneCreateOpen) {
-        event.preventDefault();
-        if (!createZoneMutation.isPending && !createZoneInFlightRef.current) {
-          dispatchOverlay({ type: "close_zone_create" });
-        }
-        return;
-      }
-
-      if (isEditableTarget) {
-        const insideZoneInspector = Boolean(
-          target.closest('[data-testid="ops-canvas-zone-inspector"]'),
-        );
-        if (!insideZoneInspector) {
-          return;
-        }
-      }
-
-      if (handoffDraft) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_handoff_draft" });
-      } else if (pendingWire) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_pending_wire" });
-      } else if (handoffApprovalSession) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_handoff_approval" });
-      } else if (approvalTarget) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_standard_approval" });
-      } else if (contextInspectTarget) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_context_popover" });
-      } else if (inspectingZoneId) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_zone_inspector" });
-      } else if (inspectingWireId) {
-        event.preventDefault();
-        dispatchOverlay({ type: "close_inspector" });
-      } else if (expandedRoomNodeId) {
-        event.preventDefault();
-        setExpandedRoomNodeId(null);
-      } else if (selectedNodeId) {
-        event.preventDefault();
-        setSelectedNodeId(null);
-      }
-      return;
-    }
-
-    if (isEditableTarget) {
-      return;
-    }
-
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
-    if (
-      approvalTarget ||
-      handoffApprovalSession ||
-      handoffDraft ||
-      inspectingWireId ||
-      inspectingZoneId ||
-      contextInspectTarget ||
-      zoneCreateOpen
-    ) {
-      return;
-    }
-
-    if (event.key === "+" || event.key === "=") {
-      event.preventDefault();
-      handleZoomBy(1.15);
-    } else if (event.key === "-") {
-      event.preventDefault();
-      handleZoomBy(1 / 1.15);
-    } else if (event.key === "0") {
-      event.preventDefault();
-      handleCenterZoom();
-    } else if (event.key === "n" || event.key === "N") {
-      event.preventDefault();
-      handleRedLightFlight();
-    } else if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, x: vp.x + 64 }));
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, x: vp.x - 64 }));
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, y: vp.y + 64 }));
-    } else if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, y: vp.y - 64 }));
-    }
+    handleOpsCanvasWindowKeyDown(event, {
+      approvalTarget,
+      clampViewport: clampViewportForUi,
+      closeExpandedRoom: () => setExpandedRoomNodeId(null),
+      closeSelectedNode: () => setSelectedNodeId(null),
+      contextInspectTarget,
+      createZonePending:
+        createZoneMutation.isPending || createZoneInFlightRef.current,
+      cutConfirmWire,
+      dispatchOverlay,
+      expandedRoomNodeId,
+      handoffApprovalSession,
+      handoffDraft,
+      inspectingWireId,
+      inspectingZoneId,
+      onCenterZoom: handleCenterZoom,
+      onRedLightFlight: handleRedLightFlight,
+      onStageViewportChange: handleStageViewportChange,
+      onZoomBy: handleZoomBy,
+      pendingWire,
+      selectedNodeId,
+      viewport: viewportRef.current,
+      workspaceEl: workspaceRef.current,
+      zoneConfirmAction,
+      zoneCreateOpen,
+    });
   });
 
   useEffect(() => {
@@ -2553,35 +2443,32 @@ function OpsCanvasWorkspace({
     ],
   );
 
-  const stageHandoffWireExtension = useMemo<OpsCanvasHandoffWireExtension>(
-    () => ({
-      renderOverlay: (context) => (
-        <>
-          <OpsCanvasHandoffWireLayer
-            cardHeight={context.cardHeight}
-            cardWidth={context.cardWidth}
-            compact={context.compact}
-            geometries={context.geometries}
-            nodes={nodes}
-            onInspectWire={handleInspectWire}
-            onOpenHandoffApproval={(wire, run, targetNodeId) =>
-              handleOpenHandoffApproval(wire, run, targetNodeId)
-            }
-            onRequestCutWire={handleRequestCutWire}
-            projectedById={projectedById}
-            readOnly={readOnly}
-            selectedWireId={inspectingWireId}
-            wires={handoffWires}
-          />
-          {handoffWireExtension?.renderOverlay?.(context)}
-        </>
-      ),
-    }),
+  const renderBuiltinHandoffOverlay = useCallback(
+    (context: OpsCanvasHandoffOverlayRenderContext) => (
+      <OpsCanvasHandoffWireLayer
+        cardHeight={context.cardHeight}
+        cardWidth={context.cardWidth}
+        compact={context.compact}
+        geometries={context.geometries}
+        groups={context.groups}
+        measuredHeights={context.measuredHeights}
+        nodes={nodes}
+        onInspectWire={handleInspectWire}
+        onOpenHandoffApproval={handleOpenHandoffApproval}
+        onRequestCutWire={handleRequestCutWire}
+        projectedById={projectedById}
+        readOnly={readOnly}
+        selectedWireId={inspectingWireId}
+        spotlightNodeId={context.spotlightNodeId}
+        stageBounds={context.stageBounds}
+        visibleBounds={context.visibleBounds}
+        wires={handoffWires}
+      />
+    ),
     [
       handleInspectWire,
       handleOpenHandoffApproval,
       handleRequestCutWire,
-      handoffWireExtension,
       handoffWires,
       inspectingWireId,
       nodes,
@@ -2589,6 +2476,41 @@ function OpsCanvasWorkspace({
       readOnly,
     ],
   );
+
+  const handleSelectNodeStable = useCallback((id: string | null) => {
+    setSelectedNodeId(id);
+    if (id === null) {
+      setExpandedRoomNodeId(null);
+    }
+  }, []);
+
+  const handleToggleRoomPreviewStable = useCallback((id: string) => {
+    setExpandedRoomNodeId((current) => (current === id ? null : id));
+  }, []);
+
+  const handleAutoArrangeClick = useCallback(() => {
+    handleAutoArrange();
+  }, [handleAutoArrange]);
+
+  const handleOpenZoneCreate = useCallback(() => {
+    dispatchOverlay({ type: "open_zone_create" });
+  }, []);
+
+  const handleExportCanvasClick = useCallback(() => {
+    void handleExportCanvas();
+  }, [handleExportCanvas]);
+
+  const handleRefreshCanvasClick = useCallback(() => {
+    void snapshotQuery.refetch();
+  }, [snapshotQuery]);
+
+  const handleZoomInClick = useCallback(() => {
+    handleZoomBy(1.15);
+  }, [handleZoomBy]);
+
+  const handleZoomOutClick = useCallback(() => {
+    handleZoomBy(1 / 1.15);
+  }, [handleZoomBy]);
 
   const inspectingFromNodeId = inspectingWire
     ? resolveWireEndpointNodeId(inspectingWire.source, geometries, nodes)
@@ -2649,11 +2571,12 @@ function OpsCanvasWorkspace({
 
       {statusNotice ? (
         <div
-          className="pointer-events-auto absolute left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg backdrop-blur-md"
+          className="pointer-events-auto absolute left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg"
           data-testid="ops-canvas-status-notice"
           role="status"
           style={{
             maxWidth: "min(52rem, calc(100% - 2rem))",
+            top: "4.5rem",
             width: "max-content",
           }}
         >
@@ -2726,35 +2649,37 @@ function OpsCanvasWorkspace({
             geometries={geometries}
             groupContextExtension={stageGroupContextExtension}
             groups={groups}
-            handoffWireExtension={stageHandoffWireExtension}
+            handoffWireExtension={handoffWireExtension}
+            handoffWires={handoffWires}
+            liveZoneFrames={liveZoneFrames}
             onCancelQueueRule={handleCancelQueueRule}
             onCompleteWire={handleCompleteWire}
             onDeleteEmptyGroup={handleDeleteEmptyGroup}
             onDragStateChange={handleDragStateChange}
             onInspectNodeContext={handleInspectNodeContext}
+            onKeyboardResizeGroup={handleKeyboardResizeGroup}
             onMoveGroup={handleMoveGroup}
             onMoveGroupEnd={handleMoveGroupEnd}
             onMoveNode={handleMoveNode}
             onMoveNodeEnd={handleMoveNodeEnd}
             onOpenApproval={handleOpenApproval}
             onRenameGroup={handleRenameGroup}
-            onSelectNode={(id) => {
-              setSelectedNodeId(id);
-              if (id === null) {
-                setExpandedRoomNodeId(null);
-              }
-            }}
+            onResizeGroup={handleResizeGroup}
+            onResizeGroupEnd={handleResizeGroupEnd}
+            onSelectNode={handleSelectNodeStable}
             onStageSizeChange={setStageSize}
-            onToggleRoomPreview={(id) =>
-              setExpandedRoomNodeId((current) => (current === id ? null : id))
-            }
-            onViewportChange={setViewport}
+            onToggleRoomPreview={handleToggleRoomPreviewStable}
+            onViewportChange={handleStageViewportChange}
             projectedNodes={projectedNodes}
             readOnly={readOnly}
+            reducedMotion={reducedMotion}
+            renderBuiltinHandoffOverlay={renderBuiltinHandoffOverlay}
             selectedNodeId={selectedNodeId}
             simple={simple}
             tenantId={tenantId}
             viewport={viewport}
+            viewportFlightToken={viewportFlightToken}
+            viewportFlushRef={stageViewportFlushRef}
           />
 
           <OpsCanvasHud
@@ -2762,17 +2687,17 @@ function OpsCanvasWorkspace({
             isRefreshing={snapshotQuery.isFetching}
             lens={lens}
             needsYouCount={needsYouNodes.length}
-            onAutoArrange={() => handleAutoArrange()}
+            onAutoArrange={handleAutoArrangeClick}
             onCenterZoom={handleCenterZoom}
             onCreateGroup={handleCreateGroup}
-            onCreateZone={() => dispatchOverlay({ type: "open_zone_create" })}
-            onExportCanvas={() => void handleExportCanvas()}
+            onCreateZone={handleOpenZoneCreate}
+            onExportCanvas={handleExportCanvasClick}
             onFitAll={handleFitAll}
             onLensChange={handleLensChange}
             onRedLightFlight={handleRedLightFlight}
-            onRefresh={() => void snapshotQuery.refetch()}
-            onZoomIn={() => handleZoomBy(1.15)}
-            onZoomOut={() => handleZoomBy(1 / 1.15)}
+            onRefresh={handleRefreshCanvasClick}
+            onZoomIn={handleZoomInClick}
+            onZoomOut={handleZoomOutClick}
             readOnly={readOnly}
             simple={simple}
             zoom={viewport.zoom}

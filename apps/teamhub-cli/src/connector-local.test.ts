@@ -753,7 +753,6 @@ describe("video-gen --provider local", () => {
     "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4",
     "C:\\PROGRA~1\\App\\out.mp4",
     "C:\\Users\\Alice Smith\\My Videos\\snow fall.mp4",
-    "\\\\fileserver\\share\\snow.mp4",
   ])(
     "preserves explicit single-quoted Windows output %s in resumableVideoError across platforms",
     async (winOutput) => {
@@ -841,6 +840,21 @@ describe("video-gen --provider local", () => {
     "~/secret.mp4",
     "~root/secret.mp4",
     "C:\\Users\\out\\",
+    // UNC, Windows device, and root-relative paths (#3256)
+    "\\\\fileserver\\share\\snow.mp4",
+    "\\\\attacker\\share\\snow.mp4",
+    "//attacker/share/snow.mp4",
+    "\\\\?\\C:\\Users\\a\\snow.mp4",
+    "\\\\.\\NUL",
+    "\\Windows\\system32\\out.mp4",
+    // PowerShell Unicode smart-quote breakout paths (#3256)
+    "C:\\Users\\alice\u2019 --force \u2018tail.mp4",
+    "C:\\Users\\alice\u201d --force \u201ctail.mp4",
+    // NTFS ADS and drive-relative colon paths (#3256)
+    "C:\\Users\\alice\\snow.mp4:evil.exe",
+    "C:\\Users\\alice\\snow.mp4:Zone.Identifier",
+    "C:relative.mp4",
+    "a.txt:evil.exe",
     `C:\\Users\\Administrator\\AppData\\Local\\Temp\\${"a".repeat(450)}\\snow.mp4`,
   ])(
     "drops malicious or overlong Windows output %s while preserving the safe job-only resume command",

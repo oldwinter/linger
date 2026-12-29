@@ -33,6 +33,7 @@ export interface ActiveRoomMcpDiagnosis {
   readonly runAgentId?: string;
   readonly runUpdatedAtMs?: number;
   readonly servers: readonly McpServerDiagnosis[];
+  readonly settingsAgentActorId?: string;
   readonly settingsRoute: string;
   readonly signature: string;
 }
@@ -46,9 +47,10 @@ const DEFAULT_SETTINGS_ROUTE = "/settings/services#mcp";
 export function resolveSafeMcpSettingsRoute(
   tenantId: string,
   route?: string,
+  computerId?: string,
 ): string {
   const trimmed = route?.trim() ?? "";
-  const safePath =
+  let safePath =
     trimmed &&
     !trimmed.includes("..") &&
     !trimmed.includes("://") &&
@@ -60,6 +62,18 @@ export function resolveSafeMcpSettingsRoute(
       trimmed.startsWith("/apps#"))
       ? trimmed
       : DEFAULT_SETTINGS_ROUTE;
+  const trimmedComputerId = computerId?.trim() ?? "";
+  if (
+    trimmedComputerId &&
+    safePath.startsWith("/settings/mcp") &&
+    !/(?:[?&])computerId=/u.test(safePath)
+  ) {
+    const hashIndex = safePath.indexOf("#");
+    const base = hashIndex >= 0 ? safePath.slice(0, hashIndex) : safePath;
+    const hash = hashIndex >= 0 ? safePath.slice(hashIndex) : "";
+    const sep = base.includes("?") ? "&" : "?";
+    safePath = `${base}${sep}computerId=${encodeURIComponent(trimmedComputerId)}${hash}`;
+  }
   return `/t/${encodeURIComponent(tenantId)}${safePath}`;
 }
 
@@ -255,14 +269,15 @@ function projectActiveRoomMcpDiagnosis(
   const serverById = new Map<string, McpServerDiagnosis>();
   let retryable = false;
   let retryEntry: AgentDiagnosisEntry | undefined;
-  let settingsRoute = DEFAULT_SETTINGS_ROUTE;
+  let settingsEntry: AgentDiagnosisEntry | undefined;
 
   for (const entry of entries) {
     if (
-      settingsRoute === DEFAULT_SETTINGS_ROUTE &&
-      entry.diagnosis.settings_route
+      !settingsEntry &&
+      entry.diagnosis.settings_route &&
+      entry.diagnosis.settings_route !== DEFAULT_SETTINGS_ROUTE
     ) {
-      settingsRoute = entry.diagnosis.settings_route;
+      settingsEntry = entry;
     }
     if (entry.diagnosis.retryable && !retryEntry) {
       retryable = true;
@@ -279,6 +294,9 @@ function projectActiveRoomMcpDiagnosis(
   if (servers.length === 0) return null;
 
   const primary = retryEntry ?? entries[0]!;
+  const settingsTarget = settingsEntry ?? primary;
+  const settingsRoute =
+    settingsTarget.diagnosis.settings_route || DEFAULT_SETTINGS_ROUTE;
   const signature = [
     primary.runStatusId,
     String(primary.eventOrdinal),
@@ -293,6 +311,7 @@ function projectActiveRoomMcpDiagnosis(
     runAgentId: primary.agentId,
     runUpdatedAtMs: primary.updatedAtMs,
     servers,
+    settingsAgentActorId: settingsTarget.agentActorId,
     settingsRoute,
     signature,
   };

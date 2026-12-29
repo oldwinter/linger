@@ -38,9 +38,10 @@ export function createRoomChatMessageActions(input: {
   }
 
   async function sendMessage(value: MessageComposition) {
-    const deliver = value.messageIdempotencyKey
-      ? input.delivery.sendMessage
-      : input.delivery.enqueueMessage;
+    const deliver =
+      value.messageIdempotencyKey || value.targetComputerId
+        ? input.delivery.sendMessage
+        : input.delivery.enqueueMessage;
     const outcome = await deliver({
       ...withDirectRoomWireBody(value, input.room.direct_peer),
       contextMessages: value.contextMessages ?? input.selectedContextMessages,

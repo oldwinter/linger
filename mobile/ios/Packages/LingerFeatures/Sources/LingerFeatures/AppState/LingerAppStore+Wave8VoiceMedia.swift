@@ -214,6 +214,18 @@ extension LingerAppStore {
         Task { await personalPulseController.loadBrief(refresh: false, workspace: workspace) }
     }
 
+    public func openVoiceVocabulary() {
+        syncWave8ControllersWithCurrentScope()
+        moreSubPage = .settings
+        activeTab = .more
+        route = .main(.more)
+        if moreNavigationPath.last != .voiceVocabulary {
+            moreNavigationPath.append(.voiceVocabulary)
+        }
+        let workspace = currentWorkspace
+        Task { await voiceVocabularyController.loadSettings(refresh: false, workspace: workspace) }
+    }
+
     /// Pins a chat message directly as a Graphite live card in the Pinned Cards wall (PR #543).
     public func pinMessageAsCard(roomId: String, message: MessageDTO) async {
         guard let workspace = currentWorkspace else { return }
@@ -294,6 +306,7 @@ extension LingerAppStore {
         let scopeKey = core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
         companionSurfacesController.syncScope(scopeKey)
         personalPulseController.syncScope(scopeKey)
+        voiceVocabularyController.syncScope(scopeKey)
     }
 
     internal func retainActiveVoiceWorkspaceLease(
@@ -401,6 +414,7 @@ extension LingerAppStore {
         }
         companionSurfacesController.reset()
         personalPulseController.reset()
+        voiceVocabularyController.reset()
         commuteCreationTarget = nil
         debugOpenPinnedCardEditor = false
         _ = worldRadioController.pauseForAudioFocus()

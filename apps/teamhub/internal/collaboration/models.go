@@ -44,11 +44,17 @@ func ApplyMessageNotice(model *httpapi.Message, encoded []byte) error {
 // cancel_goal metadata onto a public Message model.
 func ApplyMessageRuntimeDirectives(model *httpapi.Message, encoded []byte, cancelGoal bool) error {
 	if len(encoded) > 0 {
-		directives := httpapi.RuntimeDirectives{}
+		var directives struct {
+			httpapi.RuntimeDirectives
+			TargetComputerID *string `json:"target_computer_id"`
+		}
 		if err := json.Unmarshal(encoded, &directives); err != nil {
 			return err
 		}
-		model.RuntimeDirectives = &directives
+		model.TargetComputerId = directives.TargetComputerID
+		if len(directives.Commands) > 0 {
+			model.RuntimeDirectives = &directives.RuntimeDirectives
+		}
 	}
 	if cancelGoal {
 		value := true

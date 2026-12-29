@@ -108,6 +108,7 @@ type PiRequestOptions struct {
 	MaxTokens             int                 `json:"max_tokens,omitempty"`
 	DisableThinking       bool                `json:"disable_thinking,omitempty"`
 	LocalModel            bool                `json:"local_model,omitempty"`
+	LoRAAdapter           string              `json:"lora_adapter,omitempty"`
 }
 
 // NeedsExtension reports whether any request override requires loading the
@@ -124,7 +125,8 @@ func (o PiRequestOptions) NeedsExtension() bool {
 		o.RepetitionPenalty != nil ||
 		o.SamplingDefaults.hasAny() ||
 		o.MaxTokens > 0 ||
-		o.DisableThinking
+		o.DisableThinking ||
+		strings.TrimSpace(o.LoRAAdapter) != ""
 }
 
 // WritePiStructuredOutputExtension writes the request options and the embedded minimal
@@ -143,6 +145,36 @@ func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage,
 // ErrPiInvalidOutputSchema reports that a caller supplied an empty, invalid
 // UTF-8, or malformed native JSON output schema that is not a valid JSON object.
 var ErrPiInvalidOutputSchema = errors.New("Pi native output schema is invalid JSON")
+
+// ErrPiInvalidOMLXLoRAAdapter reports that a per-request oMLX LoRA adapter
+// identifier failed strict safety validation.
+var ErrPiInvalidOMLXLoRAAdapter = errors.New("invalid per-request oMLX LoRA adapter identifier")
+
+// ValidatePiOMLXLoRAAdapter validates an optional per-request oMLX LoRA
+// adapter identifier, forbidding whitespace, path traversal (".."), absolute
+// paths, leading "-", backslashes, query/fragment/percent characters, and
+// control characters.
+func ValidatePiOMLXLoRAAdapter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) || len(raw) > 160 {
+		return "", ErrPiInvalidOMLXLoRAAdapter
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.HasPrefix(raw, "-") ||
+		strings.Contains(raw, "..") || strings.Contains(raw, "//") ||
+		(len(raw) >= 2 && raw[1] == ':' && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z'))) {
+		return "", ErrPiInvalidOMLXLoRAAdapter
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' && c != ':' && c != '/' {
+			return "", ErrPiInvalidOMLXLoRAAdapter
+		}
+	}
+	return raw, nil
+}
 
 func isJSONWhitespaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
@@ -200,6 +232,13 @@ func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (s
 		return "", err
 	}
 	opts.Schema = schema
+	if opts.LoRAAdapter != "" {
+		validLoRA, loraErr := ValidatePiOMLXLoRAAdapter(opts.LoRAAdapter)
+		if loraErr != nil {
+			return "", loraErr
+		}
+		opts.LoRAAdapter = validLoRA
+	}
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}

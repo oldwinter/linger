@@ -1051,6 +1051,7 @@ func (l *Library) AcquireUseCheckedWithError(piModel string) (string, func(), er
 		}
 		return "", func() {}, errors.New("local model is not loaded or is unloading")
 	}
+	preemptCancels = append(preemptCancels, l.preemptOMLXBenchReservationsLocked()...)
 	if len(preemptCancels) > 0 {
 		hadSnapshot := l.current != nil
 		expectedInstances := make(map[string]*PiModelInstance, len(leased))

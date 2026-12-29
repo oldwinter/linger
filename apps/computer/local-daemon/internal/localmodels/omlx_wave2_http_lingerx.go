@@ -26,6 +26,8 @@ type OMLXWave2HTTPOptions struct {
 	// in cross-platform tests to verify non-darwin/arm64 degradation deterministically.
 	HostPlatform string
 	HostArch     string
+	// BenchMaxDuration optionally caps OM6 benchmark SSE duration in tests.
+	BenchMaxDuration time.Duration
 }
 
 // OMLXSelectiveDownloadRequest is the control-socket payload for
@@ -95,6 +97,9 @@ func NewOMLXWave2HTTPHandler(opts OMLXWave2HTTPOptions) http.Handler {
 			}
 			handleOMLXSelectiveDownload(w, r, opts)
 		default:
+			if handleOMLXWave2PR4Routes(w, r, opts) {
+				return
+			}
 			writeLocalModelsControlError(w, http.StatusNotFound, "not_found", "Unknown oMLX control endpoint.")
 		}
 	})

@@ -402,6 +402,12 @@ WHERE message.room_id=sqlc.arg(room_id)::text
   AND message.message_kind='conversation'
   AND actor.kind='human'
   AND message.created_at<=sqlc.arg(before)::timestamptz
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY message.created_at DESC, message.id DESC
 LIMIT 1;
 

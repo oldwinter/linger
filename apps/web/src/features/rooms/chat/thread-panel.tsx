@@ -370,6 +370,9 @@ function ThreadPanelContent({
   );
   const draftScope = {
     accountId,
+    memoryOnly:
+      parentRoom.data?.memory_excluded === true ||
+      parentRoom.data?.side_chat_kind === "btw",
     roomId: parentRoomId,
     tenantId,
     threadId: rootMessage.id,
@@ -421,7 +424,14 @@ function ThreadPanelContent({
         focusActivityId,
       ),
     membershipRoomId: parentRoomId,
-    outboxScope: { accountId, roomId: threadRoomId ?? "", tenantId },
+    outboxScope: {
+      accountId,
+      memoryOnly:
+        parentRoom.data?.memory_excluded === true ||
+        parentRoom.data?.side_chat_kind === "btw",
+      roomId: threadRoomId ?? "",
+      tenantId,
+    },
     roomId: threadRoomId ?? "",
     tenantId,
   });
@@ -1033,6 +1043,7 @@ function ThreadPanelContent({
             privacy={privacy}
             delivery={conversation.delivery}
             composer={composerRef}
+            draftScope={draftScope}
           />
           {conversation.delivery.quoteExpired && (
             <QuoteExpiredNotice

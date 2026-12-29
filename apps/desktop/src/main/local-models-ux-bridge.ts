@@ -7,7 +7,6 @@ import type {
   LocalModelKVCacheCompression,
   LocalModelLogSourceId,
   LocalModelLogSourceInfo,
-  LocalModelPresetBounds,
   LocalModelPresetCapabilities,
   LocalModelPresetDeleteData,
   LocalModelPresetDeleteRequest,
@@ -27,23 +26,36 @@ import type {
   LocalModelStorageSnapshot,
   LocalModelTrashDeleteData,
   LocalModelTrashDeleteRequest,
+  OmlxAliasModelActionData,
+  OmlxAliasModelActionRequest,
+  OmlxBenchCancelData,
+  OmlxBenchCancelRequest,
+  OmlxBenchEvent,
+  OmlxBenchStartData,
+  OmlxBenchStartRequest,
   OmlxCacheClearData,
   OmlxCacheProbeData,
   OmlxCacheProbeRequest,
   OmlxDownloadModelData,
   OmlxDownloadModelRequest,
+  OmlxEmbeddingCapabilitiesData,
+  OmlxEmbeddingCapabilitiesRequest,
   OmlxHfRecommendationsData,
   OmlxMoeOffloadFitData,
   OmlxMoeOffloadFitRequest,
+  OmlxUsageData,
+  OmlxUsageRequest,
   OmlxWave2Result,
 } from "../shared/local-models-ux-api.js";
 import { redactLocalModelLogLine } from "./local-models-log-privacy.js";
+import { OmlxWave2Pr4Bridge } from "./local-models-ux-omlx-bench-bridge.js";
 import {
   mapOmlxCacheClearData,
   mapOmlxCacheProbeData,
   mapOmlxDownloadModelData,
   mapOmlxHfRecommendationsData,
   mapOmlxMoeOffloadFitData,
+  mapPresetBounds,
 } from "./local-models-ux-wave2-mappers.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { readSanitizedLogTail } from "./v2-service-logs.js";
@@ -153,6 +165,8 @@ export interface LocalModelsUxBridgeOptions {
   readonly userDataDir: string;
   /** Native folder picker (Electron dialog in production wiring). */
   readonly pickDirectory?: () => Promise<string | undefined>;
+  readonly resolveStateDirectory?: () => string;
+  readonly platform?: NodeJS.Platform;
 }
 
 const RELOCATION_PHASES: readonly LocalModelRelocationPhase[] = [
@@ -241,6 +255,7 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
     typeof data.moe_offload_enabled === "boolean"
       ? data.moe_offload_enabled
       : undefined;
+  const additionalAliases = asOptionalStringList(data.additional_aliases);
   const updatedAt = asOptionalNonEmptyString(data.updated_at);
   return {
     ...(contextLength !== undefined
@@ -261,73 +276,8 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
     ...(speculativeDrafter ? { speculativeDrafter } : {}),
     ...(loraAdapter ? { loraAdapter } : {}),
     ...(moeOffloadEnabled !== undefined ? { moeOffloadEnabled } : {}),
+    ...(additionalAliases ? { additionalAliases } : {}),
     ...(updatedAt ? { updatedAt } : {}),
-  };
-}
-
-function mapPresetBounds(raw: unknown): LocalModelPresetBounds {
-  const data = (raw ?? {}) as Record<string, unknown>;
-  const memoryGuardGbMin = asOptionalFiniteNumber(data.memory_guard_gb_min);
-  const memoryGuardGbMax = asOptionalFiniteNumber(data.memory_guard_gb_max);
-  const hotCacheMaxMbMin = asOptionalFiniteNumber(data.hot_cache_max_mb_min);
-  const hotCacheMaxMbMax = asOptionalFiniteNumber(data.hot_cache_max_mb_max);
-  const pagedSsdCacheMaxGbMin = asOptionalFiniteNumber(
-    data.paged_ssd_cache_max_gb_min,
-  );
-  const pagedSsdCacheMaxGbMax = asOptionalFiniteNumber(
-    data.paged_ssd_cache_max_gb_max,
-  );
-  const gpuPowerLimitWMin = asOptionalFiniteNumber(data.gpu_power_limit_w_min);
-  const gpuPowerLimitWMax = asOptionalFiniteNumber(data.gpu_power_limit_w_max);
-  const thinkingBudgetTokensMin = asOptionalFiniteNumber(
-    data.thinking_budget_tokens_min,
-  );
-  const thinkingBudgetTokensMax = asOptionalFiniteNumber(
-    data.thinking_budget_tokens_max,
-  );
-  return {
-    contextLengthMin: Math.trunc(
-      asOptionalFiniteNumber(data.context_length_min) ?? 512,
-    ),
-    contextLengthMax: Math.trunc(
-      asOptionalFiniteNumber(data.context_length_max) ?? 262_144,
-    ),
-    temperatureMin: asOptionalFiniteNumber(data.temperature_min) ?? 0,
-    temperatureMax: asOptionalFiniteNumber(data.temperature_max) ?? 2,
-    maxTokensMin: Math.trunc(asOptionalFiniteNumber(data.max_tokens_min) ?? 64),
-    maxTokensMax: Math.trunc(
-      asOptionalFiniteNumber(data.max_tokens_max) ?? 131_072,
-    ),
-    ...(memoryGuardGbMin !== undefined
-      ? { memoryGuardGbMin: Math.trunc(memoryGuardGbMin) }
-      : {}),
-    ...(memoryGuardGbMax !== undefined
-      ? { memoryGuardGbMax: Math.trunc(memoryGuardGbMax) }
-      : {}),
-    ...(hotCacheMaxMbMin !== undefined
-      ? { hotCacheMaxMbMin: Math.trunc(hotCacheMaxMbMin) }
-      : {}),
-    ...(hotCacheMaxMbMax !== undefined
-      ? { hotCacheMaxMbMax: Math.trunc(hotCacheMaxMbMax) }
-      : {}),
-    ...(pagedSsdCacheMaxGbMin !== undefined
-      ? { pagedSsdCacheMaxGbMin: Math.trunc(pagedSsdCacheMaxGbMin) }
-      : {}),
-    ...(pagedSsdCacheMaxGbMax !== undefined
-      ? { pagedSsdCacheMaxGbMax: Math.trunc(pagedSsdCacheMaxGbMax) }
-      : {}),
-    ...(gpuPowerLimitWMin !== undefined
-      ? { gpuPowerLimitWMin: Math.trunc(gpuPowerLimitWMin) }
-      : {}),
-    ...(gpuPowerLimitWMax !== undefined
-      ? { gpuPowerLimitWMax: Math.trunc(gpuPowerLimitWMax) }
-      : {}),
-    ...(thinkingBudgetTokensMin !== undefined
-      ? { thinkingBudgetTokensMin: Math.trunc(thinkingBudgetTokensMin) }
-      : {}),
-    ...(thinkingBudgetTokensMax !== undefined
-      ? { thinkingBudgetTokensMax: Math.trunc(thinkingBudgetTokensMax) }
-      : {}),
   };
 }
 
@@ -357,6 +307,9 @@ function mapPresetCapabilities(raw: unknown): LocalModelPresetCapabilities {
     supportsGpuPowerLimit: data.supports_gpu_power_limit === true,
     supportsThinkingBudget: data.supports_thinking_budget === true,
     supportsSpeculativeDecoding: data.supports_speculative_decoding === true,
+    ...(data.supports_additional_aliases === true
+      ? { supportsAdditionalAliases: true }
+      : {}),
     ...(data.has_active_lora === true ? { hasActiveLora: true } : {}),
     ...(data.moe_offload_enabled === true ? { moeOffloadEnabled: true } : {}),
     ...(data.has_active_speculative === true
@@ -504,6 +457,9 @@ function serializePresetPayload(
   if (typeof preset.moeOffloadEnabled === "boolean") {
     out.moe_offload_enabled = preset.moeOffloadEnabled;
   }
+  if (Array.isArray(preset.additionalAliases)) {
+    out.additional_aliases = [...preset.additionalAliases];
+  }
   return out;
 }
 
@@ -566,6 +522,7 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
   readonly #requestDaemon: DaemonControlRequester;
   readonly #daemonLogPath: string;
   readonly #pickDirectory?: () => Promise<string | undefined>;
+  readonly #pr4: OmlxWave2Pr4Bridge;
 
   constructor(options: LocalModelsUxBridgeOptions) {
     this.#pickDirectory = options.pickDirectory;
@@ -575,6 +532,23 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       "logs",
       "computer-daemon.log",
     );
+    this.#pr4 = new OmlxWave2Pr4Bridge({
+      requestDaemon: options.requestDaemon,
+      ...(options.resolveStateDirectory
+        ? { resolveStateDirectory: options.resolveStateDirectory }
+        : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
+  }
+
+  setBenchEventDeliverer(
+    deliver: ((event: OmlxBenchEvent) => boolean) | undefined,
+  ): void {
+    this.#pr4.setBenchEventDeliverer(deliver);
+  }
+
+  stopBenchStream(): void {
+    this.#pr4.stopBenchStream();
   }
 
   async getEngineLogs(
@@ -1003,6 +977,40 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       "OMLX_DOWNLOAD_FAILED",
       60_000,
     );
+  }
+
+  startOmlxBench(
+    req: OmlxBenchStartRequest,
+  ): Promise<OmlxWave2Result<OmlxBenchStartData>> {
+    return this.#pr4.startOmlxBench(req);
+  }
+  cancelOmlxBench(
+    req?: OmlxBenchCancelRequest,
+  ): Promise<OmlxWave2Result<OmlxBenchCancelData>> {
+    return this.#pr4.cancelOmlxBench(req);
+  }
+  onOmlxBenchEvent(cb: (ev: OmlxBenchEvent) => void): () => void {
+    return this.#pr4.onOmlxBenchEvent(cb);
+  }
+  getOmlxUsage(
+    req?: OmlxUsageRequest,
+  ): Promise<OmlxWave2Result<OmlxUsageData>> {
+    return this.#pr4.getOmlxUsage(req);
+  }
+  loadOmlxModelByAlias(
+    req: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>> {
+    return this.#pr4.loadOmlxModelByAlias(req);
+  }
+  unloadOmlxModelByAlias(
+    req: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>> {
+    return this.#pr4.unloadOmlxModelByAlias(req);
+  }
+  getOmlxEmbeddingCapabilities(
+    req?: OmlxEmbeddingCapabilitiesRequest,
+  ): Promise<OmlxWave2Result<OmlxEmbeddingCapabilitiesData>> {
+    return this.#pr4.getOmlxEmbeddingCapabilities(req);
   }
 
   async getModelStorage(): Promise<

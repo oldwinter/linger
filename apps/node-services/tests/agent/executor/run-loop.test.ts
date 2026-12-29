@@ -70,6 +70,72 @@ afterAll(() => {
 });
 
 describe("RunLoop", () => {
+  it.each(["comp_a", "comp_b", undefined])(
+    "checks every pinned Inbox input before starting on %s",
+    async (computerId) => {
+      const ref = {
+        kind: "meta",
+        agentId: "agent-1",
+        roomId: "room-1",
+      } as const;
+      const state = new ContextRuntimeState({ databasePath: ":memory:", ref });
+      const provider = new FakeProvider();
+      const run = new FakeRun();
+      provider.runs.push(run);
+      const loop = new RunLoop({
+        executionContextRef: ref,
+        logger: createAgentLogger({ component: "target-computer-test" }),
+        provider,
+        computerId,
+        runtimeName: "pi",
+        runtimeSession: { threadId: "thread-1" },
+        state,
+        prepareInput: (input) => input,
+        onRunEvent: () => [],
+      });
+      const pinned = {
+        ...message("pinned", "room:room-1"),
+        acceptedNotification: {
+          inboxId: "room:room-1",
+          after: "0",
+          through: "2",
+          messages: [
+            {
+              id: "first",
+              body: "Review",
+              author: "Alex",
+              authorType: "user",
+              mentioned: true,
+              runtimeDirectives: { target_computer_id: "comp_b" },
+            },
+            {
+              id: "second",
+              body: "Thanks",
+              author: "Alex",
+              authorType: "user",
+              mentioned: true,
+            },
+          ],
+        },
+      };
+      const runId = enqueue(state, pinned);
+      loop.start({ workStateAlreadyFresh: true });
+      try {
+        if (computerId === "comp_b") {
+          await vi.waitFor(() => expect(provider.starts).toHaveLength(1));
+          run.complete("done");
+        } else {
+          await vi.waitFor(() =>
+            expect(state.getLocalRun(runId)?.status).toBe("failed"),
+          );
+          expect(provider.starts).toHaveLength(0);
+        }
+      } finally {
+        await loop.drain({ cancelActive: true });
+        state.close();
+      }
+    },
+  );
   it.each([false, true])(
     "renders selected Skill pointers only on the first Task input (continuation=%s)",
     async (continuesContext) => {

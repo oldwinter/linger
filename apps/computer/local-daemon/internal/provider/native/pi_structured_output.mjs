@@ -33,6 +33,7 @@ const ENVELOPE_KEYS = [
   "max_tokens",
   "disable_thinking",
   "local_model",
+  "lora_adapter",
 ];
 
 function positiveTruncInt(value) {
@@ -293,7 +294,22 @@ const {
   max_tokens: rawMaxTokens,
   disable_thinking: disableThinking,
   local_model: rawLocalModel,
+  lora_adapter: rawLoraAdapter,
 } = envelope;
+
+const LORA_ADAPTER_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
+const perRequestLoraAdapter =
+  typeof rawLoraAdapter === "string" &&
+  rawLoraAdapter === rawLoraAdapter.trim() &&
+  !rawLoraAdapter.startsWith("/") &&
+  !rawLoraAdapter.endsWith("/") &&
+  !rawLoraAdapter.startsWith("-") &&
+  !rawLoraAdapter.includes("..") &&
+  !rawLoraAdapter.includes("//") &&
+  !/^[A-Za-z]:/.test(rawLoraAdapter) &&
+  LORA_ADAPTER_RE.test(rawLoraAdapter)
+    ? rawLoraAdapter
+    : undefined;
 
 const explicitLocalModel =
   typeof rawLocalModel === "boolean" ? rawLocalModel : undefined;
@@ -1343,6 +1359,14 @@ export default function registerStructuredOutputExtension(pi) {
           schema,
         },
       };
+    }
+    if (
+      perRequestLoraAdapter !== undefined &&
+      isLocalTarget &&
+      hasStrictLoopbackTarget(event, ctx) &&
+      canWritePlainProperty(nextPayload, "lora_adapter")
+    ) {
+      nextPayload.lora_adapter = perRequestLoraAdapter;
     }
     return nextPayload;
   });

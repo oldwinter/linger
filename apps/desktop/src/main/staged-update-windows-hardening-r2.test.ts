@@ -12,10 +12,11 @@ import {
   parsePersistedStagedUpdate,
   parseSignedStagedManifest,
   restorePersistedStagedUpdate,
+  stagedWindowsArchivePath,
   verifyStagedWindowsApp,
   type SignedStagedManifest,
 } from "./staged-update-store.js";
-import { tempDirectory } from "./test-support.js";
+import { buildTestZipFromDirectory, tempDirectory } from "./test-support.js";
 import { MAX_MANIFEST_BYTES } from "./update-manifest.js";
 import {
   computeBundleTreeManifest,
@@ -128,7 +129,9 @@ function createStagedArchive(options?: {
       writeFileSync(path.join(unpacked, "addon.node"), "NODE-binary");
     }
   }
-  const archiveBytes = Buffer.from("zip-bytes");
+  const archivePath = stagedWindowsArchivePath(stagedDir);
+  const archiveBytes = buildTestZipFromDirectory(stagedDir, "Linger");
+  writeFileSync(archivePath, archiveBytes);
   const pkg = {
     file: ARCHIVE_FILE,
     sha256: sha256Hex(archiveBytes),
@@ -149,6 +152,7 @@ function createStagedArchive(options?: {
     installDir,
     downloads,
     stagedDir,
+    archivePath,
     version,
     pkg,
     signed,
@@ -210,6 +214,7 @@ describe("Issue #3111 R2 hardening regressions (Electron original-fs, 1 MiB mani
           mode: "windows-archive",
           version: f.version,
           path: f.stagedDir,
+          archivePath: f.archivePath,
           installDir: f.installDir,
           helperSha256: verified.helperSha256,
           exeSha256: verified.exeSha256,

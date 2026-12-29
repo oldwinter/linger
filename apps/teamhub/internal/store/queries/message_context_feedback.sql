@@ -107,10 +107,14 @@ WITH affected AS (
 ), pins AS (
     DELETE FROM message_pins WHERE tenant_id=sqlc.arg(tenant_id)::text
       AND room_id=sqlc.arg(room_id)::text AND message_id=sqlc.arg(message_id)::text
+), reactions AS (
+    DELETE FROM message_reactions WHERE tenant_id=sqlc.arg(tenant_id)::text
+      AND room_id=sqlc.arg(room_id)::text AND message_id=sqlc.arg(message_id)::text
 )
 UPDATE room_events SET payload='{"kind":"message.hidden"}'::jsonb
 WHERE tenant_id=sqlc.arg(tenant_id)::text AND room_id=sqlc.arg(room_id)::text
-  AND event_type='message.created' AND resource_id=sqlc.arg(message_id)::text;
+  AND event_type IN ('message.created','message.reactions.changed')
+  AND resource_id=sqlc.arg(message_id)::text;
 
 -- name: ListRoomQuoteContextKeys :many
 -- Include every Room member Context, even before the first delivery to it.

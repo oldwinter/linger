@@ -654,6 +654,9 @@ func verifyCliActionExecutionOwnership(
 		strings.TrimSpace(sponsorActorID) == "" {
 		return ErrForbidden
 	}
+	if subtle.ConstantTimeCompare([]byte(agentActorID), []byte(sponsorActorID)) == 1 {
+		return verifyHumanCliActionOwnership(ctx, q, tenantID, sponsorActorID, computerID)
+	}
 	var (
 		actualSponsor    string
 		actualComputerID string

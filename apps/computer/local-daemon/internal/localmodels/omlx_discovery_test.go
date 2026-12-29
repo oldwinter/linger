@@ -2987,7 +2987,9 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 				t.Fatalf("scripted IPv6 [::1] refusal outcome=%+v attempts=%d calls=%d, want %q in 1 attempt", outcome, attempts, rt.calls.Load(), OMLXProbeConnRefused)
 			}
 
-			// Live-socket [::1] refusal -> Tier 3 managed launch requires both tcp6 (Tier 2 probe) and tcp4 (Tier 3 port allocation).
+			// Live-socket [::1] refusal -> Tier 3 managed launch requires both tcp6 (Tier 2 probe) and tcp4 (Tier 3 port allocation),
+			// plus outbound tcp6 loopback dial not blocked by host WFP/firewall policy.
+			requireLoopbackFamilyDialable(t, "tcp6", "::1")
 			closedPort := pickClosedDualStackLoopbackPort(t)
 			fx := newOMLXDiscoveryFixture(t, "fixture")
 			settingsRaw, err := json.Marshal(map[string]any{
@@ -3190,9 +3192,46 @@ func requireLoopbackFamilyBindable(t *testing.T, network, host string) {
 	}
 }
 
+func isLoopbackDialPolicyBlockedForOS(err error, goos string) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, windowsWSAEACCES) {
+		return true
+	}
+	return goos == "windows" && errors.Is(err, windowsErrorAccessDenied)
+}
+
+func requireLoopbackFamilyDialable(t *testing.T, network, host string) {
+	t.Helper()
+	ln, err := net.Listen(network, net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Skipf("skipping %s loopback live-listener test: host cannot bind %s:0: %v", network, host, err)
+	}
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		if srvConn, acceptErr := ln.Accept(); acceptErr == nil && srvConn != nil {
+			_ = srvConn.Close()
+		}
+	}()
+	conn, dialErr := net.DialTimeout(network, ln.Addr().String(), 250*time.Millisecond)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	_ = ln.Close()
+	<-accepted
+	if dialErr != nil {
+		if isLoopbackDialPolicyBlockedForOS(dialErr, runtime.GOOS) {
+			t.Skipf("skipping %s loopback live-listener test: host policy blocked outbound dial to %s: %v", network, ln.Addr().String(), dialErr)
+		}
+		t.Fatalf("probe loopback dial %s %s failed unexpectedly: %v", network, ln.Addr().String(), dialErr)
+	}
+}
+
 func listenSingleFamilyLoopbackHTTPServer(t *testing.T, network, host string, handler http.Handler) (*httptest.Server, int) {
 	t.Helper()
-	requireLoopbackFamilyBindable(t, network, host)
+	requireLoopbackFamilyDialable(t, network, host)
 	otherNetwork := "tcp4"
 	otherHost := "127.0.0.1"
 	if network == "tcp4" {
@@ -3427,6 +3466,35 @@ func TestDiscoverOrCreateOMLXBackendIPv6AndLocalhostRealListener(t *testing.T) {
 			if outcome.status != OMLXProbeConnRefused || attempts != 1 || v4Dials.Load() != 0 || v6Dials.Load() != 1 {
 				t.Fatalf("IPv6-only refusal outcome=%+v attempts=%d v4=%d v6=%d", outcome, attempts, v4Dials.Load(), v6Dials.Load())
 			}
+		})
+
+		t.Run("dual_stack_ipv4_refused_ipv6_wsaacces_authorizes_managed_fallback", func(t *testing.T) {
+			v6PolicyDenied := &net.OpError{
+				Op:   "dial",
+				Net:  "tcp6",
+				Addr: v6Addr,
+				Err:  os.NewSyscallError("connectex", windowsWSAEACCES),
+			}
+			fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+			writeHostPortSettings(t, &fx, "localhost", stubPort)
+			opts := fx.options(nil, 300*time.Millisecond, map[string]string{
+				OMLXAutoStartEnvKey: "true",
+			})
+			opts.detectLocalhostFamilies = func() (bool, bool) { return true, true }
+			opts.dialLoopback = func(_ context.Context, _ time.Duration, network, addr string) (net.Conn, error) {
+				if network == "tcp4" && addr == "127.0.0.1:18451" {
+					return nil, v4Refused
+				}
+				if network == "tcp6" && addr == "[::1]:18451" {
+					return nil, v6PolicyDenied
+				}
+				return nil, fmt.Errorf("unexpected dial %s %s", network, addr)
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), opts)
+			if err != nil || res.Mode != OMLXDiscoveryManaged || res.Backend == nil {
+				t.Fatalf("dual-stack localhost IPv4 refused + IPv6 WSAEACCES res=%+v err=%v, want managed fallback", res, err)
+			}
+			fx.assertSettingsUntouched(t)
 		})
 
 		t.Run("dual_stack_ipv4_refused_ipv6_200_attaches_to_bracketed_ipv6", func(t *testing.T) {
@@ -4038,5 +4106,497 @@ func TestDiscoverOrCreateOMLXBackendLocalhostFamilyTransitions(t *testing.T) {
 			t.Fatalf("live call 2 expected zero managed launches, got %+v", res2)
 		}
 		fx2.assertZeroStateDirSideEffects(t)
+	})
+}
+
+func TestDiscoverOrCreateOMLXBackendWin11WFPAndIPv4MappedLoopback(t *testing.T) {
+	const stubPort = 18451
+	const simWSAEACCES = syscall.Errno(10013)
+	const simWinAccessDenied = syscall.Errno(5)
+
+	v4Addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: stubPort}
+	v6Addr := &net.TCPAddr{IP: net.IPv6loopback, Port: stubPort}
+
+	writeHostPortSettings := func(t *testing.T, fx *omlxDiscoveryFixture, host string, port int) {
+		t.Helper()
+		settingsRaw, err := json.Marshal(map[string]any{
+			"server": map[string]any{"host": host, "port": port},
+			"auth":   map[string]any{"api_key": "sk-user-external"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fx.settingsPath, settingsRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.settingsRaw = settingsRaw
+	}
+
+	t.Run("dial_policy_blocked_helper_classification", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+			goos string
+			want bool
+		}{
+			{name: "nil", err: nil, goos: "windows", want: false},
+			{name: "windows_wsaacces_10013", err: os.NewSyscallError("connectex", simWSAEACCES), goos: "windows", want: true},
+			{name: "darwin_wsaacces_10013", err: os.NewSyscallError("connectex", simWSAEACCES), goos: "darwin", want: true},
+			{name: "windows_error_access_denied_5", err: os.NewSyscallError("connectex", simWinAccessDenied), goos: "windows", want: true},
+			{name: "unix_errno_5_eio_not_policy_blocked", err: os.NewSyscallError("connect", simWinAccessDenied), goos: "linux", want: false},
+			{name: "unix_eacces", err: os.NewSyscallError("connect", syscall.EACCES), goos: "darwin", want: true},
+			{name: "unix_eperm", err: os.NewSyscallError("connect", syscall.EPERM), goos: "linux", want: true},
+			{name: "econnrefused_not_policy_blocked", err: os.NewSyscallError("connect", syscall.ECONNREFUSED), goos: "darwin", want: false},
+		} {
+			if got := isLoopbackDialPolicyBlockedForOS(tc.err, tc.goos); got != tc.want {
+				t.Fatalf("%s: isLoopbackDialPolicyBlockedForOS(%v, %q) = %v, want %v", tc.name, tc.err, tc.goos, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("defect1_localhost_ipv4_refused_and_ipv6_policy_denied_authorizes_managed_fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			v4Syscall  string
+			v4Errno    syscall.Errno
+			v6Syscall  string
+			v6Errno    syscall.Errno
+			classifier string
+		}{
+			{
+				name:       "win11_wsaacces_10013_with_wsaeconnrefused",
+				v4Syscall:  "connectex",
+				v4Errno:    wsaeConnRefused,
+				v6Syscall:  "connectex",
+				v6Errno:    simWSAEACCES,
+				classifier: "windows",
+			},
+			{
+				name:       "win11_error_access_denied_5_with_error_connection_refused_1225",
+				v4Syscall:  "connectex",
+				v4Errno:    windowsErrorConnectionRefused,
+				v6Syscall:  "connectex",
+				v6Errno:    simWinAccessDenied,
+				classifier: "windows",
+			},
+			{
+				name:       "unix_eacces_with_econnrefused",
+				v4Syscall:  "connect",
+				v4Errno:    syscall.ECONNREFUSED,
+				v6Syscall:  "connect",
+				v6Errno:    syscall.EACCES,
+				classifier: "darwin",
+			},
+			{
+				name:       "unix_eperm_with_econnrefused",
+				v4Syscall:  "connect",
+				v4Errno:    syscall.ECONNREFUSED,
+				v6Syscall:  "connect",
+				v6Errno:    syscall.EPERM,
+				classifier: "linux",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				v4Err := &net.OpError{
+					Op:   "dial",
+					Net:  "tcp4",
+					Addr: v4Addr,
+					Err:  os.NewSyscallError(tc.v4Syscall, tc.v4Errno),
+				}
+				v6Err := &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: v6Addr,
+					Err:  os.NewSyscallError(tc.v6Syscall, tc.v6Errno),
+				}
+				joined := errors.Join(v4Err, v6Err)
+				if !isOMLXProbeConnRefusedAtEndpointWithFamilies(joined, "http://localhost:18451/health", tc.classifier, true, true) {
+					t.Fatalf("expected %s joined error to classify as confirmed refusal on dual-stack localhost", tc.name)
+				}
+				if tc.v6Errno == simWinAccessDenied {
+					// On Unix, errno 5 is EIO rather than ERROR_ACCESS_DENIED and must fail closed.
+					if isOMLXProbeConnRefusedAtEndpointWithFamilies(joined, "http://localhost:18451/health", "linux", true, true) {
+						t.Fatal("errno 5 (EIO) on Unix must not classify as policy-blocked loopback refusal")
+					}
+					return
+				}
+
+				var v4Dials, v6Dials atomic.Int32
+				dialFn := func(_ context.Context, _ time.Duration, network, addr string) (net.Conn, error) {
+					switch {
+					case network == "tcp4" && addr == "127.0.0.1:18451":
+						v4Dials.Add(1)
+						return nil, v4Err
+					case network == "tcp6" && addr == "[::1]:18451":
+						v6Dials.Add(1)
+						return nil, v6Err
+					default:
+						return nil, fmt.Errorf("unexpected dial %s %s", network, addr)
+					}
+				}
+				outcome, attempts := probeOMLXAttachLoopbackWithHooks(
+					context.Background(),
+					"http://localhost:18451",
+					300*time.Millisecond,
+					nil,
+					func() (bool, bool) { return true, true },
+					dialFn,
+				)
+				if outcome.status != OMLXProbeConnRefused || attempts != 1 {
+					t.Fatalf("outcome=%+v attempts=%d, want %q in 1 attempt", outcome, attempts, OMLXProbeConnRefused)
+				}
+				if v4Dials.Load() != 1 || v6Dials.Load() != 1 {
+					t.Fatalf("dials v4=%d v6=%d, want 1 and 1", v4Dials.Load(), v6Dials.Load())
+				}
+
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				writeHostPortSettings(t, &fx, "localhost", stubPort)
+				opts := fx.options(nil, 300*time.Millisecond, map[string]string{
+					OMLXAutoStartEnvKey: "true",
+				})
+				opts.detectLocalhostFamilies = func() (bool, bool) { return true, true }
+				opts.dialLoopback = dialFn
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), opts)
+				if err != nil {
+					t.Fatalf("DiscoverOrCreateOMLXBackend error = %v, want managed fallback", err)
+				}
+				if res.Mode != OMLXDiscoveryManaged || res.Backend == nil {
+					t.Fatalf("DiscoverOrCreateOMLXBackend result = %+v, want managed fallback", res)
+				}
+				fx.assertSettingsUntouched(t)
+			})
+		}
+	})
+
+	t.Run("defect1_negative_fail_closed_controls", func(t *testing.T) {
+		v4Refused := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp4",
+			Addr: v4Addr,
+			Err:  os.NewSyscallError("connectex", wsaeConnRefused),
+		}
+		v6Refused := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp6",
+			Addr: v6Addr,
+			Err:  os.NewSyscallError("connectex", wsaeConnRefused),
+		}
+		v4Denied := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp4",
+			Addr: v4Addr,
+			Err:  os.NewSyscallError("connectex", simWSAEACCES),
+		}
+		v6Denied := &net.OpError{
+			Op:   "dial",
+			Net:  "tcp6",
+			Addr: v6Addr,
+			Err:  os.NewSyscallError("connectex", simWSAEACCES),
+		}
+
+		// Explicit [::1] and 127.0.0.1 targets must still fail closed on WSAEACCES/EACCES.
+		for _, explicitHost := range []string{"::1", "[::1]", "127.0.0.1"} {
+			t.Run("explicit_host_"+strings.Trim(explicitHost, "[]")+"_fails_closed", func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				writeHostPortSettings(t, &fx, explicitHost, stubPort)
+				opts := fx.options(nil, 300*time.Millisecond, map[string]string{
+					OMLXAutoStartEnvKey: "true",
+				})
+				opts.dialLoopback = func(_ context.Context, _ time.Duration, network, _ string) (net.Conn, error) {
+					if network == "tcp4" {
+						return nil, v4Denied
+					}
+					return nil, v6Denied
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), opts)
+				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("explicit %s err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", explicitHost, err, res)
+				}
+				var probeErr *OMLXAttachProbeError
+				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedResponse || probeErr.Attempts != 1 {
+					t.Fatalf("explicit %s probeErr = %+v, want unexpected_response in 1 attempt", explicitHost, probeErr)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+
+		// IPv6-only localhost (needV4=false, needV6=true) with [::1] WSAEACCES must fail closed.
+		t.Run("ipv6_only_localhost_wsaacces_fails_closed", func(t *testing.T) {
+			fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+			writeHostPortSettings(t, &fx, "localhost", stubPort)
+			opts := fx.options(nil, 300*time.Millisecond, map[string]string{
+				OMLXAutoStartEnvKey: "true",
+			})
+			opts.detectLocalhostFamilies = func() (bool, bool) { return false, true }
+			opts.dialLoopback = func(_ context.Context, _ time.Duration, _, _ string) (net.Conn, error) {
+				return nil, v6Denied
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), opts)
+			if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) || res.Backend != nil {
+				t.Fatalf("IPv6-only localhost WSAEACCES res=%+v err=%v, want fail-closed", res, err)
+			}
+			fx.assertZeroStateDirSideEffects(t)
+		})
+
+		// Live [::1] 503 / timeout / HTML alongside 127.0.0.1 ECONNREFUSED must still fail closed!
+		for _, liveV6 := range []struct {
+			name         string
+			dialV6       func(ctx context.Context) (net.Conn, error)
+			wantStatus   OMLXProbeStatus
+			wantAttempts int
+		}{
+			{
+				name: "ipv6_503_with_ipv4_refused",
+				dialV6: func(_ context.Context) (net.Conn, error) {
+					return dialStubbedLoopbackHTTPConn(net.IPv6loopback, stubPort, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
+				},
+				wantStatus:   OMLXProbeBusyStatus,
+				wantAttempts: 2,
+			},
+			{
+				name: "ipv6_timeout_with_ipv4_refused",
+				dialV6: func(ctx context.Context) (net.Conn, error) {
+					<-ctx.Done()
+					return nil, &net.OpError{Op: "dial", Net: "tcp6", Addr: v6Addr, Err: testTimeoutNetError{}}
+				},
+				wantStatus:   OMLXProbeTimeout,
+				wantAttempts: 2,
+			},
+			{
+				name: "ipv6_html_with_ipv4_refused",
+				dialV6: func(_ context.Context) (net.Conn, error) {
+					return dialStubbedLoopbackHTTPConn(net.IPv6loopback, stubPort, http.StatusOK, "text/html; charset=utf-8", "<html><body>other app</body></html>"), nil
+				},
+				wantStatus:   OMLXProbeUnexpectedHTML,
+				wantAttempts: 1,
+			},
+		} {
+			t.Run(liveV6.name, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				writeHostPortSettings(t, &fx, "localhost", stubPort)
+				opts := fx.options(nil, 180*time.Millisecond, map[string]string{
+					OMLXAutoStartEnvKey: "true",
+				})
+				opts.detectLocalhostFamilies = func() (bool, bool) { return true, true }
+				opts.dialLoopback = func(ctx context.Context, _ time.Duration, network, addr string) (net.Conn, error) {
+					if network == "tcp4" && addr == "127.0.0.1:18451" {
+						return nil, v4Refused
+					}
+					if network == "tcp6" && addr == "[::1]:18451" {
+						return liveV6.dialV6(ctx)
+					}
+					return nil, fmt.Errorf("unexpected dial %s %s", network, addr)
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), opts)
+				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("%s err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", liveV6.name, err, res)
+				}
+				var probeErr *OMLXAttachProbeError
+				if !errors.As(err, &probeErr) || probeErr.Status != liveV6.wantStatus || probeErr.Attempts != liveV6.wantAttempts {
+					t.Fatalf("%s probeErr = %+v, want status=%q attempts=%d", liveV6.name, probeErr, liveV6.wantStatus, liveV6.wantAttempts)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+
+		// Malformed, unproven, cross-family, wrong-port, or IPv4-denied combinations must fail closed.
+		for _, bad := range []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "ipv4_denied_and_ipv6_refused",
+				err:  errors.Join(v4Denied, v6Refused),
+			},
+			{
+				name: "both_ipv4_and_ipv6_denied",
+				err:  errors.Join(v4Denied, v6Denied),
+			},
+			{
+				name: "only_ipv6_denied_without_ipv4_refusal",
+				err:  v6Denied,
+			},
+			{
+				name: "addressless_tcp6_eacces_with_ipv4_refused",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:  "dial",
+					Net: "tcp6",
+					Err: os.NewSyscallError("connectex", simWSAEACCES),
+				}),
+			},
+			{
+				name: "cross_family_tcp4_net_with_ipv6_addr_eacces",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:   "dial",
+					Net:  "tcp4",
+					Addr: v6Addr,
+					Err:  os.NewSyscallError("connectex", simWSAEACCES),
+				}),
+			},
+			{
+				name: "cross_family_tcp6_net_with_ipv4_addr_eacces",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: v4Addr,
+					Err:  os.NewSyscallError("connectex", simWSAEACCES),
+				}),
+			},
+			{
+				name: "wrong_port_ipv6_eacces_with_ipv4_refused",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 3128},
+					Err:  os.NewSyscallError("connectex", simWSAEACCES),
+				}),
+			},
+			{
+				name: "non_connect_syscall_socket_eacces_with_ipv4_refused",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: v6Addr,
+					Err:  os.NewSyscallError("socket", syscall.EACCES),
+				}),
+			},
+			{
+				name: "read_op_eacces_with_ipv4_refused",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:   "read",
+					Net:  "tcp6",
+					Addr: v6Addr,
+					Err:  os.NewSyscallError("connect", syscall.EACCES),
+				}),
+			},
+			{
+				name: "bare_eacces_inside_dial_op_without_connect_syscall",
+				err: errors.Join(v4Refused, &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: v6Addr,
+					Err:  syscall.EACCES,
+				}),
+			},
+			{
+				name: "conflicting_ipv6_refused_and_ipv6_denied_in_same_join",
+				err:  errors.Join(v4Refused, v6Refused, v6Denied),
+			},
+		} {
+			t.Run(bad.name, func(t *testing.T) {
+				if isOMLXProbeConnRefusedAtEndpointWithFamilies(bad.err, "http://localhost:18451/health", "windows", true, true) {
+					t.Fatalf("%s unexpectedly classified as confirmed refusal", bad.name)
+				}
+			})
+		}
+	})
+
+	t.Run("defect2_direct_ipv4_mapped_ipv6_loopback_probe_and_live_listener", func(t *testing.T) {
+		// Non-loopback IPv4-mapped IPv6 must still be rejected as invalid_endpoint.
+		if out, attempts := probeOMLXAttachLoopback(context.Background(), "http://[::ffff:192.168.1.10]:18451", 100*time.Millisecond, nil); out.status != OMLXProbeInvalidEndpoint || attempts != 0 {
+			t.Fatalf("non-loopback IPv4-mapped outcome=%+v attempts=%d, want %q/0", out, attempts, OMLXProbeInvalidEndpoint)
+		}
+
+		// Real unused IPv4 loopback port via http://[::ffff:127.0.0.1]:<unused> must classify ECONNREFUSED cleanly.
+		closedPort := pickClosedLoopbackPortForFamilies(t, true, false)
+		for _, mappedURL := range []string{
+			fmt.Sprintf("http://[::ffff:127.0.0.1]:%d", closedPort),
+			fmt.Sprintf("http://[::FFFF:127.0.0.1]:%d", closedPort),
+			fmt.Sprintf("http://[::ffff:7f00:1]:%d", closedPort),
+		} {
+			outcome, attempts := probeOMLXAttachLoopback(context.Background(), mappedURL, 250*time.Millisecond, nil)
+			if outcome.status != OMLXProbeConnRefused || attempts != 1 {
+				t.Fatalf("probeOMLXAttachLoopback(%q) = (%+v, %d), want (%q, 1)", mappedURL, outcome, attempts, OMLXProbeConnRefused)
+			}
+			healthOut := probeOMLXHealthLoopback(context.Background(), mappedURL, 250*time.Millisecond, nil)
+			if healthOut.status != OMLXProbeConnRefused {
+				t.Fatalf("probeOMLXHealthLoopback(%q) = %+v, want %q", mappedURL, healthOut, OMLXProbeConnRefused)
+			}
+		}
+
+		// Direct parseOMLXDialTarget and classifier parity for IPv4-mapped IPv6 endpoint URLs.
+		target, ok := parseOMLXDialTarget("http://[::ffff:127.0.0.1]:18451/health")
+		if !ok || !target.hasTarget || !target.isIPv4 || !target.ip.Equal(net.IPv4(127, 0, 0, 1)) || target.endpoint != "http://127.0.0.1:18451/health" {
+			t.Fatalf("parseOMLXDialTarget([::ffff:127.0.0.1]) = (%+v, %v), want canonical IPv4 127.0.0.1", target, ok)
+		}
+		mappedURLErr := &url.Error{
+			Op:  "Get",
+			URL: "http://[::ffff:127.0.0.1]:18451/health",
+			Err: &net.OpError{
+				Op:   "dial",
+				Net:  "tcp4",
+				Addr: v4Addr,
+				Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+			},
+		}
+		if !isOMLXProbeConnRefusedAtEndpointForOS(mappedURLErr, "http://[::ffff:127.0.0.1]:18451/health", "darwin") {
+			t.Fatal("expected IPv4-mapped url.Error + IPv4 dial refusal to classify as connection_refused")
+		}
+
+		// Real live listener bound on tcp4 127.0.0.1:<port> probed via http://[::ffff:127.0.0.1]:<port>.
+		var v4Status atomic.Int32
+		v4Status.Store(http.StatusOK)
+		_, livePort := listenSingleFamilyLoopbackHTTPServer(t, "tcp4", "127.0.0.1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				http.NotFound(w, r)
+				return
+			}
+			code := int(v4Status.Load())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"error":"busy"}`))
+		}))
+		mappedLiveURL := fmt.Sprintf("http://[::ffff:127.0.0.1]:%d", livePort)
+		wantCanonicalBase := fmt.Sprintf("http://127.0.0.1:%d", livePort)
+
+		liveOut, liveAttempts := probeOMLXAttachLoopback(context.Background(), mappedLiveURL, 300*time.Millisecond, nil)
+		if liveOut.status != OMLXProbeHealthy || liveAttempts != 1 || liveOut.resolvedBaseURL != wantCanonicalBase {
+			t.Fatalf("probeOMLXAttachLoopback(live %q) = (%+v, %d), want healthy/%q in 1 attempt", mappedLiveURL, liveOut, liveAttempts, wantCanonicalBase)
+		}
+
+		v4Status.Store(http.StatusServiceUnavailable)
+		busyOut, busyAttempts := probeOMLXAttachLoopback(context.Background(), mappedLiveURL, 180*time.Millisecond, nil)
+		if busyOut.status != OMLXProbeBusyStatus || busyOut.httpStatus != http.StatusServiceUnavailable || busyAttempts != 2 {
+			t.Fatalf("probeOMLXAttachLoopback(busy %q) = (%+v, %d), want busy 503 in 2 attempts", mappedLiveURL, busyOut, busyAttempts)
+		}
+
+		// Tier 1 explicit LINGER_OMLX_BASE_URL with [::ffff:127.0.0.1] normalizes cleanly and reaches live 127.0.0.1 listener.
+		v4Status.Store(http.StatusOK)
+		explicitRes, err := DiscoverOrCreateOMLXBackend(context.Background(), OMLXDiscoveryOptions{
+			Environment: map[string]string{
+				OMLXBaseURLEnvKey: mappedLiveURL + "/v1",
+			},
+		})
+		if err != nil || explicitRes.Mode != OMLXDiscoveryExplicit || explicitRes.Backend == nil || explicitRes.BaseURL != wantCanonicalBase {
+			t.Fatalf("explicit IPv4-mapped res=%+v err=%v, want explicit %q", explicitRes, err, wantCanonicalBase)
+		}
+		if !explicitRes.Backend.Healthy(context.Background()) {
+			t.Fatal("explicit IPv4-mapped backend Healthy() failed against live 127.0.0.1 listener")
+		}
+
+		// Tier 2 settings.json with ::ffff:127.0.0.1 / [::ffff:127.0.0.1] attaches to live 127.0.0.1 and falls back on closed port.
+		for _, hostSetting := range []string{"::ffff:127.0.0.1", "[::ffff:127.0.0.1]"} {
+			fxLive := newOMLXDiscoveryFixture(t, "sk-user-external")
+			writeHostPortSettings(t, &fxLive, hostSetting, livePort)
+			resLive, errLive := DiscoverOrCreateOMLXBackend(context.Background(), fxLive.options(nil, 300*time.Millisecond, nil))
+			if errLive != nil || resLive.Mode != OMLXDiscoveryAttached || resLive.BaseURL != wantCanonicalBase {
+				t.Fatalf("Tier 2 live %q res=%+v err=%v, want attached %q", hostSetting, resLive, errLive, wantCanonicalBase)
+			}
+			fxLive.assertZeroManagedSubdirSideEffects(t)
+
+			fxClosed := newOMLXDiscoveryFixture(t, "sk-user-external")
+			writeHostPortSettings(t, &fxClosed, hostSetting, closedPort)
+			resClosed, errClosed := DiscoverOrCreateOMLXBackend(context.Background(), fxClosed.options(nil, 300*time.Millisecond, map[string]string{
+				OMLXAutoStartEnvKey: "true",
+			}))
+			if errClosed != nil || resClosed.Mode != OMLXDiscoveryManaged || resClosed.Backend == nil {
+				t.Fatalf("Tier 2 closed %q res=%+v err=%v, want managed fallback", hostSetting, resClosed, errClosed)
+			}
+			fxClosed.assertSettingsUntouched(t)
+		}
 	})
 }

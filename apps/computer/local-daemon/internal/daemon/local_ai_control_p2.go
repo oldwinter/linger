@@ -14,6 +14,7 @@ import (
 	bench "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clitools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	localmodelspkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	multimodalpkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -42,6 +43,7 @@ type localAiControlP2 struct {
 	meshLoop                  computeMeshLoopState
 	localHealth               localHealthRunner
 	localVaults               *localVaultService
+	mcpToolsBaseline          *mcpproxy.ToolBaselineStore
 }
 
 func newLocalAiControlP2(nowFn func() time.Time) *localAiControlP2 {
@@ -102,6 +104,10 @@ func (c *LocalAiController) executeP2Action(ctx context.Context, action string, 
 		actionAutoReviewRevokeAutonomy,
 		actionAutoReviewEvaluate:
 		return c.executeAutoReviewAction(ctx, action, rawPayload)
+	case actionMCPToolsBaselineList,
+		actionMCPToolsBaselineApprove,
+		actionMCPToolsBaselineReject:
+		return c.executeMCPToolsBaselineAction(action, rawPayload)
 	default:
 		return nil, errors.New("unsupported local_ai_control action")
 	}
@@ -135,6 +141,9 @@ func classifyLocalAiControlError(err error) (code, message string, retryable boo
 		return code, msg, false
 	}
 	if code, msg, ok := classifyAutoReviewError(err); ok {
+		return code, msg, false
+	}
+	if code, msg, ok := classifyMCPToolsBaselineError(err); ok {
 		return code, msg, false
 	}
 	var cliErr *clitools.Error

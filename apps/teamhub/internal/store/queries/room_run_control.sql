@@ -755,6 +755,7 @@ LIMIT 100;
 SELECT m.id AS message_id,
        m.tenant_id,
        m.room_id,
+       COALESCE(m.runtime_directives->>'target_computer_id', '')::text AS target_computer_id,
        m.body AS raw_message,
        m.created_at,
        author.id AS author_id,

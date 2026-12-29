@@ -2242,6 +2242,7 @@ export class ContextExecutor<TRuntimeSettings> {
         activationFinishedAtMs: () => this.#activationFinishedAtMs,
         logger: this.#runtimeLogger,
         provider: activated.provider,
+        computerId: configuredComputerId(this.runtime),
         runtimeName: activated.runtimeName,
         runtimeSession: activated.runtimeSession,
         newSession: mode === "start",
@@ -3093,6 +3094,19 @@ const captureAuthBoundary = async (
     }
   }
   return undefined;
+};
+
+const configuredComputerId = (runtime: unknown): string | undefined => {
+  if (!runtime || typeof runtime !== "object" || !("placement" in runtime))
+    return;
+  const placement = runtime.placement;
+  if (
+    placement &&
+    typeof placement === "object" &&
+    "computerId" in placement &&
+    typeof placement.computerId === "string"
+  )
+    return placement.computerId;
 };
 
 const configuredRuntimeName = (runtime: unknown): string => {

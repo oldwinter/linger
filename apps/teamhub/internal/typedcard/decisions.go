@@ -987,18 +987,36 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 			lifetime = connectionAuthorizationTTL.Seconds()
 		}
 	case authority.Kind == DecisionKindCliActionConfirmation:
-		var sponsorActorID string
-		err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+		if authority.RequestedByActorID == authority.DeciderActorID {
+			if authority.CallerActorID != authority.DeciderActorID {
+				return decisionOutcome{}, ErrForbidden
+			}
+			var cliReq CliActionConfirmationRequest
+			if err := json.Unmarshal(authority.Request, &cliReq); err != nil {
+				return decisionOutcome{}, ErrInvalid
+			}
+			if cliReq.ActionCode != HumanInitiatedCliActionCodeMcpToolsBaselineApprove ||
+				strings.TrimSpace(cliReq.ComputerID) == "" ||
+				cliReq.SponsorActorID != authority.DeciderActorID {
+				return decisionOutcome{}, ErrForbidden
+			}
+			if err := verifyHumanCliActionOwnership(ctx, tx, authority.TenantID, authority.DeciderActorID, cliReq.ComputerID); err != nil {
+				return decisionOutcome{}, err
+			}
+		} else {
+			var sponsorActorID string
+			err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
  WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
-			authority.RequestedByActorID, authority.TenantID).Scan(&sponsorActorID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return decisionOutcome{}, ErrNotFound
-		}
-		if err != nil {
-			return decisionOutcome{}, err
-		}
-		if authority.CallerActorID != sponsorActorID || authority.DeciderActorID != sponsorActorID {
-			return decisionOutcome{}, ErrForbidden
+				authority.RequestedByActorID, authority.TenantID).Scan(&sponsorActorID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return decisionOutcome{}, ErrNotFound
+			}
+			if err != nil {
+				return decisionOutcome{}, err
+			}
+			if authority.CallerActorID != sponsorActorID || authority.DeciderActorID != sponsorActorID {
+				return decisionOutcome{}, ErrForbidden
+			}
 		}
 	case authority.Kind == DecisionKindExternalAccessRequest:
 		outcomeText, err := applyExternalAccessRequestDecision(ctx, tx, queries, authority, answer)
@@ -1525,12 +1543,12 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 	var roomLive bool
 	err := tx.QueryRow(ctx, `SELECT decision.kind, decision.tenant_id, decision.room_id, decision.message_id,
  decision.requested_by_actor_id, decision.decider_actor_id, decision.status, decision.request, decision.view,
- decision.answer, decision.result, decision.alter_ego_task_id, registration.agent_management_id,
+ decision.answer, decision.result, decision.alter_ego_task_id, coalesce(registration.agent_management_id, '')::text,
  (room.deletion_started_at IS NULL AND room.deleted_at IS NULL)::boolean
  FROM decisions decision
  JOIN message_cards card ON card.message_id=decision.message_id
  JOIN rooms room ON room.id=decision.room_id
- JOIN agent_registrations registration ON registration.actor_id=decision.requested_by_actor_id
+ LEFT JOIN agent_registrations registration ON registration.actor_id=decision.requested_by_actor_id
   AND registration.tenant_id=decision.tenant_id
  WHERE decision.id=$1 FOR UPDATE OF decision, card`, decisionID).Scan(
 		&decision.Kind, &decision.TenantID, &decision.RoomID, &decision.MessageID, &decision.RequestedByActorID,
@@ -1558,6 +1576,18 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 	}
 	if notice.AlterEgoTaskID != "" && hasNotifiedDelegatedStatus(decision.Result, notice.Status) {
 		return DecisionNotice{}, roomHandoffOutcomeAlreadyDelivered, nil
+	}
+	if decision.Kind == DecisionKindCliActionConfirmation && decision.RequestedByActorID == decision.DeciderActorID {
+		if roomLive {
+			queries := store.New(tx)
+			if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
+				return DecisionNotice{}, roomHandoffOutcomeNone, err
+			}
+		}
+		return DecisionNotice{}, roomHandoffOutcomeNone, nil
+	}
+	if notice.AgentManagementID == "" {
+		return DecisionNotice{}, roomHandoffOutcomeNone, nil
 	}
 	if isNonBlockingSearchKeyTip(decision.Kind, decision.View) {
 		if roomLive {

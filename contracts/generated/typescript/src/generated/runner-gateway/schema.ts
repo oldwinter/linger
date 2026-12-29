@@ -462,6 +462,7 @@ export const runnerGatewayEnvelopeSchema = {
         "self_hosted_models",
         "local_plugins",
         "mcp_diagnosis",
+        "mcp_tools_baseline",
       ],
     },
     McpFailureReason: {
@@ -471,6 +472,7 @@ export const runnerGatewayEnvelopeSchema = {
         "timeout",
         "credentials_missing",
         "policy_blocked",
+        "tools_changed",
       ],
     },
     McpServerDiagnosis: {
@@ -1392,6 +1394,19 @@ export const runnerGatewayEnvelopeSchema = {
       properties: {
         name: {
           $ref: "#/$defs/Id",
+        },
+        server_id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        transport: {
+          type: "string",
+          enum: ["streamable_http", "sse", "stdio", "relay"],
+        },
+        endpoint_fingerprint: {
+          type: "string",
+          pattern: "^sha256:[0-9a-f]{64}$",
         },
         relay_url: {
           type: "string",
@@ -4255,6 +4270,9 @@ export const runnerGatewayEnvelopeSchema = {
         "update_org_policy",
         "org_policy_status",
         "flush_enterprise_audit",
+        "mcp_tools_baseline_list",
+        "mcp_tools_baseline_approve",
+        "mcp_tools_baseline_reject",
       ],
     },
     CapabilityLocalAiControl: {
@@ -9599,6 +9617,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
           type: "boolean",
         },
+        mcp_tools_baseline_supported: {
+          description:
+            "Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.",
+          type: "boolean",
+        },
       },
     },
     RunnerRuntimeDiagnostics: {
@@ -9665,6 +9688,11 @@ export const runnerGatewayEnvelopeSchema = {
         dsh_extensions_supported: {
           description:
             "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
+        mcp_tools_baseline_supported: {
+          description:
+            "Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.",
           type: "boolean",
         },
         byok_display_name: {

@@ -44,6 +44,7 @@ export type { LocalMcpRelayDnsLookup };
 export interface LocalMcpRelayServer {
   readonly mcpId?: string;
   readonly name: string;
+  readonly transport?: "streamable_http" | "sse" | "stdio" | "relay";
   readonly url: string;
   readonly toolNames: readonly string[];
   readonly allowAllTools?: boolean;
@@ -264,8 +265,12 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       }
       const relayId = randomUUID();
       const token = randomBytes(32).toString("base64url");
+      const serverId = server.mcpId?.trim();
       const descriptor: LocalMcpRelayDescriptor = {
         name: server.name,
+        ...(serverId ? { server_id: serverId } : {}),
+        ...(server.transport ? { transport: server.transport } : {}),
+        endpoint_fingerprint: computeRelayEndpointFingerprint(target),
         relay_url: new URL(
           `v1/local-mcp-relay/${relayId}`,
           relayOrigin,
@@ -1157,6 +1162,29 @@ const bearerToken = (value: string | null): string | undefined => {
 
 const tokenHash = (token: string): Buffer =>
   createHash("sha256").update(token, "utf8").digest();
+
+const computeRelayEndpointFingerprint = (target: URL): string => {
+  const scheme = target.protocol.replace(/:$/u, "").toLowerCase();
+  const host = target.hostname.toLowerCase();
+  let port = target.port;
+  if (
+    (scheme === "https" && port === "443") ||
+    (scheme === "http" && port === "80")
+  ) {
+    port = "";
+  }
+  const authority = port
+    ? host.includes(":")
+      ? `[${host}]:${port}`
+      : `${host}:${port}`
+    : host;
+  const cleanPath = target.pathname || "/";
+  const canonical = `${scheme}://${authority}${cleanPath}`;
+  const digest = createHash("sha256")
+    .update(`endpoint:v1:${canonical}`, "utf8")
+    .digest("hex");
+  return `sha256:${digest}`;
+};
 
 const matchesToken = (expected: Buffer, actual: string): boolean =>
   timingSafeEqual(expected, tokenHash(actual));

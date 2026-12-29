@@ -1148,6 +1148,7 @@ async function buildExternalMcpRelayServers(
       return {
         mcpId: server.mcpId,
         name: server.name,
+        transport: server.transport,
         url: server.url,
         toolNames: server.allowedTools,
         allowAllTools: server.allowedTools.length === 0,

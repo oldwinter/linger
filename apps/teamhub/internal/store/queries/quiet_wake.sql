@@ -286,7 +286,13 @@ WHERE registration.agent_management_id=sqlc.arg(agent_management_id)::text AND d
 
 -- name: CountRoomConversationMessages :one
 SELECT count(*)::bigint FROM messages
-WHERE room_id=sqlc.arg(room_id)::text AND message_kind='conversation';
+WHERE room_id=sqlc.arg(room_id)::text AND message_kind='conversation'
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=messages.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  );
 
 -- name: ListRoomConversationWindow :many
 -- One window of ordinary conversation, oldest first, after the judged ones.
@@ -294,6 +300,12 @@ SELECT m.id, m.body, m.created_at, author.kind AS author_kind
 FROM messages m
 JOIN actors author ON author.id=m.author_actor_id
 WHERE m.room_id=sqlc.arg(room_id)::text AND m.message_kind='conversation'
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY m.created_at, m.id
 OFFSET sqlc.arg(skip)::bigint LIMIT sqlc.arg(take)::bigint;
 

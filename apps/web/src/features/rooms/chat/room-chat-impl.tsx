@@ -353,6 +353,7 @@ export function RoomChatImpl() {
             {hasRuntimeEventsForMcpDiagnosis ? (
               <Suspense fallback={null}>
                 <LazyMcpMissingDiagnosisHost
+                  agentComputerByActorId={state.agentComputerByActorId}
                   redeliverRoomRun={dock.redeliverRoomRun}
                   runStatuses={conversation.streamingRunStatuses}
                   runtimePresentationEventsByRunStatusId={

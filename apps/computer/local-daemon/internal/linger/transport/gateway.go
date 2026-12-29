@@ -544,6 +544,11 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			enabled := *event.DshExtensionsSupported
 			dshExtensionsSupported = &enabled
 		}
+		var mcpToolsBaselineSupported *bool
+		if event.McpToolsBaselineSupported != nil {
+			enabled := *event.McpToolsBaselineSupported
+			mcpToolsBaselineSupported = &enabled
+		}
 		var byokDisplayName *bool
 		if event.ByokDisplayName != nil {
 			enabled := *event.ByokDisplayName
@@ -558,6 +563,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			PluginInventory:           event.PluginInventory,
 			CLIToolsSupported:         event.CLIToolsSupported,
 			DshExtensionsSupported:    dshExtensionsSupported,
+			MCPToolsBaselineSupported: mcpToolsBaselineSupported,
 			ByokDisplayName:           byokDisplayName,
 		}
 		if len(event.ActiveOperations) > 0 {
@@ -573,16 +579,17 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		value = frame
 	case event.Type == protocol.EventRunnerHeartbeat:
 		var payload struct {
-			ActiveOperationIDs       []string                       `json:"active_operation_ids"`
-			ManagedServices          []wire.ManagedService          `json:"managed_services"`
-			Draining                 *bool                          `json:"draining,omitempty"`
-			HostMemoryPressure       string                         `json:"host_memory_pressure,omitempty"`
-			HostSwapUsedBytes        *uint64                        `json:"host_swap_used_bytes,omitempty"`
-			HostRAMTotalBytes        *uint64                        `json:"host_ram_total_bytes,omitempty"`
-			HostRAMAvailableBytes    *uint64                        `json:"host_ram_available_bytes,omitempty"`
-			HostMemoryPressurePolicy *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
-			CLIToolsSupported        *bool                          `json:"cli_tools_supported,omitempty"`
-			DshExtensionsSupported   *bool                          `json:"dsh_extensions_supported,omitempty"`
+			ActiveOperationIDs        []string                       `json:"active_operation_ids"`
+			ManagedServices           []wire.ManagedService          `json:"managed_services"`
+			Draining                  *bool                          `json:"draining,omitempty"`
+			HostMemoryPressure        string                         `json:"host_memory_pressure,omitempty"`
+			HostSwapUsedBytes         *uint64                        `json:"host_swap_used_bytes,omitempty"`
+			HostRAMTotalBytes         *uint64                        `json:"host_ram_total_bytes,omitempty"`
+			HostRAMAvailableBytes     *uint64                        `json:"host_ram_available_bytes,omitempty"`
+			HostMemoryPressurePolicy  *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+			CLIToolsSupported         *bool                          `json:"cli_tools_supported,omitempty"`
+			DshExtensionsSupported    *bool                          `json:"dsh_extensions_supported,omitempty"`
+			McpToolsBaselineSupported *bool                          `json:"mcp_tools_baseline_supported,omitempty"`
 		}
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return fmt.Errorf("decode Runner heartbeat payload: %w", err)
@@ -594,14 +601,15 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerHeartbeat, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			ActiveOperationIDs: payload.ActiveOperationIDs, ManagedServices: payload.ManagedServices,
-			Draining:                 payload.Draining,
-			HostMemoryPressure:       payload.HostMemoryPressure,
-			HostSwapUsedBytes:        payload.HostSwapUsedBytes,
-			HostRamTotalBytes:        payload.HostRAMTotalBytes,
-			HostRamAvailableBytes:    payload.HostRAMAvailableBytes,
-			HostMemoryPressurePolicy: payload.HostMemoryPressurePolicy,
-			CLIToolsSupported:        payload.CLIToolsSupported,
-			DshExtensionsSupported:   payload.DshExtensionsSupported,
+			Draining:                  payload.Draining,
+			HostMemoryPressure:        payload.HostMemoryPressure,
+			HostSwapUsedBytes:         payload.HostSwapUsedBytes,
+			HostRamTotalBytes:         payload.HostRAMTotalBytes,
+			HostRamAvailableBytes:     payload.HostRAMAvailableBytes,
+			HostMemoryPressurePolicy:  payload.HostMemoryPressurePolicy,
+			CLIToolsSupported:         payload.CLIToolsSupported,
+			DshExtensionsSupported:    payload.DshExtensionsSupported,
+			MCPToolsBaselineSupported: payload.McpToolsBaselineSupported,
 		}
 	case replyShapes[event.Type] != nil:
 		frame, err := replyFrame(event)

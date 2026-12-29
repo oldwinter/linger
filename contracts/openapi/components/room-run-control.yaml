@@ -345,6 +345,9 @@ components:
         - can_steer
         - created_at
       properties:
+        target_computer_id:
+          description: Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery.
+          $ref: "./common.yaml#/components/schemas/Id"
         message_id:
           $ref: "./common.yaml#/components/schemas/Id"
         room_id:

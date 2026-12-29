@@ -1,12 +1,31 @@
 package localmodels
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
+
+func withExternalGatewayRequestContext(
+	ctx context.Context,
+	lease *externalGatewayLeaseRecord,
+	family extgwProtocolFamily,
+	strippedPath string,
+) context.Context {
+	reqCtx := networkactivity.Device.WithScope(ctx, lease.activity, nil)
+	reqCtx = context.WithValue(reqCtx, extgwCtxKeyLease, lease)
+	reqCtx = context.WithValue(reqCtx, extgwCtxKeyProtocolFamily, family)
+	expectedAuth := "authorization"
+	if family == extgwProtoAnthropic {
+		expectedAuth = "x-api-key"
+	}
+	reqCtx = privacy.WithExpectedProxyAuthHeader(reqCtx, expectedAuth)
+	return privacy.WithAuditEndpoint(reqCtx, strippedPath)
+}
 
 // stripExternalGatewayClientHeaders strips client-controlled auth, forwarding,
 // privacy, and Fetch-Metadata headers before forwarding requests upstream to

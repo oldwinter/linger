@@ -43,10 +43,11 @@ func hasWin32TrailingSpaceOrDotInPath(raw string) bool {
 }
 
 // isWindowsReservedDeviceName reports whether a path segment matches a
-// reserved Windows DOS device name (CON, PRN, AUX, NUL, COM1-COM9,
-// LPT1-LPT9), case-insensitively, bare or with extensions, ADS colons, or
-// trailing ASCII spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b",
-// "CON .txt").
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+// COM1-COM9, LPT1-LPT9, and superscript COM/LPT digits U+00B9..U+00B3),
+// case-insensitively, bare or with extensions, ADS colons, or trailing ASCII
+// spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b", "CON .txt",
+// "CONIN$.md", "COM\u00b9.txt").
 func isWindowsReservedDeviceName(segment string) bool {
 	trimmed := strings.TrimRight(segment, " .")
 	if trimmed == "" {
@@ -68,6 +69,21 @@ func isWindowsReservedDeviceName(segment string) bool {
 		}
 		prefix := stem[:3]
 		return strings.EqualFold(prefix, "COM") || strings.EqualFold(prefix, "LPT")
+	case 5:
+		prefix := stem[:3]
+		if !strings.EqualFold(prefix, "COM") && !strings.EqualFold(prefix, "LPT") {
+			return false
+		}
+		switch stem[3:] {
+		case "\u00b9", "\u00b2", "\u00b3":
+			return true
+		default:
+			return false
+		}
+	case 6:
+		return strings.EqualFold(stem, "CONIN$")
+	case 7:
+		return strings.EqualFold(stem, "CONOUT$")
 	default:
 		return false
 	}

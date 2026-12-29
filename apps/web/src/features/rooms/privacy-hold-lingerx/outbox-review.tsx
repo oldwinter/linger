@@ -4,15 +4,22 @@ import { canRestoreFailedDraft } from "../chat/pending-message-failure";
 import type { useRoomMessageDelivery } from "../chat/use-room-message-delivery";
 import { PrivacyBanner } from "./privacy-banner";
 import type { usePrivacyHold } from "./use-privacy-hold";
+import {
+  readRoomComposerDraft,
+  type RoomDraftScope,
+  writeRoomComposerDraft,
+} from "../room-drafts";
 
 export function OutboxReview({
   privacy,
   delivery,
   composer,
+  draftScope,
 }: {
   privacy: ReturnType<typeof usePrivacyHold>;
   delivery: ReturnType<typeof useRoomMessageDelivery>;
   composer: RefObject<MessageComposerHandle | null>;
+  draftScope: RoomDraftScope;
 }) {
   const { audience } = privacy;
   if (!audience) return null;
@@ -42,6 +49,11 @@ export function OutboxReview({
         if (canEdit && privacy.ready() && composer.current)
           void delivery.cancelMessage(pending.clientId, () => {
             if (!privacy.ready() || !composer.current) return false;
+            const currentDraft = readRoomComposerDraft(draftScope);
+            writeRoomComposerDraft(draftScope, {
+              ...currentDraft,
+              targetComputerId: pending.targetComputerId,
+            });
             composer.current.restoreDraft({
               body: pending.body,
               mentions: pending.mentions,

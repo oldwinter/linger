@@ -194,8 +194,8 @@ func probeOMLXAttachLoopbackWithHooks(
 	if err := omlxParentContextErr(ctx, now); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 0
 	}
-	endpoint := strings.TrimRight(baseURL, "/") + "/health"
-	if validatedLoopbackURL(endpoint) == "" {
+	endpoint := canonicalOMLXLoopbackURL(strings.TrimRight(baseURL, "/") + "/health")
+	if endpoint == "" {
 		return omlxProbeOutcome{status: OMLXProbeInvalidEndpoint}, 0
 	}
 
@@ -291,8 +291,8 @@ func probeOMLXHealthLoopbackWithHooks(
 	if err := omlxParentContextErr(ctx, now); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}
 	}
-	endpoint := strings.TrimRight(baseURL, "/") + "/health"
-	if validatedLoopbackURL(endpoint) == "" {
+	endpoint := canonicalOMLXLoopbackURL(strings.TrimRight(baseURL, "/") + "/health")
+	if endpoint == "" {
 		return omlxProbeOutcome{status: OMLXProbeInvalidEndpoint}
 	}
 	if timeout <= 0 {

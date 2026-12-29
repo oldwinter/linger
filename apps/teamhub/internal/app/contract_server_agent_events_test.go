@@ -1251,14 +1251,16 @@ func TestStreamAgentEventsIsolationValidationAndReadOnlySweep(t *testing.T) {
 }
 
 type slowBatchAgentEventStreamReader struct {
-	delay              time.Duration
-	ignoreCtx          bool
-	watermarkDelay     time.Duration
-	totalEvents        int64
-	readCalls          atomic.Int64
-	watermarkCalls     atomic.Int64
-	sawDeadline        atomic.Bool
-	sawDeadlineExpired atomic.Bool
+	delay               time.Duration
+	ignoreCtx           bool
+	watermarkDelay      time.Duration
+	totalEvents         int64
+	onInitialBaseline   func()
+	initialBaselineOnce sync.Once
+	readCalls           atomic.Int64
+	watermarkCalls      atomic.Int64
+	sawDeadline         atomic.Bool
+	sawDeadlineExpired  atomic.Bool
 }
 
 func (s *slowBatchAgentEventStreamReader) IsAgentAuthorizedEventRoom(ctx context.Context, _, _, roomID string) (bool, error) {
@@ -1273,6 +1275,9 @@ func (s *slowBatchAgentEventStreamReader) IsAgentAuthorizedEventRoom(ctx context
 
 func (s *slowBatchAgentEventStreamReader) AgentRoomEventBaselines(ctx context.Context, _, _ string, roomIDs []string) (map[string]collaboration.AgentRoomEventBaseline, error) {
 	call := s.watermarkCalls.Add(1)
+	if call == 1 && s.onInitialBaseline != nil {
+		s.initialBaselineOnce.Do(s.onInitialBaseline)
+	}
 	if call > 1 && s.watermarkDelay > 0 {
 		if _, ok := ctx.Deadline(); ok {
 			s.sawDeadline.Store(true)
@@ -1428,6 +1433,12 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		reader := &slowBatchAgentEventStreamReader{
 			delay:       300 * time.Millisecond,
 			totalEvents: 3000, // 30 batches of 100 (~9s unguarded)
+			onInitialBaseline: func() {
+				// Queue the 30-batch wake immediately after Subscribe succeeds so
+				// the stream enters ReadAgentRoomEventsThrough without spending
+				// the 200ms deadline budget on a client heartbeat round-trip.
+				broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
+			},
 		}
 		a := &App{
 			broker:                          broker,
@@ -1456,13 +1467,11 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 			t.Fatalf("status=%d, want 200", resp.StatusCode)
 		}
 
-		// Trigger a 30-batch sync right after the initial heartbeat arrives.
 		scanner := bufio.NewScanner(resp.Body)
 		first := readNextNDJSONItem(t, scanner, 2*time.Second)
 		if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
 			t.Fatalf("expected initial heartbeat, got %+v", first)
 		}
-		broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
 
 		for scanner.Scan() {
 			// Drain to clean EOF.
@@ -1494,6 +1503,9 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 			delay:       300 * time.Millisecond,
 			ignoreCtx:   true,
 			totalEvents: 3000, // 30 batches of 100 (~9s unguarded)
+			onInitialBaseline: func() {
+				broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
+			},
 		}
 		a := &App{
 			broker:                          broker,
@@ -1527,7 +1539,6 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
 			t.Fatalf("expected initial heartbeat, got %+v", first)
 		}
-		broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
 
 		for scanner.Scan() {
 		}
@@ -1553,6 +1564,9 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		reader := &slowBatchAgentEventStreamReader{
 			watermarkDelay: 400 * time.Millisecond,
 			totalEvents:    100,
+			onInitialBaseline: func() {
+				broker.PublishAll()
+			},
 		}
 		a := &App{
 			broker:                          broker,
@@ -1577,12 +1591,15 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		}
 		defer resp.Body.Close()
 
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+
 		scanner := bufio.NewScanner(resp.Body)
 		first := readNextNDJSONItem(t, scanner, 2*time.Second)
-		if first.Type != agentEventTypeHeartbeat {
+		if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
 			t.Fatalf("expected initial heartbeat, got %+v", first)
 		}
-		broker.PublishAll()
 
 		for scanner.Scan() {
 		}

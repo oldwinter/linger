@@ -186,6 +186,9 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool, bool) {
 				if isValidAuditableTextBytes(decoded) {
 					addEncoded(string(decoded), depth+1)
 				} else {
+					if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 {
+						addEncoded(utf16Text, depth+1)
+					}
 					for _, run := range extractPrintableTextRuns(decoded) {
 						addEncoded(run, depth+1)
 					}
@@ -195,33 +198,12 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool, bool) {
 	}
 	addWithNestedDecode := func(s string) {
 		addEncoded(s, 0)
-		cur := s
-		for range 2 {
-			if !strings.Contains(cur, "%") {
-				return
-			}
-			next, decErr := url.QueryUnescape(cur)
-			if decErr != nil {
-				next, decErr = url.PathUnescape(cur)
-			}
-			if decErr != nil || next == cur {
-				return
-			}
+		// Layer 1 occurred in url.ParseQuery/QueryUnescape/PathUnescape;
+		// lenient nested decoding covers layers 2 and 3 even with malformed
+		// %ZZ tails and sets depthExceeded if a 4th layer still decodes.
+		appendNestedQueryPercentDecodes(s, func(next string) {
 			addEncoded(next, 0)
-			cur = next
-		}
-		// Layer 1 occurred in url.ParseQuery/QueryUnescape/PathUnescape and 2
-		// iterations above cover layers 2 and 3. If decoding still mutates cur
-		// on a 4th layer, fail closed in Strict mode.
-		if strings.Contains(cur, "%") {
-			if next, decErr := url.QueryUnescape(cur); decErr == nil && next != cur {
-				depthExceeded = true
-				return
-			}
-			if next, decErr := url.PathUnescape(cur); decErr == nil && next != cur {
-				depthExceeded = true
-			}
-		}
+		}, &depthExceeded)
 	}
 
 	add(rawQuery)

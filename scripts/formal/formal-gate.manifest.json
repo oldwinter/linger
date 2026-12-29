@@ -210,6 +210,67 @@
         "StatusHttpNonConfirm",
         "Quiescent"
       ]
+    },
+    {
+      "id": "privacy-airlock-strict",
+      "skill": ".agents/skills/privacy-airlock-strict",
+      "script": ".agents/skills/privacy-airlock-strict/scripts/check.mjs",
+      "config": ".agents/skills/privacy-airlock-strict/PrivacyAirlockStrict.cfg",
+      "mutations": ".agents/skills/privacy-airlock-strict/mutations.json",
+      "runMutationsInDefaultGate": true,
+      "crosscheck": {
+        "script": ".agents/skills/privacy-airlock-strict/crosscheck/replay.mjs",
+        "manifest": ".agents/skills/privacy-airlock-strict/crosscheck/manifest.json",
+        "minTraces": 35
+      },
+      "expectedChecks": [
+        "NoDeadlock",
+        "TypeOK",
+        "ZeroRawSecretEgress",
+        "StrictModeNeverDowngrades",
+        "StrictScanCompleteBeforeUpstream",
+        "SessionVaultAndTokenIsolation",
+        "SseStreamBoundarySafety"
+      ],
+      "expectedActions": [
+        "Init",
+        "VaultPurgeSecret",
+        "VaultPurgeOpaque",
+        "VaultExpire",
+        "VaultSweep",
+        "PolicyDowngradeAttempt",
+        "RequestArrive",
+        "BoundaryRejectTransport",
+        "BoundaryRejectMeta",
+        "ReadOnlyPassthrough",
+        "RejectUnsupportedProto",
+        "FramingReject",
+        "EarlyTrailerReject",
+        "DecodeAndScanPass",
+        "PolicyResolveDecision",
+        "PolicyBlockHighRisk",
+        "PolicyOrgRejectOverride",
+        "PolicyBlockUnrewritable",
+        "StrictRejectOpaquePayload",
+        "StrictRejectUntrustedToken",
+        "InspectAllowClean",
+        "InspectPseudonymizeMedium",
+        "InspectOwnerOverrideMask",
+        "LateTrailerReject",
+        "DispatchUpstream",
+        "UpstreamNon2xx",
+        "UpstreamJsonOversized",
+        "UpstreamJsonResponse",
+        "UpstreamSseStart",
+        "SseChunkPartialPlaceholder",
+        "SseChunkCompletePlaceholder",
+        "SseOpaqueDirectCapture",
+        "SseOpaqueDeltaBuffer",
+        "SseOpaqueBlockTaint",
+        "SseOpaqueBlockStopCommit",
+        "SseFinish",
+        "Quiescent"
+      ]
     }
   ]
 }
