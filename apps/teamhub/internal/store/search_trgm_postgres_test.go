@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -486,7 +488,7 @@ func TestSearchTenantMessagesForAccountDifferentialParity(t *testing.T) {
 
 func randomLocaleDBName(t *testing.T, prefix string) string {
 	t.Helper()
-	var buf [6]byte
+	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		t.Fatalf("generate db suffix: %v", err)
 	}
@@ -560,7 +562,11 @@ func TestSearchTenantMessagesForAccountLocaleAccentsAndParity(t *testing.T) {
 				strings.ReplaceAll(loc, "'", "''"),
 				strings.ReplaceAll(loc, "'", "''"),
 			)
+			skipDBCleanup := false
 			t.Cleanup(func() {
+				if skipDBCleanup {
+					return
+				}
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
 				if _, err := controlPool.Exec(cleanupCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)"); err != nil {
@@ -568,6 +574,10 @@ func TestSearchTenantMessagesForAccountLocaleAccentsAndParity(t *testing.T) {
 				}
 			})
 			if _, err := controlPool.Exec(ctx, createSQL); err != nil {
+				var createPgErr *pgconn.PgError
+				if errors.As(err, &createPgErr) {
+					skipDBCleanup = true
+				}
 				t.Fatalf("create locale database %q (%s): %v", dbName, loc, err)
 			}
 

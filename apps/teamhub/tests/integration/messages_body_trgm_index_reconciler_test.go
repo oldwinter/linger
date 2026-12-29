@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -64,7 +66,7 @@ func runConcurrentDDLWithInFlightWrites(
 	db *sql.DB,
 	phase string,
 	expectedQuerySubstring string,
-	runDDL func() error,
+	runDDL func(context.Context) error,
 ) (inserts, updates int) {
 	t.Helper()
 
@@ -72,7 +74,27 @@ func runConcurrentDDLWithInFlightWrites(
 	if err != nil {
 		t.Fatalf("%s: open holder conn: %v", phase, err)
 	}
-	defer holderConn.Close()
+	defer func() {
+		if closeErr := holderConn.Close(); closeErr != nil {
+			t.Errorf("%s: close holder conn: %v", phase, closeErr)
+		}
+	}()
+
+	ddlCtx, ddlCancel := context.WithCancel(ctx)
+	ddlDone := make(chan struct{})
+	ddlErrCh := make(chan error, 1)
+	ddlStarted := false
+	defer func() {
+		ddlCancel()
+		if !ddlStarted {
+			return
+		}
+		select {
+		case <-ddlDone:
+		case <-time.After(15 * time.Second):
+			t.Errorf("%s: timed out waiting for background DDL goroutine to exit during cleanup", phase)
+		}
+	}()
 
 	holderTx, err := holderConn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
@@ -81,7 +103,9 @@ func runConcurrentDDLWithInFlightWrites(
 	holderReleased := false
 	defer func() {
 		if !holderReleased {
-			_ = holderTx.Rollback()
+			if rbErr := holderTx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && !errors.Is(rbErr, pgx.ErrTxClosed) {
+				t.Errorf("%s: rollback holder tx: %v", phase, rbErr)
+			}
 		}
 	}()
 
@@ -90,9 +114,10 @@ func runConcurrentDDLWithInFlightWrites(
 		t.Fatalf("%s: holder snapshot read on public.messages: %v", phase, err)
 	}
 
-	ddlErrCh := make(chan error, 1)
+	ddlStarted = true
 	go func() {
-		ddlErrCh <- runDDL()
+		defer close(ddlDone)
+		ddlErrCh <- runDDL(ddlCtx)
 	}()
 
 	// Wait until pg_stat_activity confirms the CONCURRENTLY DDL is actively
@@ -192,8 +217,8 @@ func TestMessagesBodyTrgmIndexConcurrentWritesInvalidRecoveryAndReversibility(t 
 
 	// 1. Initial migrations.Up (CREATE INDEX CONCURRENTLY) with provable
 	// in-flight non-blocking INSERT + UPDATE overlap.
-	upIns, upUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "up", "CREATE INDEX CONCURRENTLY", func() error {
-		return migrations.Up(ctx, dbURL)
+	upIns, upUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "up", "CREATE INDEX CONCURRENTLY", func(ddlCtx context.Context) error {
+		return migrations.Up(ddlCtx, dbURL)
 	})
 	assertTrgmIndexCatalogState(t, ctx, db, true, true, "after migrations.Up")
 
@@ -221,23 +246,23 @@ func TestMessagesBodyTrgmIndexConcurrentWritesInvalidRecoveryAndReversibility(t 
 	}
 	assertTrgmIndexCatalogState(t, ctx, db, true, false, "simulated residual invalid index")
 
-	healIns, healUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "heal", "INDEX CONCURRENTLY", func() error {
-		return migrations.Up(ctx, dbURL)
+	healIns, healUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "heal", "INDEX CONCURRENTLY", func(ddlCtx context.Context) error {
+		return migrations.Up(ddlCtx, dbURL)
 	})
 	assertTrgmIndexCatalogState(t, ctx, db, true, true, "after invalid-index recovery")
 
 	// 3. Roll back ONLY migration 01058 (DROP INDEX CONCURRENTLY) with provable
 	// in-flight non-blocking INSERT + UPDATE overlap.
-	downIns, downUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "down", "DROP INDEX CONCURRENTLY", func() error {
-		_, downErr := provider.DownTo(ctx, 1057)
+	downIns, downUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "down", "DROP INDEX CONCURRENTLY", func(ddlCtx context.Context) error {
+		_, downErr := provider.DownTo(ddlCtx, 1057)
 		return downErr
 	})
 	assertTrgmIndexCatalogState(t, ctx, db, false, false, "after DownTo 1057")
 
 	// 4. Reapply via migrations.Up (CREATE INDEX CONCURRENTLY) with provable
 	// in-flight non-blocking INSERT + UPDATE overlap.
-	reapplyIns, reapplyUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "reapply", "CREATE INDEX CONCURRENTLY", func() error {
-		return migrations.Up(ctx, dbURL)
+	reapplyIns, reapplyUpd := runConcurrentDDLWithInFlightWrites(t, ctx, db, "reapply", "CREATE INDEX CONCURRENTLY", func(ddlCtx context.Context) error {
+		return migrations.Up(ddlCtx, dbURL)
 	})
 	assertTrgmIndexCatalogState(t, ctx, db, true, true, "after reapply migrations.Up")
 
@@ -503,8 +528,16 @@ func TestMessagesBodyTrgmIndexPrivilegeErrorSQLSTATE42501AndBackfill(t *testing.
 	}
 	assertTrgmIndexCatalogState(t, ctx, db, false, false, "clean state without pg_trgm")
 
-	roleName := "trgm_nopriv_" + hex.EncodeToString([]byte(fmt.Sprintf("%04x", time.Now().UnixNano()&0xffff)))
+	var roleRand [8]byte
+	if _, err := rand.Read(roleRand[:]); err != nil {
+		t.Fatalf("generate unprivileged role suffix: %v", err)
+	}
+	roleName := "trgm_nopriv_" + hex.EncodeToString(roleRand[:])
+	skipRoleCleanup := false
 	t.Cleanup(func() {
+		if skipRoleCleanup {
+			return
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if _, err := db.ExecContext(cleanupCtx, "DROP ROLE IF EXISTS "+pgx.Identifier{roleName}.Sanitize()); err != nil {
@@ -512,6 +545,10 @@ func TestMessagesBodyTrgmIndexPrivilegeErrorSQLSTATE42501AndBackfill(t *testing.
 		}
 	})
 	if _, err := db.ExecContext(ctx, "CREATE ROLE "+pgx.Identifier{roleName}.Sanitize()+" LOGIN PASSWORD 'nopriv'"); err != nil {
+		var createPgErr *pgconn.PgError
+		if errors.As(err, &createPgErr) {
+			skipRoleCleanup = true
+		}
 		t.Fatalf("create unprivileged role: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, "REVOKE CREATE ON SCHEMA public FROM PUBLIC"); err != nil {
@@ -574,8 +611,20 @@ func TestUpFromPre1058DoesNotCreateTrgmIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded migrations dir: %v", err)
 	}
+	copiedCount := 0
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") || strings.HasPrefix(entry.Name(), "01058_") {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		prefix, _, ok := strings.Cut(entry.Name(), "_")
+		if !ok {
+			t.Fatalf("unexpected migration filename without version prefix: %s", entry.Name())
+		}
+		version, err := strconv.ParseInt(prefix, 10, 64)
+		if err != nil {
+			t.Fatalf("parse migration version from %s: %v", entry.Name(), err)
+		}
+		if version >= 1058 {
 			continue
 		}
 		data, err := fs.ReadFile(migrationfiles.Files, entry.Name())
@@ -585,6 +634,10 @@ func TestUpFromPre1058DoesNotCreateTrgmIndex(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(tmpDir, entry.Name()), data, 0o600); err != nil {
 			t.Fatalf("write %s: %v", entry.Name(), err)
 		}
+		copiedCount++
+	}
+	if copiedCount == 0 {
+		t.Fatal("expected at least one pre-1058 migration file")
 	}
 
 	if err := migrations.UpFrom(ctx, dbURL, tmpDir); err != nil {
