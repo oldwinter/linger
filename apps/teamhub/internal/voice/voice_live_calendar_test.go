@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -20,18 +21,25 @@ import (
 // fakeCalendar records the actual create payload at the connector boundary.
 // Direct Google holds an action. An always-allow provider can write in Execute.
 type fakeCalendar struct {
-	mu         sync.Mutex
-	connection agentconnectedapps.ConnectedApp
-	expired    bool
-	fail       bool
-	prepared   []agentconnectedapps.ExecuteInput
-	events     []map[string]any
+	mu              sync.Mutex
+	connection      agentconnectedapps.ConnectedApp
+	expired         bool
+	fail            bool
+	deny            error
+	confirmedStatus string
+	outcome         string
+	block           <-chan struct{}
+	prepared        []agentconnectedapps.ExecuteInput
+	events          []map[string]any
 }
 
 func (f *fakeCalendar) Execute(_ context.Context, _ string, input agentconnectedapps.ExecuteInput) (agentconnectedapps.Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prepared = append(f.prepared, input)
+	if f.deny != nil {
+		return agentconnectedapps.Result{}, f.deny
+	}
 	if input.ConnectionID == agentconnectedapps.DirectGoogleCalendarConnectionID {
 		held := &agentconnectedapps.PreparedConfirmation{Action: json.RawMessage(`{"held":true}`)}
 		held.Connection.ID = input.ConnectionID
@@ -50,7 +58,13 @@ func (f *fakeCalendar) ExecuteConfirmed(_ context.Context, _, tenant, agent, con
 	if tenant != "tenant" || agent != "agent" || connection != f.connection.ConnectionID || string(action) != `{"held":true}` {
 		return "failed", "wrong held action", nil
 	}
+	if f.block != nil {
+		<-f.block
+	}
 	f.events = append(f.events, f.prepared[len(f.prepared)-1].Arguments)
+	if f.confirmedStatus != "" {
+		return f.confirmedStatus, f.outcome, nil
+	}
 	return "succeeded", "", nil
 }
 
@@ -76,10 +90,7 @@ func newTestCalendar(t *testing.T) (*Service, voicelive.Session, *fakeCalendar) 
 	return s, session, f
 }
 
-type calendarResult struct {
-	calendarDraft
-	Error string `json:"error"`
-}
+type calendarResult = calendarDraft
 
 func calendarCall(t *testing.T, s *Service, session voicelive.Session, turn, tool string, args any) calendarResult {
 	t.Helper()
@@ -187,8 +198,16 @@ func TestVoiceLiveCalendarConcurrentConfirm(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if len(f.prepared) != 1 || len(f.events) != 1 || f.events[0]["start_datetime"] != "2027-01-02T16:00:00+08:00" || f.events[0]["end_datetime"] != "2027-01-02T16:30:00+08:00" {
+	if len(f.prepared) != 1 || len(f.events) != 1 {
 		t.Fatalf("creates=%v", f.events)
+	}
+	want := map[string]any{
+		"calendar_id": "primary", "summary": "Team Sync", "start_datetime": "2027-01-02T16:00:00+08:00", "end_datetime": "2027-01-02T16:30:00+08:00",
+		"attendees": []string{"guest@example.test"}, "location": "Room A", "description": "Roadmap",
+		"send_updates": "all", "create_meeting_room": false, "exclude_organizer": false,
+	}
+	if !reflect.DeepEqual(f.events[0], want) {
+		t.Fatalf("unexpected Composio keys or values: %+v", f.events[0])
 	}
 	t.Logf("concurrent_confirmations=32 calendar_create_calls=%d", len(f.events))
 }
@@ -218,6 +237,14 @@ func TestVoiceLiveCalendarDiscardCloseAndExpiry(t *testing.T) {
 				if got.Error != "stale_draft_confirmation" || len(s.calendarDrafts) != 0 || len(f.prepared) != 0 || len(f.events) != 0 {
 					t.Fatalf("result=%+v drafts=%d calls=%d", got, len(s.calendarDrafts), len(f.events))
 				}
+				switch action {
+				case "discard":
+					t.Logf("cancelled_writes=%d", len(f.events))
+				case "session close":
+					t.Logf("closed_session_writes=%d", len(f.events))
+				case "draft expiry", "lease expiry":
+					t.Logf("expired_writes=%d", len(f.events))
+				}
 			})
 		})
 	}
@@ -239,9 +266,14 @@ func TestVoiceLiveCalendarIsolation(t *testing.T) {
 			other.Agent.ID = "other"
 		}
 		for _, tool := range []string{voicelive.ToolGetCalendarDraft, voicelive.ToolReviseCalendarEvent, voicelive.ToolDiscardCalendarDraft, voicelive.ToolConfirmCalendarEvent} {
-			args := approveCalendar(d)
-			if tool == voicelive.ToolReviseCalendarEvent {
+			args := map[string]any{"draft_id": d.ID, "revision": d.Revision}
+			switch tool {
+			case voicelive.ToolGetCalendarDraft:
+				args = map[string]any{}
+			case voicelive.ToolReviseCalendarEvent:
 				args["title"] = "Changed"
+			case voicelive.ToolConfirmCalendarEvent:
+				args = approveCalendar(d)
 			}
 			if got := calendarCall(t, s, other, "other", tool, args); got.Error == "" || got.ID != "" || got.Token != "" {
 				t.Fatalf("%s %s: %+v", field, tool, got)
@@ -330,6 +362,10 @@ func TestVoiceLiveCalendarBoundedAndSingleDraft(t *testing.T) {
 }
 
 func TestVoiceLiveCalendarToolRegistration(t *testing.T) {
+	task := voicelive.CascadedDescription(voicelive.Tool{Name: voicelive.ToolStartTask})
+	if !strings.Contains(task, voicelive.ToolDraftCalendarEvent) {
+		t.Fatalf("start_task omitted the tool for new calendar events: %s", task)
+	}
 	for _, connected := range []bool{false, true} {
 		tools := voiceLiveTools(false, connected)
 		for _, name := range []string{"draft_calendar_event", "revise_calendar_event", "get_calendar_draft", "discard_calendar_draft", "confirm_calendar_event"} {
@@ -353,5 +389,198 @@ func TestVoiceLiveCalendarSessionExpiresWhileHeld(t *testing.T) {
 	got := calendarCall(t, s, session, "approve", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
 	if got.Error != "stale_draft_confirmation" || len(f.prepared) != 1 || len(f.events) != 0 || len(s.calendarDrafts) != 0 {
 		t.Fatalf("expired while held: %+v prepares=%d writes=%d drafts=%d", got, len(f.prepared), len(f.events), len(s.calendarDrafts))
+	}
+}
+
+func TestVoiceLiveCalendarExpiryDuringCommit(t *testing.T) {
+	for _, action := range []string{"receipt", "clear", "close"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, session, f := newTestCalendar(t)
+				d := firstCalendarDraft(t, s, session)
+				current := s.calendarDrafts[calendarOwner(session)]
+				time.Sleep(voicelive.ConfirmationValidFor - time.Second)
+				release := make(chan struct{})
+				f.block = release
+				done := make(chan calendarResult, 1)
+				go func() {
+					done <- calendarCall(t, s, session, "approve", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
+				}()
+				synctest.Wait()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				retry := calendarCall(t, s, session, "retry", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
+				second := calendarCall(t, s, session, "replace", voicelive.ToolDraftCalendarEvent, map[string]any{"title": "Other", "start": "2027-01-02T18:00:00Z"})
+				if current.timer != nil || retry.Status != "committing" || second.Error != "calendar_draft_exists" {
+					t.Errorf("during commit: timer=%v retry=%+v replace=%+v", current.timer, retry, second)
+				}
+				switch action {
+				case "clear":
+					s.ClearLiveCalendarDraft(session.ID)
+				case "close":
+					s.Close()
+				}
+				close(release)
+				receipt := <-done
+				if receipt.Status != "succeeded" || len(f.events) != 1 {
+					t.Fatalf("receipt=%+v writes=%d", receipt, len(f.events))
+				}
+				if action == "receipt" {
+					if current.timer == nil || !current.expires.Equal(time.Now().Add(voicelive.ConfirmationValidFor)) {
+						t.Fatal("receipt did not get its own lifetime")
+					}
+					time.Sleep(voicelive.ConfirmationValidFor - time.Second)
+					if got := calendarCall(t, s, session, "retry2", voicelive.ToolConfirmCalendarEvent, approveCalendar(d)); !reflect.DeepEqual(got, receipt) || len(f.events) != 1 {
+						t.Fatalf("late retry=%+v", got)
+					}
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+				}
+				if current.timer != nil || len(s.calendarDrafts) != 0 {
+					t.Fatalf("timer or draft leaked after %s", action)
+				}
+				t.Logf("during=%s replacement=%s settled=%s writes=%d retained_timers=0", retry.Status, second.Error, receipt.Status, len(f.events))
+			})
+		})
+	}
+}
+
+func TestVoiceLiveCalendarPreflightDenied(t *testing.T) {
+	s, session, f := newTestCalendar(t)
+	d := firstCalendarDraft(t, s, session)
+	resolve := s.calendarConnector.resolve
+	s.calendarConnector.resolve = func(context.Context, voicelive.Session, []string, string) (voiceLiveAppSession, string, error) {
+		return voiceLiveAppSession{}, "", &agentconnectedapps.Error{Code: "provider_auth_failed", Message: "Reconnect the account."}
+	}
+	got := calendarCall(t, s, session, "approve", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
+	if got.Status != "failed" || got.Error != "provider_auth_failed" || got.Detail != "Reconnect the account." || len(f.prepared) != 0 {
+		t.Fatalf("account lookup: %+v", got)
+	}
+	s.calendarConnector.resolve = resolve
+	s.calendarConnector.active = func(context.Context, string) (voicelive.Session, error) {
+		return voicelive.Session{}, errors.New("internal database error")
+	}
+	got = calendarCall(t, s, session, "approve2", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
+	if got.Status != "failed" || got.Error != "session_check_failed" || got.Detail == "" || len(f.prepared) != 0 {
+		t.Fatalf("session lookup: %+v", got)
+	}
+}
+
+func TestVoiceLiveCalendarFailureReceipts(t *testing.T) {
+	message := strings.Repeat("example detail ", 30)
+	for _, tc := range []struct {
+		name, code, status, wantStatus, wantError string
+	}{
+		{"unavailable", "provider_unavailable", "", "failed", "provider_unavailable"},
+		{"auth", "provider_auth_failed", "", "failed", "provider_auth_failed"},
+		{"after dispatch", "tool_execution_failed", "", "outcome_unknown", ""},
+		{"confirmed failure", "", "failed", "failed", "calendar_create_failed"},
+		{"unknown", "", "unknown", "outcome_unknown", ""},
+		{"success", "", "succeeded", "succeeded", ""},
+		{"session lookup", "", "", "failed", "session_check_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, session, f := newTestCalendar(t)
+			d := firstCalendarDraft(t, s, session)
+			detail := voicelive.Snippet(message)
+			wantCalls := 1
+			switch {
+			case tc.code != "":
+				f.deny = &agentconnectedapps.Error{Code: tc.code, Message: message}
+				wantCalls = 0
+			case tc.status != "":
+				f.confirmedStatus, f.outcome = tc.status, message
+			default:
+				active := s.calendarConnector.active
+				s.calendarConnector.active = func(ctx context.Context, id string) (voicelive.Session, error) {
+					if len(f.prepared) > 0 {
+						return voicelive.Session{}, errors.New("internal database failure")
+					}
+					return active(ctx, id)
+				}
+				detail = "The live session could not be verified."
+				wantCalls = 0
+			}
+			first := calendarCall(t, s, session, "approve", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
+			retry := calendarCall(t, s, session, "retry", voicelive.ToolConfirmCalendarEvent, approveCalendar(d))
+			if first.Status != tc.wantStatus || first.Error != tc.wantError || first.Detail != detail ||
+				(first.Status != "succeeded" && first.Next == "") || !reflect.DeepEqual(first, retry) || len(f.prepared) != 1 || len(f.events) != wantCalls {
+				t.Fatalf("first=%+v retry=%+v executions=%d calls=%d", first, retry, len(f.prepared), len(f.events))
+			}
+		})
+	}
+}
+
+func TestVoiceLiveCalendarStrictArguments(t *testing.T) {
+	s, session, f := newTestCalendar(t)
+	badEmail := []string{`"a b"@example.com`}
+	if got := calendarCall(t, s, session, "bad", voicelive.ToolDraftCalendarEvent, map[string]any{"title": "Test", "start": "2027-01-02T15:00:00Z", "attendees": badEmail}); got.Error != "invalid_calendar_event" || len(s.calendarDrafts) != 0 {
+		t.Fatalf("bad draft: %+v", got)
+	}
+	d := firstCalendarDraft(t, s, session)
+	for _, tc := range []struct {
+		key   string
+		value any
+		want  string
+	}{
+		{"start_time", "2027-01-02T17:00:00Z", "invalid_arguments"},
+		{"summary", "Changed", "invalid_arguments"},
+		{"account", "", "invalid_arguments"},
+		{"", nil, "empty_calendar_revision"},
+		{"notes", nil, "empty_calendar_revision"},
+		{"attendees", badEmail, "invalid_calendar_event"},
+	} {
+		args := map[string]any{"draft_id": d.ID, "revision": d.Revision}
+		if tc.key != "" {
+			args[tc.key] = tc.value
+		}
+		if tc.key == "summary" {
+			args["location"] = "Partial edit"
+		}
+		if got := calendarCall(t, s, session, "bad", voicelive.ToolReviseCalendarEvent, args); got.Error != tc.want {
+			t.Fatalf("%q: %+v", tc.key, got)
+		}
+	}
+	approval := approveCalendar(d)
+	approval["title"] = "Unreviewed change"
+	if got := calendarCall(t, s, session, "approve", voicelive.ToolConfirmCalendarEvent, approval); got.Error != "explicit_confirmation_required" {
+		t.Fatalf("confirmation with an edit: %+v", got)
+	}
+	for _, tool := range []string{voicelive.ToolDraftCalendarEvent, voicelive.ToolReviseCalendarEvent, voicelive.ToolGetCalendarDraft, voicelive.ToolDiscardCalendarDraft, voicelive.ToolConfirmCalendarEvent} {
+		for _, raw := range []string{`{"invites":[]}`, `{} {}`, `null`, `{} trailing`} {
+			out, err := s.executeVoiceLiveToolInTurn(t.Context(), session, teamhubinternal.VoiceLiveToolCall{VoiceSessionId: session.ID, TurnId: "bad", Name: tool, Arguments: raw})
+			want := "invalid_arguments"
+			if tool == voicelive.ToolConfirmCalendarEvent {
+				want = "explicit_confirmation_required"
+			}
+			if err != nil || out != voicelive.ErrorOutput(want) {
+				t.Fatalf("%s %q: %s err=%v", tool, raw, out, err)
+			}
+		}
+	}
+	if got := calendarCall(t, s, session, "get", voicelive.ToolGetCalendarDraft, struct{}{}); !reflect.DeepEqual(got, d) || len(f.prepared) != 0 {
+		t.Fatalf("draft changed: %+v", got)
+	}
+}
+
+func TestVoiceLiveCalendarExplicitLooseBool(t *testing.T) {
+	for _, value := range []any{true, "true", false, "false", "yes", 1, nil, "omitted"} {
+		t.Run(fmt.Sprintf("%T-%v", value, value), func(t *testing.T) {
+			s, session, f := newTestCalendar(t)
+			d := firstCalendarDraft(t, s, session)
+			args := approveCalendar(d)
+			args["confirmed"] = value
+			if value == "omitted" {
+				delete(args, "confirmed")
+			}
+			got := calendarCall(t, s, session, "approve", voicelive.ToolConfirmCalendarEvent, args)
+			if value == true || value == "true" {
+				if got.Status != "succeeded" || len(f.events) != 1 {
+					t.Fatalf("approval=%+v", got)
+				}
+			} else if got.Error != "explicit_confirmation_required" || len(f.prepared) != 0 {
+				t.Fatalf("unexpected approval=%+v", got)
+			}
+		})
 	}
 }

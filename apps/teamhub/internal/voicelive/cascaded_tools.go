@@ -109,7 +109,7 @@ var cascadedToolDescriptions = map[string]string{
 		"delete needs confirmation: call without confirmed first, ask user, retry confirmed=true next turn. Error: listener_routine (pause/resume only).",
 
 	ToolStartTask: "Start background work that takes time or runs outside this call (reports back in voice). " +
-		"surface: web (browser/sites), desktop (local apps/files), apps (mail/calendar writes, not reads), workspace (research/docs/decks/coding). " +
+		"surface: web (browser/sites), desktop (local apps/files), apps (mail writes or changing existing events), workspace (research/docs/decks/coding). Use draft_calendar_event for new events. " +
 		"goal holds full user-language details (never invent facts or file save paths). " +
 		"irreversible=true for send/post/delete/pay: returns needs_confirmation + confirmation_id; restate, ask, retry with confirmation_id after yes. " +
 		"Errors: no_computer, computer_offline, too_many_tasks.",

@@ -687,6 +687,15 @@ func normalizeArgumentsForDaemonAction(action string, args map[string]any) map[s
 		copyAlias("calendar_id", "calendarId")
 		copyAlias("event_id", "eventId")
 		copyAlias("send_updates", "sendUpdates")
+		// A migrated connection can still have a Composio-shaped, approved
+		// event. Translate only at this boundary and preserve native dates.
+		for _, field := range []string{"start", "end"} {
+			if _, exists := out[field]; !exists {
+				if stamp := extractStringArg(out, field+"_datetime"); stamp != "" {
+					out[field] = map[string]any{"dateTime": stamp}
+				}
+			}
+		}
 	case ActionDriveListFiles:
 		copyAlias("page_size", "pageSize")
 		copyAlias("page_token", "pageToken")
