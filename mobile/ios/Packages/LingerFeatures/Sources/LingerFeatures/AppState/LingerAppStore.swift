@@ -2066,6 +2066,7 @@ public final class LingerAppStore {
     public func setLanguage(_ next: AppLanguagePreference) async {
         languagePreference = next
         core.prefs.language = next.rawValue
+        apnsManager.registerNotificationCategories(language: next)
         _ = await bridge.dispatch(
             type: "prefs.setLanguage",
             payload: .object(["language": .string(next.rawValue)])

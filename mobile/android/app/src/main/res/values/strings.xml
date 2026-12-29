@@ -263,6 +263,15 @@
     <string name="session_expired_banner">This device was revoked or its session expired.</string>
     <string name="session_expired_repair_action">Re-pair Device</string>
     <string name="session_expired_reconnect_action">Reconnect</string>
+    <string name="offline_workspace_banner_title_offline">%1$s · Offline</string>
+    <string name="offline_workspace_banner_title_offline_generic">Computer offline</string>
+    <string name="offline_workspace_banner_title_reconnecting">%1$s · Reconnecting…</string>
+    <string name="offline_workspace_banner_title_reconnecting_generic">Reconnecting…</string>
+    <string name="offline_workspace_banner_body_offline">Offline — unsent drafts stay saved on this device.</string>
+    <string name="offline_workspace_banner_body_reconnecting">Reconnecting to your computer. Unsent drafts stay saved on this device.</string>
+    <string name="offline_workspace_banner_switch_host_action">Switch Host</string>
+    <string name="offline_workspace_banner_a11y_offline">Connection offline. Unsent drafts stay saved on this device.</string>
+    <string name="offline_workspace_banner_a11y_reconnecting">Reconnecting to your computer.</string>
 
     <!-- Local Model Health Checkup: card, statuses & gates -->
     <string name="local_health_card_title">Local Model Checkup</string>
@@ -600,6 +609,7 @@
     <string name="notif_public_voice_title">Voice update</string>
     <string name="notif_public_voice_body">Unlock to view</string>
     <string name="notif_public_progress_body">Task in progress</string>
+    <string name="notif_action_open">Open</string>
     <string name="notif_action_reply">Reply</string>
     <string name="notif_action_reply_hint">Write a reply</string>
     <string name="notif_action_open_to_reply">Open to reply</string>

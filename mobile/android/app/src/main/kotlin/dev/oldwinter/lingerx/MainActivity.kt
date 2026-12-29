@@ -111,6 +111,7 @@ import dev.oldwinter.lingerx.core.NotificationActionBridge
 import dev.oldwinter.lingerx.core.NotificationActionPolicy
 import dev.oldwinter.lingerx.core.PredictiveBackPolicy
 import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
+import dev.oldwinter.lingerx.core.resolveOfflineWorkspaceBannerState
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -134,6 +135,7 @@ import dev.oldwinter.lingerx.core.roomForAccess
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
 import dev.oldwinter.lingerx.ui.screens.BotChatHeader
+import dev.oldwinter.lingerx.ui.screens.DeviceChooser
 import dev.oldwinter.lingerx.ui.screens.LocalClosedTabs
 import dev.oldwinter.lingerx.ui.screens.LocalBotWorkspace
 import dev.oldwinter.lingerx.core.SettingsDetailSection
@@ -766,6 +768,22 @@ class MainActivity : FragmentActivity() {
                         state.core.phase == "expired" &&
                         state.route !is AppRoute.Connect &&
                         state.route !is AppRoute.Voice
+                    val offlineBannerState = resolveOfflineWorkspaceBannerState(
+                        state = state,
+                        sessionExpiredBannerVisible = showSessionExpiredBanner,
+                    )
+                    var lastOfflineBanner by remember(state.identityKey()) { mutableStateOf(offlineBannerState) }
+                    if (offlineBannerState != null) {
+                        lastOfflineBanner = offlineBannerState
+                    }
+                    var showOfflineHostSwitcher by remember(
+                        state.identityKey(),
+                        state.core.biometricLocked,
+                        state.restricted,
+                        state.core.suspended,
+                        state.route is AppRoute.Connect,
+                    ) { mutableStateOf(false) }
+                    val reduceMotion = TownTheme.powerState.reduceMotion
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.fillMaxSize()) {
@@ -823,12 +841,42 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
 
+                            AnimatedVisibility(
+                                visible = offlineBannerState != null,
+                                enter = if (reduceMotion) {
+                                    EnterTransition.None
+                                } else {
+                                    expandVertically(
+                                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                        expandFrom = Alignment.Top,
+                                    ) + fadeIn(tween(160))
+                                },
+                                exit = if (reduceMotion) {
+                                    ExitTransition.None
+                                } else {
+                                    shrinkVertically(
+                                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                        shrinkTowards = Alignment.Top,
+                                    ) + fadeOut(tween(140))
+                                },
+                            ) {
+                                val shownBanner = lastOfflineBanner
+                                if (shownBanner != null) {
+                                    OfflineWorkspaceBanner(
+                                        state = shownBanner,
+                                        applyStatusBarPadding = !showMinimizedVoice && !showSessionExpiredBanner,
+                                        onReconnect = { viewModel.reconnectActiveHost() },
+                                        onSwitchHost = { showOfflineHostSwitcher = true },
+                                    )
+                                }
+                            }
+
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
                                     .then(
-                                        if (showMinimizedVoice || showSessionExpiredBanner) {
+                                        if (showMinimizedVoice || showSessionExpiredBanner || offlineBannerState != null) {
                                             Modifier.consumeWindowInsets(WindowInsets.statusBars)
                                         } else {
                                             Modifier
@@ -889,6 +937,12 @@ class MainActivity : FragmentActivity() {
                             onDismiss = {},
                             onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
                         )
+
+                        if (showOfflineHostSwitcher && !state.core.biometricLocked && !state.restricted) {
+                            DeviceChooser(state = state, vm = viewModel) {
+                                showOfflineHostSwitcher = false
+                            }
+                        }
 
                         val pendingPair = state.pendingPairConfirmation
                         if (pendingPair != null) {

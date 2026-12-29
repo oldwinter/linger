@@ -269,7 +269,7 @@ private fun ColumnScope.BotFeed(
 }
 
 @Composable
-private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
+internal fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
     val selected = state.settingsScope.activeHost
     var target by remember(state.identityKey(), selected?.id, selected?.tenantId, selected?.accountId, state.core.suspended) {
         mutableStateOf<HostProfileDto?>(null)

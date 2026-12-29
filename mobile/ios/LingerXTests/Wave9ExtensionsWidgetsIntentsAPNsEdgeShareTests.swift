@@ -78,6 +78,25 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
         XCTAssertEqual(blockedRes, .crossHostBlocked(targetHostId: "host_other_office", activeHostId: "host_studio"))
     }
 
+    func testAPNsNotificationCategoriesUseLocalizedOpenActionTitle() {
+        XCTAssertEqual(APNsNotificationManager.localizedOpenActionTitle(language: .en), "Open")
+        XCTAssertEqual(APNsNotificationManager.localizedOpenActionTitle(language: .zhHans), "\u{6253}\u{5F00}")
+
+        let enCategories = APNsNotificationManager.buildNotificationCategories(language: .en)
+        let zhCategories = APNsNotificationManager.buildNotificationCategories(language: .zhHans)
+        XCTAssertEqual(enCategories.count, 4)
+        XCTAssertEqual(zhCategories.count, 4)
+
+        for category in enCategories {
+            let openAction = category.actions.first { $0.identifier == APNsNotificationManager.openActionIdentifier }
+            XCTAssertEqual(openAction?.title, "Open")
+        }
+        for category in zhCategories {
+            let openAction = category.actions.first { $0.identifier == APNsNotificationManager.openActionIdentifier }
+            XCTAssertEqual(openAction?.title, "\u{6253}\u{5F00}")
+        }
+    }
+
     func testHostBridgeRouterWiredPushHandlersReplaceWave1Stubs() {
         let router = HostBridgeRouter(secretStore: InMemorySecretStore())
         let token = "apns:" + String(repeating: "fe", count: 32)

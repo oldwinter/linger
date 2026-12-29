@@ -2,22 +2,34 @@ package dev.oldwinter.lingerx
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerMode
+import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerState
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -156,4 +168,168 @@ internal fun SessionExpiredRecoveryBanner(
         }
     }
     TownHairline(color = colors.danger.copy(alpha = 0.25f))
+}
+
+@Composable
+internal fun OfflineWorkspaceBanner(
+    state: OfflineWorkspaceBannerState,
+    applyStatusBarPadding: Boolean,
+    onReconnect: () -> Unit,
+    onSwitchHost: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val isReconnecting = state.mode == OfflineWorkspaceBannerMode.RECONNECTING
+    val accent = if (isReconnecting) colors.warnText else colors.danger
+    val bg = if (isReconnecting) colors.warnSoft else colors.dangerSoft
+
+    val titleText = when {
+        isReconnecting && state.hostName.isNotEmpty() ->
+            stringResource(R.string.offline_workspace_banner_title_reconnecting, state.hostName)
+        isReconnecting ->
+            stringResource(R.string.offline_workspace_banner_title_reconnecting_generic)
+        state.hostName.isNotEmpty() ->
+            stringResource(R.string.offline_workspace_banner_title_offline, state.hostName)
+        else ->
+            stringResource(R.string.offline_workspace_banner_title_offline_generic)
+    }
+    val bodyText = stringResource(
+        if (isReconnecting) {
+            R.string.offline_workspace_banner_body_reconnecting
+        } else {
+            R.string.offline_workspace_banner_body_offline
+        },
+    )
+    val statusA11y = stringResource(
+        if (isReconnecting) {
+            R.string.offline_workspace_banner_a11y_reconnecting
+        } else {
+            R.string.offline_workspace_banner_a11y_offline
+        },
+    )
+    val fontScale = LocalDensity.current.fontScale
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(bg)
+                .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics(mergeDescendants = true) {
+                        liveRegion = LiveRegionMode.Polite
+                        contentDescription = buildString {
+                            append(titleText)
+                            append(". ")
+                            append(statusA11y)
+                            state.errorHint?.let {
+                                append(" ")
+                                append(it)
+                            }
+                        }
+                    },
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (isReconnecting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(14.dp),
+                        strokeWidth = 1.8.dp,
+                        color = accent,
+                    )
+                } else {
+                    TownIcon(
+                        resId = R.drawable.ic_town_wifi,
+                        contentDescription = null,
+                        size = 15.dp,
+                        tint = accent,
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = titleText,
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                        color = accent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = bodyText,
+                        style = TownTheme.typography.badge,
+                        color = colors.inkSecondary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    state.errorHint?.let { hint ->
+                        Text(
+                            text = hint,
+                            style = TownTheme.typography.badge,
+                            color = colors.inkMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackActions = maxWidth < 300.dp || fontScale >= 1.25f
+                if (stackActions) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TownCompactButton(
+                            label = stringResource(R.string.more_reconnect_action),
+                            primary = true,
+                            loading = state.reconnectLoading,
+                            enabled = state.reconnectEnabled,
+                            fillWidth = true,
+                            onClick = onReconnect,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        TownCompactButton(
+                            label = stringResource(R.string.offline_workspace_banner_switch_host_action),
+                            fillWidth = true,
+                            onClick = onSwitchHost,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownCompactButton(
+                            label = stringResource(R.string.more_reconnect_action),
+                            primary = true,
+                            loading = state.reconnectLoading,
+                            enabled = state.reconnectEnabled,
+                            fillWidth = true,
+                            onClick = onReconnect,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TownCompactButton(
+                            label = stringResource(R.string.offline_workspace_banner_switch_host_action),
+                            fillWidth = true,
+                            onClick = onSwitchHost,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+        TownHairline(color = accent.copy(alpha = 0.25f))
+    }
 }
