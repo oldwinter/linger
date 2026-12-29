@@ -166,7 +166,10 @@ func (s *ViewStore) PlaygroundFilePath(ctx context.Context, tenantID, agentID st
 }
 
 func openPlaygroundPath(directory, relative string) (*os.File, error) {
-	relative = filepath.FromSlash(strings.Trim(relative, "/"))
+	if strings.Contains(relative, "\\") {
+		return nil, ErrPlaygroundPath
+	}
+	relative = strings.Trim(relative, "/")
 	if relative == "" || relative == "." {
 		return os.Open(directory)
 	}

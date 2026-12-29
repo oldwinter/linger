@@ -162,3 +162,91 @@ func TestLivePlaygroundReadsCrossSpecialistDelegatedTaskForCoordinatorOnly(t *te
 		}
 	}
 }
+
+func TestLivePlaygroundNestedPathsAndFailClosedTraversal(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-nested", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+
+	if err := os.MkdirAll(filepath.Join(roomDir, "drafts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(roomDir, "a", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(roomDir, "drafts", "note.md")
+	deepPath := filepath.Join(roomDir, "a", "b", "c.txt")
+	if err := os.WriteFile(notePath, []byte("# Initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deepPath, []byte("deep payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	folder := PlaygroundFolder{RoomID: "room-1"}
+
+	// Nested reads and PlaygroundFilePath resolution.
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "drafts/note.md"); string(got) != "# Initial" {
+		t.Fatalf("read drafts/note.md = %q, want %q", got, "# Initial")
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "a/b/c.txt"); string(got) != "deep payload" {
+		t.Fatalf("read a/b/c.txt = %q, want %q", got, "deep payload")
+	}
+	resolvedNote, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, "drafts/note.md")
+	if err != nil {
+		t.Fatalf("PlaygroundFilePath(drafts/note.md): %v", err)
+	}
+	if resolvedNote != notePath {
+		t.Fatalf("PlaygroundFilePath(drafts/note.md) = %q, want %q", resolvedNote, notePath)
+	}
+
+	// Updating a nested file through its resolved path is reflected on subsequent reads.
+	if err := os.WriteFile(resolvedNote, []byte("# Updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "drafts/note.md"); string(got) != "# Updated" {
+		t.Fatalf("read updated drafts/note.md = %q, want %q", got, "# Updated")
+	}
+
+	// Nested directory listings (with and without trailing slash).
+	for _, dirRel := range []string{"drafts", "drafts/", "a", "a/b"} {
+		listed, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, dirRel)
+		if err != nil {
+			t.Fatalf("ListPlayground(%q): %v", dirRel, err)
+		}
+		files := listed["files"].([]map[string]any)
+		if len(files) != 1 {
+			t.Fatalf("ListPlayground(%q) = %v, want 1 entry", dirRel, listed)
+		}
+	}
+	deepList, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, "a/b")
+	if err != nil {
+		t.Fatalf("ListPlayground(a/b): %v", err)
+	}
+	deepFiles := deepList["files"].([]map[string]any)
+	if len(deepFiles) != 1 || deepFiles[0]["name"] != "c.txt" || deepFiles[0]["directory"] != false {
+		t.Fatalf("ListPlayground(a/b) = %v", deepList)
+	}
+
+	// Fail-closed rejection of backslash inputs and parent-directory traversal on all OSes.
+	for _, bad := range []string{
+		`drafts\note.md`,
+		`a\b\c.txt`,
+		`..\secret`,
+		`drafts\..\secret`,
+		`\`,
+		`..`,
+		`../secret`,
+		`drafts/../../secret`,
+	} {
+		if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, bad, 0, 16); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ReadPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ListPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("PlaygroundFilePath(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+	}
+}

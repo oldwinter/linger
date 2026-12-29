@@ -389,7 +389,7 @@ func TestArbiterP1_7_ONNXAdapterResidentProviderAtomicPreExecAndInFlightWait(t *
 		StateDirectory:      stateDir,
 		BaseDirectory:       baseDir,
 		ToolsDirectory:      toolsDir,
-		PythonPath:          "python3",
+		PythonPath:          resolveArbiterTestPython3(t),
 		ModuleDirectory:     modDir,
 		Arbiter:             arb,
 		GracefulStopTimeout: 2 * time.Second,
@@ -1287,7 +1287,7 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		Arbiter:         arb1,
 		IdleTTL:         time.Minute,
@@ -1865,7 +1865,7 @@ func TestR3_P1_2_ONNXHardwareReloadWhileBusyRespectsOneCopyBudget(t *testing.T) 
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		Arbiter:         arb,
 		IdleTTL:         30 * time.Second,
@@ -2377,7 +2377,7 @@ func TestR3_P2_1_ONNXAttachArbiterRebindRacesCloseRetainsRegistrationUntilReap(t
 			StateDirectory:      stateDir,
 			BaseDirectory:       baseDir,
 			ToolsDirectory:      toolsDir,
-			PythonPath:          "python3",
+			PythonPath:          resolveArbiterTestPython3(t),
 			ModuleDirectory:     modDir,
 			Arbiter:             oldArb,
 			IdleTTL:             time.Minute,
@@ -2540,7 +2540,7 @@ func TestR3_P2_2_FailedBeforeReadyONNXWorkersDoNotLeakResidentBytes(t *testing.T
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		Arbiter:         arb,
 		StartupTimeout:  5 * time.Second,
@@ -2718,7 +2718,7 @@ func TestR3_P2_11_ONNXRetrievalProxy503IncludesRetryAfterAndRetryable(t *testing
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		Arbiter:         arb,
 	})
@@ -2883,7 +2883,7 @@ func TestR4_P1_2_ONNXAdapterReAdmitsOnAttachArbiterRebind(t *testing.T) {
 			StateDirectory:  stateDir,
 			BaseDirectory:   baseDir,
 			ToolsDirectory:  toolsDir,
-			PythonPath:      "python3",
+			PythonPath:      resolveArbiterTestPython3(t),
 			ModuleDirectory: modDir,
 			Arbiter:         arb1,
 			IdleTTL:         30 * time.Second,
@@ -2962,7 +2962,7 @@ func TestR4_P1_2_ONNXAdapterReAdmitsOnAttachArbiterRebind(t *testing.T) {
 			StateDirectory:  stateDir,
 			BaseDirectory:   baseDir,
 			ToolsDirectory:  toolsDir,
-			PythonPath:      "python3",
+			PythonPath:      resolveArbiterTestPython3(t),
 			ModuleDirectory: modDir,
 			Arbiter:         nil,
 			IdleTTL:         30 * time.Second,
@@ -4345,15 +4345,6 @@ func TestR5_P2_1_CanceledStartupRetainedThroughDoneBeforeCloseUnregisters(t *tes
 			}
 		}
 
-		venvBin := filepath.Join(toolsDir, "multimodal", EngineSherpaONNX, "venv", "bin")
-		if err := os.MkdirAll(venvBin, 0o700); err != nil {
-			t.Fatalf("mkdir venvBin: %v", err)
-		}
-		cliPath := filepath.Join(venvBin, "sherpa-onnx-cli")
-		if err := os.WriteFile(cliPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-			t.Fatalf("write sherpa-onnx-cli: %v", err)
-		}
-
 		startedFile := filepath.Join(rootDir, "started")
 		holdFile := filepath.Join(rootDir, "hold")
 		if err := os.WriteFile(holdFile, []byte("hold"), 0o600); err != nil {
@@ -4361,42 +4352,7 @@ func TestR5_P2_1_CanceledStartupRetainedThroughDoneBeforeCloseUnregisters(t *tes
 		}
 		t.Cleanup(func() { _ = os.Remove(holdFile) })
 
-		// Fake python worker double-forks a detached stdout holder with scrubbed
-		// env so stdout (fd 1) stays open past spawnWorker's 2s cancel wait
-		// window until holdFile is removed.
-		fakePython := fmt.Sprintf(`#!/usr/bin/env python3
-import os, subprocess, sys, time
-hold = %q
-started = %q
-pid = os.fork()
-if pid == 0:
-    os.setsid()
-    holder = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import os, sys, time\nend = time.time() + 30\n"
-            "while os.path.exists(sys.argv[1]) and time.time() < end:\n    time.sleep(0.05)\n",
-            hold,
-        ],
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-        start_new_session=True,
-        stdin=subprocess.DEVNULL,
-        stdout=1,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-    )
-    with open(started, "w", encoding="utf-8") as fh:
-        fh.write(str(holder.pid))
-    os._exit(0)
-os.waitpid(pid, 0)
-while os.path.exists(hold):
-    time.sleep(0.05)
-`, holdFile, startedFile)
-		pyPath := filepath.Join(venvBin, "python")
-		if err := os.WriteFile(pyPath, []byte(fakePython), 0o700); err != nil {
-			t.Fatalf("write fake python: %v", err)
-		}
+		setupFakeSherpaStdoutHolderVenv(t, toolsDir, holdFile, startedFile)
 
 		mgr, err := NewManager(ManagerConfig{
 			StateDirectory:  stateDir,
@@ -5756,7 +5712,7 @@ func TestR6_P1_3_ONNXEmbeddingsHTTP400RetainsLoadedEmbeddingCharge(t *testing.T)
 			StateDirectory:  stateDir,
 			BaseDirectory:   baseDir,
 			ToolsDirectory:  toolsDir,
-			PythonPath:      "python3",
+			PythonPath:      resolveArbiterTestPython3(t),
 			ModuleDirectory: modDir,
 			Arbiter:         arb,
 			IdleTTL:         5 * time.Minute,
@@ -5833,7 +5789,7 @@ func TestR6_P1_3_ONNXEmbeddingsHTTP400RetainsLoadedEmbeddingCharge(t *testing.T)
 			StateDirectory:  stateDir,
 			BaseDirectory:   baseDir,
 			ToolsDirectory:  toolsDir,
-			PythonPath:      "python3",
+			PythonPath:      resolveArbiterTestPython3(t),
 			ModuleDirectory: modDir,
 			Arbiter:         arb,
 			IdleTTL:         5 * time.Minute,
@@ -6866,7 +6822,7 @@ func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing
 			StateDirectory:  stateDir,
 			BaseDirectory:   baseDir,
 			ToolsDirectory:  toolsDir,
-			PythonPath:      "python3",
+			PythonPath:      resolveArbiterTestPython3(t),
 			ModuleDirectory: modDir,
 			Arbiter:         arb,
 			IdleTTL:         5 * time.Minute,
@@ -6971,7 +6927,7 @@ func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing
 			StateDirectory:  stateDir,
 			BaseDirectory:   baseDir,
 			ToolsDirectory:  toolsDir,
-			PythonPath:      "python3",
+			PythonPath:      resolveArbiterTestPython3(t),
 			ModuleDirectory: modDir,
 			Arbiter:         arb,
 			IdleTTL:         5 * time.Minute,
@@ -7249,7 +7205,7 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 					StateDirectory:  stateDir,
 					BaseDirectory:   baseDir,
 					ToolsDirectory:  toolsDir,
-					PythonPath:      "python3",
+					PythonPath:      resolveArbiterTestPython3(t),
 					ModuleDirectory: modDir,
 					Arbiter:         arb,
 					IdleTTL:         5 * time.Minute,
@@ -7372,7 +7328,7 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 					StateDirectory:  stateDir,
 					BaseDirectory:   baseDir,
 					ToolsDirectory:  toolsDir,
-					PythonPath:      "python3",
+					PythonPath:      resolveArbiterTestPython3(t),
 					ModuleDirectory: modDir,
 					Arbiter:         arb,
 					IdleTTL:         5 * time.Minute,
@@ -8158,7 +8114,7 @@ func TestR8_P1_3_ONNXStaleIdleRetryDuringPendingPOSTCannotDropChargeAfterCancel(
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		Arbiter:         arb,
 		IdleTTL:         5 * time.Minute,
@@ -9556,7 +9512,7 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			StateDirectory:      stateDir,
 			BaseDirectory:       baseDir,
 			ToolsDirectory:      toolsDir,
-			PythonPath:          "python3",
+			PythonPath:          resolveArbiterTestPython3(t),
 			ModuleDirectory:     modDir,
 			Arbiter:             arb,
 			IdleTTL:             5 * time.Minute,
@@ -9732,7 +9688,7 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			StateDirectory:      stateDir,
 			BaseDirectory:       baseDir,
 			ToolsDirectory:      toolsDir,
-			PythonPath:          "python3",
+			PythonPath:          resolveArbiterTestPython3(t),
 			ModuleDirectory:     modDir,
 			Arbiter:             arb,
 			IdleTTL:             5 * time.Minute,
@@ -10124,7 +10080,7 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 				StateDirectory:      stateDir,
 				BaseDirectory:       baseDir,
 				ToolsDirectory:      toolsDir,
-				PythonPath:          "python3",
+				PythonPath:          resolveArbiterTestPython3(t),
 				ModuleDirectory:     modDir,
 				Arbiter:             arb,
 				IdleTTL:             time.Minute,
@@ -10207,7 +10163,7 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 			StateDirectory:      stateDir,
 			BaseDirectory:       baseDir,
 			ToolsDirectory:      toolsDir,
-			PythonPath:          "python3",
+			PythonPath:          resolveArbiterTestPython3(t),
 			ModuleDirectory:     modDir,
 			Arbiter:             arb,
 			IdleTTL:             time.Minute,
@@ -10314,7 +10270,7 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 				StateDirectory:      stateDir,
 				BaseDirectory:       baseDir,
 				ToolsDirectory:      toolsDir,
-				PythonPath:          "python3",
+				PythonPath:          resolveArbiterTestPython3(t),
 				ModuleDirectory:     modDir,
 				Arbiter:             arb,
 				IdleTTL:             time.Minute,
