@@ -596,6 +596,9 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 					delete(deferredUnsupported, nativePath)
 				}
 				if hasNative {
+					if command.RuntimeType == "codex" {
+						item.Description = strings.Join(strings.Fields(item.Description), " ")
+					}
 					item.NativeSource = native.Source
 					enabled := native.Enabled
 					item.NativeEnabled = &enabled

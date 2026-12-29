@@ -457,3 +457,82 @@ func TestCatalogZeroLeakOnHardlinkAndUnsafeSkillManifest(t *testing.T) {
 		assertZeroLeakScan(t, catalog, "codex", "world-writable-skill")
 	})
 }
+
+func TestCatalogReadyCodexDescriptionNormalizesWhitespace(t *testing.T) {
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	home := t.TempDir()
+
+	codexRoot := filepath.Join(home, ".agents", "skills")
+	writeSkillFile(t, filepath.Join(codexRoot, "multiline-desc", "SKILL.md"),
+		"---\nname: multiline-desc\ndescription: |\n  First   line\twith   tabs\n  Second\n\n  line\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(codexRoot, "quoted-desc", "SKILL.md"),
+		"---\nname: quoted-desc\ndescription: \"  Alpha   \\t  beta\\n  gamma  \"\n---\n", 0o600)
+
+	// Verify rejected hard-linked Codex skill with multi-whitespace secret
+	// description keeps the static placeholder and leaks zero secret bytes.
+	const multiSecret = "SECRET   MULTI\nLINE   CANARY_3121"
+	outside := filepath.Join(t.TempDir(), "outside-multi-secret.md")
+	writeSkillFile(t, outside,
+		"---\nname: evil-multi\ndescription: |\n  SECRET   MULTI\n  LINE   CANARY_3121\n---\n", 0o600)
+	evilDir := filepath.Join(codexRoot, "evil-multi")
+	if err := os.MkdirAll(evilDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkedEvil := os.Link(outside, filepath.Join(evilDir, "SKILL.md")) == nil
+
+	// Claude ready skill keeps strings.TrimSpace behavior (does not collapse
+	// interior whitespace/newlines), matching BASE workspace.DiscoverClaudeSkills.
+	claudeRoot := filepath.Join(home, ".claude", "skills")
+	writeSkillFile(t, filepath.Join(claudeRoot, "claude-multi", "SKILL.md"),
+		"---\nname: claude-multi\ndescription: |\n  First   line\n  Second line\n---\n", 0o600)
+
+	catalog := openTestCatalog(t, home, now)
+
+	codexScan := testCommand(now)
+	codexScan.RuntimeType = "codex"
+	codexEncoded, err := json.Marshal(codexScan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexRaw, err := catalog.Handle(context.Background(), codexEncoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(codexRaw), "CANARY_3121") || strings.Contains(string(codexRaw), multiSecret) {
+		t.Fatalf("codex scan leaked multi-whitespace secret description: %s", string(codexRaw))
+	}
+	var codexOut scannedOutcome
+	if err := json.Unmarshal(codexRaw, &codexOut); err != nil {
+		t.Fatal(err)
+	}
+	if codexOut.Outcome != wire.OutcomeSucceeded {
+		t.Fatalf("codex scan outcome = %+v, want succeeded", codexOut)
+	}
+	byName := make(map[string]Candidate, len(codexOut.Items))
+	for _, item := range codexOut.Items {
+		byName[item.Name] = item
+	}
+	if got := byName["multiline-desc"]; got.Importability != "ready" || got.Description != "First line with tabs Second line" {
+		t.Fatalf("multiline-desc = %+v, want ready with normalized description %q", got, "First line with tabs Second line")
+	}
+	if got := byName["quoted-desc"]; got.Importability != "ready" || got.Description != "Alpha beta gamma" {
+		t.Fatalf("quoted-desc = %+v, want ready with normalized description %q", got, "Alpha beta gamma")
+	}
+	if linkedEvil {
+		got := byName["evil-multi"]
+		if got.Importability != "unsupported" || got.ErrorCode != "LOCAL_SKILL_PERMISSIONS_UNSAFE" ||
+			got.Description != unsafeCandidateDescription || got.ManifestExcerpt != "" {
+			t.Fatalf("evil-multi = %+v, want unsupported/LOCAL_SKILL_PERMISSIONS_UNSAFE with static placeholder", got)
+		}
+	}
+
+	claudeScan := testCommand(now)
+	claudeScan.RuntimeType = "claude"
+	claudeOut := handleOutcome[scannedOutcome](t, catalog, claudeScan)
+	if claudeOut.Outcome != wire.OutcomeSucceeded || len(claudeOut.Items) != 1 {
+		t.Fatalf("claude scan = %+v, want succeeded with 1 item", claudeOut)
+	}
+	if got := claudeOut.Items[0]; got.Importability != "ready" || got.Description != "First   line\nSecond line" {
+		t.Fatalf("claude-multi = %+v, want ready with preserved multi-whitespace description", got)
+	}
+}

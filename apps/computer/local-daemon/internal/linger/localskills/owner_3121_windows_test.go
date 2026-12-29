@@ -86,8 +86,20 @@ func buildCross248PaddingSegments(baseLen, leafSegLen int) ([]string, bool) {
 	return segs, true
 }
 
-func TestWindowsIssue3121TrailingSpaceJunctionUnderAndCross248(t *testing.T) {
-	base := t.TempDir()
+func canonicalWindowsTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := resolveCanonicalPath(dir); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(dir)
+}
+
+func TestWindowsSkillScanTrailingSpaceJunction(t *testing.T) {
+	base := canonicalWindowsTempDir(t)
 	outside := filepath.Join(base, "outside-secret")
 	outsideLeaf := filepath.Join(outside, "escaped-skill")
 	writePrivateWindowsFile(t, filepath.Join(outsideLeaf, "SKILL.md"),
@@ -259,6 +271,9 @@ func TestWindowsIssue3121TrailingSpaceJunctionUnderAndCross248(t *testing.T) {
 			_ = windows.CloseHandle(pinnedHandle)
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			_ = windows.RemoveDirectory(u16RealMoved)
+		})
 		if err := windows.MoveFileEx(u16RealSpace, u16RealMoved, 0); err == nil {
 			_ = windows.CloseHandle(pinnedHandle)
 			t.Fatal("MoveFileEx on pinned literal `sub ` unexpectedly succeeded")
@@ -353,12 +368,12 @@ func TestWindowsIssue3121TrailingSpaceJunctionUnderAndCross248(t *testing.T) {
 	t.Run("catalog_scan_sibling_sub_and_literal_trailing_space_junction_zero_leak", func(t *testing.T) {
 		const outsideScanSecret = "WIN_3121_SCAN_JUNCTION_SECRET"
 		now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
-		home := t.TempDir()
+		home := canonicalWindowsTempDir(t)
 		root := filepath.Join(home, ".agents", "skills")
 		writePrivateWindowsFile(t, filepath.Join(root, "sub", "SKILL.md"),
 			"---\nname: sub\ndescription: Harmless sibling sub skill\n---\n")
 
-		escapedOutside := filepath.Join(t.TempDir(), "escaped-target")
+		escapedOutside := filepath.Join(canonicalWindowsTempDir(t), "escaped-target")
 		writePrivateWindowsFile(t, filepath.Join(escapedOutside, "SKILL.md"),
 			"---\nname: escaped-target\ndescription: "+outsideScanSecret+"\n---\n")
 
@@ -404,7 +419,7 @@ func TestWindowsIssue3121TrailingSpaceJunctionUnderAndCross248(t *testing.T) {
 	})
 }
 
-func TestWindowsIssue3121HardlinkAndWritableACLSkillManifestZeroLeak(t *testing.T) {
+func TestWindowsSkillScanHardlinkManifestZeroLeak(t *testing.T) {
 	const (
 		secretDesc          = "WIN_3121_HARDLINK_SECRET_DESCRIPTION"
 		secretFrontmatterID = "win-3121-secret-name"
@@ -421,8 +436,8 @@ func TestWindowsIssue3121HardlinkAndWritableACLSkillManifestZeroLeak(t *testing.
 			{"claude", filepath.Join(".claude", "skills")},
 		} {
 			t.Run(tc.runtime, func(t *testing.T) {
-				home := t.TempDir()
-				outside := filepath.Join(t.TempDir(), "outside-secret.md")
+				home := canonicalWindowsTempDir(t)
+				outside := filepath.Join(canonicalWindowsTempDir(t), "outside-secret.md")
 				writePrivateWindowsFile(t, outside, secretContent)
 
 				root := filepath.Join(home, tc.relRoot)
@@ -466,7 +481,7 @@ func TestWindowsIssue3121HardlinkAndWritableACLSkillManifestZeroLeak(t *testing.
 	})
 
 	t.Run("everyone_writable_acl_skill_md_zero_leak", func(t *testing.T) {
-		home := t.TempDir()
+		home := canonicalWindowsTempDir(t)
 		root := filepath.Join(home, ".agents", "skills")
 		evilDir := filepath.Join(root, "win-acl-skill")
 		manifest := filepath.Join(evilDir, "SKILL.md")
