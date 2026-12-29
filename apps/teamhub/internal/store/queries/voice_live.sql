@@ -242,7 +242,7 @@ FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
 WHERE registration.actor_id=sqlc.arg(agent_actor_id)::text
  AND registration.tenant_id=sqlc.arg(tenant_id)::text
- AND registration.created_by_actor_id=sqlc.arg(human_actor_id)::text
+ AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=sqlc.arg(human_actor_id)::text
  AND registration.status='active' AND computer.status='online';
 
 -- name: CountVoiceLiveTurnToolCalls :one

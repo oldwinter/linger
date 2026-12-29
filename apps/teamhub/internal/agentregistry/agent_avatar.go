@@ -86,8 +86,8 @@ func (s *Service) UpdateTenantAgentAvatarTx(
 	if row.Status == "revoked" {
 		return httpapi.TenantAgent{}, pgx.ErrNoRows
 	}
-	// Only the Sponsor edits an Agent avatar.
-	if row.CreatedByActorID != caller.ID {
+	// Only the effective owner edits an Agent avatar.
+	if EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != caller.ID {
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	}
 	if strings.HasPrefix(request.AvatarKey, "image:") {

@@ -267,7 +267,7 @@ func (s *Service) DeleteSkillManifest(
 	}
 	if !allowTenantAdmin {
 		for _, agentID := range boundAgents {
-			registration, regErr := q.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+			registration, regErr := q.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
 				ActorID:  agentID,
 				TenantID: tenantID,
 			})
@@ -277,7 +277,12 @@ func (s *Service) DeleteSkillManifest(
 			if regErr != nil {
 				return regErr
 			}
-			if !canUnbindAgentOnSkillDelete(registration.Status, registration.CreatedByActorID, callerActorID, allowTenantAdmin) {
+			effectiveOwnerID := EffectiveRegistrationOwner(
+				registration.UserArtifactOwnerActorID,
+				registration.RepresentedHumanActorID,
+				registration.CreatedByActorID,
+			)
+			if !canUnbindAgentOnSkillDelete(registration.Status, effectiveOwnerID, callerActorID, allowTenantAdmin) {
 				return ErrSkillDeleteForbidden
 			}
 		}

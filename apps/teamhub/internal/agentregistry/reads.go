@@ -530,8 +530,8 @@ func (s *Service) AgentAvatarImage(ctx context.Context, accountID, tenantID, act
 // resources.
 var ErrAgentResourceForbidden = errors.New("Agent resource identity is invalid")
 
-func authorizeAgentResourceRead(ctx context.Context, q *store.Queries, agentID string) (store.GetActiveAgentRegistrationByExternalIDRow, error) {
-	registration, err := q.GetActiveAgentRegistrationByExternalID(ctx, textValue(agentID))
+func authorizeAgentResourceRead(ctx context.Context, q *store.Queries, agentID string) (store.GetAgentRegistrationForIdentityByExternalIDRow, error) {
+	registration, err := q.GetAgentRegistrationForIdentityByExternalID(ctx, textValue(agentID))
 	if err != nil {
 		return registration, err
 	}
@@ -539,7 +539,12 @@ func authorizeAgentResourceRead(ctx context.Context, q *store.Queries, agentID s
 	if err != nil {
 		return registration, err
 	}
-	sponsor, err := q.GetActor(ctx, store.GetActorParams{ID: registration.CreatedByActorID, TenantID: registration.TenantID})
+	effectiveOwnerID := EffectiveRegistrationOwner(
+		registration.UserArtifactOwnerActorID,
+		registration.RepresentedHumanActorID,
+		registration.CreatedByActorID,
+	)
+	sponsor, err := q.GetActor(ctx, store.GetActorParams{ID: effectiveOwnerID, TenantID: registration.TenantID})
 	if err != nil {
 		return registration, err
 	}
@@ -632,7 +637,12 @@ func (s *Service) AgentSkillManifestPackage(ctx context.Context, agentID, manife
 	if err != nil {
 		return SkillPackageDownload{}, err
 	}
-	visible := manifest.OwnerKind == "platform" && !manifest.TenantID.Valid || manifest.OwnerKind == "tenant" && manifest.TenantID.String == registration.TenantID && (manifest.AccessScope == "tenant" || manifest.OwnerActorID.String == registration.CreatedByActorID)
+	effectiveOwnerID := EffectiveRegistrationOwner(
+		registration.UserArtifactOwnerActorID,
+		registration.RepresentedHumanActorID,
+		registration.CreatedByActorID,
+	)
+	visible := manifest.OwnerKind == "platform" && !manifest.TenantID.Valid || manifest.OwnerKind == "tenant" && manifest.TenantID.String == registration.TenantID && (manifest.AccessScope == "tenant" || manifest.OwnerActorID.String == effectiveOwnerID)
 	if !visible || manifest.PackageState != "sealed" || manifest.State == "revoked" {
 		return SkillPackageDownload{}, ErrSkillPackageForbidden
 	}

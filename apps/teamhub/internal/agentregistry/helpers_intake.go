@@ -769,7 +769,7 @@ func validateLockedActiveGeneralHelper(
 	if lockedRow.Status == "revoked" {
 		return ErrHelperNotFound
 	}
-	if lockedRow.CreatedByActorID != callerActorID {
+	if EffectiveRegistrationOwner(lockedRow.UserArtifactOwnerActorID, lockedRow.RepresentedHumanActorID, lockedRow.CreatedByActorID) != callerActorID {
 		return collaboration.ErrAgentSponsorRequired
 	}
 	if lockedRow.Status != "active" || lockedRow.AgentType != "general" {

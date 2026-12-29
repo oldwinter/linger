@@ -293,7 +293,7 @@ FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
 WHERE registration.actor_id=$1::text
  AND registration.tenant_id=$2::text
- AND registration.created_by_actor_id=$3::text
+ AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=$3::text
  AND registration.status='active' AND computer.status='online'
 `
 

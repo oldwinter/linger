@@ -93,7 +93,7 @@ func (s *Service) PreviewTenantAgentArchive(
 	if err != nil {
 		return httpapi.AgentArchivePreview{}, err
 	}
-	if reg.CreatedByActorID != caller.ID {
+	if EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != caller.ID {
 		return httpapi.AgentArchivePreview{}, collaboration.ErrAgentSponsorRequired
 	}
 	if reg.AgentType == "anotherme" || reg.Status == "revoked" {
@@ -292,7 +292,7 @@ func (s *Service) archiveTenantAgentAttempt(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
-	if reg.CreatedByActorID != caller.ID {
+	if EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != caller.ID {
 		return idempotency.Result{}, collaboration.ErrAgentSponsorRequired
 	}
 	if reg.AgentType == "anotherme" || reg.Status == "revoked" {
@@ -483,7 +483,7 @@ func (s *Service) RestoreTenantAgent(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
-	if reg.CreatedByActorID != caller.ID {
+	if EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != caller.ID {
 		return idempotency.Result{}, collaboration.ErrAgentSponsorRequired
 	}
 	if reg.Status != "archived" {

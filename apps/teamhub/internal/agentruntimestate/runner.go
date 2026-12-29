@@ -110,9 +110,16 @@ func (s *Service) ConnectLocalComputer(ctx context.Context, input ConnectLocalCo
 		}
 		placements := make([]RunnerPlacement, len(rows))
 		for index, placement := range rows {
+			ownerActorID := placement.CreatedByActorID
+			if placement.RepresentedHumanActorID.Valid && placement.RepresentedHumanActorID.String != "" {
+				ownerActorID = placement.RepresentedHumanActorID.String
+			}
+			if placement.UserArtifactOwnerActorID.Valid && placement.UserArtifactOwnerActorID.String != "" {
+				ownerActorID = placement.UserArtifactOwnerActorID.String
+			}
 			placements[index] = RunnerPlacement{
 				AgentID: placement.AgentManagementID, ActorID: placement.ActorID, TenantID: placement.TenantID,
-				OwnerActorID: placement.CreatedByActorID, RuntimeType: placement.LocalRuntimeType,
+				OwnerActorID: ownerActorID, RuntimeType: placement.LocalRuntimeType,
 				Model: placement.RuntimeModel, ReasoningEffort: placement.RuntimeReasoningEffort.String,
 				WorkspaceGrantID: placement.WorkspaceGrantID, AssignmentRevision: placement.AssignmentRevision,
 			}

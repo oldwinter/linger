@@ -18,6 +18,8 @@ SELECT actor_id,
        status,
        agent_type,
        created_by_actor_id,
+       represented_human_actor_id,
+       user_artifact_owner_actor_id,
        computer_id,
        workspace_grant_id,
        local_runtime_type,
@@ -43,6 +45,8 @@ type GetAgentRuntimeInheritanceSourceRow struct {
 	Status                        string      `json:"status"`
 	AgentType                     string      `json:"agent_type"`
 	CreatedByActorID              string      `json:"created_by_actor_id"`
+	RepresentedHumanActorID       pgtype.Text `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID      pgtype.Text `json:"user_artifact_owner_actor_id"`
 	ComputerID                    pgtype.Text `json:"computer_id"`
 	WorkspaceGrantID              pgtype.Text `json:"workspace_grant_id"`
 	LocalRuntimeType              pgtype.Text `json:"local_runtime_type"`
@@ -65,6 +69,8 @@ func (q *Queries) GetAgentRuntimeInheritanceSource(ctx context.Context, arg GetA
 		&i.Status,
 		&i.AgentType,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.ComputerID,
 		&i.WorkspaceGrantID,
 		&i.LocalRuntimeType,
@@ -84,6 +90,8 @@ SELECT actor_id,
        status,
        agent_type,
        created_by_actor_id,
+       represented_human_actor_id,
+       user_artifact_owner_actor_id,
        computer_id,
        workspace_grant_id,
        local_runtime_type,
@@ -95,7 +103,7 @@ SELECT actor_id,
        pending_runtime_reasoning_effort
 FROM agent_registrations
 WHERE tenant_id = $1::text
-  AND created_by_actor_id = $2::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) = $2::text
   AND agent_type = 'anotherme'
   AND status = 'active'
 LIMIT 1
@@ -112,6 +120,8 @@ type GetSponsorAnotherMeRuntimeSourceRow struct {
 	Status                        string      `json:"status"`
 	AgentType                     string      `json:"agent_type"`
 	CreatedByActorID              string      `json:"created_by_actor_id"`
+	RepresentedHumanActorID       pgtype.Text `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID      pgtype.Text `json:"user_artifact_owner_actor_id"`
 	ComputerID                    pgtype.Text `json:"computer_id"`
 	WorkspaceGrantID              pgtype.Text `json:"workspace_grant_id"`
 	LocalRuntimeType              pgtype.Text `json:"local_runtime_type"`
@@ -132,6 +142,8 @@ func (q *Queries) GetSponsorAnotherMeRuntimeSource(ctx context.Context, arg GetS
 		&i.Status,
 		&i.AgentType,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.ComputerID,
 		&i.WorkspaceGrantID,
 		&i.LocalRuntimeType,
