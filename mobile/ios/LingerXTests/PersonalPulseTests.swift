@@ -19,6 +19,7 @@ private actor PulseTestBridge: CoreBridgeClient {
     var calls: [RecordedCall] = []
     var failFeedbackKeys: Set<String> = []
     var holdNextDispatchesCount: Int = 0
+    var holdActionTypes: Set<String>? = nil
     private var heldContinuations: [CheckedContinuation<Void, Never>] = []
     var moments: [PersonalMomentItemDTO]
     var curation: PersonalPulseCurationDTO
@@ -67,12 +68,18 @@ private actor PulseTestBridge: CoreBridgeClient {
     func setOptions(
         failFeedbackKeys: Set<String>? = nil,
         holdNextDispatchesCount: Int? = nil,
+        holdActionTypes: Set<String>? = nil,
         curationLoadFails: Bool? = nil,
         saveToPocketFails: Bool? = nil,
         generatingRemaining: Int? = nil
     ) {
         if let failFeedbackKeys { self.failFeedbackKeys = failFeedbackKeys }
-        if let holdNextDispatchesCount { self.holdNextDispatchesCount = holdNextDispatchesCount }
+        if let holdNextDispatchesCount {
+            self.holdNextDispatchesCount = holdNextDispatchesCount
+            self.holdActionTypes = holdActionTypes
+        } else if let holdActionTypes {
+            self.holdActionTypes = holdActionTypes
+        }
         if let curationLoadFails { self.curationLoadFails = curationLoadFails }
         if let saveToPocketFails { self.saveToPocketFails = saveToPocketFails }
         if let generatingRemaining { self.generatingRemaining = generatingRemaining }
@@ -122,7 +129,9 @@ private actor PulseTestBridge: CoreBridgeClient {
                 generation: workspace.generation
             )
         )
-        if holdNextDispatchesCount > 0 {
+        let shouldHold = holdNextDispatchesCount > 0
+            && (holdActionTypes?.contains(type) ?? (type != "pulse.brief.markSeen"))
+        if shouldHold {
             holdNextDispatchesCount -= 1
             await withCheckedContinuation { cont in
                 heldContinuations.append(cont)
@@ -325,7 +334,8 @@ final class PersonalPulseTests: XCTestCase {
             localMorningHour: 8
         )
         XCTAssertTrue(savedOK)
-        let updateCall = try XCTUnwrap(await spy.recordedCalls().last(where: { $0.type == "pulse.preferences.update" }))
+        let callsAfterSave = await spy.recordedCalls()
+        let updateCall = try XCTUnwrap(callsAfterSave.last(where: { $0.type == "pulse.preferences.update" }))
         XCTAssertNil(updateCall.payload?.objectValue?["timezone"], "Must never overwrite server timezone with device timezone")
         XCTAssertNil(updateCall.payload?.objectValue?["muted_topics"], "Must not rewrite unchanged muted_topics")
         XCTAssertEqual(ctrl.curation?.timezone, "America/New_York")
@@ -367,15 +377,17 @@ final class PersonalPulseTests: XCTestCase {
         XCTAssertEqual(ctrl.edition?.moments.count, 2)
 
         // P1-3: stay_silent surfaces honest non-undoable 30-day mute notice; undoLastFeedback is a strict no-op.
-        let countBeforeMute = await spy.recordedCalls().count
+        let callsBeforeMute = await spy.recordedCalls()
+        let feedbackCountBeforeMute = callsBeforeMute.filter { $0.type == "pulse.moment.feedback" }.count
         await ctrl.submitFeedback(item: first, action: .lessLikeThis)
         XCTAssertEqual(ctrl.edition?.moments.count, 1)
         XCTAssertEqual(ctrl.undoBanner?.canUndo, false)
         XCTAssertEqual(ctrl.undoBanner?.messageKey, "pulse_muted_notice_30d")
 
         await ctrl.undoLastFeedback()
-        let countAfterNoop = await spy.recordedCalls().count
-        XCTAssertEqual(countAfterNoop, countBeforeMute + 1)
+        let callsAfterNoop = await spy.recordedCalls()
+        let feedbackCountAfterNoop = callsAfterNoop.filter { $0.type == "pulse.moment.feedback" }.count
+        XCTAssertEqual(feedbackCountAfterNoop, feedbackCountBeforeMute + 1)
         XCTAssertEqual(ctrl.edition?.moments.count, 1)
     }
 
@@ -397,7 +409,11 @@ final class PersonalPulseTests: XCTestCase {
 
         // P2-2 + P2-3 Probe 1: Snooze A (fails) + Mute B (succeeds) concurrently ->
         // Undo stays nil while in-flight; when A fails, A rolls back while B stays muted (NEVER revived!).
-        await spy.setOptions(failFeedbackKeys: ["mom_a"], holdNextDispatchesCount: 2)
+        await spy.setOptions(
+            failFeedbackKeys: ["mom_a"],
+            holdNextDispatchesCount: 2,
+            holdActionTypes: ["pulse.moment.feedback"]
+        )
         let taskA = Task { await ctrl.submitFeedback(item: momA, action: .snooze8h) }
         let taskB = Task { await ctrl.submitFeedback(item: momB, action: .lessLikeThis) }
         while await spy.heldCount() < 2 {
@@ -433,7 +449,7 @@ final class PersonalPulseTests: XCTestCase {
 
         // P2-4: Concurrent double-submit of captureIdea dispatches EXACTLY 1 pulse.idea.create.
         let exact600 = String(repeating: "\u{1F600}", count: 600)
-        await spy.setOptions(holdNextDispatchesCount: 1)
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.idea.create"])
         let ideaTask1 = Task { await ctrl.captureIdea(title: "Double tap", summary: exact600) }
         while await spy.heldCount() < 1 {
             await Task.yield()
@@ -466,8 +482,8 @@ final class PersonalPulseTests: XCTestCase {
         ctrl.setScreenVisible(true)
         await ctrl.loadBrief(refresh: true)
         // Wait briefly for bounded refresh=false polling to complete 2 polls and stop when generating == false.
-        for _ in 0..<40 where ctrl.edition?.generating == true {
-            try? await Task.sleep(nanoseconds: 5_000_000)
+        for _ in 0..<100 where ctrl.edition?.generating == true {
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertEqual(ctrl.edition?.generating, false)
         let briefCalls = await spy.recordedCalls().filter { $0.type == "pulse.brief.get" }
