@@ -653,4 +653,94 @@ func TestWindowsBlockedAppsR11R2ReviewRegressions(t *testing.T) {
 		assertWindowsCallBlocked(t, op, backupStore, "launch_app", `{"name":"script~1.exe","additional_arguments":["-appvscript","Backup"]}`)
 		assertWindowsCallBlocked(t, op, backupStore, "launch_app", `{"name":"syncap~1.exe","additional_arguments":["n; Start-Process Backup"]}`)
 	})
+
+	t.Run("R3/whole_label_display_aliases_vs_multi_arg_command_lines", func(t *testing.T) {
+		onlyBackupStore := permission.NewCuaBlockedAppsStore("")
+		if _, err := onlyBackupStore.Save([]permission.CuaBlockedAppEntry{
+			{
+				ID:        "win-backup-only",
+				Label:     "Backup",
+				MatchKind: permission.CuaMatchKindProcessName,
+				Pattern:   "Backup.exe",
+				Source:    permission.CuaBlockedSourceCustom,
+			},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		opBackupOnly := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: onlyBackupStore}}
+
+		for _, nonIndirect := range []string{
+			`Code.exe Backup C:\Work\Terminal`,
+			`Code.exe Backup C:\Work\PowerShell`,
+			`Code.exe Backup PowerShell`,
+			`Code.exe Backup Windows Terminal`,
+			`notepad.exe Backup C:\Work\Terminal`,
+		} {
+			if isWindowsIndirectLauncher(nonIndirect) {
+				t.Fatalf("isWindowsIndirectLauncher(%q) = true, want false", nonIndirect)
+			}
+			raw, err := json.Marshal(map[string]any{"name": nonIndirect})
+			if err != nil {
+				t.Fatalf("marshal %q: %v", nonIndirect, err)
+			}
+			if err := opBackupOnly.checkBlockedComputerCall(context.Background(), "launch_app", raw); err != nil {
+				t.Fatalf("allowed command %s falsely blocked under Backup.exe rule: %v", string(raw), err)
+			}
+		}
+
+		for _, realAlias := range []string{
+			"Windows Terminal",
+			"Windows Terminal Preview",
+			"Windows PowerShell",
+			"Windows PowerShell (x86)",
+			"Windows PowerShell ISE",
+			"Command Prompt",
+			"File Explorer",
+			"Windows Explorer",
+			"PowerShell 7",
+		} {
+			if !isWindowsIndirectLauncher(realAlias) {
+				t.Fatalf("isWindowsIndirectLauncher(%q) = false, want true", realAlias)
+			}
+		}
+
+		blockedAliasCases := []struct {
+			name string
+			args string
+		}{
+			{
+				name: "Windows Terminal launching Backup.exe",
+				args: `{"name":"Windows Terminal","additional_arguments":["Backup.exe"]}`,
+			},
+			{
+				name: "Windows Terminal launching bare Backup",
+				args: `{"name":"Windows Terminal","additional_arguments":["Backup"]}`,
+			},
+			{
+				name: "Windows PowerShell launching Backup.exe",
+				args: `{"name":"Windows PowerShell","additional_arguments":["-c","Start-Process Backup.exe"]}`,
+			},
+			{
+				name: "Windows PowerShell launching bare Backup",
+				args: `{"name":"Windows PowerShell","additional_arguments":["-c","Start-Process Backup"]}`,
+			},
+			{
+				name: "Command Prompt launching bare Backup",
+				args: `{"name":"Command Prompt","additional_arguments":["/c","Backup"]}`,
+			},
+			{
+				name: "PowerShell 7 launching bare Backup",
+				args: `{"name":"PowerShell 7","additional_arguments":["-c","Start-Process Backup"]}`,
+			},
+			{
+				name: "File Explorer launching Backup.exe",
+				args: `{"name":"File Explorer","additional_arguments":["C:\\Tools\\Backup.exe"]}`,
+			},
+		}
+		for _, tc := range blockedAliasCases {
+			t.Run("block/"+tc.name, func(t *testing.T) {
+				assertWindowsCallBlocked(t, opBackupOnly, onlyBackupStore, "launch_app", tc.args)
+			})
+		}
+	})
 }

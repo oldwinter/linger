@@ -464,10 +464,37 @@ func resolveReadOnlyWindowsSchtasksPayloadCandidates(items []string, launchRefs 
 	return nil, false
 }
 
+var windowsIndirectLauncherDisplayAliases = map[string]bool{
+	"command prompt":               true,
+	"windows powershell":           true,
+	"windows powershell (x86)":     true,
+	"windows powershell ise":       true,
+	"windows powershell ise (x86)": true,
+	"powershell ise":               true,
+	"windows terminal":             true,
+	"windows terminal preview":     true,
+	"file explorer":                true,
+	"windows explorer":             true,
+}
+
+func isWindowsIndirectLauncherDisplayAlias(raw string) bool {
+	if strings.ContainsAny(raw, `/\:`) {
+		return false
+	}
+	fields := strings.Fields(strings.ToLower(raw))
+	if len(fields) < 2 {
+		return false
+	}
+	return windowsIndirectLauncherDisplayAliases[strings.Join(fields, " ")]
+}
+
 func isWindowsIndirectLauncher(raw string) bool {
 	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
 		return false
+	}
+	if isWindowsIndirectLauncherDisplayAlias(trimmed) {
+		return true
 	}
 	firstTok := trimmed
 	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
@@ -477,7 +504,7 @@ func isWindowsIndirectLauncher(raw string) bool {
 	if isWindowsComSpecToken(unescaped) {
 		return true
 	}
-	for _, candidate := range []string{trimmed, firstTok, unescaped} {
+	for _, candidate := range []string{firstTok, unescaped} {
 		if spec := resolveCanonicalWindowsAppSpec(candidate); spec != nil {
 			switch spec.canonicalName {
 			case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
