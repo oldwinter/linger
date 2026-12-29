@@ -31,14 +31,20 @@ import {
   sanitizeDetailReason,
 } from "./ops-canvas-model";
 import {
-  extractOpsCanvasETag,
+  type CachedSnapshotTokenProvenance,
+  OpsCanvasPreconditionUnresolvedError,
+  type ParsedOpsCanvasETag,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
+  isTenantEverTokenized,
+  isValidStrongOpsCanvasToken,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
+  parseOpsCanvasETag,
   peekOpsCanvasTenantSyncStore,
+  readQuerySnapshotTokenProvenance,
   recordQuerySnapshotTokenProvenance,
-  resolveSnapshotBoundConcurrencyToken,
+  resolveSnapshotBoundProvenance,
 } from "./ops-canvas-sync-store";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
@@ -330,7 +336,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
           },
         );
         const raw = res.data as OpsCanvasSnapshotResponse;
-        const concurrencyToken = extractOpsCanvasETag(res.response);
+        const etagState = parseOpsCanvasETag(res.response);
         // R11-01: Never accept or release write locks from an aborted GET even
         // when the underlying transport resolves after signal cancellation.
         if (signal?.aborted) {
@@ -341,7 +347,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
           );
         }
         return store.ingestAuthoritativeSnapshot(raw, fetchTokens, {
-          concurrencyToken,
+          etagState,
         });
       } catch (err) {
         store.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch, {
@@ -572,7 +578,7 @@ export function useLegacyOpsCanvasFallback(
 }
 
 const latestLayoutWriteSeqByTenant = new Map<string, number>();
-const layoutResponseETags = new WeakMap<object, string | null>();
+const layoutResponseETags = new WeakMap<object, ParsedOpsCanvasETag>();
 
 export type SaveOpsCanvasLayoutVariables =
   | OpsCanvasLayoutUpdateRequest
@@ -623,35 +629,58 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
       }
-      // R18 [P2-03]: NEVER blindly pair an independently constructed request
-      // body with the store's latest concurrency token. Only attach
-      // `expectedConcurrencyToken` when explicitly supplied by the caller OR
-      // bound strictly to `sourceSnapshot` via Query-level token provenance!
+      // R18/R19 [P2-03 & P2-5]: NEVER blindly pair an independently constructed
+      // request body with the store's latest concurrency token, and NEVER
+      // silently degrade an unresolved `sourceSnapshot` or invalid explicit
+      // `expectedConcurrencyToken` to an unconditional PUT!
       let body: OpsCanvasLayoutUpdateRequest;
       let expectedToken: string | null = null;
+      let knownNodeIds: string[] | undefined;
+      let knownGroupIds: string[] | undefined;
       if (isWrappedSaveLayoutVariables(variables)) {
         body = variables.layout;
-        if (
-          typeof variables.expectedConcurrencyToken === "string" &&
-          variables.expectedConcurrencyToken.trim().length > 0
-        ) {
-          expectedToken = variables.expectedConcurrencyToken.trim();
-        } else if (variables.sourceSnapshot) {
-          expectedToken = resolveSnapshotBoundConcurrencyToken(
+        if (variables.expectedConcurrencyToken !== undefined) {
+          const trimmed =
+            typeof variables.expectedConcurrencyToken === "string"
+              ? variables.expectedConcurrencyToken.trim()
+              : "";
+          if (!isValidStrongOpsCanvasToken(trimmed)) {
+            throw new OpsCanvasPreconditionUnresolvedError();
+          }
+          expectedToken = trimmed;
+        } else if (variables.sourceSnapshot !== undefined) {
+          const provenance = resolveSnapshotBoundProvenance(
             queryClient,
             tenantId,
             variables.sourceSnapshot,
           );
+          if (!provenance) {
+            throw new OpsCanvasPreconditionUnresolvedError();
+          }
+          if (provenance.kind === "tokenized") {
+            expectedToken = provenance.token;
+          }
+          knownNodeIds = Array.isArray(variables.sourceSnapshot.nodes)
+            ? variables.sourceSnapshot.nodes.map((n) => n.id)
+            : [];
+          knownGroupIds = [
+            ...new Set([
+              ...(variables.sourceSnapshot.layout?.groups ?? []).map(
+                (g) => g.id,
+              ),
+              ...(variables.sourceSnapshot.zones ?? []).map((z) => z.zoneId),
+            ]),
+          ];
         }
       } else {
         body = variables;
       }
-      const requestBody = expectedToken
-        ? ({
-            ...body,
-            expectedConcurrencyToken: expectedToken,
-          } as OpsCanvasLayoutUpdateRequest)
-        : body;
+      const requestBody = {
+        ...body,
+        ...(expectedToken ? { expectedConcurrencyToken: expectedToken } : {}),
+        ...(knownNodeIds ? { knownNodeIds } : {}),
+        ...(knownGroupIds ? { knownGroupIds } : {}),
+      } as OpsCanvasLayoutUpdateRequest;
       const res = await runtime.client.api.PUT(
         "/v0/tenants/{tenantId}/ops-canvas/layout",
         {
@@ -661,7 +690,7 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       );
       const saved = res.data as OpsCanvasLayout;
       if (saved && typeof saved === "object") {
-        layoutResponseETags.set(saved, extractOpsCanvasETag(res.response));
+        layoutResponseETags.set(saved, parseOpsCanvasETag(res.response));
       }
       return saved;
     },
@@ -675,11 +704,15 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
         return;
       }
       const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
-      const nextToken =
+      const parsedETag: ParsedOpsCanvasETag =
         layout && typeof layout === "object"
-          ? (layoutResponseETags.get(layout) ?? null)
-          : null;
-      store?.advanceWriteEpoch(layout, nextToken);
+          ? (layoutResponseETags.get(layout) ?? { kind: "absent" })
+          : { kind: "absent" };
+      const prevQueryState = readQuerySnapshotTokenProvenance(
+        queryClient,
+        tenantId,
+      );
+      let retainedNewerCachedLayout = false;
       const nextCached = queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => {
@@ -689,7 +722,7 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
             ? normalizeOpsCanvasSnapshot(context.baseSnapshot)
             : undefined;
           // If a newer SSE snapshot with a different layout arrived while this PUT was in flight,
-          // do not regress the newer remote snapshot layout with this older response.
+          // retain the exact newer cached object & its existing provenance untouched!
           if (
             normalizedBase &&
             current !== context?.baseSnapshot &&
@@ -698,17 +731,38 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
               normalizedCurrent.layout,
             )
           ) {
-            return normalizedCurrent;
+            retainedNewerCachedLayout = true;
+            return current;
           }
           return { ...normalizedCurrent, layout };
         },
       );
+      // R19 [P2-5]: When ACK retained a newer cached layout, NEVER overwrite
+      // the newer layout's ETag provenance with this older PUT's ETag!
+      if (retainedNewerCachedLayout) {
+        return;
+      }
+      const nextToken = parsedETag.kind === "strong" ? parsedETag.token : null;
+      store?.advanceWriteEpoch(layout, nextToken);
       if (nextCached) {
+        const wasTokenized =
+          prevQueryState.everTokenized ||
+          isTenantEverTokenized(queryClient, tenantId);
+        let ackProvenance: CachedSnapshotTokenProvenance | null = null;
+        if (parsedETag.kind === "strong") {
+          ackProvenance = { kind: "tokenized", token: parsedETag.token };
+        } else if (
+          parsedETag.kind === "absent" &&
+          !wasTokenized &&
+          prevQueryState.provenance?.kind === "tokenless"
+        ) {
+          ackProvenance = { kind: "tokenless" };
+        }
         recordQuerySnapshotTokenProvenance(
           queryClient,
           tenantId,
           nextCached,
-          nextToken ? { kind: "tokenized", token: nextToken } : null,
+          ackProvenance,
         );
       }
     },

@@ -711,6 +711,14 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	}{
 		{name: "empty If-Match", ifMatchValues: []string{""}, setIfMatch: true},
 		{name: "malformed W/", ifMatchValues: []string{"W/"}, setIfMatch: true},
+		{name: "malformed weak W/\"a b\" with whitespace", ifMatchValues: []string{`W/"a b"`}, setIfMatch: true},
+		{name: "malformed weak W/ non-hex", ifMatchValues: []string{`W/"not-a-64-hex-digest"`}, setIfMatch: true},
+		{
+			name:          "weak If-Match digest A vs JSON digest B disagreement takes precedence over 412",
+			bodyPatch:     map[string]any{"expectedConcurrencyToken": tok0},
+			ifMatchValues: []string{"W/" + etag1},
+			setIfMatch:    true,
+		},
 		{name: "wildcard *", ifMatchValues: []string{"*"}, setIfMatch: true},
 		{name: "ETag list", ifMatchValues: []string{etag1 + ", " + etag0}, setIfMatch: true},
 		{name: "multiple If-Match headers", ifMatchValues: []string{etag1, etag1}, setIfMatch: true},
@@ -731,15 +739,27 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		st, _, resp := doPutWithHeaders(a, body, tc.ifMatchValues, tc.setIfMatch)
 		errObj, _ := resp["error"].(map[string]any)
 		if st != http.StatusBadRequest || errObj["code"] != "OPS_CANVAS_INVALID_PRECONDITION" {
-			t.Fatalf("[P2-01] %s expected 400 OPS_CANVAS_INVALID_PRECONDITION, got status=%d resp=%+v", tc.name, st, resp)
+			t.Fatalf("[P2-1] %s expected 400 OPS_CANVAS_INVALID_PRECONDITION, got status=%d resp=%+v", tc.name, st, resp)
 		}
 	}
-	// Syntactically valid weak validator W/"<matching>" MUST be rejected with 412 + fresh ETag!
+	// Syntactically valid weak validator W/"<matching>" (both alone and paired with matching JSON token)
+	// MUST be rejected with 412 OPS_CANVAS_PRECONDITION_FAILED + fresh strong ETag!
 	stWeak, weakRespETag, weakResp := doPutWithHeaders(a, baseValidLayout, []string{"W/" + etag1}, true)
 	weakErrObj, _ := weakResp["error"].(map[string]any)
 	if stWeak != http.StatusPreconditionFailed || weakErrObj["code"] != "OPS_CANVAS_PRECONDITION_FAILED" || weakRespETag != etag1 {
-		t.Fatalf("[P2-01] weak If-Match expected 412 OPS_CANVAS_PRECONDITION_FAILED + fresh ETag %q, got status=%d etag=%q resp=%+v",
+		t.Fatalf("[P2-1] weak If-Match expected 412 OPS_CANVAS_PRECONDITION_FAILED + fresh ETag %q, got status=%d etag=%q resp=%+v",
 			etag1, stWeak, weakRespETag, weakResp)
+	}
+	matchingWeakBody := make(map[string]any, len(baseValidLayout)+1)
+	for k, v := range baseValidLayout {
+		matchingWeakBody[k] = v
+	}
+	matchingWeakBody["expectedConcurrencyToken"] = tok1
+	stWeakDual, weakDualETag, weakDualResp := doPutWithHeaders(a, matchingWeakBody, []string{"W/" + etag1}, true)
+	weakDualErrObj, _ := weakDualResp["error"].(map[string]any)
+	if stWeakDual != http.StatusPreconditionFailed || weakDualErrObj["code"] != "OPS_CANVAS_PRECONDITION_FAILED" || weakDualETag != etag1 {
+		t.Fatalf("[P2-1] matching weak If-Match + matching JSON token expected 412 + fresh ETag %q, got status=%d etag=%q resp=%+v",
+			etag1, stWeakDual, weakDualETag, weakDualResp)
 	}
 	// Verify none of the rejected preconditions overwrote x=100!
 	snapAfterBad, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
@@ -844,8 +864,11 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		t.Fatalf("409 stale PUT overwrote remote grp_zone width: got %v want 580", gotZoneWidth)
 	}
 
-	// 4. Late task re-entry: t_reopened reopens -> token changes -> stale pre-reentry tok580 PUT fails 409
-	//    and preserves saved (140, 90) AND exact restored grp_saved member IDs [task:t_reopened] ([P3-03])!
+	// 4. [P2-2 & P2-3] Late task re-entry with knownNodeIds non-destructive preservation:
+	//    t_reopened reopens while a client that only knew [room:room_1, task:t_live] saves task:t_live x=999.
+	//    Because persisted-layout CAS is pure layout + non-destructive unseen preservation, the save commits
+	//    x=999 while atomically preserving task:t_reopened (140, 90) AND grp_saved [task:t_reopened] on disk,
+	//    and returns exact post-save ETag == follow-up GET ETag!
 	tok580 := extractDigest(etag580)
 	reader.mu.Lock()
 	rawState = reader.byActor["ten_occ"]
@@ -854,42 +877,47 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	reader.byActor["ten_occ"] = rawState
 	reader.mu.Unlock()
 
-	_, etagReentered, _ := doGet()
-	if etagReentered == etag580 {
-		t.Fatalf("late task re-entry must change concurrency ETag: both=%q", etagReentered)
-	}
-	reentryStaleBody := map[string]any{
+	reentryBody := map[string]any{
 		"version":                  1,
 		"viewMode":                 "topology",
 		"expectedConcurrencyToken": tok580,
+		"knownNodeIds":             []string{"room:room_1", "task:t_live"},
+		"knownGroupIds":            []string{"grp_zone", "grp_saved"},
 		"nodes": map[string]any{
 			"task:t_live": map[string]any{"x": 999, "y": 80, "width": 300, "height": 144},
 		},
 		"groups": []any{
 			map[string]any{"id": "grp_zone", "label": "Zone", "x": 40, "y": 40, "width": 580, "height": 260, "nodeIds": []string{"room:room_1"}},
+			map[string]any{"id": "grp_saved", "label": "Saved", "x": 80, "y": 40, "width": 360, "height": 260, "nodeIds": []string{}},
 		},
 	}
-	code, reentryConflictETag, _ := doPut(reentryStaleBody, "")
-	if code != http.StatusConflict || reentryConflictETag != etagReentered {
-		t.Fatalf("stale pre-reentry PUT expected 409 + fresh reentered ETag, got status=%d etag=%q want=%q",
-			code, reentryConflictETag, etagReentered)
+	code, reentrySavedETag, _ := doPut(reentryBody, "")
+	if code != http.StatusOK || reentrySavedETag == "" {
+		t.Fatalf("[P2-2] mid-flight re-entry PUT with knownNodeIds expected 200 + ETag, got status=%d etag=%q", code, reentrySavedETag)
 	}
-	snapAfterReentry409, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
+	_, etagAfterReentryGet, _ := doGet()
+	if reentrySavedETag != etagAfterReentryGet {
+		t.Fatalf("[P2-3] re-entry PUT 200 ETag != follow-up GET ETag: put=%q get=%q", reentrySavedETag, etagAfterReentryGet)
+	}
+	snapAfterReentry, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
 	if err != nil {
-		t.Fatalf("GetSnapshot after re-entry 409: %v", err)
+		t.Fatalf("GetSnapshot after re-entry save: %v", err)
 	}
-	savedReopenedGeom, ok := snapAfterReentry409.Layout.Nodes["task:t_reopened"]
+	if snapAfterReentry.Layout.Nodes["task:t_live"].X != 999 {
+		t.Fatalf("expected caller edit task:t_live x=999 to persist, got %+v", snapAfterReentry.Layout.Nodes["task:t_live"])
+	}
+	savedReopenedGeom, ok := snapAfterReentry.Layout.Nodes["task:t_reopened"]
 	if !ok || savedReopenedGeom.X != 140 || savedReopenedGeom.Y != 90 {
-		t.Fatalf("re-entry 409 lost saved task:t_reopened geometry: %+v", savedReopenedGeom)
+		t.Fatalf("[P2-2] re-entry save lost preserved task:t_reopened geometry: %+v", savedReopenedGeom)
 	}
 	var savedGroup *opscanvas.GroupGeometry
-	for i := range snapAfterReentry409.Layout.Groups {
-		if snapAfterReentry409.Layout.Groups[i].ID == "grp_saved" {
-			savedGroup = &snapAfterReentry409.Layout.Groups[i]
+	for i := range snapAfterReentry.Layout.Groups {
+		if snapAfterReentry.Layout.Groups[i].ID == "grp_saved" {
+			savedGroup = &snapAfterReentry.Layout.Groups[i]
 		}
 	}
 	if savedGroup == nil || len(savedGroup.NodeIDs) != 1 || savedGroup.NodeIDs[0] != "task:t_reopened" {
-		t.Fatalf("[P3-03] re-entry 409 lost exact restored grp_saved member IDs [task:t_reopened]: %+v", savedGroup)
+		t.Fatalf("[P2-2] re-entry save lost exact preserved grp_saved member IDs [task:t_reopened]: %+v", savedGroup)
 	}
 
 	// 5. Omitted token (no expectedConcurrencyToken and no If-Match) stays backward-compatible 200 OK!

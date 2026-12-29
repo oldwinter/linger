@@ -54,20 +54,38 @@ type persistedQueueRulesEnvelope struct {
 // queue-after rules locally with 0700 directory, 0600 atomic file writes, and
 // cross-process file locking (flock on POSIX, LockFileEx on Windows).
 type sidecarStore struct {
-	root        string
-	mu          sync.RWMutex
-	fileLocksMu sync.Mutex
-	fileLocks   map[string]*sync.Mutex
-	wireLocksMu sync.Mutex
-	wireLocks   map[string]chan struct{}
+	root                     string
+	mu                       sync.RWMutex
+	fileLocksMu              sync.Mutex
+	fileLocks                map[string]*sync.Mutex
+	layoutLocksMu            sync.Mutex
+	layoutLocks              map[string]chan struct{}
+	wireLocksMu              sync.Mutex
+	wireLocks                map[string]chan struct{}
+	onLayoutLockAcquiredHook func()
 }
 
 func newSidecarStore(root string) *sidecarStore {
 	return &sidecarStore{
-		root:      strings.TrimSpace(root),
-		fileLocks: make(map[string]*sync.Mutex),
-		wireLocks: make(map[string]chan struct{}),
+		root:        strings.TrimSpace(root),
+		fileLocks:   make(map[string]*sync.Mutex),
+		layoutLocks: make(map[string]chan struct{}),
+		wireLocks:   make(map[string]chan struct{}),
 	}
+}
+
+func (s *sidecarStore) layoutSemaphore(key string) chan struct{} {
+	s.layoutLocksMu.Lock()
+	defer s.layoutLocksMu.Unlock()
+	if s.layoutLocks == nil {
+		s.layoutLocks = make(map[string]chan struct{})
+	}
+	sem, ok := s.layoutLocks[key]
+	if !ok {
+		sem = make(chan struct{}, 1)
+		s.layoutLocks[key] = sem
+	}
+	return sem
 }
 
 func (s *sidecarStore) pathMutex(key string) *sync.Mutex {
@@ -104,7 +122,8 @@ func (s *sidecarStore) withLayoutLock(tenantID, accountID string, fn func() erro
 
 // withLayoutLockCtx serializes reads-check-writes on a (tenantID, accountID)
 // layout file across goroutines, multiple *Service/*App instances sharing root,
-// and separate OS processes while honoring ctx cancellation.
+// and separate OS processes while honoring ctx cancellation on both the
+// in-process lock and the cross-process file lock.
 func (s *sidecarStore) withLayoutLockCtx(ctx context.Context, tenantID, accountID string, fn func() error) error {
 	if s == nil {
 		return fn()
@@ -115,16 +134,26 @@ func (s *sidecarStore) withLayoutLockCtx(ctx context.Context, tenantID, accountI
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	mu := s.pathMutex("layout:" + tenantID + "\x00" + accountID)
-	mu.Lock()
-	defer mu.Unlock()
+	sem := s.layoutSemaphore("layout:" + tenantID + "\x00" + accountID)
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.root == "" {
+	runLocked := func() error {
+		if s.onLayoutLockAcquiredHook != nil {
+			s.onLayoutLockAcquiredHook()
+		}
 		return fn()
 	}
-	return withExclusiveFileLockCtx(ctx, s.layoutPath(tenantID, accountID), fn)
+	if s.root == "" {
+		return runLocked()
+	}
+	return withExclusiveFileLockCtx(ctx, s.layoutPath(tenantID, accountID), runLocked)
 }
 
 // DefaultLayout returns an empty normalized layout snapshot.

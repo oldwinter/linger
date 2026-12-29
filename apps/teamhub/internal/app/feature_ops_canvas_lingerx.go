@@ -50,7 +50,8 @@ type opsCanvasService interface {
 	ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, accountID, agentActorID string) ([]opscanvas.MountedContextSlot, error)
 	IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string)
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
-	SaveLayoutConditional(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout, expectedToken string) (opscanvas.Layout, string, error)
+	CurrentLayoutConcurrencyToken(ctx context.Context, scope opscanvas.Scope) (string, error)
+	SaveLayoutConditional(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout, opts opscanvas.SaveLayoutConditionalOptions) (opscanvas.Layout, string, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
 	OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error
 	OnWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error
@@ -115,8 +116,11 @@ func formatOpsCanvasETag(token string) string {
 }
 
 // parseOpsCanvasIfMatchHeader strictly parses an HTTP If-Match header while
-// distinguishing genuine omission from empty, malformed, wildcard, list, weak,
-// and valid strong 64-hex entity-tag values (RFC 9110 §13.1.1).
+// distinguishing genuine omission from empty, malformed, wildcard, list, weak
+// (`W/"<64-hex>"` with zero interior whitespace), and valid strong 64-hex
+// entity-tag values (RFC 9110 §13.1.1). Returns the parsed 64-hex digest even
+// for syntactically valid weak validators so dual-input disagreement checks can
+// take precedence over 412 weak-validator rejection.
 func parseOpsCanvasIfMatchHeader(values []string, present bool) (digest string, weakValid bool, invalid bool) {
 	if !present {
 		return "", false, false
@@ -129,9 +133,8 @@ func parseOpsCanvasIfMatchHeader(values []string, present bool) (digest string, 
 		return "", false, true
 	}
 	if strings.HasPrefix(val, "W/") {
-		rest := val[2:]
-		if len(rest) >= 3 && rest[0] == '"' && rest[len(rest)-1] == '"' && !strings.Contains(rest[1:len(rest)-1], `"`) {
-			return "", true, false
+		if len(val) == 68 && val[2] == '"' && val[67] == '"' && isValidOpsCanvasConcurrencyDigest(val[3:67]) {
+			return val[3:67], true, false
 		}
 		return "", false, true
 	}
@@ -139,6 +142,27 @@ func parseOpsCanvasIfMatchHeader(values []string, present bool) (digest string, 
 		return val[1:65], false, false
 	}
 	return "", false, true
+}
+
+// parseOpsCanvasOptionalStringList parses an optional JSON string array field
+// (used for knownNodeIds / knownGroupIds), distinguishing omission from null,
+// non-array, non-string, or oversized lists.
+func parseOpsCanvasOptionalStringList(raw json.RawMessage, present bool, maxItems int) ([]string, bool, bool) {
+	if !present {
+		return nil, false, false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, false, true
+	}
+	var items []string
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, false, true
+	}
+	if maxItems > 0 && len(items) > maxItems {
+		return nil, false, true
+	}
+	return items, true, false
 }
 
 // parseOpsCanvasJSONConcurrencyToken strictly parses an explicit

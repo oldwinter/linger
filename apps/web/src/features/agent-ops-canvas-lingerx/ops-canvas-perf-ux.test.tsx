@@ -35,6 +35,7 @@ import {
 import {
   getOpsCanvasTenantSyncStore,
   peekOpsCanvasTenantSyncStore,
+  recordQuerySnapshotTokenProvenance,
 } from "./ops-canvas-sync-store";
 import type {
   OpsCanvasGroupGeometry,
@@ -3423,6 +3424,9 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     const base = makePerfSnapshot();
     // Pre-warm cache before mounting under <StrictMode> (reproduces exact F04 condition!)
     queryClient.setQueryData(opsCanvasSnapshotQueryKey(tenantId), base);
+    recordQuerySnapshotTokenProvenance(queryClient, tenantId, base, {
+      kind: "tokenless",
+    });
 
     const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
     const putResolvers: Array<
@@ -7674,9 +7678,14 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       revision: "rev-hook-580",
       zones: [],
     };
+    const hexTok = (n: number) => n.toString(16).padStart(64, "0");
+    const tokLatest580 = hexTok(0x580);
+    const tokExplicitCaller = hexTok(0xe001);
+    const tokNewerRemote = hexTok(0x7001);
+    const tokOlderPutAck = hexTok(0x4001);
     const tok = store.beginAuthoritativeSnapshotFetch();
     const norm = store.ingestAuthoritativeSnapshot(snap580, tok, {
-      concurrencyToken: "tok_latest_580",
+      concurrencyToken: tokLatest580,
     });
     store.endAuthoritativeSnapshotFetch(tok.fetchEpoch);
     qc.setQueryData(key, norm);
@@ -7702,7 +7711,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     );
 
     // 1. Plain independently constructed stale layout body (width 440) MUST NOT
-    //    hijack the store's newer token "tok_latest_580"!
+    //    hijack the store's newer token tokLatest580!
     await act(async () => {
       await triggerSave({
         groups: [
@@ -7724,10 +7733,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     expect(sentBodies.length).toBe(1);
     expect(sentBodies[0]!.expectedConcurrencyToken).toBeUndefined();
 
-    // 2. Explicit expectedConcurrencyToken IS forwarded cleanly!
+    // 2. Explicit valid 64-hex expectedConcurrencyToken IS forwarded cleanly!
     await act(async () => {
       await triggerSave({
-        expectedConcurrencyToken: "tok_explicit_caller",
+        expectedConcurrencyToken: tokExplicitCaller,
         layout: {
           groups: [],
           nodes: { "task:t1": { height: 144, width: 300, x: 200, y: 80 } },
@@ -7737,7 +7746,111 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       });
     });
     expect(sentBodies.length).toBe(2);
-    expect(sentBodies[1]!.expectedConcurrencyToken).toBe("tok_explicit_caller");
+    expect(sentBodies[1]!.expectedConcurrencyToken).toBe(tokExplicitCaller);
+
+    // 3. [R19 P2-5] Unresolved / normalized / stale sourceSnapshot MUST reject
+    //    with OPS_CANVAS_PRECONDITION_UNRESOLVED instead of silently sending an
+    //    unconditional PUT!
+    let unresolvedErr: unknown = null;
+    await act(async () => {
+      try {
+        await triggerSave({
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 210, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: { ...norm }, // detached normalized clone -> unresolved!
+        });
+      } catch (err) {
+        unresolvedErr = err;
+      }
+    });
+    expect(sentBodies.length).toBe(2); // 0 unconditional PUTs!
+    expect((unresolvedErr as { code?: string })?.code).toBe(
+      "OPS_CANVAS_PRECONDITION_UNRESOLVED",
+    );
+
+    // 4. [R19 P2-5] When PUT ACK retains a newer cached layout (arrived while
+    //    PUT was in flight), MUST NOT overwrite the newer layout's ETag with
+    //    the older PUT's ETag!
+    let resolveDelayedPut!: (res: {
+      data: OpsCanvasSnapshotResponse["layout"];
+      headers?: Record<string, string>;
+    }) => void;
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        sentBodies.push(body as Record<string, unknown>);
+        return new Promise((resolve) => {
+          resolveDelayedPut = (res) =>
+            resolve(
+              new Response(JSON.stringify(res.data), {
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(res.headers ?? {}),
+                },
+                status: 200,
+              }),
+            );
+        });
+      },
+    );
+    const tFresh = store.beginAuthoritativeSnapshotFetch();
+    const freshSnap = store.ingestAuthoritativeSnapshot(snap580, tFresh, {
+      concurrencyToken: tokLatest580,
+    });
+    store.endAuthoritativeSnapshotFetch(tFresh.fetchEpoch);
+    qc.setQueryData(key, freshSnap);
+
+    let pendingPromise!: Promise<unknown>;
+    act(() => {
+      pendingPromise = triggerSave({
+        layout: {
+          groups: [],
+          nodes: { "task:t1": { height: 144, width: 300, x: 250, y: 80 } },
+          version: 1,
+          viewMode: "topology",
+        },
+        sourceSnapshot: qc.getQueryData<OpsCanvasSnapshotResponse>(key)!,
+      });
+    });
+    await waitFor(() => expect(sentBodies.length).toBe(3));
+    expect(sentBodies[2]!.expectedConcurrencyToken).toBe(tokLatest580);
+
+    // Newer remote snapshot (width 700 + tokNewerRemote) arrives while PUT #3 is in flight!
+    const tNewer = store.beginAuthoritativeSnapshotFetch();
+    const newerSnap = store.ingestAuthoritativeSnapshot(
+      {
+        ...snap580,
+        layout: {
+          ...snap580.layout,
+          groups: [{ ...snap580.layout.groups[0]!, width: 700 }],
+        },
+        revision: "rev-hook-newer-700",
+      },
+      tNewer,
+      { concurrencyToken: tokNewerRemote },
+    );
+    store.endAuthoritativeSnapshotFetch(tNewer.fetchEpoch);
+    qc.setQueryData(key, newerSnap);
+
+    await act(async () => {
+      resolveDelayedPut({
+        data: {
+          ...(sentBodies[2]! as unknown as OpsCanvasSnapshotResponse["layout"]),
+          updatedAt: "2026-12-29T17:05:00Z",
+        },
+        headers: { ETag: `"${tokOlderPutAck}"` },
+      });
+      await pendingPromise;
+    });
+    expect(
+      qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.layout.groups[0]?.width,
+    ).toBe(700);
+    expect(store.getLastAcceptedConcurrencyToken()).toBe(tokNewerRemote);
 
     view.unmount();
     unsub();

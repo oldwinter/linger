@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -54,7 +56,7 @@ func (a *App) getOpsCanvasSnapshot(c *gin.Context) {
 		a.writeOpsCanvasError(c, "load ops canvas snapshot", err)
 		return
 	}
-	if etag := formatOpsCanvasETag(opscanvas.ComputeConcurrencyToken(snap)); etag != "" {
+	if etag := formatOpsCanvasETag(opscanvas.ComputeLayoutConcurrencyToken(snap.Layout)); etag != "" {
 		c.Header("ETag", etag)
 	}
 	c.Header("Cache-Control", "no-store")
@@ -131,15 +133,20 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 	var req struct {
 		httpapi.OpsCanvasLayoutUpdateRequest
 		ExpectedConcurrencyToken optionalOpsCanvasJSONField `json:"expectedConcurrencyToken"`
+		KnownNodeIds             optionalOpsCanvasJSONField `json:"knownNodeIds"`
+		KnownGroupIds            optionalOpsCanvasJSONField `json:"knownGroupIds"`
 	}
-	err := decodeStrictJSON(
-		http.MaxBytesReader(c.Writer, c.Request.Body, opscanvas.MaxLayoutBodyBytes),
-		&req,
-		"request body must contain one JSON object",
+	// Allow headroom for optional additive envelope metadata (expectedConcurrencyToken,
+	// knownNodeIds, knownGroupIds) on the wire while enforcing MaxLayoutBodyBytes
+	// strictly against the stripped OpsCanvasLayoutUpdateRequest payload (and
+	// rejecting raw bodies > MaxLayoutBodyBytes that fail strict JSON decoding).
+	const maxLayoutEnvelopeOverheadBytes = 128 * 1024
+	rawBody, readErr := io.ReadAll(
+		http.MaxBytesReader(c.Writer, c.Request.Body, opscanvas.MaxLayoutBodyBytes+maxLayoutEnvelopeOverheadBytes),
 	)
-	if err != nil {
+	if readErr != nil {
 		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
+		if errors.As(readErr, &maxBytesErr) {
 			limit := int64(opscanvas.MaxLayoutBodyBytes)
 			code := "too_large"
 			a.writeErrorWithDetails(
@@ -157,6 +164,50 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 			return
 		}
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas layout request body is invalid")
+		return
+	}
+	err := decodeStrictJSON(
+		bytes.NewReader(rawBody),
+		&req,
+		"request body must contain one JSON object",
+	)
+	if err != nil {
+		if len(rawBody) > opscanvas.MaxLayoutBodyBytes {
+			limit := int64(opscanvas.MaxLayoutBodyBytes)
+			code := "too_large"
+			a.writeErrorWithDetails(
+				c,
+				http.StatusRequestEntityTooLarge,
+				"OPS_CANVAS_PAYLOAD_TOO_LARGE",
+				"Ops canvas layout payload exceeds the 512 KiB size limit",
+				[]httpapi.ErrorDetail{{
+					Field:      "body",
+					Code:       &code,
+					Reason:     "payload exceeds maximum allowed byte size",
+					LimitBytes: &limit,
+				}},
+			)
+			return
+		}
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas layout request body is invalid")
+		return
+	}
+
+	if strippedLayoutBytes, marshalErr := json.Marshal(req.OpsCanvasLayoutUpdateRequest); marshalErr != nil || len(strippedLayoutBytes) > opscanvas.MaxLayoutBodyBytes {
+		limit := int64(opscanvas.MaxLayoutBodyBytes)
+		code := "too_large"
+		a.writeErrorWithDetails(
+			c,
+			http.StatusRequestEntityTooLarge,
+			"OPS_CANVAS_PAYLOAD_TOO_LARGE",
+			"Ops canvas layout payload exceeds the 512 KiB size limit",
+			[]httpapi.ErrorDetail{{
+				Field:      "body",
+				Code:       &code,
+				Reason:     "payload exceeds maximum allowed byte size",
+				LimitBytes: &limit,
+			}},
+		)
 		return
 	}
 
@@ -180,11 +231,25 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		)
 		return
 	}
+	// Dual-input disagreement takes precedence over 412 weak-validator rejection
+	// (e.g., weak If-Match W/"<digestA>" paired with body "<digestB>" -> 400).
+	if bodyToken != "" && headerToken != "" && bodyToken != headerToken {
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"If-Match header does not match expectedConcurrencyToken",
+		)
+		return
+	}
 	if ifMatchWeak {
-		if curSnap, snapErr := a.opsCanvas.GetSnapshot(c.Request.Context(), scope); snapErr == nil {
-			if etag := formatOpsCanvasETag(opscanvas.ComputeConcurrencyToken(curSnap)); etag != "" {
-				c.Header("ETag", etag)
-			}
+		curToken, tokErr := a.opsCanvas.CurrentLayoutConcurrencyToken(c.Request.Context(), scope)
+		if tokErr != nil {
+			a.writeOpsCanvasError(c, "load ops canvas layout concurrency token", tokErr)
+			return
+		}
+		if etag := formatOpsCanvasETag(curToken); etag != "" {
+			c.Header("ETag", etag)
 		}
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
@@ -196,22 +261,40 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		)
 		return
 	}
-	if bodyToken != "" && headerToken != "" && bodyToken != headerToken {
-		a.writeError(
-			c,
-			http.StatusBadRequest,
-			"OPS_CANVAS_INVALID_PRECONDITION",
-			"If-Match header does not match expectedConcurrencyToken",
-		)
+
+	knownNodeIDs, hasKnownNodeIDs, knownNodesInvalid := parseOpsCanvasOptionalStringList(
+		req.KnownNodeIds.Raw,
+		req.KnownNodeIds.Present,
+		opscanvas.MaxLayoutNodes*4,
+	)
+	knownGroupIDs, hasKnownGroupIDs, knownGroupsInvalid := parseOpsCanvasOptionalStringList(
+		req.KnownGroupIds.Raw,
+		req.KnownGroupIds.Present,
+		opscanvas.MaxLayoutGroups*4,
+	)
+	if knownNodesInvalid || knownGroupsInvalid {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas knownNodeIds/knownGroupIds must be string arrays")
 		return
 	}
+
 	expectedToken := bodyToken
 	if expectedToken == "" {
 		expectedToken = headerToken
 	}
 
 	domainLayout := fromPublicOpsCanvasLayoutRequest(req.OpsCanvasLayoutUpdateRequest)
-	saved, nextToken, err := a.opsCanvas.SaveLayoutConditional(c.Request.Context(), scope, domainLayout, expectedToken)
+	saved, nextToken, err := a.opsCanvas.SaveLayoutConditional(
+		c.Request.Context(),
+		scope,
+		domainLayout,
+		opscanvas.SaveLayoutConditionalOptions{
+			ExpectedToken:    expectedToken,
+			HasKnownNodeIDs:  hasKnownNodeIDs,
+			KnownNodeIDs:     knownNodeIDs,
+			HasKnownGroupIDs: hasKnownGroupIDs,
+			KnownGroupIDs:    knownGroupIDs,
+		},
+	)
 	if err != nil {
 		var conflictErr *opscanvas.LayoutConflictError
 		if errors.As(err, &conflictErr) {
@@ -224,7 +307,7 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 				c,
 				http.StatusConflict,
 				"OPS_CANVAS_LAYOUT_CONFLICT",
-				"Ops canvas snapshot changed before layout save; refresh and retry",
+				"Ops canvas layout changed before save; refresh and retry",
 			)
 			return
 		}
