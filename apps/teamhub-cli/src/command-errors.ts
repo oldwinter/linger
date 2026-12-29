@@ -432,12 +432,22 @@ function buildVersionConflictDryRunSuggestion(
       }
     }
     parts.push("--dry-run", "--json");
-    return (
-      sanitizeSuggestedCommand(parts.join(" ")) ??
-      sanitizeSuggestedCommand(
-        `teamhub meetings speakers set ${captureId} ${speakerId} --display-name "NAME" --dry-run --json`,
-      )
-    );
+    const fullCandidate = parts.join(" ");
+    const safeFull =
+      fullCandidate.length <= 500
+        ? sanitizeSuggestedCommand(fullCandidate)
+        : undefined;
+    if (safeFull && safeFull.length <= 500) {
+      return safeFull;
+    }
+    const fallbackCandidate = `teamhub meetings speakers set ${captureId} ${speakerId} --display-name "NAME" --dry-run --json`;
+    const safeFallback =
+      fallbackCandidate.length <= 500
+        ? sanitizeSuggestedCommand(fallbackCandidate)
+        : undefined;
+    return safeFallback && safeFallback.length <= 500
+      ? safeFallback
+      : undefined;
   }
   if (command === "meetings speakers delete") {
     const captureId =

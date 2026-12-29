@@ -583,6 +583,7 @@ func appendOtherEffectiveSpeakerDiffs(
 			order = append(order, s.SpeakerID)
 		}
 	}
+	const maxDryRunDiffChanges = 32
 	var changedIDs []string
 	for _, id := range order {
 		bVal, bOK := beforeMap[id]
@@ -591,10 +592,15 @@ func appendOtherEffectiveSpeakerDiffs(
 			continue
 		}
 		changedIDs = append(changedIDs, id)
+		if len(changes) >= maxDryRunDiffChanges {
+			continue
+		}
+		beforeVal := sanitizeAgentMeetingPreviewText(id+": "+formatEffectiveSpeakerState(bVal, bOK), 240)
+		afterVal := sanitizeAgentMeetingPreviewText(id+": "+formatEffectiveSpeakerState(aVal, aOK), 240)
 		changes = append(changes, dryRunDiffChange(
-			"effective_speaker:"+id,
-			formatEffectiveSpeakerState(bVal, bOK),
-			formatEffectiveSpeakerState(aVal, aOK),
+			"effective_speaker",
+			beforeVal,
+			afterVal,
 		))
 	}
 	return changes, changedIDs

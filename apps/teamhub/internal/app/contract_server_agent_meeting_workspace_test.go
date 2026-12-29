@@ -12,11 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -1354,9 +1356,9 @@ func TestAgentMeetingWorkspaceRound2ResidualP2Regressions(t *testing.T) {
 	}
 	foundALostSelf := false
 	for _, ch := range planNoSave.FrozenDiff.Changes {
-		if ch.Field == "effective_speaker:speaker_a" &&
-			ch.Before != nil && strings.Contains(*ch.Before, "is_self=true") && strings.Contains(*ch.Before, "contact_alice") &&
-			ch.After != nil && strings.Contains(*ch.After, "is_self=false") && !strings.Contains(*ch.After, "contact_alice") {
+		if ch.Field == "effective_speaker" &&
+			ch.Before != nil && strings.HasPrefix(*ch.Before, "speaker_a: ") && strings.Contains(*ch.Before, "is_self=true") && strings.Contains(*ch.Before, "contact_alice") &&
+			ch.After != nil && strings.HasPrefix(*ch.After, "speaker_a: ") && strings.Contains(*ch.After, "is_self=false") && !strings.Contains(*ch.After, "contact_alice") {
 			foundALostSelf = true
 		}
 	}
@@ -1402,9 +1404,9 @@ func TestAgentMeetingWorkspaceRound2ResidualP2Regressions(t *testing.T) {
 	}
 	foundARegainedSelf := false
 	for _, ch := range planDelB.FrozenDiff.Changes {
-		if ch.Field == "effective_speaker:speaker_a" &&
-			ch.Before != nil && strings.Contains(*ch.Before, "is_self=false") &&
-			ch.After != nil && strings.Contains(*ch.After, "is_self=true") && strings.Contains(*ch.After, "contact_alice") {
+		if ch.Field == "effective_speaker" &&
+			ch.Before != nil && strings.HasPrefix(*ch.Before, "speaker_a: ") && strings.Contains(*ch.Before, "is_self=false") &&
+			ch.After != nil && strings.HasPrefix(*ch.After, "speaker_a: ") && strings.Contains(*ch.After, "is_self=true") && strings.Contains(*ch.After, "contact_alice") {
 			foundARegainedSelf = true
 		}
 	}
@@ -1432,4 +1434,82 @@ func TestAgentMeetingWorkspaceRound2ResidualP2Regressions(t *testing.T) {
 	if planDelGhost.FrozenDiff.StateAfter == nil || *planDelGhost.FrozenDiff.StateAfter != "removed" || !hasPresenceRemoved {
 		t.Fatalf("R2-P2-3(c) zero-segment speaker delete preview = %s", delGhostDry.Body.String())
 	}
+
+	// 7. R3-P2-1: 64-char capture_id + 64-char speaker_id inherited-profile ripple plans
+	//    on BOTH speakers set --self --no-save-self-profile AND speakers delete MUST satisfy
+	//    every agent-dry-run.yaml OpenAPI schema constraint (fixed snake_case field <= 64,
+	//    before/after <= 240, target_id <= 128, summary <= 320, changes <= 32).
+	fieldRe := regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	assertDryRunPlanSchema := func(label string, plan teamhubagentapi.AgentDryRunPlan) {
+		t.Helper()
+		if len(plan.FrozenDiff.TargetId) == 0 || len(plan.FrozenDiff.TargetId) > 128 {
+			t.Fatalf("%s target_id length=%d out of [1,128]", label, len(plan.FrozenDiff.TargetId))
+		}
+		if utf8.RuneCountInString(plan.FrozenDiff.Summary) == 0 || utf8.RuneCountInString(plan.FrozenDiff.Summary) > 320 {
+			t.Fatalf("%s summary runes=%d out of [1,320]", label, utf8.RuneCountInString(plan.FrozenDiff.Summary))
+		}
+		if len(plan.FrozenDiff.Changes) > 32 {
+			t.Fatalf("%s changes count=%d exceeds 32", label, len(plan.FrozenDiff.Changes))
+		}
+		for _, ch := range plan.FrozenDiff.Changes {
+			if !fieldRe.MatchString(ch.Field) {
+				t.Fatalf("%s invalid dry-run change field %q (must match ^[a-z][a-z0-9_]{0,63}$)", label, ch.Field)
+			}
+			if ch.Before != nil && utf8.RuneCountInString(*ch.Before) > 240 {
+				t.Fatalf("%s field %q before exceeds 240 runes", label, ch.Field)
+			}
+			if ch.After != nil && utf8.RuneCountInString(*ch.After) > 240 {
+				t.Fatalf("%s field %q after exceeds 240 runes", label, ch.Field)
+			}
+		}
+	}
+
+	cap64 := strings.Repeat("c", 64)
+	spkA64 := "a" + strings.Repeat("1", 63)
+	spkB64 := "b" + strings.Repeat("2", 63)
+	capLongRipple := sampleMeetingCapture()
+	capLongRipple.captureID = cap64
+	capLongRipple.memo.CaptureSessionID = cap64
+	capLongRipple.segments = []meetingworkspace.StoredSegment{
+		{ID: "la_1", SourceSegmentIDs: []string{"la_1"}, StartOffsetMS: 0, EndOffsetMS: 1000, SpeakerID: spkA64, Text: "A"},
+		{ID: "lb_1", SourceSegmentIDs: []string{"lb_1"}, StartOffsetMS: 1000, EndOffsetMS: 2000, SpeakerID: spkB64, Text: "B"},
+	}
+	capLongRipple.original = append([]meetingworkspace.StoredSegment(nil), capLongRipple.segments...)
+	capLongRipple.speakers = map[string]meetingworkspace.SpeakerBinding{}
+	capLongRipple.selfProfile = &meetingworkspace.SelfSpeakerProfile{
+		DisplayName:      "Owner Long",
+		DefaultSpeakerID: spkA64,
+		WikiContactID:    "contact_alice",
+	}
+	svcLong := newFakeAgentMeetingWorkspaceService(capLongRipple)
+	_, handlerLong, _ := newMeetingWorkspaceTestApp(t, svcLong, func(_ context.Context, _, _ string) (agentauth.Authorization, error) {
+		return makeMeetingWorkspaceAuth("anotherme", "", "", false), nil
+	}, nil)
+
+	longSetDry := doAgentMeetingRequest(handlerLong, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"`+cap64+`","speaker_id":"`+spkB64+`","display_name":"Guest B","is_self":true,"save_as_self_profile":false,"dry_run":true}`, nil)
+	if longSetDry.Code != http.StatusOK {
+		t.Fatalf("R3-P2-1 long set dry-run = %d %s", longSetDry.Code, longSetDry.Body.String())
+	}
+	var longSetPlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(longSetDry.Body.Bytes(), &longSetPlan); err != nil {
+		t.Fatal(err)
+	}
+	assertDryRunPlanSchema("long_set_ripple", longSetPlan)
+
+	longSetLive := doAgentMeetingRequest(handlerLong, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"`+cap64+`","speaker_id":"`+spkB64+`","display_name":"Guest B","is_self":true,"save_as_self_profile":false}`, nil)
+	if longSetLive.Code != http.StatusOK {
+		t.Fatalf("R3-P2-1 long set live = %d %s", longSetLive.Code, longSetLive.Body.String())
+	}
+	longDelDry := doAgentMeetingRequest(handlerLong, http.MethodPost, "/api/agent/v1/meetings/speakers/delete", "th_agent_tok",
+		`{"capture_id":"`+cap64+`","speaker_id":"`+spkB64+`","dry_run":true}`, nil)
+	if longDelDry.Code != http.StatusOK {
+		t.Fatalf("R3-P2-1 long delete dry-run = %d %s", longDelDry.Code, longDelDry.Body.String())
+	}
+	var longDelPlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(longDelDry.Body.Bytes(), &longDelPlan); err != nil {
+		t.Fatal(err)
+	}
+	assertDryRunPlanSchema("long_delete_ripple", longDelPlan)
 }

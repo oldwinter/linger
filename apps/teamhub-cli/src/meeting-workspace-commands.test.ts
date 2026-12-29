@@ -966,37 +966,119 @@ describe("Anarlog Meeting Workspace CLI commands (P0-5a)", () => {
     const rerunRes = await dryFixture.run(shellTokens.slice(1));
     expect(rerunRes.code, rerunRes.stderr).toBe(0);
 
-    // R2-P2-6(b): Oversized (>500 char) speakers set 409 falls back to a bounded safe dry-run suggestion.
+    // R2-P2-6(b) & R3-P2-2: Exact 500 / 501 / 509 total-character boundary checks
+    // (including the 8-char "teamhub " prefix) using 64-char capture/speaker/doc IDs
+    // + 120-char display name + 50/51/59-char wiki contact IDs.
     const cap64 = "c".repeat(64);
     const spk64 = "s".repeat(64);
     const name120 = "N".repeat(120);
-    const wiki120 = "w".repeat(120);
     const doc64 = "d".repeat(64);
-    const longConflict = await fixture.run([
-      "meetings",
-      "speakers",
-      "set",
-      cap64,
-      spk64,
-      "--display-name",
-      name120,
-      "--wiki-contact-id",
-      wiki120,
-      "--contact-document-id",
-      doc64,
-      "--self",
-      "--no-save-self-profile",
-      "--json",
-    ]);
-    expect(longConflict.code).toBe(3);
-    const parsedLongErr = JSON.parse(longConflict.stderr) as {
-      error: { code: string; suggested_command?: string };
+    const runLongSpeakerConflict = async (wikiLen: number) => {
+      const wiki = "w".repeat(wikiLen);
+      const res = await fixture.run([
+        "meetings",
+        "speakers",
+        "set",
+        cap64,
+        spk64,
+        "--display-name",
+        name120,
+        "--wiki-contact-id",
+        wiki,
+        "--contact-document-id",
+        doc64,
+        "--self",
+        "--no-save-self-profile",
+        "--json",
+      ]);
+      expect(res.code).toBe(3);
+      return (
+        JSON.parse(res.stderr) as {
+          error: { code: string; suggested_command?: string };
+        }
+      ).error.suggested_command;
     };
-    expect(parsedLongErr.error.suggested_command).toBe(
-      `teamhub meetings speakers set ${cap64} ${spk64} --display-name "NAME" --dry-run --json`,
+
+    const exact500 = await runLongSpeakerConflict(50);
+    expect(exact500).toBe(
+      `teamhub meetings speakers set ${cap64} ${spk64} --display-name "${name120}" --wiki-contact-id ${"w".repeat(50)} --contact-document-id ${doc64} --self --no-save-self-profile --dry-run --json`,
     );
-    expect(
-      (parsedLongErr.error.suggested_command ?? "").length,
-    ).toBeLessThanOrEqual(500);
+    expect(exact500?.length).toBe(500);
+
+    const expectedFallback = `teamhub meetings speakers set ${cap64} ${spk64} --display-name "NAME" --dry-run --json`;
+    expect(expectedFallback.length).toBeLessThanOrEqual(500);
+
+    for (const overflowWikiLen of [51, 59, 120]) {
+      const suggestion = await runLongSpeakerConflict(overflowWikiLen);
+      expect(suggestion, `wikiLen=${overflowWikiLen}`).toBe(expectedFallback);
+      expect((suggestion ?? "").length).toBeLessThanOrEqual(500);
+    }
+
+    // R3-P2-1: Ajv validates 64-char capture_id + 64-char speaker_id ripple plans
+    // using fixed field "effective_speaker" (never colon-containing dynamic keys).
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    (addFormats as unknown as (instance: Ajv) => void)(ajv);
+    const validateSet = ajv.compile(
+      findCommand(["meetings", "speakers", "set"])!.outputSchema!,
+    );
+    const validateDel = ajv.compile(
+      findCommand(["meetings", "speakers", "delete"])!.outputSchema!,
+    );
+    const spkA64 = "a" + "1".repeat(63);
+    const spkB64 = "b" + "2".repeat(63);
+    const rippleSetPlan = {
+      dry_run: true,
+      action: "meetings_speaker_set",
+      tier: "B",
+      requires_confirmation: false,
+      affected_count: 1,
+      expected_state_version: `mspk1:${spkB64}:absent`,
+      risk_flags: ["metadata_change"],
+      frozen_diff: {
+        resource_type: "meeting_speaker",
+        target_id: cap64,
+        target_name: "Guest B",
+        state_before: "unbound",
+        state_after: "bound",
+        summary: `Bind speaker ${spkB64} on meeting ${cap64} to "Guest B"`,
+        changes: [
+          { field: "speaker_id", before: spkB64, after: spkB64 },
+          { field: "display_name", before: "(unbound)", after: "Guest B" },
+          { field: "is_self", before: "false", after: "true" },
+          {
+            field: "effective_speaker",
+            before: `${spkA64}: display_name="Owner Long", is_self=true, wiki_contact_id=contact_alice`,
+            after: `${spkA64}: display_name="Speaker", is_self=false`,
+          },
+        ],
+      },
+    };
+    expect(validateSet(rippleSetPlan), ajv.errorsText(validateSet.errors)).toBe(
+      true,
+    );
+
+    const rippleDelPlan = {
+      ...rippleSetPlan,
+      action: "meetings_speaker_delete",
+      expected_state_version: `mspk1:${spkB64}:0123456789abcdef`,
+      frozen_diff: {
+        ...rippleSetPlan.frozen_diff,
+        state_before: "bound",
+        state_after: "fallback",
+        changes: [
+          { field: "speaker_id", before: spkB64, after: spkB64 },
+          { field: "display_name", before: "Guest B", after: "Speaker" },
+          { field: "is_self", before: "true", after: "false" },
+          {
+            field: "effective_speaker",
+            before: `${spkA64}: display_name="Speaker", is_self=false`,
+            after: `${spkA64}: display_name="Owner Long", is_self=true, wiki_contact_id=contact_alice`,
+          },
+        ],
+      },
+    };
+    expect(validateDel(rippleDelPlan), ajv.errorsText(validateDel.errors)).toBe(
+      true,
+    );
   });
 });
