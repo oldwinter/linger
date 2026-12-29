@@ -19,10 +19,7 @@ JOIN actors a
   ON a.id = ar.actor_id
  AND a.tenant_id = ar.tenant_id
 WHERE ar.tenant_id = sqlc.arg(tenant_id)::text
-  AND (
-      ar.created_by_actor_id = sqlc.arg(owner_actor_id)::text
-      OR (ar.agent_type = 'anotherme' AND ar.represented_human_actor_id = sqlc.arg(owner_actor_id)::text)
-  )
+  AND COALESCE(ar.user_artifact_owner_actor_id, ar.represented_human_actor_id, ar.created_by_actor_id) = sqlc.arg(owner_actor_id)::text
   AND ar.status IN ('active', 'archived')
 ORDER BY CASE WHEN ar.agent_type = 'anotherme' THEN 0 ELSE 1 END,
          a.created_at ASC,

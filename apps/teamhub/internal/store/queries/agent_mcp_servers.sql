@@ -10,8 +10,7 @@ WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND caller.account_id = sqlc.arg(account_id)::text
   AND caller.kind = 'human'
   AND (
-      registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
   );
 
@@ -26,10 +25,7 @@ WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = sqlc.arg(account_id)::text
   AND caller.kind = 'human'
-  AND (
-      registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
-  )
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
 FOR UPDATE OF registration;
 
 -- name: LockMCPServerScope :exec

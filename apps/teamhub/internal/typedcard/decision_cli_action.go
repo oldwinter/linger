@@ -661,7 +661,7 @@ func verifyCliActionExecutionOwnership(
 		actualSponsor    string
 		actualComputerID string
 	)
-	err := q.QueryRow(ctx, `SELECT created_by_actor_id, COALESCE(computer_id, '') FROM agent_registrations
+	err := q.QueryRow(ctx, `SELECT COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id), COALESCE(computer_id, '') FROM agent_registrations
  WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
 		agentActorID, tenantID).Scan(&actualSponsor, &actualComputerID)
 	if errors.Is(err, pgx.ErrNoRows) {

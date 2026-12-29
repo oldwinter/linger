@@ -113,7 +113,7 @@ ORDER BY membership.room_id;
 -- name: GetActiveAgentRegistrationForAdmission :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at
+       created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,visibility_scope,agent_type,created_at,updated_at
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2 AND status='active'
 FOR SHARE;

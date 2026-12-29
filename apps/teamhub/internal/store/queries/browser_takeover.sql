@@ -11,7 +11,8 @@ JOIN local_computers computer
   ON computer.owner_tenant_id=owner.tenant_id AND computer.owner_actor_id=owner.id
  AND computer.removed_at IS NULL AND computer.status='online'
 JOIN agent_registrations registration
-  ON registration.tenant_id=owner.tenant_id AND registration.created_by_actor_id=owner.id
+  ON registration.tenant_id=owner.tenant_id
+ AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=owner.id
  AND registration.computer_id=computer.computer_id AND registration.status='active'
 JOIN agent_execution_contexts ctx
   ON ctx.tenant_id=registration.tenant_id AND ctx.agent_actor_id=registration.actor_id
@@ -63,7 +64,8 @@ ORDER BY run.started_at DESC,run.run_id;
 -- name: GetBrowserTakeoverAlertRoom :one
 -- A notification opens the original chat. Work without an origin is still
 -- reachable in its work Room. Each target must pass ListBrowserTakeoverRuns.
-SELECT ctx.tenant_id, registration.created_by_actor_id AS owner_actor_id,
+SELECT ctx.tenant_id,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS owner_actor_id,
        COALESCE(origin.room_id,live.home_room_id,run.status_room_id)::text AS room_id
 FROM agent_local_runs run
 JOIN agent_execution_contexts ctx ON ctx.context_key=run.context_key

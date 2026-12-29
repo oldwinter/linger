@@ -91,7 +91,7 @@ WHERE wi.tenant_id = $1::text
             ON registration.actor_id = sponsored_assignment.actor_id
            AND registration.tenant_id = wi.tenant_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $3::text
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $3::text
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card
@@ -228,7 +228,7 @@ work_item_counts AS (
                 ON registration.actor_id = sponsored_assignment.actor_id
                AND registration.tenant_id = wi.tenant_id
               WHERE sponsored_assignment.work_item_id = wi.id
-                AND registration.created_by_actor_id = $2::text
+                AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $2::text
           )
           OR EXISTS (
               SELECT 1 FROM message_cards card
@@ -977,7 +977,7 @@ WHERE wi.tenant_id = $2::text
             ON registration.actor_id = sponsored_assignment.actor_id
            AND registration.tenant_id = wi.tenant_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $1::text
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $1::text
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card

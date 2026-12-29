@@ -12,7 +12,7 @@ import (
 )
 
 const getRuntimeInteractionAuthority = `-- name: GetRuntimeInteractionAuthority :one
-SELECT registration.created_by_actor_id,
+SELECT COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS sponsor_actor_id,
        registration.local_runtime_type,
        EXISTS(
          SELECT 1 FROM agent_local_runs run
@@ -31,16 +31,16 @@ type GetRuntimeInteractionAuthorityParams struct {
 }
 
 type GetRuntimeInteractionAuthorityRow struct {
-	CreatedByActorID string      `json:"created_by_actor_id"`
+	SponsorActorID   string      `json:"sponsor_actor_id"`
 	LocalRuntimeType pgtype.Text `json:"local_runtime_type"`
 	Running          bool        `json:"running"`
 }
 
-// The Sponsor and Runtime of a live Context's Agent, and whether the Run is
-// still running without a cancellation request.
+// The effective Owner and Runtime of a live Context's Agent, and whether the
+// Run is still running without a cancellation request.
 func (q *Queries) GetRuntimeInteractionAuthority(ctx context.Context, arg GetRuntimeInteractionAuthorityParams) (GetRuntimeInteractionAuthorityRow, error) {
 	row := q.db.QueryRow(ctx, getRuntimeInteractionAuthority, arg.RunID, arg.ContextKey)
 	var i GetRuntimeInteractionAuthorityRow
-	err := row.Scan(&i.CreatedByActorID, &i.LocalRuntimeType, &i.Running)
+	err := row.Scan(&i.SponsorActorID, &i.LocalRuntimeType, &i.Running)
 	return i, err
 }

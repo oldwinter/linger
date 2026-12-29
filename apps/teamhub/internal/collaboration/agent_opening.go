@@ -62,13 +62,13 @@ var blankAgentOptions = [...]struct {
 // caller's transaction, when the Human is the Sponsor of a still uninitialized
 // Agent.
 func postBlankAgentOpening(ctx context.Context, queries *store.Queries, tenantID, roomID string, human, agent store.Actor) error {
-	registration, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+	registration, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
 		TenantID: tenantID, ActorID: agent.ID,
 	})
 	if err != nil {
 		return err
 	}
-	if registration.CreatedByActorID != human.ID || !IsUninitializedAgentProfile(registration.Instructions) {
+	if store.EffectiveRegistrationOwner(registration.UserArtifactOwnerActorID, registration.RepresentedHumanActorID, registration.CreatedByActorID) != human.ID || !IsUninitializedAgentProfile(registration.Instructions) {
 		return nil
 	}
 	return PostAgentOpening(ctx, queries, tenantID, roomID, human, agent,

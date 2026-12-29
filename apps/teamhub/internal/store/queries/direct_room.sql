@@ -11,7 +11,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
   AND agent.kind='agent'
   AND (
     registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=sqlc.arg(human_actor_id)::text OR
+    COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=sqlc.arg(human_actor_id)::text OR
     EXISTS (
       SELECT 1
       FROM active_room_members human_membership

@@ -12,10 +12,10 @@ import (
 )
 
 const getAgentSponsor = `-- name: GetAgentSponsor :one
-SELECT registration.created_by_actor_id AS sponsor_actor_id
+SELECT COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS sponsor_actor_id
 FROM agent_registrations registration
 JOIN actors sponsor
-  ON sponsor.id=registration.created_by_actor_id
+  ON sponsor.id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
  AND sponsor.tenant_id=registration.tenant_id
  AND sponsor.kind='human'
  AND sponsor.account_id IS NOT NULL
@@ -56,7 +56,7 @@ WHERE registration.tenant_id=$1::text
   AND registration.agent_type='general'
   AND (
     registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=$2::text OR
+    COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=$2::text OR
     EXISTS (
       SELECT 1
       FROM active_room_members sponsor_membership
@@ -79,7 +79,7 @@ WHERE registration.tenant_id=$1::text
         AND cursor_registration.agent_type='general'
         AND (
           cursor_registration.visibility_scope='workspace' OR
-          cursor_registration.created_by_actor_id=$2::text OR
+          COALESCE(cursor_registration.user_artifact_owner_actor_id, cursor_registration.represented_human_actor_id, cursor_registration.created_by_actor_id)=$2::text OR
           EXISTS (
             SELECT 1
             FROM active_room_members sponsor_membership
@@ -155,7 +155,7 @@ JOIN actors actor
  AND actor.tenant_id=registration.tenant_id
  AND actor.kind='agent'
 WHERE registration.tenant_id=$1::text
-  AND registration.created_by_actor_id=$2::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=$2::text
   AND registration.status='active'
   AND registration.agent_type IN ('anotherme','general')
 ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,

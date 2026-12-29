@@ -743,7 +743,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		}
 		return fakeRow{vals: []any{st.expiresAt}}
 
-	case strings.Contains(sql, "SELECT created_by_actor_id FROM agent_registrations"):
+	case strings.Contains(sql, "SELECT COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) FROM agent_registrations"):
 		st := tx.working()
 		return fakeRow{vals: []any{st.deciderID}}
 
