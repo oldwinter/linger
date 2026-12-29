@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -211,8 +212,20 @@ func (a *App) decodeAgentMeetingWorkspaceJSONObject(
 	return true
 }
 
+func (a *App) rejectAgentMeetingQueryParams(c *gin.Context) bool {
+	if c.Request != nil && c.Request.URL != nil && (c.Request.URL.RawQuery != "" || c.Request.URL.ForceQuery) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Meeting workspace POST endpoints do not accept query parameters")
+		return false
+	}
+	return true
+}
+
 func (a *App) parseAgentMeetingMemoQuery(c *gin.Context) (string, bool) {
-	queryValues := c.Request.URL.Query()
+	queryValues, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Meeting memo query string is malformed")
+		return "", false
+	}
 	for key, values := range queryValues {
 		if key != "capture_id" {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Meeting memo query contains an unknown parameter")
@@ -240,7 +253,11 @@ func (a *App) parseAgentMeetingMemoQuery(c *gin.Context) (string, bool) {
 }
 
 func (a *App) parseAgentMeetingTranscriptQuery(c *gin.Context) (string, bool, bool) {
-	queryValues := c.Request.URL.Query()
+	queryValues, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Meeting transcript query string is malformed")
+		return "", false, false
+	}
 	includeOriginal := false
 	for key, values := range queryValues {
 		if key != "capture_id" && key != "include_original" {
@@ -399,12 +416,16 @@ func buildAgentTranscriptEditDryRunSpec(
 	if err != nil {
 		return agentDryRunPlanSpec{}, err
 	}
+	if _, err := meetingworkspace.EncodeTranscriptRevisionSegments(nextSegments); err != nil {
+		return agentDryRunPlanSpec{}, err
+	}
 
 	changes := []teamhubagentapi.AgentDryRunDiffChange{
 		dryRunDiffChange("operation", editInput.Operation, editInput.Operation),
 		dryRunDiffChange("segment_count", strconv.Itoa(len(currentStored)), strconv.Itoa(len(nextSegments))),
 	}
 	affectedCount := 1
+	nextVersion := ws.RevisionVersion + 1
 	switch editInput.Operation {
 	case string(teamhubagentapi.AgentMeetingTranscriptEditOperationEditText):
 		beforeText := ""
@@ -437,8 +458,9 @@ func buildAgentTranscriptEditDryRunSpec(
 		}
 		changes = append(changes, dryRunDiffChange("speaker_id", beforeSpk, editInput.SpeakerID))
 	case string(teamhubagentapi.AgentMeetingTranscriptEditOperationResetToOriginal):
-		if !ws.HasEdits {
+		if ws.RevisionVersion == 0 || !ws.HasEdits {
 			affectedCount = 0
+			nextVersion = ws.RevisionVersion
 		}
 		changes = append(changes, dryRunDiffChange("has_edits", strconv.FormatBool(ws.HasEdits), "false"))
 	}
@@ -446,6 +468,10 @@ func buildAgentTranscriptEditDryRunSpec(
 	riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
 	if affectedCount > 0 {
 		riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
+	}
+	summary := fmt.Sprintf("Apply %s on meeting %s transcript (revision %d -> %d)", editInput.Operation, ws.CaptureSessionID, ws.RevisionVersion, nextVersion)
+	if affectedCount == 0 {
+		summary = fmt.Sprintf("Transcript for meeting %s already matches original ASR (no-op; revision remains v%d)", ws.CaptureSessionID, ws.RevisionVersion)
 	}
 	return agentDryRunPlanSpec{
 		Action:               "meetings_transcript_edit",
@@ -456,37 +482,66 @@ func buildAgentTranscriptEditDryRunSpec(
 		TargetID:             ws.CaptureSessionID,
 		TargetName:           ws.CaptureSessionID,
 		StateBefore:          "v" + strconv.Itoa(ws.RevisionVersion),
-		StateAfter:           "v" + strconv.Itoa(ws.RevisionVersion+1),
-		Summary:              fmt.Sprintf("Apply %s on meeting %s transcript (revision %d -> %d)", editInput.Operation, ws.CaptureSessionID, ws.RevisionVersion, ws.RevisionVersion+1),
+		StateAfter:           "v" + strconv.Itoa(nextVersion),
+		Summary:              summary,
 		Changes:              changes,
 	}, nil
 }
 
 func buildAgentSpeakerSetDryRunSpec(
+	ws meetingworkspace.TranscriptWorkspace,
 	captureID, speakerID, displayName, wikiContactID, contactDocID string,
 	isSelf, saveSelfProfile bool,
 	existing *meetingworkspace.SpeakerBinding,
 	liveVersion string,
 ) agentDryRunPlanSpec {
+	hasAnyExplicitSelf := findOtherExplicitSelfSpeaker(ws.Speakers, "") != nil
+	beforeResolved := meetingworkspace.ResolveFallbackSpeaker(speakerID, hasAnyExplicitSelf, ws.SelfSpeakerProfile)
 	beforeName := "(unbound)"
 	beforeSelf := "false"
 	beforeState := "unbound"
+	prevWiki := ""
+	prevDoc := ""
 	if existing != nil {
 		beforeName = sanitizeAgentMeetingPreviewText(existing.DisplayName, 120)
 		beforeSelf = strconv.FormatBool(existing.IsSelf)
 		beforeState = "bound"
+		prevWiki = existing.WikiContactID
+		prevDoc = existing.ContactDocumentID
+	} else if beforeResolved.IsSelf {
+		beforeName = sanitizeAgentMeetingPreviewText(beforeResolved.DisplayName, 120)
+		beforeSelf = "true"
+		beforeState = "self_profile_default"
+		prevWiki = beforeResolved.WikiContactID
 	}
+
 	afterName := sanitizeAgentMeetingPreviewText(displayName, 120)
 	changes := []teamhubagentapi.AgentDryRunDiffChange{
+		dryRunDiffChange("speaker_id", speakerID, speakerID),
 		dryRunDiffChange("display_name", beforeName, afterName),
 		dryRunDiffChange("is_self", beforeSelf, strconv.FormatBool(isSelf)),
 		dryRunDiffChange("save_self_profile", "false", strconv.FormatBool(saveSelfProfile)),
 	}
-	prevWiki := ""
-	prevDoc := ""
-	if existing != nil {
-		prevWiki = existing.WikiContactID
-		prevDoc = existing.ContactDocumentID
+	affectedCount := 1
+	var clearedSelf *meetingworkspace.SpeakerBinding
+	if isSelf {
+		clearedSelf = findOtherExplicitSelfSpeaker(ws.Speakers, speakerID)
+		if clearedSelf != nil {
+			affectedCount++
+			clearedLabel := sanitizeAgentMeetingPreviewText(clearedSelf.SpeakerID+" ("+clearedSelf.DisplayName+")", 120)
+			changes = append(changes, dryRunDiffChange("cleared_self_speaker", clearedLabel, "is_self=false"))
+		}
+	}
+	if saveSelfProfile {
+		prevProfile := "(none)"
+		if ws.SelfSpeakerProfile != nil && (ws.SelfSpeakerProfile.DefaultSpeakerID != "" || ws.SelfSpeakerProfile.DisplayName != "") {
+			prevProfile = sanitizeAgentMeetingPreviewText(
+				ws.SelfSpeakerProfile.DefaultSpeakerID+" ("+ws.SelfSpeakerProfile.DisplayName+")",
+				120,
+			)
+		}
+		nextProfile := sanitizeAgentMeetingPreviewText(speakerID+" ("+afterName+")", 120)
+		changes = append(changes, dryRunDiffChange("self_speaker_profile", prevProfile, nextProfile))
 	}
 	if wikiContactID != "" || prevWiki != "" {
 		changes = append(changes, dryRunDiffChange(
@@ -503,16 +558,19 @@ func buildAgentSpeakerSetDryRunSpec(
 		))
 	}
 	summary := fmt.Sprintf("Bind speaker %s on meeting %s to %q", speakerID, captureID, afterName)
+	if clearedSelf != nil {
+		summary += fmt.Sprintf(" (clears is_self on %s)", clearedSelf.SpeakerID)
+	}
 	if saveSelfProfile {
 		summary += " (also updates self_speaker_profile)"
 	}
 	return agentDryRunPlanSpec{
 		Action:               "meetings_speaker_set",
-		AffectedCount:        1,
+		AffectedCount:        affectedCount,
 		ExpectedStateVersion: liveVersion,
 		RiskFlags:            []teamhubagentapi.AgentDryRunRiskFlag{teamhubagentapi.AgentDryRunRiskFlagMetadataChange},
 		ResourceType:         "meeting_speaker",
-		TargetID:             captureID + ":" + speakerID,
+		TargetID:             captureID,
 		TargetName:           afterName,
 		StateBefore:          beforeState,
 		StateAfter:           "bound",
@@ -524,6 +582,16 @@ func buildAgentSpeakerSetDryRunSpec(
 func findSpeakerBindingByID(speakers []meetingworkspace.SpeakerBinding, speakerID string) *meetingworkspace.SpeakerBinding {
 	for i := range speakers {
 		if speakers[i].SpeakerID == speakerID && speakers[i].UpdatedAt != nil {
+			copied := speakers[i]
+			return &copied
+		}
+	}
+	return nil
+}
+
+func findOtherExplicitSelfSpeaker(speakers []meetingworkspace.SpeakerBinding, excludeSpeakerID string) *meetingworkspace.SpeakerBinding {
+	for i := range speakers {
+		if speakers[i].UpdatedAt != nil && speakers[i].IsSelf && speakers[i].SpeakerID != excludeSpeakerID {
 			copied := speakers[i]
 			return &copied
 		}

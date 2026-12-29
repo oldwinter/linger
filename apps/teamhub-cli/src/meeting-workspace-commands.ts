@@ -194,18 +194,18 @@ function parseSegmentIdsFlag(raw: string): string[] {
       "must not contain NUL bytes.",
     );
   }
-  const parts = raw
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  if (parts.length < 2 || parts.length > 200) {
-    throw invalidFlag(
-      "--segment-ids",
-      "out_of_range",
-      "must list 2 to 200 comma-separated segment IDs.",
-    );
-  }
-  for (const id of parts) {
+  const rawParts = raw.split(",");
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPart of rawParts) {
+    const id = rawPart.trim();
+    if (!id) {
+      throw invalidFlag(
+        "--segment-ids",
+        "invalid_value",
+        "must not contain empty segment IDs.",
+      );
+    }
     if (id.length > 128) {
       throw invalidFlag(
         "--segment-ids",
@@ -213,6 +213,22 @@ function parseSegmentIdsFlag(raw: string): string[] {
         "each segment ID must be at most 128 characters.",
       );
     }
+    if (seen.has(id)) {
+      throw invalidFlag(
+        "--segment-ids",
+        "invalid_value",
+        `must not contain duplicate segment ID "${id}".`,
+      );
+    }
+    seen.add(id);
+    parts.push(id);
+  }
+  if (parts.length < 2 || parts.length > 200) {
+    throw invalidFlag(
+      "--segment-ids",
+      "out_of_range",
+      "must list 2 to 200 comma-separated segment IDs.",
+    );
   }
   return parts;
 }
@@ -353,10 +369,12 @@ export const meetingWorkspaceCommandDefinitions: readonly CommandDefinition[] =
         "--content": {
           description:
             "Inline Markdown memo text; exclusive with --file (outside code, \\n, \\t and \\\\ are decoded).",
+          rejectLeadingHyphen: "separate-known-flag",
         },
         "--file": {
           description:
             "Read UTF-8 memo Markdown from a regular file or - for stdin; exclusive with --content.",
+          rejectLeadingHyphen: "separate-known-flag",
         },
         ...dryRunCommandOptions,
       },

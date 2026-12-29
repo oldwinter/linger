@@ -1838,4 +1838,110 @@ describe("MCP progressive discovery and governed invocation", () => {
     expect(waitBadRes.isError).toBe(true);
     expect(waitBadRes.parsed.exit_code).toBe(2);
   });
+
+  it("P2-10: honors schema maxItems up to 200 for meetings transcript edit segment_ids while keeping 64 cap for unrelated arrays", async () => {
+    const seenSegmentCounts: number[] = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        if (urlText.endsWith("/api/agent/v1/meetings/transcript/edits")) {
+          const bodyText =
+            input instanceof Request
+              ? await input.clone().text()
+              : requestBodyText(init?.body);
+          const body = bodyText
+            ? (JSON.parse(bodyText) as { segment_ids?: string[] })
+            : {};
+          seenSegmentCounts.push(body.segment_ids?.length ?? 0);
+          return Response.json({
+            capture_id: "cap_01",
+            revision_version: 1,
+            updated_at: "2026-12-29T06:00:00Z",
+            base_offset_ms: 0,
+            has_edits: true,
+            state_version: "mtrans1:1:1766988000000000000",
+            segments: [],
+            speakers: [],
+            rendered_markdown: "merged",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const ids65 = Array.from({ length: 65 }, (_, i) => `seg_${i + 1}`);
+    const ids200 = Array.from({ length: 200 }, (_, i) => `seg_${i + 1}`);
+    const ids201 = Array.from({ length: 201 }, (_, i) => `seg_${i + 1}`);
+
+    const res65 = await callTool("invoke_capability", {
+      command: "meetings transcript edit",
+      args: {
+        capture_id: "cap_01",
+        operation: "merge_segments",
+        segment_ids: ids65,
+      },
+    });
+    expect(res65.isError).toBe(false);
+
+    const res200 = await callTool("invoke_capability", {
+      command: "meetings transcript edit",
+      args: {
+        capture_id: "cap_01",
+        operation: "merge_segments",
+        segment_ids: ids200,
+      },
+    });
+    expect(res200.isError).toBe(false);
+    expect(seenSegmentCounts).toEqual([65, 200]);
+
+    // 201 segment_ids must fail with JSON-RPC INVALID_PARAMS without hitting TeamHub.
+    const callsBefore201 = fetcher.mock.calls.length;
+    const raw201 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "meetings transcript edit",
+            args: {
+              capture_id: "cap_01",
+              operation: "merge_segments",
+              segment_ids: ids201,
+            },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(raw201.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(raw201.error?.message).toMatch(
+      /exceeds maximum list length \(200\)/u,
+    );
+    expect(fetcher.mock.calls.length).toBe(callsBefore201);
+
+    // Unrelated array parameter (`skills preflight` `commands`) remains capped at 64.
+    const cmds65 = Array.from({ length: 65 }, (_, i) => `room list ${i}`);
+    const rawCmds65 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "skills preflight",
+            args: {
+              commands: cmds65,
+              offline: true,
+            },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(rawCmds65.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(rawCmds65.error?.message).toMatch(
+      /exceeds maximum list length \(64\)/u,
+    );
+  });
 });

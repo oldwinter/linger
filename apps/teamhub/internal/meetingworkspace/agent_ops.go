@@ -36,8 +36,20 @@ func MeetingWorkspaceAgentIdempotencyOperation(tenantID string) string {
 	return "agentMeetingWorkspace:" + tenantID
 }
 
-func meetingWorkspaceMutationLockKey(tenantID, ownerActorID, captureID string) string {
+// MutationLockKey returns the shared per-meeting advisory transaction lock key
+// used by UI and Agent writers (including UI/Agent meeting hide) to serialize
+// all mutations on one owner's capture session.
+//
+// Lock ordering invariant: whenever a transaction also mutates owner
+// preferences, it MUST acquire MutationLockKey BEFORE PreferencesLockKey.
+func MutationLockKey(tenantID, ownerActorID, captureID string) string {
 	return "meeting-workspace:" + tenantID + ":" + ownerActorID + ":" + captureID
+}
+
+// PreferencesLockKey returns the shared per-owner advisory transaction lock key
+// serializing read-modify-write updates on meeting_workspace_preferences.
+func PreferencesLockKey(tenantID, ownerActorID string) string {
+	return "meeting-workspace-prefs:" + tenantID + ":" + ownerActorID
 }
 
 // ValidCaptureID reports whether captureID matches the canonical opaque ID pattern.
@@ -270,6 +282,93 @@ func (s *Service) InspectCaptureState(
 	}, nil
 }
 
+// ValidateSpeakerContactReferences runs the read-only Personal Wiki / contact
+// document ownership and cross-reference validation used by both live speaker
+// writes and dry-run previews.
+func (s *Service) ValidateSpeakerContactReferences(
+	ctx context.Context,
+	tenantID, ownerActorID, wikiContactID, contactDocID string,
+) error {
+	return s.validateContactReferences(
+		ctx,
+		s.queries,
+		tenantID,
+		ownerActorID,
+		strings.TrimSpace(wikiContactID),
+		strings.TrimSpace(contactDocID),
+	)
+}
+
+// HideMeetingAgent atomically verifies expectedStateVersion and hides captureID
+// for (tenantID, ownerActorID) inside a single transaction guarded by
+// MutationLockKey (shared with UI HideMeeting, memo, transcript, and speaker
+// writers), failing closed with ErrVersionConflict on state drift or when the
+// meeting is already hidden.
+func (s *Service) HideMeetingAgent(
+	ctx context.Context,
+	tenantID, ownerActorID, captureID, expectedStateVersion string,
+) error {
+	if !s.canBeginTx() || !ValidCaptureID(captureID) || !ValidHideStateVersion(captureID, expectedStateVersion) {
+		return fmt.Errorf("%w: invalid meeting hide parameters", ErrInvalidInput)
+	}
+	return s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
+		capture, err := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("authorize meeting capture for hide: %w", err)
+		}
+		if capture.IsHidden {
+			return ErrVersionConflict
+		}
+		memoVersion := 0
+		if memoRow, memoErr := q.GetMeetingMemo(ctx, store.GetMeetingMemoParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+		}); memoErr == nil {
+			memoVersion = int(memoRow.Version)
+		} else if !errors.Is(memoErr, pgx.ErrNoRows) {
+			return fmt.Errorf("inspect meeting memo version for hide: %w", memoErr)
+		}
+		transcriptVersion := 0
+		if revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+		}); revErr == nil {
+			transcriptVersion = int(revRow.Version)
+		} else if !errors.Is(revErr, pgx.ErrNoRows) {
+			return fmt.Errorf("inspect meeting transcript version for hide: %w", revErr)
+		}
+		liveVersion := HideStateVersion(capture.ID, capture.IsHidden, memoVersion, transcriptVersion)
+		if subtle.ConstantTimeCompare([]byte(liveVersion), []byte(expectedStateVersion)) != 1 {
+			return ErrVersionConflict
+		}
+		found, err := q.HideMeeting(ctx, store.HideMeetingParams{
+			CaptureSessionID: captureID,
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+		})
+		if err != nil {
+			return fmt.Errorf("hide meeting: %w", err)
+		}
+		if !found {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 // PutMemoAgentInput carries Agent API inputs for saving a private meeting memo.
 type PutMemoAgentInput struct {
 	OwnerAccountID       string
@@ -285,7 +384,7 @@ type PutMemoAgentInput struct {
 // combining advisory lock serialization, optional idempotency replay/save,
 // expected_state_version verification, and atomic SQL CAS.
 func (s *Service) PutMemoAgent(ctx context.Context, input PutMemoAgentInput) (Memo, error) {
-	if s.pool == nil || !ValidCaptureID(input.CaptureID) ||
+	if !s.canBeginTx() || !ValidCaptureID(input.CaptureID) ||
 		strings.TrimSpace(input.OwnerAccountID) == "" ||
 		utf8.RuneCountInString(input.MemoMarkdown) > MaxMemoRunes {
 		return Memo{}, fmt.Errorf("%w: invalid meeting memo input", ErrInvalidInput)
@@ -297,7 +396,7 @@ func (s *Service) PutMemoAgent(ctx context.Context, input PutMemoAgentInput) (Me
 	}
 
 	var saved Memo
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
 		var (
 			idemKey idempotency.Key
 			reqHash []byte
@@ -334,8 +433,8 @@ func (s *Service) PutMemoAgent(ctx context.Context, input PutMemoAgentInput) (Me
 			}
 		}
 
-		q := s.queries.WithTx(tx)
-		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
 			return err
 		}
 		if _, err := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
@@ -366,7 +465,9 @@ func (s *Service) PutMemoAgent(ctx context.Context, input PutMemoAgentInput) (Me
 			}
 		}
 
-		if current.Version == 0 {
+		if current.Version > 0 && current.MemoMarkdown == input.MemoMarkdown {
+			saved = current
+		} else if current.Version == 0 {
 			row, err := q.InsertMeetingMemoInitial(ctx, store.InsertMeetingMemoInitialParams{
 				TenantID:         input.TenantID,
 				OwnerActorID:     input.OwnerActorID,
@@ -380,6 +481,16 @@ func (s *Service) PutMemoAgent(ctx context.Context, input PutMemoAgentInput) (Me
 				return fmt.Errorf("insert meeting memo: %w", err)
 			}
 			saved = memoFromRow(row)
+			if strings.TrimSpace(input.MemoMarkdown) != "" {
+				if err := q.MarkMeetingSummaryMemoFused(ctx, store.MarkMeetingSummaryMemoFusedParams{
+					TenantID:             input.TenantID,
+					OwnerActorID:         input.OwnerActorID,
+					CaptureSessionID:     input.CaptureID,
+					LastSummaryMemoFused: true,
+				}); err != nil {
+					return fmt.Errorf("mark meeting memo taint: %w", err)
+				}
+			}
 		} else {
 			row, err := q.UpdateMeetingMemoCAS(ctx, store.UpdateMeetingMemoCASParams{
 				TenantID:         input.TenantID,
@@ -395,16 +506,15 @@ func (s *Service) PutMemoAgent(ctx context.Context, input PutMemoAgentInput) (Me
 				return fmt.Errorf("update meeting memo: %w", err)
 			}
 			saved = memoFromRow(row)
-		}
-
-		if strings.TrimSpace(input.MemoMarkdown) != "" {
-			if err := q.MarkMeetingSummaryMemoFused(ctx, store.MarkMeetingSummaryMemoFusedParams{
-				TenantID:             input.TenantID,
-				OwnerActorID:         input.OwnerActorID,
-				CaptureSessionID:     input.CaptureID,
-				LastSummaryMemoFused: true,
-			}); err != nil {
-				return fmt.Errorf("mark meeting memo taint: %w", err)
+			if strings.TrimSpace(input.MemoMarkdown) != "" {
+				if err := q.MarkMeetingSummaryMemoFused(ctx, store.MarkMeetingSummaryMemoFusedParams{
+					TenantID:             input.TenantID,
+					OwnerActorID:         input.OwnerActorID,
+					CaptureSessionID:     input.CaptureID,
+					LastSummaryMemoFused: true,
+				}); err != nil {
+					return fmt.Errorf("mark meeting memo taint: %w", err)
+				}
 			}
 		}
 
@@ -448,7 +558,7 @@ func (s *Service) ApplyTranscriptEditAgent(
 	ctx context.Context,
 	input ApplyTranscriptEditAgentInput,
 ) (TranscriptWorkspace, error) {
-	if s.pool == nil || !ValidCaptureID(input.CaptureID) || strings.TrimSpace(input.OwnerAccountID) == "" {
+	if !s.canBeginTx() || !ValidCaptureID(input.CaptureID) || strings.TrimSpace(input.OwnerAccountID) == "" {
 		return TranscriptWorkspace{}, fmt.Errorf("%w: invalid transcript edit input", ErrInvalidInput)
 	}
 	if input.ExpectedStateVersion != "" {
@@ -458,7 +568,7 @@ func (s *Service) ApplyTranscriptEditAgent(
 	}
 
 	var workspace TranscriptWorkspace
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
 		var (
 			idemKey idempotency.Key
 			reqHash []byte
@@ -495,8 +605,8 @@ func (s *Service) ApplyTranscriptEditAgent(
 			}
 		}
 
-		q := s.queries.WithTx(tx)
-		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
 			return err
 		}
 		capture, err := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
@@ -532,10 +642,12 @@ func (s *Service) ApplyTranscriptEditAgent(
 		}
 
 		currentVersion := 0
+		currentHasEdits := false
 		var currentUpdatedAt *time.Time
 		currentSegments := original
 		if revErr == nil {
 			currentVersion = int(revRow.Version)
+			currentHasEdits = revRow.HasEdits
 			if revRow.UpdatedAt.Valid {
 				ts := revRow.UpdatedAt.Time.UTC()
 				currentUpdatedAt = &ts
@@ -557,50 +669,54 @@ func (s *Service) ApplyTranscriptEditAgent(
 			}
 		}
 
-		editInput := input.Edit
-		editInput.ExpectedVersion = currentVersion
-		nextSegments, hasEdits, editErr := ApplyTranscriptEdit(currentSegments, original, editInput)
-		if editErr != nil {
-			return editErr
-		}
-		encoded, err := json.Marshal(nextSegments)
-		if err != nil {
-			return fmt.Errorf("encode transcript revision: %w", err)
-		}
-		if len(encoded) > MaxTranscriptRevisionBytes {
-			return fmt.Errorf("%w: transcript revision exceeds max payload size", ErrInvalidTranscriptEdit)
-		}
-
-		if currentVersion == 0 {
-			if _, err := q.InsertMeetingTranscriptRevisionInitial(ctx, store.InsertMeetingTranscriptRevisionInitialParams{
-				TenantID:         input.TenantID,
-				OwnerActorID:     input.OwnerActorID,
-				CaptureSessionID: input.CaptureID,
-				Segments:         encoded,
-				HasEdits:         hasEdits,
-			}); errors.Is(err, pgx.ErrNoRows) {
-				return ErrTranscriptConflict
-			} else if err != nil {
-				return fmt.Errorf("insert transcript revision: %w", err)
+		if input.Edit.Operation == "reset_to_original" && (currentVersion == 0 || !currentHasEdits) {
+			workspace, err = s.buildTranscriptWorkspace(ctx, q, capture, input.TenantID, input.OwnerActorID)
+			if err != nil {
+				return err
 			}
 		} else {
-			if _, err := q.UpdateMeetingTranscriptRevisionCAS(ctx, store.UpdateMeetingTranscriptRevisionCASParams{
-				TenantID:         input.TenantID,
-				OwnerActorID:     input.OwnerActorID,
-				CaptureSessionID: input.CaptureID,
-				Segments:         encoded,
-				HasEdits:         hasEdits,
-				ExpectedVersion:  int32(currentVersion),
-			}); errors.Is(err, pgx.ErrNoRows) {
-				return ErrTranscriptConflict
-			} else if err != nil {
-				return fmt.Errorf("update transcript revision: %w", err)
+			editInput := input.Edit
+			editInput.ExpectedVersion = currentVersion
+			nextSegments, hasEdits, editErr := ApplyTranscriptEdit(currentSegments, original, editInput)
+			if editErr != nil {
+				return editErr
 			}
-		}
+			encoded, err := EncodeTranscriptRevisionSegments(nextSegments)
+			if err != nil {
+				return err
+			}
 
-		workspace, err = s.buildTranscriptWorkspace(ctx, q, capture, input.TenantID, input.OwnerActorID)
-		if err != nil {
-			return err
+			if currentVersion == 0 {
+				if _, err := q.InsertMeetingTranscriptRevisionInitial(ctx, store.InsertMeetingTranscriptRevisionInitialParams{
+					TenantID:         input.TenantID,
+					OwnerActorID:     input.OwnerActorID,
+					CaptureSessionID: input.CaptureID,
+					Segments:         encoded,
+					HasEdits:         hasEdits,
+				}); errors.Is(err, pgx.ErrNoRows) {
+					return ErrTranscriptConflict
+				} else if err != nil {
+					return fmt.Errorf("insert transcript revision: %w", err)
+				}
+			} else {
+				if _, err := q.UpdateMeetingTranscriptRevisionCAS(ctx, store.UpdateMeetingTranscriptRevisionCASParams{
+					TenantID:         input.TenantID,
+					OwnerActorID:     input.OwnerActorID,
+					CaptureSessionID: input.CaptureID,
+					Segments:         encoded,
+					HasEdits:         hasEdits,
+					ExpectedVersion:  int32(currentVersion),
+				}); errors.Is(err, pgx.ErrNoRows) {
+					return ErrTranscriptConflict
+				} else if err != nil {
+					return fmt.Errorf("update transcript revision: %w", err)
+				}
+			}
+
+			workspace, err = s.buildTranscriptWorkspace(ctx, q, capture, input.TenantID, input.OwnerActorID)
+			if err != nil {
+				return err
+			}
 		}
 
 		if input.OperationID != "" {
@@ -655,7 +771,7 @@ func (s *Service) UpsertSpeakerAgent(
 	displayName := strings.TrimSpace(input.Speaker.DisplayName)
 	wikiContactID := strings.TrimSpace(input.Speaker.WikiContactID)
 	contactDocID := strings.TrimSpace(input.Speaker.ContactDocumentID)
-	if s.pool == nil || !ValidCaptureID(input.CaptureID) ||
+	if !s.canBeginTx() || !ValidCaptureID(input.CaptureID) ||
 		strings.TrimSpace(input.OwnerAccountID) == "" ||
 		!ValidSpeakerID(speakerID) || displayName == "" ||
 		utf8.RuneCountInString(displayName) > MaxSpeakerDisplayNameRunes {
@@ -673,7 +789,7 @@ func (s *Service) UpsertSpeakerAgent(
 	}
 
 	var out UpsertSpeakerAgentResult
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
 		var (
 			idemKey idempotency.Key
 			reqHash []byte
@@ -720,17 +836,19 @@ func (s *Service) UpsertSpeakerAgent(
 			}
 		}
 
-		q := s.queries.WithTx(tx)
-		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
 			return err
 		}
-		if _, err := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
+		capture, err := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
 			TenantID:         input.TenantID,
 			OwnerActorID:     input.OwnerActorID,
 			CaptureSessionID: input.CaptureID,
-		}); errors.Is(err, pgx.ErrNoRows) {
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
-		} else if err != nil {
+		}
+		if err != nil {
 			return fmt.Errorf("authorize meeting capture: %w", err)
 		}
 		if err := s.validateContactReferences(ctx, q, input.TenantID, input.OwnerActorID, wikiContactID, contactDocID); err != nil {
@@ -777,6 +895,9 @@ func (s *Service) UpsertSpeakerAgent(
 		}
 		var updatedSelf *SelfSpeakerProfile
 		if saveSelf {
+			if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(input.TenantID, input.OwnerActorID)); err != nil {
+				return err
+			}
 			prefs, err := s.readPreferencesTx(ctx, q, input.TenantID, input.OwnerActorID)
 			if err != nil {
 				return err
@@ -792,6 +913,10 @@ func (s *Service) UpsertSpeakerAgent(
 			}
 			updatedSelf = profile
 		}
+		segmentCount, err := countEffectiveSegmentsForSpeakerTx(ctx, q, capture, input.TenantID, input.OwnerActorID, speakerID)
+		if err != nil {
+			return err
+		}
 		ts := row.UpdatedAt.Time.UTC()
 		binding := SpeakerBinding{
 			SpeakerID:         row.SpeakerID,
@@ -800,6 +925,7 @@ func (s *Service) UpsertSpeakerAgent(
 			WikiContactID:     row.WikiContactID.String,
 			ContactDocumentID: row.ContactDocumentID.String,
 			IsSelf:            row.IsSelf,
+			SegmentCount:      segmentCount,
 			UpdatedAt:         &ts,
 		}
 		out = UpsertSpeakerAgentResult{
@@ -846,7 +972,7 @@ type DeleteSpeakerAgentInput struct {
 // expected_state_version verification.
 func (s *Service) DeleteSpeakerAgent(ctx context.Context, input DeleteSpeakerAgentInput) (bool, error) {
 	speakerID := strings.TrimSpace(input.SpeakerID)
-	if s.pool == nil || !ValidCaptureID(input.CaptureID) ||
+	if !s.canBeginTx() || !ValidCaptureID(input.CaptureID) ||
 		strings.TrimSpace(input.OwnerAccountID) == "" ||
 		!ValidSpeakerID(speakerID) {
 		return false, fmt.Errorf("%w: invalid capture_id or speaker_id", ErrInvalidInput)
@@ -856,7 +982,7 @@ func (s *Service) DeleteSpeakerAgent(ctx context.Context, input DeleteSpeakerAge
 	}
 
 	var deleted bool
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
 		var (
 			idemKey idempotency.Key
 			reqHash []byte
@@ -897,8 +1023,8 @@ func (s *Service) DeleteSpeakerAgent(ctx context.Context, input DeleteSpeakerAge
 			}
 		}
 
-		q := s.queries.WithTx(tx)
-		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(input.TenantID, input.OwnerActorID, input.CaptureID)); err != nil {
 			return err
 		}
 		if _, err := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
@@ -991,4 +1117,43 @@ func lookupSpeakerBindingTx(
 		return &binding, nil
 	}
 	return nil, nil
+}
+
+func countEffectiveSegmentsForSpeakerTx(
+	ctx context.Context,
+	q *store.Queries,
+	capture store.AuthorizeMeetingWorkspaceCaptureRow,
+	tenantID, ownerActorID, speakerID string,
+) (int, error) {
+	var segments []StoredSegment
+	revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
+		TenantID:         tenantID,
+		OwnerActorID:     ownerActorID,
+		CaptureSessionID: capture.ID,
+	})
+	if revErr == nil {
+		if err := json.Unmarshal(revRow.Segments, &segments); err != nil {
+			return 0, fmt.Errorf("decode transcript revision for speaker count: %w", err)
+		}
+	} else if errors.Is(revErr, pgx.ErrNoRows) {
+		origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, capture.ID)
+		if err != nil {
+			return 0, fmt.Errorf("list original transcript segments for speaker count: %w", err)
+		}
+		var clipEnd *int64
+		if capture.TranscriptEndOffsetMs.Valid {
+			v := capture.TranscriptEndOffsetMs.Int64
+			clipEnd = &v
+		}
+		segments = SegmentsFromOriginal(origRows, clipEnd)
+	} else {
+		return 0, fmt.Errorf("read transcript revision for speaker count: %w", revErr)
+	}
+	count := 0
+	for _, seg := range segments {
+		if seg.SpeakerID == speakerID {
+			count++
+		}
+	}
+	return count, nil
 }

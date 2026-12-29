@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -35,11 +36,9 @@ type agentMeetingWorkspaceService interface {
 	ApplyTranscriptEditAgent(ctx context.Context, input meetingworkspace.ApplyTranscriptEditAgentInput) (meetingworkspace.TranscriptWorkspace, error)
 	UpsertSpeakerAgent(ctx context.Context, input meetingworkspace.UpsertSpeakerAgentInput) (meetingworkspace.UpsertSpeakerAgentResult, error)
 	DeleteSpeakerAgent(ctx context.Context, input meetingworkspace.DeleteSpeakerAgentInput) (bool, error)
+	ValidateSpeakerContactReferences(ctx context.Context, tenantID, ownerActorID, wikiContactID, contactDocID string) error
 	InspectCaptureState(ctx context.Context, tenantID, ownerActorID, captureID string) (meetingworkspace.CaptureHideState, error)
-}
-
-type agentMeetingHideService interface {
-	HideMeeting(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (bool, error)
+	HideMeetingAgent(ctx context.Context, tenantID, ownerActorID, captureID, expectedStateVersion string) error
 }
 
 var _ agentMeetingWorkspaceService = (*meetingworkspace.Service)(nil)
@@ -55,16 +54,6 @@ func (a *App) meetingWorkspaceAgentService() agentMeetingWorkspaceService {
 	}
 	if a.meetingWorkspace != nil {
 		return a.meetingWorkspace
-	}
-	return nil
-}
-
-func (a *App) meetingHideAgentService() agentMeetingHideService {
-	if a.agentMeetingHider != nil {
-		return a.agentMeetingHider
-	}
-	if a.voice != nil {
-		return a.voice
 	}
 	return nil
 }
@@ -117,6 +106,9 @@ func (a *App) putAgentMeetingMemo(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !a.rejectAgentMeetingQueryParams(c) {
+		return
+	}
 	var req teamhubagentapi.AgentMeetingMemoSetRequest
 	if !a.decodeAgentMeetingWorkspaceJSONObject(
 		c,
@@ -163,18 +155,20 @@ func (a *App) putAgentMeetingMemo(c *gin.Context) {
 		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, liveVersion, "Meeting memo") {
 			return
 		}
-		changed := current.MemoMarkdown != req.MemoMarkdown
+		willMutate := current.Version == 0 || current.MemoMarkdown != req.MemoMarkdown
 		affectedCount := 0
+		nextVersion := current.Version
 		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
-		if changed {
+		if willMutate {
 			affectedCount = 1
+			nextVersion = current.Version + 1
 			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
 		}
 		beforePreview := sanitizeAgentMeetingPreviewText(current.MemoMarkdown, agentMeetingDryRunPreviewMaxLen)
 		afterPreview := sanitizeAgentMeetingPreviewText(req.MemoMarkdown, agentMeetingDryRunPreviewMaxLen)
-		summary := fmt.Sprintf("Save private memo for meeting %s (version %d -> %d)", req.CaptureId, current.Version, current.Version+1)
-		if !changed {
-			summary = fmt.Sprintf("Private memo for meeting %s is unchanged (no-op content diff)", req.CaptureId)
+		summary := fmt.Sprintf("Save private memo for meeting %s (version %d -> %d)", req.CaptureId, current.Version, nextVersion)
+		if !willMutate {
+			summary = fmt.Sprintf("Private memo for meeting %s is unchanged (no-op; version remains v%d)", req.CaptureId, current.Version)
 		}
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "meetings_memo_set",
@@ -185,7 +179,7 @@ func (a *App) putAgentMeetingMemo(c *gin.Context) {
 			TargetID:             req.CaptureId,
 			TargetName:           req.CaptureId,
 			StateBefore:          "v" + strconv.Itoa(current.Version),
-			StateAfter:           "v" + strconv.Itoa(current.Version+1),
+			StateAfter:           "v" + strconv.Itoa(nextVersion),
 			Summary:              summary,
 			Changes: []teamhubagentapi.AgentDryRunDiffChange{
 				dryRunDiffChange("memo_markdown", beforePreview, afterPreview),
@@ -235,6 +229,9 @@ func (a *App) applyAgentMeetingTranscriptEdit(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	auth, ownerActorID, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "meetings_transcript_edit", "Meeting transcript edit")
 	if !ok {
+		return
+	}
+	if !a.rejectAgentMeetingQueryParams(c) {
 		return
 	}
 	var req teamhubagentapi.AgentMeetingTranscriptEditRequest
@@ -313,6 +310,9 @@ func (a *App) upsertAgentMeetingSpeaker(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !a.rejectAgentMeetingQueryParams(c) {
+		return
+	}
 	var req teamhubagentapi.AgentMeetingSpeakerSetRequest
 	if !a.decodeAgentMeetingWorkspaceJSONObject(
 		c,
@@ -373,12 +373,16 @@ func (a *App) upsertAgentMeetingSpeaker(c *gin.Context) {
 		if a.writeAgentMeetingWorkspaceError(c, "inspect agent meeting speaker for dry-run", err) {
 			return
 		}
+		if err := svc.ValidateSpeakerContactReferences(c.Request.Context(), auth.TenantID, ownerActorID, wikiContactID, contactDocID); a.writeAgentMeetingWorkspaceError(c, "validate speaker contact references for dry-run", err) {
+			return
+		}
 		existing := findSpeakerBindingByID(ws.Speakers, req.SpeakerId)
 		liveVersion := meetingworkspace.SpeakerStateVersion(req.SpeakerId, existing)
 		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, liveVersion, "Meeting speaker") {
 			return
 		}
 		a.writeAgentDryRunPlan(c, auth, buildAgentSpeakerSetDryRunSpec(
+			ws,
 			req.CaptureId,
 			req.SpeakerId,
 			displayName,
@@ -423,6 +427,9 @@ func (a *App) deleteAgentMeetingSpeaker(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	auth, ownerActorID, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "meetings_speaker_delete", "Meeting speaker delete")
 	if !ok {
+		return
+	}
+	if !a.rejectAgentMeetingQueryParams(c) {
 		return
 	}
 	var req teamhubagentapi.AgentMeetingSpeakerDeleteRequest
@@ -475,21 +482,46 @@ func (a *App) deleteAgentMeetingSpeaker(c *gin.Context) {
 			return
 		}
 		beforeName := sanitizeAgentMeetingPreviewText(existing.DisplayName, 120)
+		hasOtherExplicitSelf := findOtherExplicitSelfSpeaker(ws.Speakers, req.SpeakerId) != nil
+		afterResolved := meetingworkspace.ResolveFallbackSpeaker(req.SpeakerId, hasOtherExplicitSelf, ws.SelfSpeakerProfile)
+		afterName := sanitizeAgentMeetingPreviewText(afterResolved.DisplayName, 120)
+		stateAfter := "fallback"
+		summary := fmt.Sprintf("Remove custom speaker binding %s (%s) on meeting %s", req.SpeakerId, beforeName, req.CaptureId)
+		if afterResolved.IsSelf {
+			stateAfter = "self_profile_default"
+			summary = fmt.Sprintf("Remove custom speaker binding %s (%s) on meeting %s; owner self_speaker_profile (%s) will re-apply", req.SpeakerId, beforeName, req.CaptureId, afterName)
+		}
+		changes := []teamhubagentapi.AgentDryRunDiffChange{
+			dryRunDiffChange("speaker_id", req.SpeakerId, req.SpeakerId),
+			dryRunDiffChange("display_name", beforeName, afterName),
+			dryRunDiffChange("is_self", strconv.FormatBool(existing.IsSelf), strconv.FormatBool(afterResolved.IsSelf)),
+		}
+		if existing.WikiContactID != "" || afterResolved.WikiContactID != "" {
+			changes = append(changes, dryRunDiffChange(
+				"wiki_contact_id",
+				sanitizeAgentMeetingPreviewText(existing.WikiContactID, 120),
+				sanitizeAgentMeetingPreviewText(afterResolved.WikiContactID, 120),
+			))
+		}
+		if existing.ContactDocumentID != "" {
+			changes = append(changes, dryRunDiffChange(
+				"contact_document_id",
+				sanitizeAgentMeetingPreviewText(existing.ContactDocumentID, 120),
+				"",
+			))
+		}
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "meetings_speaker_delete",
 			AffectedCount:        1,
 			ExpectedStateVersion: liveVersion,
 			RiskFlags:            []teamhubagentapi.AgentDryRunRiskFlag{teamhubagentapi.AgentDryRunRiskFlagMetadataChange},
 			ResourceType:         "meeting_speaker",
-			TargetID:             req.CaptureId + ":" + req.SpeakerId,
+			TargetID:             req.CaptureId,
 			TargetName:           beforeName,
 			StateBefore:          "bound",
-			StateAfter:           "fallback",
-			Summary:              fmt.Sprintf("Remove custom speaker binding %s (%s) on meeting %s", req.SpeakerId, beforeName, req.CaptureId),
-			Changes: []teamhubagentapi.AgentDryRunDiffChange{
-				dryRunDiffChange("display_name", beforeName, existing.FallbackLabel),
-				dryRunDiffChange("is_self", strconv.FormatBool(existing.IsSelf), "false"),
-			},
+			StateAfter:           stateAfter,
+			Summary:              summary,
+			Changes:              changes,
 		})
 		return
 	}
@@ -517,6 +549,9 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	auth, ownerActorID, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "meetings_hide", "Meeting hide")
 	if !ok {
+		return
+	}
+	if !a.rejectAgentMeetingQueryParams(c) {
 		return
 	}
 	sponsorAccountID := strings.TrimSpace(auth.SponsorAccountID)
@@ -638,11 +673,19 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 		k := idempotency.AccountKey(ownerAccountID, meetingworkspace.MeetingWorkspaceAgentIdempotencyOperation(auth.TenantID), operationID)
 		sharedKey = &k
 	}
+	rationaleHash := sha256.Sum256([]byte(derefString(req.Rationale)))
+	requestFingerprint := fmt.Sprintf(
+		"hidefp1:%t:%x:%t:%s",
+		req.Rationale != nil,
+		rationaleHash,
+		req.ExpectedStateVersion != nil,
+		expectedVersion,
+	)
 
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:           cliActionCodeMeetingsHide,
 		Domain:               "meetings",
-		RiskLevel:            "medium",
+		RiskLevel:            typedcard.CliActionRiskLevelHigh,
 		ExpectedStateVersion: state.HideStateVersion,
 		Params:               paramsBytes,
 		FrozenDiff: []typedcard.CliActionDiffItem{
@@ -653,9 +696,10 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 		TargetSummary:        summary,
 		ActionSummary:        summary,
 		CommandPreview:       "teamhub meetings hide " + req.CaptureId,
-		RiskFlags:            []string{"destructive", "irreversible"},
+		RiskFlags:            []string{typedcard.CliActionRiskFlagIrreversible},
 		OperationID:          operationID,
 		SharedIdempotencyKey: sharedKey,
+		RequestFingerprint:   requestFingerprint,
 	})
 }
 
@@ -709,22 +753,18 @@ func (a *App) executeMeetingHide(
 	if decTenant := strings.TrimSpace(decision.TenantID); decTenant != "" && decTenant != params.TenantID {
 		return cliActionFailed("meeting hide tenant mismatch")
 	}
-	if err := a.checkMeetingHideTOCTOU(ctx, req); err != nil {
-		if errors.Is(err, ErrCliActionStateConflict) {
-			return cliActionFailed("state_conflict: " + err.Error())
+	svc := a.meetingWorkspaceAgentService()
+	if svc == nil {
+		return cliActionFailed("meeting workspace service is unavailable")
+	}
+	if err := svc.HideMeetingAgent(ctx, params.TenantID, req.SponsorActorID, params.CaptureID, req.ExpectedStateVersion); err != nil {
+		if errors.Is(err, meetingworkspace.ErrVersionConflict) {
+			return cliActionFailed("state_conflict: meeting state changed or was already hidden before approval")
 		}
-		return cliActionFailed("meeting hide preflight could not complete")
-	}
-	hider := a.meetingHideAgentService()
-	if hider == nil {
-		return cliActionFailed("meeting hide service is unavailable")
-	}
-	found, err := hider.HideMeeting(ctx, params.TenantID, req.SponsorActorID, params.CaptureID)
-	if err != nil {
+		if errors.Is(err, meetingworkspace.ErrNotFound) {
+			return cliActionFailed("state_conflict: meeting is no longer accessible")
+		}
 		return cliActionFailed("meeting hide could not complete")
-	}
-	if !found {
-		return cliActionFailed("meeting was not found or is no longer accessible")
 	}
 	return typedcard.DecisionResult{
 		Status: "succeeded",

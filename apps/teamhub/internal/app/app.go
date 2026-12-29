@@ -267,7 +267,6 @@ type App struct {
 	agentWikiPersonal                 agentWikiPersonalService
 	agentLibraryGallery               agentLibraryGalleryService
 	agentMeetingWorkspace             agentMeetingWorkspaceService
-	agentMeetingHider                 agentMeetingHideService
 	agentWikiMemory                   agentWikiMemoryService
 	agentStudio                       agentStudioService
 	agentLifeAlchemy                  agentLifeAlchemyService

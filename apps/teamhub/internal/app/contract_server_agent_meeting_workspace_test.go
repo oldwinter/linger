@@ -49,15 +49,18 @@ type fakeMeetingReplay struct {
 }
 
 type fakeAgentMeetingWorkspaceService struct {
-	mu           sync.Mutex
-	captures     map[string]*fakeMeetingCapture
-	replays      map[string]fakeMeetingReplay
-	now          time.Time
-	putMemoCalls int
-	editCalls    int
-	spkSetCalls  int
-	spkDelCalls  int
-	hideCalls    int
+	mu            sync.Mutex
+	captures      map[string]*fakeMeetingCapture
+	replays       map[string]fakeMeetingReplay
+	wikiContacts  map[string]string // wikiContactID -> matching contactDocumentID
+	contactDocs   map[string]bool   // valid contactDocumentIDs
+	now           time.Time
+	putMemoCalls  int
+	editCalls     int
+	spkSetCalls   int
+	spkDelCalls   int
+	hideCalls     int
+	validateCalls int
 }
 
 func newFakeAgentMeetingWorkspaceService(caps ...*fakeMeetingCapture) *fakeAgentMeetingWorkspaceService {
@@ -69,9 +72,11 @@ func newFakeAgentMeetingWorkspaceService(caps ...*fakeMeetingCapture) *fakeAgent
 		m[cap.captureID] = cap
 	}
 	return &fakeAgentMeetingWorkspaceService{
-		captures: m,
-		replays:  map[string]fakeMeetingReplay{},
-		now:      time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC),
+		captures:     m,
+		replays:      map[string]fakeMeetingReplay{},
+		wikiContacts: map[string]string{"contact_alice": "doc_alice"},
+		contactDocs:  map[string]bool{"doc_alice": true, "doc_bob": true},
+		now:          time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC),
 	}
 }
 
@@ -165,14 +170,16 @@ func (f *fakeAgentMeetingWorkspaceService) PutMemoAgent(_ context.Context, input
 	if input.ExpectedStateVersion != "" && input.ExpectedStateVersion != meetingworkspace.MemoStateVersion(c.memo) {
 		return meetingworkspace.Memo{}, meetingworkspace.ErrMemoConflict
 	}
-	f.putMemoCalls++
-	f.now = f.now.Add(time.Second)
-	ts := f.now
-	c.memo = meetingworkspace.Memo{
-		CaptureSessionID: c.captureID,
-		MemoMarkdown:     input.MemoMarkdown,
-		Version:          c.memo.Version + 1,
-		UpdatedAt:        &ts,
+	if !(c.memo.Version > 0 && c.memo.MemoMarkdown == input.MemoMarkdown) {
+		f.putMemoCalls++
+		f.now = f.now.Add(time.Second)
+		ts := f.now
+		c.memo = meetingworkspace.Memo{
+			CaptureSessionID: c.captureID,
+			MemoMarkdown:     input.MemoMarkdown,
+			Version:          c.memo.Version + 1,
+			UpdatedAt:        &ts,
+		}
 	}
 	if input.OperationID != "" {
 		body, _ := json.Marshal(c.memo)
@@ -218,17 +225,22 @@ func (f *fakeAgentMeetingWorkspaceService) ApplyTranscriptEditAgent(_ context.Co
 	if input.ExpectedStateVersion != "" && input.ExpectedStateVersion != liveToken {
 		return meetingworkspace.TranscriptWorkspace{}, meetingworkspace.ErrTranscriptConflict
 	}
-	nextSegs, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(c.segments, c.original, input.Edit)
-	if err != nil {
-		return meetingworkspace.TranscriptWorkspace{}, err
+	if !(input.Edit.Operation == "reset_to_original" && (c.revVersion == 0 || !c.hasEdits)) {
+		nextSegs, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(c.segments, c.original, input.Edit)
+		if err != nil {
+			return meetingworkspace.TranscriptWorkspace{}, err
+		}
+		if _, err := meetingworkspace.EncodeTranscriptRevisionSegments(nextSegs); err != nil {
+			return meetingworkspace.TranscriptWorkspace{}, err
+		}
+		f.editCalls++
+		f.now = f.now.Add(time.Second)
+		ts := f.now
+		c.segments = nextSegs
+		c.hasEdits = hasEdits
+		c.revVersion++
+		c.revUpdatedAt = &ts
 	}
-	f.editCalls++
-	f.now = f.now.Add(time.Second)
-	ts := f.now
-	c.segments = nextSegs
-	c.hasEdits = hasEdits
-	c.revVersion++
-	c.revUpdatedAt = &ts
 	ws := f.buildWorkspaceLocked(c)
 	if input.OperationID != "" {
 		body, _ := json.Marshal(ws)
@@ -260,6 +272,9 @@ func (f *fakeAgentMeetingWorkspaceService) UpsertSpeakerAgent(_ context.Context,
 	if err != nil {
 		return meetingworkspace.UpsertSpeakerAgentResult{}, err
 	}
+	if err := f.validateContactsLocked(input.Speaker.WikiContactID, input.Speaker.ContactDocumentID); err != nil {
+		return meetingworkspace.UpsertSpeakerAgentResult{}, err
+	}
 	var existing *meetingworkspace.SpeakerBinding
 	if b, ok := c.speakers[input.Speaker.SpeakerID]; ok {
 		cp := b
@@ -279,6 +294,12 @@ func (f *fakeAgentMeetingWorkspaceService) UpsertSpeakerAgent(_ context.Context,
 			}
 		}
 	}
+	segCount := 0
+	for _, seg := range c.segments {
+		if seg.SpeakerID == input.Speaker.SpeakerID {
+			segCount++
+		}
+	}
 	binding := meetingworkspace.SpeakerBinding{
 		SpeakerID:         input.Speaker.SpeakerID,
 		FallbackLabel:     "Speaker",
@@ -286,6 +307,7 @@ func (f *fakeAgentMeetingWorkspaceService) UpsertSpeakerAgent(_ context.Context,
 		WikiContactID:     input.Speaker.WikiContactID,
 		ContactDocumentID: input.Speaker.ContactDocumentID,
 		IsSelf:            input.Speaker.IsSelf,
+		SegmentCount:      segCount,
 		UpdatedAt:         &ts,
 	}
 	c.speakers[input.Speaker.SpeakerID] = binding
@@ -371,16 +393,50 @@ func (f *fakeAgentMeetingWorkspaceService) InspectCaptureState(_ context.Context
 	}, nil
 }
 
-func (f *fakeAgentMeetingWorkspaceService) HideMeeting(_ context.Context, tenantID, ownerActorID, captureSessionID string) (bool, error) {
+func (f *fakeAgentMeetingWorkspaceService) validateContactsLocked(wikiContactID, contactDocID string) error {
+	var matchedDocID string
+	if wikiContactID != "" {
+		docID, ok := f.wikiContacts[wikiContactID]
+		if !ok {
+			return meetingworkspace.ErrNotFound
+		}
+		matchedDocID = docID
+	}
+	if contactDocID != "" {
+		if !f.contactDocs[contactDocID] {
+			return meetingworkspace.ErrNotFound
+		}
+		if matchedDocID != "" && matchedDocID != contactDocID {
+			return meetingworkspace.ErrInvalidInput
+		}
+	}
+	return nil
+}
+
+func (f *fakeAgentMeetingWorkspaceService) ValidateSpeakerContactReferences(_ context.Context, _, _, wikiContactID, contactDocID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c, err := f.ownedLocked(tenantID, ownerActorID, captureSessionID)
+	f.validateCalls++
+	return f.validateContactsLocked(wikiContactID, contactDocID)
+}
+
+func (f *fakeAgentMeetingWorkspaceService) HideMeetingAgent(_ context.Context, tenantID, ownerActorID, captureID, expectedStateVersion string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, err := f.ownedLocked(tenantID, ownerActorID, captureID)
 	if err != nil {
-		return false, nil
+		return err
+	}
+	if c.isHidden {
+		return meetingworkspace.ErrVersionConflict
+	}
+	live := meetingworkspace.HideStateVersion(c.captureID, c.isHidden, c.memo.Version, c.revVersion)
+	if expectedStateVersion == "" || live != expectedStateVersion {
+		return meetingworkspace.ErrVersionConflict
 	}
 	f.hideCalls++
 	c.isHidden = true
-	return true, nil
+	return nil
 }
 
 type fakeMeetingWorkspaceAuthorizer struct {
@@ -418,13 +474,17 @@ func newMeetingWorkspaceTestApp(
 	var cards []recordedMeetingHideCard
 	var cardsMu sync.Mutex
 
+	cardByKey := map[string]struct {
+		digest string
+		result typedcard.CreateResult
+	}{}
+
 	app := &App{
 		cfg:                   cfg,
 		logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
 		cliActions:            NewCliActionRegistry(),
 		agentAuth:             fakeMeetingWorkspaceAuthorizer{fn: authFn},
 		agentMeetingWorkspace: svc,
-		agentMeetingHider:     svc,
 		cliConfirmationRoom: func(_ context.Context, auth agentauth.Authorization) (string, error) {
 			if auth.RoomID != "" {
 				return auth.RoomID, nil
@@ -432,13 +492,30 @@ func newMeetingWorkspaceTestApp(
 			return "room_meta_owner", nil
 		},
 		cliCreateDecision: func(_ context.Context, roomID, _, key string, digest []byte, cmd typedcard.DecisionCommand) (typedcard.CreateResult, error) {
+			// Always enforce production typedcard draft validation so invalid
+			// RiskLevel/RiskFlags/View fields can never slip past test doubles.
+			if cmd.CliActionConfirmation != nil {
+				if _, _, err := typedcard.ValidateCliActionDraft(*cmd.CliActionConfirmation); err != nil {
+					return typedcard.CreateResult{}, err
+				}
+			}
 			cardsMu.Lock()
 			defer cardsMu.Unlock()
+			digestHex := hex.EncodeToString(digest)
+			roomKey := roomID + "|" + key
+			if prev, exists := cardByKey[roomKey]; exists {
+				if prev.digest != digestHex {
+					return typedcard.CreateResult{}, typedcard.ErrIdempotencyConflict
+				}
+				replay := prev.result
+				replay.Replay = true
+				return replay, nil
+			}
 			if cmd.SharedIdempotencyKey != nil && cmd.SharedIdempotencyKey.Key != "" {
 				accountID := strings.TrimPrefix(cmd.SharedIdempotencyKey.Scope, "account:")
 				tenantID := strings.TrimPrefix(cmd.SharedIdempotencyKey.Operation, "agentMeetingWorkspace:")
 				rk := svc.replayKey(accountID, tenantID, cmd.SharedIdempotencyKey.Key)
-				sharedHash := "tierc|" + hex.EncodeToString(digest)
+				sharedHash := "tierc|" + digestHex
 				svc.mu.Lock()
 				prev, exists := svc.replays[rk]
 				if exists && prev.requestHash != sharedHash {
@@ -455,6 +532,10 @@ func newMeetingWorkspaceTestApp(
 				Status:     http.StatusOK,
 				ExpiresAt:  &exp,
 			}
+			cardByKey[roomKey] = struct {
+				digest string
+				result typedcard.CreateResult
+			}{digest: digestHex, result: res}
 			cards = append(cards, recordedMeetingHideCard{key: key, command: cmd, result: res})
 			return res, nil
 		},
@@ -628,17 +709,41 @@ func TestAgentMeetingWorkspaceStrictInputAndMiddlewareEnvelopes(t *testing.T) {
 		t.Fatalf("unauthenticated response = %d %s Cache-Control=%q", w.Code, w.Body.String(), w.Header().Get("Cache-Control"))
 	}
 
-	// Query validation: unknown param, duplicate param, bad include_original.
+	// Query validation: unknown param, duplicate param, bad include_original, malformed percent-encoding.
 	for _, badURL := range []string{
 		"/api/agent/v1/meetings/memo?capture_id=cap_1&extra=1",
 		"/api/agent/v1/meetings/memo?capture_id=cap_1&capture_id=cap_2",
+		"/api/agent/v1/meetings/memo?capture_id=cap_1&bad=%ZZ",
 		"/api/agent/v1/meetings/transcript?capture_id=cap_1&include_original=1",
+		"/api/agent/v1/meetings/transcript?capture_id=cap_1&include_original=%ZZ",
 		"/api/agent/v1/meetings/transcript?capture_id=../bad",
 	} {
 		resp := doAgentMeetingRequest(handler, http.MethodGet, badURL, "th_agent_tok", "", nil)
 		if resp.Code != http.StatusBadRequest {
 			t.Errorf("GET %s status = %d, want 400; body=%s", badURL, resp.Code, resp.Body.String())
 		}
+	}
+
+	// All 5 POST endpoints must reject arbitrary query params (?dry_run=true) with 400 and zero mutation.
+	postWithQuery := []struct {
+		path string
+		body string
+	}{
+		{"/api/agent/v1/meetings/memo?dry_run=true", `{"capture_id":"cap_1","memo_markdown":"mutated"}`},
+		{"/api/agent/v1/meetings/transcript/edits?dry_run=true", `{"capture_id":"cap_1","operation":"edit_text","segment_id":"seg_1","text":"mutated"}`},
+		{"/api/agent/v1/meetings/speakers/set?dry_run=true", `{"capture_id":"cap_1","speaker_id":"speaker_0","display_name":"Mutated"}`},
+		{"/api/agent/v1/meetings/speakers/delete?dry_run=true", `{"capture_id":"cap_1","speaker_id":"speaker_0"}`},
+		{"/api/agent/v1/meetings/hide?dry_run=true", `{"capture_id":"cap_1"}`},
+	}
+	for _, tc := range postWithQuery {
+		resp := doAgentMeetingRequest(handler, http.MethodPost, tc.path, "th_agent_tok", tc.body, nil)
+		if resp.Code != http.StatusBadRequest {
+			t.Errorf("POST %s => status %d, want 400; body=%s", tc.path, resp.Code, resp.Body.String())
+		}
+	}
+	if svc.putMemoCalls != 0 || svc.editCalls != 0 || svc.spkSetCalls != 0 || svc.spkDelCalls != 0 || svc.hideCalls != 0 {
+		t.Fatalf("POST with query string must never mutate state: memo=%d edit=%d spkSet=%d spkDel=%d hide=%d",
+			svc.putMemoCalls, svc.editCalls, svc.spkSetCalls, svc.spkDelCalls, svc.hideCalls)
 	}
 
 	// Strict JSON decoding: missing required memo_markdown (no silent wipe!), explicit null, duplicate key, trailing token, execution claim, nested null in segment_ids.
@@ -799,7 +904,7 @@ func TestAgentMeetingWorkspaceHideConfirmationTOCTOUAndAlreadyHidden(t *testing.
 		t.Fatalf("missing capture hide = %d %s", notFoundW.Code, notFoundW.Body.String())
 	}
 
-	// 2. Live hide on visible capture opens confirmation card with redacted rationale.
+	// 2. Live hide on visible capture opens confirmation card with valid high/irreversible metadata and redacted rationale.
 	hideW := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/hide", "th_agent_tok",
 		`{"capture_id":"cap_1","rationale":"Remove test call https://dl.test/a?token=secret999","operation_id":"op_hide_1"}`, nil)
 	if hideW.Code != http.StatusOK || len(*cards) != 1 {
@@ -809,11 +914,40 @@ func TestAgentMeetingWorkspaceHideConfirmationTOCTOUAndAlreadyHidden(t *testing.
 	if card == nil || card.Request.ActionCode != "meetings.hide" {
 		t.Fatalf("unexpected confirmation card: %+v", card)
 	}
+	if card.View.RiskLevel != typedcard.CliActionRiskLevelHigh || len(card.View.RiskFlags) != 1 || card.View.RiskFlags[0] != typedcard.CliActionRiskFlagIrreversible {
+		t.Fatalf("unexpected confirmation card risk metadata: level=%q flags=%v", card.View.RiskLevel, card.View.RiskFlags)
+	}
 	if strings.Contains(card.View.AgentRationale, "secret999") {
 		t.Fatalf("confirmation card rationale leaked secret: %q", card.View.AgentRationale)
 	}
+	// Verify real typedcard validation rejects invalid medium/destructive drafts.
+	badCard := *card
+	badCard.View.RiskLevel = "medium"
+	badCard.View.RiskFlags = []string{"destructive"}
+	if _, _, err := typedcard.ValidateCliActionDraft(badCard); err == nil {
+		t.Fatal("expected typedcard.ValidateCliActionDraft to reject medium/destructive")
+	}
 
-	// 3. TOCTOU fails closed if memo changes before Sponsor approval.
+	// 2b. P2-2: Identical retry with op_hide_1 replays existing card; changing rationale
+	//     (even changing a secret that redacts identically) or expected_state_version
+	//     fails closed with 409 idempotency_conflict.
+	replayW := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/hide", "th_agent_tok",
+		`{"capture_id":"cap_1","rationale":"Remove test call https://dl.test/a?token=secret999","operation_id":"op_hide_1"}`, nil)
+	if replayW.Code != http.StatusOK || len(*cards) != 1 {
+		t.Fatalf("identical hide replay = %d cards=%d body=%s", replayW.Code, len(*cards), replayW.Body.String())
+	}
+	changedSecretW := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/hide", "th_agent_tok",
+		`{"capture_id":"cap_1","rationale":"Remove test call https://dl.test/a?token=othersecret","operation_id":"op_hide_1"}`, nil)
+	if changedSecretW.Code != http.StatusConflict || !strings.Contains(changedSecretW.Body.String(), `"idempotency_conflict"`) {
+		t.Fatalf("changed rationale hide retry = %d %s", changedSecretW.Code, changedSecretW.Body.String())
+	}
+	changedVersionW := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/hide", "th_agent_tok",
+		`{"capture_id":"cap_1","rationale":"Remove test call https://dl.test/a?token=secret999","expected_state_version":"`+card.Request.ExpectedStateVersion+`","operation_id":"op_hide_1"}`, nil)
+	if changedVersionW.Code != http.StatusConflict || !strings.Contains(changedVersionW.Body.String(), `"idempotency_conflict"`) {
+		t.Fatalf("omitted vs explicit expected_state_version hide retry = %d %s", changedVersionW.Code, changedVersionW.Body.String())
+	}
+
+	// 3. TOCTOU fails closed in BOTH CheckTOCTOU and atomic executeMeetingHide if memo changes before approval.
 	handlerExec, ok := app.cliActions.Lookup(cliActionCodeMeetingsHide)
 	if !ok {
 		t.Fatal("meetings.hide executor not registered")
@@ -821,20 +955,29 @@ func TestAgentMeetingWorkspaceHideConfirmationTOCTOUAndAlreadyHidden(t *testing.
 	if err := handlerExec.CheckTOCTOU(context.Background(), card.Request); err != nil {
 		t.Fatalf("CheckTOCTOU before drift failed: %v", err)
 	}
-	// Simulate concurrent memo update -> CheckTOCTOU must reject!
+	// Simulate concurrent memo update -> both CheckTOCTOU and atomic Execute must reject without hiding!
 	svc.mu.Lock()
 	svc.captures["cap_1"].memo.Version = 99
 	svc.mu.Unlock()
 	if err := handlerExec.CheckTOCTOU(context.Background(), card.Request); err == nil {
 		t.Fatal("expected CheckTOCTOU to fail after memo drift")
 	}
-	// Restore version and execute approval -> HideMeeting runs and marks hidden.
+	driftRes, driftErr := handlerExec.Execute(context.Background(), typedcard.ClaimedDecision{TenantID: "tenant_1"}, card.Request)
+	if driftErr != nil || driftRes.Status != "failed" || !strings.Contains(driftRes.Outcome, "state_conflict") || svc.hideCalls != 0 {
+		t.Fatalf("executeMeetingHide on drift = (%+v, %v), hideCalls=%d", driftRes, driftErr, svc.hideCalls)
+	}
+	// Restore version and execute approval -> atomic HideMeetingAgent runs and marks hidden.
 	svc.mu.Lock()
 	svc.captures["cap_1"].memo.Version = 1
 	svc.mu.Unlock()
 	res, err := handlerExec.Execute(context.Background(), typedcard.ClaimedDecision{TenantID: "tenant_1"}, card.Request)
 	if err != nil || res.Status != "succeeded" || svc.hideCalls != 1 {
 		t.Fatalf("executeMeetingHide = (%+v, %v), hideCalls=%d", res, err, svc.hideCalls)
+	}
+	// Already-hidden concurrent race at Execute time fails closed with state_conflict.
+	againRes, againErr := handlerExec.Execute(context.Background(), typedcard.ClaimedDecision{TenantID: "tenant_1"}, card.Request)
+	if againErr != nil || againRes.Status != "failed" || !strings.Contains(againRes.Outcome, "state_conflict") || svc.hideCalls != 1 {
+		t.Fatalf("executeMeetingHide already-hidden = (%+v, %v), hideCalls=%d", againRes, againErr, svc.hideCalls)
 	}
 
 	// 4. Already-hidden capture: --dry-run returns affected_count=0; live POST fails 409 without opening a card.
@@ -847,5 +990,204 @@ func TestAgentMeetingWorkspaceHideConfirmationTOCTOUAndAlreadyHidden(t *testing.
 		`{"capture_id":"cap_1","operation_id":"op_hide_2"}`, nil)
 	if liveHidden.Code != http.StatusConflict || !strings.Contains(liveHidden.Body.String(), `"version_conflict"`) || len(*cards) != 1 {
 		t.Fatalf("live already hidden = %d cards=%d body=%s", liveHidden.Code, len(*cards), liveHidden.Body.String())
+	}
+}
+
+func TestAgentMeetingWorkspaceRound1HardeningRegressions(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 29, 5, 30, 0, 0, time.UTC)
+	cap64 := strings.Repeat("c", 64)
+	spk64 := strings.Repeat("s", 64)
+
+	capMain := sampleMeetingCapture()
+	capMain.memo = meetingworkspace.Memo{CaptureSessionID: "cap_1", MemoMarkdown: "", Version: 0}
+	capMain.speakers["speaker_0"] = meetingworkspace.SpeakerBinding{
+		SpeakerID:     "speaker_0",
+		FallbackLabel: "Speaker 1",
+		DisplayName:   "Old Self",
+		IsSelf:        true,
+		UpdatedAt:     &ts,
+	}
+	capMain.selfProfile = &meetingworkspace.SelfSpeakerProfile{
+		DisplayName:      "Owner Profile",
+		DefaultSpeakerID: "speaker_0",
+		WikiContactID:    "contact_alice",
+	}
+
+	capLong := sampleMeetingCapture()
+	capLong.captureID = cap64
+	capLong.memo.CaptureSessionID = cap64
+	capLong.speakers = map[string]meetingworkspace.SpeakerBinding{
+		spk64: {
+			SpeakerID:     spk64,
+			FallbackLabel: "Speaker",
+			DisplayName:   "Long Speaker",
+			UpdatedAt:     &ts,
+		},
+	}
+
+	// Capture whose transcript hits the 4 MiB JSON-encoded cap via HTML-escaped '<'
+	// while remaining below the 1,000,000 rune aggregate cap.
+	capHTML := sampleMeetingCapture()
+	capHTML.captureID = "cap_html"
+	capHTML.memo.CaptureSessionID = "cap_html"
+	chunk := strings.Repeat("<", 20_000)
+	bigSegs := make([]meetingworkspace.StoredSegment, 35)
+	for i := range bigSegs {
+		bigSegs[i] = meetingworkspace.StoredSegment{
+			ID:               "seg_" + string(rune('a'+(i%26))) + "_" + strings.Repeat("0", i/26),
+			SourceSegmentIDs: []string{"orig"},
+			StartOffsetMS:    int64(i * 1000),
+			EndOffsetMS:      int64((i + 1) * 1000),
+			SpeakerID:        "speaker_0",
+			Text:             chunk,
+		}
+	}
+	bigSegs[0].ID = "seg_target"
+	bigSegs[0].Text = "short"
+	capHTML.segments = bigSegs
+	capHTML.original = append([]meetingworkspace.StoredSegment(nil), bigSegs...)
+
+	svc := newFakeAgentMeetingWorkspaceService(capMain, capLong, capHTML)
+	_, handler, _ := newMeetingWorkspaceTestApp(t, svc, func(_ context.Context, _, _ string) (agentauth.Authorization, error) {
+		return makeMeetingWorkspaceAuth("anotherme", "", "", false), nil
+	}, nil)
+
+	// P2-3: Initial empty memo (v0) dry-run reports affected_count=1 and v0->v1;
+	// live creates v1; subsequent identical write dry-run reports affected_count=0
+	// and live is a true no-op keeping v1.
+	dryInit := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/memo", "th_agent_tok",
+		`{"capture_id":"cap_1","memo_markdown":"","dry_run":true}`, nil)
+	if dryInit.Code != http.StatusOK || !strings.Contains(dryInit.Body.String(), `"affected_count":1`) || !strings.Contains(dryInit.Body.String(), `"state_after":"v1"`) {
+		t.Fatalf("v0 empty memo dry-run = %d %s", dryInit.Code, dryInit.Body.String())
+	}
+	liveInit := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/memo", "th_agent_tok",
+		`{"capture_id":"cap_1","memo_markdown":""}`, nil)
+	if liveInit.Code != http.StatusOK || svc.putMemoCalls != 1 {
+		t.Fatalf("v0 empty memo live = %d calls=%d %s", liveInit.Code, svc.putMemoCalls, liveInit.Body.String())
+	}
+	dryNoOp := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/memo", "th_agent_tok",
+		`{"capture_id":"cap_1","memo_markdown":"","dry_run":true}`, nil)
+	if dryNoOp.Code != http.StatusOK || !strings.Contains(dryNoOp.Body.String(), `"affected_count":0`) || !strings.Contains(dryNoOp.Body.String(), `"state_after":"v1"`) {
+		t.Fatalf("v1 identical memo dry-run = %d %s", dryNoOp.Code, dryNoOp.Body.String())
+	}
+	liveNoOp := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/memo", "th_agent_tok",
+		`{"capture_id":"cap_1","memo_markdown":""}`, nil)
+	if liveNoOp.Code != http.StatusOK || svc.putMemoCalls != 1 || !strings.Contains(liveNoOp.Body.String(), `"version":1`) {
+		t.Fatalf("v1 identical memo live = %d calls=%d %s", liveNoOp.Code, svc.putMemoCalls, liveNoOp.Body.String())
+	}
+
+	// P2-3: Clean transcript reset_to_original dry-run reports affected_count=0 and state_after=v0;
+	// live is a true no-op keeping revision_version=0.
+	dryResetClean := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok",
+		`{"capture_id":"cap_1","operation":"reset_to_original","dry_run":true}`, nil)
+	if dryResetClean.Code != http.StatusOK || !strings.Contains(dryResetClean.Body.String(), `"affected_count":0`) || !strings.Contains(dryResetClean.Body.String(), `"state_after":"v0"`) {
+		t.Fatalf("clean reset dry-run = %d %s", dryResetClean.Code, dryResetClean.Body.String())
+	}
+	liveResetClean := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok",
+		`{"capture_id":"cap_1","operation":"reset_to_original"}`, nil)
+	if liveResetClean.Code != http.StatusOK || svc.editCalls != 0 || !strings.Contains(liveResetClean.Body.String(), `"revision_version":0`) {
+		t.Fatalf("clean reset live = %d calls=%d %s", liveResetClean.Code, svc.editCalls, liveResetClean.Body.String())
+	}
+
+	// P2-4: speakers set --dry-run validates contact references (404 missing, 400 mismatched).
+	missingContact := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"cap_1","speaker_id":"speaker_1","display_name":"Bob","wiki_contact_id":"missing_contact","dry_run":true}`, nil)
+	if missingContact.Code != http.StatusNotFound {
+		t.Fatalf("missing contact dry-run = %d %s", missingContact.Code, missingContact.Body.String())
+	}
+	mismatchContact := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"cap_1","speaker_id":"speaker_1","display_name":"Alice","wiki_contact_id":"contact_alice","contact_document_id":"doc_bob","dry_run":true}`, nil)
+	if mismatchContact.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched contact dry-run = %d %s", mismatchContact.Code, mismatchContact.Body.String())
+	}
+
+	// P2-5: HTML-escaped '<' pushing revision JSON over 4 MiB fails 400 in BOTH dry-run and live.
+	bigEditBody := `{"capture_id":"cap_html","operation":"edit_text","segment_id":"seg_target","text":"` + chunk + `","dry_run":true}`
+	htmlDry := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok", bigEditBody, nil)
+	if htmlDry.Code != http.StatusBadRequest {
+		t.Fatalf("HTML-escaped >4MiB dry-run = %d, want 400; body=%s", htmlDry.Code, htmlDry.Body.String())
+	}
+	bigLiveBody := `{"capture_id":"cap_html","operation":"edit_text","segment_id":"seg_target","text":"` + chunk + `"}`
+	htmlLive := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok", bigLiveBody, nil)
+	if htmlLive.Code != http.StatusBadRequest {
+		t.Fatalf("HTML-escaped >4MiB live = %d, want 400; body=%s", htmlLive.Code, htmlLive.Body.String())
+	}
+
+	// P2-6: speakers set --self dry-run previews clearing previous self speaker (affected_count=2)
+	// and updating self_speaker_profile.
+	selfTransfer := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"cap_1","speaker_id":"speaker_1","display_name":"New Self","is_self":true,"dry_run":true}`, nil)
+	if selfTransfer.Code != http.StatusOK ||
+		!strings.Contains(selfTransfer.Body.String(), `"affected_count":2`) ||
+		!strings.Contains(selfTransfer.Body.String(), `"cleared_self_speaker"`) ||
+		!strings.Contains(selfTransfer.Body.String(), `"self_speaker_profile"`) {
+		t.Fatalf("self transfer dry-run = %d %s", selfTransfer.Code, selfTransfer.Body.String())
+	}
+
+	// P2-6: speakers delete dry-run previews SelfSpeakerProfile re-application instead of fallback/false.
+	delSelfProfile := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/delete", "th_agent_tok",
+		`{"capture_id":"cap_1","speaker_id":"speaker_0","dry_run":true}`, nil)
+	if delSelfProfile.Code != http.StatusOK {
+		t.Fatalf("delete self_speaker_profile dry-run = %d %s", delSelfProfile.Code, delSelfProfile.Body.String())
+	}
+	var delPlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(delSelfProfile.Body.Bytes(), &delPlan); err != nil {
+		t.Fatal(err)
+	}
+	hasOwnerAfter := false
+	hasIsSelfTrue := false
+	for _, ch := range delPlan.FrozenDiff.Changes {
+		if ch.Field == "display_name" && ch.After != nil && *ch.After == "Owner Profile" {
+			hasOwnerAfter = true
+		}
+		if ch.Field == "is_self" && ch.Before != nil && *ch.Before == "true" && ch.After != nil && *ch.After == "true" {
+			hasIsSelfTrue = true
+		}
+	}
+	if delPlan.FrozenDiff.StateAfter == nil || *delPlan.FrozenDiff.StateAfter != "self_profile_default" || !hasOwnerAfter || !hasIsSelfTrue {
+		t.Fatalf("delete self_speaker_profile dry-run = %s", delSelfProfile.Body.String())
+	}
+
+	// P2-7: speakers set live + idempotency replay return real segment_count=2 matching transcript get.
+	spkLiveBody := `{"capture_id":"cap_1","speaker_id":"speaker_0","display_name":"Alice Updated","operation_id":"op_spk_cnt_1"}`
+	spkLive1 := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok", spkLiveBody, nil)
+	if spkLive1.Code != http.StatusOK || !strings.Contains(spkLive1.Body.String(), `"segment_count":2`) {
+		t.Fatalf("speakers set live segment_count = %d %s", spkLive1.Code, spkLive1.Body.String())
+	}
+	spkReplay := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok", spkLiveBody, nil)
+	if spkReplay.Code != http.StatusOK || !strings.Contains(spkReplay.Body.String(), `"segment_count":2`) {
+		t.Fatalf("speakers set replay segment_count = %d %s", spkReplay.Code, spkReplay.Body.String())
+	}
+
+	// P2-11: Two 64-char IDs keep frozen_diff.target_id = capture_id (64 <= 128) and put speaker_id in changes.
+	for _, ep := range []struct {
+		path string
+		body string
+	}{
+		{"/api/agent/v1/meetings/speakers/set", `{"capture_id":"` + cap64 + `","speaker_id":"` + spk64 + `","display_name":"Long","dry_run":true}`},
+		{"/api/agent/v1/meetings/speakers/delete", `{"capture_id":"` + cap64 + `","speaker_id":"` + spk64 + `","dry_run":true}`},
+	} {
+		w := doAgentMeetingRequest(handler, http.MethodPost, ep.path, "th_agent_tok", ep.body, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s 64-char IDs = %d %s", ep.path, w.Code, w.Body.String())
+		}
+		var plan teamhubagentapi.AgentDryRunPlan
+		if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if plan.FrozenDiff.TargetId != cap64 || len(plan.FrozenDiff.TargetId) > 128 {
+			t.Fatalf("%s target_id = %q (len=%d), want %q", ep.path, plan.FrozenDiff.TargetId, len(plan.FrozenDiff.TargetId), cap64)
+		}
+		foundSpkField := false
+		for _, ch := range plan.FrozenDiff.Changes {
+			if ch.Field == "speaker_id" && ch.After != nil && *ch.After == spk64 {
+				foundSpkField = true
+			}
+		}
+		if !foundSpkField {
+			t.Fatalf("%s missing explicit speaker_id change in frozen_diff: %s", ep.path, w.Body.String())
+		}
 	}
 }

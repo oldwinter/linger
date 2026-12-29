@@ -20,8 +20,14 @@ export interface CommandOption {
    * When true, reject missing values or any value starting with '-' cleanly as a usage error.
    * When "separate-token", reject a separate-token value starting with '-' (e.g. `--query --hidden-only`)
    * while allowing explicitly assigned inline values (e.g. `--query=-draft`).
+   * When "separate-known-flag", reject a separate-token value that matches a known option flag or `--`
+   * (e.g. `--content --dry-run` or `--file --dry-run`) while preserving `-` (stdin), non-flag Markdown
+   * bullets (e.g. `--content "- item"`), and inline values (e.g. `--content=--dry-run`).
    */
-  readonly rejectLeadingHyphen?: boolean | "separate-token";
+  readonly rejectLeadingHyphen?:
+    | boolean
+    | "separate-token"
+    | "separate-known-flag";
   /** The input field this flag's JSON value fills; "" is the whole input. Help lists its fields. */
   readonly json?: string;
 }

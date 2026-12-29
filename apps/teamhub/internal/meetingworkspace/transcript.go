@@ -1,6 +1,7 @@
 package meetingworkspace
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -452,6 +453,20 @@ func RenderOriginalTranscriptMarkdown(segments []StoredSegment, baseOffsetMS int
 		out.WriteString("No speech was recognized.\n")
 	}
 	return strings.TrimRight(out.String(), "\n") + "\n"
+}
+
+// EncodeTranscriptRevisionSegments encodes transcript revision segments to
+// JSON and enforces the 4 MiB payload cap (accounting for JSON escaping such
+// as HTML-escaped `<`, `>`, and `&`).
+func EncodeTranscriptRevisionSegments(segments []StoredSegment) ([]byte, error) {
+	encoded, err := json.Marshal(segments)
+	if err != nil {
+		return nil, fmt.Errorf("encode transcript revision: %w", err)
+	}
+	if len(encoded) > MaxTranscriptRevisionBytes {
+		return nil, fmt.Errorf("%w: transcript revision exceeds max payload size", ErrInvalidTranscriptEdit)
+	}
+	return encoded, nil
 }
 
 func transcriptHeading(generatedAt time.Time) string {

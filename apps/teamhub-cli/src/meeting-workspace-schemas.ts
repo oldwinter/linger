@@ -174,6 +174,43 @@ export function renderMeetingMemoSet(result: MeetingWorkspaceJson): string {
     : renderMeetingMemo(result);
 }
 
+function formatTranscriptClockMs(offsetMs: number): string {
+  const safeMs = Number.isFinite(offsetMs) && offsetMs > 0 ? offsetMs : 0;
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return [hours, minutes, seconds]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+
+function renderOriginalSegmentsPlain(
+  segments: readonly MeetingWorkspaceJson[],
+): string {
+  if (segments.length === 0) {
+    return "(no original transcript segments)";
+  }
+  return segments
+    .map((seg) => {
+      const start =
+        typeof seg.start_offset_ms === "number"
+          ? formatTranscriptClockMs(seg.start_offset_ms)
+          : "00:00:00";
+      const end =
+        typeof seg.end_offset_ms === "number"
+          ? formatTranscriptClockMs(seg.end_offset_ms)
+          : "00:00:00";
+      const spk =
+        typeof seg.speaker_id === "string" && seg.speaker_id.trim() !== ""
+          ? ` ${cleanLine(seg.speaker_id)}:`
+          : "";
+      const text = typeof seg.text === "string" ? cleanLine(seg.text) : "";
+      return `[${start} - ${end}]${spk} ${text}`.trim();
+    })
+    .join("\n");
+}
+
 export function renderMeetingTranscript(result: MeetingWorkspaceJson): string {
   const version =
     typeof result.revision_version === "number" ? result.revision_version : 0;
@@ -183,6 +220,9 @@ export function renderMeetingTranscript(result: MeetingWorkspaceJson): string {
   const speakers = Array.isArray(result.speakers)
     ? (result.speakers as MeetingWorkspaceJson[])
     : [];
+  const hasOriginal =
+    typeof result.original_markdown === "string" ||
+    Array.isArray(result.original_segments);
   const lines = [
     `Meeting Transcript ${cleanLine(result.capture_id)} (rev v${version}, segments=${segments.length}, speakers=${speakers.length}, edited=${String(result.has_edits === true)})`,
     `State version: ${cleanLine(result.state_version)}`,
@@ -200,10 +240,31 @@ export function renderMeetingTranscript(result: MeetingWorkspaceJson): string {
     typeof result.rendered_markdown === "string"
       ? result.rendered_markdown
       : "";
+  if (hasOriginal) {
+    lines.push("Revised Transcript:");
+  }
   if (md) {
     lines.push(displayText(md));
   } else if (segments.length === 0) {
     lines.push("(no transcript segments)");
+  }
+  if (hasOriginal) {
+    lines.push("", "Original Transcript:");
+    const origMd =
+      typeof result.original_markdown === "string"
+        ? result.original_markdown
+        : "";
+    if (origMd.trim() !== "") {
+      lines.push(displayText(origMd));
+    } else if (Array.isArray(result.original_segments)) {
+      lines.push(
+        renderOriginalSegmentsPlain(
+          result.original_segments as MeetingWorkspaceJson[],
+        ),
+      );
+    } else {
+      lines.push("(no original transcript segments)");
+    }
   }
   return lines.join("\n");
 }

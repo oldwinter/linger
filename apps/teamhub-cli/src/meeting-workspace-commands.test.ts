@@ -1,6 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Ajv } from "ajv";
+import addFormats from "ajv-formats";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import { commandDefinitions, findCommand } from "./domain-commands.js";
@@ -31,13 +33,21 @@ function createFixture(fetchImpl: typeof fetch) {
     scope: { kind: "room", id: "room_one" },
   });
   const fetcher = vi.fn<typeof fetch>(fetchImpl);
-  const run = async (args: string[]) => {
+  const run = async (args: string[], stdinText?: string) => {
     let stdout = "";
     let stderr = "";
     const code = await runCli(args, {
       cwd,
       env,
       fetch: fetcher,
+      ...(stdinText !== undefined
+        ? {
+            readInput: async (source: string) => {
+              if (source === "-") return stdinText;
+              throw new Error(`Unexpected readInput source: ${source}`);
+            },
+          }
+        : {}),
       stdout: (chunk) => {
         stdout += chunk;
       },
@@ -498,6 +508,334 @@ describe("Anarlog Meeting Workspace CLI commands (P0-5a)", () => {
     expect(parsedHideErr.error.code).toBe("version_conflict");
     expect(parsedHideErr.error.suggested_command).toBe(
       "teamhub meetings hide cap_01 --dry-run --json",
+    );
+
+    // P2-13: 409 version_conflict for speakers set/delete suggests dry-run on the same speaker command (mspk1 token), NOT transcript get.
+    const spkSetConflict = await fixture.run([
+      "meetings",
+      "speakers",
+      "set",
+      "cap_01",
+      "speaker_0",
+      "--display-name",
+      "Alice Chen",
+      "--expected-version",
+      "mspk1:speaker_0:0123456789abcdef",
+      "--json",
+    ]);
+    expect(spkSetConflict.code).toBe(3);
+    const parsedSpkSetErr = JSON.parse(spkSetConflict.stderr) as {
+      error: { code: string; suggested_command?: string };
+    };
+    expect(parsedSpkSetErr.error.code).toBe("version_conflict");
+    expect(parsedSpkSetErr.error.suggested_command).toBe(
+      'teamhub meetings speakers set cap_01 speaker_0 --display-name "Alice Chen" --dry-run --json',
+    );
+
+    const spkDelConflict = await fixture.run([
+      "meetings",
+      "speakers",
+      "delete",
+      "cap_01",
+      "speaker_0",
+      "--expected-version",
+      "mspk1:speaker_0:0123456789abcdef",
+      "--json",
+    ]);
+    expect(spkDelConflict.code).toBe(3);
+    const parsedSpkDelErr = JSON.parse(spkDelConflict.stderr) as {
+      error: { code: string; suggested_command?: string };
+    };
+    expect(parsedSpkDelErr.error.code).toBe("version_conflict");
+    expect(parsedSpkDelErr.error.suggested_command).toBe(
+      "teamhub meetings speakers delete cap_01 speaker_0 --dry-run --json",
+    );
+  });
+
+  it("P1-2 & P2-9: rejects swallowed known flags and blank/duplicate --segment-ids before HTTP while preserving stdin, bullets, and = literals", async () => {
+    const sentMemos: string[] = [];
+    const fixture = createFixture(async (input, init) => {
+      const urlText = requestUrlText(input);
+      if (urlText.endsWith("/api/agent/v1/meetings/memo")) {
+        const body = readJsonBody(init);
+        const memoText =
+          typeof body.memo_markdown === "string" ? body.memo_markdown : "";
+        sentMemos.push(memoText);
+        return Response.json({
+          capture_id: "cap_01",
+          memo_markdown: memoText,
+          version: sentMemos.length,
+          updated_at: "2026-12-29T06:00:00Z",
+          state_version: `mmemo1:${sentMemos.length}:1766988000000000000`,
+        });
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // P1-2: Known flags after --content / --file MUST exit 2 with ZERO fetch calls.
+    for (const badArgs of [
+      ["meetings", "memo", "set", "cap_01", "--content", "--dry-run"],
+      ["meetings", "memo", "set", "cap_01", "--file", "--dry-run"],
+      ["meetings", "memo", "set", "cap_01", "--content", "--json"],
+      [
+        "meetings",
+        "memo",
+        "set",
+        "cap_01",
+        "--file",
+        "--expected-version=mmemo1:0:0",
+      ],
+      // P2-9: Blank or duplicate --segment-ids MUST exit 2 with ZERO fetch calls.
+      [
+        "meetings",
+        "transcript",
+        "edit",
+        "cap_01",
+        "--operation",
+        "merge_segments",
+        "--segment-ids",
+        "seg_1, ,seg_2",
+      ],
+      [
+        "meetings",
+        "transcript",
+        "edit",
+        "cap_01",
+        "--operation",
+        "merge_segments",
+        "--segment-ids",
+        ",seg_1,seg_2",
+      ],
+      [
+        "meetings",
+        "transcript",
+        "edit",
+        "cap_01",
+        "--operation",
+        "merge_segments",
+        "--segment-ids",
+        "seg_1,seg_2,",
+      ],
+      [
+        "meetings",
+        "transcript",
+        "edit",
+        "cap_01",
+        "--operation",
+        "merge_segments",
+        "--segment-ids",
+        "seg_1,seg_1",
+      ],
+    ]) {
+      const res = await fixture.run(badArgs);
+      expect(res.code, badArgs.join(" ")).toBe(2);
+    }
+    expect(fixture.fetcher).not.toHaveBeenCalled();
+
+    // Preserved valid forms: Markdown bullet, inline = literal, and --file - stdin.
+    const bulletRes = await fixture.run([
+      "meetings",
+      "memo",
+      "set",
+      "cap_01",
+      "--content",
+      "- bullet item",
+      "--json",
+    ]);
+    expect(bulletRes.code, bulletRes.stderr).toBe(0);
+
+    const eqLiteralRes = await fixture.run([
+      "meetings",
+      "memo",
+      "set",
+      "cap_01",
+      "--content=--dry-run",
+      "--json",
+    ]);
+    expect(eqLiteralRes.code, eqLiteralRes.stderr).toBe(0);
+
+    const stdinRes = await fixture.run(
+      ["meetings", "memo", "set", "cap_01", "--file", "-", "--json"],
+      "Memo from stdin\n",
+    );
+    expect(stdinRes.code, stdinRes.stderr).toBe(0);
+    expect(sentMemos).toEqual([
+      "- bullet item",
+      "--dry-run",
+      "Memo from stdin\n",
+    ]);
+  });
+
+  it("P2-11 & P2-12: validates 64-char speaker dry-run schemas with Ajv and renders original transcript in plain text", async () => {
+    const cap64 = "c".repeat(64);
+    const spk64 = "s".repeat(64);
+    let transcriptCall = 0;
+
+    const fixture = createFixture(async (input) => {
+      const urlText = requestUrlText(input);
+      if (
+        urlText.endsWith("/api/agent/v1/meetings/speakers/set") ||
+        urlText.endsWith("/api/agent/v1/meetings/speakers/delete")
+      ) {
+        const isDelete = urlText.endsWith("/delete");
+        return Response.json({
+          dry_run: true,
+          action: isDelete ? "meetings_speaker_delete" : "meetings_speaker_set",
+          tier: "B",
+          requires_confirmation: false,
+          affected_count: 1,
+          expected_state_version: `mspk1:${spk64}:0123456789abcdef`,
+          risk_flags: ["metadata_change"],
+          frozen_diff: {
+            resource_type: "meeting_speaker",
+            target_id: cap64,
+            target_name: "Long Speaker",
+            state_before: "bound",
+            state_after: isDelete ? "fallback" : "bound",
+            summary: isDelete
+              ? "Remove custom speaker binding"
+              : "Bind speaker",
+            changes: [
+              { field: "speaker_id", before: spk64, after: spk64 },
+              { field: "display_name", before: "Old", after: "Long Speaker" },
+            ],
+          },
+        });
+      }
+      if (urlText.includes("/api/agent/v1/meetings/transcript?")) {
+        transcriptCall++;
+        if (transcriptCall === 1) {
+          return Response.json({
+            capture_id: "cap_01",
+            revision_version: 1,
+            updated_at: "2026-12-29T06:00:00Z",
+            base_offset_ms: 0,
+            has_edits: true,
+            state_version: "mtrans1:1:1766988000000000000",
+            segments: [
+              {
+                id: "seg_1",
+                source_segment_ids: ["seg_1"],
+                start_offset_ms: 0,
+                end_offset_ms: 5000,
+                speaker_id: "speaker_0",
+                speaker_name: "Alice",
+                speaker_is_self: false,
+                text: "Revised line",
+                edited: true,
+              },
+            ],
+            speakers: [],
+            rendered_markdown: "Alice: Revised line",
+            original_markdown: "Speaker 1: Original markdown line",
+            original_segments: [
+              {
+                id: "seg_1",
+                start_offset_ms: 0,
+                end_offset_ms: 5000,
+                speaker_id: "speaker_0",
+                text: "Original markdown line",
+              },
+            ],
+          });
+        }
+        return Response.json({
+          capture_id: "cap_01",
+          revision_version: 1,
+          updated_at: "2026-12-29T06:00:00Z",
+          base_offset_ms: 0,
+          has_edits: true,
+          state_version: "mtrans1:1:1766988000000000000",
+          segments: [],
+          speakers: [],
+          rendered_markdown: "Alice: Revised fallback test",
+          original_segments: [
+            {
+              id: "seg_1",
+              start_offset_ms: 1000,
+              end_offset_ms: 4000,
+              speaker_id: "speaker_0",
+              text: "Raw ASR fallback segment",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // P2-11: Ajv validates 64-char capture_id + 64-char speaker_id dry-run output schemas.
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    (addFormats as unknown as (instance: Ajv) => void)(ajv);
+    const spkSetDef = findCommand(["meetings", "speakers", "set"])!;
+    const spkDelDef = findCommand(["meetings", "speakers", "delete"])!;
+    const validateSet = ajv.compile(spkSetDef.outputSchema!);
+    const validateDel = ajv.compile(spkDelDef.outputSchema!);
+
+    const setDry = await fixture.run([
+      "meetings",
+      "speakers",
+      "set",
+      cap64,
+      spk64,
+      "--display-name",
+      "Long Speaker",
+      "--dry-run",
+      "--json",
+    ]);
+    expect(setDry.code, setDry.stderr).toBe(0);
+    const parsedSetDry = JSON.parse(setDry.stdout) as {
+      frozen_diff: { target_id: string };
+    };
+    expect(parsedSetDry.frozen_diff.target_id).toBe(cap64);
+    expect(parsedSetDry.frozen_diff.target_id.length).toBeLessThanOrEqual(128);
+    expect(validateSet(parsedSetDry), ajv.errorsText(validateSet.errors)).toBe(
+      true,
+    );
+
+    const delDry = await fixture.run([
+      "meetings",
+      "speakers",
+      "delete",
+      cap64,
+      spk64,
+      "--dry-run",
+      "--json",
+    ]);
+    expect(delDry.code, delDry.stderr).toBe(0);
+    const parsedDelDry = JSON.parse(delDry.stdout) as {
+      frozen_diff: { target_id: string };
+    };
+    expect(parsedDelDry.frozen_diff.target_id).toBe(cap64);
+    expect(parsedDelDry.frozen_diff.target_id.length).toBeLessThanOrEqual(128);
+    expect(validateDel(parsedDelDry), ajv.errorsText(validateDel.errors)).toBe(
+      true,
+    );
+
+    // P2-12: Plain-text rendering with --include-original shows both sections (with original_markdown and fallback original_segments).
+    const plainWithMd = await fixture.run([
+      "meetings",
+      "transcript",
+      "get",
+      "cap_01",
+      "--include-original",
+    ]);
+    expect(plainWithMd.code, plainWithMd.stderr).toBe(0);
+    expect(plainWithMd.stdout).toContain("Revised Transcript:");
+    expect(plainWithMd.stdout).toContain("Alice: Revised line");
+    expect(plainWithMd.stdout).toContain("Original Transcript:");
+    expect(plainWithMd.stdout).toContain("Speaker 1: Original markdown line");
+
+    const plainWithSegsOnly = await fixture.run([
+      "meetings",
+      "transcript",
+      "get",
+      "cap_01",
+      "--include-original",
+    ]);
+    expect(plainWithSegsOnly.code, plainWithSegsOnly.stderr).toBe(0);
+    expect(plainWithSegsOnly.stdout).toContain("Original Transcript:");
+    expect(plainWithSegsOnly.stdout).toContain(
+      "[00:00:01 - 00:00:04] speaker_0: Raw ASR fallback segment",
     );
   });
 });
