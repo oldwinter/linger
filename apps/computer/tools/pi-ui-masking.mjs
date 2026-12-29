@@ -4,6 +4,7 @@
 import {
   UI_OBS_DETAILS_KEY,
   buildUiObservationMaskStub,
+  estimateContentCharsAndImages,
   estimateContentTokens,
   extractUiExecObservationMeta,
   finiteNonNegative,
@@ -872,4 +873,89 @@ export function registerUiObservationMasking(pi, opts = {}, deps = {}) {
   });
 
   return true;
+}
+
+// A compacted prefix is gone from Pi's projection, but its kept tail can
+// still contain full results. Only replace results older than the checkpoint,
+// never the output of a new call (even if the provider reuses a call id).
+function resultKey(message) {
+  return JSON.stringify([message.role, message.toolCallId, message.timestamp]);
+}
+
+function bulkyResult(message) {
+  if (message?.role === "bashExecution") return message.output?.length >= 4096;
+  if (message?.role !== "toolResult") return false;
+  const { charLen, imageCount } = estimateContentCharsAndImages(
+    message.content,
+  );
+  return charLen >= 4096 || imageCount > 0;
+}
+
+function resultReference(message) {
+  const name = String(message.toolName ?? "bash").slice(0, 64);
+  const id = String(message.toolCallId ?? message.timestamp).slice(0, 96);
+  const failed =
+    message.isError ||
+    (message.role === "bashExecution" && message.exitCode !== 0);
+  return `[Compacted result ${JSON.stringify([name, id])}: ${failed ? "error" : "ok"}; body in history]`;
+}
+
+export function projectCompactedResult(message) {
+  if (!bulkyResult(message)) return message;
+  const text = resultReference(message);
+  if (message.role === "bashExecution") return { ...message, output: text };
+  return {
+    role: message.role,
+    toolCallId: message.toolCallId,
+    toolName: message.toolName,
+    isError: message.isError,
+    timestamp: message.timestamp,
+    content: [{ type: "text", text }],
+  };
+}
+
+export function compactedResultIndex(branch, firstKeptEntryId) {
+  const cut = branch.findIndex((entry) => entry.id === firstKeptEntryId);
+  const hidden = new Set(
+    branch
+      .filter(
+        (entry) => entry.type === "context_edit" && entry.replacement === null,
+      )
+      .map((entry) => entry.targetId),
+  );
+  const refs = [];
+  for (let i = cut - 1; i >= 0 && refs.length < 16; i--) {
+    const { type, id, message } = branch[i];
+    if (type === "message" && !hidden.has(id) && bulkyResult(message))
+      refs.push(resultReference(message));
+  }
+  return refs.length ? refs.reverse().join("\n") + "\n\n" : "";
+}
+
+export function projectCompactedHistory(event, ctx) {
+  if (
+    !event?.messages?.some(bulkyResult) ||
+    !event.messages.some((message) => message.role === "compactionSummary")
+  )
+    return undefined;
+  const branch = ctx?.sessionManager?.getBranch?.();
+  const checkpoint = branch?.findLastIndex(
+    (entry) => entry.type === "compaction",
+  );
+  if (!(checkpoint >= 0)) return undefined;
+  const prior = new Set();
+  const cut = branch[checkpoint].firstKeptEntryId;
+  for (let i = checkpoint - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "message" && bulkyResult(entry.message))
+      prior.add(resultKey(entry.message));
+    if (entry.id === cut) break;
+  }
+  return {
+    messages: event.messages.map((message) =>
+      bulkyResult(message) && prior.has(resultKey(message))
+        ? projectCompactedResult(message)
+        : message,
+    ),
+  };
 }

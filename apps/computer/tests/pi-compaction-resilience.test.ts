@@ -149,3 +149,79 @@ it("allows three short turns without another compression attempt and recovers on
   expect((await attempt("threshold"))?.compaction?.summary).toContain("done");
   expect(compact).toHaveBeenCalledTimes(2);
 });
+
+it.each(["prefix", "tail"])(
+  "keeps large %s results only in authorized history over two model requests",
+  async (where) => {
+    const marker = "LARGE_TOOL_BODY_TOKEN_Z99";
+    const body = marker + "x".repeat(24000);
+    const result = Object.freeze({
+      role: "toolResult",
+      toolCallId: "call-99",
+      toolName: "read",
+      isError: false,
+      timestamp: 2,
+      content: [{ type: "text", text: body }],
+      details: { raw: body },
+    });
+    const tool = { id: "read", type: "message", message: result };
+    const branch: Record<string, unknown>[] = [
+      user("first", "analyze"),
+      tool,
+      user("keep", "next"),
+    ];
+    const compact = vi.fn(async (prep: { firstKeptEntryId: string }) => {
+      expect(JSON.stringify(prep)).not.toContain(marker);
+      return {
+        summary: "progress",
+        firstKeptEntryId: prep.firstKeptEntryId,
+        tokensBefore: 10000,
+      };
+    });
+    const hook = await guard(compact);
+    const session = { ...ctx, sessionManager: { getBranch: () => branch } };
+    const outcome = await hook("session_before_compact")(
+      {
+        reason: "threshold",
+        preparation: {
+          ...preparation,
+          firstKeptEntryId: where === "tail" ? "read" : "keep",
+          messagesToSummarize: where === "prefix" ? [result] : [],
+        },
+      },
+      session,
+    );
+    expect(compact).toHaveBeenCalledTimes(1);
+    branch.push({ type: "compaction", id: "cut", ...outcome!.compaction });
+    branch.push({
+      type: "message",
+      id: "fresh",
+      message: {
+        ...result,
+        timestamp: 3,
+        details: {},
+        content: [{ type: "text", text: "NEW_RESULT" + "y".repeat(5000) }],
+      },
+    });
+    for (const id of ["next1", "next2"]) {
+      branch.push(user(id, "continue"));
+      const entries = branch.map((entry, i) => ({
+        ...entry,
+        parentId: branch[i - 1]?.id ?? null,
+        timestamp: new Date(0).toISOString(),
+      }));
+      const { messages } = buildSessionProjection(
+        entries as Parameters<typeof buildSessionProjection>[0],
+      );
+      const edited = (await hook("context")({ messages }, session)) as
+        | { messages: typeof messages }
+        | undefined;
+      const model = JSON.stringify(convertToLlm(edited?.messages ?? messages));
+      expect(model).not.toContain(marker);
+      expect(model).toContain("Compacted result");
+      expect(model).toContain("call-99");
+      expect(model).toContain("NEW_RESULT");
+      expect(tool.message.content[0]!.text).toBe(body);
+    }
+  },
+);

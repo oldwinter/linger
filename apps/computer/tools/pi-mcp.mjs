@@ -17,7 +17,12 @@ import {
   compactedRequests,
   buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl,
 } from "./pi-ui-compaction.mjs";
-import { registerUiObservationMasking as registerUiObservationMaskingImpl } from "./pi-ui-masking.mjs";
+import {
+  compactedResultIndex,
+  projectCompactedHistory,
+  projectCompactedResult,
+  registerUiObservationMasking as registerUiObservationMaskingImpl,
+} from "./pi-ui-masking.mjs";
 import {
   THINKING_GEAR_REACTION_TOKENS,
   registerThinkingBudgetGears as registerThinkingBudgetGearsImpl,
@@ -4917,6 +4922,7 @@ export function registerCompactionGuard(
     return false;
   }
   let runPhase = "idle";
+  pi.on("context", projectCompactedHistory);
   let pendingPreRunOverflow = null;
   let retryAt = 0;
   let failures = 0;
@@ -4971,18 +4977,41 @@ export function registerCompactionGuard(
           : undefined,
       };
     }
+    const prefix = pins
+      ? pins.prefix + compactedResultIndex(branch, preparation.firstKeptEntryId)
+      : "";
     const finish = (result) => ({
       compaction: pins
         ? {
             ...result,
-            summary: pins.prefix + result.summary,
+            summary: prefix + result.summary,
             details: {
               ...result.details,
-              requestPins: { digest: pins.digest, length: pins.prefix.length },
+              requestPins: { digest: pins.digest, length: prefix.length },
             },
           }
         : result,
     });
+    if (preparation && event.reason !== "manual") {
+      const zeroLlmCompaction = buildZeroLlmUiCompaction(
+        { ...event, preparation },
+        ctx,
+      );
+      if (zeroLlmCompaction) {
+        return finish(zeroLlmCompaction);
+      }
+    }
+    if (preparation) {
+      preparation = {
+        ...preparation,
+        messagesToSummarize: preparation.messagesToSummarize?.map(
+          projectCompactedResult,
+        ),
+        turnPrefixMessages: preparation.turnPrefixMessages?.map(
+          projectCompactedResult,
+        ),
+      };
+    }
     if (event?.reason === "manual") {
       // Keep Pi's native single manual compression and caller instructions.
       if (
@@ -5003,15 +5032,6 @@ export function registerCompactionGuard(
           ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
         ),
       );
-    }
-    if (preparation) {
-      const zeroLlmCompaction = buildZeroLlmUiCompaction(
-        { ...event, preparation },
-        ctx,
-      );
-      if (zeroLlmCompaction) {
-        return finish(zeroLlmCompaction);
-      }
     }
     const phaseAtStart = runPhase;
     const contextWindow = positiveInt(ctx?.model?.contextWindow);
