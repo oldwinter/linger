@@ -1398,10 +1398,15 @@ function useLibraryGalleryController({
   );
 
   const latestUpdateUrlStateRef = useRef(updateUrlState);
+  const latestNavigationIdentityRef = useRef(navigationIdentity);
   useLayoutEffect(() => {
     activeHiddenOnlyRef.current = hiddenOnly;
     latestUpdateUrlStateRef.current = updateUrlState;
-  }, [hiddenOnly, updateUrlState]);
+    if (latestNavigationIdentityRef.current !== navigationIdentity) {
+      latestNavigationIdentityRef.current = navigationIdentity;
+      clearPendingSearchTimer();
+    }
+  }, [clearPendingSearchTimer, hiddenOnly, navigationIdentity, updateUrlState]);
 
   // Register an idempotent router-lifecycle subscriber (WeakMap-tracked per
   // DataRouter, holding only primitive strings + defaultScopeKey) BEFORE any
@@ -1703,6 +1708,7 @@ function useLibraryGalleryController({
     }
     clearPendingSearchTimer();
     const scheduledScopeEpoch = scopeEpochRef.current;
+    const scheduledNavigationIdentity = navigationIdentity;
     const scheduledLocation = {
       hash: location.hash,
       pathname: location.pathname,
@@ -1710,7 +1716,12 @@ function useLibraryGalleryController({
     };
     searchDebounceTimerRef.current = window.setTimeout(() => {
       searchDebounceTimerRef.current = null;
-      if (scopeEpochRef.current !== scheduledScopeEpoch) return;
+      if (
+        scopeEpochRef.current !== scheduledScopeEpoch ||
+        latestNavigationIdentityRef.current !== scheduledNavigationIdentity
+      ) {
+        return;
+      }
       if (
         hasUnrelatedPendingNavigation(
           liveRouter,

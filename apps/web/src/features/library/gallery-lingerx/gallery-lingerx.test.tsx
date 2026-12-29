@@ -20,6 +20,7 @@ import {
   Suspense,
   use,
   useContext,
+  useLayoutEffect,
   useState,
 } from "react";
 import {
@@ -9405,7 +9406,8 @@ describe("LibraryGalleryView", () => {
             "/t/tenant-northstar/library?tab=gallery&q=artwork-1",
           );
         });
-        unsubscribe();
+        if (controller.signal.aborted) return;
+        unsubscribe?.();
         unsubscribe = null;
         if (!(await stampHeld) || controller.signal.aborted) return;
         const protectedForwardKey = router.state.location.key;
@@ -10825,10 +10827,27 @@ describe("LibraryGalleryView", () => {
       return p;
     };
 
+    const committedReactKeys: string[] = [];
+    let fireGapTimersOnKey: string | null = null;
+    function WitnessGalleryRoute() {
+      const loc = useLocation();
+      useLayoutEffect(() => {
+        committedReactKeys.push(loc.key);
+        if (fireGapTimersOnKey !== null && loc.key === fireGapTimersOnKey) {
+          fireGapTimersOnKey = null;
+          // Expire any armed 200ms debounce timer synchronously inside K2's
+          // layout commit (strictly before passive useEffect cleanup runs)
+          // to prove R32 P2-1 cancelled and guarded it synchronously.
+          vi.advanceTimersByTime(220);
+        }
+      }, [loc.key]);
+      return <LibraryGalleryView tenantId="tenant-northstar" />;
+    }
+
     const router = createMemoryRouter(
       [
         {
-          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          element: <WitnessGalleryRoute />,
           loader: async ({ request }) => {
             const url = new URL(request.url);
             if (
@@ -10968,10 +10987,11 @@ describe("LibraryGalleryView", () => {
       expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
       expect(observedQueries).not.toContain("art");
 
-      // Scenario 5 (R31 P2-1): Batched same-target cloned-state replay (K1 -> K2
-      // on identical ?tab=gallery&q=art URL BEFORE React commits K1) MUST synchronously
-      // invalidate K1's committed search-sync binding inside liveRouter.subscribe so
-      // React rendering K2 resets input to "art" and NEVER preserves/resubmits "artwork"!
+      // Scenario 5 (R31 P2-1 / R32 P2-1 / R32 P3-1): Batched same-target cloned-state
+      // replay (K1 -> K2 on identical ?tab=gallery&q=art URL BEFORE React commits K1)
+      // MUST synchronously invalidate K1's search-sync binding inside liveRouter.subscribe
+      // AND synchronously cancel/guard the armed "artwork" debounce timer inside K2's
+      // useLayoutEffect BEFORE passive useEffect cleanup runs (0 "artwork" URL writes/GETs).
       observedQueries.length = 0;
       holdQueryValue = "art";
       const heldArt5 = waitForHeldLoader();
@@ -10983,17 +11003,27 @@ describe("LibraryGalleryView", () => {
       });
       if (!(await heldArt5) || controller.signal.aborted) return;
 
-      // User types newer draft "artwork" while ?q=art is held.
+      // User types newer draft "artwork" while ?q=art is held, arming a 200ms timer.
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "artwork" },
       });
       expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork");
 
-      // Hook router.subscribe to immediately dispatch an external REPLACE to the
-      // IDENTICAL URL cloning K1's location.state the instant K1 commits (BEFORE
-      // React has a chance to render/commit K1!).
+      // Hook router.subscribe to capture K1 the instant it commits, then dispatch
+      // an external REPLACE to the IDENTICAL URL cloning K1's location.state inside
+      // the SAME React act() batch (strictly BEFORE React commits K1!), and arm
+      // the K2 layout-to-passive gap timer expiration!
+      committedReactKeys.length = 0;
       let committedKeyK1: string | null = null;
+      let committedTokenK1: unknown = null;
+      let clonedK1State: Record<string, unknown> | undefined;
       let externalKeyK2: string | null = null;
+      let externalActionK2: string | null = null;
+      let externalTokenK2: unknown = null;
+      const k1CommittedResolvers: Array<() => void> = [];
+      const k1Committed = new Promise<void>((resolve) => {
+        k1CommittedResolvers.push(resolve);
+      });
       const batchReplayUnsub = router.subscribe((state) => {
         if (
           state.navigation.state !== "idle" ||
@@ -11003,21 +11033,25 @@ describe("LibraryGalleryView", () => {
         }
         if (committedKeyK1 === null) {
           committedKeyK1 = state.location.key;
-          const clonedK1State = state.location.state
+          committedTokenK1 = (
+            state.location.state as Record<string, unknown> | null
+          )?.gallerySearchSyncToken;
+          clonedK1State = state.location.state
             ? { ...(state.location.state as Record<string, unknown>) }
             : undefined;
-          void router.navigate(
-            "/t/tenant-northstar/library?tab=gallery&q=art",
-            {
-              replace: true,
-              state: clonedK1State,
-            },
-          );
+          for (const resolve of k1CommittedResolvers.splice(0)) {
+            resolve();
+          }
         } else if (
           externalKeyK2 === null &&
           state.location.key !== committedKeyK1
         ) {
           externalKeyK2 = state.location.key;
+          externalActionK2 = state.historyAction;
+          externalTokenK2 = (
+            state.location.state as Record<string, unknown> | null
+          )?.gallerySearchSyncToken;
+          fireGapTimersOnKey = externalKeyK2;
         }
       });
       try {
@@ -11025,14 +11059,31 @@ describe("LibraryGalleryView", () => {
           for (const resolve of releaseHeldResolvers.splice(0)) {
             resolve();
           }
+          await k1Committed;
+          await router.navigate(
+            "/t/tenant-northstar/library?tab=gallery&q=art",
+            {
+              replace: true,
+              state: clonedK1State,
+            },
+          );
         });
       } finally {
         batchReplayUnsub();
       }
       if (controller.signal.aborted) return;
       expect(committedKeyK1).not.toBeNull();
+      expect(committedTokenK1).toEqual(expect.any(String));
+      expect((committedTokenK1 as string).length).toBeGreaterThan(0);
       expect(externalKeyK2).not.toBeNull();
       expect(externalKeyK2).not.toBe(committedKeyK1);
+      expect(externalActionK2).toBe("REPLACE");
+      expect(externalTokenK2).toBe(committedTokenK1);
+      // Positive React commit-order witness (R32 P3-1): React skipped committing K1
+      // and committed K2 directly, firing the layout-to-passive gap check on K2!
+      expect(committedReactKeys).not.toContain(committedKeyK1);
+      expect(committedReactKeys).toContain(externalKeyK2);
+      expect(fireGapTimersOnKey).toBeNull();
       expect(router.state.location.key).toBe(externalKeyK2);
       expect(router.state.location.search).toBe("?tab=gallery&q=art");
       expect(screen.getByTestId("gallery-search-input")).toHaveValue("art");
