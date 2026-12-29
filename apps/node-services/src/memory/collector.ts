@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import path from "node:path";
 import type postgres from "postgres";
@@ -9,7 +8,7 @@ import {
 } from "./teamhub-content.js";
 import { localDateWindow, localTimeZone } from "./date.js";
 import { compareSessionlyMessages } from "./sessionly-checkpoint.js";
-import { walkFiles } from "./fs-utils.js";
+import { readSafeTextFile, walkFiles } from "./fs-utils.js";
 import { ensureMemoryScaffold } from "./scaffold.js";
 import { assertSafeMemorySubjectKey, memorySubjectKey } from "./subject.js";
 import { agentMemoryRoot, logicalMemoryPath } from "./paths.js";
@@ -376,7 +375,7 @@ async function loadExistingMemoryFiles(
       ) {
         continue;
       }
-      const content = await fs.readFile(filePath, "utf8");
+      const content = await readSafeTextFile(filePath, { rootDir: memoryRoot });
       totalBytes += Buffer.byteLength(content);
       if (totalBytes > maxBytes) return result;
       result.push({

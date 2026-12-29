@@ -1,11 +1,20 @@
 // Inspired by githubnext/pdd-kit (MIT)
-import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  spawnFormalProcess,
+  spawnSyncFormalProcess,
+} from "./process-spawn.mjs";
+import {
+  applyMutationReplacements,
+  matchOrderedActionSubsequence,
+  normalizeLineEndings,
+  validateMutationsManifest,
+} from "./tlc-mutations.mjs";
 import {
   buildBaseConfig,
   classifyTlcOutcome,
@@ -14,6 +23,13 @@ import {
   findZeroHitActions,
   parseTlcConfig,
 } from "./tlc-rules.mjs";
+
+export {
+  applyMutationReplacements,
+  matchOrderedActionSubsequence,
+  normalizeLineEndings,
+  validateMutationsManifest,
+};
 
 export const TLC_VERSION = "1.7.4";
 export const TLC_URL = `https://github.com/tlaplus/tlaplus/releases/download/v${TLC_VERSION}/tla2tools.jar`;
@@ -30,9 +46,7 @@ const FORMAL_MANIFEST_PATH = path.join(
   "formal-gate.manifest.json",
 );
 const JAVA_FALLBACK_TOOL = "java@temurin-25";
-const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TLC_TIMEOUT_MS = 300_000;
-const MUTATION_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const RETRYABLE_CACHE_ERROR_CODES = new Set(["ENOENT", "EPERM"]);
 
 function sha256File(filePath) {
@@ -132,9 +146,8 @@ export function loadExpectedActionsFromManifest(
 
 // TLC 1.7.4 exits 1 for -h, including on a working JVM. The actual model run verifies the classpath.
 function canRunJava(javaBin) {
-  const probe = spawnSync(javaBin, ["-version"], {
+  const probe = spawnSyncFormalProcess([javaBin, "-version"], {
     encoding: "utf8",
-    windowsHide: true,
   });
   return probe.error === undefined && probe.status === 0;
 }
@@ -151,10 +164,9 @@ export function resolveJavaBinary() {
   if (canRunJava("java")) {
     return "java";
   }
-  const where = spawnSync(
-    "mise",
-    ["which", "java", "--tool", JAVA_FALLBACK_TOOL],
-    { encoding: "utf8", windowsHide: true },
+  const where = spawnSyncFormalProcess(
+    ["mise", "which", "java", "--tool", JAVA_FALLBACK_TOOL],
+    { encoding: "utf8" },
   );
   if (where.status === 0 && where.stdout.trim()) {
     const miseJava = where.stdout.trim();
@@ -162,19 +174,18 @@ export function resolveJavaBinary() {
       return miseJava;
     }
   }
-  const install = spawnSync("mise", ["install", JAVA_FALLBACK_TOOL], {
-    encoding: "utf8",
-    windowsHide: true,
-  });
+  const install = spawnSyncFormalProcess(
+    ["mise", "install", JAVA_FALLBACK_TOOL],
+    { encoding: "utf8" },
+  );
   if (install.status !== 0) {
     throw new Error(
       `Java cannot run tla2tools.jar v${TLC_VERSION}, and mise install ${JAVA_FALLBACK_TOOL} failed:\n${install.stderr || install.stdout}`,
     );
   }
-  const installedWhere = spawnSync(
-    "mise",
-    ["which", "java", "--tool", JAVA_FALLBACK_TOOL],
-    { encoding: "utf8", windowsHide: true },
+  const installedWhere = spawnSyncFormalProcess(
+    ["mise", "which", "java", "--tool", JAVA_FALLBACK_TOOL],
+    { encoding: "utf8" },
   );
   if (installedWhere.status !== 0 || !installedWhere.stdout.trim()) {
     throw new Error(`Cannot locate installed ${JAVA_FALLBACK_TOOL} binary`);
@@ -252,19 +263,7 @@ export function formatTrace(steps) {
   return out.join("\n");
 }
 
-function appendBounded(chunks, chunk, state) {
-  if (state.bytes >= MAX_OUTPUT_BYTES) return;
-  const remaining = MAX_OUTPUT_BYTES - state.bytes;
-  if (chunk.length <= remaining) {
-    chunks.push(chunk);
-    state.bytes += chunk.length;
-  } else {
-    chunks.push(chunk.subarray(0, remaining));
-    state.bytes = MAX_OUTPUT_BYTES;
-  }
-}
-
-export function runTlcProcess({
+export async function runTlcProcess({
   javaBin,
   jarPath,
   workDir,
@@ -300,50 +299,18 @@ export function runTlcProcess({
     moduleName,
   ];
 
-  return new Promise((resolve) => {
-    const child = spawn(javaBin, args, {
-      cwd: workDir,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    const stdoutState = { bytes: 0 };
-    const stderrState = { bytes: 0 };
-    let timedOut = false;
-    let spawnError;
-
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            child.kill("SIGKILL");
-          }, timeoutMs)
-        : undefined;
-
-    child.stdout.on("data", (chunk) =>
-      appendBounded(stdoutChunks, chunk, stdoutState),
-    );
-    child.stderr.on("data", (chunk) =>
-      appendBounded(stderrChunks, chunk, stderrState),
-    );
-    child.on("error", (error) => {
-      spawnError = error;
-    });
-    child.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      resolve({
-        stdout,
-        stderr: spawnError
-          ? `${stderr}\nError: ${spawnError.message}`.trim()
-          : stderr,
-        exitCode: code,
-        timedOut,
-      });
-    });
+  const result = await spawnFormalProcess([javaBin, ...args], {
+    cwd: workDir,
+    timeoutMs,
   });
+  return {
+    stdout: result.stdout,
+    stderr: result.error
+      ? `${result.stderr}\nError: ${result.error}`.trim()
+      : result.stderr,
+    exitCode: result.exitCode,
+    timedOut: result.timedOut,
+  };
 }
 
 async function mapWithConcurrency(items, concurrency, fn) {
@@ -384,134 +351,6 @@ function buildTargetedCheckConfig(parsedConfig, checkName) {
     return `${base}PROPERTY ${checkName}\nCHECK_DEADLOCK FALSE\n`;
   }
   return `${base}INVARIANT ${checkName}\nCHECK_DEADLOCK FALSE\n`;
-}
-
-export function validateMutationsManifest(manifest, parsedConfig) {
-  const errors = [];
-  if (!manifest || typeof manifest !== "object") {
-    return ["mutations manifest must be a JSON object"];
-  }
-  if (manifest.schemaVersion !== 1) {
-    errors.push(
-      `unsupported mutations schemaVersion: ${manifest.schemaVersion}`,
-    );
-  }
-  if (!Array.isArray(manifest.mutations) || manifest.mutations.length === 0) {
-    errors.push("mutations manifest must contain a non-empty mutations array");
-    return errors;
-  }
-
-  const enabledChecks = new Set();
-  if (parsedConfig) {
-    if (parsedConfig.checkDeadlock) enabledChecks.add("NoDeadlock");
-    for (const inv of parsedConfig.invariants) enabledChecks.add(inv);
-    for (const prop of parsedConfig.properties) enabledChecks.add(prop);
-  }
-
-  const seenIds = new Set();
-  let defaultCount = 0;
-
-  for (const [index, mutation] of manifest.mutations.entries()) {
-    const label = mutation?.id
-      ? `mutation "${mutation.id}"`
-      : `mutations[${index}]`;
-    if (!mutation || typeof mutation !== "object") {
-      errors.push(`${label} must be an object`);
-      continue;
-    }
-    if (typeof mutation.id !== "string" || !mutation.id.trim()) {
-      errors.push(`${label} requires a non-empty string id`);
-    } else if (!MUTATION_ID_PATTERN.test(mutation.id)) {
-      errors.push(
-        `${label} id must match /^[A-Za-z0-9_-]+$/ to prevent workdir collisions`,
-      );
-    } else if (seenIds.has(mutation.id)) {
-      errors.push(`duplicate mutation id "${mutation.id}"`);
-    } else {
-      seenIds.add(mutation.id);
-    }
-    if (
-      typeof mutation.description !== "string" ||
-      !mutation.description.trim()
-    ) {
-      errors.push(`${label} requires a non-empty string description`);
-    }
-    if (
-      typeof mutation.expectedViolation !== "string" ||
-      !mutation.expectedViolation.trim()
-    ) {
-      errors.push(`${label} requires a non-empty string expectedViolation`);
-    } else if (parsedConfig && !enabledChecks.has(mutation.expectedViolation)) {
-      errors.push(
-        `${label} targets "${mutation.expectedViolation}", which is not enabled in the model .cfg`,
-      );
-    }
-    if (mutation.defaultCounterexample === true) {
-      defaultCount += 1;
-    }
-    if (
-      mutation.expectedTraceActions !== undefined &&
-      (!Array.isArray(mutation.expectedTraceActions) ||
-        mutation.expectedTraceActions.some(
-          (action) => typeof action !== "string" || !action.trim(),
-        ))
-    ) {
-      errors.push(
-        `${label} expectedTraceActions must be an array of non-empty strings`,
-      );
-    }
-    if (
-      !Array.isArray(mutation.replacements) ||
-      mutation.replacements.length === 0
-    ) {
-      errors.push(`${label} requires a non-empty replacements array`);
-      continue;
-    }
-    for (const [repIndex, rep] of mutation.replacements.entries()) {
-      if (!rep || typeof rep !== "object") {
-        errors.push(`${label}.replacements[${repIndex}] must be an object`);
-        continue;
-      }
-      if (typeof rep.find !== "string" || rep.find.length === 0) {
-        errors.push(
-          `${label}.replacements[${repIndex}] requires a non-empty string find`,
-        );
-      }
-      if (typeof rep.replace !== "string") {
-        errors.push(
-          `${label}.replacements[${repIndex}] requires a string replace`,
-        );
-      }
-      if (typeof rep.find === "string" && rep.find === rep.replace) {
-        errors.push(
-          `${label}.replacements[${repIndex}] is a no-op (find === replace)`,
-        );
-      }
-    }
-  }
-
-  if (defaultCount > 1) {
-    errors.push(
-      `mutations manifest has ${defaultCount} defaultCounterexample entries (expected at most 1)`,
-    );
-  }
-
-  return errors;
-}
-
-export function applyMutationReplacements(specText, mutation) {
-  let mutated = specText;
-  for (const [index, rep] of mutation.replacements.entries()) {
-    const parts = mutated.split(rep.find);
-    const occurrences = parts.length - 1;
-    if (occurrences !== 1) {
-      throw new Error(
-        `Mutation "${mutation.id}" replacement[${index}] matched ${occurrences} time(s) (expected exactly 1)`,
-      );
-    }
-    mutated = `${parts[0]}${rep.replace}${parts[1]}`;
-  }
-  return mutated;
 }
 
 async function runSingleMutation({
@@ -603,8 +442,8 @@ async function runSingleMutation({
     };
   }
 
+  const traceActions = trace.map((step) => step.label.split(" ")[0]);
   if (mutation.expectedTraceActions?.length) {
-    const traceActions = trace.map((step) => step.label.split(" ")[0]);
     const missingActions = mutation.expectedTraceActions.filter(
       (action) => !traceActions.includes(action),
     );
@@ -616,6 +455,25 @@ async function runSingleMutation({
         killed: false,
         hardError: false,
         reason: `counterexample trace missing expected action(s): ${missingActions.join(", ")}`,
+        distinctStates: outcome.distinctStates,
+        trace,
+        output,
+      };
+    }
+  }
+  if (mutation.expectedTraceActionSequence?.length) {
+    const seqMatch = matchOrderedActionSubsequence(
+      traceActions,
+      mutation.expectedTraceActionSequence,
+    );
+    if (!seqMatch.ok) {
+      return {
+        id: mutation.id,
+        expectedViolation: mutation.expectedViolation,
+        verdict: outcome.verdict,
+        killed: false,
+        hardError: false,
+        reason: `counterexample trace did not match ordered action subsequence [${mutation.expectedTraceActionSequence.join(" -> ")}] (unmatched tail: [${seqMatch.remaining.join(" -> ")}]; actual: [${traceActions.join(" -> ")}])`,
         distinctStates: outcome.distinctStates,
         trace,
         output,
@@ -800,7 +658,10 @@ export async function runTlcSkillCli({
       return 2;
     }
 
-    fs.copyFileSync(specSource, path.join(workDir, `${moduleName}.tla`));
+    fs.writeFileSync(
+      path.join(workDir, `${moduleName}.tla`),
+      normalizeLineEndings(specText),
+    );
 
     const checkList = [
       ...(parsedConfig.checkDeadlock ? ["NoDeadlock"] : []),

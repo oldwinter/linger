@@ -209,6 +209,22 @@ type fakeScript struct {
 	StatusAfter json.RawMessage `json:"status_after,omitempty"`
 	// MarkCancelled makes this call (a cancel) mark the download cancelled.
 	MarkCancelled bool `json:"mark_cancelled,omitempty"`
+	// AvailableFiles simulates remote repository shards for selective download
+	// tests, writing files into <base-dir>/models (which Library stages privately
+	// and commits through production CommitStagedSelectedDownloadFiles).
+	AvailableFiles []string `json:"available_files,omitempty"`
+	// IgnoreFileFilter makes the fake downloader write all AvailableFiles into
+	// its staged base-dir even when --file flags were supplied, verifying that
+	// production Library selective commit filters and places ONLY requested files.
+	IgnoreFileFilter bool `json:"ignore_file_filter,omitempty"`
+	// StageSymlinkTarget, when non-empty, places a symlink at AvailableFiles[0]
+	// inside the staged models dir pointing to StageSymlinkTarget to verify
+	// production CommitStagedSelectedDownloadFilesForModel rejects symlink escapes.
+	StageSymlinkTarget string `json:"stage_symlink_target,omitempty"`
+	// StageSubdir optionally writes staged files under <base-dir>/models/<StageSubdir>/.
+	StageSubdir string `json:"stage_subdir,omitempty"`
+	// FileContentPrefix overrides the "shard:" content prefix for distinguishing per-model downloads.
+	FileContentPrefix string `json:"file_content_prefix,omitempty"`
 }
 
 type fakeLine struct {
@@ -337,6 +353,68 @@ func runFakeToolCore(ioCtx fakeToolIO, args []string) int {
 	}
 	if script.MarkCancelled {
 		_ = os.WriteFile(filepath.Join(state, "cancelled"), nil, 0o600)
+	}
+	if verb == "download" && len(script.AvailableFiles) > 0 {
+		var (
+			selected []string
+			baseDir  string
+		)
+		for i := 6; i < len(args); i++ {
+			switch args[i] {
+			case "--file":
+				if i+1 < len(args) {
+					selected = append(selected, args[i+1])
+					i++
+				}
+			case "--base-dir":
+				if i+1 < len(args) {
+					baseDir = args[i+1]
+					i++
+				}
+			}
+		}
+		if baseDir != "" {
+			weightsDir := filepath.Join(baseDir, "models")
+			if script.StageSubdir != "" {
+				weightsDir = filepath.Join(weightsDir, filepath.FromSlash(script.StageSubdir))
+			}
+			contentPrefix := script.FileContentPrefix
+			if contentPrefix == "" {
+				contentPrefix = "shard:"
+			}
+			filesToWrite := script.AvailableFiles
+			if len(selected) > 0 && !script.IgnoreFileFilter {
+				selectedSet := make(map[string]struct{}, len(selected))
+				for _, s := range selected {
+					selectedSet[s] = struct{}{}
+				}
+				filtered := make([]string, 0, len(script.AvailableFiles))
+				for _, cand := range script.AvailableFiles {
+					if _, ok := selectedSet[cand]; ok {
+						filtered = append(filtered, cand)
+					}
+				}
+				filesToWrite = filtered
+			}
+			for i, rel := range filesToWrite {
+				dst := filepath.Join(weightsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
+					return 2
+				}
+				if i == 0 && script.StageSymlinkTarget != "" {
+					if err := os.Symlink(script.StageSymlinkTarget, dst); err != nil {
+						_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
+						return 2
+					}
+					continue
+				}
+				if err := os.WriteFile(dst, []byte(contentPrefix+rel), 0o600); err != nil {
+					_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
+					return 2
+				}
+			}
+		}
 	}
 	for _, line := range script.Lines {
 		if line.WaitFile != "" {

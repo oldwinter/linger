@@ -77,7 +77,7 @@ function addUnique(list, value) {
  * closing block comment tokens, or unclosed string literals.
  */
 export function stripTlcComments(text) {
-  const input = String(text ?? "");
+  const input = String(text ?? "").replace(/\r\n?/g, "\n");
   let out = "";
   let blockDepth = 0;
   let inLineComment = false;

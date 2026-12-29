@@ -10,6 +10,7 @@
       "other": "{label}（{count} 台已配对设备）"
     },
     "qrUnavailableTitle": "无法生成二维码",
-    "qrUnavailableHint": "该配对链接过长，无法显示为二维码。请复制下方的配对链接，并在手机端 LingerX 中打开。"
+    "qrUnavailableHint": "该配对链接过长，无法显示为二维码。请复制下方的配对链接，并在手机端 LingerX 中打开。",
+    "unknownPlatform": "未知平台"
   }
 }

@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -19,7 +20,13 @@ import (
 // directory, which holds links to the Computer's own Skills. Keeping them apart
 // is what lets inherited Skills stay on the Computer: the workspace refuses a
 // link that leaves it, and the Snapshot projection refuses a link at all.
-func ConfigureClaudeContextHome(home, workspace string, environment map[string]string, retireResident func() error) ([]string, error) {
+func ConfigureClaudeContextHome(ctx context.Context, home, workspace, pluginRoot string, environment map[string]string, retireResident func() error) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	configRoot := filepath.Join(home, ".claude")
 	if err := privatefs.EnsureDir(configRoot); err != nil {
 		return nil, err
@@ -27,7 +34,7 @@ func ConfigureClaudeContextHome(home, workspace string, environment map[string]s
 	// Read the Computer's own configuration directory before seeding, which
 	// repoints CLAUDE_CONFIG_DIR at the isolated one.
 	configHome := ClaudeSourceHome(environment)
-	if err := configureClaudeCredentials(configRoot, environment, retireResident); err != nil {
+	if err := configureClaudeCredentials(ctx, configRoot, environment, retireResident); err != nil {
 		return nil, err
 	}
 	root, err := os.OpenRoot(workspace)
@@ -44,7 +51,7 @@ func ConfigureClaudeContextHome(home, workspace string, environment map[string]s
 	if err := ensureClaudeProjectSkills(root); err != nil {
 		return nil, err
 	}
-	return SyncClaudeSkills(configRoot, configHome, filepath.Join(workspace, ".agents", "skills"))
+	return SyncClaudeSkills(configRoot, configHome, pluginRoot, filepath.Join(workspace, ".agents", "skills"))
 }
 
 // ClaudeSourceHome resolves the Computer user's own Claude configuration

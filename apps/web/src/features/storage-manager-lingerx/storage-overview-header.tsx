@@ -10,6 +10,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatUpdatedAt } from "@/lib/date-format";
 
+import { toSafeStorageCount } from "./storage-count-format";
 import {
   computeStorageOverviewMetrics,
   formatStorageBytes,
@@ -69,10 +70,18 @@ export function StorageOverviewHeader({
     barSegments,
     legendItems,
   } = computeStorageOverviewMetrics(desktopSummary, tenantSummary);
-  const nonZeroBarSegments = barSegments.filter((seg) => seg.bytes > 0);
+  const nonZeroBarSegments = barSegments.filter(
+    (seg) => Number.isFinite(seg.bytes) && seg.bytes > 0,
+  );
   const barDenominator = Math.max(
     nonZeroBarSegments.reduce((acc, seg) => acc + seg.bytes, 0),
     1,
+  );
+  const activeDocumentsCount = toSafeStorageCount(
+    tenantSummary?.active_documents_count,
+  );
+  const trashDocumentsCount = toSafeStorageCount(
+    tenantSummary?.trash_documents_count,
   );
 
   function segmentLabel(id: StorageSegmentId): string {
@@ -294,7 +303,7 @@ export function StorageOverviewHeader({
           className="text-xs text-muted-foreground tabular-nums"
           data-testid="storage-disk-free"
         >
-          {desktopSummary?.disk.available
+          {desktopSummary?.disk?.available
             ? t(m.diskFreeOfTotal, {
                 free: formatStorageBytes(desktopSummary.disk.availableBytes),
                 total: formatStorageBytes(desktopSummary.disk.totalBytes),
@@ -302,7 +311,7 @@ export function StorageOverviewHeader({
             : tenantSummary
               ? t(m.libraryFootprintWeb, {
                   size: formatStorageBytes(tenantSummary.active_unique_bytes),
-                  count: tenantSummary.active_documents_count,
+                  count: activeDocumentsCount,
                 })
               : tenantLoading
                 ? t(m.refreshing)
@@ -414,20 +423,24 @@ export function StorageOverviewHeader({
             </span>
             <span>
               {t(m.logicalActiveSummary, {
-                count: tenantSummary.active_documents_count,
+                count: activeDocumentsCount,
                 size: formatStorageBytes(tenantSummary.active_unique_bytes),
               })}
             </span>
             <span>
               {t(m.logicalScopeSplit, {
-                owned: formatStorageBytes(tenantSummary.owned.unique_bytes),
-                shared: formatStorageBytes(tenantSummary.shared.unique_bytes),
+                owned: formatStorageBytes(
+                  tenantSummary.owned?.unique_bytes ?? 0,
+                ),
+                shared: formatStorageBytes(
+                  tenantSummary.shared?.unique_bytes ?? 0,
+                ),
               })}
             </span>
             <span>
-              {tenantSummary.trash_documents_count > 0
+              {trashDocumentsCount > 0
                 ? t(m.logicalTrashSummary, {
-                    count: tenantSummary.trash_documents_count,
+                    count: trashDocumentsCount,
                     size: formatStorageBytes(
                       tenantSummary.trash_reclaimable_bytes,
                     ),

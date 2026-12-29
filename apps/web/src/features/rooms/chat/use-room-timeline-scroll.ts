@@ -1,3 +1,4 @@
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import {
   useCallback,
   useEffect,
@@ -1460,7 +1461,7 @@ function canSmoothGlide(timeline: HTMLDivElement) {
   const view = timeline.ownerDocument.defaultView;
   return (
     typeof timeline.scrollTo === "function" &&
-    !view?.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    navigationScrollBehavior(view) === "smooth"
   );
 }
 

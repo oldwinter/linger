@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -354,11 +355,7 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	// Enforce WorkspaceGrant confinement on global -C repository directories.
 	effectiveDir := resolvedRoot
 	for _, dir := range inv.GlobalCDirs {
-		target := dir
-		if !filepath.IsAbs(dir) {
-			target = filepath.Join(effectiveDir, dir)
-		}
-		confinedDir, err := ConfinePath(resolvedRoot, target)
+		confinedDir, err := confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, dir)
 		if err != nil {
 			return fmt.Errorf("git -C path rejected: %w", err)
 		}
@@ -369,8 +366,8 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 		if _, err := ConfinePath(resolvedRoot, raw); err != nil {
 			return err
 		}
-		if effectiveDir != resolvedRoot && !filepath.IsAbs(raw) {
-			if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, raw)); err != nil {
+		if effectiveDir != resolvedRoot {
+			if _, err := confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, raw); err != nil {
 				return err
 			}
 		}
@@ -381,22 +378,29 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	// paths, sticky short-flag paths, -L line-range file specs, and all
 	// positional arguments (including relative symlink paths before `--`).
 	afterDoubleDash := false
-	expectPathNext := false
-	expectLineRangeNext := false
-	isLineLogSubcmd := inv.Subcommand == "log" || inv.Subcommand == "show"
+	pending := gitNextArgNone
+	doubleDashIdx := findGitDoubleDashIndex(inv.Subcommand, inv.SubArgs)
 
-	for _, arg := range inv.SubArgs {
-		if expectPathNext {
-			expectPathNext = false
-			if err := confineRelative(arg); err != nil {
-				return fmt.Errorf("git flag path %q rejected: %w", arg, err)
-			}
-			continue
-		}
-		if expectLineRangeNext {
-			expectLineRangeNext = false
-			if err := confineGitLineRangeSpec(arg, resolvedRoot, effectiveDir); err != nil {
+	for i, arg := range inv.SubArgs {
+		if pending != gitNextArgNone {
+			kind := pending
+			pending = gitNextArgNone
+			if err := validateGitNextValueToken(kind, arg); err != nil {
 				return err
+			}
+			switch kind {
+			case gitNextArgPath, gitNextArgAllowDoubleDashPath:
+				if err := confineRelative(arg); err != nil {
+					return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+				}
+			case gitNextArgLineRange:
+				if err := confineGitLineRangeSpec(arg, resolvedRoot, effectiveDir); err != nil {
+					return err
+				}
+			case gitNextArgExcludePattern:
+				if err := validateGitExcludePattern(arg); err != nil {
+					return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
+				}
 			}
 			continue
 		}
@@ -412,6 +416,15 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				return errors.New(reason)
 			}
 			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
+				if inv.Subcommand == "ls-files" && name == "--exclude" {
+					if err := validateGitExcludePattern(eqVal); err != nil {
+						return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
+					}
+					continue
+				}
+				if isGitNonPathEqualsValueFlag(inv.Subcommand, name) {
+					continue
+				}
 				if (isGitPathValueFlag(name) && eqVal != "") || looksLikeExternalPath(eqVal) {
 					if err := confineRelative(eqVal); err != nil {
 						return fmt.Errorf("git flag path %q rejected: %w", arg, err)
@@ -419,17 +432,26 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				}
 				continue
 			}
-			if isGitSeparatePathValueFlag(arg) {
-				expectPathNext = true
+			action := classifyGitSeparateValueFlag(inv.Subcommand, arg)
+			if action.nextKind != gitNextArgNone {
+				pending = action.nextKind
 				continue
 			}
-			if isLineLogSubcmd && strings.HasPrefix(arg, "-L") {
-				if arg == "-L" {
-					expectLineRangeNext = true
-				} else if err := confineGitLineRangeSpec(arg[2:], resolvedRoot, effectiveDir); err != nil {
+			if action.hasExclude {
+				if err := validateGitExcludePattern(action.inlineExclude); err != nil {
+					return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
+				}
+				continue
+			}
+			if action.hasRange {
+				if err := confineGitLineRangeSpec(action.inlineRange, resolvedRoot, effectiveDir); err != nil {
 					return err
 				}
 				continue
+			}
+			if (inv.Subcommand == "log" || inv.Subcommand == "show" || inv.Subcommand == "rev-list" || inv.Subcommand == "shortlog") &&
+				(arg == "--format" || arg == "--tformat") {
+				return fmt.Errorf("git %s flag %q requires an =<value> argument", inv.Subcommand, arg)
 			}
 			if !strings.HasPrefix(arg, "--") && len(arg) > 2 && !isGitNonPathShortFlag(inv.Subcommand, arg[1]) {
 				if attached := arg[2:]; looksLikeExternalPath(attached) {
@@ -440,14 +462,25 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			}
 			continue
 		}
+		if !afterDoubleDash && inv.Subcommand == "show" && strings.ContainsRune(arg, ':') {
+			if err := confineGitShowObjectSpec(arg, resolvedRoot, effectiveDir); err != nil {
+				return err
+			}
+			continue
+		}
+		if !afterDoubleDash && i < doubleDashIdx && isGitRevisionRangeSubcommand(inv.Subcommand) {
+			if _, ok := isUnambiguousGitOmittedHeadRange(arg); ok {
+				continue
+			}
+		}
 		// Confine every positional argument unconditionally so relative symlink
 		// paths before `--` cannot escape the workspace grant (for example via
 		// `git diff outlink/host_secret.txt empty.txt`).
 		if _, err := ConfinePath(resolvedRoot, arg); err != nil {
 			return fmt.Errorf("git path argument %q rejected: %w", arg, err)
 		}
-		if effectiveDir != resolvedRoot && !filepath.IsAbs(arg) {
-			if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, arg)); err != nil {
+		if effectiveDir != resolvedRoot {
+			if _, err := confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, arg); err != nil {
 				return fmt.Errorf("git path argument %q rejected: %w", arg, err)
 			}
 		}
@@ -455,7 +488,7 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			return err
 		}
 	}
-	if expectPathNext || expectLineRangeNext {
+	if pending != gitNextArgNone {
 		return errors.New("git flag requires an argument")
 	}
 	return nil
@@ -464,15 +497,6 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 func isGitPathValueFlag(name string) bool {
 	switch name {
 	case "--relative", "--skip-to", "--rotate-to", "--prefix", "--git-path":
-		return true
-	default:
-		return false
-	}
-}
-
-func isGitSeparatePathValueFlag(flag string) bool {
-	switch flag {
-	case "--skip-to", "--rotate-to", "--prefix", "--git-path":
 		return true
 	default:
 		return false
@@ -497,16 +521,15 @@ func isGitNonPathShortFlag(subcommand string, ch byte) bool {
 }
 
 func confineGitLineRangeSpec(spec, resolvedRoot, effectiveDir string) error {
-	lastColon := strings.LastIndexByte(spec, ':')
-	if lastColon < 0 || lastColon+1 >= len(spec) {
-		return nil
+	filePart, err := extractGitLineRangeFile(spec)
+	if err != nil {
+		return err
 	}
-	filePart := spec[lastColon+1:]
 	if _, err := ConfinePath(resolvedRoot, filePart); err != nil {
 		return fmt.Errorf("git -L path %q rejected: %w", spec, err)
 	}
-	if effectiveDir != resolvedRoot && !filepath.IsAbs(filePart) {
-		if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, filePart)); err != nil {
+	if effectiveDir != resolvedRoot {
+		if _, err := confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, filePart); err != nil {
 			return fmt.Errorf("git -L path %q rejected: %w", spec, err)
 		}
 	}
@@ -522,8 +545,8 @@ func confineGitColonPaths(arg, resolvedRoot, effectiveDir string) error {
 		if _, err := ConfinePath(resolvedRoot, pathPart); err != nil {
 			return fmt.Errorf("git object path %q rejected: %w", arg, err)
 		}
-		if effectiveDir != resolvedRoot && !filepath.IsAbs(pathPart) {
-			if _, err := ConfinePath(resolvedRoot, filepath.Join(effectiveDir, pathPart)); err != nil {
+		if effectiveDir != resolvedRoot {
+			if _, err := confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, pathPart); err != nil {
 				return fmt.Errorf("git object path %q rejected: %w", arg, err)
 			}
 		}
@@ -533,7 +556,14 @@ func confineGitColonPaths(arg, resolvedRoot, effectiveDir string) error {
 }
 
 func looksLikeExternalPath(arg string) bool {
-	return permission.LooksLikeExternalGitPath(arg)
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return false
+	}
+	if hasWindowsDrivePrefix(trimmed) || filepath.VolumeName(trimmed) != "" {
+		return true
+	}
+	return permission.LooksLikeExternalGitPath(trimmed)
 }
 
 func validatePrecheckLS(args []string, resolvedRoot string) error {
@@ -721,44 +751,64 @@ func resolveGrantRoot(grantRoot string) (string, error) {
 // ConfinePath verifies that rawPath stays strictly inside grantRoot (both
 // lexically and after symlink resolution of any existing ancestor) and does not
 // target or traverse any protected workspace segment such as .env, .ssh, or
-// .teamhub.
+// .teamhub. It fails closed identically across Unix and Windows for absolute,
+// root-relative, UNC, drive-prefixed, colon/ADS, and backslash traversal paths.
 func ConfinePath(grantRoot, rawPath string) (string, error) {
+	if strings.ContainsRune(rawPath, '\x00') {
+		return "", errors.New("null byte in path")
+	}
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
 		return "", errors.New("empty path")
 	}
-	if strings.ContainsRune(trimmed, '\x00') {
-		return "", errors.New("null byte in path")
-	}
 	if strings.HasPrefix(trimmed, "~") {
 		return "", errors.New("home-relative paths are forbidden")
+	}
+	if err := rejectUnsafePathSyntax(trimmed); err != nil {
+		return "", err
+	}
+	if err := validateWindowsRawAndTrimmed(rawPath, trimmed); err != nil {
+		return "", err
 	}
 	resolvedRoot, err := resolveGrantRoot(grantRoot)
 	if err != nil {
 		return "", err
 	}
 
-	var candidate string
-	if filepath.IsAbs(trimmed) {
-		candidate = filepath.Clean(trimmed)
-	} else {
-		candidate = filepath.Clean(filepath.Join(resolvedRoot, trimmed))
+	slashed := strings.ReplaceAll(trimmed, `\`, "/")
+	if hasParentTraversalSegment(slashed) {
+		return "", errors.New("path escapes workspace grant")
+	}
+	if permission.IsProtectedWorkspacePath(slashed) || hasProtectedDotEnvSegment(slashed) || hasProtectedColonSegment(slashed) {
+		return "", errors.New("access to protected workspace path is forbidden")
+	}
+	cleanedSlash := path.Clean(slashed)
+	if !isWithinSlashRel(cleanedSlash) {
+		return "", errors.New("path escapes workspace grant")
+	}
+	if cleanedSlash != "." && (permission.IsProtectedWorkspacePath(cleanedSlash) || hasProtectedDotEnvSegment(cleanedSlash)) {
+		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
+	candidate := filepath.Clean(filepath.Join(resolvedRoot, trimmed))
 	rel, err := filepath.Rel(resolvedRoot, candidate)
 	if err != nil || !isWithinRel(rel) {
 		return "", errors.New("path escapes workspace grant")
-	}
-	if !filepath.IsAbs(trimmed) && (permission.IsProtectedWorkspacePath(trimmed) || hasProtectedDotEnvSegment(trimmed)) {
-		return "", errors.New("access to protected workspace path is forbidden")
 	}
 	if rel != "." && (permission.IsProtectedWorkspacePath(rel) || hasProtectedDotEnvSegment(rel)) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
+	// Walk every path segment strictly inside resolvedRoot to reject Windows
+	// reparse points / NTFS junctions, non-directory intermediates, and
+	// multi-link hardlink files before any symlink/missing-tail resolution.
+	if err := verifyConfinedSegments(resolvedRoot, rel); err != nil {
+		return "", err
+	}
+
 	// Resolve symlinks along the deepest existing prefix so symlinks pointing
 	// outside grantRoot cannot bypass lexical confinement.
-	realPath, err := evalSymlinksWithMissingTail(candidate)
+	realPath, err := evalSymlinksWithMissingTail(resolvedRoot, candidate)
 	if err != nil {
 		return "", errors.New("path cannot be resolved safely inside workspace grant")
 	}
@@ -769,22 +819,41 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if realRel != "." && (permission.IsProtectedWorkspacePath(realRel) || hasProtectedDotEnvSegment(realRel)) {
 		return "", errors.New("symlink target points to a protected workspace path")
 	}
-	return realPath, nil
-}
-
-func hasProtectedDotEnvSegment(relPath string) bool {
-	slashed := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
-	for _, seg := range strings.Split(slashed, "/") {
-		lower := strings.ToLower(strings.TrimSpace(seg))
-		if idx := strings.IndexByte(lower, ':'); idx >= 0 {
-			lower = lower[:idx]
-		}
-		lower = strings.TrimRight(lower, " .")
-		if strings.HasPrefix(lower, ".env") {
-			return true
+	if realPath != candidate {
+		if err := verifyConfinedSegments(resolvedRoot, realRel); err != nil {
+			return "", err
 		}
 	}
-	return false
+	if rawPath != trimmed {
+		rawCandidate := filepath.Clean(filepath.Join(resolvedRoot, rawPath))
+		rawLexRel, rawLexErr := filepath.Rel(resolvedRoot, rawCandidate)
+		if rawLexErr != nil || !isWithinRel(rawLexRel) {
+			return "", errors.New("path escapes workspace grant")
+		}
+		if rawLexRel != "." && (permission.IsProtectedWorkspacePath(rawLexRel) || hasProtectedDotEnvSegment(rawLexRel)) {
+			return "", errors.New("access to protected workspace path is forbidden")
+		}
+		if err := verifyConfinedSegments(resolvedRoot, rawLexRel); err != nil {
+			return "", err
+		}
+		rawReal, rawErr := evalSymlinksWithMissingTail(resolvedRoot, rawCandidate)
+		if rawErr != nil {
+			return "", errors.New("path cannot be resolved safely inside workspace grant")
+		}
+		rawRel, relErr := filepath.Rel(resolvedRoot, rawReal)
+		if relErr != nil || !isWithinRel(rawRel) {
+			return "", errors.New("symlink target escapes workspace grant")
+		}
+		if rawRel != "." && (permission.IsProtectedWorkspacePath(rawRel) || hasProtectedDotEnvSegment(rawRel)) {
+			return "", errors.New("symlink target points to a protected workspace path")
+		}
+		if rawReal != rawCandidate {
+			if err := verifyConfinedSegments(resolvedRoot, rawRel); err != nil {
+				return "", err
+			}
+		}
+	}
+	return realPath, nil
 }
 
 func isWithinRel(rel string) bool {
@@ -794,36 +863,11 @@ func isWithinRel(rel string) bool {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return false
 	}
-	return !slices.Contains(strings.Split(filepath.ToSlash(rel), "/"), "..")
-}
-
-func evalSymlinksWithMissingTail(target string) (string, error) {
-	cleaned := filepath.Clean(target)
-	var missing []string
-	cur := cleaned
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			parts := make([]string, 0, len(missing)+1)
-			parts = append(parts, resolved)
-			for i := len(missing) - 1; i >= 0; i-- {
-				parts = append(parts, missing[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("dangling symlink cannot be resolved safely")
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
+	slashed := strings.ReplaceAll(filepath.ToSlash(rel), `\`, "/")
+	if strings.HasPrefix(slashed, "/") || hasWindowsDrivePrefix(slashed) {
+		return false
 	}
+	return !slices.Contains(strings.Split(slashed, "/"), "..")
 }
 
 func validatePrecheckRuntimeConstraints(clauses []Clause, resolvedRoot string) error {
@@ -840,11 +884,7 @@ func validatePrecheckRuntimeConstraints(clauses []Clause, resolvedRoot string) e
 		}
 		targetDir := resolvedRoot
 		for _, dir := range inv.GlobalCDirs {
-			candidate := dir
-			if !filepath.IsAbs(dir) {
-				candidate = filepath.Join(targetDir, dir)
-			}
-			confined, err := ConfinePath(resolvedRoot, candidate)
+			confined, err := confineRelativeToEffectiveDir(resolvedRoot, targetDir, dir)
 			if err != nil {
 				return fmt.Errorf("git -C path rejected: %w", err)
 			}

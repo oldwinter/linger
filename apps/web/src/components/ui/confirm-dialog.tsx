@@ -43,21 +43,20 @@ export function ConfirmDialog({
   voiceRisk = confirmTone === "danger" ? "never" : "confirm",
 }: ConfirmDialogProps) {
   const t = useT();
-  const handleCancel = () => {
-    if (!pending) onCancel();
-  };
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={description}
       footer={
         <>
           <Button
+            className="max-w-full whitespace-normal wrap-anywhere"
             data-autofocus=""
             data-voice-close=""
             disabled={pending}
-            onClick={handleCancel}
+            onClick={onCancel}
             size="compact"
             tone="secondary"
             type="button"
@@ -65,6 +64,7 @@ export function ConfirmDialog({
             {cancelLabel ?? t(commonMessages.cancel)}
           </Button>
           <Button
+            className="max-w-full whitespace-normal wrap-anywhere"
             data-voice-risk={voiceRisk}
             disabled={confirmDisabled}
             loading={pending}
@@ -77,8 +77,7 @@ export function ConfirmDialog({
           </Button>
         </>
       }
-      onCancel={handleCancel}
-      onClose={handleCancel}
+      onClose={onCancel}
       returnFocusTo={returnFocusTo}
       size="sm"
       title={title}

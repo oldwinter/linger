@@ -1,10 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -12,7 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
   extractPayloadArchive,
@@ -644,6 +646,8 @@ it("registers and cleans up $INSTDIR\\bin in HKCU user PATH as REG_EXPAND_SZ wit
 const NSIS_MAX_STRLEN = 1024;
 const NSIS_MAX_STRING_CHARS = NSIS_MAX_STRLEN - 1;
 const NSIS_FILEWRITE_MAX_BYTES = NSIS_MAX_STRLEN - 1;
+const EXPECTED_CLI_CMD_WRAPPER =
+  '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n';
 
 const truncateNsisString = (value: string): string =>
   value.slice(0, NSIS_MAX_STRING_CHARS);
@@ -656,6 +660,16 @@ const parseNsisInt = (raw: string): number => {
   }
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+const isPurePrintableAsciiCrlf = (text: string): boolean => {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    const isAllowed =
+      code === 0x0a || code === 0x0d || (code >= 0x20 && code <= 0x7e);
+    if (!isAllowed) return false;
+  }
+  return true;
 };
 
 // Models NSIS 3.09's 1024-byte ANSI/DBCS FileWrite conversion buffer (exec.c)
@@ -864,10 +878,8 @@ const runNsisBlockWithVfs = (options: {
   const files = new Map<string, string>();
   const writeChunks = new Map<string, string[]>();
   const openHandles = new Map<string, string>();
-  const allocatedPtrs = new Map<number, number>();
   const detailLogs: string[] = [];
   let nextHandleId = 1;
-  let nextPtrAddr = 0x10000;
   let errorFlag = false;
   let fileWriteCallCount = 0;
 
@@ -1049,51 +1061,6 @@ const runNsisBlockWithVfs = (options: {
           pc += 1;
           break;
         }
-        case "System::Call": {
-          if (a1 === undefined) {
-            throw new Error("System::Call requires signature operand");
-          }
-          const allocMatch = /^\*\(&w2\s+r([0-9])\)\s*p\.r([0-9])$/.exec(a1);
-          const readMatch = /^\*\$([0-9])\(&i2\s+\.r([0-9])\)$/.exec(a1);
-          if (allocMatch?.[1] && allocMatch[2]) {
-            const srcVal = vars.get(`$${allocMatch[1]}`) ?? "";
-            const codeUnit = srcVal.length > 0 ? srcVal.charCodeAt(0) : 0;
-            const addr = nextPtrAddr;
-            nextPtrAddr += 8;
-            allocatedPtrs.set(addr, codeUnit);
-            vars.set(`$${allocMatch[2]}`, String(addr));
-          } else if (readMatch?.[1] && readMatch[2]) {
-            const addr = parseNsisInt(vars.get(`$${readMatch[1]}`) ?? "");
-            const codeUnit = allocatedPtrs.get(addr);
-            if (codeUnit === undefined) {
-              throw new Error(
-                `System::Call dereferenced unallocated pointer: ${addr}`,
-              );
-            }
-            // NSIS System plugin &i2 reads a signed 16-bit integer (SHORT).
-            const signed16 = codeUnit >= 0x8000 ? codeUnit - 0x10000 : codeUnit;
-            vars.set(`$${readMatch[2]}`, String(signed16));
-          } else {
-            throw new Error(
-              `Unsupported System::Call signature in wrapper VM: ${a1}`,
-            );
-          }
-          pc += 1;
-          break;
-        }
-        case "System::Free": {
-          if (a1 === undefined) {
-            throw new Error("System::Free requires pointer operand");
-          }
-          const addr = parseNsisInt(expandNsisTemplate(a1, vars));
-          if (!allocatedPtrs.delete(addr)) {
-            throw new Error(
-              `System::Free on invalid or double-freed pointer: ${addr}`,
-            );
-          }
-          pc += 1;
-          break;
-        }
         case "Call": {
           if (!a1) throw new Error("Call requires function name");
           const callee = options.functions.get(a1);
@@ -1180,54 +1147,16 @@ const runNsisBlockWithVfs = (options: {
           pc += 1;
           break;
         }
-        case "StrLen": {
-          if (!a1 || a2 === undefined) {
-            throw new Error("StrLen requires dest and src operands");
-          }
-          vars.set(a1, String(expandNsisTemplate(a2, vars).length));
-          pc += 1;
-          break;
-        }
-        case "StrCmp":
-        case "StrCmpS": {
+        case "StrCmp": {
           if (a1 === undefined || a2 === undefined) {
-            throw new Error(`${op} requires two string operands`);
+            throw new Error("StrCmp requires two string operands");
           }
           const lhs = expandNsisTemplate(a1, vars);
           const rhs = expandNsisTemplate(a2, vars);
-          const equal =
-            op === "StrCmpS"
-              ? lhs === rhs
-              : lhs.toLowerCase() === rhs.toLowerCase();
-          pc = resolveJump(equal ? a3 : a4, pc);
-          break;
-        }
-        case "IntCmp": {
-          if (a1 === undefined || a2 === undefined) {
-            throw new Error("IntCmp requires two integer operands");
-          }
-          const lhs = parseNsisInt(expandNsisTemplate(a1, vars));
-          const rhs = parseNsisInt(expandNsisTemplate(a2, vars));
-          const target = lhs === rhs ? a3 : lhs < rhs ? a4 : inst[5];
-          pc = resolveJump(target, pc);
-          break;
-        }
-        case "IntOp": {
-          if (!a1 || a2 === undefined || !a3 || a4 === undefined) {
-            throw new Error("IntOp requires dest, lhs, op, and rhs");
-          }
-          const lhs = parseNsisInt(expandNsisTemplate(a2, vars));
-          const rhs = parseNsisInt(expandNsisTemplate(a4, vars));
-          if (a3 === "+") {
-            vars.set(a1, String(Math.trunc(lhs + rhs)));
-          } else if (a3 === "-") {
-            vars.set(a1, String(Math.trunc(lhs - rhs)));
-          } else if (a3 === "&") {
-            vars.set(a1, String(Math.trunc(lhs & rhs)));
-          } else {
-            throw new Error(`Unsupported IntOp operator: ${a3}`);
-          }
-          pc += 1;
+          pc = resolveJump(
+            lhs.toLowerCase() === rhs.toLowerCase() ? a3 : a4,
+            pc,
+          );
           break;
         }
         case "Goto": {
@@ -1247,7 +1176,6 @@ const runNsisBlockWithVfs = (options: {
     files,
     writeChunks,
     openHandles,
-    allocatedPtrs,
     detailLogs,
     errorFlag,
     fileWriteCallCount,
@@ -1291,35 +1219,45 @@ const extractCliWrapperCallerBlock = (nsisSource: string): string => {
 const expandCmdBatchLine = (
   line: string,
   env: Readonly<Record<string, string>>,
-  args: { readonly all: string; readonly positional: readonly string[] },
+  args: {
+    readonly all: string;
+    readonly positional: readonly string[];
+    readonly wrapperDir: string;
+  },
+  delayedExpansion: boolean,
 ): string => {
   const upperEnv = new Map<string, string>();
   for (const [key, value] of Object.entries(env)) {
     upperEnv.set(key.toUpperCase(), value);
   }
-  let out = "";
+  // Phase 1: single-pass %VAR% / %~dp0 / %* / %0-%9 expansion (values
+  // substituted from %~dp0 or %* are never re-scanned for %VAR%).
+  let afterPercent = "";
   let index = 0;
   while (index < line.length) {
     if (line[index] !== "%") {
-      out += line[index] ?? "";
+      afterPercent += line[index] ?? "";
       index += 1;
       continue;
     }
     const next = line[index + 1];
     if (next === "%") {
-      out += "%";
+      afterPercent += "%";
       index += 2;
+    } else if (line.slice(index, index + 5).toLowerCase() === "%~dp0") {
+      afterPercent += args.wrapperDir;
+      index += 5;
     } else if (next === "*") {
-      out += args.all;
+      afterPercent += args.all;
       index += 2;
     } else if (next !== undefined && /^[0-9]$/.test(next)) {
-      out += args.positional[Number.parseInt(next, 10)] ?? "";
+      afterPercent += args.positional[Number.parseInt(next, 10)] ?? "";
       index += 2;
     } else {
       const closing = line.indexOf("%", index + 1);
       if (closing !== -1) {
         const varName = line.slice(index + 1, closing).toUpperCase();
-        out += upperEnv.get(varName) ?? "";
+        afterPercent += upperEnv.get(varName) ?? "";
         index = closing + 1;
       } else {
         // cmd.exe strips a lone unclosed "%" in batch scripts.
@@ -1327,19 +1265,85 @@ const expandCmdBatchLine = (
       }
     }
   }
+  if (!delayedExpansion) {
+    return afterPercent;
+  }
+  // Phase 3: delayed !VAR! expansion runs after %~dp0 and %* substitution when
+  // EnableDelayedExpansion is active.
+  let out = "";
+  let dIndex = 0;
+  while (dIndex < afterPercent.length) {
+    if (afterPercent[dIndex] !== "!") {
+      out += afterPercent[dIndex] ?? "";
+      dIndex += 1;
+      continue;
+    }
+    const closing = afterPercent.indexOf("!", dIndex + 1);
+    if (closing !== -1) {
+      const varName = afterPercent.slice(dIndex + 1, closing).toUpperCase();
+      out += upperEnv.get(varName) ?? "";
+      dIndex = closing + 1;
+    } else {
+      // cmd.exe strips a lone "!" when delayed expansion is active.
+      dIndex += 1;
+    }
+  }
   return out;
 };
 
-const hasBoundarySplitSurrogate = (chunk: string): boolean => {
-  if (chunk.length === 0) return false;
-  const first = chunk.charCodeAt(0);
-  const last = chunk.charCodeAt(chunk.length - 1);
-  const startsWithLowSurrogate = first >= 0xdc00 && first <= 0xdfff;
-  const endsWithHighSurrogate = last >= 0xd800 && last <= 0xdbff;
-  return startsWithLowSurrogate || endsWithHighSurrogate;
+const simulateCmdBatchWrapper = (
+  content: string,
+  options: {
+    readonly delayedExpansionInitiallyOn: boolean;
+    readonly wrapperDir: string;
+    readonly env: Readonly<Record<string, string>>;
+    readonly args: {
+      readonly all: string;
+      readonly positional: readonly string[];
+    };
+  },
+): {
+  readonly commandLine: string;
+  readonly delayedExpansionAtInvocation: boolean;
+} => {
+  expect(content.endsWith("\r\n")).toBe(true);
+  const lines = content.split("\r\n").filter((line) => line.trim().length > 0);
+  let delayedExpansion = options.delayedExpansionInitiallyOn;
+  let commandLine: string | null = null;
+  let delayedExpansionAtInvocation = delayedExpansion;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (/^@?echo\s+off$/i.test(trimmed)) continue;
+    const setlocalMatch = /^setlocal(?:\s+([A-Za-z]+))?$/i.exec(trimmed);
+    if (setlocalMatch) {
+      const mode = setlocalMatch[1]?.toLowerCase();
+      if (mode === "disabledelayedexpansion") {
+        delayedExpansion = false;
+      } else if (mode === "enabledelayedexpansion") {
+        delayedExpansion = true;
+      }
+      continue;
+    }
+    expect(commandLine, "expected exactly one command line in wrapper").toBe(
+      null,
+    );
+    delayedExpansionAtInvocation = delayedExpansion;
+    commandLine = expandCmdBatchLine(
+      rawLine,
+      options.env,
+      { ...options.args, wrapperDir: options.wrapperDir },
+      delayedExpansion,
+    );
+  }
+  expect(commandLine).not.toBeNull();
+  return {
+    commandLine: commandLine ?? "",
+    delayedExpansionAtInvocation,
+  };
 };
 
-it("streams escaped $INSTDIR via WriteCliCmdWrapper for every .cmd/.bat wrapper in installer.nsi (#2827)", () => {
+it("emits pure-ASCII DisableDelayedExpansion %~dp0 wrappers via WriteCliCmdWrapper with zero orphaned NSIS functions (#2827, #3031)", () => {
   expect(script.indexOf("Function WriteCliCmdWrapper")).toBeGreaterThanOrEqual(
     0,
   );
@@ -1359,197 +1363,175 @@ it("streams escaped $INSTDIR via WriteCliCmdWrapper for every .cmd/.bat wrapper 
 
   const wrapperFn = block("Function WriteCliCmdWrapper", "FunctionEnd");
   expect(wrapperFn).not.toContain("$INSTDIR");
-  expect(wrapperFn).toContain(" cli %*$\\r$\\n");
   expect(wrapperFn).not.toContain("%%*");
+  expect(wrapperFn).not.toMatch(/\bcall\s+"/i);
+  order(
+    wrapperFn,
+    '"@echo off$\\r$\\n"',
+    '"setlocal DisableDelayedExpansion$\\r$\\n"',
+    "'\"%~dp0..\\resources\\computer\\linger-computer-daemon.exe\" cli %*$\\r$\\n'",
+  );
+
+  // Every FileWrite in installer.nsi lives inside WriteCliCmdWrapper so no
+  // sibling ANSI batch writer can bypass DisableDelayedExpansion or %~dp0.
+  const allFileWrites = getActiveNsisLines(script).filter((line) =>
+    /^FileWrite\b/.test(line),
+  );
+  const wrapperFileWrites = getActiveNsisLines(wrapperFn).filter((line) =>
+    /^FileWrite\b/.test(line),
+  );
+  expect(allFileWrites.length).toBe(3);
+  expect(allFileWrites).toEqual(wrapperFileWrites);
+
+  // Verify zero unreferenced NSIS functions (makensis warns on dead functions).
+  const builtinCallbacks = new Set([
+    ".onInit",
+    ".onInstSuccess",
+    ".onInstFailed",
+  ]);
+  const muiCallbacks = new Set<string>();
+  const calledFunctions = new Set<string>();
+  const definedFunctions = new Set<string>();
+  for (const line of getActiveNsisLines(script)) {
+    const muiMatch = /^!define\s+MUI_PAGE_CUSTOMFUNCTION_\w+\s+(\S+)$/.exec(
+      line,
+    );
+    if (muiMatch?.[1]) muiCallbacks.add(muiMatch[1]);
+    const callMatch = /^Call\s+(\S+)$/.exec(line);
+    if (callMatch?.[1]) {
+      const target = callMatch[1];
+      if (target.includes("${UN}")) {
+        calledFunctions.add(target.replace("${UN}", ""));
+        calledFunctions.add(target.replace("${UN}", "un."));
+      } else {
+        calledFunctions.add(target);
+      }
+    }
+    const fnMatch = /^Function\s+(\S+)$/.exec(line);
+    if (fnMatch?.[1]) {
+      const name = fnMatch[1];
+      if (name.includes("${UN}")) {
+        definedFunctions.add(name.replace("${UN}", ""));
+        definedFunctions.add(name.replace("${UN}", "un."));
+      } else {
+        definedFunctions.add(name);
+      }
+    }
+  }
+  expect(definedFunctions.has("EscapeBatchPath")).toBe(false);
+  for (const fnName of definedFunctions) {
+    const isReferenced =
+      builtinCallbacks.has(fnName) ||
+      muiCallbacks.has(fnName) ||
+      calledFunctions.has(fnName);
+    expect(isReferenced, `NSIS function "${fnName}" must be referenced`).toBe(
+      true,
+    );
+  }
 });
 
-it("executes the real installer.nsi CLI wrapper caller block under 1024-char NSIS_MAX_STRLEN and 1024-byte CP936 FileWrite limits (#2827)", () => {
+it("executes the real installer.nsi CLI wrapper caller block and emits encoding-independent DisableDelayedExpansion wrappers across adversarial paths (#2827, #3031)", () => {
   const functions = parseNsisFunctions(script);
   const wrapperFn = functions.get("WriteCliCmdWrapper");
   expect(wrapperFn).toBeDefined();
 
   const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
 
-  // 482-char path with 476 "%" chars: escaped dir is 958 chars and full wrapper is
-  // 1027 chars (> NSIS_MAX_STRLEN - 1 = 1023), which truncates `cli %*` under
-  // single-buffer concatenation.
-  const overflow482Path = `C:\\a\\${"%".repeat(476)}z`;
-  expect(overflow482Path).toHaveLength(482);
-  expect(overflow482Path.split("%").length - 1).toBe(476);
-
-  // 900-char path with 900 "%" chars -> 1800 escaped "%" bytes (1869 chars total).
-  const overflow900Path = "%".repeat(900);
-  expect(overflow900Path).toHaveLength(900);
-
-  // CP936 DBCS stress path: 515 non-"%" chars before "%OS%" = 1025 encoded bytes
-  // in CP936 (> 1023-byte NSIS 3.09 FileWrite ANSI buffer if flushed unchunked).
   const cp936CjkPrefix = `C:\\${"\u4e2d".repeat(180)}\\${"\u6587".repeat(180)}\\${"\u76ee".repeat(150)}`;
   expect(cp936CjkPrefix).toHaveLength(515);
   expect(encodeCp936ChunkWithLimit(cp936CjkPrefix).truncated).toBe(true);
-  const cp936StressPath = `${cp936CjkPrefix}%OS%`;
 
-  // Surrogate-pair boundary stress paths where UTF-16 pairs straddle 128-unit boundaries.
-  const surrogateBoundary128Path = `C:\\${"a".repeat(124)}\uD83D\uDD25b%OS%`;
-  expect(surrogateBoundary128Path.charCodeAt(127)).toBe(0xd83d);
-  expect(surrogateBoundary128Path.charCodeAt(128)).toBe(0xdd25);
-  const oddAlignedEmojiRunPath = `a${"\uD83D\uDD25".repeat(200)}%OS%`;
-  const evenAlignedEmojiRunPath = `${"\uD83D\uDD25".repeat(200)}%OS%`;
-
-  // Maximum $INSTDIR that can still form "$INSTDIR\bin\lingerx.cmd" inside
-  // NSIS_MAX_STRLEN - 1 (1023 - 16 = 1007 chars), producing 1076-char plain and
-  // 2083-char all-"%" wrapper files (> 2x NSIS_MAX_STRLEN).
   const maxCallerInstDirChars =
     NSIS_MAX_STRING_CHARS - "\\bin\\lingerx.cmd".length;
   const maxPlainCallerPath = `C:\\${"a".repeat(maxCallerInstDirChars - 3)}`;
-  expect(maxPlainCallerPath).toHaveLength(maxCallerInstDirChars);
   const maxPercentCallerPath = "%".repeat(maxCallerInstDirChars);
-  expect(maxPercentCallerPath).toHaveLength(maxCallerInstDirChars);
 
   const cases: ReadonlyArray<{
     readonly label: string;
     readonly instDir: string;
-    readonly escaped: string;
   }> = [
     {
-      label: "plain path without percent",
+      label: "plain path",
       instDir: "C:\\Users\\Alice\\AppData\\Local\\LingerX",
-      escaped: "C:\\Users\\Alice\\AppData\\Local\\LingerX",
     },
     {
-      label: "spaces, parens, ampersand, CJK user dir, and %OS%",
+      label: "DelayedExpansion !HIJACK_VAR! install dir",
+      instDir: "C:\\Users\\Alice\\dir_!HIJACK_VAR!_inst",
+    },
+    {
+      label: "DelayedExpansion !TEMP! bang install dir",
+      instDir: "C:\\Users\\Alice\\dir_!TEMP!_bang",
+    },
+    {
+      label: "literal percent tokens 100%real and %TEMP%",
+      instDir: "C:\\Users\\Alice\\dir_100%real_%TEMP%",
+    },
+    {
+      label: "spaces, parens, ampersand, caret, CJK user dir, and %OS%",
       instDir:
-        "C:\\Program Files (x86)\\Acme&Co\\\u7528\u6237\\dir_100%OS%_test",
-      escaped:
-        "C:\\Program Files (x86)\\Acme&Co\\\u7528\u6237\\dir_100%%OS%%_test",
+        "C:\\Program Files (x86)\\Acme&Co^1\\\u7528\u6237\\dir_cjk_\u6d4b\u8bd5_100%OS%",
     },
     {
-      label: "bang, dollar, emoji surrogate pair, and %OS%",
+      label: "bang, dollar, astral emoji surrogate pair, and %OS%",
       instDir: "C:\\Tools\\!demo$0\\\uD83D\uDD25\\100%OS%",
-      escaped: "C:\\Tools\\!demo$0\\\uD83D\uDD25\\100%%OS%%",
     },
     {
       label: "CP936 515-char CJK segment (>1023 DBCS bytes) before %OS%",
-      instDir: cp936StressPath,
-      escaped: `${cp936CjkPrefix}%%OS%%`,
-    },
-    {
-      label: "UTF-16 surrogate pair straddling exact 128-unit chunk boundary",
-      instDir: surrogateBoundary128Path,
-      escaped: surrogateBoundary128Path.replaceAll("%", "%%"),
-    },
-    {
-      label: "odd-aligned astral emoji run across multiple 128-unit boundaries",
-      instDir: oddAlignedEmojiRunPath,
-      escaped: oddAlignedEmojiRunPath.replaceAll("%", "%%"),
-    },
-    {
-      label:
-        "even-aligned astral emoji run across multiple 128-unit boundaries",
-      instDir: evenAlignedEmojiRunPath,
-      escaped: evenAlignedEmojiRunPath.replaceAll("%", "%%"),
-    },
-    {
-      label: "leading percent",
-      instDir: "%lead",
-      escaped: "%%lead",
-    },
-    {
-      label: "trailing percent",
-      instDir: "trail%",
-      escaped: "trail%%",
-    },
-    {
-      label: "consecutive percents",
-      instDir: "a%%b",
-      escaped: "a%%%%b",
-    },
-    {
-      label: "multiple percents and positional arg tokens",
-      instDir: "a%1%b%2%",
-      escaped: "a%%1%%b%%2%%",
-    },
-    {
-      label: "only single percent",
-      instDir: "%",
-      escaped: "%%",
-    },
-    {
-      label: "only double percent",
-      instDir: "%%",
-      escaped: "%%%%",
-    },
-    {
-      label: "empty string",
-      instDir: "",
-      escaped: "",
-    },
-    {
-      label: "482-char overflow stress path with 476 percents",
-      instDir: overflow482Path,
-      escaped: overflow482Path.replaceAll("%", "%%"),
-    },
-    {
-      label: "900-char overflow stress path with 900 percents",
-      instDir: overflow900Path,
-      escaped: "%".repeat(1800),
+      instDir: `${cp936CjkPrefix}%OS%`,
     },
     {
       label: "max caller-representable plain path (1007 chars)",
       instDir: maxPlainCallerPath,
-      escaped: maxPlainCallerPath,
     },
     {
       label: "max caller-representable all-percent path (1007 chars)",
       instDir: maxPercentCallerPath,
-      escaped: "%".repeat(maxCallerInstDirChars * 2),
     },
   ];
 
-  const env = { OS: "Windows_NT", USER: "Alice" };
+  const env = {
+    HIJACK_VAR: "PWNED",
+    OS: "Windows_NT",
+    TEMP: "C:\\Temp",
+    USER: "Alice",
+  };
   const args = {
-    all: "status --json",
-    positional: ["linger.cmd", "status", "--json"],
+    all: '--msg "!HIJACK_VAR!" --env "%TEMP%"',
+    positional: ["linger.cmd", "--msg", '"!HIJACK_VAR!"', "--env", '"%TEMP%"'],
   };
 
-  // Sanity-check that the cmd.exe model catches unescaped %OS% expansion AND that
-  // the NSIS VM buffer cap reproduces single-FileWrite truncation on overflow482Path.
-  expect(
-    expandCmdBatchLine(
-      '"dir_100%OS%_test\\resources\\computer\\linger-computer-daemon.exe" cli %*',
+  // Sanity-check that the cmd.exe model reproduces the #3031 !HIJACK_VAR!
+  // hijack when setlocal DisableDelayedExpansion is omitted.
+  const vulnerableSimulation = simulateCmdBatchWrapper(
+    '@echo off\r\n"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n',
+    {
+      delayedExpansionInitiallyOn: true,
+      wrapperDir: "C:\\Users\\Alice\\dir_!HIJACK_VAR!_inst\\bin\\",
       env,
       args,
-    ),
-  ).toBe(
-    '"dir_100Windows_NT_test\\resources\\computer\\linger-computer-daemon.exe" cli status --json',
+    },
   );
-  const singleBufferOverflow = expandNsisTemplate(
-    '@echo off$\\r$\\n"$1\\resources\\computer\\linger-computer-daemon.exe" cli %*$\\r$\\n',
-    new Map([["$1", overflow482Path.replaceAll("%", "%%")]]),
+  expect(vulnerableSimulation.delayedExpansionAtInvocation).toBe(true);
+  expect(vulnerableSimulation.commandLine).toBe(
+    '"C:\\Users\\Alice\\dir_PWNED_inst\\bin\\..\\resources\\computer\\linger-computer-daemon.exe" cli --msg "PWNED" --env "%TEMP%"',
   );
-  expect(singleBufferOverflow).toHaveLength(NSIS_MAX_STRING_CHARS);
-  expect(singleBufferOverflow.endsWith("cli %*\r\n")).toBe(false);
 
   // Verify direct WriteCliCmdWrapper invocation restores ALL 9 caller registers ($0-$8),
-  // leaves stack depth and System::Call heap clean, clears errorFlag, and streams a full
-  // 1023-char all-"%" input (2046 "%").
+  // leaves stack depth clean, clears errorFlag, and writes exact pure-ASCII content.
   if (wrapperFn) {
-    const directMaxPercent = "%".repeat(NSIS_MAX_STRING_CHARS);
     const directRun = runNsisBlockWithVfs({
       entryBlock: wrapperFn,
       functions,
       instDir: "C:\\unused",
-      initialStack: ["fh-direct", directMaxPercent],
+      initialStack: ["fh-direct"],
       preOpenedHandles: new Map([["fh-direct", "direct.cmd"]]),
     });
     expect(directRun.errorFlag).toBe(false);
-    expect(directRun.allocatedPtrs.size).toBe(0);
     expect(directRun.remainingStack).toEqual(["caller-stack-sentinel"]);
     for (const [reg, sentinel] of directRun.sentinelRegs) {
       expect(directRun.registers.get(reg), `direct ${reg}`).toBe(sentinel);
     }
-    expect(directRun.files.get("direct.cmd")).toBe(
-      `@echo off\r\n"${"%".repeat(NSIS_MAX_STRING_CHARS * 2)}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`,
-    );
+    expect(directRun.files.get("direct.cmd")).toBe(EXPECTED_CLI_CMD_WRAPPER);
   }
 
   for (const testCase of cases) {
@@ -1566,7 +1548,6 @@ it("executes the real installer.nsi CLI wrapper caller block under 1024-char NSI
       `${testCase.label} bin dir`,
     ).toBe(true);
     expect(run.openHandles.size, `${testCase.label} closed handles`).toBe(0);
-    expect(run.allocatedPtrs.size, `${testCase.label} System::Free`).toBe(0);
     expect(run.remainingStack, `${testCase.label} stack hygiene`).toEqual([
       "caller-stack-sentinel",
     ]);
@@ -1584,60 +1565,51 @@ it("executes the real installer.nsi CLI wrapper caller block under 1024-char NSI
       expectedWrapperPaths,
     );
 
-    const expectedContent = `@echo off\r\n"${testCase.escaped}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`;
     for (const wrapperPath of expectedWrapperPaths) {
       const actualContent = run.files.get(wrapperPath) ?? "";
       expect(actualContent, `${testCase.label} (${wrapperPath})`).toBe(
-        expectedContent,
+        EXPECTED_CLI_CMD_WRAPPER,
       );
       expect(
-        actualContent.endsWith(
-          '\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n',
-        ),
-        `${testCase.label} (${wrapperPath}) preserves untruncated footer`,
+        isPurePrintableAsciiCrlf(actualContent),
+        `${testCase.label} (${wrapperPath}) is pure 7-bit ASCII`,
       ).toBe(true);
+      expect(
+        actualContent.includes(testCase.instDir),
+        `${testCase.label} (${wrapperPath}) does not hardcode $INSTDIR`,
+      ).toBe(false);
 
       const chunks = run.writeChunks.get(wrapperPath) ?? [];
       for (const chunk of chunks) {
-        expect(
-          chunk.length,
-          `${testCase.label} chunk fits <=129 UTF-16 code units`,
-        ).toBeLessThanOrEqual(129);
+        expect(isPurePrintableAsciiCrlf(chunk)).toBe(true);
         const encoded = encodeCp936ChunkWithLimit(chunk);
-        expect(
-          encoded.truncated,
-          `${testCase.label} chunk fits 1024-byte CP936 FileWrite buffer`,
-        ).toBe(false);
-        expect(
-          encoded.encodedBytes,
-          `${testCase.label} chunk CP936 byte ceiling`,
-        ).toBeLessThanOrEqual(516);
-        expect(
-          hasBoundarySplitSurrogate(chunk),
-          `${testCase.label} chunk preserves UTF-16 surrogate pairs`,
-        ).toBe(false);
+        expect(encoded.truncated).toBe(false);
+        expect(encoded.encodedBytes).toBeLessThanOrEqual(128);
       }
 
-      const lines = actualContent.split("\r\n");
-      expect(lines[0]).toBe("@echo off");
-      const commandLine = lines[1] ?? "";
+      const sim = simulateCmdBatchWrapper(actualContent, {
+        delayedExpansionInitiallyOn: true,
+        wrapperDir: `${expectedBinDir}\\`,
+        env,
+        args,
+      });
+      expect(sim.delayedExpansionAtInvocation).toBe(false);
       expect(
-        expandCmdBatchLine(commandLine, env, args),
+        sim.commandLine,
         `${testCase.label} cmd.exe expansion (${wrapperPath})`,
       ).toBe(
-        `"${testCase.instDir}\\resources\\computer\\linger-computer-daemon.exe" cli status --json`,
+        `"${expectedBinDir}\\..\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"`,
       );
     }
   }
 });
 
-it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or mid-stream FileWrite failures (#2827)", () => {
+it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or mid-stream FileWrite failures (#2827, #3031)", () => {
   const functions = parseNsisFunctions(script);
   const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
   const instDir = `C:\\Users\\Alice\\${"\u4e2d".repeat(140)}\\dir_100%OS%_test`;
   const lingerCmd = `${instDir}\\bin\\linger.cmd`;
   const lingerxCmd = `${instDir}\\bin\\lingerx.cmd`;
-  const expectedContent = `@echo off\r\n"${instDir.replaceAll("%", "%%")}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`;
 
   // Baseline succeeds and tells us the total FileWrite count across both wrappers.
   const baseline = runNsisBlockWithVfs({
@@ -1646,7 +1618,7 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     instDir,
   });
   expect(baseline.errorFlag).toBe(false);
-  expect(baseline.fileWriteCallCount).toBeGreaterThanOrEqual(10);
+  expect(baseline.fileWriteCallCount).toBe(6);
   const writesPerWrapper = baseline.fileWriteCallCount / 2;
 
   // 1. Simulated FileOpen failure on linger.cmd: no partial linger.cmd, lingerx.cmd intact, errorFlag set.
@@ -1658,10 +1630,9 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
   });
   expect(openFailLinger.errorFlag).toBe(true);
   expect(openFailLinger.openHandles.size).toBe(0);
-  expect(openFailLinger.allocatedPtrs.size).toBe(0);
   expect(openFailLinger.remainingStack).toEqual(["caller-stack-sentinel"]);
   expect(openFailLinger.files.has(lingerCmd)).toBe(false);
-  expect(openFailLinger.files.get(lingerxCmd)).toBe(expectedContent);
+  expect(openFailLinger.files.get(lingerxCmd)).toBe(EXPECTED_CLI_CMD_WRAPPER);
 
   // 2. Simulated FileOpen failure on lingerx.cmd: linger.cmd intact, no lingerx.cmd, errorFlag set.
   const openFailLingerx = runNsisBlockWithVfs({
@@ -1672,14 +1643,13 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
   });
   expect(openFailLingerx.errorFlag).toBe(true);
   expect(openFailLingerx.openHandles.size).toBe(0);
-  expect(openFailLingerx.allocatedPtrs.size).toBe(0);
   expect(openFailLingerx.remainingStack).toEqual(["caller-stack-sentinel"]);
-  expect(openFailLingerx.files.get(lingerCmd)).toBe(expectedContent);
+  expect(openFailLingerx.files.get(lingerCmd)).toBe(EXPECTED_CLI_CMD_WRAPPER);
   expect(openFailLingerx.files.has(lingerxCmd)).toBe(false);
 
   // 3. Simulated mid-stream FileWrite failures at EVERY write site of linger.cmd
-  //    (header, 128-unit chunk, pre-percent span, "%%", tail, footer): partial file
-  //    must be closed and deleted, errorFlag set, stack/heap clean, lingerx.cmd intact.
+  //    (@echo off, setlocal DisableDelayedExpansion, daemon invocation line):
+  //    partial file must be closed and deleted, errorFlag set, stack clean, lingerx.cmd intact.
   for (let failAt = 1; failAt <= writesPerWrapper; failAt += 1) {
     const writeFail = runNsisBlockWithVfs({
       entryBlock: callerBlock,
@@ -1695,10 +1665,6 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
       `linger.cmd write #${failAt} handles`,
     ).toBe(0);
     expect(
-      writeFail.allocatedPtrs.size,
-      `linger.cmd write #${failAt} System::Free`,
-    ).toBe(0);
-    expect(
       writeFail.remainingStack,
       `linger.cmd write #${failAt} stack`,
     ).toEqual(["caller-stack-sentinel"]);
@@ -1709,28 +1675,535 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     expect(
       writeFail.files.get(lingerxCmd),
       `linger.cmd write #${failAt} sibling wrapper intact`,
-    ).toBe(expectedContent);
+    ).toBe(EXPECTED_CLI_CMD_WRAPPER);
     expect(
       writeFail.detailLogs.some((msg) => msg.includes("linger.cmd")),
       `linger.cmd write #${failAt} DetailPrint`,
     ).toBe(true);
   }
 
-  // 4. Simulated mid-stream FileWrite failure on lingerx.cmd: linger.cmd intact,
-  //    partial lingerx.cmd closed and deleted, errorFlag set.
-  const writeFailLingerx = runNsisBlockWithVfs({
-    entryBlock: callerBlock,
-    functions,
-    instDir,
-    failOnFileWriteCall: writesPerWrapper + 2,
-  });
-  expect(writeFailLingerx.errorFlag).toBe(true);
-  expect(writeFailLingerx.openHandles.size).toBe(0);
-  expect(writeFailLingerx.allocatedPtrs.size).toBe(0);
-  expect(writeFailLingerx.remainingStack).toEqual(["caller-stack-sentinel"]);
-  expect(writeFailLingerx.files.get(lingerCmd)).toBe(expectedContent);
-  expect(writeFailLingerx.files.has(lingerxCmd)).toBe(false);
-  expect(
-    writeFailLingerx.detailLogs.some((msg) => msg.includes("lingerx.cmd")),
-  ).toBe(true);
+  // 4. Simulated mid-stream FileWrite failure at EVERY write site of lingerx.cmd:
+  //    linger.cmd intact, partial lingerx.cmd closed and deleted, errorFlag set.
+  for (
+    let failAt = writesPerWrapper + 1;
+    failAt <= writesPerWrapper * 2;
+    failAt += 1
+  ) {
+    const writeFailLingerx = runNsisBlockWithVfs({
+      entryBlock: callerBlock,
+      functions,
+      instDir,
+      failOnFileWriteCall: failAt,
+    });
+    expect(
+      writeFailLingerx.errorFlag,
+      `lingerx.cmd write #${failAt} errorFlag`,
+    ).toBe(true);
+    expect(
+      writeFailLingerx.openHandles.size,
+      `lingerx.cmd write #${failAt} handles`,
+    ).toBe(0);
+    expect(
+      writeFailLingerx.remainingStack,
+      `lingerx.cmd write #${failAt} stack`,
+    ).toEqual(["caller-stack-sentinel"]);
+    expect(
+      writeFailLingerx.files.get(lingerCmd),
+      `lingerx.cmd write #${failAt} sibling wrapper intact`,
+    ).toBe(EXPECTED_CLI_CMD_WRAPPER);
+    expect(
+      writeFailLingerx.files.has(lingerxCmd),
+      `lingerx.cmd write #${failAt} partial wrapper deleted`,
+    ).toBe(false);
+    expect(
+      writeFailLingerx.detailLogs.some((msg) => msg.includes("lingerx.cmd")),
+      `lingerx.cmd write #${failAt} DetailPrint`,
+    ).toBe(true);
+  }
+});
+
+describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
+  interface ProbeRecord {
+    readonly execPath: string;
+    readonly argv: readonly string[];
+  }
+
+  const normalizeWinPath = (filePath: string): string =>
+    realpathSync.native(filePath).toLowerCase();
+
+  const mergeWinEnv = (
+    overrides: Readonly<Record<string, string>>,
+  ): NodeJS.ProcessEnv => {
+    const merged: NodeJS.ProcessEnv = {};
+    const overrideUpper = new Set(
+      Object.keys(overrides).map((key) => key.toUpperCase()),
+    );
+    for (const [key, value] of Object.entries(process.env)) {
+      if (!overrideUpper.has(key.toUpperCase())) {
+        merged[key] = value;
+      }
+    }
+    for (const [key, value] of Object.entries(overrides)) {
+      merged[key] = value;
+    }
+    return merged;
+  };
+
+  const getCurrentPath = (): string => {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (key.toUpperCase() === "PATH" && typeof value === "string") {
+        return value;
+      }
+    }
+    return "";
+  };
+
+  // Always copy (never hardlink) so real and decoy binaries have distinct NTFS
+  // MFT entries and realpathSync.native never collapses them to node.exe.
+  const stageFakeDaemonExe = (targetPath: string): void => {
+    copyFileSync(process.execPath, targetPath);
+  };
+
+  const createProbeWorkspace = () => {
+    const work = mkdtempSync(path.join(tmpdir(), "linger-win-cmd-3031-"));
+    const probeCwd = path.join(work, "probe-cwd");
+    mkdirSync(probeCwd, { recursive: true });
+    writeFileSync(
+      path.join(probeCwd, "package.json"),
+      '{"type":"commonjs"}\n',
+      "utf8",
+    );
+    writeFileSync(
+      path.join(probeCwd, "cli"),
+      [
+        'const fs = require("node:fs");',
+        "const outFile = process.env.LINGER_TEST_PROBE_OUT;",
+        "if (!outFile) process.exit(97);",
+        "fs.writeFileSync(",
+        "  outFile,",
+        "  JSON.stringify({ execPath: process.execPath, argv: process.argv.slice(2) }),",
+        '  "utf8",',
+        ");",
+        'const exitIdx = process.argv.indexOf("--exit-code");',
+        "if (exitIdx !== -1) {",
+        '  const code = Number.parseInt(process.argv[exitIdx + 1] ?? "1", 10);',
+        "  process.exit(Number.isNaN(code) ? 1 : code);",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const probeOut = path.join(probeCwd, "probe-out.json");
+
+    const functions = parseNsisFunctions(script);
+    const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
+    const generated = runNsisBlockWithVfs({
+      entryBlock: callerBlock,
+      functions,
+      instDir: "C:\\LingerX",
+    });
+    expect(generated.errorFlag).toBe(false);
+    const lingerCmdContent = generated.files.get(
+      "C:\\LingerX\\bin\\linger.cmd",
+    );
+    const lingerxCmdContent = generated.files.get(
+      "C:\\LingerX\\bin\\lingerx.cmd",
+    );
+    expect(lingerCmdContent).toBe(EXPECTED_CLI_CMD_WRAPPER);
+    expect(lingerxCmdContent).toBe(EXPECTED_CLI_CMD_WRAPPER);
+
+    const installAt = (dirName: string) => {
+      const instDir = path.join(work, dirName);
+      const binDir = path.join(instDir, "bin");
+      const daemonDir = path.join(instDir, "resources", "computer");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(daemonDir, { recursive: true });
+      const daemonExe = path.join(daemonDir, "linger-computer-daemon.exe");
+      stageFakeDaemonExe(daemonExe);
+      writeFileSync(
+        path.join(binDir, "linger.cmd"),
+        lingerCmdContent ?? "",
+        "ascii",
+      );
+      writeFileSync(
+        path.join(binDir, "lingerx.cmd"),
+        lingerxCmdContent ?? "",
+        "ascii",
+      );
+      return { instDir, binDir, daemonExe };
+    };
+
+    const readProbe = (): ProbeRecord => {
+      const parsed: unknown = JSON.parse(readFileSync(probeOut, "utf8"));
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        !("execPath" in parsed) ||
+        typeof parsed.execPath !== "string" ||
+        !("argv" in parsed) ||
+        !Array.isArray(parsed.argv) ||
+        !parsed.argv.every((item): item is string => typeof item === "string")
+      ) {
+        throw new Error(`Unexpected probe payload: ${JSON.stringify(parsed)}`);
+      }
+      return { execPath: parsed.execPath, argv: parsed.argv };
+    };
+
+    const clearProbe = (): void => {
+      rmSync(probeOut, { force: true });
+    };
+
+    return {
+      work,
+      probeCwd,
+      probeOut,
+      installAt,
+      readProbe,
+      clearProbe,
+      runCmdLine: (
+        command: string,
+        opts: {
+          readonly env: NodeJS.ProcessEnv;
+          readonly delayedExpansion?: boolean;
+        },
+      ) => {
+        const comspec =
+          Object.entries(process.env).find(
+            ([key]) => key.toUpperCase() === "COMSPEC",
+          )?.[1] ?? "cmd.exe";
+        const flags = opts.delayedExpansion
+          ? ["/d", "/v:on", "/s", "/c"]
+          : ["/d", "/s", "/c"];
+        return spawnSync(comspec, [...flags, `"${command}"`], {
+          cwd: probeCwd,
+          env: opts.env,
+          encoding: "utf8",
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        });
+      },
+      cleanup: () => rmSync(work, { recursive: true, force: true }),
+    };
+  };
+
+  it.runIf(process.platform === "win32")(
+    "blocks !VAR! DelayedExpansion binary hijack under cmd.exe /d /v:on for both linger.cmd and lingerx.cmd",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        const realInst = ws.installAt("dir_!HIJACK_VAR!_inst");
+        const decoyInst = ws.installAt("dir_PWNED_inst");
+        const env = mergeWinEnv({
+          HIJACK_VAR: "PWNED",
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${realInst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+
+        for (const cmdName of ["linger", "lingerx"] as const) {
+          ws.clearProbe();
+          const res = ws.runCmdLine(`${cmdName} --version`, {
+            env,
+            delayedExpansion: true,
+          });
+          expect(res.error).toBeUndefined();
+          expect(res.status, `${cmdName} stderr: ${res.stderr}`).toBe(0);
+          const probe = ws.readProbe();
+          expect(normalizeWinPath(probe.execPath)).toBe(
+            normalizeWinPath(realInst.daemonExe),
+          );
+          expect(normalizeWinPath(probe.execPath)).not.toBe(
+            normalizeWinPath(decoyInst.daemonExe),
+          );
+          expect(probe.argv).toEqual(["--version"]);
+        }
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "runs from a parent .bat with EnableDelayedExpansion, propagates exit codes (0, 2, 6), and preserves caller delayed expansion",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        const inst = ws.installAt("dir_!TEMP!_bang");
+        const env = mergeWinEnv({
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${inst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+
+        const parentBat = path.join(ws.probeCwd, "parent-delayed.bat");
+        writeFileSync(
+          parentBat,
+          [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            'set "CALLER_VAR=PRESERVED"',
+            "call linger --version",
+            'set "RC_ZERO=!ERRORLEVEL!"',
+            "call linger --exit-code 6",
+            'set "RC_SIX=!ERRORLEVEL!"',
+            "call lingerx --exit-code 2",
+            'set "RC_TWO=!ERRORLEVEL!"',
+            "echo RC_ZERO=!RC_ZERO! RC_SIX=!RC_SIX! RC_TWO=!RC_TWO! CALLER=!CALLER_VAR!",
+            "",
+          ].join("\r\n"),
+          "ascii",
+        );
+
+        const res = ws.runCmdLine(`"${parentBat}"`, { env });
+        expect(res.error).toBeUndefined();
+        expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+        expect(res.stdout).toMatch(
+          /RC_ZERO=0 RC_SIX=6 RC_TWO=2 CALLER=PRESERVED/,
+        );
+        expect(normalizeWinPath(ws.readProbe().execPath)).toBe(
+          normalizeWinPath(inst.daemonExe),
+        );
+
+        // Direct invocation must also propagate real exit codes (0, 2, 6) even
+        // when an explicit ERRORLEVEL env var tries to shadow %ERRORLEVEL%.
+        for (const expectedCode of [0, 2, 6] as const) {
+          ws.clearProbe();
+          const directRes = ws.runCmdLine(
+            `linger --exit-code ${expectedCode}`,
+            {
+              env: mergeWinEnv({
+                ERRORLEVEL: expectedCode === 0 ? "99" : "0",
+                LINGER_TEST_PROBE_OUT: ws.probeOut,
+                PATH: `${inst.binDir};${getCurrentPath()}`,
+                PATHEXT: ".COM;.EXE;.BAT;.CMD",
+              }),
+            },
+          );
+          expect(directRes.error).toBeUndefined();
+          expect(
+            directRes.status,
+            `direct exit code ${expectedCode} stderr: ${directRes.stderr}`,
+          ).toBe(expectedCode);
+          expect(normalizeWinPath(ws.readProbe().execPath)).toBe(
+            normalizeWinPath(inst.daemonExe),
+          );
+        }
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "preserves literal % in install dir and forwards literal !HIJACK_VAR! and %TEMP% arguments verbatim",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        const inst = ws.installAt("dir_100%real_%TEMP%");
+        const env = mergeWinEnv({
+          HIJACK_VAR: "PWNED",
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${inst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+
+        const callerNoDelay = path.join(ws.probeCwd, "caller-pct.bat");
+        writeFileSync(
+          callerNoDelay,
+          [
+            "@echo off",
+            "setlocal DisableDelayedExpansion",
+            'linger --bang "!HIJACK_VAR!" --env "%%TEMP%%" --pct "100%%"',
+            "",
+          ].join("\r\n"),
+          "ascii",
+        );
+        ws.clearProbe();
+        const resNoDelay = ws.runCmdLine(`"${callerNoDelay}"`, { env });
+        expect(resNoDelay.error).toBeUndefined();
+        expect(resNoDelay.status, `stderr: ${resNoDelay.stderr}`).toBe(0);
+        const probeNoDelay = ws.readProbe();
+        expect(normalizeWinPath(probeNoDelay.execPath)).toBe(
+          normalizeWinPath(inst.daemonExe),
+        );
+        expect(probeNoDelay.argv).toEqual([
+          "--bang",
+          "!HIJACK_VAR!",
+          "--env",
+          "%TEMP%",
+          "--pct",
+          "100%",
+        ]);
+
+        // Enter linger.cmd with DelayedExpansion ON and literal !HIJACK_VAR! + %TEMP% in %*.
+        // Wrap the direct batch transfer in a parenthesized block because cmd.exe
+        // skips Phase 5 delayed expansion on a naked top-level batch call; the
+        // parentheses force caller-side !ARG_BANG! -> !HIJACK_VAR! and !ARG_PCT! -> %TEMP%
+        // BEFORE entering linger.cmd, proving linger.cmd's DisableDelayedExpansion
+        // blocks a second expansion pass.
+        const callerDelayed = path.join(ws.probeCwd, "caller-delayed-arg.bat");
+        writeFileSync(
+          callerDelayed,
+          [
+            "@echo off",
+            "setlocal DisableDelayedExpansion",
+            'set "ARG_BANG=!HIJACK_VAR!"',
+            'set "ARG_PCT=%%TEMP%%"',
+            "setlocal EnableDelayedExpansion",
+            "(",
+            '  linger --bang "!ARG_BANG!" --env "!ARG_PCT!"',
+            ")",
+            "",
+          ].join("\r\n"),
+          "ascii",
+        );
+        ws.clearProbe();
+        const resDelayed = ws.runCmdLine(`"${callerDelayed}"`, {
+          env,
+          delayedExpansion: true,
+        });
+        expect(resDelayed.error).toBeUndefined();
+        expect(resDelayed.status, `stderr: ${resDelayed.stderr}`).toBe(0);
+        const probeDelayed = ws.readProbe();
+        expect(normalizeWinPath(probeDelayed.execPath)).toBe(
+          normalizeWinPath(inst.daemonExe),
+        );
+        expect(probeDelayed.argv).toEqual([
+          "--bang",
+          "!HIJACK_VAR!",
+          "--env",
+          "%TEMP%",
+        ]);
+
+        // Also test `call linger` under EnableDelayedExpansion (which runs Phase 5
+        // in the caller before invoking linger.cmd and returns control afterward).
+        const callerCallDelayed = path.join(
+          ws.probeCwd,
+          "caller-call-delayed-arg.bat",
+        );
+        writeFileSync(
+          callerCallDelayed,
+          [
+            "@echo off",
+            "setlocal DisableDelayedExpansion",
+            'set "ARG_BANG=!HIJACK_VAR!"',
+            "setlocal EnableDelayedExpansion",
+            'call linger --bang "!ARG_BANG!" --env "%%%%TEMP%%%%"',
+            "",
+          ].join("\r\n"),
+          "ascii",
+        );
+        ws.clearProbe();
+        const resCallDelayed = ws.runCmdLine(`"${callerCallDelayed}"`, {
+          env,
+          delayedExpansion: true,
+        });
+        expect(resCallDelayed.error).toBeUndefined();
+        expect(resCallDelayed.status, `stderr: ${resCallDelayed.stderr}`).toBe(
+          0,
+        );
+        const probeCallDelayed = ws.readProbe();
+        expect(normalizeWinPath(probeCallDelayed.execPath)).toBe(
+          normalizeWinPath(inst.daemonExe),
+        );
+        expect(probeCallDelayed.argv).toEqual([
+          "--bang",
+          "!HIJACK_VAR!",
+          "--env",
+          "%TEMP%",
+        ]);
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "resolves CJK install dir and CJK arguments under default console codepage, chcp 65001 (UTF-8), and chcp 936 when supported",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        const inst = ws.installAt("dir_cjk_\u6d4b\u8bd5");
+        const cjkArg = "\u4e2d\u6587\u53c2\u6570";
+        const env = mergeWinEnv({
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${inst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+
+        const runCmd = (command: string, expectedArgv: readonly string[]) => {
+          ws.clearProbe();
+          const res = ws.runCmdLine(command, { env });
+          expect(res.error).toBeUndefined();
+          expect(res.status, `${command} stderr: ${res.stderr}`).toBe(0);
+          const probe = ws.readProbe();
+          expect(normalizeWinPath(probe.execPath)).toBe(
+            normalizeWinPath(inst.daemonExe),
+          );
+          expect(probe.argv).toEqual(expectedArgv);
+        };
+
+        runCmd(`linger --version --cp default --title "${cjkArg}"`, [
+          "--version",
+          "--cp",
+          "default",
+          "--title",
+          cjkArg,
+        ]);
+        runCmd(
+          `chcp 65001 >nul && linger --version --cp utf8 --title "${cjkArg}"`,
+          ["--version", "--cp", "utf8", "--title", cjkArg],
+        );
+        runCmd(
+          `chcp 65001 >nul && lingerx --version --cp utf8x --title "${cjkArg}"`,
+          ["--version", "--cp", "utf8x", "--title", cjkArg],
+        );
+
+        const cp936Probe = ws.runCmdLine("chcp 936 >nul", { env });
+        if (cp936Probe.status === 0) {
+          runCmd(
+            `chcp 936 >nul && linger --version --cp cp936 --title "${cjkArg}"`,
+            ["--version", "--cp", "cp936", "--title", cjkArg],
+          );
+        }
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "handles spaces, ampersands, carets, and parentheses in install dir without shell injection or truncation",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        const inst = ws.installAt("dir_space & (parens) ^caret");
+        const env = mergeWinEnv({
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${inst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+
+        for (const [delayedExpansion, cmdName, label] of [
+          [false, "linger", "plain"],
+          [true, "lingerx", "delayed"],
+        ] as const) {
+          ws.clearProbe();
+          const res = ws.runCmdLine(`${cmdName} --version --mode ${label}`, {
+            env,
+            delayedExpansion,
+          });
+          expect(res.error).toBeUndefined();
+          expect(res.status, `${cmdName} stderr: ${res.stderr}`).toBe(0);
+          const probe = ws.readProbe();
+          expect(normalizeWinPath(probe.execPath)).toBe(
+            normalizeWinPath(inst.daemonExe),
+          );
+          expect(probe.argv).toEqual(["--version", "--mode", label]);
+        }
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
 });

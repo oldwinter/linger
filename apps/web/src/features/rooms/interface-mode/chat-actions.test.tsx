@@ -9,6 +9,10 @@ import {
   modelView,
 } from "@/features/local-models/local-models-test-support";
 import { roomRoutinesQueryKey } from "@/features/rooms/room-queries";
+import {
+  installRoutineComputer,
+  submitWhenReady,
+} from "@/features/rooms/task-sidebar/routine-preflight-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
@@ -76,6 +80,7 @@ describe("Chat actions", () => {
 
   it("confirms the cadence, source and destination before saving and preserves saved instructions on cancel and restart", async () => {
     const runtime = createTestTeamHubRuntime();
+    installRoutineComputer(runtime, "agent");
     const saved = {
       id: "weekly",
       room_id: "room",
@@ -131,7 +136,7 @@ describe("Chat actions", () => {
       screen.getByLabelText<HTMLTextAreaElement>("Instruction").value,
     ).toContain("Only use messages from this chat.");
     expect(create).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await submitWhenReady(screen.getByRole("button", { name: "Create" }));
     expect(await screen.findByText(/Meeting tasks/)).toBeVisible();
     expect(create.mock.calls[0]?.[0].body).toMatchObject({
       cadence: { kind: "weekly", hour: 17, minute: 0, weekdays: ["friday"] },

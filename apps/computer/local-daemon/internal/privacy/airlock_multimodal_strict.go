@@ -11,27 +11,45 @@ import (
 	"unicode/utf8"
 )
 
-const maxMultimodalBase64InspectBytes = 2 << 20
+const (
+	maxMultimodalBase64InspectBytes = 2 << 20
+	maxStrictMediaTypeLen           = 128
+)
+
+// normalizeSourceType canonicalizes content and source type discriminators so
+// slot extraction and Strict-mode opaque checks never diverge on casing or
+// surrounding whitespace.
+func normalizeSourceType(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
 
 // collectContentMultimodalSlots extracts inspectable text slots (and decoded
-// base64 inspection views) from multimodal content fields such as Anthropic
-// document.source, OpenAI image_url, input_file.file_data, file, url, and audio.
+// base64 inspection views) from multimodal content fields, media types,
+// provider-opaque reasoning fields, and signatures.
 func collectContentMultimodalSlots(
 	m map[string]any,
 	walkContent func(parent map[string]any, key string),
+	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 ) {
 	if _, hasSource := m["source"]; hasSource {
-		collectSourceSlots(m, walkContent, slots)
+		collectSourceSlots(m, walkContent, trusted, slots)
 	}
 	if _, hasImageURL := m["image_url"]; hasImageURL {
-		collectImageURLSlots(m, slots)
+		collectImageURLSlots(m, trusted, slots)
 	}
-	if _, hasFileData := m["file_data"]; hasFileData {
-		collectStringOrNestedSlots(m, "file_data", true, slots)
+	for _, fdKey := range []string{"file_data", "fileData", "b64_json"} {
+		if _, exists := m[fdKey]; exists {
+			collectStringOrNestedSlots(m, fdKey, true, slots)
+		}
+	}
+	for _, inlineKey := range []string{"inlineData", "inline_data"} {
+		if _, exists := m[inlineKey]; exists {
+			collectInlineDataSlots(m, inlineKey, trusted, slots)
+		}
 	}
 	if _, hasFile := m["file"]; hasFile {
-		collectFileObjectSlots(m, slots)
+		collectFileObjectSlots(m, trusted, slots)
 	}
 	if _, hasURL := m["url"]; hasURL {
 		collectStringOrNestedSlots(m, "url", false, slots)
@@ -39,26 +57,53 @@ func collectContentMultimodalSlots(
 	if _, hasFileURL := m["file_url"]; hasFileURL {
 		collectStringOrNestedSlots(m, "file_url", false, slots)
 	}
-	if audioObj, ok := m["audio"].(map[string]any); ok {
-		if _, hasData := audioObj["data"]; hasData {
-			collectStringOrNestedSlots(audioObj, "data", true, slots)
+	if _, hasAudio := m["audio"]; hasAudio {
+		collectAudioObjectSlots(m, "audio", slots)
+	}
+	if _, hasInputAudio := m["input_audio"]; hasInputAudio {
+		collectAudioObjectSlots(m, "input_audio", slots)
+	}
+	mediaKeys := make([]string, 0, 2)
+	thoughtKeys := make([]string, 0, 2)
+	for k := range m {
+		if isMediaTypeFieldKey(k) {
+			mediaKeys = append(mediaKeys, k)
+		} else if isThoughtSignatureFieldKey(k) {
+			thoughtKeys = append(thoughtKeys, k)
 		}
 	}
-	if inputAudioObj, ok := m["input_audio"].(map[string]any); ok {
-		collectStringOrNestedSlots(inputAudioObj, "data", true, slots)
-		collectStringOrNestedSlots(inputAudioObj, "transcript", false, slots)
+	slices.Sort(mediaKeys)
+	for _, k := range mediaKeys {
+		collectMediaTypeFieldSlots(m, k, slots)
 	}
+	slices.Sort(thoughtKeys)
+	for _, k := range thoughtKeys {
+		collectOpaqueProtectedFieldSlots(m, k, opaqueTokenThoughtSignature, trusted, slots)
+	}
+
+	blockType := normalizeSourceType(stringField(m, "type"))
 	if _, hasData := m["data"]; hasData {
-		blockType, _ := m["type"].(string)
-		if blockType != "redacted_thinking" {
+		if blockType == "redacted_thinking" {
+			collectOpaqueProtectedFieldSlots(m, "data", opaqueTokenRedactedThinking, trusted, slots)
+		} else {
 			collectStringOrNestedSlots(m, "data", true, slots)
 		}
+	}
+	if _, hasEnc := m["encrypted_content"]; hasEnc {
+		collectOpaqueProtectedFieldSlots(m, "encrypted_content", opaqueTokenEncryptedContent, trusted, slots)
+	}
+	if _, hasEncIdx := m["encrypted_index"]; hasEncIdx {
+		collectOpaqueProtectedFieldSlots(m, "encrypted_index", opaqueTokenEncryptedIndex, trusted, slots)
+	}
+	if _, hasSig := m["signature"]; hasSig {
+		collectSignatureFieldSlots(m, blockType, trusted, slots)
 	}
 }
 
 func collectSourceSlots(
 	m map[string]any,
 	walkContent func(parent map[string]any, key string),
+	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 ) {
 	src, ok := m["source"].(map[string]any)
@@ -66,9 +111,10 @@ func collectSourceSlots(
 		collectStringOrNestedSlots(m, "source", false, slots)
 		return
 	}
-	srcType, _ := src["type"].(string)
+	srcType := normalizeSourceType(stringField(src, "type"))
+	allowStandaloneBase64 := srcType != "text" && srcType != "url" && srcType != "content"
 	if _, hasData := src["data"]; hasData {
-		collectStringOrNestedSlots(src, "data", srcType == "base64", slots)
+		collectStringOrNestedSlots(src, "data", allowStandaloneBase64, slots)
 	}
 	if _, hasURL := src["url"]; hasURL {
 		collectStringOrNestedSlots(src, "url", false, slots)
@@ -76,22 +122,27 @@ func collectSourceSlots(
 	if _, hasContent := src["content"]; hasContent {
 		walkContent(src, "content")
 	}
+	collectKnownEnumFieldSlots(src, "type", isKnownSourceType, slots)
+
 	extraKeys := make([]string, 0, len(src))
 	for k := range src {
-		switch k {
-		case "type", "media_type", "mime_type", "data", "url", "content":
+		switch {
+		case k == "type" || k == "data" || k == "url" || k == "content":
 			continue
+		case isMediaTypeFieldKey(k):
+			collectMediaTypeFieldSlots(src, k, slots)
 		default:
 			extraKeys = append(extraKeys, k)
 		}
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		collectStringOrNestedSlots(src, k, false, slots)
+		currentKey := k
+		collectDeepMapEntry(src, &currentKey, 0, trusted, slots)
 	}
 }
 
-func collectImageURLSlots(m map[string]any, slots *[]textSlot) {
+func collectImageURLSlots(m map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	imgObj, ok := m["image_url"].(map[string]any)
 	if !ok {
 		collectStringOrNestedSlots(m, "image_url", false, slots)
@@ -100,39 +151,165 @@ func collectImageURLSlots(m map[string]any, slots *[]textSlot) {
 	if _, hasURL := imgObj["url"]; hasURL {
 		collectStringOrNestedSlots(imgObj, "url", false, slots)
 	}
+	collectKnownEnumFieldSlots(imgObj, "detail", isKnownImageDetail, slots)
 	extraKeys := make([]string, 0, len(imgObj))
 	for k := range imgObj {
-		if k == "url" || k == "detail" {
+		switch {
+		case k == "url" || k == "detail":
 			continue
+		case isMediaTypeFieldKey(k):
+			collectMediaTypeFieldSlots(imgObj, k, slots)
+		default:
+			extraKeys = append(extraKeys, k)
 		}
-		extraKeys = append(extraKeys, k)
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		collectStringOrNestedSlots(imgObj, k, false, slots)
+		currentKey := k
+		collectDeepMapEntry(imgObj, &currentKey, 0, trusted, slots)
 	}
 }
 
-func collectFileObjectSlots(m map[string]any, slots *[]textSlot) {
+func collectFileObjectSlots(m map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	fileObj, ok := m["file"].(map[string]any)
 	if !ok {
 		collectStringOrNestedSlots(m, "file", false, slots)
 		return
 	}
-	if _, hasData := fileObj["file_data"]; hasData {
-		collectStringOrNestedSlots(fileObj, "file_data", true, slots)
+	for _, fdKey := range []string{"file_data", "data", "b64_json"} {
+		if _, exists := fileObj[fdKey]; exists {
+			collectStringOrNestedSlots(fileObj, fdKey, true, slots)
+		}
 	}
+	collectProviderIDFieldSlots(fileObj, "file_id", slots)
 	extraKeys := make([]string, 0, len(fileObj))
 	for k := range fileObj {
-		if k == "file_data" {
+		switch {
+		case k == "file_data" || k == "data" || k == "b64_json" || k == "file_id":
 			continue
+		case isMediaTypeFieldKey(k):
+			collectMediaTypeFieldSlots(fileObj, k, slots)
+		default:
+			extraKeys = append(extraKeys, k)
 		}
-		extraKeys = append(extraKeys, k)
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		collectStringOrNestedSlots(fileObj, k, false, slots)
+		currentKey := k
+		collectDeepMapEntry(fileObj, &currentKey, 0, trusted, slots)
 	}
+}
+
+func collectAudioObjectSlots(m map[string]any, key string, slots *[]textSlot) {
+	audioObj, ok := m[key].(map[string]any)
+	if !ok {
+		collectStringOrNestedSlots(m, key, false, slots)
+		return
+	}
+	if _, hasData := audioObj["data"]; hasData {
+		collectStringOrNestedSlots(audioObj, "data", true, slots)
+	}
+	if _, hasTranscript := audioObj["transcript"]; hasTranscript {
+		collectStringOrNestedSlots(audioObj, "transcript", false, slots)
+	}
+	collectProviderIDFieldSlots(audioObj, "id", slots)
+	collectKnownEnumFieldSlots(audioObj, "format", isKnownAudioFormat, slots)
+	extraKeys := make([]string, 0, len(audioObj))
+	for k := range audioObj {
+		switch k {
+		case "data", "transcript", "id", "format":
+			continue
+		case "expires_at":
+			if val, exists := audioObj[k]; exists && val != nil {
+				collectReadOnlyNestedSlots(val, slots)
+			}
+		default:
+			extraKeys = append(extraKeys, k)
+		}
+	}
+	slices.Sort(extraKeys)
+	for _, k := range extraKeys {
+		appendReadOnlyTextSlot(k, false, slots)
+		collectStringOrNestedSlots(audioObj, k, false, slots)
+	}
+}
+
+func collectMediaTypeFieldSlots(parent map[string]any, key string, slots *[]textSlot) {
+	val, exists := parent[key]
+	if !exists || val == nil {
+		return
+	}
+	raw, isStr := val.(string)
+	if !isStr {
+		collectReadOnlyNestedSlots(val, slots)
+		return
+	}
+	if raw == "" || isCanonicalCleanMediaType(raw) {
+		return
+	}
+	appendReadOnlyTextSlot(raw, false, slots)
+	if isDataURI(raw) {
+		collectDataURIParameterSlots(raw, slots)
+		appendDecodedInspectionSlot(raw, false, slots)
+	}
+	// Decode any non-charset MIME parameter values (including malformed headers)
+	// so encoded secrets smuggled in media_type/mimeType/content_type parameters
+	// are caught in Strict, Standard, and Permissive modes alike.
+	collectMediaTypeParametersResilient(raw, slots)
+}
+
+func collectOpaqueProtectedFieldSlots(
+	m map[string]any,
+	key string,
+	kind opaqueTokenKind,
+	trusted opaqueTokenChecker,
+	slots *[]textSlot,
+) {
+	val, exists := m[key]
+	if !exists || val == nil {
+		return
+	}
+	raw, isStr := val.(string)
+	if !isStr {
+		collectReadOnlyNestedSlots(val, slots)
+		return
+	}
+	if raw == "" || (trusted != nil && trusted(kind, raw)) {
+		return
+	}
+	appendReadOnlyTextSlot(raw, false, slots)
+	appendDecodedInspectionSlot(raw, true, slots)
+}
+
+func collectSignatureFieldSlots(
+	m map[string]any,
+	blockType string,
+	trusted opaqueTokenChecker,
+	slots *[]textSlot,
+) {
+	val, exists := m["signature"]
+	if !exists || val == nil {
+		return
+	}
+	raw, isStr := val.(string)
+	if !isStr {
+		collectReadOnlyNestedSlots(val, slots)
+		return
+	}
+	if raw == "" || (trusted != nil && trusted(opaqueTokenSignature, raw)) {
+		return
+	}
+	if blockType == "thinking" && isCompactBase64Token(raw) {
+		appendReadOnlyTextSlot(raw, true, slots)
+		if decoded, decOK := decodeBoundedBase64(raw); decOK {
+			decodedText := string(decoded)
+			structuredOnly := !isValidAuditableTextBytes(decoded)
+			appendReadOnlyTextSlot(decodedText, structuredOnly, slots)
+		}
+		return
+	}
+	appendReadOnlyTextSlot(raw, false, slots)
+	appendDecodedInspectionSlot(raw, true, slots)
 }
 
 func collectStringOrNestedSlots(parent map[string]any, key string, allowStandaloneBase64 bool, slots *[]textSlot) {
@@ -140,66 +317,134 @@ func collectStringOrNestedSlots(parent map[string]any, key string, allowStandalo
 	if !exists || val == nil {
 		return
 	}
-	raw, isStr := val.(string)
-	if !isStr {
+	if _, isStr := val.(string); !isStr {
 		collectPromptAllStrings(val, 0, slots, nil)
 		return
 	}
-	if raw == "" {
-		return
-	}
-	*slots = append(*slots, textSlot{
-		get: func() string {
+	collectStringValueSlots(
+		func() string {
 			s, _ := parent[key].(string)
 			return s
 		},
-		set: func(v string) {
+		func(v string) {
 			parent[key] = v
 		},
-	})
-	appendDecodedInspectionSlot(raw, allowStandaloneBase64, slots)
+		allowStandaloneBase64,
+		slots,
+	)
 }
 
-// collectTopLevelMCPToolSlots inspects OpenAI Responses-style top-level MCP
-// tool entries (tools[i].type == "mcp") without disturbing ordinary function
-// tool JSON schemas.
-func collectTopLevelMCPToolSlots(doc map[string]any, slots *[]textSlot) {
-	tools, ok := doc["tools"].([]any)
-	if !ok {
+func collectSliceStringOrNestedSlots(items []any, idx int, allowStandaloneBase64 bool, slots *[]textSlot) {
+	if idx < 0 || idx >= len(items) || items[idx] == nil {
 		return
 	}
-	for _, item := range tools {
-		toolObj, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		toolType, _ := toolObj["type"].(string)
-		if !strings.EqualFold(strings.TrimSpace(toolType), "mcp") {
-			continue
-		}
-		collectPromptAllStrings(toolObj, 0, slots, nil)
+	if _, isStr := items[idx].(string); !isStr {
+		collectPromptAllStrings(items[idx], 0, slots, nil)
+		return
 	}
+	collectStringValueSlots(
+		func() string {
+			s, _ := items[idx].(string)
+			return s
+		},
+		func(v string) {
+			items[idx] = v
+		},
+		allowStandaloneBase64,
+		slots,
+	)
+}
+
+func collectStringValueSlots(
+	getVal func() string,
+	setVal func(string),
+	allowStandaloneBase64 bool,
+	slots *[]textSlot,
+) {
+	raw := getVal()
+	if raw == "" {
+		return
+	}
+	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
+		*slots = append(*slots, textSlot{
+			get: getVal,
+			set: setVal,
+		})
+		collectDataURIParameterSlots(raw, slots)
+		appendStandaloneBase64InspectionSlots(payload, slots)
+		if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
+			appendReadOnlyTextSlot(unescaped, false, slots)
+			appendStringEncodedInspectionSlots(unescaped, slots)
+		}
+		if looksLikeJSONContainerOrString(payload) {
+			harvestEmbeddedStringSecrets(payload, 1, func(s string) {
+				appendReadOnlyTextSlot(s, false, slots)
+			})
+		}
+		return
+	}
+	decodedText, decodedAuditable, ok := decodeInspectableSlotPayload(raw, allowStandaloneBase64)
+	// When raw is a valid base64 or canonical text data-URI payload whose
+	// decoded bytes are auditable UTF-8 text, scan the decoded text with full
+	// detection and scan the raw base64 container with structured detectors
+	// only so clean base64 text documents do not false-positive on Shannon
+	// entropy.
+	*slots = append(*slots, textSlot{
+		get:            getVal,
+		set:            setVal,
+		structuredOnly: decodedAuditable,
+	})
+	if isDataURI(raw) {
+		collectDataURIParameterSlots(raw, slots)
+	}
+	if ok {
+		appendReadOnlyTextSlot(decodedText, false, slots)
+		return
+	}
+	if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
+		appendReadOnlyTextSlot(unescaped, false, slots)
+		appendStringEncodedInspectionSlots(unescaped, slots)
+	}
+	if !allowStandaloneBase64 {
+		appendStandaloneBase64InspectionSlots(raw, slots)
+	}
+	if looksLikeJSONContainerOrString(raw) {
+		harvestEmbeddedStringSecrets(raw, 1, func(s string) {
+			appendReadOnlyTextSlot(s, false, slots)
+		})
+	}
+}
+
+func decodeInspectableSlotPayload(raw string, allowStandaloneBase64 bool) (decodedText string, decodedAuditable bool, ok bool) {
+	var decoded []byte
+	if isDataURI(raw) {
+		mt, dec, decOK := decodeDataURI(raw)
+		if !decOK {
+			return "", false, false
+		}
+		return string(dec), isAuditableTextMediaType(mt) && isValidAuditableTextBytes(dec), true
+	}
+	if allowStandaloneBase64 {
+		decoded, ok = decodeBoundedBase64(raw)
+		if !ok {
+			return "", false, false
+		}
+		return string(decoded), isValidAuditableTextBytes(decoded), true
+	}
+	return "", false, false
 }
 
 func appendDecodedInspectionSlot(raw string, allowStandaloneBase64 bool, slots *[]textSlot) {
-	var decoded []byte
-	var ok bool
-	if isDataURI(raw) {
-		_, decoded, ok = decodeDataURI(raw)
-	} else if allowStandaloneBase64 {
-		decoded, ok = decodeBoundedBase64(raw)
-	}
-	if ok {
+	if text, _, ok := decodeInspectableSlotPayload(raw, allowStandaloneBase64); ok {
 		// This view remains in the outgoing parent field. Unlike discarded
 		// duplicate JSON keys it cannot safely use a no-op setter.
-		text := string(decoded)
-		*slots = append(*slots, textSlot{get: func() string { return text }})
+		appendReadOnlyTextSlot(text, false, slots)
 	}
 }
 
 func isDataURI(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	return len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:")
+	return len(trimmed) >= 5 && equalFoldASCII(trimmed[:5], "data:")
 }
 
 // Decode the exact bytes inspected by both the detector and the Strict gate.
@@ -214,14 +459,14 @@ func decodeDataURI(raw string) (string, []byte, bool) {
 	}
 	parts := strings.Split(header, ";")
 	mediaType := strings.TrimSpace(parts[0])
-	encoded := strings.EqualFold(mediaType, "base64")
+	encoded := equalFoldASCII(mediaType, "base64")
 	if encoded {
 		mediaType = ""
 	}
 	params := []string{mediaType}
 	for _, part := range parts[1:] {
 		token := strings.TrimSpace(part)
-		if strings.EqualFold(token, "base64") {
+		if equalFoldASCII(token, "base64") {
 			if encoded {
 				return "", nil, false
 			}
@@ -233,8 +478,10 @@ func decodeDataURI(raw string) (string, []byte, bool) {
 			params = append(params, token)
 		}
 	}
+	fullMediaType := mediaType
 	if mediaType != "" {
-		if _, _, err := mime.ParseMediaType(strings.Join(params, ";")); err != nil {
+		fullMediaType = strings.Join(params, ";")
+		if _, _, err := mime.ParseMediaType(fullMediaType); err != nil {
 			return "", nil, false
 		}
 	}
@@ -244,12 +491,12 @@ func decodeDataURI(raw string) (string, []byte, bool) {
 	}
 	if encoded {
 		decoded, ok := decodeBoundedBase64(unescaped)
-		return mediaType, decoded, ok
+		return fullMediaType, decoded, ok
 	}
 	if len(unescaped) > maxMultimodalBase64InspectBytes {
 		return "", nil, false
 	}
-	return mediaType, []byte(unescaped), true
+	return fullMediaType, []byte(unescaped), true
 }
 
 func decodeBoundedBase64(raw string) ([]byte, bool) {
@@ -278,118 +525,159 @@ func decodeBoundedBase64(raw string) ([]byte, bool) {
 	return nil, false
 }
 
-func isAuditableTextMediaType(raw string) bool {
+func parseStrictMediaType(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || len(trimmed) > maxStrictMediaTypeLen {
+		return "", false
+	}
+	mt, params, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return "", false
+	}
+	// Reject trailing or empty parameter segments such as "text/plain;".
+	if strings.Count(trimmed, ";") != len(params) {
+		return "", false
+	}
+	for k, v := range params {
+		if !strings.EqualFold(k, "charset") || !isAllowedTextCharset(v) {
+			return "", false
+		}
+	}
+	return strings.ToLower(mt), true
+}
+
+func isAuditableTextMediaType(raw string) bool {
+	mt, ok := parseStrictMediaType(raw)
+	if !ok {
 		return false
 	}
-	mt, _, err := mime.ParseMediaType(trimmed)
-	if err != nil {
-		mt = strings.ToLower(trimmed)
-	} else {
-		mt = strings.ToLower(mt)
+	return isAllowedAuditableTextBaseType(mt)
+}
+
+func isCanonicalCleanMediaType(raw string) bool {
+	mt, ok := parseStrictMediaType(raw)
+	if !ok {
+		return false
 	}
-	if strings.HasPrefix(mt, "text/") {
-		return true
-	}
+	return isAllowedAuditableTextBaseType(mt) || isKnownCanonicalBinaryBaseType(mt)
+}
+
+func isAllowedAuditableTextBaseType(mt string) bool {
 	switch mt {
-	case "application/json", "application/xml", "application/yaml", "application/x-yaml", "application/csv":
+	case "text/plain",
+		"text/markdown",
+		"text/x-markdown",
+		"text/csv",
+		"text/tab-separated-values",
+		"text/html",
+		"text/xml",
+		"text/css",
+		"text/javascript",
+		"text/yaml",
+		"text/x-yaml",
+		"text/x-python",
+		"text/x-go",
+		"text/x-c",
+		"text/x-java",
+		"text/x-sh",
+		"text/x-shellscript",
+		"text/x-diff",
+		"text/x-patch",
+		"text/x-log",
+		"text/calendar",
+		"text/vcard",
+		"text/rtf",
+		"text/vtt",
+		"application/json",
+		"application/xml",
+		"application/yaml",
+		"application/x-yaml",
+		"application/csv":
 		return true
 	default:
 		return false
 	}
 }
 
+func isKnownCanonicalBinaryBaseType(mt string) bool {
+	switch mt {
+	case "application/pdf",
+		"application/octet-stream",
+		"image/png",
+		"image/jpeg",
+		"image/gif",
+		"image/webp",
+		"image/bmp",
+		"image/tiff",
+		"audio/wav",
+		"audio/mpeg",
+		"audio/mp3",
+		"audio/ogg",
+		"audio/webm",
+		"audio/mp4",
+		"audio/flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedTextCharset(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "utf-8", "utf8", "us-ascii", "ascii",
+		"utf-16", "utf-16be", "utf-16le",
+		"utf-32", "utf-32be", "utf-32le",
+		"iso-8859-1", "iso-8859-2", "iso-8859-3", "iso-8859-4",
+		"iso-8859-5", "iso-8859-6", "iso-8859-7", "iso-8859-8",
+		"iso-8859-9", "iso-8859-10", "iso-8859-13", "iso-8859-14",
+		"iso-8859-15", "iso-8859-16", "latin1", "latin-1",
+		"windows-1250", "windows-1251", "windows-1252", "windows-1253",
+		"windows-1254", "windows-1255", "windows-1256", "windows-1257", "windows-1258",
+		"cp1250", "cp1251", "cp1252", "cp1253", "cp1254", "cp1255", "cp1256", "cp1257", "cp1258",
+		"gbk", "gb2312", "gb18030", "big5",
+		"shift_jis", "shift-jis", "euc-jp", "euc-kr", "koi8-r", "koi8-u":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCompactBase64Token(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	padCount := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '=' {
+			padCount++
+			if padCount > 2 {
+				return false
+			}
+			continue
+		}
+		if padCount > 0 {
+			return false
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidAuditableTextBytes(b []byte) bool {
 	return bytes.IndexByte(b, 0) < 0 && utf8.Valid(b) && strings.HasPrefix(http.DetectContentType(b), "text/")
 }
 
-// findOpaqueMultimodalField checks whether doc contains an opaque multimodal
-// payload (binary image/PDF/audio, remote image/file reference, or file_id)
-// that cannot be statically audited as text in Strict privacy mode.
-func findOpaqueMultimodalField(doc map[string]any, proto WireProtocol) (string, bool) {
-	switch proto {
-	case ProtocolOpenAIChat, ProtocolAnthropicMessages:
-		if field, opaque := scanOpaqueMultimodalValue(doc["messages"]); opaque {
-			return field, true
-		}
-		if proto == ProtocolAnthropicMessages {
-			if field, opaque := scanOpaqueMultimodalValue(doc["system"]); opaque {
-				return field, true
-			}
-		}
-	case ProtocolOpenAIResponses:
-		if field, opaque := scanOpaqueMultimodalValue(doc["input"]); opaque {
-			return field, true
-		}
+// findOpaqueMultimodalField checks whether doc contains an opaque multimodal or
+// untrusted provider-opaque reasoning payload that cannot be statically audited
+// as text in Strict privacy mode.
+func findOpaqueMultimodalField(doc map[string]any, _ WireProtocol, trusted opaqueTokenChecker) (string, bool) {
+	if field, opaque := findOpaqueMultimodalFieldDeep(doc, trusted); opaque {
+		return field, true
 	}
-	return "", false
-}
-
-func scanOpaqueMultimodalValue(v any) (string, bool) {
-	switch typed := v.(type) {
-	case []any:
-		for _, item := range typed {
-			if field, opaque := scanOpaqueMultimodalValue(item); opaque {
-				return field, true
-			}
-		}
-	case map[string]any:
-		if field, opaque := checkContentObjectOpaqueMultimodal(typed); opaque {
-			return field, true
-		}
-		for _, key := range []string{"content", "output", "input"} {
-			if sub, exists := typed[key]; exists {
-				if field, opaque := scanOpaqueMultimodalValue(sub); opaque {
-					return field, true
-				}
-			}
-		}
-	}
-	return "", false
-}
-
-func checkContentObjectOpaqueMultimodal(m map[string]any) (string, bool) {
-	blockType, _ := m["type"].(string)
-	lowerType := strings.ToLower(strings.TrimSpace(blockType))
-
-	if imgVal, hasImg := m["image_url"]; hasImg || lowerType == "image_url" || lowerType == "input_image" {
-		if isOpaqueImageURLValue(imgVal) {
-			return "image_url", true
-		}
-	}
-	if srcVal, hasSrc := m["source"]; hasSrc {
-		if field, opaque := checkOpaqueSource(srcVal); opaque {
-			return field, true
-		}
-	}
-	if fdVal, hasFD := m["file_data"]; hasFD {
-		if isOpaqueFileDataValue(fdVal) {
-			return "input_file.file_data", true
-		}
-	}
-	if fileVal, hasFile := m["file"]; hasFile {
-		if field, opaque := checkOpaqueFileObject(fileVal); opaque {
-			return field, true
-		}
-	}
-	if lowerType == "input_file" || lowerType == "file" {
-		if fid, _ := m["file_id"].(string); strings.TrimSpace(fid) != "" {
-			return "input_file.file_id", true
-		}
-		if furl, _ := m["file_url"].(string); strings.TrimSpace(furl) != "" {
-			return "input_file.file_url", true
-		}
-	}
-	if _, hasInputAudio := m["input_audio"]; hasInputAudio || lowerType == "input_audio" {
-		return "input_audio", true
-	}
-	if audioObj, ok := m["audio"].(map[string]any); ok {
-		if data, _ := audioObj["data"].(string); strings.TrimSpace(data) != "" {
-			return "audio.data", true
-		}
-	}
-	return "", false
+	return findStrictOpaqueDataURI(doc, trusted)
 }
 
 func isOpaqueImageURLValue(v any) bool {
@@ -404,53 +692,6 @@ func isOpaqueImageURLValue(v any) bool {
 	}
 	mt, decoded, ok := decodeDataURI(rawURL)
 	return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded)
-}
-
-func checkOpaqueSource(v any) (string, bool) {
-	src, ok := v.(map[string]any)
-	if !ok {
-		return "document.source", true
-	}
-	srcType := strings.ToLower(strings.TrimSpace(stringField(src, "type")))
-	switch srcType {
-	case "text":
-		return "", false
-	case "content":
-		return scanOpaqueMultimodalValue(src["content"])
-	case "base64":
-		mt := stringField(src, "media_type")
-		if mt == "" {
-			mt = stringField(src, "mime_type")
-		}
-		if !isAuditableTextMediaType(mt) {
-			return "document.source", true
-		}
-		dataStr := stringField(src, "data")
-		decoded, decOK := decodeBoundedBase64(dataStr)
-		if !decOK || !isValidAuditableTextBytes(decoded) {
-			return "document.source", true
-		}
-		return "", false
-	default:
-		return "document.source", true
-	}
-}
-
-func checkOpaqueFileObject(v any) (string, bool) {
-	fileObj, ok := v.(map[string]any)
-	if !ok {
-		return "file", true
-	}
-	if fid := strings.TrimSpace(stringField(fileObj, "file_id")); fid != "" {
-		return "file.file_id", true
-	}
-	if furl := strings.TrimSpace(stringField(fileObj, "file_url")); furl != "" {
-		return "file.file_url", true
-	}
-	if fdVal, hasFD := fileObj["file_data"]; hasFD && isOpaqueFileDataValue(fdVal) {
-		return "file.file_data", true
-	}
-	return "", false
 }
 
 func isOpaqueFileDataValue(v any) bool {

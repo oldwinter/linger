@@ -9,6 +9,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Icon } from "@/components/ui/icon";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import type {
@@ -351,7 +352,10 @@ function AgentActivityRow({
   useEffect(() => {
     if (!focused || !rowRef.current) return;
     if (typeof rowRef.current.scrollIntoView === "function") {
-      rowRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+      rowRef.current.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "center",
+      });
     }
   }, [focused, focusNonce]);
 

@@ -1,7 +1,10 @@
-import fs from "node:fs/promises";
 import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { localDate } from "./date.js";
-import { pathExists } from "./fs-utils.js";
+import {
+  ensureSafeMemoryDirectory,
+  readSafeTextFile,
+  safeRegularFileExists,
+} from "./fs-utils.js";
 import { memoryFilePath } from "./paths.js";
 import {
   assertSafeMemorySubjectKey,
@@ -26,16 +29,17 @@ export async function ensureMemoryScaffold(
         "knowledge/projects",
         "knowledge/topics",
       ].map((dir) =>
-        fs.mkdir(memoryFilePath(memoryRoot, subjectKey, dir), {
-          recursive: true,
-        }),
+        ensureSafeMemoryDirectory(
+          memoryRoot,
+          memoryFilePath(memoryRoot, subjectKey, dir),
+        ),
       ),
     );
     const missingFiles: Array<{ path: string; content: string }> = [];
     for (const [relativePath, content] of subjectScaffoldFiles(subject)) {
       const memoryPath = `${subjectKey}/${relativePath}`;
       const targetPath = memoryFilePath(memoryRoot, subjectKey, relativePath);
-      if (!(await pathExists(targetPath))) {
+      if (!(await safeRegularFileExists(targetPath, { rootDir: memoryRoot }))) {
         missingFiles.push({ path: memoryPath, content });
       }
     }
@@ -82,12 +86,12 @@ async function projectUserProfile(
   );
   const content = update.files[0]!.content;
   const targetPath = memoryFilePath(memoryRoot, subjectKey, "me/profile.md");
-  const current = await fs
-    .readFile(targetPath, "utf8")
-    .catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
+  const current = await readSafeTextFile(targetPath, {
+    rootDir: memoryRoot,
+  }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
   const normalized = content.endsWith("\n") ? content : `${content}\n`;
   if (current === normalized) {
     return;

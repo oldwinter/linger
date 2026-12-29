@@ -157,6 +157,9 @@ func skillChangeNoticeText(decisionID string, view AgentChangeView, status, comm
 			verb, published.SkillID, published.ManifestVersion, published.BindingVersion,
 		)
 	case "failed":
+		if result.FenceStatus == "pending" {
+			return prefix + "the sponsor approved it, and this attempt did not apply (" + result.Outcome + "); final confirmation is pending while TeamHub verifies whether a concurrent publish succeeded."
+		}
 		return prefix + "the sponsor approved it, but it was not applied: " + result.Outcome
 	case "denied":
 		return deniedNotice(prefix+"the sponsor denied it, so the Skill was not "+verb+".", comment)

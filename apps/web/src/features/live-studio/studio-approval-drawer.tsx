@@ -7,6 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -216,7 +217,10 @@ export function StudioApprovalDrawer({
     if (!el) return;
     el.focus({ preventScroll: true });
     if (typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      el.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "nearest",
+      });
     }
   }, [agent.actor_id]);
 

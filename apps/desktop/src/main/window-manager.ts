@@ -31,7 +31,7 @@ import {
 import { shellGeistFontResponse } from "./shell-font.js";
 
 import iconPng from "../../resources/icon.png";
-import { localizePage } from "../i18n/page.js";
+import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import gatewayHtml from "../shell/gateway.html";
 import { gatewayMessages } from "../shell/gateway.messages.js";
 import messagesHtml from "../shell/messages.html";
@@ -48,6 +48,7 @@ import {
   type TitlebarState,
 } from "../shared/shell.js";
 import {
+  GATEWAY_MODE_IPC,
   IPC,
   POWER_AWAKE_IPC,
   type DesktopInterfaceMode,
@@ -580,13 +581,20 @@ export class WindowManagerModule implements Module {
       },
       onShellThemeChange((colors) => this.#applyThemeColors(colors)),
       onShellThemeApplied(() => this.#onShellThemeApplied()),
-      // The title bar and gateway console labels are filled in when they load.
-      ctx.bus.on("language.changed", () => {
-        if (this.#titlebar && !this.#titlebar.webContents.isDestroyed()) {
+      ctx.bus.on("language.changed", (language) => {
+        const gateway = this.gatewayWebContents();
+        if (gateway) {
+          // Reloading even the sibling title bar takes focus from the gateway.
+          gateway.send(
+            GATEWAY_MODE_IPC.consoleLanguageChanged,
+            resolvePageMessages(gatewayMessages, language),
+          );
+          this.#pushState(resolvePageMessages(titlebarMessages, language));
+        } else if (
+          this.#titlebar &&
+          !this.#titlebar.webContents.isDestroyed()
+        ) {
           this.#titlebar.webContents.reload();
-        }
-        if (this.#gatewayView && !this.#gatewayView.webContents.isDestroyed()) {
-          this.#gatewayView.webContents.reload();
         }
         if (
           this.#coldStartRecoveryState &&
@@ -2370,10 +2378,15 @@ export class WindowManagerModule implements Module {
     };
   }
 
-  #pushState(): void {
+  #pushState(locale?: TitlebarState["locale"]): void {
     const contents = this.#titlebar?.webContents;
-    if (contents && !contents.isDestroyed())
-      contents.send(SHELL_IPC.stateEvent, this.#titlebarState());
+    if (contents && !contents.isDestroyed()) {
+      const state = this.#titlebarState();
+      contents.send(
+        SHELL_IPC.stateEvent,
+        locale ? { ...state, locale } : state,
+      );
+    }
   }
 
   #fromTitlebar(event: { sender: WebContents }): boolean {

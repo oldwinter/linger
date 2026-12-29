@@ -24,18 +24,37 @@ import (
 )
 
 const (
-	maxFiles                 = 256
-	maxFileBytes             = 8 * 1024 * 1024
-	maxTotalBytes            = 32 * 1024 * 1024
-	maxImportArchiveBytes    = 2_700_000
-	maxPathBytes             = 1024
-	maxDepth                 = 16
-	maxManifestExcerptBytes  = 16 * 1024
-	maxManifestExcerptRunes  = 4096
-	maxShebangInspectBytes   = 256
-	maxLocalSkillScanEntries = workspace.MaxCodexSkillScanEntries
-	skillDirReadBatchSize    = 256
+	maxFiles                   = 256
+	maxFileBytes               = 8 * 1024 * 1024
+	maxTotalBytes              = 32 * 1024 * 1024
+	maxImportArchiveBytes      = 2_700_000
+	maxPathBytes               = 1024
+	maxDepth                   = 16
+	maxManifestExcerptBytes    = 16 * 1024
+	maxManifestExcerptRunes    = 4096
+	maxShebangInspectBytes     = 256
+	maxLocalSkillScanEntries   = workspace.MaxCodexSkillScanEntries
+	skillDirReadBatchSize      = 256
+	unsafeCandidateDescription = "This local Skill cannot be imported safely."
 )
+
+// isUnsafeCandidateErrorCode reports whether an inspection failure represents a
+// security boundary violation (permissions, hardlinks, ownership, symlinks,
+// path confinement, or special files) where no content or frontmatter from the
+// rejected target may be exposed in candidate metadata.
+func isUnsafeCandidateErrorCode(code string) bool {
+	switch code {
+	case "LOCAL_SKILL_PERMISSIONS_UNSAFE",
+		"LOCAL_SKILL_OWNER_UNSAFE",
+		"LOCAL_SKILL_SYMLINK_UNSUPPORTED",
+		"LOCAL_SKILL_UNSAFE_PATH",
+		"LOCAL_SKILL_PATH_UNSAFE",
+		"LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED":
+		return true
+	default:
+		return false
+	}
+}
 
 var packageNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 
@@ -154,16 +173,16 @@ func readSkillDirEntriesBounded(file *os.File, maxEntries int) ([]os.DirEntry, e
 	return entries, nil
 }
 
-func inspectCandidate(root, source string, currentUID int) *Candidate {
+func inspectCandidate(root, source string, currentUID int) (*Candidate, bool) {
 	candidateRef, err := newCandidateRef()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	fallbackName := safeCandidateName(filepath.Base(source))
-	sourceInfo, sourceInfoErr := os.Lstat(source)
-	irregularSource := sourceInfoErr == nil && sourceInfo.Mode()&os.ModeIrregular != 0
-	canonicalRoot, rootErr := filepath.EvalSymlinks(root)
-	canonicalSource, sourceErr := filepath.EvalSymlinks(source)
+	sourceInfo, sourceInfoErr := lstatSkillPath(source)
+	irregularSource := sourceInfoErr == nil && sourceInfo.Mode()&os.ModeIrregular != 0 && !isDirectoryJunction(source, sourceInfo)
+	canonicalRoot, rootErr := resolveCanonicalPath(root)
+	canonicalSource, sourceErr := resolveCanonicalPath(source)
 	var (
 		dir           *skillDir
 		dirErr        error
@@ -176,24 +195,27 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 			defer dir.Close()
 			var inspected *InspectedSkill
 			inspected, inspectErr = inspectSkillDir(dir, currentUID)
+			if inspectErr == nil && !matchesPackageLookupName(root, source, canonicalSource, inspected.Name) {
+				inspectErr = &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+			}
 			if inspectErr == nil {
 				return &Candidate{
 					CandidateRef: candidateRef, Name: inspected.Name, Description: inspected.Description,
 					PackageSHA256: inspected.PackageSHA256, FileCount: len(inspected.Files), SizeBytes: inspected.SizeBytes,
 					Normalizations: append([]string{}, inspected.Normalizations...),
 					RiskFlags:      append([]string{}, inspected.RiskFlags...), Importability: "ready",
-				}
+				}, true
 			}
 		}
 	}
 	var hasManifest bool
 	if dir != nil {
-		hasManifest = dir.hasRegularFile("SKILL.md")
+		hasManifest = dir.hasRegularFile("SKILL.md") || dir.hasLinkEntry("SKILL.md")
 	} else {
 		hasManifest = containsSkillManifest(source)
 	}
 	if !hasManifest {
-		return nil
+		return nil, false
 	}
 	errorCode, errorDetail := "LOCAL_SKILL_INVALID", "Local Skill does not satisfy the import contract"
 	if !pathValidated {
@@ -207,14 +229,36 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 			errorCode, errorDetail = typed.Code, typed.Message
 		}
 	}
+	// Verify SKILL.md on the pinned directory handle before allowing any
+	// manifest excerpt or native frontmatter metadata on an unsupported
+	// candidate, so an alphabetically earlier non-security failure (such as
+	// LICENSE.txt) can never mask an unsafe or hard-linked SKILL.md.
+	var (
+		manifestExcerpt string
+		manifestTrusted bool
+	)
+	if dir != nil {
+		manifestFile, _, manifestErr := dir.openChildFile("SKILL.md", currentUID)
+		if manifestErr != nil {
+			if typed := asCatalogError(manifestErr); typed != nil && isUnsafeCandidateErrorCode(typed.Code) && !isUnsafeCandidateErrorCode(errorCode) {
+				errorCode, errorDetail = typed.Code, typed.Message
+			}
+		} else {
+			if !isUnsafeCandidateErrorCode(errorCode) {
+				manifestTrusted = true
+				manifestExcerpt = readSafeManifestExcerptFromFile(manifestFile)
+			}
+			_ = manifestFile.Close()
+		}
+	}
 	return &Candidate{
 		CandidateRef: candidateRef, Name: fallbackName,
-		Description:   "This local Skill cannot be imported safely.",
+		Description:   unsafeCandidateDescription,
 		PackageSHA256: strings.Repeat("0", 64), FileCount: 1, SizeBytes: 1,
 		Normalizations: []string{}, RiskFlags: []string{}, Importability: "unsupported",
 		ErrorCode: errorCode, ErrorDetail: errorDetail,
-		ManifestExcerpt: readSafeManifestExcerptFromDir(dir, currentUID),
-	}
+		ManifestExcerpt: manifestExcerpt,
+	}, manifestTrusted
 }
 
 func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
@@ -410,6 +454,9 @@ func openOwnedAndPrivateSkillDir(root, source string, currentUID int) (*skillDir
 	if err != nil {
 		return nil, err
 	}
+	if hasWin32TrailingSpaceOrDotInPath(relative) {
+		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
+	}
 	dir, err := openSkillDir(root, currentUID)
 	if err != nil {
 		return nil, err
@@ -491,7 +538,7 @@ func validateRelativePath(relativePath string) error {
 		}
 	}
 	for _, segment := range segments {
-		if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, unicode.IsControl) >= 0 {
+		if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, unicode.IsControl) >= 0 || hasWin32TrailingSpaceOrDotSegment(segment) {
 			unsafe = true
 		}
 	}
@@ -588,9 +635,33 @@ func isPathInside(root, candidate string) bool {
 	return err == nil && relative != "." && relative != ".." && !filepath.IsAbs(relative) && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
+// matchesPackageLookupName ensures scan only advertises ready when
+// packageSkill's lookup at filepath.Join(root, skillName) resolves to the same
+// validated canonical directory (exact match on case-sensitive filesystems, or
+// verified same-target case-only match on case-insensitive filesystems).
+func matchesPackageLookupName(root, source, canonicalSource, skillName string) bool {
+	base := filepath.Base(source)
+	if base == skillName {
+		return true
+	}
+	if !strings.EqualFold(base, skillName) {
+		return false
+	}
+	lookupPath := filepath.Join(root, skillName)
+	lookupInfo, err := lstatSkillPath(lookupPath)
+	if err != nil {
+		return false
+	}
+	if !lookupInfo.IsDir() && lookupInfo.Mode()&os.ModeSymlink == 0 && !isDirectoryJunction(lookupPath, lookupInfo) {
+		return false
+	}
+	resolvedLookup, err := resolveCanonicalPath(lookupPath)
+	return err == nil && filepath.Clean(resolvedLookup) == filepath.Clean(canonicalSource)
+}
+
 func containsSkillManifest(source string) bool {
-	info, err := os.Lstat(filepath.Join(source, "SKILL.md"))
-	return err == nil && info.Mode().IsRegular()
+	info, err := lstatSkillPath(filepath.Join(source, "SKILL.md"))
+	return err == nil && (info.Mode().IsRegular() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0)
 }
 
 func readSafeManifestExcerptFromDir(dir *skillDir, currentUID int) string {
@@ -602,6 +673,10 @@ func readSafeManifestExcerptFromDir(dir *skillDir, currentUID int) string {
 		return ""
 	}
 	defer file.Close()
+	return readSafeManifestExcerptFromFile(file)
+}
+
+func readSafeManifestExcerptFromFile(file *os.File) string {
 	content, err := io.ReadAll(io.LimitReader(file, maxManifestExcerptBytes))
 	if err != nil {
 		return ""

@@ -42,7 +42,7 @@ const BACKGROUND_WORKLOAD_KINDS: ReadonlySet<SystemWorkloadKind> = new Set([
   "triage",
 ]);
 
-const STANDBY_FALLBACK_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
+const STANDBY_FALLBACK_RUNTIME_ORDER: readonly ModelInvoke["runtime_type"][] = [
   "claude",
   "codex",
   "antigravity",
@@ -463,7 +463,7 @@ export function resolveStandbyFallbackTarget<
   readonly avoidFamily?: string;
   readonly reactive?: boolean;
   readonly isRuntimeBlocked?: (
-    runtimeType: LocalRuntimeType,
+    runtimeType: ModelInvoke["runtime_type"],
     models: readonly TModel[],
     wireModel: string | undefined,
   ) => boolean;
@@ -541,7 +541,7 @@ export function resolveStandbyFallbackTarget<
   }
 
   const readyCandidates: Array<{
-    readonly runtimeType: LocalRuntimeType;
+    readonly runtimeType: ModelInvoke["runtime_type"];
     readonly model?: TModel;
     readonly wireModel?: string;
   }> = [];

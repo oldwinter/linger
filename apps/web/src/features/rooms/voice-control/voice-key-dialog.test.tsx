@@ -571,7 +571,9 @@ describe("VoiceKeyDialog", () => {
       local_speech_ready: true,
     });
     expect(
-      await screen.findByText(/recordings are sent to the remote kit/i),
+      await screen.findByText(
+        /recordings are sent to the self-hosted lingerx model runtime/i,
+      ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/runs speech recognition locally/i)).toBeNull();
     expect(screen.getByRole("radio", { name: "Tiny" })).toBeEnabled();

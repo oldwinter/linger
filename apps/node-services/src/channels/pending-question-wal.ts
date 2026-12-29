@@ -66,6 +66,8 @@ export {
 
 export interface PendingCardReplyRunner extends OutboundRunnerState {
   ownerExternalId?: string | undefined;
+  readonly handledCardExternalIds?: Set<string>;
+  cardClaim?: unknown;
   pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
 }
 

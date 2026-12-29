@@ -421,9 +421,10 @@ func (s *shutdownIMNodeStub) Reconcile(ctx context.Context) (int, error) {
 	return 0, ctx.Err()
 }
 
+func (*shutdownIMNodeStub) Plugins(context.Context) ([]imchannel.Plugin, error) { return nil, nil }
 func (*shutdownIMNodeStub) RevokeBinding(context.Context, string, string) error { return nil }
 func (*shutdownIMNodeStub) WakeRoom(context.Context, string) error              { return nil }
-func (*shutdownIMNodeStub) StartPairing(context.Context, string) (imchannel.NodePairingResult, error) {
+func (*shutdownIMNodeStub) StartPairing(context.Context, string, *imchannel.ChannelTarget) (imchannel.NodePairingResult, error) {
 	return imchannel.NodePairingResult{}, nil
 }
 func (*shutdownIMNodeStub) PollPairing(context.Context, string) (imchannel.NodePairingResult, error) {

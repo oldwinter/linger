@@ -1,4 +1,5 @@
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Icon } from "@/components/ui/icon";
 import type { RefObject } from "react";
 
@@ -54,11 +55,7 @@ export function DocumentTableOfContents({
               className="block h-8 w-full truncate rounded-lg px-2 text-left text-sm text-app-body transition-colors duration-300 hover:bg-muted/70 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               key={heading.id}
               onClick={() => {
-                const behavior = window.matchMedia?.(
-                  "(prefers-reduced-motion: reduce)",
-                )?.matches
-                  ? "auto"
-                  : "smooth";
+                const behavior = navigationScrollBehavior();
                 contentRef.current
                   ?.querySelector(`[data-id="${CSS.escape(heading.id)}"]`)
                   ?.scrollIntoView({ behavior, block: "start" });

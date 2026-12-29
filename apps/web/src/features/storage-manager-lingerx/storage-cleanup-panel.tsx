@@ -12,6 +12,7 @@ import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-typ
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { toSafeStorageCount } from "./storage-count-format";
 import { StorageHistoryReclaimPanel } from "./storage-history-reclaim-panel";
 import {
   formatStorageBytes,
@@ -109,9 +110,12 @@ function reclaimableForEntryKeys(
   let entryCount = 0;
   for (const entry of desktopSummary.entries) {
     if (keys.includes(entry.key)) {
-      bytes += entry.reclaimableBytes;
-      activeCount += entry.activeCount;
-      entryCount += entry.entryCount;
+      bytes +=
+        Number.isFinite(entry.reclaimableBytes) && entry.reclaimableBytes > 0
+          ? entry.reclaimableBytes
+          : 0;
+      activeCount += toSafeStorageCount(entry.activeCount);
+      entryCount += toSafeStorageCount(entry.entryCount);
     }
   }
   return { bytes, activeCount, entryCount };
@@ -197,7 +201,7 @@ export function StorageCleanupPanel({
       "computer_tools",
     ]);
 
-    const trashCount = tenantSummary?.trash_documents_count ?? 0;
+    const trashCount = toSafeStorageCount(tenantSummary?.trash_documents_count);
     const trashBytes = tenantSummary?.trash_reclaimable_bytes ?? 0;
 
     return [
@@ -275,7 +279,7 @@ export function StorageCleanupPanel({
           opt.available &&
           (opt.bytes > 0 ||
             (opt.id === "empty_library_trash" &&
-              (tenantSummary?.trash_documents_count ?? 0) > 0)),
+              toSafeStorageCount(tenantSummary?.trash_documents_count) > 0)),
       ),
     [options, tenantSummary?.trash_documents_count],
   );
@@ -333,7 +337,7 @@ export function StorageCleanupPanel({
       trashSnapshotToken: includesTrash
         ? tenantSummary?.trash_snapshot_token
         : undefined,
-      trashCount: tenantSummary?.trash_documents_count ?? 0,
+      trashCount: toSafeStorageCount(tenantSummary?.trash_documents_count),
       trashReclaimableBytes: tenantSummary?.trash_reclaimable_bytes ?? 0,
     });
   }

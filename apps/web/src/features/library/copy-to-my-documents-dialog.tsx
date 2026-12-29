@@ -98,19 +98,17 @@ export function CopyToMyDocumentsDialog({
 }) {
   const t = useT();
   const [targetId, setTargetId] = useState("__root__");
-  const close = () => {
-    if (!pending) onCancel();
-  };
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={document.title}
-      onClose={close}
+      onClose={onCancel}
       size="sm"
       title={t(m.copyToMyDocuments)}
       footer={
         <>
-          <Button disabled={pending} onClick={close} tone="secondary">
+          <Button disabled={pending} onClick={onCancel} tone="secondary">
             {t(commonMessages.cancel)}
           </Button>
           <Button

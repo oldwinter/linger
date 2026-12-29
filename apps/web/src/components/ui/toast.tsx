@@ -37,7 +37,7 @@ export function ToastViewport() {
   return (
     <div
       aria-label={t(uiExtrasMessages.notifications)}
-      className="pointer-events-none fixed right-4 bottom-4 z-[200] flex w-full max-w-sm flex-col items-end gap-2 md:bottom-10 max-sm:right-3 max-sm:left-3 max-sm:w-auto max-sm:max-w-none"
+      className="pointer-events-none fixed right-4 bottom-4 mb-[env(safe-area-inset-bottom)] z-[200] flex w-full max-w-sm flex-col items-end gap-2 md:bottom-10 max-sm:right-3 max-sm:left-3 max-sm:w-auto max-sm:max-w-none"
       role="region"
     >
       {toasts.map((toast) => (
@@ -61,12 +61,12 @@ function ToastCard({ toast }: { toast: ToastRecord }) {
       )}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
-          resumeToastTimer(toast.id);
+          resumeToastTimer(toast.id, "focus");
         }
       }}
-      onFocus={() => pauseToastTimer(toast.id)}
-      onMouseEnter={() => pauseToastTimer(toast.id)}
-      onMouseLeave={() => resumeToastTimer(toast.id)}
+      onFocus={() => pauseToastTimer(toast.id, "focus")}
+      onMouseEnter={() => pauseToastTimer(toast.id, "hover")}
+      onMouseLeave={() => resumeToastTimer(toast.id, "hover")}
       role={isDanger ? "alert" : "status"}
     >
       {toast.tone !== "neutral" ? (
@@ -81,7 +81,7 @@ function ToastCard({ toast }: { toast: ToastRecord }) {
       <span className="min-w-0 flex-1 break-words">{toast.message}</span>
       {toast.action ? (
         <button
-          className="min-h-8 shrink-0 rounded-md px-2 text-xs font-medium text-app-ink underline-offset-2 transition-colors hover:bg-app-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+          className="min-h-8 max-w-[45%] wrap-anywhere max-md:min-h-11 pointer-coarse:min-h-11 rounded-md px-2 text-xs font-medium text-app-ink underline-offset-2 transition-colors hover:bg-app-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
           onClick={() => {
             toast.action?.onClick();
             dismissToast(toast.id);
@@ -93,7 +93,7 @@ function ToastCard({ toast }: { toast: ToastRecord }) {
       ) : null}
       <button
         aria-label={t(commonMessages.close)}
-        className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+        className="flex size-8 shrink-0 max-md:size-11 pointer-coarse:size-11 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
         data-voice-close=""
         onClick={() => dismissToast(toast.id)}
         type="button"

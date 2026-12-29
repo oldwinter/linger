@@ -65,7 +65,7 @@
     "directory": "楼层与 Room",
     "floor": "第 {number} 层",
     "close": "关闭",
-    "cameraHint": "拖动旋转 · 滚动缩放 · 双击重置",
+    "cameraHint": "拖动旋转 · 右键或 Shift 拖动平移 · 滚动缩放 · 双击重置",
     "fallback": "此处暂时无法显示立体视图",
     "back": "打开二维工作室",
     "needs_you": "等你处理",
@@ -120,6 +120,9 @@
     "switchView": "切换视图",
     "camera": "镜头",
     "chats": "进入聊天",
-    "wardrobe": "为所有分身选择同一造型"
+    "wardrobe": "为所有分身选择同一造型",
+    "nextApproval": "下一项待审批",
+    "loadingModels": "正在加载角色 · {loaded}/{total}",
+    "moreAgents": "另有 {count} 位"
   }
 }

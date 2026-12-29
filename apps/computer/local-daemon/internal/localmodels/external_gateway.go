@@ -340,6 +340,14 @@ func ValidExternalGatewayModelID(raw string) bool {
 	return true
 }
 
+// ValidExternalGatewayPiModelID reports whether raw is a safe Magpie catalog
+// model ID whose qualified Pi selector ("extgw-magpie/" + raw) fits within
+// the 120-byte runtime model selector limit.
+func ValidExternalGatewayPiModelID(raw string) bool {
+	return ValidExternalGatewayModelID(raw) &&
+		len(ExternalGatewayProviderMagpie)+1+len(raw) <= maxRuntimeModelSelectorBytes
+}
+
 // ValidShortAgentID reports whether id conforms to ^[a-z0-9-]{1,48}$.
 func ValidShortAgentID(id string) bool {
 	return externalGatewayShortAgentIDPattern.MatchString(id)

@@ -236,6 +236,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityRuntimeSetup":              func() wire.Shape { return &wire.CapabilityRuntimeSetup{} },
 	"CapabilityRoutinePrecheck":           func() wire.Shape { return &wire.CapabilityRoutinePrecheck{} },
 	"CapabilityLookAroundProbe":           func() wire.Shape { return &wire.CapabilityLookAroundProbe{} },
+	"CapabilityPlugin":                    func() wire.Shape { return &wire.CapabilityPlugin{} },
 	"OperationPrepare":                    func() wire.Shape { return &wire.OperationPrepare{} },
 	"ProviderPrepare":                     func() wire.Shape { return &wire.ProviderPrepare{} },
 	"SessionCompact":                      func() wire.Shape { return &wire.SessionCompact{} },
@@ -266,6 +267,11 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		return protocol.Command{}, fmt.Errorf("decode Runner Gateway command: %w", err)
 	}
 	command.Type = protocol.Route(message)
+	if command.Type == protocol.CommandCapabilityLocalModels {
+		if err := validateGatewayLocalModelsSelectedFiles(encoded); err != nil {
+			return protocol.Command{}, err
+		}
+	}
 	if command.Type == protocol.CommandDebugInspect {
 		var inspection struct {
 			DetachedHistory *bool `json:"detached_history"`
@@ -380,7 +386,7 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl,
 		protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect,
 		protocol.CommandCapabilityRuntimeSetup, protocol.CommandCapabilityRoutinePrecheck,
-		protocol.CommandCapabilityLookAroundProbe:
+		protocol.CommandCapabilityLookAroundProbe, protocol.CommandCapabilityPlugin:
 		// Their handlers decode the generated shape from the frame itself.
 		command.Payload = append(json.RawMessage(nil), encoded...)
 	}
@@ -549,6 +555,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Revision: event.Revision, RuntimeDiagnostics: diagnostics,
 			RuntimeDiagnosticsPending: event.RuntimeDiagnosticsPending,
 			WindowsGitBash:            windowsGitBash,
+			PluginInventory:           event.PluginInventory,
 			CLIToolsSupported:         event.CLIToolsSupported,
 			DshExtensionsSupported:    dshExtensionsSupported,
 			ByokDisplayName:           byokDisplayName,
@@ -623,6 +630,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityRuntimeSetupSucceeded || event.Type == protocol.EventCapabilityRuntimeSetupFailed ||
 		event.Type == protocol.EventCapabilityRoutinePrecheckSucceeded || event.Type == protocol.EventCapabilityRoutinePrecheckFailed ||
 		event.Type == protocol.EventCapabilityLookAroundProbeSucceeded || event.Type == protocol.EventCapabilityLookAroundProbeFailed ||
+		event.Type == protocol.EventCapabilityPluginSucceeded || event.Type == protocol.EventCapabilityPluginFailed ||
 		event.Type == protocol.EventLocalModels || event.Type == protocol.EventLocalModelsKit || event.Type == protocol.EventLocalSpeech || event.Type == protocol.EventLocalTts ||
 		event.Type == protocol.EventProviderPrepared || event.Type == protocol.EventSessionCompacted ||
 		event.Type == protocol.EventModelInvokeDelta || event.Type == protocol.EventModelInvoked || event.Type == protocol.EventComputerToolResult ||
@@ -632,7 +640,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 	default:
 		return fmt.Errorf("Runner Gateway event %s has no wire shape", event.Type)
 	}
-	encoded, err := json.Marshal(value)
+	encoded, err := marshalGatewayEvent(value)
 	if err != nil {
 		return fmt.Errorf("encode Runner Gateway event: %w", err)
 	}

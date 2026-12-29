@@ -10,9 +10,13 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import { requireRoomRouteParam } from "./room-route-params";
-import { roomTeamMdQueryOptions } from "./task-sidebar/team-md-query";
+import {
+  normalizeTeamMdDocument,
+  roomTeamMdQueryOptions,
+} from "./task-sidebar/team-md-query";
 import {
   formatWorkMove,
+  isKnownCollaboratePattern,
   patternAccountMessage,
   patternTitle,
   workMoves,
@@ -30,8 +34,15 @@ export function WorkMovesPage() {
   const roomId = requireRoomRouteParam(params.roomId, "Room");
   const headingId = useId();
   const protocol = useQuery(roomTeamMdQueryOptions(client, tenantId, roomId));
-  const document = protocol.data;
+  const document = normalizeTeamMdDocument(protocol.data);
   const steps = document ? workMoves(document) : [];
+  const knownPattern = document
+    ? isKnownCollaboratePattern(document.collaborate_pattern)
+    : false;
+  const taskGoal =
+    document && typeof document.task_goal === "string"
+      ? document.task_goal.trim()
+      : "";
   const chat = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`;
 
   return (
@@ -85,33 +96,37 @@ export function WorkMovesPage() {
               <h3 className="text-lg text-foreground" id="work-moves-pattern">
                 {t(patternTitle(document.collaborate_pattern))}
               </h3>
-              <p className="mt-2 text-sm text-foreground">
-                {t(patternAccountMessage(document.collaborate_pattern))}
-              </p>
-              <p className="mt-3 text-sm text-muted-foreground">
-                {document.task_goal}
-              </p>
+              {knownPattern ? (
+                <p className="mt-2 text-sm text-foreground">
+                  {t(patternAccountMessage(document.collaborate_pattern))}
+                </p>
+              ) : null}
+              {taskGoal ? (
+                <p className="mt-3 text-sm text-muted-foreground">{taskGoal}</p>
+              ) : null}
             </section>
-            <ol
-              aria-label={t(m.workMovesPathLabel)}
-              className="flex flex-col gap-3"
-            >
-              {steps.map((step, index) => (
-                <li
-                  className="rounded-2xl border border-border px-4 py-3"
-                  key={`${step.kind}-${step.who}-${step.other ?? ""}-${index}`}
-                >
-                  <p className="text-sm text-foreground">
-                    {formatWorkMove(step, t)}
-                  </p>
-                  {step.role ? (
-                    <p className="mt-1 text-sm text-muted-foreground">
-                      {step.role}
+            {steps.length > 0 ? (
+              <ol
+                aria-label={t(m.workMovesPathLabel)}
+                className="flex flex-col gap-3"
+              >
+                {steps.map((step, index) => (
+                  <li
+                    className="rounded-2xl border border-border px-4 py-3"
+                    key={`${step.kind}-${step.who}-${step.other ?? ""}-${index}`}
+                  >
+                    <p className="text-sm text-foreground">
+                      {formatWorkMove(step, t)}
                     </p>
-                  ) : null}
-                </li>
-              ))}
-            </ol>
+                    {step.role ? (
+                      <p className="mt-1 text-sm text-muted-foreground">
+                        {step.role}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            ) : null}
           </>
         )}
       </div>

@@ -1108,4 +1108,138 @@ describe("ComposerContextGauge", () => {
       }
     }
   });
+
+  it("clears stale cloud prompt-cache countdown on local model switch and never fabricates 300s countdown on idle untrusted ACP", async () => {
+    const expires45s = new Date(Date.now() + 45_000).toISOString();
+
+    // 1. Cloud entry has an active 45s countdown; switching to a local model via
+    // liveUsage (model mismatch + is_local=true) must clear the countdown immediately.
+    const cloudToLocal = renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "pi",
+            model: "claude-sonnet-4-5",
+            link: "api_key",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            last_usage: {
+              input: 2_000,
+              cache_read: 20_000,
+              cache_write: 0,
+              output: 500,
+              context_used_tokens: 22_500,
+              occupancy_pct: 11.3,
+            },
+            prompt_cache_expires_at: expires45s,
+            prompt_cache_estimated: false,
+            prompt_cache_tokens: 20_000,
+            prompt_cache_ttl_seconds: 300,
+          },
+        ],
+      },
+      {
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          model: "local-llama/qwen3.5-9b",
+          is_local: true,
+          request_count: 1,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          last_usage: {
+            input: 1_000,
+            cache_read: 4_000,
+            cache_write: 0,
+            output: 200,
+          },
+          cumulative_usage: {
+            input: 1_000,
+            cache_read: 4_000,
+            cache_write: 0,
+            output: 200,
+          },
+        },
+      },
+    );
+    await waitForTelemetryLoaded(cloudToLocal.queryClient);
+    openGaugePopover();
+    await screen.findByTestId("composer-context-gauge-trigger");
+    expect(
+      screen.queryByTestId("prompt-cache-expiry-pill"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("prompt-cache-detail-card"),
+    ).not.toBeInTheDocument();
+    cloudToLocal.unmount();
+
+    // 2. Idle untrusted ACP runtime (multi-tool ratio without verified single-step)
+    // must NOT reconstruct a fake 300s countdown from liveUsage.responded_at_unix_ms.
+    const idleUntrustedAcp = renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "cursor",
+            model: "claude-sonnet-4-5",
+            link: "subscription",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            last_usage: {
+              input: 2_000,
+              cache_read: 10_000,
+              cache_write: 0,
+              output: 500,
+              context_used_tokens: 12_500,
+              occupancy_pct: 6.3,
+            },
+          },
+        ],
+      },
+      {
+        agentWorking: false,
+        liveUsage: {
+          type: "usage.updated",
+          model: "claude-sonnet-4-5",
+          responded_at_unix_ms: Date.now(),
+          request_count: 1,
+          tool_count: 4,
+          tool_error_count: 0,
+          tool_total_ms: 100,
+          last_usage: {
+            input: 4_000,
+            cache_read: 30_000,
+            cache_write: 0,
+            output: 600,
+          },
+          cumulative_usage: {
+            input: 8_000,
+            cache_read: 60_000,
+            cache_write: 0,
+            output: 1_200,
+          },
+        },
+      },
+    );
+    await waitForTelemetryLoaded(idleUntrustedAcp.queryClient);
+    openGaugePopover();
+    await screen.findByTestId("composer-context-gauge-trigger");
+    expect(
+      screen.queryByTestId("prompt-cache-expiry-pill"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("prompt-cache-detail-card"),
+    ).not.toBeInTheDocument();
+    idleUntrustedAcp.unmount();
+  });
 });

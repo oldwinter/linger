@@ -325,6 +325,109 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/meetings/memo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the bound Human owner's private memo for one meeting capture. */
+    get: operations["getAgentMeetingMemo"];
+    put?: never;
+    /** Save the bound Human owner's private memo for one meeting capture using atomic optimistic locking. */
+    post: operations["putAgentMeetingMemo"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/transcript": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the effective revised transcript, speaker bindings, and optional original ASR segments for one meeting capture. */
+    get: operations["getAgentMeetingTranscript"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/transcript/edits": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Apply an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset on a meeting transcript. */
+    post: operations["applyAgentMeetingTranscriptEdit"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/speakers/set": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Bind a meeting speaker label to a display name, optional Personal Wiki contact, or self speaker profile. */
+    post: operations["upsertAgentMeetingSpeaker"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/speakers/delete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove a custom speaker binding for one meeting so it reverts to its fallback diarized speaker label. */
+    post: operations["deleteAgentMeetingSpeaker"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/hide": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request Sponsor confirmation to hide one meeting from the bound Human owner's Meetings view. */
+    post: operations["hideAgentMeeting"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/personal-profile/query": {
     parameters: {
       query?: never;
@@ -5310,6 +5413,220 @@ export interface components {
       length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
       memo_fused?: boolean;
     };
+    AgentMeetingMemo: {
+      capture_id: components["schemas"]["Id"];
+      /** @description Owner-private Markdown memo for this meeting capture. */
+      memo_markdown: string;
+      /** @description Monotonic optimistic-locking version (0 when no memo has been saved yet). */
+      version: number;
+      updated_at?: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mmemo1:...) to pass via expected_state_version on updates. */
+      state_version: string;
+    };
+    AgentMeetingMemoSetRequest: {
+      capture_id: components["schemas"]["Id"];
+      memo_markdown: string;
+      /** @description When true, authorizes and returns a canonical dry-run plan without modifying the memo. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior memo read or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    /**
+     * @description Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write).
+     * @enum {string}
+     */
+    AgentDryRunTier: "B" | "C";
+    /**
+     * @description Sanitized machine-readable risk flag attached to a dry-run execution plan.
+     * @enum {string}
+     */
+    AgentDryRunRiskFlag:
+      | "destructive"
+      | "irreversible"
+      | "confirmation_required"
+      | "multi_item"
+      | "archive_state_change"
+      | "security_downgrade"
+      | "external_side_effect"
+      | "metadata_change";
+    /** @description One sanitized field-level state transition in a dry-run plan. */
+    AgentDryRunDiffChange: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /** @description Sanitized snake_case summary of the target resource and state transition computed without mutating backend state. */
+    AgentDryRunFrozenDiff: {
+      resource_type: string;
+      target_id: string;
+      target_name?: string;
+      state_before?: string;
+      state_after?: string;
+      summary: string;
+      changes: components["schemas"]["AgentDryRunDiffChange"][];
+    };
+    /** @description Canonical Plan -> Verify -> Apply dry-run plan returned when dry_run is true on a supported Tier B or Tier C Agent API write endpoint. */
+    AgentDryRunPlan: {
+      /** @constant */
+      dry_run: true;
+      /** @description Authoritative server_action key from TeamHub actionPolicyTable. */
+      action: string;
+      tier: components["schemas"]["AgentDryRunTier"];
+      /** @description True when real execution requires a Sponsor cli_action_confirmation card. */
+      requires_confirmation: boolean;
+      /** @description Number of target records that would be mutated by real execution. */
+      affected_count: number;
+      /** @description Deterministic state version token enforced on apply via expected_state_version. */
+      expected_state_version: string;
+      risk_flags: components["schemas"]["AgentDryRunRiskFlag"][];
+      frozen_diff: components["schemas"]["AgentDryRunFrozenDiff"];
+    };
+    AgentMeetingMemoSetResponse:
+      | components["schemas"]["AgentMeetingMemo"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingTranscriptSegment: {
+      id: string;
+      source_segment_ids: string[];
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      speaker_name?: string;
+      speaker_is_self: boolean;
+      wiki_contact_id?: string;
+      contact_document_id?: components["schemas"]["Id"];
+      text: string;
+      edited: boolean;
+      split_from_id?: string;
+      merged_from_ids?: string[];
+    };
+    AgentMeetingOriginalTranscriptSegment: {
+      id: string;
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      text: string;
+    };
+    AgentMeetingSpeakerBinding: {
+      speaker_id: string;
+      fallback_label: string;
+      display_name: string;
+      wiki_contact_id?: string;
+      contact_document_id?: components["schemas"]["Id"];
+      is_self: boolean;
+      segment_count: number;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    AgentMeetingSelfSpeakerProfile: {
+      display_name?: string;
+      default_speaker_id?: string;
+      wiki_contact_id?: string;
+    };
+    AgentMeetingTranscriptWorkspace: {
+      capture_id: components["schemas"]["Id"];
+      revision_version: number;
+      updated_at?: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      base_offset_ms: number;
+      has_edits: boolean;
+      /** @description Deterministic state version token (mtrans1:...) to pass via expected_state_version on transcript edits. */
+      state_version: string;
+      segments: components["schemas"]["AgentMeetingTranscriptSegment"][];
+      original_segments?: components["schemas"]["AgentMeetingOriginalTranscriptSegment"][];
+      speakers: components["schemas"]["AgentMeetingSpeakerBinding"][];
+      self_speaker_profile?: components["schemas"]["AgentMeetingSelfSpeakerProfile"];
+      rendered_markdown: string;
+      original_markdown?: string;
+    };
+    /**
+     * @description Atomic non-destructive transcript edit operation.
+     * @enum {string}
+     */
+    AgentMeetingTranscriptEditOperation:
+      | "edit_text"
+      | "split_segment"
+      | "merge_segments"
+      | "assign_segment_speaker"
+      | "reset_to_original";
+    AgentMeetingTranscriptEditRequest: {
+      capture_id: components["schemas"]["Id"];
+      operation: components["schemas"]["AgentMeetingTranscriptEditOperation"];
+      segment_id?: string;
+      segment_ids?: string[];
+      text?: string;
+      /** Format: int64 */
+      split_offset_ms?: number;
+      first_text?: string;
+      second_text?: string;
+      speaker_id?: string;
+      first_speaker_id?: string;
+      second_speaker_id?: string;
+      /** @description When true, authorizes and previews the edit plan without mutating the transcript revision. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior transcript read or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingTranscriptEditResponse:
+      | components["schemas"]["AgentMeetingTranscriptWorkspace"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSpeakerSetRequest: {
+      capture_id: components["schemas"]["Id"];
+      speaker_id: string;
+      display_name: string;
+      wiki_contact_id?: string;
+      contact_document_id?: components["schemas"]["Id"];
+      is_self?: boolean;
+      /** @description When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile. */
+      save_as_self_profile?: boolean;
+      /** @description When true, authorizes and returns a canonical dry-run plan without modifying the speaker binding. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token for this speaker binding (mspk1:...). */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSpeakerSetResult: {
+      capture_id: components["schemas"]["Id"];
+      speaker: components["schemas"]["AgentMeetingSpeakerBinding"];
+      self_speaker_profile?: components["schemas"]["AgentMeetingSelfSpeakerProfile"];
+      state_version: string;
+    };
+    AgentMeetingSpeakerSetResponse:
+      | components["schemas"]["AgentMeetingSpeakerSetResult"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSpeakerDeleteRequest: {
+      capture_id: components["schemas"]["Id"];
+      speaker_id: string;
+      /** @description When true, authorizes and returns a canonical dry-run plan without removing the speaker binding. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token for this speaker binding (mspk1:...). */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSpeakerDeleteResult: {
+      capture_id: components["schemas"]["Id"];
+      speaker_id: string;
+      deleted: boolean;
+    };
+    AgentMeetingSpeakerDeleteResponse:
+      | components["schemas"]["AgentMeetingSpeakerDeleteResult"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingHideRequest: {
+      capture_id: components["schemas"]["Id"];
+      rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without opening a confirmation card. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan (mhide1:...). */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingHideResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
@@ -6944,7 +7261,8 @@ export interface components {
       | "cursor"
       | "opencode"
       | "hermes"
-      | "dsh";
+      | "dsh"
+      | "acp";
     AgentReasoningEffort: string;
     /** @description A new General Agent for the calling Agent's Sponsor. Sponsor and Room are derived by TeamHub, never accepted from the caller. Runtime, model, and reasoning_effort are optional; when omitted they inherit from the initiating Agent, falling back to the Sponsor's Another Me (Linger) and then the Computer default. */
     AgentCreateAgentRequest: {
@@ -10239,56 +10557,6 @@ export interface components {
       expected_state_version?: string;
       operation_id?: string;
     };
-    /**
-     * @description Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write).
-     * @enum {string}
-     */
-    AgentDryRunTier: "B" | "C";
-    /**
-     * @description Sanitized machine-readable risk flag attached to a dry-run execution plan.
-     * @enum {string}
-     */
-    AgentDryRunRiskFlag:
-      | "destructive"
-      | "irreversible"
-      | "confirmation_required"
-      | "multi_item"
-      | "archive_state_change"
-      | "security_downgrade"
-      | "external_side_effect"
-      | "metadata_change";
-    /** @description One sanitized field-level state transition in a dry-run plan. */
-    AgentDryRunDiffChange: {
-      field: string;
-      before?: string;
-      after?: string;
-    };
-    /** @description Sanitized snake_case summary of the target resource and state transition computed without mutating backend state. */
-    AgentDryRunFrozenDiff: {
-      resource_type: string;
-      target_id: string;
-      target_name?: string;
-      state_before?: string;
-      state_after?: string;
-      summary: string;
-      changes: components["schemas"]["AgentDryRunDiffChange"][];
-    };
-    /** @description Canonical Plan -> Verify -> Apply dry-run plan returned when dry_run is true on a supported Tier B or Tier C Agent API write endpoint. */
-    AgentDryRunPlan: {
-      /** @constant */
-      dry_run: true;
-      /** @description Authoritative server_action key from TeamHub actionPolicyTable. */
-      action: string;
-      tier: components["schemas"]["AgentDryRunTier"];
-      /** @description True when real execution requires a Sponsor cli_action_confirmation card. */
-      requires_confirmation: boolean;
-      /** @description Number of target records that would be mutated by real execution. */
-      affected_count: number;
-      /** @description Deterministic state version token enforced on apply via expected_state_version. */
-      expected_state_version: string;
-      risk_flags: components["schemas"]["AgentDryRunRiskFlag"][];
-      frozen_diff: components["schemas"]["AgentDryRunFrozenDiff"];
-    };
     AgentRoomUpdateResponse:
       | components["schemas"]["AgentRoomDetail"]
       | components["schemas"]["AgentDryRunPlan"];
@@ -12362,6 +12630,223 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentMeetingMemo: {
+    parameters: {
+      query: {
+        capture_id: components["schemas"]["Id"];
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-private meeting memo and optimistic-locking state version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingMemo"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  putAgentMeetingMemo: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingMemoSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved meeting memo or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingMemoSetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentMeetingTranscript: {
+    parameters: {
+      query: {
+        capture_id: components["schemas"]["Id"];
+        include_original?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped meeting transcript workspace state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingTranscriptWorkspace"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  applyAgentMeetingTranscriptEdit: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingTranscriptEditRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated meeting transcript workspace state or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingTranscriptEditResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  upsertAgentMeetingSpeaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSpeakerSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved speaker binding or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSpeakerSetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentMeetingSpeaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSpeakerDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Speaker binding removal result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSpeakerDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  hideAgentMeeting: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingHideRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingHideResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

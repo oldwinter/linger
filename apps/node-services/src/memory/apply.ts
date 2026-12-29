@@ -1,10 +1,10 @@
-import { constants } from "node:fs";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
+import { UNSAFE_MEMORY_OUTPUT_MESSAGE } from "./fs-safe-paths.js";
 import {
-  checkedMemoryFilePath,
   markMemoryChanged,
+  readSafeTextFile,
+  removeSafeRegularFile,
   writeTextFile,
 } from "./fs-utils.js";
 import { normalizeValidMemoryMarkdown } from "./okf-validation.js";
@@ -336,11 +336,11 @@ async function removeMemoryFile(
   memoryRoot: string,
   filePath: string,
 ): Promise<void> {
-  try {
-    await fs.unlink(await checkedMemoryFilePath(memoryRoot, filePath));
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
-  }
+  await removeSafeRegularFile(filePath, {
+    rootDir: memoryRoot,
+    ignoreMissing: true,
+    errorMessage: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+  });
 }
 
 async function readOptionalTextFile(
@@ -348,16 +348,10 @@ async function readOptionalTextFile(
   filePath: string,
 ): Promise<string | null> {
   try {
-    const target = await checkedMemoryFilePath(memoryRoot, filePath);
-    const file = await fs.open(
-      target,
-      constants.O_RDONLY | constants.O_NOFOLLOW,
-    );
-    try {
-      return await file.readFile("utf8");
-    } finally {
-      await file.close();
-    }
+    return await readSafeTextFile(filePath, {
+      rootDir: memoryRoot,
+      errorMessage: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+    });
   } catch (error) {
     if (isNodeError(error, "ENOENT")) {
       return null;

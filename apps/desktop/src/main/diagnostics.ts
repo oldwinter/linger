@@ -64,6 +64,7 @@ export interface DiagnosticsFile {
 export const EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   "api-key",
   "byok.json",
+  "self-hosted.json",
   "gateway.json",
   "unified-gateway-secret.json",
   "daemon-identity.json",
@@ -287,9 +288,9 @@ const newestRegularFiles = async (
 };
 
 const MAX_SECRET_FILE_BYTES = 4 * 1024;
-const MAX_BYOK_STATE_BYTES = 64 * 1024;
+const MAX_ENDPOINT_STATE_BYTES = 64 * 1024;
 
-// Per-deployment localmodels bearer keys and saved BYOK API keys stay out of
+// Per-deployment bearer keys and saved endpoint credentials stay out of
 // the zip as files, and their values are also scrubbed from every bundled text
 // in case an engine, daemon log, or step record echoes them verbatim.
 const localmodelsSecretValues = async (home: string): Promise<string[]> => {
@@ -311,29 +312,33 @@ const localmodelsSecretValues = async (home: string): Promise<string[]> => {
       return value.length >= 4 ? value : undefined;
     }),
   );
-  const byokFile = path.join(
+  const state = path.join(home, "runtime", "localmodels", "state");
+  const connections = await listFilesBelow(
     home,
-    "runtime",
-    "localmodels",
-    "state",
-    "byok.json",
+    path.join(state, "remote-kits"),
+    0,
+    (file) => file.endsWith(".json"),
   );
-  if (await hasNoSymlinkBelow(home, byokFile)) {
-    const rawByok = await readBoundedRegularFile(
-      byokFile,
-      MAX_BYOK_STATE_BYTES,
-    );
-    if (rawByok) {
-      try {
-        const parsed = JSON.parse(rawByok) as {
-          api_key?: unknown;
-        };
-        const apiKey =
-          typeof parsed?.api_key === "string" ? parsed.api_key.trim() : "";
-        if (apiKey.length >= 4) secrets.push(apiKey);
-      } catch {
-        /* Ignore unreadable or malformed byok.json during diagnostics collection. */
+  for (const file of [
+    path.join(state, "byok.json"),
+    path.join(state, "self-hosted.json"),
+    ...connections,
+  ]) {
+    if (!(await hasNoSymlinkBelow(home, file))) continue;
+    const raw = await readBoundedRegularFile(file, MAX_ENDPOINT_STATE_BYTES);
+    if (!raw) continue;
+    try {
+      const record = JSON.parse(raw) as {
+        api_key?: unknown;
+        token?: unknown;
+      };
+      for (const candidate of [record?.api_key, record?.token]) {
+        if (typeof candidate === "string" && candidate.trim().length >= 4) {
+          secrets.push(candidate.trim());
+        }
       }
+    } catch {
+      /* An unreadable connection must not prevent diagnostics collection. */
     }
   }
   return secrets.filter((value): value is string => Boolean(value));

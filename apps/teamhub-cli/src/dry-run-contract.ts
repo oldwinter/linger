@@ -19,6 +19,11 @@ export const DRY_RUN_SUPPORTED_COMMANDS: ReadonlySet<string> = new Set([
   "gallery restore",
   "gallery restore-all",
   "gallery clear",
+  "meetings memo set",
+  "meetings transcript edit",
+  "meetings speakers set",
+  "meetings speakers delete",
+  "meetings hide",
 ]);
 
 export const dryRunCommandOptions: Readonly<Record<string, CommandOption>> = {

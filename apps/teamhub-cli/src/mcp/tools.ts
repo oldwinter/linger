@@ -255,6 +255,7 @@ const READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
   "wiki export-garden",
   "briefing audio",
   "ocr",
+  "meetings memo set",
 ]);
 
 /**
@@ -802,10 +803,18 @@ function convertObjectArgsToArgv(
         Array.isArray(value) &&
         propSchema?.type === "array"
       ) {
-        if (value.length > 64) {
+        const maxListLength =
+          normalizedKey === "segment_ids" &&
+          typeof propSchema.maxItems === "number" &&
+          Number.isInteger(propSchema.maxItems) &&
+          propSchema.maxItems > 0 &&
+          propSchema.maxItems <= 200
+            ? propSchema.maxItems
+            : 64;
+        if (value.length > maxListLength) {
           throw new McpProtocolError(
             JSONRPC_ERROR.INVALID_PARAMS,
-            `Flag "${flagName}" exceeds maximum list length (64).`,
+            `Flag "${flagName}" exceeds maximum list length (${maxListLength}).`,
           );
         }
         if (value.length === 0) {
@@ -1197,7 +1206,26 @@ function scanCommandArgv(
     }
 
     const next = argv[i + 1];
-    if (rejectsLeadingHyphen && (next === undefined || next.startsWith("-"))) {
+    const rejectsSeparateLeadingHyphen =
+      rejectsLeadingHyphen ||
+      definition.rejectLeadingHyphen === "separate-token";
+    const rejectsSeparateKnownFlag =
+      definition.rejectLeadingHyphen === "separate-known-flag";
+    const nextIsKnownFlag =
+      next !== undefined &&
+      next.startsWith("-") &&
+      next !== "-" &&
+      (next === "--" ||
+        lookupCommandOptionDefinition(
+          next.includes("=") ? next.slice(0, next.indexOf("=")) : next,
+          definitions,
+          globalDefinitions,
+        ) !== undefined);
+    if (
+      (rejectsSeparateLeadingHyphen &&
+        (next === undefined || next.startsWith("-"))) ||
+      (rejectsSeparateKnownFlag && (next === undefined || nextIsKnownFlag))
+    ) {
       markSyntaxError(i);
       flags.push({
         rawToken: token,

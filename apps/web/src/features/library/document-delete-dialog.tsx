@@ -68,11 +68,10 @@ export function LibraryDeleteDialog({
   const t = useT();
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={description}
-      onClose={() => {
-        if (!pending) onCancel();
-      }}
+      onClose={onCancel}
       size="sm"
       title={heading}
       footer={

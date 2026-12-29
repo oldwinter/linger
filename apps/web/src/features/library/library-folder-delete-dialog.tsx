@@ -217,7 +217,8 @@ export function RecursiveDeleteFolderDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={
         nonEmpty ? (
           <RichMessage
@@ -254,9 +255,7 @@ export function RecursiveDeleteFolderDialog({
           </Button>
         </>
       }
-      onClose={() => {
-        if (!pending) onCancel();
-      }}
+      onClose={onCancel}
       size={nonEmpty && scope === "shared" ? "md" : "sm"}
       title={t(m.deleteFolderTitle)}
     >
@@ -465,7 +464,8 @@ export function BulkRecursiveDeleteDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={t(
         showSharedOptions ? m.bulkDeleteMixedSharedNote : m.bulkDeleteMixedBody,
         { items: itemSummaryParts.join(", ") },
@@ -491,9 +491,7 @@ export function BulkRecursiveDeleteDialog({
           </Button>
         </>
       }
-      onClose={() => {
-        if (!pending) onCancel();
-      }}
+      onClose={onCancel}
       size={showSharedOptions ? "md" : "sm"}
       title={t(m.bulkDeleteMixedTitle)}
     >

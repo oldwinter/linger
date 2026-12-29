@@ -27,7 +27,7 @@ import {
   sessionPath,
 } from "./session-source.js";
 import { memoryFilePath } from "./paths.js";
-import fs from "node:fs/promises";
+import { readSafeTextFile } from "./fs-utils.js";
 import type {
   AnotherMeSubject,
   RecordingSessionSource,
@@ -357,9 +357,9 @@ async function readRecordingEvidence(
   try {
     return {
       path: `${subject.memorySubjectKey}/${relativePath}`,
-      content: await fs.readFile(
+      content: await readSafeTextFile(
         memoryFilePath(memoryRoot, subject.memorySubjectKey, relativePath),
-        "utf8",
+        { rootDir: memoryRoot },
       ),
     };
   } catch (error) {

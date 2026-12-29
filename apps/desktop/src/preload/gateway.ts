@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 
+import type { ResolvedPageMessages } from "../i18n/page.js";
 import { IPC, type DesktopAirgapState } from "../shared/api.js";
 import {
   GATEWAY_MODE_IPC,
@@ -115,6 +116,9 @@ export interface LingerGatewayConsoleApi {
   readonly settings: {
     get(): Promise<GatewayConsoleSettings>;
     update(patch: GatewayConsoleSettingsPatch): Promise<GatewayConsoleSettings>;
+    onLanguageChanged(
+      callback: (payload: ResolvedPageMessages) => void,
+    ): () => void;
     saveDiagnostics(): Promise<void>;
   };
   readonly clipboard: {
@@ -287,6 +291,13 @@ const api: LingerGatewayConsoleApi = {
         GATEWAY_MODE_IPC.consoleUpdateSettings,
         patch,
       ) as Promise<GatewayConsoleSettings>,
+    onLanguageChanged: (callback) => {
+      const listener = (_event: unknown, payload: ResolvedPageMessages): void =>
+        callback(payload);
+      ipcRenderer.on(GATEWAY_MODE_IPC.consoleLanguageChanged, listener);
+      return () =>
+        ipcRenderer.off(GATEWAY_MODE_IPC.consoleLanguageChanged, listener);
+    },
     saveDiagnostics: () =>
       ipcRenderer.invoke(
         GATEWAY_MODE_IPC.consoleSaveDiagnostics,

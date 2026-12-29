@@ -52,7 +52,8 @@ export function DisconnectAccountDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!disconnect.isPending}
+      closeDisabled={disconnect.isPending}
+      closeOnBackdrop
       description={t(accountSettingsMessages.disconnectDescription, {
         account:
           accountIdentityText(connection.provider, connection.identity_label) ??

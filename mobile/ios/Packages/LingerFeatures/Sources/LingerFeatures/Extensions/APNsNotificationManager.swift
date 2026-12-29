@@ -12,18 +12,25 @@ import UserNotifications
 @MainActor
 @Observable
 public final class APNsNotificationManager {
+    public typealias NotificationCategoryRegistrar = @MainActor (Set<UNNotificationCategory>) -> Void
+
     public private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     public private(set) var deviceTokenHex: String?
     public private(set) var lastRegistrationError: String?
     public private(set) var deferredPayload: NotificationRoutePayload?
+    public private(set) var lastRegisteredLanguageCode: String?
 
     private let tokenLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private var categoryRegistrar: NotificationCategoryRegistrar?
+    private var isConfigured = false
     private var onTokenReady: (@MainActor (String) async -> Void)?
     private var onRemoteMessage: (@MainActor (NotificationRoutePayload) async -> Void)?
     private var onRouteTap: (@MainActor (NotificationRoutePayload) -> Void)?
     private var isQuietNowProvider: (@MainActor () -> Bool)?
 
-    public init() {}
+    public init(categoryRegistrar: NotificationCategoryRegistrar? = nil) {
+        self.categoryRegistrar = categoryRegistrar
+    }
 
     public var isAuthorized: Bool {
         switch authorizationStatus {
@@ -50,27 +57,21 @@ public final class APNsNotificationManager {
         return PushTokenHelper.mask(token)
     }
 
-    public func configure(
-        onTokenReady: @escaping @MainActor (String) async -> Void,
-        onRemoteMessage: (@MainActor (NotificationRoutePayload) async -> Void)? = nil,
-        onRouteTap: @escaping @MainActor (NotificationRoutePayload) -> Void,
-        isQuietNow: @escaping @MainActor () -> Bool
-    ) {
-        self.onTokenReady = onTokenReady
-        self.onRemoteMessage = onRemoteMessage
-        self.onRouteTap = onRouteTap
-        self.isQuietNowProvider = isQuietNow
-        registerNotificationCategories()
+    public static let openActionIdentifier = "linger.action.open"
+
+    public static func localizedOpenActionTitle(language: AppLanguagePreference = .system) -> String {
+        TownL10n.string("notif_action_open", language: language)
     }
 
-    /// Registers the 3 core LingerX iOS notification categories (Pending Decisions, Run Updates, Voice Alerts).
-    public func registerNotificationCategories() {
+    public static func buildNotificationCategories(
+        language: AppLanguagePreference = .system
+    ) -> Set<UNNotificationCategory> {
         let openAction = UNNotificationAction(
-            identifier: "linger.action.open",
-            title: "Open",
+            identifier: openActionIdentifier,
+            title: localizedOpenActionTitle(language: language),
             options: [.foreground]
         )
-        let categories: Set<UNNotificationCategory> = Set(
+        return Set(
             [
                 LingerNotificationCategory.decision,
                 LingerNotificationCategory.runCompleted,
@@ -85,7 +86,46 @@ public final class APNsNotificationManager {
                 )
             }
         )
-        UNUserNotificationCenter.current().setNotificationCategories(categories)
+    }
+
+    public func configure(
+        onTokenReady: @escaping @MainActor (String) async -> Void,
+        onRemoteMessage: (@MainActor (NotificationRoutePayload) async -> Void)? = nil,
+        onRouteTap: @escaping @MainActor (NotificationRoutePayload) -> Void,
+        isQuietNow: @escaping @MainActor () -> Bool,
+        language: AppLanguagePreference = .system,
+        categoryRegistrar: NotificationCategoryRegistrar? = nil
+    ) {
+        self.onTokenReady = onTokenReady
+        self.onRemoteMessage = onRemoteMessage
+        self.onRouteTap = onRouteTap
+        self.isQuietNowProvider = isQuietNow
+        self.isConfigured = true
+        if let categoryRegistrar {
+            self.categoryRegistrar = categoryRegistrar
+        } else if self.categoryRegistrar == nil {
+            self.categoryRegistrar = { categories in
+                UNUserNotificationCenter.current().setNotificationCategories(categories)
+            }
+        }
+        registerNotificationCategories(language: language)
+    }
+
+    /// Re-registers localized notification categories only after `configure(...)` has run
+    /// and when the resolved language code has changed since the last registration.
+    public func refreshLocalizedCategoriesIfNeeded(language: AppLanguagePreference) {
+        guard isConfigured, let registrar = categoryRegistrar else { return }
+        let resolvedCode = language.resolvedCode
+        guard lastRegisteredLanguageCode != resolvedCode else { return }
+        lastRegisteredLanguageCode = resolvedCode
+        registrar(Self.buildNotificationCategories(language: language))
+    }
+
+    /// Registers the core LingerX iOS notification categories (Pending Decisions, Run Updates, Voice Alerts, Live Activity).
+    public func registerNotificationCategories(language: AppLanguagePreference = .system) {
+        guard isConfigured, let registrar = categoryRegistrar else { return }
+        lastRegisteredLanguageCode = language.resolvedCode
+        registrar(Self.buildNotificationCategories(language: language))
     }
 
     public func refreshAuthorizationStatus() async {

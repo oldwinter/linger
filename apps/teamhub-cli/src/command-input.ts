@@ -227,10 +227,27 @@ export function parseArguments(
       definition.rejectLeadingHyphen === "separate-token" ||
       name === "--fields" ||
       name === "--expected-version";
+    const rejectsSeparateKnownFlag =
+      definition.rejectLeadingHyphen === "separate-known-flag";
     const rejectsInlineLeadingHyphen =
       definition.rejectLeadingHyphen === true ||
       name === "--fields" ||
       name === "--expected-version";
+    if (
+      rejectsSeparateKnownFlag &&
+      !definition.boolean &&
+      separator < 0 &&
+      isKnownSeparateFlagToken(args[index + 1], definitions, globalDefinitions)
+    ) {
+      const nextFlag = args[index + 1]!;
+      throw usageError(`${name} needs a value.`, [
+        inputIssue(
+          name,
+          "missing",
+          `required; got flag ${echo(nextFlag)} instead of a value (use ${name}=${nextFlag} to pass it literally).`,
+        ),
+      ]);
+    }
     if (
       rejectsSeparateLeadingHyphen &&
       !definition.boolean &&
@@ -306,6 +323,25 @@ export function parseArguments(
     ordered,
     ...(bareFlags.size > 0 ? { bareFlags } : {}),
   };
+}
+
+function isKnownSeparateFlagToken(
+  token: string | undefined,
+  definitions: Record<string, CommandOption>,
+  globalDefinitions?: Record<string, CommandOption>,
+): boolean {
+  if (token === undefined || !token.startsWith("-") || token === "-") {
+    return false;
+  }
+  if (token === "--") {
+    return true;
+  }
+  const eq = token.indexOf("=");
+  const candidate = eq < 0 ? token : token.slice(0, eq);
+  return (
+    lookupOptionDefinition(candidate, definitions, globalDefinitions) !==
+    undefined
+  );
 }
 
 /**

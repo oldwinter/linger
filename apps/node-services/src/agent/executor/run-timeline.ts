@@ -16,6 +16,7 @@ const MAX_TURN_METRICS_STEPS = 32;
 export const DEFAULT_MID_TURN_USAGE_THROTTLE_MS = 2_000;
 const ACP_RUNTIME_TYPES = new Set([
   "antigravity",
+  "acp",
   "gemini",
   "cursor",
   "opencode",
@@ -110,6 +111,7 @@ export function normalizeLocalRuntimeType(
     case "claude":
     case "pi":
     case "antigravity":
+    case "acp":
     case "gemini":
     case "cursor":
     case "opencode":
@@ -276,6 +278,10 @@ export class RunTimeline {
   #kvDegradedReason: string | undefined;
   #lastTruncatedReason: RuntimeTruncatedReason | undefined;
   #truncatedMessageId: string | undefined;
+  #promptCacheExpiresAt: string | undefined;
+  #promptCacheEstimated: boolean | undefined;
+  #promptCacheTokens: number | undefined;
+  #promptCacheTtlSeconds: number | undefined;
   readonly #steps: RuntimeTurnMetricsStep[] = [];
   #lastEmittedRequestCount = 0;
   #lastEmittedToolCount = 0;
@@ -568,6 +574,39 @@ export class RunTimeline {
           }
           if (degradedReason !== undefined) {
             this.#kvDegradedReason = degradedReason;
+          }
+          const stepCachedPromptTokens = cacheRead + cacheWrite;
+          const stepIsLocal = resolveIsLocalInference(
+            trimmedEngine ?? this.#lastEngine,
+            trimmedModel ?? this.#lastModel,
+          );
+          if (
+            !isContextUsedOnlyStep &&
+            stepIsLocal !== true &&
+            stepCachedPromptTokens > 0 &&
+            typeof event.promptCacheTtlSeconds === "number" &&
+            Number.isInteger(event.promptCacheTtlSeconds) &&
+            event.promptCacheTtlSeconds > 0 &&
+            event.promptCacheTtlSeconds <= 86_400
+          ) {
+            const explicitExpires =
+              typeof event.promptCacheExpiresAt === "string" &&
+              Number.isFinite(Date.parse(event.promptCacheExpiresAt))
+                ? new Date(Date.parse(event.promptCacheExpiresAt)).toISOString()
+                : respondedAt > 0
+                  ? new Date(
+                      respondedAt + event.promptCacheTtlSeconds * 1000,
+                    ).toISOString()
+                  : undefined;
+            this.#promptCacheExpiresAt = explicitExpires;
+            this.#promptCacheEstimated = event.promptCacheEstimated === true;
+            this.#promptCacheTokens = stepCachedPromptTokens;
+            this.#promptCacheTtlSeconds = event.promptCacheTtlSeconds;
+          } else {
+            this.#promptCacheExpiresAt = undefined;
+            this.#promptCacheEstimated = undefined;
+            this.#promptCacheTokens = undefined;
+            this.#promptCacheTtlSeconds = undefined;
           }
         }
 
@@ -1019,6 +1058,17 @@ export class RunTimeline {
           truncatedMessageId: bound.messageId,
         };
       })(),
+      ...(this.#promptCacheExpiresAt !== undefined &&
+      this.#promptCacheTtlSeconds !== undefined &&
+      this.#promptCacheTokens !== undefined &&
+      this.#promptCacheTokens > 0
+        ? {
+            promptCacheExpiresAt: this.#promptCacheExpiresAt,
+            promptCacheEstimated: this.#promptCacheEstimated ?? false,
+            promptCacheTokens: this.#promptCacheTokens,
+            promptCacheTtlSeconds: this.#promptCacheTtlSeconds,
+          }
+        : {}),
       ...(final ? { final: true } : {}),
       ...(this.#steps.length > 0
         ? {

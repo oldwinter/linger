@@ -11,6 +11,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import {
+  installRoutineComputer,
+  submitWhenReady,
+} from "./routine-preflight-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
 
 import { RemindersPanel } from "./reminders-panel";
@@ -69,6 +73,26 @@ function renderPanel(
   } = {},
 ) {
   const runtime = createTestTeamHubRuntime();
+  installRoutineComputer(runtime, AGENT);
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+    () => ({
+      items: [{ id: "T_ACME", enabled: true, provider: "slack" }],
+    }),
+  );
+  runtime.server.on("GET", "/v0/external-connections", () => ({
+    connections: [{ id: "github", provider: "github", status: "active" }],
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [
+      {
+        id: "wh_0123456789abcdef0123456789abcdef",
+        enabled: true,
+        adapter: "generic",
+      },
+    ],
+  }));
   runtime.server.on(
     "GET",
     "/v0/rooms/{roomId}/routines",
@@ -223,7 +247,9 @@ describe("RemindersPanel dialog and classification regressions", () => {
     fireEvent.click(
       within(editDialog).getByRole("button", { name: "Any conclusion" }),
     );
-    fireEvent.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(editDialog).getByRole("button", { name: "Save" }),
+    );
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(sentBody(updateRoutine, 0)).toEqual({
       expected_revision: 2,
@@ -312,7 +338,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     expect(
       within(createDialog).queryByRole("combobox", { name: "Run in" }),
     ).toBeNull();
-    fireEvent.click(
+    await submitWhenReady(
       within(createDialog).getByRole("button", { name: "Create" }),
     );
     await waitFor(() => expect(upsertWatchPr).toHaveBeenCalledTimes(1));
@@ -351,7 +377,9 @@ describe("RemindersPanel dialog and classification regressions", () => {
     fireEvent.change(within(watchEdit).getByLabelText("Name (optional)"), {
       target: { value: "Renamed PR watch" },
     });
-    fireEvent.click(within(watchEdit).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(watchEdit).getByRole("button", { name: "Save" }),
+    );
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(upsertWatchPr).toHaveBeenCalledTimes(1);
     expect(sentBody(updateRoutine, 0)).toEqual({
@@ -689,7 +717,7 @@ describe("RemindersPanel dialog and classification regressions", () => {
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Renamed Monthly Digest" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     const body = sentBody(updateRoutine, 0);
     expect(body).toEqual({

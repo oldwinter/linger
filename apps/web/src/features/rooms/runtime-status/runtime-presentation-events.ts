@@ -3,6 +3,13 @@ import type {
   TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 
+import {
+  buildEventOrdinalSortKey,
+  compareEventOrdinalSortKeys,
+  normalizeEventOrdinalLabel,
+  type EventOrdinalSortKey,
+} from "./runtime-event-ordinal";
+
 type RuntimeEvent = TeamHubRuntimePresentationEventRecord["event"];
 
 export function latestRuntimeUsageEvent(
@@ -146,13 +153,14 @@ export interface RuntimeChatPresentation {
 
 type MutableActivity = RuntimeActivityPresentation & {
   readonly activityEntries: RuntimeActivityEntry[];
-  readonly startOrdinal: bigint;
+  readonly sortKey: EventOrdinalSortKey;
 };
 
 interface MutableSegment {
   activityIds: Set<string>;
+  implicit: boolean;
   marks: RuntimeStatusMark[];
-  messageId?: string;
+  messageIds: Set<string>;
   outputs: RuntimeOutputPresentation[];
   plan?: RuntimePlanPresentation;
   queueAhead?: number;
@@ -165,10 +173,85 @@ interface MutableSegment {
   title?: string;
 }
 
+function asReadonlyArray<T>(
+  value: readonly T[] | null | undefined,
+): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function resolveSegmentIdentity(
+  record: TeamHubRuntimePresentationEventRecord,
+  recordIndex: number,
+  currentSegment: MutableSegment | undefined,
+): { readonly implicit: boolean; readonly segmentId: string } {
+  if (typeof record.segment_id === "string") {
+    const trimmed = record.segment_id.trim();
+    if (trimmed.length > 0) {
+      return { implicit: false, segmentId: trimmed };
+    }
+  }
+  const canReuseImplicit =
+    currentSegment !== undefined &&
+    currentSegment.implicit &&
+    (!record.message_id ||
+      currentSegment.messageIds.size === 0 ||
+      currentSegment.messageIds.has(record.message_id));
+  if (canReuseImplicit) {
+    return { implicit: true, segmentId: currentSegment.segmentId };
+  }
+  const ordinalLabel = normalizeEventOrdinalLabel(
+    record.event_ordinal,
+    recordIndex,
+  );
+  return {
+    implicit: true,
+    segmentId:
+      ordinalLabel === `fallback-${recordIndex}`
+        ? `segment-fallback-${recordIndex}`
+        : `segment-fallback-${ordinalLabel}`,
+  };
+}
+
+interface UniqueKeyAllocator {
+  readonly nextSuffixByBase: Map<string, number>;
+  readonly usedKeys: Set<string>;
+}
+
+function createUniqueKeyAllocator(): UniqueKeyAllocator {
+  return {
+    nextSuffixByBase: new Map<string, number>(),
+    usedKeys: new Set<string>(),
+  };
+}
+
+function allocateUniqueKey(
+  allocator: UniqueKeyAllocator,
+  baseKey: string,
+): string {
+  if (!allocator.usedKeys.has(baseKey)) {
+    allocator.usedKeys.add(baseKey);
+    return baseKey;
+  }
+  let occurrence = allocator.nextSuffixByBase.get(baseKey) ?? 2;
+  let candidate = `${baseKey}#${occurrence}`;
+  while (allocator.usedKeys.has(candidate)) {
+    occurrence += 1;
+    candidate = `${baseKey}#${occurrence}`;
+  }
+  allocator.nextSuffixByBase.set(baseKey, occurrence + 1);
+  allocator.usedKeys.add(candidate);
+  return candidate;
+}
+
 export function projectRuntimeChatPresentation(
   records: readonly TeamHubRuntimePresentationEventRecord[],
 ): RuntimeChatPresentation {
+  if (!records || records.length === 0) {
+    return { items: [] };
+  }
   const placedMessageIds = new Set<string>();
+  const topLevelKeyAllocator = createUniqueKeyAllocator();
+  const thinkingKeyAllocator = createUniqueKeyAllocator();
   const items: RuntimeChatPresentationItem[] = [];
   const activities = new Map<string, MutableActivity>();
   let currentPlan: RuntimePlanPresentation | undefined;
@@ -181,6 +264,7 @@ export function projectRuntimeChatPresentation(
     | "waiting_background"
     | undefined;
   let currentTitle: string | undefined;
+  let runningMaxValidOrdinal: bigint | undefined;
   let latestUsage: TeamHubUsageUpdatedEvent | undefined;
   let segment: MutableSegment | undefined;
 
@@ -190,11 +274,7 @@ export function projectRuntimeChatPresentation(
       .map((activityId) => activities.get(activityId))
       .filter((activity): activity is MutableActivity => Boolean(activity))
       .sort((left, right) =>
-        left.startOrdinal < right.startOrdinal
-          ? -1
-          : left.startOrdinal > right.startOrdinal
-            ? 1
-            : 0,
+        compareEventOrdinalSortKeys(left.sortKey, right.sortKey),
       )
       .map((activity) => ({
         activityId: activity.activityId,
@@ -217,8 +297,12 @@ export function projectRuntimeChatPresentation(
           : { progress: { ...activity.progress } }),
         title: activity.title,
       }));
+    const statusKey = allocateUniqueKey(
+      topLevelKeyAllocator,
+      segment.segmentId,
+    );
     items.push({
-      key: segment.segmentId,
+      key: statusKey,
       segmentId: segment.segmentId,
       ...(segment.queueAhead === undefined
         ? {}
@@ -245,20 +329,32 @@ export function projectRuntimeChatPresentation(
       ...(segment.plan === undefined ? {} : { plan: segment.plan }),
       type: "status",
     });
-    if (segment.messageId && !placedMessageIds.has(segment.messageId)) {
-      placedMessageIds.add(segment.messageId);
-      items.push({
-        key: `output:${segment.segmentId}:${segment.messageId}`,
-        messageId: segment.messageId,
-        segmentId: segment.segmentId,
-        type: "message",
-      });
+    for (const messageId of segment.messageIds) {
+      if (!placedMessageIds.has(messageId)) {
+        placedMessageIds.add(messageId);
+        const messageKey = allocateUniqueKey(
+          topLevelKeyAllocator,
+          `output:${statusKey}:${messageId}`,
+        );
+        items.push({
+          key: messageKey,
+          messageId,
+          segmentId: segment.segmentId,
+          type: "message",
+        });
+      }
     }
     segment = undefined;
   };
 
-  const selectSegment = (record: TeamHubRuntimePresentationEventRecord) => {
-    if (segment?.segmentId === record.segment_id) return segment;
+  const selectSegment = (
+    record: TeamHubRuntimePresentationEventRecord,
+    fallbackIndex: number,
+  ): MutableSegment => {
+    const resolved = resolveSegmentIdentity(record, fallbackIndex, segment);
+    if (segment !== undefined && segment.segmentId === resolved.segmentId) {
+      return segment;
+    }
     flushSegment();
     segment = {
       activityIds: new Set(
@@ -266,10 +362,12 @@ export function projectRuntimeChatPresentation(
           .filter((activity) => activity.outcome === undefined)
           .map((activity) => activity.activityId),
       ),
+      implicit: resolved.implicit,
       ...(currentPlan === undefined ? {} : { plan: currentPlan }),
       marks: [],
+      messageIds: new Set<string>(),
       outputs: [],
-      segmentId: record.segment_id,
+      segmentId: resolved.segmentId,
       ...(currentQueueAhead === undefined
         ? {}
         : { queueAhead: currentQueueAhead }),
@@ -280,13 +378,23 @@ export function projectRuntimeChatPresentation(
     return segment;
   };
 
-  for (const record of records) {
-    const event = record.event;
+  for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
+    const record = records[recordIndex];
+    const event = record?.event;
+    if (!record || !event || typeof event.type !== "string") {
+      continue;
+    }
+    const ordinalInfo = buildEventOrdinalSortKey(
+      record.event_ordinal,
+      recordIndex,
+      runningMaxValidOrdinal,
+    );
+    runningMaxValidOrdinal = ordinalInfo.nextMaxValidOrdinal;
     if (event.type === "usage.updated") {
       latestUsage = event;
       continue;
     }
-    const selected = selectSegment(record);
+    const selected = selectSegment(record, recordIndex);
     if (event.type === "status.changed") {
       if (event.status === "stopped") {
         selected.status ??= currentStatus ?? "working";
@@ -294,7 +402,11 @@ export function projectRuntimeChatPresentation(
         selected.stage = undefined;
         selected.queueAhead = undefined;
         selected.terminalOutcome = event.outcome;
-        selected.unconfirmedInputIds = event.unconfirmed_input_ids;
+        selected.unconfirmedInputIds = Array.isArray(
+          event.unconfirmed_input_ids,
+        )
+          ? event.unconfirmed_input_ids
+          : undefined;
         selected.failure =
           event.outcome === "failed" ? event.failure : undefined;
         currentStage = undefined;
@@ -311,7 +423,7 @@ export function projectRuntimeChatPresentation(
           selected.marks.at(-1)?.type === "thinking";
         currentTitle =
           event.status === "thinking"
-            ? event.title?.trim() ||
+            ? (typeof event.title === "string" ? event.title.trim() : "") ||
               (continuedThought ? currentTitle : undefined)
             : event.status === "queued"
               ? event.title
@@ -325,8 +437,16 @@ export function projectRuntimeChatPresentation(
         selected.terminalOutcome = undefined;
         selected.failure = undefined;
         if (event.status === "thinking") {
+          const baseThinkingKey =
+            ordinalInfo.validOrdinal !== undefined
+              ? `thinking:${ordinalInfo.validOrdinal.toString()}`
+              : `thinking:fallback:${recordIndex}`;
+          const thinkingKey = allocateUniqueKey(
+            thinkingKeyAllocator,
+            baseThinkingKey,
+          );
           selected.marks.push({
-            key: `thinking:${record.event_ordinal}`,
+            key: thinkingKey,
             ...(currentTitle === undefined ? {} : { title: currentTitle }),
             type: "thinking",
           });
@@ -350,12 +470,15 @@ export function projectRuntimeChatPresentation(
         ...(event.explanation === undefined
           ? {}
           : { explanation: event.explanation }),
-        steps: event.steps.map((step) => ({ ...step })),
+        steps: asReadonlyArray(event.steps).map((step) => ({ ...step })),
       };
       selected.plan = currentPlan;
       continue;
     }
     if (event.type === "activity.started") {
+      if (typeof event.activity_id !== "string" || !event.activity_id) {
+        continue;
+      }
       // A live activity (such as context_compaction) arriving after a stopped
       // marker in the same segment supersedes the terminal outcome so Stop stays visible.
       if (selected.terminalOutcome !== undefined) {
@@ -367,17 +490,16 @@ export function projectRuntimeChatPresentation(
         }
       }
       activities.set(event.activity_id, {
-        activityEntries:
-          event.content?.map((block) => ({
-            block: { ...block },
-            type: "content" as const,
-          })) ?? [],
+        activityEntries: asReadonlyArray(event.content).map((block) => ({
+          block: { ...block },
+          type: "content" as const,
+        })),
         activityId: event.activity_id,
         kind: event.kind,
         ...(event.progress === undefined
           ? {}
           : { progress: { ...event.progress } }),
-        startOrdinal: BigInt(record.event_ordinal),
+        sortKey: ordinalInfo.sortKey,
         title: event.title,
       });
       selected.activityIds.add(event.activity_id);
@@ -385,6 +507,9 @@ export function projectRuntimeChatPresentation(
       continue;
     }
     if (event.type === "activity.updated") {
+      if (typeof event.activity_id !== "string" || !event.activity_id) {
+        continue;
+      }
       const activity = activities.get(event.activity_id);
       if (activity) {
         activity.detail = event.detail;
@@ -411,12 +536,16 @@ export function projectRuntimeChatPresentation(
       continue;
     }
     if (event.type === "activity.finished") {
+      if (typeof event.activity_id !== "string" || !event.activity_id) {
+        continue;
+      }
       const activity = activities.get(event.activity_id);
       if (activity) {
         activity.outcome = event.outcome;
-        if (event.content) {
+        const finishedContent = asReadonlyArray(event.content);
+        if (finishedContent.length > 0) {
           activity.activityEntries.push(
-            ...event.content.map((block) => ({
+            ...finishedContent.map((block) => ({
               block: { ...block },
               type: "content" as const,
             })),
@@ -431,7 +560,9 @@ export function projectRuntimeChatPresentation(
         kind: event.output_kind,
         outputId: event.output_id,
       });
-      if (record.message_id) selected.messageId ??= record.message_id;
+      if (record.message_id) {
+        selected.messageIds.add(record.message_id);
+      }
     }
   }
 

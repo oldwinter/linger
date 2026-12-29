@@ -296,4 +296,397 @@ func TestBuildTenantUsageSummaryFromBuckets90dAndExpandedPricing(t *testing.T) {
 	}
 }
 
+func TestBuildTenantUsageSummary53WeekHeatmapAndFiveWayComposition(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	day200Ago := time.Date(2026, 6, 9, 0, 0, 0, 0, time.UTC)
+	dayToday := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+
+	summary := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "tenant_hm",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{
+			{
+				// Outside the 7d range, inside the 371d heatmap window.
+				BucketDay:        pgtype.Date{Time: day200Ago, Valid: true},
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Architect",
+				Provider:         "anthropic",
+				Model:            "claude-sonnet-4-5",
+				InputTokens:      50_000,
+				CacheReadTokens:  150_000,
+				CacheWriteTokens: 10_000,
+				OutputTokens:     20_000,
+				ReasoningTokens:  5_000,
+				CloudTokens:      230_000,
+				RunCount:         4,
+				SucceededCount:   4,
+			},
+			{
+				// Inside the 7d range with matched catalog pricing.
+				BucketDay:        pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Architect",
+				Provider:         "anthropic",
+				Model:            "claude-sonnet-4-5",
+				InputTokens:      100_000,
+				CacheReadTokens:  1_000_000,
+				CacheWriteTokens: 50_000,
+				OutputTokens:     40_000,
+				ReasoningTokens:  12_000,
+				CloudTokens:      1_190_000,
+				RunCount:         8,
+				SucceededCount:   8,
+			},
+		},
+	})
+
+	if summary.ActivityHeatmap == nil || len(*summary.ActivityHeatmap) != TenantUsageHeatmapDays {
+		t.Fatalf("len(ActivityHeatmap) = %v, want %d", summary.ActivityHeatmap, TenantUsageHeatmapDays)
+	}
+	// KPI and 5-way composition must reflect ONLY the selected 7d range, not day200Ago.
+	if summary.Kpi.TotalRuns != 8 {
+		t.Fatalf("Kpi.TotalRuns = %d, want 8", summary.Kpi.TotalRuns)
+	}
+	if summary.TokenComposition == nil {
+		t.Fatal("TokenComposition is nil")
+	}
+	comp := *summary.TokenComposition
+	if comp.InputTokens != 100_000 || comp.OutputTokens != 40_000 || comp.ReasoningTokens != 12_000 ||
+		comp.CacheReadTokens != 1_000_000 || comp.CacheWriteTokens != 50_000 {
+		t.Fatalf("unexpected 5-way TokenComposition: %+v", comp)
+	}
+	// Claude Sonnet 4: $3.00/M input - $0.30/M cache read = $2.70 saved per 1M cache read tokens.
+	if comp.CacheSavingsUsd == nil || *comp.CacheSavingsUsd != 2.7 {
+		t.Fatalf("CacheSavingsUsd = %v, want 2.7", comp.CacheSavingsUsd)
+	}
+
+	// Verify day200Ago appears in the 53-week heatmap with positive intensity level.
+	foundOld := false
+	foundToday := false
+	for _, cell := range *summary.ActivityHeatmap {
+		if cell.Date == "2026-06-09" {
+			foundOld = true
+			if cell.Tokens != 230_000 || cell.Runs != 4 || cell.Level < 1 || cell.Level > 4 {
+				t.Fatalf("unexpected historical heatmap cell: %+v", cell)
+			}
+		}
+		if cell.Date == "2026-12-26" {
+			foundToday = true
+			if cell.Tokens != 1_190_000 || cell.Runs != 8 || cell.Level != 4 {
+				t.Fatalf("unexpected today heatmap cell: %+v", cell)
+			}
+		}
+	}
+	if !foundOld || !foundToday {
+		t.Fatalf("expected both historical and today cells in heatmap (old=%v today=%v)", foundOld, foundToday)
+	}
+
+	// Local-only or unmatched models must return CacheSavingsUsd == nil (never fabricate savings).
+	localOnly := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "tenant_local",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{{
+			BucketDay:       pgtype.Date{Time: dayToday, Valid: true},
+			Provider:        "pi",
+			Model:           "localmodels-lib-omlx-qwen/qwen3-32b",
+			InputTokens:     10_000,
+			CacheReadTokens: 80_000,
+			OutputTokens:    5_000,
+			LocalTokens:     95_000,
+			RunCount:        2,
+			SucceededCount:  2,
+		}},
+	})
+	if localOnly.TokenComposition == nil || localOnly.TokenComposition.CacheSavingsUsd != nil {
+		t.Fatalf("expected nil CacheSavingsUsd for local-only models, got %+v", localOnly.TokenComposition)
+	}
+}
+
+func TestBuildTenantUsageSummaryFallback371DayHeatmapAndRangeIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dayToday := now.Add(-1 * time.Hour)
+	day120Ago := now.AddDate(0, 0, -120)
+	day400Ago := now.AddDate(0, 0, -400)
+
+	makeUsage := func(inTok, cacheRead, outTok int64) []byte {
+		raw, err := json.Marshal(map[string][]RunUsage{
+			"op_1": {{
+				Model:          "claude-sonnet-4-5",
+				Provider:       "anthropic",
+				RunTokenCounts: RunTokenCounts{Input: inTok, CacheRead: cacheRead, Output: outTok},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	summary := BuildTenantUsageSummary(TenantUsageSummaryInput{
+		TenantID: "tenant_fallback",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Runs: []TenantUsageRunRow{
+			{
+				RunID:            "run_recent",
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Architect",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "succeeded",
+				Usage:            makeUsage(10_000, 40_000, 5_000),
+				CreatedAt:        pgtype.Timestamptz{Time: dayToday, Valid: true},
+			},
+			{
+				// Outside 7d KPI range, inside 371d heatmap window.
+				RunID:            "run_120d_ago",
+				AgentActorID:     "agent_old",
+				AgentDisplayName: "Legacy",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "failed",
+				Terminal:         []byte(`{"type":"failed","failure":{"code":"rate_limited"}}`),
+				Usage:            makeUsage(20_000, 80_000, 10_000),
+				CreatedAt:        pgtype.Timestamptz{Time: day120Ago, Valid: true},
+			},
+			{
+				// Outside both 7d KPI range AND 371d heatmap window (>371d ago).
+				RunID:            "run_400d_ago",
+				AgentActorID:     "agent_ancient",
+				AgentDisplayName: "Ancient",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "succeeded",
+				Usage:            makeUsage(99_000, 1_000, 1_000),
+				CreatedAt:        pgtype.Timestamptz{Time: day400Ago, Valid: true},
+			},
+		},
+	})
+
+	if summary.Kpi.TotalRuns != 1 || summary.Kpi.TotalTokens != 55_000 || summary.Kpi.FailedRuns != 0 {
+		t.Fatalf("7d KPIs leaked out-of-range runs: %+v", summary.Kpi)
+	}
+	if summary.TokenComposition == nil || summary.TokenComposition.InputTokens != 10_000 || summary.TokenComposition.CacheReadTokens != 40_000 {
+		t.Fatalf("7d TokenComposition leaked out-of-range runs: %+v", summary.TokenComposition)
+	}
+	if len(summary.ByAgent) != 1 || summary.ByAgent[0].AgentActorId != "agent_1" {
+		t.Fatalf("ByAgent leaked out-of-range runs: %+v", summary.ByAgent)
+	}
+	if len(summary.ByFailureCode) != 0 {
+		t.Fatalf("ByFailureCode leaked out-of-range failure: %+v", summary.ByFailureCode)
+	}
+	if summary.RecentRuns == nil || len(*summary.RecentRuns) != 1 || (*summary.RecentRuns)[0].RunId != "run_recent" {
+		t.Fatalf("RecentRuns leaked out-of-range runs: %+v", summary.RecentRuns)
+	}
+
+	if summary.ActivityHeatmap == nil || len(*summary.ActivityHeatmap) != TenantUsageHeatmapDays {
+		t.Fatalf("expected %d heatmap days, got %v", TenantUsageHeatmapDays, summary.ActivityHeatmap)
+	}
+	want120Key := day120Ago.UTC().Format("2006-01-02")
+	wantTodayKey := dayToday.UTC().Format("2006-01-02")
+	want400Key := day400Ago.UTC().Format("2006-01-02")
+	var found120, foundToday, found400 bool
+	var heatmapTokenSum int64
+	for _, cell := range *summary.ActivityHeatmap {
+		heatmapTokenSum += cell.Tokens
+		switch cell.Date {
+		case want120Key:
+			found120 = true
+			if cell.Tokens != 110_000 || cell.Runs != 1 || cell.Level < 1 {
+				t.Fatalf("unexpected 120d-ago heatmap cell: %+v", cell)
+			}
+		case wantTodayKey:
+			foundToday = true
+			if cell.Tokens != 55_000 || cell.Runs != 1 || cell.Level < 1 {
+				t.Fatalf("unexpected today heatmap cell: %+v", cell)
+			}
+		case want400Key:
+			found400 = true
+		}
+	}
+	if !found120 || !foundToday {
+		t.Fatalf("expected 120d-ago and today cells in heatmap (120=%v today=%v)", found120, foundToday)
+	}
+	if found400 || heatmapTokenSum != 165_000 {
+		t.Fatalf("expected >371d run excluded from heatmap (found400=%v sum=%d)", found400, heatmapTokenSum)
+	}
+}
+
+func TestBuildTenantUsageSummaryExcludesQueuedAndRunningFromCompletedCounts(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	todayKey := now.Format("2006-01-02")
+	makeUsage := func(inTok, outTok int64) []byte {
+		raw, err := json.Marshal(map[string][]RunUsage{
+			"op_1": {
+				{
+					Model:          "claude-sonnet-4-5",
+					Provider:       "anthropic",
+					RunTokenCounts: RunTokenCounts{Input: inTok, Output: outTok},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	summary := BuildTenantUsageSummary(TenantUsageSummaryInput{
+		TenantID: "ten_inflight",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Runs: []TenantUsageRunRow{
+			{
+				RunID:            "run_ok",
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Coder",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "succeeded",
+				Usage:            makeUsage(1_000, 500),
+				CreatedAt:        pgtype.Timestamptz{Time: now.Add(-10 * time.Minute), Valid: true},
+				FinishedAt:       pgtype.Timestamptz{Time: now.Add(-9 * time.Minute), Valid: true},
+			},
+			{
+				RunID:            "run_running",
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Coder",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "running",
+				Usage:            makeUsage(200, 100),
+				CreatedAt:        pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+			},
+			{
+				RunID:            "run_queued",
+				AgentActorID:     "agent_2",
+				AgentDisplayName: "QueuedOnly",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "queued",
+				Usage:            []byte(`{}`),
+				CreatedAt:        pgtype.Timestamptz{Time: now.Add(-1 * time.Minute), Valid: true},
+			},
+		},
+	})
+
+	if summary.Kpi.TotalRuns != 1 || summary.Kpi.SucceededRuns != 1 {
+		t.Fatalf("Kpi runs must exclude queued/running: got %+v", summary.Kpi)
+	}
+	if len(summary.ByAgent) != 1 || summary.ByAgent[0].AgentActorId != "agent_1" || summary.ByAgent[0].Runs != 1 {
+		t.Fatalf("ByAgent runs must exclude queued/running: got %+v", summary.ByAgent)
+	}
+	if len(summary.ByModel) != 1 || summary.ByModel[0].Runs != 1 {
+		t.Fatalf("ByModel runs must exclude queued/running: got %+v", summary.ByModel)
+	}
+	var todayDailyRuns, todayHeatmapRuns int64
+	for _, b := range summary.Daily {
+		if b.Date == todayKey {
+			todayDailyRuns = b.Runs
+		}
+	}
+	for _, h := range *summary.ActivityHeatmap {
+		if h.Date == todayKey {
+			todayHeatmapRuns = h.Runs
+		}
+	}
+	if todayDailyRuns != 1 || todayHeatmapRuns != 1 {
+		t.Fatalf("daily/heatmap completed runs must exclude queued/running: daily=%d heatmap=%d", todayDailyRuns, todayHeatmapRuns)
+	}
+	if summary.RecentRuns == nil || len(*summary.RecentRuns) != 3 {
+		t.Fatalf("RecentRuns should still surface active runs, got %v", summary.RecentRuns)
+	}
+}
+
+func TestBuildTenantUsageSummaryFromBucketsLocalExtgwMagpieParity(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	day120Ago := StartOfUTCDay(now).AddDate(0, 0, -120)
+	dayToday := StartOfUTCDay(now)
+
+	summary := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "ten_magpie_local",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{
+			{
+				BucketDay:    pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID: "agent_local",
+				Provider:     "extgw-magpie",
+				Model:        "extgw-magpie/omlx/qwen3-32b",
+				RuntimeType:  "pi",
+				RuntimeModel: "extgw-magpie/omlx/qwen3-32b",
+				InputTokens:  100_000,
+				OutputTokens: 20_000,
+				// Even if a pre-existing bucket row recorded tokens under CloudTokens,
+				// extgw-magpie/omlx/* must be classified locally with $0 cloud cost.
+				CloudTokens:    120_000,
+				RunCount:       2,
+				SucceededCount: 2,
+			},
+			{
+				BucketDay:      pgtype.Date{Time: day120Ago, Valid: true},
+				AgentActorID:   "agent_local",
+				Provider:       "extgw-magpie",
+				Model:          "extgw-magpie/ollama/llama3",
+				RuntimeType:    "pi",
+				RuntimeModel:   "extgw-magpie/ollama/llama3",
+				InputTokens:    50_000,
+				OutputTokens:   10_000,
+				LocalTokens:    60_000,
+				RunCount:       1,
+				SucceededCount: 1,
+			},
+			{
+				BucketDay:      pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID:   "agent_cloud",
+				Provider:       "extgw-magpie",
+				Model:          "extgw-magpie/claude-sonnet-4-6",
+				RuntimeType:    "pi",
+				RuntimeModel:   "extgw-magpie/claude-sonnet-4-6",
+				InputTokens:    100_000,
+				OutputTokens:   10_000,
+				CloudTokens:    110_000,
+				RunCount:       1,
+				SucceededCount: 1,
+			},
+		},
+	})
+
+	if summary.Kpi.LocalTokens != 120_000 || summary.Kpi.CloudTokens != 110_000 {
+		t.Fatalf("expected extgw-magpie/omlx local=120000 and extgw-magpie/claude cloud=110000, got %+v", summary.Kpi)
+	}
+	var foundOmlx, foundClaude bool
+	for _, m := range summary.ByModel {
+		switch m.Model {
+		case "extgw-magpie/omlx/qwen3-32b":
+			foundOmlx = true
+			if !m.IsLocal || m.EstimatedCloudCostUsd != 0 {
+				t.Fatalf("extgw-magpie/omlx must be local with $0 cloud cost, got %+v", m)
+			}
+		case "extgw-magpie/claude-sonnet-4-6":
+			foundClaude = true
+			if m.IsLocal || m.EstimatedCloudCostUsd <= 0 {
+				t.Fatalf("extgw-magpie/claude-sonnet-4-6 must stay cloud with positive cost, got %+v", m)
+			}
+		}
+	}
+	if !foundOmlx || !foundClaude {
+		t.Fatalf("expected both omlx and claude models in ByModel, got %+v", summary.ByModel)
+	}
+	want120Key := day120Ago.Format("2006-01-02")
+	for _, cell := range *summary.ActivityHeatmap {
+		if cell.Date == want120Key {
+			if cell.Tokens != 60_000 || cell.EstimatedCostUsd != 0 {
+				t.Fatalf("120d-ago extgw-magpie/ollama cell must have $0 cloud cost, got %+v", cell)
+			}
+		}
+	}
+}
+
 func int64Ptr(v int64) *int64 { return &v }

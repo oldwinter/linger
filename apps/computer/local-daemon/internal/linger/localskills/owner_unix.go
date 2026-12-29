@@ -28,6 +28,9 @@ func assertSafeStat(info fs.FileInfo, currentUID int) error {
 	if currentUID >= 0 && int(stat.Uid) != currentUID {
 		return &catalogError{Code: "LOCAL_SKILL_OWNER_UNSAFE", Message: "Local Skill is not owned by the current user"}
 	}
+	if info.Mode().IsRegular() && stat.Nlink != 1 {
+		return &catalogError{Code: "LOCAL_SKILL_PERMISSIONS_UNSAFE", Message: "Local Skill ownership or permissions are unsafe"}
+	}
 	if !privatefs.IsPrivateWriteMode(info.Mode(), stat.Uid, stat.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup) {
 		return &catalogError{Code: "LOCAL_SKILL_PERMISSIONS_UNSAFE", Message: "Local Skill is writable by another user"}
 	}
@@ -76,7 +79,7 @@ func (d *skillDir) readDirBounded(maxEntries int) ([]os.DirEntry, error) {
 }
 
 func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, fs.FileInfo, error) {
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) {
 		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	rawConn, err := d.file.SyscallConn()
@@ -134,13 +137,13 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 	return file, info, nil
 }
 
-func (d *skillDir) hasRegularFile(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
-		return false
+func (d *skillDir) statChild(name string) (unix.Stat_t, bool) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) {
+		return unix.Stat_t{}, false
 	}
 	rawConn, err := d.file.SyscallConn()
 	if err != nil {
-		return false
+		return unix.Stat_t{}, false
 	}
 	var (
 		stat    unix.Stat_t
@@ -154,9 +157,19 @@ func (d *skillDir) hasRegularFile(name string) bool {
 			}
 		}
 	}); controlErr != nil || statErr != nil {
-		return false
+		return unix.Stat_t{}, false
 	}
-	return (stat.Mode & unix.S_IFMT) == unix.S_IFREG
+	return stat, true
+}
+
+func (d *skillDir) hasRegularFile(name string) bool {
+	stat, ok := d.statChild(name)
+	return ok && (stat.Mode&unix.S_IFMT) == unix.S_IFREG
+}
+
+func (d *skillDir) hasLinkEntry(name string) bool {
+	stat, ok := d.statChild(name)
+	return ok && (stat.Mode&unix.S_IFMT) == unix.S_IFLNK
 }
 
 func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {

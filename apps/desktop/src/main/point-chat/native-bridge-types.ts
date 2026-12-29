@@ -682,6 +682,7 @@ export function createWiredPointNativeBridge(
   const axBridge = createNativeAxBridge({
     platform,
     helperBinaryPath,
+    ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}),
     ...(bridgeLog ? { log: bridgeLog } : {}),
     ...(options.dipToPhysicalPoint
       ? { dipToPhysicalPoint: options.dipToPhysicalPoint }

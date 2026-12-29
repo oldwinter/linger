@@ -94,6 +94,8 @@ interface ApprovalWords {
 type Actions = ComponentProps<typeof DecisionActions>;
 
 export function ApprovalFooter({
+  approveDisabled = false,
+  approveDisabledReason,
   decision,
   words,
   reasonMode = "optional",
@@ -101,6 +103,8 @@ export function ApprovalFooter({
   approvalScope,
   children,
 }: {
+  approveDisabled?: boolean;
+  approveDisabledReason?: string;
   decision:
     | ReturnType<typeof useCardDecision>
     | {
@@ -123,6 +127,8 @@ export function ApprovalFooter({
     return (
       <>
         <DecisionActions
+          approveDisabled={approveDisabled}
+          approveDisabledReason={approveDisabledReason}
           reasonMode={reasonMode}
           remember={remember}
           approveLabel={t(words.approve)}

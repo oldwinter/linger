@@ -200,6 +200,7 @@
         '<rect x="5" y="5" width="14" height="14" rx="1.5"/>';
 
       const render = (state) => {
+        if (state.locale) renderStaticMessages(state.locale);
         const body = document.body;
         body.dataset.platform = state.platform;
         body.classList.toggle("blurred", !state.focused);

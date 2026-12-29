@@ -16,4 +16,5 @@ export const phonesCompanionUxMessages = defineMessages("phonesCompanionUx", {
   qrUnavailableTitle: "QR code unavailable",
   qrUnavailableHint:
     "This pairing link is too long to display as a QR code. Copy the pairing link below and open it in LingerX on your phone.",
+  unknownPlatform: "Unknown platform",
 });

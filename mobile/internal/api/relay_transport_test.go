@@ -4441,3 +4441,112 @@ func TestR21TryLANUpgradeFencedReturnsNilWhenRestoringCommittedLANAndSwitchOnNew
 		})
 	}
 }
+
+func TestClientOnRelayWelcomeSeqRejectsSupersededWelcomeFromNestedTryLANUpgrade(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	oldKey := makeKey(10)
+	newKey := makeKey(20)
+	oldPin := relaytransport.ComputeSPKIPin([]byte("api-nested-old-pin"))
+	newPin := relaytransport.ComputeSPKIPin([]byte("api-nested-new-pin"))
+	targetRelay := "wss://pinned-api.example.com"
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	relaySrv := startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+		return relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_old",
+			VPN:     []string{"ws://10.66.0.1:48220"},
+			Relays: []relaytransport.RelayEndpoint{
+				{ID: "r_old", URL: targetRelay, SPKIPins: []string{oldPin}, StaticPublicKey: oldKey},
+			},
+		}
+	}, okHandler)
+	defer relaySrv.Close()
+	relayWS := "ws" + relaySrv.URL[len("http"):]
+
+	lanSrv := startInlineNoiseServerWithWelcome(t, hostKey, func() relaytransport.WelcomePayload {
+		return relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_new",
+			VPN:     []string{"ws://10.66.0.2:48220"},
+			Relays: []relaytransport.RelayEndpoint{
+				{ID: "r_new", URL: targetRelay + ":443", SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+			},
+		}
+	}, okHandler)
+	defer lanSrv.Close()
+	lanWS := "ws" + lanSrv.URL[len("http"):]
+
+	var (
+		mu       sync.Mutex
+		seenKeys []string
+		upgraded atomic.Bool
+		client   *Client
+	)
+
+	client, err = NewClient(ClientConfig{
+		Mode:            AuthModeRelay,
+		RelayURL:        relayWS,
+		RelayURLs:       []string{relayWS},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteAuto,
+		OnRouteChanged: func(via, _ string) {
+			if via == relaytransport.RouteRelay && upgraded.CompareAndSwap(false, true) {
+				client.RelayTransport().UpdateEndpoints([]string{lanWS}, nil, nil)
+				ok, _, upErr := client.TryLANUpgrade(context.Background())
+				if upErr != nil || !ok {
+					t.Errorf("nested client.TryLANUpgrade failed: ok=%v err=%v", ok, upErr)
+				}
+			}
+		},
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, seq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+			if seq == 0 {
+				t.Errorf("expected non-zero installSeq in OnRelayWelcomeSeq")
+			}
+			mu.Lock()
+			seenKeys = append(seenKeys, sec.StaticPublicKeys[targetRelay])
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.RelayTransport().EnsureConnected(context.Background()); err != nil {
+		t.Fatalf("EnsureConnected: %v", err)
+	}
+
+	mu.Lock()
+	gotKeys := append([]string(nil), seenKeys...)
+	mu.Unlock()
+	if len(gotKeys) != 1 || gotKeys[0] != newKey {
+		t.Fatalf("OnRelayWelcomeSeq delivered keys %v, want single [%s]", gotKeys, newKey)
+	}
+	if got := client.RelayTransport().StaticPublicKeyFor(targetRelay); got != newKey {
+		t.Fatalf("live StaticPublicKeyFor = %q, want %q", got, newKey)
+	}
+	gotVPN := client.VPNEndpoints()
+	if len(gotVPN) != 1 || gotVPN[0] != "ws://10.66.0.2:48220" {
+		t.Fatalf("client.VPNEndpoints() = %v, want [ws://10.66.0.2:48220]", gotVPN)
+	}
+}

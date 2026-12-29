@@ -378,6 +378,51 @@ describe("Room shell Account menu", () => {
       expect(router.state.location.pathname).toBe("/t/tenant-northstar/studio");
       fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
       await waitFor(() => expect(router.state.location.hash).toBe(""));
+      await act(async () => {
+        await router.navigate(
+          "/t/tenant-northstar/studio#tower?actor=b&room=rb",
+        );
+      });
+      expect(router.state.location.hash).toBe("#tower?actor=b&room=rb");
+      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+      expect(router.state.location.pathname).toBe("/t/tenant-northstar/studio");
+
+      // P3-R6-01: Preserve location.search (?filter=today) across all 4 Studio Ctrl/Cmd+Shift+O toggles.
+      await act(async () => {
+        await router.navigate("/t/tenant-northstar/studio?filter=today#tower");
+      });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+      expect(router.state.location.search).toBe("?filter=today");
+
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
+      await waitFor(() => expect(router.state.location.hash).toBe("#tower"));
+      expect(router.state.location.search).toBe("?filter=today");
+
+      await act(async () => {
+        await router.navigate(
+          "/t/tenant-northstar/studio?filter=today#tower?actor=b&room=rb",
+        );
+      });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+      expect(router.state.location.search).toBe("?filter=today");
+
+      await act(async () => {
+        await router.navigate("/t/tenant-northstar/studio?filter=today#canvas");
+      });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
+      await waitFor(() => expect(router.state.location.hash).toBe("#tower"));
+      expect(router.state.location.search).toBe("?filter=today");
     } finally {
       layer.remove();
       localStorage.removeItem(modeStorageKey);

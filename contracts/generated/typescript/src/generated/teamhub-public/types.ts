@@ -2089,6 +2089,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        pluginId: components["parameters"]["PluginId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Configure allowlisted environment keys or enabled state for a locally trusted ACP 1.0 plugin on an owned Local Computer. */
+    post: operations["configureLocalComputerPlugin"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source/models": {
     parameters: {
       query?: never;
@@ -14316,7 +14337,8 @@ export interface components {
       | "cursor"
       | "opencode"
       | "hermes"
-      | "dsh";
+      | "dsh"
+      | "acp";
     /** @description Agents run on one of the Sponsor's Local Computers. Placement requires computer_id, runtime_type, and workspace_grant_id; TeamHub validates that invariant before persistence. */
     AgentRuntimePlacement: {
       /** @enum {string} */
@@ -14711,20 +14733,8 @@ export interface components {
        */
       runtime_temperature?: number | null;
     };
-    /**
-     * @description External messaging channel bridged to this Room.
-     * @enum {string}
-     */
-    RoomChannel:
-      | "imessage"
-      | "wechat"
-      | "telegram"
-      | "discord"
-      | "feishu"
-      | "slack"
-      | "dingtalk"
-      | "matrix"
-      | "mattermost";
+    /** @description External messaging channel bridged to this Room. */
+    RoomChannel: string;
     /**
      * @description Personal Room participation; leaving preserves membership and its role.
      * @enum {string}
@@ -15882,6 +15892,129 @@ export interface components {
       available_commands?: components["schemas"]["RuntimeCommand"][];
       health?: components["schemas"]["LocalRuntimeHealth"];
     };
+    /** @description Stable identifier of a curated or locally registered plugin. */
+    PluginId: string;
+    /**
+     * @description Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
+     * @enum {string}
+     */
+    PluginSource: "builtin" | "local";
+    /**
+     * @description A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+     * @enum {string}
+     */
+    LocalPluginStatus:
+      | "disabled"
+      | "discovered"
+      | "not_installed"
+      | "authentication_required"
+      | "ready"
+      | "incompatible"
+      | "error"
+      | "unknown";
+    /** @description One allowlisted business environment variable declared by a trusted local local plugin. */
+    PluginEnvKeySpec: {
+      key: string;
+      label: string;
+      secret: boolean;
+      required?: boolean;
+      placeholder?: string;
+    };
+    /**
+     * @description Product capability aspect provided by a local plugin bundle.
+     * @enum {string}
+     */
+    PluginCapability: "runtime" | "connector" | "skill" | "channel";
+    /** @description Metadata of one Agent Skill bundled inside a local plugin. */
+    PluginSkill: {
+      name: string;
+      description: string;
+      has_scripts?: boolean;
+    };
+    /**
+     * @description Transport used by a plugin MCP connector.
+     * @enum {string}
+     */
+    PluginConnectorTransport: "stdio" | "http";
+    /** @description Redacted status and discovered tool count for one plugin MCP connector. */
+    PluginConnector: {
+      id: components["schemas"]["PluginId"];
+      name: string;
+      description?: string;
+      transport: components["schemas"]["PluginConnectorTransport"];
+      status: components["schemas"]["LocalPluginStatus"];
+      /**
+       * @description Owner-only browser authorization state for stdio or remote HTTP MCP.
+       * @enum {string}
+       */
+      authorization?:
+        | "required"
+        | "expired"
+        | "partial"
+        | "unverified"
+        | "ready";
+      /**
+       * @description Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+       * @enum {string}
+       */
+      authorization_attempt?: "pending" | "failed";
+      /** @description A local OAuth grant can be forgotten even when the server cannot be reached. */
+      has_saved_grant?: boolean;
+      tool_count: number;
+      message?: string;
+    };
+    /** @enum {string} */
+    LocalPluginDiagnosticErrorCode:
+      | "RUNTIME_NOT_INSTALLED"
+      | "RUNTIME_AUTHENTICATION_REQUIRED"
+      | "RUNTIME_INCOMPATIBLE"
+      | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "PLUGIN_CREDENTIALS_LOCKED"
+      | "PLUGIN_PACKAGE_UNVERIFIED";
+    /** @description Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included. */
+    LocalComputerPlugin: {
+      id: components["schemas"]["PluginId"];
+      name: string;
+      description?: string;
+      source: components["schemas"]["PluginSource"];
+      enabled: boolean;
+      installed: boolean;
+      status: components["schemas"]["LocalPluginStatus"];
+      version?: string;
+      fingerprint?: string;
+      plugin_version?: string;
+      icon_svg?: string;
+      uninstalled?: boolean;
+      allow_unverified?: boolean;
+      install_hint?: string;
+      /** @description Exact HTTPS origins declared for the plugin's CLI sign-in links. */
+      authorization_origins?: string[];
+      /** @description Optional public HTTPS page for subscribing to or managing a runtime plan. */
+      subscription_url?: string;
+      docs_url?: string;
+      allowed_env: components["schemas"]["PluginEnvKeySpec"][];
+      configured_env_keys: string[];
+      models: components["schemas"]["AgentModel"][];
+      channels?: {
+        id: components["schemas"]["PluginId"];
+        name: string;
+        /** @enum {string} */
+        status?:
+          | "pairable"
+          | "disabled"
+          | "blocked"
+          | "authentication_required"
+          | "not_installed"
+          | "error";
+        capabilities?: ("text" | "typing" | "image" | "file")[];
+        max_text_chars?: number;
+      }[];
+      capabilities?: components["schemas"]["PluginCapability"][];
+      skills?: components["schemas"]["PluginSkill"][];
+      connectors?: components["schemas"]["PluginConnector"][];
+      error_code?: components["schemas"]["LocalPluginDiagnosticErrorCode"];
+      message?: string;
+    };
     LocalComputerWorkspaceGrant: {
       grant_id: components["schemas"]["Id"];
       label: string;
@@ -15909,6 +16042,10 @@ export interface components {
       active_operations: number;
       /** @description Runtimes and models as the Computer last reported them, kept while it is offline so an Agent can be placed there. */
       runtimes: components["schemas"]["LocalComputerRuntime"][];
+      /** @description Redacted Computer plugin inventory. An empty list means no plugins are installed. Omitted until the Computer reports its inventory. */
+      local_plugins?: components["schemas"]["LocalComputerPlugin"][];
+      /** @description Whether the owner enabled execution of unverified community local plugins on this Computer. */
+      allow_unverified_plugins?: boolean;
       workspace_grants: components["schemas"]["LocalComputerWorkspaceGrant"][];
     };
     LocalComputerPage: {
@@ -18141,25 +18278,6 @@ export interface components {
       accounts: components["schemas"]["AntigravityNativeAccount"][];
     };
     /**
-     * @description Active model source mode on a Local Computer.
-     * @enum {string}
-     */
-    ModelSourceMode: "local" | "subscription" | "byok";
-    /**
-     * @description Agent runtime harness driving turns on the Computer.
-     * @enum {string}
-     */
-    ModelSourceRuntime:
-      | "claude"
-      | "codex"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh";
-    /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
      * @enum {string}
      */
@@ -18179,8 +18297,35 @@ export interface components {
       context_window?: number;
       key_saved: boolean;
     };
+    /** @description Redacted saved connection, present only on Computers supporting self-hosted discovery. */
+    SelfHostedStatus: {
+      active: boolean;
+      kit: boolean;
+      audio: boolean;
+      endpoint: components["schemas"]["ByokSummary"];
+    };
+    /**
+     * @description Active model source mode on a Local Computer.
+     * @enum {string}
+     */
+    ModelSourceMode: "local" | "subscription" | "byok";
+    /**
+     * @description Agent runtime harness driving turns on the Computer.
+     * @enum {string}
+     */
+    ModelSourceRuntime:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes"
+      | "dsh";
     /** @description Active model source and redacted BYOK metadata on one Local Computer. */
     ModelSourceStatus: {
+      self_hosted?: components["schemas"]["SelfHostedStatus"];
       mode: components["schemas"]["ModelSourceMode"];
       runtime: components["schemas"]["ModelSourceRuntime"];
       /** @description After a switch, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default. */
@@ -18297,6 +18442,12 @@ export interface components {
       /** @description Optional explicit target model ID for subscription mode; omitted uses the Runtime's default model. */
       model?: string;
       reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
+      /** @description Explicit self-hosted endpoint. Local requires Kit, byok requires a standard endpoint. */
+      self_hosted?: components["schemas"]["ByokInput"];
+      /** @description Remove the saved connection without reassigning Agents. Send alone with mode byok. */
+      forget_self_hosted?: boolean;
+      /** @description Explicitly grant the selected Kit access to speech and synthesis requests. */
+      kit_audio?: boolean;
       local_model_id?: components["schemas"]["LocalModelId"];
       byok?: components["schemas"]["ByokInput"];
       agent_scope?: components["schemas"]["ModelSourceAgentScope"];
@@ -18306,8 +18457,57 @@ export interface components {
       /** @description Backward-compatible alias for on_busy=terminate; true ends running work on targeted Agents. */
       force_terminate?: boolean;
     };
+    /** @description Owner data-only configuration update for a locally trusted local plugin. Never carries executable commands, arguments, or archive payloads; secret values are persisted only on the target Computer in a private 0600 file. */
+    PluginConfigureRequest: {
+      fingerprint?: string;
+      /** @description Forget the local OAuth grant for one HTTP connector, with the reviewed fingerprint and no other change. */
+      disconnect_connector?: components["schemas"]["PluginId"];
+      /** @description Start browser authorization for this enabled connector, with the reviewed fingerprint and no other change. */
+      authorize_connector?: components["schemas"]["PluginId"];
+      enabled?: boolean;
+      allow_unverified?: boolean;
+      uninstall?: boolean;
+      env?: {
+        [key: string]: string;
+      };
+      clear_env_keys?: string[];
+    };
+    /** @description Updated local plugin state on one Local Computer after an owner configuration request. */
+    PluginConfigureView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      allow_unverified?: boolean;
+      plugin: components["schemas"]["LocalComputerPlugin"];
+    };
+    /**
+     * @description error.code of a refused local plugin configuration request (403, 404, 409, 502, 503, 504); 400 and 401 use the common codes.
+     * @enum {string}
+     */
+    PluginErrorCode:
+      | "LOCAL_COMPUTER_OFFLINE"
+      | "LOCAL_PLUGIN_FORBIDDEN"
+      | "LOCAL_PLUGIN_UNAVAILABLE"
+      | "LOCAL_PLUGIN_NOT_FOUND"
+      | "LOCAL_PLUGIN_INVALID_CONFIG"
+      | "LOCAL_PLUGIN_AUTH_FAILED"
+      | "LOCAL_PLUGIN_PROBE_FAILED"
+      | "LOCAL_PLUGIN_SERVICE_UNAVAILABLE"
+      | "LOCAL_PLUGIN_UNCONFIRMED";
+    /** @description The common error body with error.code narrowed to PluginErrorCode. */
+    PluginError: {
+      code: components["schemas"]["PluginErrorCode"];
+      message: string;
+      request_id: string;
+      details?: components["schemas"]["ErrorDetail"][];
+    };
+    PluginErrorResponse: {
+      error: components["schemas"]["PluginError"];
+    };
     /** @description A BYOK endpoint address and key, enough to list its models at base_url + path + /models with protocol's key header. The API key is never persisted in TeamHub or Agent Service. */
     ByokEndpointInput: {
+      /** @description Discover a self-hosted endpoint from this Computer without saving it. */
+      self_hosted?: boolean;
       base_url: string;
       path: components["schemas"]["ByokUrlPath"];
       endpoint: components["schemas"]["ByokUrlPath"];
@@ -18327,6 +18527,7 @@ export interface components {
     ByokModelState: "loaded" | "not_loaded";
     /** @description A model a BYOK endpoint lists, enriched with native local backend metadata when available. */
     ByokModel: {
+      concurrency?: number;
       id: string;
       /** @description The endpoint's display name, when it differs from id. */
       name?: string;
@@ -18350,6 +18551,8 @@ export interface components {
     };
     /** @description The models a BYOK endpoint lists, sorted by id. */
     ByokModelList: {
+      kit?: boolean;
+      audio?: boolean;
       /** @description The address that listed them. */
       url: string;
       detected_backend?: components["schemas"]["ByokDetectedBackend"];
@@ -21487,6 +21690,53 @@ export interface components {
       failure_code?: string;
       created_at: components["schemas"]["Timestamp"];
     };
+    TenantUsageHeatmapDay: {
+      /** @description UTC calendar day in YYYY-MM-DD format. */
+      date: string;
+      /** Format: int64 */
+      tokens: number;
+      /** Format: int64 */
+      runs: number;
+      /** Format: double */
+      estimated_cost_usd: number;
+      /**
+       * Format: int32
+       * @description Relative daily activity intensity bucket from 0 (none) to 4 (highest).
+       */
+      level: number;
+    };
+    TenantUsageTokenComposition: {
+      /**
+       * Format: int64
+       * @description Uncached prompt input tokens in the selected period.
+       */
+      input_tokens: number;
+      /**
+       * Format: int64
+       * @description Completion output tokens in the selected period.
+       */
+      output_tokens: number;
+      /**
+       * Format: int64
+       * @description Thinking and reasoning tokens in the selected period.
+       */
+      reasoning_tokens: number;
+      /**
+       * Format: int64
+       * @description Prompt tokens served from provider or local prefix cache.
+       */
+      cache_read_tokens: number;
+      /**
+       * Format: int64
+       * @description Prompt tokens written to create or refresh prompt cache entries.
+       */
+      cache_write_tokens: number;
+      /**
+       * Format: double
+       * @description Estimated USD saved by prompt cache reads versus uncached input pricing for catalog-matched cloud models; null when pricing is unavailable.
+       */
+      cache_savings_usd?: number | null;
+    };
     TenantUsageSummary: {
       tenant_id: components["schemas"]["Id"];
       range: components["schemas"]["TenantUsageSummaryRange"];
@@ -21497,6 +21747,9 @@ export interface components {
       by_model: components["schemas"]["TenantUsageModelBreakdown"][];
       by_failure_code: components["schemas"]["TenantUsageFailureCodeCount"][];
       recent_runs?: components["schemas"]["TenantUsageRecentRun"][];
+      /** @description Bounded 53-week (371-day) daily activity heatmap across UTC days, oldest to newest. */
+      activity_heatmap?: components["schemas"]["TenantUsageHeatmapDay"][];
+      token_composition?: components["schemas"]["TenantUsageTokenComposition"];
       /** @description Version tag of the reference cloud pricing catalog used for cost and savings estimates. */
       pricing_catalog_version?: string;
     };
@@ -21793,6 +22046,23 @@ export interface components {
       instruction_tier: components["schemas"]["RoomContextInstructionTier"];
       is_local: boolean;
       estimated_context_breakdown?: components["schemas"]["RoomContextEstimatedBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire. Omitted for local models, unknown providers, or when cached prompt tokens are zero.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /**
+       * Format: int64
+       * @description Cached prompt token count currently covered by the warm prompt cache.
+       */
+      prompt_cache_tokens?: number;
+      /**
+       * Format: int32
+       * @description Prompt cache TTL window in seconds (for example 300 for 5m or 3600 for 1h).
+       */
+      prompt_cache_ttl_seconds?: number;
       updated_at?: components["schemas"]["Timestamp"];
     };
     RoomContextTelemetryList: {
@@ -23048,6 +23318,17 @@ export interface components {
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /** Format: int64 */
+      prompt_cache_tokens?: number;
+      /** Format: int32 */
+      prompt_cache_ttl_seconds?: number;
     };
     AgentRuntimePersistedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]
@@ -32341,19 +32622,20 @@ export interface components {
       /** @description Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access. */
       token?: string;
     };
-    /**
-     * @description Network IM channel provider identifier.
-     * @enum {string}
-     */
-    IMChannelProvider:
-      | "wechat"
-      | "telegram"
-      | "discord"
-      | "feishu"
-      | "slack"
-      | "dingtalk"
-      | "matrix"
-      | "mattermost";
+    IMChannelPlugin: {
+      id: string;
+      name: string;
+      icon_svg?: string;
+      /**
+       * @description Optional instructions for the pairing dialog before the first view. The active view determines which controls are shown.
+       * @enum {string}
+       */
+      pairing_hint?: "scan";
+      capabilities: ("text" | "typing" | "image" | "file")[];
+      max_text_chars: number;
+    };
+    /** @description Network IM channel provider identifier. */
+    IMChannelProvider: string;
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}
@@ -32367,6 +32649,8 @@ export interface components {
       | "disconnected"
       | "error";
     IMChannelBinding: {
+      computer_id?: string;
+      fingerprint?: string;
       id: components["schemas"]["Id"];
       provider: components["schemas"]["IMChannelProvider"];
       /**
@@ -32394,6 +32678,7 @@ export interface components {
     IMChannelListResponse: {
       /** @description True when secret storage and Node Services channel supervision are available. */
       available: boolean;
+      plugins?: components["schemas"]["IMChannelPlugin"][];
       supported_providers: components["schemas"]["IMChannelProvider"][];
       bindings: components["schemas"]["IMChannelBinding"][];
     };
@@ -32437,6 +32722,9 @@ export interface components {
      * @enum {string}
      */
     IMChannelPairingStatus:
+      | "waiting"
+      | "waiting_action"
+      | "waiting_browser"
       | "waiting_scan"
       | "scanned"
       | "need_verify_code"
@@ -32444,10 +32732,36 @@ export interface components {
       | "confirmed"
       | "expired"
       | "failed";
+    IMChannelPairingComponent: {
+      /** @enum {string} */
+      type: "qr" | "link" | "notice" | "input" | "confirm" | "select";
+      value?: string;
+      label?: string;
+      translations?: {
+        [key: string]: string;
+      };
+      /** @enum {string} */
+      tone?: "error" | "info";
+      secret?: boolean;
+      options?: {
+        value: string;
+        label: string;
+        translations?: {
+          [key: string]: string;
+        };
+      }[];
+    };
+    IMChannelAuthChallenge: {
+      /** @enum {string} */
+      type: "qr" | "url" | "code" | "view";
+      value?: string;
+      components?: components["schemas"]["IMChannelPairingComponent"][];
+    };
     IMChannelPairingSession: {
       pairing_id: string;
       provider: components["schemas"]["IMChannelProvider"];
       status: components["schemas"]["IMChannelPairingStatus"];
+      challenge?: components["schemas"]["IMChannelAuthChallenge"];
       qr_code_url?: string;
       error_code?: string;
       binding?: components["schemas"]["IMChannelBinding"];
@@ -33644,6 +33958,15 @@ export interface components {
         "application/json": components["schemas"]["ModelSourceErrorResponse"];
       };
     };
+    /** @description The Computer or TeamHub refused the local plugin configuration request; error.code is one of PluginErrorCode. */
+    PluginRefused: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["PluginErrorResponse"];
+      };
+    };
     /** @description The Computer or TeamHub could not serve system telemetry; error.code is one of SystemTelemetryErrorCode. */
     SystemTelemetryRefused: {
       headers: {
@@ -33741,6 +34064,7 @@ export interface components {
     Limit: number;
     /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
     IdempotencyKey: components["schemas"]["IdempotencyKey"];
+    PluginId: components["schemas"]["PluginId"];
     /** @description Return only Room Events whose room_seq is strictly greater than this value. */
     AfterRoomSeq: number;
   };
@@ -37510,6 +37834,42 @@ export interface operations {
       502: components["responses"]["ModelSourceRefused"];
       503: components["responses"]["ModelSourceRefused"];
       504: components["responses"]["ModelSourceRefused"];
+    };
+  };
+  configureLocalComputerPlugin: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        pluginId: components["parameters"]["PluginId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PluginConfigureRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local plugin configuration and probed catalog view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PluginConfigureView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["PluginRefused"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["PluginRefused"];
+      502: components["responses"]["PluginRefused"];
+      503: components["responses"]["PluginRefused"];
+      504: components["responses"]["PluginRefused"];
     };
   };
   listLocalComputerByokModels: {
@@ -56174,7 +56534,10 @@ export interface operations {
   };
   startIMChannelPairing: {
     parameters: {
-      query?: never;
+      query?: {
+        computer_id?: string;
+        fingerprint?: string;
+      };
       header?: never;
       path: {
         provider: components["schemas"]["IMChannelProvider"];

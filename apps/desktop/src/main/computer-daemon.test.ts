@@ -2124,7 +2124,7 @@ describe("ComputerDaemonModule system proxy", () => {
   it("does not bypass PAC on errors or cache a failed lookup", async () => {
     const resolve = vi
       .fn<(url: string) => Promise<string>>()
-      .mockResolvedValueOnce("DIRECT")
+      .mockResolvedValueOnce("PROXY 127.0.0.1:7890")
       .mockRejectedValueOnce(new Error("no session"))
       .mockImplementationOnce(() => new Promise(() => {}))
       .mockResolvedValueOnce("UNKNOWN proxy.invalid:1234")
