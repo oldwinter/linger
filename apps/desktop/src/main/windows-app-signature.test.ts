@@ -361,6 +361,204 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
     ).rejects.toThrow(/missing or invalid/i);
   });
 
+  it("requires non-empty normalized Issuer on every Valid host and target signature and enforces issuer parity unconditionally", async () => {
+    const f = createStagedWindowsApp();
+    const validPub: WindowsAuthenticodeDetails = {
+      status: "Valid",
+      subject: "CN=LingerX Publisher, O=LingerX, C=US",
+      issuer: "CN=DigiCert Trusted G4 Code Signing CA, O=DigiCert, C=US",
+      thumbprint: "1111AAAA",
+    };
+    const validPubWithWhitespace: WindowsAuthenticodeDetails = {
+      status: "Valid",
+      subject: "  CN=LingerX Publisher, O=LingerX, C=US  ",
+      issuer: "  CN=DigiCert Trusted G4 Code Signing CA, O=DigiCert, C=US  ",
+      thumbprint: " 1111aaaa ",
+    };
+    const mismatchedIssuerSameThumbprint: WindowsAuthenticodeDetails = {
+      ...validPub,
+      issuer: "CN=Rogue Self-Signed CA, O=Attacker, C=US",
+    };
+    const notSigned: WindowsAuthenticodeDetails = {
+      status: "NotSigned",
+      subject: undefined,
+      issuer: undefined,
+      thumbprint: undefined,
+    };
+
+    const blankIssuerVariants: readonly {
+      readonly label: string;
+      readonly details: WindowsAuthenticodeDetails;
+    }[] = [
+      {
+        label: "omitted issuer",
+        details: {
+          status: "Valid",
+          subject: validPub.subject,
+          thumbprint: validPub.thumbprint,
+        },
+      },
+      {
+        label: "empty issuer",
+        details: {
+          status: "Valid",
+          subject: validPub.subject,
+          issuer: "",
+          thumbprint: validPub.thumbprint,
+        },
+      },
+      {
+        label: "whitespace issuer",
+        details: {
+          status: "Valid",
+          subject: validPub.subject,
+          issuer: "   \t  ",
+          thumbprint: validPub.thumbprint,
+        },
+      },
+    ];
+
+    for (const variant of blankIssuerVariants) {
+      // 1. Valid host with missing/empty Issuer + Valid target with populated Issuer
+      //    (same Subject + Thumbprint) -> REJECTED fail-closed (both archive dir and setup exe).
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.stagedDir,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: variant.details,
+            [f.stagedExe]: validPub,
+            [f.stagedHelper]: validPub,
+          }),
+        ),
+        `host ${variant.label} archive`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.setupExe,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: variant.details,
+            [f.setupExe]: validPub,
+          }),
+        ),
+        `host ${variant.label} setup`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+
+      // 2. Valid host with populated Issuer + Valid target with missing/empty Issuer
+      //    (same Subject + Thumbprint) -> REJECTED fail-closed (both archive dir and setup exe).
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.stagedDir,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: validPub,
+            [f.stagedExe]: variant.details,
+            [f.stagedHelper]: validPub,
+          }),
+        ),
+        `target ${variant.label} archive`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.setupExe,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: validPub,
+            [f.setupExe]: variant.details,
+          }),
+        ),
+        `target ${variant.label} setup`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+
+      // 3. Both Valid with missing/empty Issuer -> REJECTED fail-closed.
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.setupExe,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: variant.details,
+            [f.setupExe]: variant.details,
+          }),
+        ),
+        `both ${variant.label}`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+
+      // 4. Valid target with missing/empty Issuer when runningExecutable is omitted or NotSigned -> REJECTED.
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.setupExe,
+          undefined,
+          makeProbe({ [f.setupExe]: variant.details }),
+        ),
+        `omitted host target ${variant.label}`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.setupExe,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: notSigned,
+            [f.setupExe]: variant.details,
+          }),
+          { requireSigned: false },
+        ),
+        `unsigned host valid target ${variant.label}`,
+      ).rejects.toThrow(/missing subject, issuer, or thumbprint/i);
+    }
+
+    // 5. Matching non-empty Subject + Issuer + Thumbprint (including trimmed normalization) -> ACCEPTED.
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: validPubWithWhitespace,
+          [f.stagedHelper]: validPub,
+        }),
+      ),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.setupExe,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPubWithWhitespace,
+          [f.setupExe]: validPub,
+        }),
+      ),
+    ).resolves.toBeUndefined();
+
+    // 6. Mismatched non-empty Issuer (even with identical Subject + Thumbprint) -> REJECTED.
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: mismatchedIssuerSameThumbprint,
+          [f.stagedHelper]: validPub,
+        }),
+      ),
+    ).rejects.toThrow(/signing issuer does not match/i);
+
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.setupExe,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.setupExe]: mismatchedIssuerSameThumbprint,
+        }),
+      ),
+    ).rejects.toThrow(/signing issuer does not match/i);
+  });
+
   it("wires verifyWindowsAppSignature and signedManifest forwarding cleanly in apps/desktop/src/main/index.ts", () => {
     const indexSource = readFileSync(
       path.join(import.meta.dirname, "index.ts"),

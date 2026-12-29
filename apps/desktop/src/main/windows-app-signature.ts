@@ -161,9 +161,37 @@ async function resolveWindowsSignatureTargets(
   );
 }
 
+function normalizeCertificateField(
+  value: string | undefined,
+): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed || undefined;
+}
+
 function normalizeThumbprint(value: string | undefined): string | undefined {
   const trimmed = value?.trim().toUpperCase();
   return trimmed || undefined;
+}
+
+interface VerifiedWindowsSignerIdentity {
+  readonly subject: string;
+  readonly issuer: string;
+  readonly thumbprint: string;
+}
+
+function requireValidSignerIdentity(
+  info: WindowsAuthenticodeDetails,
+  targetDescription: string,
+): VerifiedWindowsSignerIdentity {
+  const subject = normalizeCertificateField(info.subject);
+  const issuer = normalizeCertificateField(info.issuer);
+  const thumbprint = normalizeThumbprint(info.thumbprint);
+  if (!subject || !issuer || !thumbprint) {
+    throw new UpdateVerificationError(
+      `${targetDescription} signature is missing subject, issuer, or thumbprint`,
+    );
+  }
+  return { subject, issuer, thumbprint };
 }
 
 /**
@@ -175,6 +203,9 @@ function normalizeThumbprint(value: string | undefined): string | undefined {
  *   `NotTrusted`, `UnknownError`, `Incompatible`, `NotSupportedFileFormat`,
  *   etc.) ALWAYS fails closed (`UpdateVerificationError`), regardless of
  *   whether `runningExecutable` is signed.
+ * - Every `Valid` host or staged binary signature must carry non-empty
+ *   `Subject`, `Issuer`, and `Thumbprint` metadata; missing or blank fields
+ *   always fail closed.
  * - When `runningExecutable` is Authenticode-signed (`Status === "Valid"`),
  *   every staged binary must also be `Valid` and match `Subject`, `Issuer`,
  *   and `Thumbprint` (or an explicitly allowlisted rotation thumbprint with
@@ -187,7 +218,8 @@ function normalizeThumbprint(value: string | undefined): string | undefined {
  *   `allowedThumbprints` if supplied), emitting a structured warning when
  *   Authenticode parity is deferred solely because the running binary is
  *   unsigned.
- * - When `runningExecutable` is omitted, every staged binary must be `Valid`.
+ * - When `runningExecutable` is omitted, every staged binary must be `Valid`
+ *   with complete certificate metadata.
  */
 export async function verifyWindowsAppBundleSignature(
   stagedTarget: string,
@@ -203,23 +235,16 @@ export async function verifyWindowsAppBundleSignature(
   );
 
   let requireSigned = true;
-  let expectedSubject: string | undefined;
-  let expectedIssuer: string | undefined;
-  let expectedThumbprint: string | undefined;
+  let expectedSigner: VerifiedWindowsSignerIdentity | undefined;
 
   if (runningExecutable !== undefined) {
     const runningInfo = await runProbe(runningExecutable);
     if (runningInfo.status === "Valid") {
-      const runningThumbprint = normalizeThumbprint(runningInfo.thumbprint);
-      if (!runningInfo.subject || !runningThumbprint) {
-        throw new UpdateVerificationError(
-          "Running Windows executable signature is missing subject or thumbprint",
-        );
-      }
+      expectedSigner = requireValidSignerIdentity(
+        runningInfo,
+        "Running Windows executable",
+      );
       requireSigned = true;
-      expectedSubject = runningInfo.subject;
-      expectedIssuer = runningInfo.issuer;
-      expectedThumbprint = runningThumbprint;
     } else if (runningInfo.status === "NotSigned") {
       if (options.requireSigned === true) {
         requireSigned = true;
@@ -254,32 +279,24 @@ export async function verifyWindowsAppBundleSignature(
           `Staged Windows ${target.label} failed Authenticode verification (${stagedInfo.status})`,
         );
       }
-      const stagedThumbprint = normalizeThumbprint(stagedInfo.thumbprint);
-      if (!stagedInfo.subject || !stagedThumbprint) {
-        throw new UpdateVerificationError(
-          `Staged Windows ${target.label} signature is missing subject or thumbprint`,
-        );
-      }
-      if (
-        expectedSubject !== undefined &&
-        stagedInfo.subject !== expectedSubject
-      ) {
-        throw new UpdateVerificationError(
-          `Staged Windows ${target.label} signing subject does not match the running app`,
-        );
-      }
-      if (
-        expectedIssuer !== undefined &&
-        stagedInfo.issuer !== expectedIssuer
-      ) {
-        throw new UpdateVerificationError(
-          `Staged Windows ${target.label} signing issuer does not match the running app`,
-        );
-      }
-      if (expectedThumbprint !== undefined) {
+      const stagedSigner = requireValidSignerIdentity(
+        stagedInfo,
+        `Staged Windows ${target.label}`,
+      );
+      if (expectedSigner !== undefined) {
+        if (stagedSigner.subject !== expectedSigner.subject) {
+          throw new UpdateVerificationError(
+            `Staged Windows ${target.label} signing subject does not match the running app`,
+          );
+        }
+        if (stagedSigner.issuer !== expectedSigner.issuer) {
+          throw new UpdateVerificationError(
+            `Staged Windows ${target.label} signing issuer does not match the running app`,
+          );
+        }
         const thumbprintMatches =
-          stagedThumbprint === expectedThumbprint ||
-          allowedThumbprints.has(stagedThumbprint);
+          stagedSigner.thumbprint === expectedSigner.thumbprint ||
+          allowedThumbprints.has(stagedSigner.thumbprint);
         if (!thumbprintMatches) {
           throw new UpdateVerificationError(
             `Staged Windows ${target.label} signing certificate thumbprint does not match the running app`,
@@ -287,22 +304,20 @@ export async function verifyWindowsAppBundleSignature(
         }
       } else if (
         allowedThumbprints.size > 0 &&
-        !allowedThumbprints.has(stagedThumbprint)
+        !allowedThumbprints.has(stagedSigner.thumbprint)
       ) {
         throw new UpdateVerificationError(
           `Staged Windows ${target.label} signing certificate thumbprint is not allowlisted`,
         );
       }
     } else if (stagedInfo.status === "Valid") {
-      const stagedThumbprint = normalizeThumbprint(stagedInfo.thumbprint);
-      if (!stagedInfo.subject || !stagedThumbprint) {
-        throw new UpdateVerificationError(
-          `Staged Windows ${target.label} signature is missing subject or thumbprint`,
-        );
-      }
+      const stagedSigner = requireValidSignerIdentity(
+        stagedInfo,
+        `Staged Windows ${target.label}`,
+      );
       if (
         allowedThumbprints.size > 0 &&
-        !allowedThumbprints.has(stagedThumbprint)
+        !allowedThumbprints.has(stagedSigner.thumbprint)
       ) {
         throw new UpdateVerificationError(
           `Staged Windows ${target.label} signing certificate thumbprint is not allowlisted`,
