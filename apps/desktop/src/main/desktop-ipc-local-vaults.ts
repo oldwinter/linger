@@ -261,6 +261,8 @@ export function registerLocalVaultsIpcHandlers(
     handleMainFrame,
     rejectForbiddenKeys,
     host.localModelsUx,
+    sendToWindow,
+    getWebContents,
   );
   const disposeModelStorage = registerModelStorageIpcHandlers(
     handleMainFrame,

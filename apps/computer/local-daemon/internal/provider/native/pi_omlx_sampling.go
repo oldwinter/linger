@@ -816,6 +816,7 @@ func sanitizePiRequestOptionsSampling(opts PiRequestOptions) PiRequestOptions {
 func ApplyLocalOMLXRequestOptions(opts PiRequestOptions, model, localEngine, effort string) PiRequestOptions {
 	opts = sanitizePiRequestOptionsSampling(opts)
 	if !IsLocalOMLXModel(model, localEngine) {
+		opts.LoRAAdapter = ""
 		trimmed := strings.TrimSpace(model)
 		if trimmed != "" && !IsExternalGatewayPiModel(trimmed) && IsLocalPiCompactionModel(trimmed) {
 			opts.LocalModel = true
@@ -828,6 +829,13 @@ func ApplyLocalOMLXRequestOptions(opts PiRequestOptions, model, localEngine, eff
 			opts.SamplingDefaults = nil
 		}
 		return opts
+	}
+	if opts.LoRAAdapter != "" {
+		if validLoRA, err := ValidatePiOMLXLoRAAdapter(opts.LoRAAdapter); err == nil {
+			opts.LoRAAdapter = validLoRA
+		} else {
+			opts.LoRAAdapter = ""
+		}
 	}
 
 	opts.LocalModel = true

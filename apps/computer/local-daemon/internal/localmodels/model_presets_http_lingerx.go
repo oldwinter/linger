@@ -42,6 +42,9 @@ type ModelPresetsHTTPOptions struct {
 	// in cross-platform tests for oMLX Wave 2 endpoints.
 	HostPlatform string
 	HostArch     string
+	// ActiveForegroundChatCount optionally reports active foreground chat turns
+	// beyond Library.ActiveInferenceLeaseCount() for OM6 benchmark exclusivity.
+	ActiveForegroundChatCount func() int
 	// OMLXRestartOptions allows tests to inject deterministic drain/stop/start
 	// hooks into immediate-apply and single-model reset flows.
 	OMLXRestartOptions OMLXRestartTuningOptions
@@ -69,6 +72,7 @@ type putModelPresetRequest struct {
 	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
 	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
 	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
+	AdditionalAliases    []string `json:"additional_aliases,omitempty"`
 }
 
 func isLocalModelRowVLM(row *wire.LocalModel) bool {
@@ -107,9 +111,10 @@ func NewModelPresetsHTTPHandler(opts ModelPresetsHTTPOptions) http.Handler {
 		return nil
 	}
 	omlxWave2Handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
-		Library:      opts.Library,
-		HostPlatform: opts.HostPlatform,
-		HostArch:     opts.HostArch,
+		Library:                   opts.Library,
+		HostPlatform:              opts.HostPlatform,
+		HostArch:                  opts.HostArch,
+		ActiveForegroundChatCount: opts.ActiveForegroundChatCount,
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/local-models/omlx/") {
@@ -442,6 +447,9 @@ func mergeEffectivePreset(defaults ModelPreset, override *ModelPreset) ModelPres
 	if override.MoEOffloadEnabled != nil {
 		v := *override.MoEOffloadEnabled
 		eff.MoEOffloadEnabled = &v
+	}
+	if len(override.AdditionalAliases) > 0 {
+		eff.AdditionalAliases = cloneStringSlice(override.AdditionalAliases)
 	}
 	if eff.MaxTokens != nil && *eff.MaxTokens > 0 {
 		var effCtx uint64
@@ -1089,6 +1097,12 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
+	if presence.AdditionalAliases && len(incoming.AdditionalAliases) > 0 {
+		if _, aliasErr := ValidateOMLXAdditionalAliases(incoming.AdditionalAliases, modelID); aliasErr != nil {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_additional_aliases", aliasErr.Error())
+			return
+		}
+	}
 	patchTx, err := store.PatchWithTx(modelID, incoming, presence, caps)
 	if err != nil {
 		switch {
@@ -1098,6 +1112,8 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			writeLocalModelsControlError(w, http.StatusBadRequest, "non_vlm_skip_vision_encoder", err.Error())
 		case errors.Is(err, ErrUnsupportedOMLXPresetField):
 			writeLocalModelsControlError(w, http.StatusBadRequest, "unsupported_preset_field", err.Error())
+		case errors.Is(err, ErrInvalidOMLXAdditionalAliases), errors.Is(err, ErrDuplicateOMLXAlias), errors.Is(err, ErrTooManyOMLXAliases):
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_additional_aliases", err.Error())
 		case errors.Is(err, ErrSpeculativeLoRAConflict):
 			writeLocalModelsControlError(w, http.StatusConflict, "speculative_lora_conflict", err.Error())
 		case errors.Is(err, ErrSpeculativeMoEOffloadConflict):

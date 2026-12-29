@@ -1,0 +1,499 @@
+import http from "node:http";
+
+import type {
+  OmlxAliasModelActionData,
+  OmlxAliasModelActionRequest,
+  OmlxBenchCancelData,
+  OmlxBenchCancelRequest,
+  OmlxBenchEvent,
+  OmlxBenchStartData,
+  OmlxBenchStartRequest,
+  OmlxEmbeddingCapabilitiesData,
+  OmlxEmbeddingCapabilitiesRequest,
+  OmlxUsageData,
+  OmlxUsageRequest,
+  OmlxWave2Result,
+} from "../shared/local-models-ux-api.js";
+import {
+  resolveDaemonControlSocketPathAsync,
+  type DaemonControlRequester,
+} from "./local-vaults.js";
+import {
+  mapOmlxAliasModelActionData,
+  mapOmlxBenchCancelData,
+  mapOmlxBenchEvent,
+  mapOmlxBenchStartData,
+  mapOmlxEmbeddingCapabilitiesData,
+  mapOmlxUsageData,
+} from "./local-models-ux-wave2-pr4-mappers.js";
+
+const BENCH_SSE_MAX_BUFFER_BYTES = 64 * 1024;
+const BENCH_SSE_MAX_EVENTS = 4_096;
+const BENCH_STREAM_TIMEOUT_MS = 310_000;
+
+interface ControlEnvelope<T = unknown> {
+  readonly ok?: boolean;
+  readonly data?: T;
+  readonly error?: {
+    readonly code?: string;
+    readonly message?: string;
+  };
+}
+
+export interface OmlxWave2Pr4BridgeOptions {
+  readonly requestDaemon: DaemonControlRequester;
+  readonly resolveStateDirectory?: () => string;
+  readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * Control-socket bridge for oMLX Wave 2 PR-OM4 (OM6 benchmark SSE + read-only
+ * usage history, OM7 alias load/unload + multimodal embedding capabilities).
+ */
+export class OmlxWave2Pr4Bridge {
+  readonly #requestDaemon: DaemonControlRequester;
+  readonly #resolveStateDirectory?: () => string;
+  readonly #platform: NodeJS.Platform;
+  #benchDeliver?: (event: OmlxBenchEvent) => boolean;
+  readonly #benchListeners = new Set<(event: OmlxBenchEvent) => void>();
+  #activeBenchReq?: http.ClientRequest;
+
+  constructor(options: OmlxWave2Pr4BridgeOptions) {
+    this.#requestDaemon = options.requestDaemon;
+    this.#resolveStateDirectory = options.resolveStateDirectory;
+    this.#platform = options.platform ?? process.platform;
+  }
+
+  setBenchEventDeliverer(
+    deliver: ((event: OmlxBenchEvent) => boolean) | undefined,
+  ): void {
+    this.#benchDeliver = deliver;
+  }
+
+  onOmlxBenchEvent(callback: (event: OmlxBenchEvent) => void): () => void {
+    this.#benchListeners.add(callback);
+    return () => {
+      this.#benchListeners.delete(callback);
+    };
+  }
+
+  #emitBenchEvent(event: OmlxBenchEvent): void {
+    this.#benchDeliver?.(event);
+    for (const listener of this.#benchListeners) {
+      listener(event);
+    }
+  }
+
+  stopBenchStream(): void {
+    if (this.#activeBenchReq) {
+      const req = this.#activeBenchReq;
+      this.#activeBenchReq = undefined;
+      req.destroy();
+    }
+  }
+
+  async #controlCall<T>(
+    method: "GET" | "POST",
+    route: string,
+    payload: unknown,
+    map: (data: Record<string, unknown>) => T,
+    fallbackCode: string,
+    timeoutMs = 15_000,
+  ): Promise<OmlxWave2Result<T>> {
+    try {
+      const res = await this.#requestDaemon(method, route, payload, {
+        timeoutMs,
+      });
+      const env = res.body as ControlEnvelope<Record<string, unknown>> | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok && env.data) {
+        return { ok: true, data: map(env.data) };
+      }
+      return {
+        ok: false,
+        code:
+          typeof env?.error?.code === "string" && env.error.code
+            ? env.error.code
+            : fallbackCode,
+        message:
+          typeof env?.error?.message === "string" && env.error.message
+            ? env.error.message
+            : "Local oMLX control request failed.",
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Local Computer Daemon is unavailable.",
+      };
+    }
+  }
+
+  async startOmlxBench(
+    request: OmlxBenchStartRequest,
+  ): Promise<OmlxWave2Result<OmlxBenchStartData>> {
+    const modelId = request.modelId.trim();
+    const body: Record<string, unknown> = {
+      model_id: modelId,
+      ...(request.promptTokens !== undefined
+        ? { prompt_tokens: Math.trunc(request.promptTokens) }
+        : {}),
+      ...(request.outputTokens !== undefined
+        ? { output_tokens: Math.trunc(request.outputTokens) }
+        : {}),
+      ...(request.runs !== undefined ? { runs: Math.trunc(request.runs) } : {}),
+    };
+
+    if (
+      this.#resolveStateDirectory &&
+      (this.#benchDeliver || this.#benchListeners.size > 0)
+    ) {
+      return this.#streamOmlxBenchSSE(body, modelId);
+    }
+
+    const res = await this.#controlCall<OmlxBenchStartData>(
+      "POST",
+      "/v1/local-models/omlx/bench/start",
+      body,
+      (data) => mapOmlxBenchStartData(data, modelId),
+      "OMLX_BENCH_START_FAILED",
+      BENCH_STREAM_TIMEOUT_MS,
+    );
+    if (res.ok && res.data.events) {
+      for (const ev of res.data.events) {
+        this.#emitBenchEvent(ev);
+      }
+    }
+    return res;
+  }
+
+  async #streamOmlxBenchSSE(
+    body: Record<string, unknown>,
+    modelId: string,
+  ): Promise<OmlxWave2Result<OmlxBenchStartData>> {
+    let socketPath: string;
+    try {
+      socketPath = await resolveDaemonControlSocketPathAsync(
+        this.#resolveStateDirectory!(),
+        this.#platform,
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        code: "DAEMON_UNAVAILABLE",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Local Computer Daemon control socket is unavailable.",
+      };
+    }
+
+    const bodyText = JSON.stringify(body);
+    return await new Promise<OmlxWave2Result<OmlxBenchStartData>>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const events: OmlxBenchEvent[] = [];
+
+      const finish = (result: OmlxWave2Result<OmlxBenchStartData>): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (this.#activeBenchReq === req) {
+          this.#activeBenchReq = undefined;
+        }
+        resolve(result);
+      };
+
+      const req = http.request(
+        {
+          socketPath,
+          path: "/v1/local-models/omlx/bench/start",
+          method: "POST",
+          headers: {
+            Accept: "text/event-stream, application/json",
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(bodyText),
+          },
+        },
+        (res) => {
+          const contentType = String(
+            res.headers["content-type"] ?? "",
+          ).toLowerCase();
+          if (
+            (res.statusCode ?? 500) !== 200 ||
+            !contentType.includes("text/event-stream")
+          ) {
+            const chunks: Buffer[] = [];
+            let total = 0;
+            res.on("data", (chunk: Buffer) => {
+              total += chunk.length;
+              if (total <= 256 * 1024) chunks.push(chunk);
+            });
+            res.on("error", (err) => {
+              finish({
+                ok: false,
+                code: "OMLX_BENCH_START_FAILED",
+                message: err.message || "Benchmark stream failed.",
+              });
+            });
+            res.on("end", () => {
+              const raw = Buffer.concat(chunks).toString("utf8");
+              let env: ControlEnvelope<Record<string, unknown>> | null = null;
+              try {
+                env = JSON.parse(raw) as ControlEnvelope<
+                  Record<string, unknown>
+                >;
+              } catch {
+                // Keep null on malformed non-JSON control socket payload.
+              }
+              if (
+                (res.statusCode ?? 500) >= 200 &&
+                (res.statusCode ?? 500) < 300 &&
+                env?.ok &&
+                env.data
+              ) {
+                finish({
+                  ok: true,
+                  data: mapOmlxBenchStartData(env.data, modelId),
+                });
+                return;
+              }
+              finish({
+                ok: false,
+                code:
+                  typeof env?.error?.code === "string" && env.error.code
+                    ? env.error.code
+                    : "OMLX_BENCH_START_FAILED",
+                message:
+                  typeof env?.error?.message === "string" && env.error.message
+                    ? env.error.message
+                    : "Local oMLX benchmark start failed.",
+              });
+            });
+            return;
+          }
+
+          let buffer = "";
+          let dataLines: string[] = [];
+          res.setEncoding("utf8");
+
+          const flushEvent = (): boolean => {
+            if (dataLines.length === 0) return true;
+            const joined = dataLines.join("\n").trim();
+            dataLines = [];
+            if (!joined || joined === "[DONE]") return true;
+            if (events.length >= BENCH_SSE_MAX_EVENTS) {
+              req.destroy();
+              finish({
+                ok: false,
+                code: "bench_stream_overflow",
+                message: "Benchmark progress stream exceeded event limit.",
+              });
+              return false;
+            }
+            try {
+              const parsed = JSON.parse(joined) as unknown;
+              const mapped = mapOmlxBenchEvent(parsed, modelId);
+              if (mapped) {
+                events.push(mapped);
+                this.#emitBenchEvent(mapped);
+              }
+            } catch {
+              // Ignore malformed intermediate frame.
+            }
+            return true;
+          };
+
+          res.on("data", (chunk: string) => {
+            if (settled) return;
+            buffer += chunk;
+            if (buffer.length > BENCH_SSE_MAX_BUFFER_BYTES) {
+              req.destroy();
+              finish({
+                ok: false,
+                code: "bench_stream_overflow",
+                message: "Benchmark progress event exceeded buffer limit.",
+              });
+              return;
+            }
+            let newlineIdx = buffer.indexOf("\n");
+            while (newlineIdx !== -1) {
+              const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
+              buffer = buffer.slice(newlineIdx + 1);
+              if (line === "") {
+                if (!flushEvent()) return;
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trim());
+              }
+              newlineIdx = buffer.indexOf("\n");
+            }
+          });
+
+          res.on("error", () => {
+            const last = events[events.length - 1];
+            finish({
+              ok: true,
+              data: {
+                supported: true,
+                ...(last?.benchId ? { benchId: last.benchId } : {}),
+                modelId,
+                status: last?.status ?? "cancelled",
+                ...(last?.errorCode ? { errorCode: last.errorCode } : {}),
+                ...(last?.prefillTokS !== undefined
+                  ? { prefillTokS: last.prefillTokS }
+                  : {}),
+                ...(last?.decodeTokS !== undefined
+                  ? { decodeTokS: last.decodeTokS }
+                  : {}),
+                ...(last?.ttftMs !== undefined ? { ttftMs: last.ttftMs } : {}),
+                events,
+              },
+            });
+          });
+
+          res.on("end", () => {
+            if (!flushEvent()) return;
+            const last = events[events.length - 1];
+            finish({
+              ok: true,
+              data: {
+                supported: true,
+                ...(last?.benchId ? { benchId: last.benchId } : {}),
+                modelId,
+                status: last?.status ?? "completed",
+                ...(last?.errorCode ? { errorCode: last.errorCode } : {}),
+                ...(last?.prefillTokS !== undefined
+                  ? { prefillTokS: last.prefillTokS }
+                  : {}),
+                ...(last?.decodeTokS !== undefined
+                  ? { decodeTokS: last.decodeTokS }
+                  : {}),
+                ...(last?.ttftMs !== undefined ? { ttftMs: last.ttftMs } : {}),
+                events,
+                ...(last?.observedAt ? { observedAt: last.observedAt } : {}),
+              },
+            });
+          });
+        },
+      );
+
+      this.#activeBenchReq = req;
+      timer = setTimeout(() => {
+        req.destroy();
+        finish({
+          ok: false,
+          code: "bench_timeout",
+          message: "Timed out waiting for local oMLX benchmark.",
+        });
+      }, BENCH_STREAM_TIMEOUT_MS);
+      timer.unref?.();
+
+      req.on("error", (err) => {
+        finish({
+          ok: false,
+          code: "DAEMON_UNAVAILABLE",
+          message: err.message || "Local Computer Daemon is unavailable.",
+        });
+      });
+
+      req.write(bodyText);
+      req.end();
+    });
+  }
+
+  async cancelOmlxBench(
+    request: OmlxBenchCancelRequest = {},
+  ): Promise<OmlxWave2Result<OmlxBenchCancelData>> {
+    this.stopBenchStream();
+    const benchId = request.benchId?.trim();
+    const body = benchId ? { bench_id: benchId } : {};
+    return this.#controlCall<OmlxBenchCancelData>(
+      "POST",
+      "/v1/local-models/omlx/bench/cancel",
+      body,
+      (data) => mapOmlxBenchCancelData(data, benchId),
+      "OMLX_BENCH_CANCEL_FAILED",
+      10_000,
+    );
+  }
+
+  async getOmlxUsage(
+    request: OmlxUsageRequest = {},
+  ): Promise<OmlxWave2Result<OmlxUsageData>> {
+    const params = new URLSearchParams();
+    if (request.window) params.set("window", request.window);
+    if (request.limit !== undefined) {
+      params.set("limit", String(Math.trunc(request.limit)));
+    }
+    if (request.modelId?.trim()) {
+      params.set("model_id", request.modelId.trim());
+    }
+    const qs = params.toString();
+    const route = qs
+      ? `/v1/local-models/omlx/usage?${qs}`
+      : "/v1/local-models/omlx/usage";
+    return this.#controlCall<OmlxUsageData>(
+      "GET",
+      route,
+      undefined,
+      mapOmlxUsageData,
+      "OMLX_USAGE_FAILED",
+      10_000,
+    );
+  }
+
+  async loadOmlxModelByAlias(
+    request: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>> {
+    return this.#aliasAction("load", request);
+  }
+
+  async unloadOmlxModelByAlias(
+    request: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>> {
+    return this.#aliasAction("unload", request);
+  }
+
+  async #aliasAction(
+    action: "load" | "unload",
+    request: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>> {
+    const alias = request.alias?.trim();
+    const modelId = request.modelId?.trim();
+    const target = alias || modelId || "";
+    const body: Record<string, unknown> = {
+      ...(alias ? { alias } : {}),
+      ...(modelId ? { model_id: modelId } : {}),
+    };
+    return this.#controlCall<OmlxAliasModelActionData>(
+      "POST",
+      `/v1/local-models/omlx/models/${action}`,
+      body,
+      (data) => mapOmlxAliasModelActionData(data, action, target),
+      action === "load" ? "OMLX_ALIAS_LOAD_FAILED" : "OMLX_ALIAS_UNLOAD_FAILED",
+      30_000,
+    );
+  }
+
+  async getOmlxEmbeddingCapabilities(
+    request: OmlxEmbeddingCapabilitiesRequest = {},
+  ): Promise<OmlxWave2Result<OmlxEmbeddingCapabilitiesData>> {
+    const modelId = request.modelId?.trim();
+    const route = modelId
+      ? `/v1/local-models/omlx/embedding-capabilities?${new URLSearchParams({ model_id: modelId }).toString()}`
+      : "/v1/local-models/omlx/embedding-capabilities";
+    return this.#controlCall<OmlxEmbeddingCapabilitiesData>(
+      "GET",
+      route,
+      undefined,
+      mapOmlxEmbeddingCapabilitiesData,
+      "OMLX_EMBEDDING_CAPABILITIES_FAILED",
+      10_000,
+    );
+  }
+}

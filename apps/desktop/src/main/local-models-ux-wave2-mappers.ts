@@ -1,4 +1,5 @@
 import type {
+  LocalModelPresetBounds,
   OmlxCacheClearData,
   OmlxCacheProbeData,
   OmlxDownloadModelData,
@@ -6,6 +7,72 @@ import type {
   OmlxHfRecommendationsData,
   OmlxMoeOffloadFitData,
 } from "../shared/local-models-ux-api.js";
+
+export function mapPresetBounds(raw: unknown): LocalModelPresetBounds {
+  const data = (raw ?? {}) as Record<string, unknown>;
+  const memoryGuardGbMin = asOptionalFiniteNumber(data.memory_guard_gb_min);
+  const memoryGuardGbMax = asOptionalFiniteNumber(data.memory_guard_gb_max);
+  const hotCacheMaxMbMin = asOptionalFiniteNumber(data.hot_cache_max_mb_min);
+  const hotCacheMaxMbMax = asOptionalFiniteNumber(data.hot_cache_max_mb_max);
+  const pagedSsdCacheMaxGbMin = asOptionalFiniteNumber(
+    data.paged_ssd_cache_max_gb_min,
+  );
+  const pagedSsdCacheMaxGbMax = asOptionalFiniteNumber(
+    data.paged_ssd_cache_max_gb_max,
+  );
+  const gpuPowerLimitWMin = asOptionalFiniteNumber(data.gpu_power_limit_w_min);
+  const gpuPowerLimitWMax = asOptionalFiniteNumber(data.gpu_power_limit_w_max);
+  const thinkingBudgetTokensMin = asOptionalFiniteNumber(
+    data.thinking_budget_tokens_min,
+  );
+  const thinkingBudgetTokensMax = asOptionalFiniteNumber(
+    data.thinking_budget_tokens_max,
+  );
+  return {
+    contextLengthMin: Math.trunc(
+      asOptionalFiniteNumber(data.context_length_min) ?? 512,
+    ),
+    contextLengthMax: Math.trunc(
+      asOptionalFiniteNumber(data.context_length_max) ?? 262_144,
+    ),
+    temperatureMin: asOptionalFiniteNumber(data.temperature_min) ?? 0,
+    temperatureMax: asOptionalFiniteNumber(data.temperature_max) ?? 2,
+    maxTokensMin: Math.trunc(asOptionalFiniteNumber(data.max_tokens_min) ?? 64),
+    maxTokensMax: Math.trunc(
+      asOptionalFiniteNumber(data.max_tokens_max) ?? 131_072,
+    ),
+    ...(memoryGuardGbMin !== undefined
+      ? { memoryGuardGbMin: Math.trunc(memoryGuardGbMin) }
+      : {}),
+    ...(memoryGuardGbMax !== undefined
+      ? { memoryGuardGbMax: Math.trunc(memoryGuardGbMax) }
+      : {}),
+    ...(hotCacheMaxMbMin !== undefined
+      ? { hotCacheMaxMbMin: Math.trunc(hotCacheMaxMbMin) }
+      : {}),
+    ...(hotCacheMaxMbMax !== undefined
+      ? { hotCacheMaxMbMax: Math.trunc(hotCacheMaxMbMax) }
+      : {}),
+    ...(pagedSsdCacheMaxGbMin !== undefined
+      ? { pagedSsdCacheMaxGbMin: Math.trunc(pagedSsdCacheMaxGbMin) }
+      : {}),
+    ...(pagedSsdCacheMaxGbMax !== undefined
+      ? { pagedSsdCacheMaxGbMax: Math.trunc(pagedSsdCacheMaxGbMax) }
+      : {}),
+    ...(gpuPowerLimitWMin !== undefined
+      ? { gpuPowerLimitWMin: Math.trunc(gpuPowerLimitWMin) }
+      : {}),
+    ...(gpuPowerLimitWMax !== undefined
+      ? { gpuPowerLimitWMax: Math.trunc(gpuPowerLimitWMax) }
+      : {}),
+    ...(thinkingBudgetTokensMin !== undefined
+      ? { thinkingBudgetTokensMin: Math.trunc(thinkingBudgetTokensMin) }
+      : {}),
+    ...(thinkingBudgetTokensMax !== undefined
+      ? { thinkingBudgetTokensMax: Math.trunc(thinkingBudgetTokensMax) }
+      : {}),
+  };
+}
 
 function asFiniteNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0

@@ -70,7 +70,32 @@ func newLoopbackOMLXLeakTestServer(t *testing.T) *httptest.Server {
 		case "/admin/api/cache/probe":
 			_, _ = w.Write([]byte(`{"total_tokens":100,"hot_ram_blocks":1,"cold_ssd_blocks":1,"miss_blocks":0}`))
 		case "/admin/api/models/qwen-test/settings":
-			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false,"speculative_decoding":"off","speculative_enabled":false}`))
+		case "/admin/api/usage":
+			_, _ = w.Write([]byte(`{"window":"24h","total_requests":3,"total_prompt_tokens":100,"total_completion_tokens":50}`))
+		case "/admin/api/bench/start":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"phase\":\"prefill\",\"progress\":0.5,\"prefill_tok_s\":500,\"status\":\"running\"}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if r.URL.Query().Get("hold") == "1" {
+				<-r.Context().Done()
+				return
+			}
+			_, _ = w.Write([]byte("data: {\"phase\":\"completed\",\"progress\":1.0,\"decode_tok_s\":55,\"status\":\"completed\"}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case "/admin/api/bench/cancel":
+			_, _ = w.Write([]byte(`{"cancelled":true}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"jina-embeddings-v5-omni","model_type":"embedding","loaded":true}]}`))
+		case "/admin/api/models/fast-coder/load", "/admin/api/models/fast-coder/unload":
+			_, _ = w.Write([]byte(`{"model_id":"qwen-test","status":"ok"}`))
+		case "/v1/chat/completions":
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-leak","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -281,6 +306,98 @@ func TestTransportCloneOneShotCallsDoNotLeakGoroutines(t *testing.T) {
 		}
 
 		waitForBoundedGoroutines(t, "OMLXWave2Endpoints(40 iterations)", baseline, maxDelta, 2*time.Second)
+	})
+
+	t.Run("OMLXWave2PR4Endpoints_And_SSECancels_NoTransportGoroutineLeaks", func(t *testing.T) {
+		srv := newLoopbackOMLXLeakTestServer(t)
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/usr/local/bin/omlx",
+			BaseURL:          srv.URL,
+			APIKey:           "secret-key",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
+		backend.client = srv.Client()
+
+		// Dedicated SSE hold server for testing 40 mid-stream cancel cycles.
+		cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
+			case "/admin/api/bench/start":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				flusher, _ := w.(http.Flusher)
+				_, _ = w.Write([]byte("data: {\"phase\":\"prefill\",\"progress\":0.2,\"status\":\"running\"}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-r.Context().Done()
+			case "/admin/api/bench/cancel":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"cancelled":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(cancelSrv.Close)
+
+		cancelBackend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/usr/local/bin/omlx",
+			BaseURL:          cancelSrv.URL,
+			APIKey:           "secret-key",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend cancel: %v", err)
+		}
+		t.Cleanup(func() { _ = cancelBackend.Close(context.Background()) })
+		cancelBackend.client = cancelSrv.Client()
+
+		baseline := settleTestGoroutines(4)
+
+		for range iterations {
+			if benchRes, err := backend.StartBench(context.Background(), OMLXBenchStartRequest{ModelID: "qwen-test"}, OMLXBenchRunOptions{}); err != nil || !benchRes.Supported {
+				t.Fatalf("StartBench: %+v err=%v", benchRes, err)
+			}
+			// Cancel an active mid-stream SSE benchmark on every iteration.
+			ctx, cancel := context.WithCancel(context.Background())
+			_, _ = cancelBackend.StartBench(ctx, OMLXBenchStartRequest{ModelID: "qwen-test"}, OMLXBenchRunOptions{
+				OnEvent: func(_ OMLXBenchEvent) error {
+					cancel()
+					return context.Canceled
+				},
+			})
+			cancel()
+			if cancelBackend.HasActiveBench() {
+				t.Fatal("cancelBackend kept bench lock after SSE cancel")
+			}
+
+			if usage, err := backend.FetchUsage(context.Background(), OMLXUsageQuery{Window: "24h", Limit: 50}); err != nil || !usage.Supported {
+				t.Fatalf("FetchUsage: %+v err=%v", usage, err)
+			}
+			if loadRes, err := backend.LoadModelByAlias(context.Background(), "fast-coder"); err != nil || !loadRes.Accepted {
+				t.Fatalf("LoadModelByAlias: %+v err=%v", loadRes, err)
+			}
+			if unloadRes, err := backend.UnloadModelByAlias(context.Background(), "fast-coder"); err != nil || !unloadRes.Accepted {
+				t.Fatalf("UnloadModelByAlias: %+v err=%v", unloadRes, err)
+			}
+			if emb, err := backend.FetchEmbeddingCapabilities(context.Background(), ""); err != nil || !emb.Supported {
+				t.Fatalf("FetchEmbeddingCapabilities: %+v err=%v", emb, err)
+			}
+			if _, deg, err := backend.PostChatCompletionWithLoRA(context.Background(), "qwen-test", map[string]any{
+				"messages": []map[string]string{{"role": "user", "content": "ping"}},
+			}, OMLXPerRequestLoRAOptions{Adapter: "coding-v1"}); err != nil || deg != nil {
+				t.Fatalf("PostChatCompletionWithLoRA: deg=%+v err=%v", deg, err)
+			}
+		}
+
+		waitForBoundedGoroutines(t, "OMLXWave2PR4Endpoints+SSECancels(40 iterations)", baseline, maxDelta, 2*time.Second)
 	})
 
 	t.Run("CustomNonStandardRoundTripperNotClosed", func(t *testing.T) {

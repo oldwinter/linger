@@ -93,6 +93,7 @@ type ModelPresetFieldPresence struct {
 	SpeculativeDrafter   bool
 	LoRAAdapter          bool
 	MoEOffloadEnabled    bool
+	AdditionalAliases    bool
 }
 
 // OMLXV2ExplicitClears records v0.8.9/Wave-2 preset fields that a caller
@@ -108,6 +109,7 @@ type OMLXV2ExplicitClears struct {
 	ClearSpeculativeDrafter   bool
 	ClearLoRAAdapter          bool
 	ClearMoEOffloadEnabled    bool
+	ClearAdditionalAliases    bool
 }
 
 // OMLXSettingsFieldGroup binds one LingerX preset field name and capability
@@ -418,7 +420,8 @@ func (p ModelPreset) HasOMLXV2Settings() bool {
 		p.SpeculativeDecoding != "" ||
 		p.SpeculativeDrafter != "" ||
 		p.LoRAAdapter != "" ||
-		p.MoEOffloadEnabled != nil
+		p.MoEOffloadEnabled != nil ||
+		len(p.AdditionalAliases) > 0
 }
 
 // validateOMLXV2FieldPresence enforces strict managed-oMLX gating on ALL
@@ -449,6 +452,9 @@ func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPr
 	}
 	if presence.MoEOffloadEnabled {
 		presentV2 = append(presentV2, "moe_offload_enabled")
+	}
+	if presence.AdditionalAliases {
+		presentV2 = append(presentV2, "additional_aliases")
 	}
 	if len(presentV2) == 0 {
 		return nil
@@ -563,6 +569,9 @@ func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence 
 		} else {
 			out.MoEOffloadEnabled = nil
 		}
+	}
+	if presence.AdditionalAliases {
+		out.AdditionalAliases = cloneStringSlice(incoming.AdditionalAliases)
 	}
 	return out
 }
@@ -883,6 +892,7 @@ func BuildOMLXModelSettingsGroups(
 		}
 	}
 
+	groups = appendOMLXAdditionalAliasesGroup(groups, target, prev, clears)
 	return groups
 }
 
@@ -1008,6 +1018,12 @@ func StripUnsupportedPresetFields(preset ModelPreset, fallback *ModelPreset, uns
 				out.MoEOffloadEnabled = &v
 			} else {
 				out.MoEOffloadEnabled = nil
+			}
+		case "additional_aliases":
+			if fallback != nil {
+				out.AdditionalAliases = cloneStringSlice(fallback.AdditionalAliases)
+			} else {
+				out.AdditionalAliases = nil
 			}
 		}
 	}
@@ -1432,6 +1448,12 @@ func BuildOMLXCompensationGroups(prev *ModelPreset, appliedGroups []string) []OM
 			} else {
 				clears.ClearMoEOffloadEnabled = true
 			}
+		case "additional_aliases":
+			if prev != nil && len(prev.AdditionalAliases) > 0 {
+				filteredPrev.AdditionalAliases = cloneStringSlice(prev.AdditionalAliases)
+			} else {
+				clears.ClearAdditionalAliases = true
+			}
 		}
 	}
 	return BuildOMLXModelSettingsGroups(&filteredPrev, nil, clears)
@@ -1510,6 +1532,12 @@ func (b *OMLXBackend) CompensateModelPresetV2Groups(
 				tracked.MoEOffloadEnabled = &v
 			} else {
 				tracked.MoEOffloadEnabled = nil
+			}
+		case "additional_aliases":
+			if prev != nil {
+				tracked.AdditionalAliases = cloneStringSlice(prev.AdditionalAliases)
+			} else {
+				tracked.AdditionalAliases = nil
 			}
 		}
 	}
@@ -2439,6 +2467,10 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 				clears.ClearMoEOffloadEnabled = true
 			}
 		}
+	}
+
+	if err := parseOMLXAdditionalAliasesPatch(nested, top, req, &incoming, &presence, &clears); err != nil {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, err
 	}
 
 	return incoming, presence, clears, nil
