@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s apps/desktop/packaging -p '*_test.py'
 """
+import errno
 import importlib.util
 import io
 import os
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -70,10 +72,12 @@ def _info_plist_for(entries):
 class _FakePopen:
     """Minimal Popen stand-in for testing incremental bounded diagnostic reads."""
 
-    def __init__(self, stdout_bytes=b"", returncode=0, *, hang=False):
+    def __init__(self, stdout_bytes=b"", returncode=0, *, hang=False, pid=4242):
         self.stdout = io.BytesIO(stdout_bytes)
-        self._returncode = returncode
+        self._exit_code = returncode
+        self.returncode = None if hang else returncode
         self._hang = hang
+        self.pid = pid
         self.terminated = False
         self.killed = False
         self.waited = False
@@ -81,21 +85,25 @@ class _FakePopen:
     def poll(self):
         if self._hang and not self.terminated and not self.killed:
             return None
-        return self._returncode
+        if self.returncode is None:
+            self.returncode = self._exit_code
+        return self.returncode
 
     def wait(self, timeout=None):
         self.waited = True
         if self._hang and not self.terminated and not self.killed:
             raise subprocess.TimeoutExpired(["lsof"], timeout or 0)
-        return self._returncode
+        if self.returncode is None:
+            self.returncode = self._exit_code
+        return self.returncode
 
     def terminate(self):
         self.terminated = True
-        self._returncode = -15
+        self._exit_code = -15
 
     def kill(self):
         self.killed = True
-        self._returncode = -9
+        self._exit_code = -9
 
 
 def _safe_teardown_dmg_workdir(mac, workdir, image_paths):
@@ -1105,9 +1113,11 @@ class DetachDmgMountTest(unittest.TestCase):
         self.assertEqual(diag_info_timeouts, [1.5])
         self.assertTrue(hanging.killed)
         self.assertEqual(len(wait_timeouts), 1)
-        self.assertGreaterEqual(wait_timeouts[0], 0.2)
-        self.assertLessEqual(wait_timeouts[0], self.mac._SUBPROCESS_REAP_RESERVE_SECONDS)
+        self.assertAlmostEqual(
+            wait_timeouts[0], self.mac._SUBPROCESS_REAP_RESERVE_SECONDS, places=6
+        )
         self.assertLessEqual(clock["now"] - 2000.0, 90.0)
+        self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
 
         # Case 3: Remaining budget <= reap_reserve (0.2s) -> lsof is NOT spawned at all.
         clock["now"] = 3000.0
@@ -1151,6 +1161,289 @@ class DetachDmgMountTest(unittest.TestCase):
                 )
         self.assertEqual(popen_calls, [])
         self.assertIn("diagnostics skipped: detach time budget exhausted", str(ctx3.exception))
+
+    def _assert_process_already_reaped(self, proc):
+        # NEVER call proc.poll() before asserting: proc.poll() itself reaps a zombie
+        # and would hide a missing wait() in production code.
+        self.assertIsNotNone(
+            proc.returncode,
+            f"Child pid={proc.pid} was not waited/reaped by package.py (returncode is None)",
+        )
+        with self.assertRaises(ChildProcessError) as wait_ctx:
+            os.waitpid(proc.pid, os.WNOHANG)
+        self.assertEqual(wait_ctx.exception.errno, errno.ECHILD)
+
+    def test_reaped_assertion_negative_control_rejects_kill_without_wait(self):
+        # Negative control proving _assert_process_already_reaped deterministically fails
+        # on a broken implementation that calls kill() + 30ms sleep without wait().
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            proc.kill()
+            time.sleep(0.03)
+            # 1) Popen.returncode was never populated by wait().
+            self.assertIsNone(proc.returncode)
+            with self.assertRaises(AssertionError):
+                self._assert_process_already_reaped(proc)
+            # 2) OS child table entry was NOT reaped (waitpid does NOT raise ECHILD).
+            reaped_pid, _ = os.waitpid(proc.pid, os.WNOHANG)
+            self.assertIn(reaped_pid, (0, proc.pid))
+            if reaped_pid == proc.pid:
+                proc.returncode = -9
+            else:
+                proc.wait(timeout=5)
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+    def test_reap_clamps_to_real_remaining_time_and_defers_reap_on_sync_and_lsof_paths(self):
+        # Reproduces the exact 1.0s budget + 0.85s startup delay + 0.25s post-kill exit
+        # scenario on BOTH full `_detach_dmg_mount` paths (`sync` and `lsof`):
+        #   - NO 0.2s wait floor: wait(timeout=...) is strictly <= 0.15s;
+        #   - total elapsed stays strictly <= 1.0s (never 1.05s);
+        #   - killed-but-unreaped child is explicitly tracked and reaped by the daemon
+        #     deferred reaper once the delayed exit finishes.
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        os.makedirs(mountpoint, exist_ok=True)
+        real_mp = os.path.realpath(mountpoint)
+        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)])
+
+        class _DelayedPostKillPopen:
+            def __init__(self, clock, *, cmd, post_kill_delay, pid):
+                self._clock = clock
+                self._cmd = cmd
+                self._post_kill_delay = post_kill_delay
+                self.pid = pid
+                self.stdout = io.BytesIO(b"")
+                self.returncode = None
+                self.killed = False
+                self.bounded_wait_timeouts = []
+                self.unbounded_wait_called = threading.Event()
+                self.release_exit = threading.Event()
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    self.bounded_wait_timeouts.append(timeout)
+                    if timeout < self._post_kill_delay:
+                        self._clock["now"] += timeout
+                        raise subprocess.TimeoutExpired(self._cmd, timeout)
+                    self._clock["now"] += self._post_kill_delay
+                    self.returncode = -9
+                    return self.returncode
+                self.unbounded_wait_called.set()
+                self.release_exit.wait(timeout=5.0)
+                self.returncode = -9
+                return self.returncode
+
+        # Path 1: `_flush_filesystem_buffers` (`sync`) inside `_detach_dmg_mount`
+        sync_clock = {"now": 100.0}
+        sync_proc = _DelayedPostKillPopen(
+            sync_clock, cmd=["/bin/sync"], post_kill_delay=0.25, pid=9101
+        )
+        sync_stderr = io.StringIO()
+
+        def fake_run_sync_path(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(cmd, stdout=attached_info)
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            raise AssertionError(f"Unexpected command after budget expiry: {cmd}")
+
+        def fake_popen_sync(cmd, **kwargs):
+            self.assertEqual(cmd, ["/bin/sync"])
+            sync_clock["now"] += 0.85  # Leaves only 0.15s in 1.0s budget!
+            return sync_proc
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run_sync_path),
+            mock.patch.object(self.mac.subprocess, "Popen", side_effect=fake_popen_sync),
+            mock.patch.object(
+                self.mac.shutil,
+                "which",
+                side_effect=lambda name: "/bin/sync" if name == "sync" else None,
+            ),
+            mock.patch.object(sys, "stderr", sync_stderr),
+        ):
+            with self.assertRaises(self.mac._UnconfirmedDmgDetachError):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=1,
+                    force_attempts=1,
+                    max_total_seconds=1.0,
+                    monotonic_fn=lambda: sync_clock["now"],
+                    sleep_fn=lambda s: sync_clock.__setitem__("now", sync_clock["now"] + s),
+                )
+
+        try:
+            self.assertTrue(sync_proc.killed)
+            self.assertEqual(len(sync_proc.bounded_wait_timeouts), 1)
+            self.assertAlmostEqual(sync_proc.bounded_wait_timeouts[0], 0.15, places=6)
+            self.assertLess(sync_proc.bounded_wait_timeouts[0], 0.2)
+            self.assertLessEqual(sync_clock["now"] - 100.0, 1.0 + 1e-9)
+            self.assertTrue(sync_proc.unbounded_wait_called.wait(timeout=2.0))
+            with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                self.assertIn(id(sync_proc), self.mac._UNREAPED_SUBPROCESSES)
+            self.assertIn("pid=9101", sync_stderr.getvalue())
+            self.assertIn("deferring reap", sync_stderr.getvalue())
+        finally:
+            sync_proc.release_exit.set()
+            self.mac._wait_for_deferred_reapers(timeout=2.0)
+
+        self.assertEqual(sync_proc.returncode, -9)
+        with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+            self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
+            self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
+
+        # Path 2: `_collect_dmg_busy_diagnostics` (`lsof`) inside `_detach_dmg_mount`
+        lsof_clock = {"now": 200.0}
+        lsof_proc = _DelayedPostKillPopen(
+            lsof_clock,
+            cmd=["lsof", "-nP", "+f", "--", real_mp],
+            post_kill_delay=0.25,
+            pid=9102,
+        )
+        lsof_stderr = io.StringIO()
+
+        def fake_run_lsof_path(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(cmd, stdout=attached_info)
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            if cmd == ["hdiutil", "detach", "-force", "/dev/disk22"]:
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        def fake_popen_lsof(cmd, **kwargs):
+            self.assertEqual(cmd[0], "lsof")
+            lsof_clock["now"] += 0.85  # Leaves only 0.15s in 1.0s budget!
+            return lsof_proc
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run_lsof_path),
+            mock.patch.object(self.mac.subprocess, "Popen", side_effect=fake_popen_lsof),
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(
+                self.mac.shutil,
+                "which",
+                side_effect=lambda name: "/usr/sbin/lsof" if name == "lsof" else None,
+            ),
+            mock.patch.object(self.mac, "_flush_filesystem_buffers"),
+            mock.patch.object(sys, "stderr", lsof_stderr),
+        ):
+            with self.assertRaises(self.mac._UnconfirmedDmgDetachError):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=1,
+                    force_attempts=1,
+                    max_total_seconds=1.0,
+                    monotonic_fn=lambda: lsof_clock["now"],
+                    sleep_fn=lambda s: lsof_clock.__setitem__("now", lsof_clock["now"] + s),
+                )
+
+        try:
+            self.assertTrue(lsof_proc.killed)
+            self.assertEqual(len(lsof_proc.bounded_wait_timeouts), 1)
+            self.assertAlmostEqual(lsof_proc.bounded_wait_timeouts[0], 0.15, places=6)
+            self.assertLess(lsof_proc.bounded_wait_timeouts[0], 0.2)
+            self.assertLessEqual(lsof_clock["now"] - 200.0, 1.0 + 1e-9)
+            self.assertTrue(lsof_proc.unbounded_wait_called.wait(timeout=2.0))
+            with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                self.assertIn(id(lsof_proc), self.mac._UNREAPED_SUBPROCESSES)
+            self.assertIn("pid=9102", lsof_stderr.getvalue())
+            self.assertIn("deferring reap", lsof_stderr.getvalue())
+        finally:
+            lsof_proc.release_exit.set()
+            self.mac._wait_for_deferred_reapers(timeout=2.0)
+
+        self.assertEqual(lsof_proc.returncode, -9)
+        with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+            self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
+            self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
+
+        # Path 3: Startup overruns deadline completely (remaining <= 0) -> zero blocking wait
+        # on caller thread, immediately tracked and deferred-reaped.
+        overrun_clock = {"now": 300.0}
+        overrun_proc = _DelayedPostKillPopen(
+            overrun_clock, cmd=["/bin/sync"], post_kill_delay=0.25, pid=9103
+        )
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.mac._reap_subprocess(
+                overrun_proc,
+                deadline=300.0,  # remaining == 0.0
+                monotonic=lambda: overrun_clock["now"],
+                reap_reserve=0.3,
+                graceful=False,
+            )
+        try:
+            self.assertTrue(overrun_proc.killed)
+            self.assertEqual(overrun_proc.bounded_wait_timeouts, [])
+            self.assertEqual(overrun_clock["now"], 300.0)
+            self.assertTrue(overrun_proc.unbounded_wait_called.wait(timeout=2.0))
+            with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                self.assertIn(id(overrun_proc), self.mac._UNREAPED_SUBPROCESSES)
+        finally:
+            overrun_proc.release_exit.set()
+            self.mac._wait_for_deferred_reapers(timeout=2.0)
+        self.assertEqual(overrun_proc.returncode, -9)
+        with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+            self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
+            self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
+
+        # Path 4: Real OS subprocess with already-expired deadline is killed without
+        # blocking caller and reaped cleanly by the background daemon reaper.
+        real_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            start_real = time.monotonic()
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                self.mac._reap_subprocess(
+                    real_proc,
+                    deadline=start_real - 0.1,  # remaining <= 0
+                    monotonic=time.monotonic,
+                    reap_reserve=0.3,
+                    graceful=False,
+                )
+            caller_elapsed = time.monotonic() - start_real
+            self.assertLess(caller_elapsed, 0.1)
+            self.mac._wait_for_deferred_reapers(timeout=2.0)
+            self._assert_process_already_reaped(real_proc)
+            with self.mac._UNREAPED_SUBPROCESSES_LOCK:
+                self.assertEqual(self.mac._UNREAPED_SUBPROCESSES, {})
+                self.assertEqual(self.mac._DEFERRED_REAPER_THREADS, set())
+        finally:
+            if real_proc.returncode is None:
+                try:
+                    real_proc.kill()
+                except OSError:
+                    pass
+                try:
+                    real_proc.wait(timeout=5)
+                except Exception:
+                    pass
 
     def test_slow_flush_subprocess_aborts_within_detach_budget_and_reaps_child(self):
         # Simulate a slow 3s `sync` under a 1.0s detach budget using a real executable
@@ -1209,9 +1502,7 @@ class DetachDmgMountTest(unittest.TestCase):
         elapsed = time.monotonic() - start
 
         self.assertEqual(len(spawned), 1)
-        self.assertIsNotNone(spawned[0].poll())
-        with self.assertRaises(ChildProcessError):
-            os.waitpid(spawned[0].pid, os.WNOHANG)
+        self._assert_process_already_reaped(spawned[0])
         self.assertLessEqual(elapsed, 1.0)
 
     def test_real_timed_out_diagnostic_subprocesses_always_reaped_within_budget_five_runs(self):
@@ -1245,10 +1536,9 @@ class DetachDmgMountTest(unittest.TestCase):
                 elapsed = time.monotonic() - start
 
                 self.assertEqual(len(spawned), 1)
-                # Immediately reaped on return (0ms wait) — no zombie left in kernel table.
-                self.assertIsNotNone(spawned[0].poll())
-                with self.assertRaises(ChildProcessError):
-                    os.waitpid(spawned[0].pid, os.WNOHANG)
+                # Immediately reaped on return (0ms wait) — verify returncode & ECHILD
+                # BEFORE any poll() call.
+                self._assert_process_already_reaped(spawned[0])
                 self.assertLessEqual(elapsed, budget)
                 self.assertEqual(note, "")
                 self.assertEqual(output, "x\n... (truncated)")
@@ -1978,20 +2268,37 @@ class DetachDmgMountTest(unittest.TestCase):
         self.assertIn("still attached as /dev/disk22", str(ctx.exception))
         self.assertIn("lsof unavailable", str(ctx.exception))
 
-        # Case 3: lsof timeout in _run_bounded_diagnostic_command degrades gracefully
-        # and kills immediately with zero overshoot past deadline.
+        # Case 3a: lsof timeout hitting read_deadline (4.7s of 5.0s, leaving 0.3s reap
+        # reserve) kills and reaps via bounded wait within deadline.
         hanging_proc = _FakePopen(stdout_bytes=b"", hang=True)
-        ticks = iter([0.0, 0.0, 6.0, 6.0, 6.0])
+        ticks_within = iter([0.0, 0.0, 4.7, 4.7, 4.7])
         with mock.patch.object(self.mac.subprocess, "Popen", return_value=hanging_proc):
             out, note = self.mac._run_bounded_diagnostic_command(
                 ["lsof", "-nP", "+f", "--", real_mp],
                 timeout=5,
-                monotonic_fn=lambda: next(ticks, 6.0),
+                monotonic_fn=lambda: next(ticks_within, 4.7),
             )
         self.assertEqual(out, "")
         self.assertIn("timed out", note)
         self.assertTrue(hanging_proc.killed)
         self.assertTrue(hanging_proc.waited)
+        self.assertEqual(hanging_proc.returncode, -9)
+
+        # Case 3b: lsof timeout after deadline already passed (6.0s > 5.0s, remaining <= 0)
+        # kills and polls non-blockingly without issuing a blocking wait() past deadline.
+        overrun_proc = _FakePopen(stdout_bytes=b"", hang=True)
+        ticks_past = iter([0.0, 0.0, 6.0, 6.0, 6.0])
+        with mock.patch.object(self.mac.subprocess, "Popen", return_value=overrun_proc):
+            out_past, note_past = self.mac._run_bounded_diagnostic_command(
+                ["lsof", "-nP", "+f", "--", real_mp],
+                timeout=5,
+                monotonic_fn=lambda: next(ticks_past, 6.0),
+            )
+        self.assertEqual(out_past, "")
+        self.assertIn("timed out", note_past)
+        self.assertTrue(overrun_proc.killed)
+        self.assertFalse(overrun_proc.waited)
+        self.assertEqual(overrun_proc.returncode, -9)
 
     def test_run_bounded_diagnostic_command_terminates_huge_output_process_early_without_zombies(self):
         # Spawn a real Python process that would emit ~40 MB if buffered unboundedly,
@@ -2026,7 +2333,7 @@ class DetachDmgMountTest(unittest.TestCase):
         self.assertLessEqual(len(output.splitlines()), 11)
         self.assertLessEqual(len(output), 800 + len("\n... (truncated)"))
         self.assertEqual(len(created_procs), 1)
-        self.assertIsNotNone(created_procs[0].poll())
+        self._assert_process_already_reaped(created_procs[0])
 
 
 class SpotlightOptOutTest(unittest.TestCase):

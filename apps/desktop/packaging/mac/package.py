@@ -65,6 +65,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import xml.parsers.expat
@@ -1348,6 +1349,10 @@ _LSOF_MAX_BYTES = 8192
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
+_UNREAPED_SUBPROCESSES_LOCK = threading.Lock()
+_UNREAPED_SUBPROCESSES = {}
+_DEFERRED_REAPER_THREADS = set()
+
 
 class _UnconfirmedDmgDetachError(RuntimeError):
     """Raised when a mounted DMG could not be confirmed detached."""
@@ -1361,6 +1366,81 @@ def _warn(message):
         pass
 
 
+def _reap_tracked_subprocesses():
+    """Non-blocking sweep of deferred-reap subprocesses that have already exited."""
+    with _UNREAPED_SUBPROCESSES_LOCK:
+        pending = list(_UNREAPED_SUBPROCESSES.items())
+    reaped_ids = []
+    for key, proc in pending:
+        try:
+            if proc.poll() is not None:
+                reaped_ids.append(key)
+        except Exception:
+            reaped_ids.append(key)
+    if reaped_ids:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            for key in reaped_ids:
+                _UNREAPED_SUBPROCESSES.pop(key, None)
+
+
+def _track_unreaped_process(proc):
+    """Records a killed-but-unreaped child and starts a daemon thread to finish reaping it."""
+    key = id(proc)
+    pid = getattr(proc, "pid", None)
+    with _UNREAPED_SUBPROCESSES_LOCK:
+        if key in _UNREAPED_SUBPROCESSES:
+            return
+        _UNREAPED_SUBPROCESSES[key] = proc
+
+    _warn(
+        f"warning: subprocess pid={pid} remained unreaped after kill within detach "
+        "deadline; deferring reap to background daemon thread"
+    )
+
+    def _deferred_reap():
+        try:
+            if proc.poll() is None:
+                proc.wait()
+        except Exception:
+            pass
+        finally:
+            with _UNREAPED_SUBPROCESSES_LOCK:
+                _UNREAPED_SUBPROCESSES.pop(key, None)
+                _DEFERRED_REAPER_THREADS.discard(threading.current_thread())
+
+    reaper = threading.Thread(
+        target=_deferred_reap,
+        name=f"linger-dmg-reaper-{pid if pid is not None else key}",
+        daemon=True,
+    )
+    with _UNREAPED_SUBPROCESSES_LOCK:
+        _DEFERRED_REAPER_THREADS.add(reaper)
+    try:
+        reaper.start()
+    except RuntimeError:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            _DEFERRED_REAPER_THREADS.discard(reaper)
+
+
+def _wait_for_deferred_reapers(timeout=2.0):
+    """Best-effort wait for active background deferred-reap threads."""
+    end = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            threads = list(_DEFERRED_REAPER_THREADS)
+        if not threads:
+            break
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        for thread in threads:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            thread.join(timeout=left)
+    _reap_tracked_subprocesses()
+
+
 def _reap_subprocess(
     proc,
     *,
@@ -1369,15 +1449,22 @@ def _reap_subprocess(
     reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
     graceful=False,
 ):
-    """Stops and reaps a subprocess using the reserved reap window (never `wait(0)` after kill)."""
+    """Stops and reaps a subprocess strictly within `deadline`.
+
+    Clamps post-kill waiting strictly to real remaining time (never exceeding
+    `deadline`). If a killed child still has not exited when `deadline` is
+    reached, explicitly tracks it in a daemon deferred reaper so no zombie is
+    abandoned silently.
+    """
+    _reap_tracked_subprocesses()
     if proc.poll() is not None:
-        try:
-            proc.wait(timeout=0)
-        except Exception:
-            pass
         return
+    reap_cap = max(0.0, float(reap_reserve))
     if graceful:
-        grace_wait = (deadline - reap_reserve) - monotonic()
+        if deadline is None:
+            grace_wait = 0.1
+        else:
+            grace_wait = (deadline - reap_cap) - monotonic()
         if grace_wait > 0:
             try:
                 proc.wait(timeout=min(0.1, grace_wait))
@@ -1388,12 +1475,27 @@ def _reap_subprocess(
             proc.kill()
         except OSError:
             pass
-        remaining = deadline - monotonic()
-        reap_wait = max(0.2, min(float(reap_reserve), remaining))
-        try:
-            proc.wait(timeout=reap_wait)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        if deadline is None:
+            reap_wait = reap_cap if reap_cap > 0 else _SUBPROCESS_REAP_RESERVE_SECONDS
+        else:
+            remaining = deadline - monotonic()
+            if remaining > 0:
+                reap_wait = min(reap_cap, remaining) if reap_cap > 0 else remaining
+            else:
+                reap_wait = 0.0
+        if reap_wait > 0:
+            try:
+                proc.wait(timeout=reap_wait)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        reaped = getattr(proc, "returncode", None) is not None
+        if not reaped:
+            try:
+                reaped = proc.poll() is not None
+            except OSError:
+                reaped = False
+        if not reaped:
+            _track_unreaped_process(proc)
 
 
 def _flush_filesystem_buffers(
@@ -1852,8 +1954,9 @@ def _run_bounded_diagnostic_command(
     """Runs a diagnostic command, reading stdout incrementally with strict memory and time caps.
 
     Reserves `reap_reserve` seconds inside the effective deadline BEFORE spawning
-    so timed-out or truncated children are killed and fully reaped (never `wait(0)`
-    after `kill()`) without stretching past the caller's budget. Returns `(output, note)`.
+    so timed-out or truncated children are killed and reaped strictly within the
+    caller's remaining budget (or deferred to a tracked daemon reaper if still
+    exiting at deadline). Returns `(output, note)`.
     """
     monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
     budget = max(0.0, float(timeout))
