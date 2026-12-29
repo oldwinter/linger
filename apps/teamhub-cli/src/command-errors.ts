@@ -285,13 +285,66 @@ export const knownErrorCodes = Object.keys(exitCodes) as ErrorCode[];
 /** Every code TeamHub can send with a template; the closed-set test reads it. */
 export const templatedErrorCodes = Object.keys(templates) as RemoteCode[];
 
-const SAFE_SUGGESTED_COMMAND_RE =
-  /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u;
+const MAX_SUGGESTED_COMMAND_LENGTH = 500;
+const SUGGESTED_COMMAND_PREFIX_RE = /^teamhub [A-Za-z0-9]/u;
+const UNSAFE_SUGGESTED_COMMAND_CHAR_RE =
+  /[\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>(){}*?[\]!%^#~]/u;
 
+/**
+ * Validates that a suggested CLI command starts with `teamhub <alnum>`, fits
+ * within 500 characters, contains no control/Bidi/shell metacharacters, uses
+ * balanced token-delimited quotes, and permits `\` strictly inside single-quoted
+ * tokens (never unquoted, never inside double quotes, never immediately before
+ * a closing single quote, and never alongside `"` inside single quotes).
+ */
 export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
+  if (UNSAFE_SUGGESTED_COMMAND_CHAR_RE.test(raw)) return undefined;
   const trimmed = raw.trim();
-  return SAFE_SUGGESTED_COMMAND_RE.test(trimmed) ? trimmed : undefined;
+  if (
+    trimmed.length > MAX_SUGGESTED_COMMAND_LENGTH ||
+    !SUGGESTED_COMMAND_PREFIX_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+
+  let activeQuote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (activeQuote === null) {
+      if (ch === "\\") return undefined;
+      if (ch === "'" || ch === '"') {
+        const prev = trimmed[i - 1];
+        if (prev !== " " && prev !== "=") return undefined;
+        activeQuote = ch;
+      }
+      continue;
+    }
+
+    if (activeQuote === '"') {
+      if (ch === "\\") return undefined;
+      if (ch === '"') {
+        const next = trimmed[i + 1];
+        if (next !== undefined && next !== " ") return undefined;
+        activeQuote = null;
+      }
+      continue;
+    }
+
+    // Inside single quotes: `\` is literal in POSIX sh/bash/zsh and PowerShell,
+    // but we reject `"` (which cmd.exe would treat as an unquoted delimiter)
+    // and reject a trailing `\` immediately before closing `'` (which fish and
+    // backslash-aware lexers treat as escaping the closing quote).
+    if (ch === '"') return undefined;
+    if (ch === "'") {
+      if (trimmed[i - 1] === "\\") return undefined;
+      const next = trimmed[i + 1];
+      if (next !== undefined && next !== " ") return undefined;
+      activeQuote = null;
+    }
+  }
+
+  return activeQuote === null ? trimmed : undefined;
 }
 
 function safeWaitApprovalSuggestedCommand(

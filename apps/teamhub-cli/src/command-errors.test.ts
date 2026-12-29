@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { formatCommandError, renderCommandError } from "./command-errors.js";
+import {
+  formatCommandError,
+  renderCommandError,
+  sanitizeSuggestedCommand,
+} from "./command-errors.js";
 import { CliError } from "./errors.js";
 
 const rejected = new CliError(
@@ -369,6 +373,108 @@ it("suggests wait approval using shared request_id validation for confirmation a
     expect(
       timeoutFormatted.suggested_command,
       `timeout:${badId}`,
+    ).toBeUndefined();
+  }
+});
+
+it("accepts safe single-quoted Windows paths and existing valid suggested commands", () => {
+  const validCommands = [
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-123\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Alice Smith\\My Videos\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '\\\\fileserver\\share\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Caf\u00e9\\vid\u00e9o.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output='C:\\Users\\Alice\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '-output.mp4'",
+    'teamhub meetings speakers set cap_01 speaker_0 --display-name="-Director" --dry-run --json',
+    'teamhub meetings speakers set cap_01 speaker_0 --display-name "O\'Brien" --dry-run --json',
+    'teamhub capabilities search "local image" --json',
+    "teamhub doctor --json",
+  ];
+  for (const command of validCommands) {
+    expect(sanitizeSuggestedCommand(command), command).toBe(command);
+  }
+
+  // Exact 500-character Windows command boundary is accepted.
+  const prefix =
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\";
+  const suffix = "\\snow.mp4'";
+  const exact500 = `${prefix}${"a".repeat(500 - prefix.length - suffix.length)}${suffix}`;
+  expect(exact500.length).toBe(500);
+  expect(sanitizeSuggestedCommand(exact500)).toBe(exact500);
+});
+
+it("rejects unsafe backslashes, trailing backslash escapes, unbalanced quotes, metacharacters, and overlong Windows commands", () => {
+  const prefix =
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\";
+  const suffix = "\\snow.mp4'";
+  const over500 = `${prefix}${"a".repeat(501 - prefix.length - suffix.length)}${suffix}`;
+  expect(over500.length).toBe(501);
+
+  const rejectedCommands = [
+    // Unquoted backslashes
+    "teamhub video-gen --output C:\\Users\\a\\snow.mp4",
+    "teamhub models status \\nwhoami",
+    // Double-quoted backslashes and quote breakouts
+    'teamhub video-gen --output "C:\\Users\\a\\snow.mp4"',
+    'teamhub video-gen --output "C:\\dir\\" --flag"',
+    'teamhub video-gen --output "foo\\" ; id"',
+    // Trailing backslash before closing single quote (fish / backslash-lexer escape hazard)
+    "teamhub video-gen --output 'C:\\out\\'",
+    "teamhub video-gen --output 'C:\\'",
+    "teamhub video-gen --output 'C:\\out\\' --account ' --flag '",
+    // Unbalanced quotes, quote splicing, and double quote inside single quotes
+    "teamhub video-gen --output 'C:\\Users\\a\\snow.mp4",
+    'teamhub capabilities search "local image',
+    "teamhub video-gen --output 'C:\\Users\\a'\\''b\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\a''b\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\a'\"b\"",
+    "teamhub video-gen --output 'C:\\Users\\a\"b\\snow.mp4'",
+    "teamhub docs list foo'bar",
+    'teamhub docs list foo"bar',
+    // Over-500-char Windows command
+    over500,
+    // Trailing control character
+    "teamhub video-gen --output 'C:\\Users\\a\\snow.mp4'\n",
+  ];
+  for (const command of rejectedCommands) {
+    expect(sanitizeSuggestedCommand(command), command).toBeUndefined();
+  }
+
+  // Every shell metacharacter and control/Bidi character is forbidden even inside single-quoted Windows paths.
+  const forbiddenChars = [
+    "&",
+    "|",
+    ";",
+    "<",
+    ">",
+    "$",
+    "`",
+    "%",
+    "!",
+    "^",
+    "(",
+    ")",
+    "{",
+    "}",
+    "*",
+    "?",
+    "[",
+    "]",
+    "#",
+    "~",
+    "\n",
+    "\r",
+    "\t",
+    "\0",
+    "\u202e",
+    "\u2028",
+    "\u2029",
+  ];
+  for (const ch of forbiddenChars) {
+    const candidate = `teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\a${ch}b\\snow.mp4'`;
+    expect(
+      sanitizeSuggestedCommand(candidate),
+      `char ${JSON.stringify(ch)}`,
     ).toBeUndefined();
   }
 });
