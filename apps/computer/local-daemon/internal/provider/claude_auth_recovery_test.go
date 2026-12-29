@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -832,6 +833,25 @@ func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 		{
 			name:     "wrapped_timeout_interface_error",
 			firstErr: fmt.Errorf("keychain delete stalled: %w", &providerSyntheticTimeoutError{message: "wrapped keychain timeout"}),
+		},
+		{
+			name: "path_error_wrapping_false_timeout_around_wrapped_timeout",
+			firstErr: &os.PathError{
+				Op:   "remove",
+				Path: "x",
+				Err:  fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "nested timeout behind PathError"}),
+			},
+		},
+		{
+			name: "joined_error_with_path_error_wrapping_timeout",
+			firstErr: errors.Join(
+				errors.New("unrelated warning"),
+				&os.PathError{
+					Op:   "remove",
+					Path: "y",
+					Err:  fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "joined nested timeout"}),
+				},
+			),
 		},
 	}
 

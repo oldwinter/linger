@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,11 +21,51 @@ var claudeKeychainRead = readClaudeKeychain
 var claudeKeychainRemove = removeClaudeKeychain
 var claudeProbeTempRoot = PrivateTempRoot
 
+type claudeKeychainHookOverride struct {
+	id       uint64
+	readFn   func(context.Context, string) ([]byte, error)
+	removeFn func(context.Context, string) error
+}
+
+var (
+	claudeKeychainHooksMu       sync.RWMutex
+	claudeKeychainNextHookID    uint64
+	claudeKeychainHookOverrides []claudeKeychainHookOverride
+)
+
+func snapshotClaudeKeychainHooks() (func(context.Context, string) ([]byte, error), func(context.Context, string) error) {
+	claudeKeychainHooksMu.RLock()
+	defer claudeKeychainHooksMu.RUnlock()
+	readFn := claudeKeychainRead
+	removeFn := claudeKeychainRemove
+	for _, entry := range claudeKeychainHookOverrides {
+		if entry.readFn != nil {
+			readFn = entry.readFn
+		}
+		if entry.removeFn != nil {
+			removeFn = entry.removeFn
+		}
+	}
+	return readFn, removeFn
+}
+
 // Reconcile both stores Claude actually reads. A scoped Keychain entry on
 // macOS shadows .credentials.json, including when its OAuth tokens are empty.
 // retireResident stops a parked Claude process on configRoot before any store
 // changes; nil means no process can be using configRoot.
 func configureClaudeCredentials(ctx context.Context, configRoot string, environment map[string]string, retireResident func() error) error {
+	readFn, removeFn := snapshotClaudeKeychainHooks()
+	return configureClaudeCredentialsWithHooks(ctx, configRoot, environment, retireResident, readFn, removeFn)
+}
+
+func configureClaudeCredentialsWithHooks(
+	ctx context.Context,
+	configRoot string,
+	environment map[string]string,
+	retireResident func() error,
+	readFn func(context.Context, string) ([]byte, error),
+	removeFn func(context.Context, string) error,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -46,7 +87,7 @@ func configureClaudeCredentials(ctx context.Context, configRoot string, environm
 		var content []byte
 		if !explicitClaudeAuthEnvironment(environment) {
 			var err error
-			content, err = claudeKeychainRead(ctx, keychainRoot)
+			content, err = readFn(ctx, keychainRoot)
 			if err != nil {
 				return err
 			}
@@ -60,7 +101,7 @@ func configureClaudeCredentials(ctx context.Context, configRoot string, environm
 				return errors.New("Claude credential is invalid")
 			}
 		}
-		if err := adoptClaudeCredential(ctx, configRoot, content, retireResident); err != nil {
+		if err := adoptClaudeCredentialWithHooks(ctx, configRoot, content, retireResident, readFn, removeFn); err != nil {
 			return err
 		}
 	}
@@ -71,7 +112,14 @@ func configureClaudeCredentials(ctx context.Context, configRoot string, environm
 // Track source generation separately from expiry: a new login/account can
 // have an equal/earlier expiry than a Context's refreshed token. If the source
 // has not changed, keep Claude's newer native refresh.
-func adoptClaudeCredential(ctx context.Context, configRoot string, source []byte, retireResident func() error) error {
+func adoptClaudeCredentialWithHooks(
+	ctx context.Context,
+	configRoot string,
+	source []byte,
+	retireResident func() error,
+	readFn func(context.Context, string) ([]byte, error),
+	removeFn func(context.Context, string) error,
+) error {
 	destination := filepath.Join(configRoot, ".credentials.json")
 	marker := filepath.Join(configRoot, ".linger-auth-source.sha256")
 	fingerprint := sha256.Sum256(source)
@@ -86,7 +134,7 @@ func adoptClaudeCredential(ctx context.Context, configRoot string, source []byte
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	scoped, err := claudeKeychainRead(ctx, configRoot)
+	scoped, err := readFn(ctx, configRoot)
 	if err != nil {
 		return err
 	}
@@ -127,7 +175,7 @@ func adoptClaudeCredential(ctx context.Context, configRoot string, source []byte
 		return err
 	}
 	if removeScoped {
-		if err := claudeKeychainRemove(ctx, configRoot); err != nil {
+		if err := removeFn(ctx, configRoot); err != nil {
 			return err
 		}
 	}
@@ -194,46 +242,104 @@ func WaitForClaudeKeychainCleanup() {
 	claudeKeychainCleanupWG.Wait()
 }
 
-// SetClaudeKeychainHooksForTest overrides the Claude Keychain read and remove
-// hooks for deterministic cross-package tests and returns a cleanup callback
-// that drains detached cleanups before restoring the previous hooks.
+// SetClaudeKeychainHooksForTest pushes an override for the Claude Keychain read
+// and remove hooks onto a mutex-guarded stack for deterministic tests and
+// returns an idempotent, out-of-order-safe restore callback removing only its
+// own registration.
 func SetClaudeKeychainHooksForTest(
 	readFn func(context.Context, string) ([]byte, error),
 	removeFn func(context.Context, string) error,
 ) func() {
-	prevRead := claudeKeychainRead
-	prevRemove := claudeKeychainRemove
-	if readFn != nil {
-		claudeKeychainRead = readFn
-	}
-	if removeFn != nil {
-		claudeKeychainRemove = removeFn
-	}
+	claudeKeychainHooksMu.Lock()
+	claudeKeychainNextHookID++
+	id := claudeKeychainNextHookID
+	claudeKeychainHookOverrides = append(claudeKeychainHookOverrides, claudeKeychainHookOverride{
+		id:       id,
+		readFn:   readFn,
+		removeFn: removeFn,
+	})
+	claudeKeychainHooksMu.Unlock()
+
+	var restoreOnce sync.Once
 	return func() {
-		WaitForClaudeKeychainCleanup()
-		claudeKeychainRead = prevRead
-		claudeKeychainRemove = prevRemove
+		restoreOnce.Do(func() {
+			claudeKeychainHooksMu.Lock()
+			for i, entry := range claudeKeychainHookOverrides {
+				if entry.id == id {
+					claudeKeychainHookOverrides = slices.Delete(claudeKeychainHookOverrides, i, i+1)
+					break
+				}
+			}
+			claudeKeychainHooksMu.Unlock()
+		})
 	}
 }
 
-func isClaudeKeychainTimeoutError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+const maxClaudeKeychainErrorWalkDepth = 64
+
+func matchesErrorSentinelNode(err, target error) bool {
+	if any(err) == any(target) {
 		return true
 	}
-	var timeoutErr interface{ Timeout() bool }
-	return errors.As(err, &timeoutErr) && timeoutErr != nil && timeoutErr.Timeout()
+	matcher, ok := err.(interface{ Is(error) bool })
+	return ok && matcher != nil && matcher.Is(target)
+}
+
+func walkClaudeKeychainErrorTree(err error, depth int, match func(error) bool) bool {
+	if err == nil || depth >= maxClaudeKeychainErrorWalkDepth {
+		return false
+	}
+	if match(err) {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			if walkClaudeKeychainErrorTree(child, depth+1, match) {
+				return true
+			}
+		}
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		if walkClaudeKeychainErrorTree(single.Unwrap(), depth+1, match) {
+			return true
+		}
+	}
+	return false
+}
+
+func isClaudeKeychainTimeoutError(err error) bool {
+	return walkClaudeKeychainErrorTree(err, 0, func(node error) bool {
+		if matchesErrorSentinelNode(node, context.DeadlineExceeded) || matchesErrorSentinelNode(node, os.ErrDeadlineExceeded) {
+			return true
+		}
+		timeoutErr, ok := node.(interface{ Timeout() bool })
+		return ok && timeoutErr != nil && timeoutErr.Timeout()
+	})
 }
 
 func normalizeClaudeKeychainCleanupError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if isClaudeKeychainTimeoutError(err) && !errors.Is(err, context.DeadlineExceeded) {
+	if isClaudeKeychainTimeoutError(err) && !walkClaudeKeychainErrorTree(err, 0, func(node error) bool {
+		return matchesErrorSentinelNode(node, context.DeadlineExceeded)
+	}) {
 		return errors.Join(err, context.DeadlineExceeded)
 	}
+	return err
+}
+
+func removeProbeRootWithFallback(root string, removeRoot func() error) (err error) {
+	completed := false
+	defer func() {
+		if !completed && root != "" {
+			_ = os.RemoveAll(root)
+		}
+	}()
+	if removeRoot != nil {
+		err = removeRoot()
+	}
+	completed = true
 	return err
 }
 
@@ -289,16 +395,19 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 	for name, value := range environment {
 		prepared[name] = value
 	}
+	readFn, removeFn := snapshotClaudeKeychainHooks()
 	tempRootFn := claudeProbeTempRoot
-	removeFn := claudeKeychainRemove
 	capturedBinary := captureClaudeKeychainBinary()
 	root, removeRoot, err := tempRootFn(baseDir, "linger-claude-probe-")
 	if err != nil {
 		return nil, nil, err
 	}
+	// Separate inner defer: runs before outer releaseSlot defer so even if
+	// removeRoot panics during setup rollback, root is removed via os.RemoveAll
+	// and the outer defer still releases the semaphore slot.
 	defer func() {
 		if !handoff {
-			_ = removeRoot()
+			_ = removeProbeRootWithFallback(root, removeRoot)
 		}
 	}()
 	configRoot := filepath.Join(root, ".claude")
@@ -307,13 +416,21 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 	release := func() error {
 		releaseOnce.Do(func() {
 			detachedScheduled := false
-			rootRemoved := false
+			// Outer defer: runs LAST (LIFO), completely separate from root
+			// removal so no panic in ctx.Err(), removeFn, or removeRoot can
+			// ever leak the reserved semaphore slot.
 			defer func() {
-				if !rootRemoved {
-					_ = removeRoot()
-				}
 				if !detachedScheduled {
 					releaseSlot()
+				}
+			}()
+			removeCompleted := false
+			// Inner defer: if an earlier panic skips removeRoot() or if
+			// removeRoot() panics before returning, remove root idempotently
+			// on disk without risking a secondary panic.
+			defer func() {
+				if !removeCompleted && root != "" {
+					_ = os.RemoveAll(root)
 				}
 			}()
 			keychainCleaned := false
@@ -337,7 +454,6 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 				releaseErr = normalizeClaudeKeychainCleanupError(ctxErr)
 				detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
 			}
-			rootRemoved = true
 			if err := removeRoot(); err != nil {
 				if releaseErr == nil {
 					releaseErr = normalizeClaudeKeychainCleanupError(err)
@@ -345,6 +461,7 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 					releaseErr = errors.Join(releaseErr, err)
 				}
 			}
+			removeCompleted = true
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				if !keychainCleaned && !detachedScheduled {
 					detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
@@ -359,7 +476,7 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 	if err := privatefs.EnsureDir(configRoot); err != nil {
 		return nil, nil, err
 	}
-	if err := configureClaudeCredentials(ctx, configRoot, prepared, nil); err != nil {
+	if err := configureClaudeCredentialsWithHooks(ctx, configRoot, prepared, nil, readFn, removeFn); err != nil {
 		return nil, nil, err
 	}
 	handoff = true
