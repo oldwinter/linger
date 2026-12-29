@@ -273,22 +273,44 @@ export function terminateProcessTree(
     }
 
     let done = false;
+    let killerExited = false;
+    let killerCleaned = false;
     let fallbackTimer;
+    let killer;
 
-    const complete = (triggerFallback) => {
+    const cleanupKiller = (terminateIfRunning) => {
+      if (killerCleaned) return;
+      killerCleaned = true;
+      destroyChildStreams(killer);
+      if (
+        terminateIfRunning &&
+        !killerExited &&
+        killer?.exitCode == null &&
+        killer?.signalCode == null
+      ) {
+        try {
+          killer?.kill?.("SIGKILL");
+        } catch {
+          // Ignore kill failures when the taskkill helper has already exited.
+        }
+      }
+      killer?.unref?.();
+    };
+
+    const complete = (triggerFallback, terminateKiller) => {
       if (done) return;
       done = true;
       if (fallbackTimer) {
         clearTimeout(fallbackTimer);
         fallbackTimer = undefined;
       }
+      cleanupKiller(terminateKiller);
       if (triggerFallback) {
         killRootFallback();
       }
       onTreeCleanupDone?.({ usedFallback: triggerFallback });
     };
 
-    let killer;
     try {
       killer = spawnImpl("taskkill", ["/T", "/F", "/PID", String(pid)], {
         stdio: "ignore",
@@ -296,24 +318,27 @@ export function terminateProcessTree(
         windowsHide: true,
       });
     } catch {
-      complete(true);
+      complete(true, false);
       return () => {};
     }
 
     if (!killer || typeof killer.on !== "function") {
-      complete(true);
+      complete(true, true);
       return () => {};
     }
 
-    killer.unref?.();
+    killer.on("exit", () => {
+      killerExited = true;
+    });
     killer.on("error", () => {
-      complete(true);
+      complete(true, true);
     });
     killer.on("close", (code) => {
-      complete(code !== 0);
+      killerExited = true;
+      complete(code !== 0, false);
     });
     fallbackTimer = setTimeout(() => {
-      complete(true);
+      complete(true, true);
     }, killFallbackMs);
 
     return () => {
@@ -322,6 +347,7 @@ export function terminateProcessTree(
         clearTimeout(fallbackTimer);
         fallbackTimer = undefined;
       }
+      cleanupKiller(true);
     };
   }
 

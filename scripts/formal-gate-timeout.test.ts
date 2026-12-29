@@ -6,7 +6,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
-import { spawnFormalProcess } from "./formal/process-spawn.mjs";
+import {
+  spawnFormalProcess,
+  terminateProcessTree,
+} from "./formal/process-spawn.mjs";
 
 const PROCESS_SPAWN_URL = pathToFileURL(
   path.resolve(import.meta.dirname, "formal/process-spawn.mjs"),
@@ -263,6 +266,100 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
         exitCode: null,
         timedOut: true,
       });
+    }
+  });
+
+  it("terminates a hanging win32 taskkill helper process on fallback timeout and early cancel", async () => {
+    const targetChild = new FakeChild(55555);
+    let helperPid: number | undefined;
+    let cancelHelperPid: number | undefined;
+
+    try {
+      const started = Date.now();
+      const result = await spawnFormalProcess(["pnpm", "--version"], {
+        platform: "win32",
+        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+        timeoutMs: 150,
+        spawnImpl: (command: string) => {
+          if (command === "taskkill") {
+            const realHelper = spawn(
+              process.execPath,
+              ["-e", "setTimeout(() => {}, 3000)"],
+              {
+                stdio: ["ignore", "pipe", "pipe"],
+                windowsHide: true,
+              },
+            );
+            helperPid = realHelper.pid;
+            return realHelper;
+          }
+          return targetChild;
+        },
+      });
+      const elapsedMs = Date.now() - started;
+
+      expect(result).toEqual({
+        stdout: "",
+        stderr: "",
+        output: "",
+        exitCode: null,
+        timedOut: true,
+        error: undefined,
+      });
+      expect(elapsedMs).toBeLessThan(600);
+      expect(targetChild.killSignals).toEqual(["SIGKILL"]);
+      expect(helperPid).toBeGreaterThan(0);
+
+      const fallbackDeadline = Date.now() + 250;
+      while (
+        Date.now() < fallbackDeadline &&
+        helperPid !== undefined &&
+        isPidAlive(helperPid)
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(helperPid !== undefined && isPidAlive(helperPid)).toBe(false);
+
+      const cancel = terminateProcessTree(new FakeChild(55556), {
+        platform: "win32",
+        killFallbackMs: 2_000,
+        spawnImpl: () => {
+          const realHelper = spawn(
+            process.execPath,
+            ["-e", "setTimeout(() => {}, 3000)"],
+            {
+              stdio: ["ignore", "pipe", "pipe"],
+              windowsHide: true,
+            },
+          );
+          cancelHelperPid = realHelper.pid;
+          return realHelper;
+        },
+      });
+      expect(cancelHelperPid).toBeGreaterThan(0);
+      cancel();
+
+      const cancelDeadline = Date.now() + 250;
+      while (
+        Date.now() < cancelDeadline &&
+        cancelHelperPid !== undefined &&
+        isPidAlive(cancelHelperPid)
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(cancelHelperPid !== undefined && isPidAlive(cancelHelperPid)).toBe(
+        false,
+      );
+    } finally {
+      for (const pid of [helperPid, cancelHelperPid]) {
+        if (pid && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // Ignore cleanup errors.
+          }
+        }
+      }
     }
   });
 });
