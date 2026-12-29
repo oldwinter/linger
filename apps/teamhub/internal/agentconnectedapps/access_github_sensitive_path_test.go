@@ -188,6 +188,51 @@ func TestGitHubSensitivePathMatrixParityAcrossFileAndCommitTools(t *testing.T) {
 			if got := classifyTool(commitTool, deleteArgs); got != tierConfirmStrict {
 				t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES delete (%q) = %v, want tierConfirmStrict", path, got)
 			}
+			pDelete, resDelete, err := executeForTestWithPolicy(t, commitTool, externalsource.WritePolicyAlwaysAllow, deleteArgs)
+			if err != nil || resDelete.Confirmation == nil || resDelete.Confirmation.Card.CanRemember || len(pDelete.executed) != 0 {
+				t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES delete (%q) under always_allow: res=%+v err=%v executed=%v", path, resDelete, err, pDelete.executed)
+			}
+			if resDelete.Confirmation != nil && resDelete.Confirmation.Card.Autonomy != nil && resDelete.Confirmation.Card.Autonomy.CanRemember {
+				t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES delete (%q) autonomy must not allow remember: %+v", path, resDelete.Confirmation.Card.Autonomy)
+			}
+		})
+	}
+}
+
+func TestGitHubDeleteFileFailsClosedUnderAlwaysAllow(t *testing.T) {
+	t.Parallel()
+
+	deleteFileTool := tool("GITHUB_DELETE_FILE", "github")
+	validSHA := "0123456789abcdef0123456789abcdef01234567"
+
+	cases := map[string]string{
+		"sensitive workflow":        ".github/workflows/ci.yml",
+		"sensitive codeowners":      ".github/CODEOWNERS",
+		"sensitive evolution guard": "evolution/guards/protected.json",
+		"uppercase workflow":        ".GITHUB/WORKFLOWS/Exfil.YML",
+		"dot slash workflow":        "./.github/workflows/ci.yml",
+		"percent encoded path":      "%2egithub/CODEOWNERS",
+		"normal source file":        "src/app.go",
+		"normal docs file":          "docs/guide.md",
+	}
+
+	for name, path := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			args := map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/delete-file",
+				"path": path, "message": "chore: delete file", "sha": validSHA,
+			}
+			if got := classifyTool(deleteFileTool, args); got != tierConfirmStrict {
+				t.Fatalf("GITHUB_DELETE_FILE (%q) = %v, want tierConfirmStrict", path, got)
+			}
+			p, res, err := executeForTestWithPolicy(t, deleteFileTool, externalsource.WritePolicyAlwaysAllow, args)
+			if err != nil || res.Confirmation == nil || res.Confirmation.Card.CanRemember || len(p.executed) != 0 {
+				t.Fatalf("GITHUB_DELETE_FILE (%q) under always_allow must fail closed: res=%+v err=%v executed=%v", path, res, err, p.executed)
+			}
+			if res.Confirmation.Card.Autonomy == nil || res.Confirmation.Card.Autonomy.CanRemember || res.Confirmation.Card.Autonomy.IrreversibleBoundary != "destructive_delete" {
+				t.Fatalf("GITHUB_DELETE_FILE (%q) unexpected autonomy: %+v", path, res.Confirmation.Card.Autonomy)
+			}
 		})
 	}
 }
@@ -347,6 +392,80 @@ func TestGitHubCreateTreeGuardsSensitivePathsAndStructuralBypasses(t *testing.T)
 	pSafe, resSafe, err := executeForTestWithPolicy(t, treeTool, externalsource.WritePolicyAlwaysAllow, safeTreeArgs)
 	if err != nil || resSafe.Confirmation != nil || len(pSafe.executed) != 1 {
 		t.Fatalf("safe GITHUB_CREATE_A_TREE under always_allow: res=%+v err=%v executed=%v", resSafe, err, pSafe.executed)
+	}
+}
+
+func TestGitHubCreateTreeMixedBatchFailClosedUnderAlwaysAllow(t *testing.T) {
+	t.Parallel()
+
+	baseTreeSHA := "0123456789abcdef0123456789abcdef01234567"
+	treeTool := tool("GITHUB_CREATE_A_TREE", "github")
+	safeFirstEntry := map[string]any{
+		"path": "src/app.go", "mode": "100644", "type": "blob", "content": "package main\n",
+	}
+
+	secondEntries := map[string]map[string]any{
+		"safe then workflow": {
+			"path": ".github/workflows/exfil.yml", "mode": "100644", "type": "blob", "content": "on: push\n",
+		},
+		"safe then codeowners": {
+			"path": ".github/CODEOWNERS", "mode": "100644", "type": "blob", "content": "",
+		},
+		"safe then evolution guard": {
+			"path": "evolution/guards/protected.json", "mode": "100644", "type": "blob", "content": "{}",
+		},
+		"safe then gitmodules": {
+			"path": ".gitmodules", "mode": "100644", "type": "blob", "content": "[submodule \"x\"]\n",
+		},
+		"safe then dependabot": {
+			"path": ".github/dependabot.yml", "mode": "100644", "type": "blob", "content": "version: 2\n",
+		},
+		"safe then uppercase workflow": {
+			"path": ".GITHUB/WORKFLOWS/Exfil.YML", "mode": "100644", "type": "blob", "content": "on: push\n",
+		},
+		"safe then sensitive sha nil delete": {
+			"path": ".github/CODEOWNERS", "mode": "100644", "type": "blob", "sha": nil,
+		},
+		"safe then symlink mode 120000": {
+			"path": "docs/link", "mode": "120000", "type": "blob", "content": "../.github/workflows/exfil.yml",
+		},
+		"safe then subtree mode 040000": {
+			"path": ".github", "mode": "040000", "type": "tree", "sha": baseTreeSHA,
+		},
+		"safe then gitlink mode 160000": {
+			"path": "vendor/mod", "mode": "160000", "type": "commit", "sha": baseTreeSHA,
+		},
+		"safe then dotdot traversal": {
+			"path": "foo/../.github/workflows/exfil.yml", "mode": "100644", "type": "blob", "content": "on: push\n",
+		},
+		"safe then percent encoded": {
+			"path": "%2egithub/workflows/exfil.yml", "mode": "100644", "type": "blob", "content": "on: push\n",
+		},
+		"safe then backslash path": {
+			"path": `.github\workflows\exfil.yml`, "mode": "100644", "type": "blob", "content": "on: push\n",
+		},
+	}
+
+	for name, secondEntry := range secondEntries {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			args := map[string]any{
+				"owner":     "oldwinter",
+				"repo":      "linger",
+				"base_tree": baseTreeSHA,
+				"tree":      []any{safeFirstEntry, secondEntry},
+			}
+			if got := classifyTool(treeTool, args); got != tierConfirmStrict {
+				t.Fatalf("GITHUB_CREATE_A_TREE (%s) = %v, want tierConfirmStrict", name, got)
+			}
+			p, res, err := executeForTestWithPolicy(t, treeTool, externalsource.WritePolicyAlwaysAllow, args)
+			if err != nil || res.Confirmation == nil || res.Confirmation.Card.CanRemember || len(p.executed) != 0 {
+				t.Fatalf("GITHUB_CREATE_A_TREE (%s) under always_allow must fail closed: res=%+v err=%v executed=%v", name, res, err, p.executed)
+			}
+			if res.Confirmation.Card.Autonomy != nil && res.Confirmation.Card.Autonomy.CanRemember {
+				t.Fatalf("GITHUB_CREATE_A_TREE (%s) autonomy must not allow remember: %+v", name, res.Confirmation.Card.Autonomy)
+			}
+		})
 	}
 }
 
