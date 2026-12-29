@@ -1,20 +1,30 @@
 package multimodal
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
-const arbiterPythonProbeScript = "import sys; print(f'LINGER_PY3:{sys.version_info[0]}.{sys.version_info[1]}')"
+const (
+	arbiterPythonProbeScript  = "import sys; print(f'LINGER_PY3:{sys.version_info[0]}.{sys.version_info[1]}')"
+	arbiterPythonProbeTimeout = 5 * time.Second
+	arbiterProbeWaitDelay     = 250 * time.Millisecond
+)
 
 var (
 	arbiterTestPythonOnce sync.Once
@@ -26,6 +36,39 @@ func isWindowsAppsAliasPath(candidate string) bool {
 	return strings.Contains(normalized, "/microsoft/windowsapps/")
 }
 
+func runBoundedProbeCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.Discard
+	cmd.WaitDelay = arbiterProbeWaitDelay
+	cmd.Cancel = func() error {
+		return process.Signal(cmd, syscall.SIGKILL)
+	}
+	process.Prepare(cmd)
+	if err := process.Start(cmd); err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, arbiterProbeWaitDelay)
+		process.Release(cmd)
+	}()
+
+	err := cmd.Wait()
+	if err != nil {
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, arbiterProbeWaitDelay)
+		process.MarkRootExited(cmd)
+		return nil, err
+	}
+	process.MarkRootExited(cmd)
+	return stdout.Bytes(), nil
+}
+
 func validateRealPython3Executable(candidate string) bool {
 	trimmed := strings.TrimSpace(candidate)
 	if trimmed == "" || isWindowsAppsAliasPath(trimmed) {
@@ -35,9 +78,7 @@ func validateRealPython3Executable(candidate string) bool {
 	if err != nil || info.IsDir() {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, trimmed, "-c", arbiterPythonProbeScript).Output()
+	out, err := runBoundedProbeCommand(arbiterPythonProbeTimeout, trimmed, "-c", arbiterPythonProbeScript)
 	return err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "LINGER_PY3:3.")
 }
 
@@ -99,9 +140,7 @@ func discoverArbiterTestPython3() string {
 		if bin == "" || isWindowsAppsAliasPath(bin) {
 			return "", false
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, bin, args...).Output()
+		out, err := runBoundedProbeCommand(arbiterPythonProbeTimeout, bin, args...)
 		if err != nil {
 			return "", false
 		}
@@ -223,6 +262,23 @@ while os.path.exists(hold):
 	}
 }
 
+func probePIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		// On Windows os.FindProcess opens a PROCESS_QUERY_INFORMATION handle
+		// and fails once the process has exited and all handles are closed.
+		_ = proc.Release()
+		return true
+	}
+	return proc.Signal(syscall.Signal(0)) == nil
+}
+
 func TestArbiterPythonHelperFiltersWindowsAppsStubs(t *testing.T) {
 	t.Parallel()
 	if !isWindowsAppsAliasPath(`C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps\python3.exe`) {
@@ -234,5 +290,60 @@ func TestArbiterPythonHelperFiltersWindowsAppsStubs(t *testing.T) {
 	py := resolveArbiterTestPython3(t)
 	if !validateRealPython3Executable(py) {
 		t.Fatalf("resolved Python %q failed validation", py)
+	}
+}
+
+func TestArbiterPythonProbeBoundsGrandchildPipeHold(t *testing.T) {
+	t.Parallel()
+	pyBin := resolveArbiterTestPython3(t)
+
+	for _, tc := range []struct {
+		name         string
+		parentSleeps bool
+	}{
+		{name: "TimeoutWithGrandchildHoldingPipes", parentSleeps: true},
+		{name: "ParentExitsWithGrandchildHoldingPipes", parentSleeps: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+			parentTail := "sys.exit(0)"
+			if tc.parentSleeps {
+				parentTail = "time.sleep(2.5)"
+			}
+			script := fmt.Sprintf(`import os, subprocess, sys, time
+pid_file = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2.5)"])
+with open(pid_file, "w", encoding="utf-8") as fh:
+    fh.write(str(child.pid))
+    fh.flush()
+%s
+`, parentTail)
+
+			start := time.Now()
+			_, err := runBoundedProbeCommand(300*time.Millisecond, pyBin, "-c", script, pidFile)
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatalf("expected probe with 2.5s grandchild pipe holder to fail, got nil in %v", elapsed)
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("probe took %v, want < 1s (grandchild pipe hold leaked past timeout/WaitDelay)", elapsed)
+			}
+			rawPID, readErr := os.ReadFile(pidFile)
+			if readErr != nil {
+				t.Fatalf("expected grandchild pid file %s to be written before probe ended: %v", pidFile, readErr)
+			}
+			grandchildPID, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+			if convErr != nil || grandchildPID <= 0 {
+				t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), convErr)
+			}
+			deadline := time.Now().Add(250 * time.Millisecond)
+			for probePIDAlive(grandchildPID) && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if probePIDAlive(grandchildPID) {
+				t.Fatalf("grandchild pid %d survived probe termination", grandchildPID)
+			}
+		})
 	}
 }

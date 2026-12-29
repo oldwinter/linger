@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -228,14 +229,44 @@ func TestLivePlaygroundNestedPathsAndFailClosedTraversal(t *testing.T) {
 		t.Fatalf("ListPlayground(a/b) = %v", deepList)
 	}
 
-	// Fail-closed rejection of backslash inputs and parent-directory traversal on all OSes.
+	// Plant decoy relative files matching rooted/drive-prefixed paths inside the
+	// playground root to prove rejection happens before trimming or joining.
+	if err := os.MkdirAll(filepath.Join(roomDir, "etc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "etc", "passwd"), []byte("decoy-passwd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(filepath.Join(roomDir, "C:"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roomDir, "C:", "Windows"), []byte("decoy-win"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roomDir, "C:foo"), []byte("decoy-drive-rel"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fail-closed rejection of rooted, drive-prefixed, backslash, and traversal inputs on all OSes.
 	for _, bad := range []string{
+		`/`,
+		`/etc/passwd`,
+		`/drafts/note.md`,
+		`//server/share`,
+		`C:/Windows`,
+		`c:/Windows`,
+		`C:\Windows`,
+		`C:foo`,
+		`foo\bar`,
 		`drafts\note.md`,
 		`a\b\c.txt`,
 		`..\secret`,
 		`drafts\..\secret`,
 		`\`,
 		`..`,
+		`../escape`,
 		`../secret`,
 		`drafts/../../secret`,
 	} {

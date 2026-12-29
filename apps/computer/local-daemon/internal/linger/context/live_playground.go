@@ -162,14 +162,22 @@ func (s *ViewStore) PlaygroundFilePath(ctx context.Context, tenantID, agentID st
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(directory, filepath.FromSlash(strings.Trim(relative, "/"))), nil
+	return filepath.Join(directory, filepath.FromSlash(strings.TrimRight(relative, "/"))), nil
+}
+
+func hasWindowsDrivePrefix(relative string) bool {
+	if len(relative) < 2 || relative[1] != ':' {
+		return false
+	}
+	ch := relative[0]
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
 }
 
 func openPlaygroundPath(directory, relative string) (*os.File, error) {
-	if strings.Contains(relative, "\\") {
+	if strings.ContainsAny(relative, "\\\x00") || strings.HasPrefix(relative, "/") || hasWindowsDrivePrefix(relative) {
 		return nil, ErrPlaygroundPath
 	}
-	relative = strings.Trim(relative, "/")
+	relative = strings.TrimRight(relative, "/")
 	if relative == "" || relative == "." {
 		return os.Open(directory)
 	}
