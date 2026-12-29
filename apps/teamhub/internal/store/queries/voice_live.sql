@@ -367,9 +367,9 @@ page_candidates AS (
        WHERE saved.tenant_id = r.tenant_id AND saved.room_id = r.id
          AND saved.resource_id = m.id AND saved.event_type = 'message.created'
          AND saved.room_seq <= CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END)))
-     AND CASE WHEN membership.room_id IS NOT NULL AND r.id = ANY (
-       SELECT work_room.room_id FROM work_item_room_links work_room
-       WHERE work_room.tenant_id = sqlc.arg(tenant_id)::text AND work_room.link_type = 'work'
+     AND CASE WHEN (departure.room_id IS NULL OR departure.room_id IS NOT NULL) AND EXISTS (
+       SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work'
      ) THEN 'work' ELSE '' END <> 'work'
    ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int)
   UNION ALL
@@ -399,14 +399,14 @@ page_candidates AS (
        WHERE saved.tenant_id = r.tenant_id AND saved.room_id = r.id
          AND saved.resource_id = m.id AND saved.event_type = 'message.created'
          AND saved.room_seq <= CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END)))
-     AND CASE WHEN membership.room_id IS NOT NULL AND r.id = ANY (
-       SELECT work_room.room_id FROM work_item_room_links work_room
-       WHERE work_room.tenant_id = sqlc.arg(tenant_id)::text AND work_room.link_type = 'work'
+     AND CASE WHEN (departure.room_id IS NULL OR departure.room_id IS NOT NULL) AND EXISTS (
+       SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work'
      ) THEN 'work' ELSE '' END <> 'work'
    ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int)
 ),
 page AS (
-  SELECT id, created_at FROM page_candidates ORDER BY created_at DESC, id DESC LIMIT sqlc.arg(page_limit)::int
+  SELECT id, created_at FROM page_candidates
 )
 SELECT m.id, m.tenant_id, m.room_id, m.author_actor_id, m.body, m.segments, m.message_kind,
        m.card_context_message_id, m.card_title, m.card_kind, m.created_at,

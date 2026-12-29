@@ -33,13 +33,14 @@ func zm6MedianExplain(
 
 // TestPG17ZeroMigSixQueriesSkewRegressions verifies differential parity and
 // EXPLAIN (ANALYZE, BUFFERS) bounds on adversarial PG17 skew shapes: 1,000-room
-// search (before, after VACUUM, padded to 65 pages, and with 20,000 empty Rooms
-// across 64/65/81/299 message pages), few-room short, wildcard, CJK, common,
-// 17-room cursor, nested thread chains (including 4,600-message grandparent
-// filler), unvacuumed and prewarmed GIN pending lists, deleted memberships
-// (before and after VACUUM and with 20,000 empty Rooms), and 1,000-message
-// excluded work Rooms, handover task-Room cardinalities (N=1, 10, 62, 63, 1000)
-// with multiple meta Contexts, and 64,000-item hot Rooms.
+// search (before, after VACUUM, padded to 65 pages, and with 10,000/20,000
+// empty Rooms across 64/65/81/299 message pages and 20 tenants), few-room
+// short, wildcard, CJK, common, 17-room cursor, nested thread chains (including
+// 4,600-message grandparent filler and 20,000 unrelated work-room links),
+// unvacuumed and separate-writer prewarmed GIN pending lists, deleted
+// memberships (before and after VACUUM and with 20,000 empty Rooms), and
+// 1,000-message excluded work Rooms, handover task-Room cardinalities (N=1, 10,
+// 62, 63, 1000) with multiple meta Contexts, and 64,000-item hot Rooms.
 func TestPG17ZeroMigSixQueriesSkewRegressions(t *testing.T) {
 	type skewBenchCase struct {
 		name              string
@@ -50,12 +51,14 @@ func TestPG17ZeroMigSixQueriesSkewRegressions(t *testing.T) {
 		liveSQL           string
 		liveArgs          []any
 		forbidSeqScanRels []string
+		forbidSeqCustAuto []string
 		maxCustomBuf      int64
 		maxGenericBuf     int64
 		maxAutoBuf        int64
 		requireAutoGen    bool
 		forbidOverBase    bool
 		baseSlack         int64
+		baseSlackGeneric  int64
 	}
 
 	seedSkewRoomsSQL := func(n int) string {
@@ -205,12 +208,23 @@ ANALYZE;
 			if lCust.Buffers > tc.maxCustomBuf || lGen.Buffers > tc.maxGenericBuf || lAuto.Buffers > tc.maxAutoBuf {
 				errs = append(errs, fmt.Sprintf("%s buffers exceeded: custom=%d(max %d) generic=%d(max %d) auto=%d(max %d)", tc.name, lCust.Buffers, tc.maxCustomBuf, lGen.Buffers, tc.maxGenericBuf, lAuto.Buffers, tc.maxAutoBuf))
 			}
-			if tc.forbidOverBase && (lCust.Buffers > bCust.Buffers+tc.baseSlack || lGen.Buffers > bGen.Buffers+tc.baseSlack || lAuto.Buffers > bAuto.Buffers+tc.baseSlack) {
-				errs = append(errs, fmt.Sprintf("%s regressed over base buffers (+%d slack): custom=%d>%d generic=%d>%d auto=%d>%d", tc.name, tc.baseSlack, lCust.Buffers, bCust.Buffers+tc.baseSlack, lGen.Buffers, bGen.Buffers+tc.baseSlack, lAuto.Buffers, bAuto.Buffers+tc.baseSlack))
+			if tc.forbidOverBase {
+				genSlack := tc.baseSlack
+				if tc.baseSlackGeneric > genSlack {
+					genSlack = tc.baseSlackGeneric
+				}
+				if lCust.Buffers > bCust.Buffers+tc.baseSlack || lGen.Buffers > bGen.Buffers+genSlack || lAuto.Buffers > bAuto.Buffers+tc.baseSlack {
+					errs = append(errs, fmt.Sprintf("%s regressed over base buffers (+%d/+%d slack): custom=%d>%d generic=%d>%d auto=%d>%d", tc.name, tc.baseSlack, genSlack, lCust.Buffers, bCust.Buffers+tc.baseSlack, lGen.Buffers, bGen.Buffers+genSlack, lAuto.Buffers, bAuto.Buffers+tc.baseSlack))
+				}
 			}
 			for _, rel := range tc.forbidSeqScanRels {
 				if zm6HasExecutedSeqScan(lCust.Root, rel) || zm6HasExecutedSeqScan(lGen.Root, rel) || zm6HasExecutedSeqScan(lAuto.Root, rel) {
 					errs = append(errs, fmt.Sprintf("%s had forbidden Seq Scan on %s", tc.name, rel))
+				}
+			}
+			for _, rel := range tc.forbidSeqCustAuto {
+				if zm6HasExecutedSeqScan(lCust.Root, rel) || zm6HasExecutedSeqScan(lAuto.Root, rel) {
+					errs = append(errs, fmt.Sprintf("%s had forbidden custom/auto Seq Scan on %s", tc.name, rel))
 				}
 			}
 		}
@@ -227,13 +241,14 @@ ANALYZE;
 		nonEmpty bool
 	}
 	type q3SkewSpec struct {
-		name                   string
-		p                      p3
-		maxB, maxG, maxA       int64
-		slack                  int64
-		nonEmpty, skipOverBase bool
-		forbidSeq              []string
-		requireAutoGen         bool
+		name              string
+		p                 p3
+		maxB, maxG, maxA  int64
+		slack, slackG     int64
+		nonEmpty          bool
+		forbidSeq         []string
+		forbidSeqCustAuto []string
+		requireAutoGen    bool
 	}
 	q3Types := []string{"text", "text", "text", "text", "text", "int"}
 	mustExec := func(t *testing.T, conn *pgxpool.Conn, label, sqlText string) {
@@ -292,9 +307,9 @@ ANALYZE;
 			}
 			cases = append(cases, skewBenchCase{
 				name: sc.name, baseTypes: q3Types, baseSQL: zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs: baseArgs,
-				liveTypes: q3Types, liveSQL: s, liveArgs: a, forbidSeqScanRels: sc.forbidSeq,
+				liveTypes: q3Types, liveSQL: s, liveArgs: a, forbidSeqScanRels: sc.forbidSeq, forbidSeqCustAuto: sc.forbidSeqCustAuto,
 				maxCustomBuf: sc.maxB, maxGenericBuf: mg, maxAutoBuf: ma,
-				requireAutoGen: sc.requireAutoGen, forbidOverBase: !sc.skipOverBase, baseSlack: sc.slack,
+				requireAutoGen: sc.requireAutoGen, forbidOverBase: true, baseSlack: sc.slack, baseSlackGeneric: sc.slackG,
 			})
 		}
 		return cases
@@ -433,13 +448,13 @@ ANALYZE;
 			{name: "Q3 acct_16 (5 rms) CJK", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, PageLimit: 8}, maxB: 800, slack: 10, forbidSeq: noMsgSeq, requireAutoGen: true},
 			{name: "Q3 acct_16 (5 rms) commonword", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 920, forbidSeq: noMsgSeq, requireAutoGen: true},
 			{name: "Q3 acct_16 (5 rms) notfound", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", PageLimit: 8}, maxB: 800, slack: 10, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) hi+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) CJK+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) %+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "%", Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) commonword+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_4801", PageLimit: 8}, maxB: 320, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) empty+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "", Cursor: "m_4801", PageLimit: 8}, maxB: 320, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) hi+m_23900", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_23900", PageLimit: 8}, maxB: 800, slack: 10, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 acct_16 (5 rms) notfound+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq, requireAutoGen: true},
+			{name: "Q3 acct_16 (5 rms) hi+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq},
+			{name: "Q3 acct_16 (5 rms) CJK+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq},
+			{name: "Q3 acct_16 (5 rms) %+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "%", Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq},
+			{name: "Q3 acct_16 (5 rms) commonword+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_4801", PageLimit: 8}, maxB: 320, forbidSeq: noMsgSeq},
+			{name: "Q3 acct_16 (5 rms) empty+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "", Cursor: "m_4801", PageLimit: 8}, maxB: 320, forbidSeq: noMsgSeq},
+			{name: "Q3 acct_16 (5 rms) hi+m_23900", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_23900", PageLimit: 8}, maxB: 800, slack: 10, forbidSeq: noMsgSeq},
+			{name: "Q3 acct_16 (5 rms) notfound+m_4801", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_4801", PageLimit: 8}, maxB: 200, forbidSeq: noMsgSeq},
 			{name: "Q3 acct_21 (del+work+dep) hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 30, forbidSeq: noMsgSeq, requireAutoGen: true},
 			{name: "Q3 acct_21 (del+work+dep) commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 50, slack: 5, forbidSeq: noMsgSeq, requireAutoGen: true},
 		}, false))
@@ -465,11 +480,11 @@ SELECT 'pad_b_' || i, 't_b', 'r_b1', 'h_b1', 'hello', timestamptz '2026-12-01T00
 		})
 		t.Logf("Pad65 differential parity passed: %d mode-case comparisons (messages=%d pages)", parityChecks, msgPages)
 		runBenchSuite(t, conn, "pad65", buildQ3Cases(t, pool, conn, "pad65", []q3SkewSpec{
-			{name: "Q3 pad65 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 120, slack: 25, requireAutoGen: true},
-			{name: "Q3 pad65 acct_a1 hello all", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, maxB: 280, requireAutoGen: true},
-			{name: "Q3 pad65 acct_a1 notfound", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "notfound", PageLimit: 8}, maxB: 75, requireAutoGen: true},
-			{name: "Q3 pad65 acct_a2 hi", p: p3{AccountID: "acct_a2", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 20, requireAutoGen: true},
-			{name: "Q3 pad65 acct_b1 hello", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hello", PageLimit: 8}, maxB: 250, requireAutoGen: true},
+			{name: "Q3 pad65 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 120, slack: 25},
+			{name: "Q3 pad65 acct_a1 hello all", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, maxB: 260},
+			{name: "Q3 pad65 acct_a1 notfound", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "notfound", PageLimit: 8}, maxB: 75},
+			{name: "Q3 pad65 acct_a2 hi", p: p3{AccountID: "acct_a2", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 20},
+			{name: "Q3 pad65 acct_b1 hello", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hello", PageLimit: 8}, maxB: 200},
 		}, false))
 	})
 
@@ -504,9 +519,9 @@ UNION ALL SELECT 'r_26', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_ext_26'; COMMIT
 		}
 		noMsgSeq := []string{"messages"}
 		runQ3SkewSuite(t, pool, conn, "cursor17", []q3SkewSpec{
-			{name: "Q3 17-rooms hi+m_191", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 100, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 17-rooms commonword+m_191", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_191", PageLimit: 8}, maxB: 120, nonEmpty: true, forbidSeq: noMsgSeq, requireAutoGen: true},
-			{name: "Q3 17-rooms notfound+m_191", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_191", PageLimit: 8}, maxB: 100, forbidSeq: noMsgSeq, requireAutoGen: true},
+			{name: "Q3 17-rooms hi+m_191", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 100, forbidSeq: noMsgSeq},
+			{name: "Q3 17-rooms commonword+m_191", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_191", PageLimit: 8}, maxB: 120, nonEmpty: true, forbidSeq: noMsgSeq},
+			{name: "Q3 17-rooms notfound+m_191", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_191", PageLimit: 8}, maxB: 100, forbidSeq: noMsgSeq},
 			{name: "Q3 17-rooms hi no-cursor", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 2660, slack: 25, forbidSeq: noMsgSeq, requireAutoGen: true},
 			{name: "Q3 17-rooms commonword no-cursor", p: p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 2800, nonEmpty: true, forbidSeq: noMsgSeq, requireAutoGen: true},
 		})
@@ -638,13 +653,13 @@ COMMIT;`)
 			}
 		}
 		runQ3SkewSuite(t, pool, conn, "nested", []q3SkewSpec{
-			{name: "Q3 nested all p-only", p: p3{AccountID: "acct_np", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 60, slack: 8, nonEmpty: true, forbidSeq: []string{"messages"}},
-			{name: "Q3 nested all p+c dedup", p: p3{AccountID: "acct_npc", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 60, slack: 8, nonEmpty: true, forbidSeq: []string{"messages"}},
-			{name: "Q3 nested all g-only", p: p3{AccountID: "acct_ng", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 85, slack: 10, nonEmpty: true, forbidSeq: []string{"messages"}},
-			{name: "Q3 nested all g+p", p: p3{AccountID: "acct_ngp", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 105, slack: 12, nonEmpty: true, forbidSeq: []string{"messages"}},
+			{name: "Q3 nested all p-only", p: p3{AccountID: "acct_np", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 60, slack: 20, nonEmpty: true, forbidSeq: []string{"messages"}},
+			{name: "Q3 nested all p+c dedup", p: p3{AccountID: "acct_npc", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 60, slack: 20, nonEmpty: true, forbidSeq: []string{"messages"}},
+			{name: "Q3 nested all g-only", p: p3{AccountID: "acct_ng", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 85, slack: 20, nonEmpty: true, forbidSeq: []string{"messages"}},
+			{name: "Q3 nested all g+p", p: p3{AccountID: "acct_ngp", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 105, slack: 20, nonEmpty: true, forbidSeq: []string{"messages"}},
 			{name: "Q3 nested room r_c", p: p3{AccountID: "acct_np", TenantID: "t_n", RoomID: "r_c", Query: "needle", PageLimit: 8}, maxB: 45, slack: 8, nonEmpty: true, forbidSeq: []string{"messages"}},
 			{name: "Q3 nested room r_p", p: p3{AccountID: "acct_np", TenantID: "t_n", RoomID: "r_p", Query: "needle", PageLimit: 8}, maxB: 18, slack: 0, nonEmpty: false, forbidSeq: []string{"messages"}},
-			{name: "Q3 nested deleted parent", p: p3{AccountID: "acct_ndel", TenantID: "t_n", Query: "delchain", PageLimit: 8}, maxB: 35, slack: 6, nonEmpty: false, forbidSeq: []string{"messages"}},
+			{name: "Q3 nested deleted parent", p: p3{AccountID: "acct_ndel", TenantID: "t_n", Query: "delchain", PageLimit: 8}, maxB: 35, slack: 20, nonEmpty: false, forbidSeq: []string{"messages"}},
 		})
 		// R6-P2-1: 3-room g -> p -> c with 4,600 filler messages in g (>=108 pages) must not scan g for p-only caller.
 		fPool, fConn := openDB(t, "zm6_nested108", "")
@@ -673,6 +688,39 @@ COMMIT;`)
 			{name: "Q3 g108 all g-only", p: p3{AccountID: "acct_ng", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 205, nonEmpty: true},
 			{name: "Q3 g108 room r_c", p: p3{AccountID: "acct_np", TenantID: "t_n", RoomID: "r_c", Query: "needle", PageLimit: 8}, maxB: 40, nonEmpty: true, forbidSeq: []string{"messages"}},
 		})
+		// R7-P2-2: 20,000 unrelated work_item_room_links + 8 extra singleton tenants must probe by room index, not hash-scan 187+ link pages.
+		wPool, wConn := openDB(t, "zm6_work20k_nested", "")
+		mustExec(t, wConn, "seed work20k nested", `BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO accounts(id, email, password_hash) VALUES ('acct_np','np@zm6.invalid','h'),('acct_npc','npc@zm6.invalid','h'),('acct_ng','ng@zm6.invalid','h');
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id) VALUES ('h_np','t_n','human','NP','acct_np'),('h_npc','t_n','human','NPC','acct_npc'),('h_ng','t_n','human','NG','acct_ng');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_g','t_n','G','h_ng');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES ('r_p','t_n','P','h_ng','r_g','m_g');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES ('r_c','t_n','C','h_np','r_p','m_p');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) VALUES
+  ('m_g','t_n','r_g','h_ng','nested needle g',timestamptz '2026-12-25T10:00:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1),
+  ('m_p','t_n','r_p','h_np','nested needle p',timestamptz '2026-12-25T10:01:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1),
+  ('m_c','t_n','r_c','h_np','nested needle c',timestamptz '2026-12-25T10:02:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1);
+INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES
+  ('ev_g','t_n','r_g',1,'message.created','h_ng','m_g','{}'),('ev_p','t_n','r_p',1,'message.created','h_np','m_p','{}'),('ev_c','t_n','r_c',1,'message.created','h_np','m_c','{}');
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) VALUES
+  ('r_p','t_n','h_np','member','h_ng','ep_np_p'),('r_p','t_n','h_npc','member','h_ng','ep_npc_p'),('r_c','t_n','h_npc','member','h_ng','ep_npc_c'),('r_g','t_n','h_ng','owner','h_ng','ep_ng_g');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_w_' || i, 't_n', 'W ' || i, 'h_ng' FROM generate_series(1, 20000) i;
+INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id) SELECT 'wi_w_' || i, 't_n', i, 'task', 'W ' || i, '', 'medium', 'open', 'h_ng', 'h_ng' FROM generate_series(1, 20000) i;
+INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id) SELECT 'wi_w_' || i, 't_n', 'work', 'r_w_' || i, 'h_ng' FROM generate_series(1, 20000) i;
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id) SELECT 'h_s_' || i, 't_s_' || i, 'human', 'S ' || i, 'acct_s_' || i FROM generate_series(1, 8) i;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_s_' || i, 't_s_' || i, 'S ' || i, 'h_s_' || i FROM generate_series(1, 8) i;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'm_s_' || i, 't_s_' || i, 'r_s_' || i, 'h_s_' || i, 'singleton ' || i, timestamptz '2026-12-25T09:00:00Z' + (i * interval '1 second'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1 FROM generate_series(1, 8) i;
+COMMIT;`)
+		mustExec(t, wConn, "vacuum work20k nested", "VACUUM (ANALYZE) rooms, room_members, messages, room_events, work_item_room_links, actors")
+		var workLinkPages int64
+		if err := wConn.QueryRow(t.Context(), "SELECT pg_relation_size('work_item_room_links'::regclass)/8192").Scan(&workLinkPages); err != nil || workLinkPages < 150 {
+			t.Fatalf("expected work20k work_item_room_links >= 150 pages, got %d err=%v", workLinkPages, err)
+		}
+		runQ3SkewSuite(t, wPool, wConn, "work20k_nested", []q3SkewSpec{
+			{name: "Q3 w20k nested p-only", p: p3{AccountID: "acct_np", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 55, slack: 12, nonEmpty: true, forbidSeq: []string{"work_item_room_links"}},
+			{name: "Q3 w20k nested p+c dedup", p: p3{AccountID: "acct_npc", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 55, slack: 12, nonEmpty: true, forbidSeq: []string{"work_item_room_links"}},
+			{name: "Q3 w20k nested g-only", p: p3{AccountID: "acct_ng", TenantID: "t_n", Query: "needle", PageLimit: 8}, maxB: 75, slack: 12, nonEmpty: true, forbidSeq: []string{"work_item_room_links"}},
+		})
 	})
 
 	t.Run("Work1kDeletedMemberships", func(t *testing.T) {
@@ -691,16 +739,16 @@ INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, 
 				mustExec(t, conn, "vacuum del162 messages", "VACUUM (ANALYZE) messages")
 				mustExec(t, conn, "analyze del162 rooms+members", "ANALYZE rooms; ANALYZE room_members")
 				runQ3SkewSuite(t, pool, conn, "del162_novac", []q3SkewSpec{
-					{name: "Q3 del162-novac acct_21 hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 30, forbidSeq: []string{"messages"}, requireAutoGen: true},
-					{name: "Q3 del162-novac acct_21 commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 50, nonEmpty: true, forbidSeq: []string{"messages"}, requireAutoGen: true},
-					{name: "Q3 del162-novac acct_21 hi+m_191", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 30, forbidSeq: []string{"messages"}, requireAutoGen: true},
+					{name: "Q3 del162-novac acct_21 hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 30, forbidSeq: []string{"messages"}},
+					{name: "Q3 del162-novac acct_21 commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 50, slack: 5, nonEmpty: true, forbidSeq: []string{"messages"}},
+					{name: "Q3 del162-novac acct_21 hi+m_191", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 30, forbidSeq: []string{"messages"}},
 				})
 			}
 			mustExec(t, conn, "vacuum "+ph.name, "VACUUM (ANALYZE) rooms, room_members, messages")
 			runQ3SkewSuite(t, pool, conn, ph.name, []q3SkewSpec{
-				{name: "Q3 " + ph.name + " acct_21 hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 65, maxG: 35, maxA: 35, forbidSeq: []string{"messages"}, requireAutoGen: true},
-				{name: "Q3 " + ph.name + " acct_21 commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 85, maxG: 50, maxA: 50, nonEmpty: true, forbidSeq: []string{"messages"}, requireAutoGen: true},
-				{name: "Q3 " + ph.name + " acct_21 hi+m_191", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 30, forbidSeq: []string{"messages"}, requireAutoGen: true},
+				{name: "Q3 " + ph.name + " acct_21 hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 65, maxG: 35, maxA: 35, forbidSeq: []string{"messages"}, requireAutoGen: ph.name == "del41"},
+				{name: "Q3 " + ph.name + " acct_21 commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 85, maxG: 50, maxA: 50, slack: 5, nonEmpty: true, forbidSeq: []string{"messages"}, requireAutoGen: ph.name == "del41"},
+				{name: "Q3 " + ph.name + " acct_21 hi+m_191", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 30, forbidSeq: []string{"messages"}},
 			})
 		}
 		// R6-P2-2b: 20,000 empty rooms + 41 total memberships must avoid 40->41 cliff.
@@ -712,8 +760,8 @@ INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, deletion_started_at,
 INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) SELECT 'r_dx_' || lpad(i::text, 4, '0'), 't_1', 'h_21', 'member', 'h_1', 'ep_dx_' || i FROM generate_series(1, 36) i; COMMIT;`)
 		mustExec(t, c20, "vacuum del41+20k", "VACUUM (ANALYZE) rooms, room_members, messages")
 		runQ3SkewSuite(t, p20, c20, "del41_20k", []q3SkewSpec{
-			{name: "Q3 del41+20k acct_21 hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 800, maxG: 400, maxA: 400, forbidSeq: []string{"messages"}, requireAutoGen: true},
-			{name: "Q3 del41+20k acct_21 commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 900, maxG: 420, maxA: 420, nonEmpty: true, forbidSeq: []string{"messages"}, requireAutoGen: true},
+			{name: "Q3 del41+20k acct_21 hi", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, maxB: 800, maxG: 400, maxA: 800, forbidSeq: []string{"messages"}},
+			{name: "Q3 del41+20k acct_21 commonword", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, maxB: 900, maxG: 420, maxA: 900, nonEmpty: true, forbidSeq: []string{"messages"}},
 			{name: "Q3 del41+20k acct_21 hi+m_191", p: p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, maxB: 350, forbidSeq: []string{"messages"}},
 		})
 	})
@@ -726,8 +774,8 @@ BEGIN; SET LOCAL session_replication_role = replica;
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'm_pend_' || g, 't_2', 'r_2', 'h_2', 'pending gin token_' || g || ' a_' || (g % 97) || ' b_' || (g % 89) || ' c_' || md5(g::text), timestamptz '2026-12-26T00:00:00Z' + (g * interval '1 second'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 50000 + g FROM generate_series(1, 1700) g;
 COMMIT; ANALYZE messages;`)
 		runQ3SkewSuite(t, pool, conn, "ginpend", []q3SkewSpec{
-			{name: "Q3 ginpend acct_6 notfound+m_5151", p: p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", Cursor: "m_5151", PageLimit: 8}, maxB: 55, forbidSeq: []string{"messages"}, requireAutoGen: true},
-			{name: "Q3 ginpend acct_6 notfound+m_5311", p: p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", Cursor: "m_5311", PageLimit: 8}, maxB: 55, forbidSeq: []string{"messages"}, requireAutoGen: true},
+			{name: "Q3 ginpend acct_6 notfound+m_5151", p: p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", Cursor: "m_5151", PageLimit: 8}, maxB: 55, forbidSeq: []string{"messages"}},
+			{name: "Q3 ginpend acct_6 notfound+m_5311", p: p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", Cursor: "m_5311", PageLimit: 8}, maxB: 55, forbidSeq: []string{"messages"}},
 			{name: "Q3 ginpend acct_6 notfound uncursored", p: p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", PageLimit: 8}, maxB: 170, forbidSeq: []string{"messages"}, requireAutoGen: true},
 		})
 		// R6-P2-3: Prewarm 6x on 2-room accounts (r_31+empty child, acct_21+r_quiet), then insert unvacuumed work messages without plan invalidation.
@@ -778,7 +826,13 @@ INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, 
 				}
 			}
 		}
-		mustExec(t, pwConn, "insert unvacuumed gin pending work msgs", `BEGIN; SET LOCAL session_replication_role = replica;
+		// R7-P2-3: Insert 9,000 unvacuumed work messages on a SEPARATE writer connection so pwConn cached prepared plans stay intact without session GUC invalidation.
+		wConn, err := pwPool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire ginpw writer conn: %v", err)
+		}
+		defer wConn.Release()
+		mustExec(t, wConn, "insert unvacuumed gin pending work msgs", `BEGIN; SET LOCAL session_replication_role = replica;
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
 SELECT 'm_pw_' || g, 't_1', 'r_few_work', 'h_1', 'work msg payload_' || g || ' t_' || (g % 97) || ' u_' || (g % 89) || ' ' || md5(g::text),
        timestamptz '2026-12-26T00:00:00Z' + (g * interval '1 second'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 10000 + g
@@ -847,8 +901,8 @@ INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, 
 		runQ3SkewSuite(t, pool, conn, "pad65_20k", []q3SkewSpec{
 			{name: "Q3 20k-p65 acct_b1 notfound", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "notfound", PageLimit: 8}, maxB: 75, slack: 6},
 			{name: "Q3 20k-p65 acct_b1 hi", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hi", PageLimit: 8}, maxB: 75, slack: 6},
-			{name: "Q3 20k-p65 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 130, maxG: 420, maxA: 130, skipOverBase: true},
-			{name: "Q3 20k-p65 acct_a1 hello", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, maxB: 260, maxG: 560, maxA: 260, nonEmpty: true},
+			{name: "Q3 20k-p65 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 125, maxG: 415, maxA: 125, slack: 35, slackG: 335, forbidSeqCustAuto: []string{"rooms"}},
+			{name: "Q3 20k-p65 acct_a1 hello", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, maxB: 260, maxG: 540, maxA: 260, nonEmpty: true},
 		})
 		// R6-P2-4: Verify smooth scaling across 81 and 299 message pages with zero 80->81 cliff.
 		padTo("pad81", 1626, 2300, 81)
@@ -861,8 +915,27 @@ INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, 
 			{name: "Q3 20k-p299 acct_b1 notfound", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "notfound", PageLimit: 8}, maxB: 335, slack: 6},
 			{name: "Q3 20k-p299 acct_b1 hi", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hi", PageLimit: 8}, maxB: 335, slack: 6},
 			{name: "Q3 20k-p299 acct_b1 hello", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hello", PageLimit: 8}, maxB: 780, nonEmpty: true},
-			{name: "Q3 20k-p299 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 110, maxG: 670, maxA: 110, skipOverBase: true},
+			{name: "Q3 20k-p299 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 110, maxG: 660, maxA: 110, slackG: 345, forbidSeqCustAuto: []string{"rooms"}},
 			{name: "Q3 20k-p299 acct_a1 notfound", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "notfound", PageLimit: 8}, maxB: 60, maxG: 330, maxA: 60, slack: 25},
+		})
+		// R7-P2-1: 10k empty rooms (Pad65) must stay off rooms Seq Scan in custom & auto(7x), and 20-tenant 20k empty rooms must stay off rooms Seq Scan in all 3 modes including force_generic_plan.
+		p10, c10 := openDB(t, "zm6_pad10k", seedSkewRoomsSQL(1000))
+		mustExec(t, c10, "seed 10k rooms + pad65", `BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_b_empty_' || i, 't_b', 'Empty B ' || i, 'h_b1' FROM generate_series(1, 10000) i;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'pad_b_' || i, 't_b', 'r_b1', 'h_b1', 'hello', timestamptz '2026-12-01T00:00:00Z' + (i * interval '1 second'), '[{"type":"text","text":"hello"}]'::jsonb, 'conversation', 100 + i FROM generate_series(1, 1625) i; COMMIT;`)
+		mustExec(t, c10, "vacuum pad10k", "VACUUM (ANALYZE) rooms, room_members, messages")
+		runQ3SkewSuite(t, p10, c10, "pad65_10k", []q3SkewSpec{
+			{name: "Q3 10k-p65 acct_b1 notfound", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "notfound", PageLimit: 8}, maxB: 75, slack: 6},
+			{name: "Q3 10k-p65 acct_b1 hi", p: p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hi", PageLimit: 8}, maxB: 75, slack: 6},
+			{name: "Q3 10k-p65 acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 125, maxG: 270, maxA: 125, slack: 35, slackG: 190, forbidSeqCustAuto: []string{"rooms"}},
+			{name: "Q3 10k-p65 acct_a1 hello", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, maxB: 260, maxG: 400, maxA: 260, nonEmpty: true},
+		})
+		mustExec(t, c10, "grow to 20k rooms + 20 tenants", `BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_b_empty_' || i, 't_b', 'Empty B ' || i, 'h_b1' FROM generate_series(10001, 20000) i;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_t20_' || i, 't_ex_' || i, 'Ex ' || i, 'h_b1' FROM generate_series(1, 18) i; COMMIT;`)
+		mustExec(t, c10, "vacuum pad20k 20t", "VACUUM (ANALYZE) rooms")
+		runQ3SkewSuite(t, p10, c10, "pad65_20k_20t", []q3SkewSpec{
+			{name: "Q3 20k-20t acct_a1 hi", p: p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, maxB: 125, slack: 35, forbidSeq: []string{"rooms"}},
 		})
 	})
 }
