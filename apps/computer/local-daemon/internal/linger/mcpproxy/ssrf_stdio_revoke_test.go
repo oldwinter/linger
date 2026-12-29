@@ -2,12 +2,16 @@ package mcpproxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -270,22 +274,139 @@ func TestSSRFAndStdioAdversarialHardening(t *testing.T) {
 }
 
 func TestSetConcurrencyRace(t *testing.T) {
-	// Verify Set mutex guards concurrent Config/LocalToolNames/ComputerEndpoints/Revoke.
-	set, err := Open(context.Background(), nil, OperationIdentity{OperationID: "op-race", ExecutionLeaseID: "lease-race"})
+	// Verify Set mutex guards concurrent Config/LocalToolNames/ComputerEndpoints
+	// reads against real AddLocal and Revoke mutations.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	set, err := Open(context.Background(), mustDescriptors(t, []Descriptor{
+		{Name: "revoked_srv", RelayURL: upstream.URL, RelayToken: strings.Repeat("a", 32), ExpiresAt: time.Now().Add(time.Minute)},
+		{Name: "kept_srv", RelayURL: upstream.URL, RelayToken: strings.Repeat("b", 32), ExpiresAt: time.Now().Add(time.Minute)},
+	}), OperationIdentity{OperationID: "op-race", ExecutionLeaseID: "lease-race"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer set.Close()
+	defer func() { _ = set.Close() }()
 
-	done := make(chan struct{})
+	var closedLocals atomic.Int32
+	localBindings := []LocalBinding{
+		{
+			Name:      "computer",
+			URL:       "http://127.0.0.1:18081/mcp",
+			ToolNames: []string{"click"},
+			WaitReady: func(context.Context) error { return nil },
+			Close: func() error {
+				closedLocals.Add(1)
+				return nil
+			},
+		},
+		{
+			Name:      "local_extra",
+			URL:       "http://127.0.0.1:18082/mcp",
+			ToolNames: []string{"ping"},
+			WaitReady: func(context.Context) error { return nil },
+			Close: func() error {
+				closedLocals.Add(1)
+				return nil
+			},
+		},
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+
+	// Concurrent readers exercising Config, LocalToolNames, and ComputerEndpoints.
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 50 {
+				cfg := set.Config()
+				if !json.Valid(cfg) {
+					errCh <- fmt.Errorf("Config returned invalid JSON: %s", string(cfg))
+					return
+				}
+				_ = set.LocalToolNames()
+				_ = set.ComputerEndpoints()
+			}
+		}()
+	}
+
+	// Concurrent writer mutating s.config and s.local via AddLocal.
+	wg.Add(1)
 	go func() {
-		defer close(done)
-		for range 20 {
-			_ = set.Config()
-			_ = set.LocalToolNames()
-			_ = set.ComputerEndpoints()
+		defer wg.Done()
+		<-start
+		for _, binding := range localBindings {
+			if addErr := set.AddLocal(binding); addErr != nil {
+				errCh <- fmt.Errorf("AddLocal(%s): %w", binding.Name, addErr)
+				return
+			}
 		}
 	}()
-	_ = set.Revoke("nonexistent")
-	<-done
+
+	// Concurrent writer mutating s.proxies and s.config via Revoke (both live and missing).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if revErr := set.Revoke("revoked_srv"); revErr != nil {
+			errCh <- fmt.Errorf("Revoke(revoked_srv): %w", revErr)
+			return
+		}
+		if revErr := set.Revoke("missing"); revErr != nil {
+			errCh <- fmt.Errorf("Revoke(missing): %w", revErr)
+			return
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for goroutineErr := range errCh {
+		t.Fatalf("concurrent Set operation failed: %v", goroutineErr)
+	}
+
+	// Verify deterministic post-loop Config, LocalToolNames, and ComputerEndpoints state.
+	var doc struct {
+		Servers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(set.Config(), &doc); err != nil {
+		t.Fatalf("unmarshal final Config: %v", err)
+	}
+	for _, wantPresent := range []string{"kept_srv", "computer", "local_extra"} {
+		if _, ok := doc.Servers[wantPresent]; !ok {
+			t.Fatalf("expected server %q in final Config, got %s", wantPresent, string(set.Config()))
+		}
+	}
+	for _, wantAbsent := range []string{"revoked_srv", "missing"} {
+		if _, ok := doc.Servers[wantAbsent]; ok {
+			t.Fatalf("unexpected server %q in final Config: %s", wantAbsent, string(set.Config()))
+		}
+	}
+	if len(doc.Servers) != 3 {
+		t.Fatalf("final Config server count = %d, want 3 (%s)", len(doc.Servers), string(set.Config()))
+	}
+
+	gotTools := set.LocalToolNames()
+	wantTools := []string{"mcp__computer__click", "mcp__local_extra__ping"}
+	if len(gotTools) != len(wantTools) || gotTools[0] != wantTools[0] || gotTools[1] != wantTools[1] {
+		t.Fatalf("LocalToolNames() = %v, want %v", gotTools, wantTools)
+	}
+
+	gotEndpoints := set.ComputerEndpoints()
+	if len(gotEndpoints) != 1 || gotEndpoints[0].Name != "computer" || gotEndpoints[0].URL != "http://127.0.0.1:18081/mcp" {
+		t.Fatalf("ComputerEndpoints() = %+v, want single computer endpoint", gotEndpoints)
+	}
+
+	if err := set.Close(); err != nil {
+		t.Fatalf("set.Close(): %v", err)
+	}
+	if got := closedLocals.Load(); got != 2 {
+		t.Fatalf("closed local bindings = %d, want 2", got)
+	}
 }
