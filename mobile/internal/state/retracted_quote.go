@@ -19,6 +19,8 @@ var ErrQuotedMessageWithdrawn = errors.New("state: quoted message withdrawn")
 const (
 	maxRetractedPerRoom      = 512
 	maxRetractedPerWorkspace = 4096
+	minFuzzyLevenshteinRunes = 4
+	maxFuzzyLevenshteinRunes = 512
 )
 
 type retractedTombstoneEntry struct {
@@ -171,6 +173,9 @@ func boundedLevenshtein(a, b []rune, maxDist int) int {
 		return 1
 	}
 	n, m := len(a), len(b)
+	if n > maxFuzzyLevenshteinRunes || m > maxFuzzyLevenshteinRunes {
+		return maxDist + 1
+	}
 	diff := n - m
 	if diff < 0 {
 		diff = -diff
@@ -266,20 +271,23 @@ func blockquoteMatchesProvenance(block string, q InlineQuote) bool {
 		candRunes := []rune(candCompact)
 		pLen := len(provRunes)
 		cLen := len(candRunes)
-		maxDist := pLen / 4
-		if maxDist < 1 {
-			maxDist = 1
-		}
-		maxExtra := pLen / 3
-		if maxExtra < 2 {
-			maxExtra = 2
-		}
-		diff := cLen - pLen
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff <= maxDist && cLen <= pLen+maxExtra && boundedLevenshtein(provRunes, candRunes, maxDist) <= maxDist {
-			return true
+		if pLen >= minFuzzyLevenshteinRunes && cLen >= minFuzzyLevenshteinRunes &&
+			pLen <= maxFuzzyLevenshteinRunes && cLen <= maxFuzzyLevenshteinRunes {
+			maxDist := pLen / 4
+			if maxDist < 1 {
+				maxDist = 1
+			}
+			maxExtra := pLen / 3
+			if maxExtra < 2 {
+				maxExtra = 2
+			}
+			diff := cLen - pLen
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= maxDist && cLen <= pLen+maxExtra && boundedLevenshtein(provRunes, candRunes, maxDist) <= maxDist {
+				return true
+			}
 		}
 	}
 	return false

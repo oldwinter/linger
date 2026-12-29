@@ -108,7 +108,6 @@ final class RetractedQuoteGuardTests: XCTestCase {
             sourceText: "> Alice:\n> SECRET"
         )
 
-        // 1. Scalar-level CRLF / CR normalization and CRLF prefix stripping.
         XCTAssertEqual(RetractedQuoteGuard.normalizeQuoteNewlines("a\r\nb\rc\r\r\nd\n"), "a\nb\nc\n\nd\n")
         XCTAssertEqual(RetractedQuoteGuard.normalizeQuoteNewlines("plain\nline"), "plain\nline")
         let crlf = RetractedQuoteGuard.cleanQuotePrefixes(
@@ -134,7 +133,6 @@ final class RetractedQuoteGuardTests: XCTestCase {
         XCTAssertTrue(cleanedEdited.stripped)
         XCTAssertEqual(cleanedEdited.body, "Keep edited")
 
-        // 2b. Repro A (whitespace edit): "> Alice:\n> S E C R E T\n\nKeep" retains provenance and strips cleanly.
         let spacedDraft = "> Alice:\n> S E C R E T\n\nKeep"
         let spacedActive = RetractedQuoteGuard.filterActiveInlineQuotes(body: spacedDraft, quotes: [quote])
         XCTAssertEqual(spacedActive.count, 1)
@@ -148,7 +146,6 @@ final class RetractedQuoteGuardTests: XCTestCase {
         XCTAssertEqual(cleanedSpaced.body, "Keep")
         XCTAssertTrue(cleanedSpaced.keptQuotes.isEmpty)
 
-        // 2c. Repro B (unrelated substring): "> Alice:\n> Secretariat budget\n\nKeep" drops provenance and stays intact.
         let unrelatedDraft = "> Alice:\n> Secretariat budget\n\nKeep"
         XCTAssertTrue(RetractedQuoteGuard.filterActiveInlineQuotes(body: unrelatedDraft, quotes: [quote]).isEmpty)
         let cleanedUnrelated = RetractedQuoteGuard.cleanQuotePrefixes(
@@ -160,7 +157,6 @@ final class RetractedQuoteGuardTests: XCTestCase {
         XCTAssertEqual(cleanedUnrelated.body, unrelatedDraft)
         XCTAssertTrue(cleanedUnrelated.keptQuotes.isEmpty)
 
-        // 2d. Whole-token containment ("SECRET note") and single-edit typo ("SECRE") strip; different author stays intact.
         let tokenMatch = RetractedQuoteGuard.cleanQuotePrefixes(
             body: "> Alice:\n> SECRET note\n\nKeep",
             quotes: [quote],
@@ -185,6 +181,49 @@ final class RetractedQuoteGuardTests: XCTestCase {
         )
         XCTAssertFalse(mismatchAuthor.stripped)
         XCTAssertEqual(mismatchAuthor.body, otherAuthor)
+
+        let shortQuote = InlineQuoteProvenance(messageId: "msg_short", text: "> A", sourceText: "> A")
+        let shortOther = "> B\n\nKeep"
+        let shortOtherRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: shortOther,
+            quotes: [shortQuote],
+            withdrawnIds: ["msg_short"]
+        )
+        XCTAssertFalse(shortOtherRes.stripped)
+        XCTAssertEqual(shortOtherRes.body, shortOther)
+
+        let shortExactRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: "> A!\n\nKeep",
+            quotes: [shortQuote],
+            withdrawnIds: ["msg_short"]
+        )
+        XCTAssertTrue(shortExactRes.stripped)
+        XCTAssertEqual(shortExactRes.body, "Keep")
+
+        let hugeBody = String(repeating: "a", count: 20_000)
+        let hugeQuote = InlineQuoteProvenance(
+            messageId: "msg_huge",
+            text: "> Alice:\n> \(hugeBody)",
+            sourceText: "> Alice:\n> \(hugeBody)"
+        )
+        let hugeEdited = "> Alice:\n> \(String(repeating: "a", count: 19_999))b\n\nKeep"
+        let startHuge = Date()
+        let hugeEditedRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: hugeEdited,
+            quotes: [hugeQuote],
+            withdrawnIds: ["msg_huge"]
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(startHuge), 2.0)
+        XCTAssertFalse(hugeEditedRes.stripped)
+        XCTAssertEqual(hugeEditedRes.body, hugeEdited)
+
+        let hugeExactRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: "\(hugeQuote.text)\n\nKeep",
+            quotes: [hugeQuote],
+            withdrawnIds: ["msg_huge"]
+        )
+        XCTAssertTrue(hugeExactRes.stripped)
+        XCTAssertEqual(hugeExactRes.body, "Keep")
 
         // 3. Same-author second quote is not falsely stripped when first quote was manually deleted.
         let q1 = InlineQuoteProvenance(messageId: "msg_1", text: "> Alice:\n> First alpha")

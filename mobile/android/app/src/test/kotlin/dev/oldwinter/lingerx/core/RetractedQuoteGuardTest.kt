@@ -299,7 +299,6 @@ class RetractedQuoteGuardTest {
         assertTrue(cleanedEdited.stripped)
         assertEquals("Keep edited", cleanedEdited.body)
 
-        // 2b. Repro A (whitespace edit): "> Alice:\n> S E C R E T\n\nKeep" retains provenance and strips cleanly.
         val spacedDraft = "> Alice:\n> S E C R E T\n\nKeep"
         val spacedActive = RetractedQuoteGuard.filterActiveInlineQuotes(spacedDraft, listOf(quote))
         assertEquals(1, spacedActive.size)
@@ -313,7 +312,6 @@ class RetractedQuoteGuardTest {
         assertEquals("Keep", cleanedSpaced.body)
         assertTrue(cleanedSpaced.keptQuotes.isEmpty())
 
-        // 2c. Repro B (unrelated substring): "> Alice:\n> Secretariat budget\n\nKeep" drops provenance and stays intact.
         val unrelatedDraft = "> Alice:\n> Secretariat budget\n\nKeep"
         assertTrue(RetractedQuoteGuard.filterActiveInlineQuotes(unrelatedDraft, listOf(quote)).isEmpty())
         val cleanedUnrelated = RetractedQuoteGuard.cleanQuotePrefixes(
@@ -325,7 +323,6 @@ class RetractedQuoteGuardTest {
         assertEquals(unrelatedDraft, cleanedUnrelated.body)
         assertTrue(cleanedUnrelated.keptQuotes.isEmpty())
 
-        // 2d. Whole-token containment ("SECRET note") and single-edit typo ("SECRE") strip; different author stays intact.
         val tokenMatch = RetractedQuoteGuard.cleanQuotePrefixes(
             body = "> Alice:\n> SECRET note\n\nKeep",
             quotes = listOf(quote),
@@ -350,6 +347,50 @@ class RetractedQuoteGuardTest {
         )
         assertFalse(mismatchAuthor.stripped)
         assertEquals(otherAuthor, mismatchAuthor.body)
+
+        val shortQuote = InlineQuoteProvenance(messageId = "msg_short", text = "> A", sourceText = "> A")
+        val shortOther = "> B\n\nKeep"
+        val shortOtherRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = shortOther,
+            quotes = listOf(shortQuote),
+            withdrawnIds = setOf("msg_short"),
+        )
+        assertFalse(shortOtherRes.stripped)
+        assertEquals(shortOther, shortOtherRes.body)
+
+        val shortExactRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = "> A!\n\nKeep",
+            quotes = listOf(shortQuote),
+            withdrawnIds = setOf("msg_short"),
+        )
+        assertTrue(shortExactRes.stripped)
+        assertEquals("Keep", shortExactRes.body)
+
+        val hugeBody = "a".repeat(20_000)
+        val hugeQuote = InlineQuoteProvenance(
+            messageId = "msg_huge",
+            text = "> Alice:\n> $hugeBody",
+            sourceText = "> Alice:\n> $hugeBody",
+        )
+        val hugeEdited = "> Alice:\n> ${"a".repeat(19_999)}b\n\nKeep"
+        val startNs = System.nanoTime()
+        val hugeEditedRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = hugeEdited,
+            quotes = listOf(hugeQuote),
+            withdrawnIds = setOf("msg_huge"),
+        )
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue("oversized fuzzy guard should complete quickly, took ${elapsedMs}ms", elapsedMs < 2_000L)
+        assertFalse(hugeEditedRes.stripped)
+        assertEquals(hugeEdited, hugeEditedRes.body)
+
+        val hugeExactRes = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = "${hugeQuote.text}\n\nKeep",
+            quotes = listOf(hugeQuote),
+            withdrawnIds = setOf("msg_huge"),
+        )
+        assertTrue(hugeExactRes.stripped)
+        assertEquals("Keep", hugeExactRes.body)
 
         // 3. Same-author second quote is not falsely stripped when first quote was manually deleted.
         val q1 = InlineQuoteProvenance(messageId = "msg_1", text = "> Alice:\n> First alpha")

@@ -139,6 +139,8 @@ public struct ComposerReconcileResult: Sendable, Equatable {
 public enum RetractedQuoteGuard {
     private static let maxPreviewChars = 180
     private static let maxQuoteLines = 4
+    private static let minFuzzyLevenshteinRunes = 4
+    private static let maxFuzzyLevenshteinRunes = 512
 
     public static func normalizeQuoteNewlines(_ text: String) -> String {
         guard text.utf8.contains(0x0D) else { return text }
@@ -236,6 +238,7 @@ public enum RetractedQuoteGuard {
         guard maxDist >= 0 else { return 1 }
         let n = a.count
         let m = b.count
+        if n > maxFuzzyLevenshteinRunes || m > maxFuzzyLevenshteinRunes { return maxDist + 1 }
         if abs(n - m) > maxDist { return maxDist + 1 }
         if n == 0 { return m }
         if m == 0 { return n }
@@ -294,13 +297,19 @@ public enum RetractedQuoteGuard {
             let candScalars = Array(candCompact.unicodeScalars)
             let pLen = provScalars.count
             let cLen = candScalars.count
-            let maxDist = max(1, pLen / 4)
-            let maxExtra = max(2, pLen / 3)
-            if abs(cLen - pLen) <= maxDist
-                && cLen <= pLen + maxExtra
-                && boundedLevenshtein(provScalars, candScalars, maxDist: maxDist) <= maxDist
+            if pLen >= minFuzzyLevenshteinRunes
+                && cLen >= minFuzzyLevenshteinRunes
+                && pLen <= maxFuzzyLevenshteinRunes
+                && cLen <= maxFuzzyLevenshteinRunes
             {
-                return true
+                let maxDist = max(1, pLen / 4)
+                let maxExtra = max(2, pLen / 3)
+                if abs(cLen - pLen) <= maxDist
+                    && cLen <= pLen + maxExtra
+                    && boundedLevenshtein(provScalars, candScalars, maxDist: maxDist) <= maxDist
+                {
+                    return true
+                }
             }
         }
         return false

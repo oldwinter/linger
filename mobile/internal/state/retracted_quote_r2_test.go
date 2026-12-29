@@ -661,7 +661,6 @@ func TestR2_P1_4_InFlightOnlineSendRaceCancelsAndNeverCachesQuote(t *testing.T) 
 			t.Fatal("timed out waiting for POST 201 flush")
 		}
 
-		// Retract while response body is still open -> cancels sendCtx -> CreateMessage returns err != nil.
 		store.RetractRoomMessage(ctx, "room_a", "msg_secret")
 		sendErr := <-errCh
 		if !errors.Is(sendErr, ErrQuotedMessageWithdrawn) {
@@ -773,7 +772,6 @@ func TestR2_P1_7_QuoteHardeningCRLFEditedBlockquoteReplyOnlyAndNegativeControl(t
 		t.Fatalf("edited quote strip failed: stripped=%v cleaned=%q kept=%+v", strippedEdit, cleanedEdit, keptEdit)
 	}
 
-	// 2b. Repro A (whitespace edit leak): "> Alice:\n> S E C R E T\n\nKeep" MUST retain provenance and strip cleanly.
 	spacedDraft := "> Alice:\n> S E C R E T\n\nKeep"
 	spacedActive := FilterActiveInlineQuotes(spacedDraft, []InlineQuote{q})
 	if len(spacedActive) != 1 || spacedActive[0].MessageID != "msg_secret" {
@@ -784,7 +782,6 @@ func TestR2_P1_7_QuoteHardeningCRLFEditedBlockquoteReplyOnlyAndNegativeControl(t
 		t.Fatalf("Repro A whitespace-edited quote failed: stripped=%v cleaned=%q kept=%+v", strippedSpaced, cleanedSpaced, keptSpaced)
 	}
 
-	// 2c. Repro B (unrelated substring over-strip): "> Alice:\n> Secretariat budget\n\nKeep" MUST drop provenance and stay intact.
 	unrelatedDraft := "> Alice:\n> Secretariat budget\n\nKeep"
 	if unrelatedActive := FilterActiveInlineQuotes(unrelatedDraft, []InlineQuote{q}); len(unrelatedActive) != 0 {
 		t.Fatalf("expected unrelated Secretariat budget to drop provenance, got %+v", unrelatedActive)
@@ -794,7 +791,6 @@ func TestR2_P1_7_QuoteHardeningCRLFEditedBlockquoteReplyOnlyAndNegativeControl(t
 		t.Fatalf("Repro B unrelated quote must NOT be stripped: stripped=%v cleaned=%q kept=%+v", strippedUnrelated, cleanedUnrelated, keptUnrelated)
 	}
 
-	// 2d. Whole-token containment ("SECRET note") and single-edit typo ("SECRE") strip; different author ("Bob") does not.
 	cleanedToken, _, strippedToken := CleanQuotePrefixes("> Alice:\n> SECRET note\n\nKeep", []InlineQuote{q}, map[string]bool{"msg_secret": true})
 	if !strippedToken || cleanedToken != "Keep" {
 		t.Fatalf("whole-token edited quote failed: stripped=%v cleaned=%q", strippedToken, cleanedToken)
@@ -807,6 +803,37 @@ func TestR2_P1_7_QuoteHardeningCRLFEditedBlockquoteReplyOnlyAndNegativeControl(t
 	cleanedOther, _, strippedOther := CleanQuotePrefixes(otherAuthor, []InlineQuote{q}, map[string]bool{"msg_secret": true})
 	if strippedOther || cleanedOther != otherAuthor {
 		t.Fatalf("different-author quote must not match Alice provenance: stripped=%v cleaned=%q", strippedOther, cleanedOther)
+	}
+
+	shortQuote := InlineQuote{MessageID: "msg_short", Text: "> A"}
+	shortOther := "> B\n\nKeep"
+	cleanedShortOther, _, strippedShortOther := CleanQuotePrefixes(shortOther, []InlineQuote{shortQuote}, map[string]bool{"msg_short": true})
+	if strippedShortOther || cleanedShortOther != shortOther {
+		t.Fatalf("short provenance > A must not fuzzily strip > B: stripped=%v cleaned=%q", strippedShortOther, cleanedShortOther)
+	}
+	cleanedShortExact, _, strippedShortExact := CleanQuotePrefixes("> A!\n\nKeep", []InlineQuote{shortQuote}, map[string]bool{"msg_short": true})
+	if !strippedShortExact || cleanedShortExact != "Keep" {
+		t.Fatalf("short provenance > A must strip compact-equal > A!: stripped=%v cleaned=%q", strippedShortExact, cleanedShortExact)
+	}
+
+	hugeBody := strings.Repeat("a", 20000)
+	hugeQuote := InlineQuote{MessageID: "msg_huge", Text: "> Alice:\n> " + hugeBody}
+	hugeEdited := "> Alice:\n> " + strings.Repeat("a", 19999) + "b\n\nKeep"
+	startHuge := time.Now()
+	cleanedHugeEdited, _, strippedHugeEdited := CleanQuotePrefixes(hugeEdited, []InlineQuote{hugeQuote}, map[string]bool{"msg_huge": true})
+	if elapsed := time.Since(startHuge); elapsed > 2*time.Second {
+		t.Fatalf("oversized fuzzy guard took too long: %v", elapsed)
+	}
+	if strippedHugeEdited || cleanedHugeEdited != hugeEdited {
+		t.Fatalf("oversized 1-diff quote must skip quadratic DP: stripped=%v", strippedHugeEdited)
+	}
+	if d := boundedLevenshtein([]rune(hugeBody), []rune(strings.Repeat("a", 19999)+"b"), 10); d != 11 {
+		t.Fatalf("expected boundedLevenshtein to reject >512 runes immediately with maxDist+1, got %d", d)
+	}
+	hugeExact := hugeQuote.Text + "\n\nKeep"
+	cleanedHugeExact, _, strippedHugeExact := CleanQuotePrefixes(hugeExact, []InlineQuote{hugeQuote}, map[string]bool{"msg_huge": true})
+	if !strippedHugeExact || cleanedHugeExact != "Keep" {
+		t.Fatalf("exact 20000-rune quote must still strip in linear time: stripped=%v cleaned=%q", strippedHugeExact, cleanedHugeExact)
 	}
 
 	// 3. Same-author second quote must NOT be stripped when user already deleted first quote.

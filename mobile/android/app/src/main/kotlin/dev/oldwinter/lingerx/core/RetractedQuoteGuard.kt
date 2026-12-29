@@ -122,6 +122,8 @@ data class ComposerReconcileResult(
 object RetractedQuoteGuard {
     private const val MAX_PREVIEW_CHARS = 180
     private const val MAX_QUOTE_LINES = 4
+    private const val MIN_FUZZY_LEVENSHTEIN_RUNES = 4
+    private const val MAX_FUZZY_LEVENSHTEIN_RUNES = 512
 
     private val metaJson = Json {
         ignoreUnknownKeys = true
@@ -236,6 +238,7 @@ object RetractedQuoteGuard {
         if (maxDist < 0) return 1
         val n = a.size
         val m = b.size
+        if (n > MAX_FUZZY_LEVENSHTEIN_RUNES || m > MAX_FUZZY_LEVENSHTEIN_RUNES) return maxDist + 1
         if (kotlin.math.abs(n - m) > maxDist) return maxDist + 1
         if (n == 0) return m
         if (m == 0) return n
@@ -294,13 +297,19 @@ object RetractedQuoteGuard {
             val candCps = toCodePoints(candCompact)
             val pLen = provCps.size
             val cLen = candCps.size
-            val maxDist = maxOf(1, pLen / 4)
-            val maxExtra = maxOf(2, pLen / 3)
-            if (kotlin.math.abs(cLen - pLen) <= maxDist &&
-                cLen <= pLen + maxExtra &&
-                boundedLevenshtein(provCps, candCps, maxDist) <= maxDist
+            if (pLen >= MIN_FUZZY_LEVENSHTEIN_RUNES &&
+                cLen >= MIN_FUZZY_LEVENSHTEIN_RUNES &&
+                pLen <= MAX_FUZZY_LEVENSHTEIN_RUNES &&
+                cLen <= MAX_FUZZY_LEVENSHTEIN_RUNES
             ) {
-                return true
+                val maxDist = maxOf(1, pLen / 4)
+                val maxExtra = maxOf(2, pLen / 3)
+                if (kotlin.math.abs(cLen - pLen) <= maxDist &&
+                    cLen <= pLen + maxExtra &&
+                    boundedLevenshtein(provCps, candCps, maxDist) <= maxDist
+                ) {
+                    return true
+                }
             }
         }
         return false
