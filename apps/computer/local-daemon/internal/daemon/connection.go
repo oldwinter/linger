@@ -588,6 +588,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.mcpDiagnosis.Store(slices.Contains(command.ServiceFeatures, serviceFeatureMcpDiagnosis))
 	d.modelResponseTelemetry.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTelemetry))
 	d.modelResponseTruncation.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTruncation))
+	d.modelResponsePromptCache.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponsePromptCache))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.modelInvokeFailureCode.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeFailureCode))
@@ -1045,6 +1046,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.mcpDiagnosis.Store(false)
 		d.modelResponseTelemetry.Store(false)
 		d.modelResponseTruncation.Store(false)
+		d.modelResponsePromptCache.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 		d.localPlugins.Store(false)
@@ -1260,7 +1262,8 @@ func (d *Daemon) negotiatedMcpDiagnosis(event protocol.Event) protocol.Event {
 func (d *Daemon) negotiatedModelResponseTelemetry(event protocol.Event) protocol.Event {
 	allowTelemetry := d.modelResponseTelemetry.Load()
 	allowTruncation := d.modelResponseTruncation.Load()
-	if (allowTelemetry && allowTruncation) || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"model.responded"`)) {
+	allowPromptCache := d.modelResponsePromptCache.Load()
+	if (allowTelemetry && allowTruncation && allowPromptCache) || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"model.responded"`)) {
 		return event
 	}
 	var body map[string]any
@@ -1283,6 +1286,14 @@ func (d *Daemon) negotiatedModelResponseTelemetry(event protocol.Event) protocol
 		if _, exists := body["truncated_reason"]; exists {
 			delete(body, "truncated_reason")
 			changed = true
+		}
+	}
+	if !allowPromptCache {
+		for _, key := range []string{"prompt_cache_ttl_seconds", "prompt_cache_expires_at", "prompt_cache_estimated"} {
+			if _, exists := body[key]; exists {
+				delete(body, key)
+				changed = true
+			}
 		}
 	}
 	if !changed {

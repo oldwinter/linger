@@ -455,6 +455,7 @@ export const runnerGatewayEnvelopeSchema = {
         "cli_tools",
         "dsh_extensions",
         "model_response_truncation",
+        "model_response_prompt_cache",
         "system_telemetry_pinned_source",
         "runtime_catalog_diagnostic_codes",
         "runtime_diagnostics_pending",
@@ -12347,6 +12348,17 @@ export const runnerGatewayEnvelopeSchema = {
             },
             truncated_reason: {
               enum: ["max_tokens"],
+            },
+            prompt_cache_ttl_seconds: {
+              type: "integer",
+              minimum: 1,
+              maximum: 86400,
+            },
+            prompt_cache_expires_at: {
+              $ref: "#/$defs/Timestamp",
+            },
+            prompt_cache_estimated: {
+              type: "boolean",
             },
           },
         },

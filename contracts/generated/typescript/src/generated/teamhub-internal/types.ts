@@ -3403,6 +3403,17 @@ export interface components {
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /** Format: int64 */
+      prompt_cache_tokens?: number;
+      /** Format: int32 */
+      prompt_cache_ttl_seconds?: number;
     };
     AgentRuntimeOfferedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]

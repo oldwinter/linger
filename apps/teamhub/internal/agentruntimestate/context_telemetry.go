@@ -458,6 +458,7 @@ type SelectedRunContextUsage struct {
 	Explicit         bool
 	Model            string
 	AnyModel         string
+	Provider         string
 	HasEntries       bool
 	AmbiguousOpOrder bool
 	Compacted        bool
@@ -510,6 +511,7 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		latestUsageRaw     []byte
 		latestUsage        *RunTokenCounts
 		latestUsageModel   string
+		latestUsageProv    string
 		latestUsageRunTime time.Time
 		hasLatestUsageTime bool
 		hasAnyUsageRun     bool
@@ -555,6 +557,7 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		latestUsageRunID = runID
 		latestUsageRaw = run.Usage
 		latestUsage = selected.Last
+		latestUsageProv = selected.Provider
 		if selected.Model != "" {
 			latestUsageModel = selected.Model
 		} else if selected.AnyModel != "" {
@@ -606,6 +609,9 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 			UsageUpdatedLookupFailed: input.UsageUpdatedLookupFailed,
 		})
 		latestUsage = resolvedSingleStep.Last
+		if resolvedSingleStep.Selected.Provider != "" {
+			latestUsageProv = resolvedSingleStep.Selected.Provider
+		}
 		if isConcreteTelemetryModel(runtimeType, resolvedSingleStep.Model) && !isConcreteTelemetryModel(runtimeType, latestUsageModel) {
 			latestUsageModel = resolvedSingleStep.Model
 		}
@@ -709,6 +715,36 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		}
 		applyPersistedUsageUpdatedKV(last, selectedUsageUpdatedPayload, runtimeType, kvExpectedModel)
 		entry.LastUsage = last
+
+		promptCacheTargetModel := displayModel
+		if !isConcreteTelemetryModel(runtimeType, promptCacheTargetModel) {
+			promptCacheTargetModel = latestUsageModel
+		}
+		if cacheTelemetry := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			IsLocal:               isLocal,
+			Availability:          availability,
+			Provider:              latestUsageProv,
+			RuntimeType:           runtimeType,
+			Model:                 promptCacheTargetModel,
+			UsageModel:            latestUsageModel,
+			InputTokens:           inTok,
+			OutputTokens:          outTok,
+			HasSelectedStepTokens: true,
+			CacheReadTokens:       cacheRead,
+			CacheWriteTokens:      cacheWrite,
+			LastTurnAt:            latestUsageRunTime,
+			HasLastTurnTime:       hasLatestUsageTime,
+			PersistedUsageUpdated: selectedUsageUpdatedPayload,
+		}); cacheTelemetry != nil {
+			expiresAt := cacheTelemetry.ExpiresAt
+			estimated := cacheTelemetry.Estimated
+			tokens := cacheTelemetry.Tokens
+			ttlSeconds := cacheTelemetry.TTLSeconds
+			entry.PromptCacheExpiresAt = &expiresAt
+			entry.PromptCacheEstimated = &estimated
+			entry.PromptCacheTokens = &tokens
+			entry.PromptCacheTtlSeconds = &ttlSeconds
+		}
 	}
 
 	if sessionRunCount > 0 {

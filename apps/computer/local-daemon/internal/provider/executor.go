@@ -71,6 +71,9 @@ type OperationSpec struct {
 	// SupportsModelResponseTruncation enables optional truncated_reason on
 	// model.responded wire events when negotiated via service_features.
 	SupportsModelResponseTruncation bool
+	// SupportsModelResponsePromptCache enables optional prompt_cache_ttl_seconds
+	// and prompt_cache_expires_at on model.responded wire events when negotiated.
+	SupportsModelResponsePromptCache bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -1580,14 +1583,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		emittedResponseText := false
 		projection := eventProjection{
-			operationID:                     spec.TaskID,
-			canYield:                        spec.OperationKind == "run.start",
-			supportsBackgroundWait:          spec.SupportsBackgroundWait,
-			supportsPrestartRuntimeStages:   spec.SupportsPrestartRuntimeStages,
-			supportsActivityProgress:        spec.SupportsActivityProgress,
-			supportsModelResponseTelemetry:  spec.SupportsModelResponseTelemetry,
-			supportsModelResponseTruncation: spec.SupportsModelResponseTruncation,
-			requireRunStarted:               nativeRunStarted,
+			operationID:                      spec.TaskID,
+			canYield:                         spec.OperationKind == "run.start",
+			supportsBackgroundWait:           spec.SupportsBackgroundWait,
+			supportsPrestartRuntimeStages:    spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:         spec.SupportsActivityProgress,
+			supportsModelResponseTelemetry:   spec.SupportsModelResponseTelemetry,
+			supportsModelResponseTruncation:  spec.SupportsModelResponseTruncation,
+			supportsModelResponsePromptCache: spec.SupportsModelResponsePromptCache,
+			requireRunStarted:                nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
 		emitEvent := func(emitCtx context.Context, event map[string]any) error {

@@ -200,6 +200,11 @@ const serviceFeatureModelResponseTelemetry = "model_response_telemetry"
 // events.
 const serviceFeatureModelResponseTruncation = "model_response_truncation"
 
+// serviceFeatureModelResponsePromptCache in runner.welcome's service_features
+// says the Agent Service accepts optional prompt_cache_ttl_seconds and
+// prompt_cache_expires_at on model.responded events.
+const serviceFeatureModelResponsePromptCache = "model_response_prompt_cache"
+
 // serviceFeatureWindowsGitBash in runner.welcome's service_features says the
 // Agent Service accepts windows_git_bash on post-welcome
 // runner.runtime_diagnostics frames and serves POSIX-dialect prompts for

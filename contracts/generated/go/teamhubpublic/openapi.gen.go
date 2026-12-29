@@ -21156,17 +21156,25 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
 
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
-	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
-	Model             *string                        `json:"model,omitempty"`
-	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
-	RequestCount      int32                          `json:"request_count"`
-	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
-	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
-	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
-	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
-	ToolCount         int32                          `json:"tool_count"`
-	ToolErrorCount    int32                          `json:"tool_error_count"`
-	ToolTotalMs       int64                          `json:"tool_total_ms"`
+	LastUsageSource *AgentRuntimeLastUsageSource `json:"last_usage_source,omitempty"`
+	Model           *string                      `json:"model,omitempty"`
+
+	// PromptCacheEstimated True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry.
+	PromptCacheEstimated *bool `json:"prompt_cache_estimated,omitempty"`
+
+	// PromptCacheExpiresAt Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+	PromptCacheExpiresAt  *time.Time                     `json:"prompt_cache_expires_at,omitempty"`
+	PromptCacheTokens     *int64                         `json:"prompt_cache_tokens,omitempty"`
+	PromptCacheTtlSeconds *int32                         `json:"prompt_cache_ttl_seconds,omitempty"`
+	PromptMs              *int64                         `json:"prompt_ms,omitempty"`
+	RequestCount          int32                          `json:"request_count"`
+	RespondedAtUnixMs     *int64                         `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs       *int64                         `json:"started_at_unix_ms,omitempty"`
+	Steps                 *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond       *float64                       `json:"tokens_per_second,omitempty"`
+	ToolCount             int32                          `json:"tool_count"`
+	ToolErrorCount        int32                          `json:"tool_error_count"`
+	ToolTotalMs           int64                          `json:"tool_total_ms"`
 
 	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
 	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
@@ -36624,10 +36632,22 @@ type RoomAgentContextTelemetry struct {
 	Model           *string                    `json:"model,omitempty"`
 
 	// PiThresholdControl The model threshold may be inspected on the owning Computer.
-	PiThresholdControl *bool                    `json:"pi_threshold_control,omitempty"`
-	RuntimeType        *LocalRuntimeType        `json:"runtime_type,omitempty"`
-	SessionUsage       *RoomContextSessionUsage `json:"session_usage,omitempty"`
-	ThresholdPercent   *int                     `json:"threshold_percent,omitempty"`
+	PiThresholdControl *bool `json:"pi_threshold_control,omitempty"`
+
+	// PromptCacheEstimated True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry.
+	PromptCacheEstimated *bool `json:"prompt_cache_estimated,omitempty"`
+
+	// PromptCacheExpiresAt Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire. Omitted for local models, unknown providers, or when cached prompt tokens are zero.
+	PromptCacheExpiresAt *time.Time `json:"prompt_cache_expires_at,omitempty"`
+
+	// PromptCacheTokens Cached prompt token count currently covered by the warm prompt cache.
+	PromptCacheTokens *int64 `json:"prompt_cache_tokens,omitempty"`
+
+	// PromptCacheTtlSeconds Prompt cache TTL window in seconds (for example 300 for 5m or 3600 for 1h).
+	PromptCacheTtlSeconds *int32                   `json:"prompt_cache_ttl_seconds,omitempty"`
+	RuntimeType           *LocalRuntimeType        `json:"runtime_type,omitempty"`
+	SessionUsage          *RoomContextSessionUsage `json:"session_usage,omitempty"`
+	ThresholdPercent      *int                     `json:"threshold_percent,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
@@ -40149,6 +40169,18 @@ type TenantUsageFailureCodeCount struct {
 	Count int64  `json:"count"`
 }
 
+// TenantUsageHeatmapDay defines model for TenantUsageHeatmapDay.
+type TenantUsageHeatmapDay struct {
+	// Date UTC calendar day in YYYY-MM-DD format.
+	Date             string  `json:"date"`
+	EstimatedCostUsd float64 `json:"estimated_cost_usd"`
+
+	// Level Relative daily activity intensity bucket from 0 (none) to 4 (highest).
+	Level  int32 `json:"level"`
+	Runs   int64 `json:"runs"`
+	Tokens int64 `json:"tokens"`
+}
+
 // TenantUsageKpiSummary defines model for TenantUsageKpiSummary.
 type TenantUsageKpiSummary struct {
 	CacheHitPct           float64 `json:"cache_hit_pct"`
@@ -40210,10 +40242,12 @@ type TenantUsageRecentRunStatus string
 
 // TenantUsageSummary defines model for TenantUsageSummary.
 type TenantUsageSummary struct {
-	ByAgent       []TenantUsageAgentBreakdown   `json:"by_agent"`
-	ByFailureCode []TenantUsageFailureCodeCount `json:"by_failure_code"`
-	ByModel       []TenantUsageModelBreakdown   `json:"by_model"`
-	Daily         []TenantUsageDailyBucket      `json:"daily"`
+	// ActivityHeatmap Bounded 53-week (371-day) daily activity heatmap across UTC days, oldest to newest.
+	ActivityHeatmap *[]TenantUsageHeatmapDay      `json:"activity_heatmap,omitempty"`
+	ByAgent         []TenantUsageAgentBreakdown   `json:"by_agent"`
+	ByFailureCode   []TenantUsageFailureCodeCount `json:"by_failure_code"`
+	ByModel         []TenantUsageModelBreakdown   `json:"by_model"`
+	Daily           []TenantUsageDailyBucket      `json:"daily"`
 
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt Timestamp             `json:"generated_at"`
@@ -40227,11 +40261,33 @@ type TenantUsageSummary struct {
 	RecentRuns *[]TenantUsageRecentRun `json:"recent_runs,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	TenantId Id `json:"tenant_id"`
+	TenantId         Id                           `json:"tenant_id"`
+	TokenComposition *TenantUsageTokenComposition `json:"token_composition,omitempty"`
 }
 
 // TenantUsageSummaryRange Time window for Tenant usage aggregation.
 type TenantUsageSummaryRange string
+
+// TenantUsageTokenComposition defines model for TenantUsageTokenComposition.
+type TenantUsageTokenComposition struct {
+	// CacheReadTokens Prompt tokens served from provider or local prefix cache.
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+
+	// CacheSavingsUsd Estimated USD saved by prompt cache reads versus uncached input pricing for catalog-matched cloud models; null when pricing is unavailable.
+	CacheSavingsUsd *float64 `json:"cache_savings_usd,omitempty"`
+
+	// CacheWriteTokens Prompt tokens written to create or refresh prompt cache entries.
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+
+	// InputTokens Uncached prompt input tokens in the selected period.
+	InputTokens int64 `json:"input_tokens"`
+
+	// OutputTokens Completion output tokens in the selected period.
+	OutputTokens int64 `json:"output_tokens"`
+
+	// ReasoningTokens Thinking and reasoning tokens in the selected period.
+	ReasoningTokens int64 `json:"reasoning_tokens"`
+}
 
 // TextSegment defines model for TextSegment.
 type TextSegment struct {

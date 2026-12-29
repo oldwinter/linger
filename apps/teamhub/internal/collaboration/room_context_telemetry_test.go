@@ -11,27 +11,31 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 type roomContextTelemetryFakeDB struct {
 	store.DBTX
-	rooms                   map[string]store.Room
-	baseRowsByRoom          map[string][][]any
-	usageRows               [][]any
-	kvEventRows             [][]any
-	kvEventErr              error
-	tenantBucketRows        [][]any
-	tenantRecentRows        [][]any
-	tenantFailureRows       [][]any
-	tenantDurationRows      [][]any
-	tenantUsageRows         [][]any
-	lastBucketArgs          []any
-	lastUsageArgs           []any
-	queryCount              int
-	queriedKeys             []string
-	queriedUsageEventRunIDs []string
+	rooms                        map[string]store.Room
+	baseRowsByRoom               map[string][][]any
+	usageRows                    [][]any
+	kvEventRows                  [][]any
+	kvEventErr                   error
+	tenantBucketRows             [][]any
+	tenantSupplementalBucketRows [][]any
+	tenantRecentRows             [][]any
+	tenantFailureRows            [][]any
+	tenantDurationRows           [][]any
+	tenantUsageRows              [][]any
+	lastBucketArgs               []any
+	lastSupplementalBucketArgs   []any
+	lastSupplementalBucketSQL    string
+	lastUsageArgs                []any
+	queryCount                   int
+	queriedKeys                  []string
+	queriedUsageEventRunIDs      []string
 }
 
 type structFieldRow struct {
@@ -98,6 +102,10 @@ func (db *roomContextTelemetryFakeDB) Query(_ context.Context, sql string, args 
 	case strings.Contains(sql, "-- name: ListTenantUsageBucketsForAccount "):
 		db.lastBucketArgs = append([]any(nil), args...)
 		return &threadBatchRows{values: db.tenantBucketRows}, nil
+	case strings.Contains(sql, "-- name: ListTenantUsageDailyBucketsFromRunsForAccount "):
+		db.lastSupplementalBucketArgs = append([]any(nil), args...)
+		db.lastSupplementalBucketSQL = sql
+		return &threadBatchRows{values: db.tenantSupplementalBucketRows}, nil
 	case strings.Contains(sql, "-- name: ListTenantUsageRecentRunsForAccount "):
 		return &threadBatchRows{values: db.tenantRecentRows}, nil
 	case strings.Contains(sql, "-- name: ListTenantUsageFailureCodesForAccount "):
@@ -453,6 +461,105 @@ func TestTenantUsageSummaryPassesTenantIsolationAndFilters(t *testing.T) {
 	}
 }
 
+func TestTenantUsageSummaryFallbackQueries371DayHeatmapAndScopesRangeKPIs(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	wantSinceHeatmap := todayStart.AddDate(0, 0, -(agentruntimestate.TenantUsageHeatmapDays - 1))
+	day120Ago := now.AddDate(0, 0, -120)
+	day400Ago := now.AddDate(0, 0, -400)
+
+	db := &roomContextTelemetryFakeDB{
+		// Pre-migration tenant: 0 durable agent_usage_buckets rows -> fallback path.
+		tenantUsageRows: [][]any{
+			{
+				"run_recent",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"claude",
+				"claude-sonnet-4-5",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"claude-sonnet-4-5","provider":"anthropic","input":1000,"cache_read":4000,"cache_write":0,"output":500}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-59 * time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-59 * time.Minute), Valid: true},
+			},
+			{
+				"run_120d",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"claude",
+				"claude-sonnet-4-5",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"claude-sonnet-4-5","provider":"anthropic","input":2000,"cache_read":8000,"cache_write":0,"output":1000}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: day120Ago, Valid: true},
+				pgtype.Timestamptz{Time: day120Ago, Valid: true},
+				pgtype.Timestamptz{Time: day120Ago.Add(time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: day120Ago.Add(time.Minute), Valid: true},
+			},
+			{
+				"run_400d",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"claude",
+				"claude-sonnet-4-5",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"claude-sonnet-4-5","provider":"anthropic","input":50000,"cache_read":0,"cache_write":0,"output":1000}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: day400Ago, Valid: true},
+				pgtype.Timestamptz{Time: day400Ago, Valid: true},
+				pgtype.Timestamptz{Time: day400Ago.Add(time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: day400Ago.Add(time.Minute), Valid: true},
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.TenantUsageSummary(t.Context(), "acc_owner", "tenant_pre_migration", httpapi.TenantUsageSummaryRange7d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(7d fallback) returned error: %v", err)
+	}
+	if len(db.lastUsageArgs) != 5 {
+		t.Fatalf("expected fallback query args, got %#v", db.lastUsageArgs)
+	}
+	sinceArg, ok := db.lastUsageArgs[2].(pgtype.Timestamptz)
+	if !ok || !sinceArg.Valid || !sinceArg.Time.UTC().Equal(wantSinceHeatmap) {
+		t.Fatalf("fallback Since arg = %#v, want %s", db.lastUsageArgs[2], wantSinceHeatmap.Format(time.RFC3339))
+	}
+	// 7d KPIs must reflect only run_recent (5,500 tokens, 1 run).
+	if got.Kpi.TotalRuns != 1 || got.Kpi.TotalTokens != 5_500 {
+		t.Fatalf("expected 7d KPIs scoped to last 7 days, got %+v", got.Kpi)
+	}
+	if got.ActivityHeatmap == nil || len(*got.ActivityHeatmap) != agentruntimestate.TenantUsageHeatmapDays {
+		t.Fatalf("expected %d heatmap days, got %v", agentruntimestate.TenantUsageHeatmapDays, got.ActivityHeatmap)
+	}
+	key120 := day120Ago.UTC().Format("2006-01-02")
+	var found120 bool
+	var totalHeatmapTokens int64
+	for _, cell := range *got.ActivityHeatmap {
+		totalHeatmapTokens += cell.Tokens
+		if cell.Date == key120 {
+			found120 = true
+			if cell.Tokens != 11_000 || cell.Runs != 1 {
+				t.Fatalf("unexpected 120d-ago heatmap cell: %+v", cell)
+			}
+		}
+	}
+	if !found120 {
+		t.Fatalf("expected 120d-ago run (%s) in 371-day heatmap", key120)
+	}
+	if totalHeatmapTokens != 16_500 {
+		t.Fatalf("expected 400d-ago run excluded from heatmap, total tokens = %d, want 16500", totalHeatmapTokens)
+	}
+}
+
 func TestTenantUsageSummaryUsesRollupBucketsFor90dWindow(t *testing.T) {
 	t.Parallel()
 
@@ -557,6 +664,393 @@ func TestRoomCompactionTargetRejectsEffectiveArchive(t *testing.T) {
 		}
 		if got := compactionRoomID(db.rooms[id]); got != target {
 			t.Fatalf("%s resolves to %q, want %q", id, got, target)
+		}
+	}
+}
+
+func TestTenantUsageSummaryBackfillsPreBucketOlderDaysWithoutFabricatingZeroDays(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	dayRecentBucket := today.AddDate(0, 0, -30)
+	dayHistorical150 := today.AddDate(0, 0, -150)
+	wantSinceHeatmap := today.AddDate(0, 0, -(agentruntimestate.TenantUsageHeatmapDays - 1))
+
+	db := &roomContextTelemetryFakeDB{
+		// Only recent buckets exist (e.g. post-90d migration backfill).
+		tenantBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayRecentBucket, Valid: true},
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"chat",
+				"anthropic",
+				"claude-sonnet-4-6",
+				"claude",
+				"claude-sonnet-4-6",
+				int64(10_000),
+				int64(40_000),
+				int64(0),
+				int64(2_000),
+				int64(0),
+				int64(0),
+				int64(52_000),
+				int64(2),
+				int64(2),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+		// Supplemental SQL-aggregated daily buckets strictly before earliestBucketDay.
+		tenantSupplementalBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayHistorical150, Valid: true},
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"chat",
+				"anthropic",
+				"claude-sonnet-4-6",
+				"claude",
+				"claude-sonnet-4-6",
+				int64(5_000),
+				int64(15_000),
+				int64(0),
+				int64(1_000),
+				int64(0),
+				int64(0),
+				int64(21_000),
+				int64(3),
+				int64(3),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.TenantUsageSummary(t.Context(), "acc_owner", "tenant_hybrid", httpapi.TenantUsageSummaryRange90d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary returned error: %v", err)
+	}
+	if len(db.lastSupplementalBucketArgs) != 6 {
+		t.Fatalf("expected supplemental SQL rollup query for pre-bucket days, got %#v", db.lastSupplementalBucketArgs)
+	}
+	sinceArg := db.lastSupplementalBucketArgs[2].(pgtype.Timestamptz)
+	untilArg := db.lastSupplementalBucketArgs[3].(pgtype.Timestamptz)
+	if !sinceArg.Valid || !sinceArg.Time.UTC().Equal(wantSinceHeatmap) {
+		t.Fatalf("supplemental since = %v, want %v", sinceArg.Time, wantSinceHeatmap)
+	}
+	if !untilArg.Valid || !untilArg.Time.UTC().Equal(dayRecentBucket) {
+		t.Fatalf("supplemental until = %v, want earliestBucketDay %v", untilArg.Time, dayRecentBucket)
+	}
+	// 90d KPIs must reflect only dayRecentBucket (52,000 tokens, 2 runs).
+	if got.Kpi.TotalTokens != 52_000 || got.Kpi.TotalRuns != 2 {
+		t.Fatalf("90d KPIs = %+v, want 52000 tokens / 2 runs", got.Kpi)
+	}
+	if got.ActivityHeatmap == nil || len(*got.ActivityHeatmap) != agentruntimestate.TenantUsageHeatmapDays {
+		t.Fatalf("unexpected heatmap len: %v", got.ActivityHeatmap)
+	}
+	key150 := dayHistorical150.Format("2006-01-02")
+	var found150 bool
+	for _, cell := range *got.ActivityHeatmap {
+		if cell.Date == key150 {
+			found150 = true
+			if cell.Tokens != 21_000 || cell.Runs != 3 {
+				t.Fatalf("150d-ago heatmap cell = %+v, want 21000 tokens / 3 runs", cell)
+			}
+		}
+	}
+	if !found150 {
+		t.Fatalf("missing 150d-ago day %s in heatmap", key150)
+	}
+}
+
+func TestTenantUsageSummaryOver5000RunsSwitchesToUncappedSQLRollup(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	dayOld250 := today.AddDate(0, 0, -250)
+
+	// Simulate hitting the 5000-row cap on ListTenantUsageRunsForAccount.
+	cappedRuns := make([][]any, tenantUsageRawRunsLimit)
+	for i := range cappedRuns {
+		cappedRuns[i] = []any{
+			fmt.Sprintf("run_%d", i),
+			"actor_a",
+			"Another Me",
+			"room_1",
+			"claude",
+			"claude-sonnet-4-6",
+			"succeeded",
+			[]byte(`{"op_1":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":10,"output":5}]}`),
+			[]byte(`{}`),
+			pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			pgtype.Timestamptz{Time: now, Valid: true},
+			pgtype.Timestamptz{Time: now, Valid: true},
+		}
+	}
+
+	db := &roomContextTelemetryFakeDB{
+		tenantUsageRows: cappedRuns,
+		tenantSupplementalBucketRows: [][]any{
+			{
+				pgtype.Date{Time: today, Valid: true},
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"chat",
+				"anthropic",
+				"claude-sonnet-4-6",
+				"claude",
+				"claude-sonnet-4-6",
+				int64(50_000),
+				int64(0),
+				int64(0),
+				int64(25_000),
+				int64(0),
+				int64(0),
+				int64(75_000),
+				int64(5000),
+				int64(5000),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+			{
+				pgtype.Date{Time: dayOld250, Valid: true},
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"chat",
+				"anthropic",
+				"claude-sonnet-4-6",
+				"claude",
+				"claude-sonnet-4-6",
+				int64(10_000),
+				int64(0),
+				int64(0),
+				int64(2_000),
+				int64(0),
+				int64(0),
+				int64(12_000),
+				int64(42),
+				int64(42),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.TenantUsageSummary(t.Context(), "acc_owner", "tenant_heavy", httpapi.TenantUsageSummaryRange7d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(>5000 runs) returned error: %v", err)
+	}
+	if len(db.lastSupplementalBucketArgs) != 6 {
+		t.Fatalf("expected uncapped SQL aggregation query when raw runs hit %d cap, got %#v", tenantUsageRawRunsLimit, db.lastSupplementalBucketArgs)
+	}
+	if got.Kpi.TotalRuns != 5000 || got.Kpi.TotalTokens != 75_000 {
+		t.Fatalf("7d KPIs = %+v, want 5000 runs / 75000 tokens", got.Kpi)
+	}
+	key250 := dayOld250.Format("2006-01-02")
+	var found250 bool
+	for _, cell := range *got.ActivityHeatmap {
+		if cell.Date == key250 {
+			found250 = true
+			if cell.Tokens != 12_000 || cell.Runs != 42 {
+				t.Fatalf("250d-ago heatmap cell = %+v, want 12000 tokens / 42 runs", cell)
+			}
+		}
+	}
+	if !found250 {
+		t.Fatalf("250d-ago day %s was truncated into a blank cell", key250)
+	}
+}
+
+func TestTenantUsageSummaryLocalExtgwMagpieOnBackfillAnd5000Cap(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	dayRecent := today.AddDate(0, 0, -5)
+	dayOld150 := today.AddDate(0, 0, -150)
+
+	// 1. >90-day supplemental backfill path with extgw-magpie/omlx and extgw-magpie/ollama.
+	dbBackfill := &roomContextTelemetryFakeDB{
+		tenantBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayRecent, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/omlx/qwen3-32b",
+				"pi",
+				"extgw-magpie/omlx/qwen3-32b",
+				int64(80_000),
+				int64(0),
+				int64(0),
+				int64(20_000),
+				int64(0),
+				int64(100_000),
+				int64(0),
+				int64(2),
+				int64(2),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+		tenantSupplementalBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayOld150, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/ollama/llama3",
+				"pi",
+				"extgw-magpie/ollama/llama3",
+				int64(60_000),
+				int64(0),
+				int64(0),
+				int64(15_000),
+				int64(0),
+				int64(75_000),
+				int64(0),
+				int64(1),
+				int64(1),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+	}
+	svcBackfill := &Service{queries: store.New(dbBackfill)}
+	gotBackfill, err := svcBackfill.TenantUsageSummary(t.Context(), "acc_owner", "tenant_local_backfill", httpapi.TenantUsageSummaryRange90d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(backfill) error: %v", err)
+	}
+	if gotBackfill.Kpi.EstimatedCloudCostUsd != 0 || gotBackfill.Kpi.CloudTokens != 0 || gotBackfill.Kpi.LocalTokens != 100_000 {
+		t.Fatalf("expected $0 cloud cost and 100000 local tokens on extgw-magpie/omlx, got %+v", gotBackfill.Kpi)
+	}
+	key150 := dayOld150.Format("2006-01-02")
+	for _, cell := range *gotBackfill.ActivityHeatmap {
+		if cell.Date == key150 && (cell.Tokens != 75_000 || cell.EstimatedCostUsd != 0) {
+			t.Fatalf("150d-ago extgw-magpie/ollama cell = %+v, want 75000 tokens and $0 cloud cost", cell)
+		}
+	}
+
+	// Verify the SQL rollup query text actually classifies extgw-magpie local prefixes
+	// and excludes queued/running runs from completed run_count (parity with 00976).
+	if !strings.Contains(dbBackfill.lastSupplementalBucketSQL, "extgw-magpie/omlx/%") ||
+		!strings.Contains(dbBackfill.lastSupplementalBucketSQL, "extgw-magpie/ollama/%") ||
+		!strings.Contains(dbBackfill.lastSupplementalBucketSQL, "extgw-magpie/lmstudio/%") {
+		t.Fatalf("ListTenantUsageDailyBucketsFromRunsForAccount SQL missing extgw-magpie local prefixes")
+	}
+	if !strings.Contains(dbBackfill.lastSupplementalBucketSQL, "status IN ('succeeded', 'failed', 'canceled')") {
+		t.Fatalf("ListTenantUsageDailyBucketsFromRunsForAccount SQL must exclude queued/running from completed run counts")
+	}
+
+	// 2. >5000-row rollup path with extgw-magpie/omlx and extgw-magpie/ollama.
+	cappedRuns := make([][]any, tenantUsageRawRunsLimit)
+	for i := range cappedRuns {
+		cappedRuns[i] = []any{
+			fmt.Sprintf("run_local_%d", i),
+			"actor_local",
+			"Local Agent",
+			"room_1",
+			"pi",
+			"extgw-magpie/omlx/qwen3-32b",
+			"succeeded",
+			[]byte(`{"op_1":[{"model":"extgw-magpie/omlx/qwen3-32b","provider":"extgw-magpie","input":10,"output":5}]}`),
+			[]byte(`{}`),
+			pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			pgtype.Timestamptz{Time: now, Valid: true},
+			pgtype.Timestamptz{Time: now, Valid: true},
+		}
+	}
+	dbHeavy := &roomContextTelemetryFakeDB{
+		tenantUsageRows: cappedRuns,
+		tenantSupplementalBucketRows: [][]any{
+			{
+				pgtype.Date{Time: today, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/omlx/qwen3-32b",
+				"pi",
+				"extgw-magpie/omlx/qwen3-32b",
+				int64(40_000),
+				int64(0),
+				int64(0),
+				int64(10_000),
+				int64(0),
+				int64(50_000),
+				int64(0),
+				int64(5000),
+				int64(5000),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+			{
+				pgtype.Date{Time: dayOld150, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/ollama/llama3",
+				"pi",
+				"extgw-magpie/ollama/llama3",
+				int64(30_000),
+				int64(0),
+				int64(0),
+				int64(10_000),
+				int64(0),
+				int64(40_000),
+				int64(0),
+				int64(12),
+				int64(12),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+	}
+	svcHeavy := &Service{queries: store.New(dbHeavy)}
+	gotHeavy, err := svcHeavy.TenantUsageSummary(t.Context(), "acc_owner", "tenant_local_heavy", httpapi.TenantUsageSummaryRange7d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(>5000 local) error: %v", err)
+	}
+	if gotHeavy.Kpi.EstimatedCloudCostUsd != 0 || gotHeavy.Kpi.CloudTokens != 0 || gotHeavy.Kpi.LocalTokens != 50_000 {
+		t.Fatalf("expected $0 cloud cost on >5000-row extgw-magpie/omlx rollup, got %+v", gotHeavy.Kpi)
+	}
+	for _, cell := range *gotHeavy.ActivityHeatmap {
+		if cell.Date == key150 && (cell.Tokens != 40_000 || cell.EstimatedCostUsd != 0) {
+			t.Fatalf("150d-ago >5000-row extgw-magpie/ollama cell = %+v, want 40000 tokens and $0 cloud cost", cell)
 		}
 	}
 }

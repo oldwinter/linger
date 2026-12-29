@@ -105,6 +105,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Per-Account local mirror of server-persisted sub-session completion notification preference (`lingerx:subsession-completion-notifications:v1:*`), managed in Settings -> General -> Notifications and cleared on logout.",
   "features/teach-task/teach-task-storage.ts":
     "Per-Account and Tenant Local Teach-a-Task Skill drafts and safe dry-run pass counts (`lingerx.teach-task.drafts.v1:*`), cleared automatically on logout.",
+  "features/usage-telemetry/usage-insights-lingerx/sidebar-quota-preference.ts":
+    "Opt-in sidebar usage indicator mode (`lingerx.usage.sidebar-quota-badge.v1`), owned by Settings -> System -> Usage & Context; clearing browser caches must not reset an explicit Settings display preference.",
   "features/voice-companion/meeting-coach-toggle.ts":
     "Briefing workspace Live Meeting Coach sidebar toggle (`linger.briefing.meeting_coach`), toggled inline in the Briefing header.",
   "features/voice-companion/meeting-companion-recap-store.ts":

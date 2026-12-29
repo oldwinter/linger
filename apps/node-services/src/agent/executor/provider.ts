@@ -397,6 +397,12 @@ export interface ModelRespondedEvent {
   tokensPerSecond?: number;
   /** Present when the model stopped early at the output token limit. */
   truncatedReason?: ModelTruncatedReason;
+  /** Optional provider-reported prompt cache TTL window in seconds. */
+  promptCacheTtlSeconds?: number;
+  /** Optional provider-reported prompt cache expiry timestamp (RFC3339). */
+  promptCacheExpiresAt?: string;
+  /** True when the prompt cache TTL is a conservative bound (e.g., mixed 5m+1h buckets). */
+  promptCacheEstimated?: boolean;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";
