@@ -1,69 +1,22 @@
 package agentregistry
 
 import (
-	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
 
-func setupSentinelSkillPublishPool(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	if strings.TrimSpace(os.Getenv("TEST_DATABASE_URL")) == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	ctx := t.Context()
-	controlCfg, err := testdb.ControlConfig(ctx)
-	if err != nil {
-		t.Fatalf("validate test control database sentinel: %v", err)
-	}
-	controlURL := controlCfg.ConnString()
-	controlPool, err := pgxpool.New(ctx, controlURL)
-	if err != nil {
-		t.Fatalf("connect sentinel-verified control db: %v", err)
-	}
-	t.Cleanup(controlPool.Close)
+var skillPublishPreconditionsSuite testdb.Suite
 
-	var randBuf [6]byte
-	if _, err := rand.Read(randBuf[:]); err != nil {
-		t.Fatalf("rand db suffix: %v", err)
-	}
-	dbName := "skill_pub_precond_" + hex.EncodeToString(randBuf[:])
-	if _, err := controlPool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-		t.Fatalf("create isolated test db %s: %v", dbName, err)
-	}
-	t.Cleanup(func() {
-		dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, _ = controlPool.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)")
-	})
-
-	testDBURL, err := testdb.WithDatabase(controlURL, dbName)
-	if err != nil {
-		t.Fatalf("testdb.WithDatabase(%s): %v", dbName, err)
-	}
-	if err := migrations.Up(ctx, testDBURL); err != nil {
-		t.Fatalf("migrate isolated skill publish preconditions db: %v", err)
-	}
-	pool, err := pgxpool.New(ctx, testDBURL)
-	if err != nil {
-		t.Fatalf("connect isolated skill publish preconditions db: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
+func TestMain(m *testing.M) { os.Exit(skillPublishPreconditionsSuite.Run(m)) }
 
 func makeNamedTestSkillPackage(t *testing.T, name, version string) skill.Package {
 	t.Helper()
@@ -141,10 +94,9 @@ func seedPlatformSkillManifest(t *testing.T, pool *pgxpool.Pool, skillID, manife
 }
 
 func TestCheckAgentSkillPublishPreconditionsPostgres(t *testing.T) {
-	pool := setupSentinelSkillPublishPool(t)
-	ctx := t.Context()
-
 	t.Run("zero active bindings returns initial version and rejects managed platform default", func(t *testing.T) {
+		pool := skillPublishPreconditionsSuite.Pool(t)
+		ctx := t.Context()
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
@@ -174,6 +126,8 @@ func TestCheckAgentSkillPublishPreconditionsPostgres(t *testing.T) {
 	})
 
 	t.Run("active tenant binding resolves skills.name via skills.skill_id for new skill and same-name upgrade", func(t *testing.T) {
+		pool := skillPublishPreconditionsSuite.Pool(t)
+		ctx := t.Context()
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
@@ -241,6 +195,8 @@ func TestCheckAgentSkillPublishPreconditionsPostgres(t *testing.T) {
 	})
 
 	t.Run("active platform non-default binding resolves name via skill_id", func(t *testing.T) {
+		pool := skillPublishPreconditionsSuite.Pool(t)
+		ctx := t.Context()
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
@@ -272,6 +228,8 @@ func TestCheckAgentSkillPublishPreconditionsPostgres(t *testing.T) {
 	})
 
 	t.Run("soft-deleted binding is excluded and treated as unbound", func(t *testing.T) {
+		pool := skillPublishPreconditionsSuite.Pool(t)
+		ctx := t.Context()
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)

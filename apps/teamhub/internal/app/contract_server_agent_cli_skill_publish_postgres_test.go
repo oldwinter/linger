@@ -2,8 +2,6 @@ package app
 
 import (
 	"bytes"
-	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,70 +9,18 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
-	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
-
-func setupSentinelAppSkillPublishPool(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	if strings.TrimSpace(os.Getenv("TEST_DATABASE_URL")) == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	ctx := t.Context()
-	controlCfg, err := testdb.ControlConfig(ctx)
-	if err != nil {
-		t.Fatalf("validate test control database sentinel: %v", err)
-	}
-	controlURL := controlCfg.ConnString()
-	controlPool, err := pgxpool.New(ctx, controlURL)
-	if err != nil {
-		t.Fatalf("connect sentinel-verified control db: %v", err)
-	}
-	t.Cleanup(controlPool.Close)
-
-	var randBuf [6]byte
-	if _, err := rand.Read(randBuf[:]); err != nil {
-		t.Fatalf("rand db suffix: %v", err)
-	}
-	dbName := "app_skill_pub_" + hex.EncodeToString(randBuf[:])
-	if _, err := controlPool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-		t.Fatalf("create isolated test db %s: %v", dbName, err)
-	}
-	t.Cleanup(func() {
-		dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, _ = controlPool.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)")
-	})
-
-	testDBURL, err := testdb.WithDatabase(controlURL, dbName)
-	if err != nil {
-		t.Fatalf("testdb.WithDatabase(%s): %v", dbName, err)
-	}
-	if err := migrations.Up(ctx, testDBURL); err != nil {
-		t.Fatalf("migrate isolated app skill publish db: %v", err)
-	}
-	pool, err := pgxpool.New(ctx, testDBURL)
-	if err != nil {
-		t.Fatalf("connect isolated app skill publish db: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
-}
 
 func makeAppSkillArchive(t *testing.T, name, description, version string) []byte {
 	t.Helper()
@@ -100,7 +46,7 @@ func makeAppSkillArchive(t *testing.T, name, description, version string) []byte
 }
 
 func TestPublishAgentSkillPackagePostgresWithExistingBindings(t *testing.T) {
-	pool := setupSentinelAppSkillPublishPool(t)
+	pool := appPostgresSuite.Pool(t)
 	ctx := t.Context()
 
 	artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
@@ -157,7 +103,6 @@ func TestPublishAgentSkillPackagePostgresWithExistingBindings(t *testing.T) {
 		t.Fatalf("IssueManaged: %v", err)
 	}
 
-	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.POST("/api/agent/v1/skills/packages", application.publishAgentSkillPackage)
 
