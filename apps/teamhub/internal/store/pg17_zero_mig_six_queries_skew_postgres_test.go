@@ -32,10 +32,11 @@ func zm6MedianExplain(
 
 // TestPG17ZeroMigSixQueriesSkewRegressions verifies differential parity and
 // EXPLAIN (ANALYZE, BUFFERS) bounds on adversarial PG17 skew shapes: 1,000-room
-// search (before, after VACUUM, and padded to 65 pages), few-room short,
-// wildcard, CJK, common, and 17-room cursor search including deleted and
-// 1,000-message excluded work Rooms, handover task-Room cardinalities
-// (N=1, 10, 62, 63, 1000) with multiple meta Contexts, and 64,000-item hot Rooms.
+// search (before, after VACUUM, padded to 65 pages, and with 20,000 empty Rooms),
+// few-room short, wildcard, CJK, common, 17-room cursor, nested thread chains,
+// unvacuumed GIN pending lists, deleted memberships, and 1,000-message excluded
+// work Rooms, handover task-Room cardinalities (N=1, 10, 62, 63, 1000) with
+// multiple meta Contexts, and 64,000-item hot Rooms.
 func TestPG17ZeroMigSixQueriesSkewRegressions(t *testing.T) {
 	type skewBenchCase struct {
 		name              string
@@ -833,5 +834,152 @@ ANALYZE;
 			})
 		}
 		runBenchSuite(t, conn, "skew64k", cases)
+	})
+
+	type p3 = store.SearchVoiceLiveMessagesForAccountParams
+	type q3SkewSpec struct {
+		name           string
+		p              p3
+		maxB           int64
+		nonEmpty       bool
+		forbidSeq      []string
+		requireAutoGen bool
+	}
+	mustExec := func(t *testing.T, conn *pgxpool.Conn, label, sqlText string) {
+		t.Helper()
+		if _, err := conn.Exec(t.Context(), sqlText); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+	}
+	openR5DB := func(t *testing.T, dbName, seedSQL string) (*pgxpool.Pool, *pgxpool.Conn) {
+		t.Helper()
+		pool := zm6SetupIsolatedPool(t, dbName)
+		if _, err := pool.Exec(t.Context(), seedSQL); err != nil {
+			t.Fatalf("seed %s: %v", dbName, err)
+		}
+		conn, err := pool.Acquire(t.Context())
+		if err != nil {
+			t.Fatalf("acquire %s conn: %v", dbName, err)
+		}
+		t.Cleanup(conn.Release)
+		return pool, conn
+	}
+	runQ3SkewSuite := func(t *testing.T, pool *pgxpool.Pool, conn *pgxpool.Conn, prefix string, specs []q3SkewSpec) {
+		t.Helper()
+		ctx, q, q3Types := t.Context(), store.New(pool), []string{"text", "text", "text", "text", "text", "int"}
+		cases := make([]skewBenchCase, 0, len(specs))
+		for _, sc := range specs {
+			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.SearchVoiceLiveMessagesForAccount(ctx, sc.p) })
+			baseArgs := []any{sc.p.AccountID, sc.p.TenantID, sc.p.RoomID, sc.p.Query, sc.p.Cursor, sc.p.PageLimit}
+			zm6AssertParityAllModes(t, conn, prefix+"/"+sc.name, q3Types, zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs, q3Types, s, a, sc.nonEmpty)
+			if _, err := q.SearchVoiceLiveMessagesForAccount(ctx, sc.p); err != nil {
+				t.Fatalf("%s/%s direct call failed: %v", prefix, sc.name, err)
+			}
+			cases = append(cases, skewBenchCase{
+				name: sc.name, baseTypes: q3Types, baseSQL: zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs: baseArgs,
+				liveTypes: q3Types, liveSQL: s, liveArgs: a, forbidSeqScanRels: sc.forbidSeq,
+				maxCustomBuf: sc.maxB, maxGenericBuf: sc.maxB, maxAutoBuf: sc.maxB,
+				requireAutoGen: sc.requireAutoGen, forbidOverBase: true,
+			})
+		}
+		runBenchSuite(t, conn, prefix, cases)
+	}
+
+	t.Run("NestedThreadChainParity", func(t *testing.T) {
+		pool, conn := openR5DB(t, "zm6_nested", seedFewRoomsSQL)
+		// Insert g -> p -> c and deleted-parent g2 -> p2 -> c2 with FK constraints enabled.
+		mustExec(t, conn, "seed nested chain", `BEGIN;
+INSERT INTO accounts(id, email, password_hash) VALUES ('acct_np','np@zm6.invalid','h'),('acct_npc','npc@zm6.invalid','h'),('acct_ng','ng@zm6.invalid','h'),('acct_ngp','ngp@zm6.invalid','h'),('acct_ndel','ndel@zm6.invalid','h');
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id) VALUES ('h_np','t_n','human','NP','acct_np'),('h_npc','t_n','human','NPC','acct_npc'),('h_ng','t_n','human','NG','acct_ng'),('h_ngp','t_n','human','NGP','acct_ngp'),('h_ndel','t_n','human','NDEL','acct_ndel');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_g','t_n','G','h_ng'),('r_g2','t_n','G2','h_ndel');
+INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES ('ev_g','t_n','r_g',1,'message.created','h_ng','m_root_g','{}'),('ev_g2','t_n','r_g2',1,'message.created','h_ndel','m_root_g2','{}');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) VALUES ('m_root_g','t_n','r_g','h_ng','nested needle g',timestamptz '2026-12-25T10:00:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1),('m_root_g2','t_n','r_g2','h_ndel','delchain g2',timestamptz '2026-12-25T10:03:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1);
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES ('r_p','t_n','P','h_ng','r_g','m_root_g');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id, deletion_started_at, deletion_started_by_actor_id, deleted_at, deleted_by_actor_id) VALUES ('r_p2','t_n','P2','h_ndel','r_g2','m_root_g2',timestamptz '2026-12-20T00:00:00Z','h_ndel',timestamptz '2026-12-20T00:00:00Z','h_ndel');
+INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES ('ev_p','t_n','r_p',1,'message.created','h_np','m_root_p','{}'),('ev_p2','t_n','r_p2',1,'message.created','h_ndel','m_root_p2','{}');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) VALUES ('m_root_p','t_n','r_p','h_np','nested needle p',timestamptz '2026-12-25T10:01:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1),('m_root_p2','t_n','r_p2','h_ndel','delchain p2',timestamptz '2026-12-25T10:04:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1);
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES ('r_c','t_n','C','h_np','r_p','m_root_p'),('r_c2','t_n','C2','h_ndel','r_p2','m_root_p2');
+INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES ('ev_c','t_n','r_c',1,'message.created','h_np','m_c','{}'),('ev_c2','t_n','r_c2',1,'message.created','h_ndel','m_c2','{}');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) VALUES ('m_c','t_n','r_c','h_np','nested needle c',timestamptz '2026-12-25T10:02:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1),('m_c2','t_n','r_c2','h_ndel','delchain c2',timestamptz '2026-12-25T10:05:00Z','[{"type":"text","text":"x"}]'::jsonb,'conversation',1);
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) VALUES ('r_p','t_n','h_np','member','h_ng','ep_np_p'),('r_p','t_n','h_npc','member','h_ng','ep_npc_p'),('r_c','t_n','h_npc','member','h_ng','ep_npc_c'),('r_g','t_n','h_ng','owner','h_ng','ep_ng_g'),('r_g','t_n','h_ngp','owner','h_ng','ep_ngp_g'),('r_p','t_n','h_ngp','member','h_ng','ep_ngp_p'),('r_p2','t_n','h_ndel','member','h_ndel','ep_ndel_p2'),('r_c2','t_n','h_ndel','member','h_ndel','ep_ndel_c2');
+COMMIT;`)
+		mustExec(t, conn, "vacuum nested", "VACUUM (ANALYZE) rooms, room_members, messages")
+		for _, acct := range []string{"acct_np", "acct_npc"} {
+			rows, err := store.New(pool).SearchVoiceLiveMessagesForAccount(t.Context(), p3{AccountID: acct, TenantID: "t_n", Query: "needle", PageLimit: 8})
+			if err != nil || len(rows) != 1 || rows[0].ID != "m_c" {
+				t.Fatalf("nested %s expected [m_c], got len=%d err=%v", acct, len(rows), err)
+			}
+		}
+		runQ3SkewSuite(t, pool, conn, "nested", []q3SkewSpec{
+			{"Q3 nested all p-only", p3{AccountID: "acct_np", TenantID: "t_n", Query: "needle", PageLimit: 8}, 35, true, []string{"messages"}, false},
+			{"Q3 nested all p+c dedup", p3{AccountID: "acct_npc", TenantID: "t_n", Query: "needle", PageLimit: 8}, 35, true, []string{"messages"}, false},
+			{"Q3 nested all g-only", p3{AccountID: "acct_ng", TenantID: "t_n", Query: "needle", PageLimit: 8}, 55, true, []string{"messages"}, false},
+			{"Q3 nested all g+p", p3{AccountID: "acct_ngp", TenantID: "t_n", Query: "needle", PageLimit: 8}, 70, true, []string{"messages"}, false},
+			{"Q3 nested room r_c", p3{AccountID: "acct_np", TenantID: "t_n", RoomID: "r_c", Query: "needle", PageLimit: 8}, 32, true, []string{"messages"}, false},
+			{"Q3 nested room r_p", p3{AccountID: "acct_np", TenantID: "t_n", RoomID: "r_p", Query: "needle", PageLimit: 8}, 15, false, []string{"messages"}, false},
+			{"Q3 nested deleted parent", p3{AccountID: "acct_ndel", TenantID: "t_n", Query: "delchain", PageLimit: 8}, 15, false, []string{"messages"}, false},
+		})
+	})
+
+	t.Run("Work1kDeletedMemberships", func(t *testing.T) {
+		pool, conn := openR5DB(t, "zm6_del_mem", seedFewRoomsSQL)
+		mustExec(t, conn, "work1k pad", `BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'm_fw_pad_' || i, 't_1', 'r_few_work', 'h_1', 'commonword hi', timestamptz '2026-12-20T00:00:00Z' + (i * interval '1 second'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 100 + i FROM generate_series(1, 1000) i; COMMIT;`)
+		for _, ph := range []struct {
+			name      string
+			from, end int
+		}{{"del41", 1, 41}, {"del162", 42, 162}} {
+			mustExec(t, conn, ph.name, fmt.Sprintf(`BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, deletion_started_at, deletion_started_by_actor_id, deleted_at, deleted_by_actor_id) SELECT 'r_dx_' || lpad(i::text, 4, '0'), 't_1', 'DX ' || i, 'h_1', timestamptz '2026-12-20T00:00:00Z', 'h_1', timestamptz '2026-12-20T00:00:00Z', 'h_1' FROM generate_series(%d, %d) i;
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) SELECT 'r_dx_' || lpad(i::text, 4, '0'), 't_1', 'h_21', 'member', 'h_1', 'ep_dx_' || i FROM generate_series(%d, %d) i; COMMIT;`, ph.from, ph.end, ph.from, ph.end))
+			mustExec(t, conn, "vacuum "+ph.name, "VACUUM (ANALYZE) rooms, room_members, messages")
+			runQ3SkewSuite(t, pool, conn, ph.name, []q3SkewSpec{
+				{"Q3 " + ph.name + " acct_21 hi", p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, 30, false, []string{"messages"}, true},
+				{"Q3 " + ph.name + " acct_21 commonword", p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 45, true, []string{"messages"}, true},
+				{"Q3 " + ph.name + " acct_21 hi+m_191", p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, 30, false, []string{"messages"}, true},
+			})
+		}
+	})
+
+	t.Run("UnvacuumedGINPendingList", func(t *testing.T) {
+		pool, conn := openR5DB(t, "zm6_ginpend", seedFewRoomsSQL)
+		mustExec(t, conn, "vacuum ginpend base", "VACUUM (ANALYZE) room_members, messages")
+		mustExec(t, conn, "unvacuumed gin pending insert", `ALTER TABLE messages SET (autovacuum_enabled = false);
+BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'm_pend_' || g, 't_2', 'r_2', 'h_2', 'pending gin token_' || g || ' a_' || (g % 97) || ' b_' || (g % 89) || ' c_' || md5(g::text), timestamptz '2026-12-26T00:00:00Z' + (g * interval '1 second'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 50000 + g FROM generate_series(1, 1700) g;
+COMMIT; ANALYZE messages;`)
+		runQ3SkewSuite(t, pool, conn, "ginpend", []q3SkewSpec{
+			{"Q3 ginpend acct_6 notfound+m_5151", p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", Cursor: "m_5151", PageLimit: 8}, 55, false, []string{"messages"}, true},
+			{"Q3 ginpend acct_6 notfound+m_5311", p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", Cursor: "m_5311", PageLimit: 8}, 55, false, []string{"messages"}, true},
+			{"Q3 ginpend acct_6 notfound uncursored", p3{AccountID: "acct_6", TenantID: "t_1", Query: "notfound", PageLimit: 8}, 170, false, []string{"messages"}, true},
+		})
+	})
+
+	t.Run("Pad65With20kEmptyRooms", func(t *testing.T) {
+		pool, conn := openR5DB(t, "zm6_pad20k", seedSkewRoomsSQL(1000))
+		mustExec(t, conn, "seed 20k rooms + pad64", `BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_b_empty_' || i, 't_b', 'Empty B ' || i, 'h_b1' FROM generate_series(1, 20000) i;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'pad_b_' || i, 't_b', 'r_b1', 'h_b1', 'hello', timestamptz '2026-12-01T00:00:00Z' + (i * interval '1 second'), '[{"type":"text","text":"hello"}]'::jsonb, 'conversation', 100 + i FROM generate_series(1, 1595) i; COMMIT;`)
+		mustExec(t, conn, "vacuum pad20k", "VACUUM (ANALYZE) rooms, room_members, messages")
+		var msgPages, roomPages int64
+		if err := conn.QueryRow(t.Context(), "SELECT pg_relation_size('messages'::regclass)/8192, pg_relation_size('rooms'::regclass)/8192").Scan(&msgPages, &roomPages); err != nil || msgPages != 64 || roomPages < 290 {
+			t.Fatalf("expected pad64_20k msg=64 rooms>=290, got msg=%d rooms=%d err=%v", msgPages, roomPages, err)
+		}
+		runQ3SkewSuite(t, pool, conn, "pad64_20k", []q3SkewSpec{
+			{"Q3 20k-p64 acct_b1 notfound", p3{AccountID: "acct_b1", TenantID: "t_b", Query: "notfound", PageLimit: 8}, 68, false, nil, true},
+			{"Q3 20k-p64 acct_b1 hi", p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hi", PageLimit: 8}, 68, false, nil, true},
+		})
+		mustExec(t, conn, "pad to 65 pages", `BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) SELECT 'pad_b_' || i, 't_b', 'r_b1', 'h_b1', 'hello', timestamptz '2026-12-01T00:00:00Z' + (i * interval '1 second'), '[{"type":"text","text":"hello"}]'::jsonb, 'conversation', 100 + i FROM generate_series(1596, 1625) i; COMMIT;`)
+		mustExec(t, conn, "vacuum pad65 messages", "VACUUM (ANALYZE) messages")
+		if err := conn.QueryRow(t.Context(), "SELECT pg_relation_size('messages'::regclass)/8192").Scan(&msgPages); err != nil || msgPages < 65 {
+			t.Fatalf("expected pad65_20k msg>=65, got %d err=%v", msgPages, err)
+		}
+		runQ3SkewSuite(t, pool, conn, "pad65_20k", []q3SkewSpec{
+			{"Q3 20k-p65 acct_b1 notfound", p3{AccountID: "acct_b1", TenantID: "t_b", Query: "notfound", PageLimit: 8}, 20, false, nil, true},
+			{"Q3 20k-p65 acct_b1 hi", p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hi", PageLimit: 8}, 68, false, nil, true},
+			{"Q3 20k-p65 acct_a1 hi", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, 80, false, nil, false},
+			{"Q3 20k-p65 acct_a1 hello", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, 600, true, nil, false},
+		})
 	})
 }

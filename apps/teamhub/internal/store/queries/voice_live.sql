@@ -272,10 +272,10 @@ ORDER BY created_at DESC LIMIT 1;
 -- Keyword search over conversation Messages the caller can read across one
 -- Tenant. Single-room searches walk messages_room_created_idx directly with
 -- cursor bounds pushed into the B-tree key. All-rooms searches cap the room
--- bitmap path by messages relation pages (never a fixed room-count cliff),
--- exclude work Rooms upfront before touching messages, gate GIN trigram
--- intersection on rooms holding >32 messages, and adaptively authorize matched
--- Rooms via point lookups or a single-pass bulk rooms scan on fallback.
+-- bitmap path by messages pages, retry past deleted memberships, resolve
+-- exact 1-level parent/child room access via indexable PK/thread lookups,
+-- reserve GIN intersection for uncursored multi-room searches, and adaptively
+-- authorize matched Rooms via point lookups or a single-pass bulk rooms scan.
 WITH query_mode AS MATERIALIZED (
   SELECT (sqlc.arg(room_id)::text <> '') AS has_room,
          (sqlc.arg(cursor)::text <> '') AS has_cursor,
@@ -283,6 +283,11 @@ WITH query_mode AS MATERIALIZED (
          ('%' || replace(replace(replace(lower(sqlc.arg(query)::text), '\', '\\'), '%', '\%'), '_', '\_') || '%') AS like_pattern,
          (pg_catalog.pg_relation_size('messages'::regclass) / 8192)::bigint AS msg_pages,
          (pg_catalog.pg_relation_size('rooms'::regclass) / 8192)::bigint AS room_pages,
+         (sqlc.arg(room_id)::text = ''
+          AND (pg_catalog.pg_relation_size('messages'::regclass) / 8192)::bigint
+              > GREATEST(64::bigint, LEAST((pg_catalog.pg_relation_size('rooms'::regclass) / 8192)::bigint, 80::bigint))) AS probe_rooms,
+         GREATEST(1, (pg_catalog.pg_relation_size('messages'::regclass) / 8192)::bigint
+           / (CASE WHEN sqlc.arg(cursor)::text <> '' THEN 4 ELSE 16 END)) AS member_cap,
          (pg_catalog.pg_relation_size('messages'::regclass) > 524288 AND lower(sqlc.arg(query)::text) ~ '[[:alnum:]]{3}') AS use_trgm_idx
 ),
 caller AS MATERIALIZED (
@@ -297,185 +302,178 @@ target_room AS MATERIALIZED (
   SELECT r.id AS room_id, r.tenant_id, (departure.room_id IS NOT NULL) AS has_departed,
          CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
   FROM caller
-  JOIN rooms r
-    ON r.id = sqlc.arg(room_id)::text AND r.tenant_id = sqlc.arg(tenant_id)::text
+  JOIN rooms r ON r.id = sqlc.arg(room_id)::text AND r.tenant_id = sqlc.arg(tenant_id)::text
    AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
-  LEFT JOIN rooms parent_room ON r.parent_room_id IS NOT NULL AND parent_room.id = r.parent_room_id
-  JOIN active_room_members membership
-    ON membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id
-  LEFT JOIN room_member_states departure
-    ON departure.room_id = membership.room_id AND departure.actor_id = caller.id
-   AND departure.participation_epoch_id = membership.membership_epoch_id AND departure.left_at IS NOT NULL
-  LEFT JOIN room_member_states frozen
-    ON r.parent_room_id IS NOT NULL AND frozen.room_id = r.id AND frozen.actor_id = caller.id
-   AND frozen.participation_epoch_id = membership.membership_epoch_id AND frozen.left_at IS NOT NULL
+  LEFT JOIN LATERAL (
+    SELECT pr.id FROM rooms pr
+    WHERE r.parent_room_id IS NOT NULL AND pr.id = r.parent_room_id
+      AND pr.deleted_at IS NULL AND pr.deletion_started_at IS NULL
+  ) parent_room ON true
+  LEFT JOIN LATERAL (
+    SELECT rms.room_id, rms.participation_epoch_id, rms.left_room_seq
+    FROM room_member_states rms
+    JOIN active_room_members m_ep ON m_ep.room_id = rms.room_id AND m_ep.actor_id = rms.actor_id
+     AND m_ep.membership_epoch_id = rms.participation_epoch_id
+    WHERE rms.room_id = COALESCE(r.parent_room_id, r.id) AND rms.actor_id = caller.id AND rms.left_at IS NOT NULL
+    LIMIT 1
+  ) departure ON true
+  LEFT JOIN LATERAL (
+    SELECT rms.room_id, rms.left_room_seq FROM room_member_states rms
+    WHERE departure.room_id IS NOT NULL AND r.parent_room_id IS NOT NULL AND rms.room_id = r.id
+      AND rms.actor_id = caller.id AND rms.participation_epoch_id = departure.participation_epoch_id AND rms.left_at IS NOT NULL
+    LIMIT 1
+  ) frozen ON true
   WHERE (SELECT has_room FROM query_mode)
-    AND (r.parent_room_id IS NULL OR (parent_room.id IS NOT NULL AND parent_room.deleted_at IS NULL AND parent_room.deletion_started_at IS NULL))
+    AND (r.parent_room_id IS NULL OR parent_room.id IS NOT NULL)
+    AND EXISTS (SELECT 1 FROM active_room_members membership
+      WHERE membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id)
     AND (departure.room_id IS NULL OR r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
-    AND NOT EXISTS (
-      SELECT 1 FROM work_item_room_links work_room
-      WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work'
-    )
+    AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+      WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work')
 ),
 -- Index-only probe on room_members_actor_room_idx bounded by messages pages.
 member_probe AS MATERIALIZED (
-  SELECT membership.room_id
-  FROM active_room_members membership
-  WHERE (SELECT NOT has_room AND msg_pages > 64 FROM query_mode)
+  SELECT membership.room_id FROM active_room_members membership
+  WHERE (SELECT probe_rooms FROM query_mode)
     AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
     AND membership.actor_id = (SELECT id FROM caller)
-  ORDER BY membership.room_id
-  LIMIT (SELECT GREATEST(1, msg_pages / (CASE WHEN has_cursor THEN 4 ELSE 16 END)) + 1 FROM query_mode)
+  ORDER BY membership.room_id LIMIT (SELECT member_cap + 1 FROM query_mode)
 ),
-member_gate AS MATERIALIZED (
-  SELECT (
-    (SELECT NOT has_room AND msg_pages > 64 FROM query_mode)
-    AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
-    AND count(*) <= (SELECT GREATEST(1, msg_pages / (CASE WHEN has_cursor THEN 4 ELSE 16 END)) FROM query_mode)
-  ) AS fits_members,
-  (count(*) > 0) AS has_members
+member_probe_meta AS MATERIALIZED (
+  SELECT COALESCE(array_agg(room_id), ARRAY[]::text[]) AS ids, count(*) AS raw_count,
+         ((SELECT probe_rooms FROM query_mode)
+          AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
+          AND count(*) <= (SELECT member_cap FROM query_mode)) AS fits_raw,
+         (count(*) > 0) AS has_members, (count(*) <= (SELECT room_pages FROM query_mode)) AS sample_by_pk
   FROM member_probe
 ),
--- Single rooms scan for caller memberships; thread parent liveness is checked
--- against this same set (rooms_parent_room_fkey enforces matching tenant_id).
-live_rooms_raw AS MATERIALIZED (
-  SELECT r.id AS room_id, r.tenant_id, r.parent_room_id, mp.room_id AS access_room_id
-  FROM member_probe mp
-  JOIN rooms r
-    ON COALESCE(r.parent_room_id, r.id) = mp.room_id AND r.tenant_id = sqlc.arg(tenant_id)::text
+probe_live_sample AS MATERIALIZED (
+  SELECT r.id AS room_id, r.tenant_id, r.parent_room_id FROM rooms r
+  WHERE (SELECT NOT fits_raw AND has_members AND sample_by_pk FROM member_probe_meta)
+    AND r.id = ANY((SELECT ids FROM member_probe_meta)::text[])
+    AND r.tenant_id = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+),
+probe_retry_gate AS MATERIALIZED (
+  SELECT ((SELECT NOT fits_raw AND has_members FROM member_probe_meta)
+          AND ((SELECT NOT sample_by_pk FROM member_probe_meta)
+               OR (SELECT count(*) FROM probe_live_sample) < (SELECT raw_count FROM member_probe_meta))) AS need_retry
+),
+-- Retry active memberships joined to live rooms so deleted memberships never trip the cap.
+live_access_retry AS MATERIALIZED (
+  SELECT r.id AS room_id, r.tenant_id, r.parent_room_id
+  FROM active_room_members membership
+  JOIN rooms r ON (r.id || '') = membership.room_id AND r.tenant_id = sqlc.arg(tenant_id)::text
    AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
-  WHERE (SELECT fits_members AND has_members FROM member_gate)
+  WHERE (SELECT need_retry FROM probe_retry_gate) AND membership.actor_id = (SELECT id FROM caller)
+  LIMIT (SELECT member_cap + 1 FROM query_mode)
+),
+retry_meta AS MATERIALIZED (
+  SELECT COALESCE(array_agg(room_id), ARRAY[]::text[]) AS ids,
+         ((SELECT need_retry FROM probe_retry_gate) AND count(*) <= (SELECT member_cap FROM query_mode)) AS fits_retry,
+         (count(*) > 0) AS has_live
+  FROM live_access_retry
+),
+-- Indexable 1-level room and direct-thread resolution matching COALESCE(parent_room_id, id) access.
+fast_rooms_raw AS MATERIALIZED (
+  SELECT r.id AS room_id, r.tenant_id, r.parent_room_id,
+         (r.id = ANY((SELECT ids FROM member_probe_meta)::text[])) AS is_member_room
+  FROM rooms r
+  WHERE (SELECT fits_raw AND has_members FROM member_probe_meta)
+    AND (r.id = ANY((SELECT ids FROM member_probe_meta)::text[]) OR r.parent_room_id = ANY((SELECT ids FROM member_probe_meta)::text[]))
+    AND (r.tenant_id || '') = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
 ),
 live_rooms AS MATERIALIZED (
-  SELECT lr.room_id, lr.tenant_id, lr.access_room_id, lr.parent_room_id
-  FROM live_rooms_raw lr
-  WHERE (lr.parent_room_id IS NULL OR EXISTS (SELECT 1 FROM live_rooms_raw parent WHERE parent.room_id = lr.parent_room_id))
-    AND NOT EXISTS (
-      SELECT 1 FROM work_item_room_links work_room
-      WHERE work_room.tenant_id = lr.tenant_id AND work_room.room_id = lr.room_id AND work_room.link_type = 'work'
-    )
+  (SELECT fr.room_id, fr.tenant_id, COALESCE(fr.parent_room_id, fr.room_id) AS access_room_id, fr.parent_room_id
+   FROM fast_rooms_raw fr
+   WHERE ((fr.parent_room_id IS NULL AND fr.is_member_room)
+          OR (fr.parent_room_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM fast_rooms_raw ar WHERE ar.room_id = fr.parent_room_id AND ar.is_member_room)))
+     AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = fr.tenant_id AND work_room.room_id = fr.room_id AND work_room.link_type = 'work'))
+  UNION ALL
+  (SELECT lr.room_id, lr.tenant_id, lr.access_room_id, lr.parent_room_id
+   FROM (
+     SELECT ar.room_id, ar.tenant_id, ar.room_id AS access_room_id, ar.parent_room_id
+     FROM live_access_retry ar
+     WHERE (SELECT fits_retry AND has_live FROM retry_meta) AND ar.parent_room_id IS NULL
+     UNION ALL
+     SELECT child.id AS room_id, child.tenant_id, child.parent_room_id AS access_room_id, child.parent_room_id
+     FROM rooms child
+     WHERE (SELECT fits_retry AND has_live FROM retry_meta)
+       AND child.parent_room_id = ANY((SELECT ids FROM retry_meta)::text[])
+       AND child.tenant_id = sqlc.arg(tenant_id)::text AND child.deleted_at IS NULL AND child.deletion_started_at IS NULL
+   ) lr
+   WHERE NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+     WHERE work_room.tenant_id = lr.tenant_id AND work_room.room_id = lr.room_id AND work_room.link_type = 'work'))
 ),
 live_room_ids AS MATERIALIZED (
   SELECT COALESCE(array_agg(room_id), ARRAY[]::text[]) AS ids, count(*) AS room_count FROM live_rooms
 ),
 all_rooms_mode AS MATERIALIZED (
-  SELECT (
-    (SELECT fits_members FROM member_gate)
-    AND (SELECT room_count <= GREATEST(1, (SELECT msg_pages / (CASE WHEN has_cursor THEN 4 ELSE 16 END) FROM query_mode)) FROM live_room_ids)
-  ) AS use_room_bitmap
-),
--- Skip GIN overhead and unvacuumed pending lists when caller rooms hold <=32
--- messages (bounded by cursor) via an index-only probe on messages_room_created_idx.
-room_trgm_gate AS MATERIALIZED (
-  SELECT (
-    (SELECT use_trgm_idx FROM query_mode)
-    AND (SELECT use_room_bitmap FROM all_rooms_mode)
-    AND (SELECT room_count > 0 FROM live_room_ids)
-    AND (
-      ((SELECT NOT has_cursor FROM query_mode) AND EXISTS (
-        SELECT 1 FROM messages m
-        WHERE m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
-        ORDER BY m.room_id, m.created_at, m.id OFFSET 32 LIMIT 1
-      ))
-      OR ((SELECT has_cursor FROM query_mode) AND EXISTS (
-        SELECT 1 FROM messages m
-        WHERE m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
-          AND (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb)
-        ORDER BY m.room_id, m.created_at, m.id OFFSET 32 LIMIT 1
-      ))
-    )
-  ) AS use_room_trgm
+  SELECT (((SELECT fits_raw FROM member_probe_meta) OR (SELECT fits_retry FROM retry_meta))
+          AND (SELECT room_count <= (SELECT member_cap FROM query_mode) FROM live_room_ids)) AS use_room_bitmap,
+         ((SELECT use_trgm_idx AND NOT has_cursor FROM query_mode)
+          AND (SELECT room_count >= 2 FROM live_room_ids)) AS use_room_trgm
 ),
 room_bitmap_hits AS MATERIALIZED (
-  (
-    SELECT m.id, m.room_id, m.created_at
-    FROM query_mode qm
-    JOIN messages m ON m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
-    WHERE (SELECT NOT has_room AND NOT has_cursor FROM query_mode)
-      AND (SELECT use_room_bitmap FROM all_rooms_mode) AND (SELECT NOT use_room_trgm FROM room_trgm_gate)
-      AND (SELECT room_count > 0 FROM live_room_ids)
-      AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-      AND strpos(lower(m.body), qm.needle) > 0
-  )
+  (SELECT m.id, m.room_id, m.created_at FROM query_mode qm
+   JOIN messages m ON m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
+   WHERE (SELECT NOT has_room AND NOT has_cursor FROM query_mode)
+     AND (SELECT use_room_bitmap AND NOT use_room_trgm FROM all_rooms_mode) AND (SELECT room_count > 0 FROM live_room_ids)
+     AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL AND strpos(lower(m.body), qm.needle) > 0)
   UNION ALL
-  (
-    SELECT m.id, m.room_id, m.created_at
-    FROM query_mode qm
-    JOIN messages m
-      ON m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
-     AND (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb)
-    WHERE (SELECT NOT has_room AND has_cursor FROM query_mode)
-      AND (SELECT use_room_bitmap FROM all_rooms_mode) AND (SELECT NOT use_room_trgm FROM room_trgm_gate)
-      AND (SELECT room_count > 0 FROM live_room_ids)
-      AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-      AND strpos(lower(m.body), qm.needle) > 0
-  )
+  (SELECT m.id, m.room_id, m.created_at FROM query_mode qm
+   JOIN messages m ON m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
+    AND (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb)
+   WHERE (SELECT NOT has_room AND has_cursor FROM query_mode) AND (SELECT use_room_bitmap FROM all_rooms_mode)
+     AND (SELECT room_count > 0 FROM live_room_ids)
+     AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL AND strpos(lower(m.body), qm.needle) > 0)
   UNION ALL
-  (
-    SELECT m.id, m.room_id, m.created_at
-    FROM query_mode qm
-    JOIN messages m
-      ON lower(m.body) LIKE qm.like_pattern ESCAPE '\'
-     AND m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
-    WHERE (SELECT NOT has_room AND NOT has_cursor FROM query_mode)
-      AND (SELECT use_room_bitmap FROM all_rooms_mode) AND (SELECT use_room_trgm FROM room_trgm_gate)
-      AND m.tenant_id = sqlc.arg(tenant_id)::text
-      AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-  )
-  UNION ALL
-  (
-    SELECT m.id, m.room_id, m.created_at
-    FROM query_mode qm
-    JOIN messages m
-      ON lower(m.body) LIKE qm.like_pattern ESCAPE '\'
-     AND m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
-     AND (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb)
-    WHERE (SELECT NOT has_room AND has_cursor FROM query_mode)
-      AND (SELECT use_room_bitmap FROM all_rooms_mode) AND (SELECT use_room_trgm FROM room_trgm_gate)
-      AND m.tenant_id = sqlc.arg(tenant_id)::text
-      AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-  )
+  (SELECT m.id, m.room_id, m.created_at FROM query_mode qm
+   JOIN messages m ON lower(m.body) LIKE qm.like_pattern ESCAPE '\' AND m.room_id = ANY((SELECT ids FROM live_room_ids)::text[])
+   WHERE (SELECT NOT has_room AND NOT has_cursor FROM query_mode)
+     AND (SELECT use_room_bitmap AND use_room_trgm FROM all_rooms_mode)
+     AND m.tenant_id = sqlc.arg(tenant_id)::text AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL)
 ),
 -- Fallback single-pass scan when caller Rooms exceed the page-scaled bitmap cap.
 matched_trgm AS MATERIALIZED (
-  SELECT m.id, m.room_id, m.created_at
-  FROM query_mode qm
+  SELECT m.id, m.room_id, m.created_at FROM query_mode qm
   JOIN messages m ON lower(m.body) LIKE qm.like_pattern ESCAPE '\'
-  WHERE (SELECT NOT has_room AND use_trgm_idx FROM query_mode)
+  WHERE (SELECT NOT has_room AND use_trgm_idx AND NOT has_cursor FROM query_mode)
     AND (SELECT NOT use_room_bitmap FROM all_rooms_mode)
-    AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
-    AND m.tenant_id = sqlc.arg(tenant_id)::text
-    AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-    AND (NOT qm.has_cursor OR (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb))
+    AND m.tenant_id = sqlc.arg(tenant_id)::text AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
 ),
 matched_scan AS MATERIALIZED (
-  SELECT m.id, m.room_id, m.created_at
-  FROM query_mode qm
+  SELECT m.id, m.room_id, m.created_at FROM query_mode qm
   JOIN messages m ON strpos(lower(m.body), qm.needle) > 0
-  WHERE (SELECT NOT has_room AND NOT use_trgm_idx FROM query_mode)
+  WHERE (SELECT NOT has_room AND (NOT use_trgm_idx OR has_cursor) FROM query_mode)
     AND (SELECT NOT use_room_bitmap FROM all_rooms_mode)
     AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
-    AND m.tenant_id = sqlc.arg(tenant_id)::text
-    AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+    AND m.tenant_id = sqlc.arg(tenant_id)::text AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
     AND (NOT qm.has_cursor OR (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb))
 ),
 matched_any AS MATERIALIZED (
-  SELECT id, room_id, created_at FROM matched_trgm
-  UNION ALL
-  SELECT id, room_id, created_at FROM matched_scan
+  SELECT id, room_id, created_at FROM matched_trgm UNION ALL SELECT id, room_id, created_at FROM matched_scan
 ),
-matched_rooms AS MATERIALIZED (
-  SELECT DISTINCT room_id FROM matched_any
-),
+matched_rooms AS MATERIALIZED (SELECT DISTINCT room_id FROM matched_any),
 matched_rooms_mode AS MATERIALIZED (
   SELECT (count(*) > 0) AS has_matches,
          (count(*) <= GREATEST(1, (SELECT room_pages FROM query_mode) / 2)) AS use_point_auth
   FROM matched_rooms
 ),
 caller_departures AS MATERIALIZED (
-  SELECT rms.room_id, rms.actor_id, rms.participation_epoch_id, rms.left_room_seq
+  SELECT rms.room_id, rms.actor_id, rms.participation_epoch_id, rms.left_room_seq, (m_ep.ok IS NOT NULL) AS is_current_epoch
   FROM caller
   JOIN room_member_states rms ON rms.actor_id = caller.id AND rms.left_at IS NOT NULL
+  LEFT JOIN LATERAL (
+    SELECT 1 AS ok FROM active_room_members m_ep
+    WHERE (EXISTS (SELECT 1 FROM room_bitmap_hits)
+           OR ((SELECT has_matches AND use_point_auth FROM matched_rooms_mode)
+               AND EXISTS (SELECT 1 FROM probe_live_sample ps WHERE ps.room_id = rms.room_id AND ps.parent_room_id IS NULL)))
+      AND m_ep.membership_epoch_id = rms.participation_epoch_id
+      AND m_ep.room_id = rms.room_id AND m_ep.actor_id = rms.actor_id
+    LIMIT 1
+  ) m_ep ON true
   WHERE EXISTS (SELECT 1 FROM room_bitmap_hits) OR (SELECT has_matches FROM matched_rooms_mode)
 ),
 room_bitmap_valid AS MATERIALIZED (
@@ -483,142 +481,104 @@ room_bitmap_valid AS MATERIALIZED (
          CASE WHEN lr.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
   FROM (SELECT DISTINCT room_id FROM room_bitmap_hits) hr
   JOIN live_rooms lr ON lr.room_id = hr.room_id
-  LEFT JOIN caller_departures departure
-    ON departure.room_id = lr.access_room_id
-   AND EXISTS (
-     SELECT 1 FROM active_room_members m_ep
-     WHERE m_ep.room_id = lr.access_room_id AND m_ep.actor_id = departure.actor_id
-       AND m_ep.membership_epoch_id = departure.participation_epoch_id
-   )
+  LEFT JOIN caller_departures departure ON departure.room_id = lr.access_room_id AND departure.is_current_epoch
   LEFT JOIN caller_departures frozen
-    ON lr.parent_room_id IS NOT NULL AND frozen.room_id = lr.room_id
+    ON departure.room_id IS NOT NULL AND lr.parent_room_id IS NOT NULL AND frozen.room_id = lr.room_id
    AND frozen.actor_id = departure.actor_id AND frozen.participation_epoch_id = departure.participation_epoch_id
   WHERE (departure.room_id IS NULL OR lr.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
 ),
--- Bulk authorization scans rooms once, reusing the set for parent liveness.
-bulk_readable_raw AS MATERIALIZED (
-  SELECT r.id AS room_id, r.tenant_id, r.parent_room_id,
-         membership.room_id AS access_room_id, membership.actor_id, membership.membership_epoch_id
-  FROM caller
-  JOIN active_room_members membership ON membership.actor_id = caller.id
-  JOIN rooms r
-    ON COALESCE(r.parent_room_id, r.id) = membership.room_id
-   AND r.tenant_id = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+-- Bulk authorization scans live tenant rooms once, matching 1-level access rooms.
+bulk_live_rooms AS MATERIALIZED (
+  SELECT r.id AS room_id, r.tenant_id, r.parent_room_id FROM rooms r
   WHERE (SELECT has_matches AND NOT use_point_auth FROM matched_rooms_mode)
+    AND r.tenant_id = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
 ),
 matched_readable_rooms AS MATERIALIZED (
-  (
-    SELECT auth.room_id, auth.tenant_id, auth.has_departed, auth.left_room_seq
-    FROM matched_rooms mr
-    CROSS JOIN caller
-    CROSS JOIN LATERAL (
-      SELECT r.id AS room_id, r.tenant_id, (departure.room_id IS NOT NULL) AS has_departed,
-             CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
-      FROM rooms r
-      LEFT JOIN rooms parent_room ON r.parent_room_id IS NOT NULL AND parent_room.id = r.parent_room_id
-      JOIN active_room_members membership
-        ON membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id
-      LEFT JOIN caller_departures departure
-        ON departure.room_id = membership.room_id AND departure.actor_id = caller.id
-       AND departure.participation_epoch_id = membership.membership_epoch_id
-      LEFT JOIN caller_departures frozen
-        ON r.parent_room_id IS NOT NULL AND frozen.room_id = r.id AND frozen.actor_id = caller.id
-       AND frozen.participation_epoch_id = membership.membership_epoch_id
-      WHERE r.id = mr.room_id AND r.tenant_id = sqlc.arg(tenant_id)::text
-        AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
-        AND (r.parent_room_id IS NULL OR (parent_room.id IS NOT NULL AND parent_room.deleted_at IS NULL AND parent_room.deletion_started_at IS NULL))
-        AND (departure.room_id IS NULL OR r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
-        AND NOT EXISTS (
-          SELECT 1 FROM work_item_room_links work_room
-          WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work'
-        )
-    ) auth
-    WHERE (SELECT has_matches AND use_point_auth FROM matched_rooms_mode)
-  )
+  (SELECT ps.room_id, ps.tenant_id, (departure.room_id IS NOT NULL) AS has_departed, departure.left_room_seq
+   FROM matched_rooms mr
+   JOIN probe_live_sample ps ON ps.room_id = mr.room_id AND ps.parent_room_id IS NULL
+   LEFT JOIN caller_departures departure ON departure.room_id = ps.room_id AND departure.is_current_epoch
+   WHERE (SELECT has_matches AND use_point_auth FROM matched_rooms_mode)
+     AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = ps.tenant_id AND work_room.room_id = ps.room_id AND work_room.link_type = 'work'))
   UNION ALL
-  (
-    SELECT br.room_id, br.tenant_id, (departure.room_id IS NOT NULL) AS has_departed,
-           CASE WHEN br.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
-    FROM bulk_readable_raw br
-    LEFT JOIN caller_departures departure
-      ON departure.room_id = br.access_room_id AND departure.actor_id = br.actor_id
-     AND departure.participation_epoch_id = br.membership_epoch_id
-    LEFT JOIN caller_departures frozen
-      ON br.parent_room_id IS NOT NULL AND frozen.room_id = br.room_id AND frozen.actor_id = br.actor_id
-     AND frozen.participation_epoch_id = br.membership_epoch_id
-    WHERE (SELECT has_matches AND NOT use_point_auth FROM matched_rooms_mode)
-      AND (br.parent_room_id IS NULL OR EXISTS (SELECT 1 FROM bulk_readable_raw parent WHERE parent.room_id = br.parent_room_id))
-      AND (departure.room_id IS NULL OR br.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
-      AND NOT EXISTS (
-        SELECT 1 FROM work_item_room_links work_room
-        WHERE work_room.tenant_id = br.tenant_id AND work_room.room_id = br.room_id AND work_room.link_type = 'work'
-      )
-  )
+  (SELECT auth.room_id, auth.tenant_id, auth.has_departed, auth.left_room_seq
+   FROM matched_rooms mr CROSS JOIN caller
+   CROSS JOIN LATERAL (
+     SELECT r.id AS room_id, r.tenant_id, (departure.room_id IS NOT NULL) AS has_departed,
+            CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
+     FROM rooms r
+     LEFT JOIN rooms parent_room ON r.parent_room_id IS NOT NULL AND parent_room.id = r.parent_room_id
+      AND parent_room.deleted_at IS NULL AND parent_room.deletion_started_at IS NULL
+     JOIN active_room_members membership ON membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id
+     LEFT JOIN caller_departures departure ON departure.room_id = membership.room_id AND departure.actor_id = caller.id
+      AND departure.participation_epoch_id = membership.membership_epoch_id
+     LEFT JOIN caller_departures frozen ON departure.room_id IS NOT NULL AND r.parent_room_id IS NOT NULL
+      AND frozen.room_id = r.id AND frozen.actor_id = caller.id AND frozen.participation_epoch_id = membership.membership_epoch_id
+     WHERE r.id = mr.room_id AND r.tenant_id = sqlc.arg(tenant_id)::text
+       AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+       AND (r.parent_room_id IS NULL OR parent_room.id IS NOT NULL)
+       AND (departure.room_id IS NULL OR r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
+       AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+         WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work')
+   ) auth
+   WHERE (SELECT has_matches AND use_point_auth FROM matched_rooms_mode)
+     AND NOT EXISTS (SELECT 1 FROM probe_live_sample ps WHERE ps.room_id = mr.room_id AND ps.parent_room_id IS NULL))
+  UNION ALL
+  (SELECT r.room_id, r.tenant_id, (departure.room_id IS NOT NULL) AS has_departed,
+          CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
+   FROM caller
+   JOIN active_room_members membership ON membership.actor_id = caller.id
+   JOIN bulk_live_rooms access_room ON access_room.room_id = membership.room_id
+   JOIN bulk_live_rooms r ON COALESCE(r.parent_room_id, r.room_id) = access_room.room_id
+   LEFT JOIN caller_departures departure ON departure.room_id = access_room.room_id AND departure.actor_id = caller.id
+    AND departure.participation_epoch_id = membership.membership_epoch_id
+   LEFT JOIN caller_departures frozen ON departure.room_id IS NOT NULL AND r.parent_room_id IS NOT NULL
+    AND frozen.room_id = r.room_id AND frozen.actor_id = caller.id AND frozen.participation_epoch_id = membership.membership_epoch_id
+   WHERE (SELECT has_matches AND NOT use_point_auth FROM matched_rooms_mode)
+     AND (departure.room_id IS NULL OR r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
+     AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.room_id AND work_room.link_type = 'work'))
 ),
 page_candidates AS (
-  (
-    SELECT m.id, m.created_at
-    FROM target_room tr
-    CROSS JOIN query_mode qm
-    CROSS JOIN LATERAL (
-      SELECT m.id, m.created_at FROM messages m
-      WHERE m.room_id = tr.room_id AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-        AND strpos(lower(m.body), qm.needle) > 0
-        AND (NOT tr.has_departed OR EXISTS (
-          SELECT 1 FROM room_events saved
-          WHERE saved.tenant_id = tr.tenant_id AND saved.room_id = tr.room_id
-            AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= tr.left_room_seq
-        ))
-      ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
-    ) m
-    WHERE (SELECT has_room AND NOT has_cursor FROM query_mode)
-  )
+  (SELECT m.id, m.created_at FROM target_room tr CROSS JOIN query_mode qm
+   CROSS JOIN LATERAL (
+     SELECT m.id, m.created_at FROM messages m
+     WHERE m.room_id = tr.room_id AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+       AND strpos(lower(m.body), qm.needle) > 0
+       AND (NOT tr.has_departed OR EXISTS (SELECT 1 FROM room_events saved
+         WHERE saved.tenant_id = tr.tenant_id AND saved.room_id = tr.room_id
+           AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= tr.left_room_seq))
+     ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
+   ) m
+   WHERE (SELECT has_room AND NOT has_cursor FROM query_mode))
   UNION ALL
-  (
-    SELECT m.id, m.created_at
-    FROM target_room tr
-    CROSS JOIN query_mode qm
-    JOIN cursor_bound cb ON true
-    CROSS JOIN LATERAL (
-      SELECT m.id, m.created_at FROM messages m
-      WHERE m.room_id = tr.room_id AND (m.created_at, m.id) < (cb.created_at, cb.id)
-        AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
-        AND strpos(lower(m.body), qm.needle) > 0
-        AND (NOT tr.has_departed OR EXISTS (
-          SELECT 1 FROM room_events saved
-          WHERE saved.tenant_id = tr.tenant_id AND saved.room_id = tr.room_id
-            AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= tr.left_room_seq
-        ))
-      ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
-    ) m
-    WHERE (SELECT has_room AND has_cursor FROM query_mode)
-  )
+  (SELECT m.id, m.created_at FROM target_room tr CROSS JOIN query_mode qm JOIN cursor_bound cb ON true
+   CROSS JOIN LATERAL (
+     SELECT m.id, m.created_at FROM messages m
+     WHERE m.room_id = tr.room_id AND (m.created_at, m.id) < (cb.created_at, cb.id)
+       AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+       AND strpos(lower(m.body), qm.needle) > 0
+       AND (NOT tr.has_departed OR EXISTS (SELECT 1 FROM room_events saved
+         WHERE saved.tenant_id = tr.tenant_id AND saved.room_id = tr.room_id
+           AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= tr.left_room_seq))
+     ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
+   ) m
+   WHERE (SELECT has_room AND has_cursor FROM query_mode))
   UNION ALL
-  (
-    SELECT h.id, h.created_at
-    FROM room_bitmap_hits h
-    JOIN room_bitmap_valid v ON v.room_id = h.room_id
-    WHERE NOT (SELECT has_room FROM query_mode) AND (SELECT use_room_bitmap FROM all_rooms_mode)
-      AND (NOT v.has_departed OR EXISTS (
-        SELECT 1 FROM room_events saved
-        WHERE saved.tenant_id = v.tenant_id AND saved.room_id = v.room_id
-          AND saved.resource_id = h.id AND saved.event_type = 'message.created' AND saved.room_seq <= v.left_room_seq
-      ))
-    ORDER BY h.created_at DESC, h.id DESC LIMIT sqlc.arg(page_limit)::int
-  )
+  (SELECT h.id, h.created_at FROM room_bitmap_hits h JOIN room_bitmap_valid v ON v.room_id = h.room_id
+   WHERE NOT (SELECT has_room FROM query_mode) AND (SELECT use_room_bitmap FROM all_rooms_mode)
+     AND (NOT v.has_departed OR EXISTS (SELECT 1 FROM room_events saved
+       WHERE saved.tenant_id = v.tenant_id AND saved.room_id = v.room_id
+         AND saved.resource_id = h.id AND saved.event_type = 'message.created' AND saved.room_seq <= v.left_room_seq))
+   ORDER BY h.created_at DESC, h.id DESC LIMIT sqlc.arg(page_limit)::int)
   UNION ALL
-  (
-    SELECT m.id, m.created_at
-    FROM matched_any m
-    JOIN matched_readable_rooms rr ON rr.room_id = m.room_id
-    WHERE NOT (SELECT has_room FROM query_mode) AND (SELECT NOT use_room_bitmap FROM all_rooms_mode)
-      AND (NOT rr.has_departed OR EXISTS (
-        SELECT 1 FROM room_events saved
-        WHERE saved.tenant_id = rr.tenant_id AND saved.room_id = rr.room_id
-          AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= rr.left_room_seq
-      ))
-    ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
-  )
+  (SELECT m.id, m.created_at FROM matched_any m JOIN matched_readable_rooms rr ON rr.room_id = m.room_id
+   WHERE NOT (SELECT has_room FROM query_mode) AND (SELECT NOT use_room_bitmap FROM all_rooms_mode)
+     AND (NOT rr.has_departed OR EXISTS (SELECT 1 FROM room_events saved
+       WHERE saved.tenant_id = rr.tenant_id AND saved.room_id = rr.room_id
+         AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= rr.left_room_seq))
+   ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int)
 ),
 page AS (
   SELECT id, created_at FROM page_candidates ORDER BY created_at DESC, id DESC LIMIT sqlc.arg(page_limit)::int
