@@ -356,6 +356,9 @@ func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
 	if normalized, ok := normalizeJSONNumberForInspection(raw); ok {
 		appendReadOnlyTextSlot(normalized, true, slots)
 	}
+	if sigFrac, ok := extractSignificantFractionalTail3265(raw); ok {
+		appendReadOnlyTextSlot(sigFrac, true, slots)
+	}
 }
 
 // collectDeepPromptStrings recursively collects text slots across arbitrary
@@ -553,6 +556,10 @@ func collectMediaTypeParametersResilient(raw string, trusted opaqueTokenChecker,
 		if unescaped, pctChanged, _ := lenientPercentDecode(valNorm, false); pctChanged && unescaped != valNorm {
 			appendReadOnlyTextSlot(unescaped, false, slots)
 			appendDecodedInspectionSlot(unescaped, true, trusted, slots)
+		}
+		if broken, changed := lenientPercentDecodeBreakInvalid(valNorm, false); changed && broken != valNorm {
+			appendReadOnlyTextSlot(broken, false, slots)
+			appendDecodedInspectionSlot(broken, true, trusted, slots)
 		}
 	}
 

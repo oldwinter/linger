@@ -171,6 +171,11 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool, bool) {
 			return
 		}
 		add(s)
+		if hasZeroWidthFormatRune(s) {
+			if stripped := stripZeroWidthFormatRunes(s); stripped != "" && stripped != s {
+				addEncoded(stripped, depth)
+			}
+		}
 		if unescaped, changed := unescapeJSONUnicodeEscapes(s); changed {
 			addEncoded(unescaped, depth+1)
 		}
@@ -188,6 +193,9 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool, bool) {
 				} else {
 					if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 {
 						addEncoded(utf16Text, depth+1)
+					}
+					if utf32Text, ok32 := decodeUTF32TextIfLikely(decoded); ok32 {
+						addEncoded(utf32Text, depth+1)
 					}
 					for _, run := range extractPrintableTextRuns(decoded) {
 						addEncoded(run, depth+1)
