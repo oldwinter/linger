@@ -121,8 +121,15 @@ export function resolveCompanionLocalLlmEnv(
   for (const candidate of explicitCandidates) {
     if (!candidate) continue;
     try {
-      result.VOICE_LOCAL_LLM_URL =
+      const normalized =
         normalizeLoopbackChatCompletionsUrl(candidate).toString();
+      result.VOICE_LOCAL_LLM_URL = normalized;
+      if (env.LINGER_LOCAL_INFERENCE_URL !== undefined) {
+        result.LINGER_LOCAL_INFERENCE_URL = "";
+      }
+      if (env.OMLX_BASE_URL !== undefined) {
+        result.OMLX_BASE_URL = "";
+      }
       return result;
     } catch {
       // Ignore non-loopback or malformed overrides and continue fallback chain.
@@ -130,6 +137,9 @@ export function resolveCompanionLocalLlmEnv(
   }
 
   if (descriptorFile) {
+    if (env.LINGER_LOCAL_INFERENCE_URL !== undefined) {
+      result.LINGER_LOCAL_INFERENCE_URL = "";
+    }
     const descriptorState = inspectLocalArenaOmlxDescriptor(
       descriptorFile,
       assertLoopbackUrl,
@@ -137,9 +147,11 @@ export function resolveCompanionLocalLlmEnv(
     if (descriptorState.kind === "omlx") {
       try {
         assertLoopbackUrl(descriptorState.descriptor.baseUrl);
-        result.VOICE_LOCAL_LLM_URL = normalizeLoopbackChatCompletionsUrl(
+        const managedUrl = normalizeLoopbackChatCompletionsUrl(
           descriptorState.descriptor.baseUrl,
         ).toString();
+        result.VOICE_LOCAL_LLM_URL = managedUrl;
+        result.OMLX_BASE_URL = managedUrl;
         return result;
       } catch {
         // Ignore invalid descriptor URL and fall back to default loopback oMLX.
@@ -149,6 +161,7 @@ export function resolveCompanionLocalLlmEnv(
     // descriptor yet or while a retrieval-only fallback owns omlx-runtime.json,
     // so HttpLoopbackLlmClient stays wired without hitting the retrieval proxy.
     result.VOICE_LOCAL_LLM_URL = DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+    result.OMLX_BASE_URL = DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
   }
 
   return result;

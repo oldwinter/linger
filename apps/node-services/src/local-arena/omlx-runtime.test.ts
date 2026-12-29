@@ -1,10 +1,16 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createBuiltInPersona,
@@ -12,6 +18,7 @@ import {
 } from "./cyber-debate.js";
 import {
   ArenaOmlxDescriptorCache,
+  classifyOmlxDescriptorProvider,
   inspectLocalArenaOmlxDescriptor,
   LoopbackServedModelResolver,
   normalizeOmlxWireModelId,
@@ -23,6 +30,48 @@ import {
   createLoopbackLlmCaller,
   LocalChatRuntimeUnavailableError,
 } from "./types.js";
+
+const fsAccessCounts = vi.hoisted(() => ({
+  stats: new Map<string, number>(),
+  reads: new Map<string, number>(),
+  reset(): void {
+    this.stats.clear();
+    this.reads.clear();
+  },
+  statCount(targetPath: string): number {
+    return this.stats.get(targetPath) ?? 0;
+  },
+  readCount(targetPath: string): number {
+    return this.reads.get(targetPath) ?? 0;
+  },
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: new Proxy(actual.lstatSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.stats.set(key, (fsAccessCounts.stats.get(key) ?? 0) + 1);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    readFileSync: new Proxy(actual.readFileSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.reads.set(key, (fsAccessCounts.reads.get(key) ?? 0) + 1);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+  };
+});
+
+function atomicWriteJson(targetPath: string, payload: unknown): void {
+  const tempPath = `${targetPath}.tmp-${String(process.hrtime.bigint())}`;
+  writeFileSync(tempPath, JSON.stringify(payload), { mode: 0o600 });
+  renameSync(tempPath, targetPath);
+}
 
 const openServers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -716,5 +765,324 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
     expect(seenCalls.some((c) => c.auth === `Bearer ${onnxSecret}`)).toBe(
       false,
     );
+  });
+
+  it("rejects null and all non-string provider values without keyfile stats or reads and keeps provider classification aligned", async () => {
+    for (const omittedOrLegacy of [
+      undefined,
+      "",
+      "   ",
+      "\t\r\n",
+      "omlx",
+      "  oMLX ",
+      "omlx-local",
+      "localmodels-lib-omlx-qwen",
+    ]) {
+      expect(classifyOmlxDescriptorProvider(omittedOrLegacy)).toEqual({
+        kind: "omlx",
+      });
+    }
+    expect(classifyOmlxDescriptorProvider("onnx-runtime")).toEqual({
+      kind: "non_chat_provider",
+      provider: "onnx-runtime",
+    });
+    expect(classifyOmlxDescriptorProvider("  ONNX-RUNTIME \n")).toEqual({
+      kind: "non_chat_provider",
+      provider: "onnx-runtime",
+    });
+
+    const dir = makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const markerFile = path.join(dir, "non-string-marker.key");
+    const markerSecret = "arena-non-string-marker-do-not-read";
+    writeFileSync(markerFile, `${markerSecret}\n`, { mode: 0o600 });
+
+    const seenCalls: Array<{
+      readonly url: string;
+      readonly auth: string | null;
+    }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      seenCalls.push({
+        url,
+        auth: new Headers(init?.headers).get("authorization"),
+      });
+      return Response.json({
+        choices: [{ message: { content: "default-8000-fallback" } }],
+      });
+    };
+
+    const nonStringProviders: readonly unknown[] = [
+      null,
+      false,
+      true,
+      0,
+      42,
+      [],
+      { id: "omlx" },
+      "omlx\u0000",
+      "\u0007",
+    ];
+    let nowMs = 1_000;
+    const cache = new ArenaOmlxDescriptorCache({
+      assertLoopback: assertLoopbackUrl,
+      nowMs: () => nowMs,
+    });
+    const caller = createLoopbackLlmCaller({
+      descriptorFile: descriptorPath,
+      environment: {},
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+      timeoutMs: 5_000,
+    });
+
+    for (const badProvider of nonStringProviders) {
+      expect(classifyOmlxDescriptorProvider(badProvider)).toEqual({
+        kind: "invalid",
+      });
+      nowMs += 1_000;
+      atomicWriteJson(descriptorPath, {
+        version: 1,
+        provider: badProvider,
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: markerFile,
+      });
+      fsAccessCounts.reset();
+      seenCalls.length = 0;
+
+      expect(
+        inspectLocalArenaOmlxDescriptor(descriptorPath, assertLoopbackUrl),
+      ).toEqual({ kind: "absent" });
+      expect(
+        readLocalArenaOmlxDescriptor(descriptorPath, assertLoopbackUrl),
+      ).toBeUndefined();
+      expect(cache.read(descriptorPath)).toBeUndefined();
+
+      await caller({
+        modelId: "qwen3-local",
+        messages: [{ role: "user", content: "probe" }],
+        maxTokens: 16,
+      });
+
+      expect(fsAccessCounts.statCount(markerFile)).toBe(0);
+      expect(fsAccessCounts.readCount(markerFile)).toBe(0);
+      expect(seenCalls).toEqual([
+        {
+          url: "http://127.0.0.1:8000/v1/chat/completions",
+          auth: null,
+        },
+      ]);
+    }
+  });
+
+  it("revalidates descriptor identity inside the 5-second window on missing->ONNX and oMLX->ONNX transitions and honors explicit :8000 overrides", async () => {
+    const dir = makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const onnxKeyA = path.join(dir, "onnx-a.key");
+    const onnxKeyB = path.join(dir, "onnx-b.key");
+    writeFileSync(onnxKeyA, "onnx-secret-a\n", { mode: 0o600 });
+    writeFileSync(onnxKeyB, "onnx-secret-b\n", { mode: 0o600 });
+
+    let nowMs = 0;
+    let activeModel = "mlx-community/Qwen3-8B-4bit";
+    const seenCalls: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly auth: string | null;
+      readonly model?: string;
+    }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const auth = new Headers(init?.headers).get("authorization");
+      const rawBody = typeof init?.body === "string" ? init.body : undefined;
+      const parsedBody = rawBody
+        ? (JSON.parse(rawBody) as { model?: string })
+        : undefined;
+      seenCalls.push({
+        method,
+        url,
+        auth,
+        ...(parsedBody?.model ? { model: parsedBody.model } : {}),
+      });
+      if (method === "GET" && url.endsWith("/v1/models")) {
+        return Response.json({
+          object: "list",
+          data: [{ id: activeModel, object: "model" }],
+        });
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: `Answered by ${parsedBody?.model ?? "unknown"}`,
+            },
+          },
+        ],
+      });
+    };
+
+    // 1. Missing descriptor at t=0 -> prime managed caller -> publish ONNX on 41234 at +1,000ms -> 0 blind HTTP calls, 0 keyfile reads.
+    const managedCaller = createLoopbackLlmCaller({
+      baseUrl: "http://127.0.0.1:8000",
+      descriptorFile: descriptorPath,
+      environment: {},
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+      timeoutMs: 5_000,
+    });
+    await managedCaller({
+      modelId: "qwen",
+      messages: [{ role: "user", content: "prime missing" }],
+      maxTokens: 16,
+    });
+    expect(seenCalls).toHaveLength(1);
+
+    seenCalls.length = 0;
+    fsAccessCounts.reset();
+    nowMs = 1_000;
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxKeyA,
+    });
+    await expect(
+      managedCaller({
+        modelId: "qwen",
+        messages: [{ role: "user", content: "after onnx" }],
+        maxTokens: 16,
+      }),
+    ).rejects.toBeInstanceOf(LocalChatRuntimeUnavailableError);
+    expect(seenCalls).toHaveLength(0);
+    expect(fsAccessCounts.statCount(onnxKeyA)).toBe(0);
+    expect(fsAccessCounts.readCount(onnxKeyA)).toBe(0);
+
+    // 2. Explicit :8000 overrides succeed while ONNX is on 41234 without reading ONNX keyfile.
+    for (const explicit8000Caller of [
+      createLoopbackLlmCaller({
+        baseUrl: "http://127.0.0.1:8000",
+        urlSource: "explicit",
+        descriptorFile: descriptorPath,
+        environment: {},
+        fetchImpl: mockFetch,
+        nowMs: () => nowMs,
+      }),
+      createLoopbackLlmCaller({
+        loopbackLlmUrl: "http://127.0.0.1:8000",
+        descriptorFile: descriptorPath,
+        environment: {},
+        fetchImpl: mockFetch,
+        nowMs: () => nowMs,
+      }),
+    ]) {
+      seenCalls.length = 0;
+      fsAccessCounts.reset();
+      const res = await explicit8000Caller({
+        modelId: "pinned-8000",
+        messages: [{ role: "user", content: "explicit 8000" }],
+        maxTokens: 16,
+      });
+      expect(res.content).toBe("Answered by pinned-8000");
+      expect(seenCalls).toEqual([
+        {
+          method: "POST",
+          url: "http://127.0.0.1:8000/v1/chat/completions",
+          auth: null,
+          model: "pinned-8000",
+        },
+      ]);
+      expect(fsAccessCounts.statCount(onnxKeyA)).toBe(0);
+      expect(fsAccessCounts.readCount(onnxKeyA)).toBe(0);
+    }
+
+    // 3. oMLX on :8000 at t=2,000ms -> replace with ONNX ALSO on :8000 at t=3,000ms (+1,000ms) -> 0 requests, 0 new keyfile reads, even for explicit :8000 matching retrieval origin.
+    nowMs = 2_000;
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:8000",
+      api_key: "omlx-8000-key-1",
+    });
+    seenCalls.length = 0;
+    const primed = await managedCaller({
+      modelId: "local-default",
+      messages: [{ role: "user", content: "prime omlx 8000" }],
+      maxTokens: 16,
+    });
+    expect(primed.content).toBe("Answered by mlx-community/Qwen3-8B-4bit");
+    expect(seenCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET http://127.0.0.1:8000/v1/models",
+      "POST http://127.0.0.1:8000/v1/chat/completions",
+    ]);
+
+    seenCalls.length = 0;
+    fsAccessCounts.reset();
+    nowMs = 3_000;
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:8000",
+      api_key_file: onnxKeyB,
+    });
+    await expect(
+      managedCaller({
+        modelId: "local-default",
+        messages: [{ role: "user", content: "onnx took 8000" }],
+        maxTokens: 16,
+      }),
+    ).rejects.toBeInstanceOf(LocalChatRuntimeUnavailableError);
+
+    const explicitCollidingCaller = createLoopbackLlmCaller({
+      baseUrl: "http://127.0.0.1:8000",
+      urlSource: "explicit",
+      descriptorFile: descriptorPath,
+      environment: {},
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+    });
+    await expect(
+      explicitCollidingCaller({
+        modelId: "pinned-8000",
+        messages: [{ role: "user", content: "colliding origin" }],
+        maxTokens: 16,
+      }),
+    ).rejects.toBeInstanceOf(LocalChatRuntimeUnavailableError);
+    expect(seenCalls).toHaveLength(0);
+    expect(fsAccessCounts.statCount(onnxKeyB)).toBe(0);
+    expect(fsAccessCounts.readCount(onnxKeyB)).toBe(0);
+
+    // 4. Recovery back to oMLX on :8000 at t=4,000ms (+1,000ms) scopes /v1/models cache to the new descriptor generation.
+    nowMs = 4_000;
+    activeModel = "mlx-community/Gemma-3-12B-4bit";
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:8000",
+      api_key: "omlx-8000-key-2",
+    });
+    const recovered = await managedCaller({
+      modelId: "local-default",
+      messages: [{ role: "user", content: "recovered omlx 8000" }],
+      maxTokens: 16,
+    });
+    expect(recovered.content).toBe(
+      "Answered by mlx-community/Gemma-3-12B-4bit",
+    );
+    expect(seenCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET http://127.0.0.1:8000/v1/models",
+      "POST http://127.0.0.1:8000/v1/chat/completions",
+    ]);
   });
 });

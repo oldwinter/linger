@@ -732,6 +732,8 @@ export function startOmlxAvailabilitySync(
   const stopController = new AbortController();
   let stopped = false;
   let hasSyncedOnce = false;
+  let retrievalBytes = 0;
+  let lastPublishedBytes: number | undefined;
   let inFlight: Promise<LocalRuntimeAvailabilitySnapshot> | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -753,25 +755,52 @@ export function startOmlxAvailabilitySync(
           assertLoopback: assertLoopbackUrl,
           normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
         });
+        const beforeProbe = options.runtimeBridge.getAvailability();
+        if (target.descriptorState.kind === "non_chat_provider") {
+          if (
+            lastPublishedBytes === undefined ||
+            beforeProbe.activeLocalModelBytes !== lastPublishedBytes
+          ) {
+            retrievalBytes = beforeProbe.activeLocalModelBytes;
+          }
+        } else {
+          retrievalBytes = 0;
+        }
         if (target.nonChatDescriptorProvider) {
           if (stopped || stopController.signal.aborted) {
             return options.runtimeBridge.getAvailability();
           }
           const current = options.runtimeBridge.getAvailability();
+          if (
+            current.activeLocalModelBytes !== beforeProbe.activeLocalModelBytes
+          ) {
+            retrievalBytes = current.activeLocalModelBytes;
+          }
+          const nextBytes = Math.max(
+            current.activeLocalModelBytes,
+            retrievalBytes,
+          );
           const changed =
             !hasSyncedOnce ||
             current.localModelAvailable !== false ||
-            current.activeLocalModelId !== null;
+            current.activeLocalModelId !== null ||
+            current.activeLocalModelBytes !== nextBytes;
           hasSyncedOnce = true;
           if (!changed) {
+            lastPublishedBytes = current.activeLocalModelBytes;
+            retrievalBytes = current.activeLocalModelBytes;
             return current;
           }
           // Retrieval fallback proxies hold their own resident weights; clear
           // chat availability without zeroing activeLocalModelBytes.
-          return options.runtimeBridge.updateAvailability({
+          const updated = options.runtimeBridge.updateAvailability({
             localModelAvailable: false,
             activeLocalModelId: null,
+            activeLocalModelBytes: nextBytes,
           });
+          lastPublishedBytes = updated.activeLocalModelBytes;
+          retrievalBytes = updated.activeLocalModelBytes;
+          return updated;
         }
         const baseRootUrl = normalizeLoopbackRootUrl(target.endpointUrl);
         const probed = await probeLoopbackOmlxAvailability({
@@ -788,21 +817,37 @@ export function startOmlxAvailabilitySync(
         }
 
         const current = options.runtimeBridge.getAvailability();
+        if (
+          target.descriptorState.kind === "non_chat_provider" &&
+          current.activeLocalModelBytes !== beforeProbe.activeLocalModelBytes
+        ) {
+          retrievalBytes = current.activeLocalModelBytes;
+        }
+        const effectiveBytes =
+          target.descriptorState.kind === "non_chat_provider"
+            ? Math.min(
+                MAX_REPORTED_MODEL_BYTES,
+                probed.activeLocalModelBytes + retrievalBytes,
+              )
+            : probed.activeLocalModelBytes;
         const changed =
           !hasSyncedOnce ||
           current.localModelAvailable !== probed.localModelAvailable ||
           current.activeLocalModelId !== probed.activeLocalModelId ||
-          current.activeLocalModelBytes !== probed.activeLocalModelBytes;
+          current.activeLocalModelBytes !== effectiveBytes;
         hasSyncedOnce = true;
 
         if (!changed) {
+          lastPublishedBytes = current.activeLocalModelBytes;
           return current;
         }
-        return options.runtimeBridge.updateAvailability({
+        const updated = options.runtimeBridge.updateAvailability({
           localModelAvailable: probed.localModelAvailable,
           activeLocalModelId: probed.activeLocalModelId,
-          activeLocalModelBytes: probed.activeLocalModelBytes,
+          activeLocalModelBytes: effectiveBytes,
         });
+        lastPublishedBytes = updated.activeLocalModelBytes;
+        return updated;
       } catch (error) {
         logger.log("warn", "hybrid_router.omlx_availability_sync_failed", {
           error: sanitizeRouterErrorMessage(error),

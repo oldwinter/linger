@@ -51,8 +51,14 @@ export type LocalLlmCaller = (
 ) => Promise<LocalLlmResponse>;
 
 export interface LoopbackLlmCallerOptions {
-  /** Base URL of the local OpenAI-compatible runtime (loopback only). */
-  readonly baseUrl: string;
+  /** Base URL of the local OpenAI-compatible runtime (loopback only; defaults to managed `:8000`). */
+  readonly baseUrl?: string;
+  /** Optional explicit loopback chat URL override (mirrors `OmlxAvailabilitySyncOptions.loopbackLlmUrl`). */
+  readonly loopbackLlmUrl?: string;
+  /** Explicit URL provenance override (`"managed"` follows `omlx-runtime.json`; `"explicit"` pins the configured URL). */
+  readonly urlSource?: "managed" | "explicit";
+  /** Marks `baseUrl` as an explicit user-selected endpoint even when it targets default port `:8000`. */
+  readonly hasExplicitUrlOverride?: boolean;
   /** Optional bearer API key for authenticated loopback runtimes (e.g. managed oMLX). */
   readonly apiKey?: string;
   /** Optional path to the daemon-managed `omlx-runtime.json` v1 descriptor. */
@@ -446,9 +452,20 @@ async function readBoundedResponseJson(
 export function createLoopbackLlmCaller(
   options: LoopbackLlmCallerOptions,
 ): LocalLlmCaller {
-  const configuredEndpointUrl = normalizeLoopbackChatCompletionsUrl(
-    options.baseUrl,
-  );
+  const env = options.environment ?? process.env;
+  const rawConfiguredUrl =
+    options.loopbackLlmUrl !== undefined
+      ? options.loopbackLlmUrl
+      : options.baseUrl !== undefined
+        ? options.baseUrl
+        : env.LOCAL_AI_LAB_LLM_URL?.trim() ||
+          env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
+          env.OMLX_BASE_URL?.trim() ||
+          DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+  const configuredEndpointUrl =
+    normalizeLoopbackChatCompletionsUrl(rawConfiguredUrl);
+  const hasExplicitUrlOverride =
+    options.hasExplicitUrlOverride ?? Boolean(options.loopbackLlmUrl?.trim());
   const fetchImpl = options.fetchImpl ?? fetch;
   const nowMs = options.nowMs ?? (() => Date.now());
   const descriptorCache = new ArenaOmlxDescriptorCache({
@@ -498,6 +515,8 @@ export function createLoopbackLlmCaller(
       const runtime = resolveLoopbackOmlxTarget({
         configuredUrl: configuredEndpointUrl,
         defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+        urlSource: options.urlSource,
+        hasExplicitUrlOverride,
         explicitApiKey: options.apiKey,
         descriptorFile: options.descriptorFile,
         environment: options.environment,
@@ -505,8 +524,8 @@ export function createLoopbackLlmCaller(
         assertLoopback: assertLoopbackUrl,
         normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
       });
-      if (descriptorCache.generation !== lastDescriptorGeneration) {
-        lastDescriptorGeneration = descriptorCache.generation;
+      if (runtime.descriptorGeneration !== lastDescriptorGeneration) {
+        lastDescriptorGeneration = runtime.descriptorGeneration;
         modelResolver.clear();
       }
       if (runtime.nonChatDescriptorProvider) {
@@ -521,6 +540,7 @@ export function createLoopbackLlmCaller(
         endpointUrl: runtime.endpointUrl,
         apiKey: runtime.apiKey,
         descriptorChatModel: runtime.chatModel,
+        descriptorGeneration: runtime.descriptorGeneration,
         fetchImpl,
         cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
         signal: requestController.signal,
@@ -567,12 +587,16 @@ export function createLoopbackLlmCaller(
       // Self-heal once if oMLX rejects a wire/alias model ID with 400/404 by
       // probing /v1/models with Bearer auth to locate its exact servedID.
       if (response.status === 400 || response.status === 404) {
-        modelResolver.invalidate(runtime.endpointUrl);
+        modelResolver.invalidate(
+          runtime.endpointUrl,
+          runtime.descriptorGeneration,
+        );
         const retriedModelId = await modelResolver.resolveModelId({
           requestedModelId: request.modelId,
           endpointUrl: runtime.endpointUrl,
           apiKey: runtime.apiKey,
           descriptorChatModel: runtime.chatModel,
+          descriptorGeneration: runtime.descriptorGeneration,
           fetchImpl,
           cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
           forceProbe: true,

@@ -157,13 +157,20 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function classifyDescriptorProvider(
-  rawProvider: unknown,
-):
+export type OmlxDescriptorProviderClassification =
   | { readonly kind: "omlx" }
   | { readonly kind: "non_chat_provider"; readonly provider: string }
-  | { readonly kind: "invalid" } {
-  if (rawProvider === undefined || rawProvider === null) {
+  | { readonly kind: "invalid" };
+
+/**
+ * Classifies the `provider` field of a v1 `omlx-runtime.json` descriptor.
+ * Reserves the legacy oMLX default strictly for omitted or whitespace-only
+ * strings; rejects `null`, non-string values, and control characters.
+ */
+export function classifyOmlxDescriptorProvider(
+  rawProvider: unknown,
+): OmlxDescriptorProviderClassification {
+  if (rawProvider === undefined) {
     return { kind: "omlx" };
   }
   if (typeof rawProvider !== "string") {
@@ -187,14 +194,67 @@ function classifyDescriptorProvider(
   return { kind: "non_chat_provider", provider: normalized };
 }
 
+interface CompanionKeyFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly size: number;
+}
+
+const EMPTY_COMPANION_KEY_FILE_IDENTITY: CompanionKeyFileIdentity = {
+  dev: -1,
+  ino: -1,
+  mtimeMs: -1,
+  ctimeMs: -1,
+  size: -1,
+};
+
+function readCompanionKeyFileIdentity(
+  filePath: string,
+): CompanionKeyFileIdentity {
+  try {
+    const keyStat = lstatSync(filePath);
+    if (
+      !keyStat.isSymbolicLink() &&
+      keyStat.isFile() &&
+      keyStat.size > 0 &&
+      keyStat.size <= MAX_OMLX_API_KEY_FILE_BYTES
+    ) {
+      return {
+        dev: keyStat.dev,
+        ino: keyStat.ino,
+        mtimeMs: keyStat.mtimeMs,
+        ctimeMs: keyStat.ctimeMs,
+        size: keyStat.size,
+      };
+    }
+  } catch {
+    // Missing or unreadable keyfile maps to empty identity.
+  }
+  return EMPTY_COMPANION_KEY_FILE_IDENTITY;
+}
+
+function sameCompanionKeyFileIdentity(
+  left: CompanionKeyFileIdentity,
+  right: CompanionKeyFileIdentity,
+): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs &&
+    left.size === right.size
+  );
+}
+
 function readPrivateApiKeyFile(filePath: string): {
   readonly key?: string;
-  readonly mtimeMs: number;
-  readonly size: number;
+  readonly identity: CompanionKeyFileIdentity;
 } {
   const trimmed = filePath.trim();
   if (!trimmed || hasControlChars(trimmed)) {
-    return { mtimeMs: -1, size: -1 };
+    return { identity: EMPTY_COMPANION_KEY_FILE_IDENTITY };
   }
   try {
     const stat = lstatSync(trimmed);
@@ -204,12 +264,21 @@ function readPrivateApiKeyFile(filePath: string): {
       stat.size <= 0 ||
       stat.size > MAX_OMLX_API_KEY_FILE_BYTES
     ) {
-      return { mtimeMs: -1, size: -1 };
+      return { identity: EMPTY_COMPANION_KEY_FILE_IDENTITY };
     }
     const key = normalizeOptionalSecretOrId(readFileSync(trimmed, "utf8"));
-    return { key, mtimeMs: stat.mtimeMs, size: stat.size };
+    return {
+      key,
+      identity: {
+        dev: stat.dev,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        size: stat.size,
+      },
+    };
   } catch {
-    return { mtimeMs: -1, size: -1 };
+    return { identity: EMPTY_COMPANION_KEY_FILE_IDENTITY };
   }
 }
 
@@ -337,7 +406,9 @@ export interface LocalJsonLlmClient {
 }
 
 export interface HttpLoopbackLlmClientOptions {
-  readonly endpointUrl: string;
+  readonly endpointUrl?: string;
+  readonly urlSource?: "managed" | "explicit";
+  readonly hasExplicitUrlOverride?: boolean;
   readonly model: string;
   readonly apiKey?: string;
   readonly descriptorFile?: string;
@@ -516,12 +587,59 @@ export function extractJsonPayload(raw: string): string {
   return trimmed;
 }
 
+function resolveCompanionUrlSource(options: {
+  readonly explicitSource?: "managed" | "explicit";
+  readonly hasExplicitUrlOverride?: boolean;
+  readonly hadEndpointOption: boolean;
+  readonly configuredCompletionUrl: string;
+  readonly env: NodeJS.ProcessEnv;
+}): "managed" | "explicit" {
+  if (
+    options.explicitSource === "managed" ||
+    options.explicitSource === "explicit"
+  ) {
+    return options.explicitSource;
+  }
+  if (options.hasExplicitUrlOverride !== undefined) {
+    return options.hasExplicitUrlOverride ? "explicit" : "managed";
+  }
+  const voiceUrl = options.env.VOICE_LOCAL_LLM_URL?.trim() ?? "";
+  const inferUrl = options.env.LINGER_LOCAL_INFERENCE_URL?.trim() ?? "";
+  const omlxUrl = options.env.OMLX_BASE_URL?.trim() ?? "";
+  if (voiceUrl !== "" && omlxUrl === voiceUrl && inferUrl === "") {
+    if (options.hadEndpointOption) {
+      try {
+        const envCompletionUrl = normalizeLoopbackChatCompletionsUrl(voiceUrl, {
+          label: "local LLM endpoint",
+        });
+        if (options.configuredCompletionUrl !== envCompletionUrl) {
+          return "explicit";
+        }
+      } catch {
+        return "explicit";
+      }
+    }
+    return "managed";
+  }
+  if (voiceUrl !== "" || inferUrl !== "" || omlxUrl !== "") {
+    return "explicit";
+  }
+  if (!options.hadEndpointOption) {
+    return "managed";
+  }
+  return options.configuredCompletionUrl === DEFAULT_OMLX_CHAT_COMPLETIONS_URL
+    ? "managed"
+    : "explicit";
+}
+
 /**
  * Loopback-only OpenAI-compatible local LLM client for offline script
  * generation and live meeting coach enrichment.
  */
 export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
   readonly endpointUrl: string;
+  readonly #configuredCompletionUrl: string;
+  readonly #urlSource: "managed" | "explicit";
   readonly #model: string;
   readonly #explicitApiKey: string | undefined;
   readonly #descriptorFile: string | undefined;
@@ -532,6 +650,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
   readonly #now: () => number;
   readonly #logger: JsonLogger;
   #discoveredModels: {
+    readonly generation: number;
     readonly endpointUrl: string;
     readonly models: readonly string[];
     readonly expiresAtMs: number;
@@ -539,25 +658,46 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
   #descriptorCache: {
     readonly path: string;
     readonly checkedAtMs: number;
+    readonly dev: number;
     readonly ino: number;
     readonly mtimeMs: number;
+    readonly ctimeMs: number;
     readonly size: number;
+    readonly raw?: string;
     readonly apiKeyFile?: string;
-    readonly apiKeyFileMtimeMs: number;
-    readonly apiKeyFileSize: number;
+    readonly apiKeyFileIdentity: CompanionKeyFileIdentity;
     readonly state: CompanionOmlxDescriptorState;
   } | null = null;
-  #followsManagedDescriptor = false;
+  #descriptorGeneration = 0;
 
   constructor(options: HttpLoopbackLlmClientOptions) {
-    const validated = assertLoopbackEndpoint(options.endpointUrl, {
+    const env = options.env ?? process.env;
+    const rawEndpointUrl =
+      options.endpointUrl !== undefined
+        ? options.endpointUrl
+        : env.VOICE_LOCAL_LLM_URL?.trim() ||
+          env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
+          env.OMLX_BASE_URL?.trim() ||
+          DEFAULT_OMLX_CHAT_COMPLETIONS_URL;
+    const validated = assertLoopbackEndpoint(rawEndpointUrl, {
       label: "local LLM endpoint",
     });
     this.endpointUrl = validated.toString().replace(/\/$/u, "");
+    this.#configuredCompletionUrl = normalizeLoopbackChatCompletionsUrl(
+      this.endpointUrl,
+      { label: "local LLM endpoint" },
+    );
+    this.#urlSource = resolveCompanionUrlSource({
+      explicitSource: options.urlSource,
+      hasExplicitUrlOverride: options.hasExplicitUrlOverride,
+      hadEndpointOption: options.endpointUrl !== undefined,
+      configuredCompletionUrl: this.#configuredCompletionUrl,
+      env,
+    });
     this.#model = options.model;
     this.#explicitApiKey = normalizeOptionalSecretOrId(options.apiKey);
     this.#descriptorFile = options.descriptorFile?.trim() || undefined;
-    this.#env = options.env ?? process.env;
+    this.#env = env;
     this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#timeoutMs = options.timeoutMs ?? 20_000;
     this.#modelsCacheTtlMs =
@@ -566,122 +706,78 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     this.#logger = options.logger ?? createVoiceCompanionLogger("local-llm");
   }
 
-  #readDescriptorState(): CompanionOmlxDescriptorState {
-    const descPath = resolveEnvDescriptorPath(this.#descriptorFile, this.#env);
-    if (!descPath) return { kind: "absent" };
-    const nowMs = this.#now();
+  #recordAbsentDescriptor(
+    descPath: string,
+    nowMs: number,
+  ): {
+    readonly kind: "absent";
+  } {
     const cached = this.#descriptorCache;
     if (
       cached &&
-      cached.path === descPath &&
-      nowMs - cached.checkedAtMs < OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS
+      (cached.path !== descPath || cached.state.kind !== "absent")
     ) {
-      return cached.state;
+      this.#descriptorGeneration += 1;
+      this.#discoveredModels = null;
     }
+    this.#descriptorCache = {
+      path: descPath,
+      checkedAtMs: nowMs,
+      dev: -1,
+      ino: -1,
+      mtimeMs: -1,
+      ctimeMs: -1,
+      size: -1,
+      apiKeyFileIdentity: EMPTY_COMPANION_KEY_FILE_IDENTITY,
+      state: { kind: "absent" },
+    };
+    return { kind: "absent" };
+  }
 
-    let stat;
-    try {
-      stat = lstatSync(descPath);
-    } catch {
-      if (cached && cached.state.kind !== "absent") {
-        this.#discoveredModels = null;
-      }
-      this.#descriptorCache = {
-        path: descPath,
-        checkedAtMs: nowMs,
-        ino: -1,
-        mtimeMs: -1,
-        size: -1,
-        apiKeyFileMtimeMs: -1,
-        apiKeyFileSize: -1,
-        state: { kind: "absent" },
-      };
-      return { kind: "absent" };
-    }
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
-    ) {
-      if (cached && cached.state.kind !== "absent") {
-        this.#discoveredModels = null;
-      }
-      this.#descriptorCache = {
-        path: descPath,
-        checkedAtMs: nowMs,
-        ino: -1,
-        mtimeMs: -1,
-        size: -1,
-        apiKeyFileMtimeMs: -1,
-        apiKeyFileSize: -1,
-        state: { kind: "absent" },
-      };
-      return { kind: "absent" };
-    }
-
-    if (
-      cached &&
-      cached.path === descPath &&
-      cached.ino === stat.ino &&
-      cached.mtimeMs === stat.mtimeMs &&
-      cached.size === stat.size
-    ) {
-      if (cached.state.kind !== "omlx" || !cached.apiKeyFile) {
-        this.#descriptorCache = { ...cached, checkedAtMs: nowMs };
-        return cached.state;
-      }
-      try {
-        const keyStat = lstatSync(cached.apiKeyFile);
-        if (
-          !keyStat.isSymbolicLink() &&
-          keyStat.isFile() &&
-          keyStat.mtimeMs === cached.apiKeyFileMtimeMs &&
-          keyStat.size === cached.apiKeyFileSize
-        ) {
-          this.#descriptorCache = { ...cached, checkedAtMs: nowMs };
-          return cached.state;
-        }
-      } catch {
-        // Re-read below.
-      }
-    }
-
+  #commitDescriptorRaw(
+    descPath: string,
+    raw: string,
+    stat: {
+      readonly dev: number;
+      readonly ino: number;
+      readonly mtimeMs: number;
+      readonly ctimeMs: number;
+      readonly size: number;
+    },
+    nowMs: number,
+  ): CompanionOmlxDescriptorState {
+    this.#descriptorGeneration += 1;
     this.#discoveredModels = null;
 
+    const recordInvalid = (): CompanionOmlxDescriptorState => {
+      this.#descriptorCache = {
+        path: descPath,
+        checkedAtMs: nowMs,
+        dev: stat.dev,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        size: stat.size,
+        raw,
+        apiKeyFileIdentity: EMPTY_COMPANION_KEY_FILE_IDENTITY,
+        state: { kind: "absent" },
+      };
+      return { kind: "absent" };
+    };
+
     try {
-      const parsed = JSON.parse(readFileSync(descPath, "utf8")) as unknown;
+      const parsed = JSON.parse(raw) as unknown;
       if (!isPlainRecord(parsed) || parsed.version !== 1) {
-        this.#descriptorCache = {
-          path: descPath,
-          checkedAtMs: nowMs,
-          ino: stat.ino,
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          apiKeyFileMtimeMs: -1,
-          apiKeyFileSize: -1,
-          state: { kind: "absent" },
-        };
-        return { kind: "absent" };
+        return recordInvalid();
       }
 
       // Check provider before reading api_key or api_key_file so retrieval-only
       // descriptors never expose or forward their credentials to chat requests.
-      const providerClassification = classifyDescriptorProvider(
+      const providerClassification = classifyOmlxDescriptorProvider(
         parsed.provider,
       );
       if (providerClassification.kind === "invalid") {
-        this.#descriptorCache = {
-          path: descPath,
-          checkedAtMs: nowMs,
-          ino: stat.ino,
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          apiKeyFileMtimeMs: -1,
-          apiKeyFileSize: -1,
-          state: { kind: "absent" },
-        };
-        return { kind: "absent" };
+        return recordInvalid();
       }
       if (providerClassification.kind === "non_chat_provider") {
         let nonChatBaseUrl: string | undefined;
@@ -705,11 +801,13 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
         this.#descriptorCache = {
           path: descPath,
           checkedAtMs: nowMs,
+          dev: stat.dev,
           ino: stat.ino,
           mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
           size: stat.size,
-          apiKeyFileMtimeMs: -1,
-          apiKeyFileSize: -1,
+          raw,
+          apiKeyFileIdentity: EMPTY_COMPANION_KEY_FILE_IDENTITY,
           state: nonChatState,
         };
         return nonChatState;
@@ -717,30 +815,18 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
 
       const rawBase = normalizeOptionalSecretOrId(parsed.base_url);
       if (!rawBase) {
-        this.#descriptorCache = {
-          path: descPath,
-          checkedAtMs: nowMs,
-          ino: stat.ino,
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          apiKeyFileMtimeMs: -1,
-          apiKeyFileSize: -1,
-          state: { kind: "absent" },
-        };
-        return { kind: "absent" };
+        return recordInvalid();
       }
       const validatedBase = assertLoopbackEndpoint(rawBase, {
         label: "oMLX runtime descriptor base_url",
       });
       let apiKey = normalizeOptionalSecretOrId(parsed.api_key);
       const apiKeyFile = normalizeOptionalSecretOrId(parsed.api_key_file);
-      let apiKeyFileMtimeMs = -1;
-      let apiKeyFileSize = -1;
+      let apiKeyFileIdentity = EMPTY_COMPANION_KEY_FILE_IDENTITY;
       if (!apiKey && apiKeyFile) {
         const read = readPrivateApiKeyFile(apiKeyFile);
         apiKey = read.key;
-        apiKeyFileMtimeMs = read.mtimeMs;
-        apiKeyFileSize = read.size;
+        apiKeyFileIdentity = read.identity;
       }
       const chatModel =
         normalizeOptionalSecretOrId(parsed.chat_model) ??
@@ -757,27 +843,92 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       this.#descriptorCache = {
         path: descPath,
         checkedAtMs: nowMs,
+        dev: stat.dev,
         ino: stat.ino,
         mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
         size: stat.size,
+        raw,
         apiKeyFile,
-        apiKeyFileMtimeMs,
-        apiKeyFileSize,
+        apiKeyFileIdentity,
         state: omlxState,
       };
       return omlxState;
     } catch {
-      this.#descriptorCache = {
-        path: descPath,
-        checkedAtMs: nowMs,
-        ino: stat.ino,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        apiKeyFileMtimeMs: -1,
-        apiKeyFileSize: -1,
-        state: { kind: "absent" },
-      };
+      return recordInvalid();
+    }
+  }
+
+  #readDescriptorState(): CompanionOmlxDescriptorState {
+    const descPath = resolveEnvDescriptorPath(this.#descriptorFile, this.#env);
+    if (!descPath) {
+      if (this.#descriptorCache !== null) {
+        this.#descriptorCache = null;
+        this.#descriptorGeneration += 1;
+        this.#discoveredModels = null;
+      }
       return { kind: "absent" };
+    }
+    const nowMs = this.#now();
+    const cached = this.#descriptorCache;
+
+    let stat;
+    try {
+      stat = lstatSync(descPath);
+    } catch {
+      return this.#recordAbsentDescriptor(descPath, nowMs);
+    }
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+    ) {
+      return this.#recordAbsentDescriptor(descPath, nowMs);
+    }
+
+    const sameDescriptorStat =
+      cached !== null &&
+      cached.path === descPath &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.size === stat.size;
+    const withinRefreshWindow =
+      cached !== null &&
+      nowMs - cached.checkedAtMs < OMLX_DESCRIPTOR_REFRESH_INTERVAL_MS;
+
+    if (sameDescriptorStat && cached !== null) {
+      const keyFileUnchanged =
+        cached.state.kind !== "omlx" ||
+        !cached.apiKeyFile ||
+        sameCompanionKeyFileIdentity(
+          readCompanionKeyFileIdentity(cached.apiKeyFile),
+          cached.apiKeyFileIdentity,
+        );
+      if (keyFileUnchanged && withinRefreshWindow) {
+        return cached.state;
+      }
+      if (keyFileUnchanged && cached.raw !== undefined) {
+        try {
+          const raw = readFileSync(descPath, "utf8");
+          if (raw === cached.raw) {
+            this.#descriptorCache = { ...cached, checkedAtMs: nowMs };
+            return cached.state;
+          }
+          return this.#commitDescriptorRaw(descPath, raw, stat, nowMs);
+        } catch {
+          return this.#recordAbsentDescriptor(descPath, nowMs);
+        }
+      }
+    }
+
+    try {
+      const raw = readFileSync(descPath, "utf8");
+      return this.#commitDescriptorRaw(descPath, raw, stat, nowMs);
+    } catch {
+      return this.#recordAbsentDescriptor(descPath, nowMs);
     }
   }
 
@@ -785,15 +936,12 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     readonly completionUrl: string;
     readonly apiKey?: string;
     readonly descriptorChatModel?: string;
+    readonly descriptorGeneration: number;
   } {
-    const configuredCompletionUrl = normalizeLoopbackChatCompletionsUrl(
-      this.endpointUrl,
-      { label: "local LLM endpoint" },
-    );
+    const configuredCompletionUrl = this.#configuredCompletionUrl;
     const descriptorState = this.#readDescriptorState();
-    const usesManagedTarget =
-      configuredCompletionUrl === DEFAULT_OMLX_CHAT_COMPLETIONS_URL ||
-      this.#followsManagedDescriptor;
+    const descriptorGeneration = this.#descriptorGeneration;
+    const usesManagedTarget = this.#urlSource === "managed";
 
     if (descriptorState.kind === "non_chat_provider") {
       const matchesNonChatOrigin =
@@ -816,12 +964,15 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       return {
         completionUrl: configuredCompletionUrl,
         ...(explicitApiKey ? { apiKey: explicitApiKey } : {}),
+        descriptorGeneration,
       };
     }
 
     const descriptor =
       descriptorState.kind === "omlx" ? descriptorState.descriptor : undefined;
-    let completionUrl = configuredCompletionUrl;
+    let completionUrl = usesManagedTarget
+      ? DEFAULT_OMLX_CHAT_COMPLETIONS_URL
+      : configuredCompletionUrl;
     if (descriptor?.baseUrl && usesManagedTarget) {
       completionUrl = normalizeLoopbackChatCompletionsUrl(descriptor.baseUrl, {
         label: "local LLM endpoint",
@@ -830,9 +981,6 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     const originMatches =
       descriptor !== undefined &&
       sameLoopbackOrigin(completionUrl, descriptor.baseUrl);
-    if (originMatches) {
-      this.#followsManagedDescriptor = true;
-    }
     const apiKey =
       this.#explicitApiKey ??
       resolveEnvApiKey(this.#env) ??
@@ -843,17 +991,20 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       ...(originMatches && descriptor?.chatModel
         ? { descriptorChatModel: descriptor.chatModel }
         : {}),
+      descriptorGeneration,
     };
   }
 
   async #fetchModels(
     completionUrl: string,
     apiKey: string | undefined,
+    descriptorGeneration: number,
     signal?: AbortSignal,
   ): Promise<readonly string[]> {
     const nowMs = this.#now();
     if (
       this.#discoveredModels !== null &&
+      this.#discoveredModels.generation === descriptorGeneration &&
       this.#discoveredModels.endpointUrl === completionUrl &&
       this.#discoveredModels.expiresAtMs > nowMs
     ) {
@@ -894,11 +1045,14 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
             .map((entry) => entry.id.trim())
             .filter((id) => id.length > 0 && !hasControlChars(id));
           if (models.length > 0) {
-            this.#discoveredModels = {
-              endpointUrl: completionUrl,
-              models,
-              expiresAtMs: nowMs + this.#modelsCacheTtlMs,
-            };
+            if (this.#descriptorGeneration === descriptorGeneration) {
+              this.#discoveredModels = {
+                generation: descriptorGeneration,
+                endpointUrl: completionUrl,
+                models,
+                expiresAtMs: nowMs + this.#modelsCacheTtlMs,
+              };
+            }
             return models;
           }
         }
@@ -924,6 +1078,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     completionUrl: string,
     apiKey: string | undefined,
     descriptorChatModel: string | undefined,
+    descriptorGeneration: number,
     signal?: AbortSignal,
   ): Promise<{
     readonly modelId: string;
@@ -948,7 +1103,12 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       return { modelId: candidate, autoDiscovered: false };
     }
 
-    const models = await this.#fetchModels(completionUrl, apiKey, signal);
+    const models = await this.#fetchModels(
+      completionUrl,
+      apiKey,
+      descriptorGeneration,
+      signal,
+    );
     if (models.length > 0) {
       if (autoSentinel) {
         const picked = selectPreferredChatModelId(models.map((id) => ({ id })));
@@ -981,12 +1141,13 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     readonly maxTokens?: number;
     readonly signal?: AbortSignal;
   }): Promise<string> {
-    const { completionUrl, apiKey, descriptorChatModel } =
+    const { completionUrl, apiKey, descriptorChatModel, descriptorGeneration } =
       this.#resolveRuntimeTarget();
     const { modelId, autoDiscovered } = await this.#resolveModelId(
       completionUrl,
       apiKey,
       descriptorChatModel,
+      descriptorGeneration,
       input.signal,
     );
 

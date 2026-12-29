@@ -1,3 +1,4 @@
+import { renameSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -12,6 +13,48 @@ import {
 } from "./omlx-availability-sync.js";
 import { createHybridRouterRuntimeBridge } from "./runtime-bridge.js";
 import { createSavingsLedger } from "./savings-ledger.js";
+
+const fsAccessCounts = vi.hoisted(() => ({
+  stats: new Map<string, number>(),
+  reads: new Map<string, number>(),
+  reset(): void {
+    this.stats.clear();
+    this.reads.clear();
+  },
+  statCount(targetPath: string): number {
+    return this.stats.get(targetPath) ?? 0;
+  },
+  readCount(targetPath: string): number {
+    return this.reads.get(targetPath) ?? 0;
+  },
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: new Proxy(actual.lstatSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.stats.set(key, (fsAccessCounts.stats.get(key) ?? 0) + 1);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    readFileSync: new Proxy(actual.readFileSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.reads.set(key, (fsAccessCounts.reads.get(key) ?? 0) + 1);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+  };
+});
+
+function atomicWriteJson(targetPath: string, payload: unknown): void {
+  const tempPath = `${targetPath}.tmp-${String(process.hrtime.bigint())}`;
+  writeFileSync(tempPath, JSON.stringify(payload), { mode: 0o600 });
+  renameSync(tempPath, targetPath);
+}
 
 const tempDirs: string[] = [];
 
@@ -558,6 +601,245 @@ describe("omlx-availability-sync", () => {
       expect(seenAuths).toEqual([null]);
     } finally {
       await explicitSyncer.stop();
+    }
+  });
+
+  it("rejects null and all non-string provider values with zero keyfile accesses, revalidates ONNX takeover inside 5s, and preserves retrieval memory across standalone chat probe failures", async () => {
+    const dir = await makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const markerFile = path.join(dir, "router-marker.key");
+    const onnxKeyA = path.join(dir, "router-onnx-a.key");
+    const onnxKeyB = path.join(dir, "router-onnx-b.key");
+    writeFileSync(markerFile, "router-non-string-marker\n", { mode: 0o600 });
+    writeFileSync(onnxKeyA, "router-onnx-secret-a\n", { mode: 0o600 });
+    writeFileSync(onnxKeyB, "router-onnx-secret-b\n", { mode: 0o600 });
+
+    const logger = createJsonLogger({
+      service: "node-services-test",
+      level: "off",
+    });
+    const toUrl = (input: URL | RequestInfo): string =>
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    // 1. Non-string providers (including null) never stat or read api_key_file and never probe :41234.
+    let nowMs = 0;
+    const seenNonString: Array<{
+      readonly url: string;
+      readonly auth: string | null;
+    }> = [];
+    const nonStringBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: null,
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: markerFile,
+    });
+    fsAccessCounts.reset();
+
+    const nonStringSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: nonStringBridge,
+      descriptorFile: descriptorPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      nowMs: () => nowMs,
+      logger,
+      fetchImpl: async (input, init) => {
+        seenNonString.push({
+          url: toUrl(input),
+          auth: new Headers(init?.headers).get("authorization"),
+        });
+        return Response.json({ models: [] });
+      },
+    });
+    try {
+      await nonStringSyncer.syncNow();
+      expect(fsAccessCounts.statCount(markerFile)).toBe(0);
+      expect(fsAccessCounts.readCount(markerFile)).toBe(0);
+      expect(seenNonString.some((r) => r.url.includes(":41234"))).toBe(false);
+      expect(seenNonString.some((r) => r.auth !== null)).toBe(false);
+
+      for (const badProvider of [false, true, 0, 42, [], { id: "omlx" }]) {
+        nowMs += 1_000;
+        atomicWriteJson(descriptorPath, {
+          version: 1,
+          provider: badProvider,
+          base_url: "http://127.0.0.1:41234",
+          api_key_file: markerFile,
+        });
+        fsAccessCounts.reset();
+        seenNonString.length = 0;
+        await nonStringSyncer.syncNow();
+        expect(fsAccessCounts.statCount(markerFile)).toBe(0);
+        expect(fsAccessCounts.readCount(markerFile)).toBe(0);
+        expect(seenNonString.some((r) => r.url.includes(":41234"))).toBe(false);
+        expect(seenNonString.some((r) => r.auth !== null)).toBe(false);
+      }
+    } finally {
+      await nonStringSyncer.stop();
+    }
+
+    // 2. Five-second window revalidation: missing -> ONNX on 41234 at +1,000ms and oMLX :8000 -> ONNX :8000 at +1,000ms.
+    const missingDescPath = path.join(dir, "missing-then-onnx.json");
+    let windowNowMs = 0;
+    const windowUrls: string[] = [];
+    const windowBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    const windowSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: windowBridge,
+      descriptorFile: missingDescPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      nowMs: () => windowNowMs,
+      logger,
+      fetchImpl: async (input) => {
+        windowUrls.push(toUrl(input));
+        return Response.json({
+          model_memory_used: 2 * 1024 ** 3,
+          models: [
+            {
+              id: "qwen-8000",
+              model_type: "llm",
+              loaded: true,
+              memory_bytes: 2 * 1024 ** 3,
+            },
+          ],
+        });
+      },
+    });
+    try {
+      const primeMissing = await windowSyncer.syncNow();
+      expect(primeMissing.localModelAvailable).toBe(true);
+      expect(windowUrls).toEqual(["http://127.0.0.1:8000/v1/models/status"]);
+
+      windowUrls.length = 0;
+      fsAccessCounts.reset();
+      windowNowMs = 1_000;
+      atomicWriteJson(missingDescPath, {
+        version: 1,
+        provider: "onnx-runtime",
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: onnxKeyA,
+      });
+      const afterMissingOnnx = await windowSyncer.syncNow();
+      expect(windowUrls).toHaveLength(0);
+      expect(fsAccessCounts.statCount(onnxKeyA)).toBe(0);
+      expect(fsAccessCounts.readCount(onnxKeyA)).toBe(0);
+      expect(afterMissingOnnx.localModelAvailable).toBe(false);
+      expect(afterMissingOnnx.activeLocalModelId).toBeNull();
+
+      // Switch to oMLX on :8000 at t=2,000ms, then replace with ONNX on :8000 at t=3,000ms (+1,000ms).
+      windowNowMs = 2_000;
+      atomicWriteJson(missingDescPath, {
+        version: 1,
+        provider: "omlx",
+        base_url: "http://127.0.0.1:8000",
+        api_key: "omlx-8000-secret",
+      });
+      const primedOmlx8000 = await windowSyncer.syncNow();
+      expect(primedOmlx8000.localModelAvailable).toBe(true);
+      expect(primedOmlx8000.activeLocalModelId).toBe("qwen-8000");
+
+      windowUrls.length = 0;
+      fsAccessCounts.reset();
+      windowNowMs = 3_000;
+      atomicWriteJson(missingDescPath, {
+        version: 1,
+        provider: "onnx-runtime",
+        base_url: "http://127.0.0.1:8000",
+        api_key_file: onnxKeyB,
+      });
+      const afterSamePortOnnx = await windowSyncer.syncNow();
+      expect(windowUrls).toHaveLength(0);
+      expect(fsAccessCounts.statCount(onnxKeyB)).toBe(0);
+      expect(fsAccessCounts.readCount(onnxKeyB)).toBe(0);
+      expect(afterSamePortOnnx.localModelAvailable).toBe(false);
+      expect(afterSamePortOnnx.activeLocalModelId).toBeNull();
+    } finally {
+      await windowSyncer.stop();
+    }
+
+    // 3. Standalone chat endpoint (:8333) alongside ONNX (:41234) preserves reported retrieval memory when :8333 rejects.
+    const hybridDescPath = path.join(dir, "hybrid-onnx-8333.json");
+    atomicWriteJson(hybridDescPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxKeyA,
+    });
+    let standaloneNowMs = 0;
+    let standaloneOnline = true;
+    const standaloneBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    const standaloneSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: standaloneBridge,
+      loopbackLlmUrl: "http://127.0.0.1:8333",
+      descriptorFile: hybridDescPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      nowMs: () => standaloneNowMs,
+      logger,
+      fetchImpl: async () => {
+        if (!standaloneOnline) {
+          throw new TypeError("connect ECONNREFUSED 127.0.0.1:8333");
+        }
+        return Response.json({
+          model_memory_used: 4 * 1024 ** 3,
+          models: [
+            {
+              id: "standalone-qwen-8333",
+              model_type: "llm",
+              loaded: true,
+              memory_bytes: 4 * 1024 ** 3,
+            },
+          ],
+        });
+      },
+    });
+    try {
+      const initialSnap = await standaloneSyncer.syncNow();
+      expect(initialSnap.localModelAvailable).toBe(true);
+      expect(initialSnap.activeLocalModelId).toBe("standalone-qwen-8333");
+      expect(initialSnap.activeLocalModelBytes).toBe(4 * 1024 ** 3);
+
+      // Report 640 MiB of resident ONNX retrieval memory, then fail the standalone chat endpoint.
+      const retrievalFootprintBytes = 671_088_640;
+      standaloneBridge.updateAvailability({
+        activeLocalModelBytes: retrievalFootprintBytes,
+      });
+      standaloneOnline = false;
+      standaloneNowMs += 6_000;
+      const offlineSnap = await standaloneSyncer.syncNow();
+      expect(offlineSnap.localModelAvailable).toBe(false);
+      expect(offlineSnap.activeLocalModelId).toBeNull();
+      expect(offlineSnap.activeLocalModelBytes).toBe(retrievalFootprintBytes);
+
+      // Subsequent offline syncs retain the 640 MiB retrieval footprint.
+      standaloneNowMs += 6_000;
+      const offlineSnap2 = await standaloneSyncer.syncNow();
+      expect(offlineSnap2.activeLocalModelBytes).toBe(retrievalFootprintBytes);
+
+      // When standalone chat recovers, resident memory accounts for both runtimes.
+      standaloneOnline = true;
+      standaloneNowMs += 6_000;
+      const recoveredSnap = await standaloneSyncer.syncNow();
+      expect(recoveredSnap.localModelAvailable).toBe(true);
+      expect(recoveredSnap.activeLocalModelId).toBe("standalone-qwen-8333");
+      expect(recoveredSnap.activeLocalModelBytes).toBe(
+        4 * 1024 ** 3 + retrievalFootprintBytes,
+      );
+    } finally {
+      await standaloneSyncer.stop();
     }
   });
 });
