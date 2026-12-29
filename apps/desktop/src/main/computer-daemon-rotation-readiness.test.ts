@@ -1,11 +1,24 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CredentialStore } from "./computer-credential.js";
-import { ComputerDaemonModule } from "./computer-daemon.js";
+import {
+  attachDesktopBridgeSocket,
+  ComputerDaemonModule,
+  spawnDaemon,
+} from "./computer-daemon.js";
 import { ConfigStore } from "./config.js";
 import { DeferredBackgroundUpgradeCoordinator } from "./deferred-background-upgrade.js";
 import { EventBus, type Module, type ModuleContext } from "./modules.js";
@@ -203,4 +216,365 @@ describe("ComputerDaemonModule binary rotation readiness guards", () => {
 
     await daemon.stop("quit");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "waits for lease release on a pidless daemon that unlinks desktop-bridge.sock early while holding lease 1300ms inside 2000ms grace (R2-P2-1)",
+    async () => {
+      const root = mkdtempSync(path.join("/tmp", "lx-pidless-lease-"));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const daemonDir = path.join(root, "computer");
+      const stateDir = path.join(daemonDir, "state");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const sockPath = path.join(stateDir, "desktop-bridge.sock");
+      const tokenPath = path.join(stateDir, "desktop-bridge.token");
+      const eventsFile = path.join(stateDir, "events.jsonl");
+
+      const makeScript = (opts: {
+        readonly appVersion: string;
+        readonly omitPid: boolean;
+        readonly leaseHoldMs: number;
+      }) => `#!${process.execPath}
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, closeSync, mkdirSync, openSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { createInterface } from "node:readline";
+const args = process.argv.slice(2);
+const sock = args[args.indexOf("--desktop-socket") + 1];
+const state = path.dirname(sock);
+const tok = path.join(state, "desktop-bridge.token");
+const lease = path.join(state, "test-instance.lease");
+const ownerDir = path.join(state, "daemon.lock");
+const events = ${JSON.stringify(eventsFile)};
+const log = (ev) => writeFileSync(events, JSON.stringify({ ...ev, pid: process.pid, at: Date.now() }) + "\\n", { flag: "a" });
+mkdirSync(state, { recursive: true, mode: 0o700 });
+try {
+  const fd = openSync(lease, "wx", 0o600);
+  writeFileSync(fd, String(process.pid));
+  closeSync(fd);
+} catch {
+  log({ event: "lease_collision", version: ${JSON.stringify(opts.appVersion)} });
+  process.stderr.write("Local Computer Daemon is already running\\n");
+  process.exit(1);
+}
+mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
+writeFileSync(path.join(ownerDir, "owner.json"), JSON.stringify({
+  pid: process.pid, processGroupId: process.pid, startTime: "start-1", nonce: randomBytes(8).toString("hex")
+}), { mode: 0o600 });
+const expectedToken = randomBytes(32).toString("hex");
+const server = createServer((socket) => {
+  let authed = false;
+  createInterface({ input: socket }).on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (!authed) {
+      const p = typeof msg.auth_token === "string" ? msg.auth_token : "";
+      if (msg.type !== "hello" || p.length !== expectedToken.length || !timingSafeEqual(Buffer.from(p), Buffer.from(expectedToken))) {
+        socket.destroy(); return;
+      }
+      authed = true;
+      const status = { type: "status", gateway_state: "connected", active_operations: 0, app_version: ${JSON.stringify(opts.appVersion)}, computer_id: "comp-pidless-1", bridge_protocol_version: 1 };
+      if (!${JSON.stringify(opts.omitPid)}) status.pid = process.pid;
+      socket.write(JSON.stringify(status) + "\\n");
+      return;
+    }
+    if (msg.type === "shutdown") {
+      try { socket.end(); } catch {}
+      server.close(() => {
+        try { unlinkSync(tok); } catch {}
+        try { unlinkSync(sock); } catch {}
+        log({ event: "socket_removed", version: ${JSON.stringify(opts.appVersion)} });
+        setTimeout(() => {
+          try { rmSync(ownerDir, { recursive: true, force: true }); } catch {}
+          try { unlinkSync(lease); } catch {}
+          log({ event: "lease_released", version: ${JSON.stringify(opts.appVersion)} });
+          process.exit(0);
+        }, ${String(opts.leaseHoldMs)});
+      });
+    }
+  });
+});
+server.listen(sock, () => {
+  chmodSync(sock, 0o600);
+  writeFileSync(tok, expectedToken + "\\n", { mode: 0o600 });
+  chmodSync(tok, 0o600);
+});
+`;
+
+      const oldBin = path.join(root, "old-pidless.mjs");
+      const newBin = path.join(root, "new-daemon.mjs");
+      writeFileSync(
+        oldBin,
+        makeScript({ appVersion: "0.16.1", omitPid: true, leaseHoldMs: 1_300 }),
+      );
+      chmodSync(oldBin, 0o755);
+      writeFileSync(
+        newBin,
+        makeScript({ appVersion: "0.16.3", omitPid: false, leaseHoldMs: 0 }),
+      );
+      chmodSync(newBin, 0o755);
+
+      const oldProc = spawn(oldBin, ["--desktop-socket", sockPath], {
+        cwd: root,
+        stdio: "ignore",
+        detached: true,
+      });
+      cleanups.push(() => {
+        try {
+          if (oldProc.pid) process.kill(oldProc.pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      });
+
+      const waitUntil = async (fn: () => boolean, ms = 5_000) => {
+        const deadline = Date.now() + ms;
+        while (!fn()) {
+          if (Date.now() > deadline) throw new Error("timed out waiting");
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+      await waitUntil(() => existsSync(sockPath) && existsSync(tokenPath));
+
+      const config = new ConfigStore(path.join(root, "config.json"), {
+        computerId: "comp-pidless-1",
+        tenantId: "tenant-1",
+      });
+      const credentials = new CredentialStore(path.join(root, "cred.json"));
+      credentials.write({
+        computerId: "comp-pidless-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const logEvents: Array<{ event: string }> = [];
+      const daemon = new ComputerDaemonModule({
+        directory: daemonDir,
+        credentials,
+        env: { HOME: root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        detachedSocket: true,
+        desktopSocketPath: sockPath,
+        expectedDaemonExecutable: newBin,
+        expectedAppVersion: "0.16.3",
+        deferBinaryRotationToCoordinator: true,
+        stopGraceMs: 2_000,
+        killFallbackMs: 500,
+        attachSocket: attachDesktopBridgeSocket,
+        spawn: spawnDaemon(newBin, path.join(root, "daemon.log")),
+      });
+      const coordinator = new DeferredBackgroundUpgradeCoordinator({
+        idleDebounceMs: 25,
+        drainSettleMs: 10,
+        rotateDaemonBinary: async () => {
+          await daemon.rotateToExpectedBinaryNow();
+        },
+        commitDeferredSeed: vi.fn(async () => {}),
+      });
+      const ctx: ModuleContext = {
+        config,
+        bus: new EventBus(),
+        log: {
+          info: vi.fn((event: string) => logEvents.push({ event })),
+          warn: vi.fn((event: string) => logEvents.push({ event })),
+          error: vi.fn((event: string) => logEvents.push({ event })),
+        },
+        get: <T extends Module>() => daemon as unknown as T,
+      };
+
+      await daemon.start(ctx);
+      await waitUntil(() => daemon.pendingBinaryRotation());
+      await coordinator.start(ctx);
+
+      const switchOk = await coordinator.forceSwitchNow();
+      expect(switchOk).toBe(true);
+      expect(daemon.state()).toBe("ready");
+      expect(daemon.attachedAppVersion()).toBe("0.16.3");
+
+      const events = readFileSync(eventsFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { event: string; version?: string });
+      expect(events.filter((e) => e.event === "lease_collision")).toEqual([]);
+      expect(
+        events.some(
+          (e) => e.event === "lease_released" && e.version === "0.16.1",
+        ),
+      ).toBe(true);
+      expect(
+        logEvents.some((e) => e.event === "deferred_upgrade.completed"),
+      ).toBe(true);
+
+      await coordinator.stop();
+      await daemon.stop("quit");
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "fails closed and stays blocked on retry when a pidless daemon holds its lease past stopGraceMs (R2-P2-1, R2-P1-1)",
+    async () => {
+      const root = mkdtempSync(path.join("/tmp", "lx-pidless-lease-to-"));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const daemonDir = path.join(root, "computer");
+      const stateDir = path.join(daemonDir, "state");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const sockPath = path.join(stateDir, "desktop-bridge.sock");
+      const tokenPath = path.join(stateDir, "desktop-bridge.token");
+      const eventsFile = path.join(stateDir, "events.jsonl");
+
+      const oldScript = `#!${process.execPath}
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { createInterface } from "node:readline";
+const args = process.argv.slice(2);
+const sock = args[args.indexOf("--desktop-socket") + 1];
+const state = path.dirname(sock);
+const tok = path.join(state, "desktop-bridge.token");
+const lease = path.join(state, "test-instance.lease");
+const ownerDir = path.join(state, "daemon.lock");
+mkdirSync(state, { recursive: true, mode: 0o700 });
+const fd = openSync(lease, "wx", 0o600);
+writeFileSync(fd, String(process.pid));
+closeSync(fd);
+mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
+writeFileSync(path.join(ownerDir, "owner.json"), JSON.stringify({
+  pid: process.pid, processGroupId: process.pid, startTime: "start-1", nonce: randomBytes(8).toString("hex")
+}), { mode: 0o600 });
+const expectedToken = randomBytes(32).toString("hex");
+const server = createServer((socket) => {
+  let authed = false;
+  createInterface({ input: socket }).on("line", (line) => {
+    const msg = JSON.parse(line);
+    if (!authed) {
+      const p = typeof msg.auth_token === "string" ? msg.auth_token : "";
+      if (msg.type !== "hello" || p.length !== expectedToken.length || !timingSafeEqual(Buffer.from(p), Buffer.from(expectedToken))) {
+        socket.destroy(); return;
+      }
+      authed = true;
+      socket.write(JSON.stringify({ type: "status", gateway_state: "connected", active_operations: 0, app_version: "0.16.1", computer_id: "comp-pidless-2", bridge_protocol_version: 1 }) + "\\n");
+      return;
+    }
+    if (msg.type === "shutdown") {
+      try { socket.end(); } catch {}
+      server.close(() => {
+        try { unlinkSync(tok); } catch {}
+        try { unlinkSync(sock); } catch {}
+        // Hold lease indefinitely past stopGraceMs.
+        setInterval(() => {}, 1000);
+      });
+    }
+  });
+});
+server.listen(sock, () => {
+  chmodSync(sock, 0o600);
+  writeFileSync(tok, expectedToken + "\\n", { mode: 0o600 });
+  chmodSync(tok, 0o600);
+});
+`;
+      const newScript = `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(eventsFile)}, JSON.stringify({ event: "lease_collision" }) + "\\n", { flag: "a" });
+process.stderr.write("Local Computer Daemon is already running\\n");
+process.exit(1);
+`;
+      const oldBin = path.join(root, "old-hold.mjs");
+      const newBin = path.join(root, "new-collide.mjs");
+      writeFileSync(oldBin, oldScript);
+      chmodSync(oldBin, 0o755);
+      writeFileSync(newBin, newScript);
+      chmodSync(newBin, 0o755);
+
+      const oldProc = spawn(oldBin, ["--desktop-socket", sockPath], {
+        cwd: root,
+        stdio: "ignore",
+        detached: true,
+      });
+      cleanups.push(() => {
+        try {
+          if (oldProc.pid) process.kill(oldProc.pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      });
+
+      const waitUntil = async (fn: () => boolean, ms = 5_000) => {
+        const deadline = Date.now() + ms;
+        while (!fn()) {
+          if (Date.now() > deadline) throw new Error("timed out waiting");
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+      await waitUntil(() => existsSync(sockPath) && existsSync(tokenPath));
+
+      const config = new ConfigStore(path.join(root, "config.json"), {
+        computerId: "comp-pidless-2",
+        tenantId: "tenant-1",
+      });
+      const credentials = new CredentialStore(path.join(root, "cred.json"));
+      credentials.write({
+        computerId: "comp-pidless-2",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const logEvents: Array<{ event: string }> = [];
+      const commitSeed = vi.fn(async () => {});
+      const daemon = new ComputerDaemonModule({
+        directory: daemonDir,
+        credentials,
+        env: { HOME: root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        detachedSocket: true,
+        desktopSocketPath: sockPath,
+        expectedDaemonExecutable: newBin,
+        expectedAppVersion: "0.16.3",
+        deferBinaryRotationToCoordinator: true,
+        stopGraceMs: 250,
+        killFallbackMs: 150,
+        attachSocket: attachDesktopBridgeSocket,
+        spawn: spawnDaemon(newBin, path.join(root, "daemon.log")),
+      });
+      const coordinator = new DeferredBackgroundUpgradeCoordinator({
+        idleDebounceMs: 25,
+        drainSettleMs: 10,
+        rotateDaemonBinary: async () => {
+          await daemon.rotateToExpectedBinaryNow();
+        },
+        commitDeferredSeed: commitSeed,
+      });
+      const ctx: ModuleContext = {
+        config,
+        bus: new EventBus(),
+        log: {
+          info: vi.fn((event: string) => logEvents.push({ event })),
+          warn: vi.fn((event: string) => logEvents.push({ event })),
+          error: vi.fn((event: string) => logEvents.push({ event })),
+        },
+        get: <T extends Module>() => daemon as unknown as T,
+      };
+
+      await daemon.start(ctx);
+      await waitUntil(() => daemon.pendingBinaryRotation());
+      await coordinator.start(ctx);
+      coordinator.registerPending({
+        component: "seed",
+        runningVersion: "0.16.1",
+        targetVersion: "0.16.3",
+      });
+
+      // Both call 1 and retry call 2 MUST fail closed while lease stays held, with 0 spawns/collisions.
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const ok = await coordinator.forceSwitchNow();
+        expect(ok).toBe(false);
+        expect(commitSeed).not.toHaveBeenCalled();
+        expect(existsSync(eventsFile)).toBe(false);
+        expect(
+          logEvents.some((e) => e.event === "deferred_upgrade.completed"),
+        ).toBe(false);
+      }
+
+      await coordinator.stop();
+      await daemon.stop("quit");
+    },
+    15_000,
+  );
 });

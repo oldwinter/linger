@@ -22,7 +22,10 @@ const OWNER_FILE_NAME = "owner.json";
 const MAX_OWNER_FILE_BYTES = 64 * 1024;
 const DARWIN_PS_TIMEOUT_MS = 500;
 const WINDOWS_INSPECT_TIMEOUT_MS = 1_500;
-const WINDOWS_FILETIME_TOLERANCE_TICKS = 10_000n;
+const WINDOWS_EPOCH_OFFSET_MS = 11_644_473_600_000n;
+const WINDOWS_TICKS_PER_MS = 10_000n;
+const WINDOWS_ISO_CAPTURE_TOLERANCE_TICKS = 10_000_000n;
+const STRICT_POSITIVE_INT_PATTERN = /^[1-9]\d*$/;
 const DARWIN_PS_LINE_PATTERN =
   /^(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
 
@@ -178,6 +181,24 @@ export function parseDarwinPsLine(
   };
 }
 
+function parseStrictPositiveInt(
+  value: unknown,
+  minValue: number,
+): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= minValue ? value : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!STRICT_POSITIVE_INT_PATTERN.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= minValue
+      ? parsed
+      : undefined;
+  }
+  return undefined;
+}
+
 export function parseWindowsProcessInspectOutput(
   raw: string,
   expectedPid: number,
@@ -196,19 +217,15 @@ export function parseWindowsProcessInspectOutput(
     return undefined;
   }
   if (parsed.missing === true) return "esrch";
-  if (
-    typeof parsed.pid !== "number" ||
-    Math.trunc(parsed.pid) !== expectedPid
-  ) {
+  const parsedPid = parseStrictPositiveInt(parsed.pid, 2);
+  if (parsedPid === undefined || parsedPid !== expectedPid) {
     return undefined;
   }
+  // Windows FILETIME values exceed IEEE-754 MAX_SAFE_INTEGER (53 bits), so
+  // require an exact positive decimal string rather than a lossy JS number.
   const rawFileTime =
-    typeof parsed.fileTime === "string"
-      ? parsed.fileTime.trim()
-      : typeof parsed.fileTime === "number" && Number.isFinite(parsed.fileTime)
-        ? String(Math.trunc(parsed.fileTime))
-        : "";
-  if (!/^\d+$/.test(rawFileTime) || rawFileTime === "0") {
+    typeof parsed.fileTime === "string" ? parsed.fileTime.trim() : "";
+  if (!STRICT_POSITIVE_INT_PATTERN.test(rawFileTime)) {
     return undefined;
   }
   const exe =
@@ -223,23 +240,43 @@ export function parseWindowsProcessInspectOutput(
 }
 
 function parseWindowsFileTime(raw: string): bigint | undefined {
-  const match = /^windows:(\d+)$/.exec(raw.trim());
+  const match = /^windows:([1-9]\d*)$/.exec(raw.trim());
   if (!match?.[1]) return undefined;
   try {
-    const value = BigInt(match[1]);
-    return value > 0n ? value : undefined;
+    return BigInt(match[1]);
   } catch {
     return undefined;
   }
 }
 
-function windowsStartTimesMatch(a: string, b: string): boolean {
-  if (a.trim() === b.trim()) return true;
+function windowsFileTimesEqualExact(a: string, b: string): boolean {
   const ftA = parseWindowsFileTime(a);
   const ftB = parseWindowsFileTime(b);
-  if (ftA === undefined || ftB === undefined) return false;
-  const diff = ftA >= ftB ? ftA - ftB : ftB - ftA;
-  return diff <= WINDOWS_FILETIME_TOLERANCE_TICKS;
+  return ftA !== undefined && ftB !== undefined && ftA === ftB;
+}
+
+function windowsOwnerStartTimeMatchesLive(
+  ownerStartTime: string,
+  liveStartTime: string,
+): boolean {
+  const trimmedOwner = ownerStartTime.trim();
+  if (trimmedOwner.startsWith("windows:")) {
+    return windowsFileTimesEqualExact(trimmedOwner, liveStartTime);
+  }
+  if (STRICT_POSITIVE_INT_PATTERN.test(trimmedOwner)) {
+    return windowsFileTimesEqualExact(`windows:${trimmedOwner}`, liveStartTime);
+  }
+  // Reconcile legacy coarse ISO timestamps from owner.json ONLY at initial
+  // capture (within < 1000ms); post-capture checks always require exact BigInt
+  // FILETIME equality with 0-tick tolerance.
+  const liveFt = parseWindowsFileTime(liveStartTime);
+  const ownerMs = Date.parse(trimmedOwner);
+  if (liveFt === undefined || !Number.isFinite(ownerMs)) return false;
+  const ownerFt =
+    (BigInt(Math.trunc(ownerMs)) + WINDOWS_EPOCH_OFFSET_MS) *
+    WINDOWS_TICKS_PER_MS;
+  const diff = liveFt >= ownerFt ? liveFt - ownerFt : ownerFt - liveFt;
+  return diff < WINDOWS_ISO_CAPTURE_TOLERANCE_TICKS;
 }
 
 function windowsExecutableMatches(
@@ -293,11 +330,9 @@ export function readDaemonOwnerFile(
     const parsed = JSON.parse(
       buf.subarray(0, bytesRead).toString("utf8"),
     ) as Record<string, unknown>;
-    const pid = typeof parsed.pid === "number" ? Math.trunc(parsed.pid) : -1;
+    const pid = parseStrictPositiveInt(parsed.pid, 2) ?? -1;
     const processGroupId =
-      typeof parsed.processGroupId === "number"
-        ? Math.trunc(parsed.processGroupId)
-        : -1;
+      parseStrictPositiveInt(parsed.processGroupId, 1) ?? -1;
     const startTime =
       typeof parsed.startTime === "string" ? parsed.startTime.trim() : "";
     const nonce = typeof parsed.nonce === "string" ? parsed.nonce.trim() : "";
@@ -577,23 +612,27 @@ export function captureAttachedProcessIdentity(
     ) {
       return undefined;
     }
-    if (ownerMatches && owner.startTime === proc.startTime) {
-      return {
-        pid,
-        platform,
-        verification: "owner_file",
-        osVerified: true,
-        startTime: proc.startTime,
-        ...(options?.executablePath
-          ? { executablePath: options.executablePath }
-          : {}),
-        ...(options?.stateDirectory
-          ? { stateDirectory: options.stateDirectory }
-          : {}),
-        ownerFilePath: owner.ownerFilePath,
-        ownerNonce: owner.nonce,
-        expectedUid,
-      };
+    if (ownerMatches) {
+      if (owner.startTime === proc.startTime) {
+        return {
+          pid,
+          platform,
+          verification: "owner_file",
+          osVerified: true,
+          startTime: proc.startTime,
+          ...(options?.executablePath
+            ? { executablePath: options.executablePath }
+            : {}),
+          ...(options?.stateDirectory
+            ? { stateDirectory: options.stateDirectory }
+            : {}),
+          ownerFilePath: owner.ownerFilePath,
+          ownerNonce: owner.nonce,
+          expectedUid,
+        };
+      }
+      // Conflicting owner.json start time for the same PID proves PID reuse.
+      return undefined;
     }
     if (linuxExecutableMatches(proc, options?.executablePath)) {
       return {
@@ -641,26 +680,27 @@ export function captureAttachedProcessIdentity(
     if (proc.state === "Z" || proc.uid !== expectedUid) {
       return undefined;
     }
-    if (
-      ownerMatches &&
-      darwinOwnerStartTimeMatches(owner.startTime, proc.startTime)
-    ) {
-      return {
-        pid,
-        platform,
-        verification: "owner_file",
-        osVerified: true,
-        startTime: proc.startTime,
-        ...(options?.executablePath
-          ? { executablePath: options.executablePath }
-          : {}),
-        ...(options?.stateDirectory
-          ? { stateDirectory: options.stateDirectory }
-          : {}),
-        ownerFilePath: owner.ownerFilePath,
-        ownerNonce: owner.nonce,
-        expectedUid,
-      };
+    if (ownerMatches) {
+      if (darwinOwnerStartTimeMatches(owner.startTime, proc.startTime)) {
+        return {
+          pid,
+          platform,
+          verification: "owner_file",
+          osVerified: true,
+          startTime: proc.startTime,
+          ...(options?.executablePath
+            ? { executablePath: options.executablePath }
+            : {}),
+          ...(options?.stateDirectory
+            ? { stateDirectory: options.stateDirectory }
+            : {}),
+          ownerFilePath: owner.ownerFilePath,
+          ownerNonce: owner.nonce,
+          expectedUid,
+        };
+      }
+      // Conflicting owner.json start time for the same PID proves PID reuse.
+      return undefined;
     }
     if (darwinCommandMatches(proc.command, options?.executablePath)) {
       return {
@@ -708,26 +748,30 @@ export function captureAttachedProcessIdentity(
       Boolean(options?.executablePath) &&
       Boolean(proc.executablePath) &&
       !windowsExecutableMatches(proc.executablePath, options?.executablePath);
-    if (
-      ownerMatches &&
-      windowsStartTimesMatch(owner.startTime, proc.startTime) &&
-      !exeConflict
-    ) {
-      return {
-        pid,
-        platform,
-        verification: "owner_file",
-        osVerified: true,
-        startTime: proc.startTime,
-        ...(proc.executablePath || options?.executablePath
-          ? { executablePath: proc.executablePath ?? options?.executablePath }
-          : {}),
-        ...(options?.stateDirectory
-          ? { stateDirectory: options.stateDirectory }
-          : {}),
-        ownerFilePath: owner.ownerFilePath,
-        ownerNonce: owner.nonce,
-      };
+    if (ownerMatches) {
+      if (
+        windowsOwnerStartTimeMatchesLive(owner.startTime, proc.startTime) &&
+        !exeConflict
+      ) {
+        return {
+          pid,
+          platform,
+          verification: "owner_file",
+          osVerified: true,
+          startTime: proc.startTime,
+          ...(proc.executablePath || options?.executablePath
+            ? { executablePath: proc.executablePath ?? options?.executablePath }
+            : {}),
+          ...(options?.stateDirectory
+            ? { stateDirectory: options.stateDirectory }
+            : {}),
+          ownerFilePath: owner.ownerFilePath,
+          ownerNonce: owner.nonce,
+        };
+      }
+      // Conflicting owner.json creation time or executable proves PID reuse;
+      // never fall back to win32_process when owner.json disagrees.
+      return undefined;
     }
     if (
       windowsExecutableMatches(proc.executablePath, options?.executablePath)
@@ -790,11 +834,11 @@ export function probeAttachedProcessExit(
     const proc = inspectWindowsProcess(identity.pid, options.execFile);
     if (proc === "esrch") return true;
     if (!proc) return false;
-    if (
-      identity.startTime &&
-      !windowsStartTimesMatch(identity.startTime, proc.startTime)
-    ) {
-      return true;
+    if (identity.startTime) {
+      const sameStart = identity.osVerified
+        ? windowsFileTimesEqualExact(identity.startTime, proc.startTime)
+        : windowsOwnerStartTimeMatchesLive(identity.startTime, proc.startTime);
+      if (!sameStart) return true;
     }
     if (
       identity.executablePath &&
@@ -881,7 +925,7 @@ export function canSafelySignalAttachedProcess(
     const proc = inspectWindowsProcess(identity.pid, options?.execFile);
     if (proc === "esrch") return "exited";
     if (!proc) return "skip";
-    if (!windowsStartTimesMatch(identity.startTime, proc.startTime)) {
+    if (!windowsFileTimesEqualExact(identity.startTime, proc.startTime)) {
       return "exited";
     }
     if (

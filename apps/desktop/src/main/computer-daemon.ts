@@ -56,12 +56,18 @@ import {
   type PrivateSocketValidation,
 } from "./computer-daemon-bridge.js";
 import {
+  isDaemonInstanceLeaseHeld,
+  isDesktopBridgeSocketReachable,
+} from "./daemon-lease-probe.js";
+import {
   canSafelySignalAttachedProcess,
   captureAttachedProcessIdentity,
   isProcessExited,
   probeAttachedProcessExit,
+  readDaemonOwnerFile,
   signalProcess,
   type AttachedDaemonProcessIdentity,
+  type DaemonOwnerRecord,
 } from "./daemon-process-exit.js";
 import {
   GO_CRASH,
@@ -173,6 +179,7 @@ export interface SpawnDaemonLaunchOptions {
   readonly desktopTokenPath?: string;
   readonly gatewayOnly?: boolean;
   readonly standaloneGateway?: boolean;
+  readonly requireFreshBridgePeer?: boolean;
 }
 export type SpawnDaemon = (
   configFile: string,
@@ -1032,6 +1039,18 @@ function formatRotatedChildExitError(
   );
 }
 
+interface UnconfirmedManagedExitBarrier {
+  readonly child: DaemonChild;
+  readonly hasProcessExitHook: boolean;
+  processExited: boolean;
+  readonly pid?: number;
+  readonly attachedProcessIdentity?: AttachedDaemonProcessIdentity;
+  readonly ownerSnapshot?: DaemonOwnerRecord;
+  readonly socketPath?: string;
+  readonly tokenPath?: string;
+  readonly stateDirectory: string;
+}
+
 type ChildReadyWaitEvent =
   | { readonly kind: "ready" }
   | {
@@ -1066,6 +1085,7 @@ export class ComputerDaemonModule implements Module {
   readonly #abortPendingAttachStatusWaits = new Set<() => void>();
   #standaloneStopActive = 0;
   #standaloneStopReason: string | undefined;
+  #unconfirmedManagedExit: UnconfirmedManagedExitBarrier | undefined;
   #activeTermination: Promise<void> | undefined;
   #nextRestartAttemptId = 0;
   readonly #pendingRestartAttempts = new Map<number, RestartAttemptToken>();
@@ -3333,6 +3353,9 @@ export class ComputerDaemonModule implements Module {
         const launchPromise = this.#launch({
           allowAttach: false,
           throwOnFailure: propagateError,
+          ...(origin === "binary_rotation"
+            ? { requireFreshBridgePeer: true }
+            : {}),
           isCancelled: () => attempt.cancelled,
           cancelSignal: attempt.cancelPromise,
           onLaunchGeneration: (gen) => {
@@ -3875,6 +3898,9 @@ export class ComputerDaemonModule implements Module {
         attached = await attach(socketPath, {
           features: this.#options.permissions ? DAEMON_FEATURES : [],
           ...(tokenPath ? { tokenPath } : {}),
+          ...(this.#options.stopGraceMs !== undefined
+            ? { stopGraceMs: this.#options.stopGraceMs }
+            : {}),
           platform: this.#platform(),
           ...(this.#activeProxy
             ? { runtimeProxy: this.#activeProxy.payload }
@@ -4304,6 +4330,7 @@ export class ComputerDaemonModule implements Module {
   async #launch(options?: {
     readonly allowAttach?: boolean;
     readonly throwOnFailure?: boolean;
+    readonly requireFreshBridgePeer?: boolean;
     readonly isCancelled?: () => boolean;
     readonly cancelSignal?: Promise<void>;
     readonly onLaunchGeneration?: (generation: number) => void;
@@ -4640,6 +4667,24 @@ export class ComputerDaemonModule implements Module {
           }
           return { kind: "skipped" };
         }
+        if (!standalone && this.#unconfirmedManagedExit) {
+          const managedBlockReason =
+            await this.#reconcileUnconfirmedManagedExit();
+          if (managedBlockReason) {
+            if (startingDriver) {
+              await this.#closeDriver(startingDriver);
+            }
+            ctx.log.warn("computer_daemon.launch_blocked_unconfirmed_managed", {
+              reason: managedBlockReason,
+            });
+            this.#setConnection("disconnected");
+            this.#setState("stopped");
+            if (options?.throwOnFailure) {
+              throw new Error(managedBlockReason);
+            }
+            return { kind: "skipped" };
+          }
+        }
         // A separately enrolled Computer owns its own model state and signed installer.
         const state = env.LINGER_LOCALMODELS_STATE;
         const { localmodelsKit } = this.#options;
@@ -4693,6 +4738,9 @@ export class ComputerDaemonModule implements Module {
               ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
               ...(gatewayOnly ? { gatewayOnly: true } : {}),
               ...(standalone ? { standaloneGateway: true } : {}),
+              ...(options?.requireFreshBridgePeer
+                ? { requireFreshBridgePeer: true }
+                : {}),
             })
           : spawnFn(
               configFile,
@@ -5258,6 +5306,9 @@ export class ComputerDaemonModule implements Module {
       readonly attachedPid?: number;
       readonly attachedProcessIdentity?: AttachedDaemonProcessIdentity;
       readonly bridgeClosed?: boolean;
+      readonly stateDirectory?: string;
+      readonly preShutdownOwner?: DaemonOwnerRecord;
+      readonly requireLeaseReleaseOnSocketExit?: boolean;
     },
   ): Promise<{ readonly exited: boolean }> {
     const stopGraceMs = this.#options.stopGraceMs ?? DAEMON_STOP_GRACE_MS;
@@ -5266,6 +5317,10 @@ export class ComputerDaemonModule implements Module {
     const stopManagedServices = options?.stopManagedServices === true;
     const requireVerifiedProcessExit =
       options?.requireVerifiedProcessExit === true;
+    const requireLeaseReleaseOnSocketExit =
+      options?.requireLeaseReleaseOnSocketExit === true;
+    const stateDirectory = options?.stateDirectory;
+    const preShutdownOwner = options?.preShutdownOwner;
     const hasProcessExitHook = typeof child.onProcessExit === "function";
     const attachedIdentity = !hasProcessExitHook
       ? options?.attachedProcessIdentity
@@ -5321,6 +5376,7 @@ export class ComputerDaemonModule implements Module {
       let pollInterval: NodeJS.Timeout | undefined;
       let sigtermSent = false;
       let forceKillEscalated = false;
+      let bridgeExitedCleanly = false;
       let pollTick = 0;
       const clearTimers = (): void => {
         if (graceTimer !== undefined) {
@@ -5372,6 +5428,18 @@ export class ComputerDaemonModule implements Module {
         graceTimer = undefined;
         if (verifiedPid !== undefined && checkProcessExited(true)) {
           finish(true);
+          return;
+        }
+        if (bridgeExitedCleanly && requireLeaseReleaseOnSocketExit) {
+          if (!isDaemonInstanceLeaseHeld(stateDirectory, preShutdownOwner)) {
+            finish(true);
+            return;
+          }
+          this.#ctx?.log.warn("computer_daemon.kill_timeout", {
+            grace_ms: stopGraceMs,
+            kill_fallback_ms: killFallbackMs,
+          });
+          finish(false);
           return;
         }
         forceKillEscalated = true;
@@ -5478,6 +5546,25 @@ export class ComputerDaemonModule implements Module {
             finish(false);
             return;
           }
+          if (
+            child.mode === "socket" &&
+            requireLeaseReleaseOnSocketExit &&
+            stateDirectory &&
+            isDaemonInstanceLeaseHeld(stateDirectory, preShutdownOwner)
+          ) {
+            bridgeExitedCleanly = true;
+            if (!pollInterval) {
+              pollInterval = setInterval(() => {
+                if (
+                  !isDaemonInstanceLeaseHeld(stateDirectory, preShutdownOwner)
+                ) {
+                  finish(true);
+                }
+              }, PID_EXIT_POLL_INTERVAL_MS);
+              pollInterval.unref?.();
+            }
+            return;
+          }
           finish(true);
         });
       }
@@ -5503,6 +5590,102 @@ export class ComputerDaemonModule implements Module {
         }
       }
     });
+  }
+
+  async #reconcileUnconfirmedManagedExit(options?: {
+    readonly failOnUnconfirmedExit?: boolean;
+    readonly retrySignal?: boolean;
+  }): Promise<string | undefined> {
+    const barrier = this.#unconfirmedManagedExit;
+    if (!barrier) return undefined;
+
+    const checkStillLive = async (): Promise<boolean> => {
+      if (barrier.hasProcessExitHook && !barrier.processExited) {
+        return true;
+      }
+      if (barrier.attachedProcessIdentity) {
+        if (
+          !probeAttachedProcessExit(barrier.attachedProcessIdentity, {
+            deepCheck: true,
+          })
+        ) {
+          return true;
+        }
+      } else if (
+        barrier.pid !== undefined &&
+        isSafeKillableChildPid(barrier.pid) &&
+        !isProcessExited(barrier.pid)
+      ) {
+        return true;
+      }
+      if (
+        isDaemonInstanceLeaseHeld(barrier.stateDirectory, barrier.ownerSnapshot)
+      ) {
+        return true;
+      }
+      if (await isDesktopBridgeSocketReachable(barrier.socketPath)) {
+        return true;
+      }
+      return false;
+    };
+
+    let stillLive = await checkStillLive();
+    if (
+      stillLive &&
+      options?.retrySignal &&
+      barrier.attachedProcessIdentity &&
+      !probeAttachedProcessExit(barrier.attachedProcessIdentity, {
+        deepCheck: true,
+      })
+    ) {
+      const decision = canSafelySignalAttachedProcess(
+        barrier.attachedProcessIdentity,
+      );
+      if (decision === "signal") {
+        const res = signalProcess(
+          barrier.attachedProcessIdentity.pid,
+          "SIGKILL",
+        );
+        if (res === "sent") {
+          const deadline =
+            Date.now() + (this.#options.killFallbackMs ?? KILL_FALLBACK_MS);
+          while (Date.now() < deadline) {
+            if (!(await checkStillLive())) {
+              stillLive = false;
+              break;
+            }
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, PID_EXIT_POLL_INTERVAL_MS);
+              timer.unref?.();
+            });
+          }
+          if (stillLive) {
+            stillLive = await checkStillLive();
+          }
+        } else if (res === "esrch") {
+          stillLive = await checkStillLive();
+        }
+      } else if (decision === "exited") {
+        stillLive = await checkStillLive();
+      }
+    }
+
+    if (!stillLive) {
+      this.#unconfirmedManagedExit = undefined;
+      return undefined;
+    }
+
+    const reason =
+      "Previous Local Computer Daemon did not confirm exit before binary rotation";
+    this.#ctx?.log.warn("computer_daemon.attached_exit_unconfirmed", {
+      ...(barrier.pid !== undefined ? { pid: barrier.pid } : {}),
+    });
+    if (options?.failOnUnconfirmedExit) {
+      this.#setConnection("disconnected");
+      this.#setState("stopped");
+      throw new Error(reason);
+    }
+    return reason;
   }
 
   async #terminate(
@@ -5551,8 +5734,25 @@ export class ComputerDaemonModule implements Module {
           ).catch(() => undefined);
         }
       }
+      if (this.#unconfirmedManagedExit) {
+        await this.#reconcileUnconfirmedManagedExit({
+          ...(options?.failOnUnconfirmedExit
+            ? { failOnUnconfirmedExit: true }
+            : {}),
+          retrySignal: true,
+        });
+      }
       return this.#waitDriver(closingDriver);
     }
+    const stateDirectory = this.stateDirectory();
+    const socketPath = this.desktopSocketPath();
+    const tokenPath = socketPath
+      ? this.desktopTokenPath(socketPath)
+      : undefined;
+    const preShutdownOwner =
+      childKind === "managed" && child.mode === "socket"
+        ? readDaemonOwnerFile(stateDirectory)
+        : undefined;
     this.#clearActiveChildIdentity();
     this.#resolvePendingDrainAcksUnconfirmed();
     this.#resolvePendingDaemonModeAcksLost();
@@ -5565,6 +5765,7 @@ export class ComputerDaemonModule implements Module {
             pid: activeAttachedPid ?? child.pid,
           })
         : undefined;
+    const hasProcessExitHook = typeof child.onProcessExit === "function";
     const rawTerm = this.#terminateHandle(child, {
       ...options,
       ...(standaloneEntry
@@ -5582,7 +5783,13 @@ export class ComputerDaemonModule implements Module {
               attachedPid: activeAttachedIdentity.pid,
               attachedProcessIdentity: activeAttachedIdentity,
             }
-          : {}),
+          : child.mode === "socket" && !hasProcessExitHook
+            ? {
+                stateDirectory,
+                ...(preShutdownOwner ? { preShutdownOwner } : {}),
+                requireLeaseReleaseOnSocketExit: true,
+              }
+            : {}),
     }).then((res) => res.exited);
     const termPromise = standaloneEntry
       ? rawTerm.finally(() => {
@@ -5615,12 +5822,34 @@ export class ComputerDaemonModule implements Module {
           });
         }
       } else if (!exited) {
-        this.#ctx?.log.warn("computer_daemon.attached_exit_unconfirmed", {
+        const barrierPid =
+          activeAttachedIdentity?.pid ??
+          activeAttachedPid ??
+          positiveChildPid(child.pid);
+        const barrier: UnconfirmedManagedExitBarrier = {
+          child,
+          hasProcessExitHook,
+          processExited: false,
+          ...(barrierPid !== undefined ? { pid: barrierPid } : {}),
           ...(activeAttachedIdentity
-            ? { pid: activeAttachedIdentity.pid }
-            : activeAttachedPid !== undefined
-              ? { pid: activeAttachedPid }
-              : {}),
+            ? { attachedProcessIdentity: activeAttachedIdentity }
+            : {}),
+          ...(preShutdownOwner ? { ownerSnapshot: preShutdownOwner } : {}),
+          ...(socketPath ? { socketPath } : {}),
+          ...(tokenPath ? { tokenPath } : {}),
+          stateDirectory,
+        };
+        if (hasProcessExitHook) {
+          child.onProcessExit!(() => {
+            barrier.processExited = true;
+            if (this.#unconfirmedManagedExit === barrier) {
+              this.#unconfirmedManagedExit = undefined;
+            }
+          });
+        }
+        this.#unconfirmedManagedExit = barrier;
+        this.#ctx?.log.warn("computer_daemon.attached_exit_unconfirmed", {
+          ...(barrierPid !== undefined ? { pid: barrierPid } : {}),
         });
         if (options?.failOnUnconfirmedExit) {
           this.#setState("stopped");
@@ -5628,6 +5857,8 @@ export class ComputerDaemonModule implements Module {
             "Previous Local Computer Daemon did not confirm exit before binary rotation",
           );
         }
+      } else {
+        this.#unconfirmedManagedExit = undefined;
       }
     } finally {
       if (this.#activeTermination === activeTerm) {
@@ -5925,6 +6156,7 @@ function spawnDetachedSocketDaemon(
   desktopTokenPath?: string,
   gatewayOnly = false,
   standaloneGateway = false,
+  requireFreshBridgePeer = false,
 ): DaemonChild {
   const platform = logOptions?.platform ?? process.platform;
   const spawnProcess = logOptions?.spawnProcess ?? spawn;
@@ -5967,6 +6199,9 @@ function spawnDetachedSocketDaemon(
   } catch {
     logOffset = 0;
   }
+  const preSpawnToken = tokenPath
+    ? readDesktopBridgeToken(tokenPath, expectedUid, platform)
+    : undefined;
   let child: ReturnType<typeof spawn>;
   try {
     const argv = ["--config", configFile, "--desktop-socket", desktopSocket];
@@ -6134,14 +6369,26 @@ function spawnDetachedSocketDaemon(
       rl = createInterface({ input: conn });
       rl.on("line", (line) => {
         if (detached || exited || peerPidMismatch) return;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          conn.destroy();
+          return;
+        }
         if (line.startsWith("{")) {
           const parsedStatus = parseStatusFrame(line);
           if (parsedStatus) {
-            if (
-              isSafeKillableChildPid(child.pid) &&
+            const expectedPid = isSafeKillableChildPid(child.pid)
+              ? child.pid
+              : undefined;
+            const wrongPid =
+              expectedPid !== undefined &&
               parsedStatus.pid !== undefined &&
-              parsedStatus.pid !== child.pid
-            ) {
+              parsedStatus.pid !== expectedPid;
+            const stalePreSpawnPeer =
+              requireFreshBridgePeer &&
+              preSpawnToken !== undefined &&
+              authToken === preSpawnToken &&
+              (expectedPid === undefined || parsedStatus.pid !== expectedPid);
+            if (wrongPid || stalePreSpawnPeer) {
               // Connected to a different (still-running previous) daemon on the
               // shared socket path; never treat its status frame as our child.
               peerPidMismatch = true;
@@ -6357,6 +6604,7 @@ export const spawnDaemon =
         launchOptions.desktopTokenPath,
         Boolean(launchOptions.gatewayOnly),
         Boolean(launchOptions.standaloneGateway),
+        Boolean(launchOptions.requireFreshBridgePeer),
       );
     }
     const spawnProcess = logOptions?.spawnProcess ?? spawn;

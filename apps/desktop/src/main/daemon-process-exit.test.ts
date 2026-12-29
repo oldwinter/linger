@@ -11,6 +11,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { isDaemonInstanceLeaseHeld } from "./daemon-lease-probe.js";
 import {
   canSafelySignalAttachedProcess,
   captureAttachedProcessIdentity,
@@ -113,6 +114,31 @@ describe("daemon-process-exit", () => {
         4242,
       ),
     ).toBeUndefined();
+    // Fractional/malformed PIDs and lossy numeric fileTime must be rejected (R2-P1-2).
+    expect(
+      parseWindowsProcessInspectOutput(
+        '{"pid":1234.5,"fileTime":"133800123456789012","exe":"C:\\\\Linger\\\\daemon.exe"}',
+        1234,
+      ),
+    ).toBeUndefined();
+    expect(
+      parseWindowsProcessInspectOutput(
+        '{"pid":"1234.5","fileTime":"133800123456789012","exe":"C:\\\\Linger\\\\daemon.exe"}',
+        1234,
+      ),
+    ).toBeUndefined();
+    expect(
+      parseWindowsProcessInspectOutput(
+        '{"pid":"1234abc","fileTime":"133800123456789012","exe":"C:\\\\Linger\\\\daemon.exe"}',
+        1234,
+      ),
+    ).toBeUndefined();
+    expect(
+      parseWindowsProcessInspectOutput(
+        '{"pid":1234,"fileTime":133800123456789012,"exe":"C:\\\\Linger\\\\daemon.exe"}',
+        1234,
+      ),
+    ).toBeUndefined();
   });
 
   it("reads valid daemon.lock/owner.json and rejects malformed or unsafe pids", () => {
@@ -137,7 +163,7 @@ describe("daemon-process-exit", () => {
       nonce: "nonce-abc",
     });
 
-    // PID 1 must be rejected as unsafe.
+    // PID 1 and fractional PIDs must be rejected as unsafe (R2-P1-2).
     writeFileSync(
       path.join(lockDir, "owner.json"),
       JSON.stringify({
@@ -145,6 +171,17 @@ describe("daemon-process-exit", () => {
         processGroupId: 1,
         startTime: "1234567",
         nonce: "nonce-root",
+      }),
+    );
+    expect(readDaemonOwnerFile(dir)).toBeUndefined();
+
+    writeFileSync(
+      path.join(lockDir, "owner.json"),
+      JSON.stringify({
+        pid: 1234.5,
+        processGroupId: 1234,
+        startTime: "1234567",
+        nonce: "nonce-frac",
       }),
     );
     expect(readDaemonOwnerFile(dir)).toBeUndefined();
@@ -201,8 +238,25 @@ describe("daemon-process-exit", () => {
       }),
     ).toBeUndefined();
 
+    // Case 2b (R2-P1-2): Reused PID + SAME executable with conflicting owner.json FILETIME
+    // MUST be rejected (no win32_process fallback!).
+    const reusedSameExeWinExec: ProcessInspectExecFileSync = () =>
+      JSON.stringify({
+        pid: unrelatedPid,
+        fileTime: "133800999999999999",
+        exe: "C:\\Linger\\linger-computer-daemon.exe",
+      });
+    expect(
+      captureAttachedProcessIdentity(unrelatedPid, {
+        platform: "win32",
+        stateDirectory: dir,
+        executablePath: "C:\\Linger\\linger-computer-daemon.exe",
+        execFile: reusedSameExeWinExec,
+      }),
+    ).toBeUndefined();
+
     // Case 3: Live Windows OS inspection positively matches creation time & executable -> authorizes signaling,
-    // detects PID reuse immediately, and fails closed if live inspection subsequently errors.
+    // enforces exact 0-tick BigInt FILETIME equality post-capture (R2-P1-2), and fails closed on errors.
     let liveFileTime = "133800100000000000";
     let liveExe = "C:\\Linger\\linger-computer-daemon.exe";
     let shouldFail = false;
@@ -231,6 +285,24 @@ describe("daemon-process-exit", () => {
       canSafelySignalAttachedProcess(verified!, { execFile: liveWinExec }),
     ).toBe("signal");
 
+    // Post-capture FILETIME delta of 1 tick or 9999 ticks MUST be rejected (0-tick tolerance, R2-P1-2).
+    for (const driftedFileTime of [
+      "133800100000000001",
+      "133800100000009999",
+    ]) {
+      liveFileTime = driftedFileTime;
+      expect(
+        probeAttachedProcessExit(verified!, {
+          deepCheck: true,
+          execFile: liveWinExec,
+        }),
+      ).toBe(true);
+      expect(
+        canSafelySignalAttachedProcess(verified!, { execFile: liveWinExec }),
+      ).toBe("exited");
+    }
+    liveFileTime = "133800100000000000";
+
     // If live inspection fails with access denied -> fail closed ("skip").
     shouldFail = true;
     expect(
@@ -251,6 +323,56 @@ describe("daemon-process-exit", () => {
       canSafelySignalAttachedProcess(verified!, { execFile: liveWinExec }),
     ).toBe("exited");
   });
+
+  it.skipIf(process.platform !== "linux")(
+    "detects live OS flock on daemon-instance.lock via /proc/locks even without owner.json (R2-P2-1)",
+    async () => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "lx-flock-probe-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      const lockPath = path.join(dir, "daemon-instance.lock");
+      const readyPath = path.join(dir, "locked.ready");
+      const holder = spawn(
+        "python3",
+        [
+          "-c",
+          `import fcntl, os, time, sys
+f = open(sys.argv[1], "wb")
+fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+open(sys.argv[2], "w").write("1")
+time.sleep(30)
+`,
+          lockPath,
+          readyPath,
+        ],
+        { stdio: "ignore" },
+      );
+      cleanups.push(() => {
+        try {
+          holder.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      });
+
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          readFileSync(readyPath);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      }
+      expect(isDaemonInstanceLeaseHeld(dir)).toBe(true);
+
+      const exitDone = new Promise<void>((resolve) =>
+        holder.once("exit", () => resolve()),
+      );
+      holder.kill("SIGKILL");
+      await exitDone;
+      expect(isDaemonInstanceLeaseHeld(dir)).toBe(false);
+    },
+  );
 
   it("never authorizes signaling an unrelated live process on macOS when /bin/ps fails with EPERM (R1-P1-2)", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-eperm-"));

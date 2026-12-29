@@ -596,7 +596,7 @@ describe.skipIf(process.platform === "win32")(
       await f.daemon.stop("quit");
     }, 20_000);
 
-    it("fails closed without logging deferred_upgrade.completed when old daemon ignores shutdown under signal EPERM (R1-P1-1)", async () => {
+    it("fails closed across 3 consecutive retries without logging deferred_upgrade.completed when old daemon ignores shutdown under signal EPERM (R1-P1-1, R2-P1-1)", async () => {
       const f = createFixture({
         oldDaemon: {
           appVersion: "0.16.1",
@@ -650,31 +650,34 @@ describe.skipIf(process.platform === "win32")(
         });
       cleanups.push(() => killSpy.mockRestore());
 
-      const switchOk = await f.coordinator.forceSwitchNow();
-      expect(switchOk).toBe(false);
-      expect(f.coordinator.state().phase).toBe("failed");
-      expect(f.commitSeed).not.toHaveBeenCalled();
-      expect(f.daemon.state()).not.toBe("ready");
-      expect(
-        f.logEvents.some(
-          (entry) => entry.event === "deferred_upgrade.completed",
-        ),
-      ).toBe(false);
+      // All 3 consecutive forceSwitchNow() retries MUST fail closed with 0 lease collisions.
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const switchOk = await f.coordinator.forceSwitchNow();
+        expect(switchOk).toBe(false);
+        expect(f.coordinator.state().phase).toBe("failed");
+        expect(f.commitSeed).not.toHaveBeenCalled();
+        expect(f.daemon.state()).not.toBe("ready");
+        expect(
+          f.logEvents.some(
+            (entry) => entry.event === "deferred_upgrade.completed",
+          ),
+        ).toBe(false);
+        expect(
+          readEvents(f.eventsFile).filter(
+            (entry) => entry.event === "lease_collision",
+          ),
+        ).toEqual([]);
+      }
       expect(
         f.logEvents.some((entry) => entry.event === "deferred_upgrade.failed"),
       ).toBe(true);
-      expect(
-        readEvents(f.eventsFile).filter(
-          (entry) => entry.event === "lease_collision",
-        ),
-      ).toEqual([]);
 
       killSpy.mockRestore();
       await f.coordinator.stop();
       await f.daemon.stop("quit");
     }, 20_000);
 
-    it("fails closed without logging deferred_upgrade.completed when a pidless old daemon ignores shutdown (R1-P1-1)", async () => {
+    it("fails closed across 3 consecutive retries without logging deferred_upgrade.completed when a pidless old daemon ignores shutdown (R1-P1-1, R2-P1-1)", async () => {
       const f = createFixture({
         oldDaemon: {
           appVersion: "0.16.1",
@@ -712,67 +715,77 @@ describe.skipIf(process.platform === "win32")(
         targetVersion: "0.16.3",
       });
 
-      const switchOk = await f.coordinator.forceSwitchNow();
-      expect(switchOk).toBe(false);
-      expect(f.coordinator.state().phase).toBe("failed");
-      expect(f.commitSeed).not.toHaveBeenCalled();
-      expect(f.daemon.state()).not.toBe("ready");
-      expect(
-        f.logEvents.some(
-          (entry) => entry.event === "deferred_upgrade.completed",
-        ),
-      ).toBe(false);
-      expect(
-        readEvents(f.eventsFile).filter(
-          (entry) => entry.event === "lease_collision",
-        ),
-      ).toEqual([]);
+      // All 3 consecutive forceSwitchNow() retries MUST fail closed with 0 lease collisions.
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const switchOk = await f.coordinator.forceSwitchNow();
+        expect(switchOk).toBe(false);
+        expect(f.coordinator.state().phase).toBe("failed");
+        expect(f.commitSeed).not.toHaveBeenCalled();
+        expect(f.daemon.state()).not.toBe("ready");
+        expect(
+          f.logEvents.some(
+            (entry) => entry.event === "deferred_upgrade.completed",
+          ),
+        ).toBe(false);
+        expect(
+          readEvents(f.eventsFile).filter(
+            (entry) => entry.event === "lease_collision",
+          ),
+        ).toEqual([]);
+      }
 
       await f.coordinator.stop();
       await f.daemon.stop("quit");
     }, 20_000);
 
-    it("rejects mismatched-PID status frames from a still-running old daemon when spawning a replacement (R1-P1-1 defense-in-depth)", async () => {
-      const f = createFixture({
-        oldDaemon: {
-          appVersion: "0.16.1",
-          shutdownHoldMs: 0,
-          ignoreShutdown: true,
-        },
-        newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
-      });
+    it("rejects mismatched-PID and stale-token pidless status frames from a still-running old daemon when spawning a replacement (R1-P1-1, R2-P1-1)", async () => {
+      for (const omitStatusPid of [false, true]) {
+        const f = createFixture({
+          oldDaemon: {
+            appVersion: "0.16.1",
+            shutdownHoldMs: 0,
+            ignoreShutdown: true,
+            omitStatusPid,
+          },
+          newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
+        });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
-        cwd: f.root,
-        stdio: "ignore",
-        detached: true,
-      });
-      cleanups.push(() => killQuietly(oldProc.pid));
-      await until(
-        () => existsSync(f.sockPath) && existsSync(f.tokenPath),
-        5_000,
-        "old daemon listening on shared socket",
-      );
+        const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+          cwd: f.root,
+          stdio: "ignore",
+          detached: true,
+        });
+        cleanups.push(() => killQuietly(oldProc.pid));
+        await until(
+          () => existsSync(f.sockPath) && existsSync(f.tokenPath),
+          5_000,
+          "old daemon listening on shared socket",
+        );
 
-      const child = spawnDaemon(f.newBin, path.join(f.root, "collision.log"))(
-        path.join(f.root, "config.json"),
-        { HOME: f.root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
-        { desktopSocket: f.sockPath, desktopTokenPath: f.tokenPath },
-      );
-      const receivedLines: string[] = [];
-      child.onLine((line) => receivedLines.push(line));
-      const exitResult = await new Promise<{
-        code: number | null;
-        reason?: string;
-      }>((resolve) => {
-        child.onExit((code, reason) => resolve({ code, reason }));
-      });
-      expect(exitResult.code).toBe(1);
-      expect(exitResult.reason).toContain(
-        "Local Computer Daemon is already running",
-      );
-      expect(receivedLines).toEqual([]);
-    }, 15_000);
+        const child = spawnDaemon(f.newBin, path.join(f.root, "collision.log"))(
+          path.join(f.root, "config.json"),
+          { HOME: f.root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          {
+            desktopSocket: f.sockPath,
+            desktopTokenPath: f.tokenPath,
+            ...(omitStatusPid ? { requireFreshBridgePeer: true } : {}),
+          },
+        );
+        const receivedLines: string[] = [];
+        child.onLine((line) => receivedLines.push(line));
+        const exitResult = await new Promise<{
+          code: number | null;
+          reason?: string;
+        }>((resolve) => {
+          child.onExit((code, reason) => resolve({ code, reason }));
+        });
+        expect(exitResult.code).toBe(1);
+        expect(exitResult.reason).toContain(
+          "Local Computer Daemon is already running",
+        );
+        expect(receivedLines).toEqual([]);
+      }
+    }, 20_000);
 
     it("honors the full stopGraceMs window without premature SIGTERM for a 1300ms graceful exit inside a 2000ms grace window (R1-P2-5)", async () => {
       const f = createFixture({
