@@ -129,6 +129,9 @@ func (r *Runtime) dispatchChatAction(ctx context.Context, actionType string, pay
 	case "computers.list":
 		data, code, err := r.handleListTargetComputers(ctx, payload)
 		return data, code, true, err
+	case "computers.revalidateOutbox":
+		data, code, err := r.handleRevalidateTargetComputerOutbox(ctx, payload)
+		return data, code, true, err
 	case "rooms.setDraftMeta":
 		data, code, err := r.handleSetRoomDraftMeta(ctx, payload)
 		return data, code, true, err

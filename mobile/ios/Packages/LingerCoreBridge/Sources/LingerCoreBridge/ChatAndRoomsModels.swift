@@ -784,6 +784,53 @@ public struct TargetComputerListDTO: Codable, Sendable, Equatable {
     }
 }
 
+public struct TargetComputerRevalidateOutboxDTO: Codable, Sendable, Equatable {
+    public let roomId: String
+    public let targetComputerId: String
+    public let revalidatedCount: Int
+    public let drainedCount: Int
+    public let computers: [TargetComputerOptionDTO]
+    public let loaded: Bool
+    public let demo: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case roomId = "room_id"
+        case targetComputerId = "target_computer_id"
+        case revalidatedCount = "revalidated_count"
+        case drainedCount = "drained_count"
+        case computers, loaded, demo
+    }
+
+    public init(
+        roomId: String = "",
+        targetComputerId: String = "",
+        revalidatedCount: Int = 0,
+        drainedCount: Int = 0,
+        computers: [TargetComputerOptionDTO] = [],
+        loaded: Bool = false,
+        demo: Bool = false
+    ) {
+        self.roomId = roomId
+        self.targetComputerId = targetComputerId
+        self.revalidatedCount = revalidatedCount
+        self.drainedCount = drainedCount
+        self.computers = computers
+        self.loaded = loaded
+        self.demo = demo
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.roomId = (try? c.decode(String.self, forKey: .roomId)) ?? ""
+        self.targetComputerId = (try? c.decode(String.self, forKey: .targetComputerId)) ?? ""
+        self.revalidatedCount = (try? c.decode(Int.self, forKey: .revalidatedCount)) ?? 0
+        self.drainedCount = (try? c.decode(Int.self, forKey: .drainedCount)) ?? 0
+        self.computers = (try? c.decode([TargetComputerOptionDTO].self, forKey: .computers)) ?? []
+        self.loaded = (try? c.decode(Bool.self, forKey: .loaded)) ?? false
+        self.demo = (try? c.decode(Bool.self, forKey: .demo)) ?? false
+    }
+}
+
 public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
     public let workspaceScope: String
     public let workspaceGeneration: UInt64

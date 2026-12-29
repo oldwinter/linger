@@ -150,4 +150,59 @@ class TargetComputerGuardTest {
         assertEquals("comp_macbook_e5f60718", decoded?.targetComputerId)
         assertTrue(CoreBridgeJson.encodeToString(metaWithTarget).contains("target_computer_id"))
     }
+
+    @Test
+    fun inlineQuotesWithoutReplyTargetStillRequireBindingConfirmation() {
+        val replyTarget: ComposerReplyQuoteTarget? = null
+        val hasActiveInlineQuotes = true
+        val decision = TargetComputerGuard.decideTargetSwitch(
+            currentTargetId = "comp_macbook_a1b2c3d4",
+            nextTargetId = "comp_macbook_e5f60718",
+            draftBody = "Follow up on the quoted snippet",
+            hasFiles = false,
+            hasReplyOrQuotes = (replyTarget != null) || hasActiveInlineQuotes,
+        )
+        assertEquals(TargetComputerSwitchDecision.CONFIRM_BINDINGS, decision)
+    }
+
+    @Test
+    fun pendingSwitchConfirmationRejectsStaleWorkspaceOrRoomChanges() {
+        val pending = PendingTargetComputerSwitch(
+            roomId = "room_a",
+            nextComputerId = "comp_macbook_e5f60718",
+            workspaceScopeKey = "ws_host_a:gen_1",
+        )
+        assertTrue(pending.matches(currentRoomId = "room_a", currentWorkspaceScopeKey = "ws_host_a:gen_1"))
+        assertFalse(pending.matches(currentRoomId = "room_a", currentWorkspaceScopeKey = "ws_host_b:gen_2"))
+        assertFalse(pending.matches(currentRoomId = "room_b", currentWorkspaceScopeKey = "ws_host_a:gen_1"))
+        assertFalse(pending.matches(currentRoomId = "room_a", currentWorkspaceScopeKey = ""))
+    }
+
+    @Test
+    fun revalidateOutboxPayloadDistinguishesRetryFromExplicitReplacement() {
+        val retryPayload = TargetComputerGuard.buildRevalidateOutboxPayload(
+            roomId = "room_general",
+            targetComputerId = "comp_macbook_a1b2c3d4",
+            replacementComputerId = null,
+        )
+        assertEquals("room_general", retryPayload["room_id"]?.toString()?.trim('"'))
+        assertEquals("comp_macbook_a1b2c3d4", retryPayload["target_computer_id"]?.toString()?.trim('"'))
+        assertFalse("replacement_computer_id" in retryPayload)
+
+        val switchPayload = TargetComputerGuard.buildRevalidateOutboxPayload(
+            roomId = "room_general",
+            targetComputerId = "comp_macbook_e5f60718",
+            replacementComputerId = "comp_macbook_a1b2c3d4",
+        )
+        assertEquals("comp_macbook_e5f60718", switchPayload["target_computer_id"]?.toString()?.trim('"'))
+        assertEquals("comp_macbook_a1b2c3d4", switchPayload["replacement_computer_id"]?.toString()?.trim('"'))
+
+        val autoSwitchPayload = TargetComputerGuard.buildRevalidateOutboxPayload(
+            roomId = "room_general",
+            targetComputerId = "comp_macbook_e5f60718",
+            replacementComputerId = "",
+        )
+        assertTrue("replacement_computer_id" in autoSwitchPayload)
+        assertEquals("", autoSwitchPayload["replacement_computer_id"]?.toString()?.trim('"'))
+    }
 }

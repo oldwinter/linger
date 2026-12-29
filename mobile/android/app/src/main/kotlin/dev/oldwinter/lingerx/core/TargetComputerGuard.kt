@@ -24,6 +24,33 @@ data class TargetComputerListDto(
 )
 
 @Serializable
+data class TargetComputerRevalidateOutboxDto(
+    @SerialName("room_id") val roomId: String = "",
+    @SerialName("target_computer_id") val targetComputerId: String = "",
+    @SerialName("revalidated_count") val revalidatedCount: Int = 0,
+    @SerialName("drained_count") val drainedCount: Int = 0,
+    val computers: List<TargetComputerOptionDto> = emptyList(),
+    val loaded: Boolean = false,
+    val demo: Boolean = false,
+)
+
+/**
+ * Captures the initiating room and workspace scope for a pending
+ * binding-review target-computer switch dialog so a stale dialog can never
+ * mutate a newly selected room or workspace.
+ */
+data class PendingTargetComputerSwitch(
+    val roomId: String,
+    val nextComputerId: String?,
+    val workspaceScopeKey: String,
+) {
+    fun matches(currentRoomId: String, currentWorkspaceScopeKey: String): Boolean =
+        roomId == currentRoomId &&
+            workspaceScopeKey.isNotBlank() &&
+            workspaceScopeKey == currentWorkspaceScopeKey
+}
+
+@Serializable
 data class RoomDraftMetaDto(
     @SerialName("room_id") val roomId: String = "",
     val text: String = "",
@@ -208,6 +235,28 @@ object TargetComputerGuard {
         TargetComputerProblem.OFFLINE -> CODE_OFFLINE
         TargetComputerProblem.UNAVAILABLE, TargetComputerProblem.CHECKING -> CODE_UNAVAILABLE
         TargetComputerProblem.MISMATCH -> CODE_MISMATCH
+    }
+
+    /**
+     * Builds the canonical payload for `computers.revalidateOutbox`.
+     * When [replacementComputerId] is null, the key is omitted so Go only
+     * re-arms paused outbox rows for [targetComputerId] (zero silent
+     * substitution). When non-null (including `""` for automatic routing), the
+     * user-confirmed replacement is sent explicitly.
+     */
+    fun buildRevalidateOutboxPayload(
+        roomId: String,
+        targetComputerId: String? = null,
+        replacementComputerId: String? = null,
+    ): kotlinx.serialization.json.JsonObject = kotlinx.serialization.json.buildJsonObject {
+        put("room_id", kotlinx.serialization.json.JsonPrimitive(roomId.trim()))
+        val cleanTarget = targetComputerId?.trim().orEmpty()
+        if (cleanTarget.isNotEmpty()) {
+            put("target_computer_id", kotlinx.serialization.json.JsonPrimitive(cleanTarget))
+        }
+        if (replacementComputerId != null) {
+            put("replacement_computer_id", kotlinx.serialization.json.JsonPrimitive(replacementComputerId.trim()))
+        }
     }
 
     fun demoDefaultComputers(): List<TargetComputerOptionDto> {

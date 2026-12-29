@@ -8,7 +8,9 @@ private actor TargetComputerStubBridge: CoreBridgeClient {
     private let base = MockCoreBridge()
     private var computersPayload: TargetComputerListDTO
     private var sendErrorCode: String?
+    private var revalidateErrorCode: String?
     private var sendCalls: [[String: JSONValue]] = []
+    private var revalidateCalls: [[String: JSONValue]] = []
 
     init(computers: [TargetComputerOptionDTO], sendErrorCode: String? = nil) {
         self.computersPayload = TargetComputerListDTO(computers: computers, loaded: true, demo: false)
@@ -19,12 +21,20 @@ private actor TargetComputerStubBridge: CoreBridgeClient {
         sendErrorCode = code
     }
 
+    func setRevalidateErrorCode(_ code: String?) {
+        revalidateErrorCode = code
+    }
+
     func setComputers(_ computers: [TargetComputerOptionDTO]) {
         computersPayload = TargetComputerListDTO(computers: computers, loaded: true, demo: false)
     }
 
     func recordedSendCalls() -> [[String: JSONValue]] {
         sendCalls
+    }
+
+    func recordedRevalidateCalls() -> [[String: JSONValue]] {
+        revalidateCalls
     }
 
     func start(config: StartConfigDTO) async throws {
@@ -44,6 +54,28 @@ private actor TargetComputerStubBridge: CoreBridgeClient {
             let encoded = try? CoreBridgeCodec.encoder.encode(computersPayload)
             let data = encoded.flatMap { try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: $0) }
             return ActionResponseDTO(ok: true, rev: 1, data: data)
+        }
+        if type == "computers.revalidateOutbox" {
+            if let obj = payload?.objectValue {
+                revalidateCalls.append(obj)
+            }
+            if let revalidateErrorCode {
+                return ActionResponseDTO(ok: false, rev: 1, code: revalidateErrorCode, message: "still offline")
+            }
+            let dto = TargetComputerRevalidateOutboxDTO(
+                roomId: payload?.objectValue?["room_id"]?.stringValue ?? "",
+                targetComputerId: payload?.objectValue?["replacement_computer_id"]?.stringValue
+                    ?? payload?.objectValue?["target_computer_id"]?.stringValue
+                    ?? "",
+                revalidatedCount: 1,
+                drainedCount: 1,
+                computers: computersPayload.computers,
+                loaded: true,
+                demo: false
+            )
+            let encoded = try? CoreBridgeCodec.encoder.encode(dto)
+            let data = encoded.flatMap { try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: $0) }
+            return ActionResponseDTO(ok: true, rev: 2, data: data)
         }
         if type == "rooms.setDraftMeta" || type == "rooms.setDraft" {
             return ActionResponseDTO(ok: true, rev: 1)
@@ -310,5 +342,131 @@ final class TargetComputerGuardTests: XCTestCase {
         store.hydratePersistedRoomQuoteMetaIfNeeded(roomId: "room_1")
         XCTAssertEqual(store.targetComputerByRoom["room_1"], onlineId)
         XCTAssertEqual(store.selectedTargetComputerId(for: "room_1"), onlineId)
+    }
+
+    @MainActor
+    func testWorkspaceChangeInvalidatesPendingTargetSwitchWithZeroCrossWorkspaceMutation() {
+        let computers = TargetComputerGuard.demoDefaultComputers()
+        let onlineId = computers[0].computerId
+        let offlineId = computers[1].computerId
+        let stubBridge = TargetComputerStubBridge(computers: computers)
+        let store = LingerAppStore(
+            bridge: stubBridge,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockAuthenticator: MockBiometricAuthenticator(),
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore()
+        )
+
+        store.core.workspaceScope = "ws_a"
+        store.core.workspaceGeneration = 1
+        store.core.workspaceVerified = true
+        store.core.demoMode = false
+        store.core.activeHost = HostProfileDTO(
+            id: "host_a",
+            name: "Host A",
+            primaryUrl: "https://a.example.invalid",
+            accountId: "acc_a",
+            tenantId: "ten_a"
+        )
+        store.core.phase = "connected"
+        store.core.online = true
+        store.core.tenantId = "ten_a"
+        store.core.identity = CurrentIdentityDTO(account: AccountRefDTO(id: "acc_a", email: "a@example.com"))
+        let leaseA = store.core.makeWorkspace()
+        store.workspaceLease = leaseA
+        store.targetComputerByRoom["room_shared"] = onlineId
+
+        let pendingFromA = PendingTargetComputerSwitch(
+            roomId: "room_shared",
+            nextComputerId: offlineId,
+            workspaceId: leaseA?.id,
+            workspaceEpoch: store.workspaceEpoch
+        )
+
+        // Switching rooms within the same workspace must fail closed.
+        let appliedWrongRoom = store.confirmPendingTargetComputerSwitch(pendingFromA, forRoomId: "room_other")
+        XCTAssertFalse(appliedWrongRoom)
+        XCTAssertNil(store.targetComputerByRoom["room_other"])
+        XCTAssertEqual(store.targetComputerByRoom["room_shared"], onlineId)
+
+        // Switching workspace invalidates the lease and increments workspaceEpoch.
+        store.invalidateWorkspace()
+        store.core.workspaceScope = "ws_b"
+        store.core.workspaceGeneration = 2
+        store.core.tenantId = "ten_b"
+        store.core.identity = CurrentIdentityDTO(account: AccountRefDTO(id: "acc_b", email: "b@example.com"))
+        store.workspaceLease = store.core.makeWorkspace()
+
+        let appliedAfterWorkspaceSwitch = store.confirmPendingTargetComputerSwitch(
+            pendingFromA,
+            forRoomId: "room_shared"
+        )
+        XCTAssertFalse(appliedAfterWorkspaceSwitch)
+        XCTAssertNil(store.targetComputerByRoom["room_shared"])
+    }
+
+    @MainActor
+    func testRetryAndExplicitSwitchInvokeComputersRevalidateOutbox() async throws {
+        let computers = TargetComputerGuard.demoDefaultComputers()
+        let onlineId = computers[0].computerId
+        let offlineId = computers[1].computerId
+        let stubBridge = TargetComputerStubBridge(computers: computers)
+        let store = LingerAppStore(
+            bridge: stubBridge,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockAuthenticator: MockBiometricAuthenticator(),
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore()
+        )
+
+        store.core.workspaceScope = "ws_reval"
+        store.core.workspaceGeneration = 1
+        store.core.workspaceVerified = true
+        store.core.demoMode = false
+        store.core.activeHost = HostProfileDTO(
+            id: "host_r",
+            name: "Host R",
+            primaryUrl: "https://r.example.invalid",
+            accountId: "acc_r",
+            tenantId: "ten_r"
+        )
+        store.core.phase = "connected"
+        store.core.online = true
+        store.core.tenantId = "ten_r"
+        store.core.identity = CurrentIdentityDTO(account: AccountRefDTO(id: "acc_r", email: "r@example.com"))
+        store.workspaceLease = store.core.makeWorkspace()
+        await store.refreshTargetComputers()
+
+        // 1. Retry / Revalidate for an offline computer preserves target_computer_id and omits replacement_computer_id.
+        store.selectTargetComputer(roomId: "room_1", computerId: offlineId)
+        store.targetComputerErrorByRoom["room_1"] = TargetComputerGuard.codeOffline
+        await store.revalidateTargetComputerOutbox(roomId: "room_1")
+
+        let callsAfterRetry = await stubBridge.recordedRevalidateCalls()
+        XCTAssertEqual(callsAfterRetry.count, 1)
+        XCTAssertEqual(callsAfterRetry[0]["room_id"]?.stringValue, "room_1")
+        XCTAssertEqual(callsAfterRetry[0]["target_computer_id"]?.stringValue, offlineId)
+        XCTAssertNil(callsAfterRetry[0]["replacement_computer_id"])
+        XCTAssertNil(store.targetComputerErrorByRoom["room_1"])
+
+        // 2. Explicit user switch away from an offline target dispatches computers.revalidateOutbox with replacement_computer_id.
+        store.selectTargetComputer(roomId: "room_1", computerId: onlineId)
+        for _ in 0 ..< 100 {
+            let calls = await stubBridge.recordedRevalidateCalls()
+            if calls.count >= 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let callsAfterSwitch = await stubBridge.recordedRevalidateCalls()
+        XCTAssertEqual(callsAfterSwitch.count, 2)
+        XCTAssertEqual(callsAfterSwitch[1]["room_id"]?.stringValue, "room_1")
+        XCTAssertEqual(callsAfterSwitch[1]["target_computer_id"]?.stringValue, offlineId)
+        XCTAssertEqual(callsAfterSwitch[1]["replacement_computer_id"]?.stringValue, onlineId)
     }
 }

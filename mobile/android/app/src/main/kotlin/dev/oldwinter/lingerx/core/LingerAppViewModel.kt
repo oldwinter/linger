@@ -1533,6 +1533,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 pendingSystemShare = null,
                 pendingShareOverflow = null,
                 replyTargetsByRoom = emptyMap(),
+                roomsWithInlineQuotes = emptySet(),
                 retractedNoticesByRoom = emptyMap(),
                 retractedMessageIdsByRoom = emptyMap(),
                 targetComputers = emptyList(),
@@ -3158,6 +3159,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         drafts.editQuoteMeta(key, meta.takeUnless { it.isEmpty() })
     }
 
+    private fun setInlineQuotesForRoom(
+        roomId: String,
+        quotes: List<InlineQuoteProvenance>,
+        expectedIdentity: WorkIdentityScopeKey? = null,
+    ) {
+        if (quotes.isEmpty()) {
+            inlineQuotesByRoom.remove(roomId)
+        } else {
+            inlineQuotesByRoom[roomId] = quotes
+        }
+        _uiState.update { st ->
+            if (expectedIdentity != null && st.identityKey() != expectedIdentity) return@update st
+            val next = if (quotes.isEmpty()) st.roomsWithInlineQuotes - roomId else st.roomsWithInlineQuotes + roomId
+            if (next == st.roomsWithInlineQuotes) st else st.copy(roomsWithInlineQuotes = next)
+        }
+    }
+
     private fun hydratePersistedRoomQuoteMeta(roomId: String, state: LingerUiState) {
         val key = draftId(roomId, state) ?: return
         val persisted = drafts.readQuoteMeta(key) ?: return
@@ -3180,7 +3198,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             fallbackReplyToId = persisted.effectiveReplyToId(),
         )
         if (reconciled.nextInlineQuotes.isNotEmpty()) {
-            inlineQuotesByRoom[roomId] = reconciled.nextInlineQuotes
+            setInlineQuotesForRoom(roomId, reconciled.nextInlineQuotes, state.identityKey())
         }
         val effectiveReply = reconciled.nextReplyTarget
         if (effectiveReply != null) {
@@ -3230,6 +3248,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val origin = _uiState.value
         if (!origin.canWriteRoom(roomId)) return
         val cleanTarget = computerId?.trim().orEmpty()
+        val previousTarget = (origin.targetComputerByRoom[roomId]
+            ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draftTargetComputerId
+            ?: "").trim()
+        val hadProblem = previousTarget.isNotEmpty() && TargetComputerGuard.evaluateTargetProblem(
+            targetComputerId = previousTarget,
+            computers = origin.targetComputers,
+            computersLoaded = origin.targetComputersLoaded,
+            serverErrorCode = origin.targetComputerErrorByRoom[roomId],
+        ) != null
         val key = draftId(roomId, origin)
         if (key != null) {
             val curReply = origin.replyTargetsByRoom[roomId] ?: drafts.readQuoteMeta(key)?.replyTarget?.toComposerTarget()
@@ -3261,6 +3288,67 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             put("room_id", roomId)
             put("target_computer_id", cleanTarget)
         }, allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) })
+        if (previousTarget.isNotEmpty() && previousTarget != cleanTarget && hadProblem) {
+            revalidateTargetComputerOutbox(
+                roomId = roomId,
+                targetComputerId = previousTarget,
+                replacementComputerId = cleanTarget,
+            )
+        }
+    }
+
+    fun revalidateTargetComputerOutbox(
+        roomId: String,
+        targetComputerId: String? = null,
+        replacementComputerId: String? = null,
+    ) {
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(roomId)) return
+        val effectiveTarget = targetComputerId?.trim()?.takeIf(String::isNotEmpty)
+            ?: origin.targetComputerByRoom[roomId]?.trim()?.takeIf(String::isNotEmpty)
+            ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draftTargetComputerId?.trim()?.takeIf(String::isNotEmpty)
+        if (!origin.nativeCoreActive || isLocalDemoRoom(roomId)) {
+            refreshTargetComputers(forceNetwork = true)
+            return
+        }
+        if (!origin.canAccessContent("computers.revalidateOutbox")) return
+        val payload = TargetComputerGuard.buildRevalidateOutboxPayload(
+            roomId = roomId,
+            targetComputerId = effectiveTarget,
+            replacementComputerId = replacementComputerId,
+        )
+        dispatchAsync(
+            "computers.revalidateOutbox",
+            payload,
+            scopes = listOf("core", "rooms", "live", "room:$roomId"),
+            allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) },
+            observe = { resp ->
+                if (resp.ok && resp.data != null) {
+                    val decoded = runCatching {
+                        CoreBridgeJson.decodeFromJsonElement<TargetComputerRevalidateOutboxDto>(resp.data)
+                    }.getOrNull()
+                    _uiState.update { st ->
+                        if (st.identityKey() != origin.identityKey()) return@update st
+                        st.copy(
+                            targetComputers = decoded?.computers ?: st.targetComputers,
+                            targetComputersLoaded = decoded?.loaded ?: st.targetComputersLoaded,
+                            targetComputerErrorByRoom = st.targetComputerErrorByRoom - roomId,
+                            targetComputerNoticeDismissedByRoom = st.targetComputerNoticeDismissedByRoom - roomId,
+                        )
+                    }
+                } else if (!resp.ok && TargetComputerGuard.isTargetComputerErrorCode(resp.code)) {
+                    val errCode = resp.code.orEmpty()
+                    _uiState.update { st ->
+                        if (st.identityKey() != origin.identityKey()) return@update st
+                        st.copy(
+                            targetComputerErrorByRoom = st.targetComputerErrorByRoom + (roomId to errCode),
+                            targetComputerNoticeDismissedByRoom = st.targetComputerNoticeDismissedByRoom - roomId,
+                        )
+                    }
+                    refreshTargetComputers(forceNetwork = true)
+                }
+            },
+        )
     }
 
     fun dismissTargetComputerNotice(roomId: String) {
@@ -3283,11 +3371,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
         val effectiveText = reconciled.nextDraft
         val activeQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(effectiveText, reconciled.nextInlineQuotes)
-        if (activeQuotes.isEmpty()) {
-            inlineQuotesByRoom.remove(roomId)
-        } else {
-            inlineQuotesByRoom[roomId] = activeQuotes
-        }
+        setInlineQuotesForRoom(roomId, activeQuotes, origin.identityKey())
         if (reconciled.replyCleared) {
             _uiState.update { st ->
                 st.copy(replyTargetsByRoom = st.replyTargetsByRoom - roomId)
@@ -3343,7 +3427,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 sourceText = target.quoteText,
             ),
         ) + inlineQuotesByRoom[roomId].orEmpty()
-        inlineQuotesByRoom[roomId] = RetractedQuoteGuard.filterActiveInlineQuotes(nextDraft, nextQuotes)
+        setInlineQuotesForRoom(
+            roomId,
+            RetractedQuoteGuard.filterActiveInlineQuotes(nextDraft, nextQuotes),
+            origin.identityKey(),
+        )
         _uiState.update { st ->
             st.copy(
                 replyTargetsByRoom = st.replyTargetsByRoom + (roomId to target),
@@ -3364,11 +3452,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             quotes = inlineQuotesByRoom[roomId].orEmpty(),
             withdrawnIds = setOf(curReply.messageId),
         )
-        if (cleaned.keptQuotes.isEmpty()) {
-            inlineQuotesByRoom.remove(roomId)
-        } else {
-            inlineQuotesByRoom[roomId] = cleaned.keptQuotes
-        }
+        setInlineQuotesForRoom(roomId, cleaned.keptQuotes, origin.identityKey())
         _uiState.update { st ->
             st.copy(replyTargetsByRoom = st.replyTargetsByRoom - roomId)
         }
@@ -3464,11 +3548,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val draftWasCleaned = reconciled.draftChanged || (event != null && event.draftCleared && nextDraft != currentDraft)
         val replyWasCleared = reconciled.replyCleared || (event != null && event.draftReplyCleared)
-        if (reconciled.nextInlineQuotes.isEmpty()) {
-            inlineQuotesByRoom.remove(cleanRoom)
-        } else {
-            inlineQuotesByRoom[cleanRoom] = reconciled.nextInlineQuotes
-        }
+        setInlineQuotesForRoom(cleanRoom, reconciled.nextInlineQuotes, st.identityKey())
         if (key != null && (draftWasCleaned || replyWasCleared || persistedMeta != null)) {
             persistRoomQuoteMeta(
                 key = key,
@@ -3607,7 +3687,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val effectiveQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(trimmed, reconciled.nextInlineQuotes)
         if ((reconciled.draftChanged || reconciled.replyCleared) && trimmed.isEmpty() && cleanUploads.isEmpty()) {
             if (clearComposerDraft) {
-                inlineQuotesByRoom.remove(roomId)
+                setInlineQuotesForRoom(roomId, emptyList(), origin.identityKey())
                 keyForSend?.let {
                     drafts.edit(it, "")
                     drafts.editQuoteMeta(it, null)
@@ -3665,7 +3745,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         if (clearComposerDraft) {
-            inlineQuotesByRoom.remove(roomId)
+            setInlineQuotesForRoom(roomId, emptyList(), origin.identityKey())
             keyForSend?.let { drafts.editQuoteMeta(it, null) }
             _uiState.update { st ->
                 st.copy(
@@ -3832,7 +3912,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             } else if (!result.ok && TargetComputerGuard.isTargetComputerErrorCode(result.code) && selectedTargetComputerId != null) {
                 val errCode = result.code.orEmpty()
                 if (clearComposerDraft) {
-                    if (stagedQuotes.isNotEmpty()) inlineQuotesByRoom[roomId] = stagedQuotes
+                    if (stagedQuotes.isNotEmpty()) setInlineQuotesForRoom(roomId, stagedQuotes, origin.identityKey())
                     keyForSend?.let { persistRoomQuoteMeta(it, stagedReply, stagedQuotes, selectedTargetComputerId) }
                 }
                 _uiState.update { st ->
@@ -4569,6 +4649,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         terminalsReturnTab = RootTab.LIVE
         draftTouchRegistry.clear()
         inlineQuotesByRoom.clear()
+        _uiState.update { st ->
+            if (st.roomsWithInlineQuotes.isEmpty()) st else st.copy(roomsWithInlineQuotes = emptySet())
+        }
         _briefingForcePrivate.value = false
         briefingTrackSyncCoordinator.reset()
         workspaceControllerKey = null
@@ -4615,6 +4698,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 pendingSystemShare = null,
                 pendingShareOverflow = null,
                 replyTargetsByRoom = emptyMap(),
+                roomsWithInlineQuotes = emptySet(),
                 retractedNoticesByRoom = emptyMap(),
                 retractedMessageIdsByRoom = emptyMap(),
                 targetComputers = emptyList(),

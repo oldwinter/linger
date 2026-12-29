@@ -35,6 +35,19 @@ type TargetComputerListDTO struct {
 	Demo      bool                      `json:"demo,omitempty"`
 }
 
+// TargetComputerRevalidateOutboxDTO is returned by computers.revalidateOutbox
+// after refreshing computer availability, re-arming paused outbox rows for an
+// explicit user retry or replacement choice, and draining the message outbox.
+type TargetComputerRevalidateOutboxDTO struct {
+	RoomID           string                    `json:"room_id"`
+	TargetComputerID string                    `json:"target_computer_id,omitempty"`
+	RevalidatedCount int                       `json:"revalidated_count"`
+	DrainedCount     int                       `json:"drained_count"`
+	Computers        []TargetComputerOptionDTO `json:"computers"`
+	Loaded           bool                      `json:"loaded"`
+	Demo             bool                      `json:"demo,omitempty"`
+}
+
 // RoomDraftMetaDTO is returned by rooms.getDraftMeta and rooms.setDraftMeta.
 type RoomDraftMetaDTO struct {
 	RoomID           string              `json:"room_id"`
@@ -68,6 +81,10 @@ func (o *optionalNonNullString) UnmarshalJSON(data []byte) error {
 }
 
 func rejectDuplicateTargetComputerField(raw json.RawMessage) error {
+	return rejectDuplicateJSONFields(raw, "target_computer_id")
+}
+
+func rejectDuplicateJSONFields(raw json.RawMessage, fields ...string) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil
@@ -81,18 +98,21 @@ func rejectDuplicateTargetComputerField(raw json.RawMessage) error {
 	if !ok || delim != '{' {
 		return nil
 	}
-	seen := false
+	tracked := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		tracked[f] = false
+	}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
 			return err
 		}
 		key, _ := keyTok.(string)
-		if key == "target_computer_id" {
+		if seen, ok := tracked[key]; ok {
 			if seen {
-				return errors.New("corebridge: duplicate target_computer_id")
+				return fmt.Errorf("corebridge: duplicate %s", key)
 			}
-			seen = true
+			tracked[key] = true
 		}
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
@@ -164,16 +184,130 @@ func (r *Runtime) handleListTargetComputers(ctx context.Context, payload json.Ra
 	}, "", nil
 }
 
+func validateTargetComputerOnline(targetID string, computers []api.LocalComputer) (string, error) {
+	cleanID := strings.TrimSpace(targetID)
+	if cleanID == "" {
+		return "", nil
+	}
+	for _, c := range computers {
+		if strings.TrimSpace(c.ComputerID) != cleanID {
+			continue
+		}
+		if !api.IsLocalComputerAvailable(c) {
+			return api.ErrCodeTargetComputerOffline, &state.TargetComputerError{
+				Code:       api.ErrCodeTargetComputerOffline,
+				ComputerID: cleanID,
+			}
+		}
+		return "", nil
+	}
+	return api.ErrCodeTargetComputerUnavailable, &state.TargetComputerError{
+		Code:       api.ErrCodeTargetComputerUnavailable,
+		ComputerID: cleanID,
+	}
+}
+
+func (r *Runtime) handleRevalidateTargetComputerOutbox(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	if err := rejectDuplicateJSONFields(payload, "target_computer_id", "replacement_computer_id"); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	var p struct {
+		RoomID                string                `json:"room_id"`
+		TargetComputerID      optionalNonNullString `json:"target_computer_id,omitempty"`
+		ReplacementComputerID optionalNonNullString `json:"replacement_computer_id,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	roomID := strings.TrimSpace(p.RoomID)
+	if roomID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: computers.revalidateOutbox requires room_id")
+	}
+
+	targetID := ""
+	if p.TargetComputerID.present {
+		targetID = p.TargetComputerID.value
+	}
+	var replacementPtr *string
+	effectiveTarget := targetID
+	if p.ReplacementComputerID.present {
+		v := p.ReplacementComputerID.value
+		replacementPtr = &v
+		effectiveTarget = v
+	}
+
+	if d := r.demoRef(); d != nil {
+		d.mu.RLock()
+		computers := slices.Clone(d.computers)
+		d.mu.RUnlock()
+		if code, tcErr := validateTargetComputerOnline(effectiveTarget, computers); tcErr != nil {
+			return nil, code, tcErr
+		}
+		return TargetComputerRevalidateOutboxDTO{
+			RoomID:           roomID,
+			TargetComputerID: effectiveTarget,
+			RevalidatedCount: 0,
+			DrainedCount:     0,
+			Computers:        buildTargetComputerOptions(computers),
+			Loaded:           true,
+			Demo:             true,
+		}, "", nil
+	}
+
+	computers, loaded := r.store.Computers()
+	if live, err := r.store.RefreshLocalComputers(ctx); err == nil {
+		computers = live
+		loaded = true
+		r.coalescer.MarkDirty("live")
+	} else if errors.Is(err, context.Canceled) {
+		return nil, "WORKSPACE_CHANGED", err
+	} else if effectiveTarget != "" && !loaded {
+		return nil, api.ErrCodeTargetComputerUnavailable, &state.TargetComputerError{
+			Code:       api.ErrCodeTargetComputerUnavailable,
+			ComputerID: effectiveTarget,
+			Err:        err,
+		}
+	}
+
+	if effectiveTarget != "" {
+		if code, tcErr := validateTargetComputerOnline(effectiveTarget, computers); tcErr != nil {
+			return nil, code, tcErr
+		}
+	}
+
+	revalidated, drained, drainErr := r.store.RevalidateAndDrainPausedTargetOutbox(ctx, roomID, targetID, replacementPtr)
+	r.coalescer.MarkDirty("live")
+	r.coalescer.MarkDirty("room:" + roomID)
+	if drainErr != nil {
+		var tcErr *state.TargetComputerError
+		if errors.As(drainErr, &tcErr) {
+			if effectiveTarget == "" || strings.TrimSpace(tcErr.ComputerID) == effectiveTarget {
+				return nil, tcErr.Code, drainErr
+			}
+		} else {
+			return nil, "OUTBOX_ERROR", drainErr
+		}
+	}
+	return TargetComputerRevalidateOutboxDTO{
+		RoomID:           roomID,
+		TargetComputerID: effectiveTarget,
+		RevalidatedCount: revalidated,
+		DrainedCount:     drained,
+		Computers:        buildTargetComputerOptions(computers),
+		Loaded:           loaded,
+	}, "", nil
+}
+
 func (r *Runtime) handleSetRoomDraftMeta(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	if err := rejectDuplicateTargetComputerField(payload); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	var p struct {
-		RoomID           string                 `json:"room_id"`
-		Text             *string                `json:"text,omitempty"`
-		ReplyToID        *string                `json:"reply_to_id,omitempty"`
-		InlineQuotes     *[]state.InlineQuote   `json:"inline_quotes,omitempty"`
-		TargetComputerID *optionalNonNullString `json:"target_computer_id,omitempty"`
+		RoomID           string                `json:"room_id"`
+		Text             *string               `json:"text,omitempty"`
+		ReplyToID        *string               `json:"reply_to_id,omitempty"`
+		InlineQuotes     *[]state.InlineQuote  `json:"inline_quotes,omitempty"`
+		TargetComputerID optionalNonNullString `json:"target_computer_id,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -184,7 +318,7 @@ func (r *Runtime) handleSetRoomDraftMeta(ctx context.Context, payload json.RawMe
 	}
 
 	var targetPtr *string
-	if p.TargetComputerID != nil && p.TargetComputerID.present {
+	if p.TargetComputerID.present {
 		v := p.TargetComputerID.value
 		targetPtr = &v
 	}

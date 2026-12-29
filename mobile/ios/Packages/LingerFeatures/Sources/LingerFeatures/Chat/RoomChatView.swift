@@ -25,7 +25,7 @@ public struct RoomChatView: View {
     @State private var lastSeenMessageCount = 0
     @State private var replyTarget: MessageDTO?
     @State private var showTargetComputerPicker = false
-    @State private var pendingTargetComputerSwitch: (active: Bool, nextId: String?) = (false, nil)
+    @State private var pendingTargetComputerSwitch: PendingTargetComputerSwitch?
     @State private var actionTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var excerptTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var forwardTarget: ScopedWorkspaceTarget<MessageDTO>?
@@ -254,6 +254,11 @@ public struct RoomChatView: View {
                     onDismissTargetComputerNotice: {
                         store.dismissTargetComputerNotice(roomId: roomId)
                     },
+                    onRetryTargetComputer: {
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            Task { await store.revalidateTargetComputerOutbox(roomId: roomId, workspace: currentWorkspace) }
+                        }
+                    },
                     onOpenAttach: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         pickerWorkspace = workspace
@@ -344,58 +349,14 @@ public struct RoomChatView: View {
                 store.draftReplies[roomId] = replyTarget
             }
         }
-        .sheet(isPresented: $showTargetComputerPicker) {
-            TargetComputerPickerSheetView(
-                computers: store.targetComputers,
-                selectedComputerId: store.selectedTargetComputerId(for: roomId),
-                onSelect: { nextId in
-                    let decision = TargetComputerGuard.decideTargetSwitch(
-                        currentTargetId: store.selectedTargetComputerId(for: roomId),
-                        nextTargetId: nextId,
-                        draftBody: draftText,
-                        hasFiles: !store.pendingUploads(for: roomId).isEmpty,
-                        hasReplyOrQuotes: replyTarget != nil || !(store.inlineQuotesByRoom[roomId] ?? []).isEmpty
-                    )
-                    showTargetComputerPicker = false
-                    switch decision {
-                    case .noOp:
-                        break
-                    case .applyImmediately:
-                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
-                            store.selectTargetComputer(roomId: roomId, computerId: nextId, workspace: currentWorkspace)
-                        }
-                    case .confirmBindings:
-                        pendingTargetComputerSwitch = (true, nextId)
-                    }
-                },
-                onDismiss: { showTargetComputerPicker = false }
-            )
-            .presentationDetents([.medium, .large])
-        }
-        .alert(
-            TownL10n.string("chat_target_computer_switch_confirm_title", language: language),
-            isPresented: Binding(
-                get: { pendingTargetComputerSwitch.active },
-                set: { active in
-                    if !active {
-                        pendingTargetComputerSwitch = (false, nil)
-                    }
-                }
-            )
-        ) {
-            Button(TownL10n.string("chat_target_computer_switch_confirm_action", language: language)) {
-                let nextId = pendingTargetComputerSwitch.nextId
-                pendingTargetComputerSwitch = (false, nil)
-                if let currentWorkspace, currentWorkspace === store.currentWorkspace {
-                    store.selectTargetComputer(roomId: roomId, computerId: nextId, workspace: currentWorkspace)
-                }
-            }
-            Button(TownL10n.string("chat_target_computer_switch_cancel_action", language: language), role: .cancel) {
-                pendingTargetComputerSwitch = (false, nil)
-            }
-        } message: {
-            Text(TownL10n.string("chat_target_computer_switch_confirm_body", language: language))
-        }
+        .targetComputerPresentations(
+            store: store,
+            roomId: roomId,
+            draftText: draftText,
+            replyTarget: replyTarget,
+            showPicker: $showTargetComputerPicker,
+            pendingSwitch: $pendingTargetComputerSwitch
+        )
         .onAppear {
             replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
@@ -438,6 +399,8 @@ public struct RoomChatView: View {
             drawerOpen = false
             leaveConfirmTarget = nil
             replyTarget = nil
+            showTargetComputerPicker = false
+            pendingTargetComputerSwitch = nil
             actionTarget = nil
             excerptTarget = nil
             forwardTarget = nil

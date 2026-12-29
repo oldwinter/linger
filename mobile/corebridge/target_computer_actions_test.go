@@ -1,11 +1,13 @@
 package corebridge
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -166,15 +168,17 @@ func TestCoreBridgeTargetComputerLiveRejectsNullDuplicateAndWorkspaceMismatch(t 
 		t.Fatalf("auth.loginDirect: %v (%s)", err, raw)
 	}
 
-	coreSnapRaw, _ := rt.Snapshot([]byte(`{"scopes":["core"]}`))
-	var coreSnap struct {
-		Data struct {
-			Core CoreScopeDTO `json:"core"`
-		} `json:"data"`
+	currentWorkspace := func() (string, uint64) {
+		snapRaw, _ := rt.Snapshot([]byte(`{"scopes":["core"]}`))
+		var snap struct {
+			Data struct {
+				Core CoreScopeDTO `json:"core"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(snapRaw, &snap)
+		return snap.Data.Core.WorkspaceScope, snap.Data.Core.WorkspaceGeneration
 	}
-	_ = json.Unmarshal(coreSnapRaw, &coreSnap)
-	wsScope := coreSnap.Data.Core.WorkspaceScope
-	wsGen := coreSnap.Data.Core.WorkspaceGeneration
+	wsScope, wsGen := currentWorkspace()
 
 	// 1. Stale workspace scope/generation on computers.list fails closed with WORKSPACE_CHANGED.
 	staleReq, _ := json.Marshal(ActionRequest{
@@ -244,5 +248,197 @@ func TestCoreBridgeTargetComputerLiveRejectsNullDuplicateAndWorkspaceMismatch(t 
 	_ = json.Unmarshal(mismatchRaw, &mismatchResp)
 	if mismatchResp.OK || mismatchResp.Code != api.ErrCodeTargetComputerMismatch {
 		t.Fatalf("expected TARGET_COMPUTER_MISMATCH, got %s", mismatchRaw)
+	}
+}
+
+func TestCoreBridgeRevalidateTargetComputerOutboxOnlineRecoveryAndExplicitReplacement(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+	onlineID, offlineID := srv.UseDuplicateNamedComputers()
+
+	host := newFakeHostBridge()
+	dataDir := t.TempDir()
+	cfg, _ := json.Marshal(StartConfig{DataDir: dataDir, CacheDir: dataDir, Platform: "ios", DemoMode: false})
+	rt, err := Start(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+
+	loginReq, _ := json.Marshal(ActionRequest{
+		ID:   "login",
+		Type: "auth.loginDirect",
+		Payload: mustMarshalJSON(t, map[string]any{
+			"url":              srv.URL,
+			"email":            "alex@linger.dev",
+			"password":         "linger-pass",
+			"allow_plain_http": true,
+		}),
+	})
+	if raw, err := rt.Dispatch(loginReq); err != nil {
+		t.Fatalf("auth.loginDirect: %v (%s)", err, raw)
+	}
+
+	currentWorkspace := func() (string, uint64) {
+		snapRaw, _ := rt.Snapshot([]byte(`{"scopes":["core"]}`))
+		var snap struct {
+			Data struct {
+				Core CoreScopeDTO `json:"core"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(snapRaw, &snap)
+		return snap.Data.Core.WorkspaceScope, snap.Data.Core.WorkspaceGeneration
+	}
+	wsScope, wsGen := currentWorkspace()
+
+	// 0. Stale workspace fails closed; explicit null / duplicate keys return INVALID_PAYLOAD.
+	staleReq, _ := json.Marshal(ActionRequest{
+		Type:                "computers.revalidateOutbox",
+		WorkspaceScope:      "stale_scope",
+		WorkspaceGeneration: wsGen + 10,
+		Payload:             json.RawMessage(`{"room_id":"room_general"}`),
+	})
+	staleRaw, _ := rt.Dispatch(staleReq)
+	var staleResp ActionResponse
+	_ = json.Unmarshal(staleRaw, &staleResp)
+	if staleResp.OK || staleResp.Code != "WORKSPACE_CHANGED" {
+		t.Fatalf("expected WORKSPACE_CHANGED for stale revalidateOutbox, got %s", staleRaw)
+	}
+
+	for _, badRaw := range []string{
+		`{"room_id":"room_general","replacement_computer_id":null}`,
+		`{"room_id":"room_general","target_computer_id":null}`,
+		`{"room_id":"room_general","replacement_computer_id":"` + onlineID + `","replacement_computer_id":"` + offlineID + `"}`,
+	} {
+		badReq, _ := json.Marshal(ActionRequest{
+			Type:                "computers.revalidateOutbox",
+			WorkspaceScope:      wsScope,
+			WorkspaceGeneration: wsGen,
+			Payload:             json.RawMessage(badRaw),
+		})
+		respRaw, _ := rt.Dispatch(badReq)
+		var resp ActionResponse
+		_ = json.Unmarshal(respRaw, &resp)
+		if resp.OK || resp.Code != "INVALID_PAYLOAD" {
+			t.Fatalf("expected INVALID_PAYLOAD for %s, got %s", badRaw, respRaw)
+		}
+	}
+
+	// Case A: Same-computer online recovery via computers.revalidateOutbox.
+	ctx := context.Background()
+	rt.store.SetCachedComputersForTest([]api.LocalComputer{
+		{ComputerID: onlineID, DisplayName: "MacBook Pro", Status: "online"},
+		{ComputerID: offlineID, DisplayName: "MacBook Pro", Status: "offline"},
+	}, true)
+	rt.store.SetOnline(false)
+	if _, err := rt.store.SendMessageWithOptions(ctx, "room_general", "Recover on same Mac", nil, nil, state.SendMessageOptions{
+		TargetComputerID: onlineID,
+	}); err != nil {
+		t.Fatalf("offline enqueue case A: %v", err)
+	}
+	srv.SetComputerStatus(onlineID, "offline", false)
+	rt.store.SetOnline(true)
+	waitCtxA, cancelA := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelA()
+	if err := rt.store.WaitBackgroundDrains(waitCtxA); err != nil {
+		t.Fatalf("WaitBackgroundDrains case A: %v", err)
+	}
+	if sent, drainErr := rt.store.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected pause on offline computer, got sent=%d err=%v", sent, drainErr)
+	}
+
+	// Revalidating while STILL offline fails closed without unpausing or substituting.
+	wsScope, wsGen = currentWorkspace()
+	stillOfflineReq, _ := json.Marshal(ActionRequest{
+		Type:                "computers.revalidateOutbox",
+		WorkspaceScope:      wsScope,
+		WorkspaceGeneration: wsGen,
+		Payload: mustMarshalJSON(t, map[string]any{
+			"room_id":            "room_general",
+			"target_computer_id": onlineID,
+		}),
+	})
+	stillOfflineRaw, _ := rt.Dispatch(stillOfflineReq)
+	var stillOfflineResp ActionResponse
+	_ = json.Unmarshal(stillOfflineRaw, &stillOfflineResp)
+	if stillOfflineResp.OK || stillOfflineResp.Code != api.ErrCodeTargetComputerOffline {
+		t.Fatalf("expected TARGET_COMPUTER_OFFLINE while still offline, got %s", stillOfflineRaw)
+	}
+
+	// Bring onlineID back online -> computers.revalidateOutbox unpauses and drains item 1 cleanly!
+	srv.SetComputerStatus(onlineID, "online", false)
+	recoverRaw, err := rt.Dispatch(stillOfflineReq)
+	if err != nil {
+		t.Fatalf("recover dispatch: %v (%s)", err, recoverRaw)
+	}
+	var recoverResp struct {
+		OK   bool                              `json:"ok"`
+		Data TargetComputerRevalidateOutboxDTO `json:"data"`
+	}
+	if err := json.Unmarshal(recoverRaw, &recoverResp); err != nil || !recoverResp.OK {
+		t.Fatalf("expected ok revalidateOutbox recovery, got %s (%v)", recoverRaw, err)
+	}
+	if recoverResp.Data.RevalidatedCount != 1 || recoverResp.Data.DrainedCount != 1 {
+		t.Fatalf("expected revalidated=1 drained=1, got %+v", recoverResp.Data)
+	}
+	if srv.LastCreateMessageTargetID != onlineID {
+		t.Fatalf("expected same target_computer_id=%q preserved, got %q", onlineID, srv.LastCreateMessageTargetID)
+	}
+
+	// Case B: Explicit replacement after user confirmation.
+	// Enqueue while offlineID was online, then take offlineID offline before reconnect.
+	srv.SetComputerStatus(offlineID, "online", false)
+	rt.store.SetCachedComputersForTest([]api.LocalComputer{
+		{ComputerID: onlineID, DisplayName: "MacBook Pro", Status: "online"},
+		{ComputerID: offlineID, DisplayName: "MacBook Pro", Status: "online"},
+	}, true)
+	rt.store.SetOnline(false)
+	if _, err := rt.store.SendMessageWithOptions(ctx, "room_general", "Switch to replacement Mac", nil, nil, state.SendMessageOptions{
+		TargetComputerID: offlineID,
+	}); err != nil {
+		t.Fatalf("offline enqueue case B: %v", err)
+	}
+	srv.SetComputerStatus(offlineID, "offline", false)
+	rt.store.SetOnline(true)
+	waitCtxB, cancelB := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelB()
+	if err := rt.store.WaitBackgroundDrains(waitCtxB); err != nil {
+		t.Fatalf("WaitBackgroundDrains case B: %v", err)
+	}
+	if sent, drainErr := rt.store.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected pause on offlineID, got sent=%d err=%v", sent, drainErr)
+	}
+
+	wsScope, wsGen = currentWorkspace()
+	replaceReq, _ := json.Marshal(ActionRequest{
+		Type:                "computers.revalidateOutbox",
+		WorkspaceScope:      wsScope,
+		WorkspaceGeneration: wsGen,
+		Payload: mustMarshalJSON(t, map[string]any{
+			"room_id":                 "room_general",
+			"target_computer_id":      offlineID,
+			"replacement_computer_id": onlineID,
+		}),
+	})
+	replaceRaw, err := rt.Dispatch(replaceReq)
+	if err != nil {
+		t.Fatalf("replace dispatch: %v (%s)", err, replaceRaw)
+	}
+	var replaceResp struct {
+		OK   bool                              `json:"ok"`
+		Data TargetComputerRevalidateOutboxDTO `json:"data"`
+	}
+	if err := json.Unmarshal(replaceRaw, &replaceResp); err != nil || !replaceResp.OK {
+		t.Fatalf("expected ok revalidateOutbox replacement, got %s (%v)", replaceRaw, err)
+	}
+	if replaceResp.Data.RevalidatedCount != 1 || replaceResp.Data.DrainedCount != 1 {
+		t.Fatalf("expected revalidated=1 drained=1 on replacement, got %+v", replaceResp.Data)
+	}
+	if srv.LastCreateMessageTargetID != onlineID {
+		t.Fatalf("expected explicit replacement target_computer_id=%q, got %q", onlineID, srv.LastCreateMessageTargetID)
 	}
 }

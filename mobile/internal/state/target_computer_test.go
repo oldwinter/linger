@@ -300,3 +300,104 @@ func TestTargetComputerOutboxPreservesTargetPausesWhenOfflineAndNeverSilentlySub
 		t.Fatalf("unexpected permanent error on revalidated drain")
 	}
 }
+
+func TestOutboxPauseUpdateFailureSurfacesErrorAndPreventsHotRetryLoop(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx := context.Background()
+	listEndpoint := "GET /v0/tenants/ten_1/local-computers"
+	postEndpoint := "POST /v0/rooms/room_general/messages"
+
+	// Queue an offline message pinned to onlineID.
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", "Paused despite disk error", nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	// Inject a SQLite persistence failure on UpdateOutboxPayload.
+	injectedErr := errors.New("sqlite disk full")
+	st.SetTestUpdateOutboxPayloadHook(func(ctx context.Context, cs *cache.Store, id int64, payload any) error {
+		return injectedErr
+	})
+
+	// Computer goes offline before reconnect; drain pauses row and MUST surface injectedErr.
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	postsBefore := countEndpointHits(srv, postEndpoint)
+	sent, drainErr := st.DrainMessageOutbox(ctx)
+	if sent != 0 {
+		t.Fatalf("expected sent=0 when target offline, got %d", sent)
+	}
+	var tcErr *TargetComputerError
+	if !errors.As(drainErr, &tcErr) || tcErr.Code != api.ErrCodeTargetComputerOffline {
+		t.Fatalf("expected TargetComputerError(OFFLINE), got %v", drainErr)
+	}
+	if !errors.Is(drainErr, injectedErr) || !errors.Is(tcErr.PersistErr, injectedErr) {
+		t.Fatalf("expected UpdateOutboxPayload failure surfaced via PersistErr/errors.Is, got err=%v persistErr=%v", drainErr, tcErr.PersistErr)
+	}
+
+	// Subsequent automatic drains MUST skip the paused item via in-memory marker
+	// with ZERO repeated roster refreshes and ZERO message POSTs.
+	listHitsAfterPause := countEndpointHits(srv, listEndpoint)
+	for i := 0; i < 3; i++ {
+		sN, errN := st.DrainMessageOutbox(ctx)
+		if sN != 0 || !api.IsTargetComputerError(errN) {
+			t.Fatalf("drain #%d: expected paused skip, got sent=%d err=%v", i+1, sN, errN)
+		}
+	}
+	if got := countEndpointHits(srv, listEndpoint) - listHitsAfterPause; got != 0 {
+		t.Fatalf("hot-retry loop detected: expected 0 roster refreshes while paused, got %d", got)
+	}
+	if got := countEndpointHits(srv, postEndpoint) - postsBefore; got != 0 {
+		t.Fatalf("expected 0 POSTs while paused, got %d", got)
+	}
+
+	// Once SQLite recovers, the next automatic drain lazily persists the pause code
+	// (still with 0 roster refreshes!).
+	st.SetTestUpdateOutboxPayloadHook(nil)
+	if sN, errN := st.DrainMessageOutbox(ctx); sN != 0 || !api.IsTargetComputerError(errN) {
+		t.Fatalf("lazy persist drain: sent=%d err=%v", sN, errN)
+	}
+	if got := countEndpointHits(srv, listEndpoint) - listHitsAfterPause; got != 0 {
+		t.Fatalf("expected 0 roster refreshes during lazy persist, got %d", got)
+	}
+	remaining, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(remaining) != 1 {
+		t.Fatalf("expected 1 outbox row, got len=%d err=%v", len(remaining), err)
+	}
+	var pl messageOutboxPayload
+	_ = json.Unmarshal([]byte(remaining[0].PayloadJSON), &pl)
+	if pl.TargetRevalidationCode != api.ErrCodeTargetComputerOffline || pl.TargetComputerID != onlineID {
+		t.Fatalf("expected lazily persisted pause code with intact target_computer_id, got %+v", pl)
+	}
+
+	// Explicit user revalidation for the same computer after recovery drains cleanly.
+	srv.SetComputerStatus(onlineID, "online", false)
+	if _, err := st.RefreshLocalComputers(ctx); err != nil {
+		t.Fatalf("RefreshLocalComputers: %v", err)
+	}
+	revalidated, err := st.RevalidatePausedTargetOutboxForComputer(ctx, "room_general", onlineID, nil)
+	if err != nil || revalidated != 1 {
+		t.Fatalf("RevalidatePausedTargetOutboxForComputer: count=%d err=%v", revalidated, err)
+	}
+	sentAfter, errAfter := st.DrainMessageOutbox(ctx)
+	if errAfter != nil || sentAfter != 1 {
+		t.Fatalf("expected clean drain after revalidation: sent=%d err=%v", sentAfter, errAfter)
+	}
+	if srv.LastCreateMessageTargetID != onlineID {
+		t.Fatalf("expected target_computer_id=%q preserved, got %q", onlineID, srv.LastCreateMessageTargetID)
+	}
+}

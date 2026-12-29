@@ -128,6 +128,7 @@ fun TargetComputerNoticeBanner(
     problem: TargetComputerProblem,
     onSwitchComputer: () -> Unit,
     onKeepDraft: () -> Unit,
+    onRetryComputer: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -172,6 +173,23 @@ fun TargetComputerNoticeBanner(
             ) {
                 Text(
                     text = stringResource(R.string.chat_target_computer_switch_action),
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.canvas)
+                    .border(0.75.dp, colors.borderHairline, RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onRetryComputer()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.chat_target_computer_retry_action),
                     style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.ink,
                 )

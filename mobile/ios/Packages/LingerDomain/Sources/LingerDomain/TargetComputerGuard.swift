@@ -27,6 +27,39 @@ public enum TargetComputerSwitchDecision: Sendable, Equatable {
     case confirmBindings
 }
 
+/// Captures the initiating room and workspace lease identity for a pending
+/// binding-review target-computer switch confirmation so a workspace or room
+/// switch can never mutate a different workspace.
+public struct PendingTargetComputerSwitch: Sendable, Equatable {
+    public let roomId: String
+    public let nextComputerId: String?
+    public let workspaceId: UUID?
+    public let workspaceEpoch: UInt64
+
+    public init(
+        roomId: String,
+        nextComputerId: String?,
+        workspaceId: UUID?,
+        workspaceEpoch: UInt64
+    ) {
+        self.roomId = roomId
+        self.nextComputerId = nextComputerId
+        self.workspaceId = workspaceId
+        self.workspaceEpoch = workspaceEpoch
+    }
+
+    public func matches(
+        roomId currentRoomId: String,
+        workspaceId currentWorkspaceId: UUID?,
+        workspaceEpoch currentWorkspaceEpoch: UInt64
+    ) -> Bool {
+        roomId == currentRoomId
+            && workspaceId != nil
+            && workspaceId == currentWorkspaceId
+            && workspaceEpoch == currentWorkspaceEpoch
+    }
+}
+
 /// Pure, Swift 6 Sendable domain guard implementing paired-computer target
 /// disambiguation, offline draft retention, and binding-review confirmation.
 public enum TargetComputerGuard: Sendable {

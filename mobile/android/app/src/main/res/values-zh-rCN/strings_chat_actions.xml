@@ -71,6 +71,7 @@
     <string name="chat_target_computer_offline">离线</string>
     <string name="chat_target_computer_upgrade_required">需要升级</string>
     <string name="chat_target_computer_switch_action">改选电脑</string>
+    <string name="chat_target_computer_retry_action">重试</string>
     <string name="chat_target_computer_keep_draft_action">保留草稿</string>
     <string name="chat_target_computer_notice_offline">所选电脑当前离线，草稿已保留。可等待重连或手动改选目标电脑。</string>
     <string name="chat_target_computer_notice_unavailable">这台电脑已取消配对或无权访问。草稿已保留，请改选电脑。</string>

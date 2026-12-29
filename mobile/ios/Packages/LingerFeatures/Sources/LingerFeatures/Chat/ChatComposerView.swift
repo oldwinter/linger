@@ -27,6 +27,7 @@ public struct ChatComposerView: View {
     public let onDismissRetractedNotice: () -> Void
     public let onOpenTargetComputerPicker: () -> Void
     public let onDismissTargetComputerNotice: () -> Void
+    public let onRetryTargetComputer: () -> Void
     public let onOpenAttach: () -> Void
     public let onOpenSkillPicker: (String) -> Void
     public let onCancelOrRemoveUpload: (String) -> Void
@@ -56,6 +57,7 @@ public struct ChatComposerView: View {
         onDismissRetractedNotice: @escaping () -> Void = {},
         onOpenTargetComputerPicker: @escaping () -> Void = {},
         onDismissTargetComputerNotice: @escaping () -> Void = {},
+        onRetryTargetComputer: @escaping () -> Void = {},
         onOpenAttach: @escaping () -> Void,
         onOpenSkillPicker: @escaping (String) -> Void,
         onCancelOrRemoveUpload: @escaping (String) -> Void,
@@ -84,6 +86,7 @@ public struct ChatComposerView: View {
         self.onDismissRetractedNotice = onDismissRetractedNotice
         self.onOpenTargetComputerPicker = onOpenTargetComputerPicker
         self.onDismissTargetComputerNotice = onDismissTargetComputerNotice
+        self.onRetryTargetComputer = onRetryTargetComputer
         self.onOpenAttach = onOpenAttach
         self.onOpenSkillPicker = onOpenSkillPicker
         self.onCancelOrRemoveUpload = onCancelOrRemoveUpload
@@ -143,7 +146,8 @@ public struct ChatComposerView: View {
                 TargetComputerNoticeBannerView(
                     problem: problem,
                     onSwitchComputer: onOpenTargetComputerPicker,
-                    onKeepDraft: onDismissTargetComputerNotice
+                    onKeepDraft: onDismissTargetComputerNotice,
+                    onRetryComputer: onRetryTargetComputer
                 )
             }
 

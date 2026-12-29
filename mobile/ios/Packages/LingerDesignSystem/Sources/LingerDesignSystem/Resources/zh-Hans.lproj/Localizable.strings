@@ -216,6 +216,7 @@
 "chat_target_computer_online" = "在线";
 "chat_target_computer_picker_a11y" = "目标电脑选择器";
 "chat_target_computer_picker_title" = "目标电脑";
+"chat_target_computer_retry_action" = "重试";
 "chat_target_computer_switch_action" = "改选电脑";
 "chat_target_computer_switch_cancel_action" = "保持当前";
 "chat_target_computer_switch_confirm_action" = "仍要切换";

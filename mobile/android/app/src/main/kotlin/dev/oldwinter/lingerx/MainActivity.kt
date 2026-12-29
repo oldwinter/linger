@@ -2750,6 +2750,8 @@ private fun RenderRoomChatDestination(
             onConfirmDirectReply = { replyId -> viewModel.confirmSendPendingDirectReply(replyId) },
             onDiscardDirectReply = { replyId -> viewModel.discardPendingDirectReply(replyId) },
             replyTarget = if (writable) state.replyTargetsByRoom[roomId] else null,
+            hasActiveInlineQuotes = writable && roomId in state.roomsWithInlineQuotes,
+            workspaceScopeKey = state.identityKey().toString(),
             retractedNotice = state.retractedNoticesByRoom[roomId],
             onQuoteReplyMessage = if (writable) {
                 { msg -> viewModel.stageReplyQuote(roomId, msg) }
@@ -2766,6 +2768,7 @@ private fun RenderRoomChatDestination(
             onSelectTargetComputer = { computerId -> viewModel.selectTargetComputer(roomId, computerId) },
             onDismissTargetComputerNotice = { viewModel.dismissTargetComputerNotice(roomId) },
             onRefreshTargetComputers = { viewModel.refreshTargetComputers() },
+            onRetryTargetComputer = { viewModel.revalidateTargetComputerOutbox(roomId) },
             onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,

@@ -76,6 +76,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.documents = nil
 	s.computers = nil
 	s.computersLoaded = false
+	s.pausedTargetOutbox = nil
 	s.localModels = nil
 	s.offlineViewingCache = false
 	s.actors = nil

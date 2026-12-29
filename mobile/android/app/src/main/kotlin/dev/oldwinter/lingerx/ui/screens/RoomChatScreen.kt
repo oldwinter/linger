@@ -98,6 +98,7 @@ import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
 import dev.oldwinter.lingerx.core.PendingDirectReplyConfirmation
+import dev.oldwinter.lingerx.core.PendingTargetComputerSwitch
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RetractedQuoteNoticeState
 import dev.oldwinter.lingerx.core.TargetComputerGuard
@@ -276,6 +277,8 @@ fun RoomChatScreen(
     onConfirmDirectReply: (String) -> Unit = {},
     onDiscardDirectReply: (String) -> Unit = {},
     replyTarget: ComposerReplyQuoteTarget? = null,
+    hasActiveInlineQuotes: Boolean = false,
+    workspaceScopeKey: String = "",
     retractedNotice: RetractedQuoteNoticeState? = null,
     onQuoteReplyMessage: ((MessageDto) -> Unit)? = null,
     onClearReplyTarget: () -> Unit = {},
@@ -288,6 +291,7 @@ fun RoomChatScreen(
     onSelectTargetComputer: (String?) -> Unit = {},
     onDismissTargetComputerNotice: () -> Unit = {},
     onRefreshTargetComputers: () -> Unit = {},
+    onRetryTargetComputer: () -> Unit = {},
 ) {
     val modes = LocalModes.current
     val layoutPolicy = modes?.session?.policy ?: dev.oldwinter.lingerx.core.InterfaceLayoutPolicy.ENGINEERING
@@ -333,8 +337,14 @@ fun RoomChatScreen(
     var htmlPreviewTarget by remember { mutableStateOf<HtmlPreviewTarget?>(null) }
     var showJurySheet by remember { mutableStateOf(false) }
     var showContextSheet by remember(detail.roomId) { mutableStateOf(false) }
-    var showTargetComputerSheet by remember(detail.roomId) { mutableStateOf(false) }
-    var pendingTargetComputerSwitch by remember(detail.roomId) { mutableStateOf<Pair<Boolean, String?>?>(null) }
+    var showTargetComputerSheet by remember(detail.roomId, workspaceScopeKey) { mutableStateOf(false) }
+    var pendingTargetComputerSwitch by remember(detail.roomId, workspaceScopeKey) {
+        mutableStateOf<PendingTargetComputerSwitch?>(null)
+    }
+    LaunchedEffect(detail.roomId, workspaceScopeKey) {
+        showTargetComputerSheet = false
+        pendingTargetComputerSwitch = null
+    }
     val contextTelemetryItems = rememberRoomContextTelemetry(detail = detail, nativeCoreActive = nativeCoreActive)
     val composerContextGauge = remember(contextTelemetryItems) {
         ContextGaugeMapper.selectPrimaryAgent(contextTelemetryItems)?.let { ContextGaugeMapper.fromAgent(it) }
@@ -571,7 +581,7 @@ fun RoomChatScreen(
             nextTargetId = nextId,
             draftBody = draft,
             hasFiles = roomUploads.isNotEmpty(),
-            hasReplyOrQuotes = replyTarget != null,
+            hasReplyOrQuotes = (replyTarget != null) || hasActiveInlineQuotes,
         )
         when (decision) {
             TargetComputerSwitchDecision.NO_OP -> showTargetComputerSheet = false
@@ -581,7 +591,11 @@ fun RoomChatScreen(
             }
             TargetComputerSwitchDecision.CONFIRM_BINDINGS -> {
                 showTargetComputerSheet = false
-                pendingTargetComputerSwitch = true to nextId
+                pendingTargetComputerSwitch = PendingTargetComputerSwitch(
+                    roomId = detail.roomId,
+                    nextComputerId = nextId,
+                    workspaceScopeKey = workspaceScopeKey,
+                )
             }
         }
     }
@@ -1063,6 +1077,7 @@ fun RoomChatScreen(
                             showTargetComputerSheet = true
                         },
                         onKeepDraft = onDismissTargetComputerNotice,
+                        onRetryComputer = onRetryTargetComputer,
                     )
                 }
                 if (showTargetComputerSelector) {
@@ -1225,11 +1240,13 @@ fun RoomChatScreen(
         )
     }
 
-    pendingTargetComputerSwitch?.let { (_, nextId) ->
+    pendingTargetComputerSwitch?.let { pending ->
         TargetComputerSwitchConfirmDialog(
             onConfirmSwitch = {
                 pendingTargetComputerSwitch = null
-                onSelectTargetComputer(nextId)
+                if (pending.matches(currentRoomId = detail.roomId, currentWorkspaceScopeKey = workspaceScopeKey)) {
+                    onSelectTargetComputer(pending.nextComputerId)
+                }
             },
             onDismiss = { pendingTargetComputerSwitch = null },
         )

@@ -59,7 +59,8 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
     return when (type) {
         "snapshot", "rooms.loadMessages", "rooms.setDraft", "rooms.setDraftMeta",
         "rooms.getDraftMeta", "rooms.sendMessage", "rooms.retractMessage",
-        "computers.list", "search.query", "media.fetch", "decisions.screenshot" -> true
+        "computers.list", "computers.revalidateOutbox", "search.query", "media.fetch",
+        "decisions.screenshot" -> true
         else -> false
     }
 }

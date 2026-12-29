@@ -216,6 +216,7 @@
 "chat_target_computer_online" = "Online";
 "chat_target_computer_picker_a11y" = "Target computer selector";
 "chat_target_computer_picker_title" = "Target computer";
+"chat_target_computer_retry_action" = "Retry";
 "chat_target_computer_switch_action" = "Switch computer";
 "chat_target_computer_switch_cancel_action" = "Keep current";
 "chat_target_computer_switch_confirm_action" = "Switch anyway";

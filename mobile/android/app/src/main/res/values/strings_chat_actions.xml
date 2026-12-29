@@ -71,6 +71,7 @@
     <string name="chat_target_computer_offline">Offline</string>
     <string name="chat_target_computer_upgrade_required">Upgrade required</string>
     <string name="chat_target_computer_switch_action">Switch computer</string>
+    <string name="chat_target_computer_retry_action">Retry</string>
     <string name="chat_target_computer_keep_draft_action">Keep draft</string>
     <string name="chat_target_computer_notice_offline">The selected computer is offline. Your draft is saved. Wait for it to reconnect or choose another computer.</string>
     <string name="chat_target_computer_notice_unavailable">This computer is no longer paired or accessible. Your draft is safe. Choose another computer.</string>

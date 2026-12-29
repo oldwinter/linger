@@ -854,6 +854,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		if sendEntry != nil && sendEntry.retracted.Load() || s.hasAnyRetractedRef(roomID, postRefs) {
 			s.mu.Lock()
 			if s.workspaceGen == session.Generation {
+				delete(s.pausedTargetOutbox, item.ID)
 				catchupCtx := s.connSessionCtx
 				if catchupCtx == nil || catchupCtx.Err() != nil {
 					catchupCtx = s.workspaceCtx
@@ -892,6 +893,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 			s.mu.Unlock()
 			return cache.ErrStopOutboxDrain
 		}
+		delete(s.pausedTargetOutbox, item.ID)
 		s.upsertRoomMessageLocked(roomID, msg)
 		s.mu.Unlock()
 		_ = s.writeRoomMessagesToCache(dCtx, session, session.Cache, roomID, []api.Message{msg})

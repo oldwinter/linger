@@ -96,15 +96,18 @@ public struct TargetComputerNoticeBannerView: View {
     public let problem: TargetComputerProblem
     public let onSwitchComputer: () -> Void
     public let onKeepDraft: () -> Void
+    public let onRetryComputer: () -> Void
 
     public init(
         problem: TargetComputerProblem,
         onSwitchComputer: @escaping () -> Void,
-        onKeepDraft: @escaping () -> Void
+        onKeepDraft: @escaping () -> Void,
+        onRetryComputer: @escaping () -> Void = {}
     ) {
         self.problem = problem
         self.onSwitchComputer = onSwitchComputer
         self.onKeepDraft = onKeepDraft
+        self.onRetryComputer = onRetryComputer
     }
 
     public var body: some View {
@@ -117,6 +120,20 @@ public struct TargetComputerNoticeBannerView: View {
             HStack(spacing: 8) {
                 Button(action: onSwitchComputer) {
                     Text(TownL10n.string("chat_target_computer_switch_action", language: language))
+                        .font(TownTypography.badge.weight(.semibold))
+                        .foregroundStyle(colors.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(colors.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(colors.borderHairline, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onRetryComputer) {
+                    Text(TownL10n.string("chat_target_computer_retry_action", language: language))
                         .font(TownTypography.badge.weight(.semibold))
                         .foregroundStyle(colors.ink)
                         .padding(.horizontal, 10)
@@ -286,5 +303,125 @@ public struct MessageTargetComputerBadgeView: View {
             .padding(.vertical, 3)
             .background(colors.hubPanel, in: Capsule())
         }
+    }
+}
+
+/// Extracted presentation modifier keeping `RoomChatView.body` compact for the
+/// Swift 6 type-checker while enforcing workspace-lease and room-change cleanup.
+@MainActor
+struct TargetComputerPresentationsModifier: ViewModifier {
+    @Environment(\.townLanguage) private var language
+
+    let store: LingerAppStore
+    let roomId: String
+    let draftText: String
+    let replyTarget: MessageDTO?
+    @Binding var showPicker: Bool
+    @Binding var pendingSwitch: PendingTargetComputerSwitch?
+
+    private var alertPresented: Binding<Bool> {
+        Binding(
+            get: { pendingSwitch != nil },
+            set: { active in
+                if !active {
+                    pendingSwitch = nil
+                }
+            }
+        )
+    }
+
+    private func handleSelect(_ nextId: String?) {
+        let decision = TargetComputerGuard.decideTargetSwitch(
+            currentTargetId: store.selectedTargetComputerId(for: roomId),
+            nextTargetId: nextId,
+            draftBody: draftText,
+            hasFiles: !store.pendingUploads(for: roomId).isEmpty,
+            hasReplyOrQuotes: replyTarget != nil || !(store.inlineQuotesByRoom[roomId] ?? []).isEmpty
+        )
+        showPicker = false
+        switch decision {
+        case .noOp:
+            break
+        case .applyImmediately:
+            if let activeWorkspace = store.currentWorkspace {
+                store.selectTargetComputer(roomId: roomId, computerId: nextId, workspace: activeWorkspace)
+            }
+        case .confirmBindings:
+            if let activeWorkspace = store.currentWorkspace {
+                pendingSwitch = PendingTargetComputerSwitch(
+                    roomId: roomId,
+                    nextComputerId: nextId,
+                    workspaceId: activeWorkspace.id,
+                    workspaceEpoch: store.workspaceEpoch
+                )
+            }
+        }
+    }
+
+    private func confirmPendingSwitch() {
+        guard let pending = pendingSwitch else { return }
+        pendingSwitch = nil
+        store.confirmPendingTargetComputerSwitch(pending, forRoomId: roomId)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $showPicker) {
+                TargetComputerPickerSheetView(
+                    computers: store.targetComputers,
+                    selectedComputerId: store.selectedTargetComputerId(for: roomId),
+                    onSelect: handleSelect,
+                    onDismiss: { showPicker = false }
+                )
+                .presentationDetents([.medium, .large])
+            }
+            .alert(
+                TownL10n.string("chat_target_computer_switch_confirm_title", language: language),
+                isPresented: alertPresented
+            ) {
+                Button(TownL10n.string("chat_target_computer_switch_confirm_action", language: language)) {
+                    confirmPendingSwitch()
+                }
+                Button(TownL10n.string("chat_target_computer_switch_cancel_action", language: language), role: .cancel) {
+                    pendingSwitch = nil
+                }
+            } message: {
+                Text(TownL10n.string("chat_target_computer_switch_confirm_body", language: language))
+            }
+            .onChange(of: store.currentWorkspace?.id) { _, _ in
+                showPicker = false
+                pendingSwitch = nil
+            }
+            .onChange(of: store.workspaceEpoch) { _, _ in
+                showPicker = false
+                pendingSwitch = nil
+            }
+            .onChange(of: roomId) { _, _ in
+                showPicker = false
+                pendingSwitch = nil
+            }
+    }
+}
+
+extension View {
+    @MainActor
+    func targetComputerPresentations(
+        store: LingerAppStore,
+        roomId: String,
+        draftText: String,
+        replyTarget: MessageDTO?,
+        showPicker: Binding<Bool>,
+        pendingSwitch: Binding<PendingTargetComputerSwitch?>
+    ) -> some View {
+        modifier(
+            TargetComputerPresentationsModifier(
+                store: store,
+                roomId: roomId,
+                draftText: draftText,
+                replyTarget: replyTarget,
+                showPicker: showPicker,
+                pendingSwitch: pendingSwitch
+            )
+        )
     }
 }

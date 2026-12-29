@@ -128,6 +128,7 @@ data class LingerUiState(
     val pendingSystemShare: PendingSystemShare? = null,
     val pendingShareOverflow: SystemShareOverflowPrompt? = null,
     val replyTargetsByRoom: Map<String, ComposerReplyQuoteTarget> = emptyMap(),
+    val roomsWithInlineQuotes: Set<String> = emptySet(),
     val retractedNoticesByRoom: Map<String, RetractedQuoteNoticeState> = emptyMap(),
     val retractedMessageIdsByRoom: Map<String, Set<String>> = emptyMap(),
     val targetComputers: List<TargetComputerOptionDto> = emptyList(),
