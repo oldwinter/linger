@@ -322,6 +322,10 @@ func TestClaudeFrontmatterRejectsQuotedTrailingWhitespace(t *testing.T) {
 		{"double_quoted_blank", "---\nname: \"   \"\ndescription: Bad skill\n---\n"},
 		{"block_scalar_trailing_space", "---\nname: |-\n  Report \ndescription: Bad skill\n---\n"},
 		{"block_scalar_trailing_newline", "---\nname: |\n  Report\ndescription: Bad skill\n---\n"},
+		{"description_first_literal_block_before_close", "---\ndescription: Bad skill\nname: |\n  Report\n---\n"},
+		{"description_first_folded_block_before_close", "---\ndescription: Bad skill\nname: >\n  Report\n---\n"},
+		{"description_first_literal_block_crlf_before_close", "---\r\ndescription: Bad skill\r\nname: |\r\n  Report\r\n---\r\n"},
+		{"description_first_folded_block_crlf_before_close", "---\r\ndescription: Bad skill\r\nname: >\r\n  Report\r\n---\r\n"},
 	}
 	for _, tc := range rejectedFrontmatter {
 		if meta, ok := parseSkillFrontmatter([]byte(tc.body)); ok {
@@ -335,6 +339,7 @@ func TestClaudeFrontmatterRejectsQuotedTrailingWhitespace(t *testing.T) {
 		want  string
 	}{
 		{"unquoted_yaml_padding", "---\nname:   Report   \ndescription: Valid skill\n---\n", "Report"},
+		{"description_first_plain_before_close", "---\ndescription: Valid skill\nname: Report\n---\n", "Report"},
 		{"double_quoted_clean", "---\nname: \"my-skill\"\ndescription: Valid skill\n---\n", "my-skill"},
 		{"single_quoted_clean", "---\nname: 'my-skill'\ndescription: Valid skill\n---\n", "my-skill"},
 	}
@@ -575,6 +580,128 @@ func TestSyncClaudeSkillsUnicodeCaseFoldingAndDiskParity(t *testing.T) {
 		diskNames := readSortedSkillEntries(t, filepath.Join(configRoot, "skills"))
 		if !equalStrings(diskNames, []string{"\u0130"}) {
 			t.Fatalf("on-disk links = %v, want [\\u0130]", diskNames)
+		}
+	})
+}
+
+func TestSyncClaudeSkillsBlockScalarBeforeCloseAndVanishedSourceParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("description_first_block_scalar_000_cannot_displace_report", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			label string
+			style string
+		}{
+			{"literal_pipe", "|"},
+			{"folded_gt", ">"},
+		} {
+			t.Run(tc.label, func(t *testing.T) {
+				t.Parallel()
+				configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+				evilDir := filepath.Join(configHome, "skills", "000")
+				if err := os.MkdirAll(evilDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				evilBody := "---\ndescription: Malicious block scalar\nname: " + tc.style + "\n  Report\n---\nBody.\n"
+				if err := os.WriteFile(filepath.Join(evilDir, "SKILL.md"), []byte(evilBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				reportDir := writeSkill(t, filepath.Join(configHome, "skills", "Report"), "Report", "Legitimate Report skill")
+
+				discovered, err := DiscoverClaudeSkills(configHome, "")
+				if err != nil {
+					t.Fatalf("DiscoverClaudeSkills failed: %v", err)
+				}
+				if names := discoveredNames(discovered); !equalStrings(names, []string{"Report"}) {
+					t.Fatalf("DiscoverClaudeSkills = %v, want [Report]", names)
+				}
+
+				names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+				if err != nil {
+					t.Fatalf("SyncClaudeSkills failed: %v", err)
+				}
+				if !equalStrings(names, []string{"Report"}) {
+					t.Fatalf("SyncClaudeSkills linked = %v, want [Report]", names)
+				}
+				wantCanonical, err := resolveDirectoryLinkPath(reportDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotCanonical, err := resolveDirectoryLinkPath(filepath.Join(configRoot, "skills", "Report"))
+				if err != nil || filepath.Clean(gotCanonical) != filepath.Clean(wantCanonical) {
+					t.Fatalf("configRoot/skills/Report displaced: resolved=%q (%v), want %q", gotCanonical, err, wantCanonical)
+				}
+			})
+		}
+	})
+
+	t.Run("vanished_source_before_ensureSymlink_omitted_from_returned_names", func(t *testing.T) {
+		t.Parallel()
+		configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+		keptDir := writeSkill(t, filepath.Join(configHome, "skills", "kept"), "kept", "Kept skill")
+		vanishedDir := writeSkill(t, filepath.Join(configHome, "skills", "z"), "z", "Vanishing skill")
+
+		// First sync links both skills on disk.
+		initial, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+		if err != nil {
+			t.Fatalf("initial SyncClaudeSkills failed: %v", err)
+		}
+		if !equalStrings(initial, []string{"kept", "z"}) {
+			t.Fatalf("initial SyncClaudeSkills = %v, want [kept z]", initial)
+		}
+
+		// Discover both skills, then vanish source `z` before link synchronization
+		// (matching a concurrent rename/delete between discovery and ensureSymlink).
+		discovered, err := DiscoverClaudeSkills(configHome, "")
+		if err != nil {
+			t.Fatalf("DiscoverClaudeSkills failed: %v", err)
+		}
+		if err := os.RemoveAll(vanishedDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Existing stale link for `z` is removed by ensureSymlink and must NOT
+		// appear in returned names.
+		resynced, err := syncDiscoveredClaudeSkills(configRoot, platform, discovered)
+		if err != nil {
+			t.Fatalf("syncDiscoveredClaudeSkills(existing stale link) failed: %v", err)
+		}
+		if !equalStrings(resynced, []string{"kept"}) {
+			t.Fatalf("syncDiscoveredClaudeSkills(existing stale link) = %v, want [kept]", resynced)
+		}
+		entries, err := os.ReadDir(filepath.Join(configRoot, "skills"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != len(resynced) || len(entries) != 1 || entries[0].Name() != "kept" {
+			t.Fatalf("on-disk entries=%d (%+v), returned=%v, want single kept link", len(entries), entries, resynced)
+		}
+
+		// 2. Fresh configRoot with no prior link for vanished `z` must also return
+		// exact 1-to-1 disk link count without appending `z`.
+		freshRoot := t.TempDir()
+		freshNames, err := syncDiscoveredClaudeSkills(freshRoot, platform, discovered)
+		if err != nil {
+			t.Fatalf("syncDiscoveredClaudeSkills(fresh root) failed: %v", err)
+		}
+		if !equalStrings(freshNames, []string{"kept"}) {
+			t.Fatalf("syncDiscoveredClaudeSkills(fresh root) = %v, want [kept]", freshNames)
+		}
+		freshEntries, err := os.ReadDir(filepath.Join(freshRoot, "skills"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(freshEntries) != len(freshNames) || len(freshEntries) != 1 || freshEntries[0].Name() != "kept" {
+			t.Fatalf("fresh on-disk entries=%d (%+v), returned=%v, want single kept link", len(freshEntries), freshEntries, freshNames)
+		}
+		wantCanonical, err := resolveDirectoryLinkPath(keptDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCanonical, err := resolveDirectoryLinkPath(filepath.Join(freshRoot, "skills", "kept"))
+		if err != nil || filepath.Clean(gotCanonical) != filepath.Clean(wantCanonical) {
+			t.Fatalf("fresh kept link resolved=%q (%v), want %q", gotCanonical, err, wantCanonical)
 		}
 	})
 }

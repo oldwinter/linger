@@ -429,7 +429,7 @@ func extractSkillFrontmatterBlock(raw []byte, allowLeadingBlankLines bool) (stri
 	if !foundClose || len(fmLines) == 0 {
 		return "", false
 	}
-	return strings.Join(fmLines, "\n"), true
+	return strings.Join(fmLines, "\n") + "\n", true
 }
 
 func collapseSkillWhitespace(value string) string {
@@ -503,6 +503,11 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 	if err != nil {
 		return nil, stripPathError(err)
 	}
+	return syncDiscoveredClaudeSkills(configRoot, platformSkillRoot, skills)
+}
+
+func syncDiscoveredClaudeSkills(configRoot, platformSkillRoot string, skills []ClaudeSkill) ([]string, error) {
+	root := filepath.Join(configRoot, "skills")
 	platform := map[string]bool{}
 	if platformSkillRoot != "" {
 		entries, exceeded, err := readBoundedDirEntries(platformSkillRoot, MaxCodexSkillScanEntries)
@@ -603,9 +608,17 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 		if err := ensureSymlink(expected[name], dest); err != nil {
 			return nil, stripPathError(err)
 		}
-		if info, statErr := lstatSkillPath(dest); statErr == nil {
-			linkedInfos = append(linkedInfos, info)
+		info, statErr := lstatSkillPath(dest)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) || os.IsNotExist(statErr) {
+				continue
+			}
+			return nil, stripPathError(statErr)
 		}
+		if !isDirectoryLinkMode(info.Mode()) {
+			continue
+		}
+		linkedInfos = append(linkedInfos, info)
 		linkedNames = append(linkedNames, name)
 	}
 	return linkedNames, nil
