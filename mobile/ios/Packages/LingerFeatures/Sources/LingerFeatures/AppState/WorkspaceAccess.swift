@@ -75,6 +75,9 @@ extension LingerAppStore {
         isRefreshing = false
         isLoadingEarlierByRoom.removeAll()
         uploadsByRoom.removeAll()
+        inlineQuotesByRoom.removeAll()
+        retractedNoticesByRoom.removeAll()
+        retractedMessageIdsByRoom.removeAll()
         runWatchEventsByRunId.removeAll()
         runWatchSyncingByRunId.removeAll()
         runWatchErrorByRunId.removeAll()

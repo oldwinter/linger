@@ -53,4 +53,13 @@
     <string name="chat_actions_archived_banner">此房间已归档，当前为只读状态。</string>
     <string name="chat_actions_left_banner">你已退出此房间，重新加入后可继续接收更新。</string>
     <string name="chat_actions_mention_inline_label">提及成员</string>
+
+    <!-- Retracted quote guard & inline reply-quote composer -->
+    <string name="chat_actions_quote_reply">引用回复</string>
+    <string name="chat_composer_replying_to">正在回复 %1$s</string>
+    <string name="chat_composer_clear_reply_a11y">清除引用回复</string>
+    <string name="chat_retracted_quote_cleared_notice">原消息已撤回，已从草稿中清除对应引用。</string>
+    <string name="chat_retracted_outbox_cleared_notice">原消息已撤回，已从待发送消息中移除对应引用。</string>
+    <string name="chat_retracted_outbox_dropped_notice">原消息已撤回，已取消一条仅含引用的待发送消息。</string>
+    <string name="chat_retracted_notice_dismiss_a11y">关闭撤回引用提示</string>
 </resources>

@@ -457,6 +457,20 @@ class ChatActionsController internal constructor(
         }
     }
 
+    /** Synchronously removes retracted message IDs from cached pinned state for [roomId]. */
+    fun scrubRetractedPins(roomId: String, withdrawnIds: Set<String>) {
+        if (roomId.isBlank() || withdrawnIds.isEmpty()) return
+        _uiState.update { st ->
+            val current = st.pinnedIdsByRoom[roomId] ?: return@update st
+            val cleaned = RetractedQuoteGuard.scrubPinnedIds(current, withdrawnIds)
+            if (cleaned.size == current.size) {
+                st
+            } else {
+                st.copy(pinnedIdsByRoom = st.pinnedIdsByRoom + (roomId to cleaned))
+            }
+        }
+    }
+
     fun togglePinMessage(
         roomId: String,
         messageId: String,

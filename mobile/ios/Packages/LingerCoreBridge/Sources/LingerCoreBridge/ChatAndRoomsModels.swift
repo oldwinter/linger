@@ -249,7 +249,7 @@ public struct MessageDTO: Codable, Sendable, Equatable, Identifiable {
     public let cardKind: String?
     public let cardContextMessageId: String?
     public var reactions: [MessageReactionDTO]
-    public let replyToMessageId: String?
+    public var replyToMessageId: String?
     public let routineName: String?
     public var thread: MessageThreadSummaryDTO?
     public let createdAt: String
@@ -632,6 +632,8 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
     public var messages: [MessageDTO]
     public var hasMore: Bool
     public var draft: String
+    public var draftReplyToId: String
+    public var retractedMessageIds: [String]
     public var runStatuses: [RoomRunStatusDTO]
     public var runningTasks: [TenantRunningTaskDTO]
     public var actorAvatars: [String: ResolvedAvatarDTO]
@@ -641,6 +643,8 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         case room, messages
         case hasMore = "has_more"
         case draft
+        case draftReplyToId = "draft_reply_to_id"
+        case retractedMessageIds = "retracted_message_ids"
         case runStatuses = "run_statuses"
         case runningTasks = "running_tasks"
         case actorAvatars = "actor_avatars"
@@ -652,6 +656,8 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         messages: [MessageDTO] = [],
         hasMore: Bool = false,
         draft: String = "",
+        draftReplyToId: String = "",
+        retractedMessageIds: [String] = [],
         runStatuses: [RoomRunStatusDTO] = [],
         runningTasks: [TenantRunningTaskDTO] = [],
         actorAvatars: [String: ResolvedAvatarDTO] = [:]
@@ -661,6 +667,8 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         self.messages = messages
         self.hasMore = hasMore
         self.draft = draft
+        self.draftReplyToId = draftReplyToId
+        self.retractedMessageIds = retractedMessageIds
         self.runStatuses = runStatuses
         self.runningTasks = runningTasks
         self.actorAvatars = actorAvatars
@@ -673,9 +681,85 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         self.messages = (try? c.decode([MessageDTO].self, forKey: .messages)) ?? []
         self.hasMore = (try? c.decode(Bool.self, forKey: .hasMore)) ?? false
         self.draft = (try? c.decode(String.self, forKey: .draft)) ?? ""
+        self.draftReplyToId = (try? c.decode(String.self, forKey: .draftReplyToId)) ?? ""
+        self.retractedMessageIds = (try? c.decode([String].self, forKey: .retractedMessageIds)) ?? []
         self.runStatuses = (try? c.decode([RoomRunStatusDTO].self, forKey: .runStatuses)) ?? []
         self.runningTasks = (try? c.decode([TenantRunningTaskDTO].self, forKey: .runningTasks)) ?? []
         self.actorAvatars = (try? c.decode([String: ResolvedAvatarDTO].self, forKey: .actorAvatars)) ?? [:]
+    }
+}
+
+public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
+    public let workspaceScope: String
+    public let workspaceGeneration: UInt64
+    public let roomId: String
+    public let messageIds: [String]
+    public let draftCleared: Bool
+    public let draftText: String
+    public let draftReplyToId: String
+    public let draftReplyCleared: Bool
+    public let outboxUpdatedCount: Int
+    public let outboxDroppedCount: Int
+    public let pinsRemovedCount: Int
+    public let timelineRemovedCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case workspaceScope = "workspace_scope"
+        case workspaceGeneration = "workspace_generation"
+        case roomId = "room_id"
+        case messageIds = "message_ids"
+        case draftCleared = "draft_cleared"
+        case draftText = "draft_text"
+        case draftReplyToId = "draft_reply_to_id"
+        case draftReplyCleared = "draft_reply_cleared"
+        case outboxUpdatedCount = "outbox_updated_count"
+        case outboxDroppedCount = "outbox_dropped_count"
+        case pinsRemovedCount = "pins_removed_count"
+        case timelineRemovedCount = "timeline_removed_count"
+    }
+
+    public init(
+        workspaceScope: String = "",
+        workspaceGeneration: UInt64 = 0,
+        roomId: String = "",
+        messageIds: [String] = [],
+        draftCleared: Bool = false,
+        draftText: String = "",
+        draftReplyToId: String = "",
+        draftReplyCleared: Bool = false,
+        outboxUpdatedCount: Int = 0,
+        outboxDroppedCount: Int = 0,
+        pinsRemovedCount: Int = 0,
+        timelineRemovedCount: Int = 0
+    ) {
+        self.workspaceScope = workspaceScope
+        self.workspaceGeneration = workspaceGeneration
+        self.roomId = roomId
+        self.messageIds = messageIds
+        self.draftCleared = draftCleared
+        self.draftText = draftText
+        self.draftReplyToId = draftReplyToId
+        self.draftReplyCleared = draftReplyCleared
+        self.outboxUpdatedCount = outboxUpdatedCount
+        self.outboxDroppedCount = outboxDroppedCount
+        self.pinsRemovedCount = pinsRemovedCount
+        self.timelineRemovedCount = timelineRemovedCount
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.workspaceScope = (try? c.decode(String.self, forKey: .workspaceScope)) ?? ""
+        self.workspaceGeneration = (try? c.decode(UInt64.self, forKey: .workspaceGeneration)) ?? 0
+        self.roomId = (try? c.decode(String.self, forKey: .roomId)) ?? ""
+        self.messageIds = (try? c.decode([String].self, forKey: .messageIds)) ?? []
+        self.draftCleared = (try? c.decode(Bool.self, forKey: .draftCleared)) ?? false
+        self.draftText = (try? c.decode(String.self, forKey: .draftText)) ?? ""
+        self.draftReplyToId = (try? c.decode(String.self, forKey: .draftReplyToId)) ?? ""
+        self.draftReplyCleared = (try? c.decode(Bool.self, forKey: .draftReplyCleared)) ?? false
+        self.outboxUpdatedCount = (try? c.decode(Int.self, forKey: .outboxUpdatedCount)) ?? 0
+        self.outboxDroppedCount = (try? c.decode(Int.self, forKey: .outboxDroppedCount)) ?? 0
+        self.pinsRemovedCount = (try? c.decode(Int.self, forKey: .pinsRemovedCount)) ?? 0
+        self.timelineRemovedCount = (try? c.decode(Int.self, forKey: .timelineRemovedCount)) ?? 0
     }
 }
 
@@ -1025,7 +1109,7 @@ public struct RoomInspectDTO: Codable, Sendable, Equatable {
     public let roomId: String
     public let room: RoomListItemDTO?
     public let members: [RoomMemberDTO]
-    public let pins: [MessageDTO]
+    public var pins: [MessageDTO]
     public let documents: [RoomDocumentSummaryDTO]
     public let teamMd: TeamMdDocumentDTO?
     public let shares: [RoomHistoryShareDTO]

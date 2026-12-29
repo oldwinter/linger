@@ -67,8 +67,24 @@ func (s *AppStore) SetDraftFor(ctx context.Context, roomID, text string) {
 	}
 	if text == "" {
 		delete(s.roomDrafts, roomID)
+		if meta, ok := s.roomDraftMeta[roomID]; ok {
+			meta.InlineQuotes = nil
+			if meta.ReplyToID == "" {
+				delete(s.roomDraftMeta, roomID)
+			} else {
+				s.roomDraftMeta[roomID] = meta
+			}
+		}
 	} else {
 		s.roomDrafts[roomID] = text
+		if meta, ok := s.roomDraftMeta[roomID]; ok && len(meta.InlineQuotes) > 0 {
+			meta.InlineQuotes = FilterActiveInlineQuotes(text, meta.InlineQuotes)
+			if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 {
+				delete(s.roomDraftMeta, roomID)
+			} else {
+				s.roomDraftMeta[roomID] = meta
+			}
+		}
 	}
 	s.roomDraftSeq[roomID]++
 	s.mu.Unlock()
@@ -90,6 +106,7 @@ func (s *AppStore) ClearDraftIfSeq(roomID string, seq uint64) {
 	s.mu.Lock()
 	if s.roomDraftSeq[roomID] == seq {
 		delete(s.roomDrafts, roomID)
+		delete(s.roomDraftMeta, roomID)
 		s.roomDraftSeq[roomID]++
 	}
 	s.mu.Unlock()
@@ -195,7 +212,7 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 		if cached, err := cs.ListMessages(ctx, roomID, 100); err == nil && len(cached) > 0 {
 			s.mu.Lock()
 			if s.sameWorkspaceSessionLocked(session) && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) == 0 {
-				s.roomMessages[roomID] = cached
+				s.roomMessages[roomID] = s.filterMessagesAgainstTombstonesLocked(roomID, cached)
 				s.rebuildPendingDecisionsLocked()
 			}
 			s.mu.Unlock()
@@ -241,13 +258,20 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 		s.mu.Unlock()
 		return context.Canceled
 	}
+	var confirmedRetracted, inferredRetracted []string
+	var visibleItems []api.Message
 	if older {
-		s.prependRoomHistoryLocked(roomID, page)
-	} else if !s.applyRoomBodyLocked(roomID, page, false) {
-		s.mu.Unlock()
-		return nil
-	} else if s.stream != nil {
-		s.stream.SetRoomCursor(roomID, page.SnapshotRoomSeq)
+		visibleItems = s.prependRoomHistoryLocked(roomID, page)
+	} else {
+		var applied bool
+		applied, confirmedRetracted, inferredRetracted, visibleItems = s.applyRoomBodyLocked(roomID, page, false)
+		if !applied {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.stream != nil {
+			s.stream.SetRoomCursor(roomID, page.SnapshotRoomSeq)
+		}
 	}
 	if runsErr == nil {
 		s.mergeRoomRunsSinceLocked(roomID, runs, preGetRunSeq)
@@ -257,18 +281,22 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	s.transientError = ""
 	s.mu.Unlock()
 
-	if cs != nil {
-		_ = cs.UpsertMessages(ctx, page.Items)
+	if cs != nil && len(visibleItems) > 0 {
+		_ = cs.UpsertMessages(ctx, visibleItems)
+	}
+	if len(confirmedRetracted) > 0 || len(inferredRetracted) > 0 {
+		s.applyPageRetractionsForSession(ctx, session, roomID, confirmedRetracted, inferredRetracted, page.SnapshotRoomSeq, true)
 	}
 	s.notify()
 	return nil
 }
 
-// SendMessageOptions configures optional draft-preservation and stable idempotency behavior
-// for SendMessageWithOptions (e.g. Android inline Direct Reply notifications).
+// SendMessageOptions configures optional draft-preservation, inline-quote
+// provenance, and stable idempotency behavior for SendMessageWithOptions.
 type SendMessageOptions struct {
 	PreserveDraft   bool
 	ClientMessageID string
+	InlineQuotes    []InlineQuote
 }
 
 // IsValidClientMessageID reports whether raw is a safe ASCII token (1..128 chars,
@@ -311,6 +339,7 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 }
 
 func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string, replyToID *string, uploadIDs []string, expectedDraftSeq uint64, opts SendMessageOptions) (api.Message, error) {
+	rawText := text
 	text = strings.TrimSpace(text)
 	if text == "" && len(uploadIDs) == 0 {
 		return api.Message{}, errors.New(i18n.T("state.err.empty_message"))
@@ -322,13 +351,62 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 		}
 		ikey = customKey
 	}
+
+	s.mu.RLock()
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	client, online, cs, tenantID := session.Client, session.Online, session.Cache, session.TenantID
+	helperID := s.findHelperIDForRoomLocked(roomID)
+	archived := s.isRoomOrHelperArchivedLocked(roomID, helperID)
+	tombstones := s.retractedSetForRoomLocked(roomID)
+	draftQuotes := append([]InlineQuote(nil), s.roomDraftMeta[roomID].InlineQuotes...)
+	s.mu.RUnlock()
+
+	effectiveQuotes := FilterActiveInlineQuotes(rawText, opts.InlineQuotes)
+	if len(effectiveQuotes) == 0 && !opts.PreserveDraft && len(draftQuotes) > 0 {
+		effectiveQuotes = FilterActiveInlineQuotes(rawText, draftQuotes)
+	}
+	if len(effectiveQuotes) == 0 {
+		effectiveQuotes = FilterActiveInlineQuotes(text, opts.InlineQuotes)
+	}
+
+	var contextMsgIDs []string
+	replyStripped := false
+	if replyToID != nil && strings.TrimSpace(*replyToID) != "" {
+		rid := strings.TrimSpace(*replyToID)
+		if tombstones[rid] {
+			replyStripped = true
+		} else {
+			contextMsgIDs = []string{rid}
+		}
+	}
+	quoteStripped := false
+	if len(tombstones) > 0 && len(effectiveQuotes) > 0 {
+		cleaned, kept, stripped := CleanQuotePrefixes(rawText, effectiveQuotes, tombstones)
+		if stripped {
+			quoteStripped = true
+			text = strings.TrimSpace(cleaned)
+			effectiveQuotes = kept
+		} else if cleanedTrimmed, keptTrimmed, strippedTrimmed := CleanQuotePrefixes(text, effectiveQuotes, tombstones); strippedTrimmed {
+			quoteStripped = true
+			text = strings.TrimSpace(cleanedTrimmed)
+			effectiveQuotes = keptTrimmed
+		}
+	}
+	if (quoteStripped || replyStripped) && text == "" && len(uploadIDs) == 0 {
+		s.mu.Lock()
+		if !opts.PreserveDraft && s.roomDraftSeq[roomID] == expectedDraftSeq {
+			delete(s.roomDrafts, roomID)
+			delete(s.roomDraftMeta, roomID)
+			s.roomDraftSeq[roomID]++
+		}
+		s.mu.Unlock()
+		s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_quote_cleared"))
+		return api.Message{}, ErrQuotedMessageWithdrawn
+	}
+
 	segments := []api.MessageSegment{}
 	if text != "" {
 		segments = append(segments, api.MessageSegment{Type: "text", Content: text})
-	}
-	var contextMsgIDs []string
-	if replyToID != nil && strings.TrimSpace(*replyToID) != "" {
-		contextMsgIDs = []string{strings.TrimSpace(*replyToID)}
 	}
 	req := api.CreateMessageRequest{
 		RawMessage:          text,
@@ -336,13 +414,6 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 		ContextMessageIDs:   contextMsgIDs,
 		AttachmentUploadIDs: uploadIDs,
 	}
-
-	s.mu.RLock()
-	session := sessionFor(ctx, s.outboxSessionLocked())
-	client, online, cs, tenantID := session.Client, session.Online, session.Cache, session.TenantID
-	helperID := s.findHelperIDForRoomLocked(roomID)
-	archived := s.isRoomOrHelperArchivedLocked(roomID, helperID)
-	s.mu.RUnlock()
 
 	if archived {
 		s.SetTransientError(helpers.ErrHelperArchived.Error())
@@ -355,6 +426,7 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 				CreateMessageRequest: req,
 				TenantID:             tenantID,
 				HelperID:             helperID,
+				InlineQuotes:         FilterActiveInlineQuotes(text, effectiveQuotes),
 			}
 			if err := cs.EnqueueOutbox(ctx, ikey, "message.create", roomID, pl); err != nil {
 				return api.Message{}, err
@@ -366,6 +438,7 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 			}
 			if !opts.PreserveDraft && s.roomDraftSeq[roomID] == expectedDraftSeq {
 				delete(s.roomDrafts, roomID)
+				delete(s.roomDraftMeta, roomID)
 				s.roomDraftSeq[roomID]++
 			}
 			s.mu.Unlock()
@@ -397,6 +470,7 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 	s.upsertRoomMessageLocked(roomID, msg)
 	if !opts.PreserveDraft && s.roomDraftSeq[roomID] == expectedDraftSeq {
 		delete(s.roomDrafts, roomID)
+		delete(s.roomDraftMeta, roomID)
 		s.roomDraftSeq[roomID]++
 	}
 	s.transientError = ""
@@ -492,6 +566,56 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 				return errors.New("state: helper room unavailable")
 			}
 			roomID = room.ID
+		}
+		if roomID != "" {
+			if knownWithdrawn := s.retractedSetForRoom(roomID); len(knownWithdrawn) > 0 {
+				cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(pl, knownWithdrawn)
+				if changed {
+					if shouldDrop {
+						s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+						return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+					}
+					pl = cleaned
+					_ = session.Cache.UpdateOutboxPayload(dCtx, item.ID, pl)
+					s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
+				}
+			}
+			if quoteTargets := s.collectOutboxInlineQuoteTargetIDs(pl); len(quoteTargets) > 0 {
+				var confirmedWithdrawn []string
+				for _, targetID := range quoteTargets {
+					checked, checkErr := session.Client.GetMessage(dCtx, roomID, targetID)
+					if !s.acceptReplayResult(session, checkErr) || s.OutboxSession() != session {
+						return cache.ErrStopOutboxDrain
+					}
+					if checkErr != nil {
+						if isMessageUnavailableError(checkErr) {
+							confirmedWithdrawn = append(confirmedWithdrawn, targetID)
+							continue
+						}
+						return classifyOutboxSendError(checkErr)
+					}
+					if checked.IsRetracted() {
+						confirmedWithdrawn = append(confirmedWithdrawn, targetID)
+					}
+				}
+				if len(confirmedWithdrawn) > 0 {
+					s.applyRetractionsForSession(dCtx, session, roomID, confirmedWithdrawn, false)
+					withdrawnMap := make(map[string]bool, len(confirmedWithdrawn))
+					for _, id := range confirmedWithdrawn {
+						withdrawnMap[id] = true
+					}
+					cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(pl, withdrawnMap)
+					if changed {
+						if shouldDrop {
+							s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+							return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+						}
+						pl = cleaned
+						_ = session.Cache.UpdateOutboxPayload(dCtx, item.ID, pl)
+						s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_cleared"))
+					}
+				}
+			}
 		}
 		msg, sendErr := session.Client.CreateMessage(dCtx, roomID, pl.CreateMessageRequest, item.IdempotencyKey)
 		if !s.acceptReplayResult(session, sendErr) {
@@ -2349,6 +2473,20 @@ func (s *AppStore) appendRunPresentationEvent(ctx context.Context, gen uint64, r
 }
 
 func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.RoomEventEnvelope) {
+	if IsRetractionRoomEvent(ev) {
+		session := sessionFor(ctx, s.OutboxSession())
+		if explicitIDs := ExtractRetractedMessageIDs(ev); len(explicitIDs) > 0 {
+			s.applyRetractionsForSession(ctx, session, ev.RoomID, explicitIDs, true)
+		}
+		s.mu.Lock()
+		if ev.RoomID != "" {
+			s.queueRoomBodyLocked(ctx, gen, ev.RoomID, 0)
+		}
+		s.mu.Unlock()
+		s.verifyRoomQuoteTargetsAsync(ctx, gen, ev.RoomID)
+		s.ScheduleStudioSnapshotRefresh()
+		return
+	}
 	switch ev.EventType {
 	case "message.created", "card.changed", "message.reactions.changed", "message.thread_summary.updated":
 		s.mu.Lock()
@@ -2423,6 +2561,18 @@ func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.R
 }
 
 func (s *AppStore) upsertRoomMessageLocked(roomID string, msg api.Message) {
+	if msg.IsRetracted() {
+		if msg.ID != "" {
+			s.recordRetractedIDLocked(roomID, msg.ID)
+		}
+		return
+	}
+	if tombstones := s.retractedSetForRoomLocked(roomID); len(tombstones) > 0 {
+		if tombstones[msg.ID] {
+			return
+		}
+		msg = scrubMessageQuoteRefs(msg, tombstones)
+	}
 	msgs := s.roomMessages[roomID]
 	for i := range msgs {
 		if msgs[i].ID == msg.ID {

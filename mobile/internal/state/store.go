@@ -190,6 +190,7 @@ type AppStore struct {
 	workspaceCtx                context.Context
 	workspaceCancel             context.CancelFunc
 	workspaceDrafts             map[string]map[string]string
+	workspaceDraftMeta          map[string]map[string]RoomDraftMeta
 	connectCancel               context.CancelFunc
 	connSessionCtx              context.Context
 	connSessionCancel           context.CancelFunc
@@ -300,7 +301,12 @@ type AppStore struct {
 	roomHasMore          map[string]bool
 	roomNextCursor       map[string]string
 	roomDrafts           map[string]string
+	roomDraftMeta        map[string]RoomDraftMeta
 	roomDraftSeq         map[string]uint64
+	roomPins             map[string][]api.Message
+	retractedMessages    map[string]map[string]bool
+	inferredRetractedSeq map[string]map[string]int64
+	onMessageRetracted   func(RetractedMessageEvent)
 	nextCancelAttemptSeq uint64
 	cancelAttemptSeq     map[string]uint64
 	nextRunMutationSeq   uint64
@@ -418,7 +424,11 @@ func NewAppStore(opts Options) *AppStore {
 		roomHasMore:           map[string]bool{},
 		roomNextCursor:        map[string]string{},
 		roomDrafts:            map[string]string{},
+		roomDraftMeta:         map[string]RoomDraftMeta{},
 		roomDraftSeq:          map[string]uint64{},
+		roomPins:              map[string][]api.Message{},
+		retractedMessages:     map[string]map[string]bool{},
+		inferredRetractedSeq:  map[string]map[string]int64{},
 		runPresEvents:         map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:        map[string]bool{},
 		hostProbes:            map[string]HostProbeResult{},
@@ -2191,11 +2201,16 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			targets := routineRooms{}
 			if inv.Resource == "room" && inv.ID != "" {
 				s.catchUpCurrentRoom(ctx, gen, inv)
+				s.verifyRoomQuoteTargetsAsync(ctx, gen, inv.ID)
 				if s.matchesRoutineTenant(inv.TenantID) {
 					targets[inv.ID] = true
 				}
 			} else if inv.Resource == "room-run-status" {
 				s.refreshRoomRunStatusesAsync(ctx, gen, inv.ID)
+				if inv.ID != "" {
+					s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{Resource: "room", ID: inv.ID, TenantID: inv.TenantID})
+					s.verifyRoomQuoteTargetsAsync(ctx, gen, inv.ID)
+				}
 			}
 			s.scheduleRefresh(ctx, gen, targets)
 		},

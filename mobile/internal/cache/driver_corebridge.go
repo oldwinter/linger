@@ -450,6 +450,22 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		m.messages[asString(args, 0)] = memMessageRow{roomID: asString(args, 1), roomSeq: asInt64(args, 2), payload: asString(args, 5), createdAt: asString(args, 6)}
 		return nil
 
+	case norm == "DELETE FROM messages WHERE message_id = ? AND room_id = ?":
+		id := asString(args, 0)
+		roomID := asString(args, 1)
+		if row, ok := m.messages[id]; ok && row.roomID == roomID {
+			delete(m.messages, id)
+		}
+		return nil
+
+	case norm == "DELETE FROM messages WHERE message_id = ?":
+		delete(m.messages, asString(args, 0))
+		return nil
+
+	case norm == "DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?":
+		delete(m.embeddings, "message\x00"+asString(args, 0))
+		return nil
+
 	case strings.HasPrefix(norm, "INSERT INTO actors("):
 		m.actors[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 4), updatedAt: asString(args, 5)}
 		return nil
@@ -652,6 +668,17 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 			if m.outbox[i].id == id {
 				m.outbox[i].attempts++
 				m.outbox[i].lastError = lastErr
+				break
+			}
+		}
+		return nil
+
+	case norm == "UPDATE outbox_queue SET payload_json = ? WHERE id = ?":
+		payload := asString(args, 0)
+		id := asInt64(args, 1)
+		for i := range m.outbox {
+			if m.outbox[i].id == id {
+				m.outbox[i].payloadJSON = payload
 				break
 			}
 		}

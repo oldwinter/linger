@@ -37,6 +37,10 @@ func (s *AppStore) resetWorkspaceLocked() {
 			s.workspaceDrafts = make(map[string]map[string]string)
 		}
 		s.workspaceDrafts[s.workspaceScope] = s.roomDrafts
+		if s.workspaceDraftMeta == nil {
+			s.workspaceDraftMeta = make(map[string]map[string]RoomDraftMeta)
+		}
+		s.workspaceDraftMeta[s.workspaceScope] = cloneDraftMetaMap(s.roomDraftMeta)
 	}
 	s.workspaceScope = ""
 	s.recheckIdentity = false
@@ -80,7 +84,11 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.roomHasMore = map[string]bool{}
 	s.roomNextCursor = map[string]string{}
 	s.roomDrafts = map[string]string{}
+	s.roomDraftMeta = map[string]RoomDraftMeta{}
 	s.roomDraftSeq = map[string]uint64{}
+	s.roomPins = map[string][]api.Message{}
+	s.retractedMessages = map[string]map[string]bool{}
+	s.inferredRetractedSeq = map[string]map[string]int64{}
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}
@@ -268,6 +276,10 @@ func (s *AppStore) bindWorkspaceSession(
 		if drafts := s.workspaceDrafts[scope]; drafts != nil {
 			s.roomDrafts = drafts
 			delete(s.workspaceDrafts, scope)
+		}
+		if draftMeta := s.workspaceDraftMeta[scope]; draftMeta != nil {
+			s.roomDraftMeta = draftMeta
+			delete(s.workspaceDraftMeta, scope)
 		}
 	} else if s.identity == nil && me != nil {
 		s.advanceWorkspaceLocked()

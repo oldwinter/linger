@@ -27,33 +27,44 @@ func (s *AppStore) setRoomPaginationLocked(id string, page api.PageMeta) {
 }
 
 // Fetching history must not acknowledge messages newer than the loaded window.
-func (s *AppStore) prependRoomHistoryLocked(id string, page api.MessagePage) {
-	existing := s.roomMessages[id]
+func (s *AppStore) prependRoomHistoryLocked(id string, page api.MessagePage) []api.Message {
+	visible := s.filterMessagesAgainstTombstonesLocked(id, page.Items)
+	existing := s.filterMessagesAgainstTombstonesLocked(id, s.roomMessages[id])
 	seen := make(map[string]bool, len(existing))
 	for _, m := range existing {
 		seen[m.ID] = true
 	}
-	merged := make([]api.Message, 0, len(page.Items)+len(existing))
-	for _, m := range page.Items {
+	merged := make([]api.Message, 0, len(visible)+len(existing))
+	for _, m := range visible {
 		if !seen[m.ID] {
 			merged = append(merged, m)
 		}
 	}
 	s.roomMessages[id] = append(merged, existing...)
 	s.setRoomPaginationLocked(id, page.Page)
+	return visible
 }
 
-func (s *AppStore) applyRoomBodyLocked(id string, page api.MessagePage, keepHistory bool) bool {
+func (s *AppStore) applyRoomBodyLocked(id string, page api.MessagePage, keepHistory bool) (bool, []string, []string, []api.Message) {
 	b := &s.roomBodies
 	if page.SnapshotRoomSeq < b.applied[id] {
-		return false
+		return false, nil, nil, nil
 	}
+	confirmedRetracted, inferredRetracted := s.detectRetractedInPageLocked(id, page)
+	for _, rid := range confirmedRetracted {
+		s.recordRetractedIDLocked(id, rid)
+	}
+	for _, rid := range inferredRetracted {
+		s.recordInferredRetractedIDLocked(id, rid, page.SnapshotRoomSeq)
+	}
+	visible := s.filterPageMessagesLocked(id, page)
+
 	// Retain already paged-in history and its older-page cursor when a
 	// background refresh overlaps the loaded window.
 	var history []api.Message
-	if keepHistory && page.Page.HasMore && len(page.Items) > 0 && page.Items[0].RoomSeq != nil {
-		for _, msg := range s.roomMessages[id] {
-			if msg.RoomSeq == nil || *msg.RoomSeq >= *page.Items[0].RoomSeq {
+	if keepHistory && page.Page.HasMore && len(visible) > 0 && visible[0].RoomSeq != nil {
+		for _, msg := range s.filterMessagesAgainstTombstonesLocked(id, s.roomMessages[id]) {
+			if msg.RoomSeq == nil || *msg.RoomSeq >= *visible[0].RoomSeq {
 				break
 			}
 			history = append(history, msg)
@@ -66,9 +77,9 @@ func (s *AppStore) applyRoomBodyLocked(id string, page api.MessagePage, keepHist
 		b.applied = make(map[string]int64)
 	}
 	b.applied[id] = page.SnapshotRoomSeq
-	// Cache writes continue to use page.Items outside the lock.
-	s.roomMessages[id] = append(history, page.Items...)
-	return true
+	// Cache writes continue to use visible items outside the lock.
+	s.roomMessages[id] = append(history, visible...)
+	return true, confirmedRetracted, inferredRetracted, visible
 }
 
 // Fetch only as far back as the last applied snapshot. Pages are oldest
@@ -170,7 +181,12 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 		runs, _ := client.ListRoomRunStatuses(ctx, id)
 
 		s.mu.Lock()
-		if s.connGen != gen || session.Generation != s.workspaceGen || ctx.Err() != nil || !s.applyRoomBodyLocked(id, page, loaded) {
+		if s.connGen != gen || session.Generation != s.workspaceGen || ctx.Err() != nil {
+			s.mu.Unlock()
+			continue
+		}
+		bodyApplied, confirmedRetracted, inferredRetracted, visibleItems := s.applyRoomBodyLocked(id, page, loaded)
+		if !bodyApplied {
 			s.mu.Unlock()
 			continue
 		}
@@ -180,8 +196,11 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 		s.rebuildPendingDecisionsLocked()
 		cs := session.Cache
 		s.mu.Unlock()
-		if cs != nil {
-			_ = cs.UpsertMessages(ctx, page.Items)
+		if cs != nil && len(visibleItems) > 0 {
+			_ = cs.UpsertMessages(ctx, visibleItems)
+		}
+		if len(confirmedRetracted) > 0 || len(inferredRetracted) > 0 {
+			s.applyPageRetractionsForSession(ctx, session, id, confirmedRetracted, inferredRetracted, page.SnapshotRoomSeq, true)
 		}
 		s.notify()
 	}
