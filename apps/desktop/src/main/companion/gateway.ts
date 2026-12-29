@@ -45,6 +45,10 @@ import {
   summarizeWorkspace,
   type WorkspaceRootSpec,
 } from "./workspace-inspector.js";
+import {
+  isVoiceSettingsPatchRoute,
+  readAndValidateVoiceSettingsPatchBody,
+} from "./voice-settings-guard.js";
 
 export interface CompanionRuntimeStatusSnapshot {
   readonly computer_id: string | null;
@@ -1733,6 +1737,18 @@ export class CompanionGateway {
         isLoopbackHost(new URL(teamhubBase).hostname)
           ? await companionSigningKey(teamhubBase)
           : undefined;
+      let overrideBody: Buffer | undefined;
+      if (isVoiceSettingsPatchRoute(method, pathname)) {
+        const guarded = await readAndValidateVoiceSettingsPatchBody(
+          req,
+          this.#options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS,
+        );
+        if (!guarded.ok) {
+          writeError(res, guarded.status, guarded.code, guarded.message);
+          return;
+        }
+        overrideBody = guarded.canonicalBody;
+      }
       if (
         this.#options.pairing.getDeviceSession(device.device_id) !== session
       ) {
@@ -1749,6 +1765,7 @@ export class CompanionGateway {
         pathname,
         encodedPath,
         search,
+        overrideBody,
       );
       return;
     }
@@ -1785,6 +1802,7 @@ export class CompanionGateway {
     pathname: string,
     encodedPath: string,
     search: string,
+    overrideBody?: Buffer,
   ): void {
     const deviceId = device.device_id;
     const target = new URL(teamhubBase);
@@ -1839,6 +1857,12 @@ export class CompanionGateway {
       target.host,
       extraHeaders,
     );
+    if (overrideBody !== undefined) {
+      delete upstreamHeaders["content-encoding"];
+      delete upstreamHeaders["transfer-encoding"];
+      upstreamHeaders["content-type"] = "application/json; charset=utf-8";
+      upstreamHeaders["content-length"] = String(overrideBody.length);
+    }
 
     let upstreamRes: IncomingMessage | undefined;
     let cleanedUp = false;
@@ -2028,7 +2052,11 @@ export class CompanionGateway {
       upstreamRes?.destroy();
     });
 
-    req.pipe(upstreamReq);
+    if (overrideBody !== undefined) {
+      upstreamReq.end(overrideBody);
+    } else {
+      req.pipe(upstreamReq);
+    }
   }
 
   #handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {

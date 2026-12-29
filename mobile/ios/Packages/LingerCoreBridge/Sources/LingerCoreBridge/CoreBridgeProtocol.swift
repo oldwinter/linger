@@ -174,6 +174,21 @@ public actor MockCoreBridge: CoreBridgeClient {
     public var mockPulseCurationLoadFails: Bool = false
     public var mockPulseSaveToPocketFails: Bool = false
     public var mockPulseGeneratingRemaining: Int = 0
+    public var voiceVocabularySettings = VoiceVocabularySettingsDTO(
+        customVocabulary: ["Linger", "CoreBridge", "Soniox", "LiveKit"],
+        spokenLanguages: ["en", "zh"],
+        summaryOutputLanguage: "auto_dominant",
+        summaryOutputLanguageExplicit: false,
+        legacyLanguage: "auto",
+        updatedAt: "2026-12-30T00:00:00Z"
+    )
+    public var voiceVocabularyWikiSuggestions: [VoiceVocabularyWikiSuggestionDTO] = [
+        VoiceVocabularyWikiSuggestionDTO(term: "Linger", sourceKind: "project", pageId: "mock_wiki_1", pageTitle: "Linger Architecture", alreadyInVocabulary: true),
+        VoiceVocabularyWikiSuggestionDTO(term: "TeamHub", sourceKind: "project", pageId: "mock_wiki_2", pageTitle: "TeamHub Service Guide", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Noise XK", sourceKind: "glossary", pageId: "mock_wiki_3", pageTitle: "Relay Security Spec", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Alex Rivera", sourceKind: "contact", pageId: "mock_wiki_4", pageTitle: "Core Contacts", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Northstar Labs", sourceKind: "client", pageId: "mock_wiki_5", pageTitle: "Q4 Client Brief", alreadyInVocabulary: false),
+    ]
 
     public init(
         hosts: [HostProfileDTO] = [
@@ -1101,6 +1116,58 @@ public actor MockCoreBridge: CoreBridgeClient {
             )
             personalPulseIdeas.insert(idea, at: 0)
             let dto = PersonalPulseIdeaResultDTO(idea: idea, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.get":
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateTerms":
+            let terms = payload?.objectValue?["terms"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: terms,
+                spokenLanguages: voiceVocabularySettings.spokenLanguages,
+                summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
+                summaryOutputLanguageExplicit: voiceVocabularySettings.summaryOutputLanguageExplicit,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateSpokenLanguages":
+            let langs = payload?.objectValue?["spoken_languages"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: voiceVocabularySettings.customVocabulary,
+                spokenLanguages: langs,
+                summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
+                summaryOutputLanguageExplicit: voiceVocabularySettings.summaryOutputLanguageExplicit,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateSummaryLanguage":
+            let code = payload?.objectValue?["summary_output_language"]?.stringValue ?? "auto_dominant"
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: voiceVocabularySettings.customVocabulary,
+                spokenLanguages: voiceVocabularySettings.spokenLanguages,
+                summaryOutputLanguage: code,
+                summaryOutputLanguageExplicit: true,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.wikiSuggestions":
+            let existingKeys = Set(voiceVocabularySettings.customVocabulary.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let items = voiceVocabularyWikiSuggestions.map { item in
+                VoiceVocabularyWikiSuggestionDTO(
+                    term: item.term,
+                    sourceKind: item.sourceKind,
+                    pageId: item.pageId,
+                    pageTitle: item.pageTitle,
+                    alreadyInVocabulary: existingKeys.contains(item.term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                )
+            }
+            let dto = VoiceVocabularyWikiSuggestionsDTO(suggestions: items, demo: demoMode)
             return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
         default:
             break

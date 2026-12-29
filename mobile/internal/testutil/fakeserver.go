@@ -91,20 +91,21 @@ type FakeServer struct {
 	ObservedSecFetch   int
 	RequestedEndpoints []string
 
-	closed             bool
-	sseSubs            map[chan SSEFrame]struct{}
-	voiceSSESubs       map[chan SSEFrame]struct{}
-	voiceState         *VoiceServerState
-	briefingState      *BriefingServerState
-	handoffState       *HandoffServerState
-	studioState        *StudioServerState
-	lifeAlchemyState   *LifeAlchemyServerState
-	personalPulseState *PersonalPulseServerState
-	phase206State      *Phase206ServerState
-	privacyJuryState   *PrivacyJuryServerState
-	c2                 *C2FakeServer
-	vnext              *VNextFakeState
-	beforeServe        func(w http.ResponseWriter, r *http.Request) bool
+	closed               bool
+	sseSubs              map[chan SSEFrame]struct{}
+	voiceSSESubs         map[chan SSEFrame]struct{}
+	voiceState           *VoiceServerState
+	briefingState        *BriefingServerState
+	handoffState         *HandoffServerState
+	studioState          *StudioServerState
+	lifeAlchemyState     *LifeAlchemyServerState
+	personalPulseState   *PersonalPulseServerState
+	voiceVocabularyState *VoiceVocabularyServerState
+	phase206State        *Phase206ServerState
+	privacyJuryState     *PrivacyJuryServerState
+	c2                   *C2FakeServer
+	vnext                *VNextFakeState
+	beforeServe          func(w http.ResponseWriter, r *http.Request) bool
 }
 
 // SetBeforeServe installs an optional request interceptor invoked at the start
@@ -633,6 +634,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.serveBriefingRoute(w, r):
 		return
 	case f.servePersonalPulseRoute(w, r):
+		return
+	case f.serveVoiceVocabularyRoute(w, r):
 		return
 	case f.serveHandoffRoute(w, r):
 		return

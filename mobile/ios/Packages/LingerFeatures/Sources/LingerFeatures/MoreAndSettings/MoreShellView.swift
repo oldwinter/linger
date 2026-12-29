@@ -141,6 +141,8 @@ public struct MoreShellView: View {
                     PinnedCardsView(store: store)
                 case .personalPulse:
                     PersonalPulseView(store: store)
+                case .voiceVocabulary:
+                    VoiceVocabularyView(store: store)
                 case .settingsDetail(let section):
                     settingsDetailDestination(section)
                 }
@@ -763,7 +765,20 @@ public struct MoreShellView: View {
             )
         }
 
-        if searchResult.isSearching && !searchResult.hasAnyMatch {
+        let trimmedQuery = store.settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showVoiceVocabRow: Bool = {
+            guard !trimmedQuery.isEmpty else { return true }
+            let keys = [
+                "voice_vocab_entry_title",
+                "voice_vocab_entry_subtitle",
+                "voice_vocab_spoken_title",
+                "voice_vocab_summary_title",
+                "voice_vocab_import_wiki",
+            ]
+            return keys.contains { TownL10n.string($0, language: language).localizedCaseInsensitiveContains(trimmedQuery) }
+        }()
+
+        if searchResult.isSearching && !searchResult.hasAnyMatch && !showVoiceVocabRow {
             VStack(alignment: .leading, spacing: 6) {
                 Text(TownL10n.string("ios_w9_settings_search_empty_title", language: language))
                     .font(TownTypography.rowTitle.weight(.semibold))
@@ -845,6 +860,20 @@ public struct MoreShellView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 4)
+            .background(cardSurface)
+        }
+
+        // VOICE VOCABULARY & LANGUAGES
+        if showVoiceVocabRow {
+            sectionEyebrow(TownL10n.string("voice_vocab_entry_title", language: language))
+
+            workspaceRow(
+                icon: .townSubtitles,
+                title: TownL10n.string("voice_vocab_entry_title", language: language)
+            ) {
+                store.openVoiceVocabulary()
+            }
+            .padding(.horizontal, 14)
             .background(cardSurface)
         }
 
