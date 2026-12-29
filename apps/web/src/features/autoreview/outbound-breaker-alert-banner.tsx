@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
-import { formatDateTime } from "@/lib/date-format";
+import { formatDateTime, parseValidTimestamp } from "@/lib/date-format";
 
 import type { AutoReviewBreakerAlert } from "./api";
 import { outboundBreakerAlertMessages as m } from "./outbound-breaker-alert.messages";
@@ -21,36 +21,43 @@ function isExplicitDenial(alert: AutoReviewBreakerAlert): boolean {
 
 function isHalted(alert: AutoReviewBreakerAlert): boolean {
   return (
+    isExplicitDenial(alert) ||
     alert.state === "halted" ||
     alert.kind === "transient_halt" ||
+    alert.reason === "transient_limit" ||
     Boolean(alert.manual_resume_required)
   );
 }
 
 function formatRemaining(seconds: number, locale: string): string {
   const wholeSeconds = Math.max(0, Math.ceil(seconds));
+  const hours = Math.floor(wholeSeconds / 3600);
+  const hourRemainder = wholeSeconds % 3600;
   const minutes = Math.floor(wholeSeconds / 60);
   const rest = wholeSeconds % 60;
+  if (hours > 0) {
+    const minuteRemainder = Math.floor(hourRemainder / 60);
+    if (locale.startsWith("zh")) {
+      return minuteRemainder > 0
+        ? `${hours} \u5c0f\u65f6 ${minuteRemainder} \u5206`
+        : `${hours} \u5c0f\u65f6`;
+    }
+    return `${hours}h ${minuteRemainder}m`;
+  }
   if (locale.startsWith("zh")) {
     return minutes > 0 ? `${minutes} \u5206 ${rest} \u79d2` : `${rest} \u79d2`;
   }
   return minutes > 0 ? `${minutes}m ${rest}s` : `${rest}s`;
 }
 
-function parseValidTimestamp(until: string): number | null {
-  const timestamp = Date.parse(until);
-  if (!Number.isFinite(timestamp)) return null;
-  const isoDate = /^(\d{4}-\d{2}-\d{2})T/.exec(until)?.[1];
-  if (isoDate && !new Date(timestamp).toISOString().startsWith(isoDate)) {
-    return null;
-  }
-  return timestamp;
-}
-
-function remainingText(until: string, now: number, locale: string): string {
+function remainingText(
+  until: string,
+  now: number,
+  locale: string,
+): string | null {
   const timestamp = parseValidTimestamp(until);
-  if (timestamp === null) return "\u2014";
-  return formatRemaining((timestamp - now) / 1000, locale);
+  if (timestamp === null || timestamp.getTime() <= now) return null;
+  return formatRemaining((timestamp.getTime() - now) / 1000, locale);
 }
 
 export interface OutboundBreakerAlertBannerProps {
@@ -58,7 +65,7 @@ export interface OutboundBreakerAlertBannerProps {
   readonly isResetting: boolean;
   readonly resetError?: string | null;
   readonly onResetTarget: (target: string) => void;
-  readonly onResetAll: () => void;
+  readonly onResetAll: (targets: readonly string[]) => void;
 }
 
 /** Shows active outbound access pauses without reserving space when healthy. */
@@ -78,10 +85,14 @@ export function OutboundBreakerAlertBanner({
       )
     : [];
   const hasCooldown = safeAlerts.some((alert) => !isHalted(alert));
+  const resumableAlerts = safeAlerts.filter(
+    (alert) => isHalted(alert) && alert.can_manual_reset !== false,
+  );
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     if (!hasCooldown) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [hasCooldown]);
@@ -100,12 +111,14 @@ export function OutboundBreakerAlertBanner({
           <Icon className="shrink-0" icon={ShieldAlertIcon} size={16} />
           <span>{t(m.heading)}</span>
         </div>
-        {safeAlerts.length > 1 ? (
+        {resumableAlerts.length > 1 ? (
           <Button
             data-testid="breaker-reset-all-button"
             data-voice-risk="confirm"
             disabled={isResetting}
-            onClick={onResetAll}
+            onClick={() =>
+              onResetAll(resumableAlerts.map((alert) => alert.target))
+            }
             size="compact"
             tone="secondary"
           >
@@ -120,7 +133,7 @@ export function OutboundBreakerAlertBanner({
           className="text-xs text-app-danger"
           data-testid="breaker-reset-error"
         >
-          {t(m.resetFailed)}
+          {t(m.resetFailed, { reason: resetError })}
         </p>
       ) : null}
 
@@ -129,10 +142,10 @@ export function OutboundBreakerAlertBanner({
           const explicitDenial = isExplicitDenial(alert);
           const halted = isHalted(alert);
           const until = alert.retry_after_until || alert.cooldown_until;
-          const formattedUntil =
-            parseValidTimestamp(until) === null
-              ? "\u2014"
-              : formatDateTime(until, undefined, locale) || "\u2014";
+          const parsedUntil = parseValidTimestamp(until);
+          const formattedUntil = parsedUntil
+            ? formatDateTime(parsedUntil, undefined, locale)
+            : "";
           const remaining = remainingText(until, now, locale);
           const title = explicitDenial
             ? t(m.explicitDenialTitle, { target: alert.target })
@@ -157,10 +170,10 @@ export function OutboundBreakerAlertBanner({
                 <p className="mt-1 text-muted-foreground [overflow-wrap:anywhere]">
                   {body}
                 </p>
-                {!explicitDenial ? (
+                {!halted ? (
                   <p className="mt-1 text-muted-foreground tabular-nums">
-                    {remaining === "—"
-                      ? t(m.noResumeTime)
+                    {remaining === null
+                      ? `${t(m.noResumeTime)}${formattedUntil ? ` ${formattedUntil}` : ""}`
                       : t(m.expectedResume, {
                           remaining,
                           until: formattedUntil,
@@ -168,7 +181,7 @@ export function OutboundBreakerAlertBanner({
                   </p>
                 ) : null}
               </div>
-              {alert.manual_resume_required ? (
+              {halted && alert.can_manual_reset !== false ? (
                 <Button
                   data-testid={`breaker-reset-${alert.target}`}
                   data-voice-risk="confirm"

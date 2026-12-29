@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
-import { formatDateTime } from "@/lib/date-format";
+import zhCNOutbound from "@/i18n/locales/lingerx/autoreview-outbound.zh-CN.json";
+import { formatDateTime, parseValidTimestamp } from "@/lib/date-format";
 
 import type { AutoReviewClient, AutoReviewOverviewResponse } from "./api";
 import { AutoreviewConsoleSection } from "./autoreview-console-section";
@@ -563,6 +564,10 @@ describe("AutoreviewConsoleSection", () => {
     expect(
       screen.getByTestId("breaker-alert-api.example.com"),
     ).toHaveTextContent(formatDateTime(cooldownIso, undefined, "en-US"));
+    expect(
+      parseValidTimestamp("2026-12-30T01:00:00+08:00")?.toISOString(),
+    ).toBe("2026-12-29T17:00:00.000Z");
+    expect(parseValidTimestamp("0")).toBeNull();
 
     await setLanguage("zh-CN");
     rerender(
@@ -599,5 +604,137 @@ describe("AutoreviewConsoleSection", () => {
       expect(item.textContent).toContain("api.example.com");
       expect(item.textContent).not.toContain("Invalid Date");
     }
+  });
+
+  it("keeps halted denial and transient-halt rows actionable without an automatic resume line", async () => {
+    const makeHaltedAlert = (
+      target: string,
+      kind: "explicit_denial" | "transient_halt",
+      reason: "explicit_denial" | "transient_limit",
+    ) => ({
+      can_manual_reset: true,
+      consecutive_errors: 3,
+      cooldown_until: "2026-12-30T13:00:00Z",
+      kind,
+      limit_per_hour: 80,
+      limit_per_minute: 15,
+      manual_resume_required: false,
+      reason,
+      requests_last_hour: 4,
+      requests_last_minute: 4,
+      retry_after_until: "2026-12-30T13:00:00Z",
+      source: "local_daemon" as const,
+      state: "halted" as const,
+      target,
+      tripped_at: "2026-12-30T12:45:00Z",
+    });
+
+    render(
+      <OutboundBreakerAlertBanner
+        alerts={[
+          makeHaltedAlert(
+            "docs.northstar.example",
+            "explicit_denial",
+            "explicit_denial",
+          ),
+          makeHaltedAlert(
+            "api.northstar.example",
+            "transient_halt",
+            "transient_limit",
+          ),
+        ]}
+        isResetting={false}
+        onResetAll={vi.fn()}
+        onResetTarget={vi.fn()}
+      />,
+    );
+
+    for (const target of ["docs.northstar.example", "api.northstar.example"]) {
+      const row = screen.getByTestId(`breaker-alert-${target}`);
+      expect(row).not.toHaveTextContent("Expected to resume");
+      expect(within(row).getByTestId(`breaker-reset-${target}`)).toBeVisible();
+    }
+  });
+
+  it("keeps breaker reset errors in one banner and preserves their reason", async () => {
+    const client = makeClient();
+    client.resetBreaker = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "FORBIDDEN",
+        message: "Only organization administrators can change this setting.",
+        status: 403,
+      }),
+    );
+    renderConsole(client);
+
+    fireEvent.click(await screen.findByTestId("breaker-reset-resy.com"));
+    const error = await screen.findByTestId("breaker-reset-error");
+    expect(error).toHaveTextContent(
+      "Only organization administrators can change this Auto-review setting.",
+    );
+    expect(
+      screen.getAllByText(/Only organization administrators/),
+    ).toHaveLength(1);
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Natural-language rule" }),
+      { target: { value: "Ask before deploying" } },
+    );
+    fireEvent.click(screen.getByTestId("autoreview-add-rule-button"));
+    expect(await screen.findByTestId("breaker-reset-error")).toBeVisible();
+  });
+
+  it("renders the autoreviewOutbound Chinese shard and isolates batch recovery from cooldown", async () => {
+    await setLanguage("zh-CN");
+    const halted = makeOverview().circuit_breaker_alerts[0];
+    if (!halted) throw new Error("missing halted alert fixture");
+    const cooldown = {
+      ...halted,
+      can_manual_reset: false,
+      cooldown_until: "2026-12-30T13:15:00Z",
+      kind: "rate_limit_cooldown" as const,
+      manual_resume_required: false,
+      reason: "upstream_rate_limited" as const,
+      retry_after_until: "2026-12-30T13:15:00Z",
+      state: "cooldown" as const,
+      target: "api.northstar.example",
+    };
+
+    render(
+      <OutboundBreakerAlertBanner
+        alerts={[halted, cooldown]}
+        isResetting={false}
+        onResetAll={vi.fn()}
+        onResetTarget={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByTestId("outbound-breaker-alert-banner"),
+    ).toHaveTextContent(zhCNOutbound.autoreviewOutbound.heading);
+    expect(
+      screen.queryByTestId("breaker-reset-all-button"),
+    ).not.toBeInTheDocument();
+    cleanup();
+
+    const secondHalted = {
+      ...halted,
+      target: "admin.northstar.example",
+    };
+    const client = makeClient(
+      makeOverview({
+        circuit_breaker_alerts: [halted, cooldown, secondHalted],
+      }),
+    );
+    renderConsole(client);
+    fireEvent.click(await screen.findByTestId("breaker-reset-all-button"));
+    await waitFor(() => {
+      expect(client.resetBreaker).toHaveBeenCalledTimes(2);
+    });
+    expect(client.resetBreaker).toHaveBeenCalledWith("resy.com");
+    expect(client.resetBreaker).toHaveBeenCalledWith("admin.northstar.example");
+    expect(client.resetBreaker).not.toHaveBeenCalledWith(
+      "api.northstar.example",
+    );
+    expect(client.resetBreaker).not.toHaveBeenCalledWith("*");
   });
 });

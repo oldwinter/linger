@@ -3,8 +3,6 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
-type GeneratedAutoReviewOverviewResponse =
-  components["schemas"]["AutoReviewOverviewResponse"];
 export type AutoReviewConfigPatchRequest =
   components["schemas"]["AutoReviewConfigPatchRequest"];
 export type AutoReviewPersonalRuleInput =
@@ -19,34 +17,10 @@ export type AutoReviewEvaluateRequest =
   components["schemas"]["AutoReviewEvaluateRequest"];
 export type AutoReviewEvaluateResponse =
   components["schemas"]["AutoReviewEvaluateResponse"];
-type GeneratedAutoReviewBreakerAlert =
+export type AutoReviewBreakerAlert =
   components["schemas"]["AutoReviewBreakerAlert"];
-
-/**
- * The runtime adds the E10 alert fields while the public contract remains
- * backward-compatible with clients from before the rollout.
- */
-export type AutoReviewBreakerAlert = Omit<
-  GeneratedAutoReviewBreakerAlert,
-  "reason"
-> & {
-  readonly kind?: "explicit_denial" | "rate_limit_cooldown" | "transient_halt";
-  readonly manual_resume_required?: boolean;
-  readonly reason:
-    | GeneratedAutoReviewBreakerAlert["reason"]
-    | "explicit_denial"
-    | "transient_limit"
-    | "consecutive_upstream_error";
-  readonly retry_after_until?: string;
-  readonly state?: "cooldown" | "halted";
-};
-
-export type AutoReviewOverviewResponse = Omit<
-  GeneratedAutoReviewOverviewResponse,
-  "circuit_breaker_alerts"
-> & {
-  readonly circuit_breaker_alerts: readonly AutoReviewBreakerAlert[];
-};
+export type AutoReviewOverviewResponse =
+  components["schemas"]["AutoReviewOverviewResponse"];
 
 export interface AutoReviewClient {
   getOverview: () => Promise<AutoReviewOverviewResponse>;

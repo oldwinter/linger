@@ -20,9 +20,10 @@ type OutboundBreaker interface {
 
 var (
 	browserHTTP429Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+429|http(?:/[0-9.]+)?\s+429|too\s+many\s+requests)\b`)
+	browserHTTP401Re   = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*(?:status[:\s=]+401|http(?:/[0-9.]+)?\s+401|401\s+unauthorized)\b`)
 	browserHTTP403Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+403|http(?:/[0-9.]+)?\s+403|403\s+forbidden)\b`)
 	browserHTTP503Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+503|http(?:/[0-9.]+)?\s+503|503\s+(?:service\s+)?unavailable)\b`)
-	retryAfterHeaderRe = regexp.MustCompile(`(?i)retry-after`)
+	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*"?Retry-After"?\s*[:=]\s*`)
 )
 
 // SetOutboundBreaker attaches an OutboundBreaker to Manager.
@@ -106,11 +107,14 @@ func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json
 		// Inspect up to 8 KiB of response metadata for HTTP 429/403 status markers.
 		limit := min(len(result), 8192)
 		corpus.Write(result[:limit])
+		appendBrowserOutcomeStrings(&corpus, result[:limit])
 	}
 	text := corpus.String()
 	switch {
 	case browserHTTP429Re.MatchString(text):
 		breaker.RecordOutboundHTTPStatus(targetURL, 429, parseRetryAfter(text, time.Now()))
+	case browserHTTP401Re.MatchString(text):
+		breaker.RecordOutboundHTTPStatus(targetURL, 401, 0)
 	case browserHTTP403Re.MatchString(text):
 		breaker.RecordOutboundHTTPStatus(targetURL, 403, 0)
 	case browserHTTP503Re.MatchString(text):
@@ -120,34 +124,124 @@ func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json
 	}
 }
 
+func appendBrowserOutcomeStrings(corpus *strings.Builder, raw []byte) {
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return
+	}
+	var appendValue func(any)
+	appendValue = func(value any) {
+		switch typed := value.(type) {
+		case string:
+			corpus.WriteByte('\n')
+			corpus.WriteString(typed)
+		case map[string]any:
+			for _, nested := range typed {
+				appendValue(nested)
+			}
+		case []any:
+			for _, nested := range typed {
+				appendValue(nested)
+			}
+		}
+	}
+	appendValue(decoded)
+}
+
 const maxBrowserRetryAfter = 24 * time.Hour
 
 // parseRetryAfter extracts the standard Retry-After header from browser relay
 // metadata. Relay errors can be either JSON or a plain response transcript, so
 // this intentionally accepts both quoted and unquoted header values.
 func parseRetryAfter(text string, now time.Time) time.Duration {
-	match := retryAfterHeaderRe.FindStringIndex(text)
-	if match == nil {
-		return 0
+	if decoded, ok := parseRetryAfterJSON(text, now); ok {
+		return decoded
 	}
-	value := strings.TrimSpace(text[match[1]:])
-	if separator := strings.IndexAny(value, ":="); separator >= 0 && separator <= 2 {
-		value = value[separator+1:]
+	return parseRetryAfterText(text, now)
+}
+
+func parseRetryAfterJSON(text string, now time.Time) (time.Duration, bool) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return 0, false
 	}
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0
+	return findRetryAfterJSONValue(value, now)
+}
+
+func findRetryAfterJSONValue(value any, now time.Time) (time.Duration, bool) {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, nested := range typed {
+			if strings.EqualFold(strings.TrimSpace(key), "Retry-After") {
+				if retry, ok := parseRetryAfterJSONScalar(nested, now); ok {
+					return retry, true
+				}
+			}
+		}
+		for _, nested := range typed {
+			if retry, ok := findRetryAfterJSONValue(nested, now); ok {
+				return retry, true
+			}
+		}
+	case []any:
+		for _, nested := range typed {
+			if retry, ok := findRetryAfterJSONValue(nested, now); ok {
+				return retry, true
+			}
+		}
+	case string:
+		if retry := parseRetryAfterText(typed, now); retry > 0 {
+			return retry, true
+		}
 	}
-	if value[0] == '"' || value[0] == '\'' {
-		quote := value[0]
-		value = value[1:]
-		if end := strings.IndexByte(value, quote); end >= 0 {
+	return 0, false
+}
+
+func parseRetryAfterJSONScalar(value any, now time.Time) (time.Duration, bool) {
+	switch typed := value.(type) {
+	case json.Number:
+		retry := parseRetryAfterValue(typed.String(), now)
+		return retry, retry > 0
+	case string:
+		retry := parseRetryAfterValue(strings.TrimSpace(typed), now)
+		return retry, retry > 0
+	default:
+		return 0, false
+	}
+}
+
+func parseRetryAfterText(text string, now time.Time) time.Duration {
+	text = strings.ReplaceAll(text, `\r\n`, "\n")
+	text = strings.ReplaceAll(text, `\n`, "\n")
+	text = strings.ReplaceAll(text, `\r`, "\r")
+	for _, match := range retryAfterHeaderRe.FindAllStringIndex(text, -1) {
+		value := text[match[1]:]
+		if end := strings.IndexAny(value, "\r\n"); end >= 0 {
 			value = value[:end]
 		}
-	} else if end := strings.IndexAny(value, "\r\n}]"); end >= 0 {
-		value = value[:end]
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if value[0] == '"' || value[0] == '\'' {
+			quote := value[0]
+			value = value[1:]
+			if end := strings.IndexByte(value, quote); end >= 0 {
+				value = value[:end]
+			}
+		}
+		if retry := parseRetryAfterValue(value, now); retry > 0 {
+			return retry
+		}
 	}
-	value = strings.Trim(value, " \t,]}\"'")
+	return 0
+}
+
+func parseRetryAfterValue(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	value = strings.Trim(value, " \t,;]}\"'")
 	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
 		if seconds <= 0 {
 			return 0

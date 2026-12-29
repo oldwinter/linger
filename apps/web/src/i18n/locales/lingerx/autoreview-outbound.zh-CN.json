@@ -11,6 +11,6 @@
     "noResumeTime": "等对方准备好后，我们会再次检查。",
     "manualResumeAction": "恢复访问",
     "resetAllAction": "恢复全部访问",
-    "resetFailed": "暂时无法恢复访问，其他站点不受影响。"
+    "resetFailed": "暂时无法恢复访问：{reason}"
   }
 }

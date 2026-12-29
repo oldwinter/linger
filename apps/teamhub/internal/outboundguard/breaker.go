@@ -119,7 +119,7 @@ type Alert struct {
 	LastStatusCode       int        `json:"last_status_code,omitempty"`
 	TrippedAt            string     `json:"tripped_at"`
 	CooldownUntil        string     `json:"cooldown_until"`
-	RetryAfterUntil      string     `json:"retry_after_until"`
+	RetryAfterUntil      string     `json:"retry_after_until,omitempty"`
 	ShouldNotify         bool       `json:"should_notify,omitempty"`
 	CanManualReset       bool       `json:"can_manual_reset"`
 	ManualResumeRequired bool       `json:"manual_resume_required"`
@@ -1313,6 +1313,10 @@ func makeAlert(b *bucket, cfg Config, now time.Time) Alert {
 	if b.halted() {
 		state = "halted"
 	}
+	retryAfterUntil := b.cooldownUntil.UTC().Format(time.RFC3339)
+	if b.halted() {
+		retryAfterUntil = ""
+	}
 	return Alert{
 		Target:               b.target,
 		State:                state,
@@ -1326,7 +1330,7 @@ func makeAlert(b *bucket, cfg Config, now time.Time) Alert {
 		LastStatusCode:       b.lastStatusCode,
 		TrippedAt:            b.trippedAt.UTC().Format(time.RFC3339),
 		CooldownUntil:        b.cooldownUntil.UTC().Format(time.RFC3339),
-		RetryAfterUntil:      b.cooldownUntil.UTC().Format(time.RFC3339),
+		RetryAfterUntil:      retryAfterUntil,
 		CanManualReset:       true,
 		ManualResumeRequired: b.halted(),
 		Source:               "teamhub",

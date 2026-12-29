@@ -316,8 +316,7 @@ func (b *OutboundCircuitBreaker) ActiveAlerts() []BreakerAlert {
 	alerts := make([]BreakerAlert, 0)
 	for _, bucket := range b.targets {
 		pruneBucketTimestamps(bucket, now)
-		waiting := bucket.TripReason == TripReasonUpstreamRateLimit || bucket.TripReason == "upstream_error"
-		if bucket.halted() || (!waiting && bucket.CooldownUntil.After(now)) {
+		if bucket.halted() || (bucket.TripReason != "upstream_error" && bucket.CooldownUntil.After(now)) {
 			alerts = append(alerts, b.alertFromBucketLocked(bucket, now))
 		}
 	}
@@ -517,6 +516,10 @@ func (b *OutboundCircuitBreaker) alertFromBucketLocked(bucket *targetBucket, now
 	if bucket.halted() {
 		state = "halted"
 	}
+	retryAfterUntil := bucket.CooldownUntil.UTC().Format(time.RFC3339)
+	if bucket.halted() {
+		retryAfterUntil = ""
+	}
 	return BreakerAlert{
 		Target:               bucket.Target,
 		State:                state,
@@ -530,7 +533,7 @@ func (b *OutboundCircuitBreaker) alertFromBucketLocked(bucket *targetBucket, now
 		LastStatusCode:       bucket.LastStatusCode,
 		TrippedAt:            bucket.TrippedAt.UTC().Format(time.RFC3339),
 		CooldownUntil:        bucket.CooldownUntil.UTC().Format(time.RFC3339),
-		RetryAfterUntil:      bucket.CooldownUntil.UTC().Format(time.RFC3339),
+		RetryAfterUntil:      retryAfterUntil,
 		CanManualReset:       true,
 		ManualResumeRequired: bucket.halted(),
 	}

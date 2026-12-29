@@ -28328,7 +28328,10 @@ export interface components {
         | "minute_quota_exceeded"
         | "hour_quota_exceeded"
         | "consecutive_429_403"
-        | "upstream_rate_limited";
+        | "upstream_rate_limited"
+        | "explicit_denial"
+        | "transient_limit"
+        | "consecutive_upstream_error";
       requests_last_minute: number;
       requests_last_hour: number;
       limit_per_minute: number;
@@ -28339,6 +28342,13 @@ export interface components {
       cooldown_until: string;
       can_manual_reset: boolean;
       source?: string;
+      /** @enum {string} */
+      state?: "halted" | "cooldown";
+      /** @enum {string} */
+      kind?: "explicit_denial" | "rate_limit_cooldown" | "transient_halt";
+      /** Format: date-time */
+      retry_after_until?: string;
+      manual_resume_required?: boolean;
     };
     AutoReviewBreakerTargetState: {
       target: string;

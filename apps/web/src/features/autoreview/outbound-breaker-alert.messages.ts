@@ -17,7 +17,6 @@ export const outboundBreakerAlertMessages = defineMessages(
     noResumeTime: "We will check again when the site is ready.",
     manualResumeAction: "Resume access",
     resetAllAction: "Resume all access",
-    resetFailed:
-      "We could not resume access yet. Other sites remain unchanged.",
+    resetFailed: "We could not resume access yet. {reason}",
   },
 );
