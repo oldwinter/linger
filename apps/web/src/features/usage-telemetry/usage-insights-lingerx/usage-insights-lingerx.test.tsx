@@ -1522,6 +1522,146 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
       });
     });
 
+    it("rejects fractional integer counts (0.25) as unavailable instead of ready 0 while preserving fractional USD costs", async () => {
+      const todayUtc = new Date().toISOString().slice(0, 10);
+
+      // Normalizer rejects fractional integer counts on both heatmap & daily buckets while keeping fractional USD.
+      expect(
+        normalizeActivityHeatmapMetrics([
+          {
+            date: todayUtc,
+            tokens: 0.25,
+            runs: 1.5,
+            estimated_cost_usd: 0.25,
+            level: 1,
+          },
+        ]),
+      ).toEqual([
+        {
+          date: todayUtc,
+          tokens: null,
+          runs: null,
+          estimated_cost_usd: 0.25,
+          level: 1,
+        },
+      ]);
+      expect(
+        normalizeDailyBucketMetrics([
+          {
+            date: todayUtc,
+            local_tokens: 0.25,
+            cloud_cached_tokens: 0,
+            cloud_uncached_tokens: 0,
+            output_tokens: 0,
+            runs: 1,
+            compactions: 0,
+            failures: 0,
+          },
+        ]),
+      ).toEqual([
+        {
+          date: todayUtc,
+          local_tokens: null,
+          cloud_cached_tokens: 0,
+          cloud_uncached_tokens: 0,
+          output_tokens: 0,
+          runs: 1,
+          compactions: 0,
+          failures: 0,
+        },
+      ]);
+
+      // 1. Heatmap fractional 0.25 token count -> today_tokens renders unavailable "—" (never ready "0").
+      const heatmapFracRuntime = createTestTeamHubRuntime();
+      heatmapFracRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () =>
+          makeRichSummary({
+            activity_heatmap: [
+              {
+                date: todayUtc,
+                tokens: 0.25,
+                runs: 1,
+                estimated_cost_usd: 0.25,
+                level: 1,
+              },
+            ],
+            daily: [],
+          }),
+      );
+      writeSidebarQuotaBadgeMode("today_tokens");
+      const heatmapFracQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const heatmapView = render(
+        <QueryClientProvider client={heatmapFracQueryClient}>
+          <TeamHubRuntimeProvider runtime={heatmapFracRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "unavailable");
+        expect(tail).toHaveTextContent("—");
+      });
+
+      // Fractional USD cost (0.25) on the exact same heatmap row still renders ready "$0.25".
+      act(() => {
+        writeSidebarQuotaBadgeMode("today_cost");
+      });
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "ready");
+        expect(tail).toHaveTextContent("$0.25");
+      });
+      heatmapView.unmount();
+
+      // 2. Daily fractional 0.25 token component with other components 0 -> today_tokens renders unavailable "—" (never ready "0").
+      const dailyFracRuntime = createTestTeamHubRuntime();
+      dailyFracRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () =>
+          makeRichSummary({
+            activity_heatmap: undefined,
+            daily: [
+              {
+                date: todayUtc,
+                local_tokens: 0.25,
+                cloud_cached_tokens: 0,
+                cloud_uncached_tokens: 0,
+                output_tokens: 0,
+                runs: 1,
+                compactions: 0,
+                failures: 0,
+              },
+            ],
+          }),
+      );
+      writeSidebarQuotaBadgeMode("today_tokens");
+      const dailyFracQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={dailyFracQueryClient}>
+          <TeamHubRuntimeProvider runtime={dailyFracRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "unavailable");
+        expect(tail).toHaveTextContent("—");
+      });
+    });
+
     it("refreshes UTC day immediately when switching from tightest_plan_limit into today_tokens after UTC midnight", async () => {
       vi.useFakeTimers();
       try {
