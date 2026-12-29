@@ -1315,9 +1315,19 @@ func (p *AudioProvider) ActiveTtsModelID() string {
 	return p.cfg.TtsModelID
 }
 
+func (p *AudioProvider) isRemoteAudioActive() bool {
+	if p == nil || strings.TrimSpace(p.stateDir) == "" {
+		return false
+	}
+	if source := localmodels.ReadOverlay(p.stateDir); source != nil && source.RemoteAudio {
+		return strings.TrimSpace(localmodels.NormalizeLocalPiModel(source.RuntimeModel)) != ""
+	}
+	return false
+}
+
 // ShouldHandleSpeechTranscribe reports whether a transcribe call should route to AudioProvider.
 func (p *AudioProvider) ShouldHandleSpeechTranscribe(modelID string) bool {
-	if p == nil {
+	if p == nil || p.isRemoteAudioActive() {
 		return false
 	}
 	trimmed := strings.TrimSpace(modelID)
@@ -1329,7 +1339,7 @@ func (p *AudioProvider) ShouldHandleSpeechTranscribe(modelID string) bool {
 
 // ShouldHandleTtsSynthesize reports whether a TTS synthesize/stream call should route to AudioProvider.
 func (p *AudioProvider) ShouldHandleTtsSynthesize(modelID string) bool {
-	if p == nil {
+	if p == nil || p.isRemoteAudioActive() {
 		return false
 	}
 	trimmed := strings.TrimSpace(modelID)
@@ -1548,7 +1558,7 @@ func buildWireDownloadProgress(job *ManagerJobInfo) *wire.LocalSpeechDownloadPro
 // LocalSpeechSnapshot without mutating the caller's slice and enforces at most
 // one authoritative active model across upstream and lx-* rows.
 func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.LocalSpeechSnapshot) wire.LocalSpeechSnapshot {
-	if p == nil {
+	if p == nil || (base.Remote != nil && *base.Remote) || p.isRemoteAudioActive() {
 		return base
 	}
 	status, hasStatus := p.probeStatus(ctx)
@@ -1727,7 +1737,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 // LocalTtsSnapshot without mutating the caller's slice and enforces at most
 // one authoritative active model across upstream and lx-* rows.
 func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTtsSnapshot) wire.LocalTtsSnapshot {
-	if p == nil {
+	if p == nil || (base.Remote != nil && *base.Remote) || p.isRemoteAudioActive() {
 		return base
 	}
 	status, hasStatus := p.probeStatus(ctx)

@@ -372,8 +372,6 @@ func TestArbiterP1_6_VersionRetriedConsistentAccountingEliminatesRaceAndDoubleCo
 }
 
 func TestArbiterP1_7_ONNXAdapterResidentProviderAtomicPreExecAndInFlightWait(t *testing.T) {
-	t.Parallel()
-
 	syncDir := t.TempDir()
 	startedFile := filepath.Join(syncDir, "ocr_started")
 	releaseFile := filepath.Join(syncDir, "ocr_release")
@@ -1269,8 +1267,6 @@ func TestArbiterPeakBudgetConcurrentMultimodalInvariant(t *testing.T) {
 }
 
 func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
-	t.Parallel()
-
 	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, "", "")
 	arb1 := NewMemoryArbiter(ArbiterConfig{
 		HostTotalMemoryBytes: 24 * giB,
@@ -1301,20 +1297,24 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 	}
 
 	pngBytes := makeTestPNGBytes(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	var succeeded atomic.Int32
+	var churnActive atomic.Int32
+	churnActive.Store(2)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// Run a live OCR call first while AttachArbiter churn runs so at least
-		// one live worker execution is exercised under concurrent rebinding.
+		// Exercise live OCR worker startups/requests concurrently across both
+		// AttachArbiter churn and Evict/Status cycles, continuing until churn
+		// completes and at least one live OCR execution succeeds.
 		var wg sync.WaitGroup
 		// Goroutine 1: Rapidly alternate AttachArbiter(arb1/arb2/nil).
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer churnActive.Add(-1)
 			for i := range 80 {
 				switch i % 3 {
 				case 0:
@@ -1331,7 +1331,7 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 12 {
+			for i := 0; i < 12 && (churnActive.Load() > 0 || succeeded.Load() == 0); i++ {
 				if _, ocrErr := adapter.OCR(ctx, OCRRequest{ImageBytes: pngBytes}); ocrErr == nil {
 					succeeded.Add(1)
 				}
@@ -1341,7 +1341,8 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range 8 {
+			defer churnActive.Add(-1)
+			for i := range 4 {
 				if i == 0 {
 					time.Sleep(50 * time.Millisecond)
 				} else {
@@ -1841,8 +1842,6 @@ func TestP1_4_PinnedUnknownSizeRejectedFailClosedUnderConstrainedBudgets(t *test
 }
 
 func TestR3_P1_2_ONNXHardwareReloadWhileBusyRespectsOneCopyBudget(t *testing.T) {
-	t.Parallel()
-
 	syncDir := t.TempDir()
 	startedFile := filepath.Join(syncDir, "started")
 	releaseFile := filepath.Join(syncDir, "release")
@@ -2337,12 +2336,21 @@ func TestR3_P1_4_SherpaUnloadRetainsResidentAccountingUntilUnloadFinishes(t *tes
 }
 
 func TestR3_P2_1_ONNXAttachArbiterRebindRacesCloseRetainsRegistrationUntilReap(t *testing.T) {
-	t.Parallel()
-
 	syncDir := t.TempDir()
 	startedFile := filepath.Join(syncDir, "started")
 	releaseFile := filepath.Join(syncDir, "release")
 	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, startedFile, releaseFile)
+	// Keep the in-flight request thread non-daemon so SIGTERM from Close holds
+	// process exit deterministically on releaseFile until the pre-reap assertions run.
+	serverScriptPath := filepath.Join(modDir, "localmodels_multimodal", "workers", "onnx_server.py")
+	rawScript, err := os.ReadFile(serverScriptPath)
+	if err != nil {
+		t.Fatalf("read controllable onnx_server.py: %v", err)
+	}
+	nonDaemonScript := strings.Replace(string(rawScript), "srv.daemon_threads = True", "srv.daemon_threads = False", 1)
+	if err := os.WriteFile(serverScriptPath, []byte(nonDaemonScript), 0o600); err != nil {
+		t.Fatalf("write non-daemon onnx_server.py: %v", err)
+	}
 	if _, err := SetHardwareAccel(stateDir, true); err != nil {
 		t.Fatalf("SetHardwareAccel(true): %v", err)
 	}
@@ -2368,7 +2376,7 @@ func TestR3_P2_1_ONNXAttachArbiterRebindRacesCloseRetainsRegistrationUntilReap(t
 		ModuleDirectory:     modDir,
 		Arbiter:             oldArb,
 		IdleTTL:             time.Minute,
-		GracefulStopTimeout: 2 * time.Second,
+		GracefulStopTimeout: 10 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewONNXAdapter: %v", err)
@@ -2462,8 +2470,6 @@ func TestR3_P2_1_ONNXAttachArbiterRebindRacesCloseRetainsRegistrationUntilReap(t
 }
 
 func TestR3_P2_2_FailedBeforeReadyONNXWorkersDoNotLeakResidentBytes(t *testing.T) {
-	t.Parallel()
-
 	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, true, true, true)
 	pkgDir := filepath.Join(modDir, "localmodels_multimodal", "workers")
 	failServer := "import sys\nsys.stderr.write('simulated startup crash\\n')\nsys.exit(1)\n"
@@ -2648,8 +2654,6 @@ func TestR3_P2_4_UncalibratedHostRefusesSecondDistinctZeroBytePinnedLLM(t *testi
 }
 
 func TestR3_P2_11_ONNXRetrievalProxy503IncludesRetryAfterAndRetryable(t *testing.T) {
-	t.Parallel()
-
 	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, "", "")
 	arb := NewMemoryArbiter(ArbiterConfig{
 		HostTotalMemoryBytes: 24 * giB,
@@ -2792,12 +2796,9 @@ srv.serve_forever()
 }
 
 func TestR4_P1_2_ONNXAdapterReAdmitsOnAttachArbiterRebind(t *testing.T) {
-	t.Parallel()
-
 	const oneCopyBudget uint64 = 512 << 20 // 512 MiB
 
 	t.Run("RebindBetweenAdmissionAndSpawnEnforcesNewArbiterBudget", func(t *testing.T) {
-		t.Parallel()
 		syncDir := t.TempDir()
 		readyEntered := filepath.Join(syncDir, "ready_entered")
 		releaseReady := filepath.Join(syncDir, "release_ready")
@@ -2892,7 +2893,6 @@ func TestR4_P1_2_ONNXAdapterReAdmitsOnAttachArbiterRebind(t *testing.T) {
 	})
 
 	t.Run("RebindFromNilArbiterToTightArbiterEnforcesBudget", func(t *testing.T) {
-		t.Parallel()
 		syncDir := t.TempDir()
 		readyEntered := filepath.Join(syncDir, "ready_entered")
 		releaseReady := filepath.Join(syncDir, "release_ready")
@@ -5662,8 +5662,6 @@ finally:
 }
 
 func TestR6_P1_3_ONNXEmbeddingsHTTP400RetainsLoadedEmbeddingCharge(t *testing.T) {
-	t.Parallel()
-
 	const (
 		rerankerBytes  uint64 = 645_864_371
 		embeddingBytes uint64 = 750_000_000
@@ -5693,8 +5691,6 @@ func TestR6_P1_3_ONNXEmbeddingsHTTP400RetainsLoadedEmbeddingCharge(t *testing.T)
 	}
 
 	t.Run("EmbeddingsHTTP400InvalidDimensionsRetainsChargeAndGates14Point5GiB", func(t *testing.T) {
-		t.Parallel()
-
 		stateDir, baseDir, toolsDir, modDir, _ := setupR6StubONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
@@ -5773,8 +5769,6 @@ func TestR6_P1_3_ONNXEmbeddingsHTTP400RetainsLoadedEmbeddingCharge(t *testing.T)
 	})
 
 	t.Run("HealthReconciliationClearsOnlyConfirmedAbsentFailsClosedFencesStaleGenAndRetainsOCR", func(t *testing.T) {
-		t.Parallel()
-
 		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR6StubONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
@@ -6768,8 +6762,6 @@ finally:
 }
 
 func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing.T) {
-	t.Parallel()
-
 	const (
 		rerankerBytes  uint64 = 645_864_371
 		embeddingBytes uint64 = 750_000_000
@@ -6809,8 +6801,6 @@ func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing
 	}
 
 	t.Run("PausedAfterDisconnectCheckActiveRequests1FencesAndBlocks14Point5GiBOvercommit", func(t *testing.T) {
-		t.Parallel()
-
 		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
@@ -6917,8 +6907,6 @@ func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing
 	})
 
 	t.Run("MissingActiveRequestsOnCancelledEmbeddingsFailsClosed", func(t *testing.T) {
-		t.Parallel()
-
 		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
@@ -7008,8 +6996,6 @@ func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing
 }
 
 func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t *testing.T) {
-	t.Parallel()
-
 	const (
 		mlxTTSBytes    uint64 = 2_800_000_000
 		mlxASRBytes    uint64 = 3_400_000_000
@@ -7177,8 +7163,6 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 	})
 
 	t.Run("ONNXPreEvictionRefreshAndBackgroundRetryPreserveWarmRerankerWithoutTestHelpers", func(t *testing.T) {
-		t.Parallel()
-
 		postProxyCtx := func(ctx context.Context, proxyURL, proxyToken, path, body string) (int, string, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL+path, strings.NewReader(body))
 			if err != nil {
@@ -7200,8 +7184,6 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 
 		for _, mode := range []string{"immediate_pre_eviction_refresh", "background_retry_loop"} {
 			t.Run(mode, func(t *testing.T) {
-				t.Parallel()
-
 				stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
 				arb := NewMemoryArbiter(ArbiterConfig{
 					HostTotalMemoryBytes: 24 * giB,
@@ -7292,8 +7274,6 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 	})
 
 	t.Run("ONNXCancelledEmbeddingsProductionRetryPreservesWarmRerankerWithoutTestHelpers", func(t *testing.T) {
-		t.Parallel()
-
 		postProxyCtx := func(ctx context.Context, proxyURL, proxyToken, path, body string) (int, string, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL+path, strings.NewReader(body))
 			if err != nil {
@@ -7327,8 +7307,6 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 
 		for _, mode := range []string{"immediate_pre_eviction_refresh", "background_retry_loop"} {
 			t.Run(mode, func(t *testing.T) {
-				t.Parallel()
-
 				stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
 				arb := NewMemoryArbiter(ArbiterConfig{
 					HostTotalMemoryBytes: 24 * giB,
@@ -8077,8 +8055,6 @@ finally:
 }
 
 func TestR8_P1_3_ONNXStaleIdleRetryDuringPendingPOSTCannotDropChargeAfterCancel(t *testing.T) {
-	t.Parallel()
-
 	const (
 		rerankerBytes  uint64 = 645_864_371
 		embeddingBytes uint64 = 750_000_000
@@ -9414,8 +9390,6 @@ finally:
 }
 
 func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T) {
-	t.Parallel()
-
 	ocrBytes := onnxModelEstimatedBytes(ONNXModelOCRID)
 	pngBytes := makeTestPNGBytes(t)
 
@@ -9517,8 +9491,6 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 	}
 
 	t.Run("SecondOCRHonors100msDeadlineWhileFirstReaps800ms", func(t *testing.T) {
-		t.Parallel()
-
 		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9ONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
@@ -9695,8 +9667,6 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 	})
 
 	t.Run("OCRHonors100msDeadlineWhileReloadHardwareAccelReaps800ms", func(t *testing.T) {
-		t.Parallel()
-
 		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9ONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,

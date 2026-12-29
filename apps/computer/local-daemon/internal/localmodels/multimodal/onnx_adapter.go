@@ -768,6 +768,11 @@ func (a *ONNXAdapter) Evict(ctx context.Context) error {
 	for _, ch := range waitChans {
 		select {
 		case <-ch:
+			continue
+		default:
+		}
+		select {
+		case <-ch:
 		case <-ctx.Done():
 			errs = append(errs, fmt.Errorf("onnx worker still exiting or draining in-flight calls: %w", ctx.Err()))
 			return errors.Join(errs...)
@@ -1695,7 +1700,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 			defer a.stopWg.Done()
 			stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 			defer cancel()
-			if err := a.stopProcess(stopCtx, r.cmd, r.exited); err != nil {
+			if err := a.stopProcessWithSignal(stopCtx, r.cmd, r.exited, false); err != nil {
 				stopErrCh <- err
 			}
 			a.finishStoppingWorker(r.inst)
@@ -3148,8 +3153,10 @@ func (a *ONNXAdapter) startServerLocked(
 		scanErr := scanner.Err()
 		_, _ = io.Copy(io.Discard, stdoutPipe)
 		_ = process.Wait(cmd)
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
+		if !process.WaitEmpty(cmd, 0) {
+			_ = process.Signal(cmd, syscall.SIGKILL)
+			_ = process.WaitEmpty(cmd, 2*time.Second)
+		}
 		process.Release(cmd)
 		if !sentReady {
 			if scanErr != nil {
@@ -3330,6 +3337,10 @@ func (a *ONNXAdapter) isEvictedSince(epoch uint64) bool {
 }
 
 func (a *ONNXAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited chan struct{}) error {
+	return a.stopProcessWithSignal(ctx, cmd, exited, true)
+}
+
+func (a *ONNXAdapter) stopProcessWithSignal(ctx context.Context, cmd *exec.Cmd, exited chan struct{}, sendTerm bool) error {
 	if cmd == nil {
 		return nil
 	}
@@ -3340,23 +3351,43 @@ func (a *ONNXAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited cha
 		default:
 		}
 	}
-	_ = process.Signal(cmd, syscall.SIGTERM)
+	if sendTerm {
+		_ = process.Signal(cmd, syscall.SIGTERM)
+	}
 	if exited == nil {
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		return nil
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, a.effectiveGracefulStopTimeout())
+	grace := a.effectiveGracefulStopTimeout()
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 {
+			if half := rem / 2; half < grace {
+				grace = max(half, 100*time.Millisecond)
+			}
+		}
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, grace)
 	defer cancel()
 	select {
 	case <-exited:
 		return nil
 	case <-waitCtx.Done():
 		_ = process.Signal(cmd, syscall.SIGKILL)
+		select {
+		case <-exited:
+			return nil
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		killTimer := time.NewTimer(2 * time.Second)
 		defer killTimer.Stop()
 		select {
 		case <-exited:
 			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-killTimer.C:
 			return errors.New("timed out waiting for onnx_server process to exit")
 		}

@@ -39,6 +39,10 @@ type LocalTtsStreamer interface {
 	) (localmodels.TtsStreamResult, error)
 }
 
+func isRemoteTtsSnapshot(snapshot wire.LocalTtsSnapshot) bool {
+	return snapshot.Remote != nil && *snapshot.Remote
+}
+
 // PublishLocalTts sends one runner.local_tts snapshot on the live connection
 // when its Agent Service announced local_voice_tts.
 func (d *Daemon) PublishLocalTts(snapshot wire.LocalTtsSnapshot) {
@@ -52,7 +56,7 @@ func (d *Daemon) PublishLocalTts(snapshot wire.LocalTtsSnapshot) {
 	if stream == nil {
 		return
 	}
-	if d.audioProvider != nil {
+	if d.audioProvider != nil && !d.isRemoteAudioActive() && !isRemoteTtsSnapshot(snapshot) {
 		snapshot = d.audioProvider.MergeTtsSnapshot(context.Background(), snapshot)
 	}
 	if !d.remoteAudioMetadata.Load() {
@@ -85,12 +89,16 @@ func (d *Daemon) PublishLocalTts(snapshot wire.LocalTtsSnapshot) {
 }
 
 func (d *Daemon) republishMergedLocalTts() {
-	if d == nil {
+	if d == nil || d.isRemoteAudioActive() {
 		return
 	}
 	d.localTtsMu.Lock()
 	var base wire.LocalTtsSnapshot
 	if d.lastTtsBase != nil {
+		if isRemoteTtsSnapshot(*d.lastTtsBase) {
+			d.localTtsMu.Unlock()
+			return
+		}
 		base = *d.lastTtsBase
 	} else {
 		base = wire.LocalTtsSnapshot{
@@ -133,6 +141,7 @@ func (d *Daemon) handleLocalTtsActionCommand(ctx context.Context, stream transpo
 		Language:          request.Language,
 		IncludeGPUEngine:  request.IncludeGpuEngine,
 	}
+	remoteAudio := d.isRemoteAudioActive()
 	var refusal *wire.LocalTtsActionRefusal
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
@@ -144,7 +153,7 @@ func (d *Daemon) handleLocalTtsActionCommand(ctx context.Context, stream transpo
 	case !d.acceptsLocalTts(stream):
 		slog.Warn("local_tts.command_rejected", "reason", "service_features", "action", request.Action)
 		refusal = &wire.LocalTtsActionRefusal{Code: localmodels.CodeToolFailed, Detail: "the Agent Service did not announce local_voice_tts on this connection"}
-	case d.audioProvider != nil && multimodal.IsAudioTtsModelID(action.Model):
+	case !remoteAudio && d.audioProvider != nil && multimodal.IsAudioTtsModelID(action.Model):
 		slog.Info("local_tts.audio_provider_command_received", "action", action.Name, "model", action.Model)
 		var answered bool
 		refusal, answered = d.audioProvider.ActTts(ctx, action, expiresAt)
@@ -152,9 +161,9 @@ func (d *Daemon) handleLocalTtsActionCommand(ctx context.Context, stream transpo
 			slog.Info("local_tts.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
 		}
-	case d.localTts == nil && d.audioProvider == nil:
+	case d.localTts == nil && (remoteAudio || d.audioProvider == nil):
 		refusal = &wire.LocalTtsActionRefusal{Code: localmodels.CodeToolNotInstalled}
-	case d.localTts == nil && d.audioProvider != nil:
+	case !remoteAudio && d.localTts == nil && d.audioProvider != nil:
 		var answered bool
 		refusal, answered = d.audioProvider.ActTts(ctx, action, expiresAt)
 		if !answered {
@@ -168,7 +177,7 @@ func (d *Daemon) handleLocalTtsActionCommand(ctx context.Context, stream transpo
 			slog.Info("local_tts.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
 		}
-		if d.audioProvider != nil && refusal == nil {
+		if !remoteAudio && d.audioProvider != nil && refusal == nil {
 			switch action.Name {
 			case localmodels.TtsActionRefresh:
 				_, _ = d.audioProvider.ActTts(ctx, action, expiresAt)
@@ -282,7 +291,7 @@ func (d *Daemon) handleLocalTtsSynthesizeCommand(ctx context.Context, stream tra
 		})
 	}
 
-	useAudioProvider := d.audioProvider != nil && d.audioProvider.ShouldHandleTtsSynthesize(request.ModelID)
+	useAudioProvider := !d.isRemoteAudioActive() && d.audioProvider != nil && d.audioProvider.ShouldHandleTtsSynthesize(request.ModelID)
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
 		return sendFailed("OWNER_MISMATCH", "the command does not name this Computer's owner", false)
@@ -474,7 +483,7 @@ func (d *Daemon) handleLocalTtsStreamCommand(parentCtx, streamCtx context.Contex
 		})
 	}
 
-	useAudioProvider := d.audioProvider != nil && d.audioProvider.ShouldHandleTtsSynthesize(request.ModelID)
+	useAudioProvider := !d.isRemoteAudioActive() && d.audioProvider != nil && d.audioProvider.ShouldHandleTtsSynthesize(request.ModelID)
 	var streamer LocalTtsStreamer
 	if useAudioProvider {
 		streamer = d.audioProvider
