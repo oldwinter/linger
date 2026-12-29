@@ -907,6 +907,15 @@ func (s *Service) HideAgentGalleryItem(ctx context.Context, input HideAgentGalle
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return HideAgentGalleryItemResult{}, err
 	}
+	q := store.New(tx)
+	if _, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+	}); errors.Is(err, pgx.ErrNoRows) {
+		return HideAgentGalleryItemResult{}, ErrNotFound
+	} else if err != nil {
+		return HideAgentGalleryItemResult{}, err
+	}
 	if replay, found, err := idempotency.Lookup(ctx, tx, idemKey, reqHash); errors.Is(err, idempotency.ErrConflict) {
 		return HideAgentGalleryItemResult{}, ErrIdempotencyConflict
 	} else if err != nil {
@@ -922,7 +931,6 @@ func (s *Service) HideAgentGalleryItem(ctx context.Context, input HideAgentGalle
 		return saved, nil
 	}
 
-	q := store.New(tx)
 	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
 		return HideAgentGalleryItemResult{}, err
 	}
@@ -1025,6 +1033,15 @@ func (s *Service) RestoreAgentGalleryItem(ctx context.Context, input RestoreAgen
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RestoreGalleryItemResult{}, err
 	}
+	q := store.New(tx)
+	if _, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+	}); errors.Is(err, pgx.ErrNoRows) {
+		return RestoreGalleryItemResult{}, ErrNotFound
+	} else if err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
 	if replay, found, err := idempotency.Lookup(ctx, tx, idemKey, reqHash); errors.Is(err, idempotency.ErrConflict) {
 		return RestoreGalleryItemResult{}, ErrIdempotencyConflict
 	} else if err != nil {
@@ -1046,7 +1063,6 @@ func (s *Service) RestoreAgentGalleryItem(ctx context.Context, input RestoreAgen
 		}, nil
 	}
 
-	q := store.New(tx)
 	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
 		return RestoreGalleryItemResult{}, err
 	}
@@ -1201,6 +1217,15 @@ func (s *Service) RestoreAllAgentGallery(ctx context.Context, input RestoreAllAg
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RestoreAllGalleryResult{}, err
 	}
+	q := store.New(tx)
+	if _, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+	}); errors.Is(err, pgx.ErrNoRows) {
+		return RestoreAllGalleryResult{}, ErrNotFound
+	} else if err != nil {
+		return RestoreAllGalleryResult{}, err
+	}
 	if replay, found, err := idempotency.Lookup(ctx, tx, idemKey, reqHash); errors.Is(err, idempotency.ErrConflict) {
 		return RestoreAllGalleryResult{}, ErrIdempotencyConflict
 	} else if err != nil {
@@ -1218,7 +1243,6 @@ func (s *Service) RestoreAllAgentGallery(ctx context.Context, input RestoreAllAg
 		return RestoreAllGalleryResult{RestoredCount: saved.RestoredCount}, nil
 	}
 
-	q := store.New(tx)
 	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
 		return RestoreAllGalleryResult{}, err
 	}
