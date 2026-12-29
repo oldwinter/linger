@@ -222,6 +222,7 @@ type AppStore struct {
 	testBeforeResumeLANUpgrade  func(context.Context) func()
 	testBeforeLANRoutePublish   func()
 	testAfterRelayWithdraw      func()
+	testBeforeBindWorkspace     func()
 	testAfterBindWorkspace      func()
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64

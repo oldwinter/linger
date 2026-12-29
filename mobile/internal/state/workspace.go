@@ -183,44 +183,56 @@ func (s *AppStore) openWorkspace(ctx context.Context, scope, tenant string) (*ca
 // credential can reach this point. A host-only database has no such proof.
 // Leave it untouched, including all drafts, queue rows and WAL files.
 func (s *AppStore) bindWorkspace(ctx context.Context, client *api.Client, gen, seq uint64, me *api.CurrentIdentity, tenant string) error {
-	_, err := s.bindWorkspaceSession(ctx, client, gen, seq, me, tenant)
+	_, _, err := s.bindWorkspaceSession(ctx, client, gen, seq, me, tenant, OutboxSession{})
 	return err
 }
 
-func (s *AppStore) bindWorkspaceSession(ctx context.Context, client *api.Client, gen, seq uint64, me *api.CurrentIdentity, tenant string) (OutboxSession, error) {
+func (s *AppStore) bindWorkspaceSession(
+	ctx context.Context,
+	client *api.Client,
+	gen, seq uint64,
+	me *api.CurrentIdentity,
+	tenant string,
+	expectedSession OutboxSession,
+) (OutboxSession, bool, error) {
 	s.workspaceMu.Lock()
 	defer s.workspaceMu.Unlock()
 	s.mu.Lock()
 	h, ok := s.cfg.ActiveHost()
-	if !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked || ctx.Err() != nil || seq < s.appliedRefreshSeq {
+	if !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked || ctx.Err() != nil {
 		s.mu.Unlock()
-		return OutboxSession{}, context.Canceled
+		return OutboxSession{}, false, context.Canceled
+	}
+	if seq < s.appliedRefreshSeq {
+		sess, supErr := s.supersededRefreshOutcomeLocked(gen, client, expectedSession)
+		s.mu.Unlock()
+		return sess, true, supErr
 	}
 	account := h.AccountID
 	if me == nil {
 		if !s.selectionCurrentLocked(ctx) || s.phase == PhaseExpired || s.workspaceScope != "" || !s.cfg.CanResumeWorkspace(h, s.workspaceKey) {
 			s.mu.Unlock()
-			return OutboxSession{}, context.Canceled
+			return OutboxSession{}, false, context.Canceled
 		}
 		tenant = h.TenantID
 	} else {
 		account = strings.TrimSpace(me.Account.ID)
 		if account == "" {
 			s.mu.Unlock()
-			return OutboxSession{}, errors.New("state: account identity unavailable")
+			return OutboxSession{}, false, errors.New("state: account identity unavailable")
 		}
 		if seq < s.observedIdentitySeq && s.observedAccountID != account {
 			s.mu.Unlock()
-			return OutboxSession{}, context.Canceled
+			return OutboxSession{}, false, context.Canceled
 		}
 		current, err := s.cfg.UpdateActiveHostIdentity(h.ID, account, tenant)
 		if err != nil || !current {
 			s.expireWorkspaceLocked()
 			s.mu.Unlock()
 			if err != nil {
-				return OutboxSession{}, err
+				return OutboxSession{}, false, err
 			}
-			return OutboxSession{}, context.Canceled
+			return OutboxSession{}, false, context.Canceled
 		}
 		h.AccountID, h.TenantID = account, tenant
 		s.appliedRefreshSeq = seq
@@ -228,7 +240,7 @@ func (s *AppStore) bindWorkspaceSession(ctx context.Context, client *api.Client,
 	scope := config.WorkspaceScope(h, account, tenant)
 	if scope == "" {
 		s.mu.Unlock()
-		return OutboxSession{}, context.Canceled
+		return OutboxSession{}, false, context.Canceled
 	}
 	changed := s.workspaceScope != scope
 	old := s.cacheStore
@@ -286,35 +298,35 @@ func (s *AppStore) bindWorkspaceSession(ctx context.Context, client *api.Client,
 		_ = old.Close()
 	}
 	if !open {
-		return boundSession, nil
+		return boundSession, false, nil
 	}
 	cs, err := s.openWorkspace(ctx, scope, tenant)
 	if err != nil {
 		if ctx.Err() != nil {
-			return OutboxSession{}, ctx.Err()
+			return OutboxSession{}, false, ctx.Err()
 		}
 		// Online work remains available without storage; verify this bind
 		// was not superseded while openWorkspace ran.
 		s.mu.RLock()
 		if s.workspaceGen != epoch || s.connGen != gen || s.client != client || ctx.Err() != nil {
 			s.mu.RUnlock()
-			return OutboxSession{}, context.Canceled
+			return OutboxSession{}, false, context.Canceled
 		}
 		boundSession = s.outboxSessionLocked()
 		s.mu.RUnlock()
-		return boundSession, nil
+		return boundSession, false, nil
 	}
 	s.mu.Lock()
 	if s.workspaceGen != epoch || s.connGen != gen || ctx.Err() != nil {
 		s.mu.Unlock()
 		_ = cs.Close()
-		return OutboxSession{}, context.Canceled
+		return OutboxSession{}, false, context.Canceled
 	}
 	s.cacheStore = cs
 	boundSession = s.outboxSessionLocked()
 	s.mu.Unlock()
 	s.hydrateFromCache(ctx, cs, tenant)
-	return boundSession, nil
+	return boundSession, false, nil
 }
 
 func (s *AppStore) resumeOffline(ctx context.Context, client *api.Client, gen uint64, h config.HostProfile) {

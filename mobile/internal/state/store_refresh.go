@@ -91,6 +91,33 @@ func (s *AppStore) supersededRefreshOutcomeLocked(
 	return cur, nil
 }
 
+// supersededTransientErrorOutcome checks whether a non-auth, non-cancellation
+// network error occurred on a refresh attempt already superseded by a newer
+// refresh that verified the exact same pinned online workspace owner. When so,
+// it preserves that verified online replay session; otherwise it returns origErr.
+func (s *AppStore) supersededTransientErrorOutcome(
+	ctx context.Context,
+	connGen uint64,
+	client *api.Client,
+	myRefreshSeq uint64,
+	expectedSession OutboxSession,
+	origErr error,
+) (OutboxSession, error) {
+	if ctx.Err() != nil || identityDenied(origErr) {
+		return OutboxSession{}, origErr
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.connGen != connGen || s.client != client || myRefreshSeq >= s.appliedRefreshSeq {
+		return OutboxSession{}, origErr
+	}
+	sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, expectedSession)
+	if supErr != nil || !sess.Verified || !sess.Online {
+		return OutboxSession{}, origErr
+	}
+	return sess, nil
+}
+
 func (s *AppStore) preserveUnloadedHelperSlicesLocked(
 	tenantID string,
 	agentsLoaded, workItemsLoaded bool,
@@ -132,8 +159,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 		if identityDenied(err) {
 			s.revokeRefresh(client, connGen, myRefreshSeq)
+			return OutboxSession{}, err
 		}
-		return OutboxSession{}, err
+		return s.supersededTransientErrorOutcome(ctx, connGen, client, myRefreshSeq, pinnedSession, err)
 	}
 
 	// Revoke a previous binding as soon as the authenticated account
@@ -222,7 +250,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	if tenantErr != nil && tenantID == "" && !routineAccessLost(tenantErr) {
 		// Without an actor fallback a transient error cannot establish that
 		// the previous tenant is gone.
-		return OutboxSession{}, tenantErr
+		return s.supersededTransientErrorOutcome(ctx, connGen, client, myRefreshSeq, pinnedSession, tenantErr)
 	}
 
 	var compStatus *api.CompanionStatus
@@ -260,10 +288,14 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.mu.RUnlock()
 		return OutboxSession{}, context.Canceled
 	}
+	beforeBindHook := s.testBeforeBindWorkspace
 	s.mu.RUnlock()
-	session, err := s.bindWorkspaceSession(ctx, client, connGen, myRefreshSeq, &me, tenantID)
-	if err != nil {
-		return OutboxSession{}, err
+	if beforeBindHook != nil {
+		beforeBindHook()
+	}
+	session, superseded, err := s.bindWorkspaceSession(ctx, client, connGen, myRefreshSeq, &me, tenantID, pinnedSession)
+	if err != nil || superseded {
+		return session, err
 	}
 	s.mu.RLock()
 	afterBindHook := s.testAfterBindWorkspace
@@ -569,7 +601,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	// Reconcile membership even on directory or unrelated invalidations.
 
 	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
-		return OutboxSession{}, err
+		return s.supersededTransientErrorOutcome(ctx, connGen, client, myRefreshSeq, session, err)
 	}
 
 	// Legacy fallback: only scan the first 12 rooms when connected to an older host
