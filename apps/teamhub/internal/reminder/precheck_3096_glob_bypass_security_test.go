@@ -541,3 +541,118 @@ func TestPrecheck3096PositiveConfinedWorkDirControls(t *testing.T) {
 		})
 	}
 }
+
+func TestPrecheck3096LegacyTrailingSemicolonAndEmptyQuotedRedirectCompat(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh syntax")
+	}
+
+	confinedRoot := t.TempDir()
+	unconfinedRunner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		Timeout: 5 * time.Second,
+	})
+	confinedRunner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		Timeout: 5 * time.Second,
+		WorkDir: confinedRoot,
+	})
+	daemonFallback := NewDaemonPrecheckRunner(DaemonPrecheckConfig{
+		Timeout:        5 * time.Second,
+		ServerFallback: unconfinedRunner,
+	})
+
+	t.Run("unconfined_single_trailing_semicolon_passes", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			"true;",
+			"printf 'ok'; ",
+			"printf 'ok';\t",
+		} {
+			cmd := raw
+			res, err := unconfinedRunner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			if err != nil {
+				t.Fatalf("unconfinedRunner(%q) err=%v", cmd, err)
+			}
+			if !res.Passed || res.RejectedByPolicy || res.ExitCode != 0 {
+				t.Fatalf("unconfinedRunner(%q) = %+v, want Passed=true RejectedByPolicy=false ExitCode=0", cmd, res)
+			}
+		}
+	})
+
+	t.Run("unconfined_malformed_semicolons_and_dangling_ops_rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			";",
+			";;",
+			"true;;",
+			"true; ;",
+			"; true",
+			"true &&",
+			"true ||",
+			"true |",
+		} {
+			cmd := raw
+			res, err := unconfinedRunner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			assertPrecheck3096RejectedZeroLeak(t, "unconfinedRunner", cmd, res, err, "")
+		}
+	})
+
+	t.Run("unconfined_empty_quoted_arg_before_approved_redirect_passes", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			`printf '[%s]' ''>&2; exit 7`,
+			`printf '[%s]' "">&2; exit 7`,
+			`printf '[%s]' '' >&2; exit 7`,
+		} {
+			cmd := raw
+			res, err := unconfinedRunner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			if err != nil {
+				t.Fatalf("unconfinedRunner(%q) err=%v", cmd, err)
+			}
+			if res.Passed || res.RejectedByPolicy || res.ExitCode != 7 || res.Detail != "exit 7: []" {
+				t.Fatalf("unconfinedRunner(%q) = %+v, want Passed=false RejectedByPolicy=false ExitCode=7 Detail=%q", cmd, res, "exit 7: []")
+			}
+		}
+	})
+
+	t.Run("unconfined_unapproved_redirects_and_quoted_fd_smuggling_rejected", func(t *testing.T) {
+		t.Parallel()
+		marker := filepath.ToSlash(filepath.Join(t.TempDir(), "should_not_exist"))
+		for _, raw := range []string{
+			`printf '[%s]' ''>` + marker,
+			`printf '[%s]' "2">` + marker,
+			`printf '[%s]' '1'>&2`,
+			`printf '[%s]' "2">/dev/null`,
+			`printf '[%s]' ''2>/dev/null`,
+			`printf '[%s]' ''< /etc/passwd`,
+			`printf '[%s]' ''>&2>` + marker,
+			`''>&2`,
+		} {
+			cmd := raw
+			res, err := unconfinedRunner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			assertPrecheck3096RejectedZeroLeak(t, "unconfinedRunner", cmd, res, err, marker)
+		}
+	})
+
+	t.Run("confined_workdir_and_daemon_normalization_unchanged", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			"true;",
+			`printf '[%s]' ''>&2; exit 7`,
+		} {
+			cmd := raw
+			if _, normErr := normalizePrecheckCommand(&cmd); !errors.Is(normErr, ErrPrecheckInvalid) {
+				t.Fatalf("normalizePrecheckCommand(%q) err=%v, want ErrPrecheckInvalid", cmd, normErr)
+			}
+			for label, runner := range map[string]PrecheckRunner{
+				"confined_workdir_runner": confinedRunner,
+				"daemon_server_fallback":  daemonFallback,
+			} {
+				res, err := runner(context.Background(), Reminder{PrecheckCommand: &cmd})
+				assertPrecheck3096RejectedZeroLeak(t, label, cmd, res, err, "")
+			}
+		}
+	})
+}

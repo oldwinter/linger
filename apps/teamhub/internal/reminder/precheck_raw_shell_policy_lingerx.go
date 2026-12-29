@@ -43,6 +43,9 @@ func hasUnsafeRawPrecheckProgramInvocation(command string) bool {
 // `;`, `&&`, `||`, `|`, and line breaks while rejecting subshells, brace
 // groups/expansions, command/variable substitutions, input redirections,
 // backgrounding `&`, comments, control characters, and unterminated quotes.
+// A single trailing `;` (with optional horizontal whitespace) after a complete
+// command is permitted for legacy shell compatibility; leading, doubled, or
+// empty `;` clauses and trailing `&&`/`||`/`|` remain rejected.
 func splitStrictRawShellSegments(command string) ([]string, bool) {
 	if strings.TrimSpace(command) == "" {
 		return nil, false
@@ -50,6 +53,7 @@ func splitStrictRawShellSegments(command string) ([]string, bool) {
 	var segments []string
 	start := 0
 	var quote byte
+	var lastSep byte
 	atWordStart := true
 
 	appendSegment := func(end int) bool {
@@ -135,6 +139,7 @@ func splitStrictRawShellSegments(command string) ([]string, bool) {
 			if !appendSegment(i) {
 				return nil, false
 			}
+			lastSep = ch
 			start = i + 1
 			atWordStart = true
 			i++
@@ -144,6 +149,7 @@ func splitStrictRawShellSegments(command string) ([]string, bool) {
 				if !appendSegment(i) {
 					return nil, false
 				}
+				lastSep = '&'
 				start = i + 2
 				atWordStart = true
 				i += 2
@@ -154,6 +160,7 @@ func splitStrictRawShellSegments(command string) ([]string, bool) {
 			if !appendSegment(i) {
 				return nil, false
 			}
+			lastSep = '|'
 			if i+1 < len(command) && command[i+1] == '|' {
 				start = i + 2
 				i += 2
@@ -175,10 +182,26 @@ func splitStrictRawShellSegments(command string) ([]string, bool) {
 	if quote != 0 {
 		return nil, false
 	}
+	tail := command[start:]
+	if strings.TrimSpace(tail) == "" {
+		if lastSep == ';' && len(segments) > 0 && isHorizontalWhitespaceOnly(tail) {
+			return segments, true
+		}
+		return nil, false
+	}
 	if !appendSegment(len(command)) {
 		return nil, false
 	}
 	return segments, true
+}
+
+func isHorizontalWhitespaceOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
 }
 
 func isUnsafeRawControlByte(b byte) bool {
@@ -243,8 +266,15 @@ func tokenizeRawShellWords(segment string) ([]rawShellWord, bool) {
 					break
 				}
 				cur := b.String()
-				if cur != "" && (hasQuoteOrEscape || segment[i] == '&' || !isAllASCIIDigits(cur)) {
-					break
+				if i > wordStart {
+					// Reject quoted/escaped numeric fd smuggling glued directly
+					// to a redirection operator (e.g. "2">/tmp/file, '1'>&2).
+					if hasQuoteOrEscape && isAllASCIIDigits(cur) {
+						return nil, false
+					}
+					if hasQuoteOrEscape || segment[i] == '&' || !isAllASCIIDigits(cur) {
+						break
+					}
 				}
 				hasUnquotedMeta = true
 				b.WriteString(segment[i : i+opLen])
