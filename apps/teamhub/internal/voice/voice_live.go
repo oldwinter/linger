@@ -406,6 +406,9 @@ func (s *Service) executeVoiceLiveTool(ctx context.Context, session voicelive.Se
 		return s.runVoiceLiveRoutineTool(ctx, session, request)
 	case voicelive.ToolCreateAgent:
 		return s.createVoiceLiveAgent(ctx, session, request)
+	case voicelive.ToolDraftCalendarEvent, voicelive.ToolReviseCalendarEvent, voicelive.ToolGetCalendarDraft,
+		voicelive.ToolDiscardCalendarDraft, voicelive.ToolConfirmCalendarEvent:
+		return s.runVoiceLiveCalendar(ctx, session, request)
 	case voicelive.ToolSaveEmailDraft, voicelive.ToolSendEmailCanvas, voicelive.ToolSearchMail, voicelive.ToolReadMail,
 		voicelive.ToolSearchSlack, voicelive.ToolReadSlack, voicelive.ToolSlackInbox, voicelive.ToolSendSlack,
 		voicelive.ToolListCalendar, voicelive.ToolFindFreeTime:
@@ -1253,6 +1256,9 @@ var ErrCallIDConflict = errors.New("operation identity was reused for different 
 // unknown is recorded so the next foreground can read it.
 func (s *Service) ExecuteLiveToolCall(ctx context.Context, request teamhubinternal.VoiceLiveToolCall) (string, error) {
 	session, err := voicelive.ActiveSession(ctx, s.queries, request.VoiceSessionId)
+	if errors.Is(err, voicelive.ErrNotFound) {
+		s.ClearLiveCalendarDraft(request.VoiceSessionId)
+	}
 	if err != nil {
 		return "", err
 	}

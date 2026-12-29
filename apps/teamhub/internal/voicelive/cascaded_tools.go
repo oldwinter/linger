@@ -164,7 +164,7 @@ var cascadedToolDescriptions = map[string]string{
 
 	ToolListCalendar: "List Google Calendar events between from and to (local YYYY-MM-DD, to exclusive, or RFC 3339; optional query; read-only). " + cascadedAccountChoice,
 
-	ToolFindFreeTime: "Find Google Calendar free slots between from and to (local YYYY-MM-DD, to exclusive, or RFC 3339) of >=minutes (default 30; read-only, start_task to book). " + cascadedAccountChoice,
+	ToolFindFreeTime: "Find Google Calendar free slots between from and to (local YYYY-MM-DD, to exclusive, or RFC 3339) of >=minutes (default 30; read-only, draft_calendar_event to book). " + cascadedAccountChoice,
 }
 
 // CascadedDescription returns the compact, contract-preserving description for
