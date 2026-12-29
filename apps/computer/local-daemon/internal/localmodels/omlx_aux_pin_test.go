@@ -162,13 +162,13 @@ func TestOMLXAuxPinConcurrentOverlappingSnapshotsSingleInFlight(t *testing.T) {
 
 		if got := totalPuts.Load(); got != 1 {
 			close(releaseFirstCh)
-			<-errCh
-			t.Fatalf("overlapping Snapshots issued %d PUTs while 1 was in flight, want 1", got)
+			bgErr := <-errCh
+			t.Fatalf("overlapping Snapshots issued %d PUTs while 1 was in flight, want 1 (first err=%v)", got, bgErr)
 		}
 		if got := maxInFlight.Load(); got != 1 {
 			close(releaseFirstCh)
-			<-errCh
-			t.Fatalf("max concurrent PUTs in flight = %d, want 1", got)
+			bgErr := <-errCh
+			t.Fatalf("max concurrent PUTs in flight = %d, want 1 (first err=%v)", got, bgErr)
 		}
 
 		close(releaseFirstCh)
@@ -225,13 +225,13 @@ func TestOMLXAuxPinConcurrentOverlappingSnapshotsSingleInFlight(t *testing.T) {
 
 		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
 			close(releaseFirstCh)
-			<-errCh
-			t.Fatalf("overlapping Snapshot failed: %v", err)
+			bgErr := <-errCh
+			t.Fatalf("overlapping Snapshot failed: %v (first err=%v)", err, bgErr)
 		}
 		if got := totalPuts.Load(); got != 1 {
 			close(releaseFirstCh)
-			<-errCh
-			t.Fatalf("overlapping Snapshot issued duplicate PUT (%d), want 1", got)
+			bgErr := <-errCh
+			t.Fatalf("overlapping Snapshot issued duplicate PUT (%d), want 1 (first err=%v)", got, bgErr)
 		}
 
 		close(releaseFirstCh)
@@ -778,15 +778,15 @@ func TestOMLXAuxPinGenerationRestartResetsAndFencesStaleInFlightCompletion(t *te
 
 		if err := backend.Stop(context.Background()); err != nil {
 			close(releaseGen0)
-			<-gen0Done
-			t.Fatalf("Stop: %v", err)
+			gen0Err := <-gen0Done
+			t.Fatalf("Stop: %v (gen0 err=%v)", err, gen0Err)
 		}
 
 		// Finish new-generation Snapshot 1 (transient 503) before old 404 finishes.
 		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
 			close(releaseGen0)
-			<-gen0Done
-			t.Fatalf("gen 1 Snapshot 1: %v", err)
+			gen0Err := <-gen0Done
+			t.Fatalf("gen 1 Snapshot 1: %v (gen0 err=%v)", err, gen0Err)
 		}
 
 		close(releaseGen0)
@@ -871,15 +871,15 @@ func TestOMLXAuxPinGenerationRestartResetsAndFencesStaleInFlightCompletion(t *te
 
 		if err := backend.Stop(context.Background()); err != nil {
 			close(releaseGen0)
-			<-gen0Done
-			t.Fatalf("Stop: %v", err)
+			gen0Err := <-gen0Done
+			t.Fatalf("Stop: %v (gen0 err=%v)", err, gen0Err)
 		}
 
 		// Finish new-generation Snapshot returning permanent 404 before releasing old 200.
 		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
 			close(releaseGen0)
-			<-gen0Done
-			t.Fatalf("gen 1 Snapshot: %v", err)
+			gen0Err := <-gen0Done
+			t.Fatalf("gen 1 Snapshot: %v (gen0 err=%v)", err, gen0Err)
 		}
 
 		close(releaseGen0)
@@ -1862,5 +1862,441 @@ func TestOMLXAuxPinPermanentStatusWithStalledBodyRecordedImmediately(t *testing.
 	backend.mu.Unlock()
 	if st == nil || gotInFlight || gotStatus != omlxAuxPinUnsupported || inflightLen != 0 {
 		t.Fatalf("unexpected state after permanent 404: st=%+v inflightCancels=%d", st, inflightLen)
+	}
+}
+
+func TestOMLXAuxPinCatalogConfirmedPinLatchesAgainstPostUnpinRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("lost_put_response_then_catalog_pinned_then_manual_unpin_does_not_repin", func(t *testing.T) {
+		t.Parallel()
+
+		const embID = "Qwen3-Embedding-0.6B-8bit"
+		clock := newTestClock(time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC))
+
+		var (
+			mu           sync.Mutex
+			serverPinned bool
+			putCount     int
+		)
+		rt := &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				pinned := serverPinned
+				mu.Unlock()
+				return jsonOMLXTestResponse(req, http.StatusOK, singleAuxCatalogJSON(embID, pinned)), nil
+			},
+			putSettingsFn: func(req *http.Request, modelID string, patch map[string]any) (*http.Response, error) {
+				if modelID != embID || patch["is_pinned"] != true {
+					t.Errorf("unexpected PUT model=%q patch=%+v", modelID, patch)
+				}
+				mu.Lock()
+				putCount++
+				attempt := putCount
+				// Simulate server committing is_pinned=true while the HTTP PUT
+				// response is lost in transport on the first attempt.
+				serverPinned = true
+				mu.Unlock()
+				if attempt == 1 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return jsonOMLXTestResponse(req, http.StatusOK, `{"status":"ok"}`), nil
+			},
+		}
+
+		backend := newAuxPinTestBackend(t, clock, rt)
+
+		// Snapshot 1: PUT commits server-side, response is lost -> retryable state recorded.
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("Snapshot 1 (lost PUT response): %v", err)
+		}
+		mu.Lock()
+		gotAfterLostPut := putCount
+		mu.Unlock()
+		if gotAfterLostPut != 1 {
+			t.Fatalf("PUT count after Snapshot 1 = %d, want 1", gotAfterLostPut)
+		}
+
+		// Snapshot 2: catalog now confirms is_pinned=true for embID in this generation.
+		clock.Advance(time.Second)
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("Snapshot 2 (catalog confirms pinned): %v", err)
+		}
+		if !backend.IsModelPinned(embID) {
+			t.Fatal("expected IsModelPinned=true when catalog reports is_pinned=true")
+		}
+
+		// User manually unpins embID later in the same processGeneration.
+		mu.Lock()
+		serverPinned = false
+		mu.Unlock()
+
+		// Advance well past exponential retry backoff: subsequent Snapshots must respect manual unpin.
+		for i, step := range []time.Duration{10 * time.Second, 2 * time.Minute} {
+			clock.Advance(step)
+			if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+				t.Fatalf("post-unpin Snapshot %d: %v", i+1, err)
+			}
+			if backend.IsModelPinned(embID) {
+				t.Fatalf("post-unpin Snapshot %d: expected IsModelPinned=false", i+1)
+			}
+		}
+		mu.Lock()
+		gotAfterManualUnpin := putCount
+		mu.Unlock()
+		if gotAfterManualUnpin != 1 {
+			t.Fatalf("PUT count after catalog-confirmed pin and manual unpin = %d, want 1 (0 unwanted re-pin retries)", gotAfterManualUnpin)
+		}
+	})
+
+	t.Run("catalog_already_pinned_at_generation_start_then_manual_unpin_does_not_autopin_until_restart", func(t *testing.T) {
+		t.Parallel()
+
+		const embID = "Qwen3-Reranker-0.6B-8bit"
+		clock := newTestClock(time.Date(2026, 12, 29, 14, 15, 0, 0, time.UTC))
+
+		var (
+			mu           sync.Mutex
+			serverPinned = true
+			putCount     int
+		)
+		rt := &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				pinned := serverPinned
+				mu.Unlock()
+				return jsonOMLXTestResponse(req, http.StatusOK,
+					`{"models":[{"id":"`+embID+`","model_type":"reranker","loaded":true,"is_pinned":`+fmt.Sprintf("%t", pinned)+`,"actual_size":520000000}]}`), nil
+			},
+			putSettingsFn: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+				mu.Lock()
+				putCount++
+				serverPinned = true
+				mu.Unlock()
+				return jsonOMLXTestResponse(req, http.StatusOK, `{"status":"ok"}`), nil
+			},
+		}
+
+		backend := newAuxPinTestBackend(t, clock, rt)
+
+		// Snapshot 1 observes model already pinned in gen 0 -> 0 PUTs.
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("Snapshot 1: %v", err)
+		}
+		if !backend.IsModelPinned(embID) {
+			t.Fatal("expected IsModelPinned=true on initial Snapshot")
+		}
+
+		// User manually unpins in gen 0 -> Snapshot 2 must respect manual unpin (0 PUTs).
+		mu.Lock()
+		serverPinned = false
+		mu.Unlock()
+		clock.Advance(30 * time.Second)
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("Snapshot 2 (after manual unpin): %v", err)
+		}
+		mu.Lock()
+		gotGen0Puts := putCount
+		mu.Unlock()
+		if gotGen0Puts != 0 {
+			t.Fatalf("gen 0 PUT count after manual unpin = %d, want 0", gotGen0Puts)
+		}
+
+		// Process restart (new generation) resets generation-scoped pin latch -> auto-pins once.
+		if err := backend.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("gen 1 Snapshot: %v", err)
+		}
+		mu.Lock()
+		gotGen1Puts := putCount
+		mu.Unlock()
+		if gotGen1Puts != 1 || !backend.IsModelPinned(embID) {
+			t.Fatalf("expected 1 PUT and IsModelPinned=true after generation restart, got puts=%d pinned=%v",
+				gotGen1Puts, backend.IsModelPinned(embID))
+		}
+	})
+
+	t.Run("overlapping_catalog_pinned_observation_while_lost_put_inflight_preserves_succeeded_latch", func(t *testing.T) {
+		t.Parallel()
+
+		const embID = "Qwen3-Embedding-0.6B-InflightLatch"
+		clock := newTestClock(time.Date(2026, 12, 29, 14, 30, 0, 0, time.UTC))
+
+		var (
+			mu           sync.Mutex
+			serverPinned bool
+			putCount     int
+			putEntered   = make(chan struct{})
+			releasePut   = make(chan struct{})
+		)
+		rt := &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				pinned := serverPinned
+				mu.Unlock()
+				return jsonOMLXTestResponse(req, http.StatusOK, singleAuxCatalogJSON(embID, pinned)), nil
+			},
+			putSettingsFn: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+				mu.Lock()
+				putCount++
+				n := putCount
+				serverPinned = true
+				mu.Unlock()
+				if n == 1 {
+					close(putEntered)
+					<-releasePut
+					return nil, io.ErrUnexpectedEOF
+				}
+				return jsonOMLXTestResponse(req, http.StatusOK, `{"status":"ok"}`), nil
+			},
+		}
+
+		backend := newAuxPinTestBackend(t, clock, rt)
+
+		snap1ErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := backend.Snapshot(context.Background(), clock.Now())
+			snap1ErrCh <- err
+		}()
+		<-putEntered
+
+		// Overlapping Snapshot 2 observes serverPinned=true while Snapshot 1's PUT is still in flight.
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			close(releasePut)
+			snap1Err := <-snap1ErrCh
+			t.Fatalf("overlapping Snapshot 2: %v (snap1 err=%v)", err, snap1Err)
+		}
+		if !backend.IsModelPinned(embID) {
+			close(releasePut)
+			snap1Err := <-snap1ErrCh
+			t.Fatalf("expected IsModelPinned=true on overlapping Snapshot 2 (snap1 err=%v)", snap1Err)
+		}
+
+		// Now Snapshot 1's PUT fails with lost response: finishAuxPinAttempt must not overwrite succeeded latch.
+		close(releasePut)
+		if err := <-snap1ErrCh; err != nil {
+			t.Fatalf("Snapshot 1: %v", err)
+		}
+
+		// User manually unpins embID; advancing past retry backoff must issue 0 re-pin PUTs.
+		mu.Lock()
+		serverPinned = false
+		mu.Unlock()
+		clock.Advance(10 * time.Second)
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("post-unpin Snapshot 3: %v", err)
+		}
+		mu.Lock()
+		gotPuts := putCount
+		mu.Unlock()
+		if gotPuts != 1 {
+			t.Fatalf("PUT count after overlapping catalog pin + lost response + manual unpin = %d, want 1", gotPuts)
+		}
+	})
+}
+
+func TestOMLXUnloadHTTP202ChatModelIgnoresCollidingAuxiliaryCatalogRows(t *testing.T) {
+	t.Parallel()
+
+	longPrefix := "team--" + strings.Repeat("q", 154) // 160 chars after wire normalization
+	cases := []struct {
+		name         string
+		auxServedID  string
+		chatServedID string
+	}{
+		{
+			name:         "aux_served_id_matches_chat_wire_id",
+			auxServedID:  "team--alpha",
+			chatServedID: "team/alpha",
+		},
+		{
+			name:         "chat_served_id_matches_aux_wire_id",
+			auxServedID:  "team/alpha",
+			chatServedID: "team--alpha",
+		},
+		{
+			name:         "distinct_slash_ids_share_normalized_wire_id",
+			auxServedID:  "team--a/b",
+			chatServedID: "team/a--b",
+		},
+		{
+			name:         "long_served_ids_share_160_char_clipped_wire_prefix",
+			auxServedID:  longPrefix + "-embedding",
+			chatServedID: longPrefix + "-chat-9b",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("idle_colliding_aux_row_never_reports_false_5800000000_byte_reclamation", func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					unloadCalls atomic.Int32
+					statusPolls atomic.Int32
+				)
+				wantUnloadPath := "/admin/api/models/" + url.PathEscape(tc.chatServedID) + "/unload"
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/health":
+						_, _ = io.WriteString(w, `{"status":"ok"}`)
+					case r.Method == http.MethodPut:
+						_, _ = io.Copy(io.Discard, r.Body)
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+						_, _ = io.Copy(io.Discard, r.Body)
+						if r.URL.EscapedPath() != wantUnloadPath {
+							t.Errorf("unexpected unload path = %q, want %q", r.URL.EscapedPath(), wantUnloadPath)
+						}
+						unloadCalls.Add(1)
+						w.WriteHeader(http.StatusAccepted)
+						_, _ = io.WriteString(w, `{"status":"draining"}`)
+					case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+						statusPolls.Add(1)
+						// Colliding auxiliary row is listed FIRST and is loaded=false (idle),
+						// while the 5.8 GB chat LLM remains loaded=true (still draining).
+						_, _ = fmt.Fprintf(w,
+							`{"models":[{"id":%q,"model_type":"embedding","loaded":false,"is_pinned":true,"estimated_size":500000000},{"id":%q,"model_type":"llm","loaded":true,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000}]}`,
+							tc.auxServedID,
+							tc.chatServedID,
+						)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				backend, err := NewOMLXBackend(OMLXConfig{
+					BaseURL:            srv.URL,
+					APIKey:             "sk-http202-unload-collision",
+					TotalMemoryBytes:   24 << 30,
+					UnloadPollInterval: 20 * time.Millisecond,
+					UnloadDrainTimeout: 110 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatalf("NewOMLXBackend: %v", err)
+				}
+				lib := New(Options{
+					Backends:       []LocalModelBackend{backend},
+					StateDirectory: t.TempDir(),
+				})
+				t.Cleanup(func() {
+					lib.Close()
+					_ = backend.Close(context.Background())
+				})
+
+				snap := lib.Refresh(context.Background())
+				if len(snap.Models) != 1 || snap.Models[0].MemoryBytes != 5_800_000_000 {
+					t.Fatalf("Refresh snapshot = %+v, want 1 loaded 5.8 GB chat model", snap)
+				}
+				chatWireID := snap.Models[0].ID
+
+				statusPolls.Store(0)
+				rep := lib.UnloadIdleModels(context.Background(), chatWireID)
+				if rep.Confirmed != 0 || rep.Failed != 1 || rep.ReclaimedBytes != 0 {
+					t.Fatalf("UnloadIdleModels falsely settled on colliding idle aux row: report=%+v (want Confirmed=0 Failed=1 ReclaimedBytes=0)", rep)
+				}
+				if len(rep.Failures) != 1 || rep.Failures[0].Code != "model_unload_failed" || !strings.Contains(rep.Failures[0].Reason, "unload drain timed out") {
+					t.Fatalf("UnloadIdleModels failures = %+v, want unload drain timeout failure", rep.Failures)
+				}
+				if unloadCalls.Load() != 1 || statusPolls.Load() < 2 {
+					t.Fatalf("expected 1 unload POST and >=2 drain polls before timeout, got unloads=%d polls=%d",
+						unloadCalls.Load(), statusPolls.Load())
+				}
+			})
+
+			t.Run("loaded_pinned_colliding_aux_row_never_blocks_http202_chat_unload_settlement", func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					unloadStarted atomic.Bool
+					unloadPolls   atomic.Int32
+					unloadCalls   atomic.Int32
+				)
+				wantUnloadPath := "/admin/api/models/" + url.PathEscape(tc.chatServedID) + "/unload"
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/health":
+						_, _ = io.WriteString(w, `{"status":"ok"}`)
+					case r.Method == http.MethodPut:
+						_, _ = io.Copy(io.Discard, r.Body)
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+						_, _ = io.Copy(io.Discard, r.Body)
+						if r.URL.EscapedPath() != wantUnloadPath {
+							t.Errorf("unexpected unload path = %q, want %q", r.URL.EscapedPath(), wantUnloadPath)
+						}
+						unloadCalls.Add(1)
+						unloadStarted.Store(true)
+						w.WriteHeader(http.StatusAccepted)
+						_, _ = io.WriteString(w, `{"status":"draining"}`)
+					case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+						chatLoaded := true
+						if unloadStarted.Load() {
+							// Stay loaded on poll 1 after HTTP 202, then finish unloading on poll 2+.
+							if unloadPolls.Add(1) >= 2 {
+								chatLoaded = false
+							}
+						}
+						// Colliding auxiliary row is listed FIRST and stays loaded=true, is_pinned=true permanently.
+						_, _ = fmt.Fprintf(w,
+							`{"models":[{"id":%q,"model_type":"embedding","loaded":true,"is_pinned":true,"actual_size":500000000},{"id":%q,"model_type":"llm","loaded":%t,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000}]}`,
+							tc.auxServedID,
+							tc.chatServedID,
+							chatLoaded,
+						)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				backend, err := NewOMLXBackend(OMLXConfig{
+					BaseURL:            srv.URL,
+					APIKey:             "sk-http202-unload-collision",
+					TotalMemoryBytes:   24 << 30,
+					UnloadPollInterval: 20 * time.Millisecond,
+					UnloadDrainTimeout: 250 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatalf("NewOMLXBackend: %v", err)
+				}
+				lib := New(Options{
+					Backends:       []LocalModelBackend{backend},
+					StateDirectory: t.TempDir(),
+				})
+				t.Cleanup(func() {
+					lib.Close()
+					_ = backend.Close(context.Background())
+				})
+
+				snap := lib.Refresh(context.Background())
+				if len(snap.Models) != 1 || snap.Models[0].MemoryBytes != 5_800_000_000 {
+					t.Fatalf("Refresh snapshot = %+v, want 1 loaded 5.8 GB chat model", snap)
+				}
+				chatWireID := snap.Models[0].ID
+
+				rep := lib.UnloadIdleModels(context.Background(), chatWireID)
+				if rep.Confirmed != 1 || rep.Failed != 0 || rep.ReclaimedBytes != 5_800_000_000 {
+					t.Fatalf("UnloadIdleModels failed to settle HTTP 202 chat unload past colliding loaded aux row: report=%+v (want Confirmed=1 Failed=0 ReclaimedBytes=5800000000)", rep)
+				}
+				if unloadCalls.Load() != 1 || unloadPolls.Load() < 2 {
+					t.Fatalf("expected 1 unload POST and >=2 drain polls, got unloads=%d polls=%d",
+						unloadCalls.Load(), unloadPolls.Load())
+				}
+				embs := backend.EmbeddingModels()
+				if len(embs) != 1 || embs[0].ServedModel != tc.auxServedID || embs[0].State != "loaded" || embs[0].VRAMBytes != 500_000_000 {
+					t.Fatalf("chat unload corrupted colliding cached embedding model state: %+v", embs)
+				}
+			})
+		})
 	}
 }

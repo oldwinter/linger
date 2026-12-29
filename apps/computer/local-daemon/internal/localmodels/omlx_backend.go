@@ -611,6 +611,7 @@ func asyncBindingSlotFromCtx(ctx context.Context) *asyncLoadBindingSlot {
 // treats an unconfirmed timeout as confirmed server termination.
 type omlxAsyncLoadOp struct {
 	served     string
+	chatOnly   bool
 	baseURL    string
 	done       chan struct{}
 	reported   chan struct{}
@@ -742,6 +743,7 @@ const (
 type omlxModelPollRequest struct {
 	kind           omlxModelPollKind
 	served         string
+	chatOnly       bool
 	wireID         string
 	gen            uint64
 	exited         chan struct{}
@@ -760,6 +762,8 @@ type omlxModelPollRequest struct {
 type omlxInflightAsyncPoll struct {
 	key            omlxAsyncPollKey
 	kind           omlxModelPollKind
+	served         string
+	chatOnly       bool
 	gen            uint64
 	op             *omlxAsyncLoadOp
 	unconfirmedSeq uint64
@@ -773,7 +777,7 @@ type omlxInflightAsyncPoll struct {
 }
 
 func (p *omlxInflightAsyncPoll) matchesRequest(req omlxModelPollRequest) bool {
-	if p == nil || p.kind != req.kind {
+	if p == nil || p.kind != req.kind || p.served != req.served || p.chatOnly != req.chatOnly {
 		return false
 	}
 	switch req.kind {
@@ -816,6 +820,7 @@ type OMLXBackend struct {
 	exited                chan struct{}
 	running               bool
 	servedModels          map[string]string
+	auxServedModels       map[string]bool
 	configModelTypes      map[string]string
 	pinnedModels          map[string]bool
 	auxPinStates          map[string]*omlxAuxPinState
@@ -1115,6 +1120,7 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		now:                   nowFunc,
 		hostBrandFn:           hostBrandFn,
 		servedModels:          make(map[string]string),
+		auxServedModels:       make(map[string]bool),
 		shutdownCh:            make(chan struct{}),
 		genChangedCh:          make(chan struct{}),
 		genCtx:                genCtx,
@@ -2010,17 +2016,32 @@ func (b *OMLXBackend) LookupProbeAuthWithBinding(model wire.LocalModel, baseURL 
 }
 
 func (b *OMLXBackend) resolveServedModelID(modelID string) string {
+	served, _ := b.resolveModelTarget(modelID)
+	return served
+}
+
+func (b *OMLXBackend) resolveModelTarget(modelID string) (string, bool) {
 	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return ""
+	if trimmed == "" || b == nil {
+		return trimmed, false
 	}
 	b.mu.Lock()
-	served := b.servedModels[trimmed]
-	b.mu.Unlock()
-	if served != "" {
-		return served
+	defer b.mu.Unlock()
+	if served := b.servedModels[trimmed]; served != "" {
+		return served, true
 	}
-	return trimmed
+	wireID := normalizeOMLXWireModelID(trimmed)
+	if wireID != "" {
+		if mapped := b.servedModels[wireID]; mapped == trimmed {
+			return trimmed, true
+		}
+	}
+	for _, mapped := range b.servedModels {
+		if mapped == trimmed {
+			return trimmed, true
+		}
+	}
+	return trimmed, false
 }
 
 // IsModelPinned reports whether the last oMLX snapshot observed modelID (chat
@@ -2187,7 +2208,7 @@ func omlxAsyncModelKey(served string) string {
 	return strings.TrimSpace(served)
 }
 
-func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxAsyncLoadOp, bool, error) {
+func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string, chatOnly bool) (*omlxAsyncLoadOp, bool, error) {
 	wireID := omlxAsyncModelKey(served)
 	slot := asyncBindingSlotFromCtx(ctx)
 	b.mu.Lock()
@@ -2239,6 +2260,7 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxA
 	}
 	op := &omlxAsyncLoadOp{
 		served:     served,
+		chatOnly:   chatOnly,
 		baseURL:    b.baseURL,
 		done:       make(chan struct{}),
 		reported:   make(chan struct{}),
@@ -2924,20 +2946,104 @@ func (b *OMLXBackend) PendingAsyncLoad(modelID string) bool {
 	return b.lookupAsyncLoadLocked(modelID) != nil
 }
 
-// A catalog-only row or a load in progress cannot settle a queued
-// operation, even if the row also reports a provisional loaded flag.
-func settledOMLXModelState(entries []omlxCatalogEntry, servedID string) (loaded, known bool) {
-	wireID := normalizeOMLXWireModelID(servedID)
+func isOMLXChatCatalogEntry(entry omlxCatalogEntry, entryID string, chatOnlyExact bool) bool {
+	if strings.TrimSpace(entry.ModelType) == "" && strings.TrimSpace(entry.EngineType) == "" && chatOnlyExact {
+		return true
+	}
+	role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, entryID)
+	return role == "llm" || role == "vlm"
+}
+
+func selectOMLXCatalogEntry(
+	entries []omlxCatalogEntry,
+	servedID string,
+	chatOnly bool,
+	knownAuxServed map[string]bool,
+) (omlxCatalogEntry, bool) {
+	target := strings.TrimSpace(servedID)
+	if target == "" {
+		return omlxCatalogEntry{}, false
+	}
+	wireID := normalizeOMLXWireModelID(target)
+	targetIsNormalizedWire := wireID != "" && target == wireID
+
+	var (
+		best     omlxCatalogEntry
+		bestRank int
+	)
 	for _, entry := range entries {
 		entryID := strings.TrimSpace(entry.ID)
-		if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
-			if !entry.HasLoadState || entry.IsLoading {
-				return false, false
+		if entryID == "" {
+			continue
+		}
+		exact := entryID == target
+		alias := !exact && targetIsNormalizedWire && wireID != "" && normalizeOMLXWireModelID(entryID) == wireID
+		if !exact && !alias {
+			continue
+		}
+		isChat := isOMLXChatCatalogEntry(entry, entryID, chatOnly && exact)
+		if alias && knownAuxServed[entryID] {
+			isChat = false
+		}
+		if chatOnly {
+			if !exact || !isChat {
+				continue
 			}
-			return entry.Loaded, true
+			return entry, true
+		}
+		var rank int
+		switch {
+		case exact && isChat:
+			rank = 4
+		case exact:
+			rank = 3
+		case isChat:
+			rank = 2
+		default:
+			rank = 1
+		}
+		if rank > bestRank {
+			best = entry
+			bestRank = rank
+			if bestRank == 4 {
+				break
+			}
 		}
 	}
-	return false, false
+	return best, bestRank > 0
+}
+
+func (b *OMLXBackend) snapshotKnownAuxServedModels() map[string]bool {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.auxServedModels) == 0 {
+		return nil
+	}
+	cp := make(map[string]bool, len(b.auxServedModels))
+	for k, v := range b.auxServedModels {
+		if v {
+			cp[k] = true
+		}
+	}
+	return cp
+}
+
+// A catalog-only row or a load in progress cannot settle a queued
+// operation, even if the row also reports a provisional loaded flag.
+func settledOMLXModelState(
+	entries []omlxCatalogEntry,
+	servedID string,
+	chatOnly bool,
+	knownAuxServed map[string]bool,
+) (loaded, known bool) {
+	entry, ok := selectOMLXCatalogEntry(entries, servedID, chatOnly, knownAuxServed)
+	if !ok || !entry.HasLoadState || entry.IsLoading {
+		return false, false
+	}
+	return entry.Loaded, true
 }
 
 // pollModelStatusOutcome executes the single typed status-endpoint probe
@@ -2945,14 +3051,15 @@ func settledOMLXModelState(entries []omlxCatalogEntry, servedID string) (loaded,
 // reconciliation, and unload drain waiter: /v1/models/status, falling back to
 // /admin/api/models, and when both explicitly return 404/405/501, /v1/models.
 // Transport, decode, or 5xx errors are unresolved, never unsupported.
-func (b *OMLXBackend) pollModelStatusOutcome(ctx context.Context, baseURL, servedID string, expectGen uint64, exited chan struct{}) omlxAsyncPollOutcome {
+func (b *OMLXBackend) pollModelStatusOutcome(ctx context.Context, baseURL, servedID string, chatOnly bool, expectGen uint64, exited chan struct{}) omlxAsyncPollOutcome {
+	knownAuxServed := b.snapshotKnownAuxServedModels()
 	entries, _, ok, status1, _ := b.fetchModelsStatusTypedAt(ctx, baseURL, "/v1/models/status")
 	if ok {
-		loaded, found := settledOMLXModelState(entries, servedID)
+		loaded, found := settledOMLXModelState(entries, servedID, chatOnly, knownAuxServed)
 		return omlxAsyncPollOutcome{
 			loaded:           loaded,
 			found:            found,
-			unconfirmedState: classifyUnconfirmedOMLXEntries(entries, servedID),
+			unconfirmedState: classifyUnconfirmedOMLXEntries(entries, servedID, chatOnly, knownAuxServed),
 		}
 	}
 	// Guard the fallback GET: a cancelled context or a terminated
@@ -2963,11 +3070,11 @@ func (b *OMLXBackend) pollModelStatusOutcome(ctx context.Context, baseURL, serve
 	}
 	entries2, _, ok2, status2, _ := b.fetchModelsStatusTypedAt(ctx, baseURL, "/admin/api/models")
 	if ok2 {
-		loaded, found := settledOMLXModelState(entries2, servedID)
+		loaded, found := settledOMLXModelState(entries2, servedID, chatOnly, knownAuxServed)
 		return omlxAsyncPollOutcome{
 			loaded:           loaded,
 			found:            found,
-			unconfirmedState: classifyUnconfirmedOMLXEntries(entries2, servedID),
+			unconfirmedState: classifyUnconfirmedOMLXEntries(entries2, servedID, chatOnly, knownAuxServed),
 		}
 	}
 	if !isUnsupportedStatusCode(status1) || !isUnsupportedStatusCode(status2) {
@@ -2988,8 +3095,8 @@ func (b *OMLXBackend) pollModelStatusOutcome(ctx context.Context, baseURL, serve
 		}
 		return out
 	}
-	out.unconfirmedState = classifyUnconfirmedOMLXEntries(legacyEntries, servedID)
-	loaded, known := settledOMLXModelState(legacyEntries, servedID)
+	out.unconfirmedState = classifyUnconfirmedOMLXEntries(legacyEntries, servedID, chatOnly, knownAuxServed)
+	loaded, known := settledOMLXModelState(legacyEntries, servedID, chatOnly, knownAuxServed)
 	switch {
 	case !known:
 		out.legacyState = legacyStateUnknown
@@ -3160,13 +3267,14 @@ func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
 		if poll == nil {
 			var pollErr error
 			poll, pollUsable, _, _, pollRelease, pollErr = b.acquireModelStatusPoll(trackCtx, omlxModelPollRequest{
-				kind:    omlxModelPollTracker,
-				served:  op.served,
-				wireID:  wireID,
-				gen:     op.gen,
-				exited:  op.exited,
-				op:      op,
-				timeout: defaultOMLXProbeTimeout,
+				kind:     omlxModelPollTracker,
+				served:   op.served,
+				chatOnly: op.chatOnly,
+				wireID:   wireID,
+				gen:      op.gen,
+				exited:   op.exited,
+				op:       op,
+				timeout:  defaultOMLXProbeTimeout,
 			})
 			if pollErr != nil {
 				if b.terminationCause(op.gen, op.exited) != nil || parentCtx.Err() != nil {
@@ -3430,6 +3538,8 @@ func (b *OMLXBackend) acquireModelStatusPoll(callerCtx context.Context, req omlx
 	p := &omlxInflightAsyncPoll{
 		key:            key,
 		kind:           req.kind,
+		served:         req.served,
+		chatOnly:       req.chatOnly,
 		gen:            req.gen,
 		op:             req.op,
 		unconfirmedSeq: req.unconfirmedSeq,
@@ -3445,7 +3555,7 @@ func (b *OMLXBackend) acquireModelStatusPoll(callerCtx context.Context, req omlx
 	b.inflightAsyncPolls[key] = p
 	b.mu.Unlock()
 
-	go b.runAsyncPollWorker(pollCtx, p, baseURL, req.served, req.gen, req.exited)
+	go b.runAsyncPollWorker(pollCtx, p, baseURL, req.served, req.chatOnly, req.gen, req.exited)
 
 	var once sync.Once
 	return p, true, false, genChangedCh, func(completed bool) {
@@ -3465,9 +3575,9 @@ func (b *OMLXBackend) acquireModelStatusPoll(callerCtx context.Context, req omlx
 	}, nil
 }
 
-func (b *OMLXBackend) runAsyncPollWorker(pollCtx context.Context, p *omlxInflightAsyncPoll, baseURL, served string, gen uint64, exited chan struct{}) {
+func (b *OMLXBackend) runAsyncPollWorker(pollCtx context.Context, p *omlxInflightAsyncPoll, baseURL, served string, chatOnly bool, gen uint64, exited chan struct{}) {
 	defer p.cancel()
-	out := b.pollModelStatusOutcome(pollCtx, baseURL, served, gen, exited)
+	out := b.pollModelStatusOutcome(pollCtx, baseURL, served, chatOnly, gen, exited)
 	b.mu.Lock()
 	p.outcome = out
 	if b.inflightAsyncPolls[p.key] == p {
@@ -4468,7 +4578,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 		return err
 	}
-	served := b.resolveServedModelID(modelID)
+	served, chatOnly := b.resolveModelTarget(modelID)
 	if served == "" {
 		return errors.New("omlx load requires a model ID")
 	}
@@ -4481,7 +4591,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	exitedAtEntry := b.exited
 	entryBaseURL := b.baseURL
 	b.mu.Unlock()
-	reconcileState, _, reconcileErr := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, expectGen, exitedAtEntry)
+	reconcileState, _, reconcileErr := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, chatOnly, expectGen, exitedAtEntry)
 	if reconcileErr != nil {
 		return reconcileErr
 	}
@@ -4498,14 +4608,16 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 			close(done)
 			slot.gen, slot.exited, slot.done = expectGen, exitedAtEntry, done
 		}
-		b.setCachedEmbeddingState(served, "loaded")
+		if !chatOnly {
+			b.setCachedEmbeddingState(served, "loaded")
+		}
 		return nil
 	}
 
 	// Single admission BEFORE POST: atomically binds (gen, exited, baseURL)
 	// under b.mu. Joiners wait on the existing operation instead of issuing a
 	// second HTTP load.
-	op, joined, admitErr := b.admitAsyncLoad(ctx, served)
+	op, joined, admitErr := b.admitAsyncLoad(ctx, served, chatOnly)
 	if admitErr != nil {
 		return admitErr
 	}
@@ -4519,7 +4631,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 			return err
 		}
-		b.setCachedEmbeddingState(served, "loaded")
+		if !chatOnly {
+			b.setCachedEmbeddingState(served, "loaded")
+		}
 		return nil
 	}
 
@@ -4683,7 +4797,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 			return err
 		}
-		b.setCachedEmbeddingState(served, "loaded")
+		if !chatOnly {
+			b.setCachedEmbeddingState(served, "loaded")
+		}
 		return nil
 	}
 	if statusCode < 200 || statusCode >= 300 {
@@ -4713,7 +4829,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 		return err
 	}
-	b.setCachedEmbeddingState(served, "loaded")
+	if !chatOnly {
+		b.setCachedEmbeddingState(served, "loaded")
+	}
 	return nil
 }
 
@@ -4939,7 +5057,7 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
-	served := b.resolveServedModelID(modelID)
+	served, chatOnly := b.resolveModelTarget(modelID)
 	if served == "" {
 		return errors.New("omlx unload requires a model ID")
 	}
@@ -4972,7 +5090,7 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	// server settlement may still commit server-side. Verify the server's live
 	// status before issuing an unload so UnloadModel never acknowledges idle
 	// while a queued load is about to flip the model back to loaded.
-	_, expectedModelSeq, err := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, expectGen, exitedAtEntry)
+	_, expectedModelSeq, err := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, chatOnly, expectGen, exitedAtEntry)
 	if err != nil {
 		return err
 	}
@@ -5028,27 +5146,33 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 		if err := checkPostUnloadUnconfirmed(); err != nil {
 			return err
 		}
-		b.setCachedEmbeddingState(served, "idle")
+		if !chatOnly {
+			b.setCachedEmbeddingState(served, "idle")
+		}
 		return nil
 	}
 	if resp.StatusCode == http.StatusBadRequest && isOMLXAlreadyUnloadedBody(body) {
 		if err := checkPostUnloadUnconfirmed(); err != nil {
 			return err
 		}
-		b.setCachedEmbeddingState(served, "idle")
+		if !chatOnly {
+			b.setCachedEmbeddingState(served, "idle")
+		}
 		return nil
 	}
 	if resp.StatusCode == http.StatusAccepted {
 		// Poll with the REGISTERED request context (reqCtx), not the
 		// raw caller context: Stop/Close cancels the in-flight
 		// registration and wakes the drain immediately.
-		if err := b.waitModelLoadedState(reqCtx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false, expectGen, exitedAtEntry); err != nil {
+		if err := b.waitModelLoadedStateForRole(reqCtx, served, chatOnly, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false, expectGen, exitedAtEntry); err != nil {
 			return err
 		}
 		if err := checkPostUnloadUnconfirmed(); err != nil {
 			return err
 		}
-		b.setCachedEmbeddingState(served, "idle")
+		if !chatOnly {
+			b.setCachedEmbeddingState(served, "idle")
+		}
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -5057,7 +5181,9 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	if err := checkPostUnloadUnconfirmed(); err != nil {
 		return err
 	}
-	b.setCachedEmbeddingState(served, "idle")
+	if !chatOnly {
+		b.setCachedEmbeddingState(served, "idle")
+	}
 	return nil
 }
 
@@ -5126,22 +5252,21 @@ const (
 	omlxUnconfirmedStateFailed
 )
 
-func classifyUnconfirmedOMLXEntries(entries []omlxCatalogEntry, servedID string) omlxUnconfirmedLoadProbeState {
-	wireID := normalizeOMLXWireModelID(servedID)
-	for _, entry := range entries {
-		entryID := strings.TrimSpace(entry.ID)
-		if entryID == servedID || (wireID != "" && normalizeOMLXWireModelID(entryID) == wireID) {
-			if entry.IsLoading {
-				return omlxUnconfirmedStateUnresolved
-			}
-			if entry.HasLoadState && entry.Loaded {
-				return omlxUnconfirmedStateCommitted
-			}
-			if entry.Failed && !entry.Loaded {
-				return omlxUnconfirmedStateFailed
-			}
-			return omlxUnconfirmedStateUnresolved
-		}
+func classifyUnconfirmedOMLXEntries(
+	entries []omlxCatalogEntry,
+	servedID string,
+	chatOnly bool,
+	knownAuxServed map[string]bool,
+) omlxUnconfirmedLoadProbeState {
+	entry, ok := selectOMLXCatalogEntry(entries, servedID, chatOnly, knownAuxServed)
+	if !ok || entry.IsLoading {
+		return omlxUnconfirmedStateUnresolved
+	}
+	if entry.HasLoadState && entry.Loaded {
+		return omlxUnconfirmedStateCommitted
+	}
+	if entry.Failed && !entry.Loaded {
+		return omlxUnconfirmedStateFailed
 	}
 	return omlxUnconfirmedStateUnresolved
 }
@@ -5149,6 +5274,7 @@ func classifyUnconfirmedOMLXEntries(entries []omlxCatalogEntry, servedID string)
 func (b *OMLXBackend) probeUnconfirmedLoadStateBounded(
 	ctx context.Context,
 	servedID string,
+	chatOnly bool,
 	expectGen uint64,
 	exited chan struct{},
 	entryModelSeq uint64,
@@ -5171,6 +5297,7 @@ func (b *OMLXBackend) probeUnconfirmedLoadStateBounded(
 	req := omlxModelPollRequest{
 		kind:           omlxModelPollReconcile,
 		served:         servedID,
+		chatOnly:       chatOnly,
 		wireID:         omlxAsyncModelKey(servedID),
 		gen:            expectGen,
 		exited:         exited,
@@ -5267,7 +5394,7 @@ func (b *OMLXBackend) probeUnconfirmedLoadStateBounded(
 	}
 }
 
-func (b *OMLXBackend) reconcileUnconfirmedAsyncTimeout(ctx context.Context, modelID, served string, expectGen uint64, exitedAtEntry chan struct{}) (omlxUnconfirmedLoadProbeState, uint64, error) {
+func (b *OMLXBackend) reconcileUnconfirmedAsyncTimeout(ctx context.Context, modelID, served string, chatOnly bool, expectGen uint64, exitedAtEntry chan struct{}) (omlxUnconfirmedLoadProbeState, uint64, error) {
 	b.mu.Lock()
 	if b.hasPendingCancelUnloadLocked(modelID, served, expectGen) {
 		b.mu.Unlock()
@@ -5287,7 +5414,7 @@ func (b *OMLXBackend) reconcileUnconfirmedAsyncTimeout(ctx context.Context, mode
 	if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
 		return omlxUnconfirmedStateUnresolved, 0, cause
 	}
-	state, probeErr := b.probeUnconfirmedLoadStateBounded(ctx, served, expectGen, exitedAtEntry, entryModelSeq, entryCancelSeq, probeTimeout)
+	state, probeErr := b.probeUnconfirmedLoadStateBounded(ctx, served, chatOnly, expectGen, exitedAtEntry, entryModelSeq, entryCancelSeq, probeTimeout)
 	if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
 		return omlxUnconfirmedStateUnresolved, 0, cause
 	}
@@ -5339,6 +5466,21 @@ func isOMLXAlreadyUnloadedBody(body []byte) bool {
 func (b *OMLXBackend) waitModelLoadedState(
 	ctx context.Context,
 	servedID string,
+	wantLoaded bool,
+	interval time.Duration,
+	maxWait time.Duration,
+	allowUnsupported bool,
+	expectGen uint64,
+	exited chan struct{},
+) error {
+	_, chatOnly := b.resolveModelTarget(servedID)
+	return b.waitModelLoadedStateForRole(ctx, servedID, chatOnly, wantLoaded, interval, maxWait, allowUnsupported, expectGen, exited)
+}
+
+func (b *OMLXBackend) waitModelLoadedStateForRole(
+	ctx context.Context,
+	servedID string,
+	chatOnly bool,
 	wantLoaded bool,
 	interval time.Duration,
 	maxWait time.Duration,
@@ -5398,6 +5540,7 @@ func (b *OMLXBackend) waitModelLoadedState(
 	req := omlxModelPollRequest{
 		kind:       omlxModelPollUnloadDrain,
 		served:     servedID,
+		chatOnly:   chatOnly,
 		wireID:     omlxAsyncModelKey(servedID),
 		gen:        expectGen,
 		exited:     exited,
@@ -6008,6 +6151,10 @@ func (b *OMLXBackend) finishAuxPinAttempt(
 		return false
 	}
 	st.inFlight = false
+	if st.status == omlxAuxPinSucceeded {
+		st.nextRetryAt = time.Time{}
+		return outcome == omlxAuxPinOutcomeSucceeded
+	}
 	switch outcome {
 	case omlxAuxPinOutcomeSucceeded:
 		st.status = omlxAuxPinSucceeded
@@ -6033,6 +6180,43 @@ func (b *OMLXBackend) finishAuxPinAttempt(
 		return false
 	default:
 		return false
+	}
+}
+
+func (b *OMLXBackend) noteCatalogObservedAuxPins(
+	snapGen uint64,
+	snapExited chan struct{},
+	baseURL string,
+	observedPinnedAuxIDs []string,
+	pinnedByID map[string]bool,
+) {
+	if b == nil || (len(observedPinnedAuxIDs) == 0 && len(pinnedByID) == 0) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.syncAuxPinGenerationLocked()
+	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
+		return
+	}
+	for _, servedID := range observedPinnedAuxIDs {
+		if servedID == "" {
+			continue
+		}
+		st := b.auxPinStates[servedID]
+		if st == nil {
+			st = &omlxAuxPinState{}
+			b.auxPinStates[servedID] = st
+		}
+		st.status = omlxAuxPinSucceeded
+		st.nextRetryAt = time.Time{}
+	}
+	for servedID, st := range b.auxPinStates {
+		if st != nil && pinnedByID[servedID] {
+			st.status = omlxAuxPinSucceeded
+			st.nextRetryAt = time.Time{}
+		}
 	}
 }
 
@@ -7432,6 +7616,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	seenServedByWireID := make(map[string]string, len(entries))
 	ambiguousWireIDs := make(map[string]struct{})
 	servedByWireID := make(map[string]string, len(entries))
+	auxServedByID := make(map[string]bool, len(entries))
 	configTypes := make(map[string]string, len(entries))
 	pinnedByID := make(map[string]bool, len(entries))
 
@@ -7446,6 +7631,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		firstDecisionModel   string
 		loadedDecisionModel  string
 		embeddingModels      []OMLXEmbeddingModel
+		observedPinnedAuxIDs []string
 		pinCandidates        []omlxAuxPinCandidate
 	)
 
@@ -7474,6 +7660,10 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 
 		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, servedID)
 		if role != "llm" && role != "vlm" {
+			auxServedByID[servedID] = true
+			if (role == "embedding" || role == "reranker") && entry.Pinned {
+				observedPinnedAuxIDs = append(observedPinnedAuxIDs, servedID)
+			}
 			switch role {
 			case "embedding":
 				if firstEmbeddingModel == "" {
@@ -7736,6 +7926,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 	}
 
+	b.noteCatalogObservedAuxPins(snapGen, snapExited, baseURL, observedPinnedAuxIDs, pinnedByID)
+
 	// Best-effort pin newly discovered lightweight (<= 2 GiB) embedding/reranker
 	// models within a bounded per-snapshot budget and generation-scoped retry
 	// state so LLM prefill never evicts them into cold reloads.
@@ -7796,8 +7988,15 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		if b.servedModels == nil {
 			b.servedModels = make(map[string]string, len(servedByWireID))
 		}
+		if b.auxServedModels == nil {
+			b.auxServedModels = make(map[string]bool, len(auxServedByID))
+		}
+		for servedID := range auxServedByID {
+			b.auxServedModels[servedID] = true
+		}
 		for wireID, servedID := range servedByWireID {
 			b.servedModels[wireID] = servedID
+			delete(b.auxServedModels, servedID)
 		}
 		b.configModelTypes = configTypes
 		b.pinnedModels = pinnedByID
