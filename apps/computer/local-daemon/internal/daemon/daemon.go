@@ -660,6 +660,8 @@ type Daemon struct {
 	// state; never acquire another lock while holding roomWarmupMu.
 	roomWarmupMu                    sync.Mutex
 	roomWarmupClosed                bool
+	roomWarmupSuspended             bool
+	roomWarmupRunning               int
 	roomWarmupGen                   uint64
 	roomWarmupCapGen                uint64
 	roomWarmupActive                roomWarmupSlot
@@ -682,6 +684,7 @@ type Daemon struct {
 	heartbeatNotify                 chan struct{}
 	draining                        bool
 	closing                         bool
+	updateDrainEpoch                uint64
 	selfUpdate                      SelfUpdater
 	retryDelay                      func(int) time.Duration
 	stableConnection                time.Duration
@@ -1459,6 +1462,9 @@ func (d *Daemon) DrainIfIdle() int {
 	if active := activeCount + preparationCount + d.dispatcher.Load().activeCount() + d.ledger.Unacknowledged(); active > 0 {
 		return active
 	}
+	if !d.draining {
+		d.updateDrainEpoch++
+	}
 	d.draining = true
 	d.notifyHeartbeat()
 	return 0
@@ -1474,6 +1480,13 @@ func (d *Daemon) IsDraining() bool {
 	d.admissionMu.Lock()
 	defer d.admissionMu.Unlock()
 	return d.draining
+}
+
+// IsClosing reports whether permanent terminal shutdown has started.
+func (d *Daemon) IsClosing() bool {
+	d.admissionMu.Lock()
+	defer d.admissionMu.Unlock()
+	return d.closing
 }
 
 // DrainingState reports whether new admissions are currently paused and the
@@ -1519,6 +1532,9 @@ func (d *Daemon) BeginUpdateDrainWithSnapshot(reason string) UpdateDrainSnapshot
 		}
 	}
 	changed := !d.draining || d.shutdownReason != reason
+	if !d.draining {
+		d.updateDrainEpoch++
+	}
 	d.draining = true
 	d.shutdownReason = reason
 	d.activeMu.Lock()
@@ -1543,17 +1559,20 @@ func (d *Daemon) BeginUpdateDrainWithSnapshot(reason string) UpdateDrainSnapshot
 }
 
 // EndUpdateDrain lifts a reversible update drain fence so the Daemon and
-// Runner Gateway resume admitting queued Runs immediately. It does nothing
-// once shutdown has started.
+// Runner Gateway resume admitting queued Runs immediately, and restores
+// suspended Layer-2 Room prefix warm-up availability. It does nothing once
+// terminal shutdown has started.
 func (d *Daemon) EndUpdateDrain() bool {
 	d.admissionMu.Lock()
 	if d.closing {
 		d.admissionMu.Unlock()
 		return false
 	}
+	d.updateDrainEpoch++
 	wasDraining := d.draining
 	d.draining = false
 	d.shutdownReason = ""
+	d.resumeRoomPrefixWarmup()
 	d.admissionMu.Unlock()
 	if wasDraining {
 		d.notifyHeartbeat()
@@ -1597,9 +1616,12 @@ func (d *Daemon) Drain() {
 	d.DrainWithReason("")
 }
 
-// DrainWithReason stops admissions and cancels in-flight Operations, assigning
-// reason to each active Operation that does not already have one.
-func (d *Daemon) DrainWithReason(reason string) {
+// BeginTerminalDrain synchronously establishes permanent terminal shutdown
+// fencing on the calling goroutine: it advances the monotonic drain epoch,
+// marks the Daemon closing and draining, permanently closes Layer-2 Room
+// prefix warm-up, cancels active work, and notifies the heartbeat loop
+// without blocking on network or worker teardown.
+func (d *Daemon) BeginTerminalDrain(reason string) {
 	if reason == "" {
 		reason = defaultShutdownReason
 	}
@@ -1607,6 +1629,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 		dispatch.cancel()
 	}
 	d.admissionMu.Lock()
+	d.updateDrainEpoch++
 	d.closing = true
 	d.draining = true
 	d.shutdownReason = reason
@@ -1627,29 +1650,52 @@ func (d *Daemon) DrainWithReason(reason string) {
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
-	d.closeHerdrCoreStreams("daemon_draining")
 	d.notifyHeartbeat()
 }
 
-// InterruptForUpdate engages the update drain fence and interrupts active
-// in-flight Operations and model invokes with a structured update reason
-// without terminating the Daemon process or closing its Runner Gateway stream.
-// It waits until active work finishes and unacknowledged terminal events flush
-// or ctx expires.
-func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
+// DrainWithReason stops admissions and cancels in-flight Operations, assigning
+// reason to each active Operation that does not already have one.
+func (d *Daemon) DrainWithReason(reason string) {
+	d.BeginTerminalDrain(reason)
+	d.closeHerdrCoreStreams("daemon_draining")
+}
+
+func (d *Daemon) isUpdateDrainEpochCurrent(epoch uint64) bool {
+	d.admissionMu.Lock()
+	defer d.admissionMu.Unlock()
+	return !d.closing && d.draining && d.updateDrainEpoch == epoch
+}
+
+// BeginUpdateInterrupt synchronously engages the reversible update drain fence,
+// advances the monotonic update-drain epoch, suspends Layer-2 Room prefix
+// warm-ups without permanently closing them, and cancels active in-flight work.
+// Callers that wait asynchronously for teardown must pass the returned epoch to
+// WaitForUpdateInterrupt so a later EndUpdateDrain or bridge disconnect cannot
+// be overwritten by a delayed goroutine.
+//
+// Compatibility boundary: older Daemon binaries execute the entire
+// interrupt_for_update handler in a detached goroutine, so a newer Desktop
+// client connected to an older Daemon must not assume that sending an interrupt
+// or returning from a callback means the older Daemon has switched admission
+// state or completed teardown. This Daemon performs the admission-state switch
+// and cancellation initiation synchronously and fences the asynchronous wait by
+// monotonic epoch.
+func (d *Daemon) BeginUpdateInterrupt(reason string) (uint64, bool) {
 	if reason == "" {
 		reason = UpdateInstallShutdownReason
 	}
 	d.admissionMu.Lock()
 	if d.closing {
 		d.admissionMu.Unlock()
-		return
+		return 0, false
 	}
+	d.updateDrainEpoch++
+	epoch := d.updateDrainEpoch
 	d.draining = true
 	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
-	d.closeRoomPrefixWarmup()
+	d.suspendRoomPrefixWarmup()
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
@@ -1662,16 +1708,34 @@ func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
-	d.closeHerdrCoreStreams("daemon_draining")
 	d.notifyHeartbeat()
+	return epoch, true
+}
+
+// WaitForUpdateInterrupt closes active PTY attach streams for the matching
+// update-drain epoch and waits until interrupted operations, model invokes,
+// Room prefix warm-ups, and unacknowledged terminal events finish, ctx is
+// canceled, or the update-drain epoch advances.
+func (d *Daemon) WaitForUpdateInterrupt(ctx context.Context, epoch uint64) {
+	if epoch == 0 || ctx.Err() != nil {
+		return
+	}
+	if !d.isUpdateDrainEpochCurrent(epoch) {
+		return
+	}
+	d.closeHerdrCoreStreamsForEpoch(epoch, "daemon_draining")
 
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if !d.isUpdateDrainEpochCurrent(epoch) {
+			return
+		}
 		activeOps := d.ActiveOperationCount()
 		activeModels := d.ActiveModelInvokeCount()
+		activeWarmups := d.activeRoomWarmupCount()
 		unacked := d.ledger.Unacknowledged()
-		if activeOps == 0 && activeModels == 0 && (unacked == 0 || d.GatewayState() != "connected") {
+		if activeOps == 0 && activeModels == 0 && activeWarmups == 0 && (unacked == 0 || d.GatewayState() != "connected") {
 			return
 		}
 		select {
@@ -1682,11 +1746,24 @@ func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
 	}
 }
 
-// DrainAndWait stops admissions, cancels in-flight Operations with reason, and
-// waits until Operations finish and the live Gateway stream acknowledges their
-// terminal events or ctx ends.
-func (d *Daemon) DrainAndWait(ctx context.Context, reason string) {
-	d.DrainWithReason(reason)
+// InterruptForUpdate engages the update drain fence and interrupts active
+// in-flight Operations and model invokes with a structured update reason
+// without terminating the Daemon process or closing its Runner Gateway stream.
+// It waits until active work finishes and unacknowledged terminal events flush
+// or ctx expires.
+func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
+	epoch, ok := d.BeginUpdateInterrupt(reason)
+	if !ok {
+		return
+	}
+	d.WaitForUpdateInterrupt(ctx, epoch)
+}
+
+// WaitForTerminalDrain closes active PTY attach bridges and waits until
+// Operations finish and the live Gateway stream acknowledges their terminal
+// events or ctx ends. Callers should call BeginTerminalDrain first.
+func (d *Daemon) WaitForTerminalDrain(ctx context.Context) {
+	d.closeHerdrCoreStreams("daemon_draining")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -1706,6 +1783,14 @@ func (d *Daemon) DrainAndWait(ctx context.Context, reason string) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// DrainAndWait stops admissions, cancels in-flight Operations with reason, and
+// waits until Operations finish and the live Gateway stream acknowledges their
+// terminal events or ctx ends.
+func (d *Daemon) DrainAndWait(ctx context.Context, reason string) {
+	d.BeginTerminalDrain(reason)
+	d.WaitForTerminalDrain(ctx)
 }
 
 func (d *Daemon) WaitForOperations() {
