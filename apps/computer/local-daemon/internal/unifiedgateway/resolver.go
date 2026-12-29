@@ -67,6 +67,15 @@ func (m *concurrencyManager) ActiveFor(modelID string) int {
 	return 0
 }
 
+func (m *concurrencyManager) WaitersFor(modelID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g := m.gates[modelID]; g != nil {
+		return len(g.waiters)
+	}
+	return 0
+}
+
 func (m *concurrencyManager) ActiveModelIDs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -203,15 +212,13 @@ func (s *Service) prepareEmbeddingModel(ctx context.Context, requestedModelID st
 	return s.prepareModelWithMeshOffload(ctx, requestedModelID, CapabilityEmbedding, normalizeComparableEmbeddingsURL, nil)
 }
 
-func (s *Service) prepareModelForEndpoint(
+func (s *Service) resolveExposedModel(
 	ctx context.Context,
 	requestedModelID string,
 	requiredCapability string,
-	normalizeEndpoint func(string) string,
-	onKeepalive func(),
-) (*preparedModel, error) {
+) (ModelInfo, *resolutionError) {
 	if s.catalog == nil {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       503,
 			ErrType:      "service_unavailable",
 			Code:         "local_models_unavailable",
@@ -221,7 +228,7 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	reqID := strings.TrimSpace(requestedModelID)
 	if reqID == "" {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "missing_model",
@@ -230,7 +237,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if len(reqID) > maxModelIDBytes {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "invalid_model",
@@ -242,7 +249,7 @@ func (s *Service) prepareModelForEndpoint(
 	models, _ := s.listModelsForID(ctx, reqID)
 	model, found, ambiguous := ResolveUniqueModel(models, reqID)
 	if ambiguous {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "ambiguous_model",
@@ -251,7 +258,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if !found || !model.Installed {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
 			Code:         "model_not_found",
@@ -261,7 +268,7 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	canonicalID := model.ID
 	if !s.Config().IsModelExposed(canonicalID) {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
 			Code:         "model_not_exposed",
@@ -270,7 +277,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if requiredCapability != "" && !model.HasCapability(requiredCapability) {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "model_capability_unsupported",
@@ -278,6 +285,73 @@ func (s *Service) prepareModelForEndpoint(
 			MetricTarget: canonicalID,
 		}
 	}
+	return model, nil
+}
+
+func (s *Service) resolveCanonicalExposedModel(
+	ctx context.Context,
+	cfg Config,
+	canonicalID string,
+	requiredCapability string,
+) (ModelInfo, *resolutionError) {
+	if s.catalog == nil {
+		return ModelInfo{}, &resolutionError{
+			Status:       503,
+			ErrType:      "service_unavailable",
+			Code:         "local_models_unavailable",
+			Message:      "Local model library is unavailable on this computer.",
+			MetricTarget: "unknown",
+		}
+	}
+	refreshedModels, _ := s.listModelsForID(ctx, canonicalID)
+	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
+	if amb {
+		return ModelInfo{}, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "ambiguous_model",
+			Message:      "Canonical model identifier is ambiguous across installed models.",
+			MetricTarget: "invalid_request",
+		}
+	}
+	if !ok || !refreshed.Installed {
+		return ModelInfo{}, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_found",
+			Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
+			MetricTarget: "unknown",
+		}
+	}
+	if !cfg.IsModelExposed(canonicalID) || !cfg.IsModelExposed(refreshed.ID) {
+		return ModelInfo{}, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", refreshed.ID),
+			MetricTarget: "unexposed",
+		}
+	}
+	if requiredCapability != "" && !refreshed.HasCapability(requiredCapability) {
+		return ModelInfo{}, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "model_capability_unsupported",
+			Message:      fmt.Sprintf("Local model %q no longer supports capability %q.", canonicalID, requiredCapability),
+			MetricTarget: canonicalID,
+		}
+	}
+	return refreshed, nil
+}
+
+func (s *Service) prepareResolvedModelForEndpoint(
+	ctx context.Context,
+	model ModelInfo,
+	requiredCapability string,
+	normalizeEndpoint func(string) string,
+	onKeepalive func(),
+) (*preparedModel, error) {
+	canonicalID := model.ID
 	expectedPiModel := strings.TrimSpace(model.PiModel)
 	expectedBaseURL := normalizeEndpoint(model.BaseURL)
 	expectedServedModel := strings.TrimSpace(model.ServedModel)
@@ -326,43 +400,9 @@ func (s *Service) prepareModelForEndpoint(
 	// alias fallback) and enforces exposure, capability, and strict stability of
 	// PiModel, path-case-sensitive BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
-		refreshedModels, _ := s.listModelsForID(ctx, canonicalID)
-		refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
-		if amb {
-			return ModelInfo{}, &resolutionError{
-				Status:       400,
-				ErrType:      "invalid_request_error",
-				Code:         "ambiguous_model",
-				Message:      "Canonical model identifier is ambiguous across installed models.",
-				MetricTarget: "invalid_request",
-			}
-		}
-		if !ok || !refreshed.Installed {
-			return ModelInfo{}, &resolutionError{
-				Status:       404,
-				ErrType:      "invalid_request_error",
-				Code:         "model_not_found",
-				Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
-				MetricTarget: "unknown",
-			}
-		}
-		if !cfg.IsModelExposed(canonicalID) || !cfg.IsModelExposed(refreshed.ID) {
-			return ModelInfo{}, &resolutionError{
-				Status:       404,
-				ErrType:      "invalid_request_error",
-				Code:         "model_not_exposed",
-				Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", refreshed.ID),
-				MetricTarget: "unexposed",
-			}
-		}
-		if requiredCapability != "" && !refreshed.HasCapability(requiredCapability) {
-			return ModelInfo{}, &resolutionError{
-				Status:       400,
-				ErrType:      "invalid_request_error",
-				Code:         "model_capability_unsupported",
-				Message:      fmt.Sprintf("Local model %q no longer supports capability %q.", canonicalID, requiredCapability),
-				MetricTarget: canonicalID,
-			}
+		refreshed, canonErr := s.resolveCanonicalExposedModel(ctx, cfg, canonicalID, requiredCapability)
+		if canonErr != nil {
+			return ModelInfo{}, canonErr
 		}
 		if expectedPiModel != "" && strings.TrimSpace(refreshed.PiModel) != expectedPiModel {
 			return ModelInfo{}, &resolutionError{

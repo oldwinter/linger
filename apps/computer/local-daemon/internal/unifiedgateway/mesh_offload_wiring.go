@@ -311,6 +311,7 @@ func isContentionGatewayCode(code string) bool {
 		"local_busy",
 		"local_backend_busy",
 		"game_mode_yielding",
+		"model_concurrency_limit",
 		"model_queue_timeout",
 		"model_busy_unloading":
 		return true
@@ -336,6 +337,15 @@ func classifyLocalContention(err error, canonicalID string) (*resolutionError, b
 	var gErr *GatewayError
 	if errors.As(err, &gErr) && isContentionGatewayCode(gErr.Code) {
 		code := strings.ToLower(strings.TrimSpace(gErr.Code))
+		if code == "model_concurrency_limit" {
+			return &resolutionError{
+				Status:       http.StatusTooManyRequests,
+				ErrType:      "rate_limit_error",
+				Code:         code,
+				Message:      "Local model is at maximum concurrency with a full wait queue; retry shortly.",
+				MetricTarget: target,
+			}, true
+		}
 		msg := localmodels.MemoryArbiterSafeMessage(gErr.Code)
 		if code == "local_busy" || code == "local_backend_busy" {
 			msg = "Local model backend is temporarily busy; retry shortly."
@@ -351,9 +361,25 @@ func classifyLocalContention(err error, canonicalID string) (*resolutionError, b
 	var rErr *resolutionError
 	if errors.As(err, &rErr) && isContentionGatewayCode(rErr.Code) {
 		cp := *rErr
+		cp.Code = strings.ToLower(strings.TrimSpace(cp.Code))
+		if cp.MetricTarget == "" {
+			cp.MetricTarget = target
+		} else {
+			cp.MetricTarget = sanitizeSafeMetricTarget(cp.MetricTarget)
+		}
+		if cp.Code == "model_concurrency_limit" {
+			cp.Status = http.StatusTooManyRequests
+			cp.ErrType = "rate_limit_error"
+			return &cp, true
+		}
 		cp.Status = http.StatusServiceUnavailable
 		cp.ErrType = "overloaded_error"
-		if localmodels.IsMemoryArbiterRefusalCode(cp.Code) {
+		switch cp.Code {
+		case "model_queue_timeout", "model_busy_unloading":
+			// Preserve locally formatted message generated from canonicalID.
+		case "local_busy", "local_backend_busy":
+			cp.Message = "Local model backend is temporarily busy; retry shortly."
+		default:
 			cp.Message = localmodels.MemoryArbiterSafeMessage(cp.Code)
 		}
 		return &cp, true

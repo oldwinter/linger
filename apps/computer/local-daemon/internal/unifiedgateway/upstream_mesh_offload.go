@@ -14,71 +14,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 )
 
-func (s *Service) resolveExposedModelForOffload(
-	ctx context.Context,
-	requestedModelID string,
-	requiredCapability string,
-) (ModelInfo, *resolutionError) {
-	if s.catalog == nil {
-		return ModelInfo{}, &resolutionError{
-			Status:       http.StatusServiceUnavailable,
-			ErrType:      "service_unavailable",
-			Code:         "local_models_unavailable",
-			Message:      "Local model library is unavailable on this computer.",
-			MetricTarget: "unknown",
-		}
-	}
-	reqID := strings.TrimSpace(requestedModelID)
-	if reqID == "" || len(reqID) > maxModelIDBytes {
-		return ModelInfo{}, &resolutionError{
-			Status:       http.StatusBadRequest,
-			ErrType:      "invalid_request_error",
-			Code:         "invalid_model",
-			Message:      "Field 'model' is required and must be within allowed length.",
-			MetricTarget: "invalid_request",
-		}
-	}
-	models, _ := s.listModelsForID(ctx, reqID)
-	model, found, ambiguous := ResolveUniqueModel(models, reqID)
-	if ambiguous {
-		return ModelInfo{}, &resolutionError{
-			Status:       http.StatusBadRequest,
-			ErrType:      "invalid_request_error",
-			Code:         "ambiguous_model",
-			Message:      "Model identifier matches multiple installed models; specify the canonical model ID.",
-			MetricTarget: "invalid_request",
-		}
-	}
-	if !found || !model.Installed {
-		return ModelInfo{}, &resolutionError{
-			Status:       http.StatusNotFound,
-			ErrType:      "invalid_request_error",
-			Code:         "model_not_found",
-			Message:      "Requested local model is not installed.",
-			MetricTarget: "unknown",
-		}
-	}
-	if !s.Config().IsModelExposed(model.ID) {
-		return ModelInfo{}, &resolutionError{
-			Status:       http.StatusNotFound,
-			ErrType:      "invalid_request_error",
-			Code:         "model_not_exposed",
-			Message:      "Local model is not exposed via the Unified Gateway.",
-			MetricTarget: "unexposed",
-		}
-	}
-	if requiredCapability != "" && !model.HasCapability(requiredCapability) {
-		return ModelInfo{}, &resolutionError{
-			Status:       http.StatusBadRequest,
-			ErrType:      "invalid_request_error",
-			Code:         "model_capability_unsupported",
-			Message:      "Local model does not support the requested capability.",
-			MetricTarget: model.ID,
-		}
-	}
-	return model, nil
-}
-
 func (s *Service) buildOffloadRequest(ctx context.Context, model ModelInfo, requestedID string) computemesh.OffloadRequest {
 	hop, _ := inboundMeshHopFromContext(ctx)
 	var aliases []string
@@ -140,22 +75,19 @@ func (s *Service) prepareModelWithMeshOffload(
 	normalizeEndpoint func(string) string,
 	onKeepalive func(),
 ) (*preparedModel, error) {
-	hasPrecheck := s.meshOffload.gameMode.Load() != nil || s.meshOffload.contentionCheck.Load() != nil
-	if hasPrecheck {
-		model, resErr := s.resolveExposedModelForOffload(ctx, requestedModelID, requiredCapability)
-		if resErr != nil {
-			return nil, resErr
+	model, resErr := s.resolveExposedModel(ctx, requestedModelID, requiredCapability)
+	if resErr != nil {
+		return nil, resErr
+	}
+	if preErr := s.precheckLocalContention(ctx, model.ID); preErr != nil {
+		sanitized, ok := classifyLocalContention(preErr, model.ID)
+		if !ok {
+			return nil, preErr
 		}
-		if preErr := s.precheckLocalContention(ctx, model.ID); preErr != nil {
-			sanitized, ok := classifyLocalContention(preErr, model.ID)
-			if !ok {
-				return nil, preErr
-			}
-			if pm, offloaded := s.newOffloadPreparedModel(ctx, model, requestedModelID, sanitized); offloaded {
-				return pm, nil
-			}
-			return nil, sanitized
+		if pm, offloaded := s.newOffloadPreparedModel(ctx, model, requestedModelID, sanitized); offloaded {
+			return pm, nil
 		}
+		return nil, sanitized
 	}
 
 	var keepaliveSent atomic.Bool
@@ -166,21 +98,34 @@ func (s *Service) prepareModelWithMeshOffload(
 			onKeepalive()
 		}
 	}
-	pm, err := s.prepareModelForEndpoint(ctx, requestedModelID, requiredCapability, normalizeEndpoint, wrappedKeepalive)
+	pm, err := s.prepareResolvedModelForEndpoint(ctx, model, requiredCapability, normalizeEndpoint, wrappedKeepalive)
 	if err == nil {
 		return pm, nil
 	}
-	model, modelErr := s.resolveExposedModelForOffload(ctx, requestedModelID, requiredCapability)
-	canonicalID := ""
-	if modelErr == nil {
-		canonicalID = model.ID
-	}
-	sanitized, isContention := classifyLocalContention(err, canonicalID)
+	sanitized, isContention := classifyLocalContention(err, model.ID)
 	if !isContention {
 		return nil, err
 	}
-	if modelErr == nil && !keepaliveSent.Load() {
-		if offPM, offloaded := s.newOffloadPreparedModel(ctx, model, requestedModelID, sanitized); offloaded {
+	if !keepaliveSent.Load() && s.canAttemptMeshOffload(ctx) {
+		offloadModel := model
+		if sanitized.Code == "model_concurrency_limit" {
+			if !s.Config().IsModelExposed(model.ID) {
+				return nil, &resolutionError{
+					Status:       http.StatusNotFound,
+					ErrType:      "invalid_request_error",
+					Code:         "model_not_exposed",
+					Message:      "Local model is no longer exposed via the Unified Gateway.",
+					MetricTarget: "unexposed",
+				}
+			}
+		} else {
+			freshModel, freshErr := s.resolveCanonicalExposedModel(ctx, s.Config(), model.ID, requiredCapability)
+			if freshErr != nil {
+				return nil, freshErr
+			}
+			offloadModel = freshModel
+		}
+		if offPM, offloaded := s.newOffloadPreparedModel(ctx, offloadModel, requestedModelID, sanitized); offloaded {
 			return offPM, nil
 		}
 	}
@@ -256,12 +201,12 @@ func (s *Service) dispatchMeshPeerAttempts(
 			stopAirgapWatch()
 			rawAttemptCancel()
 		}
+		sess.bindAttempt(target, s.now(), attemptCancel)
 		if s.isAirgapActive() {
 			attemptCancel()
 			sess.MarkCancelled()
 			return nil, false, sess.fallbackErr
 		}
-		sess.bindAttempt(target, s.now(), attemptCancel)
 
 		targetURL, urlErr := peerTargetEndpointURL(target.BaseURL, endpointSuffix, sess.offloadReq.SelfEndpoints)
 		if urlErr != nil {

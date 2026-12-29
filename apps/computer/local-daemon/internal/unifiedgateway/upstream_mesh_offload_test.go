@@ -1054,3 +1054,219 @@ func TestUnifiedGateway_LeaseContentionAndLocal503FailoverToMeshPeer(t *testing.
 		t.Fatalf("airgapped status = %d, want 503", agResp.StatusCode)
 	}
 }
+
+func TestUnifiedGateway_SaturatedLocalConcurrencyOffloadsOverflowToMeshPeerAndPreservesLocal429(t *testing.T) {
+	t.Parallel()
+
+	localEntered := make(chan struct{}, 4)
+	releaseLocal := make(chan struct{})
+	var localCompleted atomic.Int64
+
+	localBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case localEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseLocal:
+		case <-r.Context().Done():
+			return
+		}
+		localCompleted.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-local-ok","object":"chat.completion","created":1700000000,"model":"qwen3-8b","choices":[{"index":0,"message":{"role":"assistant","content":"local-slot-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+	}))
+	t.Cleanup(localBackend.Close)
+
+	var peerHits atomic.Int64
+	mockPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		if bytes.Contains(raw, []byte(`"stream":true`)) {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-overflow-sse\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen3-8b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"overflow-peer-sse-ok\"},\"finish_reason\":null}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-overflow-sse\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen3-8b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-overflow-json","object":"chat.completion","created":1700000000,"model":"qwen3-8b","choices":[{"index":0,"message":{"role":"assistant","content":"overflow-peer-json-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+	}))
+	t.Cleanup(mockPeer.Close)
+
+	meshRouter := computemesh.NewMeshRouter(computemesh.RouterConfig{})
+	if err := meshRouter.UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-overflow",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     mockPeer.URL + "/v1",
+		RTTMs:           1.4,
+		LoadedModels:    []string{"qwen3-8b"},
+		Telemetry:       healthyMeshPeerTelemetry(24, 32),
+	}); err != nil {
+		t.Fatalf("UpsertPeer: %v", err)
+	}
+
+	cat := &fakeCatalog{
+		models: []ModelInfo{{
+			ID:             "qwen3-8b",
+			Name:           "Qwen 3 8B",
+			Kind:           ModelKindLLM,
+			Capabilities:   []string{CapabilityChat},
+			PiModel:        "localmodels-omlx/qwen3-8b",
+			State:          "loaded",
+			BaseURL:        localBackend.URL,
+			ServedModel:    "qwen3-8b",
+			MaxConcurrency: 1,
+			Installed:      true,
+		}},
+	}
+
+	svc, baseURL, apiKey := startGatewayForOffloadTest(t, cat, meshRouter, func(o *Options) {
+		o.MaxWaiters = 1
+		o.QueueTimeout = 5 * time.Second
+	})
+
+	doLocalReq := func() (int, string, string, error) {
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(`{"model":"qwen3-8b","messages":[{"role":"user","content":"hold"}]}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, "", "", err
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get(computemesh.HeaderComputeRoute), string(raw), readErr
+	}
+
+	type localOutcome struct {
+		status int
+		route  string
+		body   string
+		err    error
+	}
+	req1Ch := make(chan localOutcome, 1)
+	go func() {
+		st, rt, bd, err := doLocalReq()
+		req1Ch <- localOutcome{status: st, route: rt, body: bd, err: err}
+	}()
+
+	select {
+	case <-localEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request 1 did not occupy active local slot")
+	}
+
+	req2Ch := make(chan localOutcome, 1)
+	go func() {
+		st, rt, bd, err := doLocalReq()
+		req2Ch <- localOutcome{status: st, route: rt, body: bd, err: err}
+	}()
+
+	waitUntilZero(t, 2*time.Second, func() bool {
+		return svc.limiter.ActiveFor("qwen3-8b") == 1 && svc.limiter.WaitersFor("qwen3-8b") == 1
+	}, "request 2 to fill the local wait queue (active=1, waiters=1)")
+
+	// Overflow requests (JSON & SSE across Chat, Responses, Anthropic Messages) must offload to LAN peer instead of returning 429!
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		want string
+	}{
+		{
+			name: "overflow_chat_json",
+			path: "/chat/completions",
+			body: `{"model":"qwen3-8b","stream":false,"messages":[{"role":"user","content":"overflow"}]}`,
+			want: "overflow-peer-json-ok",
+		},
+		{
+			name: "overflow_chat_sse",
+			path: "/chat/completions",
+			body: `{"model":"qwen3-8b","stream":true,"messages":[{"role":"user","content":"overflow"}]}`,
+			want: "overflow-peer-sse-ok",
+		},
+		{
+			name: "overflow_responses_json",
+			path: "/responses",
+			body: `{"model":"qwen3-8b","stream":false,"input":"overflow"}`,
+			want: "overflow-peer-json-ok",
+		},
+		{
+			name: "overflow_anthropic_json",
+			path: "/messages",
+			body: `{"model":"qwen3-8b","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"overflow"}]}`,
+			want: "overflow-peer-json-ok",
+		},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, baseURL+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s Do: %v", tc.name, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get(computemesh.HeaderComputeRoute) != computemesh.ComputeRouteMeshPeer {
+			t.Fatalf("%s status=%d route=%q body=%s, want 200 mesh-peer", tc.name, resp.StatusCode, resp.Header.Get(computemesh.HeaderComputeRoute), string(raw))
+		}
+		if !strings.Contains(string(raw), tc.want) {
+			t.Fatalf("%s missing %q in %s", tc.name, tc.want, string(raw))
+		}
+	}
+
+	// Local slot and lease ownership for in-flight + queued local requests must remain intact!
+	if svc.limiter.ActiveFor("qwen3-8b") != 1 || svc.limiter.WaitersFor("qwen3-8b") != 1 {
+		t.Fatalf("local gate mutated during overflow offload: active=%d waiters=%d", svc.limiter.ActiveFor("qwen3-8b"), svc.limiter.WaitersFor("qwen3-8b"))
+	}
+	if cat.activeLeases.Load() != 1 {
+		t.Fatalf("activeLeases = %d, want 1 while request 1 holds local lease", cat.activeLeases.Load())
+	}
+
+	// When mesh offload is disallowed (hop=1 or no router), saturated local concurrency must preserve HTTP 429 model_concurrency_limit!
+	hopReq, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(`{"model":"qwen3-8b","messages":[{"role":"user","content":"hop-1-overflow"}]}`))
+	hopReq.Header.Set("Authorization", "Bearer "+apiKey)
+	hopReq.Header.Set("Content-Type", "application/json")
+	hopReq.Header.Set(computemesh.HeaderMeshOffloadHop, "1")
+	hopResp, err := http.DefaultClient.Do(hopReq)
+	if err != nil {
+		t.Fatalf("hop=1 overflow Do: %v", err)
+	}
+	hopRaw, _ := io.ReadAll(hopResp.Body)
+	_ = hopResp.Body.Close()
+	if hopResp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(hopRaw), "model_concurrency_limit") || hopResp.Header.Get("Retry-After") == "" {
+		t.Fatalf("hop=1 overflow status=%d retry-after=%q body=%s, want 429 model_concurrency_limit + Retry-After", hopResp.StatusCode, hopResp.Header.Get("Retry-After"), string(hopRaw))
+	}
+
+	svc.SetMeshOffloadRouter(nil)
+	noMeshReq, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(`{"model":"qwen3-8b","messages":[{"role":"user","content":"no-mesh-overflow"}]}`))
+	noMeshReq.Header.Set("Authorization", "Bearer "+apiKey)
+	noMeshReq.Header.Set("Content-Type", "application/json")
+	noMeshResp, err := http.DefaultClient.Do(noMeshReq)
+	if err != nil {
+		t.Fatalf("no-mesh overflow Do: %v", err)
+	}
+	noMeshRaw, _ := io.ReadAll(noMeshResp.Body)
+	_ = noMeshResp.Body.Close()
+	if noMeshResp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(noMeshRaw), "model_concurrency_limit") {
+		t.Fatalf("no-mesh overflow status=%d body=%s, want 429 model_concurrency_limit", noMeshResp.StatusCode, string(noMeshRaw))
+	}
+
+	// Release local backend -> both active request 1 and queued request 2 complete locally and drain slots/leases to 0.
+	close(releaseLocal)
+	for idx, ch := range []chan localOutcome{req1Ch, req2Ch} {
+		out := <-ch
+		if out.err != nil || out.status != http.StatusOK || out.route != "" || !strings.Contains(out.body, "local-slot-ok") {
+			t.Fatalf("local request %d failed: status=%d route=%q err=%v body=%s", idx+1, out.status, out.route, out.err, out.body)
+		}
+	}
+	if localCompleted.Load() != 2 || peerHits.Load() != 4 {
+		t.Fatalf("localCompleted=%d (want 2), peerHits=%d (want 4)", localCompleted.Load(), peerHits.Load())
+	}
+	waitUntilZero(t, 500*time.Millisecond, func() bool {
+		return svc.ActiveRequestCount() == 0 && svc.limiter.ActiveFor("qwen3-8b") == 0 && cat.activeLeases.Load() == 0
+	}, "local active requests, slots, and leases to drain to 0")
+}
