@@ -505,7 +505,7 @@ export function isRoomComposerDraftKey(key: string) {
   return key.startsWith(roomComposerDraftPrefix);
 }
 
-function roomComposerDraftKey(scope: RoomDraftScope) {
+export function roomComposerDraftKey(scope: RoomDraftScope) {
   return roomScopeKey(roomComposerDraftPrefix, scope);
 }
 

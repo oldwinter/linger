@@ -17,6 +17,7 @@ import {
 } from "@/test/teamhub-test-server";
 import {
   readRoomComposerDraft,
+  roomComposerDraftKey,
   writeRoomComposerDraft,
 } from "../../room-drafts";
 import { roomMessagesQueryKey } from "../../room-queries";
@@ -233,6 +234,27 @@ it("sends a human Markdown quote as a revocable context and drops it on retry", 
   act(() => result.current.delivery.retryMessage("local"));
   await waitFor(() => expect(posts).toHaveLength(2));
   expectClean(posts[1]);
+});
+
+it("rechecks a cross-tab draft cleanup after the shared snapshot has already changed", async () => {
+  const { result, withdraw, outbox } = await setup();
+  const key = roomComposerDraftKey(scope);
+  const change = () =>
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+  act(() => {
+    change();
+  });
+  expect(result.current.interactions.selectedContextMessages).toHaveLength(1);
+  withdraw();
+  localStorage.removeItem(key);
+  act(() => {
+    change();
+  });
+  await waitFor(() =>
+    expect(result.current.interactions.selectedContextMessages).toEqual([]),
+  );
+  expect(result.current.delivery.quoteExpired).toBe(true);
+  expectClean(await outbox.list(scope));
 });
 
 it.each(["local", "realtime"])(

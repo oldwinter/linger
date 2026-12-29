@@ -186,9 +186,10 @@ WITH affected AS (
     -- Message belong to it. Existing documents referenced by it stay live.
     UPDATE room_events e SET payload='{"kind":"message.hidden"}'::jsonb
     FROM messages m
+    JOIN room_events published ON published.room_id=m.room_id AND published.room_seq=m.room_seq
     WHERE m.id=$1::text AND m.room_id=$3::text AND m.tenant_id=$2::text
       AND e.room_id=m.room_id AND e.tenant_id=m.tenant_id AND e.actor_id=m.author_actor_id
-      AND e.event_type='document.created' AND e.occurred_at=m.created_at
+      AND e.event_type='document.created' AND e.occurred_at=published.occurred_at
       AND m.attachments @> jsonb_build_array(jsonb_build_object('document_id',e.resource_id))
 ), revised AS (
     SELECT i.context_key,i.input_id,jsonb_set(i.payload,'{acceptedNotification,messages,0,contextMessageIds}',

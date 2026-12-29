@@ -3,6 +3,7 @@ import {
   useEffectEvent,
   useLayoutEffect,
   useState,
+  useRef,
   type Dispatch,
   type SetStateAction,
 } from "react";
@@ -10,6 +11,8 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import {
   readRoomComposerDraft,
+  roomComposerDraftKey,
+  subscribeRoomComposerDrafts,
   writeRoomComposerDraft,
 } from "../../room-drafts";
 import {
@@ -50,6 +53,11 @@ export function useQuoteGuard(
 ) {
   const cache = useQueryClient();
   const scope = { tenantId, roomId, accountId };
+  // The other tab can clear shared storage before this tab receives its
+  // invalidation. Preserve only this tab's active quote until it is checked.
+  const local = useRef<ReturnType<typeof readRoomComposerDraft> | undefined>(
+    undefined,
+  );
   const [notice, setNotice] = useState<{
     roomId: string;
     tenantId: string;
@@ -82,17 +90,19 @@ export function useQuoteGuard(
 
   const apply = useEffectEvent((id: string) => {
     const draft = readRoomComposerDraft(scope);
+    const active = local.current ?? draft;
+    const live = cleanDraft(active, id);
     const next = cleanDraft(draft, id);
     if (next !== draft) writeRoomComposerDraft(scope, next);
     const pending = outgoing.some(
       (item) =>
         sameScope(item.scope, scope) && intentQuoteIds(item).includes(id),
     );
-    if (next !== draft || pending) {
+    if (live !== active || next !== draft || pending) {
       setNotice({ ...scope, id });
+      local.current = live;
+      onQuoteExpired?.(id, active.body !== live.body ? live.body : undefined);
     }
-    // A different tab can have already removed the shared draft snapshot.
-    onQuoteExpired?.(id, draft.body !== next.body ? next.body : undefined);
     setOutgoing((items) =>
       items.map((item) =>
         sameScope(item.scope, scope) ? cleanIntent(item, new Set([id])) : item,
@@ -102,7 +112,7 @@ export function useQuoteGuard(
   });
   const refresh = useEffectEvent(() => {
     const ids = new Set([
-      ...draftQuoteIds(readRoomComposerDraft(scope)),
+      ...draftQuoteIds(local.current ?? readRoomComposerDraft(scope)),
       ...outgoing
         .filter((item) => sameScope(item.scope, scope))
         .flatMap(intentQuoteIds),
@@ -127,6 +137,24 @@ export function useQuoteGuard(
 
   useLayoutEffect(() => {
     if (!client || !accountId || !roomId) return;
+    const currentScope = { accountId, tenantId, roomId };
+    const draftKey = roomComposerDraftKey(currentScope);
+    local.current = readRoomComposerDraft(currentScope);
+    const stopDraft = subscribeRoomComposerDrafts((change) => {
+      if (!change || change.key === draftKey)
+        local.current = readRoomComposerDraft(currentScope);
+    });
+    // A storage event can also be a manual edit. Verify before removing
+    // anything from the active composer.
+    function onStorage(event: StorageEvent) {
+      if (
+        event.key === draftKey &&
+        local.current &&
+        draftQuoteIds(local.current).length
+      )
+        refresh();
+    }
+    window.addEventListener("storage", onStorage);
     const marker = quoteKey({ tenantId, roomId });
     const messages = roomMessagesQueryKey(tenantId, roomId);
     const keys = [
@@ -164,7 +192,12 @@ export function useQuoteGuard(
       }
     });
     refresh();
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      stopDraft();
+      window.removeEventListener("storage", onStorage);
+      local.current = undefined;
+    };
   }, [cache, client, tenantId, roomId, accountId]);
 
   const expiredQuoteId =
