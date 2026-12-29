@@ -16,9 +16,44 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const defaultDarwinProbeRetryCooldown = 30 * time.Second
+const (
+	defaultDarwinProbeRetryCooldown = 30 * time.Second
+	darwinWiredLimitMaxEINTRRetries = 3
+)
 
 var errInvalidDarwinSysctlPayload = errors.New("invalid darwin sysctl integer payload")
+
+type darwinWiredLimitStatus uint8
+
+const (
+	// wiredLimitConfirmed indicates iogpu.wired_limit_mb was read and decoded
+	// cleanly; mb == 0 means explicitly unset/reset, mb > 0 means an active cap.
+	wiredLimitConfirmed darwinWiredLimitStatus = iota
+	// wiredLimitUnsupported indicates the kernel rejected iogpu.wired_limit_mb
+	// with a terminal error (ENOENT, EPERM, or EACCES).
+	wiredLimitUnsupported
+	// wiredLimitInvalid indicates the kernel returned an unexpected payload
+	// width or a MiB value that overflows uint64 bytes.
+	wiredLimitInvalid
+	// wiredLimitTransientError indicates a transient syscall failure (such as
+	// EINTR, ENOMEM, or EIO) that must not relax a previously confirmed cap.
+	wiredLimitTransientError
+)
+
+func (s darwinWiredLimitStatus) String() string {
+	switch s {
+	case wiredLimitConfirmed:
+		return "confirmed"
+	case wiredLimitUnsupported:
+		return "unsupported"
+	case wiredLimitInvalid:
+		return "invalid"
+	case wiredLimitTransientError:
+		return "transient_error"
+	default:
+		return "unknown"
+	}
+}
 
 // darwinPositiveCache caches a positive probe result permanently while
 // deduplicating concurrent probes via single-flight and rate-limiting retries
@@ -127,16 +162,20 @@ func (c *darwinPositiveCache[T]) get() T {
 
 // darwinUnifiedMemCache caches immutable physical RAM (hw.memsize) and Metal
 // recommendedMaxWorkingSetSize positively while reading iogpu.wired_limit_mb
-// live on every call.
+// live on every call. If a transient read error occurs after a confirmed
+// positive wired limit override, the last confirmed override is preserved as a
+// conservative ceiling until a subsequent read replaces or clears it.
 type darwinUnifiedMemCache struct {
 	total            *darwinPositiveCache[uint64]
 	metal            *darwinPositiveCache[uint64]
-	readWiredLimitMB func() (uint64, bool)
+	readWiredLimitMB func() (uint64, darwinWiredLimitStatus)
+	wiredMu          sync.Mutex
+	lastWiredBytes   uint64
 }
 
 func newDarwinUnifiedMemCache(
 	readMemsize func() uint64,
-	readWiredLimitMB func() (uint64, bool),
+	readWiredLimitMB func() (uint64, darwinWiredLimitStatus),
 	probeMetalWS func() uint64,
 	now func() time.Time,
 	retryCooldown time.Duration,
@@ -169,10 +208,36 @@ func (c *darwinUnifiedMemCache) detect() (totalBytes, metalWorkingSetBytes uint6
 		totalBytes = c.total.get()
 	}
 	if c.readWiredLimitMB != nil {
-		if mb, ok := c.readWiredLimitMB(); ok {
-			if wiredBytes, valid := wiredLimitMBToBytes(mb); valid {
+		mb, status := c.readWiredLimitMB()
+		switch status {
+		case wiredLimitConfirmed:
+			if mb == 0 {
+				c.wiredMu.Lock()
+				c.lastWiredBytes = 0
+				c.wiredMu.Unlock()
+			} else if wiredBytes, valid := wiredLimitMBToBytes(mb); valid {
+				c.wiredMu.Lock()
+				c.lastWiredBytes = wiredBytes
+				c.wiredMu.Unlock()
 				return totalBytes, wiredBytes
+			} else {
+				c.wiredMu.Lock()
+				c.lastWiredBytes = 0
+				c.wiredMu.Unlock()
 			}
+		case wiredLimitTransientError:
+			c.wiredMu.Lock()
+			preserved := c.lastWiredBytes
+			c.wiredMu.Unlock()
+			if preserved > 0 {
+				return totalBytes, preserved
+			}
+		default:
+			// wiredLimitUnsupported or wiredLimitInvalid: clear any stale override
+			// and fall through to the Metal working set probe.
+			c.wiredMu.Lock()
+			c.lastWiredBytes = 0
+			c.wiredMu.Unlock()
 		}
 	}
 	if c.metal != nil {
@@ -219,23 +284,17 @@ func decodeDarwinSysctlMemsize(raw []byte) (uint64, bool) {
 	}
 }
 
-// decodeDarwinSysctlNonNegativeInt decodes a 4-byte or 8-byte little-endian
-// integer sysctl payload, rejecting negative signed values and unexpected byte
-// lengths.
-func decodeDarwinSysctlNonNegativeInt(raw []byte) (uint64, bool) {
+// decodeDarwinWiredLimitMB decodes the little-endian unsigned integer payload
+// returned by unix.SysctlRaw("iogpu.wired_limit_mb") on Darwin. macOS exports
+// this sysctl using the 4-byte unsigned integer ABI (OID format "IU", uint32);
+// 8-byte unsigned payloads (uint64) are also accepted defensively, with MiB-to-
+// byte shift overflow guarded separately by wiredLimitMBToBytes.
+func decodeDarwinWiredLimitMB(raw []byte) (uint64, bool) {
 	switch len(raw) {
 	case 4:
-		v := int32(binary.LittleEndian.Uint32(raw))
-		if v < 0 {
-			return 0, false
-		}
-		return uint64(v), true
+		return uint64(binary.LittleEndian.Uint32(raw)), true
 	case 8:
-		v := int64(binary.LittleEndian.Uint64(raw))
-		if v < 0 {
-			return 0, false
-		}
-		return uint64(v), true
+		return binary.LittleEndian.Uint64(raw), true
 	default:
 		return 0, false
 	}
@@ -291,12 +350,39 @@ func readDarwinMemsizeWith(readSysctl func() (uint64, error), fallback func() (s
 	return 0
 }
 
-func readDarwinWiredLimitMB() (uint64, bool) {
-	raw, err := unix.SysctlRaw("iogpu.wired_limit_mb")
-	if err != nil {
-		return 0, false
+func readDarwinWiredLimitMB() (uint64, darwinWiredLimitStatus) {
+	return readDarwinWiredLimitMBWith(func() ([]byte, error) {
+		return unix.SysctlRaw("iogpu.wired_limit_mb")
+	})
+}
+
+func readDarwinWiredLimitMBWith(readRaw func() ([]byte, error)) (uint64, darwinWiredLimitStatus) {
+	if readRaw == nil {
+		return 0, wiredLimitUnsupported
 	}
-	return decodeDarwinSysctlNonNegativeInt(raw)
+	for range darwinWiredLimitMaxEINTRRetries {
+		raw, err := readRaw()
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if isTerminalDarwinSysctlErr(err) {
+				return 0, wiredLimitUnsupported
+			}
+			return 0, wiredLimitTransientError
+		}
+		mb, ok := decodeDarwinWiredLimitMB(raw)
+		if !ok {
+			return 0, wiredLimitInvalid
+		}
+		if mb > 0 {
+			if _, valid := wiredLimitMBToBytes(mb); !valid {
+				return 0, wiredLimitInvalid
+			}
+		}
+		return mb, wiredLimitConfirmed
+	}
+	return 0, wiredLimitTransientError
 }
 
 func probeDarwinMetalWorkingSet() uint64 {
