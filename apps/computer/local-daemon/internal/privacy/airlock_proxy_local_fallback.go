@@ -250,13 +250,13 @@ func newStrictLoopbackFallbackDialContext(
 		if parsedIP, parseErr := netip.ParseAddr(strings.TrimSpace(host)); parseErr == nil {
 			unmapped := parsedIP.Unmap()
 			if !parsedIP.IsValid() || parsedIP.Zone() != "" || !unmapped.IsLoopback() {
-				return nil, fmt.Errorf("local fallback IP %q is not an unzoned loopback address (127.0.0.0/8 or ::1)", host)
+				return nil, fmt.Errorf("local fallback IP %q is not an unzoned loopback address (127.0.0.0/8, ::1, or ::ffff:127.0.0.0/104)", host)
 			}
 			return dial(ctx, network, net.JoinHostPort(unmapped.String(), port))
 		}
 		normHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 		if normHost != "localhost" {
-			return nil, fmt.Errorf("local fallback host %q must be localhost or an unzoned loopback IP (127.0.0.0/8 or ::1)", host)
+			return nil, fmt.Errorf("local fallback host %q must be localhost or an unzoned loopback IP (127.0.0.0/8, ::1, or ::ffff:127.0.0.0/104)", host)
 		}
 		ipAddrs, err := lookup(ctx, "localhost")
 		if err != nil {
@@ -274,7 +274,7 @@ func newStrictLoopbackFallbackDialContext(
 			}
 			unmapped := addrIP.Unmap()
 			if !unmapped.IsLoopback() {
-				return nil, fmt.Errorf("localhost resolved to non-loopback address %s (expected 127.0.0.0/8 or ::1)", unmapped.String())
+				return nil, fmt.Errorf("localhost resolved to non-loopback address %s (expected 127.0.0.0/8, ::1, or ::ffff:127.0.0.0/104)", unmapped.String())
 			}
 			if unmapped.Is4() {
 				v4 = append(v4, unmapped.String())

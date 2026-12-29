@@ -72,10 +72,13 @@ func TestAirlockLocalFallbackLiveJSONAndSSEZeroCloudZeroCredentialLeak(t *testin
 	t.Parallel()
 
 	const (
-		cloudBearer  = "sk-cloud-openai-secret-credential-1111"
-		cloudXAPIKey = "sk-ant-cloud-secret-credential-2222"
-		localBearer  = "omlx-local-secret-token-3333"
-		localModelID = "Qwen3.5-9B-oQ4e"
+		cloudBearer      = "sk-cloud-openai-secret-credential-1111"
+		cloudXAPIKey     = "sk-ant-cloud-secret-credential-2222"
+		cloudGoogKey     = "AIzaSyCloudGeminiSecretCredential333333"
+		cloudAzureAPIKey = "0123456789abcdef0123456789abcdef"
+		cloudCookieVal   = "cloud_session=opaque_browser_cookie"
+		localBearer      = "omlx-local-secret-token-3333"
+		localModelID     = "Qwen3.5-9B-oQ4e"
 	)
 	pemKey := testBlockedPEMKey()
 
@@ -119,6 +122,7 @@ func TestAirlockLocalFallbackLiveJSONAndSSEZeroCloudZeroCredentialLeak(t *testin
 			"Openai-Organization",
 			"Openai-Project",
 			"X-Custom-Hop",
+			"X-Correlation-Id",
 			HeaderSessionID,
 			HeaderDecisionChoice,
 		} {
@@ -128,7 +132,11 @@ func TestAirlockLocalFallbackLiveJSONAndSSEZeroCloudZeroCredentialLeak(t *testin
 		}
 		for k, vals := range r.Header {
 			for _, v := range vals {
-				if strings.Contains(v, cloudBearer) || strings.Contains(v, cloudXAPIKey) {
+				if strings.Contains(v, cloudBearer) ||
+					strings.Contains(v, cloudXAPIKey) ||
+					strings.Contains(v, cloudGoogKey) ||
+					strings.Contains(v, cloudAzureAPIKey) ||
+					strings.Contains(v, "opaque_browser_cookie") {
 					t.Errorf("cloud secret leaked in local header %s", k)
 				}
 			}
@@ -234,16 +242,17 @@ func TestAirlockLocalFallbackLiveJSONAndSSEZeroCloudZeroCredentialLeak(t *testin
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+cloudBearer)
 		req.Header.Set("x-api-key", cloudXAPIKey)
-		req.Header.Set("x-goog-api-key", cloudXAPIKey)
-		req.Header.Set("api-key", cloudBearer)
-		req.Header.Set("Proxy-Authorization", "Basic dXNlcjpwYXNz")
-		req.Header.Set("Cookie", "cloud_session=secret")
+		req.Header.Set("x-goog-api-key", cloudGoogKey)
+		req.Header.Set("Cookie", cloudCookieVal)
 		req.Header.Set("Origin", "https://app.example")
 		req.Header.Set("OpenAI-Organization", "org-123456")
 		req.Header.Set("OpenAI-Project", "proj-123456")
-		req.Header.Set("Connection", "keep-alive, X-Custom-Hop")
-		req.Header.Set("X-Custom-Hop", "hop-secret")
+		req.Header.Set("Connection", "keep-alive, X-Custom-Hop, X-Correlation-Id")
+		req.Header.Set("X-Custom-Hop", "hop-metadata")
+		req.Header.Set("X-Correlation-Id", "corr-hop-strip")
 		req.Header.Set("X-Request-Id", "req-corr-42")
+		req.Header.Set(HeaderSessionID, "spoofed-client-session")
+		req.Header.Set(HeaderDecisionChoice, string(DecisionPseudonymizeAndSend))
 	}
 
 	// Step 2: Blocked request (JSON) via AirlockRoundTripper -> diverts to loopback local oMLX (0 new cloud calls).
@@ -338,12 +347,28 @@ func TestAirlockLocalFallbackLiveJSONAndSSEZeroCloudZeroCredentialLeak(t *testin
 	if handlerCloudHits.Load() != 0 {
 		t.Fatalf("AirlockHandler called cloud upstream %d times, want 0", handlerCloudHits.Load())
 	}
-	if leaseAcquires.Load() != 4 || leaseReleases.Load() != 4 {
-		t.Fatalf("active-use lease mismatch: acquires=%d releases=%d, want 4/4", leaseAcquires.Load(), leaseReleases.Load())
+	// Step 5: Standalone Azure-style api-key credential header (permitted by #3245 when
+	// Authorization is absent) is also completely stripped before local fallback.
+	reqAzure, _ := http.NewRequest(http.MethodPost, cloudServer.URL+"/v1/chat/completions", bytes.NewReader(jsonPayload))
+	reqAzure.Header.Set("Content-Type", "application/json")
+	reqAzure.Header.Set("api-key", cloudAzureAPIKey)
+	reqAzure.Header.Set("Cookie", cloudCookieVal)
+	respAzure, err := client.Do(reqAzure)
+	if err != nil {
+		t.Fatalf("Azure api-key local fallback round trip: %v", err)
+	}
+	rawAzure, _ := io.ReadAll(respAzure.Body)
+	_ = respAzure.Body.Close()
+	if respAzure.StatusCode != http.StatusOK || cloudCalls.Load() != 1 {
+		t.Fatalf("Azure api-key fallback status=%d body=%s cloudCalls=%d", respAzure.StatusCode, string(rawAzure), cloudCalls.Load())
+	}
+
+	if leaseAcquires.Load() != 5 || leaseReleases.Load() != 5 {
+		t.Fatalf("active-use lease mismatch: acquires=%d releases=%d, want 5/5", leaseAcquires.Load(), leaseReleases.Load())
 	}
 
 	metrics := rt.LocalFallbackMetrics()
-	if metrics.Attempted != 2 || metrics.Succeeded != 2 || metrics.FailedClosed != 0 {
+	if metrics.Attempted != 3 || metrics.Succeeded != 3 || metrics.FailedClosed != 0 {
 		t.Fatalf("unexpected RoundTripper fallback metrics: %+v", metrics)
 	}
 	hMetrics := handler.LocalFallbackMetrics()
@@ -358,6 +383,9 @@ func TestAirlockLocalFallbackLiveJSONAndSSEZeroCloudZeroCredentialLeak(t *testin
 		"founder@linger.internal",
 		cloudBearer,
 		cloudXAPIKey,
+		cloudGoogKey,
+		cloudAzureAPIKey,
+		"opaque_browser_cookie",
 		localBearer,
 	} {
 		if strings.Contains(logBuf.String(), sensitive) {
@@ -1289,7 +1317,7 @@ func TestAirlockLocalFallbackLoopbackHostContractConsistency(t *testing.T) {
 			return c1, nil
 		},
 	)
-	for _, validAddr := range []string{"127.0.0.2:18302", "[::1]:18302", "localhost:18302"} {
+	for _, validAddr := range []string{"127.0.0.2:18302", "[::1]:18302", "[::ffff:127.0.0.1]:18302", "localhost:18302"} {
 		conn, err := dialFn(context.Background(), "tcp", validAddr)
 		if err != nil {
 			t.Fatalf("dialFn(%q) unexpected error: %v", validAddr, err)
@@ -1297,10 +1325,183 @@ func TestAirlockLocalFallbackLoopbackHostContractConsistency(t *testing.T) {
 		_ = conn.Close()
 	}
 
-	if _, err := dialFn(context.Background(), "tcp", "10.0.0.1:18302"); err == nil || !strings.Contains(err.Error(), "127.0.0.0/8 or ::1") {
-		t.Fatalf("dialFn non-loopback IP err = %v, want contract message mentioning 127.0.0.0/8 or ::1", err)
+	const wantLoopbackContract = "127.0.0.0/8, ::1, or ::ffff:127.0.0.0/104"
+	if _, err := dialFn(context.Background(), "tcp", "10.0.0.1:18302"); err == nil || !strings.Contains(err.Error(), wantLoopbackContract) {
+		t.Fatalf("dialFn non-loopback IP err = %v, want contract message mentioning %s", err, wantLoopbackContract)
 	}
-	if _, err := dialFn(context.Background(), "tcp", "example.internal:18302"); err == nil || !strings.Contains(err.Error(), "127.0.0.0/8 or ::1") {
-		t.Fatalf("dialFn non-loopback host err = %v, want contract message mentioning 127.0.0.0/8 or ::1", err)
+	if _, err := dialFn(context.Background(), "tcp", "example.internal:18302"); err == nil || !strings.Contains(err.Error(), wantLoopbackContract) {
+		t.Fatalf("dialFn non-loopback host err = %v, want contract message mentioning %s", err, wantLoopbackContract)
+	}
+	rebindDial := newStrictLoopbackFallbackDialContext(
+		func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("198.51.100.42")}}, nil
+		},
+		func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("raw dial must never run on non-loopback localhost resolution")
+			return nil, errors.New("unreachable")
+		},
+	)
+	if _, err := rebindDial(context.Background(), "tcp", "localhost:18302"); err == nil || !strings.Contains(err.Error(), wantLoopbackContract) {
+		t.Fatalf("rebindDial non-loopback localhost err = %v, want contract message mentioning %s", err, wantLoopbackContract)
+	}
+}
+
+func TestAirlockLocalFallbackPreserves3245SensitiveHeaderFailClosed(t *testing.T) {
+	t.Parallel()
+
+	const (
+		openAIKey    = "sk-cloud-openai-secret-credential-1111"
+		anthropicKey = "sk-ant-cloud-secret-credential-2222"
+		awsKey       = "AKIAIOSFODNN7EXAMPLE"
+	)
+	pemPayload, _ := json.Marshal(map[string]any{
+		"model": "gpt-5",
+		"messages": []map[string]any{
+			{"role": "user", "content": testBlockedPEMKey()},
+		},
+	})
+
+	cases := []struct {
+		name    string
+		headers http.Header
+		noLeak  string
+	}{
+		{
+			name: "custom_header_with_cloud_api_key",
+			headers: http.Header{
+				"Content-Type":    []string{"application/json"},
+				"X-Custom-Secret": []string{openAIKey},
+			},
+			noLeak: openAIKey,
+		},
+		{
+			name: "custom_header_with_pii_email",
+			headers: http.Header{
+				"Content-Type":     []string{"application/json"},
+				"X-Custom-Account": []string{"founder@linger.internal"},
+			},
+			noLeak: "founder@linger.internal",
+		},
+		{
+			name: "cookie_with_secret_assignment",
+			headers: http.Header{
+				"Content-Type": []string{"application/json"},
+				"Cookie":       []string{"api_key=" + openAIKey},
+			},
+			noLeak: openAIKey,
+		},
+		{
+			name: "proxy_authorization_basic_credentials",
+			headers: http.Header{
+				"Content-Type":        []string{"application/json"},
+				"Proxy-Authorization": []string{"Basic dXNlcjpwYXNz"},
+			},
+			noLeak: "dXNlcjpwYXNz",
+		},
+		{
+			name: "cross_domain_openai_key_in_x_goog_api_key",
+			headers: http.Header{
+				"Content-Type":   []string{"application/json"},
+				"X-Goog-Api-Key": []string{anthropicKey},
+			},
+			noLeak: anthropicKey,
+		},
+		{
+			name: "conflicting_authorization_plus_api_key",
+			headers: http.Header{
+				"Content-Type":  []string{"application/json"},
+				"Authorization": []string{"Bearer " + openAIKey},
+				"Api-Key":       []string{awsKey},
+			},
+			noLeak: awsKey,
+		},
+	}
+
+	for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModeStrict} {
+		for _, tc := range cases {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				var cloudCalls, localCalls atomic.Int32
+				cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					cloudCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer cloudSrv.Close()
+
+				localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					localCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"local"}}]}`)
+				}))
+				defer localSrv.Close()
+
+				polCfg := DefaultPolicyConfig()
+				polCfg.Mode = mode
+				newCfg := func() AirlockConfig {
+					return AirlockConfig{
+						Detector:      NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+						Policy:        NewPolicyEngine(polCfg),
+						Vault:         NewVault(VaultConfig{}),
+						Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+						SessionIDFunc: func(*http.Request) string { return "sess-3245-hdr-guard" },
+						DecisionResolver: func(context.Context, string, PolicyDecision) DecisionChoice {
+							return DecisionFallbackLocal
+						},
+						LocalFallbackResolver: func(context.Context, WireProtocol) (LocalFallbackTarget, bool, error) {
+							localCalls.Add(1)
+							return LocalFallbackTarget{BaseURL: localSrv.URL, ModelID: "qwen-never"}, true, nil
+						},
+					}
+				}
+
+				// 1. AirlockRoundTripper must reject with 403 PRIVACY_AIRLOCK_HEADER_BLOCKED before fallback.
+				rt := NewAirlockRoundTripper(cloudSrv.Client().Transport, newCfg())
+				defer rt.CloseIdleConnections()
+				req, _ := http.NewRequest(http.MethodPost, cloudSrv.URL+"/v1/chat/completions", bytes.NewReader(pemPayload))
+				for k, vals := range tc.headers {
+					req.Header[k] = append([]string(nil), vals...)
+				}
+				resp, err := (&http.Client{Transport: rt}).Do(req)
+				if err != nil {
+					t.Fatalf("RoundTripper Do: %v", err)
+				}
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusForbidden ||
+					!strings.Contains(string(raw), "PRIVACY_AIRLOCK_HEADER_BLOCKED") ||
+					!strings.Contains(string(raw), "sensitive_request_header") {
+					t.Fatalf("RoundTripper status=%d body=%s, want 403 PRIVACY_AIRLOCK_HEADER_BLOCKED (sensitive_request_header)", resp.StatusCode, string(raw))
+				}
+				if tc.noLeak != "" && strings.Contains(string(raw), tc.noLeak) {
+					t.Fatalf("RoundTripper rejection leaked secret %q in body=%s", tc.noLeak, string(raw))
+				}
+
+				// 2. AirlockHandler must reject identically with 0 cloud and 0 local fallback calls.
+				handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					cloudCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}), newCfg())
+				defer handler.CloseIdleConnections()
+				hReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(pemPayload))
+				for k, vals := range tc.headers {
+					hReq.Header[k] = append([]string(nil), vals...)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, hReq)
+				if rec.Code != http.StatusForbidden ||
+					!strings.Contains(rec.Body.String(), "PRIVACY_AIRLOCK_HEADER_BLOCKED") ||
+					!strings.Contains(rec.Body.String(), "sensitive_request_header") {
+					t.Fatalf("Handler status=%d body=%s, want 403 PRIVACY_AIRLOCK_HEADER_BLOCKED (sensitive_request_header)", rec.Code, rec.Body.String())
+				}
+				if tc.noLeak != "" && strings.Contains(rec.Body.String(), tc.noLeak) {
+					t.Fatalf("Handler rejection leaked secret %q in body=%s", tc.noLeak, rec.Body.String())
+				}
+
+				if cloudCalls.Load() != 0 || localCalls.Load() != 0 {
+					t.Fatalf("expected 0 cloud and 0 local fallback calls, got cloud=%d local=%d", cloudCalls.Load(), localCalls.Load())
+				}
+			})
+		}
 	}
 }
