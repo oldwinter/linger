@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +42,6 @@ func runBoundedProbeCommand(timeout time.Duration, name string, args ...string) 
 	cmd := exec.CommandContext(ctx, name, args...)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = io.Discard
 	cmd.WaitDelay = arbiterProbeWaitDelay
 	cmd.Cancel = func() error {
 		return process.Signal(cmd, syscall.SIGKILL)
@@ -55,17 +53,13 @@ func runBoundedProbeCommand(timeout time.Duration, name string, args ...string) 
 	defer func() {
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, arbiterProbeWaitDelay)
+		process.MarkRootExited(cmd)
 		process.Release(cmd)
 	}()
 
-	err := cmd.Wait()
-	if err != nil {
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, arbiterProbeWaitDelay)
-		process.MarkRootExited(cmd)
+	if err := cmd.Wait(); err != nil {
 		return nil, err
 	}
-	process.MarkRootExited(cmd)
 	return stdout.Bytes(), nil
 }
 
@@ -262,23 +256,6 @@ while os.path.exists(hold):
 	}
 }
 
-func probePIDAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		// On Windows os.FindProcess opens a PROCESS_QUERY_INFORMATION handle
-		// and fails once the process has exited and all handles are closed.
-		_ = proc.Release()
-		return true
-	}
-	return proc.Signal(syscall.Signal(0)) == nil
-}
-
 func TestArbiterPythonHelperFiltersWindowsAppsStubs(t *testing.T) {
 	t.Parallel()
 	if !isWindowsAppsAliasPath(`C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps\python3.exe`) {
@@ -300,20 +277,32 @@ func TestArbiterPythonProbeBoundsGrandchildPipeHold(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		parentSleeps bool
+		timeout      time.Duration
+		maxElapsed   time.Duration
 	}{
-		{name: "TimeoutWithGrandchildHoldingPipes", parentSleeps: true},
-		{name: "ParentExitsWithGrandchildHoldingPipes", parentSleeps: false},
+		{
+			name:         "TimeoutWithGrandchildHoldingPipes",
+			parentSleeps: true,
+			timeout:      300 * time.Millisecond,
+			maxElapsed:   time.Second,
+		},
+		{
+			name:         "ParentExitsWithGrandchildHoldingPipes",
+			parentSleeps: false,
+			timeout:      arbiterPythonProbeTimeout,
+			maxElapsed:   1500 * time.Millisecond,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 			parentTail := "sys.exit(0)"
 			if tc.parentSleeps {
-				parentTail = "time.sleep(2.5)"
+				parentTail = "time.sleep(7.5)"
 			}
 			script := fmt.Sprintf(`import os, subprocess, sys, time
 pid_file = sys.argv[1]
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2.5)"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(7.5)"])
 with open(pid_file, "w", encoding="utf-8") as fh:
     fh.write(str(child.pid))
     fh.flush()
@@ -321,13 +310,14 @@ with open(pid_file, "w", encoding="utf-8") as fh:
 `, parentTail)
 
 			start := time.Now()
-			_, err := runBoundedProbeCommand(300*time.Millisecond, pyBin, "-c", script, pidFile)
+			_, err := runBoundedProbeCommand(tc.timeout, pyBin, "-c", script, pidFile)
 			elapsed := time.Since(start)
+			t.Logf("%s elapsed=%v err=%v", tc.name, elapsed, err)
 			if err == nil {
-				t.Fatalf("expected probe with 2.5s grandchild pipe holder to fail, got nil in %v", elapsed)
+				t.Fatalf("expected probe with 7.5s grandchild pipe holder to fail, got nil in %v", elapsed)
 			}
-			if elapsed >= time.Second {
-				t.Fatalf("probe took %v, want < 1s (grandchild pipe hold leaked past timeout/WaitDelay)", elapsed)
+			if elapsed >= tc.maxElapsed {
+				t.Fatalf("probe took %v, want < %v (grandchild pipe hold leaked past timeout/WaitDelay)", elapsed, tc.maxElapsed)
 			}
 			rawPID, readErr := os.ReadFile(pidFile)
 			if readErr != nil {
@@ -346,4 +336,62 @@ with open(pid_file, "w", encoding="utf-8") as fh:
 			}
 		})
 	}
+
+	t.Run("ValidateRealPython3Default5sWithGrandchildHoldingPipes", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "grandchild.pid")
+		holderPy := filepath.Join(dir, "holder.py")
+		holderBody := `import subprocess, sys
+pid_file = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(7.5)"])
+with open(pid_file, "w", encoding="utf-8") as fh:
+    fh.write(str(child.pid))
+    fh.flush()
+print("LINGER_PY3:3.12", flush=True)
+`
+		if err := os.WriteFile(holderPy, []byte(holderBody), 0o600); err != nil {
+			t.Fatalf("write holder.py: %v", err)
+		}
+		var fakePy string
+		if runtime.GOOS == "windows" {
+			fakePy = filepath.Join(dir, "fake_python.cmd")
+			body := fmt.Sprintf("@echo off\r\n\"%s\" \"%s\" \"%s\"\r\nexit /b 0\r\n", pyBin, holderPy, pidFile)
+			if err := os.WriteFile(fakePy, []byte(body), 0o700); err != nil {
+				t.Fatalf("write fake_python.cmd: %v", err)
+			}
+		} else {
+			fakePy = filepath.Join(dir, "fake_python")
+			body := fmt.Sprintf("#!/bin/sh\n%q %q %q\nexit 0\n", pyBin, holderPy, pidFile)
+			if err := os.WriteFile(fakePy, []byte(body), 0o700); err != nil {
+				t.Fatalf("write fake_python: %v", err)
+			}
+		}
+
+		start := time.Now()
+		ok := validateRealPython3Executable(fakePy)
+		elapsed := time.Since(start)
+		t.Logf("validateRealPython3Executable(%s) ok=%v elapsed=%v", filepath.Base(fakePy), ok, elapsed)
+		if ok {
+			t.Fatalf("expected validateRealPython3Executable to reject wrapper whose grandchild held pipes open")
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Fatalf("validateRealPython3Executable took %v, want < 1.5s under default 5s timeout", elapsed)
+		}
+		rawPID, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			t.Fatalf("expected grandchild pid file %s to be written: %v", pidFile, readErr)
+		}
+		grandchildPID, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if convErr != nil || grandchildPID <= 0 {
+			t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), convErr)
+		}
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for probePIDAlive(grandchildPID) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if probePIDAlive(grandchildPID) {
+			t.Fatalf("grandchild pid %d survived validateRealPython3Executable termination", grandchildPID)
+		}
+	})
 }
