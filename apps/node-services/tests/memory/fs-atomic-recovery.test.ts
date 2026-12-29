@@ -15,6 +15,7 @@ vi.mock("../../src/memory/pocket-note-source.js", () => ({
 
 import {
   readRecoverableJsonFile,
+  WINDOWS_RENAME_MAX_ATTEMPTS,
   writeAtomicJsonFile,
 } from "../../src/memory/fs-utils.js";
 import {
@@ -192,7 +193,7 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
     ).toEqual([]);
   });
 
-  it("retries transient Windows rename locks up to 5 attempts and cleans temp on exhaustion", async () => {
+  it("retries transient Windows rename locks up to WINDOWS_RENAME_MAX_ATTEMPTS and cleans temp on exhaustion", async () => {
     const target = path.join(root, "retry-target.json");
     await writeAtomicJsonFile(target, { version: 1 });
 
@@ -229,7 +230,7 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       ).toEqual([]);
       transientSpy.mockRestore();
 
-      // 2. Persistent EBUSY exhausts all 5 attempts, preserves original bytes, cleans temp.
+      // 2. Persistent EBUSY exhausts all WINDOWS_RENAME_MAX_ATTEMPTS, preserves original bytes, cleans temp.
       const beforeExhaust = await fs.readFile(target, "utf8");
       let exhaustAttempts = 0;
       const exhaustSpy = vi.spyOn(fs, "rename").mockImplementation(async () => {
@@ -239,7 +240,7 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       await expect(
         writeAtomicJsonFile(target, { version: 3 }),
       ).rejects.toMatchObject({ code: "EBUSY" });
-      expect(exhaustAttempts).toBe(5);
+      expect(exhaustAttempts).toBe(WINDOWS_RENAME_MAX_ATTEMPTS);
       expect(await fs.readFile(target, "utf8")).toBe(beforeExhaust);
       expect(
         (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
@@ -265,7 +266,7 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       await expect(
         readSessionlyCheckpoint(root, cpInput),
       ).resolves.toBeUndefined();
-      expect(snapshotAttempts).toBe(5);
+      expect(snapshotAttempts).toBe(WINDOWS_RENAME_MAX_ATTEMPTS);
       expect(await fs.readFile(cpPath, "utf8")).toBe("{corrupt");
       expect(
         (await fs.readdir(path.dirname(cpPath))).filter(
