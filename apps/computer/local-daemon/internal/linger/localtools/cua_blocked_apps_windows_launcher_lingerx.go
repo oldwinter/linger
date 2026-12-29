@@ -2,9 +2,6 @@ package localtools
 
 import (
 	"encoding/base64"
-	"maps"
-	"regexp"
-	"slices"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -73,6 +70,11 @@ var windowsIndirectLauncherTokens = map[string]bool{
 	"infdefaultinstall":        true,
 	"ieexec":                   true,
 	"msbuild":                  true,
+	"tar":                      true,
+	"ssh":                      true,
+	"sftp":                     true,
+	"scp":                      true,
+	"sudo":                     true,
 }
 
 var windowsIndirectLauncher83Prefixes = []string{
@@ -92,10 +94,6 @@ var windowsIndirectLauncher83Prefixes = []string{
 	"infdef~",
 	"instal~",
 }
-
-var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\|%[a-z0-9_()]+%[\\/])[^\r\n"'&|;<>]+?\.(?:appref-ms|exe|lnk|url|com|scr|pif|bat|cmd|msi|vbs|vbe|ps1|hta|wsf|wsh|js|jse)\b`)
-
-var windowsForfilesHexQuotePattern = regexp.MustCompile(`(?i)0x22`)
 
 var windowsExecOrShortcutSuffixes = []string{
 	".appref-ms",
@@ -803,163 +801,4 @@ func looksLikeWindowsExecutableOrShortcutRef(tok string) bool {
 		}
 	}
 	return false
-}
-
-func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) []*permission.Desktop {
-	if depth > 4 {
-		return nil
-	}
-	rawTrimmed := strings.TrimSpace(raw)
-	if schtasksExes, ok := parseReadOnlyWindowsSchtasksQueryCommand(rawTrimmed); ok {
-		var out []*permission.Desktop
-		for _, exe := range schtasksExes {
-			out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
-		}
-		return out
-	}
-	if serviceExes, ok := parseReadOnlyWindowsServiceQueryCommand(rawTrimmed); ok {
-		var out []*permission.Desktop
-		for _, exe := range serviceExes {
-			out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
-		}
-		return out
-	}
-	trimmed := strings.Trim(rawTrimmed, `"'`)
-	if trimmed == "" {
-		return nil
-	}
-	if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
-		out := []*permission.Desktop{{AUMID: aumid, SkipPerAppGate: true}}
-		if spec := resolveCanonicalWindowsAppSpec(aumid); spec != nil {
-			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
-		}
-		return out
-	}
-	if permission.IsGenericWebURI(trimmed) {
-		if exeBase := permission.ExtractGenericWebURIExeBase(trimmed); exeBase != "" {
-			return windowsDesktopCandidatesFromResolvedPath(exeBase, true)
-		}
-		return nil
-	}
-	var out []*permission.Desktop
-	if filePath := permission.ExtractWindowsFileURIPath(trimmed); filePath != "" {
-		out = append(out, windowsDesktopCandidatesFromString(filePath, true)...)
-	}
-	if scheme := permission.ExtractWindowsCustomURIScheme(trimmed); scheme != "" {
-		out = append(out, windowsExtraCandidatesFromString(trimmed, true)...)
-	}
-	if isIndirect || looksLikeWindowsExecutableOrShortcutRef(trimmed) {
-		out = append(out, windowsDesktopCandidatesFromResolvedPath(trimmed, true)...)
-		if strings.Contains(trimmed, "~") {
-			if longPath := strings.TrimSpace(windowsResolveLongPath(trimmed)); longPath != "" && !strings.EqualFold(longPath, trimmed) {
-				out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, true)...)
-			}
-		}
-	}
-	// Extract any unquoted Windows executable/shortcut paths containing spaces
-	// (e.g. `Start-Process C:\Program Files\1Password\1Password.exe`).
-	for _, match := range windowsEmbeddedPathPattern.FindAllString(raw, -1) {
-		out = append(out, windowsDesktopCandidatesFromResolvedPath(match, true)...)
-		if strings.Contains(match, "~") {
-			if longPath := strings.TrimSpace(windowsResolveLongPath(match)); longPath != "" && !strings.EqualFold(longPath, match) {
-				out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, true)...)
-			}
-		}
-	}
-
-	if isIndirect && windowsForfilesHexQuotePattern.MatchString(raw) {
-		decodedQuotes := windowsForfilesHexQuotePattern.ReplaceAllString(raw, `"`)
-		if decodedQuotes != raw {
-			out = append(out, extractWindowsCommandArgCandidates(decodedQuotes, true, depth+1)...)
-		}
-	}
-
-	tokens := tokenizeWindowsShellString(raw)
-	for i := 0; i < len(tokens); i++ {
-		tok := strings.TrimSpace(tokens[i])
-		if tok == "" {
-			continue
-		}
-		if isPowerShellEncodedCommandFlag(tok) && i+1 < len(tokens) {
-			if decoded := decodePowerShellEncodedCommand(tokens[i+1]); decoded != "" {
-				out = append(out, extractWindowsCommandArgCandidates(decoded, true, depth+1)...)
-			}
-			i++
-			continue
-		}
-		if isIndirect && (tok[0] == '-' || tok[0] == '/') {
-			if flagName, flagVal, hasColon := strings.Cut(tok, ":"); hasColon && flagVal != "" && !strings.ContainsAny(flagName[1:], `/\.`) {
-				out = append(out, extractWindowsCommandArgCandidates(flagVal, true, depth+1)...)
-			}
-		}
-		if isWindowsShellFlagToken(tok) || permission.IsGenericWebURI(tok) {
-			if exeBase := permission.ExtractGenericWebURIExeBase(tok); exeBase != "" {
-				out = append(out, windowsDesktopCandidatesFromResolvedPath(exeBase, true)...)
-			}
-			continue
-		}
-		unescaped := stripUnmatchedWindowsBraces(stripWindowsShellEscapes(tok))
-		for _, variant := range []string{tok, unescaped} {
-			if variant == "" {
-				continue
-			}
-			if isIndirect || looksLikeWindowsExecutableOrShortcutRef(variant) {
-				out = append(out, windowsDesktopCandidatesFromResolvedPath(variant, true)...)
-				out = append(out, windowsExtraCandidatesFromStringDepth(variant, true, depth+1)...)
-				if isIndirect && depth < 4 && variant != raw && strings.ContainsAny(variant, " \t&|;<>\"'") {
-					out = append(out, extractWindowsCommandArgCandidates(variant, true, depth+1)...)
-				}
-			}
-			if unescaped == tok {
-				break
-			}
-		}
-	}
-	return out
-}
-
-func windowsDesktopCandidatesFromLaunchPayload(step map[string]any, launchRefs []string) []*permission.Desktop {
-	if step == nil {
-		return nil
-	}
-	isIndirect := anyWindowsIndirectLauncher(launchRefs)
-	hasURLField := false
-	var items []string
-	for _, k := range slices.Sorted(maps.Keys(step)) {
-		v := step[k]
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "urls", "url":
-			vals := extractStringSliceFieldValues(v)
-			if len(vals) > 0 {
-				hasURLField = true
-				items = append(items, vals...)
-			}
-		case "additional_arguments", "arguments", "args", "command", "cmd", "cmdline", "command_line", "commandline":
-			items = append(items, extractStringSliceFieldValues(v)...)
-		}
-	}
-	if len(items) == 0 {
-		return nil
-	}
-	if !hasURLField {
-		if cands, ok := resolveReadOnlyWindowsSchtasksPayloadCandidates(items, launchRefs); ok {
-			return cands
-		}
-		if cands, ok := resolveReadOnlyWindowsServiceQueryPayloadCandidates(items, launchRefs); ok {
-			return cands
-		}
-	}
-	var out []*permission.Desktop
-	for i := 0; i < len(items); i++ {
-		item := items[i]
-		if isPowerShellEncodedCommandFlag(item) && i+1 < len(items) {
-			if decoded := decodePowerShellEncodedCommand(items[i+1]); decoded != "" {
-				out = append(out, extractWindowsCommandArgCandidates(decoded, true, 0)...)
-			}
-			i++
-			continue
-		}
-		out = append(out, extractWindowsCommandArgCandidates(item, isIndirect, 0)...)
-	}
-	return out
 }
