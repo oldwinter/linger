@@ -1,7 +1,9 @@
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import * as pathNamespace from "node:path";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { runInNewContext, runInThisContext } from "node:vm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const source = path.resolve(
@@ -799,4 +801,1112 @@ it("keeps slash-containing local model IDs local and blocks sampling_defaults on
       });
     }
   }
+});
+
+it("ignores sub-1 and invalid max_tokens in structured.json instead of truncating to 0", async () => {
+  let sessionId = 50;
+  for (const invalidCap of [0.5, 0.001, 0.999, 0, -0.5, -1, "256", null]) {
+    writeFileSync(
+      path.join(directory, "structured.json"),
+      JSON.stringify({ max_tokens: invalidCap }),
+    );
+    const emit = await loadHooks(sessionId++);
+
+    const bare = emit("before_provider_request", {
+      payload: { model: "gpt-4o" },
+    });
+    expect(bare, String(invalidCap)).toEqual({ model: "gpt-4o" });
+
+    const withExistingMax = emit("before_provider_request", {
+      payload: { model: "gpt-4o", max_tokens: 512 },
+    });
+    expect(withExistingMax, String(invalidCap)).toEqual({
+      model: "gpt-4o",
+      max_tokens: 512,
+    });
+  }
+});
+
+it("ignores sub-1 and non-finite payload max_tokens when clamping structured.json max_tokens", async () => {
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 256 }),
+  );
+  const emit = await loadHooks(60);
+
+  for (const badPayloadCap of [
+    0.4,
+    0.99,
+    Number.MIN_VALUE,
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    "64",
+  ]) {
+    const out = emit("before_provider_request", {
+      payload: { model: "gpt-4o", max_tokens: badPayloadCap },
+    });
+    expect(out, String(badPayloadCap)).toEqual({
+      model: "gpt-4o",
+      max_tokens: 256,
+    });
+  }
+});
+
+it("ignores sub-1 and non-finite payload max_completion_tokens when clamping structured.json max_tokens", async () => {
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 256 }),
+  );
+  const emit = await loadHooks(61);
+
+  for (const badCompletionCap of [
+    0.4,
+    0.99,
+    Number.MIN_VALUE,
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    "64",
+  ]) {
+    const out = emit("before_provider_request", {
+      payload: { model: "gpt-4o", max_completion_tokens: badCompletionCap },
+    });
+    expect(out, String(badCompletionCap)).toEqual({
+      model: "gpt-4o",
+      max_tokens: 256,
+    });
+    expect(out).not.toHaveProperty("max_completion_tokens");
+  }
+
+  // Valid max_completion_tokens still wins over invalid sub-1 max_tokens.
+  const mixed = emit("before_provider_request", {
+    payload: {
+      model: "gpt-4o",
+      max_tokens: 0.4,
+      max_completion_tokens: 128,
+    },
+  });
+  expect(mixed).toEqual({
+    model: "gpt-4o",
+    max_completion_tokens: 128,
+  });
+  expect(mixed).not.toHaveProperty("max_tokens");
+});
+
+it("truncates valid fractional >= 1 max_tokens and max_completion_tokens cleanly", async () => {
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 1.9 }),
+  );
+  const emitOne = await loadHooks(62);
+  expect(
+    emitOne("before_provider_request", { payload: { model: "gpt-4o" } }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_tokens: 1,
+  });
+
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 256.8 }),
+  );
+  const emit256 = await loadHooks(63);
+  expect(
+    emit256("before_provider_request", { payload: { model: "gpt-4o" } }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_tokens: 256,
+  });
+  expect(
+    emit256("before_provider_request", {
+      payload: { model: "gpt-4o", max_tokens: 1.9 },
+    }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_tokens: 1,
+  });
+  expect(
+    emit256("before_provider_request", {
+      payload: { model: "gpt-4o", max_completion_tokens: 1.9 },
+    }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_completion_tokens: 1,
+  });
+});
+
+it("rejects array and non-record payloads without mutating or throwing", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      schema: { type: "object" },
+      max_tokens: 256,
+      temperature: 0.5,
+      reasoning_budget_tokens: 128,
+    }),
+  );
+  const emit = await loadHooks(64);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+
+  const emptyArray: unknown[] = [];
+  expect(
+    emit("before_provider_request", { payload: emptyArray }),
+  ).toBeUndefined();
+  expect(emptyArray).toEqual([]);
+  expect(Object.keys(emptyArray)).toEqual([]);
+
+  const populatedArray = [{ role: "user", content: "hi" }];
+  expect(
+    emit("before_provider_request", { payload: populatedArray }),
+  ).toBeUndefined();
+  expect(populatedArray).toEqual([{ role: "user", content: "hi" }]);
+  expect(Object.keys(populatedArray)).toEqual(["0"]);
+
+  for (const nonRecord of [null, undefined, "payload", 42, true]) {
+    expect(
+      emit("before_provider_request", { payload: nonRecord }),
+    ).toBeUndefined();
+  }
+
+  class CustomPayload {
+    model = "gpt-4o";
+  }
+  const mapPayload = new Map([["model", "gpt-4o"]]);
+  const frozenMapPayload = Object.freeze(new Map([["model", "gpt-4o"]]));
+  const setPayload = new Set(["gpt-4o"]);
+  const datePayload = new Date("2026-01-01T00:00:00.000Z");
+  const regexPayload = /gpt-4o/i;
+  const headersPayload = new Headers({ Authorization: "Bearer token" });
+  const bytesPayload = new Uint8Array([1, 2, 3]);
+  const classPayload = new CustomPayload();
+  const inheritedPayload: Record<string, unknown> = Object.create({
+    model: "gpt-4o",
+  });
+
+  for (const candidate of [
+    mapPayload,
+    frozenMapPayload,
+    setPayload,
+    datePayload,
+    regexPayload,
+    headersPayload,
+    bytesPayload,
+    classPayload,
+    inheritedPayload,
+    Object.prototype,
+  ]) {
+    const ownKeysBefore = Reflect.ownKeys(candidate);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: candidate, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(candidate)).toEqual(ownKeysBefore);
+  }
+  expect([...mapPayload.entries()]).toEqual([["model", "gpt-4o"]]);
+  expect([...frozenMapPayload.entries()]).toEqual([["model", "gpt-4o"]]);
+  expect([...setPayload.values()]).toEqual(["gpt-4o"]);
+  expect(datePayload.toISOString()).toBe("2026-01-01T00:00:00.000Z");
+  expect(regexPayload.source).toBe("gpt-4o");
+  expect(regexPayload.flags).toBe("i");
+  expect(headersPayload.get("Authorization")).toBe("Bearer token");
+  expect([...bytesPayload]).toEqual([1, 2, 3]);
+  expect(classPayload.model).toBe("gpt-4o");
+
+  const expectedRewritten = {
+    model: "gpt-4o",
+    max_tokens: 256,
+    temperature: 0.5,
+    reasoning_budget_tokens: 128,
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "structured_output",
+        strict: true,
+        schema: { type: "object" },
+      },
+    },
+  };
+  expect(
+    emit("before_provider_request", { payload: { model: "gpt-4o" } }),
+  ).toEqual(expectedRewritten);
+
+  const nullProtoPayload: Record<string, unknown> = Object.create(null);
+  nullProtoPayload.model = "gpt-4o";
+  expect(
+    emit("before_provider_request", { payload: nullProtoPayload }),
+  ).toEqual(expectedRewritten);
+  expect(Object.getPrototypeOf(nullProtoPayload)).toBeNull();
+  expect(Object.keys(nullProtoPayload)).toEqual(["model"]);
+
+  const headerArray: unknown[] = [];
+  emit(
+    "before_provider_headers",
+    { headers: headerArray, url: loopbackUrl },
+    loopbackCtx,
+  );
+  expect(headerArray).toEqual([]);
+  expect(Object.keys(headerArray)).toEqual([]);
+
+  const controlHeaders: Record<string, string> = {};
+  emit(
+    "before_provider_headers",
+    { headers: controlHeaders, url: loopbackUrl },
+    loopbackCtx,
+  );
+  expect(controlHeaders).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("rejects non-plain-record headers including frozen Map while mutating plain and null-prototype loopback headers", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  const emit = await loadHooks(65);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+
+  const frozenMapHeaders = Object.freeze(
+    new Map([["Authorization", "Bearer token"]]),
+  );
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: frozenMapHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(Reflect.ownKeys(frozenMapHeaders)).toEqual([]);
+  expect([...frozenMapHeaders.entries()]).toEqual([
+    ["Authorization", "Bearer token"],
+  ]);
+
+  class CustomHeaders {
+    Authorization = "Bearer token";
+  }
+  const mapHeaders = new Map([["Authorization", "Bearer token"]]);
+  const setHeaders = new Set(["Authorization"]);
+  const dateHeaders = new Date("2026-01-01T00:00:00.000Z");
+  const regexHeaders = /bearer/i;
+  const fetchHeaders = new Headers({ Authorization: "Bearer token" });
+  const bytesHeaders = new Uint8Array([1, 2, 3]);
+  const classHeaders = new CustomHeaders();
+  const inheritedHeaders: Record<string, unknown> = Object.create({
+    Authorization: "Bearer token",
+  });
+
+  for (const candidate of [
+    mapHeaders,
+    setHeaders,
+    dateHeaders,
+    regexHeaders,
+    fetchHeaders,
+    bytesHeaders,
+    classHeaders,
+    inheritedHeaders,
+    Object.prototype,
+  ]) {
+    const ownKeysBefore = Reflect.ownKeys(candidate);
+    expect(
+      emit(
+        "before_provider_headers",
+        { headers: candidate, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(candidate)).toEqual(ownKeysBefore);
+    expect("X-oMLX-Cache-Store" in candidate).toBe(false);
+    expect("X-oMLX-Cache" in candidate).toBe(false);
+  }
+  expect([...mapHeaders.entries()]).toEqual([
+    ["Authorization", "Bearer token"],
+  ]);
+  expect(fetchHeaders.get("Authorization")).toBe("Bearer token");
+  expect(fetchHeaders.get("X-oMLX-Cache-Store")).toBeNull();
+  expect(fetchHeaders.get("X-oMLX-Cache")).toBeNull();
+
+  const plainHeaders: Record<string, string> = {
+    Authorization: "Bearer token",
+  };
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: plainHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(plainHeaders).toEqual({
+    Authorization: "Bearer token",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+
+  const nullProtoHeaders: Record<string, string> = Object.create(null);
+  nullProtoHeaders.Authorization = "Bearer token";
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: nullProtoHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(Object.getPrototypeOf(nullProtoHeaders)).toBeNull();
+  expect({ ...nullProtoHeaders }).toEqual({
+    Authorization: "Bearer token",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("rejects arguments, module namespaces, and cross-realm prototypes across both hooks while preserving null-prototype records", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64 }),
+  );
+  const emit = await loadHooks(66);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+
+  class CustomProtoHolder {
+    method() {
+      return "ok";
+    }
+  }
+  const mutableArguments: object = runInThisContext(
+    "(function () { return arguments; })(1)",
+  );
+  const frozenStrictArguments: object = Object.freeze(
+    runInThisContext("(function () { 'use strict'; return arguments; })(1)"),
+  );
+  const foreignArguments: object = runInNewContext(
+    "(function () { return arguments; })(1)",
+  );
+  const foreignProto: object = runInNewContext("Object.prototype");
+  const frozenForeignProto: object = runInNewContext(
+    "Object.freeze(Object.prototype)",
+  );
+  const strippedForeignProto: object = runInNewContext(
+    "const p = Object.prototype; delete p.constructor; p",
+  );
+  const proxiedArguments: object = new Proxy(mutableArguments, {});
+  const revocable = Proxy.revocable({ max_tokens: 0.5 }, {});
+  revocable.revoke();
+
+  for (const candidate of [
+    mutableArguments,
+    frozenStrictArguments,
+    foreignArguments,
+    pathNamespace,
+    foreignProto,
+    frozenForeignProto,
+    strippedForeignProto,
+    Map.prototype,
+    Date.prototype,
+    CustomProtoHolder.prototype,
+    Math,
+    JSON,
+    Reflect,
+    proxiedArguments,
+  ]) {
+    const ownKeysBefore = Reflect.ownKeys(candidate);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: candidate, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(
+      emit(
+        "before_provider_headers",
+        { headers: candidate, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(candidate)).toEqual(ownKeysBefore);
+    expect("X-oMLX-Cache-Store" in candidate).toBe(false);
+    expect("X-oMLX-Cache" in candidate).toBe(false);
+  }
+  expect(Object.keys(foreignProto)).toEqual([]);
+  expect(
+    emit(
+      "before_provider_request",
+      { payload: revocable.proxy, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: revocable.proxy, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+
+  // Positive controls: plain literals, frozen plain payloads, constructor-keyed
+  // records, and local/foreign null-prototype dictionaries remain eligible.
+  expect(
+    emit("before_provider_request", {
+      payload: Object.freeze({ model: "gpt-4o", max_tokens: 0.5 }),
+    }),
+  ).toEqual({ model: "gpt-4o", max_tokens: 64 });
+
+  expect(
+    emit("before_provider_request", {
+      payload: { model: "gpt-4o", constructor: "custom" },
+    }),
+  ).toEqual({ model: "gpt-4o", constructor: "custom", max_tokens: 64 });
+
+  const localNullProto: Record<string, unknown> = Object.assign(
+    Object.create(null),
+    { model: "gpt-4o", max_tokens: 0.5, constructor: "custom" },
+  );
+  expect(emit("before_provider_request", { payload: localNullProto })).toEqual({
+    model: "gpt-4o",
+    constructor: "custom",
+    max_tokens: 64,
+  });
+
+  const foreignNullProtoPayload: object = runInNewContext(
+    "Object.assign(Object.create(null), { model: 'gpt-4o', max_tokens: 0.5 })",
+  );
+  expect(
+    emit("before_provider_request", { payload: foreignNullProtoPayload }),
+  ).toEqual({ model: "gpt-4o", max_tokens: 64 });
+
+  const foreignNullProtoHeaders: Record<string, string> = runInNewContext(
+    "Object.assign(Object.create(null), { Authorization: 'Bearer token' })",
+  );
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: foreignNullProtoHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect({ ...foreignNullProtoHeaders }).toEqual({
+    Authorization: "Bearer token",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("skips unwritable loopback headers atomically without throwing or partially applying cache flags", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  const emit = await loadHooks(67);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+
+  const frozenEmpty = Object.freeze({});
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: frozenEmpty, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(frozenEmpty).toEqual({});
+
+  const frozenNullProto: Record<string, string> = Object.freeze(
+    Object.assign(Object.create(null), { Authorization: "Bearer token" }),
+  );
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: frozenNullProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect({ ...frozenNullProto }).toEqual({ Authorization: "Bearer token" });
+
+  const nonExtensiblePartial = Object.preventExtensions({
+    "X-oMLX-Cache-Store": "keep",
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: nonExtensiblePartial, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(nonExtensiblePartial).toEqual({ "X-oMLX-Cache-Store": "keep" });
+
+  const sealedPartial = Object.seal({
+    "X-oMLX-Cache-Store": "keep",
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: sealedPartial, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(sealedPartial).toEqual({ "X-oMLX-Cache-Store": "keep" });
+
+  const readOnlySecond: Record<string, string> = {
+    "X-oMLX-Cache-Store": "keep",
+  };
+  Object.defineProperty(readOnlySecond, "X-oMLX-Cache", {
+    value: "locked",
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: readOnlySecond, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(readOnlySecond).toEqual({
+    "X-oMLX-Cache-Store": "keep",
+    "X-oMLX-Cache": "locked",
+  });
+
+  let setterInvocations = 0;
+  const accessorSecond: Record<string, string> = {
+    "X-oMLX-Cache-Store": "keep",
+  };
+  Object.defineProperty(accessorSecond, "X-oMLX-Cache", {
+    get: () => "accessor",
+    set: () => {
+      setterInvocations += 1;
+      throw new Error("setter should not execute");
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: accessorSecond, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(setterInvocations).toBe(0);
+  expect(accessorSecond["X-oMLX-Cache-Store"]).toBe("keep");
+  expect(accessorSecond["X-oMLX-Cache"]).toBe("accessor");
+
+  // Sealed headers whose target keys already exist as writable data descriptors
+  // remain safely updatable.
+  const sealedWritable = Object.seal({
+    "X-oMLX-Cache-Store": "on",
+    "X-oMLX-Cache": "on",
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: sealedWritable, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(sealedWritable).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("ignores prototypes and records with revoked or live callable proxy constructors without throwing or invoking traps", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64 }),
+  );
+  const emit = await loadHooks(68);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+  const cacheFlags = ["X-oMLX-Cache-Store", "X-oMLX-Cache"] as const;
+
+  let trapCount = 0;
+  const makeLiveProxyCtor = () =>
+    new Proxy(function C() {}, {
+      getOwnPropertyDescriptor() {
+        trapCount += 1;
+        throw new Error("proxy getOwnPropertyDescriptor trap must not run");
+      },
+      get() {
+        trapCount += 1;
+        throw new Error("proxy get trap must not run");
+      },
+      has() {
+        trapCount += 1;
+        throw new Error("proxy has trap must not run");
+      },
+      ownKeys() {
+        trapCount += 1;
+        throw new Error("proxy ownKeys trap must not run");
+      },
+      getPrototypeOf() {
+        trapCount += 1;
+        throw new Error("proxy getPrototypeOf trap must not run");
+      },
+    });
+  const makeRevokedProxyCtor = () => {
+    const revocable = Proxy.revocable(function C() {}, {
+      getOwnPropertyDescriptor() {
+        trapCount += 1;
+        throw new Error("revoked proxy trap must not run");
+      },
+    });
+    revocable.revoke();
+    return revocable.proxy;
+  };
+
+  for (const proxyKind of ["revoked", "live"] as const) {
+    for (const realm of ["foreign", "frozen foreign", "local"] as const) {
+      const protoTarget: object =
+        realm === "local"
+          ? Object.prototype
+          : runInNewContext("Object.prototype");
+      const originalDescriptors = Object.getOwnPropertyDescriptors(protoTarget);
+      const existingChild: object = Object.create(protoTarget);
+      try {
+        const proxyCtor =
+          proxyKind === "revoked"
+            ? makeRevokedProxyCtor()
+            : makeLiveProxyCtor();
+        Reflect.set(protoTarget, "constructor", proxyCtor);
+        if (realm === "frozen foreign") {
+          Object.freeze(protoTarget);
+        }
+        const beforeKeys = Reflect.ownKeys(protoTarget);
+        expect(
+          emit(
+            "before_provider_request",
+            { payload: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${proxyKind} ${realm} request`,
+        ).toBeUndefined();
+        expect(
+          emit(
+            "before_provider_headers",
+            { headers: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${proxyKind} ${realm} headers`,
+        ).toBeUndefined();
+        expect(Reflect.ownKeys(protoTarget)).toEqual(beforeKeys);
+        expect(
+          cacheFlags.map((flag) => Reflect.get(existingChild, flag)),
+        ).toEqual([undefined, undefined]);
+      } finally {
+        if (realm === "local") {
+          for (const flag of cacheFlags) {
+            if (!Object.hasOwn(originalDescriptors, flag)) {
+              Reflect.deleteProperty(protoTarget, flag);
+            }
+          }
+          Object.defineProperties(protoTarget, originalDescriptors);
+        }
+      }
+    }
+  }
+
+  const mutableHiddenRevoked: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(mutableHiddenRevoked, "constructor", {
+    value: makeRevokedProxyCtor(),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const frozenHiddenRevoked: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(frozenHiddenRevoked, "constructor", {
+    value: makeRevokedProxyCtor(),
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  Object.freeze(frozenHiddenRevoked);
+  const mutableEnumerableRevoked = {
+    constructor: makeRevokedProxyCtor(),
+    max_tokens: 0.5,
+  };
+  const frozenEnumerableRevoked = Object.freeze({
+    constructor: makeRevokedProxyCtor(),
+    max_tokens: 0.5,
+  });
+  const nullProtoRevoked: object = Object.assign(Object.create(null), {
+    constructor: makeRevokedProxyCtor(),
+    max_tokens: 0.5,
+  });
+  const mutableHiddenLive: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(mutableHiddenLive, "constructor", {
+    value: makeLiveProxyCtor(),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const frozenHiddenLive: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(frozenHiddenLive, "constructor", {
+    value: makeLiveProxyCtor(),
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  Object.freeze(frozenHiddenLive);
+
+  for (const ambiguousRecord of [
+    mutableHiddenRevoked,
+    frozenHiddenRevoked,
+    mutableEnumerableRevoked,
+    frozenEnumerableRevoked,
+    nullProtoRevoked,
+    mutableHiddenLive,
+    frozenHiddenLive,
+  ]) {
+    const beforeKeys = Reflect.ownKeys(ambiguousRecord);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: ambiguousRecord, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(
+      emit(
+        "before_provider_headers",
+        { headers: ambiguousRecord, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(ambiguousRecord)).toEqual(beforeKeys);
+  }
+  expect(trapCount).toBe(0);
+
+  // Positive controls: empty literal, non-function constructor keys, local
+  // Object.create(null), and foreign Object.create(null) remain eligible.
+  expect(emit("before_provider_request", { payload: {} })).toEqual({
+    max_tokens: 64,
+  });
+  expect(
+    emit("before_provider_request", {
+      payload: { constructor: "foo", max_tokens: 0.5 },
+    }),
+  ).toEqual({
+    constructor: "foo",
+    max_tokens: 64,
+  });
+  const plainCtorHeaders: Record<string, string> = { constructor: "foo" };
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: plainCtorHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(plainCtorHeaders).toEqual({
+    constructor: "foo",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+
+  const emptyNullProto: object = Object.create(null);
+  expect(emit("before_provider_request", { payload: emptyNullProto })).toEqual({
+    max_tokens: 64,
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: emptyNullProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect({ ...emptyNullProto }).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+
+  const foreignEmptyNullProto: object = runInNewContext("Object.create(null)");
+  expect(
+    emit("before_provider_request", { payload: foreignEmptyNullProto }),
+  ).toEqual({
+    max_tokens: 64,
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: foreignEmptyNullProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect({ ...foreignEmptyNullProto }).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("ignores partially stripped and mutated Object.prototype instances across realms without polluting inherited lookups", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64 }),
+  );
+  const emit = await loadHooks(69);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+  const cacheFlags = ["X-oMLX-Cache-Store", "X-oMLX-Cache"] as const;
+
+  for (const mutation of [
+    "delete-ctor-and-hasOwnProperty",
+    "delete-ctor-and-zero-propertyIsEnumerable",
+  ] as const) {
+    for (const realm of ["foreign", "frozen foreign", "local"] as const) {
+      const protoTarget: object =
+        realm === "local"
+          ? Object.prototype
+          : runInNewContext("Object.prototype");
+      const originalDescriptors = Object.getOwnPropertyDescriptors(protoTarget);
+      const existingChild: object = Object.create(protoTarget);
+      try {
+        Reflect.deleteProperty(protoTarget, "constructor");
+        if (mutation === "delete-ctor-and-hasOwnProperty") {
+          Reflect.deleteProperty(protoTarget, "hasOwnProperty");
+        } else {
+          Reflect.set(protoTarget, "propertyIsEnumerable", 0);
+        }
+        if (realm === "frozen foreign") {
+          Object.freeze(protoTarget);
+        }
+        const beforeKeys = Reflect.ownKeys(protoTarget);
+        expect(
+          emit(
+            "before_provider_request",
+            { payload: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${mutation} ${realm} request`,
+        ).toBeUndefined();
+        expect(
+          emit(
+            "before_provider_headers",
+            { headers: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${mutation} ${realm} headers`,
+        ).toBeUndefined();
+        expect(Reflect.ownKeys(protoTarget)).toEqual(beforeKeys);
+        expect(
+          cacheFlags.map((flag) => Reflect.get(existingChild, flag)),
+        ).toEqual([undefined, undefined]);
+      } finally {
+        if (realm === "local") {
+          for (const flag of cacheFlags) {
+            if (!Object.hasOwn(originalDescriptors, flag)) {
+              Reflect.deleteProperty(protoTarget, flag);
+            }
+          }
+          Object.defineProperties(protoTarget, originalDescriptors);
+        }
+      }
+    }
+  }
+
+  // Foreign Object.prototype stripped down to an explicit two-method set or any
+  // lone surviving built-in intrinsic (without assuming Annex B __proto__) is
+  // rejected in both mutable and frozen states.
+  const intrinsicMethodNames = [
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toString",
+    "valueOf",
+    "toLocaleString",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+  ];
+  const foreignProtoProbe: object = runInNewContext("Object.prototype");
+  const hasForeignProtoAccessor = Object.hasOwn(foreignProtoProbe, "__proto__");
+  const retainedIntrinsicSets: string[][] = [
+    ["toString", "valueOf"],
+    ...intrinsicMethodNames.map((name) => [name]),
+    ...(hasForeignProtoAccessor ? [["__proto__"]] : []),
+  ];
+  for (const keep of retainedIntrinsicSets) {
+    for (const frozen of [false, true]) {
+      const strippedProto: object = runInNewContext("Object.prototype");
+      const existingChild: object = Object.create(strippedProto);
+      for (const key of Reflect.ownKeys(strippedProto)) {
+        if (typeof key !== "string" || !keep.includes(key)) {
+          Reflect.deleteProperty(strippedProto, key);
+        }
+      }
+      if (frozen) {
+        Object.freeze(strippedProto);
+      }
+      const beforeKeys = Reflect.ownKeys(strippedProto);
+      expect(beforeKeys).toEqual(keep);
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: strippedProto, url: loopbackUrl },
+          loopbackCtx,
+        ),
+        `keep=${keep.join(",")} frozen=${String(frozen)} request`,
+      ).toBeUndefined();
+      expect(
+        emit(
+          "before_provider_headers",
+          { headers: strippedProto, url: loopbackUrl },
+          loopbackCtx,
+        ),
+        `keep=${keep.join(",")} frozen=${String(frozen)} headers`,
+      ).toBeUndefined();
+      expect(Reflect.ownKeys(strippedProto)).toEqual(beforeKeys);
+      expect(Object.keys(strippedProto)).toEqual([]);
+      expect(
+        cacheFlags.map((flag) => Reflect.get(existingChild, flag)),
+      ).toEqual([undefined, undefined]);
+    }
+  }
+
+  // Real null-prototype dictionaries with ordinary properties shadowing
+  // Object.prototype names remain eligible in both local and foreign realms.
+  const localShadowedNullProto: object = Object.assign(Object.create(null), {
+    constructor: "foo",
+    toString: "bar",
+    hasOwnProperty: 1,
+    propertyIsEnumerable: 0,
+    max_tokens: 0.5,
+  });
+  expect(
+    emit("before_provider_request", { payload: localShadowedNullProto }),
+  ).toEqual({
+    constructor: "foo",
+    toString: "bar",
+    hasOwnProperty: 1,
+    propertyIsEnumerable: 0,
+    max_tokens: 64,
+  });
+
+  const foreignShadowedNullProto: object = runInNewContext(`
+    Object.assign(Object.create(null), {
+      constructor: "foo",
+      toString: "bar",
+      hasOwnProperty: 1,
+      propertyIsEnumerable: 0,
+      max_tokens: 0.5,
+    })
+  `);
+  expect(
+    emit("before_provider_request", { payload: foreignShadowedNullProto }),
+  ).toEqual({
+    constructor: "foo",
+    toString: "bar",
+    hasOwnProperty: 1,
+    propertyIsEnumerable: 0,
+    max_tokens: 64,
+  });
+
+  // Genuine null-prototype dictionaries with non-enumerable user methods (such
+  // as custom toString and valueOf) retain token capping, schema injection, and
+  // loopback cache header writes without invoking the custom methods.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64, schema: { type: "object" } }),
+  );
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  const schemaEmit = await loadHooks(70);
+  let customMethodCalls = 0;
+  const localCustomMethodsRecord: Record<string, unknown> = Object.create(null);
+  localCustomMethodsRecord.max_tokens = 128;
+  Object.defineProperties(localCustomMethodsRecord, {
+    toString: {
+      value() {
+        customMethodCalls += 1;
+        return "request";
+      },
+    },
+    valueOf: {
+      value() {
+        customMethodCalls += 1;
+        return 0;
+      },
+    },
+  });
+  const foreignCustomMethodsRecord: object = runInNewContext(
+    `
+      const record = Object.create(null);
+      record.max_tokens = 128;
+      Object.defineProperties(record, {
+        toString: { value() { onCall(); return "request"; } },
+        valueOf: { value() { onCall(); return 0; } },
+      });
+      record;
+    `,
+    {
+      onCall: () => {
+        customMethodCalls += 1;
+      },
+    },
+  );
+
+  for (const [realm, record] of [
+    ["local", localCustomMethodsRecord],
+    ["foreign", foreignCustomMethodsRecord],
+  ] as const) {
+    expect(
+      schemaEmit(
+        "before_provider_request",
+        { payload: record, url: loopbackUrl },
+        loopbackCtx,
+      ),
+      `${realm} null-prototype record with hidden user methods`,
+    ).toEqual({
+      max_tokens: 64,
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "structured_output",
+          strict: true,
+          schema: { type: "object" },
+        },
+      },
+    });
+    expect(
+      schemaEmit(
+        "before_provider_headers",
+        { headers: record, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect({ ...record }).toEqual({
+      max_tokens: 128,
+      "X-oMLX-Cache-Store": "off",
+      "X-oMLX-Cache": "off",
+    });
+  }
+  expect(customMethodCalls).toBe(0);
 });
