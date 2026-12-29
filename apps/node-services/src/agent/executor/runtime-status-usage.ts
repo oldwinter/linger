@@ -62,6 +62,10 @@ export interface RuntimeUsageUpdatedEvent {
   readonly tokensPerSecond?: number;
   readonly truncatedReason?: RuntimeTruncatedReason;
   readonly truncatedMessageId?: string;
+  readonly promptCacheExpiresAt?: string;
+  readonly promptCacheEstimated?: boolean;
+  readonly promptCacheTokens?: number;
+  readonly promptCacheTtlSeconds?: number;
   readonly final?: boolean;
   readonly steps?: readonly RuntimeTurnMetricsStep[];
 }
@@ -375,6 +379,28 @@ export const toContractUsageUpdatedEvent = (
         ...(update.truncatedMessageId === undefined
           ? {}
           : { truncated_message_id: update.truncatedMessageId.trim() }),
+        ...(update.promptCacheExpiresAt === undefined
+          ? {}
+          : { prompt_cache_expires_at: update.promptCacheExpiresAt.trim() }),
+        ...(update.promptCacheEstimated === undefined
+          ? {}
+          : { prompt_cache_estimated: update.promptCacheEstimated }),
+        ...(update.promptCacheTokens === undefined
+          ? {}
+          : {
+              prompt_cache_tokens: assertNonNegativeInt(
+                update.promptCacheTokens,
+                "prompt_cache_tokens",
+              ),
+            }),
+        ...(update.promptCacheTtlSeconds === undefined
+          ? {}
+          : {
+              prompt_cache_ttl_seconds: assertNonNegativeInt(
+                update.promptCacheTtlSeconds,
+                "prompt_cache_ttl_seconds",
+              ),
+            }),
       };
     })(),
     ...(update.final === undefined ? {} : { final: update.final }),

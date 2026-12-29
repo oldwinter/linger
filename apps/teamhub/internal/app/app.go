@@ -266,6 +266,7 @@ type App struct {
 	agentSideChats                    agentSideChatService
 	agentWikiPersonal                 agentWikiPersonalService
 	agentLibraryGallery               agentLibraryGalleryService
+	agentMeetingWorkspace             agentMeetingWorkspaceService
 	agentWikiMemory                   agentWikiMemoryService
 	agentStudio                       agentStudioService
 	agentLifeAlchemy                  agentLifeAlchemyService
@@ -722,6 +723,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	application.registerSideChatCliActionHandlers()
 	application.registerWikiPersonalCliActionHandlers()
 	application.registerLibraryGalleryCliActionHandlers()
+	application.registerMeetingWorkspaceCliActionHandlers()
 	application.registerWidgetCliActionHandlers()
 	application.registerBriefingCliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
@@ -1559,7 +1561,7 @@ func (a *App) CloseContext(ctx context.Context) error {
 
 func (a *App) agentLibraryGalleryNoStoreMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request != nil && c.Request.URL != nil && isAgentLibraryGalleryPath(c.Request.URL.Path) {
+		if c.Request != nil && c.Request.URL != nil && isStrictAgentAPINoStorePath(c.Request.URL.Path) {
 			c.Header("Cache-Control", "no-store")
 		}
 		c.Next()

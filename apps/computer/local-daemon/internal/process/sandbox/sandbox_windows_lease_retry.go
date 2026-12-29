@@ -152,11 +152,14 @@ func persistWindowsJournalAliases(key windowsSealKey, journalDir, journalEntryID
 			return
 		}
 		enqueuePendingJournalOp(windowsPendingJournalOp{
-			kind:       windowsPendingJournalOpSyncAliases,
-			key:        key,
-			journalDir: journalDir,
-			entryID:    journalEntryID,
-			aliases:    aliases,
+			kind:          windowsPendingJournalOpSyncAliases,
+			key:           key,
+			journalDir:    journalDir,
+			entryID:       journalEntryID,
+			canonicalPath: aliases[0],
+			aliases:       aliases,
+			fileID:        key.fileID,
+			hasFileID:     key.hasFileID,
 		})
 	}
 }

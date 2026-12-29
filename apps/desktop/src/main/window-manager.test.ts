@@ -304,7 +304,7 @@ vi.mock("../shell/messages.html", () => ({
 
 import { ipcMain, protocol, session, shell } from "electron";
 
-import { IPC } from "../shared/api.js";
+import { GATEWAY_MODE_IPC, IPC } from "../shared/api.js";
 import { SHELL_IPC } from "../shared/shell.js";
 import { ConfigStore } from "./config.js";
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
@@ -425,6 +425,45 @@ describe("WindowManagerModule", () => {
     state.theme.shouldUseDarkColors = false;
     state.theme.removeAllListeners("updated");
     state.screen.reset();
+  });
+
+  it("sends translated messages to the live gateway without reloading its view", async () => {
+    const { manager, host, language } = setup({}, { background: true });
+    await host.start();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      Object.defineProperty(process, "platform", { value: "linux" });
+      manager.showGatewayConsole();
+      const contents = manager.gatewayWebContents()!;
+      const titlebar = state.views[0]!.webContents;
+      language.choose("zh-CN");
+      language.choose("zh-CN");
+      expect(contents.reload).not.toHaveBeenCalled();
+      expect(contents.send).toHaveBeenCalledExactlyOnceWith(
+        GATEWAY_MODE_IPC.consoleLanguageChanged,
+        expect.objectContaining({
+          language: "zh-CN",
+          messages: expect.objectContaining({
+            settingsTitle: ["zh-CN", zhCN.gatewayConsole.settingsTitle],
+          }),
+        }),
+      );
+      expect(titlebar.reload).not.toHaveBeenCalled();
+      expect(titlebar.send).toHaveBeenCalledWith(
+        SHELL_IPC.stateEvent,
+        expect.objectContaining({
+          locale: expect.objectContaining({
+            language: "zh-CN",
+            messages: expect.objectContaining({
+              close: ["zh-CN", zhCN.titlebar.close],
+            }),
+          }),
+        }),
+      );
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      await host.stop("quit");
+    }
   });
 
   it("skips duplicate loadURL on hot start when local_ready matches boot origin", async () => {

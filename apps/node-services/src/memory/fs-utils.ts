@@ -84,9 +84,52 @@ export const MEMORY_REVISION_FILE = "memory.revision";
 
 // Transient lock codes antivirus scanners and indexers raise on Windows during atomic replace.
 const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
-const WINDOWS_RENAME_MAX_ATTEMPTS = 5;
-const WINDOWS_RENAME_INITIAL_DELAY_MS = 20;
+export const WINDOWS_RENAME_MAX_ATTEMPTS = 20;
+const WINDOWS_RENAME_INITIAL_DELAY_MS = 10;
+const WINDOWS_RENAME_MAX_DELAY_MS = 100;
 const HARDLINK_UNSUPPORTED_CODES = new Set(["EXDEV", "ENOTSUP", "ENOSYS"]);
+
+const revisionWriteQueues = new Map<string, Promise<void>>();
+
+/** @internal Exposed for deterministic queue cleanup assertions in tests. */
+export function pendingMemoryRevisionQueueCount(): number {
+  return revisionWriteQueues.size;
+}
+
+function computeWindowsRenameRetryDelayMs(attempt: number): number {
+  const exponent = Math.min(Math.max(0, attempt - 1), 10);
+  const cappedBase = Math.min(
+    WINDOWS_RENAME_MAX_DELAY_MS,
+    WINDOWS_RENAME_INITIAL_DELAY_MS * 2 ** exponent,
+  );
+  const half = cappedBase / 2;
+  const jitter = Math.random();
+  const unit = Number.isFinite(jitter) ? Math.min(1, Math.max(0, jitter)) : 0.5;
+  return Math.max(1, Math.round(half + unit * half));
+}
+
+async function serializeRevisionWrite<T>(
+  queueKey: string,
+  operation: (waited: boolean) => Promise<T>,
+): Promise<T> {
+  const previous = revisionWriteQueues.get(queueKey);
+  let release: () => void = () => undefined;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  revisionWriteQueues.set(queueKey, current);
+  try {
+    if (previous !== undefined) {
+      await previous;
+    }
+    return await operation(previous !== undefined);
+  } finally {
+    if (revisionWriteQueues.get(queueKey) === current) {
+      revisionWriteQueues.delete(queueKey);
+    }
+    release();
+  }
+}
 
 async function writeTempFileSynced(
   temporary: string,
@@ -181,38 +224,61 @@ async function renameAtomicVerified(params: {
   readonly destReverify: () => Promise<void>;
   readonly message: string;
 }): Promise<void> {
-  let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
-  for (let attempt = 1; ; attempt += 1) {
-    assertDirectoryLock();
-    await params.destReverify();
-    await verifyTempFileBeforePublish(
-      params.temporary,
-      params.tempCanonicalDir,
-      params.tempStat,
-      params.message,
-    );
-    const verifiedDest = await verifyLeafTargetForWrite(
-      params.destCanonicalDir,
-      params.destLeafName,
-      params.message,
-    );
-    assertDirectoryLock();
-    try {
-      await fs.rename(params.temporary, params.destPath ?? verifiedDest);
-      return;
-    } catch (error) {
-      const code = isNodeError(error) ? error.code : undefined;
-      if (
-        process.platform !== "win32" ||
-        !code ||
-        !WINDOWS_RENAME_RETRY_CODES.has(code) ||
-        attempt >= WINDOWS_RENAME_MAX_ATTEMPTS
-      ) {
-        throw error;
+  let renamed = false;
+  let primaryError: unknown;
+  let cleanupError: unknown;
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      assertDirectoryLock();
+      await params.destReverify();
+      await verifyTempFileBeforePublish(
+        params.temporary,
+        params.tempCanonicalDir,
+        params.tempStat,
+        params.message,
+      );
+      const verifiedDest = await verifyLeafTargetForWrite(
+        params.destCanonicalDir,
+        params.destLeafName,
+        params.message,
+      );
+      assertDirectoryLock();
+      try {
+        await fs.rename(params.temporary, params.destPath ?? verifiedDest);
+        renamed = true;
+        return;
+      } catch (error) {
+        const code = isNodeError(error) ? error.code : undefined;
+        if (
+          error instanceof UnsafeDirectoryError ||
+          process.platform !== "win32" ||
+          !code ||
+          !WINDOWS_RENAME_RETRY_CODES.has(code) ||
+          attempt >= WINDOWS_RENAME_MAX_ATTEMPTS
+        ) {
+          throw error;
+        }
+        await sleep(computeWindowsRenameRetryDelayMs(attempt));
       }
-      await sleep(delayMs);
-      delayMs *= 2;
     }
+  } catch (error) {
+    primaryError = error;
+  } finally {
+    if (!renamed) {
+      try {
+        await unlinkTempFileVerified({
+          temporary: params.temporary,
+          expectedCanonicalDir: params.tempCanonicalDir,
+          expectedStat: params.tempStat,
+          message: params.message,
+        });
+      } catch (error) {
+        cleanupError = error;
+      }
+    }
+  }
+  if (!renamed) {
+    throw resolveOperationErrorWithCleanup(primaryError, cleanupError);
   }
 }
 
@@ -225,6 +291,7 @@ export async function markMemoryChanged(
   agentId: string,
 ): Promise<void> {
   assertNoAlternateDataStream(dataRoot, UNSAFE_MEMORY_OUTPUT_MESSAGE);
+  assertDirectoryLock();
   const workspace = agentWorkspaceRoot(dataRoot, agentId);
   const target = path.join(workspace, MEMORY_REVISION_FILE);
   const { canonicalDir } = await resolveSafeParentWithinRoot(
@@ -233,24 +300,38 @@ export async function markMemoryChanged(
     true,
     UNSAFE_MEMORY_OUTPUT_MESSAGE,
   );
-  await verifyLeafTargetForWrite(
-    canonicalDir,
-    MEMORY_REVISION_FILE,
-    UNSAFE_MEMORY_OUTPUT_MESSAGE,
+  const queueKey = comparablePath(
+    path.join(canonicalDir, MEMORY_REVISION_FILE),
   );
-  const temporary = path.join(
-    canonicalDir,
-    `.${MEMORY_REVISION_FILE}.${process.pid}.${randomUUID()}.tmp`,
-  );
-  const tempStat = await writeTempFileSynced(
-    temporary,
-    `${randomUUID()}\n${new Date().toISOString()}\n`,
-    { expectedCanonicalDir: canonicalDir },
-  );
-  let renamed = false;
-  let primaryError: unknown;
-  let cleanupError: unknown;
-  try {
+  await serializeRevisionWrite(queueKey, async (waited) => {
+    assertDirectoryLock();
+    if (waited) {
+      const rechecked = await resolveSafeParentWithinRoot(
+        dataRoot,
+        target,
+        false,
+        UNSAFE_MEMORY_OUTPUT_MESSAGE,
+      );
+      if (
+        comparablePath(rechecked.canonicalDir) !== comparablePath(canonicalDir)
+      ) {
+        throw new UnsafeDirectoryError(UNSAFE_MEMORY_OUTPUT_MESSAGE);
+      }
+    }
+    await verifyLeafTargetForWrite(
+      canonicalDir,
+      MEMORY_REVISION_FILE,
+      UNSAFE_MEMORY_OUTPUT_MESSAGE,
+    );
+    const temporary = path.join(
+      canonicalDir,
+      `.${MEMORY_REVISION_FILE}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    const tempStat = await writeTempFileSynced(
+      temporary,
+      `${randomUUID()}\n${new Date().toISOString()}\n`,
+      { expectedCanonicalDir: canonicalDir },
+    );
     await renameAtomicVerified({
       temporary,
       tempCanonicalDir: canonicalDir,
@@ -274,26 +355,7 @@ export async function markMemoryChanged(
       },
       message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
     });
-    renamed = true;
-  } catch (error) {
-    primaryError = error;
-  } finally {
-    if (!renamed) {
-      try {
-        await unlinkTempFileVerified({
-          temporary,
-          expectedCanonicalDir: canonicalDir,
-          expectedStat: tempStat,
-          message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
-        });
-      } catch (error) {
-        cleanupError = error;
-      }
-    }
-  }
-  if (!renamed) {
-    throw resolveOperationErrorWithCleanup(primaryError, cleanupError);
-  }
+  });
 }
 
 async function writeAtomicPayload(
@@ -341,52 +403,27 @@ async function writeAtomicPayload(
     useFsWriteFile: options.useFsWriteFile,
     message,
   });
-  let renamed = false;
-  let primaryError: unknown;
-  let cleanupError: unknown;
-  try {
-    await renameAtomicVerified({
-      temporary,
-      tempCanonicalDir: stagingCanonicalDir,
-      tempStat,
-      destCanonicalDir: canonicalDir,
-      destLeafName: leafName,
-      destPath: options.preserveDestinationPath ? filePath : target,
-      destReverify: async () => {
-        const rechecked = await resolveSafeParentForOperation(filePath, {
-          rootDir: options.rootDir,
-          createParents: false,
-          message,
-        });
-        if (
-          comparablePath(rechecked.canonicalDir) !==
-          comparablePath(canonicalDir)
-        ) {
-          throw new UnsafeDirectoryError(message);
-        }
-      },
-      message,
-    });
-    renamed = true;
-  } catch (error) {
-    primaryError = error;
-  } finally {
-    if (!renamed) {
-      try {
-        await unlinkTempFileVerified({
-          temporary,
-          expectedCanonicalDir: stagingCanonicalDir,
-          expectedStat: tempStat,
-          message,
-        });
-      } catch (error) {
-        cleanupError = error;
+  await renameAtomicVerified({
+    temporary,
+    tempCanonicalDir: stagingCanonicalDir,
+    tempStat,
+    destCanonicalDir: canonicalDir,
+    destLeafName: leafName,
+    destPath: options.preserveDestinationPath ? filePath : target,
+    destReverify: async () => {
+      const rechecked = await resolveSafeParentForOperation(filePath, {
+        rootDir: options.rootDir,
+        createParents: false,
+        message,
+      });
+      if (
+        comparablePath(rechecked.canonicalDir) !== comparablePath(canonicalDir)
+      ) {
+        throw new UnsafeDirectoryError(message);
       }
-    }
-  }
-  if (!renamed) {
-    throw resolveOperationErrorWithCleanup(primaryError, cleanupError);
-  }
+    },
+    message,
+  });
 }
 
 export async function writeAtomicJsonFile(
@@ -492,7 +529,6 @@ async function linkNonReplacing(params: {
   readonly tempStat: BigIntStats;
   readonly rootDir?: string;
 }): Promise<"linked" | "exists" | "unsupported"> {
-  let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
   for (let attempt = 1; ; attempt += 1) {
     assertDirectoryLock();
     await assertSnapshotParentUnchanged(
@@ -528,6 +564,7 @@ async function linkNonReplacing(params: {
         return "unsupported";
       }
       if (
+        error instanceof UnsafeDirectoryError ||
         process.platform !== "win32" ||
         !code ||
         !WINDOWS_RENAME_RETRY_CODES.has(code) ||
@@ -535,8 +572,7 @@ async function linkNonReplacing(params: {
       ) {
         throw error;
       }
-      await sleep(delayMs);
-      delayMs *= 2;
+      await sleep(computeWindowsRenameRetryDelayMs(attempt));
     }
   }
 }

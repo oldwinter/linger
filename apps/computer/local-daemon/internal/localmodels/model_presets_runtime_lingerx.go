@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -587,6 +588,54 @@ func (l *Library) isModelVLM(modelID string) bool {
 	return false
 }
 
+func (l *Library) validateOMLXModelPresetWithLiveConflicts(
+	ctx context.Context,
+	omlx *OMLXBackend,
+	modelID string,
+	raw ModelPreset,
+	skipLiveProbe bool,
+) (*ModelPreset, ModelPresetCapabilities, uint64, bool, error) {
+	directCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
+		EngineOMLX,
+		true,
+		omlx.Config().TotalMemoryBytes,
+		omlx.NativeContextTokens(modelID),
+		modelID,
+	), l.isModelVLM(modelID))
+	if raw.IsEmpty() {
+		return nil, directCaps, 0, false, nil
+	}
+	var (
+		validatedGen    uint64
+		hasValidatedGen bool
+	)
+	if !skipLiveProbe && presetEnablesMutuallyExclusiveFeature(raw) {
+		snap := omlx.ProbeModelLiveConflicts(ctx, modelID)
+		directCaps = ApplyModelOMLXLiveConflictSnapshot(directCaps, snap, true)
+		if snap.Readable {
+			validatedGen = snap.ProcessGeneration
+			hasValidatedGen = true
+		}
+	}
+	normalized, _, clampErr := ClampAndValidateModelPreset(raw, directCaps)
+	if clampErr != nil {
+		return nil, directCaps, validatedGen, hasValidatedGen, clampErr
+	}
+	if normalized.IsEmpty() {
+		return nil, directCaps, validatedGen, hasValidatedGen, nil
+	}
+	return &normalized, directCaps, validatedGen, hasValidatedGen, nil
+}
+
+func isOMLXRecoverablePreloadError(err error, omlx *OMLXBackend) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errOMLXProcessExited) ||
+		errors.Is(err, errOMLXGenerationChanged) ||
+		(omlx != nil && omlx.NeedsManagedRecovery())
+}
+
 // applyExplicitPresetBeforeBackendLoad applies an immutable caller-bound
 // candidate preset (or nil for clean defaults) directly without re-reading
 // disk, ensuring queued immediate operations cannot silently load a later
@@ -609,21 +658,27 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 		if !omlx.IsManaged() {
 			return nil, nil, OMLXTuningApplyResult{}, nil
 		}
+		if !preAppliedOMLX && omlx.NeedsManagedRecovery() {
+			if recErr := omlx.EnsureManagedProcessReady(ctx); recErr != nil {
+				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("recover managed oMLX before preset apply for %s: %w", modelID, recErr)
+			}
+		}
+		var (
+			attempted       ModelPreset
+			validatedCaps   ModelPresetCapabilities
+			validatedGen    uint64
+			hasValidatedGen bool
+		)
 		if candidate != nil && !candidate.IsEmpty() {
-			directCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
-				EngineOMLX,
-				true,
-				omlx.Config().TotalMemoryBytes,
-				omlx.NativeContextTokens(modelID),
-				modelID,
-			), l.isModelVLM(modelID))
-			normalized, _, clampErr := ClampAndValidateModelPreset(*candidate, directCaps)
+			attempted = cloneModelPreset(*candidate)
+			validated, caps, gen, hasGen, clampErr := l.validateOMLXModelPresetWithLiveConflicts(ctx, omlx, modelID, attempted, preAppliedOMLX)
 			if clampErr != nil {
 				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("validate model preset for %s: %w", modelID, clampErr)
 			}
-			if !normalized.IsEmpty() {
-				clamped = &normalized
-			}
+			clamped = validated
+			validatedCaps = caps
+			validatedGen = gen
+			hasValidatedGen = hasGen
 		}
 		if preAppliedOMLX {
 			var targetCtx uint64
@@ -644,16 +699,57 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 		if err != nil {
 			return nil, omlx, OMLXTuningApplyResult{}, err
 		}
+		if candidate != nil && !candidate.IsEmpty() && hasValidatedGen && (applyRes.CfgChanged || omlx.CurrentProcessGeneration() != validatedGen) {
+			validated, caps, gen, hasGen, revalErr := l.validateOMLXModelPresetWithLiveConflicts(ctx, omlx, modelID, attempted, false)
+			if revalErr != nil {
+				return nil, omlx, applyRes, fmt.Errorf("revalidate model preset after oMLX restart for %s: %w", modelID, revalErr)
+			}
+			clamped = validated
+			validatedCaps = caps
+			validatedGen = gen
+			hasValidatedGen = hasGen
+		}
 		var prevTrackedPtr *ModelPreset
 		if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
 			copied := cloneModelPreset(tracked)
 			prevTrackedPtr = &copied
 		}
-		if v2Report, v2Err := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}); v2Err != nil {
-			if omlx.Running() {
-				slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
+		v2Report, v2Err := omlx.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}, validatedGen, hasValidatedGen)
+		if isOMLXRecoverablePreloadError(v2Err, omlx) {
+			if recErr := omlx.EnsureManagedProcessReady(ctx); recErr != nil {
+				return nil, omlx, applyRes, fmt.Errorf("recover managed oMLX after unexpected exit for %s: %w", modelID, recErr)
 			}
-		} else if v2Report.Degraded {
+			if candidate != nil && !candidate.IsEmpty() {
+				validated, caps, gen, hasGen, clampErr := l.validateOMLXModelPresetWithLiveConflicts(ctx, omlx, modelID, attempted, false)
+				if clampErr != nil {
+					return nil, omlx, applyRes, fmt.Errorf("revalidate model preset after oMLX recovery for %s: %w", modelID, clampErr)
+				}
+				clamped = validated
+				validatedCaps = caps
+				validatedGen = gen
+				hasValidatedGen = hasGen
+			}
+			applyRes, err = omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{})
+			if err != nil {
+				return nil, omlx, OMLXTuningApplyResult{}, err
+			}
+			if candidate != nil && !candidate.IsEmpty() && hasValidatedGen && (applyRes.CfgChanged || omlx.CurrentProcessGeneration() != validatedGen) {
+				validated, caps, gen, hasGen, revalErr := l.validateOMLXModelPresetWithLiveConflicts(ctx, omlx, modelID, attempted, false)
+				if revalErr != nil {
+					return nil, omlx, applyRes, fmt.Errorf("revalidate model preset after oMLX tuning restart for %s: %w", modelID, revalErr)
+				}
+				clamped = validated
+				validatedCaps = caps
+				validatedGen = gen
+				hasValidatedGen = hasGen
+			}
+			v2Report, v2Err = omlx.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}, validatedGen, hasValidatedGen)
+		}
+		if v2Err != nil {
+			slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
+			return nil, omlx, applyRes, fmt.Errorf("apply omlx v2 preset settings for %s: %w", modelID, v2Err)
+		}
+		if v2Report.Degraded {
 			slog.Warn("local_models.omlx_preset_v2_degraded", "model", modelID, "unsupported_fields", v2Report.UnsupportedFields)
 			if clamped != nil {
 				stripped := StripUnsupportedPresetFields(*clamped, nil, v2Report.UnsupportedFields)
@@ -671,7 +767,17 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 					omlx.NativeContextTokens(modelID),
 					modelID,
 				), l.isModelVLM(modelID))
-				if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
+				persistCaps.HasActiveLoRA = validatedCaps.HasActiveLoRA
+				persistCaps.MoEOffloadEnabled = validatedCaps.MoEOffloadEnabled
+				persistCaps.HasActiveSpeculative = validatedCaps.HasActiveSpeculative
+				if _, _, stripErr := store.StripUnsupportedFieldsForModelIfUnchanged(
+					modelID,
+					attempted,
+					0,
+					false,
+					v2Report.UnsupportedFields,
+					persistCaps,
+				); stripErr != nil {
 					if len(v2Report.AppliedGroups) > 0 {
 						if _, compErr := omlx.CompensateModelPresetV2Groups(ctx, modelID, prevTrackedPtr, v2Report.AppliedGroups); compErr != nil {
 							return nil, omlx, applyRes, fmt.Errorf("persist degraded preset for %s: %w (v2 rollback failed: %w)", modelID, stripErr, compErr)
@@ -691,56 +797,126 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 
 // applyModelPresetBeforeOMLXLoad resolves and clamps the preset for modelID
 // (or nil for clean defaults) and merges it against the managed oMLX backend's
-// current global tuning baseline before LoadModel executes. Context overrides
-// stay isolated per model while process-level memory/KV limits apply to the
-// shared backend. Any disk-read or backend restart failure fails closed.
+// current global tuning baseline before LoadModel executes. Unexpected-exit
+// recovery and any tuning restart complete BEFORE live conflict validation and
+// generation-pinned settings PUT so process tuning, conflict validation, PUT,
+// and the frozen active preset ALWAYS correspond to the exact same revision.
 func (l *Library) applyModelPresetBeforeOMLXLoad(
 	ctx context.Context,
 	modelID string,
 	backend LoadableBackend,
 	allowRestart bool,
 ) (*ModelPreset, error) {
+	return l.applyModelPresetBeforeOMLXLoadWithOptions(ctx, modelID, backend, allowRestart, OMLXRestartTuningOptions{})
+}
+
+func (l *Library) applyModelPresetBeforeOMLXLoadWithOptions(
+	ctx context.Context,
+	modelID string,
+	backend LoadableBackend,
+	allowRestart bool,
+	restartOpts OMLXRestartTuningOptions,
+) (*ModelPreset, error) {
 	omlx, ok := backend.(*OMLXBackend)
 	if !ok || omlx == nil || !omlx.IsManaged() {
 		return nil, nil
 	}
 	store := l.PresetStore()
-	var clamped *ModelPreset
-	if store != nil {
-		raw, found, readErr := store.Get(modelID)
+	readAndValidateLatest := func() (*ModelPreset, ModelPreset, ModelPresetCapabilities, uint64, bool, uint64, bool, error) {
+		if store == nil {
+			return nil, ModelPreset{}, ModelPresetCapabilities{}, 0, false, 0, false, nil
+		}
+		raw, found, seq, readErr := store.GetWithSeq(modelID)
 		if readErr != nil {
-			return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, readErr)
+			return nil, ModelPreset{}, ModelPresetCapabilities{}, 0, false, 0, false, fmt.Errorf("read/clamp model preset for %s: %w", modelID, readErr)
 		}
-		if found && !raw.IsEmpty() {
-			directCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
-				EngineOMLX,
-				true,
-				omlx.Config().TotalMemoryBytes,
-				omlx.NativeContextTokens(modelID),
-				modelID,
-			), l.isModelVLM(modelID))
-			normalized, _, clampErr := ClampAndValidateModelPreset(raw, directCaps)
-			if clampErr != nil {
-				return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)
-			}
-			if !normalized.IsEmpty() {
-				clamped = &normalized
+		if !found || raw.IsEmpty() {
+			return nil, ModelPreset{}, ModelPresetCapabilities{}, seq, true, 0, false, nil
+		}
+		validated, caps, gen, hasGen, clampErr := l.validateOMLXModelPresetWithLiveConflicts(ctx, omlx, modelID, raw, false)
+		if clampErr != nil {
+			return nil, ModelPreset{}, caps, seq, true, gen, hasGen, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)
+		}
+		return validated, raw, caps, seq, true, gen, hasGen, nil
+	}
+
+	const maxPreloadRevisionAttempts = 4
+	var (
+		clamped         *ModelPreset
+		attempted       ModelPreset
+		validatedCaps   ModelPresetCapabilities
+		expectedSeq     uint64
+		hasExpectedSeq  bool
+		validatedGen    uint64
+		hasValidatedGen bool
+		v2Report        OMLXSettingsApplyReport
+		prevTrackedPtr  *ModelPreset
+		converged       bool
+	)
+	for attempt := 0; attempt < maxPreloadRevisionAttempts; attempt++ {
+		if omlx.NeedsManagedRecovery() {
+			if recErr := omlx.EnsureManagedProcessReady(ctx); recErr != nil {
+				return nil, fmt.Errorf("recover managed oMLX before preset apply for %s: %w", modelID, recErr)
 			}
 		}
-	}
-	if err := omlx.ApplyEffectivePresetBeforeLoad(ctx, l.environment, modelID, clamped, allowRestart, OMLXRestartTuningOptions{}); err != nil {
-		return nil, err
-	}
-	var prevTrackedPtr *ModelPreset
-	if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
-		copied := cloneModelPreset(tracked)
-		prevTrackedPtr = &copied
-	}
-	if v2Report, v2Err := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}); v2Err != nil {
-		if omlx.Running() {
+		var err error
+		clamped, attempted, validatedCaps, expectedSeq, hasExpectedSeq, validatedGen, hasValidatedGen, err = readAndValidateLatest()
+		if err != nil {
+			return nil, err
+		}
+		applyRes, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, l.environment, modelID, clamped, allowRestart, restartOpts)
+		if applyErr != nil {
+			return nil, applyErr
+		}
+		if applyRes.CfgChanged || (hasValidatedGen && omlx.CurrentProcessGeneration() != validatedGen) {
+			// If a newer deferred preset revision arrived while tuning restarted
+			// oMLX, re-run the entire tuning + conflict check + PUT cycle as ONE
+			// atomic revision unit so process memory/context limits and applied
+			// settings never split across revisions A and B.
+			if store != nil && hasExpectedSeq {
+				_, _, curSeq, seqErr := store.GetWithSeq(modelID)
+				if seqErr != nil {
+					return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, seqErr)
+				}
+				if curSeq != expectedSeq {
+					continue
+				}
+			}
+			// Same revision: revalidate live conflicts for the SAME revision on
+			// the new generation before issuing PUT.
+			if !attempted.IsEmpty() {
+				validated, caps, gen, hasGen, clampErr := l.validateOMLXModelPresetWithLiveConflicts(ctx, omlx, modelID, attempted, false)
+				if clampErr != nil {
+					return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)
+				}
+				clamped = validated
+				validatedCaps = caps
+				validatedGen = gen
+				hasValidatedGen = hasGen
+			}
+		}
+
+		prevTrackedPtr = nil
+		if tracked, ok := omlx.trackedAppliedV2Preset(modelID); ok {
+			copied := cloneModelPreset(tracked)
+			prevTrackedPtr = &copied
+		}
+		var v2Err error
+		v2Report, v2Err = omlx.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, clamped, nil, OMLXV2ExplicitClears{}, validatedGen, hasValidatedGen)
+		if isOMLXRecoverablePreloadError(v2Err, omlx) {
+			continue
+		}
+		if v2Err != nil {
 			slog.Warn("local_models.omlx_preset_v2_preload_failed", "model", modelID, "error", redact.Text(v2Err.Error()))
+			return nil, fmt.Errorf("apply omlx v2 preset settings for %s: %w", modelID, v2Err)
 		}
-	} else if v2Report.Degraded {
+		converged = true
+		break
+	}
+	if !converged {
+		return nil, fmt.Errorf("model preset revision did not converge for %s after %d attempts", modelID, maxPreloadRevisionAttempts)
+	}
+	if v2Report.Degraded {
 		slog.Warn("local_models.omlx_preset_v2_degraded", "model", modelID, "unsupported_fields", v2Report.UnsupportedFields)
 		if clamped != nil {
 			stripped := StripUnsupportedPresetFields(*clamped, nil, v2Report.UnsupportedFields)
@@ -758,7 +934,17 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 				omlx.NativeContextTokens(modelID),
 				modelID,
 			), l.isModelVLM(modelID))
-			if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
+			persistCaps.HasActiveLoRA = validatedCaps.HasActiveLoRA
+			persistCaps.MoEOffloadEnabled = validatedCaps.MoEOffloadEnabled
+			persistCaps.HasActiveSpeculative = validatedCaps.HasActiveSpeculative
+			if _, _, stripErr := store.StripUnsupportedFieldsForModelIfUnchanged(
+				modelID,
+				attempted,
+				expectedSeq,
+				hasExpectedSeq,
+				v2Report.UnsupportedFields,
+				persistCaps,
+			); stripErr != nil {
 				if len(v2Report.AppliedGroups) > 0 {
 					if _, compErr := omlx.CompensateModelPresetV2Groups(ctx, modelID, prevTrackedPtr, v2Report.AppliedGroups); compErr != nil {
 						return nil, fmt.Errorf("persist degraded preset for %s: %w (v2 rollback failed: %w)", modelID, stripErr, compErr)

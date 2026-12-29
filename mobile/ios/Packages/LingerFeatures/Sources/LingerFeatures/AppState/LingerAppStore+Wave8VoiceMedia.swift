@@ -262,6 +262,16 @@ extension LingerAppStore {
         }
     }
 
+    public func openRoomsListFromCompanionSurface() {
+        companionSurfacesController.dismissQuickTalk()
+        moreNavigationPath.removeAll()
+        chatNavigationPath.removeAll()
+        selectHome(.sessions)
+        if activeTab != .rooms || route != .main(.rooms) {
+            selectTab(.rooms)
+        }
+    }
+
     public func isCurrentlyOnWorldRadioScreen() -> Bool {
         activeTab == .more && moreNavigationPath.last == .worldRadio
     }

@@ -406,10 +406,27 @@ func (d *Daemon) cancelAllTtsStreams() {
 func (d *Daemon) startLocalTtsStreamCommand(ctx context.Context, stream transport.Stream, command protocol.Command) {
 	d.admissionMu.Lock()
 	if d.draining || ctx.Err() != nil {
+		closing := d.closing
 		d.admissionMu.Unlock()
+		if closing && ctx.Err() == nil {
+			d.sendCapabilityRejected(ctx, stream, command, capabilityRejectedClosing)
+		}
 		return
 	}
-	streamCtx, cancel := context.WithCancel(ctx)
+	id, cmdCtx, reason := d.capabilityCommands.tryAcquire(ctx)
+	if reason != capabilityAdmitted {
+		d.admissionMu.Unlock()
+		slog.Warn("capability_command.rejected",
+			"type", command.Type,
+			"command_id", command.CommandID,
+			"reason", reason.String(),
+		)
+		if reason != capabilityRejectedCanceled {
+			d.sendCapabilityRejected(ctx, stream, command, reason)
+		}
+		return
+	}
+	streamCtx, cancel := context.WithCancel(cmdCtx)
 	var entry *ttsStreamEntry
 	if command.CommandID != "" {
 		entry = &ttsStreamEntry{cancel: cancel}
@@ -423,12 +440,16 @@ func (d *Daemon) startLocalTtsStreamCommand(ctx context.Context, stream transpor
 		d.ttsStreams[command.CommandID] = entry
 		d.ttsStreamsMu.Unlock()
 	}
-	d.ttsStreamsWG.Add(1)
 	d.admissionMu.Unlock()
 	go func() {
-		defer d.ttsStreamsWG.Done()
+		defer d.capabilityCommands.release(id)
 		defer d.unregisterTtsStream(command.CommandID, entry)
 		defer cancel()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				d.handleCapabilityPanic(ctx, stream, command, recovered)
+			}
+		}()
 		if err := d.handleLocalTtsStreamCommand(ctx, streamCtx, stream, command); err != nil {
 			slog.Warn("local_tts.stream_outcome_not_sent", "command_id", command.CommandID, "error", err)
 		}

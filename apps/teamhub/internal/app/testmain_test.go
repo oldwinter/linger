@@ -12,14 +12,17 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
+
+var appPostgresSuite testdb.Suite
 
 func TestMain(m *testing.M) {
 	// Gin stores its mode in non-atomic package globals read by gin.New and
 	// gin.CreateTestContext. Set it once before any parallel tests run so tests
 	// never race on ginMode under `go test -race`.
 	gin.SetMode(gin.TestMode)
-	os.Exit(m.Run())
+	os.Exit(appPostgresSuite.Run(m))
 }
 
 func TestGinModeInitializedByTestMain(t *testing.T) {

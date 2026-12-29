@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,8 +19,8 @@ func stubClaudeKeychain(t *testing.T, content string) {
 func stubClaudeKeychainEntries(t *testing.T, entries map[string][]byte) {
 	t.Helper()
 	previousRead, previousRemove := claudeKeychainRead, claudeKeychainRemove
-	claudeKeychainRead = func(root string) ([]byte, error) { return entries[root], nil }
-	claudeKeychainRemove = func(root string) error {
+	claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) { return entries[root], nil }
+	claudeKeychainRemove = func(_ context.Context, root string) error {
 		if root == "" {
 			t.Fatal("attempted to delete Host login")
 		}
@@ -50,7 +51,7 @@ func TestClaudeCredentialsPreferTheNativeKeychainOverAStaleHostFile(t *testing.T
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(configRoot, ".credentials.json"))
@@ -72,7 +73,7 @@ func TestClaudeCredentialsAdoptTheHostKeychainWithoutAFile(t *testing.T) {
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(configRoot, ".credentials.json"))
@@ -108,7 +109,7 @@ func TestClaudeCredentialsLeaveExplicitEnvironmentAuthAlone(t *testing.T) {
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(configRoot, ".credentials.json")); !os.IsNotExist(err) {
@@ -123,7 +124,7 @@ func TestClaudeCredentialsRejectAMalformedKeychain(t *testing.T) {
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err == nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err == nil {
 		t.Fatal("malformed Keychain must not be reported as authenticated")
 	}
 	if _, err := os.Stat(filepath.Join(configRoot, ".credentials.json")); !os.IsNotExist(err) {
@@ -137,11 +138,11 @@ func TestClaudeCredentialsRejectAMalformedKeychain(t *testing.T) {
 func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 	_, environment := claudeSource(t)
 	stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"keychain"}}`)
-	prepared, release, err := ClaudeProbeEnvironment(environment, "")
+	prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer func() { _ = release() }()
 	if environment["CLAUDE_CONFIG_DIR"] != "" {
 		t.Fatal("probe preparation mutated the shared discovery environment")
 	}
@@ -156,7 +157,9 @@ func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 	if got, want := string(content), `{"claudeAiOauth":{"accessToken":"keychain"}}`; got != want {
 		t.Fatalf("probe credential = %s, want %s", got, want)
 	}
-	release()
+	if err := release(); err != nil {
+		t.Fatalf("release probe environment: %v", err)
+	}
 	if _, err := os.Stat(probeRoot); !os.IsNotExist(err) {
 		t.Fatalf("probe configuration outlived its release: %v", err)
 	}
@@ -165,11 +168,11 @@ func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 func TestClaudeProbeEnvironmentReportsNoCredentialWhenTheHostHasNone(t *testing.T) {
 	_, environment := claudeSource(t)
 	stubClaudeKeychain(t, "")
-	prepared, release, err := ClaudeProbeEnvironment(environment, "")
+	prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer func() { _ = release() }()
 	if _, err := os.Stat(filepath.Join(prepared["CLAUDE_CONFIG_DIR"], ".credentials.json")); !os.IsNotExist(err) {
 		t.Fatalf("probe invented a credential: %v", err)
 	}
@@ -181,7 +184,7 @@ func TestClaudeModelInvokeEnvironmentKeepsANativeRefreshAcrossCalls(t *testing.T
 	_, environment := claudeSource(t)
 	stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"host","expiresAt":1}}`)
 	configRoot := filepath.Join(t.TempDir(), "model-invoke", ".claude")
-	prepared, err := ClaudeModelInvokeEnvironment(configRoot, environment)
+	prepared, err := ClaudeModelInvokeEnvironment(t.Context(), configRoot, environment)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +195,7 @@ func TestClaudeModelInvokeEnvironmentKeepsANativeRefreshAcrossCalls(t *testing.T
 	if err := os.WriteFile(filepath.Join(configRoot, ".credentials.json"), []byte(refreshed), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ClaudeModelInvokeEnvironment(configRoot, environment); err != nil {
+	if _, err := ClaudeModelInvokeEnvironment(t.Context(), configRoot, environment); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(configRoot, ".credentials.json"))
@@ -219,7 +222,7 @@ func TestClaudeCredentialsKeepARefreshedRuntimeToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -247,7 +250,7 @@ func TestClaudeCredentialsAdoptANewerHostLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -276,7 +279,7 @@ func TestClaudeCredentialsWithoutAnExpiryFollowTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -357,7 +360,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 				t.Fatal(err)
 			}
 		}
-		if _, err := ConfigureClaudeContextHome(home, workspaceDir, "", environment, nil); err != nil {
+		if _, err := ConfigureClaudeContextHome(t.Context(), home, workspaceDir, "", environment, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := privatefs.CheckPath(configRoot, "directory", true); err != nil {
@@ -375,11 +378,11 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 		_, environment := claudeSource(t)
 		stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"keychain"}}`)
 		stateTempBase := filepath.Join(t.TempDir(), "daemon-state", "operation-tmp")
-		prepared, release, err := ClaudeProbeEnvironment(environment, stateTempBase)
+		prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, stateTempBase)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer release()
+		defer func() { _ = release() }()
 		probeConfig := prepared["CLAUDE_CONFIG_DIR"]
 		probeRoot := filepath.Dir(probeConfig)
 		if !strings.HasPrefix(probeRoot, stateTempBase+string(os.PathSeparator)) {
@@ -402,8 +405,12 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 			t.Fatalf("prune removed active probe: removed=%d err=%v", removed, err)
 		}
 		// Release is idempotent and removes the probe directory completely.
-		release()
-		release()
+		if err := release(); err != nil {
+			t.Fatalf("first release: %v", err)
+		}
+		if err := release(); err != nil {
+			t.Fatalf("second release: %v", err)
+		}
 		if _, err := os.Stat(probeRoot); !os.IsNotExist(err) {
 			t.Fatalf("probe root outlived release: %v", err)
 		}
@@ -412,11 +419,11 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 	t.Run("ClaudeProbeEnvironment fallback protects OS temp dir", func(t *testing.T) {
 		_, environment := claudeSource(t)
 		stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"keychain"}}`)
-		prepared, release, err := ClaudeProbeEnvironment(environment, "")
+		prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer release()
+		defer func() { _ = release() }()
 		probeConfig := prepared["CLAUDE_CONFIG_DIR"]
 		if err := privatefs.CheckPath(filepath.Dir(probeConfig), "directory", true); err != nil {
 			t.Fatalf("fallback probe root not private: %v", err)
@@ -441,7 +448,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 				t.Fatal(err)
 			}
 		}
-		if _, err := ClaudeModelInvokeEnvironment(configRoot, environment); err != nil {
+		if _, err := ClaudeModelInvokeEnvironment(t.Context(), configRoot, environment); err != nil {
 			t.Fatal(err)
 		}
 		if err := privatefs.CheckPath(configRoot, "directory", true); err != nil {
@@ -461,7 +468,7 @@ func TestClaudeCredentialsRepairLegacyLoosePermissionsOnUnchangedFastPath(t *tes
 	token := `{"claudeAiOauth":{"accessToken":"keychain","expiresAt":4102444800000}}`
 	stubClaudeKeychain(t, token)
 	configRoot := filepath.Join(t.TempDir(), ".claude")
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	credPath := filepath.Join(configRoot, ".credentials.json")
@@ -484,7 +491,7 @@ func TestClaudeCredentialsRepairLegacyLoosePermissionsOnUnchangedFastPath(t *tes
 	// Re-run with unchanged source and a resident process: files and directory
 	// must be repaired in place without retiring the resident.
 	retired := 0
-	if err := configureClaudeCredentials(configRoot, map[string]string{"HOME": environment["HOME"]}, func() error {
+	if err := configureClaudeCredentials(t.Context(), configRoot, map[string]string{"HOME": environment["HOME"]}, func() error {
 		retired++
 		return nil
 	}); err != nil {

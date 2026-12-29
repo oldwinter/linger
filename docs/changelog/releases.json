@@ -2,6 +2,26 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.16.5",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "网关切换语言后，当前页面立即更新",
+        "summary": "在快捷设置里切换简体中文和英语，网关会留在当前页面，保留搜索内容，继续处理请求。",
+        "highlights": [],
+        "fixes": [
+          "语言按钮跟随界面实际显示的语言。用键盘切换时，焦点留在原处。"
+        ]
+      },
+      "en": {
+        "headline": "Gateway language changes take effect in place",
+        "summary": "Switch between English and Simplified Chinese in Quick Settings without leaving the current page, losing your search or interrupting gateway requests.",
+        "highlights": [],
+        "fixes": [
+          "The selected language matches the text on screen. Keyboard focus stays where you left it."
+        ]
+      }
+    },
+    {
       "version": "0.16.4",
       "publishedAt": "2026-12-29",
       "zh": {

@@ -786,22 +786,31 @@ func (s *ModelPresetStore) List() (ModelPresetFile, error) {
 
 // Get returns the saved preset for modelID when present.
 func (s *ModelPresetStore) Get(modelID string) (ModelPreset, bool, error) {
+	preset, ok, _, err := s.GetWithSeq(modelID)
+	return preset, ok, err
+}
+
+// GetWithSeq returns the saved preset for modelID together with the store's
+// monotonic per-key mutation sequence number captured under the shared store
+// lock, enabling revision-guarded updates such as late 422 field stripping.
+func (s *ModelPresetStore) GetWithSeq(modelID string) (ModelPreset, bool, uint64, error) {
 	id := strings.TrimSpace(modelID)
 	if s == nil || id == "" {
-		return ModelPreset{}, false, nil
+		return ModelPreset{}, false, 0, nil
 	}
 	s = s.reconcileDirIdentity(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc, err := s.readLocked()
 	if err != nil {
-		return ModelPreset{}, false, err
+		return ModelPreset{}, false, 0, err
 	}
+	seq := s.keySeq[id]
 	preset, ok := doc.Presets[id]
 	if !ok {
-		return ModelPreset{}, false, nil
+		return ModelPreset{}, false, seq, nil
 	}
-	return cloneModelPreset(preset), true, nil
+	return cloneModelPreset(preset), true, seq, nil
 }
 
 // Set validates/clamps preset against caps and atomically persists it for
@@ -911,11 +920,78 @@ func (s *ModelPresetStore) PatchWithTx(
 	}, nil
 }
 
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func presetUnsupportedFieldMatchesAttempted(existing, attempted ModelPreset, field string) bool {
+	switch strings.TrimSpace(field) {
+	case "kv_cache_compression":
+		return existing.KVCacheCompression == attempted.KVCacheCompression
+	case "skip_vision_encoder":
+		return equalBoolPtr(existing.SkipVisionEncoder, attempted.SkipVisionEncoder)
+	case "gpu_power_limit_w":
+		return equalIntPtr(existing.GPUPowerLimitW, attempted.GPUPowerLimitW)
+	case "thinking_budget_tokens":
+		return equalIntPtr(existing.ThinkingBudgetTokens, attempted.ThinkingBudgetTokens)
+	case "speculative_decoding":
+		return existing.SpeculativeDecoding == attempted.SpeculativeDecoding &&
+			existing.SpeculativeDrafter == attempted.SpeculativeDrafter
+	case "speculative_drafter":
+		return existing.SpeculativeDrafter == attempted.SpeculativeDrafter
+	case "lora_adapter":
+		return existing.LoRAAdapter == attempted.LoRAAdapter
+	case "moe_offload_enabled":
+		return equalBoolPtr(existing.MoEOffloadEnabled, attempted.MoEOffloadEnabled)
+	default:
+		return false
+	}
+}
+
 // StripUnsupportedFieldsForModel atomically removes unsupportedFields from the
 // persisted preset for modelID under the shared store lock so subsequent loads
 // do not re-send fields rejected by an older oMLX server.
 func (s *ModelPresetStore) StripUnsupportedFieldsForModel(
 	modelID string,
+	unsupportedFields []string,
+	caps ModelPresetCapabilities,
+) (ModelPreset, bool, error) {
+	return s.stripUnsupportedFieldsLocked(modelID, ModelPreset{}, false, 0, false, unsupportedFields, caps)
+}
+
+// StripUnsupportedFieldsForModelIfUnchanged atomically strips unsupportedFields
+// from disk ONLY when the persisted entry under the store lock still matches
+// the attempted preset revision (when hasExpectedSeq is true) and every
+// unsupported field group still matches attempted. A late HTTP 422 from an
+// older load therefore can never clobber a newer deferred preset written in
+// the meantime.
+func (s *ModelPresetStore) StripUnsupportedFieldsForModelIfUnchanged(
+	modelID string,
+	attempted ModelPreset,
+	expectedSeq uint64,
+	hasExpectedSeq bool,
+	unsupportedFields []string,
+	caps ModelPresetCapabilities,
+) (ModelPreset, bool, error) {
+	return s.stripUnsupportedFieldsLocked(modelID, attempted, true, expectedSeq, hasExpectedSeq, unsupportedFields, caps)
+}
+
+func (s *ModelPresetStore) stripUnsupportedFieldsLocked(
+	modelID string,
+	attempted ModelPreset,
+	checkAttempted bool,
+	expectedSeq uint64,
+	hasExpectedSeq bool,
 	unsupportedFields []string,
 	caps ModelPresetCapabilities,
 ) (ModelPreset, bool, error) {
@@ -929,6 +1005,16 @@ func (s *ModelPresetStore) StripUnsupportedFieldsForModel(
 	s = s.reconcileDirIdentity(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if hasExpectedSeq && s.keySeq[id] != expectedSeq {
+		doc, err := s.readLocked()
+		if err != nil {
+			return ModelPreset{}, false, err
+		}
+		if existing, found := doc.Presets[id]; found {
+			return cloneModelPreset(existing), false, nil
+		}
+		return ModelPreset{}, false, nil
+	}
 	doc, err := s.readLocked()
 	if err != nil {
 		return ModelPreset{}, false, err
@@ -936,6 +1022,16 @@ func (s *ModelPresetStore) StripUnsupportedFieldsForModel(
 	existing, found := doc.Presets[id]
 	if !found {
 		return ModelPreset{}, false, nil
+	}
+	if checkAttempted {
+		if attempted.UpdatedAt != "" && existing.UpdatedAt != attempted.UpdatedAt {
+			return cloneModelPreset(existing), false, nil
+		}
+		for _, field := range unsupportedFields {
+			if !presetUnsupportedFieldMatchesAttempted(existing, attempted, field) {
+				return cloneModelPreset(existing), false, nil
+			}
+		}
 	}
 	stripped := StripUnsupportedPresetFields(existing, nil, unsupportedFields)
 	normalized, _, err := ClampAndValidateModelPreset(stripped, caps)

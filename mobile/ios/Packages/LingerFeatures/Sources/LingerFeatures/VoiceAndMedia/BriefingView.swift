@@ -3,6 +3,44 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
+/// Resolved navigation target when tapping an away-recap item in `BriefingView`.
+public enum BriefingRecapDestination: Equatable, Sendable {
+    case openRoom(String)
+    case openRoomsList
+}
+
+/// Pure route resolver for `BriefingView` away-recap items.
+/// Only falls back to `Wave3DemoFixtures.weeklyRoomId` in explicit demo mode; in live mode,
+/// unmatched rooms route cleanly to the real Rooms list instead of a nonexistent demo room ID.
+public enum BriefingRecapRouteResolver: Sendable {
+    public static func resolve(
+        roomName: String,
+        loadedRooms: [RoomListItemDTO],
+        isDemoMode: Bool
+    ) -> BriefingRecapDestination {
+        let trimmed = roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if let exact = loadedRooms.first(where: { room in
+                !room.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && room.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+            }) {
+                return .openRoom(exact.id)
+            }
+            if let partial = loadedRooms.first(where: { room in
+                !room.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && room.name.localizedCaseInsensitiveContains(trimmed)
+            }) {
+                return .openRoom(partial.id)
+            }
+        }
+        if isDemoMode {
+            return .openRoom(Wave3DemoFixtures.weeklyRoomId)
+        }
+        return .openRoomsList
+    }
+}
+
 /// Daily / Morning Briefing screen (1:1 parity with Android `BriefingScreen.kt`):
 /// - Context overview counts & tappable source items jumping back to Rooms or Library
 /// - Now Playing card with scrubbable audio progress bar, Prev / -15s / Play-Pause / +15s / Next,
@@ -168,11 +206,18 @@ public struct BriefingView: View {
                 TownHairline()
                 VStack(spacing: 8) {
                     ForEach(ctx.awayRecap.prefix(2)) { item in
-                        let matchingRoom = store.roomsScope.rooms.first(where: {
-                            $0.name.localizedCaseInsensitiveContains(item.roomName)
-                        })?.id ?? Wave3DemoFixtures.weeklyRoomId
+                        let destination = BriefingRecapRouteResolver.resolve(
+                            roomName: item.roomName,
+                            loadedRooms: store.roomsScope.rooms,
+                            isDemoMode: store.core.demoMode
+                        )
                         Button {
-                            store.jumpToRoomFromCompanionSurface(roomId: matchingRoom)
+                            switch destination {
+                            case .openRoom(let roomId):
+                                store.jumpToRoomFromCompanionSurface(roomId: roomId)
+                            case .openRoomsList:
+                                store.openRoomsListFromCompanionSurface()
+                            }
                         } label: {
                             HStack(alignment: .top, spacing: 10) {
                                 TownIcon(.townRooms, size: 15, tint: colors.inkSecondary)

@@ -1,7 +1,6 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -81,7 +80,13 @@ type PiModelCall struct {
 	OutputSchema              json.RawMessage
 	PiNativeJSONSchema        bool
 	PiReasoningBudgetTokens   int
+	PiReasoningBudgetField    string
 	Temperature               *float64
+	TopP                      *float64
+	TopK                      *int
+	MinP                      *float64
+	PresencePenalty           *float64
+	RepetitionPenalty         *float64
 	MaxTokens                 int
 	PiDisableThinking         bool
 	Effort                    string
@@ -145,21 +150,40 @@ type piModelSession struct {
 	requestedThinking string
 }
 
+func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiRequestOptions {
+	reqOpts := PiRequestOptions{
+		ReasoningBudgetTokens: call.PiReasoningBudgetTokens,
+		ReasoningBudgetField:  call.PiReasoningBudgetField,
+		Temperature:           call.Temperature,
+		TopP:                  call.TopP,
+		TopK:                  call.TopK,
+		MinP:                  call.MinP,
+		PresencePenalty:       call.PresencePenalty,
+		RepetitionPenalty:     call.RepetitionPenalty,
+		MaxTokens:             call.MaxTokens,
+		DisableThinking:       call.PiDisableThinking,
+	}
+	if call.PiNativeJSONSchema {
+		reqOpts.Schema = call.OutputSchema
+	}
+	return ApplyLocalOMLXRequestOptions(reqOpts, runtime.Model, runtime.LocalEngine, call.Effort)
+}
+
 func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 	digest := sha256.New()
 	modePart := "text"
-	if len(bytes.TrimSpace(call.OutputSchema)) > 0 {
-		if call.PiNativeJSONSchema {
-			modePart = "structured-native"
-		} else {
-			modePart = "structured"
-		}
+	if call.PiNativeJSONSchema {
+		modePart = "structured-native"
+	} else if hasPiNativeOutputSchema(call.OutputSchema) {
+		modePart = "structured"
 	}
 	envPart := strings.Join(piShapeEnv(childEnvironment(runtime.Environment)), "\x00")
-	tempPart := "default"
-	if call.Temperature != nil {
-		tempPart = fmt.Sprintf("%.4f", *call.Temperature)
-	}
+	reqOpts := piModelCallRequestOptions(runtime, call)
+	sigOpts := reqOpts
+	// OutputSchema is already included verbatim below; clear Schema here so
+	// malformed raw schema bytes cannot make json.Marshal drop sampling options.
+	sigOpts.Schema = nil
+	reqOptsJSON, _ := json.Marshal(sigOpts)
 	parts := []string{
 		runtime.Executable,
 		runtime.Version,
@@ -172,10 +196,8 @@ func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 		modePart,
 		call.Instructions,
 		string(call.OutputSchema),
-		fmt.Sprint(call.PiReasoningBudgetTokens),
-		tempPart,
-		fmt.Sprint(call.MaxTokens),
-		fmt.Sprint(call.PiDisableThinking),
+		fmt.Sprint(reqOpts.NeedsExtension()),
+		string(reqOptsJSON),
 		strings.TrimSpace(call.Effort),
 	}
 	for _, part := range parts {
@@ -219,6 +241,11 @@ func (s *PiModelSessions) Run(
 	runtime PiModelRuntime,
 	call PiModelCall,
 ) (PiModelAnswer, error) {
+	if call.PiNativeJSONSchema {
+		if err := ValidatePiNativeOutputSchema(call.OutputSchema); err != nil {
+			return PiModelAnswer{}, err
+		}
+	}
 	sig := piModelSessionSignature(runtime, call)
 	cfg := s.poolConfig()
 	reused := true
@@ -286,6 +313,11 @@ func startPiModelSession(
 	if runtime.Model != "" && runtime.Model != piDefaultModel && !IsManagedPiModel(runtime.Model) {
 		return nil, ErrPiModelAuthenticationRequired
 	}
+	if call.PiNativeJSONSchema {
+		if err := ValidatePiNativeOutputSchema(call.OutputSchema); err != nil {
+			return nil, err
+		}
+	}
 	opTemp, err := localworkspace.PreparePrivateTemp(runtime.Root, "linger-pi-session-")
 	if err != nil {
 		return nil, err
@@ -299,15 +331,7 @@ func startPiModelSession(
 		}
 	}
 	extensionFile := ""
-	reqOpts := PiRequestOptions{
-		ReasoningBudgetTokens: call.PiReasoningBudgetTokens,
-		Temperature:           call.Temperature,
-		MaxTokens:             call.MaxTokens,
-		DisableThinking:       call.PiDisableThinking,
-	}
-	if call.PiNativeJSONSchema && len(bytes.TrimSpace(call.OutputSchema)) > 0 {
-		reqOpts.Schema = call.OutputSchema
-	}
+	reqOpts := piModelCallRequestOptions(runtime, call)
 	if reqOpts.NeedsExtension() {
 		extensionFile, err = WritePiRequestOptionsExtension(opTemp.Path, reqOpts)
 		if err != nil {

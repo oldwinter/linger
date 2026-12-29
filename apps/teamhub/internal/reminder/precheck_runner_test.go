@@ -102,19 +102,28 @@ func TestPrecheckRunnerTimeoutKillsGrandchildIgnoringSIGTERM(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "grandchild.pid")
 	// Spawn a nested subshell that traps and ignores SIGTERM, writes its own
-	// PID, and sleeps. Timeout must SIGKILL the entire process group so the
-	// grandchild dies immediately with zero zombie processes.
-	cmd := `trap '' TERM; sh -c 'trap "" TERM; echo $$ > "` + pidFile + `"; sleep 30' & wait`
-
+	// PID, and sleeps. Verify NewPrecheckRunner rejects raw sh/trap commands
+	// fail-closed, while exercising the lower-level subprocess runner directly
+	// to prove timeout SIGKILLs the entire process group with zero survivors.
+	blockedPIDFile := filepath.Join(dir, "blocked.pid")
+	blockedCmd := `trap '' TERM; sh -c 'trap "" TERM; echo $$ > "` + blockedPIDFile + `"; sleep 30' & wait`
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
 		Timeout: 400 * time.Millisecond,
 	})
+	if blockedRes, blockedErr := runner(context.Background(), Reminder{
+		ID:              "routine_timeout_blocked",
+		PrecheckCommand: &blockedCmd,
+	}); blockedErr != nil || blockedRes.Passed || !blockedRes.RejectedByPolicy {
+		t.Fatalf("NewPrecheckRunner must reject raw sh/trap command, got res=%+v err=%v", blockedRes, blockedErr)
+	}
+	if _, statErr := os.Stat(blockedPIDFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected sh/trap command unexpectedly spawned subprocess and created %s", blockedPIDFile)
+	}
+
+	cmd := `trap '' TERM; sh -c 'trap "" TERM; echo $$ > "` + pidFile + `"; sleep 30' & wait`
 	start := time.Now()
-	res, err := runner(context.Background(), Reminder{
-		ID:              "routine_timeout",
-		PrecheckCommand: &cmd,
-	})
+	res, err := runRawShellPrecheckWithHostEnv(context.Background(), cmd, 400*time.Millisecond, os.Environ())
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("timeout must not return scheduler error, got: %v", err)
@@ -220,15 +229,24 @@ func TestPrecheckRunnerStripsSensitiveEnvAndPreservesSafeAllowlist(t *testing.T)
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("PATH", "/custom/tool/bin")
 
+	blockedOutFile := filepath.Join(t.TempDir(), "blocked-env.txt")
+	blockedCmd := `env > "` + blockedOutFile + `"`
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
 		Timeout: 5 * time.Second,
 	})
+	if blockedRes, blockedErr := runner(context.Background(), Reminder{
+		ID:              "routine_env_audit_blocked",
+		PrecheckCommand: &blockedCmd,
+	}); blockedErr != nil || blockedRes.Passed || !blockedRes.RejectedByPolicy {
+		t.Fatalf("NewPrecheckRunner must reject raw env redirection, got res=%+v err=%v", blockedRes, blockedErr)
+	}
+	if _, statErr := os.Stat(blockedOutFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected env command unexpectedly created %s", blockedOutFile)
+	}
+
 	cmd := `env > "` + outFile + `"`
-	res, err := runner(context.Background(), Reminder{
-		ID:              "routine_env_audit",
-		PrecheckCommand: &cmd,
-	})
+	res, err := runRawShellPrecheckWithHostEnv(context.Background(), cmd, 5*time.Second, os.Environ())
 	if err != nil {
 		t.Fatalf("runner returned unexpected error: %v", err)
 	}
@@ -367,17 +385,25 @@ func TestPrecheckRunnerCleansUpBackgroundChildHoldingPipe(t *testing.T) {
 
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "bg.pid")
-	cmd := `sh -c 'echo $$ > "` + pidFile + `"; sleep 30' & echo done >&2; exit 1`
-
+	blockedPIDFile := filepath.Join(dir, "blocked-bg.pid")
+	blockedCmd := `sh -c 'echo $$ > "` + blockedPIDFile + `"; sleep 30' & echo done >&2; exit 1`
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
 		Timeout: 5 * time.Second,
 	})
+	if blockedRes, blockedErr := runner(context.Background(), Reminder{
+		ID:              "routine_bg_child_blocked",
+		PrecheckCommand: &blockedCmd,
+	}); blockedErr != nil || blockedRes.Passed || !blockedRes.RejectedByPolicy {
+		t.Fatalf("NewPrecheckRunner must reject raw sh background child, got res=%+v err=%v", blockedRes, blockedErr)
+	}
+	if _, statErr := os.Stat(blockedPIDFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected sh command unexpectedly created %s", blockedPIDFile)
+	}
+
+	cmd := `sh -c 'echo $$ > "` + pidFile + `"; sleep 30' & echo done >&2; exit 1`
 	start := time.Now()
-	res, err := runner(context.Background(), Reminder{
-		ID:              "routine_bg_child",
-		PrecheckCommand: &cmd,
-	})
+	res, err := runRawShellPrecheckWithHostEnv(context.Background(), cmd, 5*time.Second, os.Environ())
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

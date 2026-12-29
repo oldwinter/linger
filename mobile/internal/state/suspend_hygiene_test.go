@@ -1497,6 +1497,11 @@ func startTestNoiseRelayHTTPServerWithControls(
 			return
 		}
 		connsMu.Lock()
+		if rejectNew != nil && rejectNew.Load() {
+			connsMu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		conns[conn] = struct{}{}
 		connsMu.Unlock()
 		defer func() {
@@ -1980,7 +1985,8 @@ func TestR9RelayDropClearsPublicEndToEndEncryptedAndAdvancesSeq(t *testing.T) {
 	}
 
 	const hostID = "host_r9_relay_drop"
-	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	rejectNew := &atomic.Bool{}
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), rejectNew)
 	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -2035,7 +2041,9 @@ func TestR9RelayDropClearsPublicEndToEndEncryptedAndAdvancesSeq(t *testing.T) {
 	}
 	beforeSeq := beforeLive.Seq
 
-	// Shut down the Relay gateway and drop all upgraded WebSocket sockets.
+	// Reject reconnect dials before dropping sockets so background SSE retries
+	// cannot establish a fresh session before relaySrv.Close() closes the listener.
+	rejectNew.Store(true)
 	dropAllSockets()
 	relaySrv.Close()
 
@@ -2304,7 +2312,8 @@ func TestR10WithdrawDisconnectedRelayClearsRouteAndPublicSnapshot(t *testing.T) 
 	}
 
 	const hostID = "host_r10_withdraw_disconn"
-	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	rejectNew := &atomic.Bool{}
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), rejectNew)
 	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -2351,6 +2360,9 @@ func TestR10WithdrawDisconnectedRelayClearsRouteAndPublicSnapshot(t *testing.T) 
 	if sess == nil {
 		t.Fatal("expected live Noise_XK session")
 	}
+	// Reject reconnect dials before dropping sockets so background SSE retries
+	// cannot establish a fresh session before relaySrv.Close() closes the listener.
+	rejectNew.Store(true)
 	dropAllSockets()
 	relaySrv.Close()
 	select {
@@ -2646,7 +2658,8 @@ func TestR11LateReprobeAfterSetRelayRoutesWithdrawalDoesNotResurrectRelay(t *tes
 	}
 
 	const hostID = "host_r11_late_reprobe"
-	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	rejectNew := &atomic.Bool{}
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), rejectNew)
 	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -2742,6 +2755,9 @@ func TestR11LateReprobeAfterSetRelayRoutesWithdrawalDoesNotResurrectRelay(t *tes
 		close(releaseReprobe)
 		t.Fatal("expected new reprobe session before socket drop")
 	}
+	// Reject reconnect dials before dropping sockets so background SSE retries
+	// cannot establish a fresh session before relaySrv.Close() closes the listener.
+	rejectNew.Store(true)
 	dropAllSockets()
 	relaySrv.Close()
 	select {

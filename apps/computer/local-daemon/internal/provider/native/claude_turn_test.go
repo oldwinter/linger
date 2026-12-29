@@ -1128,3 +1128,58 @@ func TestClaudeMaxTokensTruncatedReason(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudePromptCacheTTLMixedBucketsAreConservativeAndEstimated(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		cacheCreation string
+		wantTTL       int
+		wantEstimated bool
+	}{
+		{
+			name:          "pure 1h bucket is exact 3600s",
+			cacheCreation: `{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":12000}`,
+			wantTTL:       3600,
+			wantEstimated: false,
+		},
+		{
+			name:          "pure 5m bucket is exact 300s",
+			cacheCreation: `{"ephemeral_5m_input_tokens":8000,"ephemeral_1h_input_tokens":0}`,
+			wantTTL:       300,
+			wantEstimated: false,
+		},
+		{
+			name:          "mixed 5m and 1h buckets fall back conservatively to estimated 300s",
+			cacheCreation: `{"ephemeral_5m_input_tokens":4000,"ephemeral_1h_input_tokens":16000}`,
+			wantTTL:       300,
+			wantEstimated: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turn, _ := claudeHarness(t, RunSpec{})
+			claudeFeed(turn,
+				`{"type":"assistant","message":{"id":"m-cache","model":"claude-sonnet-4-5","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":2000,"cache_creation_input_tokens":20000,"cache_creation":`+tc.cacheCreation+`},"content":[{"type":"text","text":"Cached answer"}]}}`,
+				`{"type":"result","terminal_reason":"completed"}`,
+			)
+			var gotResp *Event
+			for len(turn.events) > 0 {
+				ev := <-turn.events
+				if ev.Kind == EventModelResponse {
+					copyEv := ev
+					gotResp = &copyEv
+				}
+			}
+			if gotResp == nil || gotResp.Response == nil {
+				t.Fatal("expected EventModelResponse")
+			}
+			if gotResp.Response.PromptCacheTTLSeconds != tc.wantTTL {
+				t.Fatalf("PromptCacheTTLSeconds = %d, want %d", gotResp.Response.PromptCacheTTLSeconds, tc.wantTTL)
+			}
+			if gotResp.Response.PromptCacheEstimated != tc.wantEstimated {
+				t.Fatalf("PromptCacheEstimated = %v, want %v", gotResp.Response.PromptCacheEstimated, tc.wantEstimated)
+			}
+		})
+	}
+}

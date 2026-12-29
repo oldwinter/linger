@@ -59,6 +59,11 @@ type CliConfirmationSpec struct {
 	RiskFlags            []string
 	OperationID          string
 	SharedIdempotencyKey *idempotency.Key
+	// RequestFingerprint optionally mixes caller-only request inputs (such as
+	// raw pre-redaction rationale or caller-supplied expected_state_version)
+	// into the idempotency request hash without altering the frozen execution
+	// digest or sanitized Sponsor-facing card view.
+	RequestFingerprint string
 }
 
 // CliPendingConfirmationResponse is the unified HTTP 200 receipt returned when
@@ -873,7 +878,11 @@ func (a *App) createAndWriteCliConfirmation(
 	if key == "" {
 		key = "cli-action-confirmation-" + idgen.New("request")
 	}
-	hash := sha256.Sum256([]byte(roomID + "\x00" + digest))
+	hashInput := roomID + "\x00" + digest
+	if spec.RequestFingerprint != "" {
+		hashInput += "\x00" + spec.RequestFingerprint
+	}
+	hash := sha256.Sum256([]byte(hashInput))
 	cardCtx := messagecreation.WithRunClaim(ctx, "")
 	card, err := a.createCliConfirmationDecision(cardCtx, roomID, auth.AgentID, key, hash[:], typedcard.DecisionCommand{
 		Principal:            auth.Principal,

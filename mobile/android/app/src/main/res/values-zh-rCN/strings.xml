@@ -263,6 +263,22 @@
     <string name="session_expired_banner">此设备已被撤销或会话已过期。</string>
     <string name="session_expired_repair_action">重新配对</string>
     <string name="session_expired_reconnect_action">重连</string>
+    <string name="offline_workspace_banner_title_offline">%1$s · 已离线</string>
+    <string name="offline_workspace_banner_title_offline_generic">电脑已离线</string>
+    <string name="offline_workspace_banner_title_reconnecting">%1$s · 正在重连…</string>
+    <string name="offline_workspace_banner_title_reconnecting_generic">正在重连…</string>
+    <string name="offline_workspace_banner_body_offline">已离线 — 未发送草稿安全保留在本机。</string>
+    <string name="offline_workspace_banner_body_reconnecting">正在重新连接电脑，未发送草稿安全保留在本机。</string>
+    <string name="offline_workspace_banner_switch_host_action">切换电脑</string>
+    <string name="offline_workspace_banner_a11y_offline">连接已离线，未发送草稿安全保留在本机。</string>
+    <string name="offline_workspace_banner_a11y_reconnecting">正在重新连接电脑。</string>
+    <string name="offline_workspace_banner_detail_timeout">连接超时。</string>
+    <string name="offline_workspace_banner_detail_dns_unreachable">暂时无法连接到电脑。</string>
+    <string name="offline_workspace_banner_detail_tls_error">安全连接校验失败。</string>
+    <string name="offline_workspace_banner_detail_auth_required">需要在电脑端重新验证身份。</string>
+    <string name="offline_workspace_banner_detail_connection_refused">电脑拒绝了连接请求。</string>
+    <string name="offline_workspace_banner_detail_network_offline">当前设备无网络连接。</string>
+    <string name="offline_workspace_banner_detail_relay_disconnected">中继连接已中断。</string>
 
     <!-- Local Model Health Checkup: card, statuses & gates -->
     <string name="local_health_card_title">本地模型体检</string>
@@ -600,6 +616,7 @@
     <string name="notif_public_voice_title">语音提醒</string>
     <string name="notif_public_voice_body">解锁后查看</string>
     <string name="notif_public_progress_body">任务进行中</string>
+    <string name="notif_action_open">打开</string>
     <string name="notif_action_reply">回复</string>
     <string name="notif_action_reply_hint">输入回复内容</string>
     <string name="notif_action_open_to_reply">打开以回复</string>

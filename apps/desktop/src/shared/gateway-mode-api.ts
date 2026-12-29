@@ -8,6 +8,7 @@ export const GATEWAY_MODE_IPC = {
   // Gateway Console–exclusive channels (served ONLY to app://shell/gateway.html).
   consoleGetSettings: "gateway-console.get-settings",
   consoleUpdateSettings: "gateway-console.update-settings",
+  consoleLanguageChanged: "gateway-console.language-changed",
   consoleNetworkActivity: "gateway-console.network-activity",
   consoleClearNetworkActivity: "gateway-console.network-activity-clear",
   consoleCopyClipboard: "gateway-console.copy-clipboard",

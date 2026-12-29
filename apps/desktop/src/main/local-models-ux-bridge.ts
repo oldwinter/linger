@@ -22,12 +22,29 @@ import type {
   LocalModelResetDefaultsRequest,
   LocalModelResetDefaultsResult,
   LocalModelRuntimePreset,
+  LocalModelSpeculativeDecoding,
   LocalModelStorageResult,
   LocalModelStorageSnapshot,
   LocalModelTrashDeleteData,
   LocalModelTrashDeleteRequest,
+  OmlxCacheClearData,
+  OmlxCacheProbeData,
+  OmlxCacheProbeRequest,
+  OmlxDownloadModelData,
+  OmlxDownloadModelRequest,
+  OmlxHfRecommendationsData,
+  OmlxMoeOffloadFitData,
+  OmlxMoeOffloadFitRequest,
+  OmlxWave2Result,
 } from "../shared/local-models-ux-api.js";
 import { redactLocalModelLogLine } from "./local-models-log-privacy.js";
+import {
+  mapOmlxCacheClearData,
+  mapOmlxCacheProbeData,
+  mapOmlxDownloadModelData,
+  mapOmlxHfRecommendationsData,
+  mapOmlxMoeOffloadFitData,
+} from "./local-models-ux-wave2-mappers.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { readSanitizedLogTail } from "./v2-service-logs.js";
 
@@ -173,6 +190,20 @@ function asOptionalKVCacheCompression(
   return undefined;
 }
 
+function asOptionalSpeculativeDecoding(
+  value: unknown,
+): LocalModelSpeculativeDecoding | undefined {
+  if (
+    value === "" ||
+    value === "off" ||
+    value === "dflash" ||
+    value === "mtp"
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
 function asOptionalNullableInt(value: unknown): number | null | undefined {
   if (value === null) return null;
   return typeof value === "number" && Number.isFinite(value)
@@ -201,6 +232,15 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
   const thinkingBudgetTokens = asOptionalNullableInt(
     data.thinking_budget_tokens,
   );
+  const speculativeDecoding = asOptionalSpeculativeDecoding(
+    data.speculative_decoding,
+  );
+  const speculativeDrafter = asOptionalNonEmptyString(data.speculative_drafter);
+  const loraAdapter = asOptionalNonEmptyString(data.lora_adapter);
+  const moeOffloadEnabled =
+    typeof data.moe_offload_enabled === "boolean"
+      ? data.moe_offload_enabled
+      : undefined;
   const updatedAt = asOptionalNonEmptyString(data.updated_at);
   return {
     ...(contextLength !== undefined
@@ -217,6 +257,10 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
     ...(skipVisionEncoder !== undefined ? { skipVisionEncoder } : {}),
     ...(gpuPowerLimitW !== undefined ? { gpuPowerLimitW } : {}),
     ...(thinkingBudgetTokens !== undefined ? { thinkingBudgetTokens } : {}),
+    ...(speculativeDecoding !== undefined ? { speculativeDecoding } : {}),
+    ...(speculativeDrafter ? { speculativeDrafter } : {}),
+    ...(loraAdapter ? { loraAdapter } : {}),
+    ...(moeOffloadEnabled !== undefined ? { moeOffloadEnabled } : {}),
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
@@ -312,6 +356,22 @@ function mapPresetCapabilities(raw: unknown): LocalModelPresetCapabilities {
     supportsSkipVisionEncoder: data.supports_skip_vision_encoder === true,
     supportsGpuPowerLimit: data.supports_gpu_power_limit === true,
     supportsThinkingBudget: data.supports_thinking_budget === true,
+    supportsSpeculativeDecoding: data.supports_speculative_decoding === true,
+    ...(data.has_active_lora === true ? { hasActiveLora: true } : {}),
+    ...(data.moe_offload_enabled === true ? { moeOffloadEnabled: true } : {}),
+    ...(data.has_active_speculative === true
+      ? { hasActiveSpeculative: true }
+      : {}),
+    ...(data.live_conflicts_unknown === true
+      ? { liveConflictsUnknown: true }
+      : {}),
+    ...(asOptionalNonEmptyString(data.live_conflicts_unknown_reason)
+      ? {
+          liveConflictsUnknownReason: asOptionalNonEmptyString(
+            data.live_conflicts_unknown_reason,
+          ),
+        }
+      : {}),
     supportsReloadApply: data.supports_reload_apply === true,
     ...(data.kv_cache_compression_requires_reload === true
       ? { kvCacheCompressionRequiresReload: true }
@@ -431,6 +491,18 @@ function serializePresetPayload(
     Number.isFinite(preset.thinkingBudgetTokens)
   ) {
     out.thinking_budget_tokens = Math.trunc(preset.thinkingBudgetTokens);
+  }
+  if (typeof preset.speculativeDecoding === "string") {
+    out.speculative_decoding = preset.speculativeDecoding;
+  }
+  if (typeof preset.speculativeDrafter === "string") {
+    out.speculative_drafter = preset.speculativeDrafter;
+  }
+  if (typeof preset.loraAdapter === "string") {
+    out.lora_adapter = preset.loraAdapter;
+  }
+  if (typeof preset.moeOffloadEnabled === "boolean") {
+    out.moe_offload_enabled = preset.moeOffloadEnabled;
   }
   return out;
 }
@@ -842,6 +914,94 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       },
       "PRESET_DELETE_FAILED",
       request.applyNow ? RESET_DEFAULTS_CONTROL_TIMEOUT_MS : 15_000,
+    );
+  }
+
+  async getOmlxHfRecommendations(): Promise<
+    OmlxWave2Result<OmlxHfRecommendationsData>
+  > {
+    return this.#controlCall<OmlxHfRecommendationsData>(
+      "GET",
+      "/v1/local-models/omlx/hf-recommendations",
+      undefined,
+      mapOmlxHfRecommendationsData,
+      "OMLX_RECOMMENDATIONS_FAILED",
+      10_000,
+    );
+  }
+
+  async getOmlxMoeOffloadFit(
+    request: OmlxMoeOffloadFitRequest,
+  ): Promise<OmlxWave2Result<OmlxMoeOffloadFitData>> {
+    const modelId = request.modelId.trim();
+    const params = new URLSearchParams({ model_id: modelId });
+    return this.#controlCall<OmlxMoeOffloadFitData>(
+      "GET",
+      `/v1/local-models/omlx/moe-offload-fit?${params.toString()}`,
+      undefined,
+      (data) => mapOmlxMoeOffloadFitData(data, modelId),
+      "OMLX_MOE_OFFLOAD_FIT_FAILED",
+      10_000,
+    );
+  }
+
+  async clearOmlxHotCache(): Promise<OmlxWave2Result<OmlxCacheClearData>> {
+    return this.#controlCall<OmlxCacheClearData>(
+      "POST",
+      "/v1/local-models/omlx/hot-cache/clear",
+      {},
+      (data) => mapOmlxCacheClearData(data, "hot"),
+      "OMLX_CACHE_CLEAR_FAILED",
+      10_000,
+    );
+  }
+
+  async clearOmlxSsdCache(): Promise<OmlxWave2Result<OmlxCacheClearData>> {
+    return this.#controlCall<OmlxCacheClearData>(
+      "POST",
+      "/v1/local-models/omlx/ssd-cache/clear",
+      {},
+      (data) => mapOmlxCacheClearData(data, "ssd"),
+      "OMLX_CACHE_CLEAR_FAILED",
+      10_000,
+    );
+  }
+
+  async probeOmlxCache(
+    request: OmlxCacheProbeRequest,
+  ): Promise<OmlxWave2Result<OmlxCacheProbeData>> {
+    const modelId = request.modelId?.trim();
+    const body: Record<string, unknown> = {
+      prompt: request.prompt,
+      ...(modelId ? { model_id: modelId } : {}),
+    };
+    return this.#controlCall<OmlxCacheProbeData>(
+      "POST",
+      "/v1/local-models/omlx/cache/probe",
+      body,
+      (data) => mapOmlxCacheProbeData(data, modelId),
+      "OMLX_CACHE_PROBE_FAILED",
+      10_000,
+    );
+  }
+
+  async downloadOmlxModel(
+    request: OmlxDownloadModelRequest,
+  ): Promise<OmlxWave2Result<OmlxDownloadModelData>> {
+    const modelId = request.modelId.trim();
+    const body: Record<string, unknown> = {
+      model_id: modelId,
+      ...(request.selectedFiles && request.selectedFiles.length > 0
+        ? { selected_files: [...request.selectedFiles] }
+        : {}),
+    };
+    return this.#controlCall<OmlxDownloadModelData>(
+      "POST",
+      "/v1/local-models/omlx/download",
+      body,
+      (data) => mapOmlxDownloadModelData(data, modelId),
+      "OMLX_DOWNLOAD_FAILED",
+      60_000,
     );
   }
 

@@ -554,3 +554,154 @@ done
 		}
 	})
 }
+
+func TestPiAuthenticationNormalizesZeroTimeoutAndHonorsExplicitTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX shell")
+	}
+	root := t.TempDir()
+	managedPiDir := filepath.Join(root, "managed-pi")
+	executable := filepath.Join(root, "pi")
+	script := `#!/bin/sh
+if [ "$WARM_STUB" = "1" ]; then exit 0; fi
+if [ "$SLOW_PROBE" = "1" ]; then
+  sleep_pid=""
+  trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null; exit 143' TERM INT
+  printf '%s\n' "$$" > "$SLOW_PID_FILE.tmp" && /bin/mv "$SLOW_PID_FILE.tmp" "$SLOW_PID_FILE"
+  /bin/sleep 6 &
+  sleep_pid=$!
+  wait "$sleep_pid" || exit 143
+  printf 'completed\n' > "$SLOW_COMPLETED_FILE"
+fi
+if [ "$1" = "auth" ]; then
+  echo '{"status":"ready"}'
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+  *linger-state*) echo '{"type":"response","id":"linger-state","command":"get_state","success":true,"data":{"model":{"provider":"localmodels-byok","id":"model"},"thinkingLevel":"off"}}' ;;
+  *linger-models*) echo '{"type":"response","id":"linger-models","command":"get_available_models","success":true,"data":{"models":[{"provider":"localmodels-byok","id":"model","reasoning":false}]}}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primeTestExecutable(t, executable, "WARM_STUB=1")
+	baseEnv := map[string]string{
+		"HOME":                root,
+		"PATH":                root + string(os.PathListSeparator) + "/usr/bin:/bin",
+		"PI_CODING_AGENT_DIR": managedPiDir,
+	}
+
+	if outcome := probePiAuthentication(t.Context(), executable, baseEnv, 0, probeOptions{}); outcome.Status != "ready" {
+		t.Fatalf("probePiAuthentication(timeout=0) = %+v, want ready", outcome)
+	}
+	if outcome := probeRuntimeAuthentication(t.Context(), "pi", executable, baseEnv, 0, probeOptions{}); outcome.Status != "ready" {
+		t.Fatalf("probeRuntimeAuthentication(pi, timeout=0) = %+v, want ready", outcome)
+	}
+
+	t.Run("explicit_timeout_interrupts_slow_stub_before_default_cap", func(t *testing.T) {
+		completedFile := filepath.Join(root, "slow-pi-timeout.completed")
+		slowEnv := map[string]string{
+			"HOME":                root,
+			"PATH":                root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"PI_CODING_AGENT_DIR": managedPiDir,
+			"SLOW_PROBE":          "1",
+			"SLOW_PID_FILE":       filepath.Join(root, "slow-pi-timeout.pid"),
+			"SLOW_COMPLETED_FILE": completedFile,
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan runtimeProbeOutcome, 1)
+		go func() {
+			// The 6s stub delay is well below authProbeCap (15s), so falling back
+			// to the default cap would succeed as ready instead of timing out.
+			result <- probePiAuthentication(ctx, executable, slowEnv, 250*time.Millisecond, probeOptions{})
+		}()
+
+		var outcome runtimeProbeOutcome
+		select {
+		case outcome = <-result:
+		case <-time.After(20 * time.Second):
+			cancel()
+			<-result
+			t.Fatal("probePiAuthentication blocked past safety guard on slow stub")
+		}
+		if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || !outcome.timedOut || outcome.Message != "Pi model catalog timed out" {
+			t.Fatalf("probePiAuthentication(250ms, slow) = %+v, want timed-out catalog error", outcome)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("probePiAuthentication canceled caller context: %v", ctx.Err())
+		}
+		if _, err := os.Stat(completedFile); !os.IsNotExist(err) {
+			t.Fatalf("slow stub finished sleeping instead of being interrupted by explicit timeout: err=%v", err)
+		}
+	})
+
+	t.Run("pid_confirmed_child_is_terminated_cleanly_after_startup", func(t *testing.T) {
+		pidFile := filepath.Join(root, "slow-pi-confirmed.pid")
+		completedFile := filepath.Join(root, "slow-pi-confirmed.completed")
+		slowEnv := map[string]string{
+			"HOME":                root,
+			"PATH":                root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"PI_CODING_AGENT_DIR": managedPiDir,
+			"SLOW_PROBE":          "1",
+			"SLOW_PID_FILE":       pidFile,
+			"SLOW_COMPLETED_FILE": completedFile,
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan runtimeProbeOutcome, 1)
+		go func() {
+			// Generous 10s probe budget ensures slow CI startup always publishes
+			// its atomic PID file before cancellation triggers teardown.
+			result <- probePiAuthentication(ctx, executable, slowEnv, 10*time.Second, probeOptions{})
+		}()
+
+		var pidBytes []byte
+		pidDeadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(pidDeadline) {
+			if raw, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+				pidBytes = raw
+				break
+			}
+			select {
+			case early := <-result:
+				t.Fatalf("slow Pi probe exited before publishing its PID: %+v", early)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if len(pidBytes) == 0 {
+			cancel()
+			<-result
+			t.Fatal("slow Pi stub did not publish its PID within 8s readiness budget")
+		}
+
+		cancel()
+		var outcome runtimeProbeOutcome
+		select {
+		case outcome = <-result:
+		case <-time.After(10 * time.Second):
+			t.Fatal("probePiAuthentication did not exit promptly after cancellation")
+		}
+		if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || outcome.Message != "Pi model catalog was canceled" {
+			t.Fatalf("canceled probePiAuthentication = %+v, want canceled catalog error", outcome)
+		}
+		if _, err := os.Stat(completedFile); !os.IsNotExist(err) {
+			t.Fatalf("slow stub finished sleeping instead of being terminated: err=%v", err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if err != nil {
+			t.Fatalf("parse slow stub pid %q: %v", string(pidBytes), err)
+		}
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			t.Fatalf("find slow stub process %d: %v", pid, err)
+		}
+		defer proc.Release()
+		if err := proc.Signal(syscall.Signal(0)); err == nil {
+			t.Fatalf("slow Pi probe process %d survived teardown cleanup", pid)
+		}
+	})
+}

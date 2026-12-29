@@ -1524,9 +1524,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	defer closeControlServer()
-	storageManager.StartHistoryReclaimAutoHygiene(ctx)
-	storageManager.StartDropWatcher(ctx)
-	defer storageManager.StopDropWatcher()
+	defer startDaemonStorageBackgroundTasks(ctx, storageManager)()
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {
@@ -1642,6 +1640,30 @@ func run(args []string) (resultErr error) {
 		handoffErr = updates.Handoff()
 	}
 	return errors.Join(daemonErr, monitorErr, handoffErr)
+}
+
+type storageManagerBackgroundLifecycle interface {
+	StartHistoryReclaimAutoHygiene(ctx context.Context)
+	StopHistoryReclaimAutoHygiene()
+	StartDropWatcher(ctx context.Context)
+	StopDropWatcher()
+}
+
+func startDaemonStorageBackgroundTasks(ctx context.Context, storageManager storageManagerBackgroundLifecycle) func() {
+	if storageManager == nil {
+		return func() {}
+	}
+	storageManager.StartHistoryReclaimAutoHygiene(ctx)
+	storageManager.StartDropWatcher(ctx)
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			// Stop in LIFO order before closeControlServer, views.Close, and
+			// localModels.Close so any in-flight history reclaim pass drains cleanly.
+			defer storageManager.StopHistoryReclaimAutoHygiene()
+			storageManager.StopDropWatcher()
+		})
+	}
 }
 
 func runtimeHealthByIdentity(diagnostics []provider.RuntimeDiagnostic) map[healthIdentity]provider.RuntimeHealth {

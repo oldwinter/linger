@@ -32,6 +32,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import {
+  installRoutineComputer,
+  submitWhenReady,
+} from "./routine-preflight-test-runtime";
 
 import RoutineDialogContent from "./routine-dialog-content";
 import {
@@ -435,6 +439,7 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
 
   it("[R4-02] immediately dismisses multi-target provisioning success toasts in the real global ToastViewport on tenant switch and logout before the 4s timer fires", async () => {
     const runtime = createTestTeamHubRuntime();
+    installRoutineComputer(runtime, TEST_AGENT.id);
     runtime.server.on(
       "POST",
       "/v0/auth/logout",
@@ -563,7 +568,7 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Secret multi-target v2" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(within(dialog).getByRole("button", { name: "Save" }));
 
     const toastEl = await screen.findByRole("status");
     expect(toastEl).toHaveTextContent("org-secret/alpha-private");
@@ -737,6 +742,7 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
 
   it("[R4-03] monotonic scopeToken rejects delayed save and delete completions after A -> B -> A and logout -> same-account re-login", async () => {
     const runtime = createTestTeamHubRuntime();
+    installRoutineComputer(runtime, TEST_AGENT.id);
     let resolveDelayedDelete1!: () => void;
     let resolveDelayedDelete2!: () => void;
     let deleteCount = 0;
@@ -972,7 +978,7 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Delayed Save Routine v2" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(resolveDelayedPatch).toBeTypeOf("function"));
 
     // Leave tenant-a for tenant-b, then return to tenant-a before the PATCH responds.

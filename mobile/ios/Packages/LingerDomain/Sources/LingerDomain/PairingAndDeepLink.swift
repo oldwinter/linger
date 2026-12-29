@@ -74,6 +74,24 @@ public enum PairUriPreviewParser {
     private static let maxQueryKeyLength = 64
     private static let maxQueryValueLength = 2048
     private static let defaultCompanionPort = 48210
+    private static let relayPairingRootAllowedKeys: Set<String> = [
+        "v",
+        "name",
+        "host_key",
+        "invite",
+        "expires_at",
+        "relay",
+        "relays",
+        "lan",
+        "vpn",
+    ]
+    private static let relayEndpointAllowedKeys: Set<String> = [
+        "id",
+        "url",
+        "label",
+        "spki_pins",
+        "static_public_key",
+    ]
     private static let supportedNonPairHosts: Set<String> = [
         "room", "approval", "approvals", "talk", "quicktalk", "briefing", "widget", "widgets",
         "helpers", "helper", "search", "doc", "document", "terminals", "workspace", "voice",
@@ -87,9 +105,11 @@ public enum PairUriPreviewParser {
         guard !trimmed.isEmpty, trimmed.count <= maxUriLength else { return nil }
 
         // Support raw QR Relay JSON (including pretty-printed JSON with newlines/tabs)
-        // pasted directly into the manual connect field.
+        // pasted directly into the manual connect field. Validate raw JSON before
+        // Dictionary decoding so duplicate or non-canonical keys cannot be collapsed.
         if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
-            guard let jsonValue = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: Data(trimmed.utf8)),
+            guard validateStrictRelayPairingJson(trimmed),
+                  let jsonValue = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: Data(trimmed.utf8)),
                   let compactData = try? CoreBridgeCodec.encoder.encode(jsonValue)
             else { return nil }
             let encoded = base64UrlEncode(compactData)
@@ -126,6 +146,7 @@ public enum PairUriPreviewParser {
         guard let params = parseStrictQuery(rawQuery) else { return nil }
 
         if let relayData = params["d"] {
+            guard params.count == 1 else { return nil }
             return parseRelayPayload(rawUri: trimmed, encoded: relayData)
         }
         return parseCompanionPayload(rawUri: trimmed, params: params)
@@ -193,61 +214,439 @@ public enum PairUriPreviewParser {
         return true
     }
 
+    /// Strict RFC 8259 raw JSON validator mirroring Go and Android relay pairing rules.
+    /// Rejects trailing tokens, duplicate or case-colliding keys (including Unicode escapes),
+    /// non-canonical or unknown keys, and non-conforming nested field types.
+    public static func validateStrictRelayPairingJson(_ rawJson: String) -> Bool {
+        var scanner = StrictRelayPairingJsonScanner(bytes: Array(rawJson.utf8))
+        return scanner.validate()
+    }
+
+    private struct StrictRelayPairingJsonScanner {
+        let bytes: [UInt8]
+        var pos: Int = 0
+
+        mutating func validate() -> Bool {
+            guard parseRootObject() else { return false }
+            skipWs()
+            return pos == bytes.count
+        }
+
+        private mutating func parseRootObject() -> Bool {
+            skipWs()
+            guard consume(0x7B) else { return false } // '{'
+            skipWs()
+            if peek() == 0x7D { // '}'
+                pos += 1
+                return true
+            }
+            var seen = Set<String>()
+            var seenFolded = Set<String>()
+            while true {
+                skipWs()
+                guard let key = parseString() else { return false }
+                skipWs()
+                guard consume(0x3A) else { return false } // ':'
+                skipWs()
+                let folded = key.lowercased()
+                guard seen.insert(key).inserted, seenFolded.insert(folded).inserted else { return false }
+                guard PairUriPreviewParser.relayPairingRootAllowedKeys.contains(key) else { return false }
+                let valueOk: Bool
+                switch key {
+                case "v":
+                    valueOk = parseInteger()
+                case "name", "host_key", "invite", "expires_at", "relay":
+                    valueOk = parseStringOrNull()
+                case "lan", "vpn":
+                    valueOk = parseStringArrayOrNull()
+                case "relays":
+                    valueOk = parseRelayArrayOrNull()
+                default:
+                    valueOk = false
+                }
+                guard valueOk else { return false }
+                skipWs()
+                switch peek() {
+                case 0x2C: // ','
+                    pos += 1
+                case 0x7D: // '}'
+                    pos += 1
+                    return true
+                default:
+                    return false
+                }
+            }
+        }
+
+        private mutating func parseRelayArrayOrNull() -> Bool {
+            skipWs()
+            if consumeNull() { return true }
+            guard consume(0x5B) else { return false } // '['
+            skipWs()
+            if peek() == 0x5D { // ']'
+                pos += 1
+                return true
+            }
+            while true {
+                skipWs()
+                guard parseRelayObject() else { return false }
+                skipWs()
+                switch peek() {
+                case 0x2C: // ','
+                    pos += 1
+                case 0x5D: // ']'
+                    pos += 1
+                    return true
+                default:
+                    return false
+                }
+            }
+        }
+
+        private mutating func parseRelayObject() -> Bool {
+            skipWs()
+            guard consume(0x7B) else { return false } // '{'
+            skipWs()
+            if peek() == 0x7D { // '}'
+                pos += 1
+                return true
+            }
+            var seen = Set<String>()
+            var seenFolded = Set<String>()
+            while true {
+                skipWs()
+                guard let key = parseString() else { return false }
+                skipWs()
+                guard consume(0x3A) else { return false } // ':'
+                skipWs()
+                let folded = key.lowercased()
+                guard seen.insert(key).inserted, seenFolded.insert(folded).inserted else { return false }
+                guard PairUriPreviewParser.relayEndpointAllowedKeys.contains(key) else { return false }
+                let valueOk: Bool
+                switch key {
+                case "id", "url", "label", "static_public_key":
+                    valueOk = parseStringOrNull()
+                case "spki_pins":
+                    valueOk = parseStringArrayOrNull()
+                default:
+                    valueOk = false
+                }
+                guard valueOk else { return false }
+                skipWs()
+                switch peek() {
+                case 0x2C: // ','
+                    pos += 1
+                case 0x7D: // '}'
+                    pos += 1
+                    return true
+                default:
+                    return false
+                }
+            }
+        }
+
+        private mutating func parseStringOrNull() -> Bool {
+            skipWs()
+            if consumeNull() { return true }
+            return parseString() != nil
+        }
+
+        private mutating func parseStringArrayOrNull() -> Bool {
+            skipWs()
+            if consumeNull() { return true }
+            guard consume(0x5B) else { return false } // '['
+            skipWs()
+            if peek() == 0x5D { // ']'
+                pos += 1
+                return true
+            }
+            while true {
+                skipWs()
+                guard parseString() != nil else { return false }
+                skipWs()
+                switch peek() {
+                case 0x2C: // ','
+                    pos += 1
+                case 0x5D: // ']'
+                    pos += 1
+                    return true
+                default:
+                    return false
+                }
+            }
+        }
+
+        private mutating func parseInteger() -> Bool {
+            skipWs()
+            guard pos < bytes.count else { return false }
+            if bytes[pos] == 0x2D { // '-'
+                pos += 1
+                guard pos < bytes.count else { return false }
+            }
+            let first = bytes[pos]
+            if first == 0x30 { // '0'
+                pos += 1
+            } else if first >= 0x31 && first <= 0x39 { // '1'...'9'
+                pos += 1
+                while pos < bytes.count && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 {
+                    pos += 1
+                }
+            } else {
+                return false
+            }
+            if pos < bytes.count {
+                let next = bytes[pos]
+                if next == 0x2E || next == 0x65 || next == 0x45 { // '.', 'e', 'E'
+                    return false
+                }
+            }
+            return true
+        }
+
+        private mutating func parseString() -> String? {
+            skipWs()
+            guard consume(0x22) else { return nil } // '"'
+            var outBytes: [UInt8] = []
+            while pos < bytes.count {
+                let b = bytes[pos]
+                pos += 1
+                if b == 0x22 { // '"'
+                    return String(bytes: outBytes, encoding: .utf8)
+                }
+                if b < 0x20 {
+                    return nil
+                }
+                if b == 0x5C { // '\\'
+                    guard pos < bytes.count else { return nil }
+                    let esc = bytes[pos]
+                    pos += 1
+                    switch esc {
+                    case 0x22: outBytes.append(0x22) // '"'
+                    case 0x5C: outBytes.append(0x5C) // '\\'
+                    case 0x2F: outBytes.append(0x2F) // '/'
+                    case 0x62: outBytes.append(0x08) // '\b'
+                    case 0x66: outBytes.append(0x0C) // '\f'
+                    case 0x6E: outBytes.append(0x0A) // '\n'
+                    case 0x72: outBytes.append(0x0D) // '\r'
+                    case 0x74: outBytes.append(0x09) // '\t'
+                    case 0x75: // 'u'
+                        guard let unit = parseHex4() else { return nil }
+                        if unit >= 0xD800 && unit <= 0xDBFF {
+                            guard pos + 1 < bytes.count, bytes[pos] == 0x5C, bytes[pos + 1] == 0x75 else {
+                                return nil
+                            }
+                            pos += 2
+                            guard let low = parseHex4(), low >= 0xDC00 && low <= 0xDFFF else {
+                                return nil
+                            }
+                            let scalarValue = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                            guard let scalar = UnicodeScalar(scalarValue) else { return nil }
+                            outBytes.append(contentsOf: String(scalar).utf8)
+                        } else if unit >= 0xDC00 && unit <= 0xDFFF {
+                            return nil
+                        } else {
+                            guard let scalar = UnicodeScalar(unit) else { return nil }
+                            outBytes.append(contentsOf: String(scalar).utf8)
+                        }
+                    default:
+                        return nil
+                    }
+                } else {
+                    outBytes.append(b)
+                }
+            }
+            return nil
+        }
+
+        private mutating func parseHex4() -> UInt32? {
+            guard pos + 4 <= bytes.count else { return nil }
+            var value: UInt32 = 0
+            for _ in 0 ..< 4 {
+                let b = bytes[pos]
+                pos += 1
+                let nibble: UInt32
+                if b >= 0x30 && b <= 0x39 {
+                    nibble = UInt32(b - 0x30)
+                } else if b >= 0x61 && b <= 0x66 {
+                    nibble = UInt32(b - 0x61 + 10)
+                } else if b >= 0x41 && b <= 0x46 {
+                    nibble = UInt32(b - 0x41 + 10)
+                } else {
+                    return nil
+                }
+                value = (value << 4) | nibble
+            }
+            return value
+        }
+
+        private mutating func consumeNull() -> Bool {
+            guard pos + 4 <= bytes.count,
+                  bytes[pos] == 0x6E,
+                  bytes[pos + 1] == 0x75,
+                  bytes[pos + 2] == 0x6C,
+                  bytes[pos + 3] == 0x6C
+            else { return false }
+            pos += 4
+            return true
+        }
+
+        private mutating func consume(_ expected: UInt8) -> Bool {
+            guard pos < bytes.count, bytes[pos] == expected else { return false }
+            pos += 1
+            return true
+        }
+
+        private func peek() -> UInt8? {
+            pos < bytes.count ? bytes[pos] : nil
+        }
+
+        private mutating func skipWs() {
+            while pos < bytes.count {
+                switch bytes[pos] {
+                case 0x20, 0x09, 0x0A, 0x0D:
+                    pos += 1
+                default:
+                    return
+                }
+            }
+        }
+    }
+
+    private static func readOptionalJsonString(_ obj: [String: JSONValue], key: String) -> (ok: Bool, value: String?) {
+        guard let raw = obj[key] else { return (true, nil) }
+        switch raw {
+        case .null:
+            return (true, nil)
+        case .string(let s):
+            return (true, s)
+        default:
+            return (false, nil)
+        }
+    }
+
+    private static func isRetiredRelayOrigin(_ rawUrl: String) -> Bool {
+        let host = extractUrlHost(rawUrl).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        return host == "relay.heylinger.com" || host == "120.26.232.218"
+    }
+
+    private static func isEligibleAdvertisedRelay(id: String, url: String) -> Bool {
+        if url.isEmpty || id.hasPrefix("relay_official_") { return false }
+        if id == "relay_companion" && !url.lowercased().hasPrefix("wss://") { return false }
+        if isRetiredRelayOrigin(url) && (!id.hasPrefix("relay_") || id == "relay_companion") { return false }
+        return true
+    }
+
     private static func parseRelayPayload(rawUri: String, encoded: String) -> PendingPairConfirmation? {
         guard !encoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         guard let decodedBytes = decodeBase64Url(encoded) else { return nil }
+        guard let jsonText = String(data: decodedBytes, encoding: .utf8) else { return nil }
+        guard validateStrictRelayPairingJson(jsonText) else { return nil }
         guard let jsonValue = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: decodedBytes),
               let obj = jsonValue.objectValue
         else { return nil }
 
-        guard obj["v"]?.intValue == 1 else { return nil }
+        guard let rawVersion = obj["v"], case .integer(1) = rawVersion else { return nil }
 
-        let rawHostKey = (obj["host_key"]?.stringValue ?? obj["hk"]?.stringValue ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostKeyField = readOptionalJsonString(obj, key: "host_key")
+        guard hostKeyField.ok else { return nil }
+        let rawHostKey = (hostKeyField.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !containsUnsafeChars(rawHostKey),
               let hostKeyBytes = decode32ByteKey(rawHostKey)
         else { return nil }
 
-        let invite = (obj["invite"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let inviteField = readOptionalJsonString(obj, key: "invite")
+        guard inviteField.ok else { return nil }
+        let invite = (inviteField.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard isSafeToken(invite) else { return nil }
 
+        let nameField = readOptionalJsonString(obj, key: "name")
+        guard nameField.ok else { return nil }
+        let rawName = (nameField.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !containsUnsafeChars(rawName) else { return nil }
+
+        let expiresField = readOptionalJsonString(obj, key: "expires_at")
+        guard expiresField.ok else { return nil }
+
+        let singleRelayField = readOptionalJsonString(obj, key: "relay")
+        guard singleRelayField.ok else { return nil }
+        let singleRelay = (singleRelayField.value ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingTrailingSlashes()
+        if !singleRelay.isEmpty && !isValidEndpointUrl(singleRelay) { return nil }
+
         var relayUrls: [String] = []
-        if let relays = obj["relays"]?.arrayValue {
+        if let rawRelays = obj["relays"], rawRelays != .null {
+            guard case .array(let relays) = rawRelays else { return nil }
             for item in relays {
-                if let url = item.objectValue?["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingTrailingSlashes(),
-                   !url.isEmpty
-                {
-                    guard isValidEndpointUrl(url) else { return nil }
-                    if !relayUrls.contains(url) { relayUrls.append(url) }
+                guard case .object(let entry) = item else { return nil }
+                let idField = readOptionalJsonString(entry, key: "id")
+                let labelField = readOptionalJsonString(entry, key: "label")
+                let urlField = readOptionalJsonString(entry, key: "url")
+                let staticKeyField = readOptionalJsonString(entry, key: "static_public_key")
+                guard idField.ok, labelField.ok, urlField.ok, staticKeyField.ok else { return nil }
+
+                var hasPins = false
+                if let rawPins = entry["spki_pins"], rawPins != .null {
+                    guard case .array(let pinsArr) = rawPins else { return nil }
+                    for pinItem in pinsArr {
+                        guard case .string(let pinStr) = pinItem,
+                              !pinStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        else { return nil }
+                    }
+                    hasPins = !pinsArr.isEmpty
+                }
+
+                let id = (idField.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = (urlField.value ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingTrailingSlashes()
+                let staticKey = (staticKeyField.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if url.isEmpty {
+                    if hasPins || !staticKey.isEmpty { return nil }
+                    continue
+                }
+                guard isValidEndpointUrl(url) else { return nil }
+                if hasPins {
+                    let lower = url.lowercased()
+                    guard lower.hasPrefix("wss://") || lower.hasPrefix("https://") else { return nil }
+                }
+                if !staticKey.isEmpty && decode32ByteKey(staticKey) == nil { return nil }
+                if isEligibleAdvertisedRelay(id: id, url: url), !relayUrls.contains(url) {
+                    relayUrls.append(url)
                 }
             }
-        }
-        if let singleRelay = obj["relay"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingTrailingSlashes(),
-           !singleRelay.isEmpty
-        {
-            guard isValidEndpointUrl(singleRelay) else { return nil }
-            if !relayUrls.contains(singleRelay) { relayUrls.append(singleRelay) }
+        } else if !singleRelay.isEmpty, isEligibleAdvertisedRelay(id: "", url: singleRelay) {
+            relayUrls.append(singleRelay)
         }
 
         var lanUrls: [String] = []
-        if let lans = obj["lan"]?.arrayValue {
+        if let rawLan = obj["lan"], rawLan != .null {
+            guard case .array(let lans) = rawLan else { return nil }
             for item in lans {
-                if let url = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingTrailingSlashes(),
-                   !url.isEmpty
-                {
+                guard case .string(let rawUrl) = item else { return nil }
+                let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes()
+                if !url.isEmpty {
                     guard isValidEndpointUrl(url) else { return nil }
                     if !lanUrls.contains(url) { lanUrls.append(url) }
                 }
             }
         }
 
-        guard !relayUrls.isEmpty || !lanUrls.isEmpty else { return nil }
+        var vpnUrls: [String] = []
+        if let rawVpn = obj["vpn"], rawVpn != .null {
+            guard case .array(let vpns) = rawVpn else { return nil }
+            for item in vpns {
+                guard case .string(let rawUrl) = item else { return nil }
+                let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes()
+                if !url.isEmpty {
+                    guard isValidEndpointUrl(url) else { return nil }
+                    if !vpnUrls.contains(url) { vpnUrls.append(url) }
+                }
+            }
+        }
 
-        let rawName = (obj["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !containsUnsafeChars(rawName) else { return nil }
+        guard !relayUrls.isEmpty || !lanUrls.isEmpty || !vpnUrls.isEmpty else { return nil }
+
         let hostName = String((rawName.isEmpty ? "Desktop" : rawName).prefix(128))
         let keyShortCode = formatGroupedHex(sha256(hostKeyBytes))
 
@@ -257,12 +656,19 @@ public enum PairUriPreviewParser {
         if let firstRelay = relayUrls.first {
             mode = .relay
             targetAddress = firstRelay
-            secondaryEndpoint = lanUrls.first
-        } else {
-            targetAddress = lanUrls[0]
+            secondaryEndpoint = (lanUrls + vpnUrls + Array(relayUrls.dropFirst()))
+                .first(where: { $0 != targetAddress })
+        } else if let firstLan = lanUrls.first {
+            targetAddress = firstLan
             let lanHost = extractUrlHost(targetAddress)
             mode = isTailscaleHost(lanHost) ? .tailscale : .lan
-            secondaryEndpoint = lanUrls.dropFirst().first
+            secondaryEndpoint = (Array(lanUrls.dropFirst()) + vpnUrls)
+                .first(where: { $0 != targetAddress })
+        } else {
+            targetAddress = vpnUrls[0]
+            let vpnHost = extractUrlHost(targetAddress)
+            mode = isTailscaleHost(vpnHost) ? .tailscale : .direct
+            secondaryEndpoint = vpnUrls.dropFirst().first(where: { $0 != targetAddress })
         }
 
         return PendingPairConfirmation(
@@ -319,7 +725,7 @@ public enum PairUriPreviewParser {
         let relayUrl = (params["relay"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes()
         if !relayUrl.isEmpty && !isValidEndpointUrl(relayUrl) { return nil }
 
-        let hostKeyRaw = (params["host_key"] ?? params["hk"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostKeyRaw = (params["host_key"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let keyShort: String?
         if !hostKeyRaw.isEmpty {
             guard let keyBytes = decode32ByteKey(hostKeyRaw) else { return nil }
@@ -389,8 +795,9 @@ public enum PairUriPreviewParser {
         let parts = rawQuery.split(separator: "&", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, parts.count <= maxQueryParams else { return nil }
         var out: [String: String] = [:]
+        var seenLower = Set<String>()
         for part in parts {
-            guard !part.isEmpty else { return nil }
+            guard !part.isEmpty, !part.contains(";") else { return nil }
             let rawKey: String
             let rawVal: String
             if let eqIdx = part.firstIndex(of: "=") {
@@ -409,8 +816,8 @@ public enum PairUriPreviewParser {
                   !containsUnsafeChars(value)
             else { return nil }
             let lowerKey = key.lowercased()
-            if out[lowerKey] != nil { return nil }
-            out[lowerKey] = value
+            guard seenLower.insert(lowerKey).inserted else { return nil }
+            out[key] = value
         }
         return out
     }
@@ -522,6 +929,7 @@ public enum PairUriPreviewParser {
         let scheme = components.scheme?.lowercased() ?? ""
         guard ["ws", "wss", "http", "https"].contains(scheme) else { return false }
         if components.user != nil || components.password != nil { return false }
+        if let port = components.port, !(1 ... 65535).contains(port) { return false }
         let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return !host.isEmpty && isValidHost(host)
     }

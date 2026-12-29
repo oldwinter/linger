@@ -83,6 +83,18 @@ type Service struct {
 	logger            *slog.Logger
 	publishToRoom     RoomMessagePublisher
 	loadMemorySummary SummaryLoader
+	beginTx           func(ctx context.Context, fn func(pgx.Tx) error) error
+}
+
+func (s *Service) canBeginTx() bool {
+	return s.beginTx != nil || s.pool != nil
+}
+
+func (s *Service) runTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	if s.beginTx != nil {
+		return s.beginTx(ctx, fn)
+	}
+	return pgx.BeginFunc(ctx, s.pool, fn)
 }
 
 // Config configures a meetingworkspace Service.
@@ -255,6 +267,9 @@ func (s *Service) PutMemo(
 	var saved Memo
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		if expectedVersion == 0 {
 			row, err := q.InsertMeetingMemoInitial(ctx, store.InsertMeetingMemoInitialParams{
 				TenantID:         tenantID,
@@ -571,6 +586,9 @@ func (s *Service) ApplyTranscriptEdit(
 	var workspace TranscriptWorkspace
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, captureID)
 		if err != nil {
 			return fmt.Errorf("list original transcript segments: %w", err)
@@ -609,12 +627,9 @@ func (s *Service) ApplyTranscriptEdit(
 		if editErr != nil {
 			return editErr
 		}
-		encoded, err := json.Marshal(nextSegments)
+		encoded, err := EncodeTranscriptRevisionSegments(nextSegments)
 		if err != nil {
-			return fmt.Errorf("encode transcript revision: %w", err)
-		}
-		if len(encoded) > MaxTranscriptRevisionBytes {
-			return fmt.Errorf("%w: transcript revision exceeds max payload size", ErrInvalidTranscriptEdit)
+			return err
 		}
 
 		if currentVersion == 0 {
@@ -696,6 +711,9 @@ func (s *Service) UpsertSpeaker(
 	var updatedSelf *SelfSpeakerProfile
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		if input.IsSelf {
 			if err := q.ClearMeetingSelfSpeaker(ctx, store.ClearMeetingSelfSpeakerParams{
 				TenantID:         tenantID,
@@ -724,6 +742,9 @@ func (s *Service) UpsertSpeaker(
 			saveSelf = *input.SaveAsSelfProfile && input.IsSelf
 		}
 		if saveSelf {
+			if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+				return err
+			}
 			prefs, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
 			if err != nil {
 				return err
@@ -766,16 +787,34 @@ func (s *Service) DeleteSpeaker(ctx context.Context, tenantID, ownerActorID, cap
 	if _, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
 		return err
 	}
-	_, err := s.queries.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CaptureSessionID: captureID,
-		SpeakerID:        speakerID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	if s.pool == nil {
+		_, err := s.queries.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+			SpeakerID:        speakerID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
+		_, err := q.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+			SpeakerID:        speakerID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
 }
 
 // GetPreferences reads the owner's meeting workspace preferences.
@@ -797,7 +836,27 @@ type UpdatePreferencesInput struct {
 
 // UpdatePreferences validates and persists owner meeting workspace preferences.
 func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID string, input UpdatePreferencesInput) (WorkspacePreferences, error) {
-	current, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
+	if !s.canBeginTx() {
+		return s.updatePreferencesTx(ctx, s.queries, tenantID, ownerActorID, input)
+	}
+	var updated WorkspacePreferences
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
+		var txErr error
+		updated, txErr = s.updatePreferencesTx(ctx, q, tenantID, ownerActorID, input)
+		return txErr
+	})
+	if err != nil {
+		return WorkspacePreferences{}, err
+	}
+	return updated, nil
+}
+
+func (s *Service) updatePreferencesTx(ctx context.Context, q *store.Queries, tenantID, ownerActorID string, input UpdatePreferencesInput) (WorkspacePreferences, error) {
+	current, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
 	if err != nil {
 		return WorkspacePreferences{}, err
 	}
@@ -809,7 +868,7 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 		if tplID == "" || utf8.RuneCountInString(tplID) > 128 {
 			return WorkspacePreferences{}, fmt.Errorf("%w: invalid default_template_id", ErrInvalidInput)
 		}
-		tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs)
+		tpl, err := s.resolveTemplateTx(ctx, q, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs)
 		if err != nil {
 			return WorkspacePreferences{}, fmt.Errorf("%w: unknown default_template_id %q", ErrInvalidInput, tplID)
 		}
@@ -850,14 +909,14 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 				return WorkspacePreferences{}, fmt.Errorf("%w: self speaker wiki_contact_id exceeds max length", ErrInvalidInput)
 			}
 			if p.WikiContactID != "" {
-				if err := s.validateContactReferences(ctx, s.queries, tenantID, ownerActorID, p.WikiContactID, ""); err != nil {
+				if err := s.validateContactReferences(ctx, q, tenantID, ownerActorID, p.WikiContactID, ""); err != nil {
 					return WorkspacePreferences{}, err
 				}
 			}
 			current.SelfSpeakerProfile = &p
 		}
 	}
-	return s.savePreferencesTx(ctx, s.queries, tenantID, ownerActorID, current)
+	return s.savePreferencesTx(ctx, q, tenantID, ownerActorID, current)
 }
 
 // ListTemplates returns the 6 immutable bilingual built-in templates, user custom
@@ -1136,6 +1195,9 @@ func (s *Service) DeleteTemplate(ctx context.Context, tenantID, ownerActorID, te
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
 		_, err := q.DeleteMeetingSummaryTemplate(ctx, store.DeleteMeetingSummaryTemplateParams{
 			TenantID:     tenantID,
 			OwnerActorID: ownerActorID,
@@ -1179,22 +1241,38 @@ func (s *Service) SetTemplateFavorite(ctx context.Context, tenantID, ownerActorI
 		return Template{}, fmt.Errorf("%w: invalid template_id", ErrInvalidInput)
 	}
 	if builtin, ok := LookupBuiltinTemplate(templateID); ok {
-		prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
-		if err != nil {
-			return Template{}, err
-		}
-		var next []string
-		for _, id := range prefs.FavoriteTemplateIDs {
-			if id != builtin.ID {
-				next = append(next, id)
+		applyFavorite := func(q *store.Queries) error {
+			prefs, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
+			if err != nil {
+				return err
 			}
+			var next []string
+			for _, id := range prefs.FavoriteTemplateIDs {
+				if id != builtin.ID {
+					next = append(next, id)
+				}
+			}
+			if favorite {
+				next = append(next, builtin.ID)
+			}
+			prefs.FavoriteTemplateIDs = next
+			_, err = s.savePreferencesTx(ctx, q, tenantID, ownerActorID, prefs)
+			return err
 		}
-		if favorite {
-			next = append(next, builtin.ID)
-		}
-		prefs.FavoriteTemplateIDs = next
-		if _, err := s.savePreferencesTx(ctx, s.queries, tenantID, ownerActorID, prefs); err != nil {
-			return Template{}, err
+		if s.pool == nil {
+			if err := applyFavorite(s.queries); err != nil {
+				return Template{}, err
+			}
+		} else {
+			if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+				q := s.queries.WithTx(tx)
+				if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+					return err
+				}
+				return applyFavorite(q)
+			}); err != nil {
+				return Template{}, err
+			}
 		}
 		builtin.IsFavorite = favorite
 		return builtin, nil
@@ -1750,36 +1828,23 @@ func (s *Service) buildTranscriptWorkspace(
 		r := resolveSegmentSpeaker(seg, bindingsByID, selfProfile, hasExplicitSelf)
 		resolved = append(resolved, r)
 	}
+	explicitBindings := make([]SpeakerBinding, 0, len(bindingRows))
 	for _, b := range bindingRows {
-		if _, seen := speakerCounts[b.SpeakerID]; !seen {
-			speakerOrder = append(speakerOrder, b.SpeakerID)
-		}
-	}
-
-	speakers := make([]SpeakerBinding, 0, len(speakerOrder))
-	for _, spkID := range speakerOrder {
 		sb := SpeakerBinding{
-			SpeakerID:     spkID,
-			FallbackLabel: fallbackSpeakerLabel(spkID),
-			DisplayName:   fallbackSpeakerLabel(spkID),
-			SegmentCount:  speakerCounts[spkID],
+			SpeakerID:         b.SpeakerID,
+			FallbackLabel:     fallbackSpeakerLabel(b.SpeakerID),
+			DisplayName:       b.DisplayName,
+			WikiContactID:     b.WikiContactID.String,
+			ContactDocumentID: b.ContactDocumentID.String,
+			IsSelf:            b.IsSelf,
 		}
-		if bound, ok := bindingsByID[spkID]; ok {
-			sb.DisplayName = bound.DisplayName
-			sb.WikiContactID = bound.WikiContactID.String
-			sb.ContactDocumentID = bound.ContactDocumentID.String
-			sb.IsSelf = bound.IsSelf
-			if bound.UpdatedAt.Valid {
-				ts := bound.UpdatedAt.Time.UTC()
-				sb.UpdatedAt = &ts
-			}
-		} else if !hasExplicitSelf && selfProfile != nil && selfProfile.DefaultSpeakerID == spkID && selfProfile.DisplayName != "" {
-			sb.DisplayName = selfProfile.DisplayName
-			sb.WikiContactID = selfProfile.WikiContactID
-			sb.IsSelf = true
+		if b.UpdatedAt.Valid {
+			ts := b.UpdatedAt.Time.UTC()
+			sb.UpdatedAt = &ts
 		}
-		speakers = append(speakers, sb)
+		explicitBindings = append(explicitBindings, sb)
 	}
+	speakers := ResolveEffectiveSpeakers(speakerOrder, speakerCounts, explicitBindings, selfProfile)
 
 	baseOffsetMS := capture.RequestedTranscriptStartOffsetMs
 	if capture.TranscriptStartOffsetMs.Valid {
@@ -1827,6 +1892,84 @@ func resolveSegmentSpeaker(
 	}
 	res.SpeakerName = fallbackSpeakerLabel(seg.SpeakerID)
 	return res
+}
+
+// ResolveEffectiveSpeakers computes the exact ordered effective speaker list
+// over (segmentSpeakerOrder ∪ explicitBindings) using the same rules as
+// buildTranscriptWorkspace: any explicit binding with IsSelf=true suppresses
+// default SelfSpeakerProfile inheritance for unbound speakers, and zero-segment
+// speakers only appear while an explicit binding exists for them.
+func ResolveEffectiveSpeakers(
+	segmentSpeakerOrder []string,
+	segmentCounts map[string]int,
+	explicitBindings []SpeakerBinding,
+	selfProfile *SelfSpeakerProfile,
+) []SpeakerBinding {
+	bindingsByID := make(map[string]SpeakerBinding, len(explicitBindings))
+	hasExplicitSelf := false
+	for _, b := range explicitBindings {
+		bindingsByID[b.SpeakerID] = b
+		if b.IsSelf {
+			hasExplicitSelf = true
+		}
+	}
+
+	seen := make(map[string]struct{}, len(segmentSpeakerOrder)+len(explicitBindings))
+	speakerOrder := make([]string, 0, len(segmentSpeakerOrder)+len(explicitBindings))
+	for _, spkID := range segmentSpeakerOrder {
+		if spkID == "" {
+			continue
+		}
+		if _, ok := seen[spkID]; ok {
+			continue
+		}
+		seen[spkID] = struct{}{}
+		speakerOrder = append(speakerOrder, spkID)
+	}
+	for _, b := range explicitBindings {
+		if b.SpeakerID == "" {
+			continue
+		}
+		if _, ok := seen[b.SpeakerID]; ok {
+			continue
+		}
+		seen[b.SpeakerID] = struct{}{}
+		speakerOrder = append(speakerOrder, b.SpeakerID)
+	}
+
+	speakers := make([]SpeakerBinding, 0, len(speakerOrder))
+	for _, spkID := range speakerOrder {
+		var sb SpeakerBinding
+		if bound, ok := bindingsByID[spkID]; ok {
+			sb = bound
+			if sb.FallbackLabel == "" {
+				sb.FallbackLabel = fallbackSpeakerLabel(spkID)
+			}
+			sb.SegmentCount = segmentCounts[spkID]
+		} else {
+			sb = ResolveFallbackSpeaker(spkID, hasExplicitSelf, selfProfile)
+			sb.SegmentCount = segmentCounts[spkID]
+		}
+		speakers = append(speakers, sb)
+	}
+	return speakers
+}
+
+// ResolveFallbackSpeaker computes the effective speaker binding for an unbound
+// speaker ID given whether any other speaker holds an explicit per-meeting
+// is_self binding and the owner's SelfSpeakerProfile default.
+func ResolveFallbackSpeaker(speakerID string, hasExplicitSelf bool, selfProfile *SelfSpeakerProfile) SpeakerBinding {
+	sb := SpeakerBinding{
+		SpeakerID:     speakerID,
+		FallbackLabel: fallbackSpeakerLabel(speakerID),
+		DisplayName:   fallbackSpeakerLabel(speakerID),
+	}
+	if !hasExplicitSelf && selfProfile != nil && selfProfile.DefaultSpeakerID == speakerID && selfProfile.DisplayName != "" {
+		sb.DisplayName = selfProfile.DisplayName
+		sb.WikiContactID = selfProfile.WikiContactID
+		sb.IsSelf = true
+	}
+	return sb
 }
 
 func fallbackSpeakerLabel(speakerID string) string {

@@ -158,6 +158,8 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			// INSIDE the per-object lock (never assuming a cross-process peer's
 			// ReadOnly is still present on disk!).
 			upgradeSDDL := state.readOnlySDDL
+			statePath := state.path
+			stateAliases := snapshotAliasesLocked(state)
 			windowsSealMu.Unlock()
 			if upgradeSDDL == "" {
 				return windowsSealLease{}, false, fmt.Errorf("missing precomputed read-only SDDL for %s", target.cleanPath)
@@ -177,12 +179,22 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 					applyUpgrade,
 				); err != nil {
 					if errors.Is(err, errWindowsJournalRollbackFailed) {
+						canonicalPath := statePath
+						if strings.TrimSpace(canonicalPath) == "" {
+							canonicalPath = target.cleanPath
+						}
+						pendingAliases, _ := mergeWindowsJournalAliasesChecked(stateAliases, canonicalPath, target.cleanPath, longAlias)
 						enqueuePendingJournalOp(windowsPendingJournalOp{
-							kind:       windowsPendingJournalOpSyncOwnerMode,
-							key:        key,
-							journalDir: journalDir,
-							entryID:    journalEntryID,
-							owner:      journalOwner,
+							kind:          windowsPendingJournalOpSyncOwnerMode,
+							key:           key,
+							journalDir:    journalDir,
+							entryID:       journalEntryID,
+							owner:         journalOwner,
+							canonicalPath: canonicalPath,
+							aliases:       pendingAliases,
+							fileID:        target.fileID,
+							hasFileID:     target.hasFileID,
+							isDir:         target.isDir,
 						})
 					}
 					return windowsSealLease{}, false, err

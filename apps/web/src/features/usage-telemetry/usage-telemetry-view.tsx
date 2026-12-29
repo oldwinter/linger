@@ -29,14 +29,19 @@ import { useT } from "@/i18n/use-translation";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
 import { DailyTokenBarChart } from "./daily-token-bar-chart";
+import { ActivityHeatmapCard } from "./usage-insights-lingerx/activity-heatmap";
+import { SidebarQuotaTailSetting } from "./usage-insights-lingerx/sidebar-quota-tail-setting";
+import { TokenCompositionCard } from "./usage-insights-lingerx/token-composition-card";
 import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
 import {
   isPlainRecord,
   nonNegativeFinite,
+  normalizeActivityHeatmap,
   normalizeAgentBreakdowns,
   normalizeDailyBuckets,
   normalizeFailureCodes,
   normalizeModelBreakdowns,
+  normalizeTokenComposition,
   normalizeUsageKpi,
 } from "./usage-telemetry-normalize";
 import { tenantUsageSummaryQueryOptions } from "./usage-telemetry-queries";
@@ -231,6 +236,12 @@ function UsageTelemetryContent({
   const byFailureCode = normalizeFailureCodes(safeSummary?.by_failure_code);
   const byAgent = normalizeAgentBreakdowns(safeSummary?.by_agent);
   const byModel = normalizeModelBreakdowns(safeSummary?.by_model);
+  const activityHeatmap = normalizeActivityHeatmap(
+    safeSummary?.activity_heatmap,
+  );
+  const tokenComposition = normalizeTokenComposition(
+    safeSummary?.token_composition,
+  );
   const pricingCatalogVersion =
     typeof safeSummary?.pricing_catalog_version === "string" &&
     safeSummary.pricing_catalog_version.trim().length > 0
@@ -336,6 +347,16 @@ function UsageTelemetryContent({
         </section>
       ) : (
         <>
+          {/* 53-Week Daily Activity Heatmap */}
+          {activityHeatmap.length > 0 ? (
+            <ActivityHeatmapCard days={activityHeatmap} />
+          ) : null}
+
+          {/* 5-Way Token Composition & Prompt Cache Savings */}
+          {tokenComposition ? (
+            <TokenCompositionCard composition={tokenComposition} />
+          ) : null}
+
           {/* Daily Stacked Token Bar Chart */}
           <section className="rounded-xl border border-border bg-card p-4">
             <div className="mb-3">
@@ -410,6 +431,14 @@ function UsageTelemetryContent({
           </div>
         </>
       )}
+
+      {isEmpty &&
+      activityHeatmap.some((day) => day.tokens > 0 || day.runs > 0) ? (
+        <ActivityHeatmapCard days={activityHeatmap} />
+      ) : null}
+
+      {/* Opt-In Minimal Sidebar Usage Indicator Setting (Default OFF) */}
+      <SidebarQuotaTailSetting />
     </div>
   );
 }

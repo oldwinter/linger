@@ -3692,23 +3692,37 @@ operations:
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}
     operation_id: hideMeeting
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Personal Wiki UI workflow endpoint.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - meetings
+      - hide
+    server_action: meetings_hide
+    notes: Requests Sponsor confirmation to hide one meeting from the bound Human owner's Meetings view without deleting capture artifacts.
   - method: GET
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo
     operation_id: getMeetingMemo
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human owner-private meeting memo editor UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - memo
+      - get
+    server_action: meetings_memo_get
+    notes: Reads the bound Human owner's private Markdown memo and optimistic-locking version for one meeting capture.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo
     operation_id: putMeetingMemo
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human owner-private meeting memo autosave UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - memo
+      - set
+    server_action: meetings_memo_set
+    notes: Saves the bound Human owner's private meeting memo using atomic CAS optimistic locking and dry-run planning.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share
     operation_id: shareMeetingSummary
@@ -3720,30 +3734,50 @@ operations:
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript
     operation_id: getMeetingTranscript
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting transcript workspace viewer UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - transcript
+      - get
+    server_action: meetings_transcript_get
+    notes: Reads the revised meeting transcript segments, resolved speaker bindings, and optional immutable original ASR segments.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits
     operation_id: applyMeetingTranscriptEdit
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting transcript text correction, split, merge, and speaker assignment UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - transcript
+      - edit
+    server_action: meetings_transcript_edit
+    notes: Applies an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset to a meeting transcript.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}
     operation_id: upsertMeetingSpeaker
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting speaker rename, Wiki contact link, and self-speaker binding UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - speakers
+      - set
+    server_action: meetings_speaker_set
+    notes: Saves a per-meeting speaker display name, optional Personal Wiki contact link, or self-speaker binding.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}
     operation_id: deleteMeetingSpeaker
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting speaker binding reset UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - speakers
+      - delete
+    server_action: meetings_speaker_delete
+    notes: Removes a custom per-meeting speaker binding so it reverts to its fallback diarized speaker label.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate
     operation_id: regenerateMeetingSummary

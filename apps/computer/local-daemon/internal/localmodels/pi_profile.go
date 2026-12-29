@@ -391,6 +391,9 @@ func (spec DirectPiModelSpec) piAdapter() kitpolicy.Adapter {
 	a := standardPiAdapter(api, spec.BaseURL, kitpolicy.Current().Levels, normalizedLocalEfforts(spec.Efforts))
 	if isOMLXSpec(spec) {
 		a.Levels = OMLXThinkingLevelMap(spec.Efforts)
+		if a.Levels["off"] != nil {
+			a.CanDisable = true
+		}
 	}
 	a.Schema = "localmodels.pi-adapter/v1"
 	return a

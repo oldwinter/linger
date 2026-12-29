@@ -10,6 +10,7 @@ import type {
 import {
   isPlainRecord,
   normalizeRecentRuns,
+  normalizeTokenComposition,
   normalizeUsageKpi,
 } from "./usage-telemetry-normalize";
 
@@ -17,6 +18,16 @@ export interface TenantUsageSummaryFilters {
   readonly range?: TeamHubTenantUsageSummaryRange;
   readonly agentActorId?: string;
   readonly roomId?: string;
+}
+
+export function tenantUsageSummaryQueryPrefix(tenantId: string) {
+  return ["teamhub", tenantId, "usage-summary"] as const;
+}
+
+export function msUntilNextUtcMidnight(nowMs = Date.now()): number {
+  const dayMs = 86_400_000;
+  const elapsedInDay = ((nowMs % dayMs) + dayMs) % dayMs;
+  return Math.max(1_000, dayMs - elapsedInDay);
 }
 
 export function tenantUsageSummaryQueryKey(
@@ -71,6 +82,10 @@ export function tenantUsageSummaryQueryOptions(
         typeof raw.pricing_catalog_version === "string"
           ? raw.pricing_catalog_version
           : undefined;
+      const activityHeatmap = Array.isArray(raw.activity_heatmap)
+        ? (raw.activity_heatmap as TeamHubTenantUsageSummary["activity_heatmap"])
+        : undefined;
+      const tokenComposition = normalizeTokenComposition(raw.token_composition);
       return {
         tenant_id: typeof raw.tenant_id === "string" ? raw.tenant_id : "",
         range: resolvedRange,
@@ -90,12 +105,18 @@ export function tenantUsageSummaryQueryOptions(
           ? (raw.by_model as TeamHubTenantUsageSummary["by_model"])
           : [],
         recent_runs: normalizeRecentRuns(raw.recent_runs),
+        ...(activityHeatmap !== undefined
+          ? { activity_heatmap: activityHeatmap }
+          : {}),
+        ...(tokenComposition !== null
+          ? { token_composition: tokenComposition }
+          : {}),
         ...(pricingCatalogVersion !== undefined
           ? { pricing_catalog_version: pricingCatalogVersion }
           : {}),
       };
     },
     staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
   });
 }

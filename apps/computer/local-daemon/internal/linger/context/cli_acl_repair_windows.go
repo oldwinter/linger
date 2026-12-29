@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unsafe"
@@ -33,7 +34,18 @@ var (
 	// cannot starve runtime-homes repair.
 	winACLContextViewScanBudget = 2048
 	winACLRuntimeHomeScanBudget = 2048
+
+	// Test seam; never mutated in production.
+	getRepairFileInfoByHandleFn = windows.GetFileInformationByHandle
 )
+
+func windowsFileIdentityFromInfo(info windows.ByHandleFileInformation) sandbox.WindowsFileIdentity {
+	return sandbox.WindowsFileIdentity{
+		VolumeSerialNumber: info.VolumeSerialNumber,
+		FileIndexHigh:      info.FileIndexHigh,
+		FileIndexLow:       info.FileIndexLow,
+	}
+}
 
 // RepairLegacyManagedWindowsACLs scans daemon-managed private directories under
 // stateDirectory on Windows (context-views/*/workspace/.teamhub/cli and
@@ -53,13 +65,59 @@ func RepairLegacyManagedWindowsACLs(stateDirectory string) {
 }
 
 func readDirBounded(dir string, limit int) ([]os.DirEntry, error) {
+	return readDirBoundedVerified(dir, nil, limit)
+}
+
+func readDirBoundedPinned(dir string, expectedID sandbox.WindowsFileIdentity, limit int) ([]os.DirEntry, error) {
+	return readDirBoundedVerified(dir, &expectedID, limit)
+}
+
+func readDirBoundedVerified(dir string, expectedID *sandbox.WindowsFileIdentity, limit int) ([]os.DirEntry, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	f, err := os.Open(dir)
+	absDir, err := localAbsoluteWindowsPath(dir)
 	if err != nil {
 		return nil, err
 	}
+	name, err := windows.UTF16PtrFromString(win32ExtendedRepairPath(absDir))
+	if err != nil {
+		return nil, err
+	}
+	shareMode := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+	if expectedID != nil {
+		shareMode = winACLShareReadWrite
+	}
+	const openFlags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
+	handle, err := windows.CreateFile(
+		name,
+		windows.FILE_GENERIC_READ,
+		shareMode,
+		nil,
+		windows.OPEN_EXISTING,
+		openFlags,
+		0,
+	)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	var info windows.ByHandleFileInformation
+	if err := getRepairFileInfoByHandleFn(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, errors.New("managed private directory is unsafe")
+	}
+	if expectedID != nil {
+		actualID := windowsFileIdentityFromInfo(info)
+		if !expectedID.Valid() || !actualID.Valid() || actualID != *expectedID {
+			_ = windows.CloseHandle(handle)
+			return nil, errors.New("managed private directory identity changed during enumeration")
+		}
+	}
+	f := os.NewFile(uintptr(handle), dir)
 	defer f.Close()
 	entries, err := f.ReadDir(limit)
 	if errors.Is(err, io.EOF) {
@@ -97,7 +155,7 @@ func repairManagedContextViewCLIDirs(contextViewsRoot string, budget int) {
 			return
 		}
 		budget--
-		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || !entry.IsDir() {
 			continue
 		}
 		cliDir := filepath.Join(contextViewsRoot, entry.Name(), "workspace", ".teamhub", "cli")
@@ -118,7 +176,7 @@ func repairManagedRuntimeHomeConfigDirs(runtimeHomesRoot string, budget int) {
 			return
 		}
 		budget--
-		if providerEntry.Type()&os.ModeSymlink != 0 || !providerEntry.IsDir() {
+		if providerEntry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || !providerEntry.IsDir() {
 			continue
 		}
 		if budget <= 0 {
@@ -134,7 +192,7 @@ func repairManagedRuntimeHomeConfigDirs(runtimeHomesRoot string, budget int) {
 				return
 			}
 			budget--
-			if homeEntry.Type()&os.ModeSymlink != 0 || !homeEntry.IsDir() {
+			if homeEntry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || !homeEntry.IsDir() {
 				continue
 			}
 			cfgDir := filepath.Join(providerDir, homeEntry.Name(), ".linger-config")
@@ -181,13 +239,13 @@ func repairLegacyPrivateDir(dir, scope string, unreadableOnly bool) (bool, error
 		return false, err
 	}
 
-	closeAncestors, err := pinWindowsAncestors(absDir)
+	ancestors, err := pinWindowsAncestors(absDir)
 	if err != nil {
 		return false, err
 	}
-	defer closeAncestors()
+	defer ancestors.Close()
 
-	dirHandle, err := openPinnedTargetForRepair(absDir)
+	dirHandle, err := openPinnedTargetForRepair(ancestors.immediateParent(), filepath.Base(absDir))
 	if err != nil {
 		if isWindowsNotFound(err) {
 			return false, nil
@@ -196,12 +254,26 @@ func repairLegacyPrivateDir(dir, scope string, unreadableOnly bool) (bool, error
 	}
 	defer windows.CloseHandle(dirHandle)
 
-	if err := verifyPinnedTargetType(dirHandle, true); err != nil {
+	// Re-verify every pinned ancestor handle immediately after opening
+	// dirHandle so an in-place FSCTL_SET_REPARSE_POINT race cannot redirect
+	// DACL repair onto another directory.
+	if err := ancestors.verify(); err != nil {
 		return false, err
 	}
 
+	dirID, err := verifyPinnedTargetType(dirHandle, true)
+	if err != nil {
+		return false, err
+	}
+
+	leaseFileIDs := make([]sandbox.WindowsFileIdentity, 0, 1+len(ancestors.handles))
+	if dirID.Valid() {
+		leaseFileIDs = append(leaseFileIDs, dirID)
+	}
+	leaseFileIDs = append(leaseFileIDs, ancestors.fileIdentities()...)
+
 	repaired := false
-	skipped, execErr := sandbox.WithWindowsACLLeaseExclusion(absDir, func() error {
+	skipped, execErr := sandbox.WithWindowsACLLeaseExclusionScoped(absDir, leaseFileIDs, func(hasActiveFileID func(sandbox.WindowsFileIdentity) bool) error {
 		dirSD, err := windows.GetSecurityInfo(
 			dirHandle,
 			windows.SE_FILE_OBJECT,
@@ -225,9 +297,10 @@ func repairLegacyPrivateDir(dir, scope string, unreadableOnly bool) (bool, error
 		dirProtectedPrivate := dirState.isStrictProtectedPrivateOICI
 
 		// Repair a protected directory whose DACL lost propagating (OI)(CI)
-		// inheritance or has an empty DACL, or (in full mode) lacks owner
+		// inheritance or has a NULL/empty DACL, or (in full mode) lacks owner
 		// read/write/delete rights.
-		dirNeedsRepair := dirState.emptyDACL ||
+		dirNeedsRepair := dirState.nullDACL ||
+			dirState.emptyDACL ||
 			(dirState.protected && !dirState.hasOwnerOICIRead) ||
 			(!unreadableOnly && !dirState.hasOwnerFullControl)
 
@@ -238,7 +311,9 @@ func repairLegacyPrivateDir(dir, scope string, unreadableOnly bool) (bool, error
 			dirProtectedPrivate = true
 			repaired = true
 			reason := "missing_oici_inheritance"
-			if dirState.emptyDACL {
+			if dirState.nullDACL {
+				reason = "null_dacl"
+			} else if dirState.emptyDACL {
 				reason = "empty_dacl"
 			} else if !dirState.hasOwnerFullControl {
 				reason = "missing_owner_full_control"
@@ -258,6 +333,7 @@ func repairLegacyPrivateDir(dir, scope string, unreadableOnly bool) (bool, error
 				userSID,
 				&dirProtectedPrivate,
 				unreadableOnly,
+				hasActiveFileID,
 			)
 			repaired = repaired || childRepaired
 			return childErr
@@ -275,12 +351,12 @@ func repairLegacyPrivateDir(dir, scope string, unreadableOnly bool) (bool, error
 			}
 		}
 
-		entries, readErr := readDirBounded(absDir, winACLMaxDirChildren)
+		entries, readErr := readDirBoundedPinned(absDir, dirID, winACLMaxDirChildren)
 		if readErr != nil {
 			return readErr
 		}
 		for _, entry := range entries {
-			if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() || slices.Contains(namedFiles, strings.ToLower(entry.Name())) {
+			if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || entry.IsDir() || slices.Contains(namedFiles, strings.ToLower(entry.Name())) {
 				continue
 			}
 			if err := repairChild(entry.Name()); err != nil {
@@ -302,6 +378,7 @@ func repairLegacyPrivateChild(
 	userSID *windows.SID,
 	dirProtectedPrivate *bool,
 	unreadableOnly bool,
+	hasActiveFileID func(sandbox.WindowsFileIdentity) bool,
 ) (bool, error) {
 	childHandle, err := openPinnedChildForRepair(dirHandle, childName)
 	if err != nil {
@@ -312,8 +389,12 @@ func repairLegacyPrivateChild(
 	}
 	defer windows.CloseHandle(childHandle)
 
-	if err := verifyPinnedTargetType(childHandle, false); err != nil {
+	childID, err := verifyPinnedTargetType(childHandle, false)
+	if err != nil {
 		// Never mutate reparse points, directories, or hard-linked files.
+		return false, nil
+	}
+	if hasActiveFileID != nil && childID.Valid() && hasActiveFileID(childID) {
 		return false, nil
 	}
 
@@ -334,10 +415,12 @@ func repairLegacyPrivateChild(
 		return false, err
 	}
 
-	needsRepair := state.emptyDACL || !state.hasOwnerRead
-	reason := "empty_dacl"
-	if !state.emptyDACL && !state.hasOwnerRead {
-		reason = "unreadable_file_dacl"
+	needsRepair := state.nullDACL || state.emptyDACL || !state.hasOwnerRead
+	reason := "unreadable_file_dacl"
+	if state.nullDACL {
+		reason = "null_dacl"
+	} else if state.emptyDACL {
+		reason = "empty_dacl"
 	}
 	if !needsRepair && !unreadableOnly && !state.hasOwnerWriteDelete {
 		needsRepair = true
@@ -374,6 +457,7 @@ func repairLegacyPrivateChild(
 
 type dirDACLState struct {
 	protected                    bool
+	nullDACL                     bool
 	emptyDACL                    bool
 	hasBlockingDeny              bool
 	hasOwnerOICIRead             bool
@@ -389,15 +473,23 @@ func inspectDirDACL(sd *windows.SECURITY_DESCRIPTOR, userSID, systemSID *windows
 	if err != nil {
 		return dirDACLState{}, err
 	}
+	protected := control&windows.SE_DACL_PROTECTED != 0
 	dacl, _, err := sd.DACL()
 	if err != nil {
+		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+			return dirDACLState{
+				protected: protected,
+				nullDACL:  true,
+			}, nil
+		}
 		return dirDACLState{}, err
 	}
 	state := dirDACLState{
-		protected: control&windows.SE_DACL_PROTECTED != 0,
-		emptyDACL: dacl == nil || dacl.AceCount == 0,
+		protected: protected,
+		nullDACL:  dacl == nil,
+		emptyDACL: dacl != nil && dacl.AceCount == 0,
 	}
-	if state.emptyDACL {
+	if state.nullDACL || state.emptyDACL {
 		return state, nil
 	}
 
@@ -411,21 +503,14 @@ func inspectDirDACL(sd *windows.SECURITY_DESCRIPTOR, userSID, systemSID *windows
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return dirDACLState{}, err
 		}
+		if blocksDACLRepair(ace.Header.AceType) {
+			strictEligible = false
+			state.hasBlockingDeny = true
+			continue
+		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores SID inline at SidStart
 		flags := ace.Header.AceFlags
 		mask := expandGenericFileRights(uint32(ace.Mask))
-
-		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
-			strictEligible = false
-			if blocksDACLRepair(ace, userSID) {
-				state.hasBlockingDeny = true
-			}
-			continue
-		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			strictEligible = false
-			continue
-		}
 		if windows.EqualSid(sid, userSID) {
 			if flags&windows.INHERIT_ONLY_ACE == 0 {
 				ownerEffective |= mask
@@ -462,6 +547,7 @@ func inspectDirDACL(sd *windows.SECURITY_DESCRIPTOR, userSID, systemSID *windows
 }
 
 type childFileDACLState struct {
+	nullDACL            bool
 	emptyDACL           bool
 	hasBlockingDeny     bool
 	hasOwnerRead        bool
@@ -474,9 +560,15 @@ func inspectChildFileDACL(sd *windows.SECURITY_DESCRIPTOR, userSID *windows.SID)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
+		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+			return childFileDACLState{nullDACL: true}, nil
+		}
 		return childFileDACLState{}, err
 	}
-	if dacl == nil || dacl.AceCount == 0 {
+	if dacl == nil {
+		return childFileDACLState{nullDACL: true}, nil
+	}
+	if dacl.AceCount == 0 {
 		return childFileDACLState{emptyDACL: true}, nil
 	}
 	var ownerEffective uint32
@@ -486,13 +578,11 @@ func inspectChildFileDACL(sd *windows.SECURITY_DESCRIPTOR, userSID *windows.SID)
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return childFileDACLState{}, err
 		}
-		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
-			if blocksDACLRepair(ace, userSID) {
-				state.hasBlockingDeny = true
-			}
+		if blocksDACLRepair(ace.Header.AceType) {
+			state.hasBlockingDeny = true
 			continue
 		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores SID inline at SidStart
@@ -506,15 +596,12 @@ func inspectChildFileDACL(sd *windows.SECURITY_DESCRIPTOR, userSID *windows.SID)
 	return state, nil
 }
 
-// Preserve every explicit deny, including group and inherit-only ACEs,
-// as well as inherited denies that apply directly to the owner.
-func blocksDACLRepair(ace *windows.ACCESS_ALLOWED_ACE, userSID *windows.SID) bool {
-	flags := ace.Header.AceFlags
-	if flags&windows.INHERITED_ACE == 0 {
-		return true
-	}
-	sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores SID inline at SidStart
-	return flags&windows.INHERIT_ONLY_ACE == 0 && windows.EqualSid(sid, userSID)
+// Fail closed on any ACCESS_DENIED_ACE_TYPE (explicit or inherited, regardless
+// of SID or flags) and on any non-ACCESS_ALLOWED_ACE_TYPE (such as callback,
+// conditional, or object ACEs: 0x06, 0x0A, 0x0C) so repair never strips
+// security restrictions it cannot model.
+func blocksDACLRepair(aceType uint8) bool {
+	return aceType != windows.ACCESS_ALLOWED_ACE_TYPE
 }
 
 // SetSecurityInfo would propagate to unverified descendants, including
@@ -563,11 +650,71 @@ func win32ExtendedRepairPath(cleanAbs string) string {
 	return `\\?\` + cleanAbs
 }
 
-// pinWindowsAncestors opens every ancestor directory without FILE_SHARE_DELETE
-// and rejects reparse points so no ancestor can be swapped while inspecting or
-// mutating target DACLs.
-func pinWindowsAncestors(absTarget string) (func(), error) {
+type pinnedWindowsAncestors struct {
+	handles []windows.Handle
+	ids     []sandbox.WindowsFileIdentity
+}
+
+func (p *pinnedWindowsAncestors) Close() {
+	if p == nil {
+		return
+	}
+	for i := len(p.handles) - 1; i >= 0; i-- {
+		if p.handles[i] != 0 && p.handles[i] != windows.InvalidHandle {
+			_ = windows.CloseHandle(p.handles[i])
+		}
+	}
+	p.handles = nil
+	p.ids = nil
+}
+
+func (p *pinnedWindowsAncestors) immediateParent() windows.Handle {
+	if p == nil || len(p.handles) == 0 {
+		return 0
+	}
+	return p.handles[len(p.handles)-1]
+}
+
+// verify re-checks every retained ancestor handle via GetFileInformationByHandle
+// to rule out in-place FSCTL_SET_REPARSE_POINT conversion raced after initial
+// pinning, and refreshes the verified NTFS File-IDs.
+func (p *pinnedWindowsAncestors) verify() error {
+	if p == nil || len(p.handles) == 0 {
+		return errors.New("managed private path has no pinned ancestors")
+	}
+	ids := make([]sandbox.WindowsFileIdentity, 0, len(p.handles))
+	for _, handle := range p.handles {
+		var info windows.ByHandleFileInformation
+		if err := getRepairFileInfoByHandleFn(handle, &info); err != nil {
+			return err
+		}
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return errors.New("managed private path has unsafe ancestor")
+		}
+		if id := windowsFileIdentityFromInfo(info); id.Valid() {
+			ids = append(ids, id)
+		}
+	}
+	p.ids = ids
+	return nil
+}
+
+func (p *pinnedWindowsAncestors) fileIdentities() []sandbox.WindowsFileIdentity {
+	if p == nil || len(p.ids) == 0 {
+		return nil
+	}
+	return append([]sandbox.WindowsFileIdentity(nil), p.ids...)
+}
+
+// pinWindowsAncestors opens every ancestor directory without FILE_SHARE_DELETE,
+// rejects reparse points, and retains the open ancestor handles so callers can
+// open the target relative to its immediate parent and re-verify every ancestor
+// handle after opening the target.
+func pinWindowsAncestors(absTarget string) (*pinnedWindowsAncestors, error) {
 	parent := filepath.Dir(absTarget)
+	if parent == absTarget {
+		return nil, errors.New("managed private path cannot be a volume root")
+	}
 	var ancestors []string
 	for {
 		ancestors = append(ancestors, parent)
@@ -577,36 +724,37 @@ func pinWindowsAncestors(absTarget string) (func(), error) {
 		}
 		parent = next
 	}
-	handles := make([]windows.Handle, 0, len(ancestors))
-	closeAll := func() {
-		for i := len(handles) - 1; i >= 0; i-- {
-			_ = windows.CloseHandle(handles[i])
-		}
+	pinned := &pinnedWindowsAncestors{
+		handles: make([]windows.Handle, 0, len(ancestors)),
+		ids:     make([]sandbox.WindowsFileIdentity, 0, len(ancestors)),
 	}
 	const flags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
 	for i := len(ancestors) - 1; i >= 0; i-- {
 		name, err := windows.UTF16PtrFromString(win32ExtendedRepairPath(ancestors[i]))
 		if err != nil {
-			closeAll()
+			pinned.Close()
 			return nil, err
 		}
 		handle, err := openPinnedAncestorHandle(name, flags)
 		if err != nil {
-			closeAll()
+			pinned.Close()
 			return nil, err
 		}
-		handles = append(handles, handle)
+		pinned.handles = append(pinned.handles, handle)
 		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-			closeAll()
+		if err := getRepairFileInfoByHandleFn(handle, &info); err != nil {
+			pinned.Close()
 			return nil, err
 		}
 		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			closeAll()
+			pinned.Close()
 			return nil, errors.New("managed private path has unsafe ancestor")
 		}
+		if id := windowsFileIdentityFromInfo(info); id.Valid() {
+			pinned.ids = append(pinned.ids, id)
+		}
 	}
-	return closeAll, nil
+	return pinned, nil
 }
 
 func openPinnedAncestorHandle(name *uint16, flags uint32) (windows.Handle, error) {
@@ -632,26 +780,33 @@ func normalizeNTStatusError(err error) error {
 	return err
 }
 
-// openPinnedTargetForRepair opens an absolute local target via NtCreateFile
-// requesting exact FILE_READ_ATTRIBUTES|READ_CONTROL|WRITE_DAC without
-// SYNCHRONIZE (which kernel32.CreateFile implicitly adds and which NTFS denies
-// on owner-owned 0-ACE objects). FILE_OPEN_REPARSE_POINT ensures symlinks and
-// junctions are never traversed.
-func openPinnedTargetForRepair(absTarget string) (windows.Handle, error) {
-	ntPath, err := windows.NewNTUnicodeString(`\??\` + absTarget)
-	if err != nil {
-		return 0, err
+func buildRepairObjectAttributes(root windows.Handle, objectName *windows.NTUnicodeString) *windows.OBJECT_ATTRIBUTES {
+	return &windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: root,
+		ObjectName:    objectName,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
 	}
-	oa := &windows.OBJECT_ATTRIBUTES{
-		Length:     uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
-		ObjectName: ntPath,
+}
+
+// openPinnedTargetForRepair opens targetName strictly relative to the already
+// pinned immediate parent directory handle via NtCreateFile requesting exact
+// FILE_READ_ATTRIBUTES|READ_CONTROL|WRITE_DAC without SYNCHRONIZE (which
+// kernel32.CreateFile implicitly adds and which NTFS denies on owner-owned
+// 0-ACE objects). OBJ_CASE_INSENSITIVE preserves standard Windows matching,
+// and FILE_OPEN_REPARSE_POINT ensures symlinks and junctions are never
+// traversed.
+func openPinnedTargetForRepair(parentHandle windows.Handle, targetName string) (windows.Handle, error) {
+	if parentHandle == 0 || parentHandle == windows.InvalidHandle {
+		return 0, errors.New("missing pinned parent handle for managed target")
 	}
-	return ntOpenPinnedForRepair(oa)
+	return openPinnedChildForRepair(parentHandle, targetName)
 }
 
 // openPinnedChildForRepair opens a single child entry relative to the already
-// pinned parent directory handle using NtCreateFile with FILE_OPEN_REPARSE_POINT
-// and exact FILE_READ_ATTRIBUTES|READ_CONTROL|WRITE_DAC (no SYNCHRONIZE).
+// pinned parent directory handle using NtCreateFile with OBJ_CASE_INSENSITIVE,
+// FILE_OPEN_REPARSE_POINT, and exact FILE_READ_ATTRIBUTES|READ_CONTROL|WRITE_DAC
+// (no SYNCHRONIZE).
 func openPinnedChildForRepair(dirHandle windows.Handle, childName string) (windows.Handle, error) {
 	if childName == "" || childName == "." || childName == ".." || strings.ContainsAny(childName, `\/:`) {
 		return 0, errors.New("invalid managed child filename")
@@ -660,12 +815,10 @@ func openPinnedChildForRepair(dirHandle windows.Handle, childName string) (windo
 	if err != nil {
 		return 0, err
 	}
-	oa := &windows.OBJECT_ATTRIBUTES{
-		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
-		RootDirectory: dirHandle,
-		ObjectName:    ntName,
-	}
-	return ntOpenPinnedForRepair(oa)
+	oa := buildRepairObjectAttributes(dirHandle, ntName)
+	handle, err := ntOpenPinnedForRepair(oa)
+	runtime.KeepAlive(ntName)
+	return handle, err
 }
 
 func ntOpenPinnedForRepair(oa *windows.OBJECT_ATTRIBUTES) (windows.Handle, error) {
@@ -690,22 +843,22 @@ func ntOpenPinnedForRepair(oa *windows.OBJECT_ATTRIBUTES) (windows.Handle, error
 	return handle, nil
 }
 
-func verifyPinnedTargetType(handle windows.Handle, wantDir bool) error {
+func verifyPinnedTargetType(handle windows.Handle, wantDir bool) (sandbox.WindowsFileIdentity, error) {
 	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		return err
+	if err := getRepairFileInfoByHandleFn(handle, &info); err != nil {
+		return sandbox.WindowsFileIdentity{}, err
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return errors.New("managed private target is a reparse point")
+		return sandbox.WindowsFileIdentity{}, errors.New("managed private target is a reparse point")
 	}
 	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
 	if isDir != wantDir {
-		return errors.New("managed private target type mismatch")
+		return sandbox.WindowsFileIdentity{}, errors.New("managed private target type mismatch")
 	}
 	if !isDir && info.NumberOfLinks != 1 {
-		return errors.New("managed private target has unexpected link count")
+		return sandbox.WindowsFileIdentity{}, errors.New("managed private target has unexpected link count")
 	}
-	return nil
+	return windowsFileIdentityFromInfo(info), nil
 }
 
 func isOwnedByCurrentUser(sd *windows.SECURITY_DESCRIPTOR, userSID *windows.SID) bool {

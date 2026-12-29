@@ -725,4 +725,96 @@ describe("MCP --read-only enforcement and security audit regressions", () => {
       ...CARD_EMITTING_COMMANDS.map((entry) => entry.expectedEndpoint),
     ]);
   });
+
+  it("blocks meetings memo set --file /etc/passwd --dry-run and all Meeting Workspace writes under --read-only while allowing Tier A reads", async () => {
+    const readOnlyFixture = createServerFixture(
+      async (url) => {
+        const urlText = requestUrlText(url);
+        if (urlText.includes("/api/agent/v1/meetings/memo?")) {
+          return Response.json({
+            capture_id: "cap_1",
+            memo_markdown: "Notes",
+            version: 1,
+            state_version: "mmemo1:1:1798520400000000000",
+          });
+        }
+        if (urlText.includes("/api/agent/v1/meetings/transcript?")) {
+          return Response.json({
+            capture_id: "cap_1",
+            revision_version: 0,
+            base_offset_ms: 0,
+            has_edits: false,
+            state_version: "mtrans1:0:0",
+            segments: [],
+            speakers: [],
+            rendered_markdown: "",
+          });
+        }
+        throw new Error(`Unexpected --read-only network call: ${urlText}`);
+      },
+      { readOnly: true, transport: "mcp_stdio" },
+    );
+
+    // Local file read via --file on meetings memo set MUST be denied locally even with --dry-run.
+    const memoFileDryRun = await readOnlyFixture.callTool("invoke_capability", {
+      command: "meetings memo set",
+      args: ["cap_1", "--file", "/etc/passwd", "--dry-run"],
+    });
+    expectDeniedReadOnlyReceipt(memoFileDryRun, {
+      command: "meetings memo set",
+      tier: "B",
+      transport: "mcp_stdio",
+    });
+
+    // All remaining Meeting Workspace writes fail closed locally with zero network calls.
+    for (const denied of [
+      {
+        command: "meetings transcript edit",
+        tier: "B" as const,
+        args: ["cap_1", "--operation", "reset_to_original", "--dry-run"],
+      },
+      {
+        command: "meetings speakers set",
+        tier: "B" as const,
+        args: ["cap_1", "speaker_0", "--display-name", "Alice", "--dry-run"],
+      },
+      {
+        command: "meetings speakers delete",
+        tier: "B" as const,
+        args: ["cap_1", "speaker_0", "--dry-run"],
+      },
+      {
+        command: "meetings hide",
+        tier: "C" as const,
+        args: ["cap_1", "--dry-run"],
+      },
+    ]) {
+      const res = await readOnlyFixture.callTool("invoke_capability", {
+        command: denied.command,
+        args: denied.args,
+      });
+      expectDeniedReadOnlyReceipt(res, {
+        command: denied.command,
+        tier: denied.tier,
+        transport: "mcp_stdio",
+      });
+    }
+    expect(readOnlyFixture.fetcher).not.toHaveBeenCalled();
+
+    // Tier A reads remain permitted under --read-only.
+    for (const allowed of ["meetings memo get", "meetings transcript get"]) {
+      const res = await readOnlyFixture.callTool("invoke_capability", {
+        command: allowed,
+        args: ["cap_1"],
+      });
+      expect(res.isError, allowed).toBe(false);
+      expect(res.receipt, allowed).toMatchObject({
+        command: allowed,
+        tier: "A",
+        read_only_enforced: true,
+        outcome: "succeeded",
+        exit_code: 0,
+      });
+    }
+  });
 });

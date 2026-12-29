@@ -99,12 +99,16 @@ const excluded: Readonly<Record<string, string>> = {
     "The task sidebar's last open tab, per-Room layout state.",
   "features/rooms/task-sidebar/panel-width.ts":
     "The task sidebar's width, layout state.",
+  "features/rooms/task-sidebar/routine-local-draft.ts":
+    "Unsynced Automation drafts are user-authored work scoped to an Account, Tenant and Room. The Automation editor owns resume and explicit discard, so clearing browser preferences must not delete them.",
   "features/rooms/voice-control/voice-control-storage.ts":
     "Voice control's device and session keys, owned by the microphone session and its own disconnect.",
   "features/settings/notification-preferences.ts":
     "Per-Account local mirror of server-persisted sub-session completion notification preference (`lingerx:subsession-completion-notifications:v1:*`), managed in Settings -> General -> Notifications and cleared on logout.",
   "features/teach-task/teach-task-storage.ts":
     "Per-Account and Tenant Local Teach-a-Task Skill drafts and safe dry-run pass counts (`lingerx.teach-task.drafts.v1:*`), cleared automatically on logout.",
+  "features/usage-telemetry/usage-insights-lingerx/sidebar-quota-preference.ts":
+    "Opt-in sidebar usage indicator mode (`lingerx.usage.sidebar-quota-badge.v1`), owned by Settings -> System -> Usage & Context; clearing browser caches must not reset an explicit Settings display preference.",
   "features/voice-companion/meeting-coach-toggle.ts":
     "Briefing workspace Live Meeting Coach sidebar toggle (`linger.briefing.meeting_coach`), toggled inline in the Briefing header.",
   "features/voice-companion/meeting-companion-recap-store.ts":

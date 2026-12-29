@@ -453,6 +453,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		classifierDegraded: classifierDegraded,
 	}
 
+	var postStrictSanitizers []func()
 	if resolved.Action == ActionPseudonymize {
 		allowSet := make(map[EntityCategory]struct{}, len(c.policy.Config().AllowCategories))
 		for _, cat := range c.policy.Config().AllowCategories {
@@ -481,18 +482,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			}
 			filteredPerSlot[i] = filtered
 		}
-		totalMasked := 0
-		for i, filtered := range filteredPerSlot {
-			if len(filtered) == 0 {
-				continue
-			}
-			masked, count := c.vault.Pseudonymize(sessionID, slots[i].get(), filtered)
-			if count > 0 {
-				slots[i].set(masked)
-				totalMasked += count
-			}
-		}
-		out.maskedCount = totalMasked
+		out.maskedCount, postStrictSanitizers = pseudonymizeFilteredSlots(c.vault, sessionID, slots, filteredPerSlot)
 	}
 	if out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict {
 		if field, opaque := findOpaqueMultimodalField(doc, proto, trustedTokens); opaque {
@@ -505,8 +495,8 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		}
 	}
 	if out.action != ActionBlock {
-		// Always re-serialize canonical JSON from the inspected document tree so
-		// uninspected raw bytes (such as shadowed duplicate keys) can never reach upstream.
+		// Sanitize covert data: URI parameters and re-serialize canonical JSON.
+		sanitizeNonStrictDataURIs(doc, postStrictSanitizers)
 		encoded, err := encodeCanonicalJSON(doc)
 		if err != nil {
 			return nil, nil, err

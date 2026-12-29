@@ -205,7 +205,7 @@ func TestCustomClaudeHomeRetainsComputerPluginSkills(t *testing.T) {
 	writeSkill(t, filepath.Join(pluginRoot, "sample"), "sample", "Plugin")
 	writeSkill(t, filepath.Join(custom, "skills", "personal"), "personal", "User")
 	env := map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": custom}
-	names, err := ConfigureClaudeContextHome(t.TempDir(), t.TempDir(), pluginRoot, env, nil)
+	names, err := ConfigureClaudeContextHome(t.Context(), t.TempDir(), t.TempDir(), pluginRoot, env, nil)
 	if err != nil || !equalStrings(names, []string{"personal", "sample"}) {
 		t.Fatalf("inherited %v: %v", names, err)
 	}
