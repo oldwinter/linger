@@ -39,5 +39,7 @@ const translations: Partial<Record<string, typeof en>> = {
 };
 
 export function searchModeCopy(language: string) {
-  return translations[language] ?? en;
+  return Object.hasOwn(translations, language)
+    ? (translations[language] ?? en)
+    : en;
 }

@@ -30,6 +30,7 @@ import { LocalVaultCitationsCard } from "./local-vault-citations-card";
 import { LocalVaultSearchBox } from "./local-vault-search-box";
 import { LocalVaultsPanel } from "./local-vaults-panel";
 import { LocalVaultsSettingsPage } from "./local-vaults-settings-page";
+import { searchModeCopy } from "./search-mode-copy";
 import {
   buildLingerAskDeepLink,
   buildLingerVaultDeepLink,
@@ -1418,6 +1419,13 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
 });
 
 describe("Local vault search scope", () => {
+  it.each(["__proto__", "toString", "constructor"])(
+    "uses English copy for inherited locale key %s",
+    (language) => {
+      expect(searchModeCopy(language)).toBe(searchModeCopy("en"));
+    },
+  );
+
   const hit = {
     vault_id: SAMPLE_VAULT.vault_id,
     vault_name: SAMPLE_VAULT.label,

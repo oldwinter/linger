@@ -1,8 +1,10 @@
 package localvault
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -12,6 +14,8 @@ import (
 	"slices"
 	"strings"
 )
+
+const exactFilenameScore = 1.0
 
 type vaultSearchResult struct {
 	hits  []SearchHit
@@ -85,14 +89,15 @@ func (s *VaultStore) indexStateLocked(ctx context.Context) string {
 	if _, err := os.Stat(s.dbPath); err != nil || s.lastError != "" {
 		return "unavailable"
 	}
-	var built, chunks, indexed bool
+	var built, notes, chunks, indexed bool
 	err := s.db.QueryRowContext(ctx, `
  SELECT EXISTS(SELECT 1 FROM vault_meta WHERE key='indexed_at' AND value!=''),
- EXISTS(SELECT 1 FROM vault_chunks), EXISTS(SELECT 1 FROM vault_chunks_fts)`).Scan(&built, &chunks, &indexed)
-	if err != nil || chunks != indexed {
+ EXISTS(SELECT note_id, rel_path, frontmatter_json FROM vault_notes),
+ EXISTS(SELECT 1 FROM vault_chunks), EXISTS(SELECT 1 FROM vault_chunks_fts)`).Scan(&built, &notes, &chunks, &indexed)
+	if err != nil || notes != chunks || chunks != indexed {
 		return "unavailable"
 	}
-	if !built && (s.lastSyncedAt.IsZero() || chunks) {
+	if !built {
 		return "unindexed"
 	}
 	return "ready"
@@ -105,10 +110,21 @@ func limitOrDefault(limit int) int {
 	return min(limit, MaxSearchLimit)
 }
 
+func (req SearchRequest) hasIndexFilters() bool {
+	return len(req.Tags) > 0 || len(req.Frontmatter) > 0
+}
+
+func rankedHits(hits []SearchHit, limit int) []SearchHit {
+	slices.SortFunc(hits, func(a, b SearchHit) int {
+		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.VaultID, b.VaultID), cmp.Compare(a.RelPath, b.RelPath))
+	})
+	return hits[:min(len(hits), limit)]
+}
+
 // Search keeps the bounded hit-only interface for direct store callers.
 func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchRequest, limit int) ([]SearchHit, error) {
 	result := s.search(ctx, record, req, limit)
-	return result.hits[:min(len(result.hits), limitOrDefault(limit))], result.err
+	return rankedHits(result.hits, limitOrDefault(limit)), result.err
 }
 
 func (s *VaultStore) search(ctx context.Context, record VaultRecord, req SearchRequest, limit int) (result vaultSearchResult) {
@@ -128,7 +144,7 @@ func (s *VaultStore) search(ctx context.Context, record VaultRecord, req SearchR
 		s.mu.RUnlock()
 		return vaultSearchResult{err: errors.New("vault store is closed")}
 	}
-	if req.Mode != "filename" {
+	if req.Mode != "filename" || req.hasIndexFilters() {
 		result.index = s.indexStateLocked(ctx)
 		// Preserve incremental freshness for legacy callers, but never bootstrap
 		// a missing index or a restored, unsynced store on a search request.
@@ -149,43 +165,66 @@ func (s *VaultStore) search(ctx context.Context, record VaultRecord, req SearchR
 	if err := ctx.Err(); err != nil {
 		return vaultSearchResult{err: err}
 	}
-	if result.index == "ready" {
-		body := req
-		body.Mode = "content"
-		result.hits, err = s.searchIndexedLocked(ctx, root, record, body, limit)
+	if req.hasIndexFilters() && result.index != "ready" {
+		return result
+	}
+	needle := strings.ToLower(strings.TrimSpace(req.Query))
+	var filenames []SearchHit
+	if req.Mode == "filename" || (req.Mode != "content" && needle != "") {
+		filenames, err = s.filenameHits(ctx, root, record, req, needle, limit)
 		if err != nil {
 			if ctx.Err() != nil {
 				return vaultSearchResult{err: ctx.Err()}
 			}
-			result.index = "unavailable"
-			result.hits = nil
+			if req.hasIndexFilters() {
+				return vaultSearchResult{index: "unavailable"}
+			}
+			return vaultSearchResult{err: err}
 		}
 	}
-	if req.Mode == "content" || (req.Mode != "filename" && strings.TrimSpace(req.Query) == "") {
+	if req.Mode == "filename" || result.index != "ready" {
+		result.hits = filenames
 		return result
 	}
-	needle := strings.ToLower(strings.TrimSpace(req.Query))
+	result.hits, err = s.searchIndexedLocked(ctx, root, record, req, limit, filenames)
+	if err != nil {
+		if ctx.Err() != nil {
+			return vaultSearchResult{err: ctx.Err()}
+		}
+		if req.hasIndexFilters() {
+			filenames = nil
+		}
+		return vaultSearchResult{index: "unavailable", hits: filenames}
+	}
+	if req.Mode == "content" || needle == "" {
+		return result
+	}
 	names := make(map[string]bool, len(result.hits))
 	for i, hit := range result.hits {
-		if strings.Contains(strings.ToLower(hit.RelPath), needle) {
+		lower := strings.ToLower(hit.RelPath)
+		if strings.Contains(lower, needle) {
 			result.hits[i].MatchKind = "both"
+			result.hits[i].Score += filenameScore(lower, needle)
 			names[hit.RelPath] = true
 		}
-	}
-	filenames, err := s.filenameHits(ctx, root, record, req, needle, limit)
-	if err != nil {
-		return vaultSearchResult{err: err}
 	}
 	for _, hit := range filenames {
 		if !names[hit.RelPath] {
 			result.hits = append(result.hits, hit)
 		}
 	}
-	// Legacy queries also discover frontmatter aliases and tags.
-	if req.Mode == "" && result.index == "ready" && len(result.hits) == 0 {
-		result.hits, result.err = s.searchIndexedLocked(ctx, root, record, req, limit)
-	}
 	return result
+}
+
+// Exact paths, basenames and stems outrank any body-only match. Partial
+// filenames are a fallback below indexed matches.
+func filenameScore(lower, needle string) float64 {
+	base := path.Base(lower)
+	ext := path.Ext(base)
+	if lower == needle || base == needle || strings.TrimSuffix(base, ext) == needle || strings.TrimSuffix(lower, ext) == needle {
+		return exactFilenameScore
+	}
+	return 0
 }
 
 // Walk only directory metadata. No note is opened or parsed for a filename hit.
@@ -218,17 +257,26 @@ func (s *VaultStore) filenameHits(ctx context.Context, root *os.Root, record Vau
 		if !strings.Contains(lower, needle) || (prefix != "" && lower != prefix && !strings.HasPrefix(lower, prefix+"/")) || !s.searchable(root, rel) {
 			return nil
 		}
-		if len(req.Tags) > 0 || len(req.Frontmatter) > 0 {
+		if req.hasIndexFilters() {
 			var id int64
 			var fm string
 			err := s.db.QueryRowContext(ctx, "SELECT note_id,frontmatter_json FROM vault_notes WHERE rel_path=?", rel).Scan(&id, &fm)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if errors.Is(err, sql.ErrNoRows) || !matchesFrontmatterFilter(fm, req.Frontmatter) {
+			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
-			tags := s.loadNoteTagsLocked(ctx, id)
+			if !json.Valid([]byte(fm)) {
+				return errors.New("invalid indexed frontmatter")
+			}
+			if !matchesFrontmatterFilter(fm, req.Frontmatter) {
+				return nil
+			}
+			tags, err := s.loadNoteTagsLocked(ctx, id)
+			if err != nil {
+				return err
+			}
 			for _, raw := range req.Tags {
 				tag := normalizeTag(raw)
 				if tag != "" && !slices.ContainsFunc(tags, func(t string) bool { return t == tag || strings.HasPrefix(t, tag+"/") }) {
@@ -245,12 +293,13 @@ func (s *VaultStore) filenameHits(ctx context.Context, root *os.Root, record Vau
 			Title:           path.Base(rel),
 			StartLine:       1,
 			EndLine:         1,
-			Score:           0.01,
+			Score:           filenameScore(lower, needle),
 		})
-		if len(hits) >= limit {
-			return fs.SkipAll
+		// Keep memory bounded without losing a later exact filename.
+		if len(hits) == 2*limit {
+			hits = rankedHits(hits, limit)
 		}
 		return nil
 	})
-	return hits, err
+	return rankedHits(hits, limit), err
 }

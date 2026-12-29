@@ -187,6 +187,7 @@ type SearchHit struct {
 // SearchResponse returns ranked snippets across authorized vaults.
 type SearchResponse struct {
 	ContentIndexState string      `json:"contentIndexState,omitempty"`
+	DegradedReason    string      `json:"degradedReason,omitempty"`
 	Degraded          bool        `json:"degraded"`
 	SearchedScope     string      `json:"searchedScope"`
 	Query             string      `json:"query"`

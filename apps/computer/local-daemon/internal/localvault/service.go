@@ -232,6 +232,7 @@ func (s *Service) openMountedVault(rec VaultRecord) (*mountedVault, error) {
 	store.mountedRoot = rec.RootPath
 	store.disableContentIndex = rec.DisableContentIndex
 	store.exclude = rec.Exclude
+	store.refreshLegacyIndex(rec)
 	mv := &mountedVault{
 		record: rec,
 		store:  store,
@@ -304,7 +305,7 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	}
 	for _, existing := range s.vaults {
 		if sameHostPath(existing.record.RootPath, realRoot) {
-			if req.DisableContentIndex && !existing.record.DisableContentIndex || len(req.Exclude) > 0 && !slices.Equal(req.Exclude, existing.record.Exclude) {
+			if req.DisableContentIndex != existing.record.DisableContentIndex || len(req.Exclude) > 0 && !slices.Equal(req.Exclude, existing.record.Exclude) {
 				s.mu.Unlock()
 				return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "Unmount before changing vault indexing or exclusions.", http.StatusBadRequest)
 			}
@@ -517,6 +518,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []st
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if mv.watcher != nil {
+				mv.watcher.MarkActive()
+			}
 			results[i] = mv.store.search(ctx, mv.record, req, limit)
 		})
 	}
@@ -542,29 +546,26 @@ func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []st
 			}
 		}
 	}
-	if ready == len(targets) {
+	if response.Degraded {
+		response.DegradedReason = "content_index_" + response.ContentIndexState
+	}
+	switch {
+	case ready == len(targets):
 		response.ContentIndexState = "ready"
-		response.SearchedScope = "all"
-		if req.Mode == "content" {
+		switch req.Mode {
+		case "content":
 			response.SearchedScope = "content"
+		case "filename":
+			response.SearchedScope = "filename_only"
+		default:
+			response.SearchedScope = "all"
 		}
-	} else if ready > 0 {
+	case ready > 0:
 		response.SearchedScope = "partial"
-	} else if req.Mode == "content" {
+	case req.Mode == "content" || req.hasIndexFilters():
 		response.SearchedScope = "none"
 	}
-	sort.Slice(allHits, func(i, j int) bool {
-		if allHits[i].Score != allHits[j].Score {
-			return allHits[i].Score > allHits[j].Score
-		}
-		if allHits[i].VaultID != allHits[j].VaultID {
-			return allHits[i].VaultID < allHits[j].VaultID
-		}
-		return allHits[i].RelPath < allHits[j].RelPath
-	})
-	if len(allHits) > limit {
-		allHits = allHits[:limit]
-	}
+	allHits = rankedHits(allHits, limit)
 	response.TotalHits = len(allHits)
 	response.DurationMs = time.Since(started).Milliseconds()
 	response.Hits = allHits
@@ -604,9 +605,15 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 		return ReadResponse{}, newVaultError(ErrCodeInvalidInput, "vault_read requires path or wikilink.", http.StatusBadRequest)
 	}
 
-	data, verifiedRel, err := SafeReadFile(mv.record.RootPath, normRel, MaxNoteFileBytes)
+	if excluded(normRel, mv.record.Exclude) {
+		return ReadResponse{}, excludedPathError()
+	}
+	data, verifiedRel, err := SafeReadFile(mv.record.RootPath, normRel, MaxNoteFileBytes, mv.record.Exclude...)
 	if err != nil {
 		return ReadResponse{}, sanitizeServiceError(err, "Failed to read local vault note")
+	}
+	if excluded(verifiedRel, mv.record.Exclude) {
+		return ReadResponse{}, excludedPathError()
 	}
 	content := strings.TrimPrefix(string(data), "\ufeff")
 	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
@@ -739,7 +746,7 @@ func (s *Service) AppendInbox(ctx context.Context, req AppendInboxRequest, allow
 		)
 	}
 	finalRel, written, created, err := SafeAppendInboxFile(
-		rec.RootPath, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading,
+		rec.RootPath, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading, rec.Exclude...,
 	)
 	if err != nil {
 		return AppendInboxResponse{}, err
@@ -772,7 +779,7 @@ func (s *Service) ResolveFile(ctx context.Context, vaultSelector, relPath string
 	if err != nil {
 		return ResolvedFileResult{}, err
 	}
-	normRel, realTarget, err := SafeResolveFile(snap.record.RootPath, relPath)
+	normRel, realTarget, err := SafeResolveFile(snap.record.RootPath, relPath, snap.record.Exclude...)
 	if err != nil {
 		return ResolvedFileResult{}, err
 	}

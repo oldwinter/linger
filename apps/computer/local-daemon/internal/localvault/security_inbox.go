@@ -297,7 +297,7 @@ func openRealDirStepByStep(base *os.Root, relDir string) (*os.Root, error) {
 // SafeAppendInboxFile writes or appends Markdown content strictly inside
 // <rootReal>/<writableSubpath>/ using kernel-confined os.OpenRoot.
 func SafeAppendInboxFile(
-	rootReal, writableSubpath, rawRelPath, content, mode, heading string,
+	rootReal, writableSubpath, rawRelPath, content, mode, heading string, exclude ...string,
 ) (finalRelPath string, bytesWritten int, created bool, err error) {
 	if writableSubpath == "" {
 		return "", 0, false, newVaultError(ErrCodeReadOnly, "This vault does not have an authorized writable inbox directory.", http.StatusForbidden)
@@ -347,6 +347,10 @@ func SafeAppendInboxFile(
 	}
 
 	finalRelPath = path.Join(normSub, normTarget)
+	// Check the vault-relative destination before creating directories or files.
+	if excluded(finalRelPath, exclude) {
+		return "", 0, false, excludedPathError()
+	}
 	lockKey, err := verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath)
 	if err != nil {
 		return "", 0, false, err
