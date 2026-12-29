@@ -481,29 +481,31 @@ func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
 			{name: "empty_body", contentType: "", body: ""},
 		} {
 			t.Run(bodyCase.name, func(t *testing.T) {
-				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
-				rt := &scriptedOMLXRoundTripper{
-					fn: func(_ int, req *http.Request) (*http.Response, error) {
-						assertUnauthenticatedProbeRequest(t, req)
-						return makeOMLXHTTPResponse(req, http.StatusOK, bodyCase.contentType, bodyCase.body), nil
-					},
-				}
-				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
-					OMLXAPIKeyEnvKey: "sk-explicit-env-must-not-leak-to-probe",
-				}))
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				if got := rt.calls.Load(); got != 1 {
-					t.Fatalf("probe calls = %d, want 1", got)
-				}
-				if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
-					t.Fatalf("unexpected result: %+v", res)
-				}
-				if res.Backend.Config().BasePath != "" || strings.HasPrefix(res.Backend.Config().APIKey, "omlx-") {
-					t.Fatalf("expected attached external config without managed BasePath/ephemeral key, got %+v", res.Backend.Config())
-				}
-				fx.assertZeroManagedSubdirSideEffects(t)
+				synctest.Test(t, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+					rt := &scriptedOMLXRoundTripper{
+						fn: func(_ int, req *http.Request) (*http.Response, error) {
+							assertUnauthenticatedProbeRequest(t, req)
+							return makeOMLXHTTPResponse(req, http.StatusOK, bodyCase.contentType, bodyCase.body), nil
+						},
+					}
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+						OMLXAPIKeyEnvKey: "sk-explicit-env-must-not-leak-to-probe",
+					}))
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if got := rt.calls.Load(); got != 1 {
+						t.Fatalf("probe calls = %d, want 1", got)
+					}
+					if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
+						t.Fatalf("unexpected result: %+v", res)
+					}
+					if res.Backend.Config().BasePath != "" || strings.HasPrefix(res.Backend.Config().APIKey, "omlx-") {
+						t.Fatalf("expected attached external config without managed BasePath/ephemeral key, got %+v", res.Backend.Config())
+					}
+					fx.assertZeroManagedSubdirSideEffects(t)
+				})
 			})
 		}
 	})
@@ -514,13 +516,14 @@ func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
 			fn: func(_ int, req *http.Request) (*http.Response, error) {
 				assertUnauthenticatedProbeRequest(t, req)
 				return nil, &net.OpError{
-					Op:  "dial",
-					Net: "tcp",
-					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					Op:   "dial",
+					Net:  "tcp",
+					Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
 				}
 			},
 		}
-		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 500*time.Millisecond, nil))
 		if err != nil {
 			t.Fatalf("unexpected error on ECONNREFUSED: %v", err)
 		}
@@ -561,27 +564,29 @@ func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
 	})
 
 	t.Run("d_503_then_200_attaches_without_duplicate_managed_launch", func(t *testing.T) {
-		fx := newOMLXDiscoveryFixture(t, "")
-		rt := &scriptedOMLXRoundTripper{
-			fn: func(attempt int, req *http.Request) (*http.Response, error) {
-				assertUnauthenticatedProbeRequest(t, req)
-				if attempt == 1 {
-					return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
-				}
-				return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
-			},
-		}
-		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-		if err != nil {
-			t.Fatalf("unexpected error on 503->200: %v", err)
-		}
-		if got := rt.calls.Load(); got != 2 {
-			t.Fatalf("probe calls = %d, want 2", got)
-		}
-		if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
-			t.Fatalf("expected attached mode after 503->200 retry, got mode=%q", res.Mode)
-		}
-		fx.assertZeroStateDirSideEffects(t)
+		synctest.Test(t, func(t *testing.T) {
+			fx := newOMLXDiscoveryFixture(t, "")
+			rt := &scriptedOMLXRoundTripper{
+				fn: func(attempt int, req *http.Request) (*http.Response, error) {
+					assertUnauthenticatedProbeRequest(t, req)
+					if attempt == 1 {
+						return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
+					}
+					return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+				},
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+			if err != nil {
+				t.Fatalf("unexpected error on 503->200: %v", err)
+			}
+			if got := rt.calls.Load(); got != 2 {
+				t.Fatalf("probe calls = %d, want 2", got)
+			}
+			if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
+				t.Fatalf("expected attached mode after 503->200 retry, got mode=%q", res.Mode)
+			}
+			fx.assertZeroStateDirSideEffects(t)
+		})
 	})
 
 	t.Run("e_429_and_conn_reset_then_200_attach", func(t *testing.T) {
@@ -609,27 +614,29 @@ func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
 			},
 		} {
 			t.Run(firstFailure.name, func(t *testing.T) {
-				fx := newOMLXDiscoveryFixture(t, "")
-				rt := &scriptedOMLXRoundTripper{
-					fn: func(attempt int, req *http.Request) (*http.Response, error) {
-						assertUnauthenticatedProbeRequest(t, req)
-						if attempt == 1 {
-							return firstFailure.fn(req)
-						}
-						return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
-					},
-				}
-				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-				if err != nil {
-					t.Fatalf("unexpected error on %s->200: %v", firstFailure.name, err)
-				}
-				if got := rt.calls.Load(); got != 2 {
-					t.Fatalf("probe calls = %d, want 2", got)
-				}
-				if res.Mode != OMLXDiscoveryAttached || res.Backend == nil {
-					t.Fatalf("expected attached mode after %s->200 retry, got %+v", firstFailure.name, res)
-				}
-				fx.assertZeroStateDirSideEffects(t)
+				synctest.Test(t, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "")
+					rt := &scriptedOMLXRoundTripper{
+						fn: func(attempt int, req *http.Request) (*http.Response, error) {
+							assertUnauthenticatedProbeRequest(t, req)
+							if attempt == 1 {
+								return firstFailure.fn(req)
+							}
+							return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+						},
+					}
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+					if err != nil {
+						t.Fatalf("unexpected error on %s->200: %v", firstFailure.name, err)
+					}
+					if got := rt.calls.Load(); got != 2 {
+						t.Fatalf("probe calls = %d, want 2", got)
+					}
+					if res.Mode != OMLXDiscoveryAttached || res.Backend == nil {
+						t.Fatalf("expected attached mode after %s->200 retry, got %+v", firstFailure.name, res)
+					}
+					fx.assertZeroStateDirSideEffects(t)
+				})
 			})
 		}
 	})
@@ -666,55 +673,59 @@ func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
 	})
 
 	t.Run("g_consecutive_503_fails_safe_without_spawning_managed", func(t *testing.T) {
-		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
-		rt := &scriptedOMLXRoundTripper{
-			fn: func(_ int, req *http.Request) (*http.Response, error) {
-				assertUnauthenticatedProbeRequest(t, req)
-				return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"loading"}`), nil
-			},
-		}
-		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
-			t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
-		}
-		var probeErr *OMLXAttachProbeError
-		if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeBusyStatus || probeErr.HTTPStatus != http.StatusServiceUnavailable || probeErr.Attempts != 2 {
-			t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
-		}
-		if got := rt.calls.Load(); got != 2 {
-			t.Fatalf("probe calls = %d, want 2", got)
-		}
-		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
-			t.Fatalf("expected zero backend on consecutive 503, got %+v", res)
-		}
-		fx.assertZeroStateDirSideEffects(t)
+		synctest.Test(t, func(t *testing.T) {
+			fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+			rt := &scriptedOMLXRoundTripper{
+				fn: func(_ int, req *http.Request) (*http.Response, error) {
+					assertUnauthenticatedProbeRequest(t, req)
+					return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"loading"}`), nil
+				},
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+			if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+				t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+			}
+			var probeErr *OMLXAttachProbeError
+			if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeBusyStatus || probeErr.HTTPStatus != http.StatusServiceUnavailable || probeErr.Attempts != 2 {
+				t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+			}
+			if got := rt.calls.Load(); got != 2 {
+				t.Fatalf("probe calls = %d, want 2", got)
+			}
+			if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+				t.Fatalf("expected zero backend on consecutive 503, got %+v", res)
+			}
+			fx.assertZeroStateDirSideEffects(t)
+		})
 	})
 
 	t.Run("h_401_and_403_fail_safe_immediately", func(t *testing.T) {
 		for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 			t.Run(strconv.Itoa(statusCode), func(t *testing.T) {
-				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
-				rt := &scriptedOMLXRoundTripper{
-					fn: func(_ int, req *http.Request) (*http.Response, error) {
-						assertUnauthenticatedProbeRequest(t, req)
-						return makeOMLXHTTPResponse(req, statusCode, "application/json", `{"error":"auth"}`), nil
-					},
-				}
-				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
-					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable on HTTP %d (res=%+v)", err, statusCode, res)
-				}
-				var probeErr *OMLXAttachProbeError
-				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeAuthRejected || probeErr.HTTPStatus != statusCode || probeErr.Attempts != 1 {
-					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
-				}
-				if got := rt.calls.Load(); got != 1 {
-					t.Fatalf("probe calls = %d, want 1", got)
-				}
-				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
-					t.Fatalf("expected zero backend on HTTP %d, got %+v", statusCode, res)
-				}
-				fx.assertZeroStateDirSideEffects(t)
+				synctest.Test(t, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+					rt := &scriptedOMLXRoundTripper{
+						fn: func(_ int, req *http.Request) (*http.Response, error) {
+							assertUnauthenticatedProbeRequest(t, req)
+							return makeOMLXHTTPResponse(req, statusCode, "application/json", `{"error":"auth"}`), nil
+						},
+					}
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+					if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+						t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable on HTTP %d (res=%+v)", err, statusCode, res)
+					}
+					var probeErr *OMLXAttachProbeError
+					if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeAuthRejected || probeErr.HTTPStatus != statusCode || probeErr.Attempts != 1 {
+						t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+					}
+					if got := rt.calls.Load(); got != 1 {
+						t.Fatalf("probe calls = %d, want 1", got)
+					}
+					if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+						t.Fatalf("expected zero backend on HTTP %d, got %+v", statusCode, res)
+					}
+					fx.assertZeroStateDirSideEffects(t)
+				})
 			})
 		}
 	})
@@ -735,57 +746,62 @@ func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
 			{name: "sniff_comment_then_html", contentType: "", body: "<!-- banner -->\n<html><body>app</body></html>"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
-				rt := &scriptedOMLXRoundTripper{
-					fn: func(_ int, req *http.Request) (*http.Response, error) {
-						assertUnauthenticatedProbeRequest(t, req)
-						return makeOMLXHTTPResponse(req, http.StatusOK, tc.contentType, tc.body), nil
-					},
-				}
-				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
-					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable on HTML 200 (%s), got res=%+v", err, tc.name, res)
-				}
-				var probeErr *OMLXAttachProbeError
-				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedHTML || probeErr.HTTPStatus != http.StatusOK || probeErr.Attempts != 1 {
-					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
-				}
-				if got := rt.calls.Load(); got != 1 {
-					t.Fatalf("probe calls = %d, want 1", got)
-				}
-				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
-					t.Fatalf("expected zero attach and zero managed backend on HTML 200, got %+v", res)
-				}
-				fx.assertZeroStateDirSideEffects(t)
+				synctest.Test(t, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+					rt := &scriptedOMLXRoundTripper{
+						fn: func(_ int, req *http.Request) (*http.Response, error) {
+							assertUnauthenticatedProbeRequest(t, req)
+							return makeOMLXHTTPResponse(req, http.StatusOK, tc.contentType, tc.body), nil
+						},
+					}
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+					if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+						t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable on HTML 200 (%s), got res=%+v", err, tc.name, res)
+					}
+					var probeErr *OMLXAttachProbeError
+					if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedHTML || probeErr.HTTPStatus != http.StatusOK || probeErr.Attempts != 1 {
+						t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+					}
+					if got := rt.calls.Load(); got != 1 {
+						t.Fatalf("probe calls = %d, want 1", got)
+					}
+					if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+						t.Fatalf("expected zero attach and zero managed backend on HTML 200, got %+v", res)
+					}
+					fx.assertZeroStateDirSideEffects(t)
+				})
 			})
 		}
 	})
 
 	t.Run("l_auto_start_disabled_after_econnrefused_has_zero_side_effects", func(t *testing.T) {
-		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
-		rt := &scriptedOMLXRoundTripper{
-			fn: func(_ int, req *http.Request) (*http.Response, error) {
-				assertUnauthenticatedProbeRequest(t, req)
-				return nil, &net.OpError{
-					Op:  "dial",
-					Net: "tcp",
-					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
-				}
-			},
-		}
-		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
-			OMLXAutoStartEnvKey: "false",
-		}))
-		if err != nil {
-			t.Fatalf("unexpected error when auto-start disabled: %v", err)
-		}
-		if got := rt.calls.Load(); got != 1 {
-			t.Fatalf("probe calls = %d, want 1", got)
-		}
-		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
-			t.Fatalf("expected OMLXDiscoveryNone, got %+v", res)
-		}
-		fx.assertZeroStateDirSideEffects(t)
+		synctest.Test(t, func(t *testing.T) {
+			fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+			rt := &scriptedOMLXRoundTripper{
+				fn: func(_ int, req *http.Request) (*http.Response, error) {
+					assertUnauthenticatedProbeRequest(t, req)
+					return nil, &net.OpError{
+						Op:   "dial",
+						Net:  "tcp",
+						Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451},
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					}
+				},
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+				OMLXAutoStartEnvKey: "false",
+			}))
+			if err != nil {
+				t.Fatalf("unexpected error when auto-start disabled: %v", err)
+			}
+			if got := rt.calls.Load(); got != 1 {
+				t.Fatalf("probe calls = %d, want 1", got)
+			}
+			if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+				t.Fatalf("expected OMLXDiscoveryNone, got %+v", res)
+			}
+			fx.assertZeroStateDirSideEffects(t)
+		})
 	})
 
 	t.Run("m_explicit_url_priority_skips_settings_probe", func(t *testing.T) {
@@ -985,13 +1001,20 @@ func TestProbeOMLXHealthLoopbackClassification(t *testing.T) {
 	if outcome := probeOMLXHealthLoopback(context.Background(), "http://192.168.1.10:8000", 50*time.Millisecond, nil); outcome.status != OMLXProbeInvalidEndpoint {
 		t.Fatalf("non-loopback outcome = %+v, want %q", outcome, OMLXProbeInvalidEndpoint)
 	}
-	if !isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", wsaeConnRefused)}, "windows") {
-		t.Fatal("expected Windows WSAECONNREFUSED (10061) to classify as connection refused")
+	v4Addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451}
+	if !isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp", Addr: v4Addr, Err: os.NewSyscallError("connectex", wsaeConnRefused)}, "windows") {
+		t.Fatal("expected Windows WSAECONNREFUSED (10061) with loopback TCPAddr to classify as connection refused")
 	}
-	if !isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", windowsErrorConnectionRefused)}, "windows") {
-		t.Fatal("expected Windows ERROR_CONNECTION_REFUSED (1225) to classify as connection refused")
+	if !isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp4", Addr: v4Addr, Err: os.NewSyscallError("connectex", windowsErrorConnectionRefused)}, "windows") {
+		t.Fatal("expected Windows ERROR_CONNECTION_REFUSED (1225) with loopback TCPAddr to classify as connection refused")
 	}
-	if isOMLXProbeConnRefusedForOS(&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", wsaeConnRefused)}, "windows") {
+	if isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", wsaeConnRefused)}, "windows") {
+		t.Fatal("addressless dial OpError must not classify as dial connection refused")
+	}
+	if isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp6", Addr: v4Addr, Err: os.NewSyscallError("connectex", wsaeConnRefused)}, "windows") {
+		t.Fatal("cross-family tcp6 dial OpError with IPv4 TCPAddr must not classify as dial connection refused")
+	}
+	if isOMLXProbeConnRefusedForOS(&net.OpError{Op: "read", Net: "tcp", Addr: v4Addr, Err: os.NewSyscallError("wsarecv", wsaeConnRefused)}, "windows") {
 		t.Fatal("post-connect read OpError must not classify as dial connection refused")
 	}
 	if !isOMLXProbeConnResetOrEOFForOS(&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", windowsWSAECONNRESET)}, "windows") {
@@ -1146,6 +1169,14 @@ type testTimeoutNetError struct{}
 func (testTimeoutNetError) Error() string   { return "simulated i/o timeout" }
 func (testTimeoutNetError) Timeout() bool   { return true }
 func (testTimeoutNetError) Temporary() bool { return true }
+
+type testStringNetAddr struct {
+	network string
+	addr    string
+}
+
+func (a testStringNetAddr) Network() string { return a.network }
+func (a testStringNetAddr) String() string  { return a.addr }
 
 type trackingProbeReadCloser struct {
 	data       string
@@ -1380,27 +1411,29 @@ func TestDiscoverOrCreateOMLXBackendWrappedAndWindowsTimeoutsRetry(t *testing.T)
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fx := newOMLXDiscoveryFixture(t, "")
-			rt := &scriptedOMLXRoundTripper{
-				fn: func(attempt int, req *http.Request) (*http.Response, error) {
-					assertUnauthenticatedProbeRequest(t, req)
-					if attempt == 1 {
-						return nil, tc.err
-					}
-					return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
-				},
-			}
-			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-			if err != nil {
-				t.Fatalf("unexpected error on %s->200: %v", tc.name, err)
-			}
-			if got := rt.calls.Load(); got != 2 {
-				t.Fatalf("probe calls = %d, want 2", got)
-			}
-			if res.Mode != OMLXDiscoveryAttached || res.Backend == nil {
-				t.Fatalf("expected OMLXDiscoveryAttached after retry, got %+v", res)
-			}
-			fx.assertZeroStateDirSideEffects(t)
+			synctest.Test(t, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "")
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(attempt int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						if attempt == 1 {
+							return nil, tc.err
+						}
+						return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+				if err != nil {
+					t.Fatalf("unexpected error on %s->200: %v", tc.name, err)
+				}
+				if got := rt.calls.Load(); got != 2 {
+					t.Fatalf("probe calls = %d, want 2", got)
+				}
+				if res.Mode != OMLXDiscoveryAttached || res.Backend == nil {
+					t.Fatalf("expected OMLXDiscoveryAttached after retry, got %+v", res)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
 		})
 	}
 }
@@ -1825,11 +1858,12 @@ func TestDiscoverOrCreateOMLXBackendR2RegressionSuite(t *testing.T) {
 	})
 
 	t.Run("p2_3_joined_timeout_and_non_dial_or_mixed_refusal_never_fall_back_to_managed", func(t *testing.T) {
-		dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ETIMEDOUT}
-		readRefused := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNREFUSED}
-		dialRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
-		readReset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
-		nestedDialOverReadRefused := &net.OpError{Op: "dial", Net: "tcp", Err: readRefused}
+		targetAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451}
+		dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Addr: targetAddr, Err: syscall.ETIMEDOUT}
+		readRefused := &net.OpError{Op: "read", Net: "tcp", Addr: targetAddr, Err: syscall.ECONNREFUSED}
+		dialRefused := &net.OpError{Op: "dial", Net: "tcp", Addr: targetAddr, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+		readReset := &net.OpError{Op: "read", Net: "tcp", Addr: targetAddr, Err: syscall.ECONNRESET}
+		nestedDialOverReadRefused := &net.OpError{Op: "dial", Net: "tcp", Addr: targetAddr, Err: readRefused}
 		for _, tc := range []struct {
 			name       string
 			err        error
@@ -1874,50 +1908,52 @@ func TestDiscoverOrCreateOMLXBackendR2RegressionSuite(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fx := newOMLXDiscoveryFixture(t, "fixture")
-				rt := &scriptedOMLXRoundTripper{
-					fn: func(_ int, req *http.Request) (*http.Response, error) {
-						assertUnauthenticatedProbeRequest(t, req)
-						return nil, tc.err
-					},
-				}
-				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
-				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
-					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
-				}
-				var probeErr *OMLXAttachProbeError
-				if !errors.As(err, &probeErr) || probeErr.Status != tc.wantStatus || probeErr.Attempts != int(tc.wantCalls) {
-					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
-				}
-				if got := rt.calls.Load(); got != tc.wantCalls {
-					t.Fatalf("probe calls = %d, want %d", got, tc.wantCalls)
-				}
-				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
-					t.Fatalf("expected zero backend (no managed fallback), got %+v", res)
-				}
-				fx.assertZeroStateDirSideEffects(t)
+				synctest.Test(t, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "fixture")
+					rt := &scriptedOMLXRoundTripper{
+						fn: func(_ int, req *http.Request) (*http.Response, error) {
+							assertUnauthenticatedProbeRequest(t, req)
+							return nil, tc.err
+						},
+					}
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+					if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+						t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+					}
+					var probeErr *OMLXAttachProbeError
+					if !errors.As(err, &probeErr) || probeErr.Status != tc.wantStatus || probeErr.Attempts != int(tc.wantCalls) {
+						t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+					}
+					if got := rt.calls.Load(); got != tc.wantCalls {
+						t.Fatalf("probe calls = %d, want %d", got, tc.wantCalls)
+					}
+					if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+						t.Fatalf("expected zero backend (no managed fallback), got %+v", res)
+					}
+					fx.assertZeroStateDirSideEffects(t)
+				})
 			})
 		}
 
-		// When all joined branches are genuine dial refusals (such as dual-stack ::1 + 127.0.0.1),
+		// When all joined branches are genuine dial refusals matching the probed target,
 		// managed fallback remains eligible.
-		dualStackDialRefused := errors.Join(
-			&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
-			&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
+		joinedMatchingIPv4Refused := errors.Join(
+			&net.OpError{Op: "dial", Net: "tcp4", Addr: targetAddr, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
+			&net.OpError{Op: "dial", Net: "tcp", Addr: targetAddr, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
 		)
 		fx := newOMLXDiscoveryFixture(t, "fixture")
 		rt := &scriptedOMLXRoundTripper{
 			fn: func(_ int, req *http.Request) (*http.Response, error) {
 				assertUnauthenticatedProbeRequest(t, req)
-				return nil, dualStackDialRefused
+				return nil, joinedMatchingIPv4Refused
 			},
 		}
-		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 500*time.Millisecond, nil))
 		if err != nil {
-			t.Fatalf("unexpected error when all branches are dial refusals: %v", err)
+			t.Fatalf("unexpected error when all branches are matching dial refusals: %v", err)
 		}
 		if res.Mode != OMLXDiscoveryManaged || res.Backend == nil || rt.calls.Load() != 1 {
-			t.Fatalf("expected managed fallback in 1 call on dual-stack dial refusal, got res=%+v calls=%d", res, rt.calls.Load())
+			t.Fatalf("expected managed fallback in 1 call on matching joined dial refusal, got res=%+v calls=%d", res, rt.calls.Load())
 		}
 	})
 
@@ -2203,10 +2239,13 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 	})
 
 	t.Run("unproven_or_conflicting_refusal_branches_never_authorize_managed_fallback", func(t *testing.T) {
+		targetV4Addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451}
+		targetV6Addr := &net.TCPAddr{IP: net.IPv6loopback, Port: 18451}
 		good := &net.OpError{
-			Op:  "dial",
-			Net: "tcp",
-			Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: targetV4Addr,
+			Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
 		}
 		pathReadRefused := &os.PathError{
 			Op:   "read",
@@ -2217,6 +2256,125 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 			name string
 			err  error
 		}{
+			{
+				name: "addressless_tcp6_connect_refused",
+				err: &net.OpError{
+					Op:  "dial",
+					Net: "tcp6",
+					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "addressless_tcp4_connect_refused",
+				err: &net.OpError{
+					Op:  "dial",
+					Net: "tcp4",
+					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "addressless_tcp_connect_refused",
+				err: &net.OpError{
+					Op:  "dial",
+					Net: "tcp",
+					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "cross_family_tcp6_net_with_ipv4_addr_on_ipv4_target",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: targetV4Addr,
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "ipv6_loopback_tcp6_refused_on_ipv4_target",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp6",
+					Addr: targetV6Addr,
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "joined_valid_ipv4_and_addressless_tcp6_refused",
+				err: errors.Join(
+					good,
+					&net.OpError{
+						Op:  "dial",
+						Net: "tcp6",
+						Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				),
+			},
+			{
+				name: "joined_valid_ipv4_and_ipv6_loopback_refused",
+				err: errors.Join(
+					good,
+					&net.OpError{
+						Op:   "dial",
+						Net:  "tcp6",
+						Addr: targetV6Addr,
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				),
+			},
+			{
+				name: "mismatched_ipv4_loopback_127_0_0_2_on_127_0_0_1_target",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp4",
+					Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 18451},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "custom_addr_tcp6_network_with_ipv4_hostport",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp4",
+					Addr: testStringNetAddr{network: "tcp6", addr: "127.0.0.1:18451"},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "custom_addr_ipv4_mapped_ipv6_on_ipv4_target",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp",
+					Addr: testStringNetAddr{network: "tcp", addr: "[::ffff:127.0.0.1]:18451"},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "ipv4_tcp_addr_with_unexpected_ipv6_zone",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp4",
+					Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451, Zone: "lo0"},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "typed_nil_tcp_addr_on_dial_op",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp4",
+					Addr: (*net.TCPAddr)(nil),
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
+			{
+				name: "unresolved_localhost_hostport_addr_on_dial_op",
+				err: &net.OpError{
+					Op:   "dial",
+					Net:  "tcp",
+					Addr: testStringNetAddr{network: "tcp", addr: "localhost:18451"},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				},
+			},
 			{
 				name: "joined_good_then_path_read_refused",
 				err:  errors.Join(good, pathReadRefused),
@@ -2247,52 +2405,56 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 			},
 			{
 				name: "tcp_dial_op_without_connect_syscall",
-				err:  &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+				err:  &net.OpError{Op: "dial", Net: "tcp", Addr: targetV4Addr, Err: syscall.ECONNREFUSED},
 			},
 			{
 				name: "split_dial_and_connect_across_top_level_join",
 				err: errors.Join(
-					&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+					&net.OpError{Op: "dial", Net: "tcp", Addr: targetV4Addr, Err: syscall.ECONNREFUSED},
 					os.NewSyscallError("connect", syscall.ECONNREFUSED),
 				),
 			},
 			{
 				name: "split_connect_and_bare_errno_inside_dial_op",
 				err: &net.OpError{
-					Op:  "dial",
-					Net: "tcp",
-					Err: errors.Join(syscall.ECONNREFUSED, os.NewSyscallError("connect", syscall.ECONNREFUSED)),
+					Op:   "dial",
+					Net:  "tcp",
+					Addr: targetV4Addr,
+					Err:  errors.Join(syscall.ECONNREFUSED, os.NewSyscallError("connect", syscall.ECONNREFUSED)),
 				},
 			},
 			{
 				name: "inverted_connect_syscall_outside_dial_op",
 				err: &os.SyscallError{
 					Syscall: "connect",
-					Err:     &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+					Err:     &net.OpError{Op: "dial", Net: "tcp", Addr: targetV4Addr, Err: syscall.ECONNREFUSED},
 				},
 			},
 			{
 				name: "udp_dial_with_connect_syscall",
 				err: &net.OpError{
-					Op:  "dial",
-					Net: "udp",
-					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					Op:   "dial",
+					Net:  "udp",
+					Addr: targetV4Addr,
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
 				},
 			},
 			{
 				name: "unix_dial_with_connect_syscall",
 				err: &net.OpError{
-					Op:  "dial",
-					Net: "unix",
-					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					Op:   "dial",
+					Net:  "unix",
+					Addr: &net.UnixAddr{Name: "/tmp/omlx.sock", Net: "unix"},
+					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
 				},
 			},
 			{
 				name: "proxyconnect_op_wrapping_good",
 				err: &net.OpError{
-					Op:  "proxyconnect",
-					Net: "tcp",
-					Err: good,
+					Op:   "proxyconnect",
+					Net:  "tcp",
+					Addr: targetV4Addr,
+					Err:  good,
 				},
 			},
 			{
@@ -2318,7 +2480,7 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 				err: &net.OpError{
 					Op:   "dial",
 					Net:  "tcp",
-					Addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 18451},
+					Addr: targetV6Addr,
 					Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
 				},
 			},
@@ -2332,35 +2494,278 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fx := newOMLXDiscoveryFixture(t, "fixture")
-				rt := &scriptedOMLXRoundTripper{
-					fn: func(_ int, req *http.Request) (*http.Response, error) {
-						assertUnauthenticatedProbeRequest(t, req)
-						return nil, tc.err
-					},
-				}
-				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
-					OMLXAutoStartEnvKey: "true",
-				}))
-				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
-					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
-				}
-				var probeErr *OMLXAttachProbeError
-				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedResponse || probeErr.Attempts != 1 {
-					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
-				}
-				if got := rt.calls.Load(); got != 1 {
-					t.Fatalf("probe calls = %d, want 1", got)
-				}
-				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
-					t.Fatalf("expected zero backend (no managed fallback), got %+v", res)
-				}
-				fx.assertZeroStateDirSideEffects(t)
+				synctest.Test(t, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "fixture")
+					rt := &scriptedOMLXRoundTripper{
+						fn: func(_ int, req *http.Request) (*http.Response, error) {
+							assertUnauthenticatedProbeRequest(t, req)
+							return nil, tc.err
+						},
+					}
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+						OMLXAutoStartEnvKey: "true",
+					}))
+					if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+						t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+					}
+					var probeErr *OMLXAttachProbeError
+					if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedResponse || probeErr.Attempts != 1 {
+						t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+					}
+					if got := rt.calls.Load(); got != 1 {
+						t.Fatalf("probe calls = %d, want 1", got)
+					}
+					if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+						t.Fatalf("expected zero backend (no managed fallback), got %+v", res)
+					}
+					fx.assertZeroStateDirSideEffects(t)
+				})
 			})
 		}
 
+		t.Run("ipv6_target_rejects_addressless_and_cross_family_refusals", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				err  error
+			}{
+				{
+					name: "addressless_tcp6",
+					err: &net.OpError{
+						Op:  "dial",
+						Net: "tcp6",
+						Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "cross_family_tcp4_net_with_ipv6_addr",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp4",
+						Addr: targetV6Addr,
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "ipv4_addr_on_ipv6_target",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp4",
+						Addr: targetV4Addr,
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "wrong_port_ipv6_addr",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp6",
+						Addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 3128},
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						fx := newOMLXDiscoveryFixture(t, "fixture")
+						settingsRaw, err := json.Marshal(map[string]any{
+							"server": map[string]any{"host": "::1", "port": 18451},
+							"auth":   map[string]any{"api_key": "fixture"},
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(fx.settingsPath, settingsRaw, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						fx.settingsRaw = settingsRaw
+
+						rt := &scriptedOMLXRoundTripper{
+							fn: func(_ int, req *http.Request) (*http.Response, error) {
+								assertUnauthenticatedProbeRequest(t, req)
+								return nil, tc.err
+							},
+						}
+						res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+							OMLXAutoStartEnvKey: "true",
+						}))
+						if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+							t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+						}
+						var probeErr *OMLXAttachProbeError
+						if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedResponse || probeErr.Attempts != 1 {
+							t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+						}
+						if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+							t.Fatalf("expected zero backend on %s, got %+v", tc.name, res)
+						}
+						fx.assertZeroStateDirSideEffects(t)
+					})
+				})
+			}
+		})
+
+		t.Run("localhost_dual_stack_refusal_controls", func(t *testing.T) {
+			for _, badCase := range []struct {
+				name string
+				err  error
+			}{
+				{
+					name: "addressless_tcp6_on_localhost",
+					err: &net.OpError{
+						Op:  "dial",
+						Net: "tcp6",
+						Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "addressless_tcp4_on_localhost",
+					err: &net.OpError{
+						Op:  "dial",
+						Net: "tcp4",
+						Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "cross_family_tcp6_with_ipv4_addr_on_localhost",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp6",
+						Addr: targetV4Addr,
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "cross_family_tcp4_with_ipv6_addr_on_localhost",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp4",
+						Addr: targetV6Addr,
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "non_canonical_127_0_0_2_on_localhost",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp4",
+						Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 18451},
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "wrong_port_on_localhost",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp4",
+						Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3128},
+						Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+					},
+				},
+				{
+					name: "joined_valid_ipv6_and_addressless_tcp4_on_localhost",
+					err: errors.Join(
+						&net.OpError{
+							Op:   "dial",
+							Net:  "tcp6",
+							Addr: targetV6Addr,
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+						&net.OpError{
+							Op:  "dial",
+							Net: "tcp4",
+							Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+					),
+				},
+				{
+					name: "nested_conflicting_ipv4_wrapping_ipv6_dial_ops_on_localhost",
+					err: &net.OpError{
+						Op:   "dial",
+						Net:  "tcp4",
+						Addr: targetV4Addr,
+						Err: &net.OpError{
+							Op:   "dial",
+							Net:  "tcp6",
+							Addr: targetV6Addr,
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+					},
+				},
+			} {
+				t.Run("reject_"+badCase.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						rt := &scriptedOMLXRoundTripper{
+							fn: func(_ int, req *http.Request) (*http.Response, error) {
+								assertUnauthenticatedProbeRequest(t, req)
+								return nil, badCase.err
+							},
+						}
+						outcome, attempts := probeOMLXAttachLoopback(context.Background(), "http://localhost:18451", 120*time.Millisecond, &http.Client{Transport: rt})
+						if outcome.status != OMLXProbeUnexpectedResponse || attempts != 1 {
+							t.Fatalf("outcome=%+v attempts=%d, want %q in 1 attempt", outcome, attempts, OMLXProbeUnexpectedResponse)
+						}
+					})
+				})
+			}
+
+			for _, okCase := range []struct {
+				name string
+				err  error
+			}{
+				{
+					name: "dual_stack_tcp_addrs",
+					err: errors.Join(
+						&net.OpError{
+							Op:   "dial",
+							Net:  "tcp6",
+							Addr: targetV6Addr,
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+						&net.OpError{
+							Op:   "dial",
+							Net:  "tcp4",
+							Addr: targetV4Addr,
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+					),
+				},
+				{
+					name: "dual_stack_parseable_hostport_addrs",
+					err: errors.Join(
+						&net.OpError{
+							Op:   "dial",
+							Net:  "tcp6",
+							Addr: testStringNetAddr{network: "tcp6", addr: "[::1]:18451"},
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+						&net.OpError{
+							Op:   "dial",
+							Net:  "tcp4",
+							Addr: testStringNetAddr{network: "tcp4", addr: "127.0.0.1:18451"},
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						},
+					),
+				},
+			} {
+				t.Run("accept_"+okCase.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						rt := &scriptedOMLXRoundTripper{
+							fn: func(_ int, req *http.Request) (*http.Response, error) {
+								assertUnauthenticatedProbeRequest(t, req)
+								return nil, okCase.err
+							},
+						}
+						outcome, attempts := probeOMLXAttachLoopback(context.Background(), "http://localhost:18451", 120*time.Millisecond, &http.Client{Transport: rt})
+						if outcome.status != OMLXProbeConnRefused || attempts != 1 {
+							t.Fatalf("outcome=%+v attempts=%d, want %q in 1 attempt", outcome, attempts, OMLXProbeConnRefused)
+						}
+					})
+				})
+			}
+		})
+
 		t.Run("real_closed_loopback_tcp_port_authorizes_managed_in_one_call", func(t *testing.T) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2369,9 +2774,75 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 				t.Fatal(err)
 			}
 
+			for _, hostSetting := range []string{"127.0.0.1", "localhost"} {
+				t.Run("host_"+hostSetting, func(t *testing.T) {
+					fx := newOMLXDiscoveryFixture(t, "fixture")
+					settingsRaw, err := json.Marshal(map[string]any{
+						"server": map[string]any{"host": hostSetting, "port": closedPort},
+						"auth":   map[string]any{"api_key": "fixture"},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(fx.settingsPath, settingsRaw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					fx.settingsRaw = settingsRaw
+
+					res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 200*time.Millisecond, nil))
+					if err != nil {
+						t.Fatalf("closed IPv4 loopback TCP port (%s) error = %v, want managed fallback", hostSetting, err)
+					}
+					if res.Mode != OMLXDiscoveryManaged || res.Backend == nil {
+						t.Fatalf("expected managed fallback on real closed IPv4 loopback port (%s), got %+v", hostSetting, res)
+					}
+					fx.assertSettingsUntouched(t)
+				})
+			}
+		})
+
+		t.Run("real_closed_ipv6_loopback_tcp_port_authorizes_managed_in_one_call", func(t *testing.T) {
+			ln, err := net.Listen("tcp6", "[::1]:0")
+			if err != nil {
+				// Deterministically exercise IPv6 [::1]:port refusal even if a minimal container lacks IPv6 loopback interfaces.
+				fx := newOMLXDiscoveryFixture(t, "fixture")
+				settingsRaw, mErr := json.Marshal(map[string]any{
+					"server": map[string]any{"host": "::1", "port": 18451},
+					"auth":   map[string]any{"api_key": "fixture"},
+				})
+				if mErr != nil {
+					t.Fatal(mErr)
+				}
+				if wErr := os.WriteFile(fx.settingsPath, settingsRaw, 0o600); wErr != nil {
+					t.Fatal(wErr)
+				}
+				fx.settingsRaw = settingsRaw
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(_ int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						return nil, &net.OpError{
+							Op:   "dial",
+							Net:  "tcp6",
+							Addr: targetV6Addr,
+							Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+						}
+					},
+				}
+				res, dErr := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 500*time.Millisecond, nil))
+				if dErr != nil || res.Mode != OMLXDiscoveryManaged || res.Backend == nil || rt.calls.Load() != 1 {
+					t.Fatalf("expected managed fallback on scripted IPv6 [::1] refusal, got res=%+v err=%v calls=%d", res, dErr, rt.calls.Load())
+				}
+				fx.assertSettingsUntouched(t)
+				return
+			}
+			closedPort := ln.Addr().(*net.TCPAddr).Port
+			if err := ln.Close(); err != nil {
+				t.Fatal(err)
+			}
+
 			fx := newOMLXDiscoveryFixture(t, "fixture")
 			settingsRaw, err := json.Marshal(map[string]any{
-				"server": map[string]any{"host": "127.0.0.1", "port": closedPort},
+				"server": map[string]any{"host": "::1", "port": closedPort},
 				"auth":   map[string]any{"api_key": "fixture"},
 			})
 			if err != nil {
@@ -2384,10 +2855,10 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 
 			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 200*time.Millisecond, nil))
 			if err != nil {
-				t.Fatalf("closed loopback TCP port error = %v, want managed fallback", err)
+				t.Fatalf("closed IPv6 loopback TCP port error = %v, want managed fallback", err)
 			}
 			if res.Mode != OMLXDiscoveryManaged || res.Backend == nil {
-				t.Fatalf("expected managed fallback on real closed loopback port, got %+v", res)
+				t.Fatalf("expected managed fallback on real closed IPv6 loopback port, got %+v", res)
 			}
 			fx.assertSettingsUntouched(t)
 		})
@@ -2395,9 +2866,10 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 
 	t.Run("out_of_budget_and_expired_refusals_never_authorize_managed_fallback", func(t *testing.T) {
 		good := &net.OpError{
-			Op:  "dial",
-			Net: "tcp",
-			Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18451},
+			Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
 		}
 
 		t.Run("classifier_rejects_equal_deadline_and_expired_probe_ctx", func(t *testing.T) {

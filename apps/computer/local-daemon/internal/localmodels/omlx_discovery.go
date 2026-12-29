@@ -1049,12 +1049,17 @@ type omlxDialTarget struct {
 	hasTarget bool
 	endpoint  string
 	ip        net.IP
+	isIPv4    bool
 	port      int
 }
 
 type omlxRefusalBranchEvidence struct {
 	sawTCPDial        bool
 	sawConnectSyscall bool
+}
+
+func canonicalOMLXProbeURL(parsed *url.URL) string {
+	return parsed.Scheme + "://" + strings.ToLower(parsed.Host) + parsed.Path
 }
 
 func parseOMLXDialTarget(targetEndpoint string) (omlxDialTarget, bool) {
@@ -1069,10 +1074,32 @@ func parseOMLXDialTarget(targetEndpoint string) (omlxDialTarget, bool) {
 	if err != nil || port < 1 || port > 65535 {
 		return omlxDialTarget{}, false
 	}
+	host := parsed.Hostname()
+	var ip net.IP
+	isIPv4 := false
+	if !strings.EqualFold(host, "localhost") {
+		ip = net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return omlxDialTarget{}, false
+		}
+		if strings.Contains(host, ":") {
+			if ip.To4() != nil {
+				return omlxDialTarget{}, false
+			}
+		} else {
+			ip4 := ip.To4()
+			if ip4 == nil {
+				return omlxDialTarget{}, false
+			}
+			ip = ip4
+			isIPv4 = true
+		}
+	}
 	return omlxDialTarget{
 		hasTarget: true,
-		endpoint:  parsed.Scheme + "://" + parsed.Host + parsed.Path,
-		ip:        net.ParseIP(parsed.Hostname()),
+		endpoint:  canonicalOMLXProbeURL(parsed),
+		ip:        ip,
+		isIPv4:    isIPv4,
 		port:      port,
 	}, true
 }
@@ -1116,20 +1143,20 @@ func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev
 			return false
 		}
 		if node.URL != "" {
-			normalized := validatedLoopbackURL(node.URL)
-			if normalized == "" {
+			parsedURL, ok := parseLoopbackHTTPURL(node.URL, true)
+			if !ok {
 				return false
 			}
-			if target.hasTarget && normalized != target.endpoint {
+			if target.hasTarget && canonicalOMLXProbeURL(parsedURL) != target.endpoint {
 				return false
 			}
 		}
 		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, depth+1)
 	case *net.OpError:
-		if node == nil || ev.sawConnectSyscall || node.Op != "dial" || !isOMLXTCPNetwork(node.Net) || node.Err == nil {
+		if node == nil || ev.sawTCPDial || ev.sawConnectSyscall || node.Op != "dial" || node.Err == nil {
 			return false
 		}
-		if node.Addr != nil && !matchesOMLXLoopbackTCPAddr(node.Addr, target) {
+		if !matchesOMLXLoopbackDialOp(node.Net, node.Addr, target) {
 			return false
 		}
 		ev.sawTCPDial = true
@@ -1176,53 +1203,89 @@ func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev
 	return false
 }
 
-func isOMLXTCPNetwork(network string) bool {
+func isOMLXTCPNetworkForFamily(network string, isIPv4 bool) bool {
 	switch network {
-	case "tcp", "tcp4", "tcp6":
+	case "tcp":
 		return true
+	case "tcp4":
+		return isIPv4
+	case "tcp6":
+		return !isIPv4
 	default:
 		return false
 	}
 }
 
-func matchesOMLXLoopbackTCPAddr(addr net.Addr, target omlxDialTarget) bool {
-	if addr == nil || !isOMLXTCPNetwork(addr.Network()) {
-		return false
+func extractOMLXDialTCPAddr(addr net.Addr) (net.IP, bool, int, bool) {
+	if addr == nil {
+		return nil, false, 0, false
 	}
-	var ip net.IP
-	var port int
 	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
-		if tcpAddr == nil {
-			return false
+		if tcpAddr == nil || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() || tcpAddr.Port <= 0 || tcpAddr.Port > 65535 {
+			return nil, false, 0, false
 		}
-		ip = tcpAddr.IP
-		port = tcpAddr.Port
-	} else {
-		host, portStr, err := net.SplitHostPort(addr.String())
-		if err != nil {
-			return false
+		if ip4 := tcpAddr.IP.To4(); ip4 != nil {
+			if tcpAddr.Zone != "" {
+				return nil, false, 0, false
+			}
+			return ip4, true, tcpAddr.Port, true
 		}
-		if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
-			host = host[:zoneIdx]
-		}
-		ip = net.ParseIP(host)
-		port, err = strconv.Atoi(portStr)
-		if err != nil {
-			return false
-		}
+		return tcpAddr.IP, false, tcpAddr.Port, true
 	}
-	if ip == nil || !ip.IsLoopback() || port <= 0 || port > 65535 {
+	host, portStr, err := net.SplitHostPort(addr.String())
+	if err != nil || host == "" {
+		return nil, false, 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, false, 0, false
+	}
+	hasZone := false
+	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+		if zoneIdx == len(host)-1 {
+			return nil, false, 0, false
+		}
+		hasZone = true
+		host = host[:zoneIdx]
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil, false, 0, false
+	}
+	if strings.Contains(host, ":") {
+		if ip.To4() != nil {
+			return nil, false, 0, false
+		}
+		return ip, false, port, true
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || hasZone {
+		return nil, false, 0, false
+	}
+	return ip4, true, port, true
+}
+
+func matchesOMLXLoopbackDialOp(opNet string, addr net.Addr, target omlxDialTarget) bool {
+	ip, isIPv4, port, ok := extractOMLXDialTCPAddr(addr)
+	if !ok {
 		return false
 	}
-	if target.hasTarget {
-		if port != target.port {
-			return false
-		}
-		if target.ip != nil && !ip.Equal(target.ip) {
-			return false
-		}
+	if !isOMLXTCPNetworkForFamily(opNet, isIPv4) || !isOMLXTCPNetworkForFamily(addr.Network(), isIPv4) {
+		return false
 	}
-	return true
+	if !target.hasTarget {
+		return true
+	}
+	if port != target.port {
+		return false
+	}
+	if target.ip != nil {
+		return isIPv4 == target.isIPv4 && ip.Equal(target.ip)
+	}
+	if isIPv4 {
+		return ip.Equal(net.IPv4(127, 0, 0, 1))
+	}
+	return ip.Equal(net.IPv6loopback)
 }
 
 func isOMLXRefusedErrno(errno syscall.Errno, goos string) bool {
