@@ -492,35 +492,64 @@ func TestParsePairDataQueryValueBudget(t *testing.T) {
 	if err := json.Unmarshal(rawCorpus, &corpus); err != nil {
 		t.Fatalf("unmarshal parity corpus: %v", err)
 	}
-	var fourRelayURI string
+	corpusByID := make(map[string]string, len(corpus.Cases))
 	for _, c := range corpus.Cases {
-		if c.ID == "relay_accept_four_relays_pinned_d_gt_2048_le_4096" {
-			fourRelayURI = c.URI
-			break
-		}
+		corpusByID[c.ID] = c.URI
 	}
+	fourRelayURI := corpusByID["relay_accept_four_relays_pinned_d_gt_2048_le_4096"]
 	if fourRelayURI == "" {
 		t.Fatal("missing relay_accept_four_relays_pinned_d_gt_2048_le_4096 in parity corpus")
 	}
 	if len(fourRelayURI) != 2121 || len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")) != 2104 {
 		t.Fatalf("unexpected corpus 4-relay URI length=%d d=%d", len(fourRelayURI), len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")))
 	}
+	corpusRow144 := corpusByID["relay_reject_pretrim_space_padded_gt_4096_bytes"]
+	if corpusRow144 == "" || len(corpusRow144) <= deeplink.MaxURILength {
+		t.Fatalf("unexpected corpus row 144 URI length=%d", len(corpusRow144))
+	}
+	corpusRow150 := corpusByID["relay_reject_pretrim_crlf_suffix"]
+	if corpusRow150 == "" {
+		t.Fatal("missing relay_reject_pretrim_crlf_suffix in parity corpus")
+	}
+	corpusRow240 := corpusByID["companion_reject_pretrim_crlf_suffix"]
+	if corpusRow240 == "" {
+		t.Fatal("missing companion_reject_pretrim_crlf_suffix in parity corpus")
+	}
+
+	padTo4096 := deeplink.MaxURILength - len(fourRelayURI)
+	padded4096FourRelayURI := strings.Repeat(" ", padTo4096/2) + fourRelayURI + strings.Repeat(" ", padTo4096-padTo4096/2)
+	if len(padded4096FourRelayURI) != deeplink.MaxURILength {
+		t.Fatalf("padded4096FourRelayURI len = %d, want %d", len(padded4096FourRelayURI), deeplink.MaxURILength)
+	}
+	padded4097FourRelayURI := " " + padded4096FourRelayURI
+	if len(padded4097FourRelayURI) != deeplink.MaxURILength+1 {
+		t.Fatalf("padded4097FourRelayURI len = %d, want %d", len(padded4097FourRelayURI), deeplink.MaxURILength+1)
+	}
 
 	accepted := []struct {
-		name string
-		raw  string
+		name    string
+		raw     string
+		wantRaw string
 	}{
 		{
-			name: "pair_d_2104_synthetic",
-			raw:  "lingerx://pair?d=" + strings.Repeat("a", 2104),
+			name:    "pair_d_2104_synthetic",
+			raw:     "lingerx://pair?d=" + strings.Repeat("a", 2104),
+			wantRaw: "lingerx://pair?d=" + strings.Repeat("a", 2104),
 		},
 		{
-			name: "pair_d_2104_corpus_four_relays",
-			raw:  fourRelayURI,
+			name:    "pair_d_2104_corpus_four_relays",
+			raw:     fourRelayURI,
+			wantRaw: fourRelayURI,
 		},
 		{
-			name: "pair_d_4079_exact_max_uri_len",
-			raw:  "lingerx://pair?d=" + strings.Repeat("b", deeplink.MaxURILength-len("lingerx://pair?d=")),
+			name:    "pair_d_4079_exact_max_uri_len",
+			raw:     "lingerx://pair?d=" + strings.Repeat("b", deeplink.MaxURILength-len("lingerx://pair?d=")),
+			wantRaw: "lingerx://pair?d=" + strings.Repeat("b", deeplink.MaxURILength-len("lingerx://pair?d=")),
+		},
+		{
+			name:    "pair_padded_4096_four_relays_accepted",
+			raw:     padded4096FourRelayURI,
+			wantRaw: fourRelayURI,
 		},
 	}
 	for _, tc := range accepted {
@@ -531,8 +560,8 @@ func TestParsePairDataQueryValueBudget(t *testing.T) {
 			if parseErr != nil {
 				t.Fatalf("Parse(%s, len=%d) unexpected error: %v", tc.name, len(tc.raw), parseErr)
 			}
-			if got.Kind != deeplink.KindPair || got.RawURI != tc.raw {
-				t.Fatalf("Parse(%s) = %+v, want KindPair and unchanged RawURI", tc.name, got)
+			if got.Kind != deeplink.KindPair || got.RawURI != tc.wantRaw {
+				t.Fatalf("Parse(%s) = %+v, want KindPair and RawURI %q", tc.name, got, tc.wantRaw)
 			}
 		})
 	}
@@ -546,6 +575,26 @@ func TestParsePairDataQueryValueBudget(t *testing.T) {
 			name:       "pair_d_4080_exceeds_max_uri_len",
 			raw:        "lingerx://pair?d=" + strings.Repeat("a", 4080),
 			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "pair_padded_4097_four_relays_rejected",
+			raw:        padded4097FourRelayURI,
+			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "pair_corpus_row_144_pretrim_space_padded_gt_4096_rejected",
+			raw:        corpusRow144,
+			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "pair_corpus_row_150_pretrim_crlf_suffix_rejected",
+			raw:        corpusRow150,
+			wantReason: deeplink.ReasonUnsafeChars,
+		},
+		{
+			name:       "pair_corpus_row_240_pretrim_crlf_suffix_rejected",
+			raw:        corpusRow240,
+			wantReason: deeplink.ReasonUnsafeChars,
 		},
 		{
 			name:       "pair_uppercase_D_over_2048_rejected",

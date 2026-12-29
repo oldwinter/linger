@@ -791,14 +791,17 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		if len(p.URL) > deeplink.MaxURILength {
+			return nil, "INVALID_DEEP_LINK", fmt.Errorf("%w (oversized: URI exceeds max length)", deeplink.ErrInvalidURI)
+		}
 		link, err := deeplink.Parse(p.URL)
 		if err != nil {
 			return nil, "INVALID_DEEP_LINK", err
 		}
 		if link.Kind == deeplink.KindPair {
-			r.store.SetPendingPairURI(link.RawURI)
+			r.store.SetPendingPairURI(p.URL)
 		} else {
-			r.store.SetPendingDeepLink(link.RawURI)
+			r.store.SetPendingDeepLink(p.URL)
 		}
 		r.coalescer.MarkDirty("core")
 		return map[string]any{"kind": link.Kind, "raw_uri": link.RawURI}, "", nil
@@ -2510,23 +2513,23 @@ func containsControlChar(s string) bool {
 }
 
 func classifyQRPayload(raw string) QRDecodeResultDTO {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return QRDecodeResultDTO{Found: false}
-	}
-	if len(trimmed) > maxQRDecodedTextBytes {
+	if len(raw) > maxQRDecodedTextBytes {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload exceeds maximum length",
 		}
 	}
-	if containsControlChar(trimmed) {
+	if containsControlChar(raw) {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload contains invalid control characters",
 		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return QRDecodeResultDTO{Found: false}
 	}
 	if discovery.IsRelayPairingURI(trimmed) {
 		rp, err := discovery.ParseRelayPairingURI(trimmed)

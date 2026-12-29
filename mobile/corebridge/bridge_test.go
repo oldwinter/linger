@@ -524,18 +524,38 @@ func TestLifecycleOpenUrlAcceptsFourRelayPairURIAndRejectsOversized(t *testing.T
 	if err := json.Unmarshal(rawCorpus, &corpus); err != nil {
 		t.Fatalf("unmarshal parity corpus: %v", err)
 	}
-	var fourRelayURI string
+	corpusByID := make(map[string]string, len(corpus.Cases))
 	for _, c := range corpus.Cases {
-		if c.ID == "relay_accept_four_relays_pinned_d_gt_2048_le_4096" {
-			fourRelayURI = c.URI
-			break
-		}
+		corpusByID[c.ID] = c.URI
 	}
+	fourRelayURI := corpusByID["relay_accept_four_relays_pinned_d_gt_2048_le_4096"]
 	if fourRelayURI == "" {
 		t.Fatal("missing relay_accept_four_relays_pinned_d_gt_2048_le_4096 in parity corpus")
 	}
 	if len(fourRelayURI) != 2121 || len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")) != 2104 {
 		t.Fatalf("unexpected corpus 4-relay URI length=%d d=%d", len(fourRelayURI), len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")))
+	}
+	corpusRow144 := corpusByID["relay_reject_pretrim_space_padded_gt_4096_bytes"]
+	if corpusRow144 == "" || len(corpusRow144) <= 4096 {
+		t.Fatalf("unexpected corpus row 144 URI length=%d", len(corpusRow144))
+	}
+	corpusRow150 := corpusByID["relay_reject_pretrim_crlf_suffix"]
+	if corpusRow150 == "" {
+		t.Fatal("missing relay_reject_pretrim_crlf_suffix in parity corpus")
+	}
+	corpusRow240 := corpusByID["companion_reject_pretrim_crlf_suffix"]
+	if corpusRow240 == "" {
+		t.Fatal("missing companion_reject_pretrim_crlf_suffix in parity corpus")
+	}
+
+	padTo4096 := 4096 - len(fourRelayURI)
+	padded4096FourRelayURI := strings.Repeat(" ", padTo4096/2) + fourRelayURI + strings.Repeat(" ", padTo4096-padTo4096/2)
+	if len(padded4096FourRelayURI) != 4096 {
+		t.Fatalf("padded4096FourRelayURI len = %d, want 4096", len(padded4096FourRelayURI))
+	}
+	padded4097FourRelayURI := " " + padded4096FourRelayURI
+	if len(padded4097FourRelayURI) != 4097 {
+		t.Fatalf("padded4097FourRelayURI len = %d, want 4097", len(padded4097FourRelayURI))
 	}
 
 	host := newFakeHostBridge()
@@ -570,6 +590,26 @@ func TestLifecycleOpenUrlAcceptsFourRelayPairURIAndRejectsOversized(t *testing.T
 		return env.ActionResponse, env.Data, dErr
 	}
 
+	consumePendingPair := func(id string) string {
+		consumeResp, cErr := rt.Dispatch([]byte(`{"id":"` + id + `","type":"lifecycle.consumePendingPairUri"}`))
+		if cErr != nil {
+			t.Fatalf("lifecycle.consumePendingPairUri(%s) failed: %v", id, cErr)
+		}
+		var consumeEnv struct {
+			ActionResponse
+			Data struct {
+				URI string `json:"uri"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(consumeResp, &consumeEnv); err != nil {
+			t.Fatalf("unmarshal consumePendingPairUri(%s): %v", id, err)
+		}
+		if !consumeEnv.OK {
+			t.Fatalf("consumePendingPairUri(%s) not OK: %+v", id, consumeEnv)
+		}
+		return consumeEnv.Data.URI
+	}
+
 	// 1. Valid 2,121-byte 4-relay URI (d=2,104 bytes) dispatches cleanly and queues pending pair URI.
 	env, data, dErr := openURL("pair_4relays", fourRelayURI)
 	if dErr != nil || !env.OK || env.Code != "" {
@@ -578,29 +618,32 @@ func TestLifecycleOpenUrlAcceptsFourRelayPairURIAndRejectsOversized(t *testing.T
 	if data["kind"] != "pair" || data["raw_uri"] != fourRelayURI {
 		t.Fatalf("lifecycle.openUrl(4-relay 2121B) unexpected data: %+v", data)
 	}
-	consumeResp, cErr := rt.Dispatch([]byte(`{"id":"consume_pair","type":"lifecycle.consumePendingPairUri"}`))
-	if cErr != nil {
-		t.Fatalf("lifecycle.consumePendingPairUri failed: %v", cErr)
-	}
-	var consumeEnv struct {
-		ActionResponse
-		Data struct {
-			URI string `json:"uri"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(consumeResp, &consumeEnv); err != nil {
-		t.Fatalf("unmarshal consumePendingPairUri: %v", err)
-	}
-	if !consumeEnv.OK || consumeEnv.Data.URI != fourRelayURI {
-		t.Fatalf("consumePendingPairUri = %+v, want pending 4-relay URI", consumeEnv)
+	if got := consumePendingPair("consume_pair_1"); got != fourRelayURI {
+		t.Fatalf("consumePendingPairUri(1) = %q, want pending 4-relay URI", got)
 	}
 
-	// 2. Oversized pair d (>4096B total) and non-pair >2048B query values still fail closed with INVALID_DEEP_LINK.
+	// 2. Exact 4,096-byte whitespace-padded 4-relay URI is accepted and staged cleanly.
+	env, data, dErr = openURL("pair_padded_4096", padded4096FourRelayURI)
+	if dErr != nil || !env.OK || env.Code != "" {
+		t.Fatalf("lifecycle.openUrl(padded 4096B) failed: env=%+v err=%v", env, dErr)
+	}
+	if data["kind"] != "pair" || data["raw_uri"] != fourRelayURI {
+		t.Fatalf("lifecycle.openUrl(padded 4096B) unexpected data: %+v", data)
+	}
+	if got := consumePendingPair("consume_pair_2"); got != fourRelayURI {
+		t.Fatalf("consumePendingPairUri(2) = %q, want pending 4-relay URI", got)
+	}
+
+	// 3. Pre-trim oversized (>4096B), pre-trim CRLF, and non-d >2048B query values fail closed with INVALID_DEEP_LINK.
 	for _, tc := range []struct {
 		id  string
 		url string
 	}{
 		{id: "pair_over_4096", url: "lingerx://pair?d=" + strings.Repeat("a", 4080)},
+		{id: "pair_padded_4097_four_relay", url: padded4097FourRelayURI},
+		{id: "pair_corpus_row_144_padded_over_4096", url: corpusRow144},
+		{id: "pair_corpus_row_150_pretrim_crlf", url: corpusRow150},
+		{id: "pair_corpus_row_240_pretrim_crlf", url: corpusRow240},
 		{id: "pair_other_over_2048", url: "lingerx://pair?code=123456&name=" + strings.Repeat("a", 2049)},
 		{id: "talk_over_2048", url: "lingerx://talk?utterance=" + strings.Repeat("a", 2049)},
 	} {
@@ -608,5 +651,8 @@ func TestLifecycleOpenUrlAcceptsFourRelayPairURIAndRejectsOversized(t *testing.T
 		if badErr == nil || badEnv.OK || badEnv.Code != "INVALID_DEEP_LINK" {
 			t.Fatalf("lifecycle.openUrl(%s) expected INVALID_DEEP_LINK, got env=%+v err=%v", tc.id, badEnv, badErr)
 		}
+	}
+	if leaked := consumePendingPair("consume_pair_after_rejects"); leaked != "" {
+		t.Fatalf("rejected lifecycle.openUrl leaked pending pair URI: %q", leaked)
 	}
 }

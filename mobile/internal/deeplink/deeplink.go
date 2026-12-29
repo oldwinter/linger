@@ -146,15 +146,15 @@ func IsSupportedScheme(raw string) bool {
 // (raw or percent-encoded), invalid UTF-8, fragments, path traversal segments,
 // duplicate or unknown parameters, unknown routes/actions, and malformed IDs.
 func Parse(raw string) (Link, error) {
+	if len(raw) > MaxURILength {
+		return Link{}, newParseError(ReasonOversized, "URI exceeds max length")
+	}
+	if containsUnsafeChars(raw) {
+		return Link{}, newParseError(ReasonUnsafeChars, "unsafe characters in URI")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return Link{}, newParseError(ReasonMalformed, "empty URI")
-	}
-	if len(trimmed) > MaxURILength {
-		return Link{}, newParseError(ReasonOversized, "URI exceeds max length")
-	}
-	if containsUnsafeChars(trimmed) {
-		return Link{}, newParseError(ReasonUnsafeChars, "unsafe characters in URI")
 	}
 	if strings.Contains(trimmed, "#") {
 		return Link{}, newParseError(ReasonMalformed, "fragment not permitted")
