@@ -36,10 +36,17 @@ func TestAgentServiceEpochInterruptsRunningRunsAndKeepsQueuedRuns(t *testing.T) 
 	if err != nil {
 		t.Fatalf("submit queued Run: %v", err)
 	}
-	// Not a chat, so the Run it becomes keeps its place behind older queued Runs.
-	messageSteer := queueRuntimeWakeMessage(t, env, "epoch-message-steer", "1", false)
+	// Non-chat agent_runtime wakes require explicit delivery_mode='steer' under
+	// the #664 steer contract, and the Run it becomes keeps its place behind
+	// older queued Runs.
+	messageSteer := queueRuntimeSteerWakeMessage(t, env, "epoch-message-steer", "1")
 	if messageSteer.Status != "steering" {
 		t.Fatalf("queue Message steer: %+v", messageSteer)
+	}
+	var messageSteerIsChat bool
+	if err := env.pool.QueryRow(t.Context(), `SELECT agent_runtime_input_is_chat(payload)
+		FROM agent_runtime_inputs WHERE context_key=$1 AND input_id=$2`, env.contextKey, messageSteer.InputID).Scan(&messageSteerIsChat); err != nil || messageSteerIsChat {
+		t.Fatalf("Message steer agent_runtime_input_is_chat=%v err=%v, want false", messageSteerIsChat, err)
 	}
 	acceptTrustedSteerGroup(t, env, running.RunID, "epoch-trusted-steer", "accept-epoch-trusted-steer")
 
@@ -66,11 +73,11 @@ func TestAgentServiceEpochInterruptsRunningRunsAndKeepsQueuedRuns(t *testing.T) 
 	if outcome := runtimeSteerOutcome(t, env, "epoch-trusted-steer"); outcome != "uncertain" {
 		t.Fatalf("trusted steer outcome=%q, want uncertain", outcome)
 	}
-	var messageRun string
-	if err := env.pool.QueryRow(t.Context(), `SELECT run.status FROM agent_runtime_inputs input
+	var messageRunID, messageRun string
+	if err := env.pool.QueryRow(t.Context(), `SELECT run.run_id, run.status FROM agent_runtime_inputs input
 		JOIN agent_local_runs run ON run.run_id=input.local_run_id
-		WHERE input.context_key=$1 AND input.input_id=$2 AND input.status='handled'`, env.contextKey, messageSteer.InputID).Scan(&messageRun); err != nil || messageRun != "queued" {
-		t.Fatalf("Message steer became Run status=%q err=%v, want queued", messageRun, err)
+		WHERE input.context_key=$1 AND input.input_id=$2 AND input.status='handled'`, env.contextKey, messageSteer.InputID).Scan(&messageRunID, &messageRun); err != nil || messageRun != "queued" || messageRunID == queued.RunID {
+		t.Fatalf("Message steer became Run id=%q status=%q err=%v, want distinct queued Run", messageRunID, messageRun, err)
 	}
 
 	stale := agentruntimestate.SubmitTrustedTurnInput{
@@ -89,6 +96,10 @@ func TestAgentServiceEpochInterruptsRunningRunsAndKeepsQueuedRuns(t *testing.T) 
 	})
 	if err != nil || reclaimed.Run == nil || reclaimed.Run.RunID != queued.RunID {
 		t.Fatalf("claim the kept queued Run: result=%+v err=%v", reclaimed, err)
+	}
+	queuedMessageRun, err := env.service.GetLocalRun(t.Context(), env.contextKey, messageRunID)
+	if err != nil || queuedMessageRun.Status != "queued" {
+		t.Fatalf("Message steer Run after claiming older queued Run: run=%+v err=%v, want queued", queuedMessageRun, err)
 	}
 	repeated, err := env.service.ClaimLocalRun(t.Context(), agentruntimestate.ClaimLocalRunInput{
 		ContextKey: env.contextKey, Epoch: "agent-epoch-b", ClaimID: "claim-epoch-b",
@@ -109,6 +120,24 @@ func startRuntimeEpoch(t *testing.T, service *agentruntimestate.Service, epoch s
 	if _, err := service.StartEpoch(t.Context(), epoch); err != nil {
 		t.Fatalf("start Agent Service epoch %s: %v", epoch, err)
 	}
+}
+
+// queueRuntimeSteerWakeMessage writes a non-chat hidden agent_runtime Message
+// with explicit delivery_mode='steer' so it steers an active same-Inbox Run
+// under the #664 steer boundary contract without gaining Meta chat priority.
+func queueRuntimeSteerWakeMessage(t *testing.T, env runtimeStateTestEnv, messageID, sequence string) queuedRuntimeInboxInput {
+	t.Helper()
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,human_waiting,delivery_mode)
+		VALUES($1,'tenant_acme',$2,'actor_acme_alice','wake','[{"type":"text","content":"wake"}]'::jsonb,'agent_runtime',false,'steer')`,
+		messageID, testRuntimeInboxRoom); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `SELECT queue_agent_inbox_notification($1,$2,'tenant_acme',$3,$4::bigint,true)`,
+		env.contextKey, "room:"+testRuntimeInboxRoom, messageID, sequence); err != nil {
+		t.Fatalf("queue steer wake %s: %v", messageID, err)
+	}
+	return queuedRuntimeInbox(t, env.pool, env.contextKey, messageID)
 }
 
 func runtimeSteerOutcome(t *testing.T, env runtimeStateTestEnv, inputID string) string {
