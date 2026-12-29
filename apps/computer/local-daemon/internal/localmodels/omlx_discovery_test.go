@@ -3,6 +3,9 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -152,8 +157,8 @@ func TestDiscoverOrCreateOMLXBackendAttachesLiveUserInstanceWithoutKilling(t *te
 	if err := res.Backend.Close(context.Background()); err != nil {
 		t.Fatalf("Close attached backend: %v", err)
 	}
-	if !probeOMLXHealthLoopback(context.Background(), srv.URL, 300*time.Millisecond, nil) {
-		t.Fatal("attached server became unreachable after Close()")
+	if outcome := probeOMLXHealthLoopback(context.Background(), srv.URL, 300*time.Millisecond, nil); outcome.status != OMLXProbeHealthy {
+		t.Fatalf("attached server became unreachable after Close(): %+v", outcome)
 	}
 
 	// Non-loopback host in settings.json must be ignored.
@@ -307,5 +312,713 @@ func TestDiscoverOrCreateOMLXBackendBinaryPrecedenceAndManagedIsolation(t *testi
 	}
 	if forcedRes.Mode != OMLXDiscoveryManaged || forcedRes.Backend == nil {
 		t.Fatalf("expected managed mode with LINGER_OMLX_AUTO_START=true, got %+v", forcedRes)
+	}
+}
+
+type scriptedOMLXRoundTripper struct {
+	calls atomic.Int32
+	fn    func(attempt int, req *http.Request) (*http.Response, error)
+}
+
+func (s *scriptedOMLXRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	attempt := int(s.calls.Add(1))
+	return s.fn(attempt, req)
+}
+
+type omlxDiscoveryFixture struct {
+	homeDir      string
+	settingsPath string
+	settingsRaw  []byte
+	stateDir     string
+	modelDir     string
+	fakeBin      string
+	candidateURL string
+}
+
+func newOMLXDiscoveryFixture(t *testing.T, settingsAPIKey string) omlxDiscoveryFixture {
+	t.Helper()
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	omlxDir := filepath.Join(homeDir, ".omlx")
+	if err := os.MkdirAll(omlxDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const port = 18451
+	doc := map[string]any{
+		"server": map[string]any{"host": "127.0.0.1", "port": port},
+	}
+	if settingsAPIKey != "" {
+		doc["auth"] = map[string]any{"api_key": settingsAPIKey}
+	}
+	settingsRaw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(omlxDir, "settings.json")
+	if err := os.WriteFile(settingsPath, settingsRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep stateDir non-existent initially so any unintended file or directory
+	// creation is immediately caught by os.Stat(stateDir).
+	stateDir := filepath.Join(root, "state-dir")
+	modelDir := filepath.Join(root, "seed-models")
+	if err := os.MkdirAll(filepath.Join(modelDir, "Qwen3.5-9B-MLX-4bit"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(binDir, "fake-omlx-cli")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return omlxDiscoveryFixture{
+		homeDir:      homeDir,
+		settingsPath: settingsPath,
+		settingsRaw:  settingsRaw,
+		stateDir:     stateDir,
+		modelDir:     modelDir,
+		fakeBin:      fakeBin,
+		candidateURL: "http://127.0.0.1:" + strconv.Itoa(port),
+	}
+}
+
+func (f omlxDiscoveryFixture) options(rt http.RoundTripper, probeTimeout time.Duration, extraEnv map[string]string) OMLXDiscoveryOptions {
+	env := map[string]string{"HOME": f.homeDir}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	var client *http.Client
+	if rt != nil {
+		client = &http.Client{Transport: rt}
+	}
+	return OMLXDiscoveryOptions{
+		Environment:      env,
+		HomeDir:          f.homeDir,
+		StateDirectory:   f.stateDir,
+		ModelDir:         f.modelDir,
+		AppBundleCLIPath: f.fakeBin,
+		TotalMemoryBytes: 24 << 30,
+		ProbeTimeout:     probeTimeout,
+		HTTPClient:       client,
+		SkipStartManaged: true,
+	}
+}
+
+func (f omlxDiscoveryFixture) assertSettingsUntouched(t *testing.T) {
+	t.Helper()
+	got, err := os.ReadFile(f.settingsPath)
+	if err != nil {
+		t.Fatalf("read settings.json: %v", err)
+	}
+	if string(got) != string(f.settingsRaw) {
+		t.Fatalf("settings.json mutated: got %q, want %q", string(got), string(f.settingsRaw))
+	}
+}
+
+func (f omlxDiscoveryFixture) assertZeroStateDirSideEffects(t *testing.T) {
+	t.Helper()
+	f.assertSettingsUntouched(t)
+	if _, err := os.Stat(f.stateDir); !errors.Is(err, os.ErrNotExist) {
+		entries, _ := os.ReadDir(f.stateDir)
+		t.Fatalf("expected zero stateDir side effects (%s should not exist), stat err=%v entries=%v", f.stateDir, err, entries)
+	}
+}
+
+func (f omlxDiscoveryFixture) assertZeroManagedSubdirSideEffects(t *testing.T) {
+	t.Helper()
+	f.assertSettingsUntouched(t)
+	managedBase := filepath.Join(f.stateDir, "omlx")
+	if _, err := os.Stat(managedBase); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected zero managed basePath side effects (%s should not exist), stat err=%v", managedBase, err)
+	}
+}
+
+func makeOMLXHTTPResponse(req *http.Request, status int, contentType, body string) *http.Response {
+	hdr := make(http.Header)
+	if contentType != "" {
+		hdr.Set("Content-Type", contentType)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Status:     strconv.Itoa(status) + " " + http.StatusText(status),
+		Header:     hdr,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}
+}
+
+func assertUnauthenticatedProbeRequest(t *testing.T, req *http.Request) {
+	t.Helper()
+	if req.Method != http.MethodGet || req.URL.Path != "/health" {
+		t.Errorf("unexpected probe request: %s %s", req.Method, req.URL.String())
+	}
+	if auth := req.Header.Get("Authorization"); auth != "" {
+		t.Errorf("probe attached unexpected Authorization header: %q", auth)
+	}
+	if len(req.Cookies()) != 0 {
+		t.Errorf("probe attached unexpected cookies: %v", req.Cookies())
+	}
+	if got := req.Header.Get(OMLXCacheStoreHeader); got != OMLXCacheStoreOff {
+		t.Errorf("probe header %s = %q, want %q", OMLXCacheStoreHeader, got, OMLXCacheStoreOff)
+	}
+}
+
+func TestDiscoverOrCreateOMLXBackendProbeMatrixAndFailSafe(t *testing.T) {
+	t.Run("a_healthy_first_probe_200_attaches_in_one_request", func(t *testing.T) {
+		for _, bodyCase := range []struct {
+			name        string
+			contentType string
+			body        string
+		}{
+			{name: "json", contentType: "application/json", body: `{"status":"ok"}`},
+			{name: "plain_text", contentType: "text/plain; charset=utf-8", body: "ok"},
+			{name: "empty_body", contentType: "", body: ""},
+		} {
+			t.Run(bodyCase.name, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(_ int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						return makeOMLXHTTPResponse(req, http.StatusOK, bodyCase.contentType, bodyCase.body), nil
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+					OMLXAPIKeyEnvKey: "sk-explicit-env-must-not-leak-to-probe",
+				}))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got := rt.calls.Load(); got != 1 {
+					t.Fatalf("probe calls = %d, want 1", got)
+				}
+				if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
+					t.Fatalf("unexpected result: %+v", res)
+				}
+				if res.Backend.Config().BasePath != "" || strings.HasPrefix(res.Backend.Config().APIKey, "omlx-") {
+					t.Fatalf("expected attached external config without managed BasePath/ephemeral key, got %+v", res.Backend.Config())
+				}
+				fx.assertZeroManagedSubdirSideEffects(t)
+			})
+		}
+	})
+
+	t.Run("b_econnrefused_selects_managed_fallback", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, req *http.Request) (*http.Response, error) {
+				assertUnauthenticatedProbeRequest(t, req)
+				return nil, &net.OpError{
+					Op:  "dial",
+					Net: "tcp",
+					Err: os.NewSyscallError("connect", syscall.ECONNREFUSED),
+				}
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		if err != nil {
+			t.Fatalf("unexpected error on ECONNREFUSED: %v", err)
+		}
+		if got := rt.calls.Load(); got != 1 {
+			t.Fatalf("probe calls = %d, want 1 (no retry on confirmed ECONNREFUSED)", got)
+		}
+		if res.Mode != OMLXDiscoveryManaged || res.Backend == nil || res.BaseURL == fx.candidateURL {
+			t.Fatalf("expected isolated managed fallback on ECONNREFUSED, got %+v", res)
+		}
+		fx.assertSettingsUntouched(t)
+	})
+
+	t.Run("c_timeout_then_200_attaches_without_duplicate_managed_launch", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(attempt int, req *http.Request) (*http.Response, error) {
+				assertUnauthenticatedProbeRequest(t, req)
+				if attempt == 1 {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		if err != nil {
+			t.Fatalf("unexpected error on timeout->200: %v", err)
+		}
+		if got := rt.calls.Load(); got != 2 {
+			t.Fatalf("probe calls = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
+			t.Fatalf("expected attached mode after retry, got mode=%q base=%q", res.Mode, res.BaseURL)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("d_503_then_200_attaches_without_duplicate_managed_launch", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(attempt int, req *http.Request) (*http.Response, error) {
+				assertUnauthenticatedProbeRequest(t, req)
+				if attempt == 1 {
+					return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
+				}
+				return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		if err != nil {
+			t.Fatalf("unexpected error on 503->200: %v", err)
+		}
+		if got := rt.calls.Load(); got != 2 {
+			t.Fatalf("probe calls = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != fx.candidateURL {
+			t.Fatalf("expected attached mode after 503->200 retry, got mode=%q", res.Mode)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("e_429_and_conn_reset_then_200_attach", func(t *testing.T) {
+		for _, firstFailure := range []struct {
+			name string
+			fn   func(req *http.Request) (*http.Response, error)
+		}{
+			{
+				name: "http_429",
+				fn: func(req *http.Request) (*http.Response, error) {
+					return makeOMLXHTTPResponse(req, http.StatusTooManyRequests, "application/json", `{"error":"rate_limited"}`), nil
+				},
+			},
+			{
+				name: "econnreset",
+				fn: func(_ *http.Request) (*http.Response, error) {
+					return nil, syscall.ECONNRESET
+				},
+			},
+			{
+				name: "unexpected_eof",
+				fn: func(_ *http.Request) (*http.Response, error) {
+					return nil, io.ErrUnexpectedEOF
+				},
+			},
+		} {
+			t.Run(firstFailure.name, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "")
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(attempt int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						if attempt == 1 {
+							return firstFailure.fn(req)
+						}
+						return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+				if err != nil {
+					t.Fatalf("unexpected error on %s->200: %v", firstFailure.name, err)
+				}
+				if got := rt.calls.Load(); got != 2 {
+					t.Fatalf("probe calls = %d, want 2", got)
+				}
+				if res.Mode != OMLXDiscoveryAttached || res.Backend == nil {
+					t.Fatalf("expected attached mode after %s->200 retry, got %+v", firstFailure.name, res)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+	})
+
+	t.Run("f_consecutive_timeout_fails_safe_without_spawning_managed", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, req *http.Request) (*http.Response, error) {
+				assertUnauthenticatedProbeRequest(t, req)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 90*time.Millisecond, nil))
+		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("probe timeout error %v must not masquerade as caller context cancellation/deadline", err)
+		}
+		var probeErr *OMLXAttachProbeError
+		if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeTimeout || probeErr.Attempts != 2 || probeErr.BaseURL != fx.candidateURL {
+			t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+		}
+		if got := rt.calls.Load(); got != 2 {
+			t.Fatalf("probe calls = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("expected zero backend on consecutive timeouts, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("g_consecutive_503_fails_safe_without_spawning_managed", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, req *http.Request) (*http.Response, error) {
+				assertUnauthenticatedProbeRequest(t, req)
+				return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"loading"}`), nil
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+		}
+		var probeErr *OMLXAttachProbeError
+		if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeBusyStatus || probeErr.HTTPStatus != http.StatusServiceUnavailable || probeErr.Attempts != 2 {
+			t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+		}
+		if got := rt.calls.Load(); got != 2 {
+			t.Fatalf("probe calls = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("expected zero backend on consecutive 503, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("h_401_and_403_fail_safe_immediately", func(t *testing.T) {
+		for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			t.Run(strconv.Itoa(statusCode), func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(_ int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						return makeOMLXHTTPResponse(req, statusCode, "application/json", `{"error":"auth"}`), nil
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable on HTTP %d (res=%+v)", err, statusCode, res)
+				}
+				var probeErr *OMLXAttachProbeError
+				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeAuthRejected || probeErr.HTTPStatus != statusCode || probeErr.Attempts != 1 {
+					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+				}
+				if got := rt.calls.Load(); got != 1 {
+					t.Fatalf("probe calls = %d, want 1", got)
+				}
+				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+					t.Fatalf("expected zero backend on HTTP %d, got %+v", statusCode, res)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+	})
+
+	t.Run("i_html_200_rejected_without_attaching_or_spawning_managed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			contentType string
+			body        string
+		}{
+			{name: "content_type_text_html", contentType: "text/html; charset=utf-8", body: "<h1>Local Dev Server</h1>"},
+			{name: "sniff_doctype_html", contentType: "text/plain", body: "  \n<!DOCTYPE html><html><body>hi</body></html>"},
+			{name: "sniff_html_tag", contentType: "", body: "\t<html lang=\"en\"><head></head></html>"},
+			{name: "sniff_comment_then_html", contentType: "", body: "<!-- banner -->\n<html><body>app</body></html>"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(_ int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						return makeOMLXHTTPResponse(req, http.StatusOK, tc.contentType, tc.body), nil
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable on HTML 200 (%s), got res=%+v", err, tc.name, res)
+				}
+				var probeErr *OMLXAttachProbeError
+				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedHTML || probeErr.HTTPStatus != http.StatusOK || probeErr.Attempts != 1 {
+					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+				}
+				if got := rt.calls.Load(); got != 1 {
+					t.Fatalf("probe calls = %d, want 1", got)
+				}
+				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+					t.Fatalf("expected zero attach and zero managed backend on HTML 200, got %+v", res)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+	})
+
+	t.Run("l_auto_start_disabled_after_econnrefused_has_zero_side_effects", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, _ *http.Request) (*http.Response, error) {
+				return nil, syscall.ECONNREFUSED
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "false",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error when auto-start disabled: %v", err)
+		}
+		if got := rt.calls.Load(); got != 1 {
+			t.Fatalf("probe calls = %d, want 1", got)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("expected OMLXDiscoveryNone, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("m_explicit_url_priority_skips_settings_probe", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, _ *http.Request) (*http.Response, error) {
+				return nil, errors.New("probe transport must not be called when explicit URL is configured")
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, map[string]string{
+			OMLXBaseURLEnvKey: "http://127.0.0.1:18999",
+		}))
+		if err != nil {
+			t.Fatalf("unexpected error for explicit URL: %v", err)
+		}
+		if got := rt.calls.Load(); got != 0 {
+			t.Fatalf("probe calls = %d, want 0", got)
+		}
+		if res.Mode != OMLXDiscoveryExplicit || res.Backend == nil || res.BaseURL != "http://127.0.0.1:18999" {
+			t.Fatalf("unexpected explicit result: %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+}
+
+func TestDiscoverOrCreateOMLXBackendContextCancelAndBudgetCap(t *testing.T) {
+	t.Run("j_cancel_during_probe_exits_immediately_with_zero_side_effects", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan struct{})
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, req *http.Request) (*http.Response, error) {
+				close(entered)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			},
+		}
+		go func() {
+			<-entered
+			cancel()
+		}()
+		start := time.Now()
+		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(rt, 2*time.Second, nil))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled (res=%+v)", err, res)
+		}
+		if got := rt.calls.Load(); got != 1 {
+			t.Fatalf("probe calls = %d, want 1", got)
+		}
+		if elapsed >= 1*time.Second {
+			t.Fatalf("expected immediate cancellation exit, took %s", elapsed)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("expected zero backend on context cancel, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("j_cancel_during_backoff_exits_immediately_without_second_probe", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(attempt int, req *http.Request) (*http.Response, error) {
+				if attempt == 1 {
+					time.AfterFunc(10*time.Millisecond, cancel)
+					return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
+				}
+				return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+			},
+		}
+		// Default ProbeTimeout (0) uses 50ms backoff; cancelling at 10ms interrupts backoff before attempt 2.
+		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(rt, 0, nil))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled (res=%+v)", err, res)
+		}
+		if got := rt.calls.Load(); got != 1 {
+			t.Fatalf("probe calls = %d, want 1 (must cancel during backoff before retry)", got)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("expected zero backend on backoff cancel, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("k_explicit_probe_timeout_honored_as_total_cap", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			},
+		}
+		start := time.Now()
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable, got res=%+v", err, res)
+		}
+		var probeErr *OMLXAttachProbeError
+		if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeTimeout || probeErr.Attempts != 2 {
+			t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+		}
+		if got := rt.calls.Load(); got != 2 {
+			t.Fatalf("probe calls = %d, want 2 partitioned within ProbeTimeout", got)
+		}
+		// Default budget is 900ms; explicit 120ms cap must finish well under 500ms even under -race load.
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("ProbeTimeout=120ms was not honored as total cap: elapsed=%s", elapsed)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("j_already_canceled_parent_ctx_makes_zero_probe_calls", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, _ *http.Request) (*http.Response, error) {
+				return nil, errors.New("probe must not execute when parent ctx is already canceled")
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(rt, 120*time.Millisecond, nil))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled (res=%+v)", err, res)
+		}
+		if errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("canceled context error %v must not match ErrOMLXAttachEndpointUnavailable", err)
+		}
+		if got := rt.calls.Load(); got != 0 {
+			t.Fatalf("probe calls = %d, want 0", got)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("parent_deadline_shorter_than_default_budget_clamps_partition", func(t *testing.T) {
+		fx := newOMLXDiscoveryFixture(t, "")
+		// Parent deadline (180ms) is shorter than default first-attempt timeout (300ms);
+		// clamping partitions attempt 1 (~60ms) + backoff (~10ms) so attempt 2 still attaches in time.
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+		defer cancel()
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(attempt int, req *http.Request) (*http.Response, error) {
+				if attempt == 1 {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(rt, 0, nil))
+		if err != nil {
+			t.Fatalf("expected attach within clamped parent deadline, got err=%v", err)
+		}
+		if got := rt.calls.Load(); got != 2 {
+			t.Fatalf("probe calls = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryAttached || res.Backend == nil {
+			t.Fatalf("expected OMLXDiscoveryAttached, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+}
+
+func TestProbeOMLXHealthLoopbackClassification(t *testing.T) {
+	if outcome := probeOMLXHealthLoopback(context.Background(), "http://192.168.1.10:8000", 50*time.Millisecond, nil); outcome.status != OMLXProbeInvalidEndpoint {
+		t.Fatalf("non-loopback outcome = %+v, want %q", outcome, OMLXProbeInvalidEndpoint)
+	}
+	if !isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", wsaeConnRefused)}, "windows") {
+		t.Fatal("expected Windows WSAECONNREFUSED (10061) to classify as connection refused")
+	}
+	if !isOMLXProbeConnRefusedForOS(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", windowsErrorConnectionRefused)}, "windows") {
+		t.Fatal("expected Windows ERROR_CONNECTION_REFUSED (1225) to classify as connection refused")
+	}
+	if isOMLXProbeConnRefusedForOS(&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", wsaeConnRefused)}, "windows") {
+		t.Fatal("post-connect read OpError must not classify as dial connection refused")
+	}
+	if !isOMLXProbeConnResetOrEOFForOS(&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", windowsWSAECONNRESET)}, "windows") {
+		t.Fatal("expected Windows WSAECONNRESET (10054) to classify as connection reset")
+	}
+	if !isOMLXProbeConnResetOrEOFForOS(&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", windowsErrorNetnameDeleted)}, "windows") {
+		t.Fatal("expected Windows ERROR_NETNAME_DELETED (64) to classify as connection reset")
+	}
+}
+
+func TestResolveOMLXBinaryPathSkipsNonExecutableShadowing(t *testing.T) {
+	// Cross-OS check: on Windows PATH lookup, .exe/.cmd must win over an extensionless shim.
+	winPathDir := t.TempDir()
+	winShim := filepath.Join(winPathDir, "omlx")
+	winExe := filepath.Join(winPathDir, "omlx.exe")
+	if err := os.WriteFile(winShim, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(winExe, []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupOMLXInPathForOS("omlx", winPathDir, "windows"); got != winExe {
+		t.Fatalf("lookupOMLXInPathForOS(windows) = %q, want %q", got, winExe)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX execute-bit shadowing test applies to Unix platforms")
+	}
+	homeDir := t.TempDir()
+	appDir := t.TempDir()
+	pathDir := t.TempDir()
+
+	staleAppCLI := filepath.Join(appDir, "omlx-cli")
+	if err := os.WriteFile(staleAppCLI, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleWrapper := filepath.Join(homeDir, ".omlx", "bin", "omlx")
+	if err := os.MkdirAll(filepath.Dir(staleWrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleWrapper, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validPathBin := filepath.Join(pathDir, "omlx")
+	if err := os.WriteFile(validPathBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := resolveOMLXBinaryPathWithApp("", homeDir, staleAppCLI, pathDir); got != validPathBin {
+		t.Fatalf("resolveOMLXBinaryPathWithApp = %q, want valid PATH binary %q (stale non-executable files must not shadow)", got, validPathBin)
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	modelDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(modelDir, "Qwen3.5-9B-MLX-4bit"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res, err := DiscoverOrCreateOMLXBackend(context.Background(), OMLXDiscoveryOptions{
+		Environment: map[string]string{
+			"HOME": homeDir,
+			"PATH": pathDir,
+		},
+		HomeDir:          homeDir,
+		StateDirectory:   stateDir,
+		ModelDir:         modelDir,
+		AppBundleCLIPath: staleAppCLI,
+		SkipStartManaged: true,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOrCreateOMLXBackend with non-executable wrapper: %v", err)
+	}
+	if res.Mode != OMLXDiscoveryManaged || res.Binary != validPathBin {
+		t.Fatalf("DiscoverOrCreateOMLXBackend selected %+v, want managed with PATH binary %q", res, validPathBin)
 	}
 }

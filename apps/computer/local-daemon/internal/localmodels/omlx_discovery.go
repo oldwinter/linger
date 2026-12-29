@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -35,12 +38,114 @@ const (
 	// OMLXMaxContextTokensEnvKey overrides the 24 GiB unified-memory context-window safety clamp.
 	OMLXMaxContextTokensEnvKey = "LINGER_OMLX_MAX_CONTEXT_TOKENS" //nolint:gosec // G101: environment variable name, not a credential
 
-	omlxRuntimeDescriptorFilename = "omlx-runtime.json"
-	omlxManagedAPIKeyFilename     = "omlx-api-key" //nolint:gosec // G101: filename constant, not a credential
-	omlxAppBundleCLIPath          = "/Applications/oMLX.app/Contents/MacOS/omlx-cli"
-	defaultOMLXAttachProbeTimeout = 300 * time.Millisecond
-	maxOMLXUserSettingsBytes      = 256 << 10
+	omlxRuntimeDescriptorFilename      = "omlx-runtime.json"
+	omlxManagedAPIKeyFilename          = "omlx-api-key" //nolint:gosec // G101: filename constant, not a credential
+	omlxAppBundleCLIPath               = "/Applications/oMLX.app/Contents/MacOS/omlx-cli"
+	defaultOMLXAttachProbeTimeout      = 300 * time.Millisecond
+	defaultOMLXAttachProbeRetryBackoff = 50 * time.Millisecond
+	defaultOMLXAttachProbeRetryTimeout = 550 * time.Millisecond
+	defaultOMLXAttachProbeTotalBudget  = defaultOMLXAttachProbeTimeout + defaultOMLXAttachProbeRetryBackoff + defaultOMLXAttachProbeRetryTimeout
+	maxOMLXAttachProbeBodyBytes        = 4096
+	maxOMLXUserSettingsBytes           = 256 << 10
+
+	windowsErrorNetnameDeleted    syscall.Errno = 64
+	windowsErrorConnectionRefused syscall.Errno = 1225
+	windowsWSAECONNABORTED        syscall.Errno = 10053
+	windowsWSAECONNRESET          syscall.Errno = 10054
 )
+
+// ErrOMLXAttachEndpointUnavailable reports that a loopback oMLX endpoint
+// configured in user settings did not confirm absence via connection refusal
+// and could not be safely attached, preventing a duplicate managed oMLX launch.
+var ErrOMLXAttachEndpointUnavailable = errors.New("omlx attach endpoint unavailable")
+
+// OMLXProbeStatus classifies the outcome of a loopback oMLX /health probe.
+type OMLXProbeStatus string
+
+const (
+	// OMLXProbeHealthy indicates a valid non-HTML HTTP 200 response from /health.
+	OMLXProbeHealthy OMLXProbeStatus = "healthy"
+	// OMLXProbeConnRefused indicates confirmed TCP connection refusal (no listener).
+	OMLXProbeConnRefused OMLXProbeStatus = "connection_refused"
+	// OMLXProbeCanceled indicates the caller's context was canceled or expired.
+	OMLXProbeCanceled OMLXProbeStatus = "canceled"
+	// OMLXProbeTimeout indicates the probe timed out waiting for /health.
+	OMLXProbeTimeout OMLXProbeStatus = "timeout"
+	// OMLXProbeConnReset indicates the connection reset or closed prematurely.
+	OMLXProbeConnReset OMLXProbeStatus = "connection_reset"
+	// OMLXProbeBusyStatus indicates a transient HTTP 429 or 5xx response.
+	OMLXProbeBusyStatus OMLXProbeStatus = "busy_http_status"
+	// OMLXProbeAuthRejected indicates an HTTP 401 or 403 response on /health.
+	OMLXProbeAuthRejected OMLXProbeStatus = "auth_rejected"
+	// OMLXProbeUnexpectedHTML indicates an HTTP 200 response serving HTML rather than oMLX.
+	OMLXProbeUnexpectedHTML OMLXProbeStatus = "unexpected_html"
+	// OMLXProbeUnexpectedResponse indicates a non-refused unexpected HTTP status or transport failure.
+	OMLXProbeUnexpectedResponse OMLXProbeStatus = "unexpected_response"
+	// OMLXProbeInvalidEndpoint indicates a non-loopback or malformed probe URL.
+	OMLXProbeInvalidEndpoint OMLXProbeStatus = "invalid_endpoint"
+)
+
+// OMLXAttachProbeError describes why an existing loopback endpoint configured
+// in ~/.omlx/settings.json blocked both read-only attach and fallback managed
+// oMLX launch.
+type OMLXAttachProbeError struct {
+	BaseURL    string
+	Status     OMLXProbeStatus
+	HTTPStatus int
+	Attempts   int
+	Cause      error
+}
+
+// Error formats a credential-free diagnostic summary of the failed attach probe.
+func (e *OMLXAttachProbeError) Error() string {
+	if e == nil {
+		return ErrOMLXAttachEndpointUnavailable.Error()
+	}
+	if e.HTTPStatus > 0 {
+		return fmt.Sprintf(
+			"%s at %s: status=%s http_status=%d attempts=%d",
+			ErrOMLXAttachEndpointUnavailable.Error(),
+			e.BaseURL,
+			e.Status,
+			e.HTTPStatus,
+			e.Attempts,
+		)
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf(
+			"%s at %s: status=%s attempts=%d: %v",
+			ErrOMLXAttachEndpointUnavailable.Error(),
+			e.BaseURL,
+			e.Status,
+			e.Attempts,
+			e.Cause,
+		)
+	}
+	return fmt.Sprintf(
+		"%s at %s: status=%s attempts=%d",
+		ErrOMLXAttachEndpointUnavailable.Error(),
+		e.BaseURL,
+		e.Status,
+		e.Attempts,
+	)
+}
+
+// Is matches ErrOMLXAttachEndpointUnavailable for errors.Is checks.
+func (e *OMLXAttachProbeError) Is(target error) bool {
+	return target == ErrOMLXAttachEndpointUnavailable
+}
+
+// Unwrap returns the underlying non-context transport error, if any, without
+// exposing per-attempt probe context deadlines as caller context expiration.
+func (e *OMLXAttachProbeError) Unwrap() error {
+	if e == nil || e.Cause == nil {
+		return nil
+	}
+	if errors.Is(e.Cause, context.DeadlineExceeded) || errors.Is(e.Cause, context.Canceled) {
+		return nil
+	}
+	return e.Cause
+}
 
 // OMLXDiscoveryMode describes how DiscoverOrCreateOMLXBackend resolved an oMLX endpoint.
 type OMLXDiscoveryMode string
@@ -147,6 +252,10 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return OMLXDiscoveryResult{}, err
+	}
+
 	// Tier 2: Read-only attach to an already-running user oMLX instance via
 	// ~/.omlx/settings.json so 24 GB Macs never spawn a duplicate second engine.
 	if settings, ok := readUserOMLXSettings(homeDir); ok {
@@ -170,11 +279,12 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 					}
 				}
 				candidateURL := fmt.Sprintf("http://%s:%d", probeHost, port)
-				probeTimeout := opts.ProbeTimeout
-				if probeTimeout <= 0 {
-					probeTimeout = defaultOMLXAttachProbeTimeout
-				}
-				if probeOMLXHealthLoopback(ctx, candidateURL, probeTimeout, opts.HTTPClient) {
+				outcome, attempts := probeOMLXAttachLoopback(ctx, candidateURL, opts.ProbeTimeout, opts.HTTPClient)
+				switch outcome.status {
+				case OMLXProbeHealthy:
+					if err := ctx.Err(); err != nil {
+						return OMLXDiscoveryResult{}, err
+					}
 					apiKey := explicitKey
 					apiKeyFile := explicitKeyFile
 					if apiKey == "" && apiKeyFile == "" {
@@ -204,12 +314,32 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 						Mode:    OMLXDiscoveryAttached,
 						BaseURL: backend.BaseURL(),
 					}, nil
+				case OMLXProbeConnRefused:
+					// Confirmed no listener on settings.json port: eligible for Tier 3 managed fallback.
+				case OMLXProbeCanceled:
+					if err := ctx.Err(); err != nil {
+						return OMLXDiscoveryResult{}, err
+					}
+					return OMLXDiscoveryResult{}, outcome.err
+				case OMLXProbeInvalidEndpoint:
+					// Invalid endpoint skipped identically to non-loopback settings.json entries.
+				default:
+					return OMLXDiscoveryResult{}, &OMLXAttachProbeError{
+						BaseURL:    candidateURL,
+						Status:     outcome.status,
+						HTTPStatus: outcome.httpStatus,
+						Attempts:   attempts,
+						Cause:      outcome.err,
+					}
 				}
 			}
 		}
 	}
 
 	// Tier 3: Optional managed isolated `serve --headless` subprocess.
+	if err := ctx.Err(); err != nil {
+		return OMLXDiscoveryResult{}, err
+	}
 	autoStartRaw := strings.ToLower(strings.TrimSpace(omlxEnvValue(env, OMLXAutoStartEnvKey)))
 	forceAutoStart := false
 	switch autoStartRaw {
@@ -253,6 +383,9 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		return OMLXDiscoveryResult{Mode: OMLXDiscoveryNone}, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return OMLXDiscoveryResult{}, err
+	}
 	port, err := pickFreeLoopbackPort()
 	if err != nil {
 		return OMLXDiscoveryResult{}, fmt.Errorf("allocate loopback port for managed oMLX: %w", err)
@@ -353,13 +486,13 @@ func resolveOMLXBinaryPathWithApp(configuredPath, homeDir, appBundleCLI, pathEnv
 		return resolveSingleExecutable(configured, pathEnv)
 	}
 	if appCLI := strings.TrimSpace(appBundleCLI); appCLI != "" {
-		if isRegularFile(appCLI) {
+		if isOMLXExecutableFile(appCLI) {
 			return appCLI
 		}
 	}
 	if home := strings.TrimSpace(homeDir); home != "" {
 		wrapper := filepath.Join(home, ".omlx", "bin", "omlx")
-		if isRegularFile(wrapper) {
+		if isOMLXExecutableFile(wrapper) {
 			return wrapper
 		}
 	}
@@ -381,7 +514,7 @@ func resolveSingleExecutable(candidate, pathEnv string) string {
 		}
 	}
 	if filepath.IsAbs(candidate) {
-		if isRegularFile(candidate) {
+		if isOMLXExecutableFile(candidate) {
 			return filepath.Clean(candidate)
 		}
 		return ""
@@ -393,6 +526,10 @@ func resolveSingleExecutable(candidate, pathEnv string) string {
 }
 
 func lookupInPath(name, pathEnv string) string {
+	return lookupOMLXInPathForOS(name, pathEnv, runtime.GOOS)
+}
+
+func lookupOMLXInPathForOS(name, pathEnv, goos string) string {
 	if strings.TrimSpace(pathEnv) == "" {
 		return ""
 	}
@@ -401,18 +538,24 @@ func lookupInPath(name, pathEnv string) string {
 			continue
 		}
 		full := filepath.Join(dir, name)
-		if isOMLXExecutableFile(full) {
-			return full
-		}
-		if runtime.GOOS == "windows" {
-			for _, ext := range []string{".exe", ".cmd", ".bat"} {
-				if isRegularFile(full + ext) {
-					return full + ext
+		if goos == "windows" {
+			if filepath.Ext(name) == "" {
+				for _, ext := range []string{".exe", ".cmd", ".bat"} {
+					if isOMLXExecutableFileForOS(full+ext, goos) {
+						return full + ext
+					}
 				}
 			}
+			if isOMLXExecutableFileForOS(full, goos) {
+				return full
+			}
+			continue
+		}
+		if isOMLXExecutableFileForOS(full, goos) {
+			return full
 		}
 	}
-	if pathEnv == os.Getenv("PATH") {
+	if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
 		if found, err := exec.LookPath(name); err == nil {
 			return found
 		}
@@ -420,17 +563,16 @@ func lookupInPath(name, pathEnv string) string {
 	return ""
 }
 
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+func isOMLXExecutableFile(path string) bool {
+	return isOMLXExecutableFileForOS(path, runtime.GOOS)
 }
 
-func isOMLXExecutableFile(path string) bool {
+func isOMLXExecutableFileForOS(path string, goos string) bool {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
 		return false
 	}
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		return true
 	}
 	return info.Mode()&0o111 != 0
@@ -457,27 +599,302 @@ func readUserOMLXSettings(homeDir string) (omlxUserSettingsDoc, bool) {
 	return doc, true
 }
 
-func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.Duration, baseClient *http.Client) bool {
+type omlxProbeOutcome struct {
+	status     OMLXProbeStatus
+	httpStatus int
+	err        error
+}
+
+func (o omlxProbeOutcome) transient() bool {
+	switch o.status {
+	case OMLXProbeTimeout, OMLXProbeConnReset, OMLXProbeBusyStatus:
+		return true
+	default:
+		return false
+	}
+}
+
+func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTimeout time.Duration, baseClient *http.Client) (omlxProbeOutcome, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 0
+	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/health"
 	if validatedLoopbackURL(endpoint) == "" {
-		return false
+		return omlxProbeOutcome{status: OMLXProbeInvalidEndpoint}, 0
+	}
+
+	now := time.Now()
+	explicit := configuredTimeout > 0
+	totalBudget := defaultOMLXAttachProbeTotalBudget
+	if explicit {
+		totalBudget = configuredTimeout
+	}
+	if parentDeadline, ok := ctx.Deadline(); ok {
+		untilParent := parentDeadline.Sub(now)
+		if untilParent <= 0 {
+			if err := ctx.Err(); err != nil {
+				return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 0
+			}
+			return omlxProbeOutcome{status: OMLXProbeCanceled, err: context.DeadlineExceeded}, 0
+		}
+		if untilParent < totalBudget {
+			totalBudget = untilParent
+		}
+	}
+	deadline := now.Add(totalBudget)
+
+	initialTimeout := defaultOMLXAttachProbeTimeout
+	backoff := defaultOMLXAttachProbeRetryBackoff
+	maxRetryTimeout := defaultOMLXAttachProbeRetryTimeout
+	if explicit || totalBudget < defaultOMLXAttachProbeTotalBudget {
+		initialTimeout = totalBudget / 3
+		if initialTimeout <= 0 {
+			initialTimeout = totalBudget
+		}
+		backoff = min(defaultOMLXAttachProbeRetryBackoff, totalBudget/18)
+		if explicit {
+			maxRetryTimeout = totalBudget
+		}
+	}
+
+	first := probeOMLXHealthLoopback(ctx, baseURL, initialTimeout, baseClient)
+	if !first.transient() {
+		return first, 1
+	}
+	if err := ctx.Err(); err != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
+	}
+
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		if err := ctx.Err(); err != nil {
+			return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
+		}
+		return first, 1
+	}
+	if backoff >= remaining {
+		backoff = remaining / 2
+	}
+	if err := sleepOMLXProbeBackoff(ctx, backoff); err != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
+	}
+	if err := ctx.Err(); err != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
+	}
+
+	retryBudget := time.Until(deadline)
+	if retryBudget <= 0 {
+		if err := ctx.Err(); err != nil {
+			return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
+		}
+		return first, 1
+	}
+	if retryBudget > maxRetryTimeout {
+		retryBudget = maxRetryTimeout
+	}
+	second := probeOMLXHealthLoopback(ctx, baseURL, retryBudget, baseClient)
+	return second, 2
+}
+
+func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.Duration, baseClient *http.Client) omlxProbeOutcome {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}
+	}
+	endpoint := strings.TrimRight(baseURL, "/") + "/health"
+	if validatedLoopbackURL(endpoint) == "" {
+		return omlxProbeOutcome{status: OMLXProbeInvalidEndpoint}
+	}
+	if timeout <= 0 {
+		timeout = defaultOMLXAttachProbeTimeout
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	client := wrapOneShotDirectLoopbackHTTPClient(baseClient, timeout)
+	client.Jar = nil
 	defer closeOwnedHTTPTransport(client)
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return false
+		return omlxProbeOutcome{status: OMLXProbeInvalidEndpoint, err: err}
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := client.Do(req)
 	if err != nil {
+		return classifyOMLXProbeTransportError(ctx, probeCtx, err)
+	}
+	bodySample, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOMLXAttachProbeBodyBytes))
+	_ = resp.Body.Close()
+	if parentErr := ctx.Err(); parentErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
+	}
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return omlxProbeOutcome{status: OMLXProbeAuthRejected, httpStatus: resp.StatusCode}
+	case resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599):
+		return omlxProbeOutcome{status: OMLXProbeBusyStatus, httpStatus: resp.StatusCode}
+	case resp.StatusCode == http.StatusOK:
+		if isOMLXHTMLHealthResponse(resp.Header.Get("Content-Type"), bodySample) {
+			return omlxProbeOutcome{status: OMLXProbeUnexpectedHTML, httpStatus: resp.StatusCode}
+		}
+		if readErr != nil {
+			return classifyOMLXProbeReadError(ctx, probeCtx, readErr)
+		}
+		return omlxProbeOutcome{status: OMLXProbeHealthy, httpStatus: http.StatusOK}
+	default:
+		return omlxProbeOutcome{status: OMLXProbeUnexpectedResponse, httpStatus: resp.StatusCode}
+	}
+}
+
+func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, err error) omlxProbeOutcome {
+	if parentCtx != nil {
+		if parentErr := parentCtx.Err(); parentErr != nil {
+			return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
+		}
+	}
+	if isOMLXProbeConnRefused(err) {
+		return omlxProbeOutcome{status: OMLXProbeConnRefused, err: err}
+	}
+	if isOMLXProbeTimeout(probeCtx, err) {
+		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
+	}
+	if isOMLXProbeConnResetOrEOF(err) {
+		return omlxProbeOutcome{status: OMLXProbeConnReset, err: err}
+	}
+	return omlxProbeOutcome{status: OMLXProbeUnexpectedResponse, err: err}
+}
+
+func classifyOMLXProbeReadError(parentCtx, probeCtx context.Context, err error) omlxProbeOutcome {
+	if parentCtx != nil {
+		if parentErr := parentCtx.Err(); parentErr != nil {
+			return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
+		}
+	}
+	if isOMLXProbeTimeout(probeCtx, err) {
+		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
+	}
+	if isOMLXProbeConnResetOrEOF(err) {
+		return omlxProbeOutcome{status: OMLXProbeConnReset, err: err}
+	}
+	return omlxProbeOutcome{status: OMLXProbeUnexpectedResponse, err: err}
+}
+
+func isOMLXProbeConnRefused(err error) bool {
+	return isOMLXProbeConnRefusedForOS(err, runtime.GOOS)
+}
+
+func isOMLXProbeConnRefusedForOS(err error, goos string) bool {
+	if err == nil {
 		return false
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	if isDialConnectionRefused(err) {
+		return true
+	}
+	if goos == "windows" {
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op != "" && opErr.Op != "dial" {
+			return false
+		}
+		return errors.Is(err, windowsErrorConnectionRefused)
+	}
+	return false
+}
+
+func isOMLXProbeTimeout(probeCtx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return probeCtx != nil && errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+}
+
+func isOMLXProbeConnResetOrEOF(err error) bool {
+	return isOMLXProbeConnResetOrEOFForOS(err, runtime.GOOS)
+}
+
+func isOMLXProbeConnResetOrEOFForOS(err error, goos string) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, windowsWSAECONNRESET) ||
+		errors.Is(err, windowsWSAECONNABORTED) {
+		return true
+	}
+	return goos == "windows" && errors.Is(err, windowsErrorNetnameDeleted)
+}
+
+func isOMLXHTMLHealthResponse(contentType string, sample []byte) bool {
+	if rawCT := strings.TrimSpace(contentType); rawCT != "" {
+		mediaType, _, err := mime.ParseMediaType(rawCT)
+		if err != nil {
+			if semi := strings.IndexByte(rawCT, ';'); semi >= 0 {
+				mediaType = strings.TrimSpace(rawCT[:semi])
+			} else {
+				mediaType = rawCT
+			}
+		}
+		if strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml") {
+			return true
+		}
+	}
+	trimmed := bytes.TrimPrefix(sample, []byte("\xef\xbb\xbf"))
+	for {
+		trimmed = bytes.TrimLeft(trimmed, " \t\r\n\f")
+		if !bytes.HasPrefix(trimmed, []byte("<!--")) {
+			break
+		}
+		end := bytes.Index(trimmed[4:], []byte("-->"))
+		if end < 0 {
+			return false
+		}
+		trimmed = trimmed[4+end+3:]
+	}
+	return hasCaseInsensitiveHTMLTagPrefix(trimmed, "<!doctype html") ||
+		hasCaseInsensitiveHTMLTagPrefix(trimmed, "<html")
+}
+
+func hasCaseInsensitiveHTMLTagPrefix(buf []byte, prefix string) bool {
+	if len(buf) < len(prefix) || !strings.EqualFold(string(buf[:len(prefix)]), prefix) {
+		return false
+	}
+	if len(buf) == len(prefix) {
+		return true
+	}
+	switch buf[len(prefix)] {
+	case ' ', '\t', '\r', '\n', '\f', '>', '/':
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepOMLXProbeBackoff(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }
 
 func dirHasSubdirectory(dir string) bool {
