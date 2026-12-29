@@ -336,7 +336,12 @@ func (s *Service) CheckAgentSkillPublishPreconditions(ctx context.Context, tenan
 	var matched *store.AgentSkillBinding
 	for index := range bindings {
 		var name string
-		if identityErr := tx.QueryRow(ctx, `SELECT name FROM skills WHERE id = $1`, bindings[index].SkillID).Scan(&name); identityErr != nil {
+		if identityErr := tx.QueryRow(
+			ctx,
+			`SELECT name FROM skills WHERE skill_id = $1 AND ((owner_kind = 'tenant' AND tenant_id = $2) OR (owner_kind = 'platform' AND tenant_id IS NULL))`,
+			bindings[index].SkillID,
+			tenantID,
+		).Scan(&name); identityErr != nil {
 			return SkillPublishPreview{}, identityErr
 		}
 		if name == pkg.Name {
