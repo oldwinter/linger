@@ -2360,6 +2360,13 @@
           return state.gatewayMode?.installKind === "standalone";
         }
 
+        function isGatewayModeReady() {
+          return (
+            state.gatewayMode?.appMode === "gateway" &&
+            state.gatewayMode.phase === "gateway"
+          );
+        }
+
         function capabilityLabel(cap) {
           switch (cap) {
             case "chat":
@@ -2821,7 +2828,7 @@
             state.exiting ||
             gm?.phase === "exiting_gateway" ||
             state.inFlightActions.has("upgrade-standalone");
-          const ready = gm?.appMode === "gateway" && gm.phase === "gateway";
+          const ready = isGatewayModeReady();
           exitBtn.disabled = !ready || isExiting;
           $("btn-resources-upgrade-full").disabled = !ready || isExiting;
           exitBtn.classList.toggle("awaiting-state", !ready && !isExiting);
@@ -4298,8 +4305,9 @@
         }
 
         const pendingReads = new Set();
-        async function readMissingState(key, apply) {
-          if (state[key] || pendingReads.has(key)) return;
+        async function readUnsettledState(key, apply) {
+          if (pendingReads.has(key)) return;
+          const previous = state[key];
           pendingReads.add(key);
           let next;
           try {
@@ -4311,18 +4319,21 @@
             pendingReads.delete(key);
           }
           // A live update received during the read takes precedence.
-          if (!state[key]) apply(next);
+          if (state[key] === previous) apply(next);
         }
 
-        function refreshMissingControls() {
-          void readMissingState("gatewayMode", applyGatewayMode);
-          void readMissingState("airgap", applyAirgap);
+        function refreshUnsettledControls() {
+          // The console can open before the controller leaves its initial full mode.
+          if (!isGatewayModeReady()) {
+            void readUnsettledState("gatewayMode", applyGatewayMode);
+          }
+          if (!state.airgap) void readUnsettledState("airgap", applyAirgap);
         }
 
         async function bootstrap() {
           try {
             renderTopBar();
-            refreshMissingControls();
+            refreshUnsettledControls();
             const [settingsRes, powerAwakeRes] = await Promise.allSettled([
               api.settings.get(),
               api.powerAwake?.getState?.() ?? Promise.resolve(null),
@@ -5276,7 +5287,7 @@
         // Periodic lightweight poll (5s)
         setInterval(() => {
           if (document.visibilityState === "hidden") return;
-          refreshMissingControls();
+          refreshUnsettledControls();
           void refreshGatewayData().catch(() => undefined);
           if (state.tab === "resources") {
             void refreshResources().catch(() => undefined);

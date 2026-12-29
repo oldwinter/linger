@@ -785,6 +785,40 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(mounted.api.gatewayMode.exit).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { appMode: "full", phase: "full" },
+    {
+      appMode: "gateway",
+      phase: "entering_gateway",
+      installKind: "standalone",
+    },
+  ])(
+    "recovers from $phase if the final gateway notification is missed",
+    async (initial) => {
+      const mounted = await mountGatewayConsoleScript({
+        gatewayModeGetState: vi
+          .fn()
+          .mockResolvedValueOnce(initial)
+          .mockResolvedValue({
+            appMode: "gateway",
+            installKind: "standalone",
+            phase: "gateway",
+          }),
+      });
+      const exit = mounted.byId.get("btn-return-full")!;
+      expect(exit.disabled).toBe(true);
+      await mounted.triggerPollTick();
+      expect(exit.disabled).toBe(false);
+      expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+        "Set up full LingerX",
+      );
+      await mounted.triggerPollTick();
+      expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(2);
+      expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(1);
+      expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    },
+  );
+
   it("waits for a real gateway status before offering Start or Stop", async () => {
     let resolveStatus!: (value: unknown) => void;
     const status = new Promise((resolve) => {
