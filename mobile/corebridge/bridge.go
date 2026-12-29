@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -2504,8 +2505,15 @@ func decodeBoundedBase64(encoded string, maxBytes int) ([]byte, string, error) {
 }
 
 func containsControlChar(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' || r == '\uFEFF' {
+			return true
+		}
+		if r == '\u200E' || r == '\u200F' || r == '\u061C' ||
+			(r >= '\u202A' && r <= '\u202E') || (r >= '\u2066' && r <= '\u2069') {
 			return true
 		}
 	}
@@ -2531,8 +2539,8 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 	if trimmed == "" {
 		return QRDecodeResultDTO{Found: false}
 	}
-	if discovery.IsRelayPairingURI(trimmed) {
-		rp, err := discovery.ParseRelayPairingURI(trimmed)
+	if discovery.IsRelayPairingURI(raw) {
+		rp, err := discovery.ParseRelayPairingURI(raw)
 		if err == nil {
 			return QRDecodeResultDTO{
 				Found:                 true,
@@ -2553,7 +2561,7 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			Error:        err.Error(),
 		}
 	}
-	if cp, err := discovery.ParsePairingURI(trimmed); err == nil {
+	if cp, err := discovery.ParsePairingURI(raw); err == nil {
 		return QRDecodeResultDTO{
 			Found:        true,
 			Text:         trimmed,
@@ -2563,10 +2571,10 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			HostName:     cp.Name,
 		}
 	} else {
-		if link, dErr := deeplink.Parse(trimmed); dErr == nil && link.Kind != deeplink.KindPair {
+		if link, dErr := deeplink.Parse(raw); dErr == nil && link.Kind != deeplink.KindPair {
 			return QRDecodeResultDTO{
 				Found:        true,
-				Text:         trimmed,
+				Text:         link.RawURI,
 				IsPairingURI: false,
 				Kind:         string(link.Kind),
 			}

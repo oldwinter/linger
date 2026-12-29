@@ -58,16 +58,16 @@ func selectMultiQRText(results []*gozxing.Result) string {
 		if res == nil {
 			continue
 		}
-		txt := strings.TrimSpace(res.GetText())
-		if txt == "" {
+		raw := res.GetText()
+		if raw == "" {
 			continue
 		}
-		low := strings.ToLower(txt)
+		low := strings.ToLower(strings.TrimSpace(raw))
 		if strings.HasPrefix(low, "lingerx://") || strings.HasPrefix(low, "linger://") {
-			return txt
+			return raw
 		}
 		if first == "" {
-			first = txt
+			first = raw
 		}
 	}
 	return first
@@ -79,6 +79,8 @@ func selectMultiQRText(results []*gozxing.Result) string {
 // When single-symbol finder selection hits an interior false-positive finder pattern
 // (which can yield an invalid dimension on high-density pairing QRs), it falls back to
 // QRCodeMultiReader across all candidate finder triples and finally PURE_BARCODE mode.
+// Decoded payload text is returned verbatim without trimming so downstream URI
+// validators can inspect raw length, trailing CRLF, and control/BiDi characters.
 func DecodeImage(img image.Image) (string, error) {
 	if img == nil {
 		return "", ErrEmptyFrame
@@ -107,8 +109,8 @@ func DecodeImage(img image.Image) (string, error) {
 		res, err := reader.Decode(bmp, hints)
 		reader.Reset()
 		if err == nil && res != nil {
-			if txt := strings.TrimSpace(res.GetText()); txt != "" {
-				return txt, nil
+			if raw := res.GetText(); raw != "" {
+				return raw, nil
 			}
 		}
 	}
@@ -132,8 +134,8 @@ func DecodeImage(img image.Image) (string, error) {
 		res, err := reader.Decode(bitmaps[0], pureHints)
 		reader.Reset()
 		if err == nil && res != nil {
-			if txt := strings.TrimSpace(res.GetText()); txt != "" {
-				return txt, nil
+			if raw := res.GetText(); raw != "" {
+				return raw, nil
 			}
 		}
 	}
