@@ -143,7 +143,8 @@ func isHighEntropyCandidate3187(input string, start, end int, minLen int, minEnt
 	if strings.Count(token, ".") >= 2 {
 		return false
 	}
-	if isUUIDShape(token) || isGitSHAShape(token) || isUpperSnakeCaseIdentifier(token) {
+	if isUUIDShape(token) || isGitSHAShape(token) || isHexDigestToken(token) ||
+		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) {
 		return false
 	}
 	if isBenignURLOrPathComponent(input, start, end, token) {
@@ -232,7 +233,7 @@ func isBenignPathSegmentToken(seg string) bool {
 	if seg == "" {
 		return true
 	}
-	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) ||
+	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) || isHexDigestToken(seg) ||
 		isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) || isLowercaseBenignPathSlug(seg) {
 		return true
 	}
@@ -441,11 +442,12 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	if len(compact) < 12 {
 		return false
 	}
+	hasMagic := hasBinaryFileMagic(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
-		isHexDigestToken(compact) || isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
+		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact))) ||
+		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
-	hasMagic := hasBinaryFileMagic(decoded)
 	if len(compact) <= 96 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
 		return false
 	}
@@ -468,7 +470,7 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	if strings.ContainsAny(compact, "+/") && len(decoded) >= 16 && !looksLikeBenignSlashToken(compact) {
 		return true
 	}
-	return false
+	return isStrictOpaqueShortRawURLBinary(compact, decoded)
 }
 
 func isUpperSnakeCaseIdentifier(s string) bool {
@@ -500,13 +502,23 @@ func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted op
 		appendDecodedTextInspectionSlots(text, depth+1, trusted, slots)
 		return
 	}
+	if utf16Text, ok := decodeUTF16TextIfLikely(decoded); ok {
+		appendReadOnlyTextSlot(utf16Text, false, slots)
+		if depth < maxBase64DecodeDepth {
+			appendDecodedTextInspectionSlots(utf16Text, depth+1, trusted, slots)
+		}
+	}
 	opaqueBinary := isStrictOpaqueBinaryBase64(tok, decoded)
 	nestedTrusted := opaqueTokenChecker(nil)
 	if opaqueBinary || hasBinaryFileMagic(decoded) {
 		nestedTrusted = trusted
 	}
 	if opaqueBinary && trusted != nil {
-		trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
+		if hasBinaryFileMagic(decoded) {
+			trusted(strictDataURIRecordKind, "opaque_binary_base64")
+		} else {
+			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
+		}
 	}
 	for _, run := range extractPrintableTextRuns(decoded) {
 		appendReadOnlyTextSlot(run, true, slots)
@@ -530,66 +542,16 @@ func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted op
 	}
 }
 
-func isZeroWidthFormatRune(r rune) bool {
-	switch r {
-	case '\u200b', '\u200c', '\u200d', '\ufeff', '\u2060', '\u00ad':
-		return true
-	default:
-		return false
-	}
-}
-
 func hasZeroWidthFormatRune(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return containsZeroWidthFormatRuneSlow(s[i:])
-		}
-	}
-	return false
-}
-
-func containsZeroWidthFormatRuneSlow(s string) bool {
-	for _, r := range s {
-		if isZeroWidthFormatRune(r) {
-			return true
-		}
-	}
-	return false
+	return needsInvisibleOrFullwidthNormalize(s)
 }
 
 func stripZeroWidthFormatRunes(s string) string {
-	if !hasZeroWidthFormatRune(s) {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if !isZeroWidthFormatRune(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return normalizeInvisibleAndFullwidth(s)
 }
 
 func stripZeroWidthFormatRunesWithMap(s string) (stripped string, origStart []int, origEnd []int) {
-	var b strings.Builder
-	b.Grow(len(s))
-	origStart = make([]int, 0, len(s))
-	origEnd = make([]int, 0, len(s))
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if isZeroWidthFormatRune(r) {
-			i += size
-			continue
-		}
-		for k := 0; k < size; k++ {
-			b.WriteByte(s[i+k])
-			origStart = append(origStart, i+k)
-			origEnd = append(origEnd, i+k+1)
-		}
-		i += size
-	}
-	return b.String(), origStart, origEnd
+	return normalizeInvisibleAndFullwidthWithMap(s)
 }
 
 func (d *HybridDetector) detectZeroWidthStripped(
