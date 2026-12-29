@@ -1330,9 +1330,177 @@ _DMG_STATUS_ATTACHED = "attached"
 _DMG_STATUS_NOT_ATTACHED = "not_attached"
 _DMG_STATUS_UNKNOWN = "unknown"
 
+_DEFAULT_FORCE_DETACH_ATTEMPTS = 4
+_FORCE_DETACH_MAX_BACKOFF_SECONDS = 8
+_MDUTIL_TIMEOUT_SECONDS = 5
+_LSOF_TIMEOUT_SECONDS = 5
+_LSOF_MAX_LINES = 20
+_LSOF_MAX_CHARS = 1500
+
 
 class _UnconfirmedDmgDetachError(RuntimeError):
     """Raised when a mounted DMG could not be confirmed detached."""
+
+
+def _flush_filesystem_buffers():
+    """Best-effort kernel filesystem buffer flush before detaching a DMG."""
+    sync_fn = getattr(os, "sync", None)
+    if sync_fn is None:
+        return
+    try:
+        sync_fn()
+    except OSError:
+        pass
+
+
+def _disable_spotlight_for_mount(mountpoint):
+    """Best-effort request for Spotlight (mds/mds_stores) to disengage a mounted DMG.
+
+    Only invokes `mdutil -i off` when `mountpoint` is an active mountpoint so it
+    can never target the host root volume. Completely non-fatal.
+    """
+    if not mountpoint:
+        return False
+    target_mp = os.path.realpath(mountpoint) if mountpoint.startswith("-") else mountpoint
+    try:
+        if not os.path.ismount(target_mp):
+            return False
+    except OSError:
+        return False
+    if not shutil.which("mdutil"):
+        return False
+    try:
+        result = subprocess.run(
+            ["mdutil", "-i", "off", target_mp],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=_MDUTIL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        print(
+            f"warning: mdutil -i off {target_mp} failed: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return result.returncode == 0
+
+
+def _suppress_dmg_indexing(mountpoint):
+    """Prevents Spotlight and FSEvents from indexing a mounted RW staging DMG.
+
+    Writes `.metadata_never_index` and `.fseventsd/no_log` at the volume root
+    immediately after attach (before large copies) and requests best-effort
+    `mdutil -i off`. Never aborts packaging on failure.
+    """
+    marker_path = os.path.join(mountpoint, ".metadata_never_index")
+    try:
+        with open(marker_path, "wb"):
+            pass
+    except OSError as error:
+        print(
+            f"warning: failed to write {marker_path}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    fsevents_dir = os.path.join(mountpoint, ".fseventsd")
+    fsevents_no_log = os.path.join(fsevents_dir, "no_log")
+    try:
+        os.makedirs(fsevents_dir, exist_ok=True)
+        with open(fsevents_no_log, "wb"):
+            pass
+    except OSError as error:
+        print(
+            f"warning: failed to write {fsevents_no_log}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    _disable_spotlight_for_mount(mountpoint)
+
+
+def _truncate_diagnostic_output(
+    text, *, max_lines=_LSOF_MAX_LINES, max_chars=_LSOF_MAX_CHARS
+):
+    """Bounds multi-line diagnostic output so error messages and CI logs stay concise."""
+    if not text:
+        return ""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    truncated = False
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        truncated = True
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        joined = joined[:max_chars].rstrip()
+        truncated = True
+    if truncated:
+        joined += "\n... (truncated)"
+    return joined
+
+
+def _collect_dmg_busy_diagnostics(mountpoint, *, device=None):
+    """Collects a bounded, best-effort summary of processes holding a busy DMG open.
+
+    Prefers filesystem-level `lsof -nP +f -- <mountpoint>` (avoids recursive walks
+    across the staged `.app` bundle) when `mountpoint` is actively mounted, and
+    falls back to `lsof -nP -- <device> [<device>s1]` when `mountpoint` still
+    exists as a directory and the backing device node exists. Never raises.
+    """
+    if not shutil.which("lsof"):
+        return ""
+
+    mp_mounted = False
+    mp_is_dir = False
+    if mountpoint:
+        try:
+            mp_mounted = os.path.ismount(mountpoint)
+            mp_is_dir = mp_mounted or os.path.isdir(mountpoint)
+        except OSError:
+            mp_mounted = False
+            mp_is_dir = False
+
+    commands = []
+    if mp_mounted:
+        commands.append(["lsof", "-nP", "+f", "--", mountpoint])
+
+    norm_dev = _normalize_disk_device(device)
+    if norm_dev and mp_is_dir:
+        dev_targets = [
+            candidate
+            for candidate in (norm_dev, f"{norm_dev}s1", f"{norm_dev}s2")
+            if os.path.exists(candidate)
+        ]
+        if dev_targets:
+            commands.append(["lsof", "-nP", "--", *dev_targets])
+
+    if not commands:
+        return ""
+
+    notes = []
+    for cmd in commands:
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=_LSOF_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            notes.append(f"{' '.join(cmd)} timed out after {_LSOF_TIMEOUT_SECONDS}s")
+            continue
+        except (OSError, subprocess.SubprocessError) as error:
+            notes.append(f"{' '.join(cmd)} failed: {error}")
+            continue
+        output = _truncate_diagnostic_output(_decode_process_output(result.stdout))
+        if output:
+            return output
+    return "; ".join(notes)
 
 
 def _decode_process_output(data):
@@ -1511,15 +1679,25 @@ def _format_detach_diagnostic(result):
     return stdout_text or "(no stderr)"
 
 
-def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
+def _detach_dmg_mount(
+    mountpoint,
+    attempts=5,
+    *,
+    image_path=None,
+    device=None,
+    force_attempts=_DEFAULT_FORCE_DETACH_ATTEMPTS,
+    sleep_fn=None,
+):
     """Detaches a temporary mounted DMG, retrying briefly if macOS daemons hold a handle.
 
     When `image_path` is provided, re-verifies the backing whole-disk `/dev/diskN`
-    entry from `hdiutil info -plist` before EVERY detach and `-force` attempt so a
+    entry from `hdiutil info -plist` before EVERY regular and `-force` attempt so a
     stale device number reassigned to another disk image is never touched, and fails
     closed unless `hdiutil info -plist` explicitly confirms `not_attached`.
     """
     total_attempts = max(1, attempts)
+    total_force_attempts = max(1, force_attempts)
+    sleep = time.sleep if sleep_fn is None else sleep_fn
 
     if not image_path:
         if device is not None:
@@ -1540,20 +1718,36 @@ def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
                 flush=True,
             )
             if attempt < total_attempts:
-                time.sleep(attempt)
-        force_result = _run_hdiutil_detach(target, force=True)
-        if force_result.returncode == 0:
-            return
-        force_error = _format_detach_diagnostic(force_result)
-        print(
-            f"hdiutil detach -force for {target} failed "
-            f"(exit {force_result.returncode}): {force_error}",
-            file=sys.stderr,
-            flush=True,
+                sleep(attempt)
+        force_result = None
+        force_error = ""
+        for force_attempt in range(1, total_force_attempts + 1):
+            force_result = _run_hdiutil_detach(target, force=True)
+            if force_result.returncode == 0:
+                return
+            force_error = _format_detach_diagnostic(force_result)
+            print(
+                f"hdiutil detach -force attempt {force_attempt}/{total_force_attempts} "
+                f"for {target} failed (exit {force_result.returncode}): {force_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if force_result.returncode != 16 or force_attempt >= total_force_attempts:
+                break
+            sleep(min(2 ** (force_attempt - 1), _FORCE_DETACH_MAX_BACKOFF_SECONDS))
+        holders = _collect_dmg_busy_diagnostics(
+            mountpoint, device=_normalize_disk_device(target)
         )
+        if holders:
+            print(
+                f"open-file holders for {target}:\n{holders}",
+                file=sys.stderr,
+                flush=True,
+            )
+        holder_suffix = f"; open-file holders:\n{holders}" if holders else ""
         raise _UnconfirmedDmgDetachError(
             f"Failed to detach DMG {target} "
-            f"(exit={force_result.returncode}): {force_error or last_error}"
+            f"(exit={force_result.returncode}): {force_error or last_error}{holder_suffix}"
         )
 
     last_error = ""
@@ -1576,7 +1770,7 @@ def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
                 flush=True,
             )
             if attempt < total_attempts:
-                time.sleep(attempt)
+                sleep(attempt)
             continue
 
         result = _run_hdiutil_detach(verified_dev, force=False)
@@ -1605,52 +1799,94 @@ def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
             )
 
         if attempt < total_attempts:
-            time.sleep(attempt)
+            sleep(attempt)
 
-    # Re-verify live attachment immediately before issuing -force so a stale
+    # Re-verify live attachment immediately before EVERY -force attempt so a stale
     # device entry or unknown hdiutil info state can never force-detach another disk.
-    status, verified_dev, info_detail = _query_attached_dmg(image_path)
-    if status == _DMG_STATUS_NOT_ATTACHED:
-        print(
-            f"hdiutil info confirms {image_path} is detached before -force",
-            file=sys.stderr,
-            flush=True,
-        )
-        return
-    if status != _DMG_STATUS_ATTACHED or not verified_dev:
-        raise _UnconfirmedDmgDetachError(
-            f"Refusing hdiutil detach -force for {image_path} (initial_device={device!r}, "
-            f"status={status}): {info_detail or last_error or 'no diagnostics'}"
-        )
+    spotlight_nudged = False
+    last_verified_dev = None
+    last_remaining_dev = None
+    last_force_result = None
+    last_force_error = ""
+    for force_attempt in range(1, total_force_attempts + 1):
+        status, verified_dev, info_detail = _query_attached_dmg(image_path)
+        if status == _DMG_STATUS_NOT_ATTACHED:
+            print(
+                f"hdiutil info confirms {image_path} is detached before -force "
+                f"(attempt {force_attempt}/{total_force_attempts})",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        if status != _DMG_STATUS_ATTACHED or not verified_dev:
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing hdiutil detach -force for {image_path} "
+                f"(initial_device={device!r}, status={status}): "
+                f"{info_detail or last_error or 'no diagnostics'}"
+            )
 
-    force_result = _run_hdiutil_detach(verified_dev, force=True)
-    force_error = _format_detach_diagnostic(force_result)
-    if force_result.returncode != 0:
-        print(
-            f"hdiutil detach -force for {verified_dev} failed "
-            f"(exit {force_result.returncode}): {force_error}",
-            file=sys.stderr,
-            flush=True,
-        )
+        if not spotlight_nudged:
+            spotlight_nudged = True
+            _disable_spotlight_for_mount(mountpoint)
+            _flush_filesystem_buffers()
 
-    post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
-    if post_status == _DMG_STATUS_NOT_ATTACHED:
-        return
-    if post_status == _DMG_STATUS_ATTACHED and force_result.returncode == 0:
-        time.sleep(0.5)
+        force_result = _run_hdiutil_detach(verified_dev, force=True)
+        force_error = _format_detach_diagnostic(force_result)
+        last_verified_dev = verified_dev
+        last_force_result = force_result
+        last_force_error = force_error
+        if force_result.returncode != 0:
+            print(
+                f"hdiutil detach -force attempt {force_attempt}/{total_force_attempts} "
+                f"for {verified_dev} failed (exit {force_result.returncode}): {force_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+
         post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
         if post_status == _DMG_STATUS_NOT_ATTACHED:
+            if force_result.returncode != 0:
+                print(
+                    f"hdiutil info confirms {image_path} is detached after -force "
+                    f"attempt {force_attempt}/{total_force_attempts}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             return
-    if post_status == _DMG_STATUS_ATTACHED:
-        raise _UnconfirmedDmgDetachError(
-            f"DMG {image_path} is still attached as {remaining_dev or verified_dev} "
-            f"after hdiutil detach -force {verified_dev} "
-            f"(exit={force_result.returncode}, stderr={force_error})"
+        if (
+            post_status == _DMG_STATUS_ATTACHED
+            and force_result.returncode == 0
+            and force_attempt == total_force_attempts
+        ):
+            sleep(0.5)
+            post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
+            if post_status == _DMG_STATUS_NOT_ATTACHED:
+                return
+        if post_status != _DMG_STATUS_ATTACHED:
+            raise _UnconfirmedDmgDetachError(
+                f"Failed to confirm DMG {image_path} is detached after hdiutil detach -force "
+                f"{verified_dev} (exit={force_result.returncode}, stderr={force_error}): "
+                f"{post_detail or last_error}"
+            )
+
+        last_remaining_dev = remaining_dev or verified_dev
+        if force_attempt < total_force_attempts:
+            sleep(min(2 ** (force_attempt - 1), _FORCE_DETACH_MAX_BACKOFF_SECONDS))
+
+    reported_dev = last_remaining_dev or last_verified_dev
+    holders = _collect_dmg_busy_diagnostics(mountpoint, device=reported_dev)
+    if holders:
+        print(
+            f"open-file holders for {image_path} ({reported_dev}):\n{holders}",
+            file=sys.stderr,
+            flush=True,
         )
+    holder_suffix = f"; open-file holders:\n{holders}" if holders else ""
     raise _UnconfirmedDmgDetachError(
-        f"Failed to confirm DMG {image_path} is detached after hdiutil detach -force "
-        f"{verified_dev} (exit={force_result.returncode}, stderr={force_error}): "
-        f"{post_detail or last_error}"
+        f"DMG {image_path} is still attached as {reported_dev} "
+        f"after {total_force_attempts} hdiutil detach -force attempts "
+        f"(last_device={last_verified_dev}, exit={last_force_result.returncode}, "
+        f"stderr={last_force_error}){holder_suffix}"
     )
 
 
@@ -1795,6 +2031,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                     "attach",
                     "-nobrowse",
                     "-noverify",
+                    "-noautoopen",
                     "-readwrite",
                     "-mountpoint",
                     mountpoint,
@@ -1823,6 +2060,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                 dev_entry = _parse_attached_dmg_device(
                     getattr(attach_result, "stdout", None)
                 )
+                _suppress_dmg_indexing(mountpoint)
                 bg_dir = os.path.join(mountpoint, ".background")
                 os.makedirs(bg_dir, exist_ok=True)
                 bg_dst = os.path.join(bg_dir, "background.tiff")
@@ -1846,6 +2084,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                     stdout=subprocess.DEVNULL,
                 )
             finally:
+                _flush_filesystem_buffers()
                 _detach_dmg_mount(mountpoint, image_path=rw_dmg, device=dev_entry)
                 mount_confirmed_detached = True
                 mountpoint_removed = _remove_empty_mountpoint(
