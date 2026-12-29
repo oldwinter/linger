@@ -341,7 +341,11 @@ describe("TeamHubLoginPage", () => {
       release({ id: "late", identity: { actors: [] } });
       await vi.advanceTimersByTimeAsync(1);
     });
+    expect(screen.getByRole("button", { name: "Log in" })).toBeDisabled();
     fireEvent.submit(form);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
     expect(login).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("button", { name: "Log in" })).toBeDisabled();
     expect(onAuthenticated).not.toHaveBeenCalled();
@@ -1164,9 +1168,11 @@ describe("TeamHubLoginPage enterprise SSO hardening (#1097)", () => {
 
     await waitFor(() =>
       expect(
-        queryClient.getQueryState(enterpriseQueryKeys.publicSSOProviders())
-          ?.status,
-      ).toBe("success"),
+        queryClient.getQueryData(enterpriseQueryKeys.publicSSOProviders()),
+      ).toEqual({
+        enterprise_mode: true,
+        providers: [],
+      }),
     );
     expect(providersRequested).toBe(true);
     expect(screen.getByLabelText("Email")).toBeVisible();

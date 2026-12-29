@@ -328,7 +328,15 @@ function UpdateStatusToast({
  * back (never for background/manual check failures where no update is known),
  * and hosts the lazy-loaded centered macOS Software Update sheet on demand.
  */
-export function DesktopUpdateRuntime() {
+export interface DesktopUpdateRuntimeProps {
+  readonly onPanelOpenerMount?: () => boolean;
+  readonly onPanelOpenerUnmount?: () => void;
+}
+
+export function DesktopUpdateRuntime({
+  onPanelOpenerMount,
+  onPanelOpenerUnmount,
+}: DesktopUpdateRuntimeProps = {}) {
   const { language, t } = useTranslation();
   const isZh = language === "zh-CN";
   const inRouter = useInRouterContext();
@@ -756,6 +764,9 @@ export function DesktopUpdateRuntime() {
       }
       triggerMenuAction();
     });
+    if (onPanelOpenerMount?.()) {
+      openPanelAndClearToast();
+    }
     const offWhatsNew = registerDesktopWhatsNewOpener(openWhatsNewReplay);
     const offCancel = subscribeDesktopUpdateDownloadCanceled((event) => {
       if (event.source === "sheet") return;
@@ -798,11 +809,19 @@ export function DesktopUpdateRuntime() {
       }
     });
     return () => {
+      onPanelOpenerUnmount?.();
       offUpdate();
       offWhatsNew();
       offCancel();
     };
-  }, [api, openPanelAndClearToast, openWhatsNewReplay, triggerMenuAction]);
+  }, [
+    api,
+    onPanelOpenerMount,
+    onPanelOpenerUnmount,
+    openPanelAndClearToast,
+    openWhatsNewReplay,
+    triggerMenuAction,
+  ]);
 
   const isCheckFailed = state?.kind === "failed" && state.phase === "check";
 

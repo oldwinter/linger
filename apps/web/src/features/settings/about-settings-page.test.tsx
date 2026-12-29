@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import {
   createMemoryRouter,
   MemoryRouter,
@@ -2419,7 +2420,9 @@ describe("AboutSettingsPage", () => {
   it("opens Update Sheet on downloading without a duplicate check() and releases AboutSettingsPage check lock when Cancel Download runs from the sheet", async () => {
     const info = sampleAboutInfo();
     const listeners = new Set<(next: DesktopUpdateState) => void>();
+    let currentState: DesktopUpdateState = { kind: "idle" };
     const pushState = (next: DesktopUpdateState) => {
+      currentState = next;
       for (const cb of [...listeners]) cb(next);
     };
     let checkCalls = 0;
@@ -2448,7 +2451,7 @@ describe("AboutSettingsPage", () => {
         restartApp: vi.fn(async () => undefined),
       },
       update: {
-        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        getState: vi.fn(async () => currentState),
         getInfo: vi.fn(async () => ({
           shellVersion: "0.3.12",
           appVersion: "0.3.12",
@@ -2485,12 +2488,11 @@ describe("AboutSettingsPage", () => {
     );
 
     const heroActions = await screen.findByTestId("about-hero-actions");
-    await waitFor(() => expect(listeners.size).toBe(2));
     const checkBtn = within(heroActions).getByRole("button", {
       name: "Check for updates",
     });
 
-    // 1. Start a hung manual check in AboutSettingsPage -> state enters downloading -> sheet opens.
+    // 1. Start a hung manual check in AboutSettingsPage -> state enters downloading -> sheet opens even before lazy runtime finishes mounting.
     fireEvent.click(checkBtn);
     expect(check).toHaveBeenCalledTimes(1);
 
@@ -2530,6 +2532,108 @@ describe("AboutSettingsPage", () => {
       resolveCheck1();
       resolveCheck2();
     });
+  });
+
+  it("buffers a cold-start open-sheet request under StrictMode until DesktopUpdateRuntime mounts and stays closed after dismissing", async () => {
+    const info = sampleAboutInfo();
+    const listeners = new Set<(next: DesktopUpdateState) => void>();
+    let currentState: DesktopUpdateState = { kind: "idle" };
+    const pushState = (next: DesktopUpdateState) => {
+      currentState = next;
+      for (const cb of [...listeners]) cb(next);
+    };
+    const check = vi.fn(async () => undefined);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => currentState),
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+          };
+        },
+        check,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ExperimentalFeaturesProvider accountId="test">
+              <MemoryRouter>
+                <DesktopUpdateEntry />
+                <AboutSettingsPage />
+              </MemoryRouter>
+            </ExperimentalFeaturesProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    fireEvent.click(
+      within(heroActions).getByRole("button", { name: "Check for updates" }),
+    );
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // Fire downloading immediately without waiting for DesktopUpdateRuntime listeners.
+    act(() => {
+      pushState({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    });
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // Closing the sheet must NOT reopen it on subsequent renders or state updates.
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    act(() => {
+      pushState({
+        kind: "downloading",
+        version: "0.4.0",
+        scope: "shell",
+        progress: {
+          bytesDownloaded: 1024,
+          bytesTotal: 4096,
+        },
+      });
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Unmounting and remounting must not leak any buffered open request.
+    view.unmount();
+    render(
+      <StrictMode>
+        <DesktopUpdateEntry />
+      </StrictMode>,
+    );
+    await screen.findByTestId("desktop-update-orb");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("prevents a late rejection from a superseded download cancel from clearing a newer cross-component cancel marker", async () => {
@@ -2623,9 +2727,10 @@ describe("AboutSettingsPage", () => {
     );
 
     await screen.findByTestId("about-hero-actions");
-    await waitFor(() => expect(listeners.size).toBe(2));
 
     // 1. Open sheet and start Download A (download 1 hangs -> holds sheetActionInFlightRef).
+    // Even if LazyDesktopUpdateRuntime is still loading, DesktopUpdateEntry buffers mode="sheet"
+    // and finding dialog1 proves DesktopUpdateRuntime has mounted, subscribed, and hydrated getState().
     act(() => {
       window.dispatchEvent(
         new CustomEvent(DESKTOP_UPDATE_PANEL_OPEN_EVENT, {

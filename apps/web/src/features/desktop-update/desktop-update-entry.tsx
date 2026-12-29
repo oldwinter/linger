@@ -1,15 +1,30 @@
-import { Component, lazy, type ReactNode, Suspense } from "react";
+import {
+  Component,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+
+import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "./desktop-update-panel-trigger";
 
 const LazyDesktopUpdateRuntime = lazy(() => import("./desktop-update-runtime"));
 
 export class DesktopUpdateErrorBoundary extends Component<
-  { readonly children: ReactNode },
+  { readonly children: ReactNode; readonly onError?: () => void },
   { readonly hasError: boolean }
 > {
   override state = { hasError: false };
 
   static getDerivedStateFromError(): { readonly hasError: boolean } {
     return { hasError: true };
+  }
+
+  override componentDidCatch(): void {
+    this.props.onError?.();
   }
 
   override render(): ReactNode {
@@ -32,11 +47,66 @@ export function hasDesktopUpdateBridge(): boolean {
  * CSS chunk.
  */
 export function DesktopUpdateEntry() {
-  if (!hasDesktopUpdateBridge()) return null;
+  const hasBridge = hasDesktopUpdateBridge();
+  const [runtimeFailed, setRuntimeFailed] = useState(false);
+  const runtimeOpenerMountedRef = useRef(false);
+  const pendingSheetOpenRef = useRef(false);
+
+  // Buffer early `mode: "sheet"` open requests fired before the lazy runtime
+  // chunk finishes mounting (cold start) and replay once on mount. Legacy
+  // check-mode dispatches remain unhandled until the live runtime is ready so
+  // callers relying on synchronous check invocation are not fooled.
+  useEffect(() => {
+    if (!hasBridge || runtimeFailed || typeof window === "undefined") {
+      pendingSheetOpenRef.current = false;
+      return;
+    }
+    const onOpenPanel = (event: Event) => {
+      if (runtimeOpenerMountedRef.current || event.defaultPrevented) {
+        return;
+      }
+      const detail = "detail" in event ? event.detail : undefined;
+      if (
+        typeof detail !== "object" ||
+        detail === null ||
+        !("mode" in detail) ||
+        detail.mode !== "sheet"
+      ) {
+        return;
+      }
+      event.preventDefault();
+      pendingSheetOpenRef.current = true;
+    };
+    window.addEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
+    return () => {
+      window.removeEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
+      pendingSheetOpenRef.current = false;
+    };
+  }, [hasBridge, runtimeFailed]);
+
+  const handlePanelOpenerMount = useCallback(() => {
+    runtimeOpenerMountedRef.current = true;
+    const shouldOpenSheet = pendingSheetOpenRef.current;
+    pendingSheetOpenRef.current = false;
+    return shouldOpenSheet;
+  }, []);
+
+  const handlePanelOpenerUnmount = useCallback(() => {
+    runtimeOpenerMountedRef.current = false;
+  }, []);
+
+  const handleRuntimeError = useCallback(() => {
+    setRuntimeFailed(true);
+  }, []);
+
+  if (!hasBridge) return null;
   return (
-    <DesktopUpdateErrorBoundary>
+    <DesktopUpdateErrorBoundary onError={handleRuntimeError}>
       <Suspense fallback={null}>
-        <LazyDesktopUpdateRuntime />
+        <LazyDesktopUpdateRuntime
+          onPanelOpenerMount={handlePanelOpenerMount}
+          onPanelOpenerUnmount={handlePanelOpenerUnmount}
+        />
       </Suspense>
     </DesktopUpdateErrorBoundary>
   );
