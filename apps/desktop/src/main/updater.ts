@@ -55,7 +55,6 @@ import {
 } from "./updater-clean-restart-drain.js";
 import {
   MAX_SYMLINK_HOPS,
-  SHA256_HEX_RE,
   computeBundleTreeManifest,
   fsRetryPlatform,
   manifestsMatch,
@@ -87,15 +86,17 @@ import {
   sha256DigestsEqual,
   stagedMetadataPath,
   stagedRootPath,
-  stagedWindowsArchivePath,
   verifySignedManifestForStagedUpdate,
-  verifyStagedWindowsArchiveTree,
   writeStagedMetadata,
   type SignedStagedManifest,
   type StagedCompatMetadata,
   type StagedUpdate,
   type VerifiedStagedWindowsApp,
 } from "./staged-update-store.js";
+import {
+  stageWindowsArchiveUpdate,
+  verifyStagedWindowsArchiveBeforeApply,
+} from "./windows-staged-archive-lifecycle.js";
 import {
   verifyWindowsAppBundleSignature,
   parseWindowsAuthenticodeSignature,
@@ -5048,97 +5049,14 @@ export class UpdaterModule implements Module {
         await this.#ensureSafeDownloadDirectory();
         await mkdir(logDirectory, { recursive: true, mode: 0o700 });
         try {
-          if (!isValidVersion(staged.version)) {
-            throw new UpdateVerificationError(
-              "Staged Windows update version is invalid",
-            );
-          }
-          if (
-            !SHA256_HEX_RE.test(staged.helperSha256) ||
-            !SHA256_HEX_RE.test(staged.exeSha256) ||
-            !SHA256_HEX_RE.test(staged.appAsarSha256) ||
-            (staged.appUnpackedSha256 !== undefined &&
-              !SHA256_HEX_RE.test(staged.appUnpackedSha256))
-          ) {
-            throw new UpdateVerificationError(
-              "Staged Windows update metadata is missing verified checksums",
-            );
-          }
-          if (
-            !verifySignedManifestForStagedUpdate({
-              signedManifest: staged.signedManifest,
-              mode: "windows-archive",
-              version: staged.version,
-              pkg: staged.pkg,
-              platform: this.#options.platform,
-              arch: this.#options.arch,
-              publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
-              compat: {
-                ...(staged.requiresCleanRestart !== undefined
-                  ? { requiresCleanRestart: staged.requiresCleanRestart }
-                  : {}),
-                ...(staged.minCompatibleBridgeProtocol !== undefined
-                  ? {
-                      minCompatibleBridgeProtocol:
-                        staged.minCompatibleBridgeProtocol,
-                    }
-                  : {}),
-                ...(staged.minCompatibleBackendVersion !== undefined
-                  ? {
-                      minCompatibleBackendVersion:
-                        staged.minCompatibleBackendVersion,
-                    }
-                  : {}),
-              },
-            })
-          ) {
-            throw new UpdateVerificationError(
-              "Staged Windows update failed signed manifest verification",
-            );
-          }
-          const verified = await verifyStagedWindowsArchiveTree({
-            stagedAppDir: staged.path,
-            archivePath: staged.archivePath,
-            installDir: staged.installDir,
-            version: staged.version,
-            pkg: staged.pkg,
+          await verifyStagedWindowsArchiveBeforeApply({
+            staged,
             platform: this.#options.platform,
+            arch: this.#options.arch,
+            publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+            verifyWindowsAppSignature: (target) =>
+              this.#verifyWindowsAppSignature(target),
           });
-          if (!sha256DigestsEqual(verified.helperSha256, staged.helperSha256)) {
-            throw new UpdateVerificationError(
-              "Staged Windows update helper does not match its verified checksum",
-            );
-          }
-          if (!sha256DigestsEqual(verified.exeSha256, staged.exeSha256)) {
-            throw new UpdateVerificationError(
-              "Staged Windows app executable does not match its verified checksum",
-            );
-          }
-          if (
-            !sha256DigestsEqual(verified.appAsarSha256, staged.appAsarSha256)
-          ) {
-            throw new UpdateVerificationError(
-              "Staged Windows app archive does not match its verified checksum",
-            );
-          }
-          if (staged.appUnpackedSha256 !== undefined) {
-            if (
-              !verified.appUnpackedSha256 ||
-              !sha256DigestsEqual(
-                verified.appUnpackedSha256,
-                staged.appUnpackedSha256,
-              )
-            ) {
-              throw new UpdateVerificationError(
-                "Staged Windows unpacked resources do not match their verified checksum",
-              );
-            }
-          } else if (verified.appUnpackedSha256 !== undefined) {
-            throw new UpdateVerificationError(
-              "Staged Windows unpacked resources do not match their verified checksum",
-            );
-          }
-          await this.#verifyWindowsAppSignature(staged.path);
         } catch (error) {
           await this.#discardInvalidStage(stagedRootPath(staged));
           this.#staged = undefined;
@@ -5223,10 +5141,6 @@ export class UpdaterModule implements Module {
     });
   }
 
-  // Unpacks the Windows portable zip next to the installed folder so the swap
-  // helper replaces installDir with two renames on the same volume, retaining
-  // the Ed25519-verified zip inside the staging wrapper for restore/apply
-  // tree-bijection verification.
   async #extractWindowsArchive(
     archive: string,
     version: string,
@@ -5239,59 +5153,21 @@ export class UpdaterModule implements Module {
       readonly archivePath: string;
     } & VerifiedStagedWindowsApp
   > {
-    const parent = path.dirname(installDir);
-    const parentStat = await lstat(parent).catch(() => undefined);
-    if (
-      !parentStat ||
-      parentStat.isSymbolicLink() ||
-      !parentStat.isDirectory()
-    ) {
-      throw new UpdateVerificationError(
-        "Windows update staging parent directory is missing or invalid",
-      );
-    }
-    const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
-    trackPath(stagedParent);
-    await this.#discardInvalidStage(stagedParent);
-    await mkdir(stagedParent, { recursive: true, mode: 0o700 });
-    try {
-      const stagedInfo = await lstat(stagedParent);
-      if (stagedInfo.isSymbolicLink() || !stagedInfo.isDirectory()) {
-        throw new UpdateVerificationError(
-          "Staged Windows update wrapper directory is missing or a symbolic link",
-        );
-      }
-      const app = path.join(stagedParent, "Linger");
-      const retainedArchive = stagedWindowsArchivePath(app);
-      try {
-        await renameSwapEntry(archive, retainedArchive, {
-          platform: fsRetryPlatform(this.#options.platform),
-        });
-      } catch (error) {
-        if (!isExdev(error)) throw error;
-        await copyFile(archive, retainedArchive, fsConstants.COPYFILE_EXCL);
-      }
-      if (this.#options.extract) {
-        await this.#options.extract(retainedArchive, app);
-      } else {
-        await unpackWindowsApp(retainedArchive, app, this.#options.platform);
-      }
-      const verified = await verifyStagedWindowsArchiveTree({
-        stagedAppDir: app,
-        archivePath: retainedArchive,
-        installDir,
-        version,
-        pkg,
-        platform: this.#options.platform,
-      });
-      await this.#verifyWindowsAppSignature(app);
-      return { path: app, archivePath: retainedArchive, ...verified };
-    } catch (error) {
-      await this.#discardInvalidStage(stagedParent);
-      throw error instanceof UpdateError
-        ? error
-        : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
-    }
+    return stageWindowsArchiveUpdate({
+      archive,
+      version,
+      pkg,
+      installDir,
+      platform: this.#options.platform,
+      trackPath,
+      discardStage: (stagedDir) => this.#discardInvalidStage(stagedDir),
+      extractArchive: (retainedArchive, appDir) =>
+        this.#options.extract
+          ? this.#options.extract(retainedArchive, appDir)
+          : unpackWindowsApp(retainedArchive, appDir, this.#options.platform),
+      verifyWindowsAppSignature: (target) =>
+        this.#verifyWindowsAppSignature(target),
+    });
   }
 
   #runningWindowsExecutable(): string {
