@@ -315,3 +315,75 @@ it("re-localizes cached network failure fallback, cyclic catalog errors, and pen
   );
   expect(document.querySelector("#btn-reveal-key")?.textContent).toBe("Reveal");
 });
+
+it("preserves keyboard focus on the Settings language control or Docs modal Close button when a pending Reset settles late (R2 P3-C)", async () => {
+  let resolveRotate!: (value: unknown) => void;
+  const pendingRotate = new Promise<unknown>((resolve) => {
+    resolveRotate = resolve;
+  });
+  const { update, switchTo, settings } = await mountGateway(undefined, {
+    rotateKey: () => pendingRotate,
+  });
+  update.mockResolvedValue({ ...settings, language: "zh-CN" });
+
+  const toggleAdvanced = document.querySelector<HTMLButtonElement>(
+    "#btn-toggle-advanced",
+  )!;
+  const resetBtn = document.querySelector<HTMLButtonElement>("#btn-reset-key")!;
+  const confirmBtn = document.querySelector<HTMLButtonElement>(
+    "#btn-confirm-reset-key",
+  )!;
+
+  toggleAdvanced.click();
+  resetBtn.focus();
+  resetBtn.click();
+  confirmBtn.click();
+  await vi.advanceTimersByTimeAsync(0);
+
+  document.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+  const zh = button("zh-CN");
+  zh.focus();
+  zh.click();
+  switchTo("zh-CN");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(zh);
+
+  resolveRotate({
+    ok: true,
+    data: { apiKey: "sk-lx-late-reset-key" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(document.activeElement).toBe(zh);
+  expect(resetBtn.disabled).toBe(false);
+  expect(confirmBtn.disabled).toBe(false);
+
+  // Also verify focus stays inside Docs modal when Docs is opened during a pending rotation.
+  let resolveSecondRotate!: (value: unknown) => void;
+  const secondMounted = await mountGateway(undefined, {
+    rotateKey: () =>
+      new Promise<unknown>((resolve) => {
+        resolveSecondRotate = resolve;
+      }),
+  });
+  expect(secondMounted).toBeDefined();
+  document.querySelector<HTMLButtonElement>("#btn-toggle-advanced")!.click();
+  const secondReset =
+    document.querySelector<HTMLButtonElement>("#btn-reset-key")!;
+  secondReset.focus();
+  secondReset.click();
+  document.querySelector<HTMLButtonElement>("#btn-confirm-reset-key")!.click();
+  await vi.advanceTimersByTimeAsync(0);
+
+  document.querySelector<HTMLButtonElement>("#btn-open-docs")!.click();
+  const closeDocs =
+    document.querySelector<HTMLButtonElement>("#btn-close-docs")!;
+  expect(document.activeElement).toBe(closeDocs);
+
+  resolveSecondRotate({
+    ok: true,
+    data: { apiKey: "sk-lx-docs-modal-key" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(closeDocs);
+});

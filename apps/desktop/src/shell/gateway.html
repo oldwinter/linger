@@ -2278,8 +2278,30 @@
 
         let secretEpoch = 0;
         let docsModalEpoch = 0;
+        let keyRotationInFlight = false;
+        let clipboardWriteChain = Promise.resolve();
 
         const $ = (id) => document.getElementById(id);
+
+        function syncKeyControlLocks() {
+          const copyBtn = $("btn-copy-key");
+          if (copyBtn) {
+            copyBtn.disabled =
+              keyRotationInFlight || state.inFlightActions.has("copy-key");
+          }
+          const revealBtn = $("btn-reveal-key");
+          if (revealBtn) {
+            revealBtn.disabled =
+              (keyRotationInFlight && !state.revealedKey) ||
+              state.inFlightActions.has("reveal-key");
+          }
+          const docsRevealBtn = $("btn-docs-reveal-key");
+          if (docsRevealBtn) {
+            docsRevealBtn.disabled =
+              (keyRotationInFlight && !state.docsRevealedKey) ||
+              state.inFlightActions.has("docs-reveal-key");
+          }
+        }
 
         function sanitizeErrorText(val) {
           if (typeof val !== "string") return "";
@@ -2384,13 +2406,21 @@
           }
         }
 
-        async function writeClipboardText(text) {
-          if (typeof api.clipboard?.writeText !== "function") return false;
-          try {
-            return Boolean(await api.clipboard.writeText(String(text)));
-          } catch {
-            return false;
-          }
+        function writeClipboardText(text) {
+          const runWrite = async () => {
+            if (typeof api.clipboard?.writeText !== "function") return false;
+            try {
+              return Boolean(await api.clipboard.writeText(String(text)));
+            } catch {
+              return false;
+            }
+          };
+          const nextWrite = clipboardWriteChain.then(runWrite, runWrite);
+          clipboardWriteChain = nextWrite.then(
+            () => undefined,
+            () => undefined,
+          );
+          return nextWrite;
         }
 
         async function copyText(text) {
@@ -3118,6 +3148,7 @@
           $("btn-reveal-key").textContent = state.revealedKey
             ? t("actionHide")
             : t("actionReveal");
+          syncKeyControlLocks();
         }
 
         function renderGatewaySection() {
@@ -3126,8 +3157,19 @@
           const s = state.gwStatus;
           const m = state.metrics;
           const errBanner = $("gw-error-banner");
-          if (s?.lastError) {
-            errBanner.textContent = formatErrorMessage(s.lastError);
+          const hasStatusError = Boolean(
+            (typeof s?.lastError === "string"
+              ? s.lastError.trim()
+              : s?.lastError) ||
+            (typeof s?.lastErrorCode === "string"
+              ? s.lastErrorCode.trim()
+              : s?.lastErrorCode),
+          );
+          if (hasStatusError) {
+            errBanner.textContent = formatErrorMessage({
+              message: s.lastError,
+              code: s.lastErrorCode,
+            });
             errBanner.classList.remove("hidden");
           } else {
             errBanner.classList.add("hidden");
@@ -4252,6 +4294,7 @@
               btn.getAttribute("data-preset") === state.docsPreset,
             );
           }
+          syncKeyControlLocks();
         }
 
         async function refreshGatewayData() {
@@ -4573,11 +4616,61 @@
           $("btn-close-docs")?.focus?.();
         }
 
+        function isAnyModalOpen() {
+          return [
+            "docs-modal",
+            "reset-key-modal",
+            "upgrade-full-modal",
+            "remove-model-modal",
+          ].some((id) => !$(id)?.classList.contains("hidden"));
+        }
+
+        function isWithinElement(node, container) {
+          if (!node || !container) return false;
+          if (typeof container.contains === "function") {
+            return container.contains(node);
+          }
+          let cur = node;
+          while (cur) {
+            if (cur === container) return true;
+            cur = cur.parentElement || null;
+          }
+          return false;
+        }
+
+        function isResetKeyModalElement(el) {
+          if (!el) return false;
+          const modal = $("reset-key-modal");
+          if (isWithinElement(el, modal)) return true;
+          return (
+            el === modal ||
+            el === $("btn-cancel-reset-key") ||
+            el === $("btn-confirm-reset-key") ||
+            el === $("reset-key-modal-title")
+          );
+        }
+
+        function shouldRestoreResetKeyFocus() {
+          const modal = $("reset-key-modal");
+          if (!modal?.classList.contains("hidden")) return false;
+          if (isAnyModalOpen() || state.tab !== "gateway") return false;
+          const active = document.activeElement;
+          return (
+            !active ||
+            active === document.body ||
+            active === document.documentElement ||
+            active.isConnected !== true ||
+            isResetKeyModalElement(active) ||
+            !isFocusableElement(active)
+          );
+        }
+
         function closeDocsModal(options = {}) {
           const modal = $("docs-modal");
           if (modal.classList.contains("hidden")) return;
           docsModalEpoch += 1;
           state.docsRevealedKey = null;
+          renderDocsModal();
           modal.classList.add("hidden");
           const trigger = state.docsModalTrigger;
           state.docsModalTrigger = null;
@@ -4759,6 +4852,7 @@
             renderGatewaySection();
             return;
           }
+          if (keyRotationInFlight) return;
           const opEpoch = secretEpoch;
           await runLockedAction(
             "reveal-key",
@@ -4787,18 +4881,18 @@
         });
 
         $("btn-copy-key").addEventListener("click", async () => {
-          if (state.revealedKey) {
-            const opEpoch = secretEpoch;
-            const copied = await writeClipboardText(state.revealedKey);
-            if (opEpoch !== secretEpoch) return;
-            if (copied) showToast(t("toastCopied"));
-            else showToast(t("toastCopyFailed"), true);
-            return;
-          }
+          if (keyRotationInFlight) return;
           const opEpoch = secretEpoch;
           await runLockedAction(
             "copy-key",
             async () => {
+              if (state.revealedKey) {
+                const copied = await writeClipboardText(state.revealedKey);
+                if (opEpoch !== secretEpoch) return;
+                if (copied) showToast(t("toastCopied"));
+                else showToast(t("toastCopyFailed"), true);
+                return;
+              }
               let res;
               try {
                 res = await api.unifiedGateway.getSecret();
@@ -4820,6 +4914,7 @@
             },
             {
               controls: [$("btn-copy-key")],
+              onSettled: () => syncKeyControlLocks(),
             },
           );
         });
@@ -4837,47 +4932,64 @@
           await runLockedAction(
             "rotate-key",
             async () => {
-              closeResetKeyModal({ restoreFocus: false });
-              const rotateEpoch = ++secretEpoch;
-              docsModalEpoch += 1;
-              const res = await api.unifiedGateway.rotateKey();
-              if (res?.ok) {
-                const nextKey =
-                  typeof res.data?.apiKey === "string" && res.data.apiKey.trim()
-                    ? res.data.apiKey
-                    : null;
-                state.docsRevealedKey = null;
-                if (rotateEpoch !== secretEpoch) {
-                  state.revealedKey = null;
+              keyRotationInFlight = true;
+              syncKeyControlLocks();
+              try {
+                closeResetKeyModal({ restoreFocus: false });
+                let rotateEpoch = ++secretEpoch;
+                docsModalEpoch += 1;
+                const res = await api.unifiedGateway.rotateKey();
+                if (res?.ok) {
+                  const nextKey =
+                    typeof res.data?.apiKey === "string" &&
+                    res.data.apiKey.trim()
+                      ? res.data.apiKey
+                      : null;
+                  state.docsRevealedKey = null;
+                  docsModalEpoch += 1;
+                  renderDocsModal();
+                  if (rotateEpoch !== secretEpoch) {
+                    secretEpoch += 1;
+                    state.revealedKey = null;
+                    renderGatewayKey();
+                    await refreshGatewayData();
+                    return;
+                  }
+                  rotateEpoch = ++secretEpoch;
+                  state.revealedKey = nextKey;
+                  renderGatewayKey();
+                  const copied = nextKey
+                    ? await writeClipboardText(nextKey)
+                    : false;
+                  if (rotateEpoch !== secretEpoch) {
+                    state.revealedKey = null;
+                    renderGatewayKey();
+                    await refreshGatewayData();
+                    return;
+                  }
                   await refreshGatewayData();
-                  return;
+                  if (rotateEpoch !== secretEpoch) {
+                    state.revealedKey = null;
+                    renderGatewaySection();
+                    return;
+                  }
+                  showToast(t(copied ? "toastCopied" : "toastKeyRotated"));
+                } else {
+                  showToast(formatErrorMessage(res), true);
                 }
-                state.revealedKey = nextKey;
-                const copied = nextKey
-                  ? await writeClipboardText(nextKey)
-                  : false;
-                if (rotateEpoch !== secretEpoch) {
-                  state.revealedKey = null;
-                  await refreshGatewayData();
-                  return;
-                }
-                await refreshGatewayData();
-                if (rotateEpoch !== secretEpoch) {
-                  state.revealedKey = null;
-                  renderGatewaySection();
-                  return;
-                }
-                showToast(t(copied ? "toastCopied" : "toastKeyRotated"));
-              } else {
-                showToast(formatErrorMessage(res), true);
+              } finally {
+                keyRotationInFlight = false;
+                syncKeyControlLocks();
               }
             },
             {
               controls: [$("btn-confirm-reset-key"), $("btn-reset-key")],
               onSettled: () => {
-                if ($("reset-key-modal").classList.contains("hidden")) {
+                syncKeyControlLocks();
+                if (shouldRestoreResetKeyFocus()) {
                   restoreModalFocus(trigger, [
                     $("btn-reset-key"),
+                    $("btn-toggle-advanced"),
                     $("btn-return-full"),
                   ]);
                 }
@@ -4985,6 +5097,7 @@
             renderDocsModal();
             return;
           }
+          if (keyRotationInFlight) return;
           const opEpoch = secretEpoch;
           const opDocsEpoch = docsModalEpoch;
           await runLockedAction(

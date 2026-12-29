@@ -5012,5 +5012,443 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         false,
       );
     });
+
+    it("enforces exclusive key rotation across both start orders and completion orders, serializes native clipboard writes, and redraws open Docs snippets (R2 P2-A)", async () => {
+      const actions: Array<"copy" | "reveal" | "docs"> = [
+        "copy",
+        "reveal",
+        "docs",
+      ];
+      const startOrders: Array<"read-before-rotate" | "read-during-rotate"> = [
+        "read-before-rotate",
+        "read-during-rotate",
+      ];
+      const completionOrders: Array<"old-before-rotate" | "old-after-rotate"> =
+        ["old-before-rotate", "old-after-rotate"];
+
+      for (const action of actions) {
+        for (const startOrder of startOrders) {
+          for (const completionOrder of completionOrders) {
+            const oldRead = createDeferred<unknown>();
+            const rotateCall = createDeferred<unknown>();
+            const secretCalls: number[] = [];
+            const writes: string[] = [];
+            const mounted = await mountGatewayConsoleScript({
+              waitForBootstrap: true,
+              clipboardWriteText: async (text) => {
+                writes.push(text);
+                return true;
+              },
+              unifiedGatewayOverrides: {
+                getSecret: () => {
+                  secretCalls.push(1);
+                  return oldRead.promise;
+                },
+                rotateKey: () => rotateCall.promise,
+              },
+            });
+            const toast = mounted.byId.get("toast")!;
+            const toasts: string[] = [];
+            let curToast = toast.textContent;
+            Object.defineProperty(toast, "textContent", {
+              get: () => curToast,
+              set: (val: string) => {
+                curToast = val;
+                toasts.push(val);
+              },
+            });
+
+            let readPromise: Promise<void> = Promise.resolve();
+            if (startOrder === "read-before-rotate") {
+              if (action === "copy") {
+                readPromise = mounted.byId
+                  .get("btn-copy-key")!
+                  .dispatch("click");
+              } else if (action === "reveal") {
+                readPromise = mounted.byId
+                  .get("btn-reveal-key")!
+                  .dispatch("click");
+              } else {
+                await mounted.byId.get("btn-open-docs")!.dispatch("click");
+                readPromise = mounted.byId
+                  .get("btn-docs-reveal-key")!
+                  .dispatch("click");
+                await flushMicrotasks();
+                await mounted.byId.get("btn-close-docs")!.dispatch("click");
+              }
+              await flushMicrotasks();
+              expect(secretCalls).toHaveLength(1);
+            }
+
+            await mounted.byId.get("btn-reset-key")!.dispatch("click");
+            const rotatePromise = mounted.byId
+              .get("btn-confirm-reset-key")!
+              .dispatch("click");
+            await flushMicrotasks();
+
+            expect(mounted.byId.get("btn-copy-key")!.disabled).toBe(true);
+            expect(mounted.byId.get("btn-reveal-key")!.disabled).toBe(true);
+
+            if (startOrder === "read-during-rotate") {
+              if (action === "copy") {
+                readPromise = mounted.byId
+                  .get("btn-copy-key")!
+                  .dispatch("click");
+              } else if (action === "reveal") {
+                readPromise = mounted.byId
+                  .get("btn-reveal-key")!
+                  .dispatch("click");
+              } else {
+                await mounted.byId.get("btn-open-docs")!.dispatch("click");
+                expect(mounted.byId.get("btn-docs-reveal-key")!.disabled).toBe(
+                  true,
+                );
+                readPromise = mounted.byId
+                  .get("btn-docs-reveal-key")!
+                  .dispatch("click");
+              }
+              await flushMicrotasks();
+              expect(secretCalls).toHaveLength(0);
+            } else if (action === "docs") {
+              await mounted.byId.get("btn-open-docs")!.dispatch("click");
+              expect(mounted.byId.get("btn-docs-reveal-key")!.disabled).toBe(
+                true,
+              );
+            }
+
+            const label = `${action} ${startOrder} ${completionOrder}`;
+            if (completionOrder === "old-before-rotate") {
+              oldRead.resolve({
+                ok: true,
+                data: { apiKey: "sk-lx-stale-old", keyVersion: 1 },
+              });
+              await readPromise;
+              await flushMicrotasks();
+              expect(writes, `${label} pre-rotate writes`).toEqual([]);
+              expect(toasts, `${label} pre-rotate toasts`).toEqual([]);
+              rotateCall.resolve({
+                ok: true,
+                data: { apiKey: "sk-lx-fresh-new", keyVersion: 2 },
+              });
+              await rotatePromise;
+            } else {
+              rotateCall.resolve({
+                ok: true,
+                data: { apiKey: "sk-lx-fresh-new" },
+              });
+              await rotatePromise;
+              oldRead.resolve({
+                ok: true,
+                data: { apiKey: "sk-lx-stale-old" },
+              });
+              await readPromise;
+              await flushMicrotasks();
+            }
+
+            expect(writes, `${label} final writes`).toEqual([
+              "sk-lx-fresh-new",
+            ]);
+            expect(toasts, `${label} final toasts`).toEqual([
+              "Copied to clipboard.",
+            ]);
+            expect(
+              mounted.byId.get("api-key-display")!.textContent,
+              `${label} display`,
+            ).toBe("sk-lx-fresh-new");
+            expect(
+              mounted.byId
+                .get("docs-code")!
+                .textContent.includes("sk-lx-stale-old"),
+              `${label} docs-code stale leak`,
+            ).toBe(false);
+            expect(mounted.byId.get("btn-copy-key")!.disabled).toBe(false);
+            expect(mounted.byId.get("btn-reveal-key")!.disabled).toBe(false);
+            expect(mounted.byId.get("btn-docs-reveal-key")!.disabled).toBe(
+              false,
+            );
+          }
+        }
+      }
+
+      // Open Docs modal with an already revealed old key must redraw to placeholder on rotation.
+      const docsClipboardWrites: string[] = [];
+      const docsMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        clipboardWriteText: async (text) => {
+          docsClipboardWrites.push(text);
+          return true;
+        },
+        unifiedGatewayOverrides: {
+          getSecret: async () => ({
+            ok: true,
+            data: { apiKey: "sk-lx-open-docs-old" },
+          }),
+          rotateKey: async () => ({
+            ok: true,
+            data: { apiKey: "sk-lx-open-docs-new" },
+          }),
+        },
+      });
+      await docsMounted.byId.get("btn-open-docs")!.dispatch("click");
+      await docsMounted.byId.get("btn-docs-reveal-key")!.dispatch("click");
+      expect(docsMounted.byId.get("docs-code")!.textContent).toContain(
+        "sk-lx-open-docs-old",
+      );
+      expect(docsMounted.byId.get("btn-docs-reveal-key")!.textContent).toBe(
+        "Hide Key",
+      );
+      await docsMounted.byId.get("btn-reset-key")!.dispatch("click");
+      await docsMounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+      const redrawnDocsSnippet = docsMounted.byId.get("docs-code")!.textContent;
+      expect(redrawnDocsSnippet).not.toContain("sk-lx-open-docs-old");
+      expect(redrawnDocsSnippet).toContain("sk-lx-YOUR_API_KEY");
+      expect(docsMounted.byId.get("btn-docs-reveal-key")!.textContent).toBe(
+        "Reveal Key in Snippets",
+      );
+      await docsMounted.byId.get("btn-docs-copy")!.dispatch("click");
+      expect(docsClipboardWrites.at(-1)).toBe(redrawnDocsSnippet);
+
+      // Serialized native clipboard writes: pending old write settles before rotated new write commits,
+      // and a failed prior write never poisons subsequent writes.
+      for (const oldOutcome of ["resolve", "reject"] as const) {
+        const oldNative = createDeferred<boolean>();
+        const rotatePending = createDeferred<unknown>();
+        const submitted: string[] = [];
+        const committed: string[] = [];
+        const queueMounted = await mountGatewayConsoleScript({
+          waitForBootstrap: true,
+          clipboardWriteText: async (text) => {
+            submitted.push(text);
+            if (text === "sk-lx-queued-old") {
+              const ok = await oldNative.promise;
+              if (ok) committed.push(text);
+              return ok;
+            }
+            committed.push(text);
+            return true;
+          },
+          unifiedGatewayOverrides: {
+            getSecret: async () => ({
+              ok: true,
+              data: { apiKey: "sk-lx-queued-old" },
+            }),
+            rotateKey: () => rotatePending.promise,
+          },
+        });
+        const queueToast = queueMounted.byId.get("toast")!;
+        const queueToasts: string[] = [];
+        let curQueueToast = queueToast.textContent;
+        Object.defineProperty(queueToast, "textContent", {
+          get: () => curQueueToast,
+          set: (val: string) => {
+            curQueueToast = val;
+            queueToasts.push(val);
+          },
+        });
+
+        const copyOldPromise = queueMounted.byId
+          .get("btn-copy-key")!
+          .dispatch("click");
+        await flushMicrotasks();
+        expect(submitted).toEqual(["sk-lx-queued-old"]);
+        expect(committed).toEqual([]);
+
+        await queueMounted.byId.get("btn-reset-key")!.dispatch("click");
+        const rotateNewPromise = queueMounted.byId
+          .get("btn-confirm-reset-key")!
+          .dispatch("click");
+        await flushMicrotasks();
+        rotatePending.resolve({
+          ok: true,
+          data: { apiKey: "sk-lx-queued-new" },
+        });
+        await flushMicrotasks();
+
+        // While old native write is still pending, new write waits in queue rather than committing ahead of old.
+        expect(submitted).toEqual(["sk-lx-queued-old"]);
+        expect(committed).toEqual([]);
+        expect(queueToasts).toEqual([]);
+
+        if (oldOutcome === "resolve") {
+          oldNative.resolve(true);
+        } else {
+          oldNative.reject(new Error("pasteboard busy"));
+        }
+        await copyOldPromise;
+        await rotateNewPromise;
+        expect(submitted).toEqual(["sk-lx-queued-old", "sk-lx-queued-new"]);
+        expect(committed).toEqual(
+          oldOutcome === "resolve"
+            ? ["sk-lx-queued-old", "sk-lx-queued-new"]
+            : ["sk-lx-queued-new"],
+        );
+        expect(committed.at(-1)).toBe("sk-lx-queued-new");
+        expect(queueToasts).toEqual(["Copied to clipboard."]);
+      }
+    });
+
+    it("routes revealed-key Copy through the copy-key lock, avoids stealing focus on late Reset completion, and preserves status/catalog diagnostics through UnifiedGatewayBridge (R2 P3-B/C/D)", async () => {
+      // P3-B: Double-clicking Copy on a revealed key disables Copy and issues 1 write and 1 toast.
+      const deferredCopy = createDeferred<boolean>();
+      const copyWrites: string[] = [];
+      const copyMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        clipboardWriteText: async (text) => {
+          copyWrites.push(text);
+          return await deferredCopy.promise;
+        },
+        unifiedGatewayOverrides: {
+          getSecret: async () => ({
+            ok: true,
+            data: { apiKey: "sk-lx-revealed-copy" },
+          }),
+        },
+      });
+      const copyToast = copyMounted.byId.get("toast")!;
+      const copyToasts: string[] = [];
+      let curCopyToast = copyToast.textContent;
+      Object.defineProperty(copyToast, "textContent", {
+        get: () => curCopyToast,
+        set: (val: string) => {
+          curCopyToast = val;
+          copyToasts.push(val);
+        },
+      });
+
+      await copyMounted.byId.get("btn-reveal-key")!.dispatch("click");
+      expect(copyMounted.byId.get("api-key-display")!.textContent).toBe(
+        "sk-lx-revealed-copy",
+      );
+
+      const firstClick = copyMounted.byId
+        .get("btn-copy-key")!
+        .dispatch("click");
+      await flushMicrotasks();
+      expect(copyMounted.byId.get("btn-copy-key")!.disabled).toBe(true);
+      expect(copyWrites).toEqual(["sk-lx-revealed-copy"]);
+      expect(copyToasts).toEqual([]);
+
+      await copyMounted.byId.get("btn-copy-key")!.dispatch("click");
+      await flushMicrotasks();
+      expect(copyWrites).toEqual(["sk-lx-revealed-copy"]);
+      expect(copyToasts).toEqual([]);
+
+      deferredCopy.resolve(true);
+      await firstClick;
+      expect(copyMounted.byId.get("btn-copy-key")!.disabled).toBe(false);
+      expect(copyWrites).toEqual(["sk-lx-revealed-copy"]);
+      expect(copyToasts).toEqual(["Copied to clipboard."]);
+
+      // P3-C: Late Reset completion preserves focus when Docs modal is open or user switched to Settings.
+      const pendingDocsRotate = createDeferred<unknown>();
+      const docsFocusMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        unifiedGatewayOverrides: {
+          rotateKey: () => pendingDocsRotate.promise,
+        },
+      });
+      docsFocusMounted.byId.get("btn-reset-key")!.focus();
+      await docsFocusMounted.byId.get("btn-reset-key")!.dispatch("click");
+      const docsRotateTask = docsFocusMounted.byId
+        .get("btn-confirm-reset-key")!
+        .dispatch("click");
+      await flushMicrotasks();
+      await docsFocusMounted.byId.get("btn-open-docs")!.dispatch("click");
+      expect(docsFocusMounted.document.activeElement).toBe(
+        docsFocusMounted.byId.get("btn-close-docs"),
+      );
+      pendingDocsRotate.resolve({
+        ok: true,
+        data: { apiKey: "sk-lx-docs-focus-new" },
+      });
+      await docsRotateTask;
+      expect(docsFocusMounted.document.activeElement).toBe(
+        docsFocusMounted.byId.get("btn-close-docs"),
+      );
+
+      // P3-D: Usable diagnostics survive contaminated status lastError, code-only status, and contaminated catalog detail through real UnifiedGatewayBridge.
+      let statusPayload: Record<string, unknown> = {
+        running: true,
+        port: 23333,
+        masked_api_key: "sk-lx-****1234",
+        last_error: "Error: [object Object]",
+        last_error_code: "PORT_IN_USE",
+      };
+      const realBridge = new UnifiedGatewayBridge({
+        requestDaemon: async (_method, reqPath) => {
+          if (reqPath === "/v1/unified-gateway/status") {
+            return { status: 200, body: { ok: true, data: statusPayload } };
+          }
+          if (reqPath.startsWith("/v1/unified-gateway/catalog")) {
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                data: {
+                  available: true,
+                  models: [
+                    {
+                      id: "one",
+                      name: "One",
+                      installed: false,
+                      error: {
+                        detail: "Error: [object Object]",
+                        message: "Model busy",
+                        code: "MODEL_BUSY",
+                      },
+                    },
+                    {
+                      id: "two",
+                      name: "Two",
+                      installed: false,
+                      error: {
+                        detail: "Error: [object Object]",
+                        message: "   ",
+                        code: "MODEL_CODE_ONLY",
+                      },
+                    },
+                  ],
+                },
+              },
+            };
+          }
+          if (reqPath === "/v1/unified-gateway/models") {
+            return { status: 200, body: { ok: true, data: { models: [] } } };
+          }
+          return { status: 200, body: { ok: true, data: {} } };
+        },
+      });
+
+      const diagMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        catalogSnapshot: () => realBridge.getCatalog(false),
+        unifiedGatewayOverrides: {
+          getStatus: () => realBridge.getStatus(),
+        },
+      });
+      const gwBanner = diagMounted.byId.get("gw-error-banner")!;
+      expect(gwBanner.classList.contains("hidden")).toBe(false);
+      expect(gwBanner.textContent).toBe("PORT_IN_USE");
+
+      const catalogText = collectText(
+        diagMounted.byId.get("catalog-models-list")!,
+      );
+      expect(catalogText).toContain("Model busy");
+      expect(catalogText).toContain("MODEL_CODE_ONLY");
+      expect(catalogText).not.toContain("[object Object]");
+
+      // Code-only status (without last_error) also displays lastErrorCode in gw-error-banner.
+      statusPayload = {
+        running: true,
+        port: 23333,
+        masked_api_key: "sk-lx-****1234",
+        last_error_code: "PORT_IN_USE",
+      };
+      await diagMounted.byId.get("btn-refresh-models")!.dispatch("click");
+      await flushMicrotasks();
+      expect(gwBanner.classList.contains("hidden")).toBe(false);
+      expect(gwBanner.textContent).toBe("PORT_IN_USE");
+      realBridge.dispose();
+    });
   });
 });

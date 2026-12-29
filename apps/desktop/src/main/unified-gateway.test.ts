@@ -858,4 +858,117 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
       models: [],
     });
   });
+
+  it("discards empty or [object Object]-contaminated catalog error candidates before selecting usable message or code diagnostics (R2 P3-D)", async () => {
+    let mode: "models" | "unavailable_fallback" | "http_code_fallback" =
+      "models";
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (_method, reqPath) => {
+        if (reqPath === "/v1/unified-gateway/status") {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                running: false,
+                port: 23333,
+                last_error: "Error: [object Object]",
+                last_error_code: "PORT_IN_USE",
+              },
+            },
+          };
+        }
+        if (reqPath.startsWith("/v1/unified-gateway/catalog")) {
+          if (mode === "http_code_fallback") {
+            return {
+              status: 503,
+              body: {
+                ok: false,
+                error: {
+                  code: "CATALOG_BUSY",
+                  message: "Error: [object Object]",
+                },
+              },
+            };
+          }
+          if (mode === "unavailable_fallback") {
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                data: {
+                  available: false,
+                  airgap_blocked: false,
+                  unavailable_reason: "Error: [object Object]",
+                  reason: "Catalog mirror offline",
+                  models: [],
+                },
+              },
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                available: true,
+                airgap_blocked: false,
+                models: [
+                  {
+                    id: "contaminated-detail",
+                    name: "Contaminated Detail",
+                    installed: false,
+                    error: {
+                      detail: "Error: [object Object]",
+                      message: "Model busy",
+                      code: "MODEL_BUSY",
+                    },
+                  },
+                  {
+                    id: "contaminated-detail-and-msg",
+                    name: "Contaminated Detail and Message",
+                    installed: false,
+                    error: {
+                      detail: "Error: [object Object]",
+                      message: "   ",
+                      code: "MODEL_BUSY",
+                    },
+                  },
+                  {
+                    id: "empty-error-fields",
+                    name: "Empty Error Fields",
+                    installed: false,
+                    error: {
+                      detail: "   ",
+                      message: "",
+                      code: "",
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        throw new Error(`unexpected path ${reqPath}`);
+      },
+    });
+
+    const status = await bridge.getStatus();
+    expect(status.lastError).toBe("Error: [object Object]");
+    expect(status.lastErrorCode).toBe("PORT_IN_USE");
+
+    const snap = await bridge.getCatalog(false);
+    expect(snap.models[0]?.error).toBe("Model busy");
+    expect(snap.models[1]?.error).toBe("MODEL_BUSY");
+    expect(snap.models[2]?.error).toBeUndefined();
+
+    mode = "unavailable_fallback";
+    const unavailableSnap = await bridge.getCatalog(false);
+    expect(unavailableSnap.reason).toBe("Catalog mirror offline");
+
+    mode = "http_code_fallback";
+    const httpFallbackSnap = await bridge.getCatalog(false);
+    expect(httpFallbackSnap.reason).toBe("CATALOG_BUSY");
+    bridge.dispose();
+  });
 });
