@@ -166,32 +166,80 @@ func isWindowsAbsoluteOrEnvPathPrefix(s string) bool {
 	return false
 }
 
+func isWindowsExtensionlessPathLauncherBase(base string) bool {
+	switch base {
+	case "pwsh", "powershell", "windowspowershell", "powershell_ise", "powershellise",
+		"wt", "windowsterminal", "windowsterminalpreview",
+		"cmd", "bash", "sh", "git-bash", "wsl",
+		"conhost", "pcalua", "tar", "ssh", "sftp", "scp", "sudo",
+		"forfiles", "wscript", "cscript", "mshta", "explorer",
+		"rundll32", "regsvr32", "pcwrun", "runas", "msiexec":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitWindowsLeadingExePathAndArgs splits an unquoted Windows absolute/env
+// executable path (which may contain spaces and may omit .exe, such as
+// `C:\Program Files\PowerShell\7\pwsh sftp -D1Password` or
+// `C:\Program Files\WindowsApps\...\wt new-tab sftp -D1Password`) into
+// (exePath, restArgs, true) using byte-length-preserving ASCII casefolding.
+func splitWindowsLeadingExePathAndArgs(raw string) (exePath string, rest string, matched bool) {
+	unescapedFull := stripWindowsShellEscapes(raw)
+	if !isWindowsAbsoluteOrEnvPathPrefix(unescapedFull) {
+		return "", "", false
+	}
+	low := asciiLowerString(unescapedFull)
+	for _, suffix := range windowsExecOrShortcutSuffixes {
+		if idx := strings.Index(low, suffix); idx > 0 {
+			end := idx + len(suffix)
+			if end == len(unescapedFull) || unescapedFull[end] == ' ' || unescapedFull[end] == '\t' || unescapedFull[end] == '"' || unescapedFull[end] == '\'' || unescapedFull[end] == '.' || unescapedFull[end] == ':' {
+				return unescapedFull[:end], strings.TrimSpace(unescapedFull[end:]), true
+			}
+		}
+	}
+	// Detect extensionless indirect launcher/wrapper basenames at path boundaries
+	// (e.g. `C:\Program Files\PowerShell\7\pwsh sftp -D1Password` or
+	// `C:\Program Files\WindowsApps\...\wt new-tab ...`).
+	for i := 0; i < len(unescapedFull); i++ {
+		if unescapedFull[i] != '\\' && unescapedFull[i] != '/' {
+			continue
+		}
+		start := i + 1
+		if start >= len(unescapedFull) {
+			break
+		}
+		end := start
+		for end < len(unescapedFull) && unescapedFull[end] != ' ' && unescapedFull[end] != '\t' && unescapedFull[end] != '\\' && unescapedFull[end] != '/' {
+			end++
+		}
+		if end > start && (end == len(unescapedFull) || unescapedFull[end] == ' ' || unescapedFull[end] == '\t') {
+			baseCand := asciiLowerString(unescapedFull[start:end])
+			if isWindowsExtensionlessPathLauncherBase(baseCand) {
+				return unescapedFull[:end], strings.TrimSpace(unescapedFull[end:]), true
+			}
+		}
+	}
+	// Handle general extensionless paths with optional trailing flags.
+	prefix := unescapedFull
+	cutIdx := len(unescapedFull)
+	for _, sep := range []string{" -", " /", "\t-", "\t/"} {
+		if cut := strings.Index(prefix, sep); cut > 0 && cut < cutIdx {
+			cutIdx = cut
+		}
+	}
+	prefix = strings.TrimSpace(unescapedFull[:cutIdx])
+	directBase := permission.NormalizeWindowsAppPathBase(prefix)
+	if directBase != "" && !strings.ContainsAny(directBase, " \t") {
+		return prefix, strings.TrimSpace(unescapedFull[cutIdx:]), true
+	}
+	return "", "", false
+}
+
 func extractWindowsLeadingExeToken(trimmed string) string {
-	unescapedFull := stripWindowsShellEscapes(trimmed)
-	if isWindowsAbsoluteOrEnvPathPrefix(unescapedFull) {
-		low := asciiLowerString(unescapedFull)
-		// Handle paths with spaces followed by arguments, e.g.
-		// `C:\Program Files\PowerShell\7\pwsh.exe -NoProfile -c ...`.
-		for _, suffix := range windowsExecOrShortcutSuffixes {
-			if idx := strings.Index(low, suffix); idx > 0 {
-				end := idx + len(suffix)
-				if end == len(unescapedFull) || unescapedFull[end] == ' ' || unescapedFull[end] == '\t' || unescapedFull[end] == '"' || unescapedFull[end] == '\'' || unescapedFull[end] == '.' || unescapedFull[end] == ':' {
-					return unescapedFull[:end]
-				}
-			}
-		}
-		// Handle extensionless executable paths with spaces, with or without
-		// trailing flags (e.g. `C:\Program Files\PowerShell\7\pwsh -NoProfile`).
-		prefix := unescapedFull
-		for _, sep := range []string{" -", " /", "\t-", "\t/"} {
-			if cut := strings.Index(prefix, sep); cut > 0 {
-				prefix = strings.TrimSpace(prefix[:cut])
-			}
-		}
-		directBase := permission.NormalizeWindowsAppPathBase(prefix)
-		if directBase != "" && !strings.ContainsAny(directBase, " \t") {
-			return prefix
-		}
+	if exePath, _, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok {
+		return exePath
 	}
 	firstTok := trimmed
 	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
@@ -417,6 +465,9 @@ func resolveCanonicalWindowsLauncherSpec(raw string) *canonicalWindowsAppSpec {
 	if trimmed == "" {
 		return nil
 	}
+	if isWindowsPowerShellAUMID(trimmed) {
+		return resolveCanonicalWindowsAppSpec("pwsh")
+	}
 	if !strings.ContainsAny(trimmed, `/\:`) ||
 		permission.ExtractWindowsShellAppsFolderAUMID(trimmed) != "" ||
 		(!strings.ContainsAny(trimmed, " \t") && strings.ContainsRune(trimmed, '!')) {
@@ -562,12 +613,24 @@ func isWindowsIndirectLauncherDisplayAlias(raw string) bool {
 	return windowsIndirectLauncherDisplayAliases[strings.Join(fields, " ")]
 }
 
+func isWindowsPowerShellAUMID(raw string) bool {
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return false
+	}
+	aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed)
+	if aumid == "" && !strings.ContainsAny(trimmed, " \t") {
+		aumid = trimmed
+	}
+	return aumid != "" && strings.HasPrefix(asciiLowerString(strings.TrimSpace(aumid)), "microsoft.powershell")
+}
+
 func isWindowsIndirectLauncher(raw string) bool {
 	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
 		return false
 	}
-	if isWindowsIndirectLauncherDisplayAlias(trimmed) || isWindowsTerminalAUMIDOrAlias(trimmed) {
+	if isWindowsIndirectLauncherDisplayAlias(trimmed) || isWindowsTerminalAUMIDOrAlias(trimmed) || isWindowsPowerShellAUMID(trimmed) {
 		return true
 	}
 	firstTok := extractWindowsLeadingExeToken(trimmed)
@@ -633,6 +696,10 @@ func windowsDesktopCandidatesFromResolvedPath(raw string, expandCanonical bool) 
 	if expandCanonical {
 		if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
 			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		} else if isWindowsPowerShellAUMID(trimmed) {
+			if spec := resolveCanonicalWindowsAppSpec("pwsh"); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+			}
 		}
 		if base != "" && !strings.EqualFold(base, trimmed) {
 			if spec := resolveCanonicalWindowsAppSpec(base); spec != nil {
@@ -697,6 +764,14 @@ func windowsExtraCandidatesFromStringDepth(raw string, expandCanonical bool, dep
 		}
 	}
 	if strings.ContainsAny(trimmed, " \t") && isWindowsIndirectLauncher(trimmed) {
+		if exePath, rest, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok && rest != "" && isWindowsIndirectLauncher(exePath) {
+			if subCands, handled := analyzeWindowsCommandInvocation(exePath, []string{rest}, depth+1); handled {
+				out = append(out, subCands...)
+				return out
+			}
+			out = append(out, extractWindowsCommandArgCandidates(rest, true, depth+1)...)
+			return out
+		}
 		out = append(out, extractWindowsCommandArgCandidates(trimmed, true, depth+1)...)
 	}
 	return out

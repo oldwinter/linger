@@ -2,20 +2,22 @@ package localtools
 
 import (
 	"strings"
-
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
-func matchPowerShellCommandFlag(tok string) (matched bool, inlineCmd string, hasColon bool) {
+func matchPowerShellCommandFlag(tok string) (matched bool, inlineCmd string, hasColon bool, isCWA bool) {
 	s := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
 	if len(s) < 2 || (s[0] != '-' && s[0] != '/') {
-		return false, "", false
+		return false, "", false, false
 	}
 	flagPart, valPart, colon := strings.Cut(s[1:], ":")
-	if !isUnambiguousOptionPrefix(asciiLowerString(flagPart), "command", 1) {
-		return false, "", false
+	lowFlag := asciiLowerString(flagPart)
+	if lowFlag == "cwa" || isUnambiguousOptionPrefix(lowFlag, "commandwithargs", 8) {
+		return true, strings.TrimSpace(valPart), colon, true
 	}
-	return true, strings.TrimSpace(valPart), colon
+	if isUnambiguousOptionPrefix(lowFlag, "command", 1) {
+		return true, strings.TrimSpace(valPart), colon, false
+	}
+	return false, "", false, false
 }
 
 func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bool) {
@@ -77,8 +79,25 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 					isUnambiguousOptionPrefix(strings.TrimLeft(low, "-/"), "file", 1) {
 					return nil, false
 				}
-				if matched, inlineCmd, hasColon := matchPowerShellCommandFlag(tok); matched {
+				if matched, inlineCmd, hasColon, isCWA := matchPowerShellCommandFlag(tok); matched {
 					tail := strings.TrimSpace(raw[end:])
+					if isCWA {
+						if hasColon && inlineCmd != "" {
+							extra := splitWindowsWTArgTokens(tail)
+							return []string{substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), extra)}, true
+						}
+						if tail == "" || tail == "-" {
+							return nil, false
+						}
+						parts := splitWindowsWTArgTokens(tail)
+						if len(parts) == 0 {
+							return nil, false
+						}
+						if len(parts) == 1 {
+							return []string{parts[0]}, true
+						}
+						return []string{substitutePowerShellCWAArgs(parts[0], parts[1:])}, true
+					}
 					if hasColon {
 						if inlineCmd != "" && tail != "" {
 							return []string{inlineCmd + " " + tail}, true
@@ -120,7 +139,19 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 			(isUnambiguousOptionPrefix(strings.TrimLeft(low, "-/"), "file", 1) && (low[0] == '-' || low[0] == '/')) {
 			return nil, false
 		}
-		if matched, inlineCmd, hasColon := matchPowerShellCommandFlag(tok); matched {
+		if matched, inlineCmd, hasColon, isCWA := matchPowerShellCommandFlag(tok); matched {
+			if isCWA {
+				if hasColon && inlineCmd != "" {
+					return []string{substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), args[idx+1:])}, true
+				}
+				if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "-" {
+					return nil, false
+				}
+				if idx+2 < len(args) {
+					return []string{substitutePowerShellCWAArgs(unwrapMatchingQuotes(args[idx+1]), args[idx+2:])}, true
+				}
+				return []string{unwrapMatchingQuotes(args[idx+1])}, true
+			}
 			if hasColon && inlineCmd != "" {
 				rest := make([]string, 0, 1+len(args)-idx-1)
 				rest = append(rest, inlineCmd)
@@ -605,284 +636,4 @@ func trimPowerShellArgListBeforeNextFlag(raw string) string {
 		}
 	}
 	return strings.TrimSpace(raw)
-}
-
-// splitWindowsWTSubcommands splits Windows Terminal (`wt.exe`) command-line
-// arguments on EVERY unescaped `;` (including inside quotes, matching real
-// wt.exe parsing), keeping only `\;` as a literal semicolon.
-func splitWindowsWTSubcommands(args []string) [][]string {
-	var (
-		subcmds [][]string
-		curSub  []string
-	)
-	flushSub := func() {
-		if len(curSub) > 0 {
-			subcmds = append(subcmds, curSub)
-			curSub = nil
-		}
-	}
-	if len(args) == 1 && strings.ContainsAny(args[0], " \t;") {
-		var cur strings.Builder
-		hasTok := false
-		inQuote := byte(0)
-		flushTok := func() {
-			if hasTok {
-				curSub = append(curSub, cur.String())
-				cur.Reset()
-				hasTok = false
-			}
-		}
-		raw := args[0]
-		for i := 0; i < len(raw); i++ {
-			ch := raw[i]
-			if ch == '\\' && i+1 < len(raw) && raw[i+1] == ';' {
-				cur.WriteByte(';')
-				hasTok = true
-				i++
-				continue
-			}
-			if ch == ';' {
-				flushTok()
-				flushSub()
-				inQuote = 0
-				continue
-			}
-			if inQuote != 0 {
-				if ch == inQuote {
-					inQuote = 0
-					continue
-				}
-				cur.WriteByte(ch)
-				hasTok = true
-				continue
-			}
-			switch ch {
-			case '"', '\'':
-				inQuote = ch
-				hasTok = true
-			case ' ', '\t':
-				flushTok()
-			default:
-				cur.WriteByte(ch)
-				hasTok = true
-			}
-		}
-		flushTok()
-		flushSub()
-		return subcmds
-	}
-
-	appendWTFragment := func(frag string) {
-		u := unwrapMatchingQuotes(strings.TrimSpace(frag))
-		if u == "" {
-			return
-		}
-		if strings.ContainsAny(u, " \t") && !isWindowsAbsoluteOrEnvPathPrefix(u) {
-			segs := splitWindowsShellCommandSegments(u, winShellDialectCmd)
-			if len(segs) == 1 && len(segs[0].argv) > 0 {
-				curSub = append(curSub, segs[0].argv...)
-				return
-			}
-		}
-		curSub = append(curSub, u)
-	}
-	for _, elem := range args {
-		if strings.TrimSpace(elem) == ";" {
-			flushSub()
-			continue
-		}
-		if !strings.ContainsRune(elem, ';') {
-			curSub = append(curSub, elem)
-			continue
-		}
-		var cur strings.Builder
-		hasTok := false
-		sawUnescapedSemi := false
-		for i := 0; i < len(elem); i++ {
-			ch := elem[i]
-			if ch == '\\' && i+1 < len(elem) && elem[i+1] == ';' {
-				cur.WriteByte(';')
-				hasTok = true
-				i++
-				continue
-			}
-			if ch == ';' {
-				sawUnescapedSemi = true
-				if hasTok {
-					appendWTFragment(cur.String())
-					cur.Reset()
-					hasTok = false
-				}
-				flushSub()
-				continue
-			}
-			cur.WriteByte(ch)
-			hasTok = true
-		}
-		if hasTok {
-			if sawUnescapedSemi {
-				appendWTFragment(cur.String())
-			} else {
-				curSub = append(curSub, unwrapMatchingQuotes(cur.String()))
-			}
-		}
-	}
-	flushSub()
-	return subcmds
-}
-
-func isWindowsWTControlOnlySubcommand(low string) bool {
-	switch low {
-	case "focus-tab", "ft", "move-focus", "mf", "move-pane", "mp",
-		"move-tab", "mt", "swap-pane", "focus-pane", "fp":
-		return true
-	default:
-		return false
-	}
-}
-
-func isWindowsWTKnownFlag(rawTok string) (known bool, takesVal bool) {
-	tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(rawTok))
-	if !strings.HasPrefix(tok, "-") || len(tok) < 2 {
-		return false, false
-	}
-	if strings.ContainsRune(tok, '=') {
-		flagName, _, _ := strings.Cut(tok, "=")
-		k, _ := isWindowsWTKnownFlag(flagName)
-		return k, false
-	}
-	if !strings.HasPrefix(tok, "--") {
-		// CLI11 case-sensitive short flags, attached values (`-d<dir>`, `-w<id>`,
-		// `-p<profile>`, `-s<size>`, `-t<idx>`), and bundled flags (`-MF`, `-MFd<dir>`).
-		for j := 1; j < len(tok); j++ {
-			ch := tok[j]
-			if strings.IndexByte("dpwst", ch) >= 0 {
-				return true, j == len(tok)-1
-			}
-			if strings.IndexByte("MFfHVDrvh?", ch) < 0 {
-				return false, false
-			}
-		}
-		return true, false
-	}
-	switch asciiLowerString(tok) {
-	case "--startingdirectory", "--profile", "--window", "--title",
-		"--tabcolor", "--colorscheme", "--size", "--pos", "--target":
-		return true, true
-	case "--maximized", "--fullscreen", "--focus", "--horizontal", "--vertical",
-		"--duplicate", "--suppressapplicationtitle", "--useapplicationtitle",
-		"--appendcommandline", "--tabswitcher", "--reloadenvironment",
-		"--inheritenvironment", "--version", "--help":
-		return true, false
-	default:
-		return false, false
-	}
-}
-
-func analyzeWindowsWTSubcommand(subArgs []string, depth int) ([]*permission.Desktop, bool) {
-	if depth > maxWindowsCommandInspectDepth {
-		return nil, false
-	}
-	// Expand space-containing leading wt tokens (e.g. `"new-tab 1Password"`)
-	// when not an absolute path with spaces.
-	if len(subArgs) >= 1 && strings.ContainsAny(subArgs[0], " \t") && !isWindowsAbsoluteOrEnvPathPrefix(unwrapMatchingQuotes(strings.TrimSpace(subArgs[0]))) {
-		segs := splitWindowsShellCommandSegments(subArgs[0], winShellDialectCmd)
-		if len(segs) == 1 && len(segs[0].argv) > 1 {
-			firstHead := asciiLowerString(stripWindowsPairedInlineQuotes(segs[0].argv[0]))
-			if len(subArgs) == 1 || firstHead == "new-tab" || firstHead == "nt" || firstHead == "split-pane" || firstHead == "sp" || strings.HasPrefix(firstHead, "-") {
-				expanded := make([]string, 0, len(segs[0].argv)+len(subArgs)-1)
-				expanded = append(expanded, segs[0].argv...)
-				expanded = append(expanded, subArgs[1:]...)
-				subArgs = expanded
-			}
-		}
-	}
-	i := 0
-	sawSubcmd := false
-	for i < len(subArgs) {
-		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(subArgs[i]))
-		if tok == "" {
-			i++
-			continue
-		}
-		if tok == "--" {
-			i++
-			break
-		}
-		low := asciiLowerString(tok)
-		if !sawSubcmd && (low == "new-tab" || low == "nt" || low == "split-pane" || low == "sp") {
-			sawSubcmd = true
-			i++
-			continue
-		}
-		if !sawSubcmd && isWindowsWTControlOnlySubcommand(low) {
-			return nil, true
-		}
-		if strings.HasPrefix(tok, "-") {
-			known, takesVal := isWindowsWTKnownFlag(tok)
-			if !known {
-				return nil, false
-			}
-			i++
-			if takesVal {
-				if i >= len(subArgs) {
-					return nil, false
-				}
-				i++
-			}
-			continue
-		}
-		break
-	}
-	if i >= len(subArgs) {
-		return nil, true
-	}
-	return analyzeWindowsUnwrappedTargetQuoted(subArgs[i], subArgs[i+1:], nil, depth+1)
-}
-
-func analyzeWindowsWTArgs(args []string, depth int) ([]*permission.Desktop, bool) {
-	if depth > maxWindowsCommandInspectDepth {
-		return nil, false
-	}
-	subcmds := splitWindowsWTSubcommands(args)
-	if len(subcmds) == 0 {
-		return nil, true
-	}
-	var out []*permission.Desktop
-	for _, sub := range subcmds {
-		cands, ok := analyzeWindowsWTSubcommand(sub, depth)
-		if !ok {
-			return nil, false
-		}
-		out = append(out, cands...)
-	}
-	return out, true
-}
-
-func analyzeWindowsUnwrappedTarget(targetExe string, targetRest []string, depth int) ([]*permission.Desktop, bool) {
-	return analyzeWindowsUnwrappedTargetQuoted(targetExe, targetRest, nil, depth)
-}
-
-func analyzeWindowsUnwrappedTargetQuoted(targetExe string, targetRest []string, restQuoted []bool, depth int) ([]*permission.Desktop, bool) {
-	if depth > maxWindowsCommandInspectDepth {
-		return nil, false
-	}
-	if strings.HasPrefix(strings.TrimSpace(unwrapMatchingQuotes(targetExe)), "-") {
-		return nil, false
-	}
-	if subCands, handled := analyzeWindowsCommandInvocationQuoted(targetExe, targetRest, restQuoted, depth); handled {
-		return subCands, true
-	}
-	out := windowsDesktopCandidatesFromString(targetExe, true)
-	if len(targetRest) == 0 {
-		return out, true
-	}
-	if isWindowsIndirectLauncher(targetExe) {
-		out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"arguments": targetRest}, []string{targetExe})...)
-		return out, true
-	}
-	for _, arg := range targetRest {
-		out = append(out, extractWindowsCommandArgCandidatesPlain(arg, false, depth+1)...)
-	}
-	return out, true
 }

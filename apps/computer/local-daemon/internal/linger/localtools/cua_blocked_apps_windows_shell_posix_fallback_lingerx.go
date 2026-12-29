@@ -109,14 +109,83 @@ func isWindowsPosixShellWrapper(raw string) bool {
 	}
 }
 
+// unwrapWindowsWSLTarget parses wsl.exe startup flags (both single-string and
+// multi-arg forms). When -e/--exec is present, the target executable and args
+// are returned directly; otherwise (including after `--`), wsl executes the
+// remaining tokens through the default Linux POSIX shell.
 func unwrapWindowsWSLTarget(args []string) (exe string, rest []string, posixCmd string, ok bool) {
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
-		segs := splitWindowsShellCommandSegments(args[0], winShellDialectCmd)
-		if len(segs) == 1 && !segs[0].unsafeMeta && len(segs[0].argv) > 0 {
-			args = segs[0].argv
-		} else {
-			return "", nil, "", false
+		raw := strings.TrimSpace(args[0])
+		pos := 0
+		for pos < len(raw) {
+			for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+				pos++
+			}
+			if pos >= len(raw) {
+				return "", nil, "", false
+			}
+			end := pos
+			for end < len(raw) && raw[end] != ' ' && raw[end] != '\t' {
+				end++
+			}
+			tok := stripWindowsPairedInlineQuotes(raw[pos:end])
+			low := asciiLowerString(tok)
+			if tok == "--" {
+				tail := strings.TrimSpace(raw[end:])
+				if tail == "" {
+					return "", nil, "", false
+				}
+				return "", nil, tail, true
+			}
+			if low == "-e" || low == "--exec" {
+				tail := strings.TrimSpace(raw[end:])
+				if tail == "" {
+					return "", nil, "", false
+				}
+				segs := splitPosixShellSegments(tail)
+				if len(segs) == 1 && len(segs[0].argv) > 0 && !segs[0].unsafe {
+					return segs[0].argv[0], segs[0].argv[1:], "", true
+				}
+				return "", nil, tail, true
+			}
+			if low == "-d" || low == "--distribution" || low == "-u" || low == "--user" ||
+				low == "--cd" || low == "--shell-type" {
+				pos = end
+				for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+					pos++
+				}
+				if pos >= len(raw) {
+					return "", nil, "", false
+				}
+				if raw[pos] == '"' || raw[pos] == '\'' {
+					q := raw[pos]
+					pos++
+					for pos < len(raw) && raw[pos] != q {
+						pos++
+					}
+					if pos < len(raw) {
+						pos++
+					}
+				} else {
+					for pos < len(raw) && raw[pos] != ' ' && raw[pos] != '\t' {
+						pos++
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(low, "--distribution=") || strings.HasPrefix(low, "--user=") ||
+				strings.HasPrefix(low, "--cd=") || strings.HasPrefix(low, "--shell-type=") ||
+				low == "--system" || low == "--no-launch" || low == "--debug-shell" ||
+				low == "-v" || low == "--version" || low == "-h" || low == "--help" {
+				pos = end
+				continue
+			}
+			if strings.HasPrefix(low, "-") {
+				return "", nil, "", false
+			}
+			return "", nil, strings.TrimSpace(raw[pos:]), true
 		}
+		return "", nil, "", false
 	}
 	for i := 0; i < len(args); i++ {
 		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[i]))
@@ -125,7 +194,7 @@ func unwrapWindowsWSLTarget(args []string) (exe string, rest []string, posixCmd 
 		}
 		if tok == "--" {
 			if i+1 < len(args) {
-				return args[i+1], args[i+2:], "", true
+				return "", nil, strings.Join(args[i+1:], " "), true
 			}
 			return "", nil, "", false
 		}
@@ -152,10 +221,7 @@ func unwrapWindowsWSLTarget(args []string) (exe string, rest []string, posixCmd 
 		case strings.HasPrefix(low, "-"):
 			return "", nil, "", false
 		default:
-			if len(args[i:]) == 1 && strings.ContainsAny(args[i], " \t;|&") {
-				return "", nil, args[i], true
-			}
-			return args[i], args[i+1:], "", true
+			return "", nil, strings.Join(args[i:], " "), true
 		}
 	}
 	return "", nil, "", false
@@ -185,24 +251,29 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 		if low == "--login" || low == "--noprofile" || low == "--norc" || low == "--posix" || low == "--restricted" {
 			continue
 		}
-		if low == "-o" || low == "+o" {
+		if low == "-o" || low == "+o" || low == "-O" || low == "+O" {
 			if i+1 >= len(args) {
 				return "", "", nil, false
 			}
 			i++
 			continue
 		}
-		if len(tok) >= 2 && tok[0] == '-' && tok[1] != '-' {
+		if len(tok) >= 2 && (tok[0] == '-' || tok[0] == '+') && tok[1] != '-' {
+			isPlus := tok[0] == '+'
 			hasC := false
-			hasO := false
+			hasOptArg := false
 			validShort := true
 			for j := 1; j < len(tok); j++ {
 				switch tok[j] {
 				case 'c':
-					hasC = true
-				case 'o':
-					hasO = true
-				case 'l', 'i', 'e', 'u', 'x', 'v', 'f', 'h', 'm', 's', 'r', 'p', 'a', 'b':
+					if isPlus {
+						validShort = false
+					} else {
+						hasC = true
+					}
+				case 'o', 'O':
+					hasOptArg = true
+				case 'l', 'i', 'e', 'u', 'x', 'v', 'f', 'h', 'm', 's', 'r', 'p', 'a', 'b', 'B', 'C', 'H', 'k', 'n', 't', 'E', 'P', 'T':
 				default:
 					validShort = false
 				}
@@ -210,7 +281,7 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 			if !validShort {
 				return "", "", nil, false
 			}
-			if hasO && i+1 < len(args) {
+			if hasOptArg && i+1 < len(args) {
 				i++
 			}
 			if hasC {
@@ -231,6 +302,127 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 		return "", args[i], args[i+1:], true
 	}
 	return "", "", nil, false
+}
+
+// decodePosixAnsiCQuoted decodes a POSIX ANSI-C $'...' literal starting at
+// raw[start] == '$' followed by a single quote, returning the decoded string
+// and the index of the closing single quote.
+func decodePosixAnsiCQuoted(raw string, start int) (string, int, bool) {
+	if start+2 >= len(raw) || raw[start] != '$' || raw[start+1] != '\'' {
+		return "", start, false
+	}
+	var b strings.Builder
+	for i := start + 2; i < len(raw); i++ {
+		ch := raw[i]
+		if ch == '\'' {
+			return b.String(), i, true
+		}
+		if ch != '\\' || i+1 >= len(raw) {
+			b.WriteByte(ch)
+			continue
+		}
+		i++
+		switch raw[i] {
+		case '\\', '\'', '"', '?':
+			b.WriteByte(raw[i])
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'v':
+			b.WriteByte('\v')
+		case 'e', 'E':
+			b.WriteByte(0x1b)
+		case 'x':
+			val := byte(0)
+			digits := 0
+			for digits < 2 && i+1 < len(raw) {
+				d, ok := hexNibble(raw[i+1])
+				if !ok {
+					break
+				}
+				val = val*16 + d
+				i++
+				digits++
+			}
+			if digits > 0 {
+				b.WriteByte(val)
+			}
+		case 'u', 'U':
+			maxD := 4
+			if raw[i] == 'U' {
+				maxD = 8
+			}
+			val := rune(0)
+			digits := 0
+			for digits < maxD && i+1 < len(raw) {
+				d, ok := hexNibble(raw[i+1])
+				if !ok {
+					break
+				}
+				val = val*16 + rune(d)
+				i++
+				digits++
+			}
+			if digits > 0 {
+				b.WriteRune(val)
+			}
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			val := raw[i] - '0'
+			for digits := 1; digits < 3 && i+1 < len(raw); digits++ {
+				if raw[i+1] < '0' || raw[i+1] > '7' {
+					break
+				}
+				val = val*8 + (raw[i+1] - '0')
+				i++
+			}
+			b.WriteByte(val)
+		default:
+			b.WriteByte(raw[i])
+		}
+	}
+	return "", start, false
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func isSimplePosixBracedVar(raw string, start int) (endIdx int, ok bool) {
+	// Match simple `${VAR}` where VAR is [A-Za-z0-9_]+ (no command substitution).
+	if start+2 >= len(raw) || raw[start] != '$' || raw[start+1] != '{' {
+		return start, false
+	}
+	j := start + 2
+	for j < len(raw) && raw[j] != '}' {
+		c := raw[j]
+		valid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !valid {
+			return start, false
+		}
+		j++
+	}
+	if j > start+2 && j < len(raw) && raw[j] == '}' {
+		return j, true
+	}
+	return start, false
 }
 
 type posixShellSegment struct {
@@ -295,7 +487,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 				inQuote = 0
 				continue
 			}
-			if ch == '$' || ch == '`' {
+			if ch == '`' || (ch == '$' && i+1 < n && raw[i+1] == '(') {
 				segUnsaf = true
 			}
 			cur.WriteByte(ch)
@@ -307,6 +499,26 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			hasTok = true
 			i++
 			continue
+		}
+		// Decode POSIX ANSI-C `$'...'` literals (e.g. `$'-D1Password'`).
+		if ch == '$' && i+1 < n && raw[i+1] == '\'' {
+			if decoded, endQ, ok := decodePosixAnsiCQuoted(raw, i); ok {
+				cur.WriteString(decoded)
+				hasTok = true
+				i = endQ
+				continue
+			}
+			segUnsaf = true
+		}
+		// Simple `${VAR}` parameter expansion does not execute commands.
+		if ch == '$' && i+1 < n && raw[i+1] == '{' {
+			if endBrace, ok := isSimplePosixBracedVar(raw, i); ok {
+				cur.WriteString(raw[i : endBrace+1])
+				hasTok = true
+				i = endBrace
+				continue
+			}
+			segUnsaf = true
 		}
 		switch ch {
 		case '\'', '"':
@@ -336,7 +548,19 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 				flushSeg(i, true)
 			}
 			segStart = i + 1
-		case '$', '`', '(', ')', '{', '}':
+		case '$':
+			if i+1 < n && raw[i+1] == '(' {
+				segUnsaf = true
+			}
+			cur.WriteByte(ch)
+			hasTok = true
+		case '<', '>':
+			if i+1 < n && raw[i+1] == '(' {
+				segUnsaf = true
+			}
+			cur.WriteByte(ch)
+			hasTok = true
+		case '`', '(', ')', '{', '}':
 			segUnsaf = true
 			cur.WriteByte(ch)
 			hasTok = true
@@ -357,6 +581,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 func extractPosixCommandSubstitutions(raw string) []string {
 	var out []string
 	inSingle := false
+	inDouble := false
 	for i := 0; i < len(raw); i++ {
 		ch := raw[i]
 		if inSingle {
@@ -369,11 +594,16 @@ func extractPosixCommandSubstitutions(raw string) []string {
 			i++
 			continue
 		}
-		if ch == '\'' {
+		if ch == '"' {
+			inDouble = !inDouble
+			continue
+		}
+		if !inDouble && ch == '\'' {
 			inSingle = true
 			continue
 		}
-		if ch == '$' && i+1 < len(raw) && raw[i+1] == '(' {
+		isProcSub := !inDouble && (ch == '<' || ch == '>')
+		if (ch == '$' || isProcSub) && i+1 < len(raw) && raw[i+1] == '(' {
 			depth := 1
 			start := i + 2
 			j := start
@@ -462,6 +692,29 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 		}
 		low := asciiLowerString(tok)
 		switch low {
+		case "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done":
+			idx++
+			continue
+		case "time":
+			idx++
+			if idx < len(argv) && strings.TrimSpace(argv[idx]) == "-p" {
+				idx++
+			}
+			continue
+		case "for":
+			// Skip `for <var> [in <words...>] [do]` up to `do` if present in this segment.
+			doIdx := -1
+			for j := idx + 1; j < len(argv)-1; j++ {
+				if strings.EqualFold(strings.TrimSpace(argv[j]), "do") {
+					doIdx = j
+					break
+				}
+			}
+			if doIdx > idx {
+				idx = doIdx + 1
+				continue
+			}
+			return nil
 		case "env":
 			idx++
 			for idx < len(argv) {
@@ -470,7 +723,7 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 					idx++
 					break
 				}
-				if t == "-u" && idx+1 < len(argv) {
+				if (t == "-u" || t == "-C" || t == "-S") && idx+1 < len(argv) {
 					idx += 2
 					continue
 				}
@@ -481,7 +734,41 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 				break
 			}
 			continue
-		case "exec", "command", "nohup":
+		case "command":
+			idx++
+			for idx < len(argv) {
+				t := strings.TrimSpace(argv[idx])
+				if t == "--" {
+					idx++
+					break
+				}
+				if t == "-p" || t == "-v" || t == "-V" {
+					idx++
+					continue
+				}
+				break
+			}
+			continue
+		case "exec":
+			idx++
+			for idx < len(argv) {
+				t := strings.TrimSpace(argv[idx])
+				if t == "--" {
+					idx++
+					break
+				}
+				if t == "-a" && idx+1 < len(argv) {
+					idx += 2
+					continue
+				}
+				if t == "-c" || t == "-l" {
+					idx++
+					continue
+				}
+				break
+			}
+			continue
+		case "builtin", "nohup":
 			idx++
 			if idx < len(argv) && strings.TrimSpace(argv[idx]) == "--" {
 				idx++
@@ -496,16 +783,16 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 	return argv[idx:]
 }
 
-func analyzePosixShellCommandString(raw string, depth int) ([]*permission.Desktop, bool) {
+func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth || strings.TrimSpace(raw) == "" {
 		return nil, false
 	}
 	var out []*permission.Desktop
 	for _, sub := range extractPosixCommandSubstitutions(raw) {
-		if subCands, ok := analyzePosixShellCommandString(sub, depth+1); ok {
+		if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
 			out = append(out, subCands...)
 		} else {
-			out = append(out, extractWindowsCommandArgCandidatesPlain(sub, true, 0)...)
+			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(sub, true, 0, allowTailFallback)...)
 		}
 	}
 	segs := splitPosixShellSegments(raw)
@@ -516,352 +803,43 @@ func analyzePosixShellCommandString(raw string, depth int) ([]*permission.Deskto
 		argv := stripPosixEnvAndPrefixes(seg.argv)
 		if len(argv) == 0 {
 			if seg.unsafe && seg.rawText != "" {
-				out = append(out, extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
 			continue
 		}
 		if strings.EqualFold(argv[0], "eval") && len(argv) > 1 {
 			evalStr := strings.Join(argv[1:], " ")
-			if evalCands, ok := analyzePosixShellCommandString(evalStr, depth+1); ok {
+			if strings.ContainsRune(evalStr, '$') {
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(evalStr, true, 0, allowTailFallback)...)
+			}
+			if evalCands, ok := analyzePosixShellCommandStringWithFallback(evalStr, depth+1, allowTailFallback); ok {
 				out = append(out, evalCands...)
 			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlain(evalStr, true, 0)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(evalStr, true, 0, allowTailFallback)...)
 			}
 			continue
 		}
-		if !seg.unsafe && !seg.pipedOut && (strings.EqualFold(argv[0], "echo") || strings.EqualFold(argv[0], "printf")) {
+		// Executable-position `$VAR` (e.g. `$CMD 1Password`) fails closed, whereas
+		// plain `$HOME` / `$VAR` in data arguments to echo/tar/ssh does not execute commands.
+		exeUnsafe := seg.unsafe || strings.ContainsRune(argv[0], '$')
+		if !exeUnsafe && !seg.pipedOut && (strings.EqualFold(argv[0], "echo") || strings.EqualFold(argv[0], "printf")) {
 			continue
 		}
-		if subCands, handled := analyzeWindowsCommandInvocation(argv[0], argv[1:], depth+1); handled {
+		if subCands, handled := analyzeWindowsCommandInvocationWithFallback(argv[0], argv[1:], nil, depth+1, allowTailFallback); handled {
 			out = append(out, subCands...)
-			if seg.unsafe {
-				out = append(out, extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0)...)
+			if exeUnsafe {
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 			}
 			continue
 		}
 		out = append(out, windowsDesktopCandidatesFromString(argv[0], true)...)
-		if seg.unsafe {
-			out = append(out, extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0)...)
+		if exeUnsafe {
+			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 		} else {
 			for _, arg := range argv[1:] {
-				out = append(out, extractWindowsCommandArgCandidatesPlain(arg, false, depth+1)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(arg, false, depth+1, allowTailFallback)...)
 			}
 		}
 	}
 	return out, true
-}
-
-func isWindowsPowerShellIEXCmdlet(raw string) bool {
-	low := asciiLowerString(stripWindowsPairedInlineQuotes(unwrapMatchingQuotes(strings.TrimSpace(raw))))
-	if idx := strings.LastIndexByte(low, '\\'); idx >= 0 {
-		if low[:idx] != "microsoft.powershell.utility" {
-			return false
-		}
-		low = low[idx+1:]
-	}
-	return low == "iex" || low == "invoke-expression"
-}
-
-func extractWindowsPowerShellIEXArg(args []string) (string, bool) {
-	if len(args) == 0 {
-		return "", false
-	}
-	idx := 0
-	for idx < len(args) {
-		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[idx]))
-		low := asciiLowerString(tok)
-		if matched, inlineVal, hasColon := matchPowerShellCommandFlag(tok); matched {
-			if hasColon && inlineVal != "" {
-				rest := append([]string{inlineVal}, args[idx+1:]...)
-				return unwrapMatchingQuotes(strings.Join(rest, " ")), true
-			}
-			idx++
-			continue
-		}
-		if strings.HasPrefix(low, "-") {
-			idx++
-			continue
-		}
-		break
-	}
-	if idx >= len(args) {
-		return "", false
-	}
-	joined := strings.TrimSpace(strings.Join(args[idx:], " "))
-	unwrapped := unwrapMatchingQuotes(joined)
-	if unwrapped == "" {
-		return "", false
-	}
-	return unwrapped, true
-}
-
-// extractPowerShellSubexpressions extracts balanced `$(...)` subexpressions
-// outside single-quoted literals (PowerShell expands `$(...)` inside double quotes).
-func extractPowerShellSubexpressions(raw string) []string {
-	var out []string
-	inSingle := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if inSingle {
-			if ch == '\'' {
-				if i+1 < len(raw) && raw[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
-			continue
-		}
-		if ch == '\'' {
-			inSingle = true
-			continue
-		}
-		if ch == '$' && i+1 < len(raw) && raw[i+1] == '(' {
-			depth := 1
-			start := i + 2
-			j := start
-			subQuote := byte(0)
-			for j < len(raw) && depth > 0 {
-				c := raw[j]
-				if subQuote != 0 {
-					if c == subQuote {
-						if j+1 < len(raw) && raw[j+1] == subQuote {
-							j += 2
-							continue
-						}
-						subQuote = 0
-					}
-					j++
-					continue
-				}
-				switch c {
-				case '\'', '"':
-					subQuote = c
-				case '(':
-					depth++
-				case ')':
-					depth--
-				}
-				j++
-			}
-			if depth == 0 {
-				if inner := strings.TrimSpace(raw[start : j-1]); inner != "" {
-					out = append(out, inner)
-				}
-				i = j - 1
-			}
-		}
-	}
-	return out
-}
-
-// extractPowerShellConditionParens extracts balanced top-level `(...)`
-// condition expressions following `if`, `elseif`, `while`, `for`, or `switch`.
-func extractPowerShellConditionParens(raw string) []string {
-	s := strings.TrimSpace(raw)
-	low := asciiLowerString(s)
-	matchedKw := ""
-	for _, kw := range []string{"elseif", "switch", "while", "for", "if"} {
-		if strings.HasPrefix(low, kw) {
-			after := len(kw)
-			if after < len(s) && (s[after] == '(' || s[after] == ' ' || s[after] == '\t') {
-				matchedKw = kw
-				break
-			}
-		}
-	}
-	if matchedKw == "" {
-		return nil
-	}
-	pos := len(matchedKw)
-	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
-		pos++
-	}
-	if pos >= len(s) || s[pos] != '(' {
-		return nil
-	}
-	depth := 1
-	start := pos + 1
-	inQuote := byte(0)
-	for j := start; j < len(s); j++ {
-		c := s[j]
-		if inQuote != 0 {
-			if c == inQuote {
-				if j+1 < len(s) && s[j+1] == inQuote {
-					j += 2
-					continue
-				}
-				inQuote = 0
-			}
-			continue
-		}
-		switch c {
-		case '\'', '"':
-			inQuote = c
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				inner := strings.TrimSpace(s[start:j])
-				if inner != "" {
-					return []string{inner}
-				}
-				return nil
-			}
-		}
-	}
-	return nil
-}
-
-func isPowerShellVarLHS(tok string) bool {
-	s := strings.TrimSpace(tok)
-	for strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end <= 0 {
-			return false
-		}
-		s = strings.TrimSpace(s[end+1:])
-	}
-	return len(s) >= 2 && s[0] == '$'
-}
-
-// stripPowerShellAssignmentPrefix strips leading `$var =`, `$null =`,
-// `[void]$x =`, or `$x=cmd` prefixes from PowerShell argv slices.
-func stripPowerShellAssignmentPrefix(argv []string, quoted []bool) ([]string, []bool, bool) {
-	if len(argv) == 0 {
-		return argv, quoted, false
-	}
-	first := strings.TrimSpace(argv[0])
-	if len(argv) >= 3 && isPowerShellVarLHS(first) && strings.TrimSpace(argv[1]) == "=" {
-		return argv[2:], quotedAfter(quoted, 2), true
-	}
-	if eq := strings.IndexByte(first, '='); eq > 1 && isPowerShellVarLHS(first[:eq]) {
-		rhs := strings.TrimSpace(first[eq+1:])
-		if rhs == "" {
-			if len(argv) >= 2 {
-				return argv[1:], quotedAfter(quoted, 1), true
-			}
-			return nil, nil, true
-		}
-		out := make([]string, 0, len(argv))
-		out = append(out, rhs)
-		out = append(out, argv[1:]...)
-		var outQ []bool
-		if len(quoted) > 0 {
-			outQ = make([]bool, 0, len(quoted))
-			outQ = append(outQ, false)
-			outQ = append(outQ, quoted[1:]...)
-		}
-		return out, outQ, true
-	}
-	return argv, quoted, false
-}
-
-// extractWindowsTailSliceFallbackCandidates enforces Pillar 3: whenever
-// structured dispatch returns handled=false, hits an unknown flag, unsafeMeta,
-// or depth overflow, NEVER disconnect an indirect launcher or wrapper from its
-// following arguments. Instead scan every position i in the ordered token
-// stream and run structured analysis on the complete tail slice tokens[i:].
-func extractWindowsTailSliceFallbackCandidates(tokens []string, quoted []bool, depth int) []*permission.Desktop {
-	if len(tokens) == 0 || depth > 4 {
-		return nil
-	}
-	var out []*permission.Desktop
-	for i := 0; i < len(tokens); i++ {
-		rawTok := strings.TrimSpace(tokens[i])
-		if rawTok == "" {
-			continue
-		}
-		tok := stripWindowsPairedInlineQuotes(unwrapMatchingQuotes(rawTok))
-		cleaned := strings.TrimLeft(tok, "@(")
-		if foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(cleaned); valid && foundCK && inlineCmd != "" {
-			cleaned = strings.TrimLeft(inlineCmd, "@(")
-		}
-		if cleaned == "" {
-			continue
-		}
-		tail := tokens[i+1:]
-		tailQuoted := quotedAfter(quoted, i+1)
-
-		if kind := windowsStructuredLauncherKindForExe(cleaned); kind != winStructuredLauncherNone {
-			if cands, ok := analyzeWindowsStructuredLauncherArgs(kind, tail, 0); ok {
-				out = append(out, cands...)
-			}
-			// Handle `pcalua -unknown -a sftp -c -D1Password` where `-c` belongs to
-			// pcalua rather than sftp's `-c <cipher>` flag.
-			if i > 0 && len(tail) >= 2 {
-				prevLow := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(tokens[i-1])))
-				firstTailLow := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(tail[0])))
-				if (prevLow == "-a" || prevLow == "/a") && (firstTailLow == "-c" || firstTailLow == "/c") {
-					if cands, ok := analyzeWindowsStructuredLauncherArgs(kind, tail[1:], 0); ok {
-						out = append(out, cands...)
-					}
-				}
-			}
-			continue
-		}
-		if isWindowsPowerShellStartProcessCmdlet(cleaned) {
-			rawTail := strings.Join(tokens[i:], " ")
-			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(rawTail, tail, tailQuoted); ok {
-				if cands, handled := analyzeWindowsUnwrappedTargetQuoted(targetExe, targetArgs, nil, 0); handled {
-					out = append(out, cands...)
-				}
-			}
-			continue
-		}
-		if isWindowsPowerShellIEXCmdlet(cleaned) {
-			if expr, ok := extractWindowsPowerShellIEXArg(tail); ok {
-				out = append(out, extractWindowsPowerShellCommandCandidates(expr, depth+1)...)
-			}
-			continue
-		}
-		if wk := windowsWrapperKindForExe(cleaned); wk != winWrapperNone {
-			// Skip redundant `cmd /c ...` recursion inside a flat chain because
-			// the loop visits the inner command directly in O(N) time; still
-			// dispatch other wrappers (pcalua, conhost, wt, powershell, start,
-			// wsl, bash) and single-arg `cmd "/c ..."`.
-			if i > 0 {
-				if wk == winWrapperCmd && len(tail) >= 2 {
-					if foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(tail[0]); valid && foundCK && inlineCmd == "" {
-						continue
-					}
-				}
-				if cands, handled := analyzeWindowsCommandInvocationQuoted(cleaned, tail, tailQuoted, 0); handled {
-					out = append(out, cands...)
-				}
-			}
-		}
-	}
-	return out
-}
-
-func extractWindowsTailSliceFallbackFromString(raw string) []*permission.Desktop {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	var out []*permission.Desktop
-	for _, block := range extractPowerShellEmbeddedScriptBlocks(raw) {
-		out = append(out, extractWindowsTailSliceFallbackFromString(block)...)
-	}
-	for _, sub := range extractPowerShellSubexpressions(raw) {
-		out = append(out, extractWindowsTailSliceFallbackFromString(sub)...)
-	}
-	for _, sub := range extractPosixCommandSubstitutions(raw) {
-		out = append(out, extractWindowsTailSliceFallbackFromString(sub)...)
-	}
-	segs := splitWindowsShellCommandSegments(raw, winShellDialectPowerShell)
-	for _, seg := range segs {
-		if len(seg.argv) < 2 {
-			continue
-		}
-		if isSafeWindowsPrintSegment(seg, winShellDialectCmd) || isSafeWindowsPrintSegment(seg, winShellDialectPowerShell) {
-			continue
-		}
-		argv, quoted := stripWindowsCmdCommandPrefixes(seg.argv, seg.quoted)
-		argv, quoted = stripPowerShellInvocationPrefixes(argv, quoted)
-		argv, quoted, _ = stripPowerShellAssignmentPrefix(argv, quoted)
-		out = append(out, extractWindowsTailSliceFallbackCandidates(argv, quoted, 0)...)
-	}
-	return out
 }

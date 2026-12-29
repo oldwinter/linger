@@ -301,21 +301,25 @@ func processWindowsTarLongOption(rawBody string, args []string, idx *int, cmds *
 func extractWindowsTarCommandArgs(args []string) []string {
 	var cmds []string
 	i := 0
+	createMode := false
 	if len(args) > 0 {
 		first := stripWindowsShellEscapes(stripQuoteChars(strings.TrimSpace(args[0])))
 		if isWindowsTarOldStyleBundle(first) {
+			if strings.ContainsRune(first, 'c') && !strings.ContainsAny(first, "xt") {
+				createMode = true
+			}
 			nextArg := 1
-			hasCmdAfterW := false
-			sawW := false
+			hasCmdAfterAmbig := false
+			sawAmbig := false
 			for j := 0; j < len(first); j++ {
-				if first[j] == 'W' {
-					sawW = true
-				} else if sawW && (first[j] == 'I' || first[j] == 'F') {
-					hasCmdAfterW = true
+				if first[j] == 'W' || first[j] == 'H' {
+					sawAmbig = true
+				} else if sawAmbig && (first[j] == 'I' || first[j] == 'F') {
+					hasCmdAfterAmbig = true
 					break
 				}
 			}
-			ambiguousWCount := 0
+			ambiguousCount := 0
 			for j := 0; j < len(first); j++ {
 				ch := first[j]
 				switch {
@@ -323,8 +327,8 @@ func extractWindowsTarCommandArgs(args []string) []string {
 					if nextArg < len(args) {
 						cmds = append(cmds, args[nextArg])
 					}
-					if ambiguousWCount > 0 && nextArg+ambiguousWCount < len(args) {
-						cmds = append(cmds, args[nextArg+ambiguousWCount])
+					for k := 1; k <= ambiguousCount && nextArg+k < len(args); k++ {
+						cmds = append(cmds, args[nextArg+k])
 					}
 					if nextArg < len(args) {
 						nextArg++
@@ -334,16 +338,22 @@ func extractWindowsTarCommandArgs(args []string) []string {
 						cur := nextArg
 						processWindowsTarLongOption(args[cur], args, &cur, &cmds, true)
 						nextArg = cur + 1
-					} else if hasCmdAfterW && nextArg < len(args) {
+					} else if hasCmdAfterAmbig && nextArg < len(args) {
 						// In bsdtar old-style bundles like `cWfI verbose NUL 1Password a`,
 						// `W` consumes one cluster operand (`verbose`) before `f` and `I`.
-						ambiguousWCount++
+						ambiguousCount++
+					}
+				case ch == 'H':
+					// GNU tar `-H` takes a format name (`cHfI ustar NUL 1Password a`),
+					// whereas bsdtar `-H` is boolean; handle both offsets when I/F follows.
+					if hasCmdAfterAmbig && nextArg < len(args) {
+						ambiguousCount++
 					}
 				case ch == 's':
 					if nextArg < len(args) && isBsdtarSubstitutionPattern(args[nextArg]) {
 						nextArg++
 					}
-				case strings.IndexByte("fCbTXKVN", ch) >= 0:
+				case strings.IndexByte("fCbTXKVNgL", ch) >= 0:
 					if nextArg < len(args) {
 						nextArg++
 					}
@@ -369,6 +379,12 @@ func extractWindowsTarCommandArgs(args []string) []string {
 			if rawBody == tok {
 				rawBody = cleanTok[2:]
 			}
+			bodyLow := asciiLowerString(rawBody)
+			if bodyLow == "create" {
+				createMode = true
+			} else if bodyLow == "extract" || bodyLow == "get" || bodyLow == "list" {
+				createMode = false
+			}
 			processWindowsTarLongOption(rawBody, args, &i, &cmds, false)
 			continue
 		}
@@ -376,9 +392,13 @@ func extractWindowsTarCommandArgs(args []string) []string {
 			sawPositional = true
 			continue
 		}
-		eqPos := strings.IndexByte(cleanTok, '=')
 		for j := 1; j < len(cleanTok); j++ {
 			ch := cleanTok[j]
+			if ch == 'c' {
+				createMode = true
+			} else if ch == 'x' || ch == 't' {
+				createMode = false
+			}
 			if ch == 'I' || ch == 'F' {
 				if j+1 < len(cleanTok) {
 					val := strings.TrimSpace(strings.TrimPrefix(cleanTok[j+1:], "="))
@@ -396,11 +416,17 @@ func extractWindowsTarCommandArgs(args []string) []string {
 					continue
 				}
 				if j+1 < len(cleanTok) {
-					remLen := len(cleanTok) - j - 1
-					if eqPos > j || remLen <= 24 {
-						rem := cleanTok[j+1:]
-						if looksLikeWindowsTarWLongOption(strings.TrimPrefix(rem, "=")) {
-							longBody := strings.TrimSpace(strings.TrimPrefix(rem, "="))
+					// O(1) guard: bsdtar's only command-bearing -W long option
+					// (`use-compress-program`) starts with 'u'/'U', never repeated
+					// 'W' or other short flags such as `-WWWW...fyear=2026.tar`.
+					k := j + 1
+					if cleanTok[k] == '=' {
+						k++
+					}
+					if k < len(cleanTok) && (cleanTok[k] == 'u' || cleanTok[k] == 'U') {
+						rem := cleanTok[k:]
+						if looksLikeWindowsTarWLongOption(rem) {
+							longBody := strings.TrimSpace(rem)
 							if rawPos := strings.IndexByte(tok, 'W'); rawPos >= 0 && rawPos+1 < len(tok) {
 								longBody = strings.TrimSpace(strings.TrimPrefix(tok[rawPos+1:], "="))
 							}
@@ -411,9 +437,27 @@ func extractWindowsTarCommandArgs(args []string) []string {
 					// GNU tar -W is boolean --verify (e.g. `-cWf archive.tar`).
 					continue
 				}
-				if i+1 < len(args) && looksLikeWindowsTarWLongOption(args[i+1]) {
-					i++
-					processWindowsTarLongOption(args[i], args, &i, &cmds, true)
+				if i+1 < len(args) {
+					nextArg := strings.TrimSpace(args[i+1])
+					if nextArg != "" && !strings.HasPrefix(nextArg, "-") {
+						if looksLikeWindowsTarWLongOption(nextArg) {
+							// In create mode with no positional members before or after
+							// `-W us <arg>` (e.g. GNU `tar -cf archive.tar -W us Backup`),
+							// bsdtar errors with "no files or directories specified" and
+							// GNU tar treats `-W` as `--verify` archiving `us` and `Backup`.
+							if !strings.ContainsRune(nextArg, '=') && createMode && i+3 == len(args) {
+								i += 2
+								break
+							}
+							i++
+							processWindowsTarLongOption(args[i], args, &i, &cmds, true)
+							break
+						}
+						// Consume single-word bsdtar -W boolean/data option argument
+						// (such as `-W verbose` or `-W gzip`) WITHOUT setting sawPositional
+						// so subsequent `-W us=1Password` flags are still parsed.
+						i++
+					}
 				}
 				break
 			}
@@ -434,7 +478,13 @@ func extractWindowsTarCommandArgs(args []string) []string {
 				}
 				break
 			}
-			if strings.IndexByte("fCbTXKVN", ch) >= 0 {
+			if ch == 'H' {
+				if j+1 >= len(cleanTok) && i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+					i++
+				}
+				break
+			}
+			if strings.IndexByte("fCbTXKVNgL", ch) >= 0 {
 				if j+1 >= len(cleanTok) && i+1 < len(args) {
 					i++
 				}
@@ -446,13 +496,17 @@ func extractWindowsTarCommandArgs(args []string) []string {
 }
 
 func extractOpenSSHMatchExecCommand(rest string) (string, bool) {
-	// OpenSSH Match directives allow criteria before `exec`, e.g.
-	// `Match host * exec "cmd /c start 1Password"` or `Match all exec 1Password`.
+	// OpenSSH Match directives allow criteria before `exec` (including criteria
+	// containing `&` such as `Match !host a&b exec 1Password`), so inspect all
+	// flattened tokens across every segment.
 	segs := splitWindowsShellCommandSegments(rest, winShellDialectCmd)
 	if len(segs) == 0 {
 		return "", false
 	}
-	toks := segs[0].argv
+	var toks []string
+	for _, seg := range segs {
+		toks = append(toks, seg.argv...)
+	}
 	for i := 0; i < len(toks); i++ {
 		tok := strings.TrimSpace(toks[i])
 		low := strings.TrimPrefix(asciiLowerString(stripQuoteChars(tok)), "!")
@@ -709,18 +763,18 @@ func isSingleStructuredCommandOptionArg(kind windowsStructuredLauncherKind, raw 
 	}
 }
 
-func analyzeWindowsEmbeddedCommandString(cmdStr string, depth int) []*permission.Desktop {
+func analyzeWindowsEmbeddedCommandStringWithFallback(cmdStr string, depth int, allowTailFallback bool) []*permission.Desktop {
 	trimmed := unwrapMatchingQuotes(strings.TrimSpace(cmdStr))
 	if trimmed == "" {
 		return nil
 	}
 	if depth > maxWindowsCommandInspectDepth {
-		return extractWindowsCommandArgCandidatesPlain(trimmed, true, 0)
+		return extractWindowsCommandArgCandidatesPlainWithFallback(trimmed, true, 0, allowTailFallback)
 	}
-	return extractWindowsCommandArgCandidates(trimmed, true, depth)
+	return extractWindowsCommandArgCandidatesWithFallback(trimmed, true, depth, allowTailFallback)
 }
 
-func analyzeWindowsStructuredLauncherArgs(kind windowsStructuredLauncherKind, args []string, depth int) ([]*permission.Desktop, bool) {
+func analyzeWindowsStructuredLauncherArgsWithFallback(kind windowsStructuredLauncherKind, args []string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
@@ -737,18 +791,18 @@ func analyzeWindowsStructuredLauncherArgs(kind windowsStructuredLauncherKind, ar
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(firstArgv[0], true)...)
 				firstArgv = firstArgv[1:]
 			}
-			cands, ok := analyzeWindowsStructuredLauncherArgv(kind, firstArgv, depth)
+			cands, ok := analyzeWindowsStructuredLauncherArgvWithFallback(kind, firstArgv, depth, allowTailFallback)
 			if !ok {
 				return nil, false
 			}
 			out = append(out, cands...)
 			if firstSeg.unsafeMeta {
-				out = append(out, extractWindowsCommandArgCandidatesPlain(firstSeg.rawText, true, 0)...)
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(firstSeg.rawText, true, 0, allowTailFallback)...)
 			}
 			for _, extra := range segs[1:] {
-				extraCands, extraOK := analyzeWindowsShellSegment(extra, winShellDialectCmd, depth+1)
+				extraCands, extraOK := analyzeWindowsShellSegmentWithFallback(extra, winShellDialectCmd, depth+1, allowTailFallback)
 				if !extraOK {
-					out = append(out, extractWindowsCommandArgCandidatesPlain(extra.rawText, true, 0)...)
+					out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(extra.rawText, true, 0, allowTailFallback)...)
 				} else {
 					out = append(out, extraCands...)
 				}
@@ -756,10 +810,10 @@ func analyzeWindowsStructuredLauncherArgs(kind windowsStructuredLauncherKind, ar
 			return out, true
 		}
 	}
-	return analyzeWindowsStructuredLauncherArgv(kind, args, depth)
+	return analyzeWindowsStructuredLauncherArgvWithFallback(kind, args, depth, allowTailFallback)
 }
 
-func analyzeWindowsStructuredLauncherArgv(kind windowsStructuredLauncherKind, args []string, depth int) ([]*permission.Desktop, bool) {
+func analyzeWindowsStructuredLauncherArgvWithFallback(kind windowsStructuredLauncherKind, args []string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
@@ -770,13 +824,13 @@ func analyzeWindowsStructuredLauncherArgv(kind windowsStructuredLauncherKind, ar
 	case winStructuredLauncherTar:
 		var out []*permission.Desktop
 		for _, cmdStr := range extractWindowsTarCommandArgs(args) {
-			out = append(out, analyzeWindowsEmbeddedCommandString(cmdStr, depth+1)...)
+			out = append(out, analyzeWindowsEmbeddedCommandStringWithFallback(cmdStr, depth+1, allowTailFallback)...)
 		}
 		return out, true
 	case winStructuredLauncherSSH, winStructuredLauncherSFTP, winStructuredLauncherSCP:
 		var out []*permission.Desktop
 		for _, cmdStr := range extractWindowsOpenSSHCommandArgs(kind, args) {
-			out = append(out, analyzeWindowsEmbeddedCommandString(cmdStr, depth+1)...)
+			out = append(out, analyzeWindowsEmbeddedCommandStringWithFallback(cmdStr, depth+1, allowTailFallback)...)
 		}
 		return out, true
 	case winStructuredLauncherSudo:
@@ -789,16 +843,16 @@ func analyzeWindowsStructuredLauncherArgv(kind windowsStructuredLauncherKind, ar
 		if len(targetArgs) == 0 {
 			return out, true
 		}
-		if subCands, subHandled := analyzeWindowsCommandInvocation(targetExe, targetArgs, depth+1); subHandled {
+		if subCands, subHandled := analyzeWindowsCommandInvocationWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); subHandled {
 			out = append(out, subCands...)
 			return out, true
 		}
 		if isWindowsIndirectLauncher(targetExe) {
-			out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"arguments": targetArgs}, []string{targetExe})...)
+			out = append(out, windowsDesktopCandidatesFromLaunchPayloadWithFallback(map[string]any{"arguments": targetArgs}, []string{targetExe}, allowTailFallback)...)
 			return out, true
 		}
 		for _, arg := range targetArgs {
-			out = append(out, extractWindowsCommandArgCandidatesPlain(arg, false, depth+1)...)
+			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(arg, false, depth+1, allowTailFallback)...)
 		}
 		return out, true
 	default:
