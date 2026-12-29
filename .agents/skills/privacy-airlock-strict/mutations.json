@@ -1,0 +1,349 @@
+{
+  "schemaVersion": 1,
+  "module": "PrivacyAirlockStrict",
+  "mutations": [
+    {
+      "id": "boundary-transport-guard-drop",
+      "description": "Drop boundary_transport rejection guard in BoundaryPass (airlock_http_boundary.go:420-476) so Upgrade, declared Trailer, or framed read-only body slips through to upstream",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": [
+        "RequestArrive",
+        "BoundaryPass",
+        "ReadOnlyPassthrough"
+      ],
+      "replacements": [
+        {
+          "find": "BoundaryPass ==\n  /\\ reqPhase = \"boundary_check\"\n  /\\ reqDefect \\notin {\"boundary_transport\", \"boundary_meta\"}\n",
+          "replace": "BoundaryPass ==\n  /\\ reqPhase = \"boundary_check\"\n  /\\ reqDefect /= \"boundary_meta\"\n"
+        }
+      ]
+    },
+    {
+      "id": "boundary-meta-guard-drop",
+      "description": "Drop boundary_meta rejection guard in BoundaryPass (airlock_http_boundary.go:444,477-484) so sensitive or Strict-opaque URL path, query string, or request headers slip through to upstream",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": [
+        "RequestArrive",
+        "BoundaryPass",
+        "ReadOnlyPassthrough"
+      ],
+      "replacements": [
+        {
+          "find": "BoundaryPass ==\n  /\\ reqPhase = \"boundary_check\"\n  /\\ reqDefect \\notin {\"boundary_transport\", \"boundary_meta\"}\n",
+          "replace": "BoundaryPass ==\n  /\\ reqPhase = \"boundary_check\"\n  /\\ reqDefect /= \"boundary_transport\"\n"
+        }
+      ]
+    },
+    {
+      "id": "unsupported-proto-passthrough",
+      "description": "Allow non-read-only unsupported protocols (e.g. Gemini /v1beta/*) to pass through ReadOnlyPassthrough uninspected (violating airlock_proxy.go:749-755 fail-closed gate)",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": [
+        "RequestArrive",
+        "BoundaryPass",
+        "ReadOnlyPassthrough"
+      ],
+      "replacements": [
+        {
+          "find": "ReadOnlyPassthrough ==\n  /\\ reqPhase = \"proto_resolve\"\n  /\\ reqKind = \"readonly\"\n",
+          "replace": "ReadOnlyPassthrough ==\n  /\\ reqPhase = \"proto_resolve\"\n  /\\ reqKind \\in {\"readonly\", \"unsupported_proto\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "framing-decode-guard-drop",
+      "description": "Drop framing_reject check in DecodeAndScanPass (airlock_proxy.go:335-399) so compressed, duplicate Content-Type, oversized, or malformed JSON bypasses fail-closed rejection",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": [
+        "RequestArrive",
+        "BoundaryPass",
+        "ProtoResolvedInference",
+        "DecodeAndScanPass",
+        "PolicyAllowClean",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "DecodeAndScanPass ==\n  /\\ reqPhase = \"framing_decode\"\n  /\\ reqDefect = \"none\"\n",
+          "replace": "DecodeAndScanPass ==\n  /\\ reqPhase = \"framing_decode\"\n  /\\ reqDefect \\in {\"none\", \"framing_reject\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "post-drain-trailer-bypass",
+      "description": "Revert PR #3229 B2 post-drain HTTP/1.1 & HTTP/2 trailer check in DecodeAndScanPass (airlock_proxy.go:383,763) so undeclared trailing headers dispatch upstream",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "defaultCounterexample": true,
+      "expectedTraceActionSequence": [
+        "RequestArrive",
+        "BoundaryPass",
+        "ProtoResolvedInference",
+        "DecodeAndScanPass",
+        "PolicyAllowClean",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "DecodeAndScanPass ==\n  /\\ reqPhase = \"framing_decode\"\n  /\\ reqDefect = \"none\"\n",
+          "replace": "DecodeAndScanPass ==\n  /\\ reqPhase = \"framing_decode\"\n  /\\ reqDefect \\in {\"none\", \"post_drain_trailer\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "strict-opaque-multimodal-bypass",
+      "description": "Drop Strict findOpaqueMultimodalField check for opaque_payload in StrictPassAndDispatch (airlock_proxy.go:504-513) so opaque multimodal, binary base64, or depth-exceeded payloads forward upstream",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": [
+        "DecodeAndScanPass",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ (policyMode = \"strict\" =>\n        (reqOpaque = \"none\" \\/ (reqOpaque = \"tok_self\" /\\ opaqueToken[reqSession] = \"live\")))\n",
+          "replace": "  /\\ (policyMode = \"strict\" =>\n        (reqOpaque \\in {\"none\", \"opaque_payload\"} \\/ (reqOpaque = \"tok_self\" /\\ opaqueToken[reqSession] = \"live\")))\n"
+        }
+      ]
+    },
+    {
+      "id": "cross-session-opaque-token-bypass",
+      "description": "Weaken opaqueTokenStore.has session scope in StrictPassAndDispatch (airlock_opaque_tokens.go:144) so session B can echo session A's captured opaque reasoning token",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": [
+        "StrictPassAndDispatch",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ (policyMode = \"strict\" =>\n        (reqOpaque = \"none\" \\/ (reqOpaque = \"tok_self\" /\\ opaqueToken[reqSession] = \"live\")))\n",
+          "replace": "  /\\ (policyMode = \"strict\" =>\n        (reqOpaque = \"none\"\n         \\/ (reqOpaque = \"tok_self\" /\\ opaqueToken[reqSession] = \"live\")\n         \\/ (reqOpaque = \"tok_other\" /\\ opaqueToken[OtherSession(reqSession)] = \"live\")))\n"
+        }
+      ]
+    },
+    {
+      "id": "expired-opaque-token-bypass",
+      "description": "Drop TTL check in opaqueTokenStore.has (airlock_opaque_tokens.go:158) so an expired opaque reasoning token still passes StrictPassAndDispatch",
+      "expectedViolation": "StrictScanCompleteBeforeUpstream",
+      "expectedTraceActionSequence": ["VaultExpire", "StrictPassAndDispatch"],
+      "replacements": [
+        {
+          "find": "CheckOpaqueHas(ot, s) ==\n  [ot EXCEPT ![s] = IF ot[s] = \"expired\" THEN \"none\" ELSE ot[s]]\n",
+          "replace": "CheckOpaqueHas(ot, s) == ot\n"
+        },
+        {
+          "find": "  /\\ (policyMode = \"strict\" =>\n        (reqOpaque = \"none\" \\/ (reqOpaque = \"tok_self\" /\\ opaqueToken[reqSession] = \"live\")))\n",
+          "replace": "  /\\ (policyMode = \"strict\" =>\n        (reqOpaque = \"none\" \\/ (reqOpaque = \"tok_self\" /\\ opaqueToken[reqSession] \\in {\"live\", \"expired\"})))\n"
+        }
+      ]
+    },
+    {
+      "id": "unmasked-medium-secret-egress",
+      "description": "Skip pseudonymization masking on mutable medium-risk secret (airlock_proxy.go:502) so raw secret leaves the Airlock into upstream_inflight",
+      "expectedViolation": "ZeroRawSecretEgress",
+      "expectedTraceActionSequence": [
+        "PolicyPseudonymizeMedium",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "PolicyPseudonymizeMedium ==\n  /\\ reqPhase = \"policy_eval\"\n  /\\ reqSecret = \"mutable_med\"\n  /\\ vaultSecret' = [SweepExpiredSecrets(vaultSecret) EXCEPT ![reqSession] = \"live\"]\n  /\\ rewrittenClean' = TRUE\n",
+          "replace": "PolicyPseudonymizeMedium ==\n  /\\ reqPhase = \"policy_eval\"\n  /\\ reqSecret = \"mutable_med\"\n  /\\ vaultSecret' = [SweepExpiredSecrets(vaultSecret) EXCEPT ![reqSession] = \"live\"]\n  /\\ rewrittenClean' = FALSE\n"
+        },
+        {
+          "find": "  /\\ (reqSecret /= \"none\" => rewrittenClean)\n",
+          "replace": "  /\\ TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "org-disallow-override-bypass",
+      "description": "Drop PolicyEngine.DisallowCloudOverride() guard in PolicyOwnerOverrideMask (policy.go:237) so owner DecisionPseudonymizeAndSend bypasses org cloud-override prohibition",
+      "expectedViolation": "ZeroRawSecretEgress",
+      "expectedTraceActionSequence": [
+        "PolicyOwnerOverrideMask",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "PolicyOwnerOverrideMask ==\n  /\\ reqPhase = \"policy_eval\"\n  /\\ reqSecret = \"mutable_high\"\n  /\\ ~orgDisallowOverride\n",
+          "replace": "PolicyOwnerOverrideMask ==\n  /\\ reqPhase = \"policy_eval\"\n  /\\ reqSecret = \"mutable_high\"\n"
+        }
+      ]
+    },
+    {
+      "id": "unrewritable-slot-forward-raw",
+      "description": "Drop slot.set == nil fail-closed upgrade in PolicyBlockUnrewritable (airlock_proxy.go:493-499) so unrewritable sensitive slots advance to upstream unmasked",
+      "expectedViolation": "ZeroRawSecretEgress",
+      "expectedTraceActionSequence": [
+        "PolicyBlockUnrewritable",
+        "StrictPassAndDispatch"
+      ],
+      "replacements": [
+        {
+          "find": "PolicyBlockUnrewritable ==\n  /\\ reqPhase = \"policy_eval\"\n  /\\ reqSecret = \"unrewritable\"\n  /\\ reqPhase' = \"idle\"\n  /\\ reqSession' = \"none\" /\\ reqKind' = \"none\" /\\ reqDefect' = \"none\"\n  /\\ reqSecret' = \"none\" /\\ reqOpaque' = \"none\"\n  /\\ scanDone' = FALSE /\\ rewrittenClean' = FALSE\n  /\\ lastOutcome' = \"blocked_unrewritable\"\n  /\\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars,\n                 lastRehydratedFrom, lastEchoKind>>\n",
+          "replace": "PolicyBlockUnrewritable ==\n  /\\ reqPhase = \"policy_eval\"\n  /\\ reqSecret = \"unrewritable\"\n  /\\ reqPhase' = \"strict_opaque_check\"\n  /\\ rewrittenClean' = TRUE\n  /\\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, scanDone, upstreamVars, sseVars, resultVars>>\n"
+        }
+      ]
+    },
+    {
+      "id": "cross-session-rehydration-leak",
+      "description": "Fall back to OtherSession(reqSession) Vault in UpstreamJsonEchoForgedWithCapture (violating vault.go:194 strict session isolation)",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": [
+        "PolicyPseudonymizeMedium",
+        "UpstreamJsonEchoForged"
+      ],
+      "replacements": [
+        {
+          "find": "UpstreamJsonEchoForgedWithCapture(capTok) ==\n  /\\ reqPhase = \"upstream_inflight\" /\\ capTok \\in BOOLEAN\n  /\\ opaqueToken' =\n       IF capTok\n         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = \"live\"]\n         ELSE opaqueToken\n  /\\ lastRehydratedFrom' = \"none\"\n  /\\ lastEchoKind' = \"forged\"\n  /\\ lastOutcome' = \"resp_json_opaque\"\n",
+          "replace": "UpstreamJsonEchoForgedWithCapture(capTok) ==\n  /\\ reqPhase = \"upstream_inflight\" /\\ capTok \\in BOOLEAN\n  /\\ opaqueToken' =\n       IF capTok\n         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = \"live\"]\n         ELSE opaqueToken\n  /\\ lastRehydratedFrom' = IF vaultSecret[OtherSession(reqSession)] = \"live\" THEN OtherSession(reqSession) ELSE \"none\"\n  /\\ lastEchoKind' = \"forged\"\n  /\\ lastOutcome' = \"resp_json_opaque\"\n"
+        }
+      ]
+    },
+    {
+      "id": "empty-or-purged-rehydration-leak",
+      "description": "Ignore missing/purged Vault session check in UpstreamJsonEchoSelfWithCapture (violating vault.go:202,229 session existence isolation)",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": [
+        "StrictPassAndDispatch",
+        "UpstreamJsonEchoSelf"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ IF vaultSecret[reqSession] = \"live\"\n       THEN /\\ lastRehydratedFrom' = reqSession\n            /\\ lastOutcome' = \"resp_json_rehydrated\"\n       ELSE /\\ lastRehydratedFrom' = \"none\"\n            /\\ lastOutcome' = \"resp_json_opaque\"\n",
+          "replace": "  /\\ lastRehydratedFrom' = reqSession\n  /\\ lastOutcome' = \"resp_json_rehydrated\"\n"
+        }
+      ]
+    },
+    {
+      "id": "expired-vault-rehydration-leak",
+      "description": "Drop TTL expiration check in UpstreamJsonEchoSelfWithCapture (violating vault.go:206,230,346) so an expired Vault session still rehydrates secrets",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": [
+        "PolicyPseudonymizeMedium",
+        "VaultExpire",
+        "UpstreamJsonEchoSelf"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ IF vaultSecret[reqSession] = \"live\"\n       THEN /\\ lastRehydratedFrom' = reqSession\n            /\\ lastOutcome' = \"resp_json_rehydrated\"\n       ELSE /\\ lastRehydratedFrom' = \"none\"\n            /\\ lastOutcome' = \"resp_json_opaque\"\n",
+          "replace": "  /\\ IF vaultSecret[reqSession] \\in {\"live\", \"expired\"}\n       THEN /\\ lastRehydratedFrom' = reqSession\n            /\\ lastOutcome' = \"resp_json_rehydrated\"\n       ELSE /\\ lastRehydratedFrom' = \"none\"\n            /\\ lastOutcome' = \"resp_json_opaque\"\n"
+        }
+      ]
+    },
+    {
+      "id": "non-2xx-captures-opaque-token",
+      "description": "Drop 2xx status guard in UpstreamError (airlock_proxy.go:801,1063) so an upstream error response records a trusted opaque token",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": ["StrictPassAndDispatch", "UpstreamError"],
+      "replacements": [
+        {
+          "find": "UpstreamError ==\n  /\\ reqPhase = \"upstream_inflight\"\n  /\\ reqPhase' = \"idle\"\n  /\\ reqSession' = \"none\" /\\ reqKind' = \"none\" /\\ reqDefect' = \"none\"\n  /\\ reqSecret' = \"none\" /\\ reqOpaque' = \"none\"\n  /\\ scanDone' = FALSE /\\ rewrittenClean' = FALSE\n  /\\ lastRehydratedFrom' = \"none\" /\\ lastEchoKind' = \"none\" /\\ lastOutcome' = \"upstream_error\"\n  /\\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars>>\n",
+          "replace": "UpstreamError ==\n  /\\ reqPhase = \"upstream_inflight\"\n  /\\ opaqueToken' = [opaqueToken EXCEPT ![reqSession] = \"live\"]\n  /\\ reqPhase' = \"idle\"\n  /\\ reqSession' = \"none\" /\\ reqKind' = \"none\" /\\ reqDefect' = \"none\"\n  /\\ reqSecret' = \"none\" /\\ reqOpaque' = \"none\"\n  /\\ scanDone' = FALSE /\\ rewrittenClean' = FALSE\n  /\\ lastRehydratedFrom' = \"none\" /\\ lastEchoKind' = \"none\" /\\ lastOutcome' = \"upstream_error\"\n  /\\ UNCHANGED <<policyVars, vaultSecret, reqCount, upstreamVars, sseVars>>\n"
+        }
+      ]
+    },
+    {
+      "id": "midstream-purge-sse-rehydrates-stale",
+      "description": "Ignore mid-stream VaultPurge/VaultExpire in SseChunkCompletePlaceholderWithKind (stream_rehydrator.go:71,115) so a purged session still rehydrates a buffered partial placeholder",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": [
+        "SseChunkPartialPlaceholder",
+        "VaultPurge",
+        "SseChunkCompletePlaceholder"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ lastRehydratedFrom' =\n       IF isSelf /\\ vaultSecret[reqSession] = \"live\" THEN reqSession ELSE \"none\"\n",
+          "replace": "  /\\ lastRehydratedFrom' =\n       IF isSelf THEN reqSession ELSE \"none\"\n"
+        }
+      ]
+    },
+    {
+      "id": "tainted-sse-opaque-commits-on-stop",
+      "description": "Drop taintedBlocks guard in SseOpaqueBlockStopCommit (airlock_opaque_tokens.go:906) so an oversized/tainted Anthropic SSE block commits a trusted opaque token",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": [
+        "SseOpaqueDeltaBuffer",
+        "SseOpaqueBlockTaint",
+        "SseOpaqueBlockStopCommit"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ opaqueToken' =\n       IF sseOpaquePending = \"buffered\"\n         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = \"live\"]\n         ELSE opaqueToken\n",
+          "replace": "  /\\ opaqueToken' = [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = \"live\"]\n"
+        }
+      ]
+    },
+    {
+      "id": "uncommitted-sse-opaque-leaks-on-finish",
+      "description": "Commit uncommitted sseOpaquePending on SseFinishWithEOF instead of discarding pending blocks (violating airlock_opaque_tokens.go:526)",
+      "expectedViolation": "SseStreamBoundarySafety",
+      "expectedTraceActionSequence": ["SseOpaqueDeltaBuffer", "SseFinish"],
+      "replacements": [
+        {
+          "find": "  /\\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars>>\n",
+          "replace": "  /\\ opaqueToken' = IF sseOpaquePending = \"buffered\" THEN [opaqueToken EXCEPT ![reqSession] = \"live\"] ELSE opaqueToken\n  /\\ UNCHANGED <<policyVars, vaultSecret, reqCount, upstreamVars>>\n"
+        }
+      ]
+    },
+    {
+      "id": "sse-flush-rehydrates-truncated-partial",
+      "description": "Rehydrate an incomplete buffered placeholder prefix on SseFinishWithEOF instead of flushing literal bytes (violating stream_rehydrator.go:142)",
+      "expectedViolation": "SseStreamBoundarySafety",
+      "expectedTraceActionSequence": [
+        "SseChunkPartialPlaceholder",
+        "SseFinish"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ lastRehydratedFrom' = \"none\" /\\ lastEchoKind' = \"none\"\n  /\\ lastOutcome' = IF cleanEOF THEN \"resp_sse_done\" ELSE \"resp_sse_aborted\"\n",
+          "replace": "  /\\ lastRehydratedFrom' = IF ssePending = \"partial\" THEN reqSession ELSE \"none\"\n  /\\ lastEchoKind' = \"none\"\n  /\\ lastOutcome' = IF cleanEOF THEN \"resp_sse_done\" ELSE \"resp_sse_aborted\"\n"
+        }
+      ]
+    },
+    {
+      "id": "org-locked-mode-downgrade",
+      "description": "Drop orgLocked floor enforcement in PolicyDowngradeAttempt (org_regex.go:1032, policy.go:127) so a personal policy update downgrades Strict mode to off",
+      "expectedViolation": "StrictModeNeverDowngrades",
+      "expectedTraceActionSequence": ["PolicyDowngradeAttempt"],
+      "replacements": [
+        {
+          "find": "  /\\ policyMode' = IF orgLocked THEN \"strict\" ELSE \"off\"\n",
+          "replace": "  /\\ policyMode' = \"off\"\n"
+        }
+      ]
+    },
+    {
+      "id": "wedge-upstream-inflight-deadlock",
+      "description": "Disable all upstream_inflight resolution transitions so an in-flight dispatched request deadlocks without settling",
+      "expectedViolation": "NoDeadlock",
+      "expectedTraceActionSequence": ["StrictPassAndDispatch"],
+      "replacements": [
+        {
+          "find": "UpstreamError ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
+          "replace": "UpstreamError ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+        },
+        {
+          "find": "UpstreamJsonOversized ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
+          "replace": "UpstreamJsonOversized ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+        },
+        {
+          "find": "UpstreamJsonClean ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
+          "replace": "UpstreamJsonClean ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+        },
+        {
+          "find": "UpstreamJsonEchoSelf ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
+          "replace": "UpstreamJsonEchoSelf ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+        },
+        {
+          "find": "UpstreamJsonEchoForged ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
+          "replace": "UpstreamJsonEchoForged ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+        },
+        {
+          "find": "UpstreamSseStart ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
+          "replace": "UpstreamSseStart ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+        }
+      ]
+    }
+  ]
+}
