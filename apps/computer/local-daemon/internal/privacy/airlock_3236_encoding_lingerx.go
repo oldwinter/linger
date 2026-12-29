@@ -13,7 +13,7 @@ const (
 	maxLenientUnwrappedLookaheadTokens = 16
 	maxLenientUnwrappedLookaheadBytes  = 256
 	minShortRawURLBinaryAutoBlockBytes = 16
-	midShortRawURLBinaryAutoBlockBytes = 32
+	midShortRawURLBinaryAutoBlockBytes = 40
 )
 
 // lenientPercentDecode performs a single-pass, best-effort percent decode that
@@ -523,19 +523,116 @@ func decodeUTF16TextIfLikely(b []byte) (string, bool) {
 	return out.String(), true
 }
 
-func hasDisallowedControlByte(b []byte) bool {
-	for _, c := range b {
-		if c == 0 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f {
-			return true
+// isPureHexString reports whether s (or s after an optional 0x/0X prefix) is a
+// single-case hexadecimal string of length >= 16 containing both digits and
+// hex letters (covering MD5 32, SHA-1 40, SHA-224 56, SHA-256 64, SHA-384 96,
+// SHA-512 128, git SHAs, and truncated hex digests).
+func isPureHexString(s string) bool {
+	if len(s) >= 18 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		s = s[2:]
+	}
+	if len(s) < 16 {
+		return false
+	}
+	var hasDigit, hasLower, hasUpper bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'f':
+			hasLower = true
+		case c >= 'A' && c <= 'F':
+			hasUpper = true
+		default:
+			return false
 		}
 	}
-	return false
+	return hasDigit && (hasLower != hasUpper)
+}
+
+// isCamelCaseCodeIdentifier structurally recognizes ordinary ASCII camelCase /
+// PascalCase identifiers (including those containing a single short numeric tag
+// such as getCustomerOrderByIdV2, calculateSHA256Checksum,
+// http2ConnectionPoolSize, convertStringToUTF8Bytes, or
+// getHTTP2ConnectionStatus) without word lists, while rejecting random
+// high-entropy secrets.
+func isCamelCaseCodeIdentifier(s string) bool {
+	if len(s) < 8 || len(s) > 96 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+		return false
+	}
+	var (
+		hasUpper, hasLower bool
+		lowerChars         int
+		digits             int
+		digitRuns          int
+		inDigit            bool
+		lowerRun           int
+		lowerRun3Chars     int
+		lowerRun3Count     int
+		maxLowerRun        int
+	)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+			lowerChars++
+			lowerRun++
+			if lowerRun > maxLowerRun {
+				maxLowerRun = lowerRun
+			}
+			inDigit = false
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+			if lowerRun >= 3 {
+				lowerRun3Chars += lowerRun
+				lowerRun3Count++
+			}
+			lowerRun = 0
+			inDigit = false
+		case c >= '0' && c <= '9':
+			if lowerRun >= 3 {
+				lowerRun3Chars += lowerRun
+				lowerRun3Count++
+			}
+			lowerRun = 0
+			digits++
+			if !inDigit {
+				digitRuns++
+				inDigit = true
+			}
+		default:
+			return false
+		}
+	}
+	if lowerRun >= 3 {
+		lowerRun3Chars += lowerRun
+		lowerRun3Count++
+	}
+	if !hasUpper || !hasLower {
+		return false
+	}
+	if digitRuns > 1 || digits > 4 {
+		return false
+	}
+	if lowerChars*5 < len(s)*3 || lowerRun3Chars*2 < len(s) {
+		return false
+	}
+	return lowerRun3Count >= 2 || maxLowerRun >= 5
 }
 
 // isPureHexOrHyphenHex reports whether s is a single-case hexadecimal string
 // (or hyphen-separated single-case hex segments such as W3C traceparent or
 // OpenAI resp_ hex IDs) of length >= 16 containing both digits and hex letters.
 func isPureHexOrHyphenHex(s string) bool {
+	if isPureHexString(s) {
+		return true
+	}
 	if len(s) < 16 {
 		return false
 	}
@@ -557,10 +654,11 @@ func isPureHexOrHyphenHex(s string) bool {
 	return hasDigit && (hasLower != hasUpper)
 }
 
-// isLowercasePrefixHexID recognizes benign lowercase hyphen/underscore-delimited
-// IDs whose long alphanumeric segment is pure lowercase hex (for example
-// X-Magpie-Session "lingerx-<24hex>" or "commit-<40hex>"), while rejecting
-// URL-safe base64 blobs containing edge or consecutive separators such as "-_".
+// isLowercasePrefixHexID recognizes benign hyphen/underscore-delimited IDs
+// whose long alphanumeric segment is pure single-case hex (for example
+// X-Magpie-Session "lingerx-<24hex>", "commit-<40hex>", or "SHA256-<64hex>"),
+// while rejecting URL-safe base64 blobs containing edge or consecutive
+// separators such as "-_".
 func isLowercasePrefixHexID(s string) bool {
 	if len(s) < 16 || len(s) > 128 {
 		return false
@@ -573,7 +671,7 @@ func isLowercasePrefixHexID(s string) bool {
 	for i := 0; i <= len(s); i++ {
 		if i < len(s) {
 			c := s[i]
-			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
 				continue
 			}
 			if c != '-' && c != '_' {
@@ -585,7 +683,7 @@ func isLowercasePrefixHexID(s string) bool {
 		}
 		seg := s[segStart:i]
 		if len(seg) >= 16 {
-			if !isAllLowerASCIIHex(seg) {
+			if !isPureHexString(seg) {
 				return false
 			}
 			hasHexSeg = true
@@ -593,25 +691,6 @@ func isLowercasePrefixHexID(s string) bool {
 		segStart = i + 1
 	}
 	return hasHexSeg
-}
-
-func isAllLowerASCIIHex(s string) bool {
-	if s == "" {
-		return false
-	}
-	var hasDigit, hasHexAlpha bool
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		case c >= 'a' && c <= 'f':
-			hasHexAlpha = true
-		default:
-			return false
-		}
-	}
-	return hasDigit && hasHexAlpha
 }
 
 func hasEdgeOrConsecutiveSlugSep(s string) bool {
@@ -632,32 +711,62 @@ func hasEdgeOrConsecutiveSlugSep(s string) bool {
 
 // isStrictOpaqueShortRawURLBinary detects <64-byte RawURLEncoding opaque binary
 // blobs (>=16 decoded bytes / >=22 encoded chars) while preserving ordinary
-// identifiers, words, UUIDs, hashes, provider IDs, and benign slugs.
+// camelCase/PascalCase identifiers, words, UUIDs, hex digests, provider IDs,
+// and benign slugs.
 func isStrictOpaqueShortRawURLBinary(compact string, decoded []byte) bool {
 	if len(decoded) < minShortRawURLBinaryAutoBlockBytes {
 		return false
 	}
-	if isAllUpperASCIIWord(compact) ||
+	if isPureHexString(compact) || isPureHexOrHyphenHex(compact) || isLowercasePrefixHexID(compact) ||
+		isAllUpperASCIIWord(compact) ||
 		(isLowercaseBenignPathSlug(compact) && !hasEdgeOrConsecutiveSlugSep(compact)) ||
 		isUpperSnakeCaseIdentifier(compact) || allASCIIBase10(compact) ||
-		isPureHexOrHyphenHex(compact) || isLowercasePrefixHexID(compact) {
+		isCamelCaseCodeIdentifier(compact) {
 		return false
 	}
-	hasNul := bytes.IndexByte(decoded, 0) >= 0
-	hasBadBinary := hasNul || !utf8.Valid(decoded) || hasDisallowedControlByte(decoded)
-	if !hasBadBinary {
+	var (
+		hasNul               bool
+		controlNonWhitespace int
+		nonPrintable         int
+	)
+	for _, c := range decoded {
+		if c == 0 {
+			hasNul = true
+			controlNonWhitespace++
+			nonPrintable++
+			continue
+		}
+		if c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7e) {
+			continue
+		}
+		nonPrintable++
+		if c < 0x20 || c == 0x7f {
+			controlNonWhitespace++
+		}
+	}
+	utf8Valid := utf8.Valid(decoded)
+	if !hasNul && utf8Valid && controlNonWhitespace == 0 {
 		return false
 	}
+	if len(decoded) < midShortRawURLBinaryAutoBlockBytes {
+		// Short (16..39 decoded bytes) pure-alphanumeric tokens must contain
+		// an explicit NUL byte AND high control-byte density (>= 1/3) so
+		// ordinary identifiers such as getCustomerOrderByIdV2 or
+		// calculateSHA256Checksum never false-positive, while low-byte binary
+		// payloads (e.g. 0x00..0x0f RawURLEncoding) remain blocked.
+		if !strings.ContainsAny(compact, "+/=-_") {
+			return hasNul && controlNonWhitespace*3 >= len(decoded)
+		}
+		return (hasNul && controlNonWhitespace*3 >= len(decoded)) ||
+			(!utf8Valid && (hasNul || controlNonWhitespace >= 2 || nonPrintable*5 >= len(decoded)*2))
+	}
+	// Medium (40..63 decoded bytes / >=54 base64 chars, e.g. 60 B arbitrary
+	// RawURLEncoding binary): exempt pure-letter camelCase words and require
+	// invalid UTF-8 plus strong binary byte distribution.
 	if isPureASCIIWord(compact) {
-		return hasNul
+		return false
 	}
-	if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
-		return true
-	}
-	if hasNul || strings.ContainsAny(compact, "-_") {
-		return true
-	}
-	return shannonEntropy(compact) >= 3.5
+	return !utf8Valid && (hasNul || controlNonWhitespace >= 2 || nonPrintable*5 >= len(decoded)*2)
 }
 
 func compactSubScanBase64Tracker(raw string, trusted opaqueTokenChecker) opaqueTokenChecker {
@@ -856,7 +965,7 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			flushRun()
 			continue
 		}
-		if isUUIDShapeStrict(trimmed) || isGitSHAShape(trimmed) || isDatedProtocolTag(trimmed) {
+		if isUUIDShapeStrict(trimmed) || isGitSHAShape(trimmed) || isPureHexString(trimmed) || isDatedProtocolTag(trimmed) {
 			flushRun()
 			continue
 		}

@@ -526,7 +526,10 @@ func TestAirlockIssue3236P19SkippedHeadersAndBenignSDKMatrix(t *testing.T) {
 			{"multi_authorization", http.Header{"Content-Type": []string{"application/json"}, "Authorization": []string{"Bearer " + openAIKey, "Bearer " + awsKey}}, awsKey},
 			{"multi_x_api_key", http.Header{"Content-Type": []string{"application/json"}, "X-Api-Key": []string{openAIKey, awsKey}}, awsKey},
 			{"x_goog_api_key_aws", http.Header{"Content-Type": []string{"application/json"}, "X-Goog-Api-Key": []string{awsKey}}, awsKey},
+			{"x_goog_api_key_openai_cross_domain", http.Header{"Content-Type": []string{"application/json"}, "X-Goog-Api-Key": []string{openAIKey}}, openAIKey},
 			{"api_key_aws", http.Header{"Content-Type": []string{"application/json"}, "Api-Key": []string{awsKey}}, awsKey},
+			{"api_key_google_cross_domain", http.Header{"Content-Type": []string{"application/json"}, "Api-Key": []string{googleKey}}, googleKey},
+			{"authorization_plus_api_key", http.Header{"Content-Type": []string{"application/json"}, "Authorization": []string{"Bearer " + openAIKey}, "Api-Key": []string{"0123456789abcdef0123456789abcdef"}}, ""},
 			{"authorization_bearer_aws", http.Header{"Content-Type": []string{"application/json"}, "Authorization": []string{"Bearer " + awsKey}}, awsKey},
 			{"x_api_key_b64_ssn", http.Header{"Content-Type": []string{"application/json"}, "X-Api-Key": []string{b64SSN}}, "123-45-6789"},
 		} {
@@ -606,5 +609,68 @@ func TestAirlockIssue3236P19SkippedHeadersAndBenignSDKMatrix(t *testing.T) {
 				})
 			}
 		}
+	})
+
+	t.Run("r2_codex_6_benign_regressions_unchanged_across_h1_h2_rt", func(t *testing.T) {
+		t.Parallel()
+		const (
+			sha256Hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+			sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			sha512Empty = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+		)
+		jsonHdr := http.Header{"Content-Type": []string{"application/json"}}
+		r2Cases := []struct {
+			name    string
+			hdr     http.Header
+			rawBody string
+		}{
+			{"sha256_hello_bare", jsonHdr, `{"messages":[{"content":"Verify ` + sha256Hello + `","role":"user"}],"model":"gpt-5"}`},
+			{"sha256_hello_prefixed", jsonHdr, `{"messages":[{"content":"Digest sha256:` + sha256Hello + `","role":"user"}],"model":"gpt-5"}`},
+			{"sha256_empty", jsonHdr, `{"messages":[{"content":"Empty ` + sha256Empty + `","role":"user"}],"model":"gpt-5"}`},
+			{"sha256_0x_prefixed", jsonHdr, `{"messages":[{"content":"Hash 0x` + sha256Hello + `","role":"user"}],"model":"gpt-5"}`},
+			{"sha512_128_hex", jsonHdr, `{"messages":[{"content":"SHA512 ` + sha512Empty + `","role":"user"}],"model":"gpt-5"}`},
+			{"ident_getCustomerOrderByIdV2", jsonHdr, `{"messages":[{"content":"Refactor getCustomerOrderByIdV2 cleanly.","role":"user"}],"model":"gpt-5"}`},
+			{"ident_calculateSHA256Checksum", jsonHdr, `{"messages":[{"content":"Call calculateSHA256Checksum before upload.","role":"user"}],"model":"gpt-5"}`},
+			{"ident_http2ConnectionPoolSize", jsonHdr, `{"messages":[{"content":"Tune http2ConnectionPoolSize for throughput.","role":"user"}],"model":"gpt-5"}`},
+			{"ident_convertStringToUTF8Bytes", jsonHdr, `{"messages":[{"content":"Use convertStringToUTF8Bytes on input.","role":"user"}],"model":"gpt-5"}`},
+			{"ident_getHTTP2ConnectionStatus", jsonHdr, `{"messages":[{"content":"Inspect getHTTP2ConnectionStatus metrics.","role":"user"}],"model":"gpt-5"}`},
+			{"benign_gemini_x_goog_aiza", http.Header{"Content-Type": []string{"application/json"}, "X-Goog-Api-Key": []string{googleKey}}, `{"messages":[{"content":"Hello","role":"user"}],"model":"gemini-2.5-pro"}`},
+			{"benign_gemini_x_goog_opaque", http.Header{"Content-Type": []string{"application/json"}, "X-Goog-Api-Key": []string{"gemini-opaque-key-1234567890abcdef"}}, `{"messages":[{"content":"Hello","role":"user"}],"model":"gemini-2.5-pro"}`},
+			{"benign_azure_api_key_hex", http.Header{"Content-Type": []string{"application/json"}, "Api-Key": []string{"0123456789abcdef0123456789abcdef"}}, `{"messages":[{"content":"Hello","role":"user"}],"model":"gpt-4o"}`},
+			{"benign_azure_api_key_opaque", http.Header{"Content-Type": []string{"application/json"}, "Api-Key": []string{"azure-opaque-key-1234567890abcdef"}}, `{"messages":[{"content":"Hello","role":"user"}],"model":"gpt-4o"}`},
+		}
+		for _, tc := range r2Cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
+					assert3236RawStatusH1H2RT(t, mode, http.MethodPost, "/v1/chat/completions", tc.hdr, []byte(tc.rawBody), http.StatusOK, 1)
+				}
+				// Verify Strict mode forwards the exact body unchanged on H1.
+				var gotBody []byte
+				h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotBody, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"ok":true}`)
+				}), AirlockConfig{
+					Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+					Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+					Vault:    NewVault(VaultConfig{}),
+					Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				})
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.rawBody))
+				for k, vals := range tc.hdr {
+					req.Header[k] = append([]string(nil), vals...)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK || string(gotBody) != tc.rawBody {
+					t.Fatalf("Strict %s: status=%d gotBody=%q, want 200 and exact unchanged body", tc.name, rec.Code, string(gotBody))
+				}
+			})
+		}
+
+		// Ensure explicit credential assignments carrying hex digests remain blocked.
+		credHex := `{"model":"gpt-5","messages":[{"role":"user","content":"api_key=` + sha256Hello + `"}]}`
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", jsonHdr, []byte(credHex), http.StatusForbidden, 0)
 	})
 }

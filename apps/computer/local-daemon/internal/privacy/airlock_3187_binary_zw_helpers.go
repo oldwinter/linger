@@ -143,7 +143,8 @@ func isHighEntropyCandidate3187(input string, start, end int, minLen int, minEnt
 	if strings.Count(token, ".") >= 2 {
 		return false
 	}
-	if isUUIDShape(token) || isGitSHAShape(token) || isUpperSnakeCaseIdentifier(token) {
+	if isUUIDShape(token) || isGitSHAShape(token) || isHexDigestToken(token) ||
+		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) {
 		return false
 	}
 	if isBenignURLOrPathComponent(input, start, end, token) {
@@ -232,7 +233,7 @@ func isBenignPathSegmentToken(seg string) bool {
 	if seg == "" {
 		return true
 	}
-	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) ||
+	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) || isHexDigestToken(seg) ||
 		isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) || isLowercaseBenignPathSlug(seg) {
 		return true
 	}
@@ -441,11 +442,12 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	if len(compact) < 12 {
 		return false
 	}
+	hasMagic := hasBinaryFileMagic(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
-		isHexDigestToken(compact) || isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
+		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact))) ||
+		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
-	hasMagic := hasBinaryFileMagic(decoded)
 	if len(compact) <= 96 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
 		return false
 	}

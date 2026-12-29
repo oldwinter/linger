@@ -624,10 +624,50 @@ func isValidRFCQValueParam(param string) bool {
 	return false
 }
 
-// extractBenignSingleAuthCredential validates that a single-value LLM auth
-// header has standard credential syntax (Bearer <tok> for Authorization, single
-// compact token for X-Api-Key / X-Goog-Api-Key / Api-Key, AIza prefix for
-// X-Goog-Api-Key) and does not smuggle non-LLM secrets, PII, or encoded PII.
+func countDistinctAuthHeaders(h http.Header) int {
+	var seenAuth, seenXAPI, seenGoog, seenAPI bool
+	for name, vals := range h {
+		nonEmpty := false
+		for _, v := range vals {
+			if strings.TrimSpace(v) != "" {
+				nonEmpty = true
+				break
+			}
+		}
+		if !nonEmpty {
+			continue
+		}
+		switch strings.ToLower(name) {
+		case "authorization":
+			seenAuth = true
+		case "x-api-key":
+			seenXAPI = true
+		case "x-goog-api-key":
+			seenGoog = true
+		case "api-key":
+			seenAPI = true
+		}
+	}
+	n := 0
+	if seenAuth {
+		n++
+	}
+	if seenXAPI {
+		n++
+	}
+	if seenGoog {
+		n++
+	}
+	if seenAPI {
+		n++
+	}
+	return n
+}
+
+// isBenignSingleAuthHeaderValue validates that a single-value LLM auth header
+// has standard credential syntax (Bearer <tok> for Authorization, single
+// compact token for X-Api-Key / X-Goog-Api-Key / Api-Key) and does not smuggle
+// cross-domain secrets, PII, binary blobs, or percent/base64-encoded secrets.
 func isBenignSingleAuthHeaderValue(lowerName, trimmed string) bool {
 	tok := trimmed
 	if lowerName == "authorization" {
@@ -643,24 +683,39 @@ func isBenignSingleAuthHeaderValue(lowerName, trimmed string) bool {
 	if len(tok) > 512 || strings.ContainsAny(tok, " \t\r\n,;") {
 		return false
 	}
-	if lowerName == "x-goog-api-key" && !strings.HasPrefix(tok, "AIza") {
-		return false
-	}
 	if containsDataSchemeASCII(tok) || needsInvisibleOrFullwidthNormalize(tok) {
 		return false
 	}
-	if authTokenContainsDisallowedSecretOrPII(tok) {
+	if authTokenContainsDisallowedSecretOrPII(lowerName, tok) {
 		return false
 	}
-	if dec, pctChanged, _ := lenientPercentDecode(tok, false); pctChanged && authTokenContainsDisallowedSecretOrPII(dec) {
-		return false
+	if strings.IndexByte(tok, '%') >= 0 {
+		cur := tok
+		for range maxPercentDecodeLayers {
+			dec, pctChanged, _ := lenientPercentDecode(cur, false)
+			if !pctChanged || dec == cur {
+				break
+			}
+			if authTokenContainsDisallowedSecretOrPII(lowerName, dec) {
+				return false
+			}
+			cur = dec
+		}
+		if strings.IndexByte(cur, '%') >= 0 {
+			if _, pctChanged, _ := lenientPercentDecode(cur, false); pctChanged {
+				return false
+			}
+		}
 	}
 	if len(tok) >= 12 && !strings.HasPrefix(tok, "sk-") && !strings.HasPrefix(tok, "AIza") {
 		if decoded, ok := decodeBoundedBase64(tok); ok {
-			if isValidAuditableTextBytes(decoded) && authTokenContainsDisallowedSecretOrPII(string(decoded)) {
+			if hasBinaryFileMagic(decoded) {
 				return false
 			}
-			if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 && authTokenContainsDisallowedSecretOrPII(utf16Text) {
+			if isValidAuditableTextBytes(decoded) && authTokenContainsDisallowedSecretOrPII(lowerName, string(decoded)) {
+				return false
+			}
+			if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 && authTokenContainsDisallowedSecretOrPII(lowerName, utf16Text) {
 				return false
 			}
 		}
@@ -668,7 +723,24 @@ func isBenignSingleAuthHeaderValue(lowerName, trimmed string) bool {
 	return true
 }
 
-func authTokenContainsDisallowedSecretOrPII(s string) bool {
+func isDisallowedAuthTokenLabel(lowerName, label string) bool {
+	switch label {
+	case "AWS_ACCESS_KEY", "ALIBABA_ACCESS_KEY", "TENCENT_SECRET_ID",
+		"GITHUB_PAT", "GITHUB_TOKEN", "GITLAB_TOKEN",
+		"SLACK_TOKEN", "STRIPE_LIVE_KEY", "URL_USERINFO_SECRET", "CREDENTIAL_ASSIGNMENT":
+		return true
+	case "GOOGLE_API_KEY":
+		return lowerName != "x-goog-api-key"
+	case "API_KEY":
+		return lowerName != "authorization" && lowerName != "x-api-key"
+	case "JWT_TOKEN":
+		return lowerName != "authorization"
+	default:
+		return false
+	}
+}
+
+func authTokenContainsDisallowedSecretOrPII(lowerName, s string) bool {
 	if len(detectPEMPrivateKeys(s)) > 0 ||
 		len(detectEmails(s)) > 0 ||
 		len(detectSSNs(s)) > 0 ||
@@ -679,14 +751,11 @@ func authTokenContainsDisallowedSecretOrPII(s string) bool {
 		return true
 	}
 	for _, f := range detectTokenAndAssignmentSecrets(s, false, 0, 0) {
-		switch f.Label {
-		case "AWS_ACCESS_KEY", "ALIBABA_ACCESS_KEY", "TENCENT_SECRET_ID",
-			"GITHUB_PAT", "GITHUB_TOKEN", "GITLAB_TOKEN",
-			"SLACK_TOKEN", "STRIPE_LIVE_KEY", "URL_USERINFO_SECRET", "CREDENTIAL_ASSIGNMENT":
+		if isDisallowedAuthTokenLabel(lowerName, f.Label) {
 			return true
 		}
 	}
-	// Also catch prefixed non-LLM secrets such as org-AKIA... inside auth tokens.
+	// Also catch prefixed non-matching secrets such as org-AKIA... inside auth tokens.
 	var subSlots []textSlot
 	appendCompactTokenSubScans(s, nil, &subSlots)
 	for _, sl := range subSlots {
@@ -698,10 +767,7 @@ func authTokenContainsDisallowedSecretOrPII(s string) bool {
 			return true
 		}
 		for _, f := range detectTokenAndAssignmentSecrets(sub, false, 0, 0) {
-			switch f.Label {
-			case "AWS_ACCESS_KEY", "ALIBABA_ACCESS_KEY", "TENCENT_SECRET_ID",
-				"GITHUB_PAT", "GITHUB_TOKEN", "GITLAB_TOKEN",
-				"SLACK_TOKEN", "STRIPE_LIVE_KEY":
+			if isDisallowedAuthTokenLabel(lowerName, f.Label) {
 				return true
 			}
 		}

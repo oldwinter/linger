@@ -696,6 +696,7 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 		strictTracker = newStrictOpaqueTracker(&strictOpaque)
 	}
 	expectedAuth := expectedProxyAuthHeaderFromContext(r.Context())
+	authHeaderCount := countDistinctAuthHeaders(r.Header)
 	hasAuthorizationHeader := len(r.Header.Values("Authorization")) > 0
 
 	for _, name := range keys {
@@ -742,12 +743,12 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 				}
 			}
 			if isAuth {
-				unusedForProxy := expectedAuth != "" && lowerName != expectedAuth
+				unusedExtraProxyAuth := expectedAuth != "" && authHeaderCount > 1 && lowerName != expectedAuth
 				unusedAPIKeyWithAuth := lowerName == "api-key" && hasAuthorizationHeader
-				if unusedForProxy && strictMode {
+				if (unusedExtraProxyAuth || unusedAPIKeyWithAuth) && strictMode {
 					strictOpaque = true
 				}
-				if len(vals) == 1 && idx == 0 && !(unusedForProxy && strictMode) && !unusedAPIKeyWithAuth &&
+				if len(vals) == 1 && idx == 0 && !(unusedExtraProxyAuth && strictMode) && !unusedAPIKeyWithAuth &&
 					isBenignSingleAuthHeaderValue(lowerName, trimmed) {
 					continue
 				}

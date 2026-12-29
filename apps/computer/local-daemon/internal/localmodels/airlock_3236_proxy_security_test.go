@@ -99,10 +99,13 @@ func TestByokAndExternalGatewayProxyIssue3236All10Classes(t *testing.T) {
 	var byokCalls atomic.Int32
 	var byokMu sync.Mutex
 	var byokLastHdr http.Header
+	var byokLastBody string
 	byokUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		byokCalls.Add(1)
+		b, _ := io.ReadAll(r.Body)
 		byokMu.Lock()
 		byokLastHdr = r.Header.Clone()
+		byokLastBody = string(b)
 		byokMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -124,10 +127,13 @@ func TestByokAndExternalGatewayProxyIssue3236All10Classes(t *testing.T) {
 	var extCalls atomic.Int32
 	var extMu sync.Mutex
 	var extLastHdr http.Header
+	var extLastBody string
 	extUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		extCalls.Add(1)
+		b, _ := io.ReadAll(r.Body)
 		extMu.Lock()
 		extLastHdr = r.Header.Clone()
+		extLastBody = string(b)
 		extMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -151,16 +157,17 @@ func TestByokAndExternalGatewayProxyIssue3236All10Classes(t *testing.T) {
 	defer lease.Revoke()
 
 	type proxyTarget struct {
-		name    string
-		addr    string
-		prefix  string
-		calls   *atomic.Int32
-		mu      *sync.Mutex
-		lastHdr *http.Header
+		name     string
+		addr     string
+		prefix   string
+		calls    *atomic.Int32
+		mu       *sync.Mutex
+		lastHdr  *http.Header
+		lastBody *string
 	}
 	targets := []proxyTarget{
-		{"byok", byokProxy.addr, "/p/" + byokProxy.capabilityToken, &byokCalls, &byokMu, &byokLastHdr},
-		{"extgw", extProxy.Addr(), "/p/" + lease.CapabilityToken(), &extCalls, &extMu, &extLastHdr},
+		{"byok", byokProxy.addr, "/p/" + byokProxy.capabilityToken, &byokCalls, &byokMu, &byokLastHdr, &byokLastBody},
+		{"extgw", extProxy.Addr(), "/p/" + lease.CapabilityToken(), &extCalls, &extMu, &extLastHdr, &extLastBody},
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -205,9 +212,13 @@ func TestByokAndExternalGatewayProxyIssue3236All10Classes(t *testing.T) {
 		{"p18_jwt_4plus_dot_tails", "/v1/responses", nil, fmt.Sprintf(`{"model":"gpt-5","input":[{"type":"function_call","call_id":"call_%s.s1.s2.s3.s4","name":"f","arguments":"{}"}]}`, jwtTok), jwtTok},
 		{"p19_expect_multi_100_plus_aws", "/v1/chat/completions", http.Header{"Expect": []string{"100-continue", awsKey}}, cleanChat, awsKey},
 		{"p19_proxy_auth_aws", "/v1/chat/completions", http.Header{"Proxy-Authorization": []string{"Bearer " + awsKey}}, cleanChat, awsKey},
-		{"p19_x_goog_api_key_unused", "/v1/chat/completions", http.Header{"X-Goog-Api-Key": []string{googleKey}}, cleanChat, googleKey},
-		{"p19_api_key_unused", "/v1/chat/completions", http.Header{"Api-Key": []string{awsKey}}, cleanChat, awsKey},
-		{"p19_x_api_key_unused_on_openai", "/v1/chat/completions", http.Header{"X-Api-Key": []string{anthropicKey}}, cleanChat, anthropicKey},
+		{"p19_x_goog_api_key_aws", "/v1/chat/completions", http.Header{"X-Goog-Api-Key": []string{awsKey}}, cleanChat, awsKey},
+		{"p19_x_goog_api_key_openai_cross_domain", "/v1/chat/completions", http.Header{"X-Goog-Api-Key": []string{openAIKey}}, cleanChat, openAIKey},
+		{"p19_auth_plus_x_goog_api_key", "/v1/chat/completions", http.Header{"Authorization": []string{"Bearer " + openAIKey}, "X-Goog-Api-Key": []string{googleKey}}, cleanChat, googleKey},
+		{"p19_api_key_aws", "/v1/chat/completions", http.Header{"Api-Key": []string{awsKey}}, cleanChat, awsKey},
+		{"p19_api_key_google_cross_domain", "/v1/chat/completions", http.Header{"Api-Key": []string{googleKey}}, cleanChat, googleKey},
+		{"p19_auth_plus_api_key", "/v1/chat/completions", http.Header{"Authorization": []string{"Bearer " + openAIKey}, "Api-Key": []string{"0123456789abcdef0123456789abcdef"}}, cleanChat, ""},
+		{"p19_auth_plus_x_api_key", "/v1/chat/completions", http.Header{"Authorization": []string{"Bearer " + openAIKey}, "X-Api-Key": []string{anthropicKey}}, cleanChat, anthropicKey},
 		{"p19_multi_authorization", "/v1/chat/completions", http.Header{"Authorization": []string{"Bearer " + openAIKey, "Bearer " + awsKey}}, cleanChat, awsKey},
 	}
 
@@ -301,6 +312,62 @@ func TestByokAndExternalGatewayProxyIssue3236All10Classes(t *testing.T) {
 			if tgt.name == "byok" && gotHdr.Get("Authorization") != "Bearer sk-configured-byok-3236" {
 				t.Fatalf("byok upstream auth=%q, want configured credential", gotHdr.Get("Authorization"))
 			}
+
+			// R2 Codex benign regressions: pure hex digests, camelCase identifiers with digits,
+			// and single-value Gemini X-Goog-Api-Key / Azure Api-Key pass Strict 200 unchanged
+			// while proxy auth headers remain stripped from upstream.
+			const (
+				sha256Hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+				sha256Empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			)
+			const canonicalCleanChat = `{"messages":[{"content":"hello","role":"user"}],"model":"gpt-5"}`
+			for _, tc := range []struct {
+				name       string
+				hdr        http.Header
+				body       string
+				strippedHz string
+			}{
+				{"r2_sha256_hello_bare", nil, `{"messages":[{"content":"Verify ` + sha256Hello + `","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_sha256_hello_prefixed", nil, `{"messages":[{"content":"Digest sha256:` + sha256Hello + `","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_sha256_empty", nil, `{"messages":[{"content":"Empty ` + sha256Empty + `","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_getCustomerOrderByIdV2", nil, `{"messages":[{"content":"Refactor getCustomerOrderByIdV2 cleanly.","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_calculateSHA256Checksum", nil, `{"messages":[{"content":"Call calculateSHA256Checksum before upload.","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_http2ConnectionPoolSize", nil, `{"messages":[{"content":"Tune http2ConnectionPoolSize for throughput.","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_convertStringToUTF8Bytes", nil, `{"messages":[{"content":"Use convertStringToUTF8Bytes on input.","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_getHTTP2ConnectionStatus", nil, `{"messages":[{"content":"Inspect getHTTP2ConnectionStatus metrics.","role":"user"}],"model":"gpt-5"}`, ""},
+				{"r2_benign_gemini_aiza", http.Header{"X-Goog-Api-Key": []string{googleKey}}, canonicalCleanChat, "X-Goog-Api-Key"},
+				{"r2_benign_gemini_opaque", http.Header{"X-Goog-Api-Key": []string{"gemini-opaque-key-1234567890abcdef"}}, canonicalCleanChat, "X-Goog-Api-Key"},
+				{"r2_benign_azure_hex", http.Header{"Api-Key": []string{"0123456789abcdef0123456789abcdef"}}, canonicalCleanChat, "Api-Key"},
+				{"r2_benign_azure_opaque", http.Header{"Api-Key": []string{"azure-opaque-key-1234567890abcdef"}}, canonicalCleanChat, "Api-Key"},
+			} {
+				r2Req, err := http.NewRequest(http.MethodPost, "http://"+tgt.addr+tgt.prefix+"/v1/chat/completions", bytes.NewBufferString(tc.body))
+				if err != nil {
+					t.Fatalf("%s/%s new req: %v", tgt.name, tc.name, err)
+				}
+				r2Req.Header.Set("Content-Type", "application/json")
+				for k, vals := range tc.hdr {
+					r2Req.Header[k] = append([]string(nil), vals...)
+				}
+				r2Resp, err := client.Do(r2Req)
+				if err != nil {
+					t.Fatalf("%s/%s Do: %v", tgt.name, tc.name, err)
+				}
+				r2Body, _ := io.ReadAll(r2Resp.Body)
+				_ = r2Resp.Body.Close()
+				if r2Resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s/%s status=%d body=%s, want 200", tgt.name, tc.name, r2Resp.StatusCode, string(r2Body))
+				}
+				tgt.mu.Lock()
+				upHdr := *tgt.lastHdr
+				upBody := *tgt.lastBody
+				tgt.mu.Unlock()
+				if upBody != tc.body {
+					t.Fatalf("%s/%s upstream body=%q, want unchanged %q", tgt.name, tc.name, upBody, tc.body)
+				}
+				if tc.strippedHz != "" && len(upHdr.Values(tc.strippedHz)) != 0 {
+					t.Fatalf("%s/%s leaked %s=%v upstream", tgt.name, tc.name, tc.strippedHz, upHdr.Values(tc.strippedHz))
+				}
+			}
 		})
 	}
 
@@ -382,15 +449,16 @@ func TestByokAndExternalGatewayProxyIssue3236All10Classes(t *testing.T) {
 
 		badReq, _ := http.NewRequest(http.MethodPost, proxy.PiBaseURL("anthropic")+"/v1/messages", strings.NewReader(`{"model":"claude-3-7-sonnet-20250219","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
 		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("X-Api-Key", anthropicKey)
 		badReq.Header.Set("Authorization", "Bearer "+openAIKey)
 		badResp, err := client.Do(badReq)
 		if err != nil {
-			t.Fatalf("byok anthropic unused auth Do: %v", err)
+			t.Fatalf("byok anthropic dual auth Do: %v", err)
 		}
 		_, _ = io.ReadAll(badResp.Body)
 		_ = badResp.Body.Close()
 		if badResp.StatusCode != http.StatusForbidden || upCalls.Load() != 0 {
-			t.Fatalf("byok anthropic unused auth status=%d calls=%d, want 403/0", badResp.StatusCode, upCalls.Load())
+			t.Fatalf("byok anthropic dual auth status=%d calls=%d, want 403/0", badResp.StatusCode, upCalls.Load())
 		}
 
 		okReq, _ := http.NewRequest(http.MethodPost, proxy.PiBaseURL("anthropic")+"/v1/messages", strings.NewReader(`{"model":"claude-3-7-sonnet-20250219","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
