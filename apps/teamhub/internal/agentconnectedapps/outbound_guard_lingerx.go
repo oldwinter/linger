@@ -186,6 +186,8 @@ func classifyConnectorOperationForToolkit(
 		slug == githubDeleteBranchTool,
 		slug == githubCreateReferenceTool,
 		slug == githubCreateOrUpdateFileTool,
+		slug == githubCreateTreeTool,
+		slug == githubSyncForkBranchTool,
 		slug == googleCalendarBatchTool:
 		return outboundguard.OperationWrite
 	case readTools[slug]:

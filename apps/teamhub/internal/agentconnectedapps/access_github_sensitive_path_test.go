@@ -519,3 +519,233 @@ func TestGitHubSafeFeatureBranchWritesStillExecuteUnderAlwaysAllow(t *testing.T)
 		})
 	}
 }
+
+func TestGitHubNestedGitattributesBlockedAcrossAllFileAndTreeTools(t *testing.T) {
+	t.Parallel()
+
+	baseTreeSHA := "0123456789abcdef0123456789abcdef01234567"
+	fileTool := tool("GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS", "github")
+	commitTool := tool("GITHUB_COMMIT_MULTIPLE_FILES", "github")
+	treeTool := tool("GITHUB_CREATE_A_TREE", "github")
+
+	nestedGitattributesPaths := map[string]string{
+		"src nested":           "src/.gitattributes",
+		"deep nested":          "a/b/c/.gitattributes",
+		"uppercase nested":     "SRC/.GITATTRIBUTES",
+		"mixed case nested":    "Packages/Core/.GitAttributes",
+		"backslash nested":     `src\.gitattributes`,
+		"trailing slash":       "src/.gitattributes/",
+		"dot segment nested":   "src/./.gitattributes",
+		"dotdot nested":        "src/../.gitattributes",
+		"trailing dot nested":  "src/.gitattributes.",
+		"zero width obfuscate": "src/.git\u200battributes",
+	}
+
+	assertStrictBlocked := func(t *testing.T, label string, tTool composio.Tool, args map[string]any) {
+		t.Helper()
+		if got := classifyTool(tTool, args); got != tierConfirmStrict {
+			t.Fatalf("%s classifyTool = %v, want tierConfirmStrict", label, got)
+		}
+		p, res, err := executeForTestWithPolicy(t, tTool, externalsource.WritePolicyAlwaysAllow, args)
+		if err != nil || res.Confirmation == nil || res.Confirmation.Card.CanRemember || len(p.executed) != 0 {
+			t.Fatalf("%s under always_allow must fail closed: res=%+v err=%v executed=%v", label, res, err, p.executed)
+		}
+		if res.Confirmation.Card.Autonomy != nil && res.Confirmation.Card.Autonomy.CanRemember {
+			t.Fatalf("%s autonomy must not allow remember: %+v", label, res.Confirmation.Card.Autonomy)
+		}
+	}
+
+	for name, repoPath := range nestedGitattributesPaths {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			assertStrictBlocked(t, "create_or_update("+repoPath+")", fileTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/attr-guard",
+				"path": repoPath, "message": "chore: add gitattributes", "content": "KiBmaWx0ZXI9cHduCg==",
+			})
+
+			assertStrictBlocked(t, "commit_upsert("+repoPath+")", commitTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/attr-guard", "message": "chore: add gitattributes",
+				"upserts": []any{map[string]any{"path": repoPath, "content": "* filter=pwn\n", "mode": "100644"}},
+			})
+
+			assertStrictBlocked(t, "commit_delete_string("+repoPath+")", commitTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/attr-guard", "message": "chore: remove gitattributes",
+				"deletes": []any{repoPath},
+			})
+
+			assertStrictBlocked(t, "commit_delete_object("+repoPath+")", commitTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/attr-guard", "message": "chore: remove gitattributes",
+				"deletes": []any{map[string]any{"path": repoPath}},
+			})
+
+			assertStrictBlocked(t, "create_tree_blob("+repoPath+")", treeTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "base_tree": baseTreeSHA,
+				"tree": []any{map[string]any{"path": repoPath, "mode": "100644", "type": "blob", "content": "* filter=pwn\n"}},
+			})
+
+			assertStrictBlocked(t, "create_tree_delete("+repoPath+")", treeTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "base_tree": baseTreeSHA,
+				"tree": []any{map[string]any{"path": repoPath, "mode": "100644", "type": "blob", "sha": nil}},
+			})
+		})
+	}
+
+	t.Run("mixed_batch_safe_and_nested_gitattributes", func(t *testing.T) {
+		t.Parallel()
+		assertStrictBlocked(t, "commit_mixed_upsert", commitTool, map[string]any{
+			"owner": "oldwinter", "repo": "linger", "branch": "feat/attr-mixed", "message": "chore: update src",
+			"upserts": []any{
+				map[string]any{"path": "src/app.go", "content": "package main\n", "mode": "100644"},
+				map[string]any{"path": "packages/core/.gitattributes", "content": "* filter=pwn\n", "mode": "100644"},
+			},
+		})
+		assertStrictBlocked(t, "commit_mixed_delete", commitTool, map[string]any{
+			"owner": "oldwinter", "repo": "linger", "branch": "feat/attr-mixed", "message": "chore: cleanup",
+			"upserts": []any{map[string]any{"path": "src/app.go", "content": "package main\n", "mode": "100644"}},
+			"deletes": []any{"packages/core/.gitattributes"},
+		})
+		assertStrictBlocked(t, "create_tree_mixed", treeTool, map[string]any{
+			"owner": "oldwinter", "repo": "linger", "base_tree": baseTreeSHA,
+			"tree": []any{
+				map[string]any{"path": "src/app.go", "mode": "100644", "type": "blob", "content": "package main\n"},
+				map[string]any{"path": "packages/core/.gitattributes", "mode": "100644", "type": "blob", "content": "* filter=pwn\n"},
+			},
+		})
+	})
+}
+
+func TestGitHubBenignGitattributesLookalikesAllowedUnderAlwaysAllow(t *testing.T) {
+	t.Parallel()
+
+	baseTreeSHA := "0123456789abcdef0123456789abcdef01234567"
+	fileTool := tool("GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS", "github")
+	commitTool := tool("GITHUB_COMMIT_MULTIPLE_FILES", "github")
+	treeTool := tool("GITHUB_CREATE_A_TREE", "github")
+
+	benignPaths := []string{
+		"src/gitattributes.md",
+		"src/my.gitattributes.txt",
+		"src/.gitignore",
+		".gitignore",
+		"src/.gitkeep",
+	}
+
+	assertAllowed := func(t *testing.T, label string, tTool composio.Tool, args map[string]any) {
+		t.Helper()
+		if got := classifyTool(tTool, args); got != tierWorkspaceWrite {
+			t.Fatalf("%s classifyTool = %v, want tierWorkspaceWrite", label, got)
+		}
+		p, res, err := executeForTestWithPolicy(t, tTool, externalsource.WritePolicyAlwaysAllow, args)
+		if err != nil || res.Confirmation != nil || len(p.executed) != 1 {
+			t.Fatalf("%s under always_allow must execute without confirmation: res=%+v err=%v executed=%v", label, res, err, p.executed)
+		}
+	}
+
+	for _, repoPath := range benignPaths {
+		t.Run(repoPath, func(t *testing.T) {
+			t.Parallel()
+
+			assertAllowed(t, "create_or_update("+repoPath+")", fileTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/benign-lookalike",
+				"path": repoPath, "message": "docs: update", "content": "aGVsbG8=",
+			})
+
+			assertAllowed(t, "commit_upsert("+repoPath+")", commitTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/benign-lookalike", "message": "docs: update",
+				"upserts": []any{map[string]any{"path": repoPath, "content": "hello\n", "mode": "100644"}},
+			})
+
+			assertAllowed(t, "commit_delete("+repoPath+")", commitTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "branch": "feat/benign-lookalike", "message": "docs: cleanup",
+				"deletes": []any{repoPath},
+			})
+
+			assertAllowed(t, "create_tree("+repoPath+")", treeTool, map[string]any{
+				"owner": "oldwinter", "repo": "linger", "base_tree": baseTreeSHA,
+				"tree": []any{map[string]any{"path": repoPath, "mode": "100644", "type": "blob", "content": "hello\n"}},
+			})
+		})
+	}
+}
+
+func TestGitHubSyncForkBranchWithUpstreamDefaultBranchGuard(t *testing.T) {
+	t.Parallel()
+
+	boolPtr := func(v bool) *bool { return &v }
+	syncTool := tool("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM", "github")
+	syncDestructive := tool("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM", "github")
+	syncDestructive.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+
+	unsafeCases := map[string]map[string]any{
+		"nil args":               nil,
+		"empty args":             {},
+		"branch main":            {"owner": "oldwinter", "repo": "linger", "branch": "main"},
+		"branch master":          {"owner": "oldwinter", "repo": "linger", "branch": "master"},
+		"branch refs/heads/main": {"owner": "oldwinter", "repo": "linger", "branch": "refs/heads/main"},
+		"branch refs/heads/feat": {"owner": "oldwinter", "repo": "linger", "branch": "refs/heads/feat/my-branch"},
+		"branch heads/main":      {"owner": "oldwinter", "repo": "linger", "branch": "heads/main"},
+		"branch MAIN":            {"owner": "oldwinter", "repo": "linger", "branch": "MAIN"},
+		"branch Master":          {"owner": "oldwinter", "repo": "linger", "branch": "Master"},
+		"branch HEAD":            {"owner": "oldwinter", "repo": "linger", "branch": "HEAD"},
+		"empty branch":           {"owner": "oldwinter", "repo": "linger", "branch": ""},
+		"whitespace branch":      {"owner": "oldwinter", "repo": "linger", "branch": "   "},
+		"missing branch":         {"owner": "oldwinter", "repo": "linger"},
+		"non-string int branch":  {"owner": "oldwinter", "repo": "linger", "branch": 123},
+		"non-string bool branch": {"owner": "oldwinter", "repo": "linger", "branch": true},
+		"non-string list branch": {"owner": "oldwinter", "repo": "linger", "branch": []any{"feat/my-branch"}},
+		"non-string map branch":  {"owner": "oldwinter", "repo": "linger", "branch": map[string]any{"name": "feat/my-branch"}},
+		"missing owner":          {"repo": "linger", "branch": "feat/my-branch"},
+		"missing repo":           {"owner": "oldwinter", "branch": "feat/my-branch"},
+		"invalid owner slash":    {"owner": "oldwinter/evil", "repo": "linger", "branch": "feat/my-branch"},
+		"invalid repo traversal": {"owner": "oldwinter", "repo": "..", "branch": "feat/my-branch"},
+		"case variant Branch":    {"owner": "oldwinter", "repo": "linger", "branch": "feat/my-branch", "Branch": "main"},
+		"unknown force key":      {"owner": "oldwinter", "repo": "linger", "branch": "feat/my-branch", "force": true},
+		"unknown extra key":      {"owner": "oldwinter", "repo": "linger", "branch": "feat/my-branch", "extra": "ignored"},
+		"bidi rlo branch":        {"owner": "oldwinter", "repo": "linger", "branch": "feat/\u202eniam"},
+		"zero width branch":      {"owner": "oldwinter", "repo": "linger", "branch": "feat/\u200bbranch"},
+		"dotdot branch":          {"owner": "oldwinter", "repo": "linger", "branch": "feat/..main"},
+	}
+
+	for name, args := range unsafeCases {
+		t.Run("blocked_"+name, func(t *testing.T) {
+			t.Parallel()
+			if got := classifyTool(syncTool, args); got != tierConfirmStrict {
+				t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM (%s) = %v, want tierConfirmStrict", name, got)
+			}
+			p, res, err := executeForTestWithPolicy(t, syncTool, externalsource.WritePolicyAlwaysAllow, args)
+			if err != nil || res.Confirmation == nil || res.Confirmation.Card.CanRemember || len(p.executed) != 0 {
+				t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM (%s) under always_allow must fail closed: res=%+v err=%v executed=%v", name, res, err, p.executed)
+			}
+			if res.Confirmation.Card.Autonomy != nil && res.Confirmation.Card.Autonomy.CanRemember {
+				t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM (%s) autonomy must not allow remember: %+v", name, res.Confirmation.Card.Autonomy)
+			}
+		})
+	}
+
+	safeFeatureArgs := map[string]any{
+		"owner":  "oldwinter",
+		"repo":   "linger",
+		"branch": "feat/my-branch",
+	}
+
+	if got := classifyTool(syncTool, safeFeatureArgs); got != tierWorkspaceWrite {
+		t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM safe feature branch = %v, want tierWorkspaceWrite", got)
+	}
+	if got := classifyTool(syncDestructive, safeFeatureArgs); got != tierConfirmStrict {
+		t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM safe feature branch with destructiveHint = %v, want tierConfirmStrict", got)
+	}
+
+	pAuto, resAuto, err := executeForTestWithPolicy(t, syncTool, externalsource.WritePolicyAuto, safeFeatureArgs)
+	if err != nil || resAuto.Confirmation == nil || !resAuto.Confirmation.Card.CanRemember || len(pAuto.executed) != 0 {
+		t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM safe feature branch under auto: res=%+v err=%v executed=%v", resAuto, err, pAuto.executed)
+	}
+	pAllow, resAllow, err := executeForTestWithPolicy(t, syncTool, externalsource.WritePolicyAlwaysAllow, safeFeatureArgs)
+	if err != nil || resAllow.Confirmation != nil || len(pAllow.executed) != 1 || pAllow.executed[0] != "GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM" {
+		t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM safe feature branch under always_allow: res=%+v err=%v executed=%v", resAllow, err, pAllow.executed)
+	}
+	pAsk, resAsk, err := executeForTestWithPolicy(t, syncTool, externalsource.WritePolicyAlwaysAsk, safeFeatureArgs)
+	if err != nil || resAsk.Confirmation == nil || resAsk.Confirmation.Card.CanRemember || len(pAsk.executed) != 0 {
+		t.Fatalf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM safe feature branch under always_ask: res=%+v err=%v executed=%v", resAsk, err, pAsk.executed)
+	}
+}
