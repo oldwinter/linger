@@ -27,6 +27,9 @@ type PromptCacheTelemetryInput struct {
 	Provider              string
 	RuntimeType           string
 	Model                 string
+	InputTokens           int64
+	OutputTokens          int64
+	HasSelectedStepTokens bool
 	CacheReadTokens       int64
 	CacheWriteTokens      int64
 	LastTurnAt            time.Time
@@ -42,11 +45,21 @@ type PromptCacheTelemetry struct {
 	TTLSeconds int32
 }
 
+type persistedPromptCacheLastUsage struct {
+	Input      int64 `json:"input"`
+	CacheRead  int64 `json:"cache_read"`
+	CacheWrite int64 `json:"cache_write"`
+	Output     int64 `json:"output"`
+}
+
 type persistedPromptCachePayload struct {
-	PromptCacheExpiresAt  *string `json:"prompt_cache_expires_at"`
-	PromptCacheEstimated  *bool   `json:"prompt_cache_estimated"`
-	PromptCacheTokens     *int64  `json:"prompt_cache_tokens"`
-	PromptCacheTTLSeconds *int32  `json:"prompt_cache_ttl_seconds"`
+	Model                 string                         `json:"model"`
+	IsLocal               *bool                          `json:"is_local"`
+	LastUsage             *persistedPromptCacheLastUsage `json:"last_usage"`
+	PromptCacheExpiresAt  *string                        `json:"prompt_cache_expires_at"`
+	PromptCacheEstimated  *bool                          `json:"prompt_cache_estimated"`
+	PromptCacheTokens     *int64                         `json:"prompt_cache_tokens"`
+	PromptCacheTTLSeconds *int32                         `json:"prompt_cache_ttl_seconds"`
 }
 
 // isLocalOrUnknownPromptCacheTarget returns true for local inference engines
@@ -109,8 +122,37 @@ func ResolvePromptCacheTelemetry(input PromptCacheTelemetryInput) *PromptCacheTe
 	if len(input.PersistedUsageUpdated) > 0 {
 		var wire persistedPromptCachePayload
 		if json.Unmarshal(input.PersistedUsageUpdated, &wire) == nil {
+			// Verify persisted usage.updated belongs to the same model and
+			// selected step before attaching (or falling back from) it so
+			// telemetry from an earlier model/step can never attach here.
+			if wire.IsLocal != nil && *wire.IsLocal {
+				return nil
+			}
+			if isConcreteTelemetryModel(input.RuntimeType, wire.Model) {
+				if isLocalOrUnknownPromptCacheTarget(false, "", input.RuntimeType, wire.Model) {
+					return nil
+				}
+				if isConcreteTelemetryModel(input.RuntimeType, input.Model) &&
+					!sameTelemetryModel(input.RuntimeType, wire.Model, input.Model) {
+					return nil
+				}
+			}
+			if wire.LastUsage != nil {
+				if max(wire.LastUsage.CacheRead, 0) != max(input.CacheReadTokens, 0) ||
+					max(wire.LastUsage.CacheWrite, 0) != max(input.CacheWriteTokens, 0) {
+					return nil
+				}
+				if input.HasSelectedStepTokens &&
+					(max(wire.LastUsage.Input, 0) != max(input.InputTokens, 0) ||
+						max(wire.LastUsage.Output, 0) != max(input.OutputTokens, 0)) {
+					return nil
+				}
+			}
 			if wire.PromptCacheExpiresAt != nil && strings.TrimSpace(*wire.PromptCacheExpiresAt) != "" &&
 				wire.PromptCacheTTLSeconds != nil && *wire.PromptCacheTTLSeconds > 0 && *wire.PromptCacheTTLSeconds <= maxPromptCacheTTLSeconds {
+				if wire.PromptCacheTokens != nil && *wire.PromptCacheTokens > 0 && *wire.PromptCacheTokens != cachedTokens {
+					return nil
+				}
 				if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(*wire.PromptCacheExpiresAt)); err == nil {
 					tokens := cachedTokens
 					if wire.PromptCacheTokens != nil && *wire.PromptCacheTokens > 0 {

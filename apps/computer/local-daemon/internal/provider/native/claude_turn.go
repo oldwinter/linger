@@ -100,6 +100,7 @@ type claudePendingResponse struct {
 	hasToolUse            bool
 	usage                 *TokenCount
 	promptCacheTTLSeconds int
+	promptCacheEstimated  bool
 	observed              time.Time
 }
 
@@ -144,8 +145,9 @@ func (t *claudeTurn) noteMessage(agent string, message claudeMessage, observed t
 	if message.Usage != nil {
 		count := message.Usage.count()
 		pending.usage = &count
-		if ttl := message.Usage.promptCacheTTLSeconds(); ttl > 0 {
+		if ttl, estimated := message.Usage.promptCacheTTL(); ttl > 0 {
 			pending.promptCacheTTLSeconds = ttl
+			pending.promptCacheEstimated = estimated
 		}
 	}
 }
@@ -163,6 +165,7 @@ func (t *claudeTurn) flushResponse(agent string) {
 		MessageID:             pending.id,
 		Engine:                "claude",
 		PromptCacheTTLSeconds: pending.promptCacheTTLSeconds,
+		PromptCacheEstimated:  pending.promptCacheEstimated,
 	}
 	if agent == "" && pending.stopReason == "max_tokens" && !pending.hasToolUse && pending.hasText {
 		response.TruncatedReason = TruncatedReasonMaxTokens
@@ -279,17 +282,25 @@ type claudeTokenTally struct {
 	ThinkingTokens           *int64                    `json:"thinking_tokens"`
 }
 
-func (u claudeTokenTally) promptCacheTTLSeconds() int {
+func (u claudeTokenTally) promptCacheTTL() (ttlSeconds int, estimated bool) {
 	if u.CacheCreation == nil {
-		return 0
+		return 0, false
 	}
-	if u.CacheCreation.Ephemeral1hInputTokens > 0 {
-		return 3600
+	has5m := u.CacheCreation.Ephemeral5mInputTokens > 0
+	has1h := u.CacheCreation.Ephemeral1hInputTokens > 0
+	if has5m && has1h {
+		// Mixed 5m + 1h buckets expire their 5m portion first; report the
+		// conservative shorter window as estimated so the countdown never
+		// overclaims an exact 1h cache lifetime.
+		return 300, true
 	}
-	if u.CacheCreation.Ephemeral5mInputTokens > 0 {
-		return 300
+	if has1h {
+		return 3600, false
 	}
-	return 0
+	if has5m {
+		return 300, false
+	}
+	return 0, false
 }
 
 func (u claudeTokenTally) count() TokenCount {

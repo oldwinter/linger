@@ -12357,6 +12357,9 @@ export const runnerGatewayEnvelopeSchema = {
             prompt_cache_expires_at: {
               $ref: "#/$defs/Timestamp",
             },
+            prompt_cache_estimated: {
+              type: "boolean",
+            },
           },
         },
         {

@@ -65,6 +65,7 @@
     "sidebarUsageNavLabel": "用量",
     "sidebarTailTodayTokensTitle": "今日 Token：{value}",
     "sidebarTailTodayCostTitle": "今日估算费用：{value}",
+    "sidebarTailUsageUnavailableTitle": "今日用量暂不可用",
     "sidebarTailPlanLimitTitle": "最紧套餐限额（{window}）：已用 {percent}%",
     "sidebarTailPlanLimitUnavailableTitle": "当前暂无活跃套餐限额数据"
   }

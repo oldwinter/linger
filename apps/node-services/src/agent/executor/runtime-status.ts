@@ -226,13 +226,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         return;
       }
       const hasLegacyIncompatibleEvent = events.some(
-        ({ event }) =>
-          "mcp_diagnosis" in event ||
-          "queue_ahead" in event ||
-          "progress" in event ||
-          "goal_state" in event ||
-          event.type === "usage.updated" ||
-          ("stage" in event && event.stage === "yielded"),
+        ({ event }) => topLegacyIncompatibleFeature(event) !== null,
       );
       if (!isHttpBadRequest(error) || !hasLegacyIncompatibleEvent) {
         throw error;
@@ -241,6 +235,24 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         executionId,
         operation: "offerPresentationEvents",
       });
+      // When a multi-event batch mixes independent optional feature families
+      // (for example status.changed mcp_diagnosis alongside usage.updated
+      // prompt_cache_*), isolate each sub-batch before stripping so a server
+      // rejecting only one family never causes supported fields on sibling
+      // events to be dropped. Command IDs and event order stay preserved.
+      if (events.length > 1) {
+        const distinctTopFeatures = new Set<string>();
+        for (const { event } of events) {
+          const top = topLegacyIncompatibleFeature(event);
+          if (top !== null) distinctTopFeatures.add(top);
+        }
+        if (distinctTopFeatures.size > 1) {
+          const mid = Math.floor(events.length / 2);
+          await this.#offer(executionId, events.slice(0, mid), isRunRevoked);
+          await this.#offer(executionId, events.slice(mid), isRunRevoked);
+          return;
+        }
+      }
       // Strip only the newest optional fields first so older TeamHub releases
       // that already accept usage.updated / queue_ahead keep core telemetry.
       const hasPromptCacheFields = events.some(
@@ -435,6 +447,57 @@ type OpenStatusResult = Awaited<
 type OfferedEvent = Parameters<
   RuntimeStatusPublisherOptions["client"]["offerPresentationEvents"]
 >[0]["events"][number];
+
+const topLegacyIncompatibleFeature = (
+  event: OfferedEvent["event"],
+): string | null => {
+  if (event.type === "usage.updated") {
+    if (
+      "prompt_cache_expires_at" in event ||
+      "prompt_cache_estimated" in event ||
+      "prompt_cache_tokens" in event ||
+      "prompt_cache_ttl_seconds" in event
+    ) {
+      return "prompt_cache";
+    }
+    if (
+      "truncated_reason" in event ||
+      "truncated_message_id" in event ||
+      (Array.isArray(event.steps) &&
+        event.steps.some((step) => "truncated_reason" in step))
+    ) {
+      return "truncation";
+    }
+    if (
+      "cumulative_usage_source" in event ||
+      "engine" in event ||
+      "is_local" in event ||
+      "prompt_ms" in event ||
+      "decode_ms" in event ||
+      "tokens_per_second" in event ||
+      (Array.isArray(event.steps) &&
+        event.steps.some(
+          (step) =>
+            "engine" in step ||
+            "prompt_ms" in step ||
+            "decode_ms" in step ||
+            "tokens_per_second" in step,
+        ))
+    ) {
+      return "reply_telemetry";
+    }
+    if ("last_usage_source" in event) {
+      return "last_usage_source";
+    }
+    return "usage";
+  }
+  if ("mcp_diagnosis" in event) return "mcp_diagnosis";
+  if ("goal_state" in event) return "goal_state";
+  if ("stage" in event && event.stage === "yielded") return "yielded";
+  if ("queue_ahead" in event) return "queue_ahead";
+  if ("progress" in event) return "progress";
+  return null;
+};
 
 const isHttpBadRequest = (error: unknown): boolean =>
   isRecord(error) && error.status === 400;

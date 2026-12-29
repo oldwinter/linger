@@ -458,6 +458,7 @@ type SelectedRunContextUsage struct {
 	Explicit         bool
 	Model            string
 	AnyModel         string
+	Provider         string
 	HasEntries       bool
 	AmbiguousOpOrder bool
 	Compacted        bool
@@ -541,9 +542,6 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 				if entry.CompactionCount != nil && *entry.CompactionCount > 0 {
 					compactionTotal += *entry.CompactionCount
 				}
-				if prov := strings.TrimSpace(entry.Provider); prov != "" {
-					latestUsageProv = prov
-				}
 			}
 		}
 		var runUsageUpdatedRaw []byte
@@ -559,6 +557,7 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		latestUsageRunID = runID
 		latestUsageRaw = run.Usage
 		latestUsage = selected.Last
+		latestUsageProv = selected.Provider
 		if selected.Model != "" {
 			latestUsageModel = selected.Model
 		} else if selected.AnyModel != "" {
@@ -610,6 +609,9 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 			UsageUpdatedLookupFailed: input.UsageUpdatedLookupFailed,
 		})
 		latestUsage = resolvedSingleStep.Last
+		if resolvedSingleStep.Selected.Provider != "" {
+			latestUsageProv = resolvedSingleStep.Selected.Provider
+		}
 		if isConcreteTelemetryModel(runtimeType, resolvedSingleStep.Model) && !isConcreteTelemetryModel(runtimeType, latestUsageModel) {
 			latestUsageModel = resolvedSingleStep.Model
 		}
@@ -719,7 +721,10 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 			Availability:          availability,
 			Provider:              latestUsageProv,
 			RuntimeType:           runtimeType,
-			Model:                 displayModel,
+			Model:                 kvExpectedModel,
+			InputTokens:           inTok,
+			OutputTokens:          outTok,
+			HasSelectedStepTokens: true,
 			CacheReadTokens:       cacheRead,
 			CacheWriteTokens:      cacheWrite,
 			LastTurnAt:            latestUsageRunTime,

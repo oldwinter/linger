@@ -1850,6 +1850,9 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         event.prompt_cache_expires_at.trim().length > 0
           ? { promptCacheExpiresAt: event.prompt_cache_expires_at.trim() }
           : {}),
+        ...(typeof event.prompt_cache_estimated === "boolean"
+          ? { promptCacheEstimated: event.prompt_cache_estimated }
+          : {}),
       };
     }
     case "file.created":

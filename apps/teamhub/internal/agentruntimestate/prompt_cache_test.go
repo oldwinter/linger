@@ -182,3 +182,130 @@ func TestBuildRoomAgentContextTelemetryPromptCacheEndToEnd(t *testing.T) {
 		t.Fatalf("PromptCacheTtlSeconds = %v, want 300", got.PromptCacheTtlSeconds)
 	}
 }
+
+func TestResolvePromptCacheTelemetryRejectsMismatchedModelOrStep(t *testing.T) {
+	turnTime := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	expires := turnTime.Add(time.Hour).Format(time.RFC3339)
+
+	t.Run("omits telemetry when persisted usage.updated model mismatches selected model", func(t *testing.T) {
+		payload := []byte(`{"type":"usage.updated","model":"claude-opus-4-5","last_usage":{"input":1000,"cache_read":20000,"cache_write":4000,"output":500},"prompt_cache_expires_at":"` + expires + `","prompt_cache_estimated":false,"prompt_cache_tokens":24000,"prompt_cache_ttl_seconds":3600}`)
+		got := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			IsLocal:               false,
+			Availability:          httpapi.RoomContextTelemetryAvailabilityExact,
+			Provider:              "anthropic",
+			RuntimeType:           "claude",
+			Model:                 "claude-sonnet-4-5",
+			InputTokens:           1000,
+			OutputTokens:          500,
+			HasSelectedStepTokens: true,
+			CacheReadTokens:       20000,
+			CacheWriteTokens:      4000,
+			LastTurnAt:            turnTime,
+			HasLastTurnTime:       true,
+			PersistedUsageUpdated: payload,
+		})
+		if got != nil {
+			t.Fatalf("expected nil on mismatched model, got %+v", got)
+		}
+	})
+
+	t.Run("omits telemetry when persisted usage.updated step tokens mismatch selected step", func(t *testing.T) {
+		payload := []byte(`{"type":"usage.updated","model":"claude-sonnet-4-5","last_usage":{"input":500,"cache_read":8000,"cache_write":1000,"output":200},"prompt_cache_expires_at":"` + expires + `","prompt_cache_estimated":false,"prompt_cache_tokens":9000,"prompt_cache_ttl_seconds":3600}`)
+		got := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			IsLocal:               false,
+			Availability:          httpapi.RoomContextTelemetryAvailabilityExact,
+			Provider:              "anthropic",
+			RuntimeType:           "claude",
+			Model:                 "claude-sonnet-4-5",
+			InputTokens:           1000,
+			OutputTokens:          500,
+			HasSelectedStepTokens: true,
+			CacheReadTokens:       20000,
+			CacheWriteTokens:      4000,
+			LastTurnAt:            turnTime,
+			HasLastTurnTime:       true,
+			PersistedUsageUpdated: payload,
+		})
+		if got != nil {
+			t.Fatalf("expected nil on mismatched step tokens, got %+v", got)
+		}
+	})
+
+	t.Run("attaches cleanly when persisted usage.updated model and step both match", func(t *testing.T) {
+		payload := []byte(`{"type":"usage.updated","model":"claude-sonnet-4-5","last_usage":{"input":1000,"cache_read":20000,"cache_write":4000,"output":500},"prompt_cache_expires_at":"` + expires + `","prompt_cache_estimated":false,"prompt_cache_tokens":24000,"prompt_cache_ttl_seconds":3600}`)
+		got := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			IsLocal:               false,
+			Availability:          httpapi.RoomContextTelemetryAvailabilityExact,
+			Provider:              "anthropic",
+			RuntimeType:           "claude",
+			Model:                 "claude-sonnet-4-5",
+			InputTokens:           1000,
+			OutputTokens:          500,
+			HasSelectedStepTokens: true,
+			CacheReadTokens:       20000,
+			CacheWriteTokens:      4000,
+			LastTurnAt:            turnTime,
+			HasLastTurnTime:       true,
+			PersistedUsageUpdated: payload,
+		})
+		if got == nil || got.TTLSeconds != 3600 || got.Estimated || got.Tokens != 24000 {
+			t.Fatalf("expected matching exact 1h telemetry, got %+v", got)
+		}
+	})
+
+	t.Run("BuildRoomAgentContextTelemetry binds persisted prompt cache to selected model and step", func(t *testing.T) {
+		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		runUsage, err := json.Marshal(map[string][]RunUsage{
+			"op_1": {
+				{
+					Model:          "claude-sonnet-4-5",
+					Provider:       "anthropic",
+					RunTokenCounts: RunTokenCounts{Input: 1000, CacheRead: 18000, CacheWrite: 2000, Output: 500},
+					Last:           &RunTokenCounts{Input: 1000, CacheRead: 18000, CacheWrite: 2000, Output: 500},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mismatchedPayload := []byte(`{"type":"usage.updated","model":"claude-haiku-4-5","last_usage":{"input":1000,"cache_read":18000,"cache_write":2000,"output":500},"prompt_cache_expires_at":"` + now.Add(time.Hour).Format(time.RFC3339) + `","prompt_cache_estimated":false,"prompt_cache_tokens":20000,"prompt_cache_ttl_seconds":3600}`)
+		gotMismatch := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID: "actor_claude",
+			RuntimeType:  "claude",
+			RuntimeModel: "claude-sonnet-4-5",
+			HasContext:   true,
+			HasSession:   true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_mismatch",
+				Status:     "succeeded",
+				Usage:      runUsage,
+				CreatedAt:  pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+			}},
+			UsageUpdatedByRunID: map[string][]byte{"run_mismatch": mismatchedPayload},
+		})
+		if gotMismatch.PromptCacheExpiresAt != nil || gotMismatch.PromptCacheTtlSeconds != nil {
+			t.Fatalf("expected nil prompt cache when persisted model mismatches, got expires=%v ttl=%v", gotMismatch.PromptCacheExpiresAt, gotMismatch.PromptCacheTtlSeconds)
+		}
+
+		matchingPayload := []byte(`{"type":"usage.updated","model":"claude-sonnet-4-5","last_usage":{"input":1000,"cache_read":18000,"cache_write":2000,"output":500},"prompt_cache_expires_at":"` + now.Add(time.Hour).Format(time.RFC3339) + `","prompt_cache_estimated":false,"prompt_cache_tokens":20000,"prompt_cache_ttl_seconds":3600}`)
+		gotMatch := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID: "actor_claude",
+			RuntimeType:  "claude",
+			RuntimeModel: "claude-sonnet-4-5",
+			HasContext:   true,
+			HasSession:   true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_match",
+				Status:     "succeeded",
+				Usage:      runUsage,
+				CreatedAt:  pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+			}},
+			UsageUpdatedByRunID: map[string][]byte{"run_match": matchingPayload},
+		})
+		if gotMatch.PromptCacheTtlSeconds == nil || *gotMatch.PromptCacheTtlSeconds != 3600 || gotMatch.PromptCacheEstimated == nil || *gotMatch.PromptCacheEstimated {
+			t.Fatalf("expected matching exact 1h telemetry, got %+v", gotMatch)
+		}
+	})
+}

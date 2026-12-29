@@ -56,6 +56,11 @@ type ModelResponse struct {
 	// TTL window in seconds (for example 300 for 5m or 3600 for 1h) when
 	// observed in native response usage metadata.
 	PromptCacheTTLSeconds int
+	// PromptCacheEstimated is true when the effective TTL is a conservative
+	// bound rather than a single exact cache tier (for example when Anthropic
+	// reports both ephemeral_5m_input_tokens and ephemeral_1h_input_tokens in
+	// the same response, so the shorter 5m window is reported conservatively).
+	PromptCacheEstimated bool
 }
 
 // modelRequestClock derives each agent's request start and first item from

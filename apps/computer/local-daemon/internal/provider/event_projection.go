@@ -706,6 +706,9 @@ func modelRespondedEvent(response native.ModelResponse, respondedAt time.Time, i
 	if includePromptCache && response.PromptCacheTTLSeconds > 0 && response.PromptCacheTTLSeconds <= 86400 &&
 		(response.Usage.CacheRead > 0 || response.Usage.CacheWrite > 0) {
 		event["prompt_cache_ttl_seconds"] = response.PromptCacheTTLSeconds
+		if response.PromptCacheEstimated {
+			event["prompt_cache_estimated"] = true
+		}
 		if !respondedAt.IsZero() {
 			event["prompt_cache_expires_at"] = respondedAt.UTC().Add(time.Duration(response.PromptCacheTTLSeconds) * time.Second).Format(time.RFC3339)
 		}

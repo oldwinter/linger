@@ -636,7 +636,10 @@ function applyLiveUsageToEntry(
   if (
     isLiveUsageModelMismatch(liveUsage.model, entry.model, entry.runtime_type)
   ) {
-    return { entry, liveOverlayApplied: false };
+    return {
+      entry: clearPromptCacheFields(entry),
+      liveOverlayApplied: false,
+    };
   }
   const sanitizedEntry = entryMatchesUntrustedACPLiveUsage(
     entry,
@@ -683,10 +686,12 @@ function applyLiveUsageToEntry(
     liveUsage.kv_degraded_reason ??
     sanitizedEntry.last_usage?.kv_degraded_reason;
 
-  const promptCacheFields = resolveLivePromptCacheFields(
-    sanitizedEntry,
-    liveUsage,
-  );
+  const untrustedLiveUsage =
+    contextUsedTokens === 0 ||
+    isUntrustedACPLiveUsage(liveUsage, sanitizedEntry.runtime_type);
+  const promptCacheFields = untrustedLiveUsage
+    ? CLEARED_PROMPT_CACHE_FIELDS
+    : resolveLivePromptCacheFields(sanitizedEntry, liveUsage);
 
   // Overlay live tokens when actively running or when persisted telemetry has
   // no usage yet; otherwise still propagate Pi KV diagnostics and prompt-cache
@@ -735,7 +740,10 @@ function applyLiveUsageToEntry(
     !agentWorking &&
     sanitizedEntry.availability === "stale_post_compaction"
   ) {
-    return { entry: sanitizedEntry, liveOverlayApplied: false };
+    return {
+      entry: clearPromptCacheFields(sanitizedEntry),
+      liveOverlayApplied: false,
+    };
   }
 
   // When idle, never override TeamHub's authoritative unavailable verdict once
@@ -746,13 +754,13 @@ function applyLiveUsageToEntry(
     ((sanitizedEntry.session_usage?.run_count ?? 0) > 0 ||
       (sanitizedEntry.session_usage?.total_tokens ?? 0) > 0)
   ) {
-    return { entry: sanitizedEntry, liveOverlayApplied: false };
+    return {
+      entry: clearPromptCacheFields(sanitizedEntry),
+      liveOverlayApplied: false,
+    };
   }
 
-  if (
-    contextUsedTokens === 0 ||
-    isUntrustedACPLiveUsage(liveUsage, sanitizedEntry.runtime_type)
-  ) {
+  if (untrustedLiveUsage) {
     return {
       entry: clearPromptCacheFields(sanitizedEntry),
       liveOverlayApplied: false,

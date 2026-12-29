@@ -21,6 +21,16 @@ export interface TenantUsageSummaryFilters {
   readonly roomId?: string;
 }
 
+export function tenantUsageSummaryQueryPrefix(tenantId: string) {
+  return ["teamhub", tenantId, "usage-summary"] as const;
+}
+
+export function msUntilNextUtcMidnight(nowMs = Date.now()): number {
+  const dayMs = 86_400_000;
+  const elapsedInDay = ((nowMs % dayMs) + dayMs) % dayMs;
+  return Math.max(1_000, dayMs - elapsedInDay);
+}
+
 export function tenantUsageSummaryQueryKey(
   tenantId: string,
   filters: TenantUsageSummaryFilters = {},
@@ -108,6 +118,6 @@ export function tenantUsageSummaryQueryOptions(
       };
     },
     staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
   });
 }

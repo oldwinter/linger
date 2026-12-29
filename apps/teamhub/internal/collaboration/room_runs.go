@@ -360,10 +360,128 @@ func (s *Service) RuntimePresentationEvents(ctx context.Context, run store.GetRo
 	}, nil
 }
 
+const tenantUsageRawRunsLimit = 5000
+
+func mapDailyRunBucketsToUsageRows(rows []store.ListTenantUsageDailyBucketsFromRunsForAccountRow) []agentruntimestate.TenantUsageBucketRow {
+	buckets := make([]agentruntimestate.TenantUsageBucketRow, 0, len(rows))
+	for _, row := range rows {
+		buckets = append(buckets, agentruntimestate.TenantUsageBucketRow{
+			BucketDay:             row.BucketDay,
+			AgentActorID:          row.AgentActorID,
+			AgentDisplayName:      row.AgentDisplayName,
+			RoomID:                row.RoomID,
+			WorkloadKind:          row.WorkloadKind,
+			Provider:              row.Provider,
+			Model:                 row.Model,
+			RuntimeType:           row.RuntimeType,
+			RuntimeModel:          row.RuntimeModel,
+			InputTokens:           row.InputTokens,
+			CacheReadTokens:       row.CacheReadTokens,
+			CacheWriteTokens:      row.CacheWriteTokens,
+			OutputTokens:          row.OutputTokens,
+			ReasoningTokens:       row.ReasoningTokens,
+			LocalTokens:           row.LocalTokens,
+			CloudTokens:           row.CloudTokens,
+			RunCount:              row.RunCount,
+			SucceededCount:        row.SucceededCount,
+			FailedCount:           row.FailedCount,
+			CanceledCount:         row.CanceledCount,
+			CompactionCount:       row.CompactionCount,
+			EstimatedCostMicrousd: row.EstimatedCostMicrousd,
+		})
+	}
+	return buckets
+}
+
+func (s *Service) buildBucketedTenantUsageSummary(
+	ctx context.Context,
+	accountID, tenantID string,
+	normalizedRange httpapi.TenantUsageSummaryRange,
+	now, since time.Time,
+	trimmedAgent, trimmedRoom string,
+	buckets []agentruntimestate.TenantUsageBucketRow,
+) (httpapi.TenantUsageSummary, error) {
+	sinceTS := pgtype.Timestamptz{Time: since, Valid: true}
+	recentRows, recentErr := s.queries.ListTenantUsageRecentRunsForAccount(ctx, store.ListTenantUsageRecentRunsForAccountParams{
+		AccountID:    accountID,
+		TenantID:     tenantID,
+		Since:        sinceTS,
+		AgentActorID: trimmedAgent,
+		RoomID:       trimmedRoom,
+	})
+	if recentErr != nil {
+		return httpapi.TenantUsageSummary{}, internal("list Tenant recent usage runs", recentErr)
+	}
+	failureRows, failureErr := s.queries.ListTenantUsageFailureCodesForAccount(ctx, store.ListTenantUsageFailureCodesForAccountParams{
+		AccountID:    accountID,
+		TenantID:     tenantID,
+		Since:        sinceTS,
+		AgentActorID: trimmedAgent,
+		RoomID:       trimmedRoom,
+	})
+	if failureErr != nil {
+		return httpapi.TenantUsageSummary{}, internal("list Tenant usage failure codes", failureErr)
+	}
+	durationRows, durationErr := s.queries.ListTenantUsageAgentAvgDurationForAccount(ctx, store.ListTenantUsageAgentAvgDurationForAccountParams{
+		AccountID:    accountID,
+		TenantID:     tenantID,
+		Since:        sinceTS,
+		AgentActorID: trimmedAgent,
+		RoomID:       trimmedRoom,
+	})
+	if durationErr != nil {
+		return httpapi.TenantUsageSummary{}, internal("list Tenant usage durations", durationErr)
+	}
+
+	recentRuns := make([]agentruntimestate.TenantUsageRunRow, 0, len(recentRows))
+	for _, row := range recentRows {
+		recentRuns = append(recentRuns, agentruntimestate.TenantUsageRunRow{
+			RunID:            row.RunID,
+			AgentActorID:     row.AgentActorID,
+			AgentDisplayName: row.AgentDisplayName,
+			EffectiveRoomID:  row.EffectiveRoomID,
+			RuntimeType:      row.RuntimeType,
+			RuntimeModel:     row.RuntimeModel,
+			Status:           row.Status,
+			Usage:            row.Usage,
+			Terminal:         row.Terminal,
+			CreatedAt:        row.CreatedAt,
+			StartedAt:        row.StartedAt,
+			FinishedAt:       row.FinishedAt,
+			UpdatedAt:        row.UpdatedAt,
+		})
+	}
+	failureCodes := make([]agentruntimestate.TenantUsageFailureCodeRow, 0, len(failureRows))
+	for _, row := range failureRows {
+		failureCodes = append(failureCodes, agentruntimestate.TenantUsageFailureCodeRow{
+			Code:  row.FailureCode,
+			Count: row.FailureCount,
+		})
+	}
+	durations := make([]agentruntimestate.TenantUsageAgentDurationRow, 0, len(durationRows))
+	for _, row := range durationRows {
+		durations = append(durations, agentruntimestate.TenantUsageAgentDurationRow{
+			AgentActorID:  row.AgentActorID,
+			AvgDurationMs: row.AvgDurationMs,
+		})
+	}
+
+	return agentruntimestate.BuildTenantUsageSummaryFromBuckets(agentruntimestate.TenantUsageBucketSummaryInput{
+		TenantID:       tenantID,
+		Range:          normalizedRange,
+		Now:            now,
+		Buckets:        buckets,
+		RecentRuns:     recentRuns,
+		FailureCodes:   failureCodes,
+		AgentDurations: durations,
+	}), nil
+}
+
 // TenantUsageSummary aggregates tenant-scoped Agent usage visible to the
 // signed-in Account across the requested lookback window (7d, 30d, or 90d) and
 // optional filters, preferring durable daily agent_usage_buckets rollups with
-// a seamless fallback to agent_local_runs for pre-migration / unbucketed rows.
+// SQL-aggregated pre-bucket backfill across the full 371-day heatmap window
+// and an uncapped rollup fallback whenever raw history exceeds 5000 runs.
 func (s *Service) TenantUsageSummary(
 	ctx context.Context,
 	accountID, tenantID string,
@@ -391,40 +509,15 @@ func (s *Service) TenantUsageSummary(
 	}
 
 	if len(bucketRows) > 0 {
-		sinceTS := pgtype.Timestamptz{Time: since, Valid: true}
-		recentRows, recentErr := s.queries.ListTenantUsageRecentRunsForAccount(ctx, store.ListTenantUsageRecentRunsForAccountParams{
-			AccountID:    accountID,
-			TenantID:     tenantID,
-			Since:        sinceTS,
-			AgentActorID: trimmedAgent,
-			RoomID:       trimmedRoom,
-		})
-		if recentErr != nil {
-			return httpapi.TenantUsageSummary{}, internal("list Tenant recent usage runs", recentErr)
-		}
-		failureRows, failureErr := s.queries.ListTenantUsageFailureCodesForAccount(ctx, store.ListTenantUsageFailureCodesForAccountParams{
-			AccountID:    accountID,
-			TenantID:     tenantID,
-			Since:        sinceTS,
-			AgentActorID: trimmedAgent,
-			RoomID:       trimmedRoom,
-		})
-		if failureErr != nil {
-			return httpapi.TenantUsageSummary{}, internal("list Tenant usage failure codes", failureErr)
-		}
-		durationRows, durationErr := s.queries.ListTenantUsageAgentAvgDurationForAccount(ctx, store.ListTenantUsageAgentAvgDurationForAccountParams{
-			AccountID:    accountID,
-			TenantID:     tenantID,
-			Since:        sinceTS,
-			AgentActorID: trimmedAgent,
-			RoomID:       trimmedRoom,
-		})
-		if durationErr != nil {
-			return httpapi.TenantUsageSummary{}, internal("list Tenant usage durations", durationErr)
-		}
-
 		buckets := make([]agentruntimestate.TenantUsageBucketRow, 0, len(bucketRows))
+		var earliestBucketDay time.Time
 		for _, row := range bucketRows {
+			if row.BucketDay.Valid {
+				day := agentruntimestate.StartOfUTCDay(row.BucketDay.Time)
+				if earliestBucketDay.IsZero() || day.Before(earliestBucketDay) {
+					earliestBucketDay = day
+				}
+			}
 			buckets = append(buckets, agentruntimestate.TenantUsageBucketRow{
 				BucketDay:             row.BucketDay,
 				AgentActorID:          row.AgentActorID,
@@ -450,48 +543,28 @@ func (s *Service) TenantUsageSummary(
 				EstimatedCostMicrousd: row.EstimatedCostMicrousd,
 			})
 		}
-		recentRuns := make([]agentruntimestate.TenantUsageRunRow, 0, len(recentRows))
-		for _, row := range recentRows {
-			recentRuns = append(recentRuns, agentruntimestate.TenantUsageRunRow{
-				RunID:            row.RunID,
-				AgentActorID:     row.AgentActorID,
-				AgentDisplayName: row.AgentDisplayName,
-				EffectiveRoomID:  row.EffectiveRoomID,
-				RuntimeType:      row.RuntimeType,
-				RuntimeModel:     row.RuntimeModel,
-				Status:           row.Status,
-				Usage:            row.Usage,
-				Terminal:         row.Terminal,
-				CreatedAt:        row.CreatedAt,
-				StartedAt:        row.StartedAt,
-				FinishedAt:       row.FinishedAt,
-				UpdatedAt:        row.UpdatedAt,
+
+		// Migration 00976 only backfilled 90 days into agent_usage_buckets.
+		// Whenever existing buckets start after sinceHeatmap, aggregate older
+		// agent_local_runs strictly before earliestBucketDay in SQL (with no
+		// 5000-row cap) so pre-bucket days in the 53-week heatmap are never
+		// fabricated as zero.
+		if !earliestBucketDay.IsZero() && earliestBucketDay.After(sinceHeatmap) {
+			supplementalRows, suppErr := s.queries.ListTenantUsageDailyBucketsFromRunsForAccount(ctx, store.ListTenantUsageDailyBucketsFromRunsForAccountParams{
+				AccountID:    accountID,
+				TenantID:     tenantID,
+				Since:        pgtype.Timestamptz{Time: sinceHeatmap, Valid: true},
+				Until:        pgtype.Timestamptz{Time: earliestBucketDay, Valid: true},
+				AgentActorID: trimmedAgent,
+				RoomID:       trimmedRoom,
 			})
-		}
-		failureCodes := make([]agentruntimestate.TenantUsageFailureCodeRow, 0, len(failureRows))
-		for _, row := range failureRows {
-			failureCodes = append(failureCodes, agentruntimestate.TenantUsageFailureCodeRow{
-				Code:  row.FailureCode,
-				Count: row.FailureCount,
-			})
-		}
-		durations := make([]agentruntimestate.TenantUsageAgentDurationRow, 0, len(durationRows))
-		for _, row := range durationRows {
-			durations = append(durations, agentruntimestate.TenantUsageAgentDurationRow{
-				AgentActorID:  row.AgentActorID,
-				AvgDurationMs: row.AvgDurationMs,
-			})
+			if suppErr != nil {
+				return httpapi.TenantUsageSummary{}, internal("list Tenant supplemental usage buckets", suppErr)
+			}
+			buckets = append(buckets, mapDailyRunBucketsToUsageRows(supplementalRows)...)
 		}
 
-		return agentruntimestate.BuildTenantUsageSummaryFromBuckets(agentruntimestate.TenantUsageBucketSummaryInput{
-			TenantID:       tenantID,
-			Range:          normalizedRange,
-			Now:            now,
-			Buckets:        buckets,
-			RecentRuns:     recentRuns,
-			FailureCodes:   failureCodes,
-			AgentDurations: durations,
-		}), nil
+		return s.buildBucketedTenantUsageSummary(ctx, accountID, tenantID, normalizedRange, now, since, trimmedAgent, trimmedRoom, buckets)
 	}
 
 	rows, err := s.queries.ListTenantUsageRunsForAccount(ctx, store.ListTenantUsageRunsForAccountParams{
@@ -503,6 +576,24 @@ func (s *Service) TenantUsageSummary(
 	})
 	if err != nil {
 		return httpapi.TenantUsageSummary{}, internal("list Tenant usage runs", err)
+	}
+
+	// If raw history hits the 5000-row query ceiling, aggregate the full
+	// 371-day window directly in SQL so older heatmap days are not truncated
+	// into fabricated zero cells.
+	if len(rows) >= tenantUsageRawRunsLimit {
+		aggregatedRows, aggErr := s.queries.ListTenantUsageDailyBucketsFromRunsForAccount(ctx, store.ListTenantUsageDailyBucketsFromRunsForAccountParams{
+			AccountID:    accountID,
+			TenantID:     tenantID,
+			Since:        pgtype.Timestamptz{Time: sinceHeatmap, Valid: true},
+			Until:        pgtype.Timestamptz{Time: todayStart.AddDate(0, 0, 1), Valid: true},
+			AgentActorID: trimmedAgent,
+			RoomID:       trimmedRoom,
+		})
+		if aggErr != nil {
+			return httpapi.TenantUsageSummary{}, internal("aggregate Tenant usage runs", aggErr)
+		}
+		return s.buildBucketedTenantUsageSummary(ctx, accountID, tenantID, normalizedRange, now, since, trimmedAgent, trimmedRoom, mapDailyRunBucketsToUsageRows(aggregatedRows))
 	}
 
 	runRows := make([]agentruntimestate.TenantUsageRunRow, 0, len(rows))

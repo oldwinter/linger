@@ -1,5 +1,6 @@
 import { useMemo, useState, type CSSProperties } from "react";
 
+import { useTheme } from "@/app/theme";
 import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import type { TeamHubTenantUsageHeatmapDay } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
@@ -17,40 +18,52 @@ interface HeatmapWeekColumn {
   readonly cells: ReadonlyArray<TeamHubTenantUsageHeatmapDay | null>;
 }
 
-// Calibrated light/dark fills expressed via CSS light-dark() instead of 18
-// one-off Tailwind opacity utilities so the lazy Usage page stays off the
-// initial global CSS bundle budget while keeping identical Porcelain Light and
-// OLED Dark swatch colors.
-const LEVEL_SWATCH_STYLE: Record<0 | 1 | 2 | 3 | 4, CSSProperties> = {
+// Calibrated Porcelain Light & OLED Dark swatch fills selected via useTheme()
+// using standard cross-browser CSS colors (no light-dark() compatibility gaps
+// on Safari < 17.5 / Chromium < 123, and zero extra global Tailwind utilities).
+const LIGHT_LEVEL_SWATCH_STYLE: Record<0 | 1 | 2 | 3 | 4, CSSProperties> = {
   0: {
-    backgroundColor:
-      "light-dark(hsl(var(--town-muted) / 0.85), hsl(var(--town-muted) / 0.55))",
-    borderColor:
-      "light-dark(hsl(var(--town-border) / 0.6), hsl(var(--town-border) / 0.5))",
+    backgroundColor: "hsl(var(--town-muted) / 0.85)",
+    borderColor: "hsl(var(--town-border) / 0.6)",
   },
   1: {
-    backgroundColor:
-      "light-dark(oklch(69.6% 0.17 162.48 / 0.22), oklch(76.5% 0.177 163.223 / 0.22))",
-    borderColor:
-      "light-dark(oklch(69.6% 0.17 162.48 / 0.25), oklch(76.5% 0.177 163.223 / 0.25))",
+    backgroundColor: "rgba(0, 187, 127, 0.22)",
+    borderColor: "rgba(0, 187, 127, 0.25)",
   },
   2: {
-    backgroundColor:
-      "light-dark(oklch(69.6% 0.17 162.48 / 0.45), oklch(76.5% 0.177 163.223 / 0.45))",
-    borderColor:
-      "light-dark(oklch(69.6% 0.17 162.48 / 0.4), oklch(76.5% 0.177 163.223 / 0.4))",
+    backgroundColor: "rgba(0, 187, 127, 0.45)",
+    borderColor: "rgba(0, 187, 127, 0.4)",
   },
   3: {
-    backgroundColor:
-      "light-dark(oklch(59.6% 0.145 163.225 / 0.72), oklch(76.5% 0.177 163.223 / 0.72))",
-    borderColor:
-      "light-dark(oklch(59.6% 0.145 163.225 / 0.6), oklch(76.5% 0.177 163.223 / 0.6))",
+    backgroundColor: "rgba(0, 151, 103, 0.72)",
+    borderColor: "rgba(0, 151, 103, 0.6)",
   },
   4: {
-    backgroundColor:
-      "light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978))",
-    borderColor:
-      "light-dark(oklch(50.8% 0.118 165.612 / 0.8), oklch(90.5% 0.093 164.15 / 0.8))",
+    backgroundColor: "#007956",
+    borderColor: "rgba(0, 121, 86, 0.8)",
+  },
+};
+
+const DARK_LEVEL_SWATCH_STYLE: Record<0 | 1 | 2 | 3 | 4, CSSProperties> = {
+  0: {
+    backgroundColor: "hsl(var(--town-muted) / 0.55)",
+    borderColor: "hsl(var(--town-border) / 0.5)",
+  },
+  1: {
+    backgroundColor: "rgba(0, 210, 148, 0.22)",
+    borderColor: "rgba(0, 210, 148, 0.25)",
+  },
+  2: {
+    backgroundColor: "rgba(0, 210, 148, 0.45)",
+    borderColor: "rgba(0, 210, 148, 0.4)",
+  },
+  3: {
+    backgroundColor: "rgba(0, 210, 148, 0.72)",
+    borderColor: "rgba(0, 210, 148, 0.6)",
+  },
+  4: {
+    backgroundColor: "#5ee9b5",
+    borderColor: "rgba(164, 244, 207, 0.8)",
   },
 };
 
@@ -137,9 +150,20 @@ function buildHeatmapColumns(
  */
 export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
   const t = useT();
-  const [selectedDay, setSelectedDay] =
-    useState<TeamHubTenantUsageHeatmapDay | null>(null);
+  const { resolved: resolvedTheme } = useTheme();
+  const levelSwatchStyle =
+    resolvedTheme === "dark"
+      ? DARK_LEVEL_SWATCH_STYLE
+      : LIGHT_LEVEL_SWATCH_STYLE;
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
 
+  const selectedDay = useMemo(
+    () =>
+      selectedDate
+        ? (days.find((day) => day.date === selectedDate) ?? null)
+        : null,
+    [days, selectedDate],
+  );
   const columns = useMemo(() => buildHeatmapColumns(days), [days]);
   const summaryStats = useMemo(() => {
     let activeDays = 0;
@@ -228,10 +252,11 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
           className="inline-flex min-w-max flex-col gap-1.5"
           role="region"
         >
-          {/* Month axis */}
+          {/* Month axis (logical inline-start padding for LTR/RTL symmetry) */}
           <div
-            className="flex items-center pl-7 text-[10px] leading-none text-muted-foreground"
+            className="flex items-center text-[10px] leading-none text-muted-foreground"
             data-testid="usage-heatmap-month-axis"
+            style={{ paddingInlineStart: "1.75rem" }}
           >
             {columns.map((column) => (
               <span
@@ -274,22 +299,22 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
                     }
                     const level = clampHeatmapLevel(cell.level);
                     const cellText = describeDay(cell);
-                    const isSelected = selectedDay?.date === cell.date;
+                    const isSelected = selectedDate === cell.date;
                     return (
                       <button
                         aria-label={cellText}
                         className={cn(
-                          "size-[10px] cursor-pointer rounded-[2px] border transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                          "size-[10px] cursor-pointer rounded-[2px] border transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none",
                           isSelected && "ring-1 ring-foreground",
                         )}
                         data-date={cell.date}
                         data-level={level}
                         data-testid="usage-heatmap-cell"
                         key={cell.date}
-                        onClick={() => setSelectedDay(cell)}
-                        onFocus={() => setSelectedDay(cell)}
-                        onMouseEnter={() => setSelectedDay(cell)}
-                        style={LEVEL_SWATCH_STYLE[level]}
+                        onClick={() => setSelectedDate(cell.date)}
+                        onFocus={() => setSelectedDate(cell.date)}
+                        onMouseEnter={() => setSelectedDate(cell.date)}
+                        style={levelSwatchStyle[level]}
                         title={cellText}
                         type="button"
                       />
@@ -320,7 +345,7 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
             <span
               className="size-[10px] rounded-[2px] border"
               key={level}
-              style={LEVEL_SWATCH_STYLE[level]}
+              style={levelSwatchStyle[level]}
             />
           ))}
           <span>{t(m.heatmapLegendMore)}</span>

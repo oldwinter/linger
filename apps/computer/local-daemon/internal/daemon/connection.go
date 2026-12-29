@@ -1289,7 +1289,7 @@ func (d *Daemon) negotiatedModelResponseTelemetry(event protocol.Event) protocol
 		}
 	}
 	if !allowPromptCache {
-		for _, key := range []string{"prompt_cache_ttl_seconds", "prompt_cache_expires_at"} {
+		for _, key := range []string{"prompt_cache_ttl_seconds", "prompt_cache_expires_at", "prompt_cache_estimated"} {
 			if _, exists := body[key]; exists {
 				delete(body, key)
 				changed = true

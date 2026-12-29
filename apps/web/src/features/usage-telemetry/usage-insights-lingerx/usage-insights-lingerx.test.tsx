@@ -9,11 +9,13 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import {
   ComposerContextGauge,
   OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
 } from "@/features/rooms/chat/composer-context-gauge";
 import { roomContextTelemetryQueryKey } from "@/features/rooms/room-queries";
+import type { TeamHubEventSignal } from "@/features/teamhub/event-transport";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomContextTelemetryList,
@@ -1046,6 +1048,318 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
           screen.queryByTestId("sidebar-quota-tail"),
         ).not.toBeInTheDocument();
       });
+    });
+
+    it("renders honest unavailable states (never fake zeros or inactive first-account fallback)", async () => {
+      // 1. Request failure for today_tokens / today_cost renders "—" (not "0" / "$0").
+      const errorRuntime = createTestTeamHubRuntime();
+      errorRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () =>
+          new Response(JSON.stringify({ message: "boom" }), { status: 500 }),
+      );
+      writeSidebarQuotaBadgeMode("today_tokens");
+      const errorQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const errorView = render(
+        <QueryClientProvider client={errorQueryClient}>
+          <TeamHubRuntimeProvider runtime={errorRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "unavailable");
+        expect(tail).toHaveTextContent("—");
+      });
+      errorView.unmount();
+
+      // 2. Legacy server without activity_heatmap: today_cost renders "—" instead of fake "$0".
+      const legacyRuntime = createTestTeamHubRuntime();
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      legacyRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () =>
+          makeRichSummary({
+            activity_heatmap: undefined,
+            daily: [
+              {
+                date: todayUtc,
+                local_tokens: 1_000,
+                cloud_cached_tokens: 2_000,
+                cloud_uncached_tokens: 500,
+                output_tokens: 200,
+                runs: 1,
+                failures: 0,
+                compactions: 0,
+              },
+            ],
+          }),
+      );
+      writeSidebarQuotaBadgeMode("today_cost");
+      const legacyQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const legacyView = render(
+        <QueryClientProvider client={legacyQueryClient}>
+          <TeamHubRuntimeProvider runtime={legacyRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "unavailable");
+        expect(tail).toHaveTextContent("—");
+      });
+      legacyView.unmount();
+
+      // 3. tightest_plan_limit with ONLY inactive accounts renders "—" (never falls back to accounts[0]).
+      const inactiveRuntime = createTestTeamHubRuntime();
+      inactiveRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [
+            {
+              computer_id: "comp-1",
+              display_name: "Studio Mac",
+              status: "online",
+            },
+          ],
+        }),
+      );
+      inactiveRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts",
+        () => ({
+          computer_id: "comp-1",
+          viewer_is_owner: true,
+          source: "orca",
+          orca_installed: true,
+          storage_mode: "orca",
+          current_account: { present: false, storage_mode: "orca" },
+          accounts: [
+            {
+              id: "acct-inactive",
+              display_name: "Old Inactive Account",
+              is_active: false,
+              quota_buckets: [
+                { id: "b1", bucket: "3p", window: "weekly", used_percent: 91 },
+              ],
+            },
+          ],
+        }),
+      );
+      writeSidebarQuotaBadgeMode("tightest_plan_limit");
+      const inactiveQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={inactiveQueryClient}>
+          <TeamHubRuntimeProvider runtime={inactiveRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "unavailable");
+        expect(tail).toHaveTextContent("—");
+        expect(tail).not.toHaveTextContent("91%");
+      });
+    });
+
+    it("invalidates sidebar usage on run completion signals and refreshes cleanly across UTC midnight rollover", async () => {
+      let signalListener: ((signal: TeamHubEventSignal) => void) | undefined;
+      const unsubscribeSpy = vi.fn();
+      const baseRuntime = createTestTeamHubRuntime();
+      let requestCount = 0;
+      baseRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () => {
+          requestCount += 1;
+          const todayUtc = new Date().toISOString().slice(0, 10);
+          const days = makeHeatmapDays(7, todayUtc);
+          days[days.length - 1] = {
+            ...days[days.length - 1]!,
+            tokens: requestCount === 1 ? 10_000 : 25_000,
+          };
+          return makeRichSummary({ activity_heatmap: days });
+        },
+      );
+      const runtime = {
+        ...baseRuntime,
+        events: {
+          ...baseRuntime.events,
+          subscribeSignals: vi.fn(
+            (listener: (signal: TeamHubEventSignal) => void) => {
+              signalListener = listener;
+              return unsubscribeSpy;
+            },
+          ),
+        },
+      };
+
+      writeSidebarQuotaBadgeMode("today_tokens");
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+      const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveTextContent(
+          "10K",
+        );
+      });
+
+      // Emit a run-status invalidation signal -> triggers live refetch.
+      act(() => {
+        signalListener?.({
+          type: "resource.invalidated",
+          hint: {
+            resource: "room-run-status",
+            tenant_id: "tenant-1",
+            id: "room-1",
+          },
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveTextContent(
+          "25K",
+        );
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ["teamhub", "tenant-1", "usage-summary"],
+      });
+
+      // Unmount cleans up both the signal subscription and UTC midnight timer.
+      view.unmount();
+      expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+      clearTimeoutSpy.mockRestore();
+    });
+
+    it("triggers UTC midnight rollover timer to invalidate usage across UTC day boundary and cleans up on unmount", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date("2026-12-28T23:59:58.000Z"));
+        const runtime = createTestTeamHubRuntime();
+        runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+          makeRichSummary({
+            activity_heatmap: makeHeatmapDays(7, "2026-12-29"),
+          }),
+        );
+        writeSidebarQuotaBadgeMode("today_tokens");
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+        const view = render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <SidebarQuotaTail tenantId="tenant-1" />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+
+        expect(invalidateSpy).not.toHaveBeenCalled();
+        await act(async () => {
+          vi.advanceTimersByTime(3_000);
+        });
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ["teamhub", "tenant-1", "usage-summary"],
+        });
+
+        const callsBeforeUnmount = invalidateSpy.mock.calls.length;
+        view.unmount();
+        await act(async () => {
+          vi.advanceTimersByTime(86_400_000);
+        });
+        expect(invalidateSpy.mock.calls.length).toBe(callsBeforeUnmount);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("Heatmap theme swatches, date-key refresh, RTL padding, and WCAG focus ring", () => {
+    it("uses useTheme() cross-browser swatch fills, derives selected day by date on refresh, uses logical start padding, and applies high-contrast focus ring", () => {
+      try {
+        setThemePreference("light");
+        const initialDays = makeHeatmapDays(14, "2026-12-26");
+        const { rerender } = render(<ActivityHeatmapCard days={initialDays} />);
+
+        // [P3-3] Logical inline-start padding for RTL compatibility (no physical pl-7).
+        const monthAxis = screen.getByTestId("usage-heatmap-month-axis");
+        expect(monthAxis.className).not.toContain("pl-7");
+        expect(monthAxis.style.paddingInlineStart).toBe("1.75rem");
+
+        // [P2-6] Light theme inline swatch fill without light-dark().
+        const cells = screen.getAllByTestId("usage-heatmap-cell");
+        const lastCell = cells[cells.length - 1]!;
+        expect(lastCell.style.backgroundColor).toBe("rgb(0, 121, 86)");
+        expect(lastCell.style.backgroundColor).not.toContain("light-dark");
+
+        // [P3-4] High-contrast focus ring class (--app-focus >= 3:1 in light mode).
+        expect(lastCell.className).toContain("focus-visible:ring-app-focus");
+        expect(lastCell.className).not.toContain("focus-visible:ring-ring");
+
+        // [P3-2] Selecting a date derives its detail live when days refresh.
+        fireEvent.click(lastCell);
+        expect(screen.getByTestId("usage-heatmap-tooltip")).toHaveTextContent(
+          "42.8K",
+        );
+        const updatedDays = initialDays.map((day, idx) =>
+          idx === initialDays.length - 1
+            ? { ...day, tokens: 99_500, runs: 11, estimated_cost_usd: 3.14 }
+            : day,
+        );
+        rerender(<ActivityHeatmapCard days={updatedDays} />);
+        expect(screen.getByTestId("usage-heatmap-tooltip")).toHaveTextContent(
+          "99.5K",
+        );
+        expect(screen.getByTestId("usage-heatmap-tooltip")).toHaveTextContent(
+          "11 runs",
+        );
+
+        // [P2-6] Dark / OLED theme switches swatch colors reactively via useTheme().
+        act(() => {
+          setThemePreference("dark");
+        });
+        const darkCells = screen.getAllByTestId("usage-heatmap-cell");
+        const darkLastCell = darkCells[darkCells.length - 1]!;
+        expect(darkLastCell.style.backgroundColor).toBe("rgb(94, 233, 181)");
+        expect(darkLastCell.style.backgroundColor).not.toContain("light-dark");
+      } finally {
+        resetThemeForTest();
+      }
     });
   });
 

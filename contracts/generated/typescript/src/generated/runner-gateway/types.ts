@@ -2566,6 +2566,7 @@ export type RunEvent =
       truncated_reason?: "max_tokens";
       prompt_cache_ttl_seconds?: number;
       prompt_cache_expires_at?: Timestamp;
+      prompt_cache_estimated?: boolean;
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";

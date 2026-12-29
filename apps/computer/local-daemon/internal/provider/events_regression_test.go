@@ -920,4 +920,30 @@ func TestModelRespondedPromptCacheGatedByCapability(t *testing.T) {
 	if wireOn["prompt_cache_expires_at"] != wantExpires {
 		t.Fatalf("prompt_cache_expires_at = %v, want %q", wireOn["prompt_cache_expires_at"], wantExpires)
 	}
+	if _, exists := wireOn["prompt_cache_estimated"]; exists {
+		t.Fatalf("prompt_cache_estimated must stay omitted when exact: %v", wireOn)
+	}
+
+	mixedResponse := response
+	mixedResponse.PromptCacheTTLSeconds = 300
+	mixedResponse.PromptCacheEstimated = true
+	wireMixedOff := projOff.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: observed,
+		Response:   &mixedResponse,
+	})[0].(map[string]any)
+	if _, exists := wireMixedOff["prompt_cache_estimated"]; exists {
+		t.Fatalf("prompt_cache_estimated must stay omitted when capability is off: %v", wireMixedOff)
+	}
+	wireMixedOn := projOn.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: observed,
+		Response:   &mixedResponse,
+	})[0].(map[string]any)
+	if wireMixedOn["prompt_cache_ttl_seconds"] != 300 {
+		t.Fatalf("mixed prompt_cache_ttl_seconds = %v, want 300", wireMixedOn["prompt_cache_ttl_seconds"])
+	}
+	if wireMixedOn["prompt_cache_estimated"] != true {
+		t.Fatalf("mixed prompt_cache_estimated = %v, want true", wireMixedOn["prompt_cache_estimated"])
+	}
 }

@@ -599,7 +599,7 @@ export class RunTimeline {
                     ).toISOString()
                   : undefined;
             this.#promptCacheExpiresAt = explicitExpires;
-            this.#promptCacheEstimated = false;
+            this.#promptCacheEstimated = event.promptCacheEstimated === true;
             this.#promptCacheTokens = stepCachedPromptTokens;
             this.#promptCacheTtlSeconds = event.promptCacheTtlSeconds;
           } else {

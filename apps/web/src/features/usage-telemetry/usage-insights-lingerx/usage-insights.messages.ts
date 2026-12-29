@@ -83,6 +83,7 @@ export const usageInsightsMessages = defineMessages("usageInsights", {
   sidebarUsageNavLabel: "Usage",
   sidebarTailTodayTokensTitle: "Today's tokens: {value}",
   sidebarTailTodayCostTitle: "Today's estimated cloud cost: {value}",
+  sidebarTailUsageUnavailableTitle: "Today's usage is unavailable",
   sidebarTailPlanLimitTitle: "Tightest plan limit ({window}): {percent}% used",
   sidebarTailPlanLimitUnavailableTitle: "No active plan quota window reported",
 });

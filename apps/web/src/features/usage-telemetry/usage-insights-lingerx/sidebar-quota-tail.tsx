@@ -1,4 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   ContextRingGauge,
@@ -18,7 +19,11 @@ import {
   normalizeActivityHeatmap,
   normalizeDailyBuckets,
 } from "../usage-telemetry-normalize";
-import { tenantUsageSummaryQueryOptions } from "../usage-telemetry-queries";
+import {
+  msUntilNextUtcMidnight,
+  tenantUsageSummaryQueryOptions,
+  tenantUsageSummaryQueryPrefix,
+} from "../usage-telemetry-queries";
 import {
   type SidebarQuotaBadgeMode,
   useSidebarQuotaBadgeMode,
@@ -46,8 +51,8 @@ function formatTailUsd(amount: number): string {
 export function extractTodayUsageMetrics(
   summary: TeamHubTenantUsageSummary | undefined,
   todayKey = todayUtcKey(),
-): { readonly tokens: number; readonly costUsd: number } {
-  if (!summary) return { tokens: 0, costUsd: 0 };
+): { readonly tokens: number | null; readonly costUsd: number | null } {
+  if (!summary) return { tokens: null, costUsd: null };
   const heatmap = normalizeActivityHeatmap(summary.activity_heatmap);
   const heatToday = heatmap.find((day) => day.date === todayKey);
   if (heatToday) {
@@ -57,19 +62,20 @@ export function extractTodayUsageMetrics(
     };
   }
   const daily = normalizeDailyBuckets(summary.daily);
-  const dailyToday =
-    daily.find((day) => day.date === todayKey) ?? daily[daily.length - 1];
-  if (dailyToday && dailyToday.date === todayKey) {
+  const dailyToday = daily.find((day) => day.date === todayKey);
+  if (dailyToday) {
+    // Legacy servers return daily token buckets without per-day USD cost:
+    // surface real token counts while leaving today's cost honestly unavailable.
     return {
       tokens:
         dailyToday.local_tokens +
         dailyToday.cloud_cached_tokens +
         dailyToday.cloud_uncached_tokens +
         dailyToday.output_tokens,
-      costUsd: 0,
+      costUsd: null,
     };
   }
-  return { tokens: 0, costUsd: 0 };
+  return { tokens: null, costUsd: null };
 }
 
 export function pickTightestQuotaBucket(
@@ -118,9 +124,54 @@ function EnabledSidebarQuotaTail({
   readonly tenantId: string;
 }) {
   const t = useT();
-  const { client } = useTeamHubRuntime();
+  const { client, events } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const needsUsageSummary = mode === "today_tokens" || mode === "today_cost";
   const needsPlanLimit = mode === "tightest_plan_limit";
+  const [todayKey, setTodayKey] = useState(() => todayUtcKey());
+
+  // Live invalidation on Agent run completion / status changes and automatic
+  // UTC midnight rollover so today's sidebar totals never freeze across runs
+  // or day boundaries.
+  useEffect(() => {
+    if (!needsUsageSummary) return;
+
+    let rolloverTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRollover = () => {
+      rolloverTimer = setTimeout(() => {
+        setTodayKey(todayUtcKey());
+        void queryClient.invalidateQueries({
+          queryKey: tenantUsageSummaryQueryPrefix(tenantId),
+        });
+        scheduleRollover();
+      }, msUntilNextUtcMidnight());
+    };
+    scheduleRollover();
+
+    const unsubscribe =
+      typeof events?.subscribeSignals === "function"
+        ? events.subscribeSignals((signal) => {
+            const matchesRunChange =
+              signal.type === "stream.resync" ||
+              (signal.type === "room.event" &&
+                signal.event.tenant_id === tenantId &&
+                signal.event.event_type === "agent_run.status_changed") ||
+              (signal.type === "resource.invalidated" &&
+                signal.hint.tenant_id === tenantId &&
+                signal.hint.resource === "room-run-status");
+            if (matchesRunChange) {
+              void queryClient.invalidateQueries({
+                queryKey: tenantUsageSummaryQueryPrefix(tenantId),
+              });
+            }
+          })
+        : undefined;
+
+    return () => {
+      if (rolloverTimer !== undefined) clearTimeout(rolloverTimer);
+      unsubscribe?.();
+    };
+  }, [events, needsUsageSummary, queryClient, tenantId]);
 
   const usageQuery = useQuery({
     ...tenantUsageSummaryQueryOptions(client, tenantId, { range: "7d" }),
@@ -149,13 +200,51 @@ function EnabledSidebarQuotaTail({
   });
 
   if (mode === "today_tokens" || mode === "today_cost") {
-    const today = extractTodayUsageMetrics(usageQuery.data);
     const loading = usageQuery.isPending && !usageQuery.data;
-    const text = loading
-      ? "…"
-      : mode === "today_tokens"
-        ? formatCompactTokens(today.tokens)
-        : formatTailUsd(today.costUsd);
+    if (loading) {
+      return (
+        <span
+          className={cn(
+            "inline-flex max-w-[68px] shrink-0 items-center truncate rounded-full border border-border/75 bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums",
+            compact && "max-w-[44px] px-1 text-[9px]",
+            className,
+          )}
+          data-mode={mode}
+          data-state="loading"
+          data-testid="sidebar-quota-tail"
+        >
+          <span className="truncate">…</span>
+        </span>
+      );
+    }
+
+    const today = usageQuery.isError
+      ? { tokens: null, costUsd: null }
+      : extractTodayUsageMetrics(usageQuery.data, todayKey);
+    const metricValue = mode === "today_tokens" ? today.tokens : today.costUsd;
+
+    if (metricValue === null) {
+      return (
+        <span
+          className={cn(
+            "inline-flex max-w-[68px] shrink-0 items-center truncate rounded-full border border-border/75 bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums",
+            compact && "max-w-[44px] px-1 text-[9px]",
+            className,
+          )}
+          data-mode={mode}
+          data-state="unavailable"
+          data-testid="sidebar-quota-tail"
+          title={t(m.sidebarTailUsageUnavailableTitle)}
+        >
+          <span className="truncate">—</span>
+        </span>
+      );
+    }
+
+    const text =
+      mode === "today_tokens"
+        ? formatCompactTokens(metricValue)
+        : formatTailUsd(metricValue);
     const title =
       mode === "today_tokens"
         ? t(m.sidebarTailTodayTokensTitle, { value: text })
@@ -169,6 +258,7 @@ function EnabledSidebarQuotaTail({
           className,
         )}
         data-mode={mode}
+        data-state="ready"
         data-testid="sidebar-quota-tail"
         title={title}
       >
@@ -177,9 +267,6 @@ function EnabledSidebarQuotaTail({
     );
   }
 
-  const accounts = accountsQuery.data?.accounts ?? [];
-  const activeAccount = accounts.find((acct) => acct.is_active) ?? accounts[0];
-  const tightest = pickTightestQuotaBucket(activeAccount?.quota_buckets ?? []);
   const loading =
     (computersQuery.isPending && !computersQuery.data) ||
     (Boolean(targetComputerId) &&
@@ -195,12 +282,23 @@ function EnabledSidebarQuotaTail({
           className,
         )}
         data-mode={mode}
+        data-state="loading"
         data-testid="sidebar-quota-tail"
       >
         …
       </span>
     );
   }
+
+  const accounts = accountsQuery.isError
+    ? []
+    : (accountsQuery.data?.accounts ?? []);
+  // Strictly require an explicitly active account — never fall back to an
+  // arbitrary inactive first account.
+  const activeAccount = computersQuery.isError
+    ? undefined
+    : accounts.find((acct) => acct.is_active);
+  const tightest = pickTightestQuotaBucket(activeAccount?.quota_buckets ?? []);
 
   if (!tightest) {
     return (
@@ -211,6 +309,7 @@ function EnabledSidebarQuotaTail({
           className,
         )}
         data-mode={mode}
+        data-state="unavailable"
         data-testid="sidebar-quota-tail"
         title={t(m.sidebarTailPlanLimitUnavailableTitle)}
       >
@@ -236,6 +335,7 @@ function EnabledSidebarQuotaTail({
         className,
       )}
       data-mode={mode}
+      data-state="ready"
       data-testid="sidebar-quota-tail"
       title={title}
     >
