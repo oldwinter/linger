@@ -114,13 +114,28 @@ func (a *App) searchLocalComputerLocalVaults(c *gin.Context) {
 		a.writeLocalVaultComputerOffline(c)
 		return
 	}
-	var req httpapi.LocalVaultSearchRequest
+	var req struct {
+		httpapi.LocalVaultSearchRequest
+		Mode string `json:"mode,omitempty"`
+	}
 	if err := decodeJSON(c, &req); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid local vault search request.")
 		return
 	}
 	payload := map[string]any{
 		"query": req.Query,
+		"caller": map[string]string{
+			"tenant_id":      tenantID,
+			"owner_actor_id": computer.Owner.OwnerActorID,
+		},
+	}
+	switch req.Mode {
+	case "":
+	case "all", "filename", "content":
+		payload["mode"] = req.Mode
+	default:
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid local vault search mode.")
+		return
 	}
 	if req.Vault != nil && strings.TrimSpace(*req.Vault) != "" {
 		payload["vault"] = strings.TrimSpace(*req.Vault)

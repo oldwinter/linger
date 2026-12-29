@@ -93,18 +93,21 @@ CREATE INDEX IF NOT EXISTS vault_links_target_idx ON vault_links(raw_target);
 // VaultStore owns one vault's private SQLite FTS5 index inside LingerX's cache
 // directory. It never writes inside the user's vault directory.
 type VaultStore struct {
-	syncMu       sync.Mutex
-	mu           sync.RWMutex
-	db           *sql.DB
-	dbPath       string
-	closed       bool
-	lastSyncedAt time.Time
-	lastError    string
-	counts       storeCounts
-	countsValid  bool
-	now          func() time.Time
-	readNoteFn   func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
-	walkDirFn    func(fsys fs.FS, root string, fn fs.WalkDirFunc) error
+	mountedRoot         string
+	disableContentIndex bool
+	exclude             []string
+	syncMu              sync.Mutex
+	mu                  sync.RWMutex
+	db                  *sql.DB
+	dbPath              string
+	closed              bool
+	lastSyncedAt        time.Time
+	lastError           string
+	counts              storeCounts
+	countsValid         bool
+	now                 func() time.Time
+	readNoteFn          func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
+	walkDirFn           func(fsys fs.FS, root string, fn fs.WalkDirFunc) error
 }
 
 func isUnderSkippedDir(relPath string, skipped map[string]bool) bool {
@@ -170,6 +173,26 @@ func OpenVaultStore(dbPath string, now func() time.Time) (*VaultStore, error) {
 	}, nil
 }
 
+// Older caches mixed relative paths into title_tok. Rebuild those indexes
+// once, before serving results, without bootstrapping an unindexed mount.
+func (s *VaultStore) refreshLegacyIndex(rec VaultRecord) {
+	if s.disableContentIndex {
+		return
+	}
+	ctx := context.Background()
+	var legacy bool
+	err := s.db.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM vault_meta WHERE key='indexed_at' AND value!='')
+		AND NOT EXISTS(SELECT 1 FROM vault_meta WHERE key='title_tokens')
+		AND EXISTS(SELECT 1 FROM vault_notes)`).Scan(&legacy)
+	if err == nil && legacy {
+		_, err = s.Sync(ctx, rec.VaultID, rec.VaultName, rec.RootPath, true)
+	}
+	if err != nil {
+		s.setLastError(err.Error())
+	}
+}
+
 // Close releases the underlying SQLite connection handle.
 func (s *VaultStore) Close() error {
 	s.mu.Lock()
@@ -221,6 +244,9 @@ func (s *VaultStore) setLastError(msg string) {
 // and Read queries never stall behind disk scans, and zero-change incremental
 // syncs skip SQLite write transactions entirely.
 func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal string, forceFull bool) (ReindexResult, error) {
+	if s.disableContentIndex {
+		return ReindexResult{VaultID: vaultID, VaultName: vaultName}, nil
+	}
 	started := time.Now()
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
@@ -252,7 +278,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	}
 	s.mu.RUnlock()
 
-	root, err := os.OpenRoot(rootReal)
+	root, err := s.openVaultRoot(rootReal)
 	if err != nil {
 		s.setLastError(err.Error())
 		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, "Mounted vault directory is missing or inaccessible.", http.StatusBadRequest)
@@ -286,6 +312,12 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		if rel == "." {
 			return nil
 		}
+		if excluded(rel, s.exclude) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		name := d.Name()
 		// Never follow symlinks during indexing.
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -303,10 +335,10 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		if !IsMarkdownFile(name) {
 			return nil
 		}
-		normRel := path.Clean(strings.ReplaceAll(rel, `\`, "/"))
-		if isSensitiveVaultPath(normRel) {
+		if !validIndexPath(rel) {
 			return nil
 		}
+		normRel := rel
 		info, ierr := d.Info()
 		if ierr != nil || !info.Mode().IsRegular() || info.Size() > MaxNoteFileBytes {
 			//nolint:nilerr // intentionally skip vanished, non-regular, or oversized entries
@@ -402,22 +434,27 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	// Zero-change incremental syncs skip opening a write transaction and reuse
 	// cached aggregate counts so periodic polls do not fsync SQLite WAL.
 	if !forceFull && len(removedIDs) == 0 && len(stampUpdates) == 0 && len(upserts) == 0 {
+		// The first completed scan also records readiness for empty vaults.
 		if !s.countsValid {
-			if counts, cerr := s.readCountsLocked(ctx); cerr == nil {
-				s.counts = counts
-				s.countsValid = true
+			counts, err := s.readCountsLocked(ctx)
+			if err != nil {
+				return ReindexResult{}, err
 			}
+			s.counts = counts
+			s.countsValid = true
+		} else if err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM vault_meta WHERE key='indexed_at'), '')`).Scan(&s.counts.indexedAt); err != nil {
+			return ReindexResult{}, err
 		}
-		res.NoteCount = s.counts.notes
-		res.ChunkCount = s.counts.chunks
-		res.LinkCount = s.counts.links
 		if s.counts.indexedAt != "" {
+			res.NoteCount = s.counts.notes
+			res.ChunkCount = s.counts.chunks
+			res.LinkCount = s.counts.links
 			res.IndexedAt = s.counts.indexedAt
+			res.DurationMs = time.Since(started).Milliseconds()
+			s.lastSyncedAt = s.now()
+			s.lastError = ""
+			return res, nil
 		}
-		res.DurationMs = time.Since(started).Milliseconds()
-		s.lastSyncedAt = s.now()
-		s.lastError = ""
-		return res, nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -472,7 +509,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO vault_meta(key, value) VALUES ('indexed_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		`INSERT INTO vault_meta(key, value) VALUES ('indexed_at', ?), ('title_tokens', 'metadata') ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		nowStr,
 	); err != nil {
 		return ReindexResult{}, err
@@ -495,12 +532,20 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	return res, nil
 }
 
+func validIndexPath(rel string) bool {
+	_, err := ValidateRelativePath(rel)
+	return err == nil
+}
+
 // SyncSingleFile reindexes one known relative file immediately (e.g. after append_inbox).
 func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath string) error {
+	if s.disableContentIndex || excluded(relPath, s.exclude) {
+		return nil
+	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	root, err := os.OpenRoot(rootReal)
+	root, err := s.openVaultRoot(rootReal)
 	if err != nil {
 		return err
 	}
@@ -641,7 +686,10 @@ func upsertNoteInTx(
 		}
 	}
 
-	titleTok := TokenizeForIndex(parsed.Title + " " + strings.Join(parsed.Aliases, " ") + " " + cand.relPath)
+	// The fallback display title is derived from the filename. Only index
+	// authored metadata here. Markdown headings are already in the body.
+	title, _ := parsed.Frontmatter["title"].(string)
+	titleTok := TokenizeForIndex(title + " " + strings.Join(parsed.Aliases, " "))
 	tagsTok := TokenizeForIndex(strings.Join(parsed.Tags, " "))
 	for _, chunk := range parsed.Chunks {
 		cres, err := tx.ExecContext(ctx, `
@@ -843,21 +891,8 @@ func (s *VaultStore) Stale(ttl time.Duration) bool {
 	return s.now().Sub(s.lastSyncedAt) > ttl
 }
 
-// Search executes a BM25-ranked CJK+EN FTS5 search with optional tag,
-// frontmatter, and path_prefix filtering. All outer SQL cursors are materialized
-// and closed before loading tags so concurrent readers never exhaust the SQLite pool.
-func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchRequest, limit int) ([]SearchHit, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return nil, errors.New("vault store is closed")
-	}
-	if limit <= 0 {
-		limit = DefaultSearchLimit
-	}
-	if limit > MaxSearchLimit {
-		limit = MaxSearchLimit
-	}
+// searchIndexedLocked materializes and closes the SQL cursor before loading tags.
+func (s *VaultStore) searchIndexedLocked(ctx context.Context, root *os.Root, record VaultRecord, req SearchRequest, limit int, filenames []SearchHit) ([]SearchHit, error) {
 	ftsQuery := BuildFTSQuery(req.Query)
 	if strings.TrimSpace(req.Query) != "" && ftsQuery == "" {
 		return []SearchHit{}, nil
@@ -876,6 +911,9 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 	)
 	if ftsQuery != "" {
 		whereClauses = append(whereClauses, `vault_chunks_fts MATCH ?`)
+		if req.Mode == "content" {
+			ftsQuery = "body_tok : (" + ftsQuery + ")"
+		}
 		args = append(args, ftsQuery)
 	}
 	if pathPrefix != "" {
@@ -904,7 +942,24 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 			JOIN vault_chunks c ON c.chunk_id = vault_chunks_fts.rowid
 			JOIN vault_notes n ON n.note_id = c.note_id
 			` + whereSQL + `
-			ORDER BY rank_score ASC, n.rel_path ASC, c.start_line ASC`
+			ORDER BY `
+		// Bring exact filenames into the bounded chunk window so their
+		// indexed matches retain the snippet and "both" classification.
+		var exact []string
+		for _, hit := range filenames {
+			if hit.Score == exactFilenameScore {
+				exact = append(exact, hit.RelPath)
+			}
+		}
+		if len(exact) > 0 {
+			paths, err := json.Marshal(exact)
+			if err != nil {
+				return nil, err
+			}
+			querySQL += `n.rel_path IN (SELECT value FROM json_each(?)) DESC, `
+			args = append(args, string(paths))
+		}
+		querySQL += `rank_score ASC, n.rel_path ASC, c.start_line ASC`
 		if len(req.Frontmatter) == 0 {
 			querySQL += ` LIMIT 5000`
 		}
@@ -954,7 +1009,7 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 		}
 		// Keep the highest-ranked matching chunk per note so multi-section notes
 		// do not crowd out distinct matching notes in bounded Agent/UI snippets.
-		if seenNotes[r.noteID] {
+		if seenNotes[r.noteID] || !s.searchable(root, r.relPath) {
 			continue
 		}
 		if len(req.Frontmatter) > 0 && !matchesFrontmatterFilter(fmRaw, req.Frontmatter) {
@@ -981,7 +1036,10 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 		if score <= 0 {
 			score = 0.01
 		}
+		// Preserve BM25 order in (0, 1), reserving 1 for exact filenames.
+		score /= 1 + score
 		hits = append(hits, SearchHit{
+			MatchKind:       "content",
 			VaultID:         record.VaultID,
 			VaultName:       record.VaultName,
 			IsObsidianVault: record.IsObsidianVault,
@@ -1038,20 +1096,21 @@ func (s *VaultStore) loadTagsForNotesLocked(ctx context.Context, noteIDs []int64
 	return out
 }
 
-func (s *VaultStore) loadNoteTagsLocked(ctx context.Context, noteID int64) []string {
+func (s *VaultStore) loadNoteTagsLocked(ctx context.Context, noteID int64) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT tag FROM vault_tags WHERE note_id = ? ORDER BY tag ASC`, noteID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	var tags []string
 	for rows.Next() {
 		var t string
-		if rows.Scan(&t) == nil {
-			tags = append(tags, t)
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
 		}
+		tags = append(tags, t)
 	}
-	return tags
+	return tags, rows.Err()
 }
 
 func matchesFrontmatterFilter(fmRaw string, filter map[string]string) bool {
@@ -1107,6 +1166,9 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 		if verr != nil {
 			return 0, "", "", verr
 		}
+		if excluded(norm, s.exclude) {
+			return 0, "", "", excludedPathError()
+		}
 		err = s.db.QueryRowContext(ctx, `SELECT note_id, rel_path, title FROM vault_notes WHERE rel_path = ?`, norm).Scan(&noteID, &resolvedRel, &title)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", norm), http.StatusNotFound)
@@ -1119,6 +1181,9 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 		return 0, "", "", newVaultError(ErrCodeInvalidInput, "Either path or wikilink is required.", http.StatusBadRequest)
 	}
 	lt := strings.ToLower(strings.ReplaceAll(target, `\`, "/"))
+	if excluded(lt, s.exclude) {
+		return 0, "", "", excludedPathError()
+	}
 	ltNoExt := strings.TrimSuffix(strings.TrimSuffix(lt, ".md"), ".markdown")
 
 	rows, qerr := s.db.QueryContext(ctx, `SELECT note_id, rel_path, title, aliases_json FROM vault_notes ORDER BY rel_path ASC`)
@@ -1136,7 +1201,7 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 	for rows.Next() {
 		var id int64
 		var rel, t, aliasesRaw string
-		if rows.Scan(&id, &rel, &t, &aliasesRaw) != nil {
+		if rows.Scan(&id, &rel, &t, &aliasesRaw) != nil || excluded(rel, s.exclude) {
 			continue
 		}
 		lrel := strings.ToLower(rel)
@@ -1177,6 +1242,9 @@ func (s *VaultStore) Backlinks(ctx context.Context, record VaultRecord, noteID i
 	if s.closed {
 		return BacklinksResponse{}, errors.New("vault store is closed")
 	}
+	if excluded(relPath, record.Exclude) {
+		return BacklinksResponse{}, excludedPathError()
+	}
 	resp := BacklinksResponse{
 		VaultID:         record.VaultID,
 		VaultName:       record.VaultName,
@@ -1200,6 +1268,9 @@ func (s *VaultStore) Backlinks(ctx context.Context, record VaultRecord, noteID i
 		var entry BacklinkEntry
 		var isEmbed int
 		if inRows.Scan(&entry.SourceRelPath, &entry.SourceTitle, &entry.TargetRaw, &entry.Heading, &entry.Alias, &entry.LineNo, &isEmbed, &entry.ContextLine) == nil {
+			if excluded(entry.SourceRelPath, record.Exclude) {
+				continue
+			}
 			entry.IsEmbed = isEmbed == 1
 			entry.TargetRelPath = relPath
 			resp.Incoming = append(resp.Incoming, entry)
@@ -1223,6 +1294,9 @@ func (s *VaultStore) Backlinks(ctx context.Context, record VaultRecord, noteID i
 			var entry BacklinkEntry
 			var isEmbed int
 			if outRows.Scan(&entry.TargetRaw, &entry.TargetRelPath, &entry.Heading, &entry.Alias, &entry.LineNo, &isEmbed, &entry.ContextLine) == nil {
+				if excluded(entry.TargetRelPath, record.Exclude) || excluded(entry.TargetRaw, record.Exclude) {
+					continue
+				}
 				entry.SourceRelPath = relPath
 				entry.SourceTitle = title
 				entry.IsEmbed = isEmbed == 1
@@ -1250,6 +1324,10 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 	}
 	pathPrefix := strings.Trim(strings.TrimSpace(strings.ReplaceAll(req.PathPrefix, `\`, "/")), "/")
 
+	// A directory covered by "dir/*" cannot expose any of its children.
+	if pathPrefix != "" && (excluded(pathPrefix, record.Exclude) || excluded(pathPrefix+"/", record.Exclude)) {
+		return OutlineResponse{}, excludedPathError()
+	}
 	resp := OutlineResponse{
 		VaultID:         record.VaultID,
 		VaultName:       record.VaultName,
@@ -1293,11 +1371,16 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 		indexedAt string
 	}
 	folderCounts := map[string]int{}
+	var hiddenIDs []int64
 	recentRows := make([]recentNoteRow, 0, 12)
 	recentIDs := make([]int64, 0, 12)
 	for rows.Next() {
 		var r recentNoteRow
 		if rows.Scan(&r.noteID, &r.relPath, &r.title, &r.lineCount, &r.indexedAt) != nil {
+			continue
+		}
+		if excluded(r.relPath, record.Exclude) {
+			hiddenIDs = append(hiddenIDs, r.noteID)
 			continue
 		}
 		resp.NoteCount++
@@ -1323,29 +1406,20 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 	}
 
 	// Query top tags in one aggregate SQL query after closing the outer note cursor.
-	var (
-		tagQuery string
-		tagArgs  []any
-	)
+	tagQuery := `SELECT tag, COUNT(*) AS cnt FROM vault_tags JOIN vault_notes USING(note_id) WHERE 1=1`
+	tagArgs := noteArgs
 	if pathPrefix != "" {
-		lowerPrefix := strings.ToLower(pathPrefix)
-		tagQuery = `
-			SELECT t.tag, COUNT(*) AS cnt
-			FROM vault_tags t
-			JOIN vault_notes n ON n.note_id = t.note_id
-			WHERE LOWER(n.rel_path) = ? OR LOWER(n.rel_path) LIKE ? ESCAPE '\'
-			GROUP BY t.tag
-			ORDER BY cnt DESC, t.tag ASC
-			LIMIT 30`
-		tagArgs = append(tagArgs, lowerPrefix, escapeLikePattern(lowerPrefix)+"/%")
-	} else {
-		tagQuery = `
-			SELECT tag, COUNT(*) AS cnt
-			FROM vault_tags
-			GROUP BY tag
-			ORDER BY cnt DESC, tag ASC
-			LIMIT 30`
+		tagQuery += ` AND (LOWER(rel_path) = ? OR LOWER(rel_path) LIKE ? ESCAPE '\')`
 	}
+	if len(hiddenIDs) > 0 {
+		hidden, err := json.Marshal(hiddenIDs)
+		if err != nil {
+			return OutlineResponse{}, err
+		}
+		tagQuery += ` AND note_id NOT IN (SELECT value FROM json_each(?))`
+		tagArgs = append(tagArgs, string(hidden))
+	}
+	tagQuery += ` GROUP BY tag ORDER BY cnt DESC, tag ASC LIMIT 30`
 	tagRows, terr := s.db.QueryContext(ctx, tagQuery, tagArgs...)
 	if terr != nil {
 		return OutlineResponse{}, terr
@@ -1388,7 +1462,7 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 func (s *VaultStore) NoteMetadata(ctx context.Context, relPath string) (title string, tags, aliases []string, fm map[string]any) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed {
+	if s.closed || excluded(relPath, s.exclude) {
 		return defaultNoteTitle(relPath), nil, nil, nil
 	}
 	var noteID int64
@@ -1399,7 +1473,7 @@ func (s *VaultStore) NoteMetadata(ctx context.Context, relPath string) (title st
 	).Scan(&noteID, &title, &aliasesRaw, &fmRaw); err != nil {
 		return defaultNoteTitle(relPath), nil, nil, nil
 	}
-	tags = s.loadNoteTagsLocked(ctx, noteID)
+	tags, _ = s.loadNoteTagsLocked(ctx, noteID)
 	_ = json.Unmarshal([]byte(aliasesRaw), &aliases)
 	_ = json.Unmarshal([]byte(fmRaw), &fm)
 	slices.Sort(tags)
