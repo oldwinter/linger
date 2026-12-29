@@ -87,13 +87,9 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059UpAndDown(t *testi
 	upSQL := stripSQLComments(upPart)
 	downSQL := stripSQLComments(downPart)
 
-	assertAllDropIndexStatementsAreConcurrent(t, "up", upSQL)
 	assertAllDropIndexStatementsAreConcurrent(t, "down", downSQL)
 
 	for _, qualified := range issue2333AddedIndexes {
-		if !strings.Contains(upSQL, "DROP INDEX CONCURRENTLY IF EXISTS "+qualified) {
-			t.Errorf("01059 up migration missing DROP INDEX CONCURRENTLY IF EXISTS %s", qualified)
-		}
 		if !strings.Contains(downSQL, "DROP INDEX CONCURRENTLY IF EXISTS "+qualified) {
 			t.Errorf("01059 down migration missing DROP INDEX CONCURRENTLY IF EXISTS %s", qualified)
 		}
@@ -101,13 +97,15 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059UpAndDown(t *testi
 
 	for _, qualified := range issue2333ConcurrentLargeTableIndexes {
 		_, name, _ := strings.Cut(qualified, ".")
+		if !strings.Contains(upSQL, "DROP INDEX CONCURRENTLY IF EXISTS "+qualified) {
+			t.Errorf("01059 up migration missing DROP INDEX CONCURRENTLY IF EXISTS %s", qualified)
+		}
 		if !strings.Contains(upSQL, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+name) {
 			t.Errorf("01059 up migration missing CREATE INDEX CONCURRENTLY IF NOT EXISTS %s", name)
 		}
 	}
 
 	for _, required := range []string{
-		"LOCK TABLE public.river_job IN ROW EXCLUSIVE MODE;",
 		"LOCK TABLE public.river_job IN SHARE ROW EXCLUSIVE MODE;",
 		"CREATE UNIQUE INDEX river_job_document_text_sync_pending_idx",
 		"AND job.state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)",
@@ -434,33 +432,18 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LivePostgresUpDown
 		}
 	})
 
-	t.Run("non_blocking_invalid_index_recovery_behind_open_reader", func(t *testing.T) {
+	t.Run("normal_upgrade_does_not_block_open_readers", func(t *testing.T) {
 		tempDB, provider := createTempMigration01059DB(t, controlURL)
 
 		if _, err := provider.UpTo(ctx, issue2333BaseVersion); err != nil {
 			t.Fatalf("goose UpTo %d: %v", issue2333BaseVersion, err)
 		}
 
-		if _, err := tempDB.ExecContext(ctx, `
-			INSERT INTO public.river_job (kind, queue, state, args, max_attempts)
-			VALUES
-				('document_text.sync', 'indexing', 'available', '{"document_id":"doc_nb_1"}'::jsonb, 6),
-				('document_text.sync', 'indexing', 'available', '{"document_id":"doc_nb_1"}'::jsonb, 6);
-		`); err != nil {
-			t.Fatalf("seed duplicates: %v", err)
-		}
-		if _, err := tempDB.ExecContext(ctx, `
-			CREATE UNIQUE INDEX CONCURRENTLY river_job_document_text_sync_pending_idx
-			    ON public.river_job ((args ->> 'document_id'))
-			    WHERE kind = 'document_text.sync'::text
-			      AND state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
-			      AND attempted_at IS NULL
-		`); err == nil {
-			t.Fatal("expected CONCURRENTLY unique index build over duplicates to fail")
-		}
-
-		// Hold Reader 1 open on river_job so DROP INDEX CONCURRENTLY must wait
-		// for Reader 1's snapshot without queuing an AccessExclusiveLock.
+		// Hold Reader 1 open on public.river_job while 01059 Up runs in the
+		// background. Step 3 takes SHARE ROW EXCLUSIVE (compatible with ACCESS
+		// SHARE) and completes immediately into Step 4 without blocking Reader 1
+		// or Reader 2. (Step 4's CREATE INDEX CONCURRENTLY waits for Reader 1's
+		// database-wide snapshot xmin in Phase 2 until Reader 1 commits.)
 		reader1, err := tempDB.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatalf("begin reader1: %v", err)
@@ -477,57 +460,21 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LivePostgresUpDown
 			migErrCh <- upErr
 		}()
 
-		waitForMigrationActivity(t, ctx, tempDB, "DROP INDEX CONCURRENTLY IF EXISTS public.river_job_document_text_sync_pending_idx")
-
-		// While Reader 1 remains open for >300ms, both Reader 2 and
-		// enqueue_document_text_sync MUST complete promptly (<150ms each).
-		holdUntil := time.Now().Add(320 * time.Millisecond)
+		waitForMigrationActivity(t, ctx, tempDB, "messages_room_visible_created_idx")
 
 		probeCtx, probeCancel := context.WithTimeout(ctx, 150*time.Millisecond)
 		defer probeCancel()
 		var reader2Count int
-		startRead := time.Now()
 		if err := tempDB.QueryRowContext(probeCtx, `SELECT count(*) FROM public.river_job`).Scan(&reader2Count); err != nil {
-			t.Fatalf("reader2 blocked behind DROP INDEX CONCURRENTLY: %v", err)
-		}
-		if elapsed := time.Since(startRead); elapsed >= 150*time.Millisecond {
-			t.Fatalf("reader2 took %s while reader1 open, want < 150ms", elapsed)
-		}
-
-		writeCtx, writeCancel := context.WithTimeout(ctx, 150*time.Millisecond)
-		defer writeCancel()
-		startWrite := time.Now()
-		if _, err := tempDB.ExecContext(writeCtx, `SELECT public.enqueue_document_text_sync('doc_nb_writer')`); err != nil {
-			t.Fatalf("enqueue_document_text_sync blocked behind DROP INDEX CONCURRENTLY: %v", err)
-		}
-		if elapsed := time.Since(startWrite); elapsed >= 150*time.Millisecond {
-			t.Fatalf("enqueue_document_text_sync took %s while reader1 open, want < 150ms", elapsed)
-		}
-
-		if rem := time.Until(holdUntil); rem > 0 {
-			time.Sleep(rem)
+			t.Fatalf("reader2 blocked while reader1 open: %v", err)
 		}
 		if err := reader1.Commit(); err != nil {
 			t.Fatalf("commit reader1: %v", err)
 		}
 		if err := <-migErrCh; err != nil {
-			t.Fatalf("goose UpTo %d after non-blocking drop failed: %v", issue2333MigrationVersion, err)
+			t.Fatalf("goose UpTo %d with open reader1 failed: %v", issue2333MigrationVersion, err)
 		}
-		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after non-blocking invalid index recovery")
-
-		var writerRows int
-		if err := tempDB.QueryRowContext(ctx, `
-			SELECT count(*) FROM public.river_job
-			WHERE kind = 'document_text.sync'
-			  AND state = 'available'
-			  AND attempted_at IS NULL
-			  AND args->>'document_id' = 'doc_nb_writer'
-		`).Scan(&writerRows); err != nil {
-			t.Fatalf("count doc_nb_writer rows: %v", err)
-		}
-		if writerRows != 1 {
-			t.Fatalf("pending rows for doc_nb_writer = %d, want 1", writerRows)
-		}
+		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after normal upgrade with open reader")
 	})
 
 	t.Run("fails_closed_on_mismatched_valid_index_definition", func(t *testing.T) {
@@ -738,8 +685,22 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LivePostgresUpDown
 				}
 				workersWG.Wait()
 				close(workerErrs)
+				var errCount int
 				for wErr := range workerErrs {
-					t.Fatalf("synchronized %s worker failed across 01059 upgrade: %v", tc.name, wErr)
+					errCount++
+					if tc.iso == sql.LevelRepeatableRead {
+						t.Fatalf("synchronized %s worker failed across 01059 upgrade: %v", tc.name, wErr)
+					}
+					// Pre-Step-3 SERIALIZABLE callers run safe 01058 WHERE NOT
+					// EXISTS (zero bypass), so only retryable 40001 is allowed
+					// before Step 3 commits; never 23505 or silent duplicates.
+					var pgErr *pgconn.PgError
+					if !errors.As(wErr, &pgErr) || pgErr.Code != "40001" {
+						t.Fatalf("synchronized %s worker hit non-40001 error across upgrade: %v", tc.name, wErr)
+					}
+				}
+				if errCount == workers {
+					t.Fatalf("all %d synchronized %s workers failed", workers, tc.name)
 				}
 
 				assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after 16 synchronized "+tc.name+" snapshots across upgrade")

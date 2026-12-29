@@ -2,38 +2,31 @@
 -- +goose Up
 -- Eliminate document_text.sync Serializable/RepeatableRead (40001) conflicts
 -- and hot-path hydration / presentation-event scan bottlenecks (oldwinter/linger#2333):
--- 1. Pre-flight fail-closed catalog validation: reject any unrelated object or
---    pre-existing VALID index sharing one of the 8 index names with a
---    mismatched table, uniqueness, key/INCLUDE list, or WHERE predicate before
---    dropping or creating anything.
--- 2. Install a pre-drop safe enqueue_document_text_sync (pg_advisory_xact_lock
---    + WHERE NOT EXISTS + EXCEPTION WHEN unique_violation) BEFORE dropping any
---    leftover INVALID or prior-retry river_job_document_text_sync_pending_idx
---    non-blockingly via top-level DROP INDEX CONCURRENTLY IF EXISTS (never
---    queues AccessExclusiveLock behind open readers, and guarantees sequential
---    calls cannot create duplicate claimable jobs even if a previous run
---    finished Step 3 and timed out in Step 4).
--- 3. Immediately before Step 3, install a transitional enqueue_document_text_sync
---    that acquires ROW EXCLUSIVE on public.river_job first and only bypasses
---    WHERE NOT EXISTS when (a) pg_index confirms a valid unique index, (b)
---    SysCache pg_get_functiondef confirms Step 3's final body is already
---    committed, or (c) Step 3's ShareRowExclusiveLock is actively present in
---    pg_locks for a SERIALIZABLE/REPEATABLE READ caller (so if Step 3 aborts
---    on lock_timeout, sequential SERIALIZABLE/REPEATABLE READ calls fall back
---    to advisory-locked WHERE NOT EXISTS immediately, while 16 reentrant
---    SERIALIZABLE writers racing an active Step 3 still commit 16/16 with zero
---    40001). Then atomically inside one DO $$ transaction lock public.river_job
---    IN SHARE ROW EXCLUSIVE MODE (compatible with SELECT readers), deduplicate
---    unattempted pending rows safely (re-checking kind, state, and
---    attempted_at IS NULL on the outer DELETE so claimed running jobs are
---    never deleted), create the valid partial unique index, and install the
---    final lock-free unique_violation body.
--- 4. Drop any leftover INVALID remnants and build the 7 large-table non-unique
---    hydration/status indexes CONCURRENTLY (river_job is already upgraded, so
---    a lock on messages never delays enqueue_document_text_sync).
--- 5. Post-build fail-closed catalog validation verifying all 8 indexes exist,
---    are valid (indisvalid = true), match expected table/uniqueness, and match
---    their exact canonical pg_get_indexdef definition.
+-- 1. Pre-flight fail-closed catalog validation under search_path = '': reject
+--    any unrelated object or pre-existing VALID index sharing one of the 8
+--    target names with a mismatched table, uniqueness, key/INCLUDE list, or
+--    WHERE predicate before changing any function or index.
+-- 2. Conditionally install a safe 01058-equivalent enqueue_document_text_sync
+--    (advisory lock + WHERE NOT EXISTS + EXCEPTION WHEN unique_violation, fully
+--    schema-qualified with SET search_path = public, pg_temp) ONLY when the
+--    canonical valid river_job_document_text_sync_pending_idx does not already
+--    exist. On retry after a Step 4 timeout, Step 2 is a no-op so the final
+--    lock-free function is never downgraded.
+-- 3. Single atomic DO $$ transaction for public.river_job: if the canonical
+--    valid river_job_document_text_sync_pending_idx already exists (Step 4
+--    timeout retry), keep it untouched (zero index drop, zero SRX lock) and
+--    ensure only that the final lock-free function is installed. Otherwise
+--    atomically drop any rare externally-left INVALID remnant, lock
+--    public.river_job IN SHARE ROW EXCLUSIVE MODE (compatible with SELECT
+--    readers), deduplicate unattempted pending rows safely (re-checking kind,
+--    state, and attempted_at IS NULL on the outer DELETE so claimed running
+--    jobs are never deleted), create the valid partial unique index, and
+--    install the final lock-free enqueue_document_text_sync body.
+-- 4. Clean any leftover INVALID remnants non-blockingly and build the 7
+--    large-table non-unique hydration/status indexes CONCURRENTLY.
+-- 5. Post-build fail-closed catalog validation under search_path = '' verifying
+--    all 8 indexes exist, are valid (indisvalid = true), belong to the exact
+--    expected table, and match exact uniqueness and canonical pg_get_indexdef.
 
 -- Step 1: Pre-flight fail-closed catalog validation for all 8 index names.
 -- +goose StatementBegin
@@ -133,192 +126,53 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
--- Step 2a-pre: Install a safe pre-drop enqueue_document_text_sync BEFORE
--- DROP INDEX CONCURRENTLY so even on a retry after a post-Step-3 timeout
--- (where the final lock-free function was already active), concurrent callers
--- during a stalled DROP INDEX CONCURRENTLY still deduplicate via advisory lock
--- + WHERE NOT EXISTS and never create duplicate claimable jobs.
+-- Step 2: Conditionally install a safe 01058-equivalent + unique_violation
+-- guard ONLY if the canonical valid river_job_document_text_sync_pending_idx
+-- does not already exist. On retry after a Step 4 timeout where Step 3 already
+-- committed, this is a no-op so the final lock-free function is never
+-- downgraded.
 -- +goose StatementBegin
-CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
-    LANGUAGE plpgsql
-    AS $$
+DO $$
 DECLARE
-    v_constraint text;
+    v_idx_oid oid;
+    v_idx_valid boolean := false;
 BEGIN
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended('document_text.sync:' || target_document_id, 0)
-    );
-    BEGIN
-        INSERT INTO river_job(kind, queue, args, max_attempts)
-        SELECT 'document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6
-        WHERE NOT EXISTS (
-            SELECT 1 FROM river_job job
-            WHERE job.kind = 'document_text.sync'
-              AND job.state IN ('available', 'scheduled')
-              AND job.attempted_at IS NULL
-              AND job.args ->> 'document_id' = target_document_id);
-        IF FOUND THEN
-            PERFORM notify_river_queue('indexing');
-        END IF;
-    EXCEPTION WHEN unique_violation THEN
-        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-        IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
-            RAISE;
-        END IF;
-    END;
-END $$;
--- +goose StatementEnd
+    PERFORM pg_catalog.set_config('search_path', '', true);
 
--- Step 2a: Clean any leftover INVALID or prior-attempt river_job index
--- non-blockingly AFTER Step 2a-pre has protected enqueue_document_text_sync
--- (ShareUpdateExclusiveLock only; never queues AccessExclusiveLock behind open
--- SELECT readers).
-DROP INDEX CONCURRENTLY IF EXISTS public.river_job_document_text_sync_pending_idx;
-
--- Step 2b: Immediately before Step 3, install the transitional
--- enqueue_document_text_sync so concurrent callers across Step 3 never hit
--- unhandled 23505, 42P10, or 40001 errors (including reentrant SERIALIZABLE or
--- REPEATABLE READ transactions that already hold ROW EXCLUSIVE on river_job),
--- while falling back immediately to advisory-locked WHERE NOT EXISTS if Step 3
--- aborts on lock_timeout.
--- +goose StatementBegin
-CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
-    LANGUAGE plpgsql
-    AS $$
-DECLARE
-    v_constraint text;
-    v_index_ready boolean;
-    v_final_installed boolean;
-    v_upgrade_active boolean;
-    v_fn_def text;
-BEGIN
-    LOCK TABLE public.river_job IN ROW EXCLUSIVE MODE;
-
-    SELECT EXISTS (
-        SELECT 1
+    v_idx_oid := pg_catalog.to_regclass('public.river_job_document_text_sync_pending_idx');
+    IF v_idx_oid IS NOT NULL THEN
+        SELECT COALESCE(i.indisvalid, false)
+        INTO v_idx_valid
         FROM pg_catalog.pg_index i
-        JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
-        JOIN pg_catalog.pg_namespace ns ON ns.oid = idx.relnamespace
-        JOIN pg_catalog.pg_class tbl ON tbl.oid = i.indrelid
-        WHERE ns.nspname = 'public'
-          AND idx.relname = 'river_job_document_text_sync_pending_idx'
-          AND tbl.relname = 'river_job'
-          AND i.indisvalid
-          AND i.indisunique
-    ) INTO v_index_ready;
+        WHERE i.indexrelid = v_idx_oid;
+    END IF;
 
-    -- Read pg_proc via SysCache (CatalogSnapshot) so pre-existing REPEATABLE
-    -- READ and SERIALIZABLE snapshots waking up after Step 3 commits observe
-    -- that Step 3's final lock-free body and valid unique index are installed.
-    v_fn_def := pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure);
-    v_final_installed := pg_catalog.strpos(v_fn_def, 'ShareRowExclusiveLock') = 0
-        AND pg_catalog.strpos(v_fn_def, 'WHERE NOT EXISTS') = 0;
-
-    -- Allow pre-index SERIALIZABLE/REPEATABLE READ bypass ONLY while Step 3's
-    -- ShareRowExclusiveLock on public.river_job is actively held or queued.
-    SELECT EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_locks l
-        WHERE l.locktype = 'relation'
-          AND l.database = (
-              SELECT d.oid
-              FROM pg_catalog.pg_database d
-              WHERE d.datname = pg_catalog.current_database()
-          )
-          AND l.relation = 'public.river_job'::regclass
-          AND l.mode = 'ShareRowExclusiveLock'
-    ) INTO v_upgrade_active;
-
-    IF v_index_ready
-       OR v_final_installed
-       OR (v_upgrade_active
-           AND pg_catalog.current_setting('transaction_isolation') IN ('serializable', 'repeatable read'))
-    THEN
-        BEGIN
-            INSERT INTO river_job(kind, queue, args, max_attempts)
-            VALUES ('document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6);
-            PERFORM notify_river_queue('indexing');
-        EXCEPTION WHEN unique_violation THEN
-            GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-            IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
-                RAISE;
-            END IF;
-        END;
+    IF v_idx_oid IS NOT NULL AND v_idx_valid THEN
         RETURN;
     END IF;
 
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtextextended('document_text.sync:' || target_document_id, 0)
-    );
-    BEGIN
-        INSERT INTO river_job(kind, queue, args, max_attempts)
-        SELECT 'document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6
-        WHERE NOT EXISTS (
-            SELECT 1 FROM river_job job
-            WHERE job.kind = 'document_text.sync'
-              AND job.state IN ('available', 'scheduled')
-              AND job.attempted_at IS NULL
-              AND job.args ->> 'document_id' = target_document_id);
-        IF FOUND THEN
-            PERFORM notify_river_queue('indexing');
-        END IF;
-    EXCEPTION WHEN unique_violation THEN
-        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-        IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
-            RAISE;
-        END IF;
-    END;
-END $$;
--- +goose StatementEnd
-
--- Step 3: Atomically deduplicate unattempted pending document_text.sync jobs,
--- create the valid partial unique index, and switch enqueue_document_text_sync
--- to its final lock-free unique_violation body in a single transaction.
--- SHARE ROW EXCLUSIVE blocks concurrent writers while allowing SELECT readers
--- (ACCESS SHARE), eliminating duplicate/23505/40001 windows completely.
--- +goose StatementBegin
-DO $$
-BEGIN
-    LOCK TABLE public.river_job IN SHARE ROW EXCLUSIVE MODE;
-
-    WITH dup AS (
-        SELECT id
-        FROM (
-            SELECT id,
-                   row_number() OVER (
-                       PARTITION BY args ->> 'document_id'
-                       ORDER BY scheduled_at ASC, id ASC
-                   ) AS rn
-            FROM public.river_job
-            WHERE kind = 'document_text.sync'::text
-              AND state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
-              AND attempted_at IS NULL
-        ) ranked
-        WHERE rn > 1
-    )
-    DELETE FROM public.river_job AS job
-    USING dup
-    WHERE job.id = dup.id
-      AND job.kind = 'document_text.sync'::text
-      AND job.state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
-      AND job.attempted_at IS NULL;
-
-    CREATE UNIQUE INDEX river_job_document_text_sync_pending_idx
-        ON public.river_job ((args ->> 'document_id'))
-        WHERE kind = 'document_text.sync'::text
-          AND state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
-          AND attempted_at IS NULL;
-
     CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
         LANGUAGE plpgsql
+        SET search_path = public, pg_temp
         AS $fn$
     DECLARE
         v_constraint text;
     BEGIN
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+            pg_catalog.hashtextextended('document_text.sync:' || target_document_id, 0)
+        );
         BEGIN
-            INSERT INTO river_job(kind, queue, args, max_attempts)
-            VALUES ('document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6);
-            PERFORM notify_river_queue('indexing');
+            INSERT INTO public.river_job(kind, queue, args, max_attempts)
+            SELECT 'document_text.sync', 'indexing', pg_catalog.jsonb_build_object('document_id', target_document_id), 6
+            WHERE NOT EXISTS (
+                SELECT 1 FROM public.river_job job
+                WHERE job.kind = 'document_text.sync'::text
+                  AND job.state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
+                  AND job.attempted_at IS NULL
+                  AND job.args ->> 'document_id' = target_document_id);
+            IF FOUND THEN
+                PERFORM public.notify_river_queue('indexing');
+            END IF;
         EXCEPTION WHEN unique_violation THEN
             GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
             IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
@@ -326,6 +180,93 @@ BEGIN
             END IF;
         END;
     END $fn$;
+END $$;
+-- +goose StatementEnd
+
+-- Step 3: Single atomic transaction upgrading public.river_job.
+-- If the canonical valid river_job_document_text_sync_pending_idx already
+-- exists (retry after a Step 4 timeout), keep the valid index untouched (zero
+-- index drop, zero SRX lock) and ensure the final lock-free function is
+-- installed. Otherwise atomically drop any rare externally-left INVALID
+-- remnant, lock public.river_job IN SHARE ROW EXCLUSIVE MODE (compatible with
+-- SELECT readers), deduplicate unattempted pending rows safely (re-checking
+-- kind, state, and attempted_at IS NULL on the outer DELETE so claimed running
+-- jobs are never deleted), create the valid partial unique index, and switch
+-- enqueue_document_text_sync to its final lock-free unique_violation body.
+-- +goose StatementBegin
+DO $$
+DECLARE
+    v_idx_oid oid;
+    v_idx_valid boolean := false;
+    v_fn_def text;
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', '', true);
+    v_idx_oid := pg_catalog.to_regclass('public.river_job_document_text_sync_pending_idx');
+    IF v_idx_oid IS NOT NULL THEN
+        SELECT COALESCE(i.indisvalid, false) INTO v_idx_valid
+        FROM pg_catalog.pg_index i WHERE i.indexrelid = v_idx_oid;
+    END IF;
+
+    IF NOT (v_idx_oid IS NOT NULL AND v_idx_valid) THEN
+        IF v_idx_oid IS NOT NULL THEN
+            EXECUTE 'DROP INDEX public.river_job_document_text_sync_pending_idx';
+        END IF;
+
+        LOCK TABLE public.river_job IN SHARE ROW EXCLUSIVE MODE;
+
+        WITH dup AS (
+            SELECT id
+            FROM (
+                SELECT id,
+                       row_number() OVER (
+                           PARTITION BY args ->> 'document_id'
+                           ORDER BY scheduled_at ASC, id ASC
+                       ) AS rn
+                FROM public.river_job
+                WHERE kind = 'document_text.sync'::text
+                  AND state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
+                  AND attempted_at IS NULL
+            ) ranked
+            WHERE rn > 1
+        )
+        DELETE FROM public.river_job AS job
+        USING dup
+        WHERE job.id = dup.id
+          AND job.kind = 'document_text.sync'::text
+          AND job.state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
+          AND job.attempted_at IS NULL;
+
+        CREATE UNIQUE INDEX river_job_document_text_sync_pending_idx
+            ON public.river_job ((args ->> 'document_id'))
+            WHERE kind = 'document_text.sync'::text
+              AND state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
+              AND attempted_at IS NULL;
+    END IF;
+
+    v_fn_def := pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure);
+    IF NOT (v_idx_oid IS NOT NULL AND v_idx_valid)
+        OR pg_catalog.strpos(v_fn_def, 'WHERE NOT EXISTS') > 0
+        OR pg_catalog.strpos(v_fn_def, 'pg_advisory_xact_lock') > 0
+    THEN
+        CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
+            LANGUAGE plpgsql
+            SET search_path = public, pg_temp
+            AS $fn$
+        DECLARE
+            v_constraint text;
+        BEGIN
+            BEGIN
+                INSERT INTO public.river_job(kind, queue, args, max_attempts)
+                VALUES ('document_text.sync', 'indexing', pg_catalog.jsonb_build_object('document_id', target_document_id), 6);
+                PERFORM public.notify_river_queue('indexing');
+            EXCEPTION WHEN unique_violation THEN
+                GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+                IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
+                    RAISE;
+                END IF;
+            END;
+        END $fn$;
+    END IF;
 END $$;
 -- +goose StatementEnd
 
@@ -508,22 +449,24 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
--- Restore the original enqueue_document_text_sync definition before dropping
--- the partial unique index so concurrent callers never observe missing dedup.
+-- Restore the original enqueue_document_text_sync definition (schema-qualified
+-- so SET search_path = '' callers stay safe) before dropping the partial unique
+-- index so concurrent callers never observe missing dedup.
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
     LANGUAGE plpgsql
+    SET search_path = public, pg_temp
     AS $$
 BEGIN
-    INSERT INTO river_job(kind, queue, args, max_attempts)
-    SELECT 'document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6
+    INSERT INTO public.river_job(kind, queue, args, max_attempts)
+    SELECT 'document_text.sync', 'indexing', pg_catalog.jsonb_build_object('document_id', target_document_id), 6
     WHERE NOT EXISTS (
-        SELECT 1 FROM river_job job
-        WHERE job.kind = 'document_text.sync'
-          AND job.state IN ('available', 'scheduled')
-          AND job.args->>'document_id' = target_document_id);
+        SELECT 1 FROM public.river_job job
+        WHERE job.kind = 'document_text.sync'::text
+          AND job.state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
+          AND job.args ->> 'document_id' = target_document_id);
     IF FOUND THEN
-        PERFORM notify_river_queue('indexing');
+        PERFORM public.notify_river_queue('indexing');
     END IF;
 END $$;
 -- +goose StatementEnd
