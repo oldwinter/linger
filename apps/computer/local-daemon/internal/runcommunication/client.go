@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
@@ -90,6 +91,7 @@ var errCanceledBeforeTransport = errors.New("run communication canceled before t
 type preHandoffRoundTripper struct {
 	base      http.RoundTripper
 	allowSend func() bool
+	handedOff *atomic.Bool
 }
 
 func (t preHandoffRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -111,6 +113,9 @@ func (t preHandoffRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport
+	}
+	if t.handedOff != nil {
+		t.handedOff.Store(true)
 	}
 	return base.RoundTrip(req)
 }
@@ -169,11 +174,12 @@ func (c *Client) once(ctx context.Context, r Request, allowSend func() bool) Sta
 	req.Header.Set("X-TeamHub-Run-Grant", grant)
 	req.Header.Set("X-TeamHub-Expected-Tenant-Id", c.profile.TenantID)
 	req.Header.Set("X-TeamHub-Expected-Agent-Id", c.profile.AgentID)
+	var handedOff atomic.Bool
 	hc := *c.http
-	hc.Transport = preHandoffRoundTripper{base: c.http.Transport, allowSend: allowSend}
+	hc.Transport = preHandoffRoundTripper{base: c.http.Transport, allowSend: allowSend, handedOff: &handedOff}
 	res, err := hc.Do(req)
 	if err != nil {
-		if errors.Is(err, errCanceledBeforeTransport) {
+		if !handedOff.Load() || errors.Is(err, errCanceledBeforeTransport) {
 			return Denied
 		}
 		return Unknown

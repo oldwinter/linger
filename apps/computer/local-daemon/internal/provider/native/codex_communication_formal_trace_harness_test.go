@@ -38,6 +38,7 @@ type formalTraceStep struct {
 	ReviewMode           string `json:"reviewMode"`
 	GateLive             bool   `json:"gateLive"`
 	StreamCancelled      bool   `json:"streamCancelled"`
+	CallCtxCancelled     bool   `json:"callCtxCancelled"`
 	GrantState           string `json:"grantState"`
 	SnapGrant            string `json:"snapGrant"`
 	RenewCount           int    `json:"renewCount"`
@@ -127,6 +128,7 @@ type formalHTTPArrival struct {
 type runtimeSnapshot struct {
 	gateLive             bool
 	streamCancelled      bool
+	callCtxCancelled     bool
 	grantState           string
 	liveGrant            string
 	snapGrant            string
@@ -663,17 +665,24 @@ func (h *formalTraceHarness) captureSnapshot() runtimeSnapshot {
 	slotDigest := h.slotDigest
 	liveGrant := h.liveGrant
 	h.srvMu.Unlock()
+	streamCancelled := h.op.streamCtx.Err() != nil
+	denied := h.op.runToolDenied.Load()
+	h.op.mu.Lock()
+	runToolsClosed := h.op.runToolClosed || h.op.gateClosed || h.op.terminalSeen
+	h.op.mu.Unlock()
+	callCtxCancelled := streamCancelled || denied || runToolsClosed
 	snapGrant := h.snapGrantForHeader(h.activeSnapGrantHeader, liveGrant, h.grantState, time.Now())
 	return runtimeSnapshot{
 		gateLive:             h.op.liveRunCall(h.probeCall()),
-		streamCancelled:      h.op.streamCtx.Err() != nil,
+		streamCancelled:      streamCancelled,
+		callCtxCancelled:     callCtxCancelled,
 		grantState:           h.grantState,
 		liveGrant:            liveGrant,
 		snapGrant:            snapGrant,
 		renewCount:           h.renewCount,
 		slotDigest:           slotDigest,
 		inflightWriteDigest:  h.inflightWriteDigest,
-		denied:               h.op.runToolDenied.Load(),
+		denied:               denied,
 		uncertain:            h.runWriteUncertain,
 		unrelatedDeclineSeen: h.unrelatedDeclineSeen,
 		writes:               int(h.httpWrites.Load()),
@@ -686,7 +695,7 @@ func (h *formalTraceHarness) recordAtSnapshot(action, stepAction, digest string,
 	h.steps = append(h.steps, formalTraceStep{
 		Action: action, StepAction: stepAction, Digest: digest, Committed: committed, HTTPState: httpState,
 		ReviewMode: h.reviewMode, GateLive: snap.gateLive,
-		StreamCancelled: snap.streamCancelled, GrantState: snap.grantState, SnapGrant: snap.snapGrant, RenewCount: snap.renewCount,
+		StreamCancelled: snap.streamCancelled, CallCtxCancelled: snap.callCtxCancelled, GrantState: snap.grantState, SnapGrant: snap.snapGrant, RenewCount: snap.renewCount,
 		SlotDigest: snap.slotDigest, InflightWriteDigest: snap.inflightWriteDigest,
 		RunToolDenied: snap.denied, RunWriteUncertain: snap.uncertain,
 		UnrelatedDeclineSeen: snap.unrelatedDeclineSeen,
@@ -709,6 +718,22 @@ func (h *formalTraceHarness) gateClose() {
 	n := &codexNotification{}
 	n.Turn.ID, n.Turn.Status = formalTraceTurnID, "completed"
 	h.op.turnFinished(n)
+	h.record("GateClose", "", "", nil, "")
+}
+
+func (h *formalTraceHarness) transportDeadPendingDeadHook() {
+	if !h.op.liveRunCall(h.probeCall()) {
+		return
+	}
+	if h.proc.transport == nil {
+		h.proc.transport = &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+	}
+	h.proc.transport.fail(errCodexChildGone)
+	h.record("GateClose", "", "", nil, "")
+}
+
+func (h *formalTraceHarness) completeDeadHookClose() {
+	h.op.closeRunTools()
 	h.record("GateClose", "", "", nil, "")
 }
 

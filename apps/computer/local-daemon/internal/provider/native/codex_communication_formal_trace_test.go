@@ -793,6 +793,20 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 			}
 			return h.steps
 		}},
+		{"34_transport_dead_then_deadhook_close", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			h.proc.transport = &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+			c := wCall("d1", permission.Allow, "503", false, "match")
+			c.inFlight = func(h *formalTraceHarness) {
+				// Phase 1: close(t.dead) makes liveRunCallLocked=false before deadHook runs closeRunTools().
+				h.transportDeadPendingDeadHook()
+				// Phase 2: deadHook calls op.closeRunTools(), cancelling active callCtx entries.
+				h.completeDeadHookClose()
+			}
+			h.runCall(c)
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
 	}
 	for _, tc := range curated {
 		t.Run(tc.name, func(t *testing.T) {

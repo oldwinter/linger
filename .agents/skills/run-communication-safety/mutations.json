@@ -72,19 +72,19 @@
     },
     {
       "id": "grant-validity-guard-drop",
-      "description": "Drop Client.once grant validity check under c.mu (client.go:151-155) so an expired or Renew-revoked grant passes ClientAcquireGrant",
+      "description": "Drop Client.once grant validity check under c.mu (client.go:156-160) so an expired or Renew-revoked grant passes ClientAcquireGrant",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": ["PostCheckPass", "ClientAcquireGrant"],
       "replacements": [
         {
-          "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~CallCtxCancelled\n  /\\ grantState = \"valid\"\n",
-          "replace": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~CallCtxCancelled\n"
+          "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~callCtxCancelled\n  /\\ grantState = \"valid\"\n",
+          "replace": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~callCtxCancelled\n"
         }
       ]
     },
     {
       "id": "http-dispatch-ctx-guard-drop",
-      "description": "Drop streamCtx cancellation check in ClientSendHttp (client.go:102-110,163,174) while keeping non-stream GateClose and CliDeclineLatch guards so a cancelled streamCtx still dispatches a write HTTP POST",
+      "description": "Drop streamCtx cancellation check in ClientSendHttp (client.go:104-112,168,180) while keeping non-stream gate/callCtx and CliDeclineLatch guards so a cancelled streamCtx still dispatches a write HTTP POST",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": [
         "ClientAcquireGrant",
@@ -93,14 +93,14 @@
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (~streamCancelled => gateLive) /\\ ~runToolDenied\n"
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~PreHandoffBlocked\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (~streamCancelled => (gateLive /\\ ~callCtxCancelled)) /\\ ~runToolDenied\n"
         }
       ]
     },
     {
       "id": "w2-gate-close-call-ctx-drop",
-      "description": "Revert W2 derived-context cancellation on GateClose (codex_events.go:169,306, codex_communication.go:148-151) so turn/completed after beginRunToolCall (codex_communication.go:194) passes ClientAcquireGrant",
+      "description": "Drop callCtx.Err() check in ClientAcquireGrant (client.go:160) so synchronous GateClose cancelling callCtx after beginRunToolCall (codex_communication.go:194) still passes ClientAcquireGrant",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": [
         "PostCheckPass",
@@ -109,14 +109,14 @@
       ],
       "replacements": [
         {
-          "find": "CallCtxCancelled == streamCancelled \\/ ~gateLive \\/ runToolDenied\n",
-          "replace": "CallCtxCancelled == streamCancelled \\/ runToolDenied\n"
+          "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~callCtxCancelled\n  /\\ grantState = \"valid\"\n",
+          "replace": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~streamCancelled /\\ ~runToolDenied\n  /\\ grantState = \"valid\"\n"
         }
       ]
     },
     {
       "id": "w3-cli-decline-call-ctx-drop",
-      "description": "Revert W3 derived-context cancellation on CliDeclineLatch (codex_communication.go:159-163, codex_events.go:384) so a declined TeamHub CLI write after beginRunToolCall passes ClientAcquireGrant",
+      "description": "Revert W3 cancelActiveRunToolsLocked() on CliDeclineLatch (codex_communication.go:159-163, codex_events.go:384) so a declined TeamHub CLI write after beginRunToolCall leaves callCtx uncancelled and passes ClientAcquireGrant",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActionSequence": [
         "PostCheckPass",
@@ -125,30 +125,31 @@
       ],
       "replacements": [
         {
-          "find": "CallCtxCancelled == streamCancelled \\/ ~gateLive \\/ runToolDenied\n",
-          "replace": "CallCtxCancelled == streamCancelled \\/ ~gateLive\n"
+          "find": "CliDeclineLatch ==\n  /\\ Active /\\ ~runToolDenied\n  /\\ runToolDenied' = TRUE /\\ callCtxCancelled' = TRUE\n",
+          "replace": "CliDeclineLatch ==\n  /\\ Active /\\ ~runToolDenied\n  /\\ runToolDenied' = TRUE /\\ callCtxCancelled' = callCtxCancelled\n"
         }
       ]
     },
     {
       "id": "w2-http-dispatch-gate-drop",
-      "description": "Drop W2 derived callCtx / canDispatchRunTool gate check in ClientSendHttp (client.go:102-110,173-174) so GateClose between Client.once L155 and transport handoff still dispatches a write HTTP POST",
+      "description": "Drop canDispatchRunTool gate/transport.dead check in ClientSendHttp (client.go:107,179-180) while keeping callCtx.Err() so async transport.dead before deadHook still dispatches a write HTTP POST",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": [
-        "ClientAcquireGrant",
+        "PostCheckPass",
         "GateClose",
+        "ClientAcquireGrant",
         "ClientSendHttp"
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled /\\ ~runToolDenied\n"
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~PreHandoffBlocked\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~callCtxCancelled /\\ ~streamCancelled /\\ ~runToolDenied\n"
         }
       ]
     },
     {
       "id": "w3-http-dispatch-denied-drop",
-      "description": "Drop W3 derived callCtx denied-latch check in ClientSendHttp (client.go preHandoffRoundTripper) so CliDeclineLatch between Client.once and transport handoff still dispatches a write HTTP POST",
+      "description": "Drop W3 derived callCtx and denied-latch check in ClientSendHttp (client.go preHandoffRoundTripper) so CliDeclineLatch between Client.once and transport handoff still dispatches a write HTTP POST",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActionSequence": [
         "ClientAcquireGrant",
@@ -157,30 +158,31 @@
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled /\\ gateLive\n"
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~PreHandoffBlocked\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled /\\ gateLive /\\ (~runToolDenied => ~callCtxCancelled)\n"
         }
       ]
     },
     {
       "id": "w2-status-http-dispatch-gate-drop",
-      "description": "Drop W2 derived callCtx gate check on explicit status dispatch in ClientSendHttp while keeping writes guarded so GateClose still dispatches status_inflight",
+      "description": "Drop canDispatchRunTool gate/transport.dead check on explicit status dispatch in ClientSendHttp while keeping writes guarded so async transport.dead before deadHook still dispatches status_inflight",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": [
-        "ClientAcquireGrant",
+        "PostCheckPass",
         "GateClose",
+        "ClientAcquireGrant",
         "ClientSendHttp"
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (callAction = \"write\" => ~CallCtxCancelled)\n  /\\ (callAction = \"status\" => (~streamCancelled /\\ ~runToolDenied))\n"
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~PreHandoffBlocked\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (callAction = \"write\" => ~PreHandoffBlocked)\n  /\\ (callAction = \"status\" => (~callCtxCancelled /\\ ~streamCancelled /\\ ~runToolDenied))\n"
         }
       ]
     },
     {
       "id": "w3-status-http-dispatch-denied-drop",
-      "description": "Drop W3 derived callCtx denied-latch check on explicit status dispatch in ClientSendHttp while keeping writes guarded so CliDeclineLatch still dispatches status_inflight",
+      "description": "Drop W3 derived callCtx and denied-latch check on explicit status dispatch in ClientSendHttp while keeping writes guarded so CliDeclineLatch still dispatches status_inflight",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActionSequence": [
         "ClientAcquireGrant",
@@ -189,30 +191,31 @@
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (callAction = \"write\" => ~CallCtxCancelled)\n  /\\ (callAction = \"status\" => (~streamCancelled /\\ gateLive))\n"
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~PreHandoffBlocked\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (callAction = \"write\" => ~PreHandoffBlocked)\n  /\\ (callAction = \"status\" => (~streamCancelled /\\ gateLive /\\ (~runToolDenied => ~callCtxCancelled)))\n"
         }
       ]
     },
     {
       "id": "pre-handoff-cancel-poisons-uncertain",
-      "description": "Revert preHandoffRoundTripper pre-transport cancellation classification in ClientAbortCtxBeforeHttp so canceling before base.RoundTrip returns unknown and falsely latches runWriteUncertain",
+      "description": "Revert preHandoffRoundTripper pre-transport refusal classification in ClientAbortCtxBeforeHttp so refusing before base.RoundTrip returns unknown and falsely latches runWriteUncertain",
       "expectedViolation": "ReceiptOnlyAfterUncertainWrite",
       "expectedTraceActionSequence": [
-        "ClientAcquireGrant",
+        "PostCheckPass",
         "GateClose",
+        "ClientAcquireGrant",
         "ClientAbortCtxBeforeHttp"
       ],
       "replacements": [
         {
-          "find": "ClientAbortCtxBeforeHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ CallCtxCancelled\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ snapGrant' = \"none\"\n  /\\ runToolDenied' = TRUE\n  /\\ lastResult' = \"denied\" /\\ lastResultAction' = callAction\n  /\\ lastWriteDigest' = IF callAction = \"write\" THEN callDigest ELSE \"none\"\n  /\\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>\n",
-          "replace": "ClientAbortCtxBeforeHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ CallCtxCancelled\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ snapGrant' = \"none\"\n  /\\ runWriteUncertain' = IF callAction = \"write\" THEN TRUE ELSE runWriteUncertain\n  /\\ lastResult' = \"unknown\" /\\ lastResultAction' = callAction\n  /\\ lastWriteDigest' = IF callAction = \"write\" THEN callDigest ELSE \"none\"\n  /\\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>\n"
+          "find": "ClientAbortCtxBeforeHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ PreHandoffBlocked\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ snapGrant' = \"none\"\n  /\\ runToolDenied' = TRUE /\\ callCtxCancelled' = TRUE\n  /\\ lastResult' = \"denied\" /\\ lastResultAction' = callAction\n  /\\ lastWriteDigest' = IF callAction = \"write\" THEN callDigest ELSE \"none\"\n  /\\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>\n",
+          "replace": "ClientAbortCtxBeforeHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ PreHandoffBlocked\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ snapGrant' = \"none\"\n  /\\ runWriteUncertain' = IF callAction = \"write\" THEN TRUE ELSE runWriteUncertain\n  /\\ lastResult' = \"unknown\" /\\ lastResultAction' = callAction\n  /\\ lastWriteDigest' = IF callAction = \"write\" THEN callDigest ELSE \"none\"\n  /\\ UNCHANGED <<envVars, callCtxCancelled, runToolDenied, unrelatedDeclineSeen, counterVars>>\n"
         }
       ]
     },
     {
       "id": "receipt-grant-guard-drop",
-      "description": "Drop Client.once grant validity check on automatic receipt lookup (client.go:137-138,151-155) so an invalid grant passes ReceiptAcquireGrant",
+      "description": "Drop Client.once grant validity check on automatic receipt lookup (client.go:142-143,156-160) so an invalid grant passes ReceiptAcquireGrant",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": [
         "ClientSendHttp",
@@ -221,8 +224,8 @@
       ],
       "replacements": [
         {
-          "find": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~CallCtxCancelled /\\ grantState = \"valid\"\n",
-          "replace": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~CallCtxCancelled\n"
+          "find": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~callCtxCancelled /\\ grantState = \"valid\"\n",
+          "replace": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~callCtxCancelled\n"
         }
       ]
     },
@@ -250,7 +253,7 @@
     },
     {
       "id": "write-body-replay-on-unknown",
-      "description": "Loop uncertain write responses back to client_entering instead of write_receipt_check so Client.ExecuteGuarded re-invokes Client.once and replays the write body (violates client.go:127-141 no-replay rule)",
+      "description": "Loop uncertain write responses back to client_entering instead of write_receipt_check so Client.ExecuteGuarded re-invokes Client.once and replays the write body (violates client.go:132-146 no-replay rule)",
       "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
       "expectedTraceActionSequence": [
         "ClientSendHttp",
@@ -267,7 +270,7 @@
     },
     {
       "id": "weak-receipt-digest-match",
-      "description": "Drop exact SHA-256 digest equality in ReceiptHttpConfirmed (client.go:135-138, service.go:119-123) so a competing writer digest falsely confirms this write",
+      "description": "Drop exact SHA-256 digest equality in ReceiptHttpConfirmed (client.go:140-143, service.go:119-123) so a competing writer digest falsely confirms this write",
       "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
       "expectedTraceActionSequence": [
         "CompetingSlotCommit",
@@ -303,8 +306,8 @@
       "expectedTraceActionSequence": ["ReviewerDispatch", "ReviewResolveDeny"],
       "replacements": [
         {
-          "find": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ runToolDenied' = TRUE\n",
-          "replace": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ runToolDenied' = runToolDenied\n"
+          "find": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ runToolDenied' = TRUE /\\ callCtxCancelled' = TRUE\n",
+          "replace": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ runToolDenied' = runToolDenied /\\ callCtxCancelled' = callCtxCancelled\n"
         }
       ]
     },

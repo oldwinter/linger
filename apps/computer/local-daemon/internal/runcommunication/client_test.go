@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
@@ -268,6 +269,20 @@ func TestExecuteGuardedPreHandoffCancelReturnsDeniedWithoutUncertain(t *testing.
 		go func() {
 			done <- c.ExecuteGuarded(ctx, Request{Action: "reply", Text: "In flight"}, func() bool { return true })
 		}()
+		joined := false
+		defer func() {
+			if joined {
+				return
+			}
+			cancel()
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-done:
+			case <-timer.C:
+				t.Errorf("timed out joining ExecuteGuarded goroutine during cleanup")
+			}
+		}()
 		select {
 		case <-arrived:
 		case <-time.After(10 * time.Second):
@@ -276,12 +291,40 @@ func TestExecuteGuardedPreHandoffCancelReturnsDeniedWithoutUncertain(t *testing.
 		cancel()
 		select {
 		case got := <-done:
+			joined = true
 			if got != Unknown || calls.Load() != 1 {
 				t.Fatalf("got %q calls=%d, want unknown calls=1", got, calls.Load())
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for ExecuteGuarded to settle")
 		}
+	})
+
+	t.Run("pre_handoff_client_timeout_during_allowSend_returns_denied", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			for _, allowResult := range []bool{false, true} {
+				var calls atomic.Int32
+				var allowCalls atomic.Int32
+				c := New(runTokenFixture("http://127.0.0.1:1"))
+				c.http.Timeout = 50 * time.Millisecond
+				c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+					calls.Add(1)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"state":"confirmed"}`))}, nil
+				})
+				got := c.ExecuteGuarded(t.Context(), Request{Action: "reply", Text: "Timeout during allowSend"}, func() bool {
+					allowCalls.Add(1)
+					timer := time.NewTimer(2 * c.http.Timeout)
+					defer timer.Stop()
+					<-timer.C
+					return allowResult
+				})
+				if got != Denied || calls.Load() != 0 || allowCalls.Load() != 1 {
+					t.Fatalf("allowResult=%v: got %q calls=%d allowCalls=%d, want denied calls=0 allowCalls=1",
+						allowResult, got, calls.Load(), allowCalls.Load())
+				}
+			}
+		})
 	})
 
 	t.Run("receipt_pre_handoff_refusal_preserves_unknown", func(t *testing.T) {
