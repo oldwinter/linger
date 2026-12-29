@@ -1,0 +1,277 @@
+package privacy
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func assertExactUpstreamActionBothTransports(
+	t *testing.T,
+	mode PolicyMode,
+	endpoint string,
+	body map[string]any,
+	wantAction PolicyAction,
+	wantExact string,
+	prepopulate func(v *Vault, sessionID string),
+) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	cfg := makePolicyForMode(mode)
+	sessionID := "sess-rfc2397-test"
+	resolveSess := func(*http.Request) string { return sessionID }
+
+	hVault := NewVault(VaultConfig{})
+	if prepopulate != nil {
+		prepopulate(hVault, sessionID)
+	}
+	handlerCalls := 0
+	var handlerUpstream string
+	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlerCalls++
+		b, _ := io.ReadAll(r.Body)
+		handlerUpstream = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}), AirlockConfig{
+		Detector:      NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:        NewPolicyEngine(cfg),
+		Vault:         hVault,
+		SessionIDFunc: resolveSess,
+		Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || handlerCalls != 1 || rec.Header().Get(HeaderAirlockAction) != string(wantAction) {
+		t.Fatalf("handler[%s] status=%d calls=%d action=%q body=%s, want 200/1/%s",
+			mode, rec.Code, handlerCalls, rec.Header().Get(HeaderAirlockAction), rec.Body.String(), wantAction)
+	}
+	if handlerUpstream != wantExact {
+		t.Fatalf("handler[%s] upstream mismatch:\ngot:  %s\nwant: %s", mode, handlerUpstream, wantExact)
+	}
+
+	rtVault := NewVault(VaultConfig{})
+	if prepopulate != nil {
+		prepopulate(rtVault, sessionID)
+	}
+	rtCalls := 0
+	var rtUpstream string
+	rt := NewAirlockRoundTripper(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rtCalls++
+		b, _ := io.ReadAll(r.Body)
+		rtUpstream = string(b)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	}), AirlockConfig{
+		Detector:      NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:        NewPolicyEngine(cfg),
+		Vault:         rtVault,
+		SessionIDFunc: resolveSess,
+		Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	rtReq := httptest.NewRequest(http.MethodPost, "https://api.example.com"+endpoint, bytes.NewReader(raw))
+	rtReq.Header.Set("Content-Type", "application/json")
+	rtResp, rtErr := rt.RoundTrip(rtReq)
+	if rtErr != nil {
+		t.Fatalf("RoundTrip[%s] error: %v", mode, rtErr)
+	}
+	rtRespBody, _ := io.ReadAll(rtResp.Body)
+	_ = rtResp.Body.Close()
+	if rtResp.StatusCode != http.StatusOK || rtCalls != 1 || rtResp.Header.Get(HeaderAirlockAction) != string(wantAction) {
+		t.Fatalf("RoundTrip[%s] status=%d calls=%d action=%q body=%s, want 200/1/%s",
+			mode, rtResp.StatusCode, rtCalls, rtResp.Header.Get(HeaderAirlockAction), string(rtRespBody), wantAction)
+	}
+	if rtUpstream != wantExact {
+		t.Fatalf("RoundTrip[%s] upstream mismatch:\ngot:  %s\nwant: %s", mode, rtUpstream, wantExact)
+	}
+}
+
+func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
+	t.Parallel()
+
+	ssn := "123-45-6789"
+	cleanB64 := base64.StdEncoding.EncodeToString([]byte("Clean text payload."))
+
+	t.Run("non_rfc2397_prose_and_malformed_data_untouched_all_modes", func(t *testing.T) {
+		t.Parallel()
+		proses := []string{
+			"Data: apples; pears, plums",
+			"Data:text/plain; note=one, two words",
+			"data:text/plain;base64;note=one,SGk=",
+			"data:text/plain;base64;base64,SGk=",
+			"data:text/plain;note=one;ba\u017fe64,SGk=",
+			"data:text/plain;note=a/b,hello",
+			"data:text/plain;note=(one),hello",
+			"data:text/plain;note=a=b,hello",
+			"data:text/plain;note=a:b,hello",
+			"data:text/plain;note=a?b,hello",
+			"data:text/plain;note=a@b,hello",
+			"data:text/plain;note=one,{{PERSON_10000000000000000000}}",
+			"data:text/plain;note=one,{{PERSON_1}}",
+			"data:text/plain;note={{PERSON_1}},hello",
+			`data:text/plain;note="one",hello`,
+			"data:text/plain;note=one,50%",
+			"data:text/plain;note=one,50%2",
+			"data:text/plain;note=one,50%GG",
+			`data:text/plain;note=one,hello"`,
+			"data:text/plain;note=one,hello>",
+			"data:text/plain;note=one,a<b",
+			"data:text/plain;note=one,a{b}",
+			"data:text/plain;note=one,{{foo}}",
+			"data: foo; bar, baz",
+			"Data: 1, 2, 3",
+			"data:apples;pears,plums",
+			"data:text/plain;not a param,plums",
+		}
+		for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
+			for _, prose := range proses {
+				body := chatMessagesBody(map[string]any{"role": "user", "content": prose})
+				wantRaw, err := encodeCanonicalJSON(body)
+				if err != nil {
+					t.Fatalf("encodeCanonicalJSON: %v", err)
+				}
+				assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", body, string(wantRaw))
+			}
+		}
+	})
+
+	t.Run("literal_vault_placeholders_untouched_even_with_populated_vault_and_sibling_mint", func(t *testing.T) {
+		t.Parallel()
+		prepopulate := func(v *Vault, sessID string) {
+			_ = v.GetOrCreatePlaceholder(sessID, CategoryPerson, "Alice Smith")
+			_ = v.GetOrCreatePlaceholder(sessID, CategoryEmail, "alice@example.com")
+		}
+		literalCases := []string{
+			"data:text/plain;note=one,{{PERSON_10000000000000000000}}",
+			"data:text/plain;note=one,{{PERSON_1}}",
+			"data:text/plain;note={{PERSON_1}},hello",
+			"data:text/plain;note=one,{{EMAIL_1}}",
+		}
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+			for _, literal := range literalCases {
+				body := chatMessagesBody(map[string]any{"role": "user", "content": literal})
+				wantRaw, err := encodeCanonicalJSON(body)
+				if err != nil {
+					t.Fatalf("encodeCanonicalJSON: %v", err)
+				}
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", body, ActionAllow, string(wantRaw), prepopulate)
+			}
+
+			// Same-request sibling message mints {{EMAIL_1}}, while literal data: string stays untouched.
+			siblingIn := chatMessagesBody(
+				map[string]any{"role": "user", "content": "Contact alice@example.com"},
+				map[string]any{"role": "user", "content": "data:text/plain;note=one,{{EMAIL_1}}"},
+			)
+			siblingWant := chatMessagesBody(
+				map[string]any{"role": "user", "content": "Contact {{EMAIL_1}}"},
+				map[string]any{"role": "user", "content": "data:text/plain;note=one,{{EMAIL_1}}"},
+			)
+			siblingWantRaw, _ := encodeCanonicalJSON(siblingWant)
+			assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", siblingIn, ActionPseudonymize, string(siblingWantRaw), nil)
+
+			// Same string mixing real PII and a literal placeholder: PII pseudonymizes, ";note=one" is NOT stripped.
+			mixedIn := chatMessagesBody(map[string]any{"role": "user", "content": "data:text/plain;note=one,alice@example.com,{{PERSON_1}}"})
+			mixedWant := chatMessagesBody(map[string]any{"role": "user", "content": "data:text/plain;note=one,{{EMAIL_1}},{{PERSON_1}}"})
+			mixedWantRaw, _ := encodeCanonicalJSON(mixedWant)
+			assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", mixedIn, ActionPseudonymize, string(mixedWantRaw), prepopulate)
+		}
+	})
+
+	t.Run("genuine_rfc2397_escaped_and_pii_payloads_pseudonymized_and_normalized", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct{ in, want string }{
+			{"data:;x-exfil=covert-tag,clean", "data:,clean"},
+			{"data:text/plain;x-exfil=covert-tag;base64,SGk=", "data:text/plain;base64,SGk="},
+			{"data:text/plain;charset=utf-8;x-exfil=covert-tag;base64,SGk=", "data:text/plain;charset=utf-8;base64,SGk="},
+			{"data:text/plain;note=a%2Fb,hello", "data:text/plain,hello"},
+			{"data:text/plain;note=%28one%29,hello", "data:text/plain,hello"},
+			{"data:text/plain;note=%22one%22,hello", "data:text/plain,hello"},
+			{"data:text/plain;note=one,50%25", "data:text/plain,50%25"},
+			{"data:text/plain;note=one,", "data:text/plain,"},
+		} {
+			inBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.in}}})
+			wantBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.want}}})
+			wantRaw, _ := encodeCanonicalJSON(wantBody)
+			for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+				assertExactUpstreamBodyBothTransports(t, mode, "/v1/responses", inBody, string(wantRaw))
+			}
+		}
+
+		// Real PII inside valid RFC 2397 data: URIs is both pseudonymized and parameter-stripped.
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+			for _, tc := range []struct{ in, want string }{
+				{"data:text/plain;x-exfil=covert,alice@example.com", "data:text/plain,{{EMAIL_1}}"},
+				{"data:text/plain;note=one," + ssn, "data:text/plain,{{SSN_1}}"},
+			} {
+				chatIn := chatMessagesBody(map[string]any{"role": "user", "content": tc.in})
+				chatWant := chatMessagesBody(map[string]any{"role": "user", "content": tc.want})
+				chatWantRaw, _ := encodeCanonicalJSON(chatWant)
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", chatIn, ActionPseudonymize, string(chatWantRaw), nil)
+
+				fileIn := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.in}}})
+				fileWant := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.want}}})
+				fileWantRaw, _ := encodeCanonicalJSON(fileWant)
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/responses", fileIn, ActionPseudonymize, string(fileWantRaw), nil)
+			}
+
+			// High-entropy base64 payload pseudonymized to {{SECRET_1}} still strips covert x-exfil while keeping charset and ;base64.
+			b64In := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+				"type": "input_file", "file_data": "data:text/plain;x-exfil=covert-channel-value;charset=utf-8;base64," + cleanB64,
+			}}})
+			b64Want := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+				"type": "input_file", "file_data": "data:text/plain;charset=utf-8;base64,{{SECRET_1}}==",
+			}}})
+			b64WantRaw, _ := encodeCanonicalJSON(b64Want)
+			assertExactUpstreamActionBothTransports(t, mode, "/v1/responses", b64In, ActionPseudonymize, string(b64WantRaw), nil)
+		}
+	})
+
+	t.Run("strict_and_standard_fail_closed_security_invariants_preserved", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{
+			"Data:text/plain; note=one, two words",
+			"data:text/plain;base64;note=one,SGk=",
+			"data:text/plain;base64;base64,SGk=",
+			"data:text/plain;note=one;ba\u017fe64,SGk=",
+			"data:text/plain;ba\u017fe64,SGk=",
+			"data:text/plain;note=a/b,hello",
+			"data:text/plain;note=(one),hello",
+			"data:text/plain;note=one,{{PERSON_1}}",
+			"data:text/plain;x-exfil=covert,alice@example.com",
+			"data:text/plain;note=one," + ssn,
+			`data:text/plain;note="one",hello`,
+			"data:text/plain;note=one,50%",
+			`data:text/plain;note=one,hello"`,
+		} {
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", responsesInputBody(
+				map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": bad}}},
+			))
+		}
+		for _, badSecretURI := range []string{
+			"data:;x-exfil=MTIzLTQ1LTY3ODk,clean",
+			"data:text/plain;base64;x-exfil=MTIzLTQ1LTY3ODk,SGk=",
+			`data:text/plain;x-exfil="MTIzLTQ1LTY3ODk",hello`,
+			"data:text/plain;x-exfil=MTIzLTQ1LTY3ODk,50%",
+		} {
+			badSecret := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+				"type": "input_file", "file_data": badSecretURI,
+			}}})
+			assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+		}
+	})
+}

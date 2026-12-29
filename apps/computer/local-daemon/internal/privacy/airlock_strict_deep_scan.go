@@ -434,6 +434,10 @@ func appendStringEncodedInspectionSlots(raw string, slots *[]textSlot) {
 	}
 	if isDataURI(raw) {
 		collectDataURIParameterSlots(raw, slots)
+		if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
+			appendStandaloneBase64InspectionSlots(payload, slots)
+			return
+		}
 		appendDecodedInspectionSlot(raw, false, slots)
 		return
 	}
@@ -491,7 +495,7 @@ func collectMediaTypeParametersResilient(raw string, slots *[]textSlot) {
 	emitParam := func(k, v string) {
 		keyNorm := strings.TrimSpace(k)
 		valNorm := unquoteMIMEParamValue(v)
-		if strings.EqualFold(keyNorm, "charset") && isAllowedTextCharset(valNorm) {
+		if equalFoldASCII(keyNorm, "charset") && isAllowedTextCharset(valNorm) {
 			return
 		}
 		sig := keyNorm + "=" + valNorm
@@ -547,7 +551,7 @@ func collectDataURIParameterSlots(raw string, slots *[]textSlot) {
 	}
 	parts := strings.Split(header, ";")
 	baseMT := strings.TrimSpace(parts[0])
-	if baseMT != "" && !strings.EqualFold(baseMT, "base64") && !isCanonicalCleanMediaType(baseMT) {
+	if baseMT != "" && !equalFoldASCII(baseMT, "base64") && !isCanonicalCleanMediaType(baseMT) {
 		appendReadOnlyTextSlot(baseMT, false, slots)
 		if unescaped, err := url.PathUnescape(baseMT); err == nil && unescaped != baseMT {
 			appendReadOnlyTextSlot(unescaped, false, slots)
@@ -556,12 +560,12 @@ func collectDataURIParameterSlots(raw string, slots *[]textSlot) {
 	}
 	for _, part := range parts[1:] {
 		tok := strings.TrimSpace(part)
-		if tok == "" || strings.EqualFold(tok, "base64") {
+		if tok == "" || equalFoldASCII(tok, "base64") {
 			continue
 		}
 		if k, v, hasEq := strings.Cut(tok, "="); hasEq {
 			valNorm := unquoteMIMEParamValue(v)
-			if strings.EqualFold(strings.TrimSpace(k), "charset") && isAllowedTextCharset(valNorm) {
+			if equalFoldASCII(strings.TrimSpace(k), "charset") && isAllowedTextCharset(valNorm) {
 				continue
 			}
 			appendReadOnlyTextSlot(tok, false, slots)
@@ -585,231 +589,6 @@ func unquoteMIMEParamValue(raw string) string {
 		return trimmed[1 : len(trimmed)-1]
 	}
 	return trimmed
-}
-
-// sanitizeNonStrictDataURIs strips non-standard data: URI parameters (keeping
-// only the base media type, validated charset= parameter, and ;base64 flag)
-// before canonical serialization so covert parameters such as x-exfil never
-// leave the host even in non-Strict modes.
-func sanitizeNonStrictDataURIs(doc map[string]any) {
-	sanitizeDataURIsValue(doc, 0)
-}
-
-func sanitizeDataURIsValue(v any, depth int) {
-	if depth > maxStrictJSONDepth || v == nil {
-		return
-	}
-	switch typed := v.(type) {
-	case map[string]any:
-		for k, val := range typed {
-			if s, ok := val.(string); ok {
-				if cleaned, changed := sanitizeDataURIParameters(s); changed {
-					typed[k] = cleaned
-				}
-			} else {
-				sanitizeDataURIsValue(val, depth+1)
-			}
-		}
-	case []any:
-		for i, item := range typed {
-			if s, ok := item.(string); ok {
-				if cleaned, changed := sanitizeDataURIParameters(s); changed {
-					typed[i] = cleaned
-				}
-			} else {
-				sanitizeDataURIsValue(item, depth+1)
-			}
-		}
-	}
-}
-
-// sanitizeDataURIParameters strips non-standard parameters only when raw
-// strictly conforms to RFC 2397 Section 3 and RFC 2396 uric (*urlchar):
-//
-//	dataurl   := "data:" [ mediatype ] [ ";base64" ] "," data
-//	mediatype := [ type "/" subtype ] *( ";" parameter )
-//
-// Free text with whitespace, non-uric characters (quotes, angle brackets,
-// braces, etc.), incomplete %HH escapes, non-final ";base64", or repeated
-// ";base64" is left completely untouched. Independent Strict-mode and secret
-// inspection paths still inspect and block malformed or secret-bearing inputs
-// fail-closed.
-func sanitizeDataURIParameters(raw string) (string, bool) {
-	if len(raw) < 6 || !strings.EqualFold(raw[:5], "data:") {
-		return raw, false
-	}
-	header, payload, found := strings.Cut(raw[5:], ",")
-	if !found || len(header) == 0 || !strings.ContainsRune(header, ';') {
-		return raw, false
-	}
-	if !isValidRFC2396Uric(payload, true) {
-		return raw, false
-	}
-	parts := strings.Split(header, ";")
-	base := parts[0]
-	if base != "" && !isValidRFC2397BaseMediaType(base) {
-		return raw, false
-	}
-	paramParts := parts[1:]
-	hasBase64 := false
-	if len(paramParts) > 0 && strings.EqualFold(paramParts[len(paramParts)-1], "base64") {
-		hasBase64 = true
-		paramParts = paramParts[:len(paramParts)-1]
-	}
-	kept := make([]string, 0, len(parts))
-	kept = append(kept, base)
-	dropped := false
-
-	for _, tok := range paramParts {
-		k, v, hasEq := strings.Cut(tok, "=")
-		if !hasEq || !isValidRFC2045ParamAttr(k) || v == "" || !isValidRFC2396Uric(v, false) {
-			return raw, false
-		}
-		if strings.EqualFold(k, "charset") && isAllowedTextCharset(v) {
-			kept = append(kept, "charset="+v)
-			continue
-		}
-		dropped = true
-	}
-	if !dropped {
-		return raw, false
-	}
-	if hasBase64 {
-		kept = append(kept, "base64")
-	}
-	return "data:" + strings.Join(kept, ";") + "," + payload, true
-}
-
-func isValidRFC2397BaseMediaType(base string) bool {
-	major, minor, ok := strings.Cut(base, "/")
-	if !ok || strings.ContainsRune(minor, '/') {
-		return false
-	}
-	return isValidRFC2045MediaToken(major) && isValidRFC2045MediaToken(minor)
-}
-
-func isValidRFC2045MediaToken(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		switch c {
-		case '!', '$', '&', '_', '.', '+', '-':
-			continue
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func isValidRFC2045ParamAttr(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		switch c {
-		case '!', '$', '&', '\'', '*', '+', '-', '.', '_', '~':
-			continue
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// isValidRFC2396Uric validates RFC 2396 uric (unreserved | reserved | escaped)
-// used by RFC 2397 Section 3 *urlchar, rejecting delims (< > # "), unwise
-// ({ } | \ ^ [ ] `), ASCII whitespace/controls, non-ASCII, and incomplete %HH.
-// Canonical Airlock Vault placeholders ({{<PREFIX>_<N>}}) inserted by
-// Vault.Pseudonymize immediately before sanitizeNonStrictDataURIs are accepted
-// so pseudonymized data: URIs still have covert parameters stripped.
-func isValidRFC2396Uric(s string, allowSemicolonComma bool) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '%' {
-			if i+2 >= len(s) || !isASCIIHexDigit(s[i+1]) || !isASCIIHexDigit(s[i+2]) {
-				return false
-			}
-			i += 2
-			continue
-		}
-		if c == '{' {
-			if next, ok := consumeVaultPlaceholder(s, i); ok {
-				i = next - 1
-				continue
-			}
-			return false
-		}
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		if !allowSemicolonComma && (c == ';' || c == ',') {
-			return false
-		}
-		switch c {
-		case '-', '_', '.', '!', '~', '*', '\'', '(', ')',
-			';', '/', '?', ':', '@', '&', '=', '+', '$', ',':
-			continue
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func consumeVaultPlaceholder(s string, start int) (int, bool) {
-	if len(s)-start < 9 || s[start] != '{' || s[start+1] != '{' {
-		return 0, false
-	}
-	limit := start + maxPlaceholderLen
-	if limit > len(s) {
-		limit = len(s)
-	}
-	closeRel := strings.Index(s[start+2:limit], "}}")
-	if closeRel <= 0 {
-		return 0, false
-	}
-	inner := s[start+2 : start+2+closeRel]
-	sep := strings.LastIndexByte(inner, '_')
-	if sep <= 0 || sep == len(inner)-1 {
-		return 0, false
-	}
-	if !isCanonicalVaultPlaceholderPrefix(inner[:sep]) {
-		return 0, false
-	}
-	digits := inner[sep+1:]
-	if digits[0] < '1' || digits[0] > '9' {
-		return 0, false
-	}
-	for i := 1; i < len(digits); i++ {
-		if digits[i] < '0' || digits[i] > '9' {
-			return 0, false
-		}
-	}
-	return start + 2 + closeRel + 2, true
-}
-
-func isCanonicalVaultPlaceholderPrefix(prefix string) bool {
-	switch prefix {
-	case "PERSON", "COMPANY", "INTERNAL_IP", "EMAIL", "PHONE", "CREDIT_CARD",
-		"SSN", "PRIVATE_KEY", "JWT", "SECRET", "CUSTOM_TERM", "SOURCE_CODE", "CONTRACT":
-		return true
-	default:
-		return false
-	}
-}
-
-func isASCIIHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // captureOpenAIChatThoughtSignatures captures upstream-issued Gemini

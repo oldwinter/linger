@@ -365,6 +365,24 @@ func collectStringValueSlots(
 	if raw == "" {
 		return
 	}
+	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
+		*slots = append(*slots, textSlot{
+			get: getVal,
+			set: setVal,
+		})
+		collectDataURIParameterSlots(raw, slots)
+		appendStandaloneBase64InspectionSlots(payload, slots)
+		if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
+			appendReadOnlyTextSlot(unescaped, false, slots)
+			appendStringEncodedInspectionSlots(unescaped, slots)
+		}
+		if looksLikeJSONContainerOrString(payload) {
+			harvestEmbeddedStringSecrets(payload, 1, func(s string) {
+				appendReadOnlyTextSlot(s, false, slots)
+			})
+		}
+		return
+	}
 	decodedText, decodedAuditable, ok := decodeInspectableSlotPayload(raw, allowStandaloneBase64)
 	// When raw is a valid base64 or canonical text data-URI payload whose
 	// decoded bytes are auditable UTF-8 text, scan the decoded text with full
@@ -426,7 +444,7 @@ func appendDecodedInspectionSlot(raw string, allowStandaloneBase64 bool, slots *
 
 func isDataURI(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	return len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:")
+	return len(trimmed) >= 5 && equalFoldASCII(trimmed[:5], "data:")
 }
 
 // Decode the exact bytes inspected by both the detector and the Strict gate.
@@ -441,14 +459,14 @@ func decodeDataURI(raw string) (string, []byte, bool) {
 	}
 	parts := strings.Split(header, ";")
 	mediaType := strings.TrimSpace(parts[0])
-	encoded := strings.EqualFold(mediaType, "base64")
+	encoded := equalFoldASCII(mediaType, "base64")
 	if encoded {
 		mediaType = ""
 	}
 	params := []string{mediaType}
 	for _, part := range parts[1:] {
 		token := strings.TrimSpace(part)
-		if strings.EqualFold(token, "base64") {
+		if equalFoldASCII(token, "base64") {
 			if encoded {
 				return "", nil, false
 			}
