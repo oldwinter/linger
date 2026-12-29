@@ -1852,6 +1852,12 @@ export class RunnerConnections {
     const diagnostic = connection.hello.runtime_diagnostics.find(
       ({ type }) => type === runtimeType,
     );
+    if (
+      diagnostic === undefined &&
+      connection.awaitingInitialRuntimeDiagnosticsSync
+    ) {
+      return { status: "diagnostics_pending" };
+    }
     return { status: diagnostic?.status ?? "unknown" };
   }
 

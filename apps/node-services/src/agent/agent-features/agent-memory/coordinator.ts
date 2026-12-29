@@ -21,6 +21,7 @@ import {
   type LocalRuntimeType,
 } from "../../runner-gateway/local-computer-management.js";
 import {
+  isInitialRuntimeDiagnosticsPending,
   ModelCallError,
   schemaProblem,
   type ModelCall,
@@ -38,6 +39,7 @@ import {
 } from "./prompts.js";
 import { InvalidMemoryOutputError, memorySectionHeadings } from "./sections.js";
 import {
+  InitialDiagnosticsDeferrals,
   MemoryTidyGate,
   memoryTargetKey,
   outputText,
@@ -971,6 +973,11 @@ export class AgentMemoryCoordinator {
   readonly #tidyGate = new MemoryTidyGate();
   readonly #dream: AgentMemoryDreamScheduler;
   readonly #dreamEligible = new Set<string>();
+  readonly #diagnosticsDeferred = new InitialDiagnosticsDeferrals<
+    PassMode,
+    WakeTrigger,
+    LocalRuntimeType
+  >();
   readonly #timer: ReturnType<typeof setInterval>;
   constructor(
     private readonly options: {
@@ -1090,6 +1097,28 @@ export class AgentMemoryCoordinator {
     this.#exhausted.activate(agentId);
   }
 
+  notifyRuntimeReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly LocalRuntimeType[],
+  ): void {
+    if (this.#stop.signal.aborted) return;
+    for (const deferred of this.#diagnosticsDeferred.drainReady(
+      computerId,
+      readyRuntimeTypes,
+    )) {
+      const nextTrigger =
+        deferred.mode === "dream"
+          ? this.#dreamEligible.has(deferred.agentId)
+            ? this.#dream.evaluateDue(deferred.agentId, this.#now()).reason
+            : undefined
+          : deferred.trigger;
+      if (deferred.mode === "dream" && nextTrigger === undefined) continue;
+      void this.#wake(deferred.agentId, deferred.signature, nextTrigger, {
+        bypassBackoff: true,
+      });
+    }
+  }
+
   /** Manually triggers one Ops-Diff memory consolidation or Dream pass for agentId. */
   tidy(agentId: string): MemoryTidyResult {
     return this.#tidyGate.evaluate({
@@ -1099,6 +1128,7 @@ export class AgentMemoryCoordinator {
       now: this.#now(),
       onStart: (trimmed) => {
         this.#backoff.delete(trimmed);
+        this.#diagnosticsDeferred.delete(trimmed);
         this.#settled.delete(trimmed);
         this.#dream.resetManual(trimmed);
         void this.#wake(trimmed, undefined, "manual");
@@ -1122,10 +1152,12 @@ export class AgentMemoryCoordinator {
     agentId: string,
     signature?: string,
     trigger?: WakeTrigger,
+    options?: { readonly bypassBackoff?: boolean },
   ): Promise<void> {
     if (this.#stop.signal.aborted) return Promise.resolve();
     const backoff = this.#backoff.get(agentId);
-    if (backoff && backoff.until > this.#now()) return Promise.resolve();
+    if (!options?.bypassBackoff && backoff && backoff.until > this.#now())
+      return Promise.resolve();
     const runs = this.#runs.get(agentId) ?? 0;
     const lastRunAt = this.#lastRunAt.get(agentId);
     const mode: PassMode =
@@ -1157,6 +1189,7 @@ export class AgentMemoryCoordinator {
     const work = this.#advance(agentId, mode, trigger, signature)
       .then((settled) => {
         this.#backoff.delete(agentId);
+        this.#diagnosticsDeferred.delete(agentId);
         if (settled && signature !== undefined)
           this.#settled.set(agentId, signature);
         else this.#settled.delete(agentId);
@@ -1176,18 +1209,31 @@ export class AgentMemoryCoordinator {
       })
       .catch((error) => {
         this.#settled.delete(agentId);
-        if (mode === "dream") {
-          const tripped = this.#dream.recordFailed(agentId, this.#now());
-          if (tripped) {
-            this.options.logger.log(
-              "warn",
-              "agent_memory.dream_circuit_broken",
-              {
-                agentId,
-                maxConsecutiveFailures:
-                  this.#dream.config.maxConsecutiveFailures,
-              },
-            );
+        const diagnosticsPending = isInitialRuntimeDiagnosticsPending(error);
+        if (diagnosticsPending) {
+          this.#diagnosticsDeferred.record({
+            agentId,
+            computerId: error.computerId,
+            runtimeType: error.runtimeType,
+            mode,
+            signature,
+            trigger,
+          });
+        } else {
+          this.#diagnosticsDeferred.delete(agentId);
+          if (mode === "dream") {
+            const tripped = this.#dream.recordFailed(agentId, this.#now());
+            if (tripped) {
+              this.options.logger.log(
+                "warn",
+                "agent_memory.dream_circuit_broken",
+                {
+                  agentId,
+                  maxConsecutiveFailures:
+                    this.#dream.config.maxConsecutiveFailures,
+                },
+              );
+            }
           }
         }
         const failures = (backoff?.failures ?? 0) + 1;
@@ -1233,6 +1279,7 @@ export class AgentMemoryCoordinator {
       this.#exhausted.forget(agentId);
       this.#dream.forget(agentId);
       this.#dreamEligible.delete(agentId);
+      this.#diagnosticsDeferred.delete(agentId);
       this.#runs.delete(agentId);
       this.#lastRunAt.delete(agentId);
       this.#backoff.delete(agentId);
@@ -2421,7 +2468,6 @@ export class AgentMemoryCoordinator {
       }
     }
 
-    this.#dream.recordAttempt(agentId, reason, now);
     const beforeMetrics = inspectMemoryMetrics(
       document.memory,
       this.#dream.config,
@@ -2452,6 +2498,7 @@ export class AgentMemoryCoordinator {
         reason,
         revision: document.revision,
         metrics: afterStage0Metrics,
+        nowMs: this.#now(),
       })
     ) {
       if (stage0.salvagedCount > 0 || stage0.dedupedCount > 0) {
@@ -2823,11 +2870,14 @@ export class AgentMemoryCoordinator {
     if (this.#stop.signal.aborted) return;
     const standby =
       error instanceof ModelCallError && error.kind === "local_model_standby";
+    const diagnosticsPending = isInitialRuntimeDiagnosticsPending(error);
     this.options.logger.log(
-      standby ? "info" : "warn",
+      standby || diagnosticsPending ? "info" : "warn",
       standby
         ? "agent_memory.reconcile_deferred_standby"
-        : "agent_memory.reconcile_failed",
+        : diagnosticsPending
+          ? "agent_memory.reconcile_deferred_diagnostics_pending"
+          : "agent_memory.reconcile_failed",
       { agentId, error },
     );
   }

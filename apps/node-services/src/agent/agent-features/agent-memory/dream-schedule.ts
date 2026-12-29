@@ -297,17 +297,29 @@ export class AgentMemoryDreamScheduler {
     readonly reason: DreamTriggerReason;
     readonly revision: number;
     readonly metrics: MemoryMetrics;
+    readonly nowMs?: number;
   }): boolean {
-    const { agentId, reason, revision, metrics } = params;
+    const { agentId, reason, revision, metrics, nowMs } = params;
     if (metrics.durableLines === 0) return false;
     if (reason === "manual") return true;
+    const state = this.#agents.get(agentId);
+    // Avoid back-to-back double dispatch when an over-budget Dream already
+    // completed on this revision shortly before the 03:00 daily boundary.
+    if (
+      reason === "daily_schedule" &&
+      state?.lastSummary !== undefined &&
+      state.lastDreamedRevision === revision &&
+      nowMs !== undefined &&
+      nowMs - state.lastSummary.at < this.config.bloatCooldownMs
+    ) {
+      return false;
+    }
     if (metrics.isBloated) return true;
     if (reason === "over_budget") {
       // Stage-0 already converged the memory below the bloat threshold.
       return false;
     }
     // Daily scheduled Dream: skip tiny or unchanged memories (0 LLM tokens).
-    const state = this.#agents.get(agentId);
     const meetsReviewSize =
       metrics.durableLines >= this.config.minReviewLines &&
       metrics.bytes >= this.config.minReviewBytes;
@@ -350,15 +362,20 @@ export class AgentMemoryDreamScheduler {
     resultingMemory: string,
   ): void {
     const state = this.#ensureState(agentId, summary.slot);
+    const wasBloated = this.#knownBloated.has(agentId);
     state.lastCheckedSlot = Math.max(state.lastCheckedSlot, summary.slot);
     state.lastDreamedRevision = revision;
     state.consecutiveFailures = 0;
     state.disabledSlot = undefined;
     state.lastSummary = summary;
-    if (summary.reason === "over_budget") {
+    this.observeMemory(agentId, resultingMemory);
+    if (
+      summary.reason === "over_budget" ||
+      wasBloated ||
+      this.#knownBloated.has(agentId)
+    ) {
       state.lastBloatAttemptAt = summary.at;
     }
-    this.observeMemory(agentId, resultingMemory);
   }
 
   /**

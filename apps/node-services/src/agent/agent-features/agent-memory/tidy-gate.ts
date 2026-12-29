@@ -70,6 +70,66 @@ export class MemoryTidyGate {
   }
 }
 
+export interface DeferredDiagnosticsPass<
+  TMode extends string,
+  TTrigger extends string,
+  TRuntime extends string,
+> {
+  readonly agentId: string;
+  readonly computerId: string | undefined;
+  readonly runtimeType: TRuntime | undefined;
+  readonly mode: TMode;
+  readonly signature: string | undefined;
+  readonly trigger: TTrigger | undefined;
+}
+
+/**
+ * Tracks per-Agent passes deferred pre-dispatch while a connected Computer's
+ * initial Runtime diagnostics are backfilling, and atomically drains matching
+ * entries once that Runtime becomes ready so duplicate readiness events never
+ * cause double dispatches.
+ */
+export class InitialDiagnosticsDeferrals<
+  TMode extends string,
+  TTrigger extends string,
+  TRuntime extends string,
+> {
+  readonly #entries = new Map<
+    string,
+    DeferredDiagnosticsPass<TMode, TTrigger, TRuntime>
+  >();
+
+  record(entry: DeferredDiagnosticsPass<TMode, TTrigger, TRuntime>): void {
+    this.#entries.set(entry.agentId, entry);
+  }
+
+  delete(agentId: string): void {
+    this.#entries.delete(agentId);
+  }
+
+  drainReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly TRuntime[],
+  ): DeferredDiagnosticsPass<TMode, TTrigger, TRuntime>[] {
+    const matched: DeferredDiagnosticsPass<TMode, TTrigger, TRuntime>[] = [];
+    for (const [agentId, entry] of [...this.#entries]) {
+      if (entry.computerId !== undefined && entry.computerId !== computerId) {
+        continue;
+      }
+      if (
+        entry.runtimeType !== undefined &&
+        readyRuntimeTypes !== undefined &&
+        !readyRuntimeTypes.includes(entry.runtimeType)
+      ) {
+        continue;
+      }
+      this.#entries.delete(agentId);
+      matched.push(entry);
+    }
+    return matched;
+  }
+}
+
 export function memoryTargetKey(
   computerId: string,
   runtime: string,

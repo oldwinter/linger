@@ -399,6 +399,9 @@ export class ModelCallError extends Error {
   readonly canceled?: boolean;
   /** The Runtime reported structured rate-limit / quota exhaustion. */
   readonly rateLimited?: boolean;
+  /** Pre-dispatch deferral while a connected Computer's initial Runtime
+   * diagnostics are still backfilling (zero model frames dispatched). */
+  readonly diagnosticsPending?: boolean;
 
   constructor(
     readonly kind: ModelCallErrorKind,
@@ -412,6 +415,7 @@ export class ModelCallError extends Error {
       readonly failureCode?: ModelInvoked["failure_code"];
       readonly canceled?: boolean;
       readonly rateLimited?: boolean;
+      readonly diagnosticsPending?: boolean;
     },
   ) {
     super(message, options);
@@ -423,6 +427,7 @@ export class ModelCallError extends Error {
     this.failureCode = options?.failureCode;
     if (options?.canceled) this.canceled = true;
     if (options?.rateLimited) this.rateLimited = true;
+    if (options?.diagnosticsPending) this.diagnosticsPending = true;
   }
 }
 
@@ -432,6 +437,17 @@ export function isComputerOffline(error: unknown): boolean {
     ? error.kind === "computer_offline"
     : error instanceof Error &&
         error.message.startsWith(COMPUTER_OFFLINE_MESSAGE);
+}
+
+/** Whether a model call was deferred pre-dispatch while initial Runtime
+ * diagnostics are still backfilling on a connected Local Computer. */
+export function isInitialRuntimeDiagnosticsPending(
+  error: unknown,
+): error is ModelInvokeBlockedError & { readonly diagnosticsPending: true } {
+  return (
+    error instanceof ModelInvokeBlockedError &&
+    error.diagnosticsPending === true
+  );
 }
 
 /** A place in one endpoint's queue. */
@@ -471,6 +487,7 @@ export type ModelInvokeAvailability =
         | RuntimeDiagnostic["status"]
         | "offline"
         | "reconciling"
+        | "diagnostics_pending"
         | "unsupported"
         | "unknown";
     }
@@ -1186,11 +1203,25 @@ function pickHeterogeneousModel(
 /** A readiness check blocked the entire route, before a model ran.
  * A single failed invocation with runtime_unavailable is not such a check. */
 export class ModelInvokeBlockedError extends ModelCallError {
+  readonly computerId?: string;
+  readonly runtimeType?: LocalRuntimeType;
+
   constructor(
     message: string,
     runtimeOutcome: ModelCallRuntimeOutcome = "runtime_unavailable",
+    options?: {
+      readonly diagnosticsPending?: boolean;
+      readonly computerId?: string;
+      readonly runtimeType?: LocalRuntimeType;
+    },
   ) {
-    super("runtime_unavailable", message, { runtimeOutcome });
+    super("runtime_unavailable", message, {
+      runtimeOutcome,
+      ...(options?.diagnosticsPending ? { diagnosticsPending: true } : {}),
+    });
+    if (options?.computerId !== undefined) this.computerId = options.computerId;
+    if (options?.runtimeType !== undefined)
+      this.runtimeType = options.runtimeType;
   }
 }
 
@@ -1198,6 +1229,7 @@ export class ModelInvokeBlockedError extends ModelCallError {
 export function modelInvokeFailure(
   runtimeType: LocalRuntimeType,
   availability: ModelInvokeAvailability,
+  options?: { readonly computerId?: string },
 ): ModelCallError | undefined {
   const runtime = runtimeType === "pi" ? "Pi" : `Runtime "${runtimeType}"`;
   switch (availability.status) {
@@ -1210,6 +1242,18 @@ export function modelInvokeFailure(
         availability.status === "offline"
           ? COMPUTER_OFFLINE_MESSAGE
           : `${COMPUTER_OFFLINE_MESSAGE}: reconnecting. Retry when it is ready.`,
+      );
+    case "diagnostics_pending":
+      return new ModelInvokeBlockedError(
+        `${runtime} initial diagnostics are still pending on the Local Computer. Retry once diagnostics finish.`,
+        "runtime_unavailable",
+        {
+          diagnosticsPending: true,
+          ...(options?.computerId !== undefined
+            ? { computerId: options.computerId }
+            : {}),
+          runtimeType,
+        },
       );
     case "upgrade_required":
       return new ModelInvokeBlockedError(
@@ -1269,6 +1313,7 @@ function routeFailure(
   const failure = modelInvokeFailure(
     runtimeType,
     availability ?? { status: blocked ? "unknown" : "ready" },
+    { computerId },
   );
   if (failure?.kind === "computer_offline" && cacheKey !== undefined)
     state.placementCache.delete(cacheKey);
@@ -2572,6 +2617,7 @@ function backgroundFailureReason(
   error: unknown,
 ): BackgroundFailureReason | undefined {
   if (!(error instanceof ModelCallError)) return undefined;
+  if (error.diagnosticsPending) return undefined;
   switch (error.kind) {
     case "runtime_unavailable":
       return error.runtimeOutcome === "auth_required"
