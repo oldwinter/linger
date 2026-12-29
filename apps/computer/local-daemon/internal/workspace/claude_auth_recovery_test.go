@@ -554,6 +554,255 @@ func TestClaudeProbeReleaseReportsContextCancelDuringRemoveRoot(t *testing.T) {
 	})
 }
 
+type panicErrContext struct {
+	context.Context
+	panicOnCall int32
+	armed       *atomic.Bool
+	calls       atomic.Int32
+}
+
+func (c *panicErrContext) Err() error {
+	n := c.calls.Add(1)
+	if (c.panicOnCall > 0 && n == c.panicOnCall) || (c.armed != nil && c.armed.Load()) {
+		panic("synthetic ctx.Err() panic")
+	}
+	return c.Context.Err()
+}
+
+func TestClaudeProbeContextPanicNeverLeaksCleanupSlots(t *testing.T) {
+	stubClaudeKeychain(t, hostClaudeFixture)
+	mustPanic := func(t *testing.T, label string, fn func()) {
+		t.Helper()
+		recovered := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					recovered = true
+				}
+			}()
+			fn()
+		}()
+		if !recovered {
+			t.Fatalf("%s: expected panic", label)
+		}
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("%s: cleanup slot leaked after recovered panic: len=%d", label, used)
+		}
+	}
+	assertNormalProbeSucceeds := func(t *testing.T, homeDir, tempBase string) {
+		t.Helper()
+		okCtx, okCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer okCancel()
+		prepared, release, err := ClaudeProbeEnvironment(okCtx, map[string]string{"HOME": homeDir}, tempBase)
+		if err != nil {
+			t.Fatalf("normal 50ms caller after recovered panics failed: %v", err)
+		}
+		if err := release(); err != nil {
+			t.Fatalf("normal caller release failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Dir(prepared["CLAUDE_CONFIG_DIR"])); !os.IsNotExist(err) {
+			t.Fatalf("normal caller probe dir leaked: %v", err)
+		}
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked after normal caller: len=%d", used)
+		}
+	}
+
+	t.Run("recovered_second_err_panic_in_acquireContextLock_never_exhausts_slots", func(t *testing.T) {
+		homeDir, tempBase := t.TempDir(), filepath.Join(t.TempDir(), "panic-acquire-base")
+		for i := range maxConcurrentClaudeProbeCleanupSlots + 4 {
+			mustPanic(t, fmt.Sprintf("acquireContextLock iter %d", i), func() {
+				_, _, _ = ClaudeProbeEnvironment(&panicErrContext{Context: t.Context(), panicOnCall: 2}, map[string]string{"HOME": homeDir}, tempBase)
+			})
+		}
+		assertNormalProbeSucceeds(t, homeDir, tempBase)
+	})
+
+	t.Run("recovered_panics_during_setup_and_release_ctx_err_never_leak_slots", func(t *testing.T) {
+		homeDir, tempBase := t.TempDir(), filepath.Join(t.TempDir(), "panic-release-base")
+		for i := range maxConcurrentClaudeProbeCleanupSlots + 2 {
+			mustPanic(t, fmt.Sprintf("setup iter %d", i), func() {
+				_, _, _ = ClaudeProbeEnvironment(&panicErrContext{Context: t.Context(), panicOnCall: 3}, map[string]string{"HOME": homeDir}, tempBase)
+			})
+		}
+		for i := range maxConcurrentClaudeProbeCleanupSlots + 2 {
+			var armed atomic.Bool
+			_, release, err := ClaudeProbeEnvironment(&panicErrContext{Context: t.Context(), armed: &armed}, map[string]string{"HOME": homeDir}, tempBase)
+			if err != nil {
+				t.Fatalf("release-entry iter %d setup: %v", i, err)
+			}
+			armed.Store(true)
+			mustPanic(t, fmt.Sprintf("release-entry iter %d", i), func() { _ = release() })
+		}
+		previousTempRoot := claudeProbeTempRoot
+		t.Cleanup(func() { claudeProbeTempRoot = previousTempRoot })
+		for i := range maxConcurrentClaudeProbeCleanupSlots + 2 {
+			var armed atomic.Bool
+			claudeProbeTempRoot = func(baseDir, prefix string) (string, func() error, error) {
+				dir, origRemove, err := previousTempRoot(baseDir, prefix)
+				if err != nil {
+					return "", nil, err
+				}
+				return dir, func() error { armed.Store(true); return origRemove() }, nil
+			}
+			_, release, err := ClaudeProbeEnvironment(&panicErrContext{Context: t.Context(), armed: &armed}, map[string]string{"HOME": homeDir}, tempBase)
+			if err != nil {
+				t.Fatalf("post-removeRoot iter %d setup: %v", i, err)
+			}
+			mustPanic(t, fmt.Sprintf("post-removeRoot iter %d", i), func() { _ = release() })
+		}
+		claudeProbeTempRoot = previousTempRoot
+		if entries, err := os.ReadDir(tempBase); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read tempBase: %v", err)
+		} else if len(entries) != 0 {
+			t.Fatalf("temp dirs leaked after recovered panics: %v", entries)
+		}
+		assertNormalProbeSucceeds(t, homeDir, tempBase)
+	})
+}
+
+type syntheticKeychainTimeoutError struct{ message string }
+
+func (e *syntheticKeychainTimeoutError) Error() string { return e.message }
+func (e *syntheticKeychainTimeoutError) Timeout() bool { return true }
+
+func TestClaudeProbeNormalizesNonContextKeychainTimeoutErrors(t *testing.T) {
+	cases := []struct {
+		name        string
+		firstErr    error
+		checkOrigin func(t *testing.T, err error)
+	}{
+		{
+			name:     "os_err_deadline_exceeded",
+			firstErr: os.ErrDeadlineExceeded,
+			checkOrigin: func(t *testing.T, err error) {
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("release err %v lost os.ErrDeadlineExceeded", err)
+				}
+			},
+		},
+		{
+			name:     "bare_timeout_interface_error",
+			firstErr: &syntheticKeychainTimeoutError{message: "bare keychain i/o timeout"},
+			checkOrigin: func(t *testing.T, err error) {
+				var target *syntheticKeychainTimeoutError
+				if !errors.As(err, &target) || target.message != "bare keychain i/o timeout" {
+					t.Fatalf("release err %v lost bare Timeout() error", err)
+				}
+			},
+		},
+		{
+			name:     "wrapped_timeout_interface_error",
+			firstErr: fmt.Errorf("keychain delete stalled: %w", &syntheticKeychainTimeoutError{message: "wrapped keychain i/o timeout"}),
+			checkOrigin: func(t *testing.T, err error) {
+				var target *syntheticKeychainTimeoutError
+				if !errors.As(err, &target) || target.message != "wrapped keychain i/o timeout" {
+					t.Fatalf("release err %v lost wrapped Timeout() error", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				entries        = map[string][]byte{"": []byte(hostClaudeFixture)}
+				deleteAttempts atomic.Int32
+			)
+			restore := SetClaudeKeychainHooksForTest(
+				func(_ context.Context, root string) ([]byte, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					return entries[root], nil
+				},
+				func(_ context.Context, root string) error {
+					if deleteAttempts.Add(1) == 1 {
+						return tc.firstErr
+					}
+					mu.Lock()
+					delete(entries, root)
+					mu.Unlock()
+					return nil
+				},
+			)
+			t.Cleanup(restore)
+
+			liveCtx, liveCancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer liveCancel()
+			prepared, release, err := ClaudeProbeEnvironment(liveCtx, map[string]string{"HOME": t.TempDir()}, "")
+			if err != nil {
+				t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+			}
+			configRoot := prepared["CLAUDE_CONFIG_DIR"]
+			mu.Lock()
+			entries[configRoot] = []byte(refreshedClaudeFixture)
+			mu.Unlock()
+
+			relErr := release()
+			if !errors.Is(relErr, context.DeadlineExceeded) {
+				t.Fatalf("release() err = %v, want errors.Is(context.DeadlineExceeded)", relErr)
+			}
+			tc.checkOrigin(t, relErr)
+			if cachedErr := release(); !errors.Is(cachedErr, context.DeadlineExceeded) {
+				t.Fatalf("cached release() err = %v, want errors.Is(context.DeadlineExceeded)", cachedErr)
+			}
+			if _, err := os.Stat(filepath.Dir(configRoot)); !os.IsNotExist(err) {
+				t.Fatalf("probe dir leaked: %v", err)
+			}
+			WaitForClaudeKeychainCleanup()
+			if attempts := deleteAttempts.Load(); attempts != 2 {
+				t.Fatalf("deleteAttempts = %d, want 2 (1 timed-out sync + 1 bounded retry)", attempts)
+			}
+			mu.Lock()
+			_, stillPresent := entries[configRoot]
+			mu.Unlock()
+			if stillPresent || len(claudeProbeCleanupSlots) != 0 {
+				t.Fatalf("post-retry state leaked: entryPresent=%v slots=%d", stillPresent, len(claudeProbeCleanupSlots))
+			}
+		})
+	}
+
+	t.Run("preserves_both_timeout_and_removeRoot_error", func(t *testing.T) {
+		rootErr := errors.New("synthetic removeRoot failure")
+		previousTempRoot := claudeProbeTempRoot
+		var attempts atomic.Int32
+		restore := SetClaudeKeychainHooksForTest(
+			func(context.Context, string) ([]byte, error) { return []byte(hostClaudeFixture), nil },
+			func(context.Context, string) error {
+				if attempts.Add(1) == 1 {
+					return os.ErrDeadlineExceeded
+				}
+				return nil
+			},
+		)
+		claudeProbeTempRoot = func(baseDir, prefix string) (string, func() error, error) {
+			dir, origRemove, err := previousTempRoot(baseDir, prefix)
+			if err != nil {
+				return "", nil, err
+			}
+			return dir, func() error { _ = origRemove(); return rootErr }, nil
+		}
+		t.Cleanup(func() {
+			restore()
+			claudeProbeTempRoot = previousTempRoot
+		})
+
+		_, release, err := ClaudeProbeEnvironment(t.Context(), map[string]string{"HOME": t.TempDir()}, "")
+		if err != nil {
+			t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+		}
+		relErr := release()
+		if !errors.Is(relErr, context.DeadlineExceeded) || !errors.Is(relErr, os.ErrDeadlineExceeded) || !errors.Is(relErr, rootErr) {
+			t.Fatalf("release() err = %v, want DeadlineExceeded + os.ErrDeadlineExceeded + rootErr", relErr)
+		}
+		WaitForClaudeKeychainCleanup()
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked: len=%d", used)
+		}
+	})
+}
+
 func TestClaudeConfiguredSourceUsesItsOwnKeychain(t *testing.T) {
 	source, root := t.TempDir(), t.TempDir()
 	entries := map[string][]byte{"": []byte(refreshedClaudeFixture), source: []byte(hostClaudeFixture)}

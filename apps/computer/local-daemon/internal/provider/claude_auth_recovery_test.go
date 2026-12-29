@@ -8,8 +8,11 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func TestClaudeAuthenticationChecksExistingContextsAndRecovers(t *testing.T) {
@@ -783,4 +786,106 @@ func TestAuthProbeSingleFlightCompletedCallRacingCtxDoneAndPanickingContext(t *t
 			t.Fatal("sole panicking waiter did not cancel underlying flight")
 		}
 	})
+}
+
+type providerSyntheticTimeoutError struct {
+	message string
+}
+
+func (e *providerSyntheticTimeoutError) Error() string { return e.message }
+
+func (e *providerSyntheticTimeoutError) Timeout() bool { return true }
+
+func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	hostConfig := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(hostConfig, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostCred := `{"claudeAiOauth":{"accessToken":"host-token","expiresAt":4102444800000}}`
+	if err := os.WriteFile(filepath.Join(hostConfig, ".credentials.json"), []byte(hostCred), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	executable := filepath.Join(root, "claude")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nif [ \"$WARM_STUB\" = \"1\" ]; then exit 0; fi\necho '{\"loggedIn\":true}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primeTestExecutable(t, executable, "WARM_STUB=1")
+	env := map[string]string{"HOME": home, "PATH": root + string(os.PathListSeparator) + "/usr/bin:/bin"}
+
+	cases := []struct {
+		name     string
+		firstErr error
+	}{
+		{
+			name:     "os_err_deadline_exceeded",
+			firstErr: os.ErrDeadlineExceeded,
+		},
+		{
+			name:     "bare_timeout_interface_error",
+			firstErr: &providerSyntheticTimeoutError{message: "bare keychain timeout"},
+		},
+		{
+			name:     "wrapped_timeout_interface_error",
+			firstErr: fmt.Errorf("keychain delete stalled: %w", &providerSyntheticTimeoutError{message: "wrapped keychain timeout"}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tempBase := filepath.Join(root, "tmp-"+tc.name)
+			var (
+				mu             sync.Mutex
+				scopedEntries  = map[string]bool{}
+				deleteAttempts atomic.Int32
+			)
+			restore := localworkspace.SetClaudeKeychainHooksForTest(
+				func(_ context.Context, configRoot string) ([]byte, error) {
+					if configRoot == "" {
+						return []byte(hostCred), nil
+					}
+					mu.Lock()
+					scopedEntries[configRoot] = true
+					mu.Unlock()
+					return nil, nil
+				},
+				func(_ context.Context, configRoot string) error {
+					if deleteAttempts.Add(1) == 1 {
+						return tc.firstErr
+					}
+					mu.Lock()
+					delete(scopedEntries, configRoot)
+					mu.Unlock()
+					return nil
+				},
+			)
+			t.Cleanup(restore)
+
+			liveCtx, liveCancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer liveCancel()
+			outcome := probeClaudeAuthentication(liveCtx, executable, env, 15*time.Second, probeOptions{tempBase: tempBase})
+			if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || !outcome.timedOut || outcome.failureKind != runtimeProbeFailureTimeout {
+				t.Fatalf("%s: probeClaudeAuthentication = %+v, want timeout error (never ready)", tc.name, outcome)
+			}
+			localworkspace.WaitForClaudeKeychainCleanup()
+			if attempts := deleteAttempts.Load(); attempts != 2 {
+				t.Fatalf("%s: deleteAttempts = %d, want 2 (1 timed-out sync + 1 bounded retry)", tc.name, attempts)
+			}
+			mu.Lock()
+			leftover := len(scopedEntries)
+			mu.Unlock()
+			if leftover != 0 {
+				t.Fatalf("%s: %d synthetic scoped Keychain entries leaked after bounded retry", tc.name, leftover)
+			}
+			if entries, err := os.ReadDir(tempBase); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("%s: read tempBase: %v", tc.name, err)
+			} else if len(entries) != 0 {
+				t.Fatalf("%s: tempBase leaked dirs: %v", tc.name, entries)
+			}
+		})
+	}
 }
