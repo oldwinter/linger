@@ -263,7 +263,7 @@ class OfflineWorkspaceBannerPolicyTest {
             }
         }
 
-        // Immersive Connect (without minimized voice) and Voice routes own their own edge-to-edge status bar
+        // Immersive Connect (without minimized voice) owns its own edge-to-edge status bar
         val connectImmersive = resolveTopStatusBarInsetOwnership(
             route = AppRoute.Connect,
             hasMinimizedVoice = false,
@@ -271,6 +271,7 @@ class OfflineWorkspaceBannerPolicyTest {
         )
         assertFalse(connectImmersive.outerOwnsStatusBarInset)
         assertFalse(connectImmersive.contentConsumesStatusBarInsets)
+        assertFalse(connectImmersive.allowMinimizedVoiceExitAnimation)
 
         val connectWithMinimizedVoice = resolveTopStatusBarInsetOwnership(
             route = AppRoute.Connect,
@@ -280,14 +281,27 @@ class OfflineWorkspaceBannerPolicyTest {
         assertTrue(connectWithMinimizedVoice.outerOwnsStatusBarInset)
         assertFalse(connectWithMinimizedVoice.bannerAppliesStatusBarPadding)
         assertTrue(connectWithMinimizedVoice.contentConsumesStatusBarInsets)
+        assertTrue(connectWithMinimizedVoice.allowMinimizedVoiceExitAnimation)
 
-        val voiceImmersive = resolveTopStatusBarInsetOwnership(
-            route = AppRoute.Voice("r1", "Room", "a1"),
+        // Codex R3 P3-2: MinimizedVoiceBar -> VoiceScreen resume transition keeps outer 1*S ownership
+        // constant across minimized bar on Main AND 180ms exit + steady-state VoiceScreen (never 2*S!)
+        val voiceRoute = AppRoute.Voice("r1", "Room", "a1")
+        val beforeResume = resolveTopStatusBarInsetOwnership(
+            route = AppRoute.Main(RootTab.FEED),
+            hasMinimizedVoice = true,
+            showSessionExpiredBanner = false,
+        )
+        val duringAndAfterVoiceResume = resolveTopStatusBarInsetOwnership(
+            route = voiceRoute,
             hasMinimizedVoice = false,
             showSessionExpiredBanner = false,
         )
-        assertFalse(voiceImmersive.outerOwnsStatusBarInset)
-        assertFalse(voiceImmersive.contentConsumesStatusBarInsets)
+        for (ownership in listOf(beforeResume, duringAndAfterVoiceResume)) {
+            assertTrue(ownership.outerOwnsStatusBarInset)
+            assertFalse(ownership.bannerAppliesStatusBarPadding)
+            assertTrue(ownership.contentConsumesStatusBarInsets)
+            assertTrue(ownership.allowMinimizedVoiceExitAnimation)
+        }
     }
 
     @Test
@@ -493,6 +507,37 @@ class OfflineWorkspaceBannerPolicyTest {
         assertEquals(OfflineBannerDetailKind.TLS_ERROR, classifyOfflineBannerDetail("x509: certificate signed by unknown authority"))
         assertEquals(OfflineBannerDetailKind.CONNECTION_REFUSED, classifyOfflineBannerDetail("dial tcp: connection refused"))
         assertEquals(OfflineBannerDetailKind.NETWORK_OFFLINE, classifyOfflineBannerDetail("network unavailable"))
+        assertEquals(OfflineBannerDetailKind.RELAY_DISCONNECTED, classifyOfflineBannerDetail("api 503 RELAY_DISCONNECTED: timed out"))
+
+        // Codex R3 P3-1: authoritative leading HTTP/API status & error code MUST win over conflicting prose
+        assertEquals(
+            OfflineBannerDetailKind.AUTH_REQUIRED,
+            classifyOfflineBannerDetail("api 401 UNAUTHORIZED: TLS certificate timeout"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.DNS_UNREACHABLE,
+            classifyOfflineBannerDetail("api 503 HOST_UNREACHABLE: Unauthorized response."),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.TIMEOUT,
+            classifyOfflineBannerDetail("api 504 TIMEOUT: no route to host"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.TLS_ERROR,
+            classifyOfflineBannerDetail("TLS_HANDSHAKE_FAILED: connection refused"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("api 404 NOT_FOUND: Room not found."),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("api 400 INVALID_PAYLOAD: [\"synthetic\"]"),
+        )
+        assertEquals(
+            OfflineBannerDetailKind.NONE,
+            classifyOfflineBannerDetail("api 502 UNKNOWN: synthetic"),
+        )
 
         // Codex R2 P3-1: wrapped API errors retain non-NONE category BOTH before and after sanitizeCoreErrorMessage stripping
         val rawUnreachable = "api 503 HOST_UNREACHABLE: Desktop did not respond in time."
@@ -575,44 +620,58 @@ class OfflineWorkspaceBannerPolicyTest {
     }
 
     @Test
-    fun `typed BannerErrorOrigin blocks untrusted reconnect errors from ever reaching SafeText`() {
-        // Untrusted Core/reconnect/network errors NEVER emit SafeText (Codex R2 P1-2)
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = """["synthetic"]""",
-                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-            ),
+    fun `typed BannerErrorOrigin blocks untrusted raw leaks on toast and Connect without dropping unknown errors`() {
+        // Blank or null bannerError ALWAYS returns null
+        assertNull(resolveBannerToastContent(null, BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK))
+        assertNull(resolveBannerToastContent("", BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK))
+        assertNull(resolveBannerToastContent("   ", BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK))
+        assertNull(resolveBannerToastContent(null, BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE))
+        assertNull(resolveBannerToastContent("   ", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE))
+
+        // Codex R3 P2-1 & P1-2: non-blank unknown untrusted errors NEVER emit SafeText AND NEVER drop to null
+        val notFoundContent = resolveBannerToastContent(
+            rawBannerError = "api 404 NOT_FOUND: Room not found.",
+            origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
         )
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = "request_id=sample&key=synthetic",
-                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-            ),
+        assertEquals(BannerToastContent.GenericFallback, notFoundContent)
+        assertFalse(notFoundContent is BannerToastContent.SafeText)
+
+        val unknown502Content = resolveBannerToastContent(
+            rawBannerError = "api 502 UNKNOWN: synthetic",
+            origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
         )
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = "/relay?code=123456&sig=DEMO",
-                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-            ),
+        assertEquals(BannerToastContent.GenericFallback, unknown502Content)
+        assertFalse(unknown502Content is BannerToastContent.SafeText)
+
+        // Codex R3 P1-2: Connect route error `api 400 INVALID_PAYLOAD: ["synthetic"]` never leaks raw payload
+        val connectRouteState = LingerUiState(route = AppRoute.Connect)
+            .withUntrustedBannerError("""api 400 INVALID_PAYLOAD: ["synthetic"]""")
+        assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, connectRouteState.bannerErrorOrigin)
+        assertEquals(OfflineBannerDetailKind.NONE, connectRouteState.bannerErrorDetailKind)
+        val connectContent = resolveBannerToastContent(
+            rawBannerError = connectRouteState.bannerError,
+            origin = connectRouteState.bannerErrorOrigin,
+            preClassifiedDetailKind = connectRouteState.bannerErrorDetailKind,
         )
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = """{"password":"synthetic"}""",
+        assertEquals(BannerToastContent.GenericFallback, connectContent)
+        assertFalse(connectContent is BannerToastContent.SafeText)
+
+        // Adversarial raw strings collapse to GenericFallback (zero raw leakage into SafeText)
+        for (raw in listOf(
+            """["synthetic"]""",
+            "request_id=sample&key=synthetic",
+            "/relay?code=123456&sig=DEMO",
+            """{"password":"synthetic"}""",
+            "ftp://example.test/path",
+            "Unknown arbitrary server string",
+        )) {
+            val resolved = resolveBannerToastContent(
+                rawBannerError = raw,
                 origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-            ),
-        )
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = "ftp://example.test/path",
-                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-            ),
-        )
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = "Unknown arbitrary server string",
-                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-            ),
-        )
+            )
+            assertEquals("Expected GenericFallback for $raw", BannerToastContent.GenericFallback, resolved)
+            assertFalse(resolved is BannerToastContent.SafeText)
+        }
         assertEquals(
             BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.TIMEOUT),
             resolveBannerToastContent(
@@ -621,24 +680,50 @@ class OfflineWorkspaceBannerPolicyTest {
             ),
         )
 
-        // State helper withUntrustedBannerError tags origin explicitly and pre-classifies before stripping
-        val untrustedReconnectState = LingerUiState().withUntrustedBannerError("""["synthetic"]""")
-        assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, untrustedReconnectState.bannerErrorOrigin)
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = untrustedReconnectState.bannerError,
-                origin = untrustedReconnectState.bannerErrorOrigin,
-                preClassifiedDetailKind = untrustedReconnectState.bannerErrorDetailKind,
-            ),
+        // Action errors with trusted fallback preserve specific network details OR fall back to trusted resource
+        val action404 = LingerUiState().withUntrustedBannerError(
+            rawMessage = "api 404 NOT_FOUND: Room not found.",
+            fallbackTrustedMessage = "Couldn't sync that change. Try again.",
         )
-        val untrustedQueryState = LingerUiState().withUntrustedBannerError("request_id=sample&key=synthetic")
-        assertNull(
-            resolveBannerToastContent(
-                rawBannerError = untrustedQueryState.bannerError,
-                origin = untrustedQueryState.bannerErrorOrigin,
-                preClassifiedDetailKind = untrustedQueryState.bannerErrorDetailKind,
-            ),
+        assertEquals(BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE, action404.bannerErrorOrigin)
+        assertEquals("Couldn't sync that change. Try again.", action404.bannerError)
+        assertEquals(
+            BannerToastContent.SafeText("Couldn't sync that change. Try again."),
+            resolveBannerToastContent(action404.bannerError, action404.bannerErrorOrigin, action404.bannerErrorDetailKind),
         )
+
+        val action401 = LingerUiState().withUntrustedBannerError(
+            rawMessage = "api 401 UNAUTHORIZED: TLS certificate timeout",
+            fallbackTrustedMessage = "Couldn't sync that change. Try again.",
+        )
+        assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, action401.bannerErrorOrigin)
+        assertEquals(OfflineBannerDetailKind.AUTH_REQUIRED, action401.bannerErrorDetailKind)
+        assertEquals(
+            BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.AUTH_REQUIRED),
+            resolveBannerToastContent(action401.bannerError, action401.bannerErrorOrigin, action401.bannerErrorDetailKind),
+        )
+
+        // OfflineWorkspaceBanner detail stays NONE for unknown untrusted errors (no generic request text on connectivity banner)
+        val offlineWith404 = LingerUiState(
+            route = AppRoute.Main(RootTab.ROOMS),
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                demoMode = false,
+                activeHost = HostProfileDto(
+                    id = "host_studio",
+                    name = "Studio Mac",
+                    primaryUrl = "https://studio.local:48210",
+                    accountId = "acc_1",
+                    tenantId = "ten_1",
+                ),
+                phase = "disconnected",
+                online = false,
+                tenantId = "ten_1",
+            ),
+        ).withUntrustedBannerError("api 404 NOT_FOUND: Room not found.")
+        val offlineBanner404 = resolveWorkspaceRecoverySlot(offlineWith404).slot as? WorkspaceRecoverySlot.Offline
+        assertNotNull(offlineBanner404)
+        assertEquals(OfflineBannerDetailKind.NONE, offlineBanner404!!.banner.detailKind)
 
         // Trusted local Android string resource passes cleanly while still blocking unsafe shapes
         val trustedState = LingerUiState().withTrustedBannerError("Couldn't sync that change. Try again.")
@@ -650,8 +735,14 @@ class OfflineWorkspaceBannerPolicyTest {
                 origin = trustedState.bannerErrorOrigin,
             ),
         )
-        assertNull(resolveBannerToastContent("""["synthetic"]""", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE))
-        assertNull(resolveBannerToastContent("request_id=sample&key=synthetic", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE))
+        assertEquals(
+            BannerToastContent.GenericFallback,
+            resolveBannerToastContent("""["synthetic"]""", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE),
+        )
+        assertEquals(
+            BannerToastContent.GenericFallback,
+            resolveBannerToastContent("request_id=sample&key=synthetic", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE),
+        )
     }
 
     @Test

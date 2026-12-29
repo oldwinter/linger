@@ -2189,6 +2189,7 @@
 "offline_workspace_banner_detail_connection_refused" = "Computer refused the connection.";
 "offline_workspace_banner_detail_dns_unreachable" = "Could not reach your computer.";
 "offline_workspace_banner_detail_network_offline" = "No internet connection on this device.";
+"offline_workspace_banner_detail_relay_disconnected" = "Relay connection was interrupted.";
 "offline_workspace_banner_detail_timeout" = "Connection timed out.";
 "offline_workspace_banner_detail_tls_error" = "Secure connection verification failed.";
 "offline_workspace_banner_switch_host_action" = "Switch Host";

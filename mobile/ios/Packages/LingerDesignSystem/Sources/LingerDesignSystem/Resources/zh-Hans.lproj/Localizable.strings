@@ -2189,6 +2189,7 @@
 "offline_workspace_banner_detail_connection_refused" = "电脑拒绝了连接请求。";
 "offline_workspace_banner_detail_dns_unreachable" = "暂时无法连接到电脑。";
 "offline_workspace_banner_detail_network_offline" = "当前设备无网络连接。";
+"offline_workspace_banner_detail_relay_disconnected" = "中继连接已中断。";
 "offline_workspace_banner_detail_timeout" = "连接超时。";
 "offline_workspace_banner_detail_tls_error" = "安全连接校验失败。";
 "offline_workspace_banner_switch_host_action" = "切换电脑";

@@ -24,6 +24,7 @@ enum class OfflineBannerDetailKind {
     AUTH_REQUIRED,
     CONNECTION_REFUSED,
     NETWORK_OFFLINE,
+    RELAY_DISCONNECTED,
 }
 
 /**
@@ -70,10 +71,12 @@ data class TopStatusBarInsetOwnership(
     val outerOwnsStatusBarInset: Boolean,
     val bannerAppliesStatusBarPadding: Boolean,
     val contentConsumesStatusBarInsets: Boolean,
+    val allowMinimizedVoiceExitAnimation: Boolean = outerOwnsStatusBarInset,
 )
 
 sealed interface BannerToastContent {
     data class LocalizedDetail(val kind: OfflineBannerDetailKind) : BannerToastContent
+    data object GenericFallback : BannerToastContent
     data class SafeText(val text: String) : BannerToastContent
 }
 
@@ -157,6 +160,9 @@ private val FORBIDDEN_HOST_LABEL_PREFIXES: List<String> = listOf(
     "ftp",
 )
 
+private val LEADING_API_ERROR_RE = Regex("""(?i)^api\s+(\d{3})(?:\s+([A-Za-z][A-Za-z0-9_]*))?\s*(?::|$)""")
+private val LEADING_CANONICAL_CODE_RE = Regex("""^([A-Z][A-Z0-9_]{2,})\s*:""")
+private val LEADING_HTTP_STATUS_RE = Regex("""(?i)^(?:http\s+)?(\d{3})\b""")
 private val SECRET_OR_SENSITIVE_RE = Regex(
     """(?i)(?:\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{4,}|(?:token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie|set-cookie|x-api-key|session[_-]?id|sig|signature|code|request[_-]?id|key)\s*[:=]|"password"|"secret"|"token"|-----BEGIN\s+[A-Z ]*KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\b(?:sk-|ghp_|gho_|ghu_|glpat-|xox[baprs]-|lingertok_)[A-Za-z0-9_-]+)""",
 )
@@ -181,18 +187,25 @@ internal fun isOfflineWorkspaceBannerRoute(route: AppRoute): Boolean = when (rou
 }
 
 /**
- * Resolves single-owner status-bar inset ownership across workspace and immersive routes.
+ * Resolves single-owner status-bar inset ownership across workspace, Voice, and immersive routes.
+ * Including `AppRoute.Voice` under the same stable outer status-bar owner ensures resuming
+ * full-screen `VoiceScreen` from `MinimizedVoiceBar` keeps total top inset invariant `1 * S`
+ * throughout the 180ms minimized-bar exit animation.
  */
 fun resolveTopStatusBarInsetOwnership(
     route: AppRoute,
     hasMinimizedVoice: Boolean,
     showSessionExpiredBanner: Boolean,
 ): TopStatusBarInsetOwnership {
-    val outerOwns = isOfflineWorkspaceBannerRoute(route) || hasMinimizedVoice || showSessionExpiredBanner
+    val outerOwns = isOfflineWorkspaceBannerRoute(route) ||
+        route is AppRoute.Voice ||
+        hasMinimizedVoice ||
+        showSessionExpiredBanner
     return TopStatusBarInsetOwnership(
         outerOwnsStatusBarInset = outerOwns,
         bannerAppliesStatusBarPadding = !outerOwns,
         contentConsumesStatusBarInsets = outerOwns,
+        allowMinimizedVoiceExitAnimation = outerOwns,
     )
 }
 
@@ -246,13 +259,69 @@ fun sanitizeHostDisplayLabel(rawHostName: String?): String? {
     return collapsed
 }
 
+private fun classifyStructuredErrorPrefix(text: String): OfflineBannerDetailKind? {
+    var httpStatus: Int? = null
+    var errorCode: String? = null
+
+    val apiMatch = LEADING_API_ERROR_RE.find(text)
+    if (apiMatch != null) {
+        httpStatus = apiMatch.groupValues[1].toIntOrNull()
+        errorCode = apiMatch.groupValues[2].takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT)
+    } else {
+        val codeMatch = LEADING_CANONICAL_CODE_RE.find(text)
+        if (codeMatch != null) {
+            errorCode = codeMatch.groupValues[1].uppercase(Locale.ROOT)
+        } else {
+            val httpMatch = LEADING_HTTP_STATUS_RE.find(text)
+            if (httpMatch != null) {
+                httpStatus = httpMatch.groupValues[1].toIntOrNull()
+            }
+        }
+    }
+
+    if (errorCode != null) {
+        when {
+            errorCode == "UNAUTHORIZED" ||
+                errorCode == "UNAUTHENTICATED" ||
+                errorCode == "AUTH_REQUIRED" ||
+                errorCode == "SESSION_EXPIRED" ||
+                errorCode == "TOKEN_EXPIRED" ||
+                errorCode == "FORBIDDEN" ||
+                errorCode == "INVALID_TOKEN" -> return OfflineBannerDetailKind.AUTH_REQUIRED
+            errorCode == "HOST_UNREACHABLE" ||
+                errorCode == "NO_ROUTE" ||
+                errorCode == "NO_ROUTE_TO_HOST" ||
+                errorCode.startsWith("DNS_") -> return OfflineBannerDetailKind.DNS_UNREACHABLE
+            errorCode == "TIMEOUT" ||
+                errorCode == "TIMED_OUT" ||
+                errorCode == "DEADLINE_EXCEEDED" ||
+                errorCode == "GATEWAY_TIMEOUT" ||
+                errorCode == "REQUEST_TIMEOUT" -> return OfflineBannerDetailKind.TIMEOUT
+            errorCode.startsWith("TLS_") ||
+                errorCode.startsWith("CERT_") ||
+                errorCode == "SPKI_MISMATCH" -> return OfflineBannerDetailKind.TLS_ERROR
+            errorCode.startsWith("RELAY_") -> return OfflineBannerDetailKind.RELAY_DISCONNECTED
+            errorCode == "CONNECTION_REFUSED" ||
+                errorCode == "ECONNREFUSED" ||
+                errorCode == "CONNECTION_RESET" -> return OfflineBannerDetailKind.CONNECTION_REFUSED
+            errorCode == "NETWORK_OFFLINE" ||
+                errorCode == "NO_INTERNET" -> return OfflineBannerDetailKind.NETWORK_OFFLINE
+        }
+    }
+
+    return when (httpStatus) {
+        401, 403 -> OfflineBannerDetailKind.AUTH_REQUIRED
+        408, 504 -> OfflineBannerDetailKind.TIMEOUT
+        else -> null
+    }
+}
+
 /**
  * Maps an arbitrary error string to a strict allowlist [OfflineBannerDetailKind].
  * Always fails closed to [OfflineBannerDetailKind.NONE] on JSON blobs/arrays, credentials,
  * query strings, non-transport URL schemes, or unrecognized text.
- * Checks `HOST_UNREACHABLE` / DNS markers before timeout phrases so wrapped desktop errors
- * like `"api 503 HOST_UNREACHABLE: Desktop did not respond in time."` classify cleanly
- * before prefix stripping AND still retain a non-NONE category after prefix stripping.
+ * Parses authoritative leading HTTP/API status and error-code prefixes FIRST so structured
+ * codes always take precedence over free-form trailing prose.
  */
 fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
     val text = raw?.trim().orEmpty()
@@ -266,6 +335,8 @@ fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
     if (NON_TRANSPORT_SCHEME_RE.containsMatchIn(text)) {
         return OfflineBannerDetailKind.NONE
     }
+
+    classifyStructuredErrorPrefix(text)?.let { return it }
 
     val lower = text.lowercase(Locale.ROOT)
     return when {
@@ -283,6 +354,8 @@ fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
             "deadline_exceeded" in lower || "etimedout" in lower ||
             "desktop did not respond in time" in lower || "did not respond in time" in lower ->
             OfflineBannerDetailKind.TIMEOUT
+        "relay disconnected" in lower || "relay_disconnected" in lower || "relay offline" in lower ->
+            OfflineBannerDetailKind.RELAY_DISCONNECTED
         "connection refused" in lower || "econnrefused" in lower || "reset by peer" in lower ||
             "broken pipe" in lower || "econnreset" in lower ->
             OfflineBannerDetailKind.CONNECTION_REFUSED
@@ -294,11 +367,13 @@ fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
 }
 
 /**
- * Resolves safe content for `bannerError` toasts (`MainActivity.rememberActiveToast`) using
- * explicit typed [BannerErrorOrigin]:
- * - [BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK]: ONLY passes through the strict
- *   [OfflineBannerDetailKind] allowlist (preserving pre-strip [preClassifiedDetailKind] when
- *   available) and NEVER emits raw [BannerToastContent.SafeText].
+ * Resolves safe content for `bannerError` UI surfaces (workspace toasts and Connect error
+ * banners) using explicit typed [BannerErrorOrigin]:
+ * - Blank/null `rawBannerError` always returns `null`.
+ * - [BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK]: ONLY emits allowlisted
+ *   [BannerToastContent.LocalizedDetail] when a specific connectivity/auth category matches,
+ *   or [BannerToastContent.GenericFallback] for unknown non-blank errors — NEVER raw
+ *   [BannerToastContent.SafeText] and NEVER silently drops non-blank action errors to `null`.
  * - [BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE]: Emits [BannerToastContent.SafeText] only after
  *   defense-in-depth checks reject secrets, JSON, URLs, query parameters, paths, or raw IPs.
  */
@@ -313,8 +388,11 @@ fun resolveBannerToastContent(
     val effectiveDetail = preClassifiedDetailKind.takeIf { it != OfflineBannerDetailKind.NONE }
         ?: classifyOfflineBannerDetail(trimmed)
     if (origin == BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK) {
-        return effectiveDetail.takeIf { it != OfflineBannerDetailKind.NONE }
-            ?.let { BannerToastContent.LocalizedDetail(it) }
+        return if (effectiveDetail != OfflineBannerDetailKind.NONE) {
+            BannerToastContent.LocalizedDetail(effectiveDetail)
+        } else {
+            BannerToastContent.GenericFallback
+        }
     }
 
     val unsafeRaw = trimmed.contains('{') ||
@@ -331,15 +409,18 @@ fun resolveBannerToastContent(
         RAW_IPV4_RE.containsMatchIn(trimmed) ||
         URL_PATH_OR_QUERY_RE.containsMatchIn(trimmed)
     if (unsafeRaw) {
-        return effectiveDetail.takeIf { it != OfflineBannerDetailKind.NONE }
-            ?.let { BannerToastContent.LocalizedDetail(it) }
+        return if (effectiveDetail != OfflineBannerDetailKind.NONE) {
+            BannerToastContent.LocalizedDetail(effectiveDetail)
+        } else {
+            BannerToastContent.GenericFallback
+        }
     }
 
     val cleaned = sanitizeCoreErrorMessage(trimmed)
         ?.replace(WHITESPACE_RUN_RE, " ")
         ?.trim()
         .orEmpty()
-    if (cleaned.isEmpty()) return null
+    if (cleaned.isEmpty()) return BannerToastContent.GenericFallback
     val safe = if (cleaned.length > MAX_SAFE_TOAST_CHARS) {
         cleaned.take(MAX_SAFE_TOAST_CHARS - 1).trimEnd() + "…"
     } else {

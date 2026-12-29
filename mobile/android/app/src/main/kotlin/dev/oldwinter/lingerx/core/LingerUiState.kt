@@ -223,13 +223,27 @@ internal fun LingerUiState.withTrustedBannerError(message: String): LingerUiStat
     bannerErrorDetailKind = OfflineBannerDetailKind.NONE,
 )
 
-internal fun LingerUiState.withUntrustedBannerError(rawMessage: String?): LingerUiState {
-    val rawDetail = classifyOfflineBannerDetail(rawMessage)
-    val sanitized = sanitizeCoreErrorMessage(rawMessage)
+internal fun LingerUiState.withUntrustedBannerError(
+    rawMessage: String?,
+    fallbackTrustedMessage: String? = null,
+): LingerUiState {
+    val trimmed = rawMessage?.trim().orEmpty()
+    if (trimmed.isEmpty()) {
+        return if (!fallbackTrustedMessage.isNullOrBlank()) {
+            withTrustedBannerError(fallbackTrustedMessage)
+        } else {
+            clearBannerErrorState()
+        }
+    }
+    val rawDetail = classifyOfflineBannerDetail(trimmed)
+    if (rawDetail == OfflineBannerDetailKind.NONE && !fallbackTrustedMessage.isNullOrBlank()) {
+        return withTrustedBannerError(fallbackTrustedMessage)
+    }
+    val stored = sanitizeCoreErrorMessage(trimmed) ?: trimmed
     return copy(
-        bannerError = sanitized,
+        bannerError = stored,
         bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-        bannerErrorDetailKind = if (sanitized != null) rawDetail else OfflineBannerDetailKind.NONE,
+        bannerErrorDetailKind = rawDetail,
     )
 }
 

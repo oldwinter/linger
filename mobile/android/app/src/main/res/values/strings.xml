@@ -278,6 +278,7 @@
     <string name="offline_workspace_banner_detail_auth_required">Authentication check needed on your computer.</string>
     <string name="offline_workspace_banner_detail_connection_refused">Computer refused the connection.</string>
     <string name="offline_workspace_banner_detail_network_offline">No internet connection on this device.</string>
+    <string name="offline_workspace_banner_detail_relay_disconnected">Relay connection was interrupted.</string>
 
     <!-- Local Model Health Checkup: card, statuses & gates -->
     <string name="local_health_card_title">Local Model Checkup</string>

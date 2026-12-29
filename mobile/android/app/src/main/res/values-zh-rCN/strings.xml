@@ -278,6 +278,7 @@
     <string name="offline_workspace_banner_detail_auth_required">需要在电脑端重新验证身份。</string>
     <string name="offline_workspace_banner_detail_connection_refused">电脑拒绝了连接请求。</string>
     <string name="offline_workspace_banner_detail_network_offline">当前设备无网络连接。</string>
+    <string name="offline_workspace_banner_detail_relay_disconnected">中继连接已中断。</string>
 
     <!-- Local Model Health Checkup: card, statuses & gates -->
     <string name="local_health_card_title">本地模型体检</string>

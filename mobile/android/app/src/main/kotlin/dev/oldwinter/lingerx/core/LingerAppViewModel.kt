@@ -3509,11 +3509,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                             if (item.id == id) item.copy(status = previousStatus) else item
                         },
                     )
-                    if (!resp.message.isNullOrBlank()) {
-                        reverted.withUntrustedBannerError(resp.message)
-                    } else {
-                        reverted.withTrustedBannerError(appString(R.string.work_sync_failed))
-                    }
+                    reverted.withUntrustedBannerError(
+                        rawMessage = resp.message,
+                        fallbackTrustedMessage = appString(R.string.work_sync_failed),
+                    )
                 }
                 return@launch
             }
@@ -3550,11 +3549,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     val reverted = st.copy(
                         workItems = st.workItems.filterNot { it.id == localId },
                     )
-                    if (!resp.message.isNullOrBlank()) {
-                        reverted.withUntrustedBannerError(resp.message)
-                    } else {
-                        reverted.withTrustedBannerError(appString(R.string.work_sync_failed))
-                    }
+                    reverted.withUntrustedBannerError(
+                        rawMessage = resp.message,
+                        fallbackTrustedMessage = appString(R.string.work_sync_failed),
+                    )
                 }
                 return@launch
             }
@@ -3645,11 +3643,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (!sameOrigin(state)) return@launch
             if (!resp.ok) {
                 _uiState.update { st ->
-                    if (!resp.message.isNullOrBlank()) {
-                        st.withUntrustedBannerError(resp.message)
-                    } else {
-                        st.withTrustedBannerError(appString(R.string.chat_direct_open_failed))
-                    }
+                    st.withUntrustedBannerError(
+                        rawMessage = resp.message,
+                        fallbackTrustedMessage = appString(R.string.chat_direct_open_failed),
+                    )
                 }
                 return@launch
             }
@@ -3748,11 +3745,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     val restored = origin.core.activeHost?.sameProfile(st.core.activeHost) == true &&
                         !st.workspaceBlocked && origin.identityKey() == st.identityKey()
                     val authRawMessage = resp.message
-                    val authSanitized = sanitizeCoreErrorMessage(authRawMessage)
                     if (cancelled() || st.core.biometricLocked) done
                     else if (!resp.ok || st.workspaceBlocked) {
                         val withError = when {
-                            authSanitized != null -> done.withUntrustedBannerError(authRawMessage)
+                            !authRawMessage.isNullOrBlank() -> done.withUntrustedBannerError(
+                                rawMessage = authRawMessage,
+                                fallbackTrustedMessage = appString(R.string.settings_action_failed),
+                            )
                             st.bannerError != null -> done
                             else -> done.withTrustedBannerError(appString(R.string.settings_action_failed))
                         }

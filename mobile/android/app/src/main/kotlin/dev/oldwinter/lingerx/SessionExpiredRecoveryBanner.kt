@@ -27,11 +27,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.BannerToastContent
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.OfflineBannerDetailKind
 import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerMode
 import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerState
+import dev.oldwinter.lingerx.core.resolveBannerToastContent
 import dev.oldwinter.lingerx.core.sanitizeHostDisplayLabel
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -182,7 +184,31 @@ internal fun offlineBannerDetailStringRes(kind: OfflineBannerDetailKind): Int? =
     OfflineBannerDetailKind.AUTH_REQUIRED -> R.string.offline_workspace_banner_detail_auth_required
     OfflineBannerDetailKind.CONNECTION_REFUSED -> R.string.offline_workspace_banner_detail_connection_refused
     OfflineBannerDetailKind.NETWORK_OFFLINE -> R.string.offline_workspace_banner_detail_network_offline
+    OfflineBannerDetailKind.RELAY_DISCONNECTED -> R.string.offline_workspace_banner_detail_relay_disconnected
 }
+
+/**
+ * Single safe UI resolver for `LingerUiState.bannerError` shared across workspace toasts
+ * (`MainActivity.rememberActiveToast`) and Connect error banners (`CompanionStatusHelpers`),
+ * guaranteeing untrusted Core/network strings never leak raw text anywhere in the UI.
+ */
+@Composable
+internal fun resolveSafeBannerErrorMessage(state: LingerUiState): String? =
+    when (
+        val safeContent = resolveBannerToastContent(
+            rawBannerError = state.bannerError,
+            origin = state.bannerErrorOrigin,
+            preClassifiedDetailKind = state.bannerErrorDetailKind,
+        )
+    ) {
+        is BannerToastContent.LocalizedDetail ->
+            offlineBannerDetailStringRes(safeContent.kind)?.let { stringResource(it) }
+                ?: stringResource(R.string.settings_action_failed)
+        BannerToastContent.GenericFallback ->
+            stringResource(R.string.settings_action_failed)
+        is BannerToastContent.SafeText -> safeContent.text
+        null -> null
+    }
 
 @Composable
 internal fun OfflineWorkspaceBanner(

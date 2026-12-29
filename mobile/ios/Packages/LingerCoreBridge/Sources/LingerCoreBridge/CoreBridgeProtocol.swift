@@ -152,6 +152,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     ) {
         self.hosts = hosts
         self.activeHostId = hosts.first?.id
+        self.prefs.activeHostId = self.activeHostId
         self.discovered = [
             DiscoveredHostDTO(
                 instanceName: "Studio Mac._linger._tcp.local.",
@@ -277,11 +278,17 @@ public actor MockCoreBridge: CoreBridgeClient {
 
         switch type {
         case "prefs.setTheme":
-            if let next = payload?.objectValue?["theme"]?.stringValue {
+            if let raw = payload?.objectValue?["theme"] {
+                guard case .string(let next) = raw else {
+                    return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid theme type")
+                }
                 prefs.theme = Self.normalizeThemePreference(next)
             }
         case "prefs.setLanguage":
-            if let next = payload?.objectValue?["language"]?.stringValue {
+            if let raw = payload?.objectValue?["language"] {
+                guard case .string(let next) = raw else {
+                    return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid language type")
+                }
                 prefs.language = Self.normalizeLanguagePreference(next)
             }
         case "prefs.setHaptics":
@@ -291,18 +298,37 @@ public actor MockCoreBridge: CoreBridgeClient {
         case "prefs.setComposerReturnSends":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
         case "prefs.update":
-            // Mirror Go corebridge (`bridge.go` + `state/store.go`): decode a fresh
-            // AppPreferences replacement payload and normalize absent/invalid theme
-            // and language fields to "system" instead of mutating prior values in place.
-            let obj = payload?.objectValue ?? [:]
+            // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:1380`):
+            // reject wrong JSON field types with INVALID_PAYLOAD without mutating prefs,
+            // decode a fresh AppPreferences replacement payload normalizing absent/invalid
+            // theme and language strings to "system", and preserve existing `prefs.activeHostId`.
+            let obj: [String: JSONValue]
+            switch payload {
+            case nil, .null:
+                obj = [:]
+            case .object(let map):
+                obj = map
+            default:
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update payload")
+            }
+            guard let themeRaw = Self.decodeOptionalStringField(obj["theme"]),
+                  let languageRaw = Self.decodeOptionalStringField(obj["language"]),
+                  let hapticsDisabled = Self.decodeOptionalBoolField(obj["haptics_disabled"]),
+                  let biometricLock = Self.decodeOptionalBoolField(obj["biometric_lock"]),
+                  let compactMode = Self.decodeOptionalBoolField(obj["compact_mode"]),
+                  let composerReturnSends = Self.decodeOptionalBoolField(obj["composer_return_sends"]),
+                  Self.decodeOptionalStringField(obj["active_host_id"]) != nil
+            else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update field type")
+            }
             prefs = AppPreferencesDTO(
-                theme: Self.normalizeThemePreference(obj["theme"]?.stringValue ?? ""),
-                language: Self.normalizeLanguagePreference(obj["language"]?.stringValue ?? ""),
-                hapticsDisabled: obj["haptics_disabled"]?.boolValue ?? false,
-                biometricLock: obj["biometric_lock"]?.boolValue ?? false,
-                compactMode: obj["compact_mode"]?.boolValue ?? false,
-                composerReturnSends: obj["composer_return_sends"]?.boolValue ?? false,
-                activeHostId: obj["active_host_id"]?.stringValue
+                theme: Self.normalizeThemePreference(themeRaw ?? ""),
+                language: Self.normalizeLanguagePreference(languageRaw ?? ""),
+                hapticsDisabled: hapticsDisabled ?? false,
+                biometricLock: biometricLock ?? false,
+                compactMode: compactMode ?? false,
+                composerReturnSends: composerReturnSends ?? false,
+                activeHostId: prefs.activeHostId
             )
         case "lifecycle.setBiometricLocked":
             if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
@@ -338,6 +364,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                let target = hosts.first(where: { $0.id == hostId })
             {
                 activeHostId = target.id
+                prefs.activeHostId = target.id
                 demoMode = false
                 phase = "connected"
                 online = true
@@ -384,6 +411,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                 hosts.removeAll { $0.id == hostId }
                 if activeHostId == hostId {
                     activeHostId = hosts.first?.id
+                    prefs.activeHostId = activeHostId
                     if activeHostId == nil { phase = "disconnected" }
                 }
             }
@@ -894,6 +922,28 @@ public actor MockCoreBridge: CoreBridgeClient {
     public func eventStream() async -> AsyncStream<EventEnvelopeDTO> {
         AsyncStream { continuation in
             continuation.finish()
+        }
+    }
+
+    private static func decodeOptionalStringField(_ value: JSONValue?) -> String?? {
+        switch value {
+        case nil, .null:
+            return .some(nil)
+        case .string(let s):
+            return .some(s)
+        default:
+            return nil
+        }
+    }
+
+    private static func decodeOptionalBoolField(_ value: JSONValue?) -> Bool?? {
+        switch value {
+        case nil, .null:
+            return .some(nil)
+        case .bool(let b):
+            return .some(b)
+        default:
+            return nil
         }
     }
 

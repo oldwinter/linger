@@ -153,7 +153,7 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
     func testAPNsCategoryRegistrarReRegistersWhenPartialPrefsUpdateNormalizesLanguageToSystem() async {
         var recordedOpenTitles: [String] = []
         let apns = APNsNotificationManager { categories in
-            if let decision = categories.first(where: { $0.identifier == APNsNotificationManager.decisionCategoryIdentifier }),
+            if let decision = categories.first(where: { $0.identifier == LingerNotificationCategory.decision.rawValue }),
                let openAction = decision.actions.first(where: { $0.identifier == APNsNotificationManager.openActionIdentifier })
             {
                 recordedOpenTitles.append(openAction.title)
@@ -182,14 +182,21 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
         let countBeforePartial = recordedOpenTitles.count
 
         // Partial prefs.update containing only "theme" mirrors Go full-replacement semantics:
-        // absent language normalizes to "system" instead of retaining "zh-Hans".
-        await store.updatePreferencesBatch(["theme": .string("dark")])
+        // absent language normalizes to "system" instead of retaining "zh-Hans", and
+        // active_host_id in prefs.update MUST preserve the existing activeHostId.
+        let initialActiveHostId = store.core.prefs.activeHostId
+        XCTAssertEqual(initialActiveHostId, "host_studio_mac")
+        await store.updatePreferencesBatch([
+            "theme": .string("dark"),
+            "active_host_id": .string("host_other"),
+        ])
         XCTAssertEqual(store.core.prefs.theme, "dark")
         XCTAssertEqual(store.core.prefs.language, "system")
+        XCTAssertEqual(store.core.prefs.activeHostId, initialActiveHostId)
         XCTAssertEqual(store.languagePreference, .system)
 
         let systemCode = AppLanguagePreference.system.resolvedCode
-        let expectedSystemOpen = TownL10n.text(.notifActionOpen, language: .system)
+        let expectedSystemOpen = TownL10n.string("notif_action_open", language: .system)
         XCTAssertEqual(apns.lastRegisteredLanguageCode, systemCode)
         if systemCode != "zh-Hans" {
             XCTAssertEqual(recordedOpenTitles.count, countBeforePartial + 1)
@@ -206,6 +213,24 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
             XCTAssertEqual(recordedOpenTitles.count, countBeforeOpposite + 1)
             XCTAssertEqual(recordedOpenTitles.last, expectedSystemOpen)
         }
+
+        // Wrong JSON types in prefs.update MUST fail with INVALID_PAYLOAD and leave prefs unchanged.
+        await store.setLanguage(.zhHans)
+        let prefsBeforeInvalid = store.core.prefs
+        let badThemeResp = await mock.dispatch(
+            type: "prefs.update",
+            payload: .object(["theme": .bool(true)])
+        )
+        XCTAssertFalse(badThemeResp.ok)
+        XCTAssertEqual(badThemeResp.code, "INVALID_PAYLOAD")
+        let badLangResp = await mock.dispatch(
+            type: "prefs.update",
+            payload: .object(["language": .integer(42)])
+        )
+        XCTAssertFalse(badLangResp.ok)
+        XCTAssertEqual(badLangResp.code, "INVALID_PAYLOAD")
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs, prefsBeforeInvalid)
     }
 
     func testHostBridgeRouterWiredPushHandlersReplaceWave1Stubs() {

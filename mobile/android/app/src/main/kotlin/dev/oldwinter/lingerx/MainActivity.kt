@@ -82,7 +82,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.runtime.Composable
@@ -109,7 +108,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.AppShortcutsPolicy
-import dev.oldwinter.lingerx.core.BannerToastContent
 import dev.oldwinter.lingerx.core.BriefingPlaybackService
 import dev.oldwinter.lingerx.core.LaunchIntentGuard
 import dev.oldwinter.lingerx.core.NotificationActionBridge
@@ -120,7 +118,6 @@ import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
 import dev.oldwinter.lingerx.core.WorkspaceRecoverySlot
 import dev.oldwinter.lingerx.core.WorldRadioGlobeTheme
 import dev.oldwinter.lingerx.core.isHardRecoveryGateActive
-import dev.oldwinter.lingerx.core.resolveBannerToastContent
 import dev.oldwinter.lingerx.core.resolveTopStatusBarInsetOwnership
 import dev.oldwinter.lingerx.core.resolveWorkspaceRecoverySlot
 import dev.oldwinter.lingerx.core.shouldShowOfflineHostSwitcher
@@ -794,6 +791,9 @@ class MainActivity : FragmentActivity() {
                         hasMinimizedVoice = showMinimizedVoice,
                         showSessionExpiredBanner = showSessionExpiredBanner,
                     )
+                    if (!showMinimizedVoice && !insetOwnership.allowMinimizedVoiceExitAnimation) {
+                        lastMinimizedVoice = null
+                    }
                     var lastOfflineBanner by remember(state.identityKey()) {
                         mutableStateOf((recovery.slot as? WorkspaceRecoverySlot.Offline)?.banner)
                     }
@@ -895,43 +895,40 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
 
-                            AnimatedVisibility(
-                                visible = showMinimizedVoice,
-                                enter = expandVertically(
-                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                                    expandFrom = Alignment.Top,
-                                ) + fadeIn(tween(160)),
-                                exit = shrinkVertically(
-                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                                    shrinkTowards = Alignment.Top,
-                                ) + fadeOut(tween(140)),
-                            ) {
-                                val minVoice = lastMinimizedVoice
-                                if (minVoice != null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(routeBackdrop)
-                                            .then(
-                                                if (insetOwnership.bannerAppliesStatusBarPadding) {
-                                                    Modifier.statusBarsPadding()
-                                                } else {
-                                                    Modifier
-                                                },
+                            val composeMinimizedVoiceSlot = showMinimizedVoice ||
+                                (insetOwnership.allowMinimizedVoiceExitAnimation && lastMinimizedVoice != null)
+                            if (composeMinimizedVoiceSlot) {
+                                AnimatedVisibility(
+                                    visible = showMinimizedVoice,
+                                    enter = expandVertically(
+                                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                        expandFrom = Alignment.Top,
+                                    ) + fadeIn(tween(160)),
+                                    exit = shrinkVertically(
+                                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                        shrinkTowards = Alignment.Top,
+                                    ) + fadeOut(tween(140)),
+                                ) {
+                                    val minVoice = lastMinimizedVoice
+                                    if (minVoice != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(routeBackdrop)
+                                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            MinimizedVoiceBar(
+                                                title = minVoice.agentName,
+                                                elapsedSeconds = voiceState.elapsedSeconds,
+                                                onResume = { viewModel.resumeVoice() },
+                                                onEndCall = { viewModel.endVoice(state) },
+                                                agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
+                                                    ?: state.libraryScope.actorAvatars[minVoice.agentId],
+                                                agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },
+                                                muted = voiceState.muted,
                                             )
-                                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        MinimizedVoiceBar(
-                                            title = minVoice.agentName,
-                                            elapsedSeconds = voiceState.elapsedSeconds,
-                                            onResume = { viewModel.resumeVoice() },
-                                            onEndCall = { viewModel.endVoice(state) },
-                                            agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
-                                                ?: state.libraryScope.actorAvatars[minVoice.agentId],
-                                            agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },
-                                            muted = voiceState.muted,
-                                        )
+                                        }
                                     }
                                 }
                             }
@@ -1709,19 +1706,8 @@ internal fun rememberActiveToast(
             onDismiss = { viewModel.dismissToast() },
         )
     }
-    val banner = state.bannerError
-    if (!banner.isNullOrBlank() && state.route !is AppRoute.Connect) {
-        val safeContent = resolveBannerToastContent(
-            rawBannerError = banner,
-            origin = state.bannerErrorOrigin,
-            preClassifiedDetailKind = state.bannerErrorDetailKind,
-        )
-        val safeMessage = when (safeContent) {
-            is BannerToastContent.LocalizedDetail ->
-                offlineBannerDetailStringRes(safeContent.kind)?.let { stringResource(it) }
-            is BannerToastContent.SafeText -> safeContent.text
-            null -> null
-        }
+    if (state.route !is AppRoute.Connect) {
+        val safeMessage = resolveSafeBannerErrorMessage(state)
         if (!safeMessage.isNullOrBlank()) {
             return ActiveToastPayload(
                 message = safeMessage,
