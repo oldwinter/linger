@@ -209,6 +209,7 @@ type AppStore struct {
 	recheckIdentity             bool
 	rechecking                  chan struct{}
 	observedAccountID           string
+	observedIdentitySeq         uint64
 	drainActive                 int
 	drainIdleCh                 chan struct{}
 	suspended                   bool
@@ -980,6 +981,9 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.setBiometricLockedLocked(locked)
 	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
 	ctx := s.connSessionCtx
+	if resume && ctx != nil {
+		s.beginBackgroundDrainLocked()
+	}
 	var (
 		reconcileClient *api.Client
 		reconcileGen    uint64
@@ -1014,7 +1018,10 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 		)
 	}
 	if resume && ctx != nil {
-		s.bgWG.Go(func() { s.resumeWorkspace(ctx) })
+		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
+			s.resumeWorkspace(ctx)
+		})
 	}
 	s.notify()
 }
@@ -2286,14 +2293,14 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.phase != prevPhase ||
 		s.offlineViewingCache != prevOffline ||
 		s.transientError != prevErr
-	drainOnConnect := st == realtime.StateConnected && !needHydrate
-	if drainOnConnect {
+	if st == realtime.StateConnected {
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
 	if st == realtime.StateConnected {
 		if needHydrate {
 			s.scheduleCoalescedRefresh(ctx, gen)
+			s.endBackgroundDrain()
 		} else {
 			s.bgWG.Go(func() {
 				defer s.endBackgroundDrain()

@@ -162,7 +162,11 @@ func TestWorkspaceRefreshConcurrentAccountSwitchDoesNotReturnNilUnbound(t *testi
 		freeR2()
 	})
 
-	const switchedRoomID = "room_switched_same_owner"
+	const (
+		switchedRoom1ID = "room_switched_same_owner_1"
+		switchedRoom2ID = "room_switched_same_owner_2"
+	)
+	var roomsCalls atomic.Int32
 	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
 		case "/v0/me":
@@ -188,9 +192,14 @@ func TestWorkspaceRefreshConcurrentAccountSwitchDoesNotReturnNilUnbound(t *testi
 			}
 			return false
 		case "/v0/tenants/" + srv.TenantID + "/rooms":
+			n := roomsCalls.Add(1)
+			roomID, roomName := switchedRoom1ID, "Switched Same Owner Room 1"
+			if n >= 2 {
+				roomID, roomName = switchedRoom2ID, "Switched Same Owner Room 2"
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(api.RoomListPage{
-				Items: []api.RoomListItem{{ID: switchedRoomID, TenantID: srv.TenantID, Name: "Switched Same Owner Room"}},
+				Items: []api.RoomListItem{{ID: roomID, TenantID: srv.TenantID, Name: roomName}},
 			})
 			return true
 		}
@@ -222,8 +231,11 @@ func TestWorkspaceRefreshConcurrentAccountSwitchDoesNotReturnNilUnbound(t *testi
 	if !got.Verified || got.Scope == "" || got.Scope == oldScope {
 		t.Fatalf("Refresh 1 returned nil while workspace remained unbound: scope=%q verified=%v old=%q", got.Scope, got.Verified, oldScope)
 	}
-	if rooms := store.Snapshot().Rooms; len(rooms) != 1 || rooms[0].ID != switchedRoomID {
-		t.Fatalf("expected Refresh 1 to hydrate switched owner room %q, got %+v", switchedRoomID, rooms)
+	if roomsCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 /rooms fetch after Refresh 1, got %d", roomsCalls.Load())
+	}
+	if rooms := store.Snapshot().Rooms; len(rooms) != 1 || rooms[0].ID != switchedRoom1ID {
+		t.Fatalf("expected Refresh 1 to hydrate switched owner room %q, got %+v", switchedRoom1ID, rooms)
 	}
 
 	freeR2()
@@ -234,8 +246,110 @@ func TestWorkspaceRefreshConcurrentAccountSwitchDoesNotReturnNilUnbound(t *testi
 	if !final.Verified || final.Scope != got.Scope {
 		t.Fatalf("expected switched workspace to remain verified on %q, got scope=%q verified=%v", got.Scope, final.Scope, final.Verified)
 	}
-	if rooms := store.Snapshot().Rooms; len(rooms) != 1 || rooms[0].ID != switchedRoomID {
-		t.Fatalf("expected switched owner room %q after Refresh 2, got %+v", switchedRoomID, rooms)
+	if roomsCalls.Load() < 2 {
+		t.Fatalf("expected >= 2 /rooms fetches after Refresh 2, got %d", roomsCalls.Load())
+	}
+	if rooms := store.Snapshot().Rooms; len(rooms) != 1 || rooms[0].ID != switchedRoom2ID {
+		t.Fatalf("expected Refresh 2 to hydrate distinct room %q, got %+v", switchedRoom2ID, rooms)
+	}
+}
+
+func TestWorkspaceRefreshStaleDifferentIdentityFencedByUnchangedNewerObservation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, store)
+	initial := store.OutboxSession()
+	initialRooms := store.Snapshot().Rooms
+	if !initial.Verified || initial.Scope == "" || len(initialRooms) == 0 {
+		t.Fatalf("expected verified initial owner A with rooms, got scope=%q verified=%v rooms=%d", initial.Scope, initial.Verified, len(initialRooms))
+	}
+
+	var meCalls atomic.Int32
+	var failTenants503 atomic.Bool
+	r1AtMe := make(chan struct{})
+	releaseR1Me := make(chan struct{})
+	freeR1Me := sync.OnceFunc(func() { close(releaseR1Me) })
+	t.Cleanup(freeR1Me)
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			if meCalls.Add(1) == 1 {
+				// R1 gets seq=1 and blocks before delivering stale account B.
+				close(r1AtMe)
+				select {
+				case <-releaseR1Me:
+				case <-r.Context().Done():
+					return true
+				}
+				_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_stale_B"}})
+				return true
+			}
+			// Newer R2 observes unchanged current account A (without actor fallback so 503 /v0/tenants fails R2).
+			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: srv.Identity.Account})
+			return true
+		case "/v0/tenants":
+			if failTenants503.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+		case "/v0/tenants/" + srv.TenantID + "/rooms":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.RoomListPage{
+				Items: []api.RoomListItem{
+					{ID: "room_stale_b_1", TenantID: srv.TenantID, Name: "Stale B 1"},
+					{ID: "room_stale_b_2", TenantID: srv.TenantID, Name: "Stale B 2"},
+					{ID: "room_stale_b_3", TenantID: srv.TenantID, Name: "Stale B 3"},
+				},
+			})
+			return true
+		}
+		return false
+	})
+
+	// 1. Start older R1 (will observe stale account B after stalling in /v0/me).
+	r1Done := make(chan error, 1)
+	go func() { r1Done <- store.RefreshActiveHost(ctx) }()
+	select {
+	case <-r1AtMe:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for R1 at /v0/me")
+	}
+
+	// 2. Newer R2 observes unchanged account A, then fails transiently with 503 at /v0/tenants.
+	failTenants503.Store(true)
+	if err2 := store.RefreshActiveHost(ctx); err2 == nil {
+		t.Fatal("expected R2 to fail on 503 /v0/tenants")
+	}
+	failTenants503.Store(false)
+
+	// 3. Release stale R1(B): it MUST NOT clear A or bind/hydrate B.
+	freeR1Me()
+	if err1 := <-r1Done; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("expected stale R1(B) after newer R2(A) to fail with context.Canceled, got %v", err1)
+	}
+	after := store.OutboxSession()
+	if !after.Verified || after.Scope != initial.Scope {
+		t.Fatalf("stale R1(B) altered bound owner A: got scope=%q verified=%v, want scope=%q", after.Scope, after.Verified, initial.Scope)
+	}
+	for _, rm := range store.Snapshot().Rooms {
+		if strings.HasPrefix(rm.ID, "room_stale_b_") {
+			t.Fatalf("stale R1(B) hydrated room %q into owner A workspace", rm.ID)
+		}
 	}
 }
 
@@ -539,6 +653,130 @@ func TestWorkspaceSupersededReconnectRefreshPreservesReplayForSameOwner(t *testi
 	})
 }
 
+func TestWorkspaceSupersededRefreshNeverAdoptsDifferentTenantUnderSameAccount(t *testing.T) {
+	t.Parallel()
+	for _, blockAt := range []string{"me", "tenants"} {
+		t.Run("blocked-at-"+blockAt, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			srv, err := testutil.NewFakeServer(false)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			t.Cleanup(srv.Close)
+			srv.SeedAllFixtures()
+
+			store := newTestAppStore(t, nil)
+			if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+				t.Fatalf("ConfigurePreviewHost: %v", err)
+			}
+			waitInitialConnectSettled(t, ctx, store)
+			t1Session := store.OutboxSession()
+			if !t1Session.Verified || t1Session.TenantID != srv.TenantID {
+				t.Fatalf("unexpected initial T1 session: %+v", t1Session)
+			}
+
+			const tenant2 = "ten_2_same_account"
+			var switchTenant2 atomic.Bool
+			var t2QuickAsks atomic.Int32
+			var gateMe atomic.Bool
+			var gateTenants atomic.Bool
+			gateMe.Store(blockAt == "me")
+			gateTenants.Store(blockAt == "tenants")
+			r1Blocked := make(chan struct{})
+			releaseR1 := make(chan struct{})
+			freeR1 := sync.OnceFunc(func() { close(releaseR1) })
+			t.Cleanup(freeR1)
+
+			srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+				switch {
+				case r.URL.Path == "/v0/me":
+					if gateMe.Swap(false) {
+						close(r1Blocked)
+						select {
+						case <-releaseR1:
+						case <-r.Context().Done():
+							return true
+						}
+					}
+					return false
+				case r.URL.Path == "/v0/tenants":
+					if gateTenants.Swap(false) {
+						close(r1Blocked)
+						select {
+						case <-releaseR1:
+						case <-r.Context().Done():
+							return true
+						}
+					}
+					if switchTenant2.Load() {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(api.TenantList{
+							Items: []api.Tenant{{ID: tenant2, Name: "Tenant 2", CreatedAt: time.Now().UTC()}},
+						})
+						return true
+					}
+					return false
+				case r.Method == http.MethodPost && r.URL.Path == "/v0/tenants/"+tenant2+"/quick-ask":
+					t2QuickAsks.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(api.TenantQuickAskResponse{
+						Status:    api.QuickAskStatusAnswered,
+						RoomID:    "room_t2",
+						MessageID: "msg_t2",
+					})
+					return true
+				case strings.HasPrefix(r.URL.Path, "/v0/tenants/"+tenant2+"/"):
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"items":[]}`))
+					return true
+				}
+				return false
+			})
+
+			// 1. Start reconnect full refresh R1 while bound to (A, T1) and block at /me or /tenants.
+			store.mu.RLock()
+			gen := store.connGen
+			store.mu.RUnlock()
+			store.scheduleCoalescedRefresh(ctx, gen)
+			select {
+			case <-r1Blocked:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for R1 to block at %s", blockAt)
+			}
+
+			// 2. Manual refresh switches to different tenant T2 under the SAME account A.
+			switchTenant2.Store(true)
+			if err := store.RefreshActiveHost(ctx); err != nil {
+				t.Fatalf("manual switch to T2 failed: %v", err)
+			}
+			t2Session := store.OutboxSession()
+			if !t2Session.Verified || t2Session.TenantID != tenant2 || t2Session.Scope == t1Session.Scope || t2Session.Generation <= t1Session.Generation {
+				t.Fatalf("expected verified T2 workspace with newer generation, got %+v (T1=%+v)", t2Session, t1Session)
+			}
+
+			// 3. Queue a new QuickAsk inside T2.
+			if _, err := store.QueueQuickAsk(ctx, "t2-queued-ask", api.QuickAskSourceMobile); err != nil {
+				t.Fatalf("QueueQuickAsk in T2: %v", err)
+			}
+
+			// 4. Release stale R1: it must NOT adopt T2's session or replay T2's QuickAsk.
+			freeR1()
+			if err := store.WaitBackgroundDrains(ctx); err != nil {
+				t.Fatalf("WaitBackgroundDrains: %v", err)
+			}
+			if got := t2QuickAsks.Load(); got != 0 {
+				t.Fatalf("superseded R1 adopted T2 session and sent %d QuickAsk POSTs, want 0", got)
+			}
+			if got := len(store.PendingQuickAskItems(ctx)); got != 1 {
+				t.Fatalf("expected T2 QuickAsk to remain pending, got %d", got)
+			}
+		})
+	}
+}
+
 func TestWorkspaceSupersededRefreshNeverReturnsNilOnUnboundWorkspace(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -637,6 +875,86 @@ func TestWorkspaceSupersededRefreshNeverReturnsNilOnUnboundWorkspace(t *testing.
 	}
 	if sess := store.OutboxSession(); !sess.Verified || sess.Scope == "" {
 		t.Fatalf("expected R2 to bind owner B, got scope=%q verified=%v", sess.Scope, sess.Verified)
+	}
+}
+
+func TestWorkspaceRefreshRejectsUnboundAfterCacheWrite(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, store)
+	store.SetOnline(false)
+
+	var blockEmbed atomic.Bool
+	embedStarted := make(chan struct{})
+	releaseEmbed := make(chan struct{})
+	freeEmbed := sync.OnceFunc(func() { close(releaseEmbed) })
+	t.Cleanup(freeEmbed)
+
+	store.Cache().SetEmbedder("r3-test-block", func(string) []float32 {
+		if blockEmbed.Swap(false) {
+			close(embedStarted)
+			<-releaseEmbed
+		}
+		return []float32{1, 0}
+	})
+
+	var switchToB503 atomic.Bool
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if !switchToB503.Load() {
+			return false
+		}
+		switch r.URL.Path {
+		case "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_cache_write_b"}})
+			return true
+		case "/v0/tenants":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
+
+	// 1. Start R1 and block it inside cs.UpsertRooms via the embedder hook.
+	blockEmbed.Store(true)
+	r1Done := make(chan error, 1)
+	go func() { r1Done <- store.RefreshActiveHost(ctx) }()
+	select {
+	case <-embedStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for R1 inside UpsertRooms")
+	}
+
+	// 2. Switch to account B whose /v0/tenants returns 503 (clears workspace to unbound with 0 rooms).
+	switchToB503.Store(true)
+	if err2 := store.RefreshActiveHost(ctx); err2 == nil {
+		t.Fatal("expected R2 to fail on 503 /v0/tenants")
+	}
+
+	// 3. Release R1 from UpsertRooms: R1 MUST return non-nil error and workspace must remain unbound with 0 rooms.
+	freeEmbed()
+	if err1 := <-r1Done; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("R1 superseded during UpsertRooms returned %v, want context.Canceled", err1)
+	}
+	sess := store.OutboxSession()
+	if sess.Verified || sess.Scope != "" {
+		t.Fatalf("expected unbound workspace after R1 released from UpsertRooms, got scope=%q verified=%v", sess.Scope, sess.Verified)
+	}
+	if rooms := store.Snapshot().Rooms; len(rooms) != 0 {
+		t.Fatalf("expected 0 rooms after unbound supersession during UpsertRooms, got %+v", rooms)
 	}
 }
 
@@ -875,5 +1193,122 @@ func TestWaitBackgroundDrainsTracksReconnectQuickAskAndCancelsCleanly(t *testing
 				t.Fatalf("remaining queued QuickAsks = %d, want 0", got)
 			}
 		})
+	}
+}
+
+func TestWaitBackgroundDrainsTracksBiometricUnlockResumeBeforeMeAndQuickAsk(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, store)
+
+	// Queue a QuickAsk while connected & settled, then lock biometric overlay.
+	// Staying online with SSE already connected isolates SetBiometricLocked(false)'s
+	// own resumeWorkspace goroutine with zero competing SetOnline/SSE drains.
+	if _, err := store.QueueQuickAsk(ctx, "queued-before-biometric-lock", api.QuickAskSourceMobile); err != nil {
+		t.Fatalf("QueueQuickAsk: %v", err)
+	}
+	store.SetBiometricLocked(true)
+	if err := store.WaitBackgroundDrains(ctx); err != nil {
+		t.Fatalf("WaitBackgroundDrains while locked: %v", err)
+	}
+
+	meStarted := make(chan struct{})
+	releaseMe := make(chan struct{})
+	freeMe := sync.OnceFunc(func() { close(releaseMe) })
+	t.Cleanup(freeMe)
+	qaStarted := make(chan struct{})
+	releaseQA := make(chan struct{})
+	freeQA := sync.OnceFunc(func() { close(releaseQA) })
+	t.Cleanup(freeQA)
+	var gateMe atomic.Bool
+	gateMe.Store(true)
+	var gateQA atomic.Bool
+	gateQA.Store(true)
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v0/me" && gateMe.Swap(false) {
+			close(meStarted)
+			select {
+			case <-releaseMe:
+			case <-r.Context().Done():
+				return true
+			}
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/quick-ask") && gateQA.Swap(false) {
+			close(qaStarted)
+			select {
+			case <-releaseQA:
+			case <-r.Context().Done():
+				return true
+			}
+		}
+		return false
+	})
+
+	// Unlock biometric overlay: resume goroutine must be tracked BEFORE /v0/me even finishes.
+	store.SetBiometricLocked(false)
+	select {
+	case <-meStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for biometric unlock resume /v0/me")
+	}
+
+	// While /v0/me is still blocked (before QuickAsk POST), WaitBackgroundDrains must NOT return nil.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	err = store.WaitBackgroundDrains(shortCtx)
+	shortCancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitBackgroundDrains while unlock /v0/me was blocked returned %v, want DeadlineExceeded", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- store.WaitBackgroundDrains(ctx) }()
+	select {
+	case wErr := <-waitDone:
+		t.Fatalf("WaitBackgroundDrains returned early during unlock /v0/me: %v", wErr)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Release /v0/me -> QuickAsk POST starts and blocks; WaitBackgroundDrains must still remain blocked.
+	freeMe()
+	select {
+	case <-qaStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for QuickAsk POST after unlock /v0/me release")
+	}
+	select {
+	case wErr := <-waitDone:
+		t.Fatalf("WaitBackgroundDrains returned early while unlock QuickAsk POST was blocked: %v", wErr)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Release QuickAsk POST -> WaitBackgroundDrains must return nil and QuickAsk must be delivered.
+	freeQA()
+	select {
+	case wErr := <-waitDone:
+		if wErr != nil {
+			t.Fatalf("WaitBackgroundDrains after unlock QuickAsk release: %v", wErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("WaitBackgroundDrains did not return after unlock QuickAsk POST finished")
+	}
+	if got := len(srv.SnapshotQuickAskRequests()); got != 1 {
+		t.Fatalf("recorded QuickAsk POSTs = %d, want 1", got)
+	}
+	if got := len(store.PendingQuickAskItems(ctx)); got != 0 {
+		t.Fatalf("remaining queued QuickAsks = %d, want 0", got)
 	}
 }

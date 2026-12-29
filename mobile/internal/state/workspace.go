@@ -42,6 +42,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.recheckIdentity = false
 	s.rechecking = nil
 	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
 	s.resetHelpersStateLocked()
@@ -205,6 +206,10 @@ func (s *AppStore) bindWorkspace(ctx context.Context, client *api.Client, gen, s
 			s.mu.Unlock()
 			return errors.New("state: account identity unavailable")
 		}
+		if seq < s.observedIdentitySeq && s.observedAccountID != "" && s.observedAccountID != account {
+			s.mu.Unlock()
+			return context.Canceled
+		}
 		current, err := s.cfg.UpdateActiveHostIdentity(h.ID, account, tenant)
 		if err != nil || !current {
 			s.expireWorkspaceLocked()
@@ -249,7 +254,8 @@ func (s *AppStore) bindWorkspace(ctx context.Context, client *api.Client, gen, s
 		s.advanceWorkspaceLocked()
 	}
 	s.identity = me
-	if me != nil {
+	if me != nil && seq >= s.observedIdentitySeq {
+		s.observedIdentitySeq = seq
 		s.observedAccountID = account
 	}
 	s.recheckIdentity = false
@@ -366,7 +372,12 @@ func (s *AppStore) resumeWorkspace(ctx context.Context) {
 	s.mu.RLock()
 	refresh := s.identityHostID != "" && !s.biometricLocked && s.online
 	s.mu.RUnlock()
-	if refresh && s.RefreshActiveHost(ctx) != nil {
+	if refresh {
+		session, err := s.refreshHost(ctx, nil, nil, true)
+		if err != nil || !session.Verified {
+			return
+		}
+		s.drainOutboxesForSession(ctx, session)
 		return
 	}
 	s.drainOutboxes(ctx)
