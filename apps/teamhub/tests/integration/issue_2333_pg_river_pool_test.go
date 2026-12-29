@@ -19,22 +19,31 @@ import (
 )
 
 // TestEnqueueDocumentTextSyncConcurrentSerializableZero40001 proves that
-// concurrent Serializable transactions invoking enqueue_document_text_sync do
-// not trigger PostgreSQL 40001 serialization failures, deduplicate unattempted
-// jobs via river_job_document_text_sync_pending_idx, and never break River's
+// concurrent Serializable and RepeatableRead transactions invoking
+// enqueue_document_text_sync (both for distinct documents and on synchronized
+// snapshots targeting the exact same brand-new document) hit zero PostgreSQL
+// 40001 serialization failures, deduplicate unattempted jobs via
+// river_job_document_text_sync_pending_idx, and never break River's
 // retry/snooze transitions on previously attempted rows.
 func TestEnqueueDocumentTextSyncConcurrentSerializableZero40001(t *testing.T) {
 	allowParallelIntegrationTest(t)
 
+	const workers = 16
+
 	databaseURL := newIntegrationDatabase(t)
-	pool, err := pgxpool.New(t.Context(), databaseURL)
+	poolCfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatalf("parse database url: %v", err)
+	}
+	poolCfg.MaxConns = workers + 8
+	pool, err := pgxpool.NewWithConfig(t.Context(), poolCfg)
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
 	defer pool.Close()
 
 	// Pre-seed background river_job rows (available + completed) so the table
-	// has realistic index pages before the concurrent Serializable burst.
+	// has realistic index pages before the concurrent bursts.
 	if _, err := pool.Exec(t.Context(), `
 		INSERT INTO public.river_job (kind, queue, state, args, max_attempts, finalized_at)
 		SELECT 'document_text.sync', 'indexing', 'completed', jsonb_build_object('document_id', 'doc_seed_done_' || g), 6, now() - interval '1 hour'
@@ -46,11 +55,10 @@ func TestEnqueueDocumentTextSyncConcurrentSerializableZero40001(t *testing.T) {
 		t.Fatalf("seed river_job rows: %v", err)
 	}
 
-	const workers = 16
+	// Case 1: 16 concurrent SERIALIZABLE transactions on distinct documents.
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
-
 	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
@@ -68,7 +76,7 @@ func TestEnqueueDocumentTextSyncConcurrentSerializableZero40001(t *testing.T) {
 				errs <- fmt.Errorf("worker %d enqueue %s: %w", idx, docID, execErr)
 				return
 			}
-			// Second call in the same transaction must be absorbed via ON CONFLICT DO NOTHING.
+			// Second call in the same transaction must be absorbed via unique_violation handler.
 			if _, execErr := tx.Exec(t.Context(), `SELECT public.enqueue_document_text_sync($1)`, docID); execErr != nil {
 				errs <- fmt.Errorf("worker %d duplicate enqueue %s: %w", idx, docID, execErr)
 				return
@@ -86,9 +94,9 @@ func TestEnqueueDocumentTextSyncConcurrentSerializableZero40001(t *testing.T) {
 	for err := range errs {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
-			t.Fatalf("unexpected 40001 serialization conflict in enqueue_document_text_sync: %v", err)
+			t.Fatalf("unexpected 40001 serialization conflict in distinct-doc enqueue_document_text_sync: %v", err)
 		}
-		t.Fatalf("concurrent Serializable enqueue failed: %v", err)
+		t.Fatalf("concurrent Serializable distinct-doc enqueue failed: %v", err)
 	}
 
 	var insertedCount int
@@ -102,6 +110,83 @@ func TestEnqueueDocumentTextSyncConcurrentSerializableZero40001(t *testing.T) {
 	}
 	if insertedCount != workers {
 		t.Fatalf("inserted document_text.sync jobs = %d, want %d", insertedCount, workers)
+	}
+
+	// Case 2 & 3: 16 synchronized snapshots targeting the EXACT SAME brand-new
+	// document_id under both REPEATABLE READ and SERIALIZABLE isolation.
+	for _, tc := range []struct {
+		name  string
+		level pgx.TxIsoLevel
+		docID string
+	}{
+		{name: "repeatable_read_same_new_doc", level: pgx.RepeatableRead, docID: "doc_sync_same_rr"},
+		{name: "serializable_same_new_doc", level: pgx.Serializable, docID: "doc_sync_same_ser"},
+	} {
+		var snapWG sync.WaitGroup
+		snapWG.Add(workers)
+		goAll := make(chan struct{})
+		caseErrs := make(chan error, workers)
+		var runWG sync.WaitGroup
+
+		for i := range workers {
+			runWG.Add(1)
+			go func(idx int) {
+				defer runWG.Done()
+				tx, beginErr := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: tc.level})
+				if beginErr != nil {
+					snapWG.Done()
+					caseErrs <- fmt.Errorf("%s worker %d begin: %w", tc.name, idx, beginErr)
+					return
+				}
+				defer func() { _ = tx.Rollback(context.Background()) }()
+
+				// Force PostgreSQL to establish the transaction snapshot before
+				// any worker inserts the shared brand-new document_id.
+				var one int
+				if scanErr := tx.QueryRow(t.Context(), `SELECT 1`).Scan(&one); scanErr != nil {
+					snapWG.Done()
+					caseErrs <- fmt.Errorf("%s worker %d snapshot: %w", tc.name, idx, scanErr)
+					return
+				}
+				snapWG.Done()
+				<-goAll
+
+				if _, execErr := tx.Exec(t.Context(), `SELECT public.enqueue_document_text_sync($1)`, tc.docID); execErr != nil {
+					caseErrs <- fmt.Errorf("%s worker %d enqueue: %w", tc.name, idx, execErr)
+					return
+				}
+				if commitErr := tx.Commit(t.Context()); commitErr != nil {
+					caseErrs <- fmt.Errorf("%s worker %d commit: %w", tc.name, idx, commitErr)
+					return
+				}
+			}(i)
+		}
+		snapWG.Wait()
+		close(goAll)
+		runWG.Wait()
+		close(caseErrs)
+
+		for cErr := range caseErrs {
+			var pgErr *pgconn.PgError
+			if errors.As(cErr, &pgErr) && pgErr.Code == "40001" {
+				t.Fatalf("%s hit unexpected 40001 serialization failure: %v", tc.name, cErr)
+			}
+			t.Fatalf("%s failed: %v", tc.name, cErr)
+		}
+
+		var sameDocRows int
+		if err := pool.QueryRow(t.Context(), `
+			SELECT count(*) FROM public.river_job
+			WHERE kind = 'document_text.sync'
+			  AND state = 'available'
+			  AND attempted_at IS NULL
+			  AND args->>'document_id' = $1
+		`, tc.docID).Scan(&sameDocRows); err != nil {
+			t.Fatalf("%s count rows: %v", tc.name, err)
+		}
+		if sameDocRows != 1 {
+			t.Fatalf("%s pending jobs = %d, want 1", tc.name, sameDocRows)
+		}
 	}
 
 	// Prove River's retryable->available and running->scheduled transitions on

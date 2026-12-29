@@ -332,10 +332,13 @@ func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *tes
 	now := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), Valid: true}
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	allPeersJoined := make(chan struct{})
 	var enteredOnce sync.Once
+	var joinedOnce sync.Once
 	var firstCalls sync.Mutex
 	callsByAccount := map[string]int{}
 
+	const peers = 6
 	db := &activityFakeDB{
 		runningRooms: [][]any{{"room_1"}},
 		openActivities: [][]any{{
@@ -366,6 +369,11 @@ func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *tes
 		},
 	}
 	svc := &Service{queries: store.New(db)}
+	svc.activityFlight.SetOnJoinHook(func(key string, waiters int) {
+		if key == "tenant_1\x00acc_1" && waiters == 1+peers {
+			joinedOnce.Do(func() { close(allPeersJoined) })
+		}
+	})
 
 	firstCtx, cancelFirst := context.WithCancel(t.Context())
 	defer cancelFirst()
@@ -378,7 +386,6 @@ func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *tes
 	<-entered
 
 	// Launch coalesced peers for acc_1 AND an independent caller for acc_2.
-	const peers = 6
 	peerResults := make(chan httpapi.TenantRoomActivity, peers)
 	peerErrs := make(chan error, peers)
 	for range peers {
@@ -400,6 +407,10 @@ func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *tes
 			peerResults <- got
 		}()
 	}
+
+	// Deterministically confirm all peers have joined the shared flight before
+	// canceling the initiating caller or releasing the backend gate.
+	<-allPeersJoined
 
 	otherGot, err := svc.TenantRoomActivity(t.Context(), "acc_2", "tenant_1")
 	if err != nil {
@@ -445,6 +456,91 @@ func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *tes
 	firstCalls.Unlock()
 	if afterSeqCount != 2 {
 		t.Fatalf("expected fresh read after singleflight completed (no TTL cache), got %d calls", afterSeqCount)
+	}
+}
+
+func TestTenantRoomActivitySingleflightCancelsBackendWhenAllWaitersCancel(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{})
+	secondJoined := make(chan struct{})
+	backendCanceled := make(chan struct{})
+	var enteredOnce, joinedOnce, cancelOnce sync.Once
+	var mu sync.Mutex
+	calls := 0
+
+	db := &activityFakeDB{
+		runningRooms: [][]any{{"room_1"}},
+		onQuery: func(ctx context.Context, sql string, _ []any) {
+			if !strings.Contains(sql, "-- name: ListRunningRoomIDsForTenantAccount ") {
+				return
+			}
+			mu.Lock()
+			calls++
+			callNum := calls
+			mu.Unlock()
+			if callNum == 1 {
+				enteredOnce.Do(func() { close(entered) })
+				<-ctx.Done()
+				cancelOnce.Do(func() { close(backendCanceled) })
+			}
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+	svc.activityFlight.SetOnJoinHook(func(key string, waiters int) {
+		if key == "tenant_1\x00acc_1" && waiters == 2 {
+			joinedOnce.Do(func() { close(secondJoined) })
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+
+	err1 := make(chan error, 1)
+	err2 := make(chan error, 1)
+	go func() {
+		_, err := svc.TenantRoomActivity(ctx1, "acc_1", "tenant_1")
+		err1 <- err
+	}()
+	<-entered
+	go func() {
+		_, err := svc.TenantRoomActivity(ctx2, "acc_1", "tenant_1")
+		err2 <- err
+	}()
+	<-secondJoined
+
+	cancel1()
+	if err := <-err1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-backendCanceled:
+		t.Fatal("backend canceled while caller 2 was still waiting")
+	default:
+	}
+
+	cancelStart := time.Now()
+	cancel2()
+	if err := <-err2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 2 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-backendCanceled:
+		if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("backend stayed active %v after all waiters canceled", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backend cancellation after all waiters canceled")
+	}
+
+	got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("fresh read after canceled flight failed: %v", err)
+	}
+	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("fresh RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
 	}
 }
 

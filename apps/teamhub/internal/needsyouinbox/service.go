@@ -13,11 +13,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/coalesce"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -125,7 +125,7 @@ type Service struct {
 	pool        *pgxpool.Pool
 	typedCards  *typedcard.Service
 	now         func() time.Time
-	inboxFlight singleflight.Group
+	inboxFlight coalesce.Group[Inbox]
 	loadFn      func(ctx context.Context, accountID, tenantID string, includeSnoozed bool, limit int32) (Inbox, error)
 }
 

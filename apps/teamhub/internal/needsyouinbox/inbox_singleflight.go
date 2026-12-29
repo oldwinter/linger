@@ -14,8 +14,8 @@ const needsYouInboxSingleflightTimeout = 30 * time.Second
 // GetInbox returns open decisions, waiting Work Items, and blocked herdr-core terminals
 // authorized for the signed-in Human in the requested Tenant. Concurrent polls
 // with identical Tenant, Account, and query parameters share one in-flight read
-// using a detached bounded context so canceling the first caller does not fail
-// coalesced peers.
+// with reference-counted cancellation so canceling one caller does not abort
+// coalesced peers while canceling all waiters immediately cancels the backend read.
 func (s *Service) GetInbox(
 	ctx context.Context,
 	accountID, tenantID string,
@@ -31,27 +31,17 @@ func (s *Service) GetInbox(
 	if limit < 1 || limit > maxInboxLimit {
 		return Inbox{}, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return Inbox{}, err
-	}
 	key := fmt.Sprintf("%s\x00%s\x00%t\x00%d", tenantID, accountID, includeSnoozed, limit)
-	ch := s.inboxFlight.DoChan(key, func() (any, error) {
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), needsYouInboxSingleflightTimeout)
-		defer cancel()
+	val, err := s.inboxFlight.Do(ctx, key, needsYouInboxSingleflightTimeout, func(flightCtx context.Context) (Inbox, error) {
 		if s.loadFn != nil {
 			return s.loadFn(flightCtx, accountID, tenantID, includeSnoozed, limit)
 		}
 		return s.loadInbox(flightCtx, accountID, tenantID, includeSnoozed, limit)
 	})
-	select {
-	case <-ctx.Done():
-		return Inbox{}, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return Inbox{}, res.Err
-		}
-		return cloneInbox(res.Val.(Inbox)), nil
+	if err != nil {
+		return Inbox{}, err
 	}
+	return cloneInbox(val), nil
 }
 
 func cloneInbox(in Inbox) Inbox {

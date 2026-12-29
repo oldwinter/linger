@@ -98,10 +98,12 @@ func TestGetInboxSingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var enteredOnce sync.Once
+	allPeersJoined := make(chan struct{})
+	var enteredOnce, joinedOnce sync.Once
 	var mu sync.Mutex
 	callsByKey := map[string]int{}
 
+	const peers = 6
 	svc := &Service{
 		now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
 		loadFn: func(ctx context.Context, accountID, tenantID string, includeSnoozed bool, limit int32) (Inbox, error) {
@@ -137,6 +139,11 @@ func TestGetInboxSingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
 			}, nil
 		},
 	}
+	svc.inboxFlight.SetOnJoinHook(func(key string, waiters int) {
+		if key == "ten_1\x00acc_1\x00false\x00100" && waiters == 1+peers {
+			joinedOnce.Do(func() { close(allPeersJoined) })
+		}
+	})
 
 	firstCtx, cancelFirst := context.WithCancel(t.Context())
 	defer cancelFirst()
@@ -149,7 +156,6 @@ func TestGetInboxSingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
 	<-entered
 
 	// Coalesced peers share the in-flight request for (ten_1, acc_1, false, 100).
-	const peers = 6
 	var wg sync.WaitGroup
 	peerErrs := make(chan error, peers)
 	for range peers {
@@ -172,6 +178,9 @@ func TestGetInboxSingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
 			*got.DueTrackingItems[0].DueText = "mutated"
 		}()
 	}
+
+	// Deterministically confirm all peers joined before canceling or releasing.
+	<-allPeersJoined
 
 	// Distinct account, tenant, includeSnoozed, or limit MUST NOT coalesce or leak.
 	for _, tc := range []struct {
@@ -222,5 +231,93 @@ func TestGetInboxSingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
 	mu.Unlock()
 	if afterSeqCalls != 2 {
 		t.Fatalf("expected 2 total calls after sequential refresh, got %d", afterSeqCalls)
+	}
+}
+
+func TestGetInboxSingleflightCancelsBackendWhenAllWaitersCancel(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{})
+	secondJoined := make(chan struct{})
+	backendCanceled := make(chan struct{})
+	var enteredOnce, joinedOnce, cancelOnce sync.Once
+	var mu sync.Mutex
+	calls := 0
+
+	svc := &Service{
+		now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
+		loadFn: func(ctx context.Context, accountID, _ string, _ bool, _ int32) (Inbox, error) {
+			mu.Lock()
+			calls++
+			callNum := calls
+			mu.Unlock()
+			if callNum == 1 {
+				enteredOnce.Do(func() { close(entered) })
+				<-ctx.Done()
+				cancelOnce.Do(func() { close(backendCanceled) })
+				return Inbox{}, ctx.Err()
+			}
+			return Inbox{
+				Counts: Counts{NeedsYou: 1},
+				Decisions: []DecisionItem{{
+					DecisionID: "dec_" + accountID,
+				}},
+			}, nil
+		},
+	}
+	svc.inboxFlight.SetOnJoinHook(func(key string, waiters int) {
+		if key == "ten_1\x00acc_1\x00false\x00100" && waiters == 2 {
+			joinedOnce.Do(func() { close(secondJoined) })
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+
+	err1 := make(chan error, 1)
+	err2 := make(chan error, 1)
+	go func() {
+		_, err := svc.GetInbox(ctx1, "acc_1", "ten_1", false, 100)
+		err1 <- err
+	}()
+	<-entered
+	go func() {
+		_, err := svc.GetInbox(ctx2, "acc_1", "ten_1", false, 100)
+		err2 <- err
+	}()
+	<-secondJoined
+
+	cancel1()
+	if err := <-err1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-backendCanceled:
+		t.Fatal("backend canceled while caller 2 was still waiting")
+	default:
+	}
+
+	cancelStart := time.Now()
+	cancel2()
+	if err := <-err2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 2 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-backendCanceled:
+		if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("backend stayed active %v after all waiters canceled", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backend cancellation after all waiters canceled")
+	}
+
+	fresh, err := svc.GetInbox(t.Context(), "acc_1", "ten_1", false, 100)
+	if err != nil {
+		t.Fatalf("fresh inbox read after canceled flight failed: %v", err)
+	}
+	if len(fresh.Decisions) != 1 || fresh.Decisions[0].DecisionID != "dec_acc_1" {
+		t.Fatalf("fresh decisions = %+v, want dec_acc_1", fresh.Decisions)
 	}
 }

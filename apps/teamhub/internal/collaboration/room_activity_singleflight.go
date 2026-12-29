@@ -15,27 +15,18 @@ const roomActivitySingleflightTimeout = 30 * time.Second
 // background Task, or with a failed latest Run, together with non-quiet
 // background Tasks currently running for visible Rooms; a running Room is not
 // also reported failed. Concurrent polls for the same Tenant and Account share
-// one in-flight read with a detached bounded context so canceling the first
-// caller does not abort coalesced peers.
+// one in-flight read with reference-counted cancellation so canceling the first
+// caller does not abort coalesced peers while canceling all waiters immediately
+// cancels the backend read.
 func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
-	if err := ctx.Err(); err != nil {
-		return httpapi.TenantRoomActivity{}, err
-	}
 	key := tenantID + "\x00" + accountID
-	ch := s.activityFlight.DoChan(key, func() (any, error) {
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), roomActivitySingleflightTimeout)
-		defer cancel()
+	val, err := s.activityFlight.Do(ctx, key, roomActivitySingleflightTimeout, func(flightCtx context.Context) (httpapi.TenantRoomActivity, error) {
 		return s.loadTenantRoomActivity(flightCtx, accountID, tenantID)
 	})
-	select {
-	case <-ctx.Done():
-		return httpapi.TenantRoomActivity{}, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return httpapi.TenantRoomActivity{}, res.Err
-		}
-		return cloneTenantRoomActivity(res.Val.(httpapi.TenantRoomActivity)), nil
+	if err != nil {
+		return httpapi.TenantRoomActivity{}, err
 	}
+	return cloneTenantRoomActivity(val), nil
 }
 
 func cloneTenantRoomActivity(in httpapi.TenantRoomActivity) httpapi.TenantRoomActivity {

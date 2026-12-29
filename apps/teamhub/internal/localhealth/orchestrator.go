@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/coalesce"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
-	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -159,7 +159,7 @@ type Orchestrator struct {
 	broadcaster   EventBroadcaster
 	now           func() time.Time
 	summaryTTL    time.Duration
-	summaryFlight singleflight.Group
+	summaryFlight coalesce.Group[httpapi.TenantLocalHealthSummaryResponse]
 }
 
 // NewOrchestrator constructs a stateless local health orchestrator.

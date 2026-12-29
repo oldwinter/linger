@@ -12,8 +12,9 @@ const defaultSummaryFlightTimeout = 30 * time.Second
 
 // GetTenantSummary concurrently gathers lightweight health summaries across the
 // viewer's Local Computers without letting offline or legacy Daemons fail the rollup.
-// Concurrent requests for the same viewer coalesce in-flight on a detached
-// bounded context so canceling the first caller does not abort coalesced peers.
+// Concurrent requests for the same viewer coalesce in-flight with reference-counted
+// cancellation so canceling one caller does not abort coalesced peers while
+// canceling all waiters immediately cancels the shared backend fan-out.
 func (o *Orchestrator) GetTenantSummary(
 	ctx context.Context,
 	viewer ViewerContext,
@@ -31,20 +32,13 @@ func (o *Orchestrator) GetTenantSummary(
 		return empty, nil
 	}
 	key := viewer.TenantID + "\x00" + viewer.AccountID + "\x00" + viewer.ActorID
-	ch := o.summaryFlight.DoChan(key, func() (any, error) {
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.summaryFlightTimeout())
-		defer cancel()
+	val, err := o.summaryFlight.Do(ctx, key, o.summaryFlightTimeout(), func(flightCtx context.Context) (httpapi.TenantLocalHealthSummaryResponse, error) {
 		return o.loadTenantSummary(flightCtx, viewer)
 	})
-	select {
-	case <-ctx.Done():
-		return empty, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return empty, res.Err
-		}
-		return cloneTenantLocalHealthSummaryResponse(res.Val.(httpapi.TenantLocalHealthSummaryResponse)), nil
+	if err != nil {
+		return empty, err
 	}
+	return cloneTenantLocalHealthSummaryResponse(val), nil
 }
 
 func (o *Orchestrator) summaryFlightTimeout() time.Duration {

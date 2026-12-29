@@ -37,7 +37,7 @@ message_page AS (
   FROM messages m
   CROSS JOIN caller_access access
   WHERE m.room_id = sqlc.arg(room_id)::text
-    AND m.message_kind NOT IN ('agent_runtime','task_terminal_notice')
+    AND (m.message_kind NOT IN ('agent_runtime','task_terminal_notice')) IS TRUE
     AND (
       access.participating
       OR (
