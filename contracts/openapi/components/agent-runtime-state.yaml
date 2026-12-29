@@ -2210,6 +2210,26 @@ components:
             $ref: "#/components/schemas/AgentRuntimeTurnMetricsStep"
         estimated_context_breakdown:
           $ref: "#/components/schemas/AgentRuntimeEstimatedContextBreakdown"
+        prompt_cache_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Optional RFC 3339 UTC timestamp when the provider's prompt cache is
+            expected to expire.
+        prompt_cache_estimated:
+          type: boolean
+          description: >-
+            True when prompt_cache_expires_at is derived from a documented
+            provider minimum TTL rather than an exact server-reported expiry.
+        prompt_cache_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        prompt_cache_ttl_seconds:
+          type: integer
+          format: int32
+          minimum: 1
     AgentRuntimeOfferedPresentationEvent:
       oneOf:
         - $ref: "#/components/schemas/AgentRuntimeWorkingStatusChangedEvent"

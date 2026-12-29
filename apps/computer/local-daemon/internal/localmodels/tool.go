@@ -108,11 +108,14 @@ type Tool struct {
 }
 
 // Action is one owner-chosen library action. Model is empty only for
-// refresh; UnloadFirst and Force are only for load; DeferUntilIdle,
-// ForceTerminate, and StageOnly are only for upgrade_engine.
+// refresh; UnloadFirst and Force are only for load; SelectedFiles is optional
+// for download; DeferUntilIdle, ForceTerminate, and StageOnly are only for
+// upgrade_engine.
 type Action struct {
 	Name           string   `json:"action,omitempty"`
 	Model          string   `json:"model,omitempty"`
+	SelectedFiles  []string `json:"selected_files,omitempty"`
+	StagingDir     string   `json:"staging_dir,omitempty"`
 	UnloadFirst    []string `json:"unload_first,omitempty"`
 	Force          bool     `json:"force,omitempty"`
 	RespectLeases  bool     `json:"-"`
@@ -140,7 +143,13 @@ func (t Tool) arguments(action Action) []string {
 	case ActionRefresh:
 		return append(args, "status", "--base-dir", t.BaseDirectory, "--json")
 	case ActionDownload:
-		return append(args, "download", action.Model, "--base-dir", t.BaseDirectory, "--jsonl")
+		args = append(args, "download", action.Model)
+		if validFiles, err := ValidateSelectedDownloadFiles(action.SelectedFiles); err == nil {
+			for _, rel := range validFiles {
+				args = append(args, "--file", rel)
+			}
+		}
+		return append(args, "--base-dir", t.BaseDirectory, "--jsonl")
 	case ActionLoad:
 		args = append(args, "load", action.Model)
 		for _, other := range action.UnloadFirst {

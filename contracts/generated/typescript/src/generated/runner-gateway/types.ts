@@ -124,6 +124,7 @@ export type ServiceFeature =
   | "cli_tools"
   | "dsh_extensions"
   | "model_response_truncation"
+  | "model_response_prompt_cache"
   | "system_telemetry_pinned_source"
   | "runtime_catalog_diagnostic_codes"
   | "runtime_diagnostics_pending"
@@ -243,6 +244,13 @@ export type CapabilityLocalModelsExecute = LocalSkillCommandIdentity & {
     | "refresh"
     | "upgrade_engine";
   model_id?: LocalModelId;
+  /**
+   * Only for download. Optional allowlist of clean POSIX relative filenames to fetch into the existing weights directory.
+   *
+   * @minItems 1
+   * @maxItems 64
+   */
+  selected_files?: [string, ...string[]];
   /**
    * @maxItems 64
    */
@@ -2563,6 +2571,9 @@ export type RunEvent =
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
       truncated_reason?: "max_tokens";
+      prompt_cache_ttl_seconds?: number;
+      prompt_cache_expires_at?: Timestamp;
+      prompt_cache_estimated?: boolean;
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";

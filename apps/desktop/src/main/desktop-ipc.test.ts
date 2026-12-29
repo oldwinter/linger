@@ -8,6 +8,7 @@ import {
   type DesktopChangelogFeed,
   type DesktopSettings,
 } from "../shared/api.js";
+import { GATEWAY_MODE_IPC } from "../shared/gateway-mode-api.js";
 import type { BundleUpdaterState } from "./bundle-updater.js";
 import type { ChangelogReader } from "./changelog.js";
 import { ConfigStore, type DesktopConfig } from "./config.js";
@@ -20,6 +21,9 @@ const handlers = vi.hoisted(
   () => new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
 );
 const focusApp = vi.hoisted(() => vi.fn());
+const mockClipboardWriteText = vi.hoisted(() =>
+  vi.fn<(text: string) => Promise<void>>(async () => {}),
+);
 const mockNativeTheme = vi.hoisted(
   (): {
     themeSource: "system" | "light" | "dark";
@@ -31,6 +35,7 @@ const mockNativeTheme = vi.hoisted(
 );
 vi.mock("electron", () => ({
   app: { focus: focusApp },
+  clipboard: { writeText: mockClipboardWriteText },
   ipcMain: {
     handle: (
       channel: string,
@@ -385,9 +390,17 @@ const fixture = async (
       listener(...args);
     }
   };
+  const gatewayMainFrame = { origin: "app://shell" };
+  const gatewayWebContents = {
+    send: vi.fn(),
+    mainFrame: gatewayMainFrame,
+    getURL: () => "app://shell/gateway.html",
+    isDestroyed: () => false,
+  };
   const windows = {
     ...stubModule("WindowManager"),
     webContents: () => webContents,
+    gatewayWebContents: () => gatewayWebContents,
     show: vi.fn(),
   };
   const imessage = {
@@ -476,6 +489,14 @@ const fixture = async (
       },
       ...args,
     );
+  const invokeGateway = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!(
+      {
+        sender: gatewayWebContents,
+        senderFrame: gatewayMainFrame,
+      },
+      ...args,
+    );
   const setUpdate = (state: UpdateState) => {
     updateState = state;
     if (state.kind !== "downloading") shellProgress = undefined;
@@ -536,6 +557,7 @@ const fixture = async (
     setBundleManagesUpdates,
     invoke,
     invokeSubframe,
+    invokeGateway,
     emitWebContentsEvent,
     windows,
   };
@@ -543,6 +565,8 @@ const fixture = async (
 
 afterEach(() => {
   handlers.clear();
+  mockClipboardWriteText.mockReset();
+  mockClipboardWriteText.mockResolvedValue(undefined);
   mockNativeTheme.themeSource = "system";
 });
 
@@ -3250,5 +3274,88 @@ describe("DesktopIpcModule setupTelemetry", () => {
     expect(setupTelemetry.respond).toHaveBeenCalledTimes(2);
 
     await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule gateway console clipboard (F1)", () => {
+  it("awaits native clipboard.writeText before settling and catches deferred rejections without unhandled rejections", async () => {
+    const createDeferred = () => {
+      let resolve!: () => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const f = await fixture();
+    expect(() =>
+      f.invoke(GATEWAY_MODE_IPC.consoleCopyClipboard, SERVER, "sk-lx-test"),
+    ).toThrow("Not allowed");
+
+    let deferred = createDeferred();
+    mockClipboardWriteText.mockImplementationOnce(() => deferred.promise);
+
+    let settled: boolean | undefined;
+    const pendingCopy = Promise.resolve(
+      f.invokeGateway(GATEWAY_MODE_IPC.consoleCopyClipboard, "sk-lx-deferred"),
+    ).then((res) => {
+      settled = Boolean(res);
+      return settled;
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockClipboardWriteText).toHaveBeenCalledWith("sk-lx-deferred");
+    expect(settled).toBeUndefined();
+
+    deferred.resolve();
+    expect(await pendingCopy).toBe(true);
+    expect(settled).toBe(true);
+
+    // Deferred rejection resolves false with zero unhandled rejections.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      deferred = createDeferred();
+      mockClipboardWriteText.mockImplementationOnce(() => deferred.promise);
+
+      let rejectSettled: boolean | undefined;
+      const rejectingCopy = Promise.resolve(
+        f.invokeGateway(
+          GATEWAY_MODE_IPC.consoleCopyClipboard,
+          "sk-lx-rejecting",
+        ),
+      ).then((res) => {
+        rejectSettled = Boolean(res);
+        return rejectSettled;
+      });
+
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(rejectSettled).toBeUndefined();
+
+      deferred.reject(new Error("native clipboard write failed"));
+      expect(await rejectingCopy).toBe(false);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+
+      // Synchronous throw also resolves false cleanly.
+      mockClipboardWriteText.mockImplementationOnce(() => {
+        throw new Error("sync clipboard error");
+      });
+      expect(
+        await f.invokeGateway(
+          GATEWAY_MODE_IPC.consoleCopyClipboard,
+          "sk-lx-sync-throw",
+        ),
+      ).toBe(false);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await f.host.stop("quit");
+    }
   });
 });

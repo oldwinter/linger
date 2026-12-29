@@ -564,12 +564,19 @@ func DetectObsidianVault(rootReal string) (bool, string) {
 	return info.IsDir() && info.Mode()&os.ModeSymlink == 0, vaultName
 }
 
+func excludedPathError() error {
+	return newVaultError(ErrCodeSensitivePath, "This vault path is excluded.", http.StatusForbidden)
+}
+
 // SafeResolveFile verifies that relPath refers to an existing regular Markdown
 // file strictly inside rootReal without following any symlink outside rootReal.
-func SafeResolveFile(rootReal, relPath string) (string, string, error) {
+func SafeResolveFile(rootReal, relPath string, exclude ...string) (string, string, error) {
 	normRel, err := ValidateRelativePath(relPath)
 	if err != nil {
 		return "", "", err
+	}
+	if excluded(normRel, exclude) {
+		return "", "", excludedPathError()
 	}
 	if !IsMarkdownFile(path.Base(normRel)) {
 		return "", "", newVaultError(ErrCodeInvalidPath, "Only Markdown (.md / .markdown) files are accessible.", http.StatusBadRequest)
@@ -603,6 +610,9 @@ func SafeResolveFile(rootReal, relPath string) (string, string, error) {
 	if !ok {
 		return "", "", newVaultError(ErrCodeSymlinkEscape, "Resolved file path escapes mounted vault root.", http.StatusForbidden)
 	}
+	if excluded(canonRel, exclude) {
+		return "", "", excludedPathError()
+	}
 	if isSensitiveVaultPath(canonRel) {
 		return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
 	}
@@ -618,11 +628,11 @@ func SafeResolveFile(rootReal, relPath string) (string, string, error) {
 
 // SafeReadFile reads a bounded UTF-8 Markdown file strictly inside rootReal
 // using Go's kernel-confined os.OpenRoot.
-func SafeReadFile(rootReal, relPath string, maxBytes int64) ([]byte, string, error) {
+func SafeReadFile(rootReal, relPath string, maxBytes int64, exclude ...string) ([]byte, string, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxNoteFileBytes
 	}
-	normRel, _, err := SafeResolveFile(rootReal, relPath)
+	normRel, _, err := SafeResolveFile(rootReal, relPath, exclude...)
 	if err != nil {
 		return nil, "", err
 	}

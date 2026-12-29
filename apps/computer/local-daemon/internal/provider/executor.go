@@ -71,6 +71,9 @@ type OperationSpec struct {
 	// SupportsModelResponseTruncation enables optional truncated_reason on
 	// model.responded wire events when negotiated via service_features.
 	SupportsModelResponseTruncation bool
+	// SupportsModelResponsePromptCache enables optional prompt_cache_ttl_seconds
+	// and prompt_cache_expires_at on model.responded wire events when negotiated.
+	SupportsModelResponsePromptCache bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -362,6 +365,10 @@ type Result struct {
 	// the Runtime started. The cause is this Computer's resources, not a
 	// provider refusing the model, so the model is not rejected.
 	ModelLoadFailed bool
+	// Retryable reports that a failed operation encountered transient local
+	// resource contention (such as MemoryArbiter admission refusal) and is
+	// safe to retry shortly.
+	Retryable bool
 	// ModelRejected says the Runtime explicitly rejected the requested model
 	// ID itself, so the Daemon can evict stale catalog entries.
 	ModelRejected bool
@@ -1164,7 +1171,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 
 		case "claude":
 			var inherited []string
-			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(runtimeHome.Path, spec.ContextWorkspaceDir(), spec.PluginSkills.Root, environment, func() error {
+			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(ctx, runtimeHome.Path, spec.ContextWorkspaceDir(), spec.PluginSkills.Root, environment, func() error {
 				return retireClaudeResident(runtimeHome.Path)
 			})
 			if capabilityErr == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.AnthropicBaseURL) != "" {
@@ -1580,14 +1587,15 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		emittedResponseText := false
 		projection := eventProjection{
-			operationID:                     spec.TaskID,
-			canYield:                        spec.OperationKind == "run.start",
-			supportsBackgroundWait:          spec.SupportsBackgroundWait,
-			supportsPrestartRuntimeStages:   spec.SupportsPrestartRuntimeStages,
-			supportsActivityProgress:        spec.SupportsActivityProgress,
-			supportsModelResponseTelemetry:  spec.SupportsModelResponseTelemetry,
-			supportsModelResponseTruncation: spec.SupportsModelResponseTruncation,
-			requireRunStarted:               nativeRunStarted,
+			operationID:                      spec.TaskID,
+			canYield:                         spec.OperationKind == "run.start",
+			supportsBackgroundWait:           spec.SupportsBackgroundWait,
+			supportsPrestartRuntimeStages:    spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:         spec.SupportsActivityProgress,
+			supportsModelResponseTelemetry:   spec.SupportsModelResponseTelemetry,
+			supportsModelResponseTruncation:  spec.SupportsModelResponseTruncation,
+			supportsModelResponsePromptCache: spec.SupportsModelResponsePromptCache,
+			requireRunStarted:                nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
 		emitEvent := func(emitCtx context.Context, event map[string]any) error {

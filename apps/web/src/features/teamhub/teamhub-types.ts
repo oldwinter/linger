@@ -51,6 +51,10 @@ export type TeamHubTenantUsageFailureCodeCount =
   components["schemas"]["TenantUsageFailureCodeCount"];
 export type TeamHubTenantUsageRecentRun =
   components["schemas"]["TenantUsageRecentRun"];
+export type TeamHubTenantUsageHeatmapDay =
+  components["schemas"]["TenantUsageHeatmapDay"];
+export type TeamHubTenantUsageTokenComposition =
+  components["schemas"]["TenantUsageTokenComposition"];
 export type TeamHubTenantUsageSummary =
   components["schemas"]["TenantUsageSummary"];
 export type TeamHubUsageUpdatedEvent =

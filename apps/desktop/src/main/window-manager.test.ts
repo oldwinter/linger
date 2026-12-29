@@ -304,13 +304,14 @@ vi.mock("../shell/messages.html", () => ({
 
 import { ipcMain, protocol, session, shell } from "electron";
 
-import { IPC } from "../shared/api.js";
+import { GATEWAY_MODE_IPC, IPC } from "../shared/api.js";
 import { SHELL_IPC } from "../shared/shell.js";
 import { ConfigStore } from "./config.js";
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { LanguageModule } from "./language.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { PreviewViews } from "./preview-views.js";
+import { applyShellTheme } from "./shell-theme.js";
 import { tempDirectory } from "./test-support.js";
 import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
 import {
@@ -425,6 +426,88 @@ describe("WindowManagerModule", () => {
     state.theme.shouldUseDarkColors = false;
     state.theme.removeAllListeners("updated");
     state.screen.reset();
+  });
+
+  it.each([
+    ["dark", "dark", "light"],
+    ["black", "dark", "system"],
+    ["light", "light", "dark"],
+    ["system", "system", "dark"],
+    [undefined, "system", "light"],
+  ] as const)(
+    "restores the %s gateway theme independently of the workspace",
+    async (theme, native, workspace) => {
+      const { host, manager, config } = setup(
+        { theme: workspace, gatewayConsole: { theme } },
+        { initialGatewayMode: () => true },
+      );
+      applyShellTheme(workspace);
+      await host.start();
+      try {
+        expect(manager.gatewayWebContents()).toBeDefined();
+        expect(state.theme).toHaveProperty("themeSource", native);
+        const serve = vi
+          .mocked(protocol.handle)
+          .mock.calls.filter(([scheme]) => scheme === "app")
+          .at(-1)![1];
+        const response = await serve(new Request("app://shell/gateway.html"));
+        const root = (await response.text()).match(/<html [^>]+>/u)?.[0];
+        expect(root).toBeDefined();
+        if (theme && theme !== "system") {
+          expect(root).toContain(`data-theme="${theme}"`);
+        } else {
+          expect(root).not.toContain("data-theme");
+        }
+        manager.exitGatewayConsole();
+        expect(state.theme).toHaveProperty("themeSource", workspace);
+        manager.showGatewayConsole();
+        expect(state.theme).toHaveProperty("themeSource", native);
+        expect(config.get().theme).toBe(workspace);
+        expect(config.get().gatewayConsole?.theme).toBe(theme);
+      } finally {
+        await host.stop("quit");
+        applyShellTheme("system");
+      }
+    },
+  );
+
+  it("sends translated messages to the live gateway without reloading its view", async () => {
+    const { manager, host, language } = setup({}, { background: true });
+    await host.start();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      Object.defineProperty(process, "platform", { value: "linux" });
+      manager.showGatewayConsole();
+      const contents = manager.gatewayWebContents()!;
+      const titlebar = state.views[0]!.webContents;
+      language.choose("zh-CN");
+      language.choose("zh-CN");
+      expect(contents.reload).not.toHaveBeenCalled();
+      expect(contents.send).toHaveBeenCalledExactlyOnceWith(
+        GATEWAY_MODE_IPC.consoleLanguageChanged,
+        expect.objectContaining({
+          language: "zh-CN",
+          messages: expect.objectContaining({
+            settingsTitle: ["zh-CN", zhCN.gatewayConsole.settingsTitle],
+          }),
+        }),
+      );
+      expect(titlebar.reload).not.toHaveBeenCalled();
+      expect(titlebar.send).toHaveBeenCalledWith(
+        SHELL_IPC.stateEvent,
+        expect.objectContaining({
+          locale: expect.objectContaining({
+            language: "zh-CN",
+            messages: expect.objectContaining({
+              close: ["zh-CN", zhCN.titlebar.close],
+            }),
+          }),
+        }),
+      );
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      await host.stop("quit");
+    }
   });
 
   it("skips duplicate loadURL on hot start when local_ready matches boot origin", async () => {

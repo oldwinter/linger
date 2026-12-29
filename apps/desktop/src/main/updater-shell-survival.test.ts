@@ -151,6 +151,7 @@ const setup = async (
       writeValidMacApp(app, readFileSync(archive));
     },
     verifyMacAppSignature: async () => {},
+    verifyWindowsAppSignature: async () => {},
     ...options,
   });
   const host = testHost([stubModule("Config"), runtime, updater], {

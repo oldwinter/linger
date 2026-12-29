@@ -24,6 +24,7 @@ export interface DesktopLocalVaultStatus {
 }
 
 export interface DesktopLocalVaultSearchHit {
+  readonly matchKind?: "filename" | "content" | "both";
   readonly vault_id: string;
   readonly vault_name: string;
   readonly is_obsidian_vault: boolean;
@@ -38,6 +39,18 @@ export interface DesktopLocalVaultSearchHit {
 }
 
 export interface DesktopLocalVaultSearchResult {
+  readonly contentIndexState?:
+    | "ready"
+    | "disabled"
+    | "unavailable"
+    | "unindexed";
+  readonly degraded?: boolean;
+  readonly searchedScope?:
+    | "all"
+    | "content"
+    | "filename_only"
+    | "none"
+    | "partial";
   readonly query: string;
   readonly total_hits: number;
   readonly duration_ms: number;
@@ -110,6 +123,8 @@ export interface DesktopLocalVaultsApi {
     readonly full?: boolean;
   }): Promise<readonly DesktopLocalVaultReindexItem[]>;
   search(request: {
+    readonly tenantId?: string;
+    readonly mode?: "all" | "filename" | "content";
     readonly query: string;
     readonly vaultId?: string;
     readonly tags?: readonly string[];

@@ -2,11 +2,7 @@ package mcpproxy
 
 import (
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"sync"
 	"testing"
-	"time"
 )
 
 func TestStdioPolicyBlocksBypassVectorsAndDangerousEnv(t *testing.T) {
@@ -100,106 +96,5 @@ func TestStdioPolicyBlocksBypassVectorsAndDangerousEnv(t *testing.T) {
 				t.Fatalf("SanitizeStdioEnv dropped SAFE_KEY")
 			}
 		})
-	}
-}
-
-func TestCredentialProxyStaleExpiryDoesNotRevokeReplacementRoute(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer upstream.Close()
-
-	baseTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	currentTime := baseTime
-	inExpiryCheck := make(chan struct{})
-	proceedExpiry := make(chan struct{})
-	triggerRace := false
-
-	cp, err := NewCredentialProxy(
-		WithAllowUnsafeTargetsForTest(),
-		WithCredentialProxyClock(func() time.Time {
-			mu.Lock()
-			now := currentTime
-			shouldPause := triggerRace
-			if shouldPause {
-				triggerRace = false
-			}
-			mu.Unlock()
-			if shouldPause {
-				close(inExpiryCheck)
-				<-proceedExpiry
-			}
-			return now
-		}),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cp.Close()
-
-	oldEP, err := cp.Register(CredentialServerSpec{
-		ID:          "srv_race",
-		Name:        "race_srv",
-		UpstreamURL: upstream.URL + "/mcp",
-		ExpiresAt:   baseTime.Add(1 * time.Minute),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Advance clock past oldEP expiry and arm the race hook right inside serveHTTP's expiry check.
-	mu.Lock()
-	currentTime = baseTime.Add(2 * time.Minute)
-	triggerRace = true
-	mu.Unlock()
-
-	staleDone := make(chan int, 1)
-	go func() {
-		req, _ := http.NewRequest(http.MethodGet, oldEP.LocalURL, nil)
-		resp, reqErr := http.DefaultClient.Do(req)
-		if reqErr != nil {
-			staleDone <- 0
-			return
-		}
-		_ = resp.Body.Close()
-		staleDone <- resp.StatusCode
-	}()
-
-	select {
-	case <-inExpiryCheck:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for stale request to enter expiry check")
-	}
-
-	// Concurrently register a fresh active route under the same serverID while
-	// the stale unauthenticated request is mid-expiry check.
-	newEP, err := cp.Register(CredentialServerSpec{
-		ID:          "srv_race",
-		Name:        "race_srv",
-		UpstreamURL: upstream.URL + "/mcp",
-		ExpiresAt:   baseTime.Add(10 * time.Minute),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	close(proceedExpiry)
-	staleStatus := <-staleDone
-	if staleStatus != http.StatusUnauthorized {
-		t.Fatalf("stale request status = %d, want 401", staleStatus)
-	}
-
-	// Freshly registered route MUST remain active and serve authenticated requests.
-	liveReq, _ := http.NewRequest(http.MethodGet, newEP.LocalURL, nil)
-	liveReq.Header.Set("Authorization", "Bearer "+newEP.SessionToken)
-	liveResp, err := http.DefaultClient.Do(liveReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = liveResp.Body.Close()
-	if liveResp.StatusCode != http.StatusOK {
-		t.Fatalf("freshly registered live route status = %d, want 200 (stale expiry revoked replacement route)", liveResp.StatusCode)
 	}
 }

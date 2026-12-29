@@ -610,14 +610,23 @@ export class LocalVaultsBridge {
   }
 
   async search(request: {
+    readonly tenantId?: string;
+    readonly mode?: "all" | "filename" | "content";
     readonly query: string;
     readonly vaultId?: string;
     readonly tags?: readonly string[];
     readonly pathPrefix?: string;
     readonly limit?: number;
   }): Promise<DesktopLocalVaultSearchResult> {
+    const tenantId = this.#options.resolveTenantId?.() ?? "";
+    const ownerActorId = this.#options.resolveOwnerActorId?.() ?? "";
+    if (request.tenantId && request.tenantId !== tenantId) {
+      throw new Error("Local vault search requires the enrolled tenant.");
+    }
     const res = await this.#options.requestDaemon("POST", "/vaults/search", {
       query: request.query,
+      ...(request.mode ? { mode: request.mode } : {}),
+      caller: { tenant_id: tenantId, owner_actor_id: ownerActorId },
       ...(request.vaultId ? { vault: request.vaultId } : {}),
       ...(request.tags && request.tags.length > 0
         ? { tags: request.tags }

@@ -478,3 +478,376 @@ it("projects loading_local_model stage on queued status and clears it on working
   expect(started.currentStage).toBeUndefined();
   expect(started.items[0]).not.toHaveProperty("stage");
 });
+
+it("handles missing, null, and empty segment_id records without crashing", () => {
+  const missingSegmentId = {
+    event: { status: "working", type: "status.changed" },
+    event_ordinal: "1",
+  } as unknown as TeamHubRuntimePresentationEventRecord;
+
+  const singleMissing = projectRuntimeChatPresentation([missingSegmentId]);
+  expect(singleMissing.currentStatus).toBe("working");
+  expect(singleMissing.items).toEqual([
+    expect.objectContaining({
+      key: "segment-fallback-1",
+      segmentId: "segment-fallback-1",
+      status: "working",
+      type: "status",
+    }),
+  ]);
+
+  const nullSegmentId = {
+    event: {
+      activity_id: "act-legacy-1",
+      kind: "tool",
+      title: "Checking status",
+      type: "activity.started",
+    },
+    event_ordinal: "2",
+    segment_id: null,
+  } as unknown as TeamHubRuntimePresentationEventRecord;
+
+  const emptySegmentId = {
+    event: {
+      activity_id: "act-legacy-1",
+      outcome: "succeeded",
+      type: "activity.finished",
+    },
+    event_ordinal: "3",
+    segment_id: "   ",
+  } as unknown as TeamHubRuntimePresentationEventRecord;
+
+  const sequence = projectRuntimeChatPresentation([
+    missingSegmentId,
+    nullSegmentId,
+    emptySegmentId,
+    statusRecord("4", "thinking", "Summarizing", "segment-explicit"),
+  ]);
+  expect(sequence.currentStatus).toBe("thinking");
+  expect(sequence.items).toHaveLength(2);
+  expect(sequence.items[0]).toMatchObject({
+    activities: [
+      {
+        activityId: "act-legacy-1",
+        kind: "tool",
+        outcome: "succeeded",
+        title: "Checking status",
+      },
+    ],
+    segmentId: "segment-fallback-1",
+    status: "working",
+    type: "status",
+  });
+  expect(sequence.items[1]).toMatchObject({
+    segmentId: "segment-explicit",
+    status: "thinking",
+    title: "Summarizing",
+    type: "status",
+  });
+});
+
+it("handles malformed legacy plan and ordinal fields defensively", () => {
+  const result = projectRuntimeChatPresentation([
+    {
+      event: {
+        explanation: "Legacy plan",
+        steps: null,
+        type: "plan.updated",
+      },
+      event_ordinal: undefined,
+      segment_id: "",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+    {
+      event: {
+        activity_id: "act-1",
+        content: null,
+        kind: "command",
+        title: "Run check",
+        type: "activity.started",
+      },
+      event_ordinal: "not-a-number",
+      segment_id: null,
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+  expect(result.items).toHaveLength(1);
+  expect(result.items[0]).toMatchObject({
+    activities: [
+      {
+        activityId: "act-1",
+        kind: "command",
+        title: "Run check",
+      },
+    ],
+    plan: { explanation: "Legacy plan", steps: [] },
+    segmentId: "segment-fallback-0",
+    type: "status",
+  });
+});
+
+it("preserves both messages in order when an explicit segment is followed by a missing-segment_id output record", () => {
+  const presentation = projectRuntimeChatPresentation([
+    statusRecord("1", "working", undefined, "segment-A"),
+    outputRecord("2", "segment-A", "m1"),
+    {
+      event: {
+        output_id: "m2",
+        output_kind: "message",
+        surface: "room_timeline",
+        type: "presentation.output_created",
+      },
+      event_ordinal: "3",
+      message_id: "m2",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+
+  const messageItems = presentation.items.filter(
+    (item) => item.type === "message",
+  );
+  expect(messageItems.map((item) => item.messageId)).toEqual(["m1", "m2"]);
+});
+
+it("preserves input order for activity ordinals ['50', null] and disjoint keys for thinking ordinals ['1', null]", () => {
+  const presentation = projectRuntimeChatPresentation([
+    {
+      event: {
+        activity_id: "act-first",
+        kind: "tool",
+        title: "First tool",
+        type: "activity.started",
+      },
+      event_ordinal: "50",
+      segment_id: "segment-order",
+    },
+    {
+      event: {
+        activity_id: "act-second",
+        kind: "tool",
+        title: "Second tool",
+        type: "activity.started",
+      },
+      event_ordinal: null,
+      segment_id: "segment-order",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+
+  const statusItem = presentation.items[0];
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    expect(statusItem.activities?.map((a) => a.activityId)).toEqual([
+      "act-first",
+      "act-second",
+    ]);
+  }
+
+  const thinkingPresentation = projectRuntimeChatPresentation([
+    {
+      event: {
+        status: "thinking",
+        title: "Step 1",
+        type: "status.changed",
+      },
+      event_ordinal: "1",
+      segment_id: "segment-think",
+    },
+    {
+      event: {
+        status: "thinking",
+        title: "Step 2",
+        type: "status.changed",
+      },
+      event_ordinal: null,
+      segment_id: "segment-think",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+
+  const thinkStatus = thinkingPresentation.items[0];
+  expect(thinkStatus?.type).toBe("status");
+  if (thinkStatus?.type === "status") {
+    const keys = (thinkStatus.marks ?? [])
+      .filter((mark) => mark.type === "thinking")
+      .map((mark) => mark.key);
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(2);
+    expect(keys).toEqual(["thinking:1", "thinking:fallback:1"]);
+  }
+});
+
+it("treats negative ordinals as malformed and preserves input order for activity ordinals ['50', '-1']", () => {
+  const presentation = projectRuntimeChatPresentation([
+    {
+      event: {
+        activity_id: "act-50",
+        kind: "tool",
+        title: "First tool",
+        type: "activity.started",
+      },
+      event_ordinal: "50",
+      segment_id: "segment-neg",
+    },
+    {
+      event: {
+        activity_id: "act-neg",
+        kind: "tool",
+        title: "Second tool",
+        type: "activity.started",
+      },
+      event_ordinal: "-1",
+      segment_id: "segment-neg",
+    },
+  ]);
+
+  const statusItem = presentation.items[0];
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    expect(statusItem.activities?.map((a) => a.activityId)).toEqual([
+      "act-50",
+      "act-neg",
+    ]);
+  }
+});
+
+it("disambiguates colliding normalized thinking ordinals ['1', '01'] and repeated/adversarial segment keys ['A', null, 'A', 'A#2']", () => {
+  const thinkingPresentation = projectRuntimeChatPresentation([
+    {
+      event: { status: "thinking", title: "One", type: "status.changed" },
+      event_ordinal: "1",
+      segment_id: "segment-think-dup",
+    },
+    {
+      event: { status: "thinking", title: "Zero-one", type: "status.changed" },
+      event_ordinal: "01",
+      segment_id: "segment-think-dup",
+    },
+  ]);
+
+  const thinkStatus = thinkingPresentation.items[0];
+  expect(thinkStatus?.type).toBe("status");
+  if (thinkStatus?.type === "status") {
+    const keys = (thinkStatus.marks ?? [])
+      .filter((mark) => mark.type === "thinking")
+      .map((mark) => mark.key);
+    expect(keys).toEqual(["thinking:1", "thinking:1#2"]);
+    expect(new Set(keys).size).toBe(2);
+  }
+
+  const repeatedSegments = projectRuntimeChatPresentation([
+    statusRecord("1", "working", undefined, "A"),
+    {
+      event: { status: "working", type: "status.changed" },
+      event_ordinal: "2",
+      segment_id: null,
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+    statusRecord("3", "working", undefined, "A"),
+    statusRecord("4", "working", undefined, "A#2"),
+  ]);
+
+  const statusKeys = repeatedSegments.items
+    .filter((item) => item.type === "status")
+    .map((item) => item.key);
+  expect(statusKeys).toHaveLength(4);
+  expect(new Set(statusKeys).size).toBe(4);
+  expect(statusKeys).toEqual(["A", "segment-fallback-2", "A#2", "A#2#2"]);
+});
+
+it("anchors negative ordinals to running max valid ordinal for ['50', '10', '-1'] across string, number, and bigint", () => {
+  for (const negOrdinal of ["-1", -1, -1n] as unknown as string[]) {
+    const presentation = projectRuntimeChatPresentation([
+      {
+        event: {
+          activity_id: "act-50",
+          kind: "tool",
+          title: "Fifty",
+          type: "activity.started",
+        },
+        event_ordinal: "50",
+        segment_id: "seg-max",
+      },
+      {
+        event: {
+          activity_id: "act-10",
+          kind: "tool",
+          title: "Ten",
+          type: "activity.started",
+        },
+        event_ordinal: "10",
+        segment_id: "seg-max",
+      },
+      {
+        event: {
+          activity_id: "act-neg",
+          kind: "tool",
+          title: "Negative",
+          type: "activity.started",
+        },
+        event_ordinal: negOrdinal,
+        segment_id: "seg-max",
+      },
+    ]);
+
+    const statusItem = presentation.items[0];
+    expect(statusItem?.type).toBe("status");
+    if (statusItem?.type === "status") {
+      expect(statusItem.activities?.map((a) => a.activityId)).toEqual([
+        "act-10",
+        "act-50",
+        "act-neg",
+      ]);
+    }
+  }
+});
+
+it("allocates all top-level status and message keys from one shared unique namespace for ['A', null, 'A', 'output:A#2:m3']", () => {
+  const presentation = projectRuntimeChatPresentation([
+    outputRecord("1", "A", "m1"),
+    {
+      event: {
+        output_id: "m2",
+        output_kind: "message",
+        surface: "room_timeline",
+        type: "presentation.output_created",
+      },
+      event_ordinal: "2",
+      message_id: "m2",
+      segment_id: null,
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+    outputRecord("3", "A", "m3"),
+    outputRecord("4", "output:A#2:m3", "m4"),
+  ]);
+
+  const allKeys = presentation.items.map((item) => item.key);
+  expect(allKeys).toHaveLength(8);
+  expect(new Set(allKeys).size).toBe(8);
+});
+
+it("allocates 6,000 colliding normalized thinking keys in linear amortized O(1) time", () => {
+  const records: TeamHubRuntimePresentationEventRecord[] = [];
+  for (let index = 0; index < 6_000; index += 1) {
+    records.push({
+      event: {
+        status: "thinking",
+        title: `Step ${index}`,
+        type: "status.changed",
+      },
+      event_ordinal: index % 2 === 0 ? "1" : "01",
+      segment_id: "seg-perf",
+    });
+  }
+
+  const startMs = performance.now();
+  const presentation = projectRuntimeChatPresentation(records);
+  const elapsedMs = performance.now() - startMs;
+
+  const statusItem = presentation.items[0];
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    const keys = (statusItem.marks ?? [])
+      .filter((mark) => mark.type === "thinking")
+      .map((mark) => mark.key);
+    expect(keys).toHaveLength(6_000);
+    expect(new Set(keys).size).toBe(6_000);
+    expect(keys[0]).toBe("thinking:1");
+    expect(keys[1]).toBe("thinking:1#2");
+    expect(keys[5_999]).toBe("thinking:1#6000");
+  }
+  expect(elapsedMs).toBeLessThan(200);
+});

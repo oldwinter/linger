@@ -130,6 +130,7 @@ export const createContextRestartFeature = (
         let thresholdWindow = persisted?.thresholdWindow;
         let postTokens = persisted?.postTokens;
         let thresholdDue = false;
+        let retryAt = 0;
         let succeededRuns = persisted?.succeededRuns ?? 0;
         let periodStartedAt: number | undefined = persisted?.periodStartedAtMs;
         let lastRunAt: number | undefined = persisted?.lastRunAtMs;
@@ -353,6 +354,7 @@ export const createContextRestartFeature = (
                 thresholdWindow &&
                 used &&
                 used <= thresholdWindow &&
+                now() >= retryAt &&
                 used * 100 >= thresholdWindow * thresholdPercent
               ) {
                 // Terminal observers run before the Run releases its slot.
@@ -383,6 +385,7 @@ export const createContextRestartFeature = (
           decideMaintenance: (_view, trigger) => {
             if (!supported) return null;
             if (trigger.kind === "manual") return compact("manual");
+            if (now() < retryAt) return null;
             if (succeededRuns === 0) return null;
             if (trigger.kind === "timer" && trigger.name === THRESHOLD_TIMER) {
               if (!thresholdDue) return null;
@@ -403,11 +406,15 @@ export const createContextRestartFeature = (
               : null;
           },
           onMaintenance: (bound, event) => {
-            if (
-              event.phase !== "finished" ||
-              event.outcome.status !== "completed"
-            )
+            if (event.phase !== "finished") return;
+            if (event.outcome.status === "failed") {
+              retryAt = now() + 5 * 60_000;
+              thresholdDue = false;
+              deps.timers.clear(bound, THRESHOLD_TIMER);
               return;
+            }
+            if (event.outcome.status !== "completed") return;
+            retryAt = 0;
             succeededRuns = 0;
             thresholdDue = false;
             postTokens = event.outcome.postTokens;
@@ -419,6 +426,7 @@ export const createContextRestartFeature = (
           onSessionCleared: () => {
             const wasInFlight = inFlightWrites > 0;
             generation += 1;
+            retryAt = 0;
             thresholdPercent = undefined;
             thresholdWindow = undefined;
             thresholdDue = false;

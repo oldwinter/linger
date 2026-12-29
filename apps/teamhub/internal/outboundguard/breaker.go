@@ -55,6 +55,10 @@ const (
 	TripReasonConsecutiveHTTP TripReason = "consecutive_429_403"
 	// TripReasonUpstreamRateLimit reports an explicit upstream rate-limit response.
 	TripReasonUpstreamRateLimit TripReason = "upstream_rate_limited"
+	// TripReasonExplicitDenial requires a manual reset after a target refused access.
+	TripReasonExplicitDenial TripReason = "explicit_denial"
+	// TripReasonTransientLimit requires a manual reset after repeated transient failures.
+	TripReasonTransientLimit TripReason = "transient_limit"
 	// TripReasonConsecutiveUpstreamError reports consecutive upstream 5xx or timeout failures.
 	TripReasonConsecutiveUpstreamError TripReason = "consecutive_upstream_error"
 	// TripReasonHalfOpenProbe reports that a single-flight half-open probe is already running.
@@ -113,6 +117,7 @@ type Alert struct {
 	LastStatusCode    int        `json:"last_status_code,omitempty"`
 	TrippedAt         string     `json:"tripped_at"`
 	CooldownUntil     string     `json:"cooldown_until"`
+	ShouldNotify      bool       `json:"should_notify,omitempty"`
 	CanManualReset    bool       `json:"can_manual_reset"`
 	Source            string     `json:"source,omitempty"`
 }
@@ -129,12 +134,17 @@ type TargetState struct {
 	TripReason        TripReason `json:"trip_reason,omitempty"`
 	TrippedAt         string     `json:"tripped_at,omitempty"`
 	CooldownUntil     string     `json:"cooldown_until,omitempty"`
+	Halted            bool       `json:"halted,omitempty"`
+	HaltedAt          string     `json:"halted_at,omitempty"`
+	AlertEmitted      bool       `json:"alert_emitted,omitempty"`
+	RetryAfterUntil   string     `json:"retry_after_until,omitempty"`
 	LastRequestAt     string     `json:"last_request_at,omitempty"`
 	Source            string     `json:"source,omitempty"`
 }
 
 // CheckResult reports whether an outbound request may proceed.
 type CheckResult struct {
+	Halted        bool
 	Allowed       bool
 	Target        string
 	Reason        TripReason
@@ -147,12 +157,13 @@ type CheckResult struct {
 
 // Outcome carries the structured result of a completed outbound request.
 type Outcome struct {
-	StatusCode   int
-	RetryAfter   time.Duration
-	RateLimited  bool
-	NetworkError bool
-	Epoch        uint64
-	HasEpoch     bool
+	ExplicitDenial bool // Structured WAF or robots refusal, even without an HTTP status.
+	StatusCode     int
+	RetryAfter     time.Duration
+	RateLimited    bool
+	NetworkError   bool
+	Epoch          uint64
+	HasEpoch       bool
 }
 
 type bucket struct {
@@ -469,7 +480,13 @@ func (s *Service) Peek(tenantID, rawTarget string) CheckResult {
 	}
 	b, found := st.buckets[target]
 	if !found {
+		if len(st.buckets) >= maxTargetsPerTenant && !hasEvictableTarget(st) {
+			return haltedResult(target, "target_capacity")
+		}
 		return CheckResult{Allowed: true, Target: target}
+	}
+	if b.halted() {
+		return haltedResult(target, b.tripReason)
 	}
 
 	now := s.now()
@@ -518,6 +535,12 @@ func (s *Service) checkAndConsumeLocked(tenantID, target string, events *[]logEv
 
 	now := s.now()
 	b := s.ensureBucketLocked(st, target, now)
+	if b == nil {
+		return haltedResult(target, "target_capacity")
+	}
+	if b.halted() {
+		return haltedResult(target, b.tripReason)
+	}
 	pruneTimestamps(b, now)
 
 	switch bucketState(b) {
@@ -620,13 +643,9 @@ func (s *Service) ReleaseProbe(tenantID, rawTarget string, epoch uint64) {
 // treated as a permission/business error rather than a rate limit; use Record
 // with Outcome{StatusCode: 403, RateLimited: true} when upstream signals rate limiting.
 func (s *Service) RecordOutcome(tenantID, rawTarget string, statusCode int, retryAfter time.Duration) *Alert {
-	target := NormalizeTarget(rawTarget)
-	rateLimited := statusCode == http.StatusTooManyRequests ||
-		(statusCode == http.StatusForbidden && (retryAfter > 0 || !isConnectorTarget(target)))
 	return s.Record(tenantID, rawTarget, Outcome{
-		StatusCode:  statusCode,
-		RetryAfter:  retryAfter,
-		RateLimited: rateLimited,
+		StatusCode: statusCode,
+		RetryAfter: retryAfter,
 	})
 }
 
@@ -660,6 +679,9 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 	}
 	now := s.now()
 	b := s.ensureBucketLocked(st, target, now)
+	if b == nil || b.halted() {
+		return nil
+	}
 	pruneTimestamps(b, now)
 
 	state := bucketState(b)
@@ -678,9 +700,39 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 		return nil
 	}
 
+	// A web open names a site for denials and faults, but its rate limits
+	// come from the search provider and use the search threshold per host.
+	site := isSiteTarget(target)
+	siteRateLimit := class == outcomeRateLimit && !strings.HasPrefix(target, WebSearchTargetPrefix)
+	denied := outcome.ExplicitDenial || (site && !outcome.RateLimited &&
+		(outcome.StatusCode == http.StatusForbidden || outcome.StatusCode == http.StatusUnauthorized))
 	b.lastStatusCode = outcome.StatusCode
 	b.lastRequestAt = now
 
+	if denied || (site && (siteRateLimit || class == outcomeUpstreamFault)) {
+		if !denied && state == stateOpen && b.cooldownUntil.After(now) {
+			return s.recordFailureLocked(st, b, cfg, state, class, outcome, now, events)
+		}
+		b.consecutiveErrors++
+		reason := TripReasonUpstreamRateLimit
+		if class == outcomeUpstreamFault {
+			reason = "upstream_error"
+		}
+		if denied {
+			reason = TripReasonExplicitDenial
+		} else if b.consecutiveErrors >= cfg.ConsecutiveErrorThreshold {
+			reason = TripReasonTransientLimit
+		}
+		cooldown := tripBucket(st, b, cfg, reason, now, outcome.RetryAfter)
+		*events = append(*events, transitionLogEvent(slog.LevelWarn, b.target, state, stateOpen, string(reason),
+			b.tripCount, cooldownSeconds(cooldown), outcome.StatusCode, b.consecutiveErrors))
+		if !b.halted() {
+			return nil
+		}
+		alert := makeAlert(b, cfg, now)
+		alert.ShouldNotify = true
+		return &alert
+	}
 	switch class {
 	case outcomeRateLimit, outcomeUpstreamFault:
 		return s.recordFailureLocked(st, b, cfg, state, class, outcome, now, events)
@@ -692,9 +744,7 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 		// the upstream is reachable and not rate-limiting: never trip the circuit
 		// breaker, reset any transient/rate-limit error streak, and do not
 		// advance healthySuccesses.
-		if strings.HasPrefix(target, WebSearchTargetPrefix) || isConnectorTarget(target) {
-			b.consecutiveErrors = 0
-		}
+		b.consecutiveErrors = 0
 		if state == stateHalfOpen {
 			// A business 4xx proves the upstream API is reachable and not rate-limiting.
 			b.state = stateClosed
@@ -840,6 +890,11 @@ func (s *Service) recordHealthyLocked(
 	}
 }
 
+func isSiteTarget(target string) bool {
+	return !isConnectorTarget(target) && (!strings.HasPrefix(target, WebSearchTargetPrefix) ||
+		strings.HasPrefix(target, WebSearchTargetPrefix+"open:"))
+}
+
 func classifyOutcome(target string, outcome Outcome) outcomeClass {
 	if outcome.RateLimited || outcome.StatusCode == http.StatusTooManyRequests {
 		return outcomeRateLimit
@@ -851,7 +906,7 @@ func classifyOutcome(target string, outcome Outcome) outcomeClass {
 		return outcomeUpstreamFault
 	}
 	if outcome.StatusCode >= 500 && outcome.StatusCode <= 599 {
-		if strings.HasPrefix(target, WebSearchTargetPrefix) {
+		if strings.HasPrefix(target, WebSearchTargetPrefix) && !strings.HasPrefix(target, WebSearchTargetPrefix+"open:") {
 			return outcomeBusinessClientError
 		}
 		return outcomeUpstreamFault
@@ -962,7 +1017,8 @@ func (s *Service) ActiveAlerts(tenantID string) []Alert {
 	}
 	for _, b := range st.buckets {
 		pruneTimestamps(b, now)
-		if bucketState(b) == stateOpen && b.cooldownUntil.After(now) {
+		// Rate-limit cooldowns remain visible without emitting a halt notification.
+		if b.halted() || (b.tripReason != "upstream_error" && bucketState(b) == stateOpen && b.cooldownUntil.After(now)) {
 			out = append(out, makeAlert(b, s.effectiveConfigLocked(st, b.target), now))
 		}
 	}
@@ -994,12 +1050,18 @@ func (s *Service) TargetStates(tenantID string) []TargetState {
 		pruneTimestamps(b, now)
 		reqMin, reqHour := countRequests(b.timestamps, now)
 		state := string(stateClosed)
+		haltedAt := ""
 		cooldownUntil := ""
 		trippedAt := ""
 		reason := TripReason("")
 		switch bucketState(b) {
 		case stateOpen:
-			if b.cooldownUntil.After(now) {
+			if b.halted() {
+				state = string(stateOpen)
+				haltedAt = b.trippedAt.UTC().Format(time.RFC3339Nano)
+				trippedAt = haltedAt
+				reason = b.tripReason
+			} else if b.cooldownUntil.After(now) {
 				state = string(stateOpen)
 				cooldownUntil = b.cooldownUntil.UTC().Format(time.RFC3339)
 				if !b.trippedAt.IsZero() {
@@ -1021,6 +1083,10 @@ func (s *Service) TargetStates(tenantID string) []TargetState {
 		out = append(out, TargetState{
 			Target:            b.target,
 			State:             state,
+			Halted:            b.halted(),
+			HaltedAt:          haltedAt,
+			AlertEmitted:      b.halted(),
+			RetryAfterUntil:   cooldownUntil,
 			RequestsLastMin:   reqMin,
 			RequestsLastHour:  reqHour,
 			ConsecutiveErrors: b.consecutiveErrors,
@@ -1054,6 +1120,15 @@ func stateSortRank(state string) int {
 	}
 }
 
+func hasEvictableTarget(st *tenantState) bool {
+	for _, b := range st.buckets {
+		if !b.halted() {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Time) *bucket {
 	if b, ok := st.buckets[target]; ok {
 		return b
@@ -1065,6 +1140,9 @@ func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Ti
 		var evictOpenUntil time.Time
 		var evictOpenReqAt time.Time
 		for k, v := range st.buckets {
+			if v.halted() {
+				continue
+			}
 			if !v.cooldownUntil.After(now) {
 				if evictIdleKey == "" || v.lastRequestAt.Before(evictIdleAt) || (v.lastRequestAt.Equal(evictIdleAt) && k < evictIdleKey) {
 					evictIdleKey = k
@@ -1086,12 +1164,23 @@ func (s *Service) ensureBucketLocked(st *tenantState, target string, now time.Ti
 		} else if evictOpenKey != "" {
 			delete(st.buckets, evictOpenKey)
 		} else {
-			break
+			return nil
 		}
 	}
 	b := &bucket{target: target, state: stateClosed, epoch: st.allocateEpoch()}
 	st.buckets[target] = b
 	return b
+}
+
+// The halt reason is also the latch. Only Reset clears it, never elapsed time.
+func (b *bucket) halted() bool {
+	return b.tripReason == TripReasonExplicitDenial || b.tripReason == TripReasonTransientLimit
+}
+
+func haltedResult(target string, reason TripReason) CheckResult {
+	return CheckResult{Target: target, Reason: reason,
+		Halted:  true,
+		Message: fmt.Sprintf("OUTBOUND_CIRCUIT_OPEN: %s requires manual resume (%s)", sanitizeLogBucket(target), reason)}
 }
 
 func bucketState(b *bucket) circuitState {
@@ -1168,7 +1257,9 @@ func tripBucket(st *tenantState, b *bucket, cfg Config, reason TripReason, now t
 	}
 	cooldown := time.Duration(cooldownSecs) * time.Second
 	maxCooldown := time.Duration(maxSecs) * time.Second
-	if retryAfter > cooldown || (retryAfter > 0 && (strings.HasPrefix(b.target, WebSearchTargetPrefix) || isConnectorTarget(b.target))) {
+	// Search quota probes keep honoring the provider's Retry-After on every trip.
+	searchLimit := reason == TripReasonConsecutiveHTTP && strings.HasPrefix(b.target, WebSearchTargetPrefix)
+	if retryAfter > cooldown || (retryAfter > 0 && (searchLimit || !isSiteTarget(b.target) || b.tripCount == 1)) {
 		cooldown = min(max(retryAfter, time.Second), maxCooldown)
 	}
 	b.cooldownUntil = now.Add(cooldown)
@@ -1184,6 +1275,7 @@ func resetBucket(st *tenantState, b *bucket) {
 	b.cooldownUntil = time.Time{}
 	b.trippedAt = time.Time{}
 	b.tripReason = ""
+	b.lastStatusCode = 0
 	b.consecutiveErrors = 0
 	b.tripCount = 0
 	b.epoch = st.allocateEpoch()

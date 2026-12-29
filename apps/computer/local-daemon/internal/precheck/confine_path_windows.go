@@ -24,26 +24,35 @@ func defaultConfineFS() confineFS {
 	}
 }
 
-func windowsConfineOpenPath(target string) string {
-	clean := filepath.Clean(target)
-	if len(clean) < 248 || strings.HasPrefix(clean, `\\?\`) {
-		return clean
+func windowsConfineOpenPath(target string) (string, error) {
+	if target == "" || strings.ContainsRune(target, '\x00') {
+		return "", errors.New("invalid Windows confinement path")
 	}
-	if strings.HasPrefix(clean, `\\`) {
-		return `\\?\UNC\` + strings.TrimPrefix(clean, `\\`)
+	if !strings.HasPrefix(target, `\\?\`) && !strings.HasPrefix(target, `//?/`) {
+		if !filepath.IsAbs(target) {
+			abs, err := filepath.Abs(target)
+			if err != nil {
+				return "", err
+			}
+			target = abs
+		}
 	}
-	return `\\?\` + clean
+	return formatWindowsExtendedPath(target)
 }
 
 // inspectPathNoFollowWindows inspects target without traversing reparse points
 // using CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-// plus GetFileInformationByHandle and os.Lstat.
+// on an unconditional extended-length NT path (`\\?\...`) plus
+// GetFileInformationByHandle and os.Lstat.
 //
 // Only a genuine ERROR_FILE_NOT_FOUND (confirmed by GetFileAttributesW) is
 // reported as exists=false. ERROR_PATH_NOT_FOUND and all other errors fail
 // closed by returning a non-nil error.
 func inspectPathNoFollowWindows(target string) (confinePathEntry, error) {
-	openPath := windowsConfineOpenPath(target)
+	openPath, err := windowsConfineOpenPath(target)
+	if err != nil {
+		return confinePathEntry{}, err
+	}
 	utf16Path, err := windows.UTF16PtrFromString(openPath)
 	if err != nil {
 		return confinePathEntry{}, err

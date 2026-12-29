@@ -676,35 +676,75 @@ type searchHit struct {
 const searchSnippetContextChars = 60
 
 const searchHitsSQL = `
-	WITH principal AS (
+	WITH principal AS MATERIALIZED (
 		SELECT actor.id,actor.tenant_id
 		FROM actors actor
 		WHERE actor.account_id=$1 AND actor.kind='human'
+		  AND ($6::text IS NULL OR actor.tenant_id=$6)
+	), visible_tasks AS (
+		SELECT assignment.work_item_id,assignment.tenant_id
+		FROM principal
+		JOIN work_item_assignments assignment
+		  ON assignment.actor_id=principal.id
+		 AND assignment.tenant_id=principal.tenant_id
+		UNION
+		SELECT reference.work_item_id,reference.tenant_id
+		FROM principal
+		JOIN work_item_description_references reference
+		  ON reference.actor_id=principal.id
+		 AND reference.tenant_id=principal.tenant_id
+		UNION
+		SELECT reference.work_item_id,reference.tenant_id
+		FROM principal
+		JOIN work_item_comment_references reference
+		  ON reference.actor_id=principal.id
+		 AND reference.tenant_id=principal.tenant_id
+		UNION
+		SELECT grant_row.work_item_id,grant_row.tenant_id
+		FROM principal
+		JOIN work_item_access_grants grant_row
+		  ON grant_row.actor_id=principal.id
+		 AND grant_row.tenant_id=principal.tenant_id
 	), matching_bound_docs AS (
 		SELECT binding.document_id
 		FROM principal
+		JOIN active_room_members member
+		  ON member.actor_id=principal.id
+		 AND member.tenant_id=principal.tenant_id
 		JOIN rooms room
-		  ON room.tenant_id=principal.tenant_id
+		  ON room.id=member.room_id
+		 AND room.tenant_id=member.tenant_id
 		 AND room.deletion_started_at IS NULL
 		JOIN document_context_bindings binding
 		  ON binding.room_id=room.id
 		 AND binding.tenant_id=room.tenant_id
 		 AND binding.status='active'
 		 AND binding.binding_kind='room'
-		WHERE ($6::text IS NULL OR principal.tenant_id=$6)
-		  AND strpos(lower(room.name),lower($2))>0
+		WHERE strpos(lower(room.name),lower($2))>0
 		UNION
 		SELECT binding.document_id
 		FROM principal
 		JOIN work_items item
 		  ON item.tenant_id=principal.tenant_id
+		 AND item.created_by_actor_id=principal.id
 		JOIN document_context_bindings binding
 		  ON binding.work_item_id=item.id
 		 AND binding.tenant_id=item.tenant_id
 		 AND binding.status='active'
 		 AND binding.binding_kind='task'
-		WHERE ($6::text IS NULL OR principal.tenant_id=$6)
-		  AND strpos(lower(item.title),lower($2))>0
+		WHERE strpos(lower(item.title),lower($2))>0
+		UNION
+		SELECT binding.document_id
+		FROM visible_tasks vt
+		JOIN work_items item
+		  ON item.id=vt.work_item_id
+		 AND item.tenant_id=vt.tenant_id
+		JOIN document_context_bindings binding
+		  ON binding.work_item_id=item.id
+		 AND binding.tenant_id=item.tenant_id
+		 AND binding.status='active'
+		 AND binding.binding_kind='task'
+		WHERE strpos(lower(item.title),lower($2))>0
 	), page AS (
 		SELECT document.id,
 		       greatest(document.updated_at,body.updated_at) AS updated_at

@@ -1,5 +1,6 @@
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
+import { types } from "node:util";
 
 const BUDGET_FIELD_RE = /^[a-z][a-z0-9_]{0,40}_budget(_tokens)?$/;
 const REASONING_BUDGET_FIELDS = [
@@ -54,8 +55,183 @@ function nonNegativeInt(value) {
   return value === 0 ? 0 : value;
 }
 
+const OBJECT_PROTOTYPE = Object.prototype;
+const OBJECT_TO_STRING = Object.prototype.toString;
+const FUNCTION_TO_STRING = Function.prototype.toString;
+const HAS_OWN = Object.hasOwn;
+const GET_OWN_PROPERTY_DESCRIPTOR = Object.getOwnPropertyDescriptor;
+const GET_PROTOTYPE_OF = Object.getPrototypeOf;
+const INIT_PROTO_DESC = GET_OWN_PROPERTY_DESCRIPTOR(
+  OBJECT_PROTOTYPE,
+  "__proto__",
+);
+const HAS_THROWING_PROTO_ACCESSOR =
+  INIT_PROTO_DESC !== undefined &&
+  typeof INIT_PROTO_DESC.get === "function" &&
+  INIT_PROTO_DESC.get === INIT_PROTO_DESC.set;
+
+const OBJECT_PROTOTYPE_INTRINSIC_METHODS = [
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toString",
+  "valueOf",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+];
+
+function hasFunctionSource(fn, expectedSource) {
+  try {
+    return FUNCTION_TO_STRING.call(fn) === expectedSource;
+  } catch {
+    return false;
+  }
+}
+
+function isNativeNonConstructor(fn, expectedSource) {
+  return (
+    typeof fn === "function" &&
+    !types.isProxy(fn) &&
+    !HAS_OWN(fn, "prototype") &&
+    hasFunctionSource(fn, expectedSource)
+  );
+}
+
+function isNativeProtoAccessor(fn, expectedSource) {
+  if (typeof fn !== "function" || types.isProxy(fn)) {
+    return false;
+  }
+  if (!HAS_OWN(fn, "prototype")) {
+    return hasFunctionSource(fn, expectedSource);
+  }
+  return (
+    HAS_THROWING_PROTO_ACCESSOR &&
+    GET_OWN_PROPERTY_DESCRIPTOR(fn, "name")?.value === "" &&
+    hasFunctionSource(fn, "function () { [native code] }")
+  );
+}
+
+function hasForeignObjectPrototypeIntrinsics(value) {
+  for (const key of OBJECT_PROTOTYPE_INTRINSIC_METHODS) {
+    const desc = GET_OWN_PROPERTY_DESCRIPTOR(value, key);
+    if (
+      desc !== undefined &&
+      !desc.enumerable &&
+      isNativeNonConstructor(desc.value, `function ${key}() { [native code] }`)
+    ) {
+      return true;
+    }
+  }
+  const protoDesc = GET_OWN_PROPERTY_DESCRIPTOR(value, "__proto__");
+  return (
+    protoDesc !== undefined &&
+    !protoDesc.enumerable &&
+    (isNativeProtoAccessor(
+      protoDesc.get,
+      "function get __proto__() { [native code] }",
+    ) ||
+      isNativeProtoAccessor(
+        protoDesc.set,
+        "function set __proto__() { [native code] }",
+      ))
+  );
+}
+
+function isObjectPrototypeLike(value, proto) {
+  const ctorDesc = GET_OWN_PROPERTY_DESCRIPTOR(value, "constructor");
+  if (ctorDesc !== undefined && typeof ctorDesc.value === "function") {
+    if (types.isProxy(ctorDesc.value)) {
+      return true;
+    }
+    try {
+      const protoDesc = GET_OWN_PROPERTY_DESCRIPTOR(
+        ctorDesc.value,
+        "prototype",
+      );
+      if (protoDesc !== undefined && protoDesc.value === value) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return proto === null && hasForeignObjectPrototypeIntrinsics(value);
+}
+
+function isBuiltinOrExoticObject(value) {
+  return (
+    types.isProxy(value) ||
+    types.isArgumentsObject(value) ||
+    types.isModuleNamespaceObject(value) ||
+    types.isExternal(value) ||
+    types.isMap(value) ||
+    types.isSet(value) ||
+    types.isWeakMap(value) ||
+    types.isWeakSet(value) ||
+    types.isDate(value) ||
+    types.isRegExp(value) ||
+    types.isNativeError(value) ||
+    types.isPromise(value) ||
+    types.isBoxedPrimitive(value) ||
+    types.isAnyArrayBuffer(value) ||
+    types.isArrayBufferView(value) ||
+    types.isGeneratorObject(value) ||
+    types.isMapIterator(value) ||
+    types.isSetIterator(value) ||
+    types.isKeyObject(value) ||
+    types.isCryptoKey(value)
+  );
+}
+
 function isPlainRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === OBJECT_PROTOTYPE) {
+    return false;
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    isBuiltinOrExoticObject(value) ||
+    Array.isArray(value)
+  ) {
+    return false;
+  }
+  const proto = GET_PROTOTYPE_OF(value);
+  if (proto !== OBJECT_PROTOTYPE && proto !== null) {
+    return false;
+  }
+  if (
+    isObjectPrototypeLike(value, proto) ||
+    HAS_OWN(value, Symbol.toStringTag)
+  ) {
+    return false;
+  }
+  try {
+    return OBJECT_TO_STRING.call(value) === "[object Object]";
+  } catch {
+    return false;
+  }
+}
+
+function canWritePlainProperty(target, key) {
+  const ownDesc = Object.getOwnPropertyDescriptor(target, key);
+  if (ownDesc !== undefined) {
+    return "value" in ownDesc && ownDesc.writable === true;
+  }
+  if (!Object.isExtensible(target)) {
+    return false;
+  }
+  let proto = Object.getPrototypeOf(target);
+  while (proto !== null) {
+    const protoDesc = Object.getOwnPropertyDescriptor(proto, key);
+    if (protoDesc !== undefined) {
+      return "value" in protoDesc && protoDesc.writable === true;
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return true;
 }
 
 function isDisabledThinkingToken(value) {
@@ -114,7 +290,7 @@ const {
   presence_penalty: rawPresencePenalty,
   repetition_penalty: rawRepetitionPenalty,
   sampling_defaults: rawSamplingDefaults,
-  max_tokens: maxTokens,
+  max_tokens: rawMaxTokens,
   disable_thinking: disableThinking,
   local_model: rawLocalModel,
 } = envelope;
@@ -148,6 +324,7 @@ if (!explicitBudgetField && strictestConfigKey) {
   configuredBudgetField = strictestConfigKey;
 }
 
+const maxTokens = positiveTruncInt(rawMaxTokens);
 const temperature = finiteInRange(rawTemperature, 0, 2);
 const topP = finiteInRange(rawTopP, 0, 1, { minExclusive: true });
 const topK = nonNegativeInt(rawTopK);
@@ -736,18 +913,24 @@ function isClaudeTemperatureBlocked(
 export default function registerStructuredOutputExtension(pi) {
   let startTracking;
   if (omlxCacheStoreOff || omlxCacheOff) {
+    const omlxCacheHeaders = [];
+    if (omlxCacheStoreOff) {
+      omlxCacheHeaders.push(["X-oMLX-Cache-Store", "off"]);
+    }
+    if (omlxCacheOff) {
+      omlxCacheHeaders.push(["X-oMLX-Cache", "off"]);
+    }
     pi.on("before_provider_headers", (event, ctx) => {
+      const headers = event?.headers;
       if (
-        event?.headers &&
-        typeof event.headers === "object" &&
-        hasStrictLoopbackTarget(event, ctx)
+        !isPlainRecord(headers) ||
+        !hasStrictLoopbackTarget(event, ctx) ||
+        !omlxCacheHeaders.every(([key]) => canWritePlainProperty(headers, key))
       ) {
-        if (omlxCacheStoreOff) {
-          event.headers["X-oMLX-Cache-Store"] = "off";
-        }
-        if (omlxCacheOff) {
-          event.headers["X-oMLX-Cache"] = "off";
-        }
+        return;
+      }
+      for (const [key, value] of omlxCacheHeaders) {
+        headers[key] = value;
       }
     });
     const requestStates = new WeakMap();
@@ -899,7 +1082,7 @@ export default function registerStructuredOutputExtension(pi) {
   pi.on("before_provider_request", (event, ctx) => {
     startTracking?.(event, ctx);
     warmup = undefined;
-    if (!event?.payload || typeof event.payload !== "object") {
+    if (!isPlainRecord(event?.payload)) {
       return undefined;
     }
     const payloadModel =
@@ -999,25 +1182,12 @@ export default function registerStructuredOutputExtension(pi) {
     // Emit only a single token-cap field (matching whichever key the provider
     // payload already uses) clamped to the minimum of all positive ceilings so
     // an existing lower max_tokens or max_completion_tokens is never raised.
-    if (
-      typeof maxTokens === "number" &&
-      Number.isFinite(maxTokens) &&
-      maxTokens > 0
-    ) {
-      const cap = Math.trunc(maxTokens);
-      const existingCompletion =
-        typeof nextPayload.max_completion_tokens === "number" &&
-        Number.isFinite(nextPayload.max_completion_tokens) &&
-        nextPayload.max_completion_tokens > 0
-          ? Math.trunc(nextPayload.max_completion_tokens)
-          : undefined;
-      const existingMax =
-        typeof nextPayload.max_tokens === "number" &&
-        Number.isFinite(nextPayload.max_tokens) &&
-        nextPayload.max_tokens > 0
-          ? Math.trunc(nextPayload.max_tokens)
-          : undefined;
-      let clamped = cap;
+    if (maxTokens !== undefined) {
+      const existingCompletion = positiveTruncInt(
+        nextPayload.max_completion_tokens,
+      );
+      const existingMax = positiveTruncInt(nextPayload.max_tokens);
+      let clamped = maxTokens;
       if (existingCompletion !== undefined && existingCompletion < clamped) {
         clamped = existingCompletion;
       }

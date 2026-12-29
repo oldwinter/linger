@@ -585,6 +585,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val startupHost = java.util.concurrent.atomic.AtomicReference<HostProfileDto?>()
     private val startupReconnectHost = java.util.concurrent.atomic.AtomicReference<HostProfileDto?>()
     private val startupReconnectInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val reconnectFlightGate = ReconnectFlightGate()
+    val reconnectInFlight: StateFlow<Boolean> = reconnectFlightGate.inFlight
     private val lastSyncedGoPrivacyEpoch = java.util.concurrent.atomic.AtomicLong(-1L)
     private val hostRequest = java.util.concurrent.atomic.AtomicLong()
     private val hosts = HostConnection(
@@ -838,7 +840,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         refreshScopes = { scopes -> refreshScopes(scopes) },
         onRouteDeepLink = { uri -> routeDeepLinkUri(uri) },
         onConfirmPairUri = { uri, isRelay -> pairWithUri(uri, allowPlainHttp = false, relay = isRelay) },
-        onBannerError = { msg -> _uiState.update { it.copy(bannerError = msg) } },
+        onBannerError = { msg -> _uiState.update { it.withTrustedBannerError(msg) } },
         onPairSettled = ::connectSavedHostIfIdle,
         strings = { resId -> appString(resId) },
     )
@@ -1402,9 +1404,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     _uiState.update { st ->
                         val nextRoute = if (st.route is AppRoute.Connect || st.route is AppRoute.Main) targetRoute else st.route
-                        st.copy(
+                        st.clearBannerErrorState().copy(
                             nativeCoreActive = true,
-                            bannerError = null,
                             awaitingRelayApproval = awaitingRelayApproval,
                             route = nextRoute,
                         )
@@ -1428,11 +1429,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 // Native core failed to start on a real cold boot: stay on Connect
                 // without faking demo rooms so pairing failures surface honestly (#620).
                 _uiState.update {
-                    it.copy(
+                    it.withTrustedBannerError(appString(R.string.connect_core_unavailable)).copy(
                         nativeCoreActive = false,
                         core = it.core.copy(systemDark = osIsDark, demoMode = false, phase = "disconnected"),
                         route = AppRoute.Connect,
-                        bannerError = appString(R.string.connect_core_unavailable),
                     )
                 }
             }
@@ -1610,7 +1610,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             resetToConnect()
             refreshScopes(workspaceScopes)
             if (origin.workspaceBlocked && !origin.unverifiedStore) {
-                _uiState.update { it.copy(bannerError = appString(R.string.bot_original_account_hint)) }
+                _uiState.update { it.withTrustedBannerError(appString(R.string.bot_original_account_hint)) }
             }
         }
     }
@@ -1885,10 +1885,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openConnect(returnTo: AppRoute? = null) {
         _uiState.update {
-            it.copy(
+            it.clearBannerErrorState().copy(
                 route = AppRoute.Connect,
                 connectReturnRoute = returnTo,
-                bannerError = null,
             )
         }
     }
@@ -2733,7 +2732,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 _uiState.update {
                     if (it.connectBackDestination() != target || it.identityKey() != origin.identityKey()) it
-                    else it.copy(route = target, connectReturnRoute = null, bannerError = null)
+                    else it.clearBannerErrorState().copy(route = target, connectReturnRoute = null)
                 }
                 true
             }
@@ -3505,11 +3504,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (!resp.ok) {
                 previousWorkStatuses[id] = previousStatus
                 _uiState.update { st ->
-                    st.copy(
+                    val reverted = st.copy(
                         workItems = st.workItems.map { item ->
                             if (item.id == id) item.copy(status = previousStatus) else item
                         },
-                        bannerError = resp.message ?: appString(R.string.work_sync_failed),
+                    )
+                    reverted.withUntrustedBannerError(
+                        rawMessage = resp.message,
+                        fallbackTrustedMessage = appString(R.string.work_sync_failed),
                     )
                 }
                 return@launch
@@ -3544,9 +3546,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             })
             if (!resp.ok) {
                 _uiState.update { st ->
-                    st.copy(
+                    val reverted = st.copy(
                         workItems = st.workItems.filterNot { it.id == localId },
-                        bannerError = resp.message ?: appString(R.string.work_sync_failed),
+                    )
+                    reverted.withUntrustedBannerError(
+                        rawMessage = resp.message,
+                        fallbackTrustedMessage = appString(R.string.work_sync_failed),
                     )
                 }
                 return@launch
@@ -3637,8 +3642,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             refreshScopes(listOf("rooms"))
             if (!sameOrigin(state)) return@launch
             if (!resp.ok) {
-                val msg = resp.message ?: appString(R.string.chat_direct_open_failed)
-                _uiState.update { it.copy(bannerError = msg) }
+                _uiState.update { st ->
+                    st.withUntrustedBannerError(
+                        rawMessage = resp.message,
+                        fallbackTrustedMessage = appString(R.string.chat_direct_open_failed),
+                    )
+                }
                 return@launch
             }
             val openedRoom = (resp.data as? JsonObject)?.get("room")?.let { el ->
@@ -3715,7 +3724,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         startupReconnectInFlight.set(false)
         deepLinks.revoke()
         val ticket = hostRequest.incrementAndGet()
-        _uiState.update { it.copy(busy = true, bannerError = null) }
+        _uiState.update { it.clearBannerErrorState().copy(busy = true) }
         viewModelScope.launch {
             voiceClient.change {
                 fun cancelled() = ticket != hostRequest.get() || _uiState.value.core.biometricLocked || _uiState.value.core.suspended
@@ -3735,17 +3744,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     val done = st.copy(busy = false)
                     val restored = origin.core.activeHost?.sameProfile(st.core.activeHost) == true &&
                         !st.workspaceBlocked && origin.identityKey() == st.identityKey()
+                    val authRawMessage = resp.message
                     if (cancelled() || st.core.biometricLocked) done
-                    else if (!resp.ok || st.workspaceBlocked) done.copy(
-                        bannerError = sanitizeCoreErrorMessage(resp.message) ?: st.bannerError ?: appString(R.string.settings_action_failed),
-                        connectReturnRoute = if (restored) origin.connectReturnRoute else st.connectReturnRoute,
-                    ) else if (!st.restricted && st.core.pairingEnded) done.copy(
-                        route = AppRoute.Connect, awaitingRelayApproval = false, connectReturnRoute = null,
-                        bannerError = st.bannerError ?: appString(R.string.settings_action_failed),
-                    ) else if (st.core.relayPendingCode.isNotBlank()) done.copy(
+                    else if (!resp.ok || st.workspaceBlocked) {
+                        val withError = when {
+                            !authRawMessage.isNullOrBlank() -> done.withUntrustedBannerError(
+                                rawMessage = authRawMessage,
+                                fallbackTrustedMessage = appString(R.string.settings_action_failed),
+                            )
+                            st.bannerError != null -> done
+                            else -> done.withTrustedBannerError(appString(R.string.settings_action_failed))
+                        }
+                        withError.copy(
+                            connectReturnRoute = if (restored) origin.connectReturnRoute else st.connectReturnRoute,
+                        )
+                    } else if (!st.restricted && st.core.pairingEnded) {
+                        val withError = if (st.bannerError != null) done
+                        else done.withTrustedBannerError(appString(R.string.settings_action_failed))
+                        withError.copy(
+                            route = AppRoute.Connect,
+                            awaitingRelayApproval = false,
+                            connectReturnRoute = null,
+                        )
+                    } else if (st.core.relayPendingCode.isNotBlank()) done.copy(
                         awaitingRelayApproval = true, route = AppRoute.Connect, connectReturnRoute = null,
-                    ) else done.copy(awaitingRelayApproval = false, pinProbe = null, bannerError = null,
-                        route = AppRoute.Main(RootTab.FEED), connectReturnRoute = null)
+                    ) else done.clearBannerErrorState().copy(
+                        awaitingRelayApproval = false,
+                        pinProbe = null,
+                        route = AppRoute.Main(RootTab.FEED),
+                        connectReturnRoute = null,
+                    )
                 }
                 if (!cancelled() && !_uiState.value.workspaceBlocked) refreshScopes(workspaceScopes)
             }
@@ -3817,7 +3845,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (trimmed.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
             // Never fake a successful pairing by dropping into demo mode (#620).
-            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
+            _uiState.update { it.withTrustedBannerError(appString(R.string.connect_core_unavailable)) }
             return
         }
         authenticate(relay, fromUri = true) {
@@ -3839,7 +3867,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val cleanPin = pin.trim()
         if (cleanUrl.isEmpty() || cleanPin.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
-            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
+            _uiState.update { it.withTrustedBannerError(appString(R.string.connect_core_unavailable)) }
             return
         }
         authenticate {
@@ -3860,11 +3888,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val cleanUrl = normalizePinHostUrl(baseUrl)
         if (cleanUrl.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
-            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
+            _uiState.update { it.withTrustedBannerError(appString(R.string.connect_core_unavailable)) }
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(pinProbeBusy = true, bannerError = null) }
+            _uiState.update { it.clearBannerErrorState().copy(pinProbeBusy = true) }
             val resp = CoreBridge.dispatch("pair.probePin", buildJsonObject {
                 put("base_url", cleanUrl)
                 put("allow_plain_http", allowPlainHttp)
@@ -3877,10 +3905,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 null
             }
             _uiState.update {
-                it.copy(
+                val base = if (resp.ok) it.clearBannerErrorState() else it.withUntrustedBannerError(resp.message)
+                base.copy(
                     pinProbeBusy = false,
                     pinProbe = probe,
-                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
                 )
             }
         }
@@ -3892,7 +3920,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun loginDirect(url: String, email: String, password: String, allowPlainHttp: Boolean = false) {
         if (!_uiState.value.nativeCoreActive) {
-            _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
+            _uiState.update { it.withTrustedBannerError(appString(R.string.connect_core_unavailable)) }
             return
         }
         authenticate {
@@ -4043,30 +4071,39 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun reconnectActiveHost() {
         val st = _uiState.value
         val host = st.reconnectTarget() ?: return
+        val token = reconnectFlightGate.tryAcquire() ?: return
         startupHost.set(null)
         startupReconnectHost.set(null)
         startupReconnectInFlight.set(false)
         val ticket = hostRequest.incrementAndGet()
         refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            _uiState.update { it.copy(isRefreshing = true, bannerError = null) }
-            try {
-                voiceClient.change {
-                    fun current() = _uiState.value.let { latest ->
-                        ticket == hostRequest.get() && st.identityKey() == latest.identityKey() &&
-                            host.sameProfile(latest.reconnectTarget())
+        val job = try {
+            viewModelScope.launch {
+                _uiState.update { it.clearBannerErrorState().copy(isRefreshing = true) }
+                try {
+                    voiceClient.change {
+                        fun current() = _uiState.value.let { latest ->
+                            ticket == hostRequest.get() && st.identityKey() == latest.identityKey() &&
+                                host.sameProfile(latest.reconnectTarget())
+                        }
+                        if (!current()) return@change
+                        val resp = hosts.connect(host, replace = false, current = ::current)
+                        if (!resp.ok && !resp.message.isNullOrBlank()) {
+                            _uiState.update { it.withUntrustedBannerError(resp.message) }
+                        }
+                        refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
                     }
-                    if (!current()) return@change
-                    val resp = hosts.connect(host, replace = false, current = ::current)
-                    if (!resp.ok && !resp.message.isNullOrBlank()) {
-                        _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
-                    }
-                    refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
+                } finally {
+                    reconnectFlightGate.release(token)
+                    if (isActive) _uiState.update { it.copy(isRefreshing = false) }
                 }
-            } finally {
-                if (isActive) _uiState.update { it.copy(isRefreshing = false) }
             }
+        } catch (t: Throwable) {
+            reconnectFlightGate.release(token)
+            throw t
         }
+        job.invokeOnCompletion { reconnectFlightGate.release(token) }
+        refreshJob = job
     }
 
     fun refreshAll() {
@@ -4092,7 +4129,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 voiceClient.start {
                     val resp = hosts.refresh { valid(_uiState.value) } ?: return@start
                     if (!resp.ok && !resp.message.isNullOrBlank()) {
-                        _uiState.update { if (valid(it)) it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) else it }
+                        _uiState.update { if (valid(it)) it.withUntrustedBannerError(resp.message) else it }
                     }
                     val openRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
                     val scopes = buildList {
@@ -5666,7 +5703,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun clearBannerError() {
-        _uiState.update { it.copy(bannerError = null) }
+        _uiState.update { it.clearBannerErrorState() }
         dispatchAsync("lifecycle.clearError")
     }
 
@@ -5700,7 +5737,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 observe = observe,
                 observeAlways = observeAlways,
                 settleOnMain = settleOnMain,
-                onBannerError = { msg -> _uiState.update { it.copy(bannerError = msg) } },
+                onUntrustedBannerError = { raw -> _uiState.update { it.withUntrustedBannerError(raw) } },
                 onRefreshScopes = { refreshScopes(it) },
             )
         }
@@ -5797,6 +5834,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
             settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
             onBannerError: (String?) -> Unit = {},
+            onUntrustedBannerError: ((String?) -> Unit)? = null,
             onRefreshScopes: (List<String>) -> Unit = {},
         ) {
             val visitAtDispatch = queuedVisit.get() ?: CoreBridge.visit()
@@ -5845,7 +5883,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 if (observe != null) withContext(mainDispatcher) { if (current()) observe(resp) }
                 if (!current()) return
                 if (!resp.ok && !resp.message.isNullOrBlank()) {
-                    onBannerError(sanitizeCoreErrorMessage(resp.message))
+                    if (onUntrustedBannerError != null) {
+                        onUntrustedBannerError(resp.message)
+                    } else {
+                        onBannerError(sanitizeCoreErrorMessage(resp.message))
+                    }
                 }
                 if (scopes.isNotEmpty()) {
                     onRefreshScopes(scopes)

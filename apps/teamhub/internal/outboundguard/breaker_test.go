@@ -51,19 +51,19 @@ func TestOutboundGuardWindowAndConsecutive429TripAndReset(t *testing.T) {
 		t.Fatalf("expected allow after manual reset, got %+v", res)
 	}
 
-	// Consecutive 429/403 triggers exponential backoff.
-	if alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0); alert != nil {
-		t.Fatalf("first 429 should not trip immediately without Retry-After")
+	// A denial during a rate-limit wait must stop all automatic retries.
+	if a := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0); a != nil {
+		t.Fatalf("early alert: %+v", a)
 	}
-	if alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 403, 0); alert != nil {
-		t.Fatalf("second 403 should not trip")
+	alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 403, 0)
+	if alert == nil || !alert.ShouldNotify || alert.Reason != TripReasonExplicitDenial || alert.Target != "resy.com" {
+		t.Fatalf("denial should halt immediately: %+v", alert)
 	}
-	alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0)
-	if alert == nil || alert.Reason != TripReasonConsecutiveHTTP || alert.Target != "resy.com" {
-		t.Fatalf("expected consecutive 429/403 trip on resy.com, got %+v", alert)
+	if a := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0); a != nil {
+		t.Fatalf("duplicate alert: %+v", a)
 	}
-	if blocked := svc.CheckAndConsume("t1", "https://resy.com/slots"); blocked.Allowed {
-		t.Fatalf("expected resy.com blocked while circuit open")
+	if blocked := svc.CheckAndConsume("t1", "https://resy.com/slots"); blocked.Allowed || !blocked.Halted {
+		t.Fatalf("denial lost: %+v", blocked)
 	}
 }
 
@@ -152,6 +152,46 @@ func TestOutboundGuardTenantIsolationOverflowAndHardBucketCap1511(t *testing.T) 
 			t.Fatalf("tracked targets = %d, want <= %d", len(states), maxTargetsPerTenant)
 		}
 	})
+}
+
+func TestOutboundGuardSiteRateLimitVisibleUntilExpiry(t *testing.T) {
+	now := time.Now()
+	guard := New(func() time.Time { return now })
+	if a := guard.RecordOutcome("tenant", "https://api.example.org/", 429, time.Minute); a != nil {
+		t.Fatalf("transient wait emitted a notification: %+v", a)
+	}
+	alerts := guard.ActiveAlerts("tenant")
+	if len(alerts) != 1 || alerts[0].Target != "example.org" || alerts[0].Reason != TripReasonUpstreamRateLimit || alerts[0].ShouldNotify {
+		t.Fatalf("missing non-notifying cooldown: %+v", alerts)
+	}
+	now = now.Add(time.Minute)
+	if alerts := guard.ActiveAlerts("tenant"); len(alerts) != 0 {
+		t.Fatalf("expired cooldown still visible: %+v", alerts)
+	}
+}
+
+func TestOutboundGuardWebOpenSearchQuotaAndSiteDenial(t *testing.T) {
+	const target = WebSearchTargetPrefix + "open:example.org"
+	now := time.Now()
+	guard := New(func() time.Time { return now })
+	guard.SetBucketPolicy(WebSearchTargetPrefix, Config{Enabled: true, ConsecutiveErrorThreshold: 2})
+	guard.RecordOutcome("tenant", target, 429, time.Minute)
+	if c := guard.CheckAndConsume("tenant", target); !c.Allowed {
+		t.Fatalf("blocked below search threshold: %+v", c)
+	}
+	for _, delay := range []time.Duration{time.Minute, time.Second} {
+		guard.RecordOutcome("tenant", target, 429, delay)
+		if c := guard.Peek("tenant", target); c.Allowed || c.Halted || c.RetryAfter != delay {
+			t.Fatalf("want search cooldown %s, got %+v", delay, c)
+		}
+		now = now.Add(delay)
+		if c := guard.CheckAndConsume("tenant", target); !c.Allowed || !c.HalfOpenProbe {
+			t.Fatalf("missing search probe: %+v", c)
+		}
+	}
+	if a := guard.RecordOutcome("tenant", target, 403, 0); a == nil || !a.ShouldNotify || !guard.Peek("tenant", target).Halted {
+		t.Fatalf("web open denial did not halt: %+v", a)
+	}
 }
 
 func TestWebSearchRateLimitThresholdAndCooldown(t *testing.T) {

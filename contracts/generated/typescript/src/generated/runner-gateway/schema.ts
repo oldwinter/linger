@@ -455,6 +455,7 @@ export const runnerGatewayEnvelopeSchema = {
         "cli_tools",
         "dsh_extensions",
         "model_response_truncation",
+        "model_response_prompt_cache",
         "system_telemetry_pinned_source",
         "runtime_catalog_diagnostic_codes",
         "runtime_diagnostics_pending",
@@ -7039,6 +7040,19 @@ export const runnerGatewayEnvelopeSchema = {
             model_id: {
               $ref: "#/$defs/LocalModelId",
             },
+            selected_files: {
+              description:
+                "Only for download. Optional allowlist of clean POSIX relative filenames to fetch into the existing weights directory.",
+              type: "array",
+              minItems: 1,
+              maxItems: 64,
+              uniqueItems: true,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+              },
+            },
             unload_first: {
               type: "array",
               maxItems: 64,
@@ -7073,6 +7087,7 @@ export const runnerGatewayEnvelopeSchema = {
           then: {
             properties: {
               model_id: false,
+              selected_files: false,
               unload_first: false,
               force: false,
               defer_until_idle: false,
@@ -7086,6 +7101,20 @@ export const runnerGatewayEnvelopeSchema = {
               },
             },
             required: ["model_id"],
+          },
+        },
+        {
+          if: {
+            properties: {
+              action: {
+                const: "download",
+              },
+            },
+          },
+          else: {
+            properties: {
+              selected_files: false,
+            },
           },
         },
         {
@@ -12347,6 +12376,17 @@ export const runnerGatewayEnvelopeSchema = {
             },
             truncated_reason: {
               enum: ["max_tokens"],
+            },
+            prompt_cache_ttl_seconds: {
+              type: "integer",
+              minimum: 1,
+              maximum: 86400,
+            },
+            prompt_cache_expires_at: {
+              $ref: "#/$defs/Timestamp",
+            },
+            prompt_cache_estimated: {
+              type: "boolean",
             },
           },
         },

@@ -2953,6 +2953,241 @@ WHERE bucket.tenant_id = sqlc.arg(tenant_id)::text
   )
 ORDER BY bucket.bucket_day ASC, bucket.agent_actor_id, bucket.provider, bucket.model;
 
+-- name: ListTenantUsageDailyBucketsFromRunsForAccount :many
+-- SQL-aggregated daily rollup directly from agent_local_runs over a bounded
+-- [since, until) UTC window with no 5000-row cap, used to backfill pre-bucket
+-- 53-week heatmap days (before the earliest agent_usage_buckets day) and to
+-- avoid truncating >5000-run histories on unbucketed tenants.
+WITH scoped_runs AS (
+    SELECT run.run_id,
+           ((run.created_at AT TIME ZONE 'UTC')::date) AS bucket_day,
+           context.agent_actor_id,
+           coalesce(agent_actor.display_name, '')::text AS agent_display_name,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS room_id,
+           CASE context.context_kind
+               WHEN 'meta' THEN 'chat'
+               WHEN 'alter_ego' THEN 'task'
+               WHEN 'document' THEN 'document'
+               ELSE 'run'
+           END::text AS workload_kind,
+           coalesce(NULLIF(btrim(registration.local_runtime_type), ''), 'unknown')::text AS runtime_type,
+           coalesce(NULLIF(btrim(registration.runtime_model), ''), 'unknown')::text AS runtime_model,
+           run.status,
+           run.usage
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts context
+      ON context.context_key = run.context_key
+    JOIN actors caller
+      ON caller.tenant_id = context.tenant_id
+     AND caller.account_id = sqlc.arg(account_id)::text
+     AND caller.kind = 'human'
+    JOIN actors agent_actor
+      ON agent_actor.id = context.agent_actor_id
+     AND agent_actor.tenant_id = context.tenant_id
+    LEFT JOIN agent_registrations registration
+      ON registration.actor_id = context.agent_actor_id
+     AND registration.tenant_id = context.tenant_id
+     AND registration.status = 'active'
+    WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+      AND run.created_at >= sqlc.arg(since)::timestamptz
+      AND run.created_at < sqlc.arg(until)::timestamptz
+      AND (sqlc.arg(agent_actor_id)::text = '' OR context.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+      AND (
+          sqlc.arg(room_id)::text = ''
+          OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = sqlc.arg(room_id)::text
+      )
+      AND (
+          registration.visibility_scope = 'workspace'
+          OR registration.created_by_actor_id = caller.id
+          OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+          OR (
+              coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+              AND EXISTS (
+                  SELECT 1
+                  FROM active_room_members caller_member
+                  WHERE caller_member.room_id = collaboration_membership_room_id(
+                      coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+                  )
+                    AND caller_member.actor_id = caller.id
+              )
+          )
+      )
+),
+expanded_usage AS (
+    SELECT r.run_id,
+           r.bucket_day,
+           r.agent_actor_id,
+           r.agent_display_name,
+           r.room_id,
+           r.workload_kind,
+           r.status,
+           left(coalesce(NULLIF(btrim(entry->>'provider'), ''), r.runtime_type, 'unknown'), 64)::text AS provider,
+           left(coalesce(NULLIF(btrim(entry->>'model'), ''), r.runtime_model, 'unknown'), 128)::text AS model,
+           r.runtime_type,
+           r.runtime_model,
+           greatest(0, coalesce((CASE WHEN (entry->>'input') ~ '^[0-9]+$' THEN (entry->>'input')::bigint END), 0))::bigint AS input_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'cache_read') ~ '^[0-9]+$' THEN (entry->>'cache_read')::bigint END), 0))::bigint AS cache_read_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'cache_write') ~ '^[0-9]+$' THEN (entry->>'cache_write')::bigint END), 0))::bigint AS cache_write_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'output') ~ '^[0-9]+$' THEN (entry->>'output')::bigint END), 0))::bigint AS output_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'reasoning') ~ '^[0-9]+$' THEN (entry->>'reasoning')::bigint END), 0))::bigint AS reasoning_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'compaction_count') ~ '^[0-9]+$' THEN (entry->>'compaction_count')::bigint END), 0))::bigint AS compaction_count,
+           row_number() OVER (PARTITION BY r.run_id ORDER BY op.key, ord) AS entry_rank
+    FROM scoped_runs r
+    CROSS JOIN LATERAL jsonb_each(r.usage) AS op(key, value)
+    CROSS JOIN LATERAL jsonb_array_elements(op.value) WITH ORDINALITY AS elem(entry, ord)
+    WHERE r.usage IS NOT NULL
+      AND jsonb_typeof(r.usage) = 'object'
+      AND jsonb_typeof(op.value) = 'array'
+      AND jsonb_typeof(entry) = 'object'
+),
+runs_without_usage AS (
+    SELECT r.run_id,
+           r.bucket_day,
+           r.agent_actor_id,
+           r.agent_display_name,
+           r.room_id,
+           r.workload_kind,
+           r.status,
+           left(CASE r.runtime_type
+               WHEN 'codex' THEN 'openai'
+               WHEN 'claude' THEN 'anthropic'
+               ELSE r.runtime_type
+           END, 64)::text AS provider,
+           left(r.runtime_model, 128)::text AS model,
+           r.runtime_type,
+           r.runtime_model,
+           0::bigint AS input_tokens,
+           0::bigint AS cache_read_tokens,
+           0::bigint AS cache_write_tokens,
+           0::bigint AS output_tokens,
+           0::bigint AS reasoning_tokens,
+           0::bigint AS compaction_count,
+           1::bigint AS entry_rank
+    FROM scoped_runs r
+    WHERE r.status IN ('succeeded', 'failed', 'canceled')
+      AND NOT EXISTS (SELECT 1 FROM expanded_usage eu WHERE eu.run_id = r.run_id)
+),
+combined AS (
+    SELECT * FROM expanded_usage
+    UNION ALL
+    SELECT * FROM runs_without_usage
+),
+classified_flags AS (
+    SELECT *,
+           (
+               btrim(lower(model)) IN ('pi-default', 'localmodels/localmodels-agent')
+               OR btrim(lower(model)) LIKE 'localmodels-lib-%'
+               OR btrim(lower(model)) LIKE 'localmodels-library/%'
+               OR btrim(lower(model)) LIKE 'local-llama/%'
+               OR btrim(lower(model)) LIKE 'omlx/%'
+               OR btrim(lower(model)) LIKE 'omlx-%'
+               OR btrim(lower(model)) LIKE 'o-mlx/%'
+               OR btrim(lower(model)) LIKE 'o-mlx-%'
+               OR btrim(lower(model)) LIKE 'mlx/%'
+               OR btrim(lower(model)) LIKE 'mlx-%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/o-mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-server/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-lm/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/ollama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lmstudio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lm-studio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/local-llama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llama.cpp/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llamacpp/%'
+               OR (
+                   (
+                       btrim(lower(provider)) = 'pi'
+                       OR (btrim(lower(runtime_type)) = 'pi' AND btrim(lower(provider)) = 'unknown')
+                   )
+                   AND (
+                       btrim(lower(runtime_model)) IN ('pi-default', 'localmodels/localmodels-agent')
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-lib-%'
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-library/%'
+                       OR btrim(lower(runtime_model)) LIKE 'local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-server/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-lm/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/ollama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lmstudio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lm-studio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llama.cpp/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llamacpp/%'
+                   )
+               )
+           ) AS is_local
+    FROM combined
+),
+classified AS (
+    SELECT bucket_day,
+           agent_actor_id,
+           agent_display_name,
+           room_id,
+           workload_kind,
+           provider,
+           model,
+           runtime_type,
+           runtime_model,
+           input_tokens,
+           cache_read_tokens,
+           cache_write_tokens,
+           output_tokens,
+           reasoning_tokens,
+           CASE
+               WHEN is_local THEN (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+               ELSE 0::bigint
+           END AS local_tokens,
+           CASE
+               WHEN is_local THEN 0::bigint
+               ELSE (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+           END AS cloud_tokens,
+           CASE WHEN entry_rank = 1 AND status IN ('succeeded', 'failed', 'canceled') THEN 1::bigint ELSE 0::bigint END AS run_count,
+           CASE WHEN entry_rank = 1 AND status = 'succeeded' THEN 1::bigint ELSE 0::bigint END AS succeeded_count,
+           CASE WHEN entry_rank = 1 AND status = 'failed' THEN 1::bigint ELSE 0::bigint END AS failed_count,
+           CASE WHEN entry_rank = 1 AND status = 'canceled' THEN 1::bigint ELSE 0::bigint END AS canceled_count,
+           compaction_count
+    FROM classified_flags
+)
+SELECT bucket_day::date AS bucket_day,
+       agent_actor_id,
+       agent_display_name,
+       room_id,
+       workload_kind,
+       provider,
+       model,
+       runtime_type,
+       runtime_model,
+       coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
+       coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+       coalesce(sum(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+       coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
+       coalesce(sum(reasoning_tokens), 0)::bigint AS reasoning_tokens,
+       coalesce(sum(local_tokens), 0)::bigint AS local_tokens,
+       coalesce(sum(cloud_tokens), 0)::bigint AS cloud_tokens,
+       coalesce(sum(run_count), 0)::bigint AS run_count,
+       coalesce(sum(succeeded_count), 0)::bigint AS succeeded_count,
+       coalesce(sum(failed_count), 0)::bigint AS failed_count,
+       coalesce(sum(canceled_count), 0)::bigint AS canceled_count,
+       coalesce(sum(compaction_count), 0)::bigint AS compaction_count,
+       0::bigint AS estimated_cost_microusd
+FROM classified
+GROUP BY bucket_day, agent_actor_id, agent_display_name, room_id, workload_kind, provider, model, runtime_type, runtime_model
+ORDER BY bucket_day ASC, agent_actor_id, provider, model;
+
 -- name: ListTenantUsageRecentRunsForAccount :many
 -- Latest 10 visible Agent Local Runs within the requested window for recent-run
 -- sparklines and diagnostics without scanning full history.

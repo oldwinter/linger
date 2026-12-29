@@ -122,28 +122,43 @@ func TestPreviewLinkTTLByInstallationMode(t *testing.T) {
 }
 
 func TestDocumentPreviewIsolatedHeadersRelaxSandboxAndRetainSafeGuards(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	writeIsolatedDocumentPreviewHeaders(context, immutableObjectContent{
 		filename: "app.html", mediaType: "text/html", sha256: strings.Repeat("b", 64), sizeBytes: 128,
 	})
+	if _, err := response.WriteString("<!doctype html><html><body>ok</body></html>"); err != nil {
+		t.Fatal(err)
+	}
 	if csp := response.Header().Get("Content-Security-Policy"); csp != "" {
 		t.Fatalf("isolated preview must omit sandbox CSP, got %q", csp)
 	}
-	if pp := response.Header().Get("Permissions-Policy"); pp != "" {
-		t.Fatalf("isolated preview must omit blanket Permissions-Policy, got %q", pp)
+	pp := response.Header().Get("Permissions-Policy")
+	for _, directive := range []string{
+		"camera=()", "microphone=()", "geolocation=()",
+		"display-capture=()", "payment=()", "usb=()",
+		"bluetooth=()", "interest-cohort=()",
+	} {
+		if !strings.Contains(pp, directive) {
+			t.Fatalf("isolated preview Permissions-Policy missing %q: %q", directive, pp)
+		}
 	}
 	for header, want := range map[string]string{
 		"Content-Type":                 "text/html; charset=utf-8",
 		"Referrer-Policy":              "no-referrer",
 		"X-Content-Type-Options":       "nosniff",
 		"Cache-Control":                "private, no-store",
+		"Cross-Origin-Opener-Policy":   "same-origin",
 		"Cross-Origin-Resource-Policy": "cross-origin",
 		"Access-Control-Allow-Origin":  "null",
 	} {
 		if got := response.Header().Get(header); got != want {
 			t.Fatalf("%s = %q, want %q", header, got, want)
 		}
+	}
+	if body := response.Body.String(); !strings.Contains(body, "<body>ok</body>") {
+		t.Fatalf("isolated HTML preview body corrupted: %q", body)
 	}
 }
 
@@ -222,6 +237,57 @@ func TestDedicatedListenerIsolatedPreviewHostGuard(t *testing.T) {
 	reqSameOrigin := httptest.NewRequest(http.MethodGet, "http://localhost:3000/v0/document-previews/tok/index.html", nil)
 	if unisolated.dedicatedListenerServesIsolatedPreview(reqSameOrigin) {
 		t.Fatal("unisolated preview origin must fail closed to sandbox")
+	}
+
+	// Trailing-dot and multi-dot Host headers must fail closed to sandbox CSP.
+	for _, trailingHost := range []string{
+		"preview.example-usercontent.test.",
+		"preview.example-usercontent.test.:443",
+		"preview.example-usercontent.test..",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://preview.example-usercontent.test/v0/document-previews/tok/index.html", nil)
+		req.Host = trailingHost
+		if remote.dedicatedListenerServesIsolatedPreview(req) {
+			t.Fatalf("dedicated preview listener must fail closed on trailing-dot Host %q", trailingHost)
+		}
+	}
+
+	// Preview origin colliding with CORSAllowedOrigins host (default local dev
+	// 127.0.0.1:3000 + 127.0.0.1:41234) or sharing same-site eTLD+1 subdomain
+	// must fail closed to sandboxed CSP.
+	corsColliding := &App{cfg: config.ForTest(func(c *config.Config) {
+		c.PublicWebURL = "http://localhost:3000"
+		c.CORSAllowedOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
+		c.DocumentPreviewHTTPAddress = "127.0.0.1:41234"
+		c.DocumentPreviewPublicOrigin = "http://127.0.0.1:41234"
+	})}
+	if corsColliding.dedicatedListenerServesIsolatedPreview(reqExact) {
+		t.Fatal("dedicated preview listener must fail closed when preview host collides with CORSAllowedOrigins")
+	}
+
+	sameSiteSubdomain := &App{cfg: config.ForTest(func(c *config.Config) {
+		c.PublicWebURL = "https://app.example.com"
+		c.CORSAllowedOrigins = []string{"https://app.example.com"}
+		c.DocumentPreviewHTTPAddress = "127.0.0.1:41234"
+		c.DocumentPreviewPublicOrigin = "https://preview.example.com"
+	})}
+	reqSameSiteSubdomain := httptest.NewRequest(http.MethodGet, "https://preview.example.com/v0/document-previews/tok/index.html", nil)
+	if sameSiteSubdomain.dedicatedListenerServesIsolatedPreview(reqSameSiteSubdomain) {
+		t.Fatal("dedicated preview listener must fail closed when preview origin shares eTLD+1 with PublicWebURL")
+	}
+	fallbackRec := httptest.NewRecorder()
+	fallbackCtx, _ := gin.CreateTestContext(fallbackRec)
+	writeDocumentPreviewHeadersForMode(fallbackCtx, immutableObjectContent{
+		filename: "index.html", mediaType: "text/html", sha256: strings.Repeat("c", 64), sizeBytes: 16,
+	}, sameSiteSubdomain.dedicatedListenerServesIsolatedPreview(reqSameSiteSubdomain))
+	if csp := fallbackRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox allow-scripts;") {
+		t.Fatalf("non-isolated fallback missing sandbox CSP: %q", csp)
+	}
+	if got := fallbackRec.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+		t.Fatalf("non-isolated fallback Cross-Origin-Opener-Policy = %q, want same-origin", got)
+	}
+	if got := fallbackRec.Header().Get("Permissions-Policy"); !strings.Contains(got, "camera=()") {
+		t.Fatalf("non-isolated fallback Permissions-Policy = %q, want camera=()", got)
 	}
 }
 

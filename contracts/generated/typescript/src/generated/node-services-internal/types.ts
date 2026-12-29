@@ -1695,8 +1695,14 @@ export interface components {
     MeetingSummaryRegenerateRequest: {
       tenant_id: components["schemas"]["AgentId"];
       owner_actor_id: components["schemas"]["AgentId"];
+      /** @description True when Web requests supply explicit resolved effective summary options (including empty-body reset to series/workspace defaults); false or omitted for Agent requests so Memory reads confirmed owner config. */
+      options_explicit?: boolean;
       template_id?: string;
       length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      template_name_en?: string;
+      template_sections?: components["schemas"]["MeetingSummaryTemplateSection"][];
+      template_prompt_instructions?: string;
+      template_allowed_variables?: string[];
       force?: boolean;
     };
     MeetingSummaryRegenerateResult: {
@@ -1705,6 +1711,11 @@ export interface components {
       template_id?: string;
       length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
       memo_fused?: boolean;
+      /**
+       * Format: date-time
+       * @description Monotonic PostgreSQL server timestamp assigned when Memory accepted this regeneration request.
+       */
+      accepted_at?: string;
     };
     MemoryEntry: {
       id: string;
@@ -4102,6 +4113,12 @@ export interface components {
      * @enum {string}
      */
     MeetingSummaryLengthMode: "concise" | "standard" | "detailed";
+    MeetingSummaryTemplateSection: {
+      key: string;
+      heading_en: string;
+      heading_zh_cn?: string;
+      guidance?: string;
+    };
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
      * @enum {string}

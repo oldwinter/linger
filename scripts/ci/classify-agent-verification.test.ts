@@ -38,12 +38,14 @@ const runWithEnvCli = path.join(repoRoot, "scripts/run-with-env.mjs");
 const SAME_REPO_GUARD =
   "github.event.pull_request.head.repo.full_name == github.repository";
 
-const RUNNER_VARS = [
+const LINUX_RUNNER_VARS = [
   "CI_LINUX_RUNNER",
   "CI_DOCKER_LINUX_RUNNER",
   "CI_HEAVY_LINUX_RUNNER",
   "CI_ANDROID_LINUX_RUNNER",
 ] as const;
+
+const RUNNER_VARS = [...LINUX_RUNNER_VARS, "CI_MACOS_RUNNER"] as const;
 
 interface WorkflowStep {
   id?: string;
@@ -91,10 +93,24 @@ interface WorkflowDoc {
   jobs?: Record<string, WorkflowJob>;
 }
 
+interface CompositeActionDoc {
+  name?: string;
+  runs?: {
+    using?: string;
+    steps?: WorkflowStep[];
+  };
+}
+
 function readWorkflow(relPath: string): WorkflowDoc {
   return parse(
     readFileSync(path.join(repoRoot, relPath), "utf8"),
   ) as WorkflowDoc;
+}
+
+function readCompositeAction(relPath: string): CompositeActionDoc {
+  return parse(
+    readFileSync(path.join(repoRoot, relPath), "utf8"),
+  ) as CompositeActionDoc;
 }
 
 // Evaluates the exact subset of GitHub Actions expression syntax used in
@@ -102,16 +118,21 @@ function readWorkflow(relPath: string): WorkflowDoc {
 // expression protects unmodified baseline workflows and must be paired with
 // repository `approval_policy = all_external_contributors` plus manual review
 // of `.github/workflows/**` before approving external fork runs.
+function serializeExpressionValue(value: string | null | undefined): string {
+  return value === undefined ? "undefined" : JSON.stringify(value);
+}
+
 function evaluateRunsOnExpression(
   runsOn: string,
   context: {
     eventName: string;
-    headRepoFullName: string;
+    headRepoFullName: string | null | undefined;
     repository: string;
-    ciLinuxRunner: string;
-    ciDockerLinuxRunner: string;
-    ciHeavyLinuxRunner: string;
-    ciAndroidLinuxRunner: string;
+    ciLinuxRunner: string | undefined;
+    ciDockerLinuxRunner: string | undefined;
+    ciHeavyLinuxRunner: string | undefined;
+    ciAndroidLinuxRunner: string | undefined;
+    ciMacosRunner?: string | undefined;
   },
 ): string {
   const match = /^\$\{\{\s*([\s\S]+?)\s*\}\}$/.exec(runsOn.trim());
@@ -121,19 +142,23 @@ function evaluateRunsOnExpression(
     ["github.event_name", JSON.stringify(context.eventName)],
     [
       "github.event.pull_request.head.repo.full_name",
-      JSON.stringify(context.headRepoFullName),
+      serializeExpressionValue(context.headRepoFullName),
     ],
     ["github.repository", JSON.stringify(context.repository)],
     [
       "vars.CI_DOCKER_LINUX_RUNNER",
-      JSON.stringify(context.ciDockerLinuxRunner),
+      serializeExpressionValue(context.ciDockerLinuxRunner),
     ],
-    ["vars.CI_HEAVY_LINUX_RUNNER", JSON.stringify(context.ciHeavyLinuxRunner)],
+    [
+      "vars.CI_HEAVY_LINUX_RUNNER",
+      serializeExpressionValue(context.ciHeavyLinuxRunner),
+    ],
     [
       "vars.CI_ANDROID_LINUX_RUNNER",
-      JSON.stringify(context.ciAndroidLinuxRunner),
+      serializeExpressionValue(context.ciAndroidLinuxRunner),
     ],
-    ["vars.CI_LINUX_RUNNER", JSON.stringify(context.ciLinuxRunner)],
+    ["vars.CI_LINUX_RUNNER", serializeExpressionValue(context.ciLinuxRunner)],
+    ["vars.CI_MACOS_RUNNER", serializeExpressionValue(context.ciMacosRunner)],
   ];
   for (const [token, literal] of replacements) {
     expr = expr.replaceAll(token, literal);
@@ -919,9 +944,22 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     ciDockerLinuxRunner: "self-hosted-185-docker",
     ciHeavyLinuxRunner: "self-hosted-heavy",
     ciAndroidLinuxRunner: "self-hosted-android",
+    ciMacosRunner: "self-hosted-macos-arm64",
   };
 
-  it("enforces same-repo baseline guard on every runs-on referencing any CI_*_LINUX_RUNNER variable", () => {
+  it("enforces same-repo baseline guard on every runs-on referencing any CI_*_RUNNER variable", () => {
+    // Explicit independent allowlist of Linux runner-var jobs whose hosted
+    // fallback is ubuntu-24.04 (every other Linux runner-var job must fall back
+    // to ubuntu-latest, and CI_MACOS_RUNNER jobs must fall back to macos-26-intel).
+    const expectedUbuntu2404RunnerJobs = new Set([
+      "mobile-ci.yml:changes",
+      "mobile-ci.yml:mobile-go-test",
+      "mobile-ci.yml:mobile-android-debug",
+      "mobile-ci.yml:mobile-android-release",
+      "mobile-ci.yml:desktop-companion-check",
+      "mobile-ci.yml:companion-cross-stack-e2e",
+    ]);
+    const seenUbuntu2404RunnerJobs = new Set<string>();
     let checkedRunnerJobs = 0;
 
     for (const file of workflowFiles) {
@@ -949,9 +987,16 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
         checkedRunnerJobs += 1;
         expect(runsOn, `${relPath}:${jobId}`).toContain(SAME_REPO_GUARD);
 
-        const expectedFallback = runsOn.includes("'ubuntu-24.04'")
-          ? "ubuntu-24.04"
-          : "ubuntu-latest";
+        const jobKey = `${file}:${jobId}`;
+        let expectedFallback: string;
+        if (matchedVar === "CI_MACOS_RUNNER") {
+          expectedFallback = "macos-26-intel";
+        } else if (expectedUbuntu2404RunnerJobs.has(jobKey)) {
+          seenUbuntu2404RunnerJobs.add(jobKey);
+          expectedFallback = "ubuntu-24.04";
+        } else {
+          expectedFallback = "ubuntu-latest";
+        }
         const expectedSelfHostedByVar: Record<
           (typeof RUNNER_VARS)[number],
           string
@@ -960,6 +1005,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
           CI_DOCKER_LINUX_RUNNER: runnerContextBase.ciDockerLinuxRunner,
           CI_HEAVY_LINUX_RUNNER: runnerContextBase.ciHeavyLinuxRunner,
           CI_ANDROID_LINUX_RUNNER: runnerContextBase.ciAndroidLinuxRunner,
+          CI_MACOS_RUNNER: runnerContextBase.ciMacosRunner,
         };
         const expectedSelfHosted = expectedSelfHostedByVar[matchedVar];
 
@@ -983,15 +1029,17 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
           `${relPath}:${jobId} external fork pull_request_target`,
         ).toBe(expectedFallback);
 
-        // Deleted fork (empty head repo) falls back to GitHub-hosted.
-        expect(
-          evaluateRunsOnExpression(runsOn, {
-            ...runnerContextBase,
-            eventName: "pull_request",
-            headRepoFullName: "",
-          }),
-          `${relPath}:${jobId} deleted fork pull_request`,
-        ).toBe(expectedFallback);
+        // Deleted fork (empty, null, or missing head repo) falls back to GitHub-hosted.
+        for (const deletedHeadRepo of ["", null, undefined] as const) {
+          expect(
+            evaluateRunsOnExpression(runsOn, {
+              ...runnerContextBase,
+              eventName: "pull_request",
+              headRepoFullName: deletedHeadRepo,
+            }),
+            `${relPath}:${jobId} deleted fork pull_request (${String(deletedHeadRepo)})`,
+          ).toBe(expectedFallback);
+        }
 
         // Same-repo PR routes to the configured runner pool when set.
         expect(
@@ -1003,19 +1051,22 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
           `${relPath}:${jobId} same-repo pull_request`,
         ).toBe(expectedSelfHosted);
 
-        // Same-repo PR with empty variable falls back identically to original hosted runner.
-        expect(
-          evaluateRunsOnExpression(runsOn, {
-            eventName: "pull_request",
-            headRepoFullName: "oldwinter/linger",
-            repository: "oldwinter/linger",
-            ciLinuxRunner: "",
-            ciDockerLinuxRunner: "",
-            ciHeavyLinuxRunner: "",
-            ciAndroidLinuxRunner: "",
-          }),
-          `${relPath}:${jobId} empty variable fallback`,
-        ).toBe(expectedFallback);
+        // Same-repo PR with empty or unset variable falls back identically to original hosted runner.
+        for (const emptyVarValue of ["", undefined] as const) {
+          expect(
+            evaluateRunsOnExpression(runsOn, {
+              eventName: "pull_request",
+              headRepoFullName: "oldwinter/linger",
+              repository: "oldwinter/linger",
+              ciLinuxRunner: emptyVarValue,
+              ciDockerLinuxRunner: emptyVarValue,
+              ciHeavyLinuxRunner: emptyVarValue,
+              ciAndroidLinuxRunner: emptyVarValue,
+              ciMacosRunner: emptyVarValue,
+            }),
+            `${relPath}:${jobId} empty/unset variable fallback (${String(emptyVarValue)})`,
+          ).toBe(expectedFallback);
+        }
 
         // Trusted mainline events route to self-hosted when variable is set.
         for (const trustedEvent of [
@@ -1035,14 +1086,18 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       }
     }
 
-    // Pool distribution across all 37 gated Linux jobs:
+    // Pool distribution across all 39 gated jobs (37 Linux + 2 macOS):
     // - CI_LINUX_RUNNER: 18 (11 ci.yml + 2 evolution-ratchet
     //   + 1 agent-contract-review + 4 mobile-ci)
     // - CI_DOCKER_LINUX_RUNNER: 3 (2 ci.yml + 1 p0-agent-runtime-gate)
     // - CI_HEAVY_LINUX_RUNNER: 14 (12 ci.yml heavy/OS/CPU-latency-sensitive
     //   + 2 agent-verification classify-and-quick & verify-full)
     // - CI_ANDROID_LINUX_RUNNER: 2 (2 mobile-ci Android SDK jobs)
-    expect(checkedRunnerJobs).toBe(37);
+    // - CI_MACOS_RUNNER: 2 (1 p0-agent-runtime-gate + 1 web-installer)
+    expect(checkedRunnerJobs).toBe(39);
+    expect([...seenUbuntu2404RunnerJobs].sort()).toEqual(
+      [...expectedUbuntu2404RunnerJobs].sort(),
+    );
   });
 
   it("routes agent-contract-review.yml same-repo pull_request_target to CI_LINUX_RUNNER while keeping forks on hosted", () => {
@@ -1064,13 +1119,14 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     ).toBe("ubuntu-latest");
   });
 
-  it("separates Docker, Android SDK, and heavy full verification pools while leaving Windows/macOS untouched", () => {
+  it("separates Docker, Android SDK, heavy Linux, and macOS pools while leaving Windows untouched", () => {
     const ci = readWorkflow(".github/workflows/ci.yml");
     const p0 = readWorkflow(".github/workflows/p0-agent-runtime-gate.yml");
     const mobile = readWorkflow(".github/workflows/mobile-ci.yml");
     const agentVerify = readWorkflow(
       ".github/workflows/agent-verification.yml",
     );
+    const webInstaller = readWorkflow(".github/workflows/web-installer.yml");
 
     // Docker Postgres service jobs -> CI_DOCKER_LINUX_RUNNER + dynamic port 5432.
     for (const [label, job] of [
@@ -1171,12 +1227,14 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       );
     }
 
-    // Exact 4-pool count across all 6 routed workflows: 18 + 3 + 14 + 2 = 37.
+    // Exact 5-pool count across all 7 routed workflows:
+    // 37 Linux (18 + 3 + 14 + 2) + 2 macOS = 39.
     const counts: Record<(typeof RUNNER_VARS)[number], number> = {
       CI_LINUX_RUNNER: 0,
       CI_DOCKER_LINUX_RUNNER: 0,
       CI_HEAVY_LINUX_RUNNER: 0,
       CI_ANDROID_LINUX_RUNNER: 0,
+      CI_MACOS_RUNNER: 0,
     };
     for (const file of workflowFiles) {
       const wf = readWorkflow(`.github/workflows/${file}`);
@@ -1191,14 +1249,262 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       CI_DOCKER_LINUX_RUNNER: 3,
       CI_HEAVY_LINUX_RUNNER: 14,
       CI_ANDROID_LINUX_RUNNER: 2,
+      CI_MACOS_RUNNER: 2,
     });
 
-    // Windows and macOS jobs stay untouched.
+    // Windows and unrouted web-installer jobs keep their explicit GitHub-hosted defaults.
     expect(ci.jobs?.computer_go_windows?.["runs-on"]).toBe("windows-latest");
     expect(ci.jobs?.teamhub_cli_windows?.["runs-on"]).toBe("windows-latest");
-    expect(p0.jobs?.["p0-agent-runtime-macos"]?.["runs-on"]).toBe(
-      "macos-26-intel",
+    expect(webInstaller.jobs?.["verify-linux"]?.["runs-on"]).toBe(
+      "ubuntu-24.04",
     );
+    expect(webInstaller.jobs?.["verify-windows"]?.["runs-on"]).toBe(
+      "windows-latest",
+    );
+  });
+
+  it("guards CI_MACOS_RUNNER with macos-26-intel fallback on macOS gate jobs and skips caches on self-hosted macOS runners", () => {
+    const p0 = readWorkflow(".github/workflows/p0-agent-runtime-gate.yml");
+    const webInstaller = readWorkflow(".github/workflows/web-installer.yml");
+    const expectedMacosRunsOn =
+      "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26-intel' }}";
+
+    const macosGateJobs = [
+      [
+        "p0-agent-runtime-gate.yml:p0-agent-runtime-macos",
+        p0.jobs?.["p0-agent-runtime-macos"],
+      ],
+      ["web-installer.yml:verify-macos", webInstaller.jobs?.["verify-macos"]],
+    ] as const;
+
+    for (const [label, job] of macosGateJobs) {
+      expect(job, label).toBeDefined();
+      const runsOn = String(job?.["runs-on"] ?? "");
+      expect(runsOn, label).toBe(expectedMacosRunsOn);
+      expect(runsOn, label).toContain(SAME_REPO_GUARD);
+      expect(runsOn, label).toContain("vars.CI_MACOS_RUNNER");
+      expect(runsOn, label).toContain("'macos-26-intel'");
+      expect(runsOn, label).not.toContain("'macos-26'");
+      for (const linuxVar of LINUX_RUNNER_VARS) {
+        expect(runsOn, `${label} must not reference ${linuxVar}`).not.toContain(
+          `vars.${linuxVar}`,
+        );
+      }
+
+      // Trusted same-repo sources honor non-empty vars.CI_MACOS_RUNNER.
+      for (const trustedEvent of [
+        "push",
+        "workflow_dispatch",
+        "merge_group",
+      ] as const) {
+        expect(
+          evaluateRunsOnExpression(runsOn, {
+            ...runnerContextBase,
+            eventName: trustedEvent,
+            headRepoFullName: "",
+          }),
+          `${label} ${trustedEvent} with CI_MACOS_RUNNER`,
+        ).toBe(runnerContextBase.ciMacosRunner);
+      }
+      expect(
+        evaluateRunsOnExpression(runsOn, {
+          ...runnerContextBase,
+          eventName: "pull_request",
+          headRepoFullName: "oldwinter/linger",
+        }),
+        `${label} same-repo pull_request with CI_MACOS_RUNNER`,
+      ).toBe(runnerContextBase.ciMacosRunner);
+
+      // Unset or empty vars.CI_MACOS_RUNNER falls back to macos-26-intel across trusted sources.
+      for (const emptyMacosVar of ["", undefined] as const) {
+        for (const [eventName, headRepoFullName] of [
+          ["push", ""],
+          ["workflow_dispatch", ""],
+          ["merge_group", ""],
+          ["pull_request", "oldwinter/linger"],
+        ] as const) {
+          expect(
+            evaluateRunsOnExpression(runsOn, {
+              ...runnerContextBase,
+              ciMacosRunner: emptyMacosVar,
+              eventName,
+              headRepoFullName,
+            }),
+            `${label} ${eventName} with CI_MACOS_RUNNER=${String(emptyMacosVar)}`,
+          ).toBe("macos-26-intel");
+        }
+      }
+
+      // External fork and deleted-fork (null/missing/empty head.repo) PRs always
+      // fall back to macos-26-intel even when vars.CI_MACOS_RUNNER is set.
+      for (const untrustedHeadRepo of [
+        "external-contributor/linger",
+        "",
+        null,
+        undefined,
+      ] as const) {
+        expect(
+          evaluateRunsOnExpression(runsOn, {
+            ...runnerContextBase,
+            eventName: "pull_request",
+            headRepoFullName: untrustedHeadRepo,
+          }),
+          `${label} untrusted pull_request head.repo=${String(untrustedHeadRepo)}`,
+        ).toBe("macos-26-intel");
+      }
+      expect(
+        evaluateRunsOnExpression(runsOn, {
+          ...runnerContextBase,
+          eventName: "pull_request_target",
+          headRepoFullName: "external-contributor/linger",
+        }),
+        `${label} external fork pull_request_target`,
+      ).toBe("macos-26-intel");
+    }
+
+    // Both macOS gate jobs invoke ./.github/actions/setup; all direct
+    // actions/cache/{restore,save}@v6 steps in p0-agent-runtime-macos must
+    // enforce exact self-hosted skip conditions (matching p0-agent-runtime-linux),
+    // and web-installer.yml:verify-macos must not add unguarded direct cache steps.
+    const macSteps = p0.jobs?.["p0-agent-runtime-macos"]?.steps ?? [];
+    expect(
+      macSteps.some((step) => step.uses === "./.github/actions/setup"),
+    ).toBe(true);
+    const macCacheRestoreSteps = macSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache/restore@"),
+    );
+    const macCacheSaveSteps = macSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache/save@"),
+    );
+    const allMacCacheSteps = macSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache"),
+    );
+    expect(macCacheRestoreSteps).toHaveLength(2);
+    expect(macCacheSaveSteps).toHaveLength(2);
+    expect(allMacCacheSteps).toHaveLength(4);
+    expect(
+      macCacheRestoreSteps.map((step) => ({
+        path: String(step.with?.path ?? ""),
+        if: String(step.if ?? ""),
+      })),
+    ).toEqual([
+      {
+        path: "~/go/pkg/mod",
+        if: "runner.environment != 'self-hosted'",
+      },
+      {
+        path: "~/Library/Caches/go-build",
+        if: "runner.environment != 'self-hosted'",
+      },
+    ]);
+    expect(
+      macCacheSaveSteps.map((step) => ({
+        path: String(step.with?.path ?? ""),
+        if: String(step.if ?? ""),
+      })),
+    ).toEqual([
+      {
+        path: "~/go/pkg/mod",
+        if: "success() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'",
+      },
+      {
+        path: "~/Library/Caches/go-build",
+        if: "${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+      },
+    ]);
+
+    const webInstallerMacSteps =
+      webInstaller.jobs?.["verify-macos"]?.steps ?? [];
+    expect(
+      webInstallerMacSteps.some(
+        (step) => step.uses === "./.github/actions/setup",
+      ),
+    ).toBe(true);
+    const webInstallerMacCacheSteps = webInstallerMacSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache"),
+    );
+    expect(webInstallerMacCacheSteps).toEqual([]);
+
+    // Every inherited actions/cache step (4 restore + 4 save = 8) and the
+    // setup-node pnpm cache in ./.github/actions/setup/action.yml must skip
+    // self-hosted runners so cold self-hosted macOS/Linux jobs never touch
+    // GitHub Actions cache.
+    const setupAction = readCompositeAction(".github/actions/setup/action.yml");
+    const setupSteps = setupAction.runs?.steps ?? [];
+    const setupCacheRestoreSteps = setupSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache/restore@"),
+    );
+    const setupCacheSaveSteps = setupSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache/save@"),
+    );
+    const allSetupCacheSteps = setupSteps.filter((step) =>
+      String(step.uses ?? "").startsWith("actions/cache"),
+    );
+    expect(setupCacheRestoreSteps).toHaveLength(4);
+    expect(setupCacheSaveSteps).toHaveLength(4);
+    expect(allSetupCacheSteps).toHaveLength(8);
+    for (const step of allSetupCacheSteps) {
+      expect(
+        String(step.if ?? ""),
+        `.github/actions/setup/action.yml:${step.id ?? step.uses}`,
+      ).toContain("runner.environment != 'self-hosted'");
+    }
+    expect(
+      setupCacheRestoreSteps.map((step) => ({
+        id: String(step.id ?? ""),
+        if: String(step.if ?? ""),
+      })),
+    ).toEqual([
+      {
+        id: "node-toolcache",
+        if: "inputs.node == 'true' && runner.environment != 'self-hosted' && steps.versions.outputs.node-toolcache-ready != 'true'",
+      },
+      {
+        id: "go-toolcache",
+        if: "inputs.go == 'true' && runner.environment != 'self-hosted' && steps.versions.outputs.go-toolcache-ready != 'true'",
+      },
+      {
+        id: "node-modules",
+        if: "inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && runner.environment != 'self-hosted' && inputs.pnpm-filters == ''",
+      },
+      {
+        id: "pnpm-verified",
+        if: "inputs.install == 'true' && runner.environment != 'self-hosted'",
+      },
+    ]);
+    expect(
+      setupCacheSaveSteps.map((step) => ({
+        key: String(step.with?.key ?? ""),
+        if: String(step.if ?? ""),
+      })),
+    ).toEqual([
+      {
+        key: "${{ steps.node-toolcache.outputs.cache-primary-key }}",
+        if: "github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && inputs.node == 'true' && steps.versions.outputs.node-toolcache-ready != 'true' && steps.node-toolcache.outputs.cache-hit != 'true'",
+      },
+      {
+        key: "${{ steps.go-toolcache.outputs.cache-primary-key }}",
+        if: "github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && inputs.go == 'true' && steps.versions.outputs.go-toolcache-ready != 'true' && steps.go-toolcache.outputs.cache-hit != 'true'",
+      },
+      {
+        key: "${{ steps.node-modules.outputs.cache-primary-key }}",
+        if: "inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && runner.environment != 'self-hosted' && inputs.pnpm-filters == '' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'",
+      },
+      {
+        key: "${{ steps.pnpm-verified.outputs.cache-primary-key }}",
+        if: "inputs.install == 'true' && runner.environment != 'self-hosted' && (inputs.save-node-modules == 'true' || inputs.save-pnpm-verified == 'true') && steps.pnpm-verified.outputs.cache-hit != 'true' && steps.pnpm-install.outputs.has-pnpm-verified == 'true'",
+      },
+    ]);
+    const setupNodeStep = setupSteps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    expect(setupNodeStep?.with?.cache).toBe(
+      "${{ inputs.install == 'true' && runner.environment != 'self-hosted' && (runner.os == 'Windows' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.node-modules.outputs.cache-hit != 'true')) && 'pnpm' || '' }}",
+    );
+    const setupGoStep = setupSteps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/setup-go@"),
+    );
+    expect(setupGoStep?.with?.cache).toBe(false);
   });
 
   it("preserves the top-level `verify` check name with fail-closed fast/heavy lanes and accurate Playwright ldd checks", () => {
@@ -1399,7 +1705,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       "utf8",
     );
     expect(doc).toContain("approval_policy = all_external_contributors");
-    for (const runnerVar of RUNNER_VARS) {
+    for (const runnerVar of LINUX_RUNNER_VARS) {
       expect(doc, `docs/agent-verification.md missing ${runnerVar}`).toContain(
         runnerVar,
       );

@@ -15,7 +15,7 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory string, lib LocalModelLibrary, sharedArbiter *multimodal.MemoryArbiter) *multimodal.AudioProvider {
+func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory, localModelsStateDir string, lib LocalModelLibrary, sharedArbiter *multimodal.MemoryArbiter) *multimodal.AudioProvider {
 	if explicit != nil {
 		return explicit
 	}
@@ -55,15 +55,25 @@ func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirect
 		})
 	}
 	var pyResolver func() string
+	var remoteAudioFn func() string
 	if lib != nil {
 		if pp, ok := lib.(localModelPythonProvider); ok {
 			pyResolver = pp.ManagedPythonPath
 		}
+		if reader, ok := lib.(remoteAudioSelectorReader); ok {
+			remoteAudioFn = reader.RemoteAudioSelector
+		}
+	}
+	modelSourceDir := strings.TrimSpace(localModelsStateDir)
+	if modelSourceDir == "" {
+		modelSourceDir = trimmed
 	}
 	provider, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
-		StateDirectory: trimmed,
-		PythonResolver: pyResolver,
-		Arbiter:        arbiter,
+		StateDirectory:       trimmed,
+		ModelSourceDirectory: modelSourceDir,
+		RemoteAudioSelector:  remoteAudioFn,
+		PythonResolver:       pyResolver,
+		Arbiter:              arbiter,
 	})
 	if err != nil {
 		slog.Warn("local_speech.audio_provider_init_failed", "error", err)
@@ -90,6 +100,40 @@ type LocalSpeechLibrary interface {
 	Transcribe(ctx context.Context, req localmodels.SpeechTranscribeRequest) (localmodels.SpeechTranscribeResult, error)
 }
 
+type remoteAudioSelectorReader interface {
+	RemoteAudioSelector() string
+}
+
+func (d *Daemon) remoteAudioSelector() string {
+	if d == nil {
+		return ""
+	}
+	if d.localModels != nil {
+		if reader, ok := d.localModels.(remoteAudioSelectorReader); ok {
+			return strings.TrimSpace(reader.RemoteAudioSelector())
+		}
+	}
+	activeDir := strings.TrimSpace(d.localModelsStateDir)
+	if activeDir == "" {
+		activeDir = strings.TrimSpace(d.stateDirectory)
+	}
+	if activeDir == "" {
+		return ""
+	}
+	if source := localmodels.ReadOverlay(activeDir); source != nil && source.RemoteAudio {
+		return strings.TrimSpace(localmodels.NormalizeLocalPiModel(source.RuntimeModel))
+	}
+	return ""
+}
+
+func (d *Daemon) isRemoteAudioActive() bool {
+	return d.remoteAudioSelector() != ""
+}
+
+func isRemoteSpeechSnapshot(snapshot wire.LocalSpeechSnapshot) bool {
+	return snapshot.Remote != nil && *snapshot.Remote
+}
+
 // PublishLocalSpeech sends one runner.local_speech snapshot on the live
 // connection when its Agent Service announced local_voice_asr.
 func (d *Daemon) PublishLocalSpeech(snapshot wire.LocalSpeechSnapshot) {
@@ -103,7 +147,7 @@ func (d *Daemon) PublishLocalSpeech(snapshot wire.LocalSpeechSnapshot) {
 	if stream == nil {
 		return
 	}
-	if d.audioProvider != nil {
+	if d.audioProvider != nil && !d.isRemoteAudioActive() && !isRemoteSpeechSnapshot(snapshot) {
 		snapshot = d.audioProvider.MergeSpeechSnapshot(context.Background(), snapshot)
 	}
 	if !d.localSpeechForwardCompat.Load() {
@@ -139,12 +183,16 @@ func (d *Daemon) PublishLocalSpeech(snapshot wire.LocalSpeechSnapshot) {
 }
 
 func (d *Daemon) republishMergedLocalSpeech() {
-	if d == nil {
+	if d == nil || d.isRemoteAudioActive() {
 		return
 	}
 	d.localSpeechMu.Lock()
 	var base wire.LocalSpeechSnapshot
 	if d.lastSpeechBase != nil {
+		if isRemoteSpeechSnapshot(*d.lastSpeechBase) {
+			d.localSpeechMu.Unlock()
+			return
+		}
 		base = *d.lastSpeechBase
 	} else {
 		base = wire.LocalSpeechSnapshot{
@@ -213,6 +261,7 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 		Language:          request.Language,
 		IncludeGPUEngine:  request.IncludeGpuEngine,
 	}
+	remoteAudio := d.isRemoteAudioActive()
 	var refusal *wire.LocalSpeechActionRefusal
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
@@ -224,7 +273,7 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 	case !d.acceptsLocalSpeech(stream):
 		slog.Warn("local_speech.command_rejected", "reason", "service_features", "action", request.Action)
 		refusal = &wire.LocalSpeechActionRefusal{Code: localmodels.CodeToolFailed, Detail: "the Agent Service did not announce local_voice_asr on this connection"}
-	case d.audioProvider != nil && multimodal.IsAudioSpeechModelID(action.Model):
+	case !remoteAudio && d.audioProvider != nil && multimodal.IsAudioSpeechModelID(action.Model):
 		slog.Info("local_speech.audio_provider_command_received", "action", action.Name, "model", action.Model)
 		var answered bool
 		refusal, answered = d.audioProvider.ActSpeech(ctx, action, expiresAt)
@@ -232,9 +281,9 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 			slog.Info("local_speech.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
 		}
-	case d.localSpeech == nil && d.audioProvider == nil:
+	case d.localSpeech == nil && (remoteAudio || d.audioProvider == nil):
 		refusal = &wire.LocalSpeechActionRefusal{Code: localmodels.CodeToolNotInstalled}
-	case d.localSpeech == nil && d.audioProvider != nil:
+	case !remoteAudio && d.localSpeech == nil && d.audioProvider != nil:
 		var answered bool
 		refusal, answered = d.audioProvider.ActSpeech(ctx, action, expiresAt)
 		if !answered {
@@ -248,7 +297,7 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 			slog.Info("local_speech.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
 		}
-		if d.audioProvider != nil && refusal == nil {
+		if !remoteAudio && d.audioProvider != nil && refusal == nil {
 			switch action.Name {
 			case localmodels.SpeechActionRefresh:
 				_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
@@ -362,7 +411,7 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 		})
 	}
 
-	useAudioProvider := d.audioProvider != nil && d.audioProvider.ShouldHandleSpeechTranscribe(request.ModelID)
+	useAudioProvider := !d.isRemoteAudioActive() && d.audioProvider != nil && d.audioProvider.ShouldHandleSpeechTranscribe(request.ModelID)
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
 		return sendFailed("OWNER_MISMATCH", "the command does not name this Computer's owner", false)
@@ -393,6 +442,9 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 	if err != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !expiresAt.After(time.Now()) {
 			return nil
+		}
+		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			return sendFailed(arbCode, localmodels.MemoryArbiterSafeMessage(arbCode), retryable)
 		}
 		var speechErr *localmodels.SpeechTranscribeError
 		if errors.As(err, &speechErr) {

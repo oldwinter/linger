@@ -203,6 +203,7 @@ import {
   inspectMacAppSigning,
   UpdaterModule,
   updateInstallFor,
+  verifyWindowsAppBundleSignature,
 } from "./updater.js";
 import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
@@ -637,6 +638,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     fetch: observeDesktop(updateFetch),
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
+    ...(process.platform === "win32" && app.isPackaged
+      ? {
+          verifyWindowsAppSignature: (stagedTarget) =>
+            verifyWindowsAppBundleSignature(
+              stagedTarget,
+              process.execPath,
+              undefined,
+              { log },
+            ),
+        }
+      : {}),
     canSurviveShellRestart: createCanSurviveShellRestart({
       platform: process.platform,
       shellVersion,
@@ -921,6 +933,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       background,
       signal,
       sourceGeneration,
+      rawManifestBytes,
+      signature,
     }) => {
       if (signal?.aborted) return { failed: false };
       if (
@@ -935,6 +949,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           background,
           ...(signal ? { signal } : {}),
           ...(sourceGeneration !== undefined ? { sourceGeneration } : {}),
+          ...(rawManifestBytes && signature
+            ? {
+                signedManifest: {
+                  manifestBase64: rawManifestBytes.toString("base64"),
+                  signature,
+                },
+              }
+            : {}),
         });
         return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
       }

@@ -426,6 +426,7 @@ type Daemon struct {
 	mcpDiagnosisPostExitGrace time.Duration
 	modelResponseTelemetry    atomic.Bool
 	modelResponseTruncation   atomic.Bool
+	modelResponsePromptCache  atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
@@ -641,7 +642,6 @@ type Daemon struct {
 	lastTtsBase      *wire.LocalTtsSnapshot
 	ttsStreamsMu     sync.Mutex
 	ttsStreams       map[string]*ttsStreamEntry
-	ttsStreamsWG     sync.WaitGroup
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
 	welcomeBootstrapMu     sync.Mutex
@@ -680,6 +680,9 @@ type Daemon struct {
 	airlockReconcileMu              sync.Mutex
 	airlockReconcileCancel          context.CancelFunc
 	airlockReconcileWG              sync.WaitGroup
+	capabilityCommands              capabilityCommandTracker
+	capabilityRejectWriter          atomic.Pointer[capabilityRejectWriter]
+	capabilityRejectQueueLimit      int
 	heartbeat                       connectionHeartbeat
 	heartbeatNotify                 chan struct{}
 	draining                        bool
@@ -835,7 +838,20 @@ func New(options Options) (*Daemon, error) {
 	if localMedia != nil {
 		sharedArbiter = localMedia.arbiter
 	}
-	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
+	if sharedArbiter != nil && options.LocalModels != nil {
+		if setter, ok := options.LocalModels.(interface {
+			SetMemoryArbiter(localmodels.MemoryArbiterGuard)
+		}); ok {
+			hasExisting := false
+			if checker, ok := options.LocalModels.(interface{ HasMemoryArbiter() bool }); ok {
+				hasExisting = checker.HasMemoryArbiter()
+			}
+			if options.LocalMedia != nil || !hasExisting {
+				setter.SetMemoryArbiter(sharedArbiter)
+			}
+		}
+	}
+	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModelsStateDir, options.LocalModels, sharedArbiter)
 	if localMedia != nil && audioProvider != nil {
 		localMedia.SetAudioMemoryProbe(audioProvider.ResidentMemory)
 	}
@@ -884,6 +900,7 @@ func New(options Options) (*Daemon, error) {
 		runtimeSetup:                   options.RuntimeSetup,
 		welcomeRefreshStagger:          defaultWelcomeRefreshStagger,
 		contextDispatchLimit:           defaultContextDispatchLimit,
+		capabilityCommands:             capabilityCommandTracker{maxConcurrent: defaultCapabilityCommandLimit},
 		retryDelay:                     defaultRetryDelay(options.RetryDelay),
 		stableConnection:               stableGatewayConnection,
 		now:                            time.Now,
@@ -978,6 +995,9 @@ func New(options Options) (*Daemon, error) {
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}
 		if d.audioProvider != nil {
+			if !d.audioProvider.HasRemoteAudioSelector() {
+				d.audioProvider.SetRemoteAudioSelector(d.remoteAudioSelector)
+			}
 			d.audioProvider.SetChangeCallbacks(d.republishMergedLocalSpeech, d.republishMergedLocalTts)
 			d.localAiControl.SetOnHardwareAccelChange(func(enabled bool) {
 				d.audioProvider.ReloadHardwareAccel(enabled)
@@ -1164,6 +1184,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	defer func() {
+		// Drain off-loop capability commands before closing audio, media,
+		// external gateway, and runtime-setup dependencies they may still use.
+		d.capabilityCommands.closeAndCancel()
+		d.capabilityCommands.wait()
 		d.modeTransitionMu.Lock()
 		d.modeMu.Lock()
 		d.runCtx = nil
@@ -1641,6 +1665,7 @@ func (d *Daemon) BeginTerminalDrain(reason string) {
 	d.cancelAllTtsStreams()
 	d.cancelWelcomeBootstrap()
 	d.cancelAirlockReconcile()
+	d.capabilityCommands.closeAndCancel()
 	d.activeMu.Lock()
 	for _, active := range d.activeOperations {
 		if active.reason == "" {
@@ -1801,9 +1826,9 @@ func (d *Daemon) WaitForOperations() {
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()
-	d.ttsStreamsWG.Wait()
 	d.herdrCoreStreamsWG.Wait()
 	d.airlockReconcileWG.Wait()
+	d.capabilityCommands.wait()
 }
 
 func mustJSON(value any) json.RawMessage {

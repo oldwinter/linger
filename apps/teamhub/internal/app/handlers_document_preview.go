@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -26,7 +27,7 @@ func previewLinkTTL(cfg config.Config) time.Duration {
 
 const documentPreviewCSP = "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline' https: data: blob:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
 
-const documentPreviewPermissionsPolicy = "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=()"
+const documentPreviewPermissionsPolicy = "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=(), bluetooth=(), interest-cohort=()"
 
 func (a *App) createDocumentPreviewSession(c *gin.Context) {
 	principal := currentPrincipal(c)
@@ -124,7 +125,16 @@ func requestHostMatchesOrigin(r *http.Request, origin string) bool {
 	if err != nil || parsedOrigin.Host == "" {
 		return false
 	}
-	reqHost, reqPort, hasPort := splitRequestHostPort(r.Host)
+	reqHost, reqPort, hasPort, ok := splitRequestHostPort(r.Host)
+	if !ok {
+		return false
+	}
+	// Reject trailing DNS root dots on incoming Host headers so the dedicated
+	// preview listener never relaxes sandbox CSP for trailing-dot host aliases
+	// and same-origin Host matching stays fail-closed.
+	if strings.HasSuffix(reqHost, ".") {
+		return false
+	}
 	originHost := config.NormalizeHostname(parsedOrigin.Hostname())
 	reqHost = config.NormalizeHostname(reqHost)
 	if reqHost == "" || originHost == "" || reqHost != originHost {
@@ -145,22 +155,43 @@ func requestHostMatchesOrigin(r *http.Request, origin string) bool {
 	return effectiveReqPort == effectiveOriginPort
 }
 
-func splitRequestHostPort(rawHost string) (host, port string, hasPort bool) {
+func splitRequestHostPort(rawHost string) (host, port string, hasPort, ok bool) {
 	trimmed := strings.TrimSpace(rawHost)
 	if trimmed == "" {
-		return "", "", false
+		return "", "", false, false
 	}
 	if h, p, err := net.SplitHostPort(trimmed); err == nil {
-		return strings.Trim(h, "[]"), p, true
+		portNum, portErr := strconv.Atoi(p)
+		if portErr != nil || portNum < 1 || portNum > 65535 {
+			return "", "", false, false
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if strings.ContainsAny(h, "[]") {
+				return "", "", false, false
+			}
+			addr, addrErr := netip.ParseAddr(h)
+			if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
+				return "", "", false, false
+			}
+		}
+		return h, p, true, true
 	}
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-		return trimmed[1 : len(trimmed)-1], "", false
+	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
+		if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+			return "", "", false, false
+		}
+		inner := trimmed[1 : len(trimmed)-1]
+		addr, addrErr := netip.ParseAddr(inner)
+		if addrErr != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", "", false, false
+		}
+		return inner, "", false, true
 	}
 	if strings.Contains(trimmed, ":") {
 		// Unbracketed colon that failed SplitHostPort is malformed.
-		return "", "", false
+		return "", "", false, false
 	}
-	return trimmed, "", false
+	return trimmed, "", false, true
 }
 
 func writeDocumentPreviewHeaders(c *gin.Context, content immutableObjectContent) {
@@ -200,13 +231,16 @@ func writeDocumentPreviewHeadersForMode(c *gin.Context, content immutableObjectC
 	c.Header("Cache-Control", "private, no-store")
 	// Keep Access-Control-Allow-Origin: null (without credentials) so sandboxed
 	// iframe previews can load ES module siblings, and keep cross-origin CORP so
-	// Markdown previews on the main Web origin can embed sibling images.
+	// Markdown previews on the main Web origin can embed sibling images. Always
+	// enforce COOP, Referrer-Policy, nosniff, and Permissions-Policy even when
+	// serving from a dedicated isolated preview origin.
 	c.Header("Access-Control-Allow-Origin", "null")
+	c.Header("Cross-Origin-Opener-Policy", "same-origin")
 	c.Header("Cross-Origin-Resource-Policy", "cross-origin")
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Permissions-Policy", documentPreviewPermissionsPolicy)
 	if !isolated {
 		c.Header("Content-Security-Policy", documentPreviewCSP)
-		c.Header("Permissions-Policy", documentPreviewPermissionsPolicy)
 	}
 }

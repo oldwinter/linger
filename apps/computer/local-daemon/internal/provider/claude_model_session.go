@@ -85,8 +85,16 @@ func (m ModelInvoker) claudeSessionInvoke(
 	if err != nil {
 		return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Prepare Claude credentials: " + err.Error()}, true
 	}
-	prepared, err := localworkspace.ClaudeModelInvokeEnvironment(absConfigRoot, environment)
+	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
+	defer cancel()
+	prepared, err := localworkspace.ClaudeModelInvokeEnvironment(invokeCtx, absConfigRoot, environment)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return ModelInvokeResult{Outcome: ModelInvokeCanceled, Reason: "Model invocation was canceled"}, true
+		}
+		if errors.Is(invokeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			return ModelInvokeResult{Outcome: ModelInvokeTimedOut, Reason: "Model invocation timed out"}, true
+		}
 		return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Prepare Claude credentials: " + err.Error()}, true
 	}
 	prepared = native.ClaudeEnvironment(prepared)
@@ -96,8 +104,6 @@ func (m ModelInvoker) claudeSessionInvoke(
 	if request.Mode == ModelInvokeStructured {
 		schema = request.OutputSchema
 	}
-	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
-	defer cancel()
 	answer, err := sessions.Run(invokeCtx, native.ClaudeModelRuntime{
 		Executable:      installed.ExecutablePath,
 		Version:         installed.Version,

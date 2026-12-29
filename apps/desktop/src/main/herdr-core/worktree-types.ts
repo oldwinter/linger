@@ -72,6 +72,11 @@ export interface WorktreeTreeResponse {
   readonly truncated: boolean;
 }
 
+export interface WorktreeLineRange {
+  readonly startLine: number;
+  readonly lineCount: number;
+}
+
 export interface WorktreeFileResponse {
   readonly worktree_path: string;
   readonly path: string;
@@ -82,6 +87,10 @@ export interface WorktreeFileResponse {
   readonly is_binary: boolean;
   readonly truncated: boolean;
   readonly content: string;
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly returnedLines?: number;
+  readonly hasMore?: boolean;
 }
 
 export interface WorktreeCreateInput {
@@ -155,5 +164,9 @@ export interface HerdrCoreWorktreePort {
     targetPath: string,
     relPath: string,
     maxBytes?: number,
-  ): WorktreeServiceResult<WorktreeFileResponse>;
+    range?: WorktreeLineRange,
+    signal?: AbortSignal,
+  ):
+    | WorktreeServiceResult<WorktreeFileResponse>
+    | Promise<WorktreeServiceResult<WorktreeFileResponse>>;
 }

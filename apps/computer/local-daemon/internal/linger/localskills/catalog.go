@@ -226,7 +226,7 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 	}
 	for rootIdx, root := range roots {
 		source := filepath.Join(root, command.SkillName)
-		sourceInfo, sourceInfoErr := os.Lstat(source)
+		sourceInfo, sourceInfoErr := lstatSkillPath(source)
 		if errors.Is(sourceInfoErr, os.ErrNotExist) {
 			continue
 		}
@@ -339,7 +339,7 @@ func isOwnedCrossRootSkillTarget(roots, canonicalRoots []string, currentIdx int,
 			continue
 		}
 		otherSource := filepath.Join(roots[otherIdx], skillName)
-		otherInfo, lstatErr := os.Lstat(otherSource)
+		otherInfo, lstatErr := lstatSkillPath(otherSource)
 		if lstatErr != nil {
 			continue
 		}
@@ -518,8 +518,9 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	}
 	seenReadyDirs := map[string]bool{}
 	type deferredUnsupportedEntry struct {
-		item   Candidate
-		source string
+		item            Candidate
+		source          string
+		manifestTrusted bool
 	}
 	deferredUnsupported := map[string]deferredUnsupportedEntry{}
 	var deferredUnsupportedOrder []string
@@ -557,6 +558,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		scannedEntries += count
 		for _, source := range directories {
+			inCurrentRoot := false
 			nativePath, evalErr := resolveCanonicalPath(source)
 			if evalErr == nil && nativePath != "" {
 				nativePath = filepath.Clean(nativePath)
@@ -567,7 +569,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				// ~/.codex/skills/report) to their owning root so an alias
 				// never preempts the real validated candidate with unsupported
 				// status and a zero digest (P2-2).
-				inCurrentRoot := canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
+				inCurrentRoot = canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
 				if !inCurrentRoot {
 					ownedByOtherRoot := false
 					for otherIdx, otherRoot := range canonicalRoots {
@@ -585,7 +587,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			if slotsFullByNativeEnabled && (!hasNative || !native.Enabled) {
 				continue
 			}
-			item := inspectCandidate(root, source, c.currentUID)
+			item, manifestTrusted := inspectCandidate(root, source, c.currentUID)
 			if item == nil {
 				continue
 			}
@@ -595,8 +597,9 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 					delete(deferredUnsupported, nativePath)
 				}
 				if hasNative {
-					item.Name = native.Name
-					item.Description = native.Description
+					if command.RuntimeType == "codex" {
+						item.Description = strings.Join(strings.Fields(item.Description), " ")
+					}
 					item.NativeSource = native.Source
 					enabled := native.Enabled
 					item.NativeEnabled = &enabled
@@ -612,14 +615,17 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				otherReady = append(otherReady, prioritizedCandidate{candidate: *item, path: source})
 				continue
 			}
-			// Defer unsupported candidates keyed by canonical path so a later
-			// owning-root or canonical-name candidate can replace them as ready.
-			if nativePath != "" {
+			// Defer unsupported candidates within the current root keyed by
+			// canonical path so a later canonical-name entry can replace an
+			// alias as ready. Escaping entries (outside all allowed roots) are
+			// emitted directly so distinct unsafe entries pointing to the same
+			// outside target are never silently collapsed.
+			if nativePath != "" && inCurrentRoot {
 				if prior, exists := deferredUnsupported[nativePath]; !exists {
 					deferredUnsupportedOrder = append(deferredUnsupportedOrder, nativePath)
-					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source}
+					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source, manifestTrusted: manifestTrusted}
 				} else if filepath.Base(prior.source) != filepath.Base(nativePath) && filepath.Base(source) == filepath.Base(nativePath) {
-					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source}
+					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source, manifestTrusted: manifestTrusted}
 				}
 				continue
 			}
@@ -634,19 +640,25 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		item := deferred.item
 		if native, hasNative := nativeByPath[nativePath]; hasNative {
-			item.Name = native.Name
-			item.Description = native.Description
-			item.NativeSource = native.Source
-			enabled := native.Enabled
-			item.NativeEnabled = &enabled
 			delete(nativeByPath, nativePath)
-			entry := prioritizedCandidate{candidate: item, order: native.Order, path: nativePath}
-			if native.Enabled {
-				selectedEnabled = append(selectedEnabled, entry)
-			} else {
-				nativeDisabled = append(nativeDisabled, entry)
+			if deferred.manifestTrusted && !isUnsafeCandidateErrorCode(item.ErrorCode) {
+				item.Name = native.Name
+				item.Description = native.Description
+				item.NativeSource = native.Source
+				enabled := native.Enabled
+				item.NativeEnabled = &enabled
+				entry := prioritizedCandidate{candidate: item, order: native.Order, path: nativePath}
+				if native.Enabled {
+					selectedEnabled = append(selectedEnabled, entry)
+				} else {
+					nativeDisabled = append(nativeDisabled, entry)
+				}
+				continue
 			}
-			continue
+			// Never leak untrusted frontmatter Name/Description or excerpt from
+			// a security-rejected Skill; keep the static wire-valid placeholder.
+			item.Description = unsafeCandidateDescription
+			item.ManifestExcerpt = ""
 		}
 		otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: item, path: deferred.source})
 	}
@@ -690,14 +702,58 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		// Plugin-cache and Codex `.system` Skills are inherited in place, so the
 		// package contract must not decide whether the Runtime reports them. When
 		// the tree does satisfy it the digest, size and risk flags are the real
-		// ones; when it does not — a top-level LICENSE.txt is enough — the Skill
-		// is still inherited and still listed.
-		if inspected, err := inspectSkill(filepath.Dir(native.Path), c.currentUID); err == nil {
+		// ones; when it does not -- a top-level LICENSE.txt is enough -- the Skill
+		// is still inherited and still listed. Security/permission/link failures
+		// on the Skill directory or SKILL.md must never leak untrusted frontmatter.
+		skillDirPath := filepath.Dir(native.Path)
+		var unsafeRelativeErr *catalogError
+		for _, root := range canonicalRoots {
+			if root != "" && isPathInside(root, skillDirPath) {
+				if rel, relErr := filepath.Rel(root, skillDirPath); relErr == nil && (hasWin32TrailingSpaceOrDotInPath(rel) || hasWindowsReservedDeviceNameInPath(rel)) {
+					unsafeRelativeErr = &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
+					break
+				}
+			}
+		}
+		var (
+			inspected  *InspectedSkill
+			inspectErr error
+		)
+		if unsafeRelativeErr != nil {
+			inspectErr = unsafeRelativeErr
+		} else {
+			inspected, inspectErr = inspectSkill(skillDirPath, c.currentUID)
+		}
+		if inspectErr == nil {
 			candidate.PackageSHA256 = inspected.PackageSHA256
 			candidate.FileCount = len(inspected.Files)
 			candidate.SizeBytes = inspected.SizeBytes
 			candidate.Normalizations = append([]string{}, inspected.Normalizations...)
 			candidate.RiskFlags = append([]string{}, inspected.RiskFlags...)
+		} else {
+			var unsafeErr *catalogError
+			if typed := asCatalogError(inspectErr); typed != nil && isUnsafeCandidateErrorCode(typed.Code) {
+				unsafeErr = typed
+			} else if manifestFile, _, manifestErr := openSkillFile(native.Path, c.currentUID); manifestErr != nil {
+				if typed := asCatalogError(manifestErr); typed != nil {
+					unsafeErr = typed
+				} else {
+					unsafeErr = &catalogError{Code: "LOCAL_SKILL_PERMISSIONS_UNSAFE", Message: "Local Skill ownership or permissions are unsafe"}
+				}
+			} else {
+				_ = manifestFile.Close()
+			}
+			if unsafeErr != nil {
+				candidate.Name = safeCandidateName(filepath.Base(skillDirPath))
+				candidate.Description = unsafeCandidateDescription
+				candidate.ErrorCode = unsafeErr.Code
+				candidate.ErrorDetail = unsafeErr.Message
+				candidate.ManifestExcerpt = ""
+				candidate.NativeSource = ""
+				candidate.NativeEnabled = nil
+				otherUnsupported = append(otherUnsupported, prioritizedCandidate{candidate: candidate, path: native.Path})
+				continue
+			}
 		}
 		entry := prioritizedCandidate{candidate: candidate, order: native.Order, path: native.Path}
 		if native.Enabled {

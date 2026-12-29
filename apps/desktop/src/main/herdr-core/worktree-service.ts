@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  read,
   readFileSync,
   readSync,
   realpathSync,
@@ -50,6 +51,7 @@ import type {
   WorktreeCreateInput,
   WorktreeFileResponse,
   WorktreeInfo,
+  WorktreeLineRange,
   WorktreePRInfo,
   WorktreePruneResult,
   WorktreeRemoveInput,
@@ -744,6 +746,125 @@ function formatAppLaunchFailureDetail(error: unknown): string {
   return singleLine.length > 240
     ? `${singleLine.slice(0, 237)}...`
     : singleLine;
+}
+
+const readChunk = promisify(read);
+const readAborted = {
+  ok: false,
+  status: 408,
+  code: "READ_ABORTED",
+  message: "The file read was canceled or timed out.",
+} as const;
+
+// Own the already verified descriptor. Scan for LF in bytes (never part of
+// a UTF-8 continuation), then decode the complete requested slice exactly once.
+async function readLineRange(
+  fd: number,
+  file: Pick<
+    WorktreeFileResponse,
+    "worktree_path" | "path" | "name" | "size_bytes"
+  >,
+  maxBytes: number,
+  { startLine, lineCount }: WorktreeLineRange,
+  signal?: AbortSignal,
+): Promise<WorktreeServiceResult<WorktreeFileResponse>> {
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const slice = Buffer.allocUnsafe(maxBytes);
+    let position = 0;
+    let skip = startLine - 1;
+    let returnedLines = 0;
+    let length = 0;
+    let hasMore = false;
+    let binary = false;
+    while (position < file.size_bytes) {
+      if (signal?.aborted) return readAborted;
+      const size = Math.min(chunk.length, file.size_bytes - position);
+      const { bytesRead } = await readChunk(fd, chunk, 0, size, position);
+      if (signal?.aborted) return readAborted;
+      if (!bytesRead) break;
+      const bytes = chunk.subarray(0, bytesRead);
+      if (
+        position < BINARY_SNIFF_BYTES &&
+        bytes.subarray(0, BINARY_SNIFF_BYTES - position).includes(0)
+      ) {
+        binary = true;
+        break;
+      }
+      position += bytesRead;
+      let offset = 0;
+      while (skip > 0 && offset < bytesRead) {
+        const lf = bytes.indexOf(10, offset);
+        if (lf < 0) {
+          offset = bytesRead;
+          break;
+        }
+        skip--;
+        offset = lf + 1;
+      }
+      if (offset === bytesRead) continue;
+      let end = offset;
+      while (returnedLines < lineCount && end < bytesRead) {
+        const lf = bytes.indexOf(10, end);
+        if (lf < 0) {
+          end = bytesRead;
+          break;
+        }
+        returnedLines++;
+        end = lf + 1;
+      }
+      if (length + end - offset > maxBytes) {
+        return {
+          ok: false,
+          status: 413,
+          code: "RANGE_TOO_LARGE",
+          message: "Requested lines exceed the file read byte limit.",
+        };
+      }
+      length += bytes.copy(slice, length, offset, end);
+      if (returnedLines === lineCount) {
+        hasMore = end < bytesRead;
+        if (!hasMore) {
+          hasMore = (await readChunk(fd, chunk, 0, 1, position)).bytesRead > 0;
+          if (signal?.aborted) return readAborted;
+          binary = hasMore && position < BINARY_SNIFF_BYTES && chunk[0] === 0;
+        }
+        break;
+      }
+    }
+    if (binary) {
+      returnedLines = 0;
+      hasMore = false;
+    } else if (length && slice[length - 1] !== 10) returnedLines++;
+    return {
+      ok: true,
+      data: {
+        ...file,
+        content: binary ? "" : slice.toString("utf8", 0, length),
+        language: binary ? "binary" : inferLanguage(file.name),
+        is_binary: binary,
+        truncated: hasMore,
+        line_count: returnedLines,
+        startLine,
+        endLine: startLine + returnedLines - 1,
+        returnedLines,
+        hasMore,
+      },
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 403,
+      code: "READ_FAILED",
+      message: "Unable to read workspace file.",
+    };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // A close failure must not replace the read result.
+    }
+  }
 }
 
 /**
@@ -1713,7 +1834,42 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     targetPath: string,
     relPath: string | null | undefined,
     requestedMaxBytes?: number,
-  ): WorktreeServiceResult<WorktreeFileResponse> {
+  ): WorktreeServiceResult<WorktreeFileResponse>;
+  inspectFile(
+    targetPath: string,
+    relPath: string | null | undefined,
+    requestedMaxBytes: number | undefined,
+    range: WorktreeLineRange | undefined,
+    signal?: AbortSignal,
+  ):
+    | WorktreeServiceResult<WorktreeFileResponse>
+    | Promise<WorktreeServiceResult<WorktreeFileResponse>>;
+  inspectFile(
+    targetPath: string,
+    relPath: string | null | undefined,
+    requestedMaxBytes?: number,
+    range?: WorktreeLineRange,
+    signal?: AbortSignal,
+  ):
+    | WorktreeServiceResult<WorktreeFileResponse>
+    | Promise<WorktreeServiceResult<WorktreeFileResponse>> {
+    if (
+      range &&
+      (!Number.isSafeInteger(range.startLine) ||
+        range.startLine < 1 ||
+        !Number.isSafeInteger(range.lineCount) ||
+        range.lineCount < 1 ||
+        range.lineCount > 10_000)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_RANGE",
+        message:
+          "Expected a positive start_line and line_count from 1 to 10000.",
+      };
+    }
+    if (signal?.aborted) return readAborted;
     const validated = this.#validateInspectableRoot(targetPath);
     if (!validated.ok) return validated;
 
@@ -1787,6 +1943,22 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         };
       }
       fileSize = st.size;
+      if (range) {
+        const result = readLineRange(
+          fd,
+          {
+            worktree_path: validated.rootReal,
+            path: resolved.relPath,
+            name: path.basename(resolved.relPath),
+            size_bytes: fileSize,
+          },
+          maxBytes,
+          range,
+          signal,
+        );
+        fd = undefined;
+        return result;
+      }
       const toRead = Math.min(fileSize, maxBytes);
       buf = Buffer.alloc(toRead);
       while (bytesRead < toRead) {

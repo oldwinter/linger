@@ -316,20 +316,19 @@ func TestOutboundCircuitBreakerQuotasBackoffAndManualReset(t *testing.T) {
 		t.Fatalf("expected allow after manual reset, got %+v", afterReset)
 	}
 
-	// Consecutive 429/403 responses trigger exponential backoff circuit breaker.
+	// A denial during a rate-limit wait must stop all automatic retries.
 	if a := reloaded.RecordOutboundOutcome("https://booking.example.com/slots", 429, 0); a != nil {
-		t.Fatalf("should not trip on first 429")
+		t.Fatalf("early alert: %+v", a)
 	}
-	if a := reloaded.RecordOutboundOutcome("https://booking.example.com/slots", 403, 0); a != nil {
-		t.Fatalf("should not trip on second 403")
+	alert := reloaded.RecordOutboundOutcome("https://booking.example.com/slots", 403, 0)
+	if alert == nil || !alert.ShouldNotify || alert.Reason != TripReasonExplicitDenial || alert.Target != "example.com" {
+		t.Fatalf("denial should halt immediately: %+v", alert)
 	}
-	alert := reloaded.RecordOutboundOutcome("https://booking.example.com/slots", 429, 0)
-	if alert == nil || alert.Reason != TripReasonConsecutiveHTTP || alert.Target != "example.com" {
-		t.Fatalf("expected consecutive 429/403 trip, got %+v", alert)
+	if a := reloaded.RecordOutboundOutcome("https://booking.example.com/slots", 429, 0); a != nil {
+		t.Fatalf("duplicate alert: %+v", a)
 	}
-	blockedHTTP := reloaded.CheckOutbound("https://sub.example.com/api", true)
-	if blockedHTTP.Allowed {
-		t.Fatalf("expected sub.example.com blocked after consecutive 429/403 trip")
+	if blocked := reloaded.CheckOutbound("https://sub.example.com/api", true); blocked.Allowed || !blocked.Halted {
+		t.Fatalf("denial lost: %+v", blocked)
 	}
 }
 

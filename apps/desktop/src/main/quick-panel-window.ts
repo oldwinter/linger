@@ -1,7 +1,10 @@
-// Pure window geometry, platform framing, cursor-display positioning, and
+// Pure window geometry, platform framing, display selection, and
 // smooth resize bounds for the unified Desktop Quick Panel. Electron types
 // only so unit tests exercise every platform branch without spawning windows.
-import type { BrowserWindowConstructorOptions } from "electron";
+import type { BrowserWindowConstructorOptions, Display } from "electron";
+
+import type { QuickPanelDisplayState } from "../shared/quick-note.js";
+import type { QuickPanelPlacement } from "./config.js";
 
 export const QUICK_PANEL_WIDTH = 640;
 export const QUICK_PANEL_MIN_HEIGHT = 128;
@@ -26,6 +29,88 @@ export const FALLBACK_QUICK_PANEL_WORK_AREA: QuickPanelWorkArea = {
   width: 1440,
   height: 900,
 };
+
+type PanelDisplay = Pick<Display, "id" | "bounds" | "workArea" | "label">;
+
+export function hasPositiveWorkArea(
+  display: Pick<Display, "workArea"> | undefined,
+): boolean {
+  const area = display?.workArea;
+  return Boolean(
+    area &&
+    Number.isFinite(area.x) &&
+    Number.isFinite(area.y) &&
+    Number.isFinite(area.width) &&
+    area.width > 0 &&
+    Number.isFinite(area.height) &&
+    area.height > 0,
+  );
+}
+
+export function resolveQuickPanelDisplay(
+  placement: QuickPanelPlacement,
+  displays: readonly PanelDisplay[],
+  cursor: PanelDisplay | undefined,
+  primary: PanelDisplay | undefined,
+  focusedId?: number,
+): { workArea: QuickPanelWorkArea; state: QuickPanelDisplayState } {
+  const visible = displays.filter(hasPositiveWorkArea);
+  // A transient display without a usable id can host the panel but cannot
+  // safely be offered as a persistent pin.
+  const available = visible.filter(
+    (d) => Number.isSafeInteger(d.id) && d.id !== -1,
+  );
+  const find = (id?: number) => available.find((d) => d.id === id);
+  const pinned =
+    placement.mode === "fixed" ? find(placement.fixedDisplayId) : undefined;
+  const focused = placement.mode === "cursor" ? undefined : find(focusedId);
+  const target =
+    pinned ??
+    focused ??
+    find(cursor?.id) ??
+    find(primary?.id) ??
+    available[0] ??
+    visible[0];
+  return {
+    workArea:
+      target?.workArea ??
+      [cursor, primary].find(hasPositiveWorkArea)?.workArea ??
+      FALLBACK_QUICK_PANEL_WORK_AREA,
+    state: {
+      choice:
+        placement.mode === "fixed" ? placement.fixedDisplayId : placement.mode,
+      displays: available.map(({ id, bounds, label, workArea }) => ({
+        id,
+        label: label?.trim().slice(0, 128) ?? "",
+        width: bounds?.width ?? workArea.width,
+        height: bounds?.height ?? workArea.height,
+        primary: id === primary?.id,
+      })),
+      ...(placement.mode === "fixed" && !pinned
+        ? {
+            unavailable: {
+              label: placement.fixedDisplayLabel,
+              index: placement.fixedDisplayIndex,
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+export function quickPanelPlacedBounds(
+  contentHeight: number,
+  workArea: QuickPanelWorkArea,
+  inset: number,
+): QuickPanelWorkArea {
+  const size = quickPanelResizedBounds(
+    workArea,
+    contentHeight,
+    workArea,
+    inset,
+  );
+  return { ...size, ...quickPanelPosition(size, workArea, inset) };
+}
 
 export function quickPanelShadowInset(platform: NodeJS.Platform): number {
   return platform === "win32" ? QUICK_PANEL_SHADOW_INSET : 0;

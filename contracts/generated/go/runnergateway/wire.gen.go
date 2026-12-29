@@ -3330,6 +3330,7 @@ type CapabilityLocalModelsExecute struct {
 	Kind            string   `json:"kind"`
 	Action          string   `json:"action"`
 	ModelID         string   `json:"model_id,omitempty"`
+	SelectedFiles   []string `json:"selected_files,omitempty"`
 	UnloadFirst     []string `json:"unload_first,omitempty"`
 	Force           *bool    `json:"force,omitempty"`
 	DeferUntilIdle  *bool    `json:"defer_until_idle,omitempty"`

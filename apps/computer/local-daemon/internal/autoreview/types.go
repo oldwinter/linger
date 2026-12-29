@@ -253,6 +253,10 @@ const (
 	TripReasonConsecutiveHTTP BreakerTripReason = "consecutive_429_403"
 	// TripReasonUpstreamRateLimit reports an explicit upstream rate-limit signal.
 	TripReasonUpstreamRateLimit BreakerTripReason = "upstream_rate_limited"
+	// TripReasonExplicitDenial requires a manual reset after a target refused access.
+	TripReasonExplicitDenial BreakerTripReason = "explicit_denial"
+	// TripReasonTransientLimit requires a manual reset after repeated transient failures.
+	TripReasonTransientLimit BreakerTripReason = "transient_limit"
 )
 
 // BreakerTargetState describes live counters and open-circuit state for one domain/service.
@@ -267,6 +271,10 @@ type BreakerTargetState struct {
 	TripReason        BreakerTripReason `json:"trip_reason,omitempty"`
 	TrippedAt         string            `json:"tripped_at,omitempty"`
 	CooldownUntil     string            `json:"cooldown_until,omitempty"`
+	Halted            bool              `json:"halted,omitempty"`
+	HaltedAt          string            `json:"halted_at,omitempty"`
+	AlertEmitted      bool              `json:"alert_emitted,omitempty"`
+	RetryAfterUntil   string            `json:"retry_after_until,omitempty"`
 	LastRequestAt     string            `json:"last_request_at,omitempty"`
 }
 
@@ -282,6 +290,7 @@ type BreakerAlert struct {
 	LastStatusCode    int               `json:"last_status_code,omitempty"`
 	TrippedAt         string            `json:"tripped_at"`
 	CooldownUntil     string            `json:"cooldown_until"`
+	ShouldNotify      bool              `json:"should_notify,omitempty"`
 	CanManualReset    bool              `json:"can_manual_reset"`
 }
 

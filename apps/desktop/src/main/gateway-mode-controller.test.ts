@@ -29,6 +29,7 @@ import { EnrollmentModule } from "./enrollment.js";
 import {
   GATEWAY_STOPPED_SERVICES,
   GatewayModeController,
+  formatControllerError,
   isLoopbackHostname,
   type GatewayModeTargets,
 } from "./gateway-mode-controller.js";
@@ -4051,5 +4052,113 @@ describe("GatewayModeController", () => {
     expect(config.get().standaloneGatewaySetup).toBe(false);
 
     await daemon.stop("quit");
+  });
+
+  it("formats non-Error rejections and contaminated [object Object] payloads cleanly without raw object placeholders (F3)", async () => {
+    const cycle: Record<string, unknown> = {};
+    cycle.error = cycle;
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.detail = "Socket closed";
+    const throwingObj = {};
+    Object.defineProperty(throwingObj, "message", {
+      get() {
+        throw new Error("getter boom");
+      },
+    });
+
+    expect(formatControllerError({})).toBe("Unknown error");
+    expect(formatControllerError({ ok: false })).toBe("Unknown error");
+    expect(formatControllerError("[object Object]")).toBe("Unknown error");
+    expect(
+      formatControllerError("Standalone daemon failed: [object Object]"),
+    ).toBe("Unknown error");
+    expect(
+      formatControllerError({
+        message: "Wrap: [object Object]",
+        code: "DAEMON_CRASHED",
+      }),
+    ).toBe("DAEMON_CRASHED");
+    expect(formatControllerError({ error: "Daemon binary missing" })).toBe(
+      "Daemon binary missing",
+    );
+    expect(formatControllerError({ reason: "Permission denied" })).toBe(
+      "Permission denied",
+    );
+    expect(formatControllerError(nullProto)).toBe("Socket closed");
+    expect(formatControllerError(cycle)).toBe("Unknown error");
+    expect(formatControllerError(throwingObj)).toBe("Unknown error");
+    expect(formatControllerError(new Error("boom"))).toBe("boom");
+
+    // Standalone cold-boot rejecting with a bare object {} or structured { error } never emits [object Object].
+    const { ctx, config } = createTestContext("gateway");
+    config.update({
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const fake = createFakeTargets();
+    const bareRejection: unknown = {};
+    const structuredStartRejection: unknown = {
+      error: "Gateway listen socket busy",
+    };
+    const ctrlBare = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: () => Promise.reject(bareRejection),
+        },
+      }),
+      unifiedGateway: {
+        getStatus: async () => ({
+          daemonReachable: true,
+          running: false,
+          enabled: true,
+          port: 23333,
+          baseUrl: "http://127.0.0.1:23333/v1",
+          endpoints: {
+            base: "http://127.0.0.1:23333/v1",
+            openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+            openaiResponses: "http://127.0.0.1:23333/v1/responses",
+            anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+            openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+            audioTranscriptions:
+              "http://127.0.0.1:23333/v1/audio/transcriptions",
+            audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+            imagesGenerations: "http://127.0.0.1:23333/v1/images/generations",
+            models: "http://127.0.0.1:23333/v1/models",
+          },
+          lanEnabled: false,
+          lanEffective: false,
+          lanAddresses: [],
+          lanBaseUrls: [],
+          airgapEnabled: false,
+          airgapLanSuspended: false,
+          allowUnauthenticatedLocalhost: false,
+          authRequiredEffective: true,
+          autoLoadIdle: true,
+          idleUnloadTtlSec: 0,
+          activeRequests: 0,
+          hasApiKey: true,
+          maskedApiKey: "sk-lx-****1234",
+          modelCount: 0,
+          exposedModelCount: 0,
+          loadedModelCount: 0,
+          modelExposure: {},
+        }),
+        start: () => Promise.reject(structuredStartRejection),
+      },
+      now: () => "2026-12-29T18:45:00.000Z",
+    });
+    await ctrlBare.start(ctx);
+    expect(ctrlBare.getState().lastError).toBe(
+      "Standalone daemon failed: Unknown error",
+    );
+    expect(ctrlBare.getState().lastError).not.toContain("[object Object]");
+    expect(ctrlBare.getState().gatewayAutoStartError).toBe(
+      "Gateway listen socket busy",
+    );
+    expect(ctrlBare.getState().gatewayAutoStartError).not.toContain(
+      "[object Object]",
+    );
   });
 });

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -42,7 +41,10 @@ func resolveCanonicalPath(path string) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(handle)
+	return finalPathFromWindowsHandle(handle)
+}
 
+func finalPathFromWindowsHandle(handle windows.Handle) (string, error) {
 	fileType, err := windows.GetFileType(handle)
 	if err != nil {
 		return "", err
@@ -79,6 +81,25 @@ func resolveCanonicalPath(path string) (string, error) {
 		buf = make([]uint16, nextSize)
 	}
 	return "", errors.New("resolved Windows final path exceeded retry limit")
+}
+
+func lstatSkillPath(path string) (os.FileInfo, error) {
+	openPath, err := windowsOpenPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.Lstat(openPath)
+}
+
+func openSkillRoot(root string) (*os.Root, error) {
+	if root == "" {
+		return os.OpenRoot("")
+	}
+	openPath, err := windowsOpenPath(root)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(openPath)
 }
 
 // isDirectoryJunction reports whether info represents an NTFS directory mount
@@ -129,36 +150,11 @@ func windowsOpenPath(path string) (string, error) {
 	if path == "" {
 		return "", os.ErrInvalid
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if strings.HasPrefix(abs, `\\.\`) || hasUnsafeWindowsStreamSeparator(abs) {
-		return "", errors.New("unsafe Windows path")
-	}
-	if strings.HasPrefix(abs, `\\?\`) || len(abs) < 248 {
-		return abs, nil
-	}
-	if strings.HasPrefix(abs, `\\`) {
-		return `\\?\UNC\` + strings.TrimPrefix(abs, `\\`), nil
-	}
-	return `\\?\` + abs, nil
+	return win32ExtendedPath(path)
 }
 
 // normalizeWindowsFinalPath accepts only canonical DOS (`\\?\C:\...`) or UNC
 // (`\\?\UNC\server\share...`) prefixes from GetFinalPathNameByHandle.
 func normalizeWindowsFinalPath(raw string) (string, error) {
-	if raw == "" || strings.IndexByte(raw, 0) >= 0 {
-		return "", errors.New("invalid Windows final path")
-	}
-	if rest, ok := strings.CutPrefix(raw, `\\?\UNC\`); ok {
-		server, after, hasSlash := strings.Cut(rest, `\`)
-		share, _, _ := strings.Cut(after, `\`)
-		if hasSlash && server != "" && server != "." && server != ".." && !strings.ContainsAny(server, `/?*`) && share != "" && share != "." && share != ".." {
-			return `\\` + rest, nil
-		}
-	} else if rest, ok := strings.CutPrefix(raw, `\\?\`); ok && len(rest) >= 3 && ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) && rest[1] == ':' && rest[2] == '\\' {
-		return rest, nil
-	}
-	return "", errors.New("unsupported Windows final path prefix")
+	return normalizeWin32FinalPath(raw)
 }

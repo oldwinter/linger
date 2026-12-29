@@ -999,10 +999,14 @@ func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing
 		memoryEntryReads  int
 		rejectRegenStatus int
 		observedInHandler struct {
-			checked    bool
-			templateID string
-			lengthMode string
-			hasManual  bool
+			checked         bool
+			optionsExplicit bool
+			templateID      string
+			lengthMode      string
+			templateNameEn  string
+			dbTemplateID    string
+			dbLengthMode    string
+			dbHasManual     bool
 		}
 		envPoolForHook *pgxpool.Pool
 		hookCaptureID  string
@@ -1021,33 +1025,58 @@ func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing
 				"content": "## Executive Summary\n- Board approved " + fusedMemorySecret,
 			})
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/internal/v1/memory/meetings/") && strings.HasSuffix(r.URL.Path, "/regenerate"):
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
 			mu.Lock()
 			reject := rejectRegenStatus
 			pool := envPoolForHook
 			capID := hookCaptureID
 			mu.Unlock()
-			// [P3-3] Verify requested template/length/manual_requested_at were ALREADY
-			// committed in PostgreSQL before Memory was called (zero worker race).
+			// [P3-3] Verify resolved options are bound in the Memory RPC request
+			// while public.meeting_summary_configs remains untouched mid-RPC
+			// (zero speculative DB writes before Memory accepts as pending).
 			if pool != nil && capID != "" {
 				var tplID, lenMode *string
 				var manualAt *time.Time
-				if err := pool.QueryRow(r.Context(), `
+				err := pool.QueryRow(r.Context(), `
 					SELECT template_id, length_mode, manual_requested_at
 					FROM meeting_summary_configs
 					WHERE capture_session_id=$1
 					LIMIT 1
-				`, capID).Scan(&tplID, &lenMode, &manualAt); err == nil {
-					mu.Lock()
-					observedInHandler.checked = true
+				`, capID).Scan(&tplID, &lenMode, &manualAt)
+				mu.Lock()
+				observedInHandler = struct {
+					checked         bool
+					optionsExplicit bool
+					templateID      string
+					lengthMode      string
+					templateNameEn  string
+					dbTemplateID    string
+					dbLengthMode    string
+					dbHasManual     bool
+				}{checked: true}
+				if v, ok := reqBody["options_explicit"].(bool); ok {
+					observedInHandler.optionsExplicit = v
+				}
+				if v, ok := reqBody["template_id"].(string); ok {
+					observedInHandler.templateID = v
+				}
+				if v, ok := reqBody["length_mode"].(string); ok {
+					observedInHandler.lengthMode = v
+				}
+				if v, ok := reqBody["template_name_en"].(string); ok {
+					observedInHandler.templateNameEn = v
+				}
+				if err == nil {
 					if tplID != nil {
-						observedInHandler.templateID = *tplID
+						observedInHandler.dbTemplateID = *tplID
 					}
 					if lenMode != nil {
-						observedInHandler.lengthMode = *lenMode
+						observedInHandler.dbLengthMode = *lenMode
 					}
-					observedInHandler.hasManual = manualAt != nil
-					mu.Unlock()
+					observedInHandler.dbHasManual = manualAt != nil
 				}
+				mu.Unlock()
 			}
 			if reject != 0 {
 				w.Header().Set("Content-Type", "application/json")
@@ -1284,7 +1313,10 @@ func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing
 		t.Fatalf("P3-1 expected canonical lowercase 'decisions_actions', got %+v err=%v", normSeries, err)
 	}
 
-	// [P3-3] Regenerate commits template/length BEFORE calling Memory and rolls back on Memory 409!
+	// [P3-3] Regenerate binds resolved options on the Memory RPC request without
+	// speculative DB writes: on Memory 409, DB stays untouched; on Memory 200
+	// pending, Memory receives options_explicit=true + one_on_one/concise while
+	// DB stays untouched mid-RPC and confirms one_on_one/concise after pending!
 	mu.Lock()
 	envPoolForHook = env.pool
 	hookCaptureID = captureID
@@ -1296,21 +1328,22 @@ func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing
 	}, ""); status != http.StatusConflict {
 		t.Fatalf("P3-3 expected 409 on memory reject, got %d body=%s", status, body)
 	}
-	// Verify DB was rolled back to NULL template_id/length_mode while preserving last_summary_memo_fused=true!
+	// Verify DB stayed completely untouched (NULL overrides, NULL manual_requested_at, preserved memo taint).
 	var afterRejectTpl, afterRejectLen *string
+	var afterRejectManual *time.Time
 	var afterRejectFused bool
 	if err := env.pool.QueryRow(t.Context(), `
-		SELECT template_id, length_mode, last_summary_memo_fused
+		SELECT template_id, length_mode, manual_requested_at, last_summary_memo_fused
 		FROM meeting_summary_configs
 		WHERE tenant_id=$1 AND owner_actor_id=$2 AND capture_session_id=$3
-	`, acmeTenant, aliceActorID, captureID).Scan(&afterRejectTpl, &afterRejectLen, &afterRejectFused); err != nil {
+	`, acmeTenant, aliceActorID, captureID).Scan(&afterRejectTpl, &afterRejectLen, &afterRejectManual, &afterRejectFused); err != nil {
 		t.Fatal(err)
 	}
-	if afterRejectTpl != nil || afterRejectLen != nil || !afterRejectFused {
-		t.Fatalf("P3-3 expected rollback to NULL overrides with memo taint preserved, got tpl=%v len=%v fused=%t", afterRejectTpl, afterRejectLen, afterRejectFused)
+	if afterRejectTpl != nil || afterRejectLen != nil || afterRejectManual != nil || !afterRejectFused {
+		t.Fatalf("P3-3 expected untouched NULL overrides/manual_requested_at with memo taint preserved, got tpl=%v len=%v manual=%v fused=%t",
+			afterRejectTpl, afterRejectLen, afterRejectManual, afterRejectFused)
 	}
-	// Now allow Memory 200 and verify DB ALREADY had template_id='one_on_one' + length_mode='concise' inside Memory handler!
-	// First restore workspace default to customTpl + detailed so we can also prove [R4-P2] non-sticky regenerate overrides!
+	// Restore workspace default to customTpl + detailed so we can also prove [R4-P2] non-sticky regenerate overrides!
 	if status, _, body := env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/preferences", map[string]any{
 		"default_template_id": customTpl.Id,
 		"default_length_mode": "detailed",
@@ -1337,17 +1370,42 @@ func TestAnarlogR3ClearedMemoIsolationWorkspaceDefaultAndIDValidation(t *testing
 	mu.Lock()
 	obs := observedInHandler
 	mu.Unlock()
-	if !obs.checked || obs.templateID != "one_on_one" || obs.lengthMode != "concise" || !obs.hasManual {
-		t.Fatalf("P3-3 expected config committed before Memory call, observed=%+v", obs)
+	if !obs.checked || !obs.optionsExplicit || obs.templateID != "one_on_one" || obs.lengthMode != "concise" ||
+		obs.dbTemplateID != "" || obs.dbLengthMode != "" || obs.dbHasManual {
+		t.Fatalf("P3-3 expected bound RPC options with zero speculative DB write mid-RPC, observed=%+v", obs)
+	}
+	var confirmedTpl, confirmedLen *string
+	var confirmedManual *time.Time
+	var confirmedFused bool
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT template_id, length_mode, manual_requested_at, last_summary_memo_fused
+		FROM meeting_summary_configs
+		WHERE tenant_id=$1 AND owner_actor_id=$2 AND capture_session_id=$3
+	`, acmeTenant, aliceActorID, captureID).Scan(&confirmedTpl, &confirmedLen, &confirmedManual, &confirmedFused); err != nil {
+		t.Fatal(err)
+	}
+	if confirmedTpl == nil || *confirmedTpl != "one_on_one" ||
+		confirmedLen == nil || *confirmedLen != "concise" ||
+		confirmedManual == nil || !confirmedFused {
+		t.Fatalf("P3-3 expected confirmed one_on_one/concise after 200 pending, got tpl=%v len=%v manual=%v fused=%t",
+			confirmedTpl, confirmedLen, confirmedManual, confirmedFused)
 	}
 
 	// [R4-P2] Subsequent POST .../summary/regenerate {} (no explicit template/length)
-	// MUST overwrite prior explicit overrides with NULL so BOTH HTTP response AND
-	// persisted config / SQL view / ResolveQuickNotesContext resolve to workspace
-	// default (customTpl + detailed) with zero stickiness and preserved memo taint!
+	// binds resolved workspace customTpl + detailed onto the Memory RPC request AND
+	// confirms NULL explicit overrides in meeting_summary_configs so BOTH HTTP
+	// response AND persisted config / SQL view / ResolveQuickNotesContext resolve
+	// to workspace default (customTpl + detailed) with zero stickiness and preserved memo taint!
 	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/me/meetings/"+captureID+"/summary/regenerate", map[string]any{}, "")
 	if status != http.StatusOK {
 		t.Fatalf("R4-P2 empty regenerate status=%d body=%s", status, body)
+	}
+	mu.Lock()
+	obsReset := observedInHandler
+	mu.Unlock()
+	if !obsReset.checked || !obsReset.optionsExplicit || obsReset.templateID != customTpl.Id ||
+		obsReset.lengthMode != "detailed" || obsReset.templateNameEn != "Exec Brief R3" {
+		t.Fatalf("R4-P2 expected empty regenerate RPC to bind workspace custom template, observed=%+v", obsReset)
 	}
 	var defaultRegenResp httpapi.MeetingSummaryRegenerateResult
 	if err := json.Unmarshal(body, &defaultRegenResp); err != nil ||

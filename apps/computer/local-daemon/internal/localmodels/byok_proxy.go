@@ -167,6 +167,7 @@ func startByokPathProxyWithAirlock(
 	transport = cancelClosingRoundTripper{base: transport}
 	transport = networkactivity.DeviceTransport(transport, "model", "unknown", true)
 	airlockActive := airlock != nil
+	var airlockRT *privacy.AirlockRoundTripper
 	if airlock != nil {
 		cfg := *airlock
 		if cfg.DefaultProtocol == "" || cfg.DefaultProtocol == privacy.ProtocolUnknown {
@@ -186,7 +187,8 @@ func startByokPathProxyWithAirlock(
 			proxySessionID := "byok-proxy-" + sessHex
 			cfg.SessionIDFunc = func(*http.Request) string { return proxySessionID }
 		}
-		transport = privacy.NewAirlockRoundTripper(transport, cfg)
+		airlockRT = privacy.NewAirlockRoundTripper(transport, cfg)
+		transport = airlockRT
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -223,12 +225,17 @@ func startByokPathProxyWithAirlock(
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				return fmt.Errorf("upstream redirect (%d) is not allowed", resp.StatusCode)
 			}
+			if resp.StatusCode >= 400 && resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.ActionBlock) &&
+				resp.Request != nil && (resp.Request.ContentLength != 0 || len(resp.Request.TransferEncoding) > 0) {
+				resp.Header.Set("Connection", "close")
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return
 			}
+			closeProxyConnIfUnread(w, r)
 			if isUpstreamTimeoutError(err) {
 				w.WriteHeader(http.StatusGatewayTimeout)
 				return
@@ -239,16 +246,18 @@ func startByokPathProxyWithAirlock(
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopbackProxyHost(r.Host, boundPort) {
+			closeProxyConnIfUnread(w, r)
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
 		if r.Header.Get("Origin") != "" {
+			closeProxyConnIfUnread(w, r)
 			http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/health" {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				writeProxyMethodNotAllowed(w, r)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -256,11 +265,13 @@ func startByokPathProxyWithAirlock(
 		}
 		strippedPath, ok := stripCapabilityPrefix(r.URL.Path, capabilityToken)
 		if !ok {
+			closeProxyConnIfUnread(w, r)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		if airgap.Enabled() && airgap.CheckURL(creds.BaseURL) != nil {
 			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "prompt", reqURL.Hostname())
+			closeProxyConnIfUnread(w, r)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":{"code":"` + airgap.ErrorCodeCloudModelBlocked + `","message":"Air-Gapped Mode is active: remote BYOK endpoints are blocked. Switch to a local loopback model to continue.","suggested_action":"switch_local_model"}}`))
@@ -269,14 +280,14 @@ func startByokPathProxyWithAirlock(
 		switch r.Method {
 		case http.MethodGet, http.MethodPost, http.MethodHead:
 		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			writeProxyMethodNotAllowed(w, r)
 			return
 		}
 		isInferencePath := false
 		switch strippedPath {
 		case "/v1/models", "/models":
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				writeProxyMethodNotAllowed(w, r)
 				return
 			}
 		case "/v1/chat/completions", "/chat/completions",
@@ -284,11 +295,12 @@ func startByokPathProxyWithAirlock(
 			"/v1/messages", "/messages",
 			"/v1/messages/count_tokens", "/messages/count_tokens":
 			if r.Method != http.MethodPost {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				writeProxyMethodNotAllowed(w, r)
 				return
 			}
 			isInferencePath = true
 		default:
+			closeProxyConnIfUnread(w, r)
 			http.NotFound(w, r)
 			return
 		}
@@ -316,12 +328,23 @@ func startByokPathProxyWithAirlock(
 		cleanReq.URL.RawQuery = sanitizeByokQuery(strippedPath, r.URL.RawQuery)
 		cleanReq.URL.ForceQuery = false
 		cleanReq.RequestURI = ""
+		if airlockRT != nil {
+			var handled bool
+			cleanReq, handled = airlockRT.PrepareServerReadOnlyRequest(w, cleanReq, targetBase)
+			if handled {
+				return
+			}
+		}
 		proxy.ServeHTTP(w, cleanReq)
 	})
 
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
+		// ReadTimeout bounds request body reads and post-flush unread body
+		// cleanup; Go's net/http clears the read deadline on body EOF so long
+		// SSE response streams (WriteTimeout == 0) remain unaffected.
+		ReadTimeout: 30 * time.Second,
 	}
 	serveDone := make(chan struct{})
 	go func() {
@@ -340,6 +363,20 @@ func startByokPathProxyWithAirlock(
 	}
 	registerActiveByokProxy(p)
 	return p, nil
+}
+
+// closeProxyConnIfUnread sets Connection: close before an early proxy rejection
+// whenever the client request carries a framed or streaming body, preventing
+// net/http's pre-reply drain loop from stalling error responses until ReadTimeout.
+func closeProxyConnIfUnread(w http.ResponseWriter, r *http.Request) {
+	if r != nil && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+		w.Header().Set("Connection", "close")
+	}
+}
+
+func writeProxyMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	closeProxyConnIfUnread(w, r)
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
 // sanitizeByokQuery drops client query parameters on all BYOK proxy routes
