@@ -24,7 +24,10 @@ import {
   roomContextTelemetryQueryKey,
   roomMessagesQueryKey,
 } from "../../room-queries";
-import { ComposerContextGauge } from "../composer-context-gauge";
+import {
+  ComposerContextGauge,
+  OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
+} from "../composer-context-gauge";
 import { RoomNoticeRow } from "../room-notice-row";
 
 const actor = {
@@ -59,12 +62,25 @@ async function open(
   busy = false,
   canManage = true,
   cooldown = 0,
+  profile?: {
+    contextWindow: number;
+    autoThreshold: number;
+    telemetryThreshold: number;
+    model: string;
+  },
 ) {
+  const { contextWindow, autoThreshold, telemetryThreshold, model } =
+    profile ?? {
+      contextWindow: 10000,
+      autoThreshold: 7000,
+      telemetryThreshold: 9000,
+      model: "localmodels-omlx-qwen3/qwen3-8b",
+    };
   const { server, client } = createTestTeamHubRuntime();
   const cache = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  let used = 8000;
+  let used = Math.max(8000, autoThreshold + 1);
   const readMessages = vi.fn(async () => (used === 2400 ? [notice] : []));
   function Timeline() {
     const { data } = useQuery({
@@ -91,13 +107,16 @@ async function open(
             agent_display_name: "Assistant",
             runtime_type: runtime,
             availability: "exact",
-            model:
-              runtime === "pi" ? "localmodels-omlx-qwen3/qwen3-8b" : "test",
-            context_window: 10000,
+            model: runtime === "pi" ? model : "test",
+            context_window: contextWindow,
             compaction_count: 0,
             can_manage_compaction: canManage,
             pi_threshold_control: runtime === "pi",
-            ...(runtime === "pi" ? { compaction_threshold_tokens: 9000 } : {}),
+            ...(runtime === "pi"
+              ? {
+                  compaction_threshold_tokens: telemetryThreshold,
+                }
+              : {}),
             is_local: runtime === "pi",
             instruction_tier: "minimal",
             last_usage: {
@@ -107,7 +126,7 @@ async function open(
               cache_write: 0,
               reasoning: 0,
               context_used_tokens: used,
-              occupancy_pct: used / 100,
+              occupancy_pct: (used * 100) / contextWindow,
             },
             session_usage: {
               input: 8000,
@@ -135,7 +154,9 @@ async function open(
     return {
       status: action === "inspect" ? "inspected" : "configured",
       threshold_percent: threshold_percent ?? 0,
-      compaction_threshold_tokens: (threshold_percent ?? 70) * 100,
+      compaction_threshold_tokens: threshold_percent
+        ? (contextWindow * threshold_percent) / 100
+        : autoThreshold,
     };
   });
   server.on("POST", "/v0/rooms/{roomId}/context-compact", ({ body }) => {
@@ -159,13 +180,32 @@ async function open(
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  if (profile) {
+    // At 25% usage the gauge may be hidden until /context opens it.
+    fireEvent(
+      window,
+      new CustomEvent(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, {
+        detail: { roomId: "room" },
+      }),
+    );
+  }
   const trigger = await screen.findByTestId("composer-context-gauge-trigger");
-  if (canManage) fireEvent.click(trigger);
-  else fireEvent.mouseEnter(screen.getByTestId("composer-context-gauge"));
+  if (!profile) {
+    if (canManage) fireEvent.click(trigger);
+    else fireEvent.mouseEnter(screen.getByTestId("composer-context-gauge"));
+  }
   return {
     post,
     readMessages,
     trigger,
+    refreshCooldown: async (ms: number) => {
+      cooldown = ms;
+      await act(async () => {
+        await cache.invalidateQueries({
+          queryKey: ["context-compaction", "tenant", "room", "agent", "pi"],
+        });
+      });
+    },
     refresh: async (value: number) => {
       used = value;
       await act(async () => {
@@ -314,4 +354,37 @@ it("reports measured headroom, distinguishes low space from cooldown and retries
     agent_actor_id: "agent",
   });
   expect(screen.queryByText(/Low context space/)).toBeNull();
+});
+
+it("shows another pause in the same popover after manual recovery at the 128K local threshold", async () => {
+  const { refresh, refreshCooldown, post } = await open(
+    "pi",
+    false,
+    false,
+    true,
+    300000,
+    {
+      model: "localmodels-lib-omlx-gpt-oss/gpt-oss-20b",
+      contextWindow: 131072,
+      telemetryThreshold: 114688,
+      autoThreshold: 32768,
+    },
+  );
+  const popover = screen.getByTestId("composer-context-popover");
+  const retry = { name: "Retry compaction now" };
+  expect(await screen.findByRole("button", retry)).toBeEnabled();
+  expect(popover).toHaveTextContent("Auto-compacts near 32.8K");
+  expect(screen.queryByText(/Low context space/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", retry));
+  expect(await screen.findByText("Context compacted.")).toBeVisible();
+  expect(screen.queryByRole("button", retry)).toBeNull();
+  await refresh(32770);
+  await refreshCooldown(295000);
+  expect(await screen.findByRole("button", retry)).toBeEnabled();
+  expect(screen.getByText(/temporarily paused/)).toBeVisible();
+  expect(screen.queryByText("Context compacted.")).toBeNull();
+  expect(screen.getByTestId("composer-context-popover")).toBe(popover);
+  expect(post).toHaveBeenLastCalledWith(
+    expect.objectContaining({ action: "inspect" }),
+  );
 });

@@ -223,11 +223,12 @@ func PiCompactionCooldownMillis(contextKey string) int64 {
 	}
 	piResidents.mu.Lock()
 	defer piResidents.mu.Unlock()
+	var latest int64
 	for _, entry := range piResidents.entries {
 		p := entry.proc
 		if !entry.retiring && p.res.contextKey == contextKey && !p.res.isPrestart() && piResidents.live(p) {
-			return max(0, p.compactionRetryAt.Load()-time.Now().UnixMilli())
+			latest = max(latest, p.compactionRetryAt.Load())
 		}
 	}
-	return 0
+	return max(0, latest-time.Now().UnixMilli())
 }

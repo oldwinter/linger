@@ -89,6 +89,17 @@ type piMCPSyncVerdict struct {
 	Error string `json:"error,omitempty"`
 }
 
+// Allow small clock differences between Pi and the Daemon without
+// extending the five-minute ceiling. Only an explicit zero clears a pause.
+func (p *piProcess) observeCompactionCooldown(value string, now time.Time) {
+	deadline, err := strconv.ParseInt(value, 10, 64)
+	limit := now.Add(5 * time.Minute)
+	if err != nil || (deadline != 0 && deadline <= now.UnixMilli()) || deadline > limit.Add(5*time.Second).UnixMilli() {
+		return
+	}
+	p.compactionRetryAt.Store(min(deadline, limit.UnixMilli()))
+}
+
 // answerDialog answers an extension UI request. The managed extension's
 // review goes to the bound turn; its MCP sync result goes to the in-flight
 // attachment; any other dialog is cancelled, as no one can answer it, and
@@ -122,9 +133,7 @@ func (p *piProcess) answerDialog(frame []byte) {
 		return
 	}
 	if request.Method == "setStatus" && request.StatusKey == "linger.compaction_cooldown" {
-		if deadline, err := strconv.ParseInt(request.StatusText, 10, 64); err == nil && deadline >= 0 && deadline <= time.Now().Add(5*time.Minute).UnixMilli() {
-			p.compactionRetryAt.Store(deadline)
-		}
+		p.observeCompactionCooldown(request.StatusText, time.Now())
 		return
 	}
 	if request.Method == "setStatus" && request.StatusKey == piCompactionFailureStatusKey {

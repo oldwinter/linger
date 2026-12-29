@@ -129,7 +129,13 @@ func (a *App) piCompactionThreshold(c *gin.Context, target collaboration.RoomCom
 	if err != nil || json.Unmarshal(encoded, &result) != nil || !validPiThresholdReceipt(req, result, target.Window) {
 		result = httpapi.RoomContextCompactResult{Status: "unavailable"}
 	} else if ms, ok := data["cooldown_ms"].(float64); ok && ms > 0 && ms <= 300000 && result.Status == "inspected" {
-		c.Header("X-Linger-Compaction-Cooldown-Ms", strconv.Itoa(int(ms)))
+		const cooldownHeader = "X-Linger-Compaction-Cooldown-Ms"
+		c.Header(cooldownHeader, strconv.Itoa(int(ms)))
+		// Extend only the responses already granted CORS by the middleware.
+		if headers := c.Writer.Header(); headers.Get("Access-Control-Allow-Origin") != "" {
+			const expose = "Access-Control-Expose-Headers"
+			c.Header(expose, headers.Get(expose)+", "+cooldownHeader)
+		}
 	}
 	c.JSON(http.StatusOK, result)
 }

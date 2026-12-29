@@ -4926,6 +4926,10 @@ export function registerCompactionGuard(
   let pendingPreRunOverflow = null;
   let retryAt = 0;
   let failures = 0;
+  const armCooldown = (ctx) => {
+    retryAt = Date.now() + 300_000;
+    ctx?.ui?.setStatus?.("linger.compaction_cooldown", String(retryAt));
+  };
   const resetCooldown = (ctx) => {
     failures = 0;
     if (retryAt) ctx?.ui?.setStatus?.("linger.compaction_cooldown", "0");
@@ -4953,8 +4957,7 @@ export function registerCompactionGuard(
     pendingPreRunOverflow = null;
     // Pause proactive threshold work only. An actual overflow still needs
     // recovery or the existing fail-fast verdict before any model request.
-    if (event?.reason === "manual" || (Date.now() >= retryAt && retryAt !== 0))
-      resetCooldown(ctx);
+    if (retryAt && Date.now() >= retryAt) resetCooldown(ctx);
     if (event?.reason === "threshold" && retryAt) return { cancel: true };
     const branch =
       ctx?.sessionManager?.getBranch?.() ?? event?.branchEntries ?? [];
@@ -5012,33 +5015,14 @@ export function registerCompactionGuard(
         ),
       };
     }
-    if (event?.reason === "manual") {
-      // Keep Pi's native single manual compression and caller instructions.
-      if (
-        !pins ||
-        !ctx?.model ||
-        typeof ctx.modelRegistry?.streamSimple !== "function"
-      )
-        return undefined;
-      return finish(
-        await compactFn(
-          preparation,
-          ctx.model,
-          undefined,
-          undefined,
-          event.customInstructions,
-          event.signal,
-          ctx.thinkingLevel,
-          ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
-        ),
-      );
-    }
+    const manual = event?.reason === "manual";
+    if (manual && !pins) return undefined;
     const phaseAtStart = runPhase;
     const contextWindow = positiveInt(ctx?.model?.contextWindow);
     if (
       !preparation ||
       !ctx?.model ||
-      contextWindow === undefined ||
+      (!manual && contextWindow === undefined) ||
       typeof ctx?.modelRegistry?.streamSimple !== "function"
     ) {
       return undefined;
@@ -5160,23 +5144,41 @@ export function registerCompactionGuard(
       };
     };
 
+    const compress = (prep) =>
+      compactFn(
+        prep,
+        ctx.model,
+        undefined,
+        undefined,
+        customInstructions,
+        event.signal,
+        ctx.thinkingLevel,
+        wrappedStreamFn,
+        undefined,
+        { enabled: false, maxRetries: 0 },
+        undefined,
+        undefined,
+      );
+
+    if (manual) {
+      // A manual attempt bypasses the pause without consuming it.
+      try {
+        const result = await compress(preparation);
+        if (event.signal?.aborted || lastResponse?.stopReason === "aborted")
+          return { cancel: true };
+        const completed = finish(result);
+        resetCooldown(ctx);
+        return completed;
+      } catch (error) {
+        armCooldown(ctx);
+        throw error;
+      }
+    }
+
     const conductCompress = async (prep) => {
       resetAttemptObservations();
       try {
-        const result = await compactFn(
-          prep,
-          ctx.model,
-          undefined,
-          undefined,
-          customInstructions,
-          event.signal,
-          ctx.thinkingLevel,
-          wrappedStreamFn,
-          undefined,
-          { enabled: false, maxRetries: 0 },
-          undefined,
-          undefined,
-        );
+        const result = await compress(prep);
         if (event.signal?.aborted || lastResponse?.stopReason === "aborted") {
           return {
             ok: false,
@@ -5230,8 +5232,7 @@ export function registerCompactionGuard(
       result.status === "failed" &&
       ++failures >= 2
     ) {
-      retryAt = Date.now() + 300_000;
-      ctx?.ui?.setStatus?.("linger.compaction_cooldown", String(retryAt));
+      armCooldown(ctx);
     }
     const isPreOrMidRun = phaseAtStart !== "post_run";
     if (isPreOrMidRun) {

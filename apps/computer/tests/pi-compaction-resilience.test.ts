@@ -225,3 +225,146 @@ it.each(["prefix", "tail"])(
     }
   },
 );
+
+const localModel = {
+  provider: "localmodels-lib-omlx-gpt-oss",
+  id: "gpt-oss-20b",
+  api: "openai-completions",
+  baseUrl: "http://127.0.0.1:8000/v1",
+  contextWindow: 131072,
+  maxTokens: 4096,
+};
+
+it("re-arms a failed manual retry at the 128K local threshold until a successful retry", async () => {
+  const error = new Error("manual failed");
+  const compact = vi.fn(async () => ({
+    firstKeptEntryId: "keep",
+    summary: "recovered",
+    tokensBefore: 32769,
+  }));
+  compact.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+  const hook = await guard(compact);
+  const setStatus = vi.fn();
+  const attempt = (reason: string) =>
+    hook("session_before_compact")(
+      {
+        reason,
+        preparation: { ...preparation, tokensBefore: 32769 },
+        branchEntries: [user("one", "initial"), user("keep", "continue")],
+      },
+      { ...ctx, model: localModel, ui: { setStatus } },
+    );
+  await attempt("threshold");
+  await attempt("threshold");
+  expect(setStatus).toHaveBeenCalledTimes(1);
+  compact.mockRejectedValueOnce(error);
+  await expect(attempt("manual")).rejects.toBe(error);
+  expect(setStatus).toHaveBeenCalledTimes(2);
+  for (const [key, deadline] of setStatus.mock.calls) {
+    expect(key).toBe("linger.compaction_cooldown");
+    expect(Number(deadline)).toBeGreaterThan(Date.now());
+  }
+  for (let i = 0; i < 3; i++)
+    expect(await attempt("threshold")).toEqual({ cancel: true });
+  expect(compact).toHaveBeenCalledTimes(3);
+  expect((await attempt("manual"))?.compaction?.summary).toContain("recovered");
+  expect(setStatus).toHaveBeenLastCalledWith("linger.compaction_cooldown", "0");
+  expect((await attempt("threshold"))?.compaction?.summary).toContain(
+    "recovered",
+  );
+  expect(compact).toHaveBeenCalledTimes(5);
+});
+
+it("wraps manual loopback oMLX compression and defaults only blank instructions", async () => {
+  const pi = await import(new URL("../tools/pi-mcp.mjs", import.meta.url).href);
+  const hooks = new Map<string, Hook>();
+  const streamSimple = vi.fn(() => ({
+    result: async () => ({ stopReason: "stop" }),
+  }));
+  const instructions: string[] = [];
+  pi.registerCompactionGuard(
+    {
+      on: (name: string, fn: Hook) => hooks.set(name, fn),
+      getSettings: () => ({ retry: { provider: { timeoutMs: 12345 } } }),
+    },
+    {
+      compactFn: async (
+        _prep: unknown,
+        model: unknown,
+        _key: unknown,
+        _headers: unknown,
+        focus: string,
+        _signal: unknown,
+        _level: unknown,
+        stream: (
+          ...args: unknown[]
+        ) => Promise<{ result: () => Promise<unknown> }>,
+      ) => {
+        instructions.push(focus);
+        const request = await stream(
+          model,
+          {},
+          { headers: { "X-Existing": "1" } },
+        );
+        await request.result();
+        return {
+          firstKeptEntryId: "keep",
+          summary: "done",
+          tokensBefore: 32769,
+        };
+      },
+    },
+  );
+  for (const customInstructions of [undefined, "  ", "specific"]) {
+    await hooks.get("session_before_compact")!(
+      {
+        reason: "manual",
+        customInstructions,
+        preparation,
+        branchEntries: [user("first", "first"), user("keep", "last")],
+      },
+      { model: localModel, modelRegistry: { streamSimple } },
+    );
+  }
+  expect(instructions).toEqual([
+    pi.AUTO_COMPACTION_KEEP_INSTRUCTIONS,
+    pi.AUTO_COMPACTION_KEEP_INSTRUCTIONS,
+    "specific",
+  ]);
+  expect(streamSimple).toHaveBeenCalledTimes(3);
+  expect(streamSimple).toHaveBeenCalledWith(
+    localModel,
+    {},
+    expect.objectContaining({
+      timeoutMs: 12345,
+      headers: { "X-Existing": "1", "X-oMLX-Cache-Store": "off" },
+    }),
+  );
+});
+
+it("indexes the visible result after shortening, clearing or restoring a bulky output", async () => {
+  const { compactedResultIndex } = await import(
+    new URL("../tools/pi-ui-masking.mjs", import.meta.url).href
+  );
+  const content = [{ type: "text", text: "x".repeat(5000) }];
+  const tool = {
+    type: "message",
+    id: "tool",
+    message: {
+      role: "toolResult",
+      toolCallId: "read-1",
+      toolName: "read",
+      content,
+    },
+  };
+  const edit = (replacement: unknown) => ({
+    type: "context_edit",
+    targetId: "tool",
+    replacement,
+  });
+  const index = (...edits: unknown[]) =>
+    compactedResultIndex([tool, user("keep", "next"), ...edits], "keep");
+  expect(index(edit({ content: [{ type: "text", text: "short" }] }))).toBe("");
+  expect(index(edit({ content }), edit(null))).toBe("");
+  expect(index(edit(null), edit({ content }))).toContain("read-1");
+});

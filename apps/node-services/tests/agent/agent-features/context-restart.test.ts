@@ -1115,6 +1115,17 @@ it("pauses failed threshold work for five minutes across replies and permits man
   fail();
   expect([reply(), reply(), reply()].filter(Boolean)).toHaveLength(0);
   const manual = { kind: "manual" } as const;
+  const interrupted = composed.decideMaintenance(manual)!;
+  expect(interrupted.reason).toBe("manual");
+  expect(reply()).toBeNull();
+  composed.onMaintenance({
+    phase: "finished",
+    action: interrupted,
+    trigger: manual,
+    outcome: { status: "skipped", reason: "input_arrived" },
+  });
+  now += 299999;
+  expect(reply()).toBeNull();
   const action = composed.decideMaintenance(manual)!;
   expect(action.reason).toBe("manual");
   composed.onMaintenance({

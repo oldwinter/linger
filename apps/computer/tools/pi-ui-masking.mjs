@@ -916,18 +916,19 @@ export function projectCompactedResult(message) {
 
 export function compactedResultIndex(branch, firstKeptEntryId) {
   const cut = branch.findIndex((entry) => entry.id === firstKeptEntryId);
-  const hidden = new Set(
-    branch
-      .filter(
-        (entry) => entry.type === "context_edit" && entry.replacement === null,
-      )
-      .map((entry) => entry.targetId),
-  );
+  const edits = new Map();
+  for (const entry of branch) {
+    if (entry.type === "context_edit")
+      edits.set(entry.targetId, entry.replacement);
+  }
   const refs = [];
   for (let i = cut - 1; i >= 0 && refs.length < 16; i--) {
     const { type, id, message } = branch[i];
-    if (type === "message" && !hidden.has(id) && bulkyResult(message))
-      refs.push(resultReference(message));
+    if (type !== "message") continue;
+    const edit = edits.get(id);
+    if (edit === null) continue;
+    const visible = edit ? { ...message, ...edit } : message;
+    if (bulkyResult(visible)) refs.push(resultReference(visible));
   }
   return refs.length ? refs.reverse().join("\n") + "\n\n" : "";
 }

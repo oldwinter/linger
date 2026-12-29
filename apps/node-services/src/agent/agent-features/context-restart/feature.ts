@@ -384,10 +384,7 @@ export const createContextRestartFeature = (
           },
           decideMaintenance: (_view, trigger) => {
             if (!supported) return null;
-            if (trigger.kind === "manual") {
-              retryAt = 0;
-              return compact("manual");
-            }
+            if (trigger.kind === "manual") return compact("manual");
             if (now() < retryAt) return null;
             if (succeededRuns === 0) return null;
             if (trigger.kind === "timer" && trigger.name === THRESHOLD_TIMER) {

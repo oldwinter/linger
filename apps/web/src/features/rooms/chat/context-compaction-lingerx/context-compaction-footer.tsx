@@ -122,7 +122,11 @@ function CompactionControls({
       if (result.status !== "compacted" && result.status !== "configured")
         return;
       if (pi && result.status === "compacted")
-        cache.removeQueries({ queryKey: inspectKey, exact: true });
+        cache.setQueryData<{ cooldownUntil?: number }>(inspectKey, (current) =>
+          current?.cooldownUntil === until
+            ? { ...current, cooldownUntil: 0 }
+            : current,
+        );
       await Promise.all([
         cache.invalidateQueries({
           queryKey: roomContextTelemetryQueryKey(tenantId, roomId, sideChatId),
@@ -138,8 +142,7 @@ function CompactionControls({
     },
   });
   const status = update.data?.status;
-  const paused =
-    pi && until > expired && until > Date.now() && status !== "compacted";
+  const paused = pi && until > expired && until > Date.now();
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
   function feedback() {
@@ -153,7 +156,7 @@ function CompactionControls({
         : t(m.failed);
     switch (status) {
       case "compacted":
-        return t(m.compacted);
+        return t(paused ? m.model : m.compacted);
       case "input_arrived":
         return t(m.interrupted);
       case "nothing_to_compact":
