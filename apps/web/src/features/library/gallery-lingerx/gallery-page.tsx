@@ -191,12 +191,19 @@ function canonicalizeGallerySearchOwnerQuery(rawQuery: string): string {
 //   for browser-history-backed routers (surviving router recreation over the same
 //   `window.history`) or by the active Router/Navigator instance for memory routers
 //   (keeping separate memory routers/tests strictly isolated and GC-clean).
+interface RouterCommittedLocationSnapshot {
+  readonly key: string;
+  readonly pathname: string;
+  readonly search: string;
+}
+
 const claimedKeyedUrlSearchOwners = new Map<string, string>();
 const claimedDefaultUrlSearchOwners = new WeakMap<
   object,
   Map<string, string>
 >();
 const browserHistoryBackedRouters = new WeakMap<object, boolean>();
+const routerFallbackCleanupSubscriptions = new WeakSet<object>();
 
 function serializeGallerySearchOwner(owner: GallerySearchOwner): string {
   return JSON.stringify([
@@ -233,37 +240,114 @@ function deserializeGallerySearchOwner(
   }
 }
 
+function buildFallbackOwnershipEntryKey(
+  locationKey: string,
+  pathname: string,
+  search: string,
+): string | null {
+  const rawQuery = parseGalleryUrlState(new URLSearchParams(search)).query;
+  const canonicalQuery = rawQuery
+    ? canonicalizeGallerySearchOwnerQuery(rawQuery)
+    : "";
+  if (!canonicalQuery) return null;
+  return `${locationKey}|${pathname}|${canonicalQuery}`;
+}
+
+function isBrowserHistoryBackedRouter(router: {
+  readonly encodeLocation?: (to: string) => { readonly pathname: string };
+}): boolean {
+  // Memory history exposes an `index` getter and does not URL-encode spaces via
+  // browser URL resolution (`encodeLocation("/a b").pathname === "/a b"`),
+  // whereas browser-backed history encodes `"/a b"` to `"/a%20b"` without
+  // inspecting ambient `window.location`.
+  if ("index" in router) {
+    return false;
+  }
+  if (typeof router.encodeLocation !== "function") {
+    return false;
+  }
+  try {
+    return router.encodeLocation("/a b").pathname === "/a%20b";
+  } catch {
+    return false;
+  }
+}
+
 function resolveDefaultOwnerFallbackScopeKey(
   routerScopeKey: object,
   targetWindow: Window | undefined,
-  location: {
-    readonly hash: string;
-    readonly key: string;
-    readonly pathname: string;
-    readonly search: string;
-  },
 ): object {
   if (!targetWindow) return routerScopeKey;
   let isBrowserBacked = browserHistoryBackedRouters.get(routerScopeKey);
   if (isBrowserBacked === undefined) {
-    const historyState = targetWindow.history.state as {
-      readonly key?: unknown;
-    } | null;
-    const browserKey =
-      historyState &&
-      typeof historyState.key === "string" &&
-      historyState.key.length > 0
-        ? historyState.key
-        : "default";
-    const effectiveKey = location.key || "default";
-    isBrowserBacked =
-      browserKey === effectiveKey &&
-      targetWindow.location.pathname === location.pathname &&
-      targetWindow.location.search === location.search &&
-      targetWindow.location.hash === location.hash;
+    isBrowserBacked = isBrowserHistoryBackedRouter(routerScopeKey);
     browserHistoryBackedRouters.set(routerScopeKey, isBrowserBacked);
   }
   return isBrowserBacked ? targetWindow.history : routerScopeKey;
+}
+
+function ensureRouterFallbackCleanupSubscription(
+  router: {
+    readonly state: {
+      readonly historyAction: string;
+      readonly location: {
+        readonly key: string;
+        readonly pathname: string;
+        readonly search: string;
+      };
+    };
+    readonly subscribe: (
+      fn: (state: {
+        readonly historyAction: string;
+        readonly location: {
+          readonly key: string;
+          readonly pathname: string;
+          readonly search: string;
+        };
+      }) => void,
+    ) => () => void;
+  },
+  defaultScopeKey: object,
+): void {
+  if (routerFallbackCleanupSubscriptions.has(router)) {
+    return;
+  }
+  routerFallbackCleanupSubscriptions.add(router);
+  let lastCommitted: RouterCommittedLocationSnapshot = {
+    key: router.state.location.key,
+    pathname: router.state.location.pathname,
+    search: router.state.location.search,
+  };
+  router.subscribe((nextState) => {
+    const nextLoc = nextState.location;
+    const prev = lastCommitted;
+    const locationChanged =
+      nextLoc.key !== prev.key ||
+      nextLoc.pathname !== prev.pathname ||
+      nextLoc.search !== prev.search;
+    if (!locationChanged) {
+      return;
+    }
+    if (nextState.historyAction === "REPLACE") {
+      const prevEntryKey = buildFallbackOwnershipEntryKey(
+        prev.key,
+        prev.pathname,
+        prev.search,
+      );
+      if (prevEntryKey !== null) {
+        const map =
+          prev.key && prev.key !== "default"
+            ? claimedKeyedUrlSearchOwners
+            : claimedDefaultUrlSearchOwners.get(defaultScopeKey);
+        map?.delete(prevEntryKey);
+      }
+    }
+    lastCommitted = {
+      key: nextLoc.key,
+      pathname: nextLoc.pathname,
+      search: nextLoc.search,
+    };
+  });
 }
 
 function getClaimedUrlSearchOwnerMap(
@@ -445,12 +529,22 @@ export function LibraryGalleryView({
     rawStateOwner.query === canonicalUrlQuery
       ? rawStateOwner
       : null;
+  const liveRouterHistoryAction = dataRouterContext?.router.state.historyAction;
   const liveRouterLocation = dataRouterContext?.router.state.location;
+  const pendingSelfStampSnapshot =
+    pendingSelfOwnerStamps.get(instanceToken) ?? null;
+  const liveRouterReplacedThisEntry =
+    liveRouterHistoryAction === "REPLACE" && liveRouterLocation !== undefined;
   const liveRouterStateOwner =
     canonicalUrlQuery &&
     liveRouterLocation !== undefined &&
     liveRouterLocation.pathname === location.pathname &&
-    liveRouterLocation.search === location.search
+    liveRouterLocation.search === location.search &&
+    (liveRouterLocation.key === location.key ||
+      (liveRouterReplacedThisEntry &&
+        pendingSelfStampSnapshot !== null &&
+        readLocationSearchOwnerStampNonce(liveRouterLocation.state) ===
+          pendingSelfStampSnapshot.nonce))
       ? readLocationSearchOwner(liveRouterLocation.state)
       : null;
   const effectiveStateOwner =
@@ -459,16 +553,19 @@ export function LibraryGalleryView({
     liveRouterStateOwner.query === canonicalUrlQuery
       ? liveRouterStateOwner
       : null);
+  const pendingForeignClearSnapshot =
+    pendingForeignSearchClears.get(instanceToken) ?? null;
   const liveRouterClearedQuery =
     Boolean(canonicalUrlQuery) &&
-    liveRouterLocation !== undefined &&
+    liveRouterReplacedThisEntry &&
+    pendingForeignClearSnapshot !== null &&
+    pendingForeignClearSnapshot.entryKey === searchOwnershipEntryKey &&
     liveRouterLocation.pathname === location.pathname &&
     parseGalleryUrlState(new URLSearchParams(liveRouterLocation.search))
       .query === "";
   const defaultOwnerFallbackScopeKey = resolveDefaultOwnerFallbackScopeKey(
     routerScopeKey,
     activeWindow,
-    location,
   );
   const fallbackOwnerMap = canonicalUrlQuery
     ? getClaimedUrlSearchOwnerMap(defaultOwnerFallbackScopeKey, location.key)
@@ -788,6 +885,20 @@ export function LibraryGalleryView({
     latestUpdateUrlStateRef.current = updateUrlState;
   }, [hiddenOnly, updateUrlState]);
 
+  // Register an idempotent router-lifecycle subscriber (WeakMap-tracked per
+  // DataRouter, holding only primitive strings + defaultScopeKey) BEFORE any
+  // stamp/clear replaces run so overwritten REPLACE entries are reclaimed even
+  // when a replacement unmounts LibraryGalleryView (e.g. replacing to /chat),
+  // while PUSH and POP never delete reachable fallback ownership.
+  useLayoutEffect(() => {
+    if (dataRouterContext?.router) {
+      ensureRouterFallbackCleanupSubscription(
+        dataRouterContext.router,
+        defaultOwnerFallbackScopeKey,
+      );
+    }
+  }, [dataRouterContext, defaultOwnerFallbackScopeKey]);
+
   // Consume any pending self-stamp nonce, foreign-clear record, and dispatched-stamp
   // dedup record once the target location commits (or if a different navigation
   // supersedes them). Releasing fallback entries on committed self-stamps, in-place
@@ -951,8 +1062,10 @@ export function LibraryGalleryView({
       }
       latestUpdateUrlStateRef.current({ query: "" });
       if (fallbackOwnerMap !== null) {
-        const liveLocation = dataRouterContext?.router.state.location;
+        const liveState = dataRouterContext?.router.state;
+        const liveLocation = liveState?.location;
         if (
+          liveState?.historyAction === "REPLACE" &&
           liveLocation &&
           liveLocation.pathname === location.pathname &&
           parseGalleryUrlState(new URLSearchParams(liveLocation.search))
