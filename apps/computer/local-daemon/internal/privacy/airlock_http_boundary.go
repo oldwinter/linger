@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -20,6 +21,7 @@ type httpBoundaryResult struct {
 	inspected    *inspectedRequest
 	rej          *airlockRejection
 	bodyConsumed bool
+	closeConn    bool
 	ctxErr       error
 	peekDone     <-chan struct{}
 }
@@ -83,6 +85,14 @@ func (g *roundTripBodyGuard) cloneForPassthrough(req *http.Request, bodyConsumed
 	return outReq
 }
 
+func (g *roundTripBodyGuard) abortPeek(boundary httpBoundaryResult) error {
+	_ = g.closeOnce()
+	if boundary.peekDone != nil {
+		<-boundary.peekDone
+	}
+	return boundary.ctxErr
+}
+
 func clonePassthroughRequest(r *http.Request, bodyConsumed bool) *http.Request {
 	outReq := r.Clone(r.Context())
 	outReq.Header.Del(HeaderSessionID)
@@ -122,22 +132,44 @@ type readOnlyBodyPeekResult struct {
 	err error
 }
 
+// probeReadDeadlineSupport checks whether w (or any Unwrap target) accepts
+// SetReadDeadline without clearing a server-configured ReadTimeout.
+func probeReadDeadlineSupport(w http.ResponseWriter, r *http.Request) bool {
+	if w == nil {
+		return false
+	}
+	var deadline time.Time
+	if r != nil {
+		if srv, ok := r.Context().Value(http.ServerContextKey).(*http.Server); ok && srv != nil && srv.ReadTimeout > 0 {
+			deadline = time.Now().Add(srv.ReadTimeout)
+		}
+	}
+	return http.NewResponseController(w).SetReadDeadline(deadline) == nil
+}
+
 // checkReadOnlyBody checks whether a GET, HEAD, or OPTIONS request carries any
 // non-empty request body bytes without mutating r.Body and while honoring
 // r.Context() cancellation/deadlines on unknown-length streaming bodies.
-func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, peekDone <-chan struct{}, ctxErr error) {
+// When serving a real net/http.Server request behind an opaque ResponseWriter
+// wrapper that hides SetReadDeadline, it fails closed without starting any
+// background Read goroutine so ServeHTTP never violates Go's net/http.Handler
+// lifecycle contract or triggers a synchronous server drain stall.
+func checkReadOnlyBody(w http.ResponseWriter, r *http.Request) (hasBody bool, consumedEOF bool, closeConn bool, peekDone <-chan struct{}, ctxErr error) {
 	if r == nil || !isSafeReadOnlyMethod(r.Method) {
-		return false, false, nil, nil
+		return false, false, false, nil, nil
 	}
 	if r.ContentLength > 0 {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return false, false, nil, nil
+		return false, false, false, nil, nil
 	}
 	ctx := r.Context()
 	if err := ctx.Err(); err != nil {
-		return false, false, nil, err
+		return false, false, false, nil, err
+	}
+	if w != nil && ctx.Value(http.ServerContextKey) != nil && !probeReadDeadlineSupport(w, r) {
+		return true, false, true, nil, nil
 	}
 	body := r.Body
 	resCh := make(chan readOnlyBodyPeekResult, 1)
@@ -160,50 +192,52 @@ func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, peekDon
 	}()
 	select {
 	case res := <-resCh:
+		<-doneCh
 		if res.n > 0 {
-			return true, false, doneCh, nil
+			return true, false, false, nil, nil
 		}
 		if errors.Is(res.err, io.EOF) {
-			return false, true, doneCh, nil
+			return false, true, false, nil, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return false, false, doneCh, err
+			return false, false, false, nil, err
 		}
-		return true, false, doneCh, nil
+		return true, false, false, nil, nil
 	case <-ctx.Done():
-		return false, false, doneCh, ctx.Err()
+		return false, false, false, doneCh, ctx.Err()
 	}
 }
 
 // handleReadOnlyBodyTimeout aborts a stalled read-only body peek and returns
-// HTTP 408 with Connection: close. On real net/http servers where
-// SetReadDeadline succeeds, it wakes up the socket read without triggering
-// net/http's synchronous body.Close() drain loop and joins peekDone cleanly.
-// When a real net/http.Server request passes through a ResponseWriter wrapper
-// hiding SetReadDeadline, it skips synchronous body.Close() so net/http.Server
-// delivers 408 immediately and tears down the connection via closeAfterReply.
-// On synthetic or custom ResponseWriters outside net/http.Server, it closes
-// r.Body and joins peekDone unconditionally before returning 408.
+// HTTP 408 with Connection: close. Whenever a peek goroutine was started, it
+// affirmatively interrupts the read (via SetReadDeadline on real net/http
+// servers, or via r.Body.Close() on non-server synthetic ResponseWriters) and
+// joins peekDone unconditionally before returning.
 func handleReadOnlyBodyTimeout(w http.ResponseWriter, r *http.Request, peekDone <-chan struct{}) {
 	w.Header().Set("Connection", "close")
-	interrupted := false
-	if err := http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0)); err == nil {
-		interrupted = true
-	} else if r != nil && r.Context().Value(http.ServerContextKey) == nil && r.Body != nil {
-		_ = r.Body.Close()
-		interrupted = true
-	}
-	if interrupted && peekDone != nil {
-		<-peekDone
+	if peekDone != nil {
+		if err := http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0)); err == nil || errors.Is(err, net.ErrClosed) {
+			<-peekDone
+		} else if r != nil && r.Context().Value(http.ServerContextKey) == nil && r.Body != nil {
+			_ = r.Body.Close()
+			<-peekDone
+		}
 	}
 	http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
+}
+
+func (c *airlockCore) writeBoundaryRejection(w http.ResponseWriter, boundary httpBoundaryResult) {
+	if boundary.closeConn {
+		w.Header().Set("Connection", "close")
+	}
+	c.writeRejection(w, boundary.inspected, boundary.rej)
 }
 
 // guardHTTPBoundary enforces transport-level Privacy Airlock invariants across
 // both AirlockHandler and AirlockRoundTripper: URL path segments, inference
 // HTTP method rules, empty bodies on GET/HEAD/OPTIONS, query parameters, and
 // non-credential HTTP request headers. It never mutates or closes r.Body.
-func (c *airlockCore) guardHTTPBoundary(r *http.Request) httpBoundaryResult {
+func (c *airlockCore) guardHTTPBoundary(w http.ResponseWriter, r *http.Request) httpBoundaryResult {
 	if r == nil {
 		return httpBoundaryResult{}
 	}
@@ -219,7 +253,7 @@ func (c *airlockCore) guardHTTPBoundary(r *http.Request) httpBoundaryResult {
 		)
 		return httpBoundaryResult{inspected: inspected, rej: rej}
 	}
-	hasBody, bodyConsumed, peekDone, ctxErr := checkReadOnlyBody(r)
+	hasBody, bodyConsumed, closeConn, peekDone, ctxErr := checkReadOnlyBody(w, r)
 	if ctxErr != nil {
 		return httpBoundaryResult{ctxErr: ctxErr, peekDone: peekDone}
 	}
@@ -230,7 +264,7 @@ func (c *airlockCore) guardHTTPBoundary(r *http.Request) httpBoundaryResult {
 			"Read-only HTTP methods must not carry a request body while Privacy Airlock is active.",
 			"readonly_method_body_not_allowed",
 		)
-		return httpBoundaryResult{inspected: inspected, rej: rej}
+		return httpBoundaryResult{inspected: inspected, rej: rej, closeConn: closeConn}
 	}
 	if isSafeReadOnlyMethod(r.Method) && hasNonEmptyContentEncoding(r.Header) {
 		inspected, rej := c.buildGuardRejection(

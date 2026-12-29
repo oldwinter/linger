@@ -718,9 +718,9 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	bodyGuard := newRoundTripBodyGuard(req)
 	defer bodyGuard.releaseIfOwned()
 
-	boundary := t.core.guardHTTPBoundary(req)
+	boundary := t.core.guardHTTPBoundary(nil, req)
 	if boundary.ctxErr != nil {
-		return nil, boundary.ctxErr
+		return nil, bodyGuard.abortPeek(boundary)
 	}
 	if boundary.rej != nil {
 		return t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej), nil
@@ -877,13 +877,13 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.next.ServeHTTP(w, clonePassthroughRequest(r, false))
 		return
 	}
-	boundary := h.core.guardHTTPBoundary(r)
+	boundary := h.core.guardHTTPBoundary(w, r)
 	if boundary.ctxErr != nil {
 		handleReadOnlyBodyTimeout(w, r, boundary.peekDone)
 		return
 	}
 	if boundary.rej != nil {
-		h.core.writeRejection(w, boundary.inspected, boundary.rej)
+		h.core.writeBoundaryRejection(w, boundary)
 		return
 	}
 	proto := h.core.resolveWireProtocol(r)
