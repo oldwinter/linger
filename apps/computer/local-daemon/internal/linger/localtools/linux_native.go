@@ -22,7 +22,12 @@ import (
 // The fixed driver source, never supplied by a model or a wire request.
 //
 //go:embed local_linux.py
-var nativeLinuxProgram string
+var embeddedNativeLinuxProgram string
+
+// nativeLinuxProgram normalizes CRLF to LF defensively so Windows checkouts
+// with core.autocrlf=true never inflate byte length past Linux MAX_ARG_STRLEN
+// or pass raw CR bytes into python3 -c.
+var nativeLinuxProgram = strings.ReplaceAll(embeddedNativeLinuxProgram, "\r\n", "\n")
 
 // linuxHost reports whether this process runs on Linux; a test seam.
 var linuxHost = func() bool { return runtime.GOOS == "linux" }
