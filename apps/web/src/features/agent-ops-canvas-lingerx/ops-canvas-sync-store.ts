@@ -1045,6 +1045,7 @@ export class OpsCanvasTenantSyncStore {
   private writeDrainStreakLastFetchEpoch = 0;
   private activeAuthoritativeFetchEpochs = new Set<number>();
   private failureRecoveryFollowUpWriteEpoch = -1;
+  private lastWriteEpochSupersededFetchEpoch = 0;
   private fetchStartMeta = new Map<
     number,
     {
@@ -1541,9 +1542,14 @@ export class OpsCanvasTenantSyncStore {
     return false;
   }
 
-  private hasActiveAuthoritativeFetchCoveringStatusDemand(): boolean {
+  private hasActiveAuthoritativeFetchCoveringStatusDemand(
+    excludeFetchEpoch?: number,
+  ): boolean {
     const targetSeq = this.nonLayoutRefreshRequestedSeq;
     for (const ep of this.activeAuthoritativeFetchEpochs) {
+      if (excludeFetchEpoch !== undefined && ep === excludeFetchEpoch) {
+        continue;
+      }
       const meta = this.fetchStartMeta.get(ep);
       if (meta && meta.nonLayoutRefreshSeq >= targetSeq) {
         return true;
@@ -1552,8 +1558,13 @@ export class OpsCanvasTenantSyncStore {
     return false;
   }
 
-  private hasActiveAuthoritativeFetchAtCurrentWriteEpoch(): boolean {
+  private hasActiveAuthoritativeFetchAtCurrentWriteEpoch(
+    excludeFetchEpoch?: number,
+  ): boolean {
     for (const ep of this.activeAuthoritativeFetchEpochs) {
+      if (excludeFetchEpoch !== undefined && ep === excludeFetchEpoch) {
+        continue;
+      }
       const meta = this.fetchStartMeta.get(ep);
       if (
         meta &&
@@ -1694,7 +1705,7 @@ export class OpsCanvasTenantSyncStore {
         !this.putInFlight &&
         !this.resyncInFlight &&
         this.hasPendingNonLayoutRefresh() &&
-        !this.hasActiveAuthoritativeFetchCoveringStatusDemand()
+        !this.hasActiveAuthoritativeFetchCoveringStatusDemand(fetchEpoch)
       ) {
         this.scheduleBoundedFailedResyncStatusRefresh(this.queryClient);
       }
@@ -1883,6 +1894,7 @@ export class OpsCanvasTenantSyncStore {
     this.resyncFailureRequiredFetchEpoch = 0;
     this.resyncFailedAtMs = 0;
     this.failureRecoveryFollowUpWriteEpoch = -1;
+    this.lastWriteEpochSupersededFetchEpoch = 0;
     this.nonLayoutRefreshServicedSeq = this.nonLayoutRefreshRequestedSeq;
     this.clearStatusRefreshRetryTimer();
     if (hadPendingOrFailed) {
@@ -2220,6 +2232,7 @@ export class OpsCanvasTenantSyncStore {
       if (!this.isCompletelyIdle()) return;
       this.clearStatusRefreshRetryTimer();
       this.failureRecoveryFollowUpWriteEpoch = -1;
+      this.lastWriteEpochSupersededFetchEpoch = 0;
       this.unsubscribeQueryCache?.();
       this.unsubscribeQueryCache = null;
       this.lastPutContext = null;
@@ -2484,6 +2497,15 @@ export class OpsCanvasTenantSyncStore {
     if (!this.hasUnconfirmedLayoutDeltas()) {
       this.pendingPut = false;
       this.pendingPutFromConflictRebase = false;
+      if (
+        !this.putInFlight &&
+        !this.resyncInFlight &&
+        !this.settlingPut &&
+        this.unreportedConflictError !== null &&
+        this.errorConsumers.length > 0
+      ) {
+        this.deliverUnreportedConflictIfPossible();
+      }
     }
     this.notify();
     this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
@@ -2790,6 +2812,10 @@ export class OpsCanvasTenantSyncStore {
     }
 
     if (tokens.writeEpoch < this.writeEpoch && this.lastConfirmedLayout) {
+      this.lastWriteEpochSupersededFetchEpoch = Math.max(
+        this.lastWriteEpochSupersededFetchEpoch,
+        tokens.fetchEpoch,
+      );
       const preservedLayoutSnapshot: OpsCanvasSnapshotResponse = {
         ...normalized,
         layout: this.lastConfirmedLayout,
@@ -4807,7 +4833,9 @@ export class OpsCanvasTenantSyncStore {
       // even when QueryCache has no entry (`undefined`) so a later unrelated
       // `setQueryData` can NEVER inherit this detached GET's token!
       this.pendingAuthoritativeProvenanceCommit = null;
-      if (!result.superseded) {
+      const writeEpochSuperseded = fetchTokens.writeEpoch < this.writeEpoch;
+      const isSuperseded = result.superseded || writeEpochSuperseded;
+      if (!isSuperseded) {
         this.lastConfirmedSnapshotEntry = {
           provenance: this.cachedTokenProvenance,
           snapshot: result.snapshot,
@@ -4818,9 +4846,7 @@ export class OpsCanvasTenantSyncStore {
             () => result.snapshot,
           );
           if (nextCached) {
-            if (fetchTokens.writeEpoch === this.writeEpoch) {
-              this.lastCommittedResyncCacheRef = nextCached;
-            }
+            this.lastCommittedResyncCacheRef = nextCached;
             recordQuerySnapshotTokenProvenance(
               ctx.queryClient,
               this.tenantId,
@@ -4834,7 +4860,7 @@ export class OpsCanvasTenantSyncStore {
       return {
         ok: true,
         snapshot: result.snapshot,
-        superseded: result.superseded,
+        superseded: isSuperseded,
       };
     } catch {
       // R6-03, R7-04 & R9-01: Refresh failed — preserve pending edits without
@@ -4867,7 +4893,12 @@ export class OpsCanvasTenantSyncStore {
   private async drainPendingResyncs(
     ctx: PendingLayoutPutContext,
     options?: { readonly forQueuedWrite?: boolean },
-  ): Promise<"complete" | "bounded-forward-progress" | "failed"> {
+  ): Promise<
+    | "complete"
+    | "bounded-forward-progress"
+    | "failed"
+    | "superseded-by-write-epoch"
+  > {
     if (!this.hasPendingResync()) return "complete";
     const MAX_CONSECUTIVE_RESYNC_FAILURES = 2;
     let consecutiveFailures = 0;
@@ -4911,6 +4942,12 @@ export class OpsCanvasTenantSyncStore {
             continue;
           }
           if (this.resyncBlockedByFailure) {
+            if (
+              this.lastWriteEpochSupersededFetchEpoch >=
+              this.requiredResyncFetchEpoch
+            ) {
+              return "superseded-by-write-epoch";
+            }
             consecutiveFailures += 1;
             if (
               this.genuineResyncRequestedSeq > targetGenuineSeq &&
@@ -5154,6 +5191,7 @@ export class OpsCanvasTenantSyncStore {
     });
     if (
       outcome !== "failed" &&
+      outcome !== "superseded-by-write-epoch" &&
       this.pendingPut &&
       this.lastPutContext &&
       !this.putInFlight
@@ -5163,11 +5201,13 @@ export class OpsCanvasTenantSyncStore {
       });
       return;
     }
-    // R12-03 & R25/R26 [F6 & P2-5]: Unified failed-resync exit delivers any
-    // established conflict, clears `pendingPut` when zero local deltas survive,
-    // and releases abandoned idle resync guards via centralized helper.
-    if (outcome === "failed") {
-      this.handleFailedResyncExit(ctx, this.pendingPutFromConflictRebase);
+    // R12-03 & R25/R26/R29 [F6, P2-5 & P2-6]: Unified failed/superseded resync exit.
+    if (outcome === "failed" || outcome === "superseded-by-write-epoch") {
+      this.handleFailedResyncExit(
+        ctx,
+        this.pendingPutFromConflictRebase,
+        outcome === "superseded-by-write-epoch",
+      );
       return;
     }
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
@@ -5178,15 +5218,13 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R25/R26 [F6 & P2-5]: Unified failed-resync exit for both `drainLayoutPutQueue`
-   * and `drainStandaloneResync`. `drainPendingResyncs` has already released
-   * `resyncInFlight = false`, so deliver any established conflict immediately,
-   * retain `pendingPut` ONLY when unconfirmed local deltas actually survive,
-   * and release abandoned idle resync guards if unmounted with zero local work.
+   * R25/R26/R29 [F6, P2-5 & P2-6]: Unified failed/superseded resync exit for
+   * both `drainLayoutPutQueue` and `drainStandaloneResync`.
    */
   private handleFailedResyncExit(
     ctx: PendingLayoutPutContext,
     fromConflictRebase: boolean,
+    supersededByWriteEpoch = false,
   ): void {
     this.deliverUnreportedConflictIfPossible(ctx.onError);
     const hasRemainingDeltas = this.hasUnconfirmedLayoutDeltas();
@@ -5194,11 +5232,16 @@ export class OpsCanvasTenantSyncStore {
     this.pendingPutFromConflictRebase =
       hasRemainingDeltas && fromConflictRebase;
     this.conflictObservedDuringDrain = false;
-    // R27 [P2-6]: If a mounted view received uncovered `work-items` status
-    // demand while this now-failed resync GET was in flight (which early-returned
-    // without arming an SSE debounce timer), schedule ONE bounded debounced
-    // active-query refresh while keeping `resyncBlockedByFailure = true` for writes!
     if (
+      supersededByWriteEpoch &&
+      this.resyncBlockedByFailure &&
+      this.listeners.size > 0 &&
+      (hasRemainingDeltas || this.pendingPut || this.hasPendingResync()) &&
+      !this.putInFlight &&
+      !this.resyncInFlight
+    ) {
+      this.scheduleSupersededFailureRecoveryRefresh();
+    } else if (
       this.listeners.size > 0 &&
       this.hasPendingNonLayoutRefresh() &&
       !this.putInFlight &&
@@ -5209,6 +5252,57 @@ export class OpsCanvasTenantSyncStore {
     }
     this.notify();
     this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
+  }
+
+  private reconcileSurvivingQueuedDeltasAfterPutClear(
+    acceptedAuthEpochAtPutStart: number,
+    writeEpochAtPutStart: number,
+  ): void {
+    if (
+      !this.hasUnconfirmedLayoutDeltas() ||
+      this.detachedProvenanceInvalidatedByExternalWrite ||
+      this.hasPendingForceRebase()
+    ) {
+      return;
+    }
+    const authEntry = this.lastAcceptedAuthoritativeEntry;
+    if (
+      authEntry &&
+      authEntry.fetchEpoch > acceptedAuthEpochAtPutStart &&
+      authEntry.writeEpoch === this.writeEpoch
+    ) {
+      this.lastObservedRawSnapshot = null;
+      this.reconcileWithRemoteSnapshot(authEntry.snapshot, {
+        allowClearResyncFailure: false,
+        authoritativeFullSnapshot: true,
+        observeZones: false,
+        snapshotProvenance: authEntry.provenance,
+      });
+      return;
+    }
+    // R29 [P2-1]: Reconcile surviving queued fields against a newer committed
+    // layout from an intervening public ACK using layout-only authority so
+    // stale queued coordinates retire with conflict before the next PUT.
+    if (this.writeEpoch > writeEpochAtPutStart && this.lastConfirmedLayout) {
+      const baseSnap =
+        this.queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(this.tenantId),
+        ) ?? this.lastConfirmedSnapshotEntry?.snapshot;
+      if (baseSnap) {
+        const committedLayoutSnap: OpsCanvasSnapshotResponse = {
+          ...normalizeOpsCanvasSnapshot(baseSnap),
+          layout: this.lastConfirmedLayout,
+        };
+        this.lastObservedRawSnapshot = null;
+        this.reconcileWithRemoteSnapshot(committedLayoutSnap, {
+          allowClearResyncFailure: false,
+          authoritativeFullSnapshot: true,
+          observeZones: false,
+          skipTopologyAbsencePruning: true,
+          snapshotProvenance: this.cachedTokenProvenance,
+        });
+      }
+    }
   }
 
   private async drainLayoutPutQueue(options?: {
@@ -5310,8 +5404,15 @@ export class OpsCanvasTenantSyncStore {
       const resyncOutcome = await this.drainPendingResyncs(ctx, {
         forQueuedWrite: true,
       });
-      if (resyncOutcome === "failed") {
-        this.handleFailedResyncExit(ctx, fromConflictRebase);
+      if (
+        resyncOutcome === "failed" ||
+        resyncOutcome === "superseded-by-write-epoch"
+      ) {
+        this.handleFailedResyncExit(
+          ctx,
+          fromConflictRebase,
+          resyncOutcome === "superseded-by-write-epoch",
+        );
         return;
       }
       if (resyncOutcome === "bounded-forward-progress") {
@@ -5346,8 +5447,15 @@ export class OpsCanvasTenantSyncStore {
           const revalidateOutcome = await this.drainPendingResyncs(ctx, {
             forQueuedWrite: true,
           });
-          if (revalidateOutcome === "failed") {
-            this.handleFailedResyncExit(ctx, fromConflictRebase);
+          if (
+            revalidateOutcome === "failed" ||
+            revalidateOutcome === "superseded-by-write-epoch"
+          ) {
+            this.handleFailedResyncExit(
+              ctx,
+              fromConflictRebase,
+              revalidateOutcome === "superseded-by-write-epoch",
+            );
             return;
           }
           if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
@@ -5387,8 +5495,15 @@ export class OpsCanvasTenantSyncStore {
         const revalidateOutcome = await this.drainPendingResyncs(ctx, {
           forQueuedWrite: true,
         });
-        if (revalidateOutcome === "failed") {
-          this.handleFailedResyncExit(ctx, fromConflictRebase);
+        if (
+          revalidateOutcome === "failed" ||
+          revalidateOutcome === "superseded-by-write-epoch"
+        ) {
+          this.handleFailedResyncExit(
+            ctx,
+            fromConflictRebase,
+            revalidateOutcome === "superseded-by-write-epoch",
+          );
           return;
         }
         if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
@@ -5408,7 +5523,7 @@ export class OpsCanvasTenantSyncStore {
 
     const rawCached = liveCacheRaw ?? this.lastConfirmedSnapshotEntry?.snapshot;
     if (!rawCached) {
-      this.pendingPut = true;
+      this.pendingPut = this.hasUnconfirmedLayoutDeltas();
       return;
     }
     const baseSnapshot = normalizeOpsCanvasSnapshot(rawCached);
@@ -5756,6 +5871,7 @@ export class OpsCanvasTenantSyncStore {
     } as OpsCanvasLayoutUpdateRequest;
     const acceptedAuthEpochAtPutStart =
       this.lastAcceptedAuthoritativeFetchEpoch;
+    const writeEpochAtPutStart = this.writeEpoch;
     this.putInFlight = true;
     this.inFlightOpId = flushedOpId;
     this.pendingPut = false;
@@ -6017,8 +6133,9 @@ export class OpsCanvasTenantSyncStore {
           this.lastAcceptedConcurrencyToken = null;
           this.cachedTokenProvenance = null;
           this.markForceRebaseResync();
-          this.pendingPut = true;
-          this.pendingPutFromConflictRebase = true;
+          const hasSurvivingDeltas = this.hasUnconfirmedLayoutDeltas();
+          this.pendingPut = hasSurvivingDeltas;
+          this.pendingPutFromConflictRebase = hasSurvivingDeltas;
           return;
         }
         this.conflictAttemptsForEditGen += 1;
@@ -6029,8 +6146,9 @@ export class OpsCanvasTenantSyncStore {
           this.lastAcceptedConcurrencyToken = null;
           this.cachedTokenProvenance = null;
           this.markForceRebaseResync();
-          this.pendingPut = true;
-          this.pendingPutFromConflictRebase = true;
+          const hasSurvivingDeltas = this.hasUnconfirmedLayoutDeltas();
+          this.pendingPut = hasSurvivingDeltas;
+          this.pendingPutFromConflictRebase = hasSurvivingDeltas;
           return;
         }
         // Exhausted 5 total PUT attempts for this edit generation -> clear
@@ -6042,15 +6160,18 @@ export class OpsCanvasTenantSyncStore {
         this.deliverUnreportedConflictIfPossible(ctx.onError);
         return;
       }
-      // R19/R20/R21/R22/R23 [P3-3, P2-01, P2-1 & F7]: Terminal non-retryable
-      // server rejections (400/412/413/422) prune ONLY deltas `<= flushedOpId`
-      // AND any dependent deltas (including queued groupDeleted tombstones!)
-      // targeting a dispatched newly created group whose creation was rejected,
-      // AND unconditionally deliver ANY already-latched conflict BEFORE cleanup!
+      // R19/R20/R21/R22/R23/R29: Terminal non-retryable server rejections
+      // (400/412/413/422) prune deltas `<= flushedOpId` and dependent deltas,
+      // reconcile surviving queued deltas against latest authoritative/committed
+      // layout, and deliver both the rejection and any latched conflict!
       if (isTerminalLayoutRejectionError(err)) {
         const pruneResult = this.pruneLocalLayoutDeltasUpTo(
           flushedOpId,
           sentCreatedGroupIds,
+        );
+        this.reconcileSurvivingQueuedDeltasAfterPutClear(
+          acceptedAuthEpochAtPutStart,
+          writeEpochAtPutStart,
         );
         this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);
         if (pruneResult.rejectedDependentGroupIds.size > 0) {
@@ -6078,34 +6199,15 @@ export class OpsCanvasTenantSyncStore {
           break;
         }
       }
+      this.reconcileSurvivingQueuedDeltasAfterPutClear(
+        acceptedAuthEpochAtPutStart,
+        writeEpochAtPutStart,
+      );
       if (
         !this.hasUnconfirmedLayoutDeltas() &&
         !this.pendingPutFromConflictRebase
       ) {
         this.pendingPut = false;
-      }
-      // R26/R27 [P2-1 & P2-4]: Replay an in-flight authoritative GET ONLY when:
-      // 1. It was accepted strictly after this PUT started (`fetchEpoch`),
-      // 2. Provenance was NOT invalidated by an external cache replacement,
-      // 3. No newer writeEpoch (e.g. public-hook save) committed after it, AND
-      // 4. No post-settlement `forceRebase` was armed (so a precommit GET
-      //    never prematurely erases a queued deletion awaiting forced post-504 GET!).
-      // Always pair the replayed snapshot with its OWN provenance!
-      const authEntry = this.lastAcceptedAuthoritativeEntry;
-      if (
-        authEntry &&
-        !this.detachedProvenanceInvalidatedByExternalWrite &&
-        authEntry.fetchEpoch > acceptedAuthEpochAtPutStart &&
-        authEntry.writeEpoch === this.writeEpoch &&
-        !this.hasPendingForceRebase()
-      ) {
-        this.lastObservedRawSnapshot = null;
-        this.reconcileWithRemoteSnapshot(authEntry.snapshot, {
-          allowClearResyncFailure: false,
-          authoritativeFullSnapshot: true,
-          observeZones: false,
-          snapshotProvenance: authEntry.provenance,
-        });
       }
       this.notify();
       this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);

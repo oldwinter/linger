@@ -10197,4 +10197,445 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         .size,
     ).toBe(0);
   });
+
+  it("[R29 P2-5] failing visibility GET retry after terminal 413 does not count itself as covering status demand and triggers bounded status recovery", async () => {
+    const tenantId = "t_r29_p25_retry_fails_after_413";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: 60_000, retryDelay: 10 },
+      },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const baseSnap = makePerfSnapshot();
+    let getCount = 0;
+    let holdNextGets = false;
+    const heldGets: Array<{
+      reject: (status: number) => void;
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+    }> = [];
+    const putSettlers: Array<(status: number) => void> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        if (!holdNextGets) {
+          return new Response(
+            JSON.stringify({
+              ...baseSnap,
+              revision: `rev-r29-p25-init-${getCount}`,
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          heldGets.push({
+            reject: (status) =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    error: { code: "INTERNAL_ERROR", message: "boom" },
+                  }),
+                  {
+                    headers: { "Content-Type": "application/json" },
+                    status,
+                  },
+                ),
+              ),
+            resolve: (snap) =>
+              resolve(
+                new Response(JSON.stringify(snap), {
+                  headers: { "Content-Type": "application/json" },
+                  status: 200,
+                }),
+              ),
+          });
+        });
+      },
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      () =>
+        new Promise<Response>((resolve) => {
+          putSettlers.push((status) =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  error: {
+                    code: "OPS_CANVAS_PAYLOAD_TOO_LARGE",
+                    message: "too large",
+                  },
+                }),
+                {
+                  headers: { "Content-Type": "application/json" },
+                  status,
+                },
+              ),
+            ),
+          );
+        }),
+    );
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              { simple: false } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[`/tenants/${tenantId}/studio`]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/tenants/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() =>
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r29-p25-init-1",
+        ),
+      );
+      holdNextGets = true;
+
+      // 1. Hold PUT active; emit ops-canvas then work-items while PUT is busy
+      const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+      store.recordNodePos("task:t1", 195, 80);
+      store.scheduleLayoutPut({
+        client: runtime.client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        queryClient: qc,
+        stageSize: { height: 760, width: 1200 },
+      });
+      await waitFor(() => expect(putSettlers.length).toBe(1));
+
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+
+      // 2. Visibility GET attempt 1 fails 500 -> query retry (attempt 2) starts and stays held
+      void qc.invalidateQueries({ exact: true, queryKey: key });
+      await waitFor(() => expect(heldGets.length).toBe(1));
+      act(() => {
+        heldGets.shift()!.reject(500);
+      });
+      await waitFor(() => expect(heldGets.length).toBe(1));
+      expect(store.isBlockedByResyncFailure()).toBe(true);
+
+      // 3. PUT settles terminal 413 while retry is STILL in flight (finally defers to active retry)
+      act(() => {
+        putSettlers.shift()!(413);
+      });
+      await waitFor(() => expect(store.isQueueBusy()).toBe(false));
+
+      // 4. Now retry fails 500 -> MUST exclude its own failing fetchEpoch and schedule bounded recovery!
+      const getsBeforeRetryFail = getCount;
+      act(() => {
+        heldGets.shift()!.reject(500);
+      });
+      await waitFor(() => expect(heldGets.length).toBe(1), { timeout: 2000 });
+      expect(getCount).toBe(getsBeforeRetryFail + 1);
+      expect(store.isBlockedByResyncFailure()).toBe(true);
+
+      // 5. Bounded recovery succeeds -> updates status and clears resyncBlockedByFailure
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...baseSnap,
+          nodes: baseSnap.nodes.map((n) =>
+            n.id === "task:t1" ? { ...n, status: "done" } : n,
+          ),
+          revision: "rev-r29-p25-status-recovered",
+        });
+      });
+      await waitFor(() => {
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r29-p25-status-recovered",
+        );
+        expect(store.isBlockedByResyncFailure()).toBe(false);
+        expect(qc.isFetching({ exact: true, queryKey: key })).toBe(0);
+      });
+    } finally {
+      while (putSettlers.length > 0) {
+        putSettlers.shift()!(413);
+      }
+      while (heldGets.length > 0) {
+        heldGets.shift()!.resolve(baseSnap);
+      }
+      view.unmount();
+    }
+    await waitFor(() =>
+      expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
+  });
+
+  it("[R29 P2-6] post-cooldown second edit launching drainStandaloneResync while slow recovery GET is superseded by public ACK still schedules current-epoch follow-up", async () => {
+    const tok0 = "1".repeat(64);
+    const tok1 = "2".repeat(64);
+    const tokFresh = "3".repeat(64);
+    const tokAck = "4".repeat(64);
+    const tenantId = "t_r29_p26_cooldown_drain_superseded_recovery";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { gcTime: 60_000, retryDelay: 10 },
+      },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const baseSnap = makePerfSnapshot();
+    let getCount = 0;
+    let holdNextGets = false;
+    const heldGets: Array<{
+      reject: (status: number) => void;
+      resolve: (snap: OpsCanvasSnapshotResponse, etag: string) => void;
+    }> = [];
+    const putBodies: Array<
+      OpsCanvasSnapshotResponse["layout"] & {
+        readonly expectedConcurrencyToken?: string;
+      }
+    > = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        if (!holdNextGets) {
+          return new Response(
+            JSON.stringify({
+              ...baseSnap,
+              revision: `rev-r29-p26-init-${getCount}`,
+            }),
+            {
+              headers: {
+                "Content-Type": "application/json",
+                ETag: `"${tok0}"`,
+              },
+              status: 200,
+            },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          heldGets.push({
+            reject: (status) =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    error: { code: "INTERNAL_ERROR", message: "boom" },
+                  }),
+                  {
+                    headers: { "Content-Type": "application/json" },
+                    status,
+                  },
+                ),
+              ),
+            resolve: (snap, etag) =>
+              resolve(
+                new Response(JSON.stringify(snap), {
+                  headers: {
+                    "Content-Type": "application/json",
+                    ETag: `"${etag}"`,
+                  },
+                  status: 200,
+                }),
+              ),
+          });
+        });
+      },
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const parsed = body as OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+        };
+        putBodies.push(parsed);
+        return new Response(
+          JSON.stringify({
+            ...parsed,
+            updatedAt: "2026-12-29T23:49:00Z",
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              ETag: `"${tokAck}"`,
+            },
+            status: 200,
+          },
+        );
+      },
+    );
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              { simple: false } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[`/tenants/${tenantId}/studio`]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/tenants/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    let nowSpy: { mockRestore(): void } | null = null;
+    try {
+      await waitFor(() =>
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r29-p26-init-1",
+        ),
+      );
+      holdNextGets = true;
+
+      // 1. Arm pre-PUT resync, queue room:r2=590, fail GET #2 with 500 while work-items arrives
+      const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+      store.markPendingResync();
+      store.recordNodePos("room:r2", 590, 320);
+      store.scheduleLayoutPut({
+        client: runtime.client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        queryClient: qc,
+        stageSize: { height: 760, width: 1200 },
+      });
+      await waitFor(() => expect(heldGets.length).toBe(1));
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+      act(() => {
+        heldGets.shift()!.reject(500);
+      });
+      await waitFor(() => expect(store.isBlockedByResyncFailure()).toBe(true));
+
+      // 2. Bounded recovery GET #3 (R) starts (targetStatusSeq consumed)
+      await waitFor(() => expect(heldGets.length).toBe(1), { timeout: 2000 });
+
+      // 3. Past 2000ms cooldown, second edit room:r2=610 launches drainStandaloneResync()
+      //    which awaits in-flight recovery GET R (`resyncInFlight = true`)
+      const baseNow = Date.now();
+      nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow + 2_500);
+      store.recordNodePos("room:r2", 610, 320);
+      store.scheduleLayoutPut({
+        client: runtime.client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        queryClient: qc,
+        stageSize: { height: 760, width: 1200 },
+      });
+      expect(store.isQueueBusy()).toBe(true);
+
+      // 4. Intervening public ACK commits task:t1=255 and bumps writeEpoch
+      const liveCached = qc.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+      const publicAckedLayout = {
+        ...liveCached.layout,
+        nodes: {
+          ...liveCached.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 255, y: 80 },
+        },
+        updatedAt: "2026-12-29T23:48:30Z",
+      };
+      act(() => {
+        commitPublicSaveOpsCanvasLayoutAck(qc, tenantId, {
+          baseSnapshot: liveCached,
+          layout: publicAckedLayout,
+          parsedETag: { kind: "strong", token: tok1 },
+        });
+      });
+
+      // 5. Slow recovery GET R resolves 200 (older writeEpoch) -> waiting drain recognizes
+      //    clean writeEpoch supersession, releases resyncInFlight, and schedules follow-up GET #4!
+      act(() => {
+        heldGets.shift()!.resolve(
+          {
+            ...baseSnap,
+            revision: "rev-r29-p26-older-epoch-200",
+          },
+          tok0,
+        );
+      });
+
+      await waitFor(() => expect(heldGets.length).toBe(1), { timeout: 2000 });
+      expect(putBodies).toHaveLength(0);
+      expect(store.isBlockedByResyncFailure()).toBe(true);
+
+      // 6. Current-epoch follow-up GET #4 resolves 200 with tokFresh -> clears guard
+      //    and commits room:r2=610 cleanly with tokFresh!
+      act(() => {
+        heldGets.shift()!.resolve(
+          {
+            ...baseSnap,
+            layout: publicAckedLayout,
+            revision: "rev-r29-p26-current-epoch-fresh",
+          },
+          tokFresh,
+        );
+      });
+
+      await waitFor(() => expect(putBodies).toHaveLength(1), { timeout: 2000 });
+      expect(putBodies[0]!.expectedConcurrencyToken).toBe(tokFresh);
+      expect(putBodies[0]!.nodes["room:r2"]?.x).toBe(610);
+      expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(255);
+      await waitFor(() => {
+        expect(store.isBlockedByResyncFailure()).toBe(false);
+        expect(store.isQueueBusy()).toBe(false);
+      });
+    } finally {
+      nowSpy?.mockRestore();
+      while (heldGets.length > 0) {
+        heldGets.shift()!.resolve(baseSnap, tokFresh);
+      }
+      view.unmount();
+    }
+    await waitFor(() =>
+      expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
+  });
 });
