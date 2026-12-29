@@ -397,7 +397,7 @@ const GALLERY_OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const MEETING_SPEAKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const SAFE_DISPLAY_NAME_RE =
   /^[^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"`$;|&<>(){}*?[\]!%^#~\\]{1,120}$/u;
-const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/-]{1,120}$/u;
+const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,255}$/u;
 const GALLERY_VALID_ORIGINS = new Set(["all", "generated", "uploaded"]);
 
 function buildVersionConflictDryRunSuggestion(
@@ -472,16 +472,10 @@ function buildVersionConflictDryRunSuggestion(
     ) {
       return undefined;
     }
-    const formatOption = (
-      flag: string,
-      value: string,
-      quote: boolean,
-    ): string[] => {
-      if (value.startsWith("-")) {
-        return [quote ? `${flag}="${value}"` : `${flag}=${value}`];
-      }
-      return [flag, quote ? `"${value}"` : value];
-    };
+    const formatDisplayNameOption = (value: string): string[] =>
+      value.startsWith("-")
+        ? [`--display-name="${value}"`]
+        : ["--display-name", `"${value}"`];
     const isSafeOption = (optionParts: readonly string[]): boolean =>
       sanitizeSuggestedCommand(
         ["teamhub", "check", ...optionParts].join(" "),
@@ -490,31 +484,37 @@ function buildVersionConflictDryRunSuggestion(
       typeof input?.display_name === "string" ? input.display_name.trim() : "";
     const candidateNameOption =
       rawName && SAFE_DISPLAY_NAME_RE.test(rawName)
-        ? formatOption("--display-name", rawName, true)
+        ? formatDisplayNameOption(rawName)
         : undefined;
     const safeNameOption =
       candidateNameOption && isSafeOption(candidateNameOption)
         ? candidateNameOption
-        : formatOption("--display-name", "NAME", true);
+        : formatDisplayNameOption("NAME");
     const optionalParts: string[] = [];
+    const rawWikiContactId =
+      typeof input?.wiki_contact_id === "string"
+        ? input.wiki_contact_id.trim()
+        : "";
     if (
-      typeof input?.wiki_contact_id === "string" &&
-      SAFE_WIKI_CONTACT_RE.test(input.wiki_contact_id)
+      rawWikiContactId &&
+      !rawWikiContactId.startsWith("-") &&
+      SAFE_WIKI_CONTACT_RE.test(rawWikiContactId)
     ) {
-      const wikiOption = formatOption(
-        "--wiki-contact-id",
-        input.wiki_contact_id,
-        false,
-      );
+      const wikiOption = ["--wiki-contact-id", rawWikiContactId];
       if (isSafeOption(wikiOption)) {
         optionalParts.push(...wikiOption);
       }
     }
+    const rawContactDocumentId =
+      typeof input?.contact_document_id === "string"
+        ? input.contact_document_id.trim()
+        : "";
     if (
-      typeof input?.contact_document_id === "string" &&
-      GALLERY_OPAQUE_ID_RE.test(input.contact_document_id)
+      rawContactDocumentId &&
+      !rawContactDocumentId.startsWith("-") &&
+      GALLERY_OPAQUE_ID_RE.test(rawContactDocumentId)
     ) {
-      const docOption = ["--contact-document-id", input.contact_document_id];
+      const docOption = ["--contact-document-id", rawContactDocumentId];
       if (isSafeOption(docOption)) {
         optionalParts.push(...docOption);
       }
@@ -550,7 +550,7 @@ function buildVersionConflictDryRunSuggestion(
       return safeFull;
     }
     const fallbackCandidate = buildCandidate(
-      formatOption("--display-name", "NAME", true),
+      formatDisplayNameOption("NAME"),
       [],
     );
     return fallbackCandidate.length <= MAX_SUGGESTED_COMMAND_LENGTH

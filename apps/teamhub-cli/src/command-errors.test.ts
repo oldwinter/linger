@@ -541,4 +541,75 @@ it("preserves valid optional flags in meetings speakers set 409 suggestions when
   expect(partialBad.suggested_command).toBe(
     'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --dry-run --json',
   );
+
+  // Leading-hyphen wiki_contact_id (even after trimming) is omitted because the CLI rejects leading hyphens on --wiki-contact-id.
+  const leadingDashWiki = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: " -contact_1 ",
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(leadingDashWiki.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+  );
+
+  // OpenAPI allows wiki_contact_id up to 256 characters; 121-char and 256-char IDs are preserved while 257-char IDs are omitted.
+  const wiki121 = "w".repeat(121);
+  const withWiki121 = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: wiki121,
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(withWiki121.suggested_command).toBe(
+    `teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --wiki-contact-id ${wiki121} --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json`,
+  );
+  expect(withWiki121.suggested_command?.length).toBe(282);
+
+  const wiki256 = "w".repeat(256);
+  const withWiki256 = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: wiki256,
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(withWiki256.suggested_command).toBe(
+    `teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --wiki-contact-id ${wiki256} --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json`,
+  );
+  expect(withWiki256.suggested_command?.length).toBe(417);
+
+  const wiki257 = "w".repeat(257);
+  const withWiki257 = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: wiki257,
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(withWiki257.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+  );
 });

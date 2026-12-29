@@ -1005,6 +1005,94 @@ describe("Anarlog Meeting Workspace CLI commands (P0-5a)", () => {
     const bracketRerunRes = await dryFixture.run(bracketTokens.slice(1));
     expect(bracketRerunRes.code, bracketRerunRes.stderr).toBe(0);
 
+    // R2-P2-1: 409 with leading-hyphen trimmed --wiki-contact-id (" -contact_1 ")
+    // omits only --wiki-contact-id (which rejects leading hyphens on replay) while
+    // preserving --contact-document-id, --self, and --no-save-self-profile.
+    const dashWikiConflict = await fixture.run([
+      "meetings",
+      "speakers",
+      "set",
+      "cap_1",
+      "speaker_0",
+      "--display-name",
+      "Alex [Host]",
+      "--wiki-contact-id",
+      " -contact_1 ",
+      "--contact-document-id",
+      "doc_1",
+      "--self",
+      "--no-save-self-profile",
+      "--expected-version",
+      "mspk1:speaker_0:0123456789abcdef",
+      "--json",
+    ]);
+    expect(dashWikiConflict.code).toBe(3);
+    const parsedDashWikiErr = JSON.parse(dashWikiConflict.stderr) as {
+      error: { code: string; suggested_command?: string };
+    };
+    const suggestedDashWiki = parsedDashWikiErr.error.suggested_command ?? "";
+    expect(suggestedDashWiki).toBe(
+      'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+    );
+    const dashWikiTokens: string[] = [];
+    for (const match of suggestedDashWiki.matchAll(
+      /"([^"]*)"|([^\s"]+"[^"]*"[^\s"]*)|(\S+)/gu,
+    )) {
+      const raw = match[1] ?? match[2] ?? match[3] ?? "";
+      dashWikiTokens.push(raw.replace(/"/gu, ""));
+    }
+    expect(dashWikiTokens[0]).toBe("teamhub");
+    const dashWikiRerunRes = await dryFixture.run(dashWikiTokens.slice(1));
+    expect(dashWikiRerunRes.code, dashWikiRerunRes.stderr).toBe(0);
+
+    // R2-P2-2: 409 preserves OpenAPI-valid 121-char and 256-char --wiki-contact-id
+    // values when total suggestion length fits within 500 chars and replays cleanly.
+    for (const [wikiLen, expectedTotalLen] of [
+      [121, 283],
+      [256, 418],
+    ] as const) {
+      const longWiki = "w".repeat(wikiLen);
+      const longWikiConflict = await fixture.run([
+        "meetings",
+        "speakers",
+        "set",
+        "cap_01",
+        "speaker_0",
+        "--display-name",
+        "Alex [Host]",
+        "--wiki-contact-id",
+        longWiki,
+        "--contact-document-id",
+        "doc_1",
+        "--self",
+        "--no-save-self-profile",
+        "--expected-version",
+        "mspk1:speaker_0:0123456789abcdef",
+        "--json",
+      ]);
+      expect(longWikiConflict.code, `wikiLen=${wikiLen}`).toBe(3);
+      const parsedLongWikiErr = JSON.parse(longWikiConflict.stderr) as {
+        error: { code: string; suggested_command?: string };
+      };
+      const suggestedLongWiki = parsedLongWikiErr.error.suggested_command ?? "";
+      expect(suggestedLongWiki, `wikiLen=${wikiLen}`).toBe(
+        `teamhub meetings speakers set cap_01 speaker_0 --display-name "NAME" --wiki-contact-id ${longWiki} --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json`,
+      );
+      expect(suggestedLongWiki.length, `wikiLen=${wikiLen}`).toBe(
+        expectedTotalLen,
+      );
+      const longWikiTokens: string[] = [];
+      for (const match of suggestedLongWiki.matchAll(
+        /"([^"]*)"|([^\s"]+"[^"]*"[^\s"]*)|(\S+)/gu,
+      )) {
+        const raw = match[1] ?? match[2] ?? match[3] ?? "";
+        longWikiTokens.push(raw.replace(/"/gu, ""));
+      }
+      expect(longWikiTokens[0]).toBe("teamhub");
+      const longWikiRerunRes = await dryFixture.run(longWikiTokens.slice(1));
+      expect(longWikiRerunRes.code, longWikiRerunRes.stderr).toBe(0);
+    }
+
     // R2-P2-6(b) & R3-P2-2: Exact 500 / 501 / 509 total-character boundary checks
     // (including the 8-char "teamhub " prefix) using 64-char capture/speaker/doc IDs
     // + 120-char display name + 50/51/59-char wiki contact IDs.
