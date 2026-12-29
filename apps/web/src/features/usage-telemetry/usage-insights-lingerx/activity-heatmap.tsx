@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type CSSProperties } from "react";
 
 import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import type { TeamHubTenantUsageHeatmapDay } from "@/features/teamhub/teamhub-types";
@@ -17,12 +17,41 @@ interface HeatmapWeekColumn {
   readonly cells: ReadonlyArray<TeamHubTenantUsageHeatmapDay | null>;
 }
 
-const LEVEL_BG_CLASS: Record<0 | 1 | 2 | 3 | 4, string> = {
-  0: "bg-muted/85 border-border/60 dark:bg-muted/55 dark:border-border/50",
-  1: "bg-emerald-500/22 border-emerald-500/25 dark:bg-emerald-400/22 dark:border-emerald-400/25",
-  2: "bg-emerald-500/45 border-emerald-500/40 dark:bg-emerald-400/45 dark:border-emerald-400/40",
-  3: "bg-emerald-600/72 border-emerald-600/60 dark:bg-emerald-400/72 dark:border-emerald-400/60",
-  4: "bg-emerald-700 border-emerald-700/80 dark:bg-emerald-300 dark:border-emerald-200/80",
+// Calibrated light/dark fills expressed via CSS light-dark() instead of 18
+// one-off Tailwind opacity utilities so the lazy Usage page stays off the
+// initial global CSS bundle budget while keeping identical Porcelain Light and
+// OLED Dark swatch colors.
+const LEVEL_SWATCH_STYLE: Record<0 | 1 | 2 | 3 | 4, CSSProperties> = {
+  0: {
+    backgroundColor:
+      "light-dark(hsl(var(--town-muted) / 0.85), hsl(var(--town-muted) / 0.55))",
+    borderColor:
+      "light-dark(hsl(var(--town-border) / 0.6), hsl(var(--town-border) / 0.5))",
+  },
+  1: {
+    backgroundColor:
+      "light-dark(oklch(69.6% 0.17 162.48 / 0.22), oklch(76.5% 0.177 163.223 / 0.22))",
+    borderColor:
+      "light-dark(oklch(69.6% 0.17 162.48 / 0.25), oklch(76.5% 0.177 163.223 / 0.25))",
+  },
+  2: {
+    backgroundColor:
+      "light-dark(oklch(69.6% 0.17 162.48 / 0.45), oklch(76.5% 0.177 163.223 / 0.45))",
+    borderColor:
+      "light-dark(oklch(69.6% 0.17 162.48 / 0.4), oklch(76.5% 0.177 163.223 / 0.4))",
+  },
+  3: {
+    backgroundColor:
+      "light-dark(oklch(59.6% 0.145 163.225 / 0.72), oklch(76.5% 0.177 163.223 / 0.72))",
+    borderColor:
+      "light-dark(oklch(59.6% 0.145 163.225 / 0.6), oklch(76.5% 0.177 163.223 / 0.6))",
+  },
+  4: {
+    backgroundColor:
+      "light-dark(oklch(50.8% 0.118 165.612), oklch(84.5% 0.143 164.978))",
+    borderColor:
+      "light-dark(oklch(50.8% 0.118 165.612 / 0.8), oklch(90.5% 0.093 164.15 / 0.8))",
+  },
 };
 
 function parseUtcDateParts(date: string): {
@@ -206,8 +235,9 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
           >
             {columns.map((column) => (
               <span
-                className="w-[13px] shrink-0 overflow-visible whitespace-nowrap"
+                className="shrink-0 overflow-visible whitespace-nowrap"
                 key={`month-${column.key}`}
+                style={{ width: 13 }}
               >
                 {column.monthIndex !== null
                   ? (monthLabels[column.monthIndex] ?? "")
@@ -220,10 +250,10 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
           <div className="flex items-start gap-1.5">
             <div
               aria-hidden="true"
-              className="grid w-5 shrink-0 grid-rows-7 gap-[3px] text-right text-[9.5px] leading-[10px] text-muted-foreground"
+              className="flex w-5 shrink-0 flex-col gap-[3px] text-right text-[9.5px] leading-none text-muted-foreground"
             >
               {weekdayLabels.map((label, idx) => (
-                <span className="h-[10px]" key={idx}>
+                <span key={idx} style={{ height: 10 }}>
                   {idx === 1 || idx === 3 || idx === 5 ? label : ""}
                 </span>
               ))}
@@ -231,7 +261,7 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
 
             <div className="flex gap-[3px]" data-testid="usage-heatmap-grid">
               {columns.map((column) => (
-                <div className="grid grid-rows-7 gap-[3px]" key={column.key}>
+                <div className="flex flex-col gap-[3px]" key={column.key}>
                   {column.cells.map((cell, rowIdx) => {
                     if (!cell) {
                       return (
@@ -249,10 +279,8 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
                       <button
                         aria-label={cellText}
                         className={cn(
-                          "size-[10px] cursor-pointer rounded-[2px] border transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-card motion-reduce:transition-none",
-                          LEVEL_BG_CLASS[level],
-                          isSelected &&
-                            "ring-1 ring-foreground/70 ring-offset-1 ring-offset-card",
+                          "size-[10px] cursor-pointer rounded-[2px] border transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                          isSelected && "ring-1 ring-foreground",
                         )}
                         data-date={cell.date}
                         data-level={level}
@@ -261,6 +289,7 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
                         onClick={() => setSelectedDay(cell)}
                         onFocus={() => setSelectedDay(cell)}
                         onMouseEnter={() => setSelectedDay(cell)}
+                        style={LEVEL_SWATCH_STYLE[level]}
                         title={cellText}
                         type="button"
                       />
@@ -289,11 +318,9 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
           <span>{t(m.heatmapLegendLess)}</span>
           {([0, 1, 2, 3, 4] as const).map((level) => (
             <span
-              className={cn(
-                "size-[10px] rounded-[2px] border",
-                LEVEL_BG_CLASS[level],
-              )}
+              className="size-[10px] rounded-[2px] border"
               key={level}
+              style={LEVEL_SWATCH_STYLE[level]}
             />
           ))}
           <span>{t(m.heatmapLegendMore)}</span>
