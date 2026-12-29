@@ -14,6 +14,12 @@ WITH origin AS (
     AND anchor.message_kind='conversation' AND anchor.tenant_id=main.tenant_id
     AND anchor.room_seq IS NOT NULL AND anchor.card_context_message_id IS NULL
     AND anchor.author_actor_id IN (owner.id, agent.actor_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=anchor.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+    )
   WHERE sc.id=sqlc.arg(branch_id)::text AND sc.side_chat_kind='standard'
     AND sc.owner_human_actor_id=owner.id
     AND sc.deleted_at IS NULL AND sc.deletion_started_at IS NULL
@@ -52,6 +58,12 @@ CROSS JOIN LATERAL (
     AND m.card_context_message_id IS NULL
     AND m.author_actor_id IN (o.human_id, o.agent_id)
     AND ev.room_seq>o.low_seq AND ev.room_seq<=coalesce(o.high_seq, 9223372036854775807::bigint)
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+    )
   ORDER BY ev.room_seq DESC
   LIMIT o.page_size
 ) msg

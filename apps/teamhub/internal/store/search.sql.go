@@ -124,6 +124,12 @@ page AS (
       AND m.message_kind='conversation'
       AND m.card_context_message_id IS NULL
       AND strpos(lower(m.body), lower($5::text)) > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND EXISTS (
         SELECT 1 FROM target_room tr
         WHERE tr.departure_room_id IS NULL OR EXISTS (
@@ -148,6 +154,12 @@ page AS (
       AND m.card_context_message_id IS NULL
       AND (m.created_at, m.id) < (SELECT created_at, id FROM cursor_anchor)
       AND strpos(lower(m.body), lower($5::text)) > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND EXISTS (
         SELECT 1 FROM target_room tr
         WHERE tr.departure_room_id IS NULL OR EXISTS (
@@ -165,6 +177,12 @@ page AS (
     FROM matched m
     JOIN readable_rooms rr ON rr.room_id=m.room_id
     WHERE $3::text = ''
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
       AND (rr.departure_room_id IS NULL OR EXISTS (
         SELECT 1 FROM room_events saved
         WHERE saved.tenant_id=rr.tenant_id AND saved.room_id=rr.room_id AND saved.resource_id=m.id

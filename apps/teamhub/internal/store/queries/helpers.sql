@@ -737,6 +737,12 @@ WHERE message.tenant_id = sqlc.arg(tenant_id)::text
   AND message.room_seq IS NOT NULL
   AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
   AND (participation.left_at IS NULL OR message.room_seq <= participation.left_room_seq)
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY message.room_seq ASC, message.id ASC;
 
 -- name: GetSponsorAnotherMePlacement :one
