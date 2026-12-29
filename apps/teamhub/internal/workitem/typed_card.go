@@ -81,3 +81,10 @@ func LoadItem(ctx context.Context, queries *store.Queries, record store.WorkItem
 func LoadItems(ctx context.Context, queries *store.Queries, records []store.WorkItem) ([]Item, error) {
 	return loadItems(ctx, queries, records)
 }
+
+// LoadItemsForHuman projects a batch of Work Items scoped to the signed-in
+// Human viewer so unauthorized hierarchy references, automations, and private
+// goal titles are excluded.
+func LoadItemsForHuman(ctx context.Context, queries *store.Queries, records []store.WorkItem, viewerActorID string) ([]Item, error) {
+	return loadItemsForViewer(ctx, queries, records, viewerActorID)
+}

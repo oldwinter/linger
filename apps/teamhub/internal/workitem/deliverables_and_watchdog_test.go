@@ -112,6 +112,32 @@ func TestOpenWorkErrorBehavior(t *testing.T) {
 			t.Fatalf("OpenWorkError.Error() = %q, missing %q", msg, want)
 		}
 	}
+
+	hiddenOnly := &OpenWorkError{
+		WorkItemID:               "wi_parent_hidden",
+		HiddenBlockingChildCount: 2,
+	}
+	if !hiddenOnly.HasBlockers() {
+		t.Fatal("hidden-only OpenWorkError must report HasBlockers() == true")
+	}
+	if ids := hiddenOnly.BlockingChildIDs(); len(ids) != 0 {
+		t.Fatalf("hidden-only BlockingChildIDs() = %+v, want empty", ids)
+	}
+	if got := hiddenOnly.Error(); !strings.Contains(got, "2 unresolved child item(s)") {
+		t.Fatalf("hidden-only Error() = %q, want 2 unresolved child item(s)", got)
+	}
+
+	mixed := &OpenWorkError{
+		WorkItemID:               "wi_parent_mixed",
+		BlockingChildren:         []BlockingChildItem{{ID: "wi_vis", Number: 4, Title: "Visible", State: "open"}},
+		HiddenBlockingChildCount: 1,
+	}
+	if ids := mixed.BlockingChildIDs(); len(ids) != 1 || ids[0] != "wi_vis" {
+		t.Fatalf("mixed BlockingChildIDs() = %+v, want [wi_vis]", ids)
+	}
+	if got := mixed.Error(); !strings.Contains(got, "2 unresolved child item(s)") {
+		t.Fatalf("mixed Error() = %q, want 2 unresolved child item(s)", got)
+	}
 }
 
 type fakeWaitingWatchdogStore struct {

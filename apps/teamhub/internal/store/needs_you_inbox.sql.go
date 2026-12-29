@@ -86,12 +86,20 @@ WHERE wi.tenant_id = $1::text
       )
       OR EXISTS (
           SELECT 1
+          FROM agent_registrations registration
+          WHERE registration.actor_id = wi.created_by_actor_id
+            AND registration.tenant_id = wi.tenant_id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $3::text
+      )
+      OR EXISTS (
+          SELECT 1
           FROM work_item_assignments sponsored_assignment
           JOIN agent_registrations registration
             ON registration.actor_id = sponsored_assignment.actor_id
            AND registration.tenant_id = wi.tenant_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $3::text
+            AND sponsored_assignment.tenant_id = wi.tenant_id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $3::text
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card
@@ -112,10 +120,13 @@ WHERE wi.tenant_id = $1::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'
       )
-      OR NOT EXISTS (
-          SELECT 1 FROM work_item_room_links origin_link
-          WHERE origin_link.work_item_id = wi.id
-            AND origin_link.link_type = 'origin'
+      OR (
+          wi.kind <> 'task'
+          AND NOT EXISTS (
+              SELECT 1 FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
       )
   )
 `
@@ -223,12 +234,20 @@ work_item_counts AS (
           )
           OR EXISTS (
               SELECT 1
+              FROM agent_registrations registration
+              WHERE registration.actor_id = wi.created_by_actor_id
+                AND registration.tenant_id = wi.tenant_id
+                AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $2::text
+          )
+          OR EXISTS (
+              SELECT 1
               FROM work_item_assignments sponsored_assignment
               JOIN agent_registrations registration
                 ON registration.actor_id = sponsored_assignment.actor_id
                AND registration.tenant_id = wi.tenant_id
               WHERE sponsored_assignment.work_item_id = wi.id
-                AND registration.created_by_actor_id = $2::text
+                AND sponsored_assignment.tenant_id = wi.tenant_id
+                AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $2::text
           )
           OR EXISTS (
               SELECT 1 FROM message_cards card
@@ -249,10 +268,13 @@ work_item_counts AS (
               WHERE origin_link.work_item_id = wi.id
                 AND origin_link.link_type = 'origin'
           )
-          OR NOT EXISTS (
-              SELECT 1 FROM work_item_room_links origin_link
-              WHERE origin_link.work_item_id = wi.id
-                AND origin_link.link_type = 'origin'
+          OR (
+              wi.kind <> 'task'
+              AND NOT EXISTS (
+                  SELECT 1 FROM work_item_room_links origin_link
+                  WHERE origin_link.work_item_id = wi.id
+                    AND origin_link.link_type = 'origin'
+              )
           )
       )
 ),
@@ -972,12 +994,20 @@ WHERE wi.tenant_id = $2::text
       )
       OR EXISTS (
           SELECT 1
+          FROM agent_registrations registration
+          WHERE registration.actor_id = wi.created_by_actor_id
+            AND registration.tenant_id = wi.tenant_id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $1::text
+      )
+      OR EXISTS (
+          SELECT 1
           FROM work_item_assignments sponsored_assignment
           JOIN agent_registrations registration
             ON registration.actor_id = sponsored_assignment.actor_id
            AND registration.tenant_id = wi.tenant_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $1::text
+            AND sponsored_assignment.tenant_id = wi.tenant_id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = $1::text
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card
@@ -998,10 +1028,13 @@ WHERE wi.tenant_id = $2::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'
       )
-      OR NOT EXISTS (
-          SELECT 1 FROM work_item_room_links origin_link
-          WHERE origin_link.work_item_id = wi.id
-            AND origin_link.link_type = 'origin'
+      OR (
+          wi.kind <> 'task'
+          AND NOT EXISTS (
+              SELECT 1 FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
       )
   )
   AND (
