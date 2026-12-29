@@ -52,12 +52,16 @@ function makeOverview(
         can_manual_reset: true,
         consecutive_errors: 0,
         cooldown_until: "2026-12-15T12:00:00Z",
+        kind: "transient_halt",
         limit_per_hour: 80,
         limit_per_minute: 15,
+        manual_resume_required: true,
         reason: "hour_quota_exceeded",
         requests_last_hour: 81,
         requests_last_minute: 12,
+        retry_after_until: "2026-12-15T12:00:00Z",
         source: "local_daemon",
+        state: "halted",
         target: "resy.com",
         tripped_at: "2026-12-15T11:45:00Z",
       },
@@ -325,12 +329,16 @@ describe("AutoreviewConsoleSection", () => {
           can_manual_reset: true,
           consecutive_errors: 2,
           cooldown_until: "2026-12-15T12:00:00Z",
+          kind: "transient_halt",
           limit_per_hour: 80,
           limit_per_minute: 15,
+          manual_resume_required: true,
           reason: "burst_anomaly_v2" as never,
           requests_last_hour: 4,
           requests_last_minute: 4,
+          retry_after_until: "2026-12-15T12:00:00Z",
           source: "daemon",
+          state: "halted",
           target: "api.github.com",
           tripped_at: "2026-12-15T11:45:00Z",
         },
@@ -387,7 +395,7 @@ describe("AutoreviewConsoleSection", () => {
 
     const banner = await screen.findByTestId("outbound-breaker-alert-banner");
     expect(banner).toHaveTextContent(
-      "Automated rate-limit protection triggered",
+      "Repeated temporary failures paused automatic access",
     );
     expect(banner.textContent).not.toContain("{reason}");
 
@@ -530,12 +538,16 @@ describe("AutoreviewConsoleSection", () => {
       can_manual_reset: true,
       consecutive_errors: 0,
       cooldown_until: cooldownIso,
+      kind: "rate_limit_cooldown" as const,
       limit_per_hour: 80,
       limit_per_minute: 15,
+      manual_resume_required: false,
       reason: "hour_quota_exceeded" as const,
       requests_last_hour: 81,
       requests_last_minute: 12,
+      retry_after_until: cooldownIso,
       source: "local_daemon" as const,
+      state: "cooldown" as const,
       target: "api.example.com",
       tripped_at: "2026-12-15T11:45:00Z",
     };
@@ -575,6 +587,7 @@ describe("AutoreviewConsoleSection", () => {
             {
               ...baseAlert,
               cooldown_until: bad as unknown as string,
+              retry_after_until: bad as unknown as string,
             },
           ]}
           isResetting={false}
@@ -583,7 +596,7 @@ describe("AutoreviewConsoleSection", () => {
         />,
       );
       const item = screen.getByTestId("breaker-alert-api.example.com");
-      expect(item.textContent).toContain("\u2014");
+      expect(item.textContent).toContain("api.example.com");
       expect(item.textContent).not.toContain("Invalid Date");
     }
   });

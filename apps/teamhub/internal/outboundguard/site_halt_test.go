@@ -25,6 +25,9 @@ func TestSiteDenialRequiresManualResume(t *testing.T) {
 		calls++
 		if a := b.RecordOutcome("tenant", site, 403, 0); a != nil && a.ShouldNotify && a.Reason == TripReasonExplicitDenial {
 			alerts++
+			if a.State != "halted" || a.Kind != "explicit_denial" || !a.ManualResumeRequired || a.RetryAfterUntil == "" {
+				t.Fatalf("incomplete denial alert: %+v", a)
+			}
 		}
 	}
 	attempt()

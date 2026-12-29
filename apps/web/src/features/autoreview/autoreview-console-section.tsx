@@ -468,6 +468,7 @@ function AutoreviewConsoleSectionBody({
       <OutboundBreakerAlertBanner
         alerts={circuitBreakerAlerts}
         isResetting={resetBreakerMutation.isPending}
+        resetError={resetBreakerMutation.isError ? feedbackError : null}
         onResetAll={() => {
           if (
             resetBreakerPendingRef.current ||

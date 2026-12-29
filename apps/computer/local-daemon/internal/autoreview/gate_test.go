@@ -299,7 +299,7 @@ func TestOutboundCircuitBreakerQuotasBackoffAndManualReset(t *testing.T) {
 	// Persistence across daemon restart keeps circuit breaker open.
 	reloaded := NewGate(GateOptions{StateDir: dir, Now: clock})
 	alerts := reloaded.Status(context.Background()).CircuitBreakerAlerts
-	if len(alerts) != 1 || alerts[0].Target != "resy.com" || !alerts[0].CanManualReset {
+	if len(alerts) != 1 || alerts[0].Target != "resy.com" || !alerts[0].CanManualReset || alerts[0].State != "cooldown" || alerts[0].Kind != "rate_limit_cooldown" || alerts[0].RetryAfterUntil == "" || alerts[0].ManualResumeRequired {
 		t.Fatalf("expected persisted active alert for resy.com, got %+v", alerts)
 	}
 

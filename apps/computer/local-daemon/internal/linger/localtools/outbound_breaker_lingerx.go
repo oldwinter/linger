@@ -4,20 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // OutboundBreaker enforces per-domain rate-limit windows and consecutive
-// HTTP 429/403 backoff tripping for local browser calls (Track T07).
+// HTTP 429/403/503 backoff tripping for local browser calls (Track T07).
 type OutboundBreaker interface {
 	CheckOutboundDomain(rawTarget string, consume bool) (allowed bool, message string)
-	RecordOutboundHTTPStatus(rawTarget string, statusCode int)
+	RecordOutboundHTTPStatus(rawTarget string, statusCode int, retryAfter time.Duration)
 }
 
 var (
-	browserHTTP429Re = regexp.MustCompile(`(?i)\b(?:status[:\s=]+429|http(?:/[0-9.]+)?\s+429|too\s+many\s+requests)\b`)
-	browserHTTP403Re = regexp.MustCompile(`(?i)\b(?:status[:\s=]+403|http(?:/[0-9.]+)?\s+403|403\s+forbidden)\b`)
+	browserHTTP429Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+429|http(?:/[0-9.]+)?\s+429|too\s+many\s+requests)\b`)
+	browserHTTP403Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+403|http(?:/[0-9.]+)?\s+403|403\s+forbidden)\b`)
+	browserHTTP503Re   = regexp.MustCompile(`(?i)\b(?:status[:\s=]+503|http(?:/[0-9.]+)?\s+503|503\s+(?:service\s+)?unavailable)\b`)
+	retryAfterHeaderRe = regexp.MustCompile(`(?i)retry-after`)
 )
 
 // SetOutboundBreaker attaches an OutboundBreaker to Manager.
@@ -40,7 +45,7 @@ func (m *Manager) getOutboundBreaker() OutboundBreaker {
 }
 
 // nativeBrowserCall enforces outbound per-domain rate limits and tracks HTTP
-// 429/403 backoff before delegating to nativeBrowserCallUnchecked.
+// 429/403/503 backoff before delegating to nativeBrowserCallUnchecked.
 func (op *operation) nativeBrowserCall(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	requestedURL := requestedNavigateURL(name, args)
 	breakerTarget, breakerErr := op.checkOutboundBreaker(name, args, requestedURL)
@@ -82,7 +87,7 @@ func (op *operation) checkOutboundBreaker(name string, args json.RawMessage, req
 	return target, nil
 }
 
-// observeOutboundBrowserOutcome records HTTP 429 / 403 signals observed from a
+// observeOutboundBrowserOutcome records HTTP 429 / 403 / 503 signals observed from a
 // browser tool response so consecutive rejections trip exponential backoff.
 func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json.RawMessage, callErr error) {
 	if op == nil || op.manager == nil || strings.TrimSpace(targetURL) == "" {
@@ -105,12 +110,82 @@ func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json
 	text := corpus.String()
 	switch {
 	case browserHTTP429Re.MatchString(text):
-		breaker.RecordOutboundHTTPStatus(targetURL, 429)
+		breaker.RecordOutboundHTTPStatus(targetURL, 429, parseRetryAfter(text, time.Now()))
 	case browserHTTP403Re.MatchString(text):
-		breaker.RecordOutboundHTTPStatus(targetURL, 403)
+		breaker.RecordOutboundHTTPStatus(targetURL, 403, 0)
+	case browserHTTP503Re.MatchString(text):
+		breaker.RecordOutboundHTTPStatus(targetURL, 503, parseRetryAfter(text, time.Now()))
 	case callErr == nil:
-		breaker.RecordOutboundHTTPStatus(targetURL, 200)
+		breaker.RecordOutboundHTTPStatus(targetURL, 200, 0)
 	}
+}
+
+const maxBrowserRetryAfter = 24 * time.Hour
+
+// parseRetryAfter extracts the standard Retry-After header from browser relay
+// metadata. Relay errors can be either JSON or a plain response transcript, so
+// this intentionally accepts both quoted and unquoted header values.
+func parseRetryAfter(text string, now time.Time) time.Duration {
+	match := retryAfterHeaderRe.FindStringIndex(text)
+	if match == nil {
+		return 0
+	}
+	value := strings.TrimSpace(text[match[1]:])
+	if separator := strings.IndexAny(value, ":="); separator >= 0 && separator <= 2 {
+		value = value[separator+1:]
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if value[0] == '"' || value[0] == '\'' {
+		quote := value[0]
+		value = value[1:]
+		if end := strings.IndexByte(value, quote); end >= 0 {
+			value = value[:end]
+		}
+	} else if end := strings.IndexAny(value, "\r\n}]"); end >= 0 {
+		value = value[:end]
+	}
+	value = strings.Trim(value, " \t,]}\"'")
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > int64(maxBrowserRetryAfter/time.Second) {
+			return maxBrowserRetryAfter
+		}
+		return min(time.Duration(seconds)*time.Second, maxBrowserRetryAfter)
+	}
+	if isDecimalRetryAfter(value) {
+		if strings.HasPrefix(value, "-") {
+			return 0
+		}
+		return maxBrowserRetryAfter
+	}
+	when, err := http.ParseTime(value)
+	if err != nil || !when.After(now) {
+		return 0
+	}
+	return min(when.Sub(now), maxBrowserRetryAfter)
+}
+
+func isDecimalRetryAfter(value string) bool {
+	if value == "" {
+		return false
+	}
+	if value[0] == '-' {
+		value = value[1:]
+	}
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractBrowserArgsURL(args json.RawMessage) string {
