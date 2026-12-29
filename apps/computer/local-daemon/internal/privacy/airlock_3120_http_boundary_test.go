@@ -106,16 +106,19 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 		name         string
 		wrapKind     string
 		preCancelCtx bool
+		fixedCL3     bool
 		wantStatus   int
 	}
 	variants := []serverVariant{
-		{"unwrapped_fail_closed_403_no_read", "none", false, http.StatusForbidden},
-		{"unwrapping_middleware_fail_closed_403_no_read", "unwrap", false, http.StatusForbidden},
-		{"failing_deadline_middleware_fail_closed_403_no_read", "fail_deadline", false, http.StatusForbidden},
-		{"opaque_wrapper_fail_closed_403_no_read", "opaque", false, http.StatusForbidden},
-		{"unwrapped_precanceled_408_no_read", "none", true, http.StatusRequestTimeout},
-		{"failing_deadline_precanceled_408_no_read", "fail_deadline", true, http.StatusRequestTimeout},
-		{"opaque_wrapper_precanceled_408_no_read", "opaque", true, http.StatusRequestTimeout},
+		{"unwrapped_fail_closed_403_no_read", "none", false, false, http.StatusForbidden},
+		{"unwrapping_middleware_fail_closed_403_no_read", "unwrap", false, false, http.StatusForbidden},
+		{"failing_deadline_middleware_fail_closed_403_no_read", "fail_deadline", false, false, http.StatusForbidden},
+		{"opaque_wrapper_fail_closed_403_no_read", "opaque", false, false, http.StatusForbidden},
+		{"unwrapped_precanceled_408_no_read", "none", true, false, http.StatusRequestTimeout},
+		{"unwrapped_precanceled_cl3_408_no_read", "none", true, true, http.StatusRequestTimeout},
+		{"failing_deadline_precanceled_408_no_read", "fail_deadline", true, false, http.StatusRequestTimeout},
+		{"opaque_wrapper_precanceled_408_no_read", "opaque", true, false, http.StatusRequestTimeout},
+		{"opaque_wrapper_precanceled_cl3_408_no_read", "opaque", true, true, http.StatusRequestTimeout},
 	}
 
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
@@ -131,13 +134,15 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 					var activeReads atomic.Int32
 					var syncClosed atomic.Int32
 					var deadlineCalls atomic.Int32
+					auditStore := NewAuditStore(16)
 					airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 						upstreamCalls.Add(1)
 						w.WriteHeader(http.StatusOK)
 					}), AirlockConfig{
-						Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
-						Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
-						Vault:    NewVault(VaultConfig{}),
+						Detector:  NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+						Policy:    NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+						Vault:     NewVault(VaultConfig{}),
+						AuditSink: auditStore,
 					})
 
 					srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -183,25 +188,16 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 
 					rawReq := fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
 						method, srv.Listener.Addr().String())
+					if v.fixedCL3 {
+						rawReq = fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nContent-Length: 3\r\n\r\nabc",
+							method, srv.Listener.Addr().String())
+					}
 					start := time.Now()
 					if _, err := io.WriteString(conn, rawReq); err != nil {
 						t.Fatalf("write headers: %v", err)
 					}
 
-					// Hold peer EOF until AFTER the response arrives (never sending
-					// EOF before client ReadResponse completes) to prove zero wait
-					// on a stalled peer across every ResponseWriter wrapper shape.
-					releaseEOF := make(chan struct{})
-					eofDone := make(chan struct{})
-					go func() {
-						defer close(eofDone)
-						<-releaseEOF
-					}()
-					defer func() {
-						close(releaseEOF)
-						<-eofDone
-					}()
-
+					// Peer stays open without sending EOF until after ReadResponse.
 					_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 					resp, readErr := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
 					elapsed := time.Since(start)
@@ -212,11 +208,13 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 					_ = resp.Body.Close()
 					_ = conn.Close()
 
-					if resp.StatusCode != v.wantStatus {
-						t.Fatalf("HTTP/1.1 %s/%s status=%d, want %d", method, v.name, resp.StatusCode, v.wantStatus)
+					wantAudits := 1
+					if v.preCancelCtx {
+						wantAudits = 0
 					}
-					if !resp.Close {
-						t.Fatalf("HTTP/1.1 %s/%s resp.Close=false (Connection=%q), want true", method, v.name, resp.Header.Get("Connection"))
+					if resp.StatusCode != v.wantStatus || !resp.Close || len(auditStore.Recent(10)) != wantAudits {
+						t.Fatalf("HTTP/1.1 %s/%s status=%d resp.Close=%v audits=%d, want %d/true/%d",
+							method, v.name, resp.StatusCode, resp.Close, len(auditStore.Recent(10)), v.wantStatus, wantAudits)
 					}
 					if elapsed >= 100*time.Millisecond {
 						t.Fatalf("HTTP/1.1 %s/%s took %v (want < 100ms before any peer EOF)", method, v.name, elapsed)
@@ -907,8 +905,8 @@ func TestAirlockIssue3120R9ReverseProxyNoopCloseReaderPipePromptFailClosed(t *te
 	if err != nil {
 		t.Fatalf("parse target: %v", err)
 	}
-	newRP := func(upstreamCalls *atomic.Int32) *httputil.ReverseProxy {
-		rt := NewAirlockRoundTripper(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	newRT := func(upstreamCalls *atomic.Int32, audit AuditSink) *AirlockRoundTripper {
+		return NewAirlockRoundTripper(roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			upstreamCalls.Add(1)
 			if r.Body != nil {
 				_ = r.Body.Close()
@@ -919,15 +917,16 @@ func TestAirlockIssue3120R9ReverseProxyNoopCloseReaderPipePromptFailClosed(t *te
 				Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
 			}, nil
 		}), AirlockConfig{
-			Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
-			Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
-			Vault:    NewVault(VaultConfig{}),
+			Detector:  NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:    NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:     NewVault(VaultConfig{}),
+			AuditSink: audit,
 		})
+	}
+	newRP := func(upstreamCalls *atomic.Int32) *httputil.ReverseProxy {
 		return &httputil.ReverseProxy{
-			Transport: rt,
-			Rewrite: func(pr *httputil.ProxyRequest) {
-				pr.SetURL(targetURL)
-			},
+			Transport: newRT(upstreamCalls, nil),
+			Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(targetURL) },
 		}
 	}
 
@@ -941,21 +940,10 @@ func TestAirlockIssue3120R9ReverseProxyNoopCloseReaderPipePromptFailClosed(t *te
 			var blockedCalls atomic.Int32
 			rp := newRP(&blockedCalls)
 			pr, pw := io.Pipe()
-			stopPipe := make(chan struct{})
-			pipeDone := make(chan struct{})
-			go func() {
-				defer close(pipeDone)
-				timer := time.NewTimer(280 * time.Millisecond)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-				case <-stopPipe:
-				}
-				_ = pw.Close()
-			}()
+			closeTimer := time.AfterFunc(280*time.Millisecond, func() { _ = pw.Close() })
 			defer func() {
-				close(stopPipe)
-				<-pipeDone
+				closeTimer.Stop()
+				_ = pw.Close()
 			}()
 
 			tracker := &r3ReadDoneTracker{ReadCloser: pr}
@@ -977,11 +965,25 @@ func TestAirlockIssue3120R9ReverseProxyNoopCloseReaderPipePromptFailClosed(t *te
 
 			// 2. Normal empty read-only request (ContentLength==0) passes 200 OK.
 			var okCalls atomic.Int32
-			okRP := newRP(&okCalls)
 			okRec := httptest.NewRecorder()
-			okRP.ServeHTTP(okRec, httptest.NewRequest(method, "http://proxy.local/v1/models", nil))
+			newRP(&okCalls).ServeHTTP(okRec, httptest.NewRequest(method, "http://proxy.local/v1/models", nil))
 			if okRec.Code != http.StatusOK || okCalls.Load() != 1 {
 				t.Fatalf("%s reverseproxy empty: status=%d upstream=%d, want 200/1", method, okRec.Code, okCalls.Load())
+			}
+
+			// 3. Pre-canceled fixed-length CL=3 returns context.Canceled consistently
+			// on AirlockRoundTripper with 0 reads, 1 close, and 0 audit records.
+			var rtCalls atomic.Int32
+			rtAudit := NewAuditStore(8)
+			rt := newRT(&rtCalls, rtAudit)
+			canceledCtx, cancelFn := context.WithCancel(context.Background())
+			cancelFn()
+			cl3Body := &r3ReadDoneTracker{ReadCloser: io.NopCloser(strings.NewReader("abc"))}
+			cl3Req, _ := http.NewRequestWithContext(canceledCtx, method, "https://api.example.com/v1/models", cl3Body)
+			cl3Req.ContentLength = 3
+			if _, rtErr := rt.RoundTrip(cl3Req); !errors.Is(rtErr, context.Canceled) || cl3Body.readsStarted.Load() != 0 || cl3Body.closed.Load() != 1 || rtCalls.Load() != 0 || len(rtAudit.Recent(8)) != 0 {
+				t.Fatalf("%s RT pre-canceled CL=3: err=%v reads=%d closed=%d calls=%d audits=%d",
+					method, rtErr, cl3Body.readsStarted.Load(), cl3Body.closed.Load(), rtCalls.Load(), len(rtAudit.Recent(8)))
 			}
 		})
 	}

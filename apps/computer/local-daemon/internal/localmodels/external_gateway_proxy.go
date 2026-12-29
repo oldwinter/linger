@@ -437,7 +437,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 	}
 
 	server := &http.Server{
-		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { p.serveHTTP(w, r, revProxy) }),
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { p.serveHTTP(w, r, revProxy, rt) }),
 		ReadHeaderTimeout: 30 * time.Second,
 		ReadTimeout:       30 * time.Second,
 	}
@@ -655,7 +655,12 @@ func (p *ExternalGatewayProxy) Close() {
 	}
 }
 
-func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request, revProxy *httputil.ReverseProxy) {
+func (p *ExternalGatewayProxy) serveHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	revProxy *httputil.ReverseProxy,
+	rt *dynamicExternalGatewayTransport,
+) {
 	if !isExternalGatewayLoopbackHost(r.Host, p.boundPort) {
 		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Forbidden host.")
 		return
@@ -851,14 +856,29 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 	cleanReq.URL.RawPath = ""
 	cleanReq.URL.RawQuery = rawQuery
 	cleanReq.RequestURI = ""
-	if airlockActive {
-		if cfg := p.airlock.AirlockConfig(); cfg == nil || cfg.Policy == nil || cfg.Policy.Config().Mode != privacy.PolicyModeOff {
+	if airlockRT, active, unavailable := rt.resolveAirlockRoundTripper(); active {
+		if unavailable {
 			if (cleanReq.Method == http.MethodGet || cleanReq.Method == http.MethodHead || cleanReq.Method == http.MethodOptions) &&
-				(cleanReq.ContentLength != 0 || len(cleanReq.TransferEncoding) > 0) && r.Context().Err() == nil {
-				p.emitBlockedAudit(lease.vaultSessionID, strippedPath, "readonly_method_body_not_allowed")
+				(cleanReq.ContentLength != 0 || len(cleanReq.TransferEncoding) > 0) {
+				closeProxyConnIfUnread(w, cleanReq)
+				if r.Context().Err() != nil {
+					http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
+					return
+				}
+				w.Header().Set(privacy.HeaderAirlockAction, string(privacy.ActionBlock))
+				writeExternalGatewayJSONError(
+					w, cleanReq,
+					http.StatusServiceUnavailable,
+					ExternalGatewayErrAirlockUnavailable,
+					"Privacy Airlock is active but its configuration is unavailable; forwarding blocked fail-closed.",
+				)
+				return
 			}
+		} else {
+			targetHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(p.UpstreamPort()))
+			targetBase := &url.URL{Scheme: "http", Host: targetHost}
 			var handled bool
-			cleanReq, handled = privacy.PrepareServerReadOnlyRequest(w, cleanReq)
+			cleanReq, handled = airlockRT.PrepareServerReadOnlyRequest(w, cleanReq, targetBase)
 			if handled {
 				return
 			}
@@ -944,12 +964,46 @@ type dynamicExternalGatewayTransport struct {
 	cachedRT  *privacy.AirlockRoundTripper
 }
 
-func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.airlock == nil || !t.airlock.AirlockActive() {
-		return t.base.RoundTrip(req)
+func (t *dynamicExternalGatewayTransport) resolveAirlockRoundTripper() (airlockRT *privacy.AirlockRoundTripper, active bool, unavailable bool) {
+	if t == nil || t.airlock == nil || !t.airlock.AirlockActive() {
+		return nil, false, false
 	}
 	cfg := t.airlock.AirlockConfig()
 	if cfg == nil || cfg.Policy == nil || cfg.Detector == nil || cfg.Vault == nil {
+		return nil, true, true
+	}
+	if key, cacheable := makeAirlockTransportCacheKey(cfg); cacheable {
+		t.mu.Lock()
+		if t.hasCached && t.cachedKey == key && t.cachedRT != nil {
+			rt := t.cachedRT
+			t.mu.Unlock()
+			return rt, true, false
+		}
+		copied := *cfg
+		copied.DefaultProtocol = privacy.ProtocolUnknown
+		copied.SessionIDFunc = extgwLeaseVaultSessionID
+		rt := privacy.NewAirlockRoundTripper(t.base, copied)
+		t.cachedKey = key
+		t.cachedRT = rt
+		t.hasCached = true
+		t.mu.Unlock()
+		return rt, true, false
+	}
+	copied := *cfg
+	// Never default an unknown protocol when routing multi-protocol gateway traffic.
+	copied.DefaultProtocol = privacy.ProtocolUnknown
+	// Always scope Vault entries to the server-side per-Operation lease session ID,
+	// ignoring any client-supplied X-Linger-Privacy-Session header.
+	copied.SessionIDFunc = extgwLeaseVaultSessionID
+	return privacy.NewAirlockRoundTripper(t.base, copied), true, false
+}
+
+func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	airlockRT, active, unavailable := t.resolveAirlockRoundTripper()
+	if !active {
+		return t.base.RoundTrip(req)
+	}
+	if unavailable {
 		// Fail closed: never allow an uninspected bare request or fallback default
 		// PolicyEngine when Airlock claims active with an incomplete config.
 		payload, _ := json.Marshal(map[string]any{
@@ -971,30 +1025,7 @@ func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Re
 			Request:       req,
 		}, nil
 	}
-	if key, cacheable := makeAirlockTransportCacheKey(cfg); cacheable {
-		t.mu.Lock()
-		if t.hasCached && t.cachedKey == key && t.cachedRT != nil {
-			rt := t.cachedRT
-			t.mu.Unlock()
-			return rt.RoundTrip(req)
-		}
-		copied := *cfg
-		copied.DefaultProtocol = privacy.ProtocolUnknown
-		copied.SessionIDFunc = extgwLeaseVaultSessionID
-		rt := privacy.NewAirlockRoundTripper(t.base, copied)
-		t.cachedKey = key
-		t.cachedRT = rt
-		t.hasCached = true
-		t.mu.Unlock()
-		return rt.RoundTrip(req)
-	}
-	copied := *cfg
-	// Never default an unknown protocol when routing multi-protocol gateway traffic.
-	copied.DefaultProtocol = privacy.ProtocolUnknown
-	// Always scope Vault entries to the server-side per-Operation lease session ID,
-	// ignoring any client-supplied X-Linger-Privacy-Session header.
-	copied.SessionIDFunc = extgwLeaseVaultSessionID
-	return privacy.NewAirlockRoundTripper(t.base, copied).RoundTrip(req)
+	return airlockRT.RoundTrip(req)
 }
 
 func splitCapabilityPath(rawPath string) (token, rest string, ok bool) {

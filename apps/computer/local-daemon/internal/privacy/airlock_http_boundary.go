@@ -155,14 +155,23 @@ func isReverseProxyNoopCloseBody(body io.ReadCloser) bool {
 
 // PrepareServerReadOnlyRequest enforces the Privacy Airlock read-only body
 // boundary before an HTTP server handler forwards a GET, HEAD, or OPTIONS
-// request into an httputil.ReverseProxy. Empty server requests
+// request into an httputil.ReverseProxy backed by t. Empty server requests
 // (ContentLength == 0 and no Transfer-Encoding) are normalized on a shallow
 // clone to http.NoBody without reading or mutating r. Framed or streaming
 // read-only requests fail closed immediately with Connection: close and zero
-// body reads so ReverseProxy's noopCloseReader never reaches
-// AirlockRoundTripper with a stalled read-only body.
-func PrepareServerReadOnlyRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
-	if r == nil || !isSafeReadOnlyMethod(r.Method) {
+// body reads using t's configured Airlock core (trusted session, target host
+// classification, local/enterprise audit emission, reason headers, and
+// structured error details) so ReverseProxy's noopCloseReader never reaches
+// RoundTrip with a stalled read-only body.
+func (t *AirlockRoundTripper) PrepareServerReadOnlyRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	target *url.URL,
+) (*http.Request, bool) {
+	if t == nil || t.core == nil || t.core.policy.Config().Mode == PolicyModeOff {
+		return r, false
+	}
+	if w == nil || r == nil || !isSafeReadOnlyMethod(r.Method) {
 		return r, false
 	}
 	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
@@ -175,15 +184,32 @@ func PrepareServerReadOnlyRequest(w http.ResponseWriter, r *http.Request) (*http
 		}
 		return r, false
 	}
-	w.Header().Set("Connection", "close")
-	if r.ContentLength <= 0 && r.Context().Err() != nil {
-		http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
+	if r.Context().Err() != nil {
+		handleReadOnlyBodyTimeout(w, r, nil)
 		return nil, true
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set(HeaderAirlockAction, string(ActionBlock))
-	w.WriteHeader(http.StatusForbidden)
-	_, _ = io.WriteString(w, `{"error":{"code":"PRIVACY_AIRLOCK_BODY_NOT_ALLOWED","message":"Read-only HTTP methods must not carry a request body while Privacy Airlock is active."}}`)
+	auditReq := r
+	if target != nil && target.Host != "" {
+		cp := *r
+		if r.URL != nil {
+			u := *r.URL
+			u.Scheme = target.Scheme
+			u.Host = target.Host
+			cp.URL = &u
+		} else {
+			u := *target
+			cp.URL = &u
+		}
+		cp.Host = target.Host
+		auditReq = &cp
+	}
+	inspected, rej := t.core.buildGuardRejection(
+		auditReq, ProtocolUnknown, http.StatusForbidden,
+		"PRIVACY_AIRLOCK_BODY_NOT_ALLOWED",
+		"Read-only HTTP methods must not carry a request body while Privacy Airlock is active.",
+		"readonly_method_body_not_allowed",
+	)
+	t.core.writeRequestRejection(w, r, inspected, rej)
 	return nil, true
 }
 
@@ -208,29 +234,24 @@ func checkReadOnlyBody(isHandler bool, r *http.Request) (hasBody bool, consumedE
 		if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
 			return false, true, false, nil, nil
 		}
-		if r.ContentLength <= 0 {
-			if err := ctx.Err(); err != nil {
-				return false, false, true, nil, err
-			}
+		if err := ctx.Err(); err != nil {
+			return false, false, true, nil, err
 		}
 		return true, false, true, nil, nil
 	}
-	if r.ContentLength > 0 {
-		return true, false, false, nil, nil
-	}
 	if r.Body == nil || r.Body == http.NoBody {
-		if len(r.TransferEncoding) > 0 {
-			if err := ctx.Err(); err != nil {
-				return false, false, false, nil, err
-			}
-			return true, false, false, nil, nil
+		if r.ContentLength <= 0 && len(r.TransferEncoding) == 0 {
+			return false, false, false, nil, nil
 		}
-		return false, false, false, nil, nil
+		if err := ctx.Err(); err != nil {
+			return false, false, false, nil, err
+		}
+		return true, false, false, nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return false, false, false, nil, err
 	}
-	if len(r.TransferEncoding) > 0 || isReverseProxyNoopCloseBody(r.Body) {
+	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 || isReverseProxyNoopCloseBody(r.Body) {
 		return true, false, false, nil, nil
 	}
 	body := r.Body

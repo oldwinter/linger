@@ -167,6 +167,7 @@ func startByokPathProxyWithAirlock(
 	transport = cancelClosingRoundTripper{base: transport}
 	transport = networkactivity.DeviceTransport(transport, "model", "unknown", true)
 	airlockActive := airlock != nil
+	var airlockRT *privacy.AirlockRoundTripper
 	if airlock != nil {
 		cfg := *airlock
 		if cfg.DefaultProtocol == "" || cfg.DefaultProtocol == privacy.ProtocolUnknown {
@@ -186,7 +187,8 @@ func startByokPathProxyWithAirlock(
 			proxySessionID := "byok-proxy-" + sessHex
 			cfg.SessionIDFunc = func(*http.Request) string { return proxySessionID }
 		}
-		transport = privacy.NewAirlockRoundTripper(transport, cfg)
+		airlockRT = privacy.NewAirlockRoundTripper(transport, cfg)
+		transport = airlockRT
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -326,9 +328,9 @@ func startByokPathProxyWithAirlock(
 		cleanReq.URL.RawQuery = sanitizeByokQuery(strippedPath, r.URL.RawQuery)
 		cleanReq.URL.ForceQuery = false
 		cleanReq.RequestURI = ""
-		if airlockActive && (airlock.Policy == nil || airlock.Policy.Config().Mode != privacy.PolicyModeOff) {
+		if airlockRT != nil {
 			var handled bool
-			cleanReq, handled = privacy.PrepareServerReadOnlyRequest(w, cleanReq)
+			cleanReq, handled = airlockRT.PrepareServerReadOnlyRequest(w, cleanReq, targetBase)
 			if handled {
 				return
 			}
