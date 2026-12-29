@@ -292,7 +292,7 @@ type BreakerAlert struct {
 	LastStatusCode       int               `json:"last_status_code,omitempty"`
 	TrippedAt            string            `json:"tripped_at"`
 	CooldownUntil        string            `json:"cooldown_until"`
-	RetryAfterUntil      string            `json:"retry_after_until"`
+	RetryAfterUntil      string            `json:"retry_after_until,omitempty"`
 	ShouldNotify         bool              `json:"should_notify,omitempty"`
 	CanManualReset       bool              `json:"can_manual_reset"`
 	ManualResumeRequired bool              `json:"manual_resume_required"`

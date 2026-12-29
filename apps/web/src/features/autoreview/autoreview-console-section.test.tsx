@@ -534,75 +534,154 @@ describe("AutoreviewConsoleSection", () => {
   });
 
   it("formats OutboundBreakerAlertBanner cooldown_until in active locale and fails closed on invalid timestamps (#2171)", async () => {
-    const cooldownIso = "2026-12-15T12:00:00Z";
-    const baseAlert = {
-      can_manual_reset: true,
-      consecutive_errors: 0,
-      cooldown_until: cooldownIso,
-      kind: "rate_limit_cooldown" as const,
-      limit_per_hour: 80,
-      limit_per_minute: 15,
-      manual_resume_required: false,
-      reason: "hour_quota_exceeded" as const,
-      requests_last_hour: 81,
-      requests_last_minute: 12,
-      retry_after_until: cooldownIso,
-      source: "local_daemon" as const,
-      state: "cooldown" as const,
-      target: "api.example.com",
-      tripped_at: "2026-12-15T11:45:00Z",
-    };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T11:30:00Z"));
+    try {
+      const cooldownIso = "2026-12-15T12:00:00Z";
+      const baseAlert = {
+        can_manual_reset: true,
+        consecutive_errors: 0,
+        cooldown_until: cooldownIso,
+        kind: "rate_limit_cooldown" as const,
+        limit_per_hour: 80,
+        limit_per_minute: 15,
+        manual_resume_required: false,
+        reason: "hour_quota_exceeded" as const,
+        requests_last_hour: 81,
+        requests_last_minute: 12,
+        retry_after_until: cooldownIso,
+        source: "local_daemon" as const,
+        state: "cooldown" as const,
+        target: "api.example.com",
+        tripped_at: "2026-12-15T11:45:00Z",
+      };
 
-    const { rerender } = render(
-      <OutboundBreakerAlertBanner
-        alerts={[baseAlert]}
-        isResetting={false}
-        onResetAll={vi.fn()}
-        onResetTarget={vi.fn()}
-      />,
-    );
-    expect(
-      screen.getByTestId("breaker-alert-api.example.com"),
-    ).toHaveTextContent(formatDateTime(cooldownIso, undefined, "en-US"));
-    expect(
-      parseValidTimestamp("2026-12-30T01:00:00+08:00")?.toISOString(),
-    ).toBe("2026-12-29T17:00:00.000Z");
-    expect(parseValidTimestamp("0")).toBeNull();
+      const { rerender, unmount } = render(
+        <OutboundBreakerAlertBanner
+          alerts={[baseAlert]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const enAlert = screen.getByTestId("breaker-alert-api.example.com");
+      expect(enAlert).toHaveTextContent(
+        formatDateTime(cooldownIso, undefined, "en-US"),
+      );
+      expect(enAlert).toHaveTextContent("30m 0s");
+      expect(
+        parseValidTimestamp("2026-12-30T01:00:00+08:00")?.toISOString(),
+      ).toBe("2026-12-29T17:00:00.000Z");
+      expect(parseValidTimestamp("0")).toBeNull();
 
-    await setLanguage("zh-CN");
-    rerender(
-      <OutboundBreakerAlertBanner
-        alerts={[baseAlert]}
-        isResetting={false}
-        onResetAll={vi.fn()}
-        onResetTarget={vi.fn()}
-      />,
-    );
-    const zhAlert = screen.getByTestId("breaker-alert-api.example.com");
-    expect(zhAlert).toHaveTextContent(
-      formatDateTime(cooldownIso, undefined, "zh-CN"),
-    );
-    expect(zhAlert.textContent).not.toContain("Dec");
-
-    // Invalid/empty/null cooldown_until fails closed to em dash without throwing or leaking Invalid Date.
-    for (const bad of ["", "not-a-date", "2026-02-30T01:02:03Z", null]) {
+      await setLanguage("zh-CN");
       rerender(
         <OutboundBreakerAlertBanner
+          alerts={[baseAlert]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const zhAlert = screen.getByTestId("breaker-alert-api.example.com");
+      expect(zhAlert).toHaveTextContent(
+        formatDateTime(cooldownIso, undefined, "zh-CN"),
+      );
+      expect(zhAlert).toHaveTextContent("30 \u5206 0 \u79d2");
+      expect(zhAlert.textContent).not.toContain("Dec");
+
+      vi.setSystemTime(new Date("2026-12-15T12:00:01Z"));
+      unmount();
+      const { rerender: rerenderExpired } = render(
+        <OutboundBreakerAlertBanner
+          alerts={[baseAlert]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const expiredAlert = screen.getByTestId("breaker-alert-api.example.com");
+      expect(expiredAlert).toHaveTextContent(
+        zhCNOutbound.autoreviewOutbound.noResumeTime,
+      );
+      expect(expiredAlert.textContent).not.toContain(
+        formatDateTime(cooldownIso, undefined, "zh-CN"),
+      );
+
+      // Invalid/empty/null cooldown_until fails closed without throwing or leaking Invalid Date.
+      for (const bad of ["", "not-a-date", "2026-02-30T01:02:03Z", null]) {
+        rerenderExpired(
+          <OutboundBreakerAlertBanner
+            alerts={[
+              {
+                ...baseAlert,
+                cooldown_until: bad as unknown as string,
+                retry_after_until: bad as unknown as string,
+              },
+            ]}
+            isResetting={false}
+            onResetAll={vi.fn()}
+            onResetTarget={vi.fn()}
+          />,
+        );
+        const item = screen.getByTestId("breaker-alert-api.example.com");
+        expect(item.textContent).toContain("api.example.com");
+        expect(item.textContent).not.toContain("Invalid Date");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("formats cooldown hours with and without minute remainders", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T11:30:00Z"));
+    try {
+      const makeAlert = (target: string, cooldownIso: string) => ({
+        can_manual_reset: true,
+        consecutive_errors: 0,
+        cooldown_until: cooldownIso,
+        kind: "rate_limit_cooldown" as const,
+        limit_per_hour: 80,
+        limit_per_minute: 15,
+        manual_resume_required: false,
+        reason: "hour_quota_exceeded" as const,
+        requests_last_hour: 81,
+        requests_last_minute: 12,
+        retry_after_until: cooldownIso,
+        source: "local_daemon" as const,
+        state: "cooldown" as const,
+        target,
+        tripped_at: "2026-12-15T11:00:00Z",
+      });
+      const view = render(
+        <OutboundBreakerAlertBanner
           alerts={[
-            {
-              ...baseAlert,
-              cooldown_until: bad as unknown as string,
-              retry_after_until: bad as unknown as string,
-            },
+            makeAlert("hour-and-minute.example.com", "2026-12-15T13:00:00Z"),
           ]}
           isResetting={false}
           onResetAll={vi.fn()}
           onResetTarget={vi.fn()}
         />,
       );
-      const item = screen.getByTestId("breaker-alert-api.example.com");
-      expect(item.textContent).toContain("api.example.com");
-      expect(item.textContent).not.toContain("Invalid Date");
+      expect(
+        screen.getByTestId("breaker-alert-hour-and-minute.example.com"),
+      ).toHaveTextContent("1h 30m");
+
+      view.unmount();
+      render(
+        <OutboundBreakerAlertBanner
+          alerts={[makeAlert("whole-hour.example.com", "2026-12-15T12:30:00Z")]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      expect(
+        screen.getByTestId("breaker-alert-whole-hour.example.com"),
+      ).toHaveTextContent("1h");
+    } finally {
+      vi.useRealTimers();
     }
   });
 

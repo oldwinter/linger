@@ -42,7 +42,7 @@ function formatRemaining(seconds: number, locale: string): string {
         ? `${hours} \u5c0f\u65f6 ${minuteRemainder} \u5206`
         : `${hours} \u5c0f\u65f6`;
     }
-    return `${hours}h ${minuteRemainder}m`;
+    return minuteRemainder > 0 ? `${hours}h ${minuteRemainder}m` : `${hours}h`;
   }
   if (locale.startsWith("zh")) {
     return minutes > 0 ? `${minutes} \u5206 ${rest} \u79d2` : `${rest} \u79d2`;
@@ -173,7 +173,7 @@ export function OutboundBreakerAlertBanner({
                 {!halted ? (
                   <p className="mt-1 text-muted-foreground tabular-nums">
                     {remaining === null
-                      ? `${t(m.noResumeTime)}${formattedUntil ? ` ${formattedUntil}` : ""}`
+                      ? t(m.noResumeTime)
                       : t(m.expectedResume, {
                           remaining,
                           until: formattedUntil,
