@@ -44,3 +44,68 @@ func prepareUnixLocateFixture(t *testing.T, home string) (unixBin, unixHome, hcP
 	}
 	return unixBin, unixHome, hcPath, os.Stat
 }
+
+func TestFindExecutableWithWindowsPathEdgeCases(t *testing.T) {
+	var seen []string
+	recordingStat := func(files map[string]os.FileMode) func(string) (os.FileInfo, error) {
+		seen = nil
+		return func(candidate string) (os.FileInfo, error) {
+			seen = append(seen, candidate)
+			mode, ok := files[candidate]
+			if !ok {
+				return nil, os.ErrNotExist
+			}
+			return stubFileInfo{name: candidate, mode: mode}, nil
+		}
+	}
+
+	// Separator-only and empty entries must never collapse to bare relative "hc.exe".
+	for _, badPath := range []string{"", ";", `\`, "/", "///", `\\`, `\\\`, `\;/;///;\\;relative\bin`} {
+		got := findExecutableWith("windows", badPath, recordingStat(map[string]os.FileMode{"hc.exe": 0o644}))
+		if got != "" {
+			t.Fatalf("findExecutableWith(windows, %q) = %q, want empty", badPath, got)
+		}
+		if len(seen) != 0 {
+			t.Fatalf("findExecutableWith(windows, %q) probed invalid candidates %v", badPath, seen)
+		}
+	}
+
+	// Drive roots (C:\ and C:/) and UNC shares resolve to absolute candidates.
+	for _, tc := range []struct {
+		name    string
+		pathEnv string
+		want    string
+	}{
+		{name: "drive-backslash-root", pathEnv: `C:\`, want: `C:\hc.exe`},
+		{name: "drive-slash-root", pathEnv: `C:/`, want: `C:\hc.exe`},
+		{name: "bad-entries-before-drive-root", pathEnv: `\;/;///;\\;;C:/`, want: `C:\hc.exe`},
+		{name: "unc-share-bin", pathEnv: `\\server\share\bin`, want: `\\server\share\bin\hc.exe`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := findExecutableWith("windows", tc.pathEnv, recordingStat(map[string]os.FileMode{tc.want: 0o644}))
+			if got != tc.want {
+				t.Fatalf("findExecutableWith(windows, %q) = %q, want %q (probed=%v)", tc.pathEnv, got, tc.want, seen)
+			}
+		})
+	}
+
+	// joinStatePathForOS never strips separator-only prefixes to relative filenames
+	// and preserves POSIX-rooted paths for cross-OS test fixtures on Unix hosts.
+	for _, tc := range []struct {
+		parts []string
+		want  string
+	}{
+		{parts: []string{`\`, "hc.exe"}, want: `\hc.exe`},
+		{parts: []string{`\\`, "hc.exe"}, want: `\hc.exe`},
+		{parts: []string{"/", "hc.exe"}, want: "/hc.exe"},
+		{parts: []string{"///", "hc.exe"}, want: "/hc.exe"},
+		{parts: []string{"/tmp/winbin", "hc.exe"}, want: "/tmp/winbin/hc.exe"},
+		{parts: []string{`C:\`, "hc.exe"}, want: `C:\hc.exe`},
+		{parts: []string{`C:/`, "hc.exe"}, want: `C:\hc.exe`},
+		{parts: []string{`C:\home`, "custom/my.sock"}, want: `C:\home\custom\my.sock`},
+	} {
+		if got := joinStatePathForOS("windows", tc.parts...); got != tc.want {
+			t.Fatalf("joinStatePathForOS(windows, %v) = %q, want %q", tc.parts, got, tc.want)
+		}
+	}
+}

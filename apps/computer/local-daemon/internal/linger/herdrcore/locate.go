@@ -278,7 +278,11 @@ func joinStatePathForOS(goos string, parts ...string) string {
 	if goos != "windows" {
 		return path.Join(parts...)
 	}
+	if len(parts) > 0 && strings.HasPrefix(parts[0], "/") {
+		return path.Join(parts...)
+	}
 	var cleaned []string
+	rootedBackslash := len(parts) > 0 && strings.HasPrefix(parts[0], `\`)
 	for index, part := range parts {
 		normalized := strings.ReplaceAll(part, "/", `\`)
 		trimmed := strings.TrimRight(normalized, `\`)
@@ -289,7 +293,11 @@ func joinStatePathForOS(goos string, parts ...string) string {
 			cleaned = append(cleaned, trimmed)
 		}
 	}
-	return strings.Join(cleaned, `\`)
+	joined := strings.Join(cleaned, `\`)
+	if rootedBackslash && !strings.HasPrefix(joined, `\`) {
+		return `\` + joined
+	}
+	return joined
 }
 
 func dirStatePathForOS(goos, fullPath string) string {
@@ -415,10 +423,6 @@ func herdrCoreEnvSlice(goos string, environment map[string]string) []string {
 	return out
 }
 
-func findExecutable(goos, pathEnv string) string {
-	return findExecutableWith(goos, pathEnv, os.Stat)
-}
-
 func findExecutableWith(goos, pathEnv string, stat func(string) (os.FileInfo, error)) string {
 	names := []string{"hc", "herdr-core"}
 	if goos == "windows" {
@@ -430,6 +434,9 @@ func findExecutableWith(goos, pathEnv string, stat func(string) (os.FileInfo, er
 		}
 		for _, name := range names {
 			candidate := joinStatePathForOS(goos, directory, name)
+			if !isAbsForOS(goos, candidate) {
+				continue
+			}
 			info, err := stat(candidate)
 			if err != nil || !info.Mode().IsRegular() {
 				continue
@@ -472,14 +479,17 @@ func isAbsForOS(goos, candidate string) bool {
 	if candidate == "" {
 		return false
 	}
+	if strings.Trim(candidate, `\/`) == "" {
+		return goos != "windows" && strings.HasPrefix(candidate, "/")
+	}
 	if goos == "windows" {
 		if len(candidate) >= 3 && ((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) && candidate[1] == ':' && (candidate[2] == '\\' || candidate[2] == '/') {
 			return true
 		}
-		if strings.HasPrefix(candidate, `\\`) {
+		if strings.HasPrefix(candidate, `\\`) && len(candidate) > 2 && candidate[2] != '\\' && candidate[2] != '/' {
 			return true
 		}
-		return filepath.IsAbs(candidate)
+		return runtime.GOOS != "windows" && filepath.IsAbs(candidate)
 	}
 	return strings.HasPrefix(candidate, "/")
 }
