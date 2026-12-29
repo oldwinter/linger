@@ -6,10 +6,19 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
+import { spawnRecorder } from "./formal/crosscheck-runner.mjs";
 import {
+  computeWin32KillFallbackMs,
+  quoteWindowsBatchToken,
+  resolveFormalCommandLaunch,
+  resolvePnpmJsEntrypoint,
+  resolveWindowsComSpec,
+  resolveWindowsTaskkill,
   spawnFormalProcess,
   terminateProcessTree,
 } from "./formal/process-spawn.mjs";
+
+const SYSTEM32_TASKKILL = "C:\\Windows\\System32\\taskkill.exe";
 
 const PROCESS_SPAWN_URL = pathToFileURL(
   path.resolve(import.meta.dirname, "formal/process-spawn.mjs"),
@@ -83,7 +92,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
           args: string[],
           options: Record<string, unknown>,
         ) => {
-          if (command === "taskkill") {
+          if (command === SYSTEM32_TASKKILL) {
             taskkillArgs = [...args];
             taskkillOptions = { ...options };
             const killer = new FakeChild(99999);
@@ -173,7 +182,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
         env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
         timeoutMs: 40,
         spawnImpl: (command: string) => {
-          if (command === "taskkill") {
+          if (command === SYSTEM32_TASKKILL || command === "taskkill") {
             killSignalsBeforeFailure = [...targetChild.killSignals];
             if (mode === "throw") {
               throw Object.assign(new Error("spawn ENOENT"), {
@@ -233,7 +242,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
         `  platform: ${JSON.stringify(scenario.platform)},`,
         "  timeoutMs: 80,",
         "  spawnImpl: (cmd) => {",
-        '    if (cmd === "taskkill") {',
+        '    if (cmd === "C:\\\\Windows\\\\System32\\\\taskkill.exe" || cmd === "taskkill") {',
         "      const killer = Object.assign(new EventEmitter(), { unref() {} });",
         ...(scenario.taskkillHangs
           ? []
@@ -281,7 +290,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
         env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
         timeoutMs: 150,
         spawnImpl: (command: string) => {
-          if (command === "taskkill") {
+          if (command === SYSTEM32_TASKKILL) {
             const realHelper = spawn(
               process.execPath,
               ["-e", "setTimeout(() => {}, 3000)"],
@@ -361,5 +370,201 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
         }
       }
     }
+  });
+});
+
+describe("formal process-spawn security hardening (PR #3165)", () => {
+  it("enforces strict cmd.exe basename and rejects NTFS ADS or directory ComSpec values", () => {
+    const rejectedComSpecs = [
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "C:\\attacker\\evil.exe",
+      "C:\\attacker\\evil.cmd",
+      "C:\\Windows\\System32",
+      "C:\\Windows\\System32\\cmd.exe:stream",
+      "C:\\Windows\\System32\\cmd.exe\\",
+    ];
+    for (const candidate of rejectedComSpecs) {
+      expect(resolveWindowsComSpec({ ComSpec: candidate }), candidate).toBe(
+        "C:\\Windows\\System32\\cmd.exe",
+      );
+    }
+
+    expect(
+      resolveWindowsComSpec({
+        ComSpec: "C:\\attacker\\evil.exe",
+        SystemRoot: "D:\\WinNT:stream",
+        windir: "E:\\WinDir",
+      }),
+    ).toBe("E:\\WinDir\\System32\\cmd.exe");
+    expect(resolveWindowsComSpec({ ComSpec: "D:\\Custom\\CMD.EXE" })).toBe(
+      "D:\\Custom\\CMD.EXE",
+    );
+  });
+
+  it("rejects relative, UNC, traversal, trailing-separator, and NTFS ADS npm_execpath values", () => {
+    const alwaysFile = () => ({ isFile: () => true });
+    const rejectedPaths = [
+      "pnpm.cjs",
+      "./pnpm.cjs",
+      "\\\\attacker\\share\\pnpm.cjs",
+      "//attacker/share/pnpm.cjs",
+      "C:\\ok\\..\\..\\evil\\pnpm.cjs",
+      "C:\\dir\\pnpm.cjs\\",
+      "C:\\dir\\pnpm.cjs/",
+      "C:\\dir\\pnpm.cjs:stream",
+      "/tmp/../evil/pnpm.cjs",
+      "/tmp/pnpm.cjs/",
+      "/tmp/bad\\pnpm.cjs",
+    ];
+    for (const candidate of rejectedPaths) {
+      expect(
+        resolvePnpmJsEntrypoint({ npm_execpath: candidate }, alwaysFile),
+        candidate,
+      ).toBeUndefined();
+    }
+
+    expect(
+      resolvePnpmJsEntrypoint(
+        { npm_execpath: "C:\\Users\\ci\\pnpm\\dist\\pnpm.cjs" },
+        alwaysFile,
+      ),
+    ).toBe("C:\\Users\\ci\\pnpm\\dist\\pnpm.cjs");
+    expect(
+      resolvePnpmJsEntrypoint(
+        { npm_execpath: "/opt/pnpm/dist/pnpm.mjs" },
+        alwaysFile,
+      ),
+    ).toBe("/opt/pnpm/dist/pnpm.mjs");
+  });
+
+  it("resolves taskkill.exe from validated SystemRoot/windir and falls back once to taskkill on ENOENT", async () => {
+    expect(resolveWindowsTaskkill({ SystemRoot: "D:\\WinNT" })).toBe(
+      "D:\\WinNT\\System32\\taskkill.exe",
+    );
+    expect(
+      resolveWindowsTaskkill({
+        SystemRoot: ".\\relative",
+        windir: "E:\\Windows",
+      }),
+    ).toBe("E:\\Windows\\System32\\taskkill.exe");
+    expect(resolveWindowsTaskkill({ SystemRoot: "C:\\Windows:ads" })).toBe(
+      SYSTEM32_TASKKILL,
+    );
+
+    const enoent = Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+    for (const mode of ["sync-throw", "async-error"] as const) {
+      const invokedCommands: string[] = [];
+      const targetChild = new FakeChild(6123);
+      const result = await spawnFormalProcess(["pnpm", "--version"], {
+        platform: "win32",
+        env: { SystemRoot: "D:\\MissingWin" },
+        timeoutMs: 40,
+        spawnImpl: (command: string) => {
+          invokedCommands.push(command);
+          if (command === "D:\\MissingWin\\System32\\taskkill.exe") {
+            if (mode === "sync-throw") {
+              throw enoent;
+            }
+            const missingKiller = new FakeChild(undefined);
+            queueMicrotask(() => {
+              missingKiller.emit("error", enoent);
+              missingKiller.emit("close", null);
+            });
+            return missingKiller;
+          }
+          if (command === "taskkill") {
+            const fallbackKiller = new FakeChild(6124);
+            queueMicrotask(() => {
+              targetChild.emit("close", 1);
+              fallbackKiller.emit("close", 0);
+            });
+            return fallbackKiller;
+          }
+          return targetChild;
+        },
+      });
+
+      expect(result.timedOut, mode).toBe(true);
+      expect(targetChild.killSignals, mode).toEqual([]);
+      expect(invokedCommands, mode).toEqual([
+        "D:\\MissingWin\\System32\\cmd.exe",
+        "D:\\MissingWin\\System32\\taskkill.exe",
+        "taskkill",
+      ]);
+    }
+  });
+
+  it("force-quotes Windows batch executables starting with @ or : without quoting normal @scope args", () => {
+    expect(quoteWindowsBatchToken("@tool.cmd", { isExecutable: true })).toBe(
+      '"@tool.cmd"',
+    );
+    expect(quoteWindowsBatchToken(":label.cmd", { isExecutable: true })).toBe(
+      '":label.cmd"',
+    );
+    expect(quoteWindowsBatchToken("@linger/node-services")).toBe(
+      "@linger/node-services",
+    );
+
+    const atLaunch = resolveFormalCommandLaunch(["@tool.cmd", "arg1"], {
+      platform: "win32",
+      env: {},
+    });
+    expect(atLaunch.args).toEqual(["/d", "/s", "/c", '""@tool.cmd" arg1"']);
+
+    const colonLaunch = resolveFormalCommandLaunch([":label.cmd", "arg1"], {
+      platform: "win32",
+      env: {},
+    });
+    expect(colonLaunch.args).toEqual(["/d", "/s", "/c", '"":label.cmd" arg1"']);
+  });
+
+  it("scales win32KillFallbackMs smoothly from snappy test timeouts up to 2000ms for long runs", () => {
+    expect(computeWin32KillFallbackMs(0)).toBe(0);
+    expect(computeWin32KillFallbackMs(50)).toBe(80);
+    expect(computeWin32KillFallbackMs(150)).toBe(112);
+    expect(computeWin32KillFallbackMs(1_000)).toBe(250);
+    expect(computeWin32KillFallbackMs(10_000)).toBe(500);
+    expect(computeWin32KillFallbackMs(120_000)).toBe(2_000);
+    expect(computeWin32KillFallbackMs(300_000)).toBe(2_000);
+  });
+
+  it("forwards statSync and killProcessImpl through spawnRecorder", async () => {
+    const pnpmJs = "C:\\Users\\ci\\pnpm\\dist\\pnpm.cjs";
+    let statCalls = 0;
+    const spawnedCommands: Array<{ command: string; args: string[] }> = [];
+    const directRes = await spawnRecorder(["pnpm", "--version"], {
+      platform: "win32",
+      execPath: "C:\\node\\node.exe",
+      env: { npm_execpath: pnpmJs },
+      statSync: (candidate: string) => {
+        statCalls += 1;
+        return { isFile: () => candidate === pnpmJs };
+      },
+      spawnImpl: (command: string, args: string[]) => {
+        spawnedCommands.push({ command, args });
+        const child = new FakeChild(7001);
+        queueMicrotask(() => child.emit("close", 0));
+        return child;
+      },
+    });
+    expect(directRes.exitCode).toBe(0);
+    expect(statCalls).toBe(1);
+    expect(spawnedCommands).toEqual([
+      { command: "C:\\node\\node.exe", args: [pnpmJs, "--version"] },
+    ]);
+
+    const killedGroups: Array<{ pid: number; signal: string }> = [];
+    const stubChild = new FakeChild(7002);
+    const timeoutRes = await spawnRecorder(["node", "-e", "0"], {
+      platform: "linux",
+      timeoutMs: 60,
+      spawnImpl: () => stubChild,
+      killProcessImpl: (pid: number, signal: string) => {
+        killedGroups.push({ pid, signal });
+      },
+    });
+    expect(timeoutRes.timedOut).toBe(true);
+    expect(killedGroups).toContainEqual({ pid: -7002, signal: "SIGTERM" });
+    expect(killedGroups).toContainEqual({ pid: -7002, signal: "SIGKILL" });
   });
 });

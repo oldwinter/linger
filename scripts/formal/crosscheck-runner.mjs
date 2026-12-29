@@ -38,18 +38,17 @@ const ROOT = path.resolve(
 const DEFAULT_TRACE_TIMEOUT_MS = 120_000;
 const DEFAULT_RECORDER_TIMEOUT_MS = 120_000;
 
-export function spawnRecorder(
-  command,
-  { cwd, env, timeoutMs, platform, execPath, existsSync, spawnImpl } = {},
-) {
+export function spawnRecorder(command, options = {}) {
   return spawnFormalProcess(command, {
-    cwd,
-    env,
-    timeoutMs,
-    platform,
-    execPath,
-    existsSync,
-    spawnImpl,
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs,
+    platform: options.platform,
+    execPath: options.execPath,
+    statSync: options.statSync,
+    existsSync: options.existsSync,
+    spawnImpl: options.spawnImpl,
+    killProcessImpl: options.killProcessImpl,
   });
 }
 

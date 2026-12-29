@@ -8,9 +8,13 @@ export const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 // wrapped in quotes (env/delayed expansion, quote breakout, chaining, pipes,
 // redirection, caret escapes, or backticks). Parentheses are allowed inside
 // double-quoted tokens (for paths like C:\Program Files (x86)\...).
+// Batch token quoting targets standard npm/pnpm .cmd/.bat shims that forward
+// %* as quoted arguments; it is not intended for arbitrary custom .bat scripts
+// that perform unquoted %~1 expansion inside IF (...) blocks.
 const WINDOWS_BATCH_METACHAR_PATTERN = /["%!&|<>^`]/;
 const WINDOWS_BATCH_SAFE_BARE_PATTERN = /^[A-Za-z0-9_./\\:@+-]+$/;
 const WINDOWS_BATCH_EXTENSION_PATTERN = /\.(?:cmd|bat)$/i;
+const WINDOWS_CMD_BASENAME_PATTERN = /^cmd\.exe$/i;
 const PNPM_JS_BASENAME_PATTERN = /^pnpm\.(?:c|m)?js$/i;
 const WINDOWS_DRIVE_ABSOLUTE_PATTERN = /^[A-Za-z]:[\\/]/;
 
@@ -48,10 +52,41 @@ function isStrictWindowsAbsolutePath(value) {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
   if (!trimmed || hasAsciiControlChar(trimmed)) return false;
+  if (/^(?:\\\\|\/\/)/.test(trimmed)) return false;
   if (!path.win32.isAbsolute(trimmed)) return false;
   if (!WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(trimmed)) return false;
+  // Reject NTFS Alternate Data Streams (e.g. C:\Windows\System32\cmd.exe:stream)
+  // or any other colon after the drive letter prefix.
+  if (trimmed.slice(2).includes(":")) return false;
+  if (/[\\/]$/.test(trimmed)) return false;
   const segments = trimmed.split(/[\\/]+/);
   return !segments.includes("..") && !segments.includes(".");
+}
+
+function isStrictPosixAbsolutePath(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || hasAsciiControlChar(trimmed)) return false;
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
+  if (trimmed.includes("\\") || trimmed.endsWith("/")) return false;
+  const segments = trimmed.split("/");
+  return !segments.includes("..") && !segments.includes(".");
+}
+
+function isStrictAbsoluteEntrypointPath(value) {
+  return isStrictWindowsAbsolutePath(value) || isStrictPosixAbsolutePath(value);
+}
+
+function resolveWindowsSystemRoot(env = process.env) {
+  const rawSystemRoot = readEnvCaseInsensitive(env, "SystemRoot")?.trim();
+  const rawWindir = readEnvCaseInsensitive(env, "windir")?.trim();
+  if (isStrictWindowsAbsolutePath(rawSystemRoot)) {
+    return rawSystemRoot;
+  }
+  if (isStrictWindowsAbsolutePath(rawWindir)) {
+    return rawWindir;
+  }
+  return "C:\\Windows";
 }
 
 function checkRegularFile(filePath, { statSync, existsSync } = {}) {
@@ -78,7 +113,7 @@ export function isWindowsBatchFile(executable) {
 
 export function resolvePnpmJsEntrypoint(env = process.env, fileCheck) {
   const npmExecPath = readEnvCaseInsensitive(env, "npm_execpath")?.trim();
-  if (!npmExecPath || hasAsciiControlChar(npmExecPath)) {
+  if (!isStrictAbsoluteEntrypointPath(npmExecPath)) {
     return undefined;
   }
   const baseName = path.win32.basename(npmExecPath);
@@ -96,7 +131,15 @@ export function resolvePnpmJsEntrypoint(env = process.env, fileCheck) {
   return checkRegularFile(npmExecPath, checkOptions) ? npmExecPath : undefined;
 }
 
-export function quoteWindowsBatchToken(token, label = "argument") {
+export function quoteWindowsBatchToken(token, labelOrOptions = "argument") {
+  const isExecutable =
+    typeof labelOrOptions === "object" && labelOrOptions !== null
+      ? Boolean(labelOrOptions.isExecutable)
+      : false;
+  const label =
+    typeof labelOrOptions === "string"
+      ? labelOrOptions
+      : (labelOrOptions?.label ?? (isExecutable ? "executable" : "argument"));
   if (typeof token !== "string") {
     throw new Error(`Windows cmd.exe ${label} must be a string`);
   }
@@ -111,7 +154,10 @@ export function quoteWindowsBatchToken(token, label = "argument") {
   if (token.length === 0) {
     return '""';
   }
-  if (WINDOWS_BATCH_SAFE_BARE_PATTERN.test(token)) {
+  if (
+    !(isExecutable && /^[@:]/.test(token)) &&
+    WINDOWS_BATCH_SAFE_BARE_PATTERN.test(token)
+  ) {
     return token;
   }
   const escaped = token.replace(/(\\*)$/, "$1$1");
@@ -120,17 +166,29 @@ export function quoteWindowsBatchToken(token, label = "argument") {
 
 export function resolveWindowsComSpec(env = process.env) {
   const comspec = readEnvCaseInsensitive(env, "ComSpec")?.trim();
-  if (isStrictWindowsAbsolutePath(comspec) && !/[\\/]$/.test(comspec)) {
+  if (
+    isStrictWindowsAbsolutePath(comspec) &&
+    WINDOWS_CMD_BASENAME_PATTERN.test(path.win32.basename(comspec))
+  ) {
     return comspec;
   }
-  const rawSystemRoot = readEnvCaseInsensitive(env, "SystemRoot")?.trim();
-  const rawWindir = readEnvCaseInsensitive(env, "windir")?.trim();
-  const systemRoot = isStrictWindowsAbsolutePath(rawSystemRoot)
-    ? rawSystemRoot
-    : isStrictWindowsAbsolutePath(rawWindir)
-      ? rawWindir
-      : "C:\\Windows";
-  return path.win32.join(systemRoot, "System32", "cmd.exe");
+  return path.win32.join(resolveWindowsSystemRoot(env), "System32", "cmd.exe");
+}
+
+export function resolveWindowsTaskkill(env = process.env) {
+  return path.win32.join(
+    resolveWindowsSystemRoot(env),
+    "System32",
+    "taskkill.exe",
+  );
+}
+
+export function computeWin32KillFallbackMs(timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return 0;
+  if (timeoutMs <= 1_000) {
+    return Math.min(250, Math.max(80, Math.floor(timeoutMs * 0.75)));
+  }
+  return Math.min(2_000, Math.max(250, Math.floor(timeoutMs / 20)));
 }
 
 /**
@@ -191,7 +249,10 @@ export function resolveFormalCommandLaunch(
     }
 
     if (batchTarget) {
-      const quotedExe = quoteWindowsBatchToken(batchTarget, "executable");
+      const quotedExe = quoteWindowsBatchToken(batchTarget, {
+        label: "executable",
+        isExecutable: true,
+      });
       const quotedArgs = rawArgs.map((arg, index) =>
         quoteWindowsBatchToken(arg, `argument[${index}]`),
       );
@@ -246,6 +307,7 @@ export function terminateProcessTree(
   child,
   {
     platform = process.platform,
+    env = process.env,
     spawnImpl = spawn,
     useProcessGroup = false,
     signal = "SIGKILL",
@@ -311,35 +373,69 @@ export function terminateProcessTree(
       onTreeCleanupDone?.({ usedFallback: triggerFallback });
     };
 
-    try {
-      killer = spawnImpl("taskkill", ["/T", "/F", "/PID", String(pid)], {
-        stdio: "ignore",
-        shell: false,
-        windowsHide: true,
+    const primaryTaskkill = resolveWindowsTaskkill(env);
+    const taskkillArgs = ["/T", "/F", "/PID", String(pid)];
+
+    const launchTaskkill = (taskkillCmd, allowFallback) => {
+      const canFallback =
+        allowFallback && taskkillCmd.toLowerCase() !== "taskkill";
+      let attemptKiller;
+      try {
+        attemptKiller = spawnImpl(taskkillCmd, taskkillArgs, {
+          stdio: "ignore",
+          shell: false,
+          windowsHide: true,
+        });
+      } catch (error) {
+        if (canFallback && isEnoentError(error)) {
+          launchTaskkill("taskkill", false);
+          return;
+        }
+        complete(true, false);
+        return;
+      }
+
+      if (!attemptKiller || typeof attemptKiller.on !== "function") {
+        killer = attemptKiller;
+        complete(true, true);
+        return;
+      }
+
+      killer = attemptKiller;
+      killerExited = false;
+      let attemptAbandoned = false;
+
+      attemptKiller.on("exit", () => {
+        if (!attemptAbandoned) killerExited = true;
       });
-    } catch {
-      complete(true, false);
-      return () => {};
-    }
+      attemptKiller.on("error", (err) => {
+        if (attemptAbandoned || done) return;
+        if (
+          canFallback &&
+          attemptKiller.pid === undefined &&
+          isEnoentError(err)
+        ) {
+          attemptAbandoned = true;
+          destroyChildStreams(attemptKiller);
+          attemptKiller.unref?.();
+          launchTaskkill("taskkill", false);
+          return;
+        }
+        complete(true, true);
+      });
+      attemptKiller.on("close", (code) => {
+        if (attemptAbandoned || done) return;
+        killerExited = true;
+        complete(code !== 0, false);
+      });
+    };
 
-    if (!killer || typeof killer.on !== "function") {
-      complete(true, true);
-      return () => {};
+    launchTaskkill(primaryTaskkill, true);
+    if (!done) {
+      fallbackTimer = setTimeout(() => {
+        complete(true, true);
+      }, killFallbackMs);
     }
-
-    killer.on("exit", () => {
-      killerExited = true;
-    });
-    killer.on("error", () => {
-      complete(true, true);
-    });
-    killer.on("close", (code) => {
-      killerExited = true;
-      complete(code !== 0, false);
-    });
-    fallbackTimer = setTimeout(() => {
-      complete(true, true);
-    }, killFallbackMs);
 
     return () => {
       done = true;
@@ -413,13 +509,13 @@ export function spawnFormalProcess(
     });
   }
 
+  const effectiveEnv = env ?? process.env;
   const useDetachedProcessGroup = platform !== "win32" && timeoutMs > 0;
   const settleGraceMs =
     timeoutMs > 0 ? Math.min(250, Math.max(50, Math.floor(timeoutMs / 2))) : 0;
   const escalationMs =
     settleGraceMs > 0 ? Math.max(10, Math.floor(settleGraceMs / 2)) : 0;
-  const win32KillFallbackMs =
-    settleGraceMs > 0 ? Math.min(250, Math.max(100, settleGraceMs)) : 0;
+  const win32KillFallbackMs = computeWin32KillFallbackMs(timeoutMs);
   const win32PostCleanupGraceMs =
     settleGraceMs > 0 ? Math.min(100, settleGraceMs) : 0;
 
@@ -530,6 +626,7 @@ export function spawnFormalProcess(
                 waitingForWin32TreeCleanup = true;
                 cancelTreeCleanup = terminateProcessTree(child, {
                   platform,
+                  env: effectiveEnv,
                   spawnImpl,
                   useProcessGroup: false,
                   signal: "SIGKILL",

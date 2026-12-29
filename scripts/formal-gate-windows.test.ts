@@ -824,7 +824,7 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
         options: Record<string, unknown>,
       ) => {
         calls.push({ command, args, options });
-        if (command === "taskkill") {
+        if (command === "C:\\Windows\\System32\\taskkill.exe") {
           killSignalsAtTaskkillSpawn = [...targetChild.killSignals];
           return createFakeChild(4322);
         }
@@ -836,9 +836,11 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
     expect(result.exitCode).toBeNull();
     expect(killSignalsAtTaskkillSpawn).toEqual([]);
     expect(targetChild.killSignals).toEqual(["SIGKILL"]);
-    const taskkillCall = calls.find((call) => call.command === "taskkill");
+    const taskkillCall = calls.find(
+      (call) => call.command === "C:\\Windows\\System32\\taskkill.exe",
+    );
     expect(taskkillCall).toEqual({
-      command: "taskkill",
+      command: "C:\\Windows\\System32\\taskkill.exe",
       args: ["/T", "/F", "/PID", "4321"],
       options: {
         stdio: "ignore",
