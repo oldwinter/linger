@@ -426,22 +426,32 @@ func isThoughtSignatureFieldKey(key string) bool {
 	}
 }
 
-// appendStringEncodedInspectionSlots inspects data: URI headers/bodies and
-// MIME/CRLF-wrapped standalone base64 strings on any prompt text slot.
+// appendStringEncodedInspectionSlots inspects data: URI headers/bodies (both
+// standalone and embedded) and MIME/CRLF-wrapped standalone base64 strings on
+// any prompt text slot.
 func appendStringEncodedInspectionSlots(raw string, slots *[]textSlot) {
 	if raw == "" {
 		return
 	}
 	if isDataURI(raw) {
-		collectDataURIParameterSlots(raw, slots)
-		if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
-			appendStandaloneBase64InspectionSlots(payload, slots)
-			return
-		}
-		appendDecodedInspectionSlot(raw, false, slots)
+		inspectSingleDataURISlot(raw, slots)
 		return
 	}
+	if containsDataSchemeASCII(raw) {
+		for _, cand := range findDataURICandidates(raw) {
+			inspectSingleDataURISlot(raw[cand.start:cand.end], slots)
+		}
+	}
 	appendStandaloneBase64InspectionSlots(raw, slots)
+}
+
+func inspectSingleDataURISlot(raw string, slots *[]textSlot) {
+	collectDataURIParameterSlots(raw, slots)
+	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
+		appendStandaloneBase64InspectionSlots(payload, slots)
+		return
+	}
+	appendDecodedInspectionSlot(raw, false, slots)
 }
 
 func appendStandaloneBase64InspectionSlots(raw string, slots *[]textSlot) {

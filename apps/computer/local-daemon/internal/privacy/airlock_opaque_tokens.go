@@ -21,6 +21,8 @@ const (
 	opaqueTokenSignature        opaqueTokenKind = "signature"
 	opaqueTokenEncryptedIndex   opaqueTokenKind = "encrypted_index"
 	opaqueTokenThoughtSignature opaqueTokenKind = "thought_signature"
+	strictDataURIRecordKind     opaqueTokenKind = "strict_data_uri_record"
+	strictDataURIQueryKind      opaqueTokenKind = "strict_data_uri_query"
 
 	defaultMaxOpaqueTokensPerSession = 256
 	maxOpaqueTokenCaptureBytes       = 1 << 20
@@ -270,10 +272,21 @@ func (d *HybridDetector) detectStructuredOnly(text string) []Finding {
 }
 
 func (c *airlockCore) opaqueTokenCheckerForSession(sessionID string) opaqueTokenChecker {
-	if c == nil || c.vault == nil || sessionID == "" {
+	if c == nil {
 		return nil
 	}
+	hasStrictOpaqueDataURI := false
 	return func(kind opaqueTokenKind, value string) bool {
+		switch kind {
+		case strictDataURIRecordKind:
+			hasStrictOpaqueDataURI = true
+			return true
+		case strictDataURIQueryKind:
+			return hasStrictOpaqueDataURI
+		}
+		if c.vault == nil || sessionID == "" {
+			return false
+		}
 		return c.vault.hasOpaqueToken(sessionID, kind, value)
 	}
 }

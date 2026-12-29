@@ -144,6 +144,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		walkContent(doc, "messages")
 	}
 	collectTopLevelProtocolSlots(doc, handledTopLevel, trusted, &slots)
+	recordStrictOpaqueDataURIs(slots, trusted)
 	return slots
 }
 

@@ -674,7 +674,10 @@ func isValidAuditableTextBytes(b []byte) bool {
 // untrusted provider-opaque reasoning payload that cannot be statically audited
 // as text in Strict privacy mode.
 func findOpaqueMultimodalField(doc map[string]any, _ WireProtocol, trusted opaqueTokenChecker) (string, bool) {
-	return findOpaqueMultimodalFieldDeep(doc, trusted)
+	if field, opaque := findOpaqueMultimodalFieldDeep(doc, trusted); opaque {
+		return field, true
+	}
+	return findStrictOpaqueDataURI(doc, trusted)
 }
 
 func isOpaqueImageURLValue(v any) bool {

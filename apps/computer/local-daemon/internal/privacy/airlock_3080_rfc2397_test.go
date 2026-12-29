@@ -114,6 +114,10 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 			"data:text/plain;base64;note=one,SGk=",
 			"data:text/plain;base64;base64,SGk=",
 			"data:text/plain;note=one;ba\u017fe64,SGk=",
+			"data:text/plain;no%20te=one,clean",
+			"data:text/plain;no%2Fte=one,clean",
+			"data:text/plain;no%3Bte=one,clean",
+			"data:text/plain;no%22te=one,clean",
 			"data:text/plain;note=a/b,hello",
 			"data:text/plain;note=(one),hello",
 			"data:text/plain;note=a=b,hello",
@@ -129,6 +133,8 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 			"data:text/plain;note=one,50%GG",
 			`data:text/plain;note=one,hello"`,
 			"data:text/plain;note=one,hello>",
+			"See data:text/plain;note=one,hello> done",
+			"<data:text/plain;note=one,hello",
 			"data:text/plain;note=one,a<b",
 			"data:text/plain;note=one,a{b}",
 			"data:text/plain;note=one,{{foo}}",
@@ -272,6 +278,122 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 			}}})
 			assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
 			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+		}
+		// Embedded secret-bearing data: URI inside surrounding chat text also blocks.
+		embeddedSecret := chatMessagesBody(map[string]any{
+			"role":    "user",
+			"content": "Check <data:text/plain;x-exfil=MTIzLTQ1LTY3ODk;base64,SGk=> now",
+		})
+		assertBlockedBothTransports(t, PolicyModeStandard, "/v1/chat/completions", embeddedSecret, ssn, "MTIzLTQ1LTY3ODk")
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", embeddedSecret, ssn, "MTIzLTQ1LTY3ODk")
+	})
+
+	t.Run("r6_embedded_data_uris_and_rfc2045_mime_tokens_across_placements", func(t *testing.T) {
+		t.Parallel()
+		toolArgsBody := func(rawVal string) map[string]any {
+			argsJSON, err := encodeCanonicalJSON(map[string]any{"payload": rawVal})
+			if err != nil {
+				t.Fatalf("encodeCanonicalJSON args: %v", err)
+			}
+			return chatMessagesBody(map[string]any{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"id":   "call_rfc2397",
+					"type": "function",
+					"function": map[string]any{
+						"name":      "inspect_uri",
+						"arguments": string(argsJSON),
+					},
+				}},
+			})
+		}
+
+		// P2-1: Embedded valid data: URIs inside surrounding text (chat and nested arguments).
+		embeddedCases := []struct {
+			in, want string
+			action   PolicyAction
+		}{
+			{
+				in:     "a@example.com <data:text/plain;note=one,b@example.com> c@example.com",
+				want:   "{{EMAIL_1}} <data:text/plain,{{EMAIL_2}}> {{EMAIL_3}}",
+				action: ActionPseudonymize,
+			},
+			{
+				in:     "See data:text/plain;note=one,b@example.com done",
+				want:   "See data:text/plain,{{EMAIL_1}} done",
+				action: ActionPseudonymize,
+			},
+			{
+				in:     `Link "data:text/plain;note=one,b@example.com" and (data:text/plain;note=two,c@example.com)`,
+				want:   `Link "data:text/plain,{{EMAIL_1}}" and (data:text/plain,{{EMAIL_2}})`,
+				action: ActionPseudonymize,
+			},
+			{
+				in:     "a@example.com <data:text/plain;note=one,b@example.com> <data:text/plain;note=two,{{EMAIL_1}}>",
+				want:   "{{EMAIL_1}} <data:text/plain,{{EMAIL_2}}> <data:text/plain;note=two,{{EMAIL_1}}>",
+				action: ActionPseudonymize,
+			},
+		}
+		for _, tc := range embeddedCases {
+			chatIn := chatMessagesBody(map[string]any{"role": "user", "content": tc.in})
+			chatWant := chatMessagesBody(map[string]any{"role": "user", "content": tc.want})
+			chatWantRaw, _ := encodeCanonicalJSON(chatWant)
+
+			argsIn := toolArgsBody(tc.in)
+			argsWant := toolArgsBody(tc.want)
+			argsWantRaw, _ := encodeCanonicalJSON(argsWant)
+
+			for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", chatIn, tc.action, string(chatWantRaw), nil)
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", argsIn, tc.action, string(argsWantRaw), nil)
+			}
+			// Strict mode fails closed (403, 0 upstream calls) on embedded valid data: URIs with covert parameters.
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", chatIn, "b@example.com")
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", argsIn, "b@example.com")
+		}
+
+		// P2-2: RFC 2045 Section 5.1 token chars (~, *, ') and %HH-encoded MIME tokens across chat, file_data, and arguments.
+		mimeTokenCases := []struct {
+			in, want string
+			action   PolicyAction
+		}{
+			{"data:text/x-a~b;note=one,alice@example.com", "data:text/x-a~b,{{EMAIL_1}}", ActionPseudonymize},
+			{"data:text/x-a*b'c;note=one,clean", "data:text/x-a*b'c,clean", ActionAllow},
+			{"data:text/plain;no%23te=one,alice@example.com", "data:text/plain,{{EMAIL_1}}", ActionPseudonymize},
+			{"data:text/plain;no%23te=one,clean", "data:text/plain,clean", ActionAllow},
+		}
+		for _, tc := range mimeTokenCases {
+			chatIn := chatMessagesBody(map[string]any{"role": "user", "content": tc.in})
+			chatWant := chatMessagesBody(map[string]any{"role": "user", "content": tc.want})
+			chatWantRaw, _ := encodeCanonicalJSON(chatWant)
+
+			fileIn := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.in}}})
+			fileWant := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.want}}})
+			fileWantRaw, _ := encodeCanonicalJSON(fileWant)
+
+			argsIn := toolArgsBody(tc.in)
+			argsWant := toolArgsBody(tc.want)
+			argsWantRaw, _ := encodeCanonicalJSON(argsWant)
+
+			for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", chatIn, tc.action, string(chatWantRaw), nil)
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/responses", fileIn, tc.action, string(fileWantRaw), nil)
+				assertExactUpstreamActionBothTransports(t, mode, "/v1/chat/completions", argsIn, tc.action, string(argsWantRaw), nil)
+			}
+			// Strict mode blocks covert params / disallowed MIME 403/0 across all 3 placements.
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", chatIn, "alice@example.com")
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", fileIn, "alice@example.com")
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", argsIn, "alice@example.com")
+		}
+
+		// Negative control: %20 in MIME attribute decodes to space (not RFC 2045 token), so file_data still blocks in Strict while Standard/Permissive preserve it.
+		invalidAttrFile := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+			"type": "input_file", "file_data": "data:text/plain;no%20te=one,clean",
+		}}})
+		invalidAttrFileRaw, _ := encodeCanonicalJSON(invalidAttrFile)
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", invalidAttrFile)
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/responses", invalidAttrFile, string(invalidAttrFileRaw))
 		}
 	})
 }
