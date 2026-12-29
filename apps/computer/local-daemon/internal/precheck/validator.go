@@ -824,9 +824,16 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
+	// Walk every path segment strictly inside resolvedRoot to reject Windows
+	// reparse points / NTFS junctions, non-directory intermediates, and
+	// multi-link hardlink files before any symlink/missing-tail resolution.
+	if err := verifyConfinedSegments(resolvedRoot, rel); err != nil {
+		return "", err
+	}
+
 	// Resolve symlinks along the deepest existing prefix so symlinks pointing
 	// outside grantRoot cannot bypass lexical confinement.
-	realPath, err := evalSymlinksWithMissingTail(candidate)
+	realPath, err := evalSymlinksWithMissingTail(resolvedRoot, candidate)
 	if err != nil {
 		return "", errors.New("path cannot be resolved safely inside workspace grant")
 	}
@@ -837,9 +844,24 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if realRel != "." && (permission.IsProtectedWorkspacePath(realRel) || hasProtectedDotEnvSegment(realRel)) {
 		return "", errors.New("symlink target points to a protected workspace path")
 	}
+	if realPath != candidate {
+		if err := verifyConfinedSegments(resolvedRoot, realRel); err != nil {
+			return "", err
+		}
+	}
 	if rawPath != trimmed {
 		rawCandidate := filepath.Clean(filepath.Join(resolvedRoot, rawPath))
-		rawReal, rawErr := evalSymlinksWithMissingTail(rawCandidate)
+		rawLexRel, rawLexErr := filepath.Rel(resolvedRoot, rawCandidate)
+		if rawLexErr != nil || !isWithinRel(rawLexRel) {
+			return "", errors.New("path escapes workspace grant")
+		}
+		if rawLexRel != "." && (permission.IsProtectedWorkspacePath(rawLexRel) || hasProtectedDotEnvSegment(rawLexRel)) {
+			return "", errors.New("access to protected workspace path is forbidden")
+		}
+		if err := verifyConfinedSegments(resolvedRoot, rawLexRel); err != nil {
+			return "", err
+		}
+		rawReal, rawErr := evalSymlinksWithMissingTail(resolvedRoot, rawCandidate)
 		if rawErr != nil {
 			return "", errors.New("path cannot be resolved safely inside workspace grant")
 		}
@@ -849,6 +871,11 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 		}
 		if rawRel != "." && (permission.IsProtectedWorkspacePath(rawRel) || hasProtectedDotEnvSegment(rawRel)) {
 			return "", errors.New("symlink target points to a protected workspace path")
+		}
+		if rawReal != rawCandidate {
+			if err := verifyConfinedSegments(resolvedRoot, rawRel); err != nil {
+				return "", err
+			}
 		}
 	}
 	return realPath, nil
@@ -866,35 +893,6 @@ func isWithinRel(rel string) bool {
 		return false
 	}
 	return !slices.Contains(strings.Split(slashed, "/"), "..")
-}
-
-func evalSymlinksWithMissingTail(target string) (string, error) {
-	cleaned := filepath.Clean(target)
-	var missing []string
-	cur := cleaned
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			parts := make([]string, 0, len(missing)+1)
-			parts = append(parts, resolved)
-			for i := len(missing) - 1; i >= 0; i-- {
-				parts = append(parts, missing[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return "", errors.New("dangling symlink cannot be resolved safely")
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
-	}
 }
 
 func validatePrecheckRuntimeConstraints(clauses []Clause, resolvedRoot string) error {
