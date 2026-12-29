@@ -140,7 +140,9 @@ type Card struct {
 
 // Persisted is a stored Message that Publish has not announced yet.
 type Persisted struct {
-	Message Message
+	// ContextMessageIDs contains the validated sources retained on the Message.
+	ContextMessageIDs []string
+	Message           Message
 	// Card is the projected card that message.created carries.
 	Card json.RawMessage
 	// AfterEvent runs right after message.created and returns the Room
@@ -312,6 +314,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		mentionIDs = append(mentionIDs, target.ID)
 	}
 	return Persisted{
+		ContextMessageIDs: contextMessageIDs,
 		Message: Message{
 			ID: message.ID, RoomID: message.RoomID, Author: draft.Author, MessageKind: kind,
 			DeliveryMode: message.DeliveryMode,
@@ -563,12 +566,18 @@ func resolveContexts(ctx context.Context, queries *store.Queries, tenantID, room
 	if err != nil {
 		return nil, nil, err
 	}
-	// A reference may disappear while a client is offline. Persist only
-	// visible sources and keep the independently composed message intact.
+	// Only a confirmed withdrawal may be dropped. Missing, out-of-scope,
+	// repeated and non-conversation IDs are still invalid.
+	if len(rows) != len(contextMessageIDs) {
+		return nil, nil, ErrInvalidContext
+	}
 	contexts := make([]contextMessage, 0, len(rows))
 	ids := make([]string, 0, len(rows))
 	characters := 0
 	for _, row := range rows {
+		if row.Withdrawn {
+			continue
+		}
 		characters += utf8.RuneCountInString(row.Body)
 		if characters > maxContextCharacters {
 			return nil, nil, ErrInvalidContext

@@ -11,6 +11,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import {
   readRoomComposerDraft,
+  type RoomDraftScope,
   roomComposerDraftKey,
   subscribeRoomComposerDrafts,
   writeRoomComposerDraft,
@@ -30,6 +31,7 @@ import type {
 import {
   cleanDraft,
   cleanIntent,
+  emptyAfterWithdrawal,
   draftQuoteIds,
   intentQuoteIds,
   markWithdrawn,
@@ -45,6 +47,7 @@ function unavailable(error: unknown) {
 export function useQuoteGuard(
   client: Pick<TeamHubClient, "api"> | undefined,
   { tenantId, roomId, accountId }: RoomMessageOutboxScope,
+  draftScope: RoomDraftScope,
   outbox: RoomMessageOutbox,
   outgoing: Intent[],
   setOutgoing: Dispatch<SetStateAction<Intent[]>>,
@@ -89,11 +92,11 @@ export function useQuoteGuard(
   }
 
   const apply = useEffectEvent((id: string) => {
-    const draft = readRoomComposerDraft(scope);
+    const draft = readRoomComposerDraft(draftScope);
     const active = local.current ?? draft;
     const live = cleanDraft(active, id);
     const next = cleanDraft(draft, id);
-    if (next !== draft) writeRoomComposerDraft(scope, next);
+    if (next !== draft) writeRoomComposerDraft(draftScope, next);
     const pending = outgoing.some(
       (item) =>
         sameScope(item.scope, scope) && intentQuoteIds(item).includes(id),
@@ -104,15 +107,17 @@ export function useQuoteGuard(
       onQuoteExpired?.(id, active.body !== live.body ? live.body : undefined);
     }
     setOutgoing((items) =>
-      items.map((item) =>
-        sameScope(item.scope, scope) ? cleanIntent(item, new Set([id])) : item,
-      ),
+      items.flatMap((item) => {
+        if (!sameScope(item.scope, scope)) return [item];
+        const clean = cleanIntent(item, new Set([id]));
+        return clean !== item && emptyAfterWithdrawal(clean) ? [] : [clean];
+      }),
     );
     void outbox.expireQuote?.(scope, id).catch(onStorageError);
   });
   const refresh = useEffectEvent(() => {
     const ids = new Set([
-      ...draftQuoteIds(local.current ?? readRoomComposerDraft(scope)),
+      ...draftQuoteIds(local.current ?? readRoomComposerDraft(draftScope)),
       ...outgoing
         .filter((item) => sameScope(item.scope, scope))
         .flatMap(intentQuoteIds),
@@ -135,9 +140,10 @@ export function useQuoteGuard(
     if (restored !== "[]") refresh();
   }, [restored]);
 
+  const { roomId: draftRoomId, threadId } = draftScope;
   useLayoutEffect(() => {
     if (!client || !accountId || !roomId) return;
-    const currentScope = { accountId, tenantId, roomId };
+    const currentScope = { accountId, tenantId, roomId: draftRoomId, threadId };
     const draftKey = roomComposerDraftKey(currentScope);
     local.current = readRoomComposerDraft(currentScope);
     const stopDraft = subscribeRoomComposerDrafts((change) => {
@@ -198,7 +204,7 @@ export function useQuoteGuard(
       window.removeEventListener("storage", onStorage);
       local.current = undefined;
     };
-  }, [cache, client, tenantId, roomId, accountId]);
+  }, [cache, client, tenantId, roomId, accountId, draftRoomId, threadId]);
 
   const expiredQuoteId =
     notice?.roomId === roomId &&

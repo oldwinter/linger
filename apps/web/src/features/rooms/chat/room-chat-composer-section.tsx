@@ -1841,7 +1841,7 @@ export function RoomChatComposerSection({
             writeRoomComposerDraft(draftScope, {
               ...draft,
               // Reply context and material selection own their own fields.
-              inlineQuote: stored.inlineQuote,
+              inlineQuotes: stored.inlineQuotes,
               blockQuote: stored.blockQuote,
               contextMessages: stored.contextMessages,
               voiceMaterials: stored.voiceMaterials,

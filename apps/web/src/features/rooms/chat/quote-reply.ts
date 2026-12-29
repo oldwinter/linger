@@ -98,6 +98,8 @@ export function quotedBlockText(quote: RoomBlockQuote) {
 const previewLength = 140;
 
 export interface StagedQuoteReply {
+  /** A persisted prefix may predate the current editor instance. */
+  previousQuote?: string;
   /** Same-source conflict check in the composer only. */
   sourceMessageId?: string;
   /** The name the strip shows; the quote block carries the same name. */

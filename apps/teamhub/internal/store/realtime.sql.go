@@ -229,7 +229,7 @@ func (q *Queries) ListRoomEventWatermarksForAccount(ctx context.Context, arg Lis
 const listRoomEventsForAccount = `-- name: ListRoomEventsForAccount :many
 SELECT e.event_id, e.tenant_id, e.room_id, e.room_seq,
        (CASE WHEN hidden_message.id IS NULL AND e.payload->>'kind' IS DISTINCT FROM 'message.hidden' THEN e.event_type ELSE 'message.hidden' END)::text AS event_type,
-       e.actor_id, (CASE WHEN e.payload->>'kind'='message.hidden' THEN e.event_id ELSE e.resource_id END)::text AS resource_id,
+       e.actor_id, (CASE WHEN hidden_message.id IS NULL AND e.payload->>'kind' IS DISTINCT FROM 'message.hidden' THEN e.resource_id ELSE e.event_id END)::text AS resource_id,
        (CASE WHEN hidden_message.id IS NULL THEN e.payload ELSE '{"kind":"message.hidden"}'::jsonb END)::jsonb AS payload,
        e.occurred_at,
        actor.kind AS actor_kind, actor.display_name AS actor_display_name
@@ -244,6 +244,11 @@ LEFT JOIN messages hidden_message
       SELECT 1 FROM agent_runtime_inputs withdrawn
       WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=e.resource_id
         AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (
+            SELECT 1 FROM agent_runtime_inputs remaining
+            WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+              AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+        )
   ))
 WHERE e.room_id=$1
   AND EXISTS (

@@ -193,19 +193,28 @@ export function useRoomMessageInteractions(input: {
           : undefined,
       stageQuoteReply: (reply: StagedQuoteReply) => {
         if (!composerRef.current || activeScope.current !== scopeKey) return;
-        composerRef.current.stageQuoteReply(reply);
+        const before = draftScope && readRoomComposerDraft(draftScope);
+        const prior = before?.inlineQuotes ?? [];
+        const previousQuote = prior[0]?.text;
+        composerRef.current.stageQuoteReply(
+          previousQuote ? { ...reply, previousQuote } : reply,
+        );
         if (draftScope && reply.sourceMessageId) {
           const draft = readRoomComposerDraft(draftScope);
           if (draft.blockQuote?.messageId === reply.sourceMessageId) return;
+          // updateBody synchronously wrote the replacement text. Keep only
+          // its actual prefix chain, including any older, stacked prefixes.
+          if (
+            draft.body !== reply.quote &&
+            !draft.body.startsWith(reply.quote + "\n")
+          )
+            return;
           writeRoomComposerDraft(draftScope, {
             ...draft,
-            body: draft.body.startsWith(reply.quote + "\n")
-              ? draft.body
-              : reply.quote + "\n\n" + draft.body,
-            inlineQuote: {
-              messageId: reply.sourceMessageId,
-              text: reply.quote,
-            },
+            inlineQuotes: [
+              { messageId: reply.sourceMessageId, text: reply.quote },
+              ...prior.slice(1),
+            ],
           });
         }
       },

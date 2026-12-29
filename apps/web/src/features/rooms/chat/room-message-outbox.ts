@@ -1,5 +1,6 @@
 import {
   cleanIntent,
+  emptyAfterWithdrawal,
   intentQuoteIds,
   type InlineQuote,
 } from "./retracted-quote-lingerx/quotes";
@@ -139,8 +140,12 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
   return {
     async expireQuote(scope, id) {
       for (const [key, item] of intents)
-        if (sameScope(scope, item.scope))
-          intents.set(key, cleanIntent(item, new Set([id])));
+        if (sameScope(scope, item.scope)) {
+          const clean = cleanIntent(item, new Set([id]));
+          if (clean === item) continue;
+          if (emptyAfterWithdrawal(clean)) intents.delete(key);
+          else intents.set(key, clean);
+        }
     },
     async clearAccount(accountId) {
       for (const [key, intent] of intents) {
@@ -229,7 +234,8 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
           if (sameScope(scope, item.scope)) {
             const clean = cleanIntent(item, new Set([id]));
             if (clean !== item) {
-              row.update(clean);
+              if (emptyAfterWithdrawal(clean)) row.delete();
+              else row.update(clean);
               changed = true;
             }
           }

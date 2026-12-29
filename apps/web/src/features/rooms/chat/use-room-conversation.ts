@@ -1,3 +1,4 @@
+import type { RoomDraftScope } from "../room-drafts";
 import {
   type QueryClient,
   type QueryKey,
@@ -211,6 +212,7 @@ export function useAgentRuntimeUpdatedAtByActorId(
 export function useRoomConversation({
   client,
   composition,
+  draftScope,
   onQuoteExpired,
   currentActorId,
   directPeerAgentId,
@@ -227,6 +229,7 @@ export function useRoomConversation({
 }: {
   client: TeamHubClient;
   composition: RoomMessageSender;
+  draftScope?: RoomDraftScope;
   onQuoteExpired?: (id: string, body?: string) => void;
   currentActorId?: string;
   /** Streaming shows only this Agent: the peer of a Direct Room. */
@@ -263,6 +266,7 @@ export function useRoomConversation({
   });
   const delivery = useRoomMessageDelivery({
     client,
+    draftScope,
     onQuoteExpired,
     composition,
     documentsQueryKey,

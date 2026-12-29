@@ -12,6 +12,10 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+func cleanedQuoteOperation(roomID string) string {
+	return "createMessageWithoutWithdrawnQuotes:" + roomID
+}
+
 // Replays keep the original receipt and idempotency key, but a stored response
 // can contain previews which were visible only at the first POST.
 func replayRoomMessage(ctx context.Context, tx pgx.Tx, queries *store.Queries, key idempotency.Key, request httpapi.MessageCreateRequest, hash []byte, tenantID, roomID string) (idempotency.Result, bool, error) {
@@ -33,6 +37,9 @@ func replayRoomMessage(ctx context.Context, tx pgx.Tx, queries *store.Queries, k
 		return idempotency.Result{}, false, err
 	}
 	if !visible {
+		if !bytes.Equal(hash, originalHash) {
+			return idempotency.Result{}, false, idempotency.ErrConflict
+		}
 		return idempotency.Result{}, false, pgx.ErrNoRows
 	}
 	original := make([]string, 0, len(receipt.Contexts))
@@ -85,9 +92,25 @@ func replayRoomMessage(ctx context.Context, tx pgx.Tx, queries *store.Queries, k
 		if request.ContextMessageIds != nil {
 			submitted = *request.ContextMessageIds
 		}
-		request.ContextMessageIds = &original
-		if len(original) == len(kept) || !slices.Equal(submitted, kept) || !bytes.Equal(idempotency.HashRequest(request), originalHash) {
+		if !slices.Equal(submitted, kept) {
 			return idempotency.Result{}, false, idempotency.ErrConflict
+		}
+		request.ContextMessageIds = nil
+		if len(original) > 0 {
+			request.ContextMessageIds = &original
+		}
+		restoredHash := idempotency.HashRequest(request)
+		if len(original) == len(kept) || !bytes.Equal(restoredHash, originalHash) {
+			// Only issued after resolveContexts verified each omitted target
+			// was a fully withdrawn Message of this same tenant and Room.
+			key.Operation = cleanedQuoteOperation(roomID)
+			cleaned, found, err := idempotency.Lookup(ctx, tx, key, restoredHash)
+			if err != nil {
+				return idempotency.Result{}, false, err
+			}
+			if !found || cleaned.ResourceID != receipt.ID {
+				return idempotency.Result{}, false, idempotency.ErrConflict
+			}
 		}
 	}
 	return idempotency.Result{Status: record.Status, Body: body, Replay: true}, true, nil

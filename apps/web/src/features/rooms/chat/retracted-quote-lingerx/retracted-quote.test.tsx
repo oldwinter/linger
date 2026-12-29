@@ -26,6 +26,7 @@ import {
   createMemoryRoomMessageOutbox,
   type PersistedRoomMessageIntent,
 } from "../room-message-outbox";
+import { MessageComposer } from "../message-composer";
 import { roomMessageSender } from "../room-message-sender";
 import { useRoomMessageDelivery } from "../use-room-message-delivery";
 import { useRoomMessageInteractions } from "../use-room-message-interactions";
@@ -103,7 +104,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function setup(mode?: "restore" | "inline" | "offline") {
+async function setup(mode?: "restore" | "inline" | "offline" | "only") {
   let visible = mode !== "restore";
   let attempts = 0;
   const posts: unknown[] = [];
@@ -122,7 +123,7 @@ async function setup(mode?: "restore" | "inline" | "offline") {
     )
     .on("POST", "/v0/rooms/{roomId}/messages", ({ body }) => {
       posts.push(body);
-      if (++attempts === 1)
+      if (mode !== "only" && ++attempts === 1)
         return teamHubErrorResponse(503, "INTERNAL_ERROR", "Retry");
       return {
         ...source,
@@ -138,9 +139,9 @@ async function setup(mode?: "restore" | "inline" | "offline") {
   });
   const cache = new QueryClient();
   const outbox = createMemoryRoomMessageOutbox();
-  const body = prefix + "\n\n" + typed;
+  const body = mode === "only" ? prefix : prefix + "\n\n" + typed;
   await outbox.put(
-    mode === "inline"
+    mode === "inline" || mode === "only"
       ? {
           ...pending(),
           body,
@@ -150,7 +151,7 @@ async function setup(mode?: "restore" | "inline" | "offline") {
         }
       : pending(),
   );
-  if (mode !== "restore")
+  if (mode !== "restore" && mode !== "only")
     writeRoomComposerDraft(scope, {
       ...readRoomComposerDraft(scope),
       body: typed,
@@ -325,7 +326,7 @@ it("removes only the tracked Markdown prefix and keeps a new user file and direc
   const inlineQuote = { messageId: source.id, text: prefix };
   const body = prefix + "\n\n" + typed;
   const draft = cleanDraft(
-    { ...readRoomComposerDraft(scope), body, inlineQuote },
+    { ...readRoomComposerDraft(scope), body, inlineQuotes: [inlineQuote] },
     source.id,
   );
   expectClean(draft);
@@ -363,4 +364,157 @@ it("fences a delayed tab write in IndexedDB without changing another tenant or R
   expectClean(await first.list(scope));
   for (const target of scopes)
     expect(JSON.stringify(await other.list(target))).toContain(file);
+});
+
+it("keeps a visible human quote-only send nonempty", async () => {
+  const { result, posts, outbox } = await setup("only");
+  act(() => result.current.delivery.retryMessage("local"));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toMatchObject({
+    raw_message: prefix,
+    segments: [{ type: "text", content: prefix }],
+  });
+  await waitFor(async () => expect(await outbox.list(scope)).toEqual([]));
+});
+
+it.each(["cache", "retry"])(
+  "discards the last withdrawn quote via %s without an empty POST",
+  async (mode) => {
+    const { result, posts, outbox, cache, withdraw } = await setup("only");
+    withdraw();
+    act(() => {
+      if (mode === "cache") markWithdrawn(cache, scope, source.id);
+      else result.current.delivery.retryMessage("local");
+    });
+    await waitFor(() => expect(result.current.delivery.outgoing).toEqual([]));
+    expect(result.current.delivery.quoteExpired).toBe(true);
+    expect(await outbox.list(scope)).toEqual([]);
+    expect(posts).toEqual([]);
+  },
+);
+
+it("deletes an empty IndexedDB row but keeps a newly uploaded document", async () => {
+  vi.stubGlobal("indexedDB", new IDBFactory());
+  vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+  const outbox = createBrowserRoomMessageOutbox();
+  const only = {
+    ...pending(),
+    body: prefix,
+    wireBody: prefix,
+    inlineQuotes: [{ messageId: source.id, text: prefix }],
+  };
+  await outbox.put(only);
+  await outbox.put({
+    ...only,
+    clientId: "mine",
+    contextDocumentVersionIds: ["own-version"],
+  });
+  await outbox.expireQuote!(scope, source.id);
+  const items = await outbox.list(scope);
+  expect(items).toHaveLength(1);
+  expect(items[0]).toMatchObject({
+    clientId: "mine",
+    body: "",
+    contextDocumentVersionIds: ["own-version"],
+  });
+  expect(JSON.stringify(items)).not.toContain(phone);
+});
+
+it("strips the second prefix from body and prompt_body while preserving the first and the command", () => {
+  const kept = { messageId: "visible", text: "> Keep this block" };
+  const expired = { messageId: source.id, text: prefix };
+  const body = [kept.text, prefix, "/goal " + typed].join("\n\n");
+  const expected = [kept.text, "/goal " + typed].join("\n\n");
+  const after = cleanIntent(
+    {
+      ...pending(),
+      body,
+      wireBody: body,
+      inlineQuotes: [kept, expired],
+      runtimeDirectives: { commands: ["goal"], prompt_body: body },
+    },
+    new Set([source.id]),
+  );
+  expectClean(after);
+  expect(after.body).toBe(expected);
+  expect(after.runtimeDirectives).toEqual({
+    commands: ["goal"],
+    prompt_body: expected,
+  });
+  const empty = cleanIntent(
+    {
+      ...pending(),
+      body: prefix,
+      wireBody: prefix,
+      inlineQuotes: [expired],
+      runtimeDirectives: { commands: ["goal"], prompt_body: prefix },
+    },
+    new Set([source.id]),
+  );
+  expect(empty.runtimeDirectives).toEqual({ commands: ["goal"] });
+});
+
+it("replaces the persisted prefix on a second click after reload, including old single-quote drafts", () => {
+  writeRoomComposerDraft(scope, {
+    ...readRoomComposerDraft(scope),
+    body: typed,
+  });
+  function mount() {
+    const hook = renderHook(() =>
+      useRoomMessageInteractions({
+        ...scope,
+        canCompose: true,
+        mentionOptions: [],
+      }),
+    );
+    const editor = render(
+      <MessageComposer
+        onSend={vi.fn()}
+        ref={hook.result.current.composerRef}
+        initialValue={readRoomComposerDraft(scope).body}
+        onDraftStateChange={(draft) =>
+          writeRoomComposerDraft(scope, {
+            ...readRoomComposerDraft(scope),
+            ...draft,
+          })
+        }
+      />,
+    );
+    return { hook, editor };
+  }
+  const a = mount();
+  act(() =>
+    a.hook.result.current.stageQuoteReply({
+      authorName: "Alex",
+      preview: phone,
+      sourceMessageId: source.id,
+      quote: prefix,
+    }),
+  );
+  expect(readRoomComposerDraft(scope).inlineQuotes).toEqual([
+    { messageId: source.id, text: prefix },
+  ]);
+  a.editor.unmount();
+  a.hook.unmount();
+  const key = roomComposerDraftKey(scope);
+  const old = JSON.parse(localStorage.getItem(key)!);
+  old.inlineQuote = old.inlineQuotes[0];
+  delete old.inlineQuotes;
+  localStorage.setItem(key, JSON.stringify(old));
+  const b = mount();
+  const second = {
+    sourceMessageId: "second",
+    authorName: "Sam",
+    preview: "Keep",
+    quote: "> Keep",
+  };
+  act(() => b.hook.result.current.stageQuoteReply(second));
+  expectClean(JSON.parse(localStorage.getItem(key)!));
+  const after = cleanDraft(readRoomComposerDraft(scope), source.id);
+  expectClean(after);
+  expect(after.inlineQuotes).toEqual([
+    { messageId: "second", text: second.quote },
+  ]);
+  expect(after.body).toBe(second.quote + "\n\n" + typed);
+  expect(screen.getByLabelText("Message Room")).toHaveValue(after.body);
 });

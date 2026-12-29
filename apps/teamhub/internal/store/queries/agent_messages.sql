@@ -186,6 +186,11 @@ WITH requested_inboxes AS MATERIALIZED (
         SELECT 1 FROM agent_runtime_inputs withdrawn
         WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
           AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs remaining
+              WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+          )
     )
     -- One optional-filter gate keeps a parameter-blind page from multiplying
     -- independent OR selectivities into an estimated single matching row,
@@ -214,6 +219,11 @@ WITH requested_inboxes AS MATERIALIZED (
         SELECT 1 FROM agent_runtime_inputs withdrawn
         WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
           AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs remaining
+              WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+          )
     )
     -- One optional-filter gate keeps a parameter-blind page from multiplying
     -- independent OR selectivities into an estimated single matching row,
@@ -294,6 +304,11 @@ WITH unscoped_memberships AS MATERIALIZED (
               SELECT 1 FROM agent_runtime_inputs withdrawn
               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_runtime_inputs remaining
+                    WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                      AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+                )
           )
           AND (sqlc.arg(query)::text = '' OR strpos(lower(m.body), lower(sqlc.arg(query)::text)) > 0)
           AND (sqlc.arg(cursor_id)::text = '' OR (m.created_at, m.id) < (sqlc.arg(cursor_time)::timestamptz, sqlc.arg(cursor_id)::text))
@@ -638,6 +653,11 @@ WITH unscoped_memberships AS MATERIALIZED (
          SELECT 1 FROM agent_runtime_inputs withdrawn
          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+           AND NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs remaining
+               WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                 AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+           )
      )
      AND strpos(lower(candidate.body), lower(sqlc.arg(query)::text)) > 0
      AND (sqlc.arg(cursor_id)::text = '' OR (candidate.created_at, candidate.id) < (sqlc.arg(cursor_time)::timestamptz, sqlc.arg(cursor_id)::text))
@@ -678,6 +698,11 @@ WITH unscoped_memberships AS MATERIALIZED (
                SELECT 1 FROM agent_runtime_inputs withdrawn
                WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
                  AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                 AND NOT EXISTS (
+                     SELECT 1 FROM agent_runtime_inputs remaining
+                     WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                       AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+                 )
            )
            AND sqlc.arg(cursor_id)::text = ''
          ORDER BY candidate.created_at DESC, candidate.id DESC
@@ -702,6 +727,11 @@ WITH unscoped_memberships AS MATERIALIZED (
                SELECT 1 FROM agent_runtime_inputs withdrawn
                WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
                  AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                 AND NOT EXISTS (
+                     SELECT 1 FROM agent_runtime_inputs remaining
+                     WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                       AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+                 )
            )
            AND sqlc.arg(cursor_id)::text <> ''
            AND (candidate.created_at, candidate.id) < (sqlc.arg(cursor_time)::timestamptz, sqlc.arg(cursor_id)::text)

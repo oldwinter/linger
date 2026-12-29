@@ -22,7 +22,7 @@ export function markWithdrawn(cache: QueryClient, scope: Scope, id: string) {
 export function draftQuoteIds(draft: RoomComposerDraft) {
   return [
     ...(draft.contextMessages ?? []).map((m) => m.id),
-    ...(draft.inlineQuote ? [draft.inlineQuote.messageId] : []),
+    ...(draft.inlineQuotes ?? []).map((q) => q.messageId),
     ...(draft.blockQuote ? [draft.blockQuote.messageId] : []),
     ...(draft.voiceMaterials ?? []).flatMap((m) =>
       m.messageId ? [m.messageId] : [],
@@ -51,9 +51,11 @@ export function cleanDraft(
 ): RoomComposerDraft {
   if (!draftQuoteIds(draft).includes(id)) return draft;
   const next = { ...draft };
-  if (next.inlineQuote?.messageId === id) {
-    next.body = withoutPrefix(next.body, next.inlineQuote.text);
-    delete next.inlineQuote;
+  if (next.inlineQuotes?.some((q) => q.messageId === id)) {
+    const expired = new Set([id]);
+    next.body = cleanPrefixes(next.body, next.inlineQuotes, expired);
+    next.inlineQuotes = next.inlineQuotes.filter((q) => q.messageId !== id);
+    if (!next.inlineQuotes.length) delete next.inlineQuotes;
   }
   if (next.blockQuote?.messageId === id) delete next.blockQuote;
   if (next.voiceMaterials)
@@ -76,26 +78,51 @@ export function cleanIntent(
   const peer = next.wireBody.endsWith(next.body)
     ? next.wireBody.slice(0, next.wireBody.length - next.body.length)
     : "";
-  let rest = next.body;
-  const kept: InlineQuote[] = [];
-  for (const quote of next.inlineQuotes ?? []) {
-    rest = withoutPrefix(rest, quote.text);
-    if (!expired.has(quote.messageId)) kept.push(quote);
-  }
   if (next.inlineQuotes?.length) {
-    next.body = [...kept.map((q) => q.text), rest].filter(Boolean).join("\n\n");
-    next.wireBody = (peer + next.body).trimEnd();
-    if (next.runtimeDirectives?.prompt_body) {
-      let prompt = next.runtimeDirectives.prompt_body;
-      for (const q of next.inlineQuotes)
-        if (expired.has(q.messageId)) prompt = withoutPrefix(prompt, q.text);
-      next.runtimeDirectives = {
-        ...next.runtimeDirectives,
-        prompt_body: prompt,
-      };
+    const quotes = next.inlineQuotes;
+    next.body = cleanPrefixes(next.body, quotes, expired);
+    next.wireBody = next.body ? (peer + next.body).trimEnd() : "";
+    if (next.runtimeDirectives?.prompt_body !== undefined) {
+      const prompt = cleanPrefixes(
+        next.runtimeDirectives.prompt_body,
+        quotes,
+        expired,
+      );
+      next.runtimeDirectives = { ...next.runtimeDirectives };
+      if (prompt.trim()) next.runtimeDirectives.prompt_body = prompt;
+      else delete next.runtimeDirectives.prompt_body;
     }
+    const kept = quotes.filter((q) => !expired.has(q.messageId));
     if (kept.length) next.inlineQuotes = kept;
     else delete next.inlineQuotes;
   }
   return next;
+}
+
+// A later withdrawn prefix can sit behind a retained block quote.
+// Consume the original sequence before rebuilding either representation.
+function cleanPrefixes(
+  body: string,
+  quotes: readonly InlineQuote[],
+  expired: ReadonlySet<string>,
+) {
+  let rest = body;
+  const kept: string[] = [];
+  for (const quote of quotes) {
+    const next = withoutPrefix(rest, quote.text);
+    if (next === rest) continue;
+    if (!expired.has(quote.messageId)) kept.push(quote.text);
+    rest = next;
+  }
+  return [...kept, rest].filter(Boolean).join("\n\n");
+}
+
+export function emptyAfterWithdrawal(intent: PersistedRoomMessageIntent) {
+  return (
+    !intent.wireBody.trim() &&
+    !intent.attachmentInputs.length &&
+    !intent.attachments.length &&
+    !intent.contextDocumentVersionIds.length &&
+    !intent.documentReferences.length
+  );
 }

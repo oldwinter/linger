@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -41,15 +42,8 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 		strings.TrimSpace(callerActorID) == "" || strings.TrimSpace(messageID) == "" {
 		return QueuedMessageSteerResult{}, ErrInvalid
 	}
-	return executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (QueuedMessageSteerResult, error) {
-		contextKeys, err := queries.ListAgentContextKeysForRoomMessage(ctx, store.ListAgentContextKeysForRoomMessageParams{
-			MessageID: messageID,
-			TenantID:  tenantID,
-		})
-		if err != nil {
-			return QueuedMessageSteerResult{}, err
-		}
-		if len(contextKeys) == 0 {
+	return withQueuedMessageLocks(ctx, s, tenantID, roomID, messageID, func(queries *store.Queries, targets []contextRecord, _ []string) (QueuedMessageSteerResult, error) {
+		if len(targets) == 0 {
 			return QueuedMessageSteerResult{Status: "not_queued"}, nil
 		}
 
@@ -57,13 +51,8 @@ func (s *Service) PromoteQueuedRoomMessageToSteer(ctx context.Context, tenantID,
 		sawForbidden := false
 		sawNotRunning := false
 		sawClaimed := false
-		for _, contextKey := range contextKeys {
-			if _, err := lockContext(ctx, queries, contextKey); err != nil {
-				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrFenced) {
-					continue
-				}
-				return QueuedMessageSteerResult{}, err
-			}
+		for _, ctxRow := range targets {
+			contextKey := ctxRow.ContextKey
 			inputs, err := queries.ListAgentRuntimeInputsForMessageInContext(ctx, store.ListAgentRuntimeInputsForMessageInContextParams{
 				ContextKey: contextKey,
 				MessageID:  messageID,
@@ -181,28 +170,15 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(roomID) == "" || strings.TrimSpace(messageID) == "" {
 		return QueuedMessageCancelResult{}, ErrInvalid
 	}
-	return executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (QueuedMessageCancelResult, error) {
-		contextKeys, err := queries.ListAgentContextKeysForRoomMessage(ctx, store.ListAgentContextKeysForRoomMessageParams{
-			MessageID: messageID,
-			TenantID:  tenantID,
-		})
-		if err != nil {
-			return QueuedMessageCancelResult{}, err
-		}
-		if len(contextKeys) == 0 {
+	return withQueuedMessageLocks(ctx, s, tenantID, roomID, messageID, func(queries *store.Queries, targets []contextRecord, locked []string) (QueuedMessageCancelResult, error) {
+		if len(targets) == 0 {
 			return QueuedMessageCancelResult{Status: "not_queued"}, nil
 		}
 
 		canceledCount := 0
 		sawClaimed := false
-		for _, contextKey := range contextKeys {
-			ctxRow, err := lockContext(ctx, queries, contextKey)
-			if err != nil {
-				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrFenced) {
-					continue
-				}
-				return QueuedMessageCancelResult{}, err
-			}
+		for _, ctxRow := range targets {
+			contextKey := ctxRow.ContextKey
 			inputs, err := queries.ListAgentRuntimeInputsForMessageInContext(ctx, store.ListAgentRuntimeInputsForMessageInContextParams{
 				ContextKey: contextKey,
 				MessageID:  messageID,
@@ -267,13 +243,17 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 		}
 
 		if canceledCount > 0 {
-			if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{TenantID: tenantID, RoomIds: []string{roomID}}); err != nil {
-				return QueuedMessageCancelResult{}, err
-			}
-			if err := queries.RemoveWithdrawnMessageReferences(ctx, store.RemoveWithdrawnMessageReferencesParams{TenantID: tenantID, RoomID: roomID, MessageID: messageID}); err != nil {
-				return QueuedMessageCancelResult{}, err
+			if !sawClaimed {
+				visible, err := queries.VisibleReplyTarget(ctx, store.VisibleReplyTargetParams{TenantID: tenantID, RoomID: roomID, MessageID: messageID})
+				if err != nil {
+					return QueuedMessageCancelResult{}, err
+				}
+				sawClaimed = visible
 			}
 			if !sawClaimed {
+				if err := removeWithdrawnReferences(ctx, queries, tenantID, roomID, messageID, locked); err != nil {
+					return QueuedMessageCancelResult{}, err
+				}
 				// Even if sibling inputs kept a shared queued LocalRun alive,
 				// messageID itself was withdrawn across every context and will
 				// never run, so settle any running routine_runs bound to it.
@@ -286,6 +266,10 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 				RoomID:   roomID,
 			}); err != nil {
 				return QueuedMessageCancelResult{}, err
+			}
+			if sawClaimed {
+				// The queued copies were canceled, but this is not a Room withdrawal.
+				return QueuedMessageCancelResult{Status: "already_claimed", CanceledCount: canceledCount}, nil
 			}
 			return QueuedMessageCancelResult{Status: "canceled", CanceledCount: canceledCount}, nil
 		}
@@ -380,6 +364,97 @@ func cancelEmptyQueuedRuns(
 			if _, err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, contextRow.ContextKey, runID, "canceled", terminal, captured...); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+var errQuoteContextsChanged = errors.New("Room delivery contexts changed")
+
+// Both cancellation and promotion take every potentially affected Context
+// in key order, then the Room, before mutating inputs or Messages. A member
+// may join while we wait for the Room. Restart from scratch in that case,
+// never acquire a new Context out of order under the Room lock.
+func withQueuedMessageLocks[T any](ctx context.Context, s *Service, tenantID, roomID, messageID string, fn func(*store.Queries, []contextRecord, []string) (T, error)) (T, error) {
+	for {
+		result, err := executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, q *store.Queries) (T, error) {
+			var zero T
+			params := store.ListRoomQuoteContextKeysParams{TenantID: tenantID, RoomID: roomID, MessageID: messageID}
+			locked, err := q.ListRoomQuoteContextKeys(ctx, params)
+			if err != nil {
+				return zero, err
+			}
+			if len(locked) == 0 {
+				return fn(q, nil, nil)
+			}
+			contexts := make(map[string]contextRecord, len(locked))
+			for _, key := range locked {
+				row, err := q.LockAgentExecutionContext(ctx, key)
+				if err != nil {
+					return zero, err
+				}
+				contexts[key] = contextRecord(row)
+			}
+			if err := q.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{TenantID: tenantID, RoomIds: []string{roomID}}); err != nil {
+				return zero, err
+			}
+			current, err := q.ListRoomQuoteContextKeys(ctx, params)
+			if err != nil {
+				return zero, err
+			}
+			if !slices.Equal(current, locked) {
+				return zero, errQuoteContextsChanged
+			}
+			targets, err := q.ListAgentContextKeysForRoomMessage(ctx, store.ListAgentContextKeysForRoomMessageParams{MessageID: messageID, TenantID: tenantID})
+			if err != nil {
+				return zero, err
+			}
+			authorized := make([]contextRecord, 0, len(targets))
+			for _, key := range targets {
+				row, ok := contexts[key]
+				if !ok {
+					return zero, errQuoteContextsChanged
+				}
+				if err := requireContextAuthority(ctx, q, row); err != nil {
+					if errors.Is(err, ErrFenced) || errors.Is(err, ErrNotFound) {
+						continue
+					}
+					return zero, err
+				}
+				authorized = append(authorized, row)
+			}
+			return fn(q, authorized, locked)
+		})
+		if !errors.Is(err, errQuoteContextsChanged) {
+			return result, err
+		}
+	}
+}
+
+func removeWithdrawnReferences(ctx context.Context, q *store.Queries, tenantID, roomID, messageID string, locked []string) error {
+	if err := q.RemoveWithdrawnMessageReferences(ctx, store.RemoveWithdrawnMessageReferencesParams{TenantID: tenantID, RoomID: roomID, MessageID: messageID}); err != nil {
+		return err
+	}
+	inputs, err := q.ListRevisedQuoteInputs(ctx, store.ListRevisedQuoteInputsParams{ContextKeys: locked, MessageID: messageID})
+	if err != nil {
+		return err
+	}
+	// The query orders batches by Context. Publish one revision per changed
+	// Context, regardless of how many of its inputs carried the quote.
+	var last string
+	for _, input := range inputs {
+		digest, err := hashJSON(input.Body)
+		if err != nil {
+			return err
+		}
+		if err := q.ReplaceRoomQuoteInput(ctx, store.ReplaceRoomQuoteInputParams{ContextKey: input.ContextKey, InputID: input.InputID, Payload: input.Body, PayloadHash: digest}); err != nil {
+			return err
+		}
+		if input.ContextKey != last {
+			if _, err := q.BumpAgentExecutionContextStateRevision(ctx, input.ContextKey); err != nil {
+				return err
+			}
+			last = input.ContextKey
 		}
 	}
 	return nil
