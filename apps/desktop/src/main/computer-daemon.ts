@@ -1009,9 +1009,28 @@ interface RestartAttemptToken {
 }
 
 type LaunchOutcome =
-  | { readonly kind: "launched"; readonly pid?: number }
+  | {
+      readonly kind: "launched";
+      readonly pid?: number;
+      readonly child: DaemonChild;
+      readonly syncExit?: {
+        readonly code: number | null;
+        readonly reason?: string;
+      };
+    }
   | { readonly kind: "attached" }
   | { readonly kind: "skipped" };
+
+function formatRotatedChildExitError(
+  code: number | null,
+  reason?: string,
+): Error {
+  return new Error(
+    reason
+      ? `Rotated Local Computer Daemon exited before becoming ready (${reason})`
+      : `Rotated Local Computer Daemon exited before becoming ready (code ${String(code)})`,
+  );
+}
 
 type ChildReadyWaitEvent =
   | { readonly kind: "ready" }
@@ -3267,7 +3286,10 @@ export class ComputerDaemonModule implements Module {
           ]);
           if (abortIfCancelled()) return;
         }
-        await this.#terminate(shutdownReason);
+        await this.#terminate({
+          ...(shutdownReason ? { shutdownReason } : {}),
+          failOnUnconfirmedExit: origin === "binary_rotation",
+        });
         if (abortIfCancelled()) return;
         if (
           this.#ctx &&
@@ -3334,11 +3356,19 @@ export class ComputerDaemonModule implements Module {
           }
           return;
         }
+        if (launchOutcome.syncExit) {
+          if (origin === "binary_rotation" || propagateError) {
+            throw formatRotatedChildExitError(
+              launchOutcome.syncExit.code,
+              launchOutcome.syncExit.reason,
+            );
+          }
+          return;
+        }
         launchedPid = launchOutcome.pid;
-        const launchedChild = this.#child;
+        const launchedChild = launchOutcome.child;
         if (
           origin === "binary_rotation" &&
-          launchedChild &&
           launchedChild.mode === "socket" &&
           typeof launchedChild.onProcessExit === "function"
         ) {
@@ -3401,19 +3431,13 @@ export class ComputerDaemonModule implements Module {
         cleanup();
         reject(error);
       };
-      const formatExitError = (code: number | null, reason?: string): Error =>
-        new Error(
-          reason
-            ? `Rotated Local Computer Daemon exited before becoming ready (${reason})`
-            : `Rotated Local Computer Daemon exited before becoming ready (code ${String(code)})`,
-        );
       const onEvent = (event: ChildReadyWaitEvent): void => {
         if (event.kind === "ready") {
           finishOk();
           return;
         }
         if (event.kind === "exited") {
-          finishErr(formatExitError(event.code, event.reason));
+          finishErr(formatRotatedChildExitError(event.code, event.reason));
           return;
         }
         finishErr(
@@ -3432,12 +3456,6 @@ export class ComputerDaemonModule implements Module {
       }
       waiters.add(onEvent);
 
-      // Handles the synchronous-exit case where child exited before #launch returned.
-      child.onExit((code, reason) => {
-        if (settled) return;
-        finishErr(formatExitError(code, reason));
-      });
-      if (settled) return;
       if (this.#child === child && this.#state === "ready") {
         finishOk();
         return;
@@ -4785,8 +4803,14 @@ export class ComputerDaemonModule implements Module {
       if (kit) features.push("localmodels.prepare.v1");
       if (features.length) this.#send(child, { type: "hello", features });
       child.onLine((line) => this.#handleChildLine(child, line));
-      this.#wireChildExit(child, launchKind);
+      let syncExit:
+        | { readonly code: number | null; readonly reason?: string }
+        | undefined;
+      this.#wireChildExit(child, launchKind, (code, reason) => {
+        syncExit = { code, ...(reason ? { reason } : {}) };
+      });
       if (
+        !syncExit &&
         launchKind === "managed" &&
         this.#options.resolveProxy &&
         !this.#activeProxy &&
@@ -4795,11 +4819,16 @@ export class ComputerDaemonModule implements Module {
       ) {
         this.#scheduleRuntimeProxyWatch(child);
       }
-      ctx.bus.emit("computer.bridge_connected");
+      if (!syncExit) {
+        ctx.bus.emit("computer.bridge_connected");
+      }
       const launchedPid = positiveChildPid(child.pid);
-      return launchedPid !== undefined
-        ? { kind: "launched", pid: launchedPid }
-        : { kind: "launched" };
+      return {
+        kind: "launched",
+        child,
+        ...(launchedPid !== undefined ? { pid: launchedPid } : {}),
+        ...(syncExit ? { syncExit } : {}),
+      };
     } finally {
       pendingStandalone?.finish();
     }
@@ -4822,6 +4851,7 @@ export class ComputerDaemonModule implements Module {
       herdr_core_working_ids?: unknown;
       herdr_core_watch_online?: unknown;
       computer_use_apps?: unknown;
+      pid?: unknown;
       executable_path?: unknown;
       app_version?: unknown;
       bridge_protocol_version?: unknown;
@@ -4968,6 +4998,19 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     if (status.type !== "status") return;
+    const statusPid = positiveChildPid(
+      typeof status.pid === "number" ? status.pid : undefined,
+    );
+    const childPid = positiveChildPid(child.pid);
+    if (
+      child.mode === "socket" &&
+      typeof child.onProcessExit === "function" &&
+      statusPid !== undefined &&
+      childPid !== undefined &&
+      statusPid !== childPid
+    ) {
+      return;
+    }
     if (
       status.daemon_mode === "full" ||
       status.daemon_mode === "gateway_only"
@@ -5061,9 +5104,14 @@ export class ComputerDaemonModule implements Module {
     this.#setComputerUseApps(parseComputerUseApps(status.computer_use_apps));
   }
 
-  #wireChildExit(child: DaemonChild, kind: DaemonInstanceKind): void {
+  #wireChildExit(
+    child: DaemonChild,
+    kind: DaemonInstanceKind,
+    onExitObserved?: (code: number | null, reason?: string) => void,
+  ): void {
     const ctx = this.#ctx!;
     child.onExit((code, reason) => {
+      onExitObserved?.(code, reason);
       if (this.#child !== child) return;
       this.#settleChildReadyWaiters(child, {
         kind: "exited",
@@ -5240,17 +5288,15 @@ export class ComputerDaemonModule implements Module {
     };
     const escalateSignal = (
       signal: "SIGTERM" | "SIGKILL",
-    ): "sent" | "esrch" | "skipped" => {
+    ): "sent" | "esrch" | "failed" | "skipped" => {
       if (attachedIdentity) {
         const decision = canSafelySignalAttachedProcess(attachedIdentity);
         if (decision === "exited") return "esrch";
         if (decision === "skip") return "skipped";
-        return signalProcess(attachedIdentity.pid, signal) === "esrch"
-          ? "esrch"
-          : "sent";
+        return signalProcess(attachedIdentity.pid, signal);
       }
       if (verifiedPid === undefined) return "skipped";
-      return signalProcess(verifiedPid, signal) === "esrch" ? "esrch" : "sent";
+      return signalProcess(verifiedPid, signal);
     };
     if (
       !hasProcessExitHook &&
@@ -5274,6 +5320,7 @@ export class ComputerDaemonModule implements Module {
       let killFallbackTimer: NodeJS.Timeout | undefined;
       let pollInterval: NodeJS.Timeout | undefined;
       let sigtermSent = false;
+      let forceKillEscalated = false;
       let pollTick = 0;
       const clearTimers = (): void => {
         if (graceTimer !== undefined) {
@@ -5306,29 +5353,7 @@ export class ComputerDaemonModule implements Module {
           finish(true);
         }
       };
-      graceTimer = setTimeout(() => {
-        graceTimer = undefined;
-        if (verifiedPid !== undefined && checkProcessExited(true)) {
-          finish(true);
-          return;
-        }
-        this.#ctx?.log.warn("computer_daemon.kill");
-        try {
-          child.kill();
-        } catch (error) {
-          if (!settled) {
-            settled = true;
-            clearTimers();
-            reject(error instanceof Error ? error : new Error(String(error)));
-          }
-          return;
-        }
-        if (verifiedPid !== undefined) {
-          if (escalateSignal("SIGKILL") === "esrch") {
-            finish(true);
-            return;
-          }
-        }
+      const armKillFallbackTimer = (delayMs: number): void => {
         killFallbackTimer = setTimeout(() => {
           killFallbackTimer = undefined;
           if (verifiedPid !== undefined && checkProcessExited(true)) {
@@ -5340,8 +5365,64 @@ export class ComputerDaemonModule implements Module {
             kill_fallback_ms: killFallbackMs,
           });
           finish(false);
-        }, killFallbackMs);
+        }, delayMs);
         killFallbackTimer.unref?.();
+      };
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined;
+        if (verifiedPid !== undefined && checkProcessExited(true)) {
+          finish(true);
+          return;
+        }
+        forceKillEscalated = true;
+        this.#ctx?.log.warn("computer_daemon.kill");
+        try {
+          child.kill();
+        } catch (error) {
+          if (!settled) {
+            settled = true;
+            clearTimers();
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+          return;
+        }
+        if (settled) return;
+        if (attachedIdentity && attachedIdentity.platform !== "win32") {
+          // Honor the full stopGraceMs graceful-exit budget BEFORE sending
+          // SIGTERM to a verified POSIX attached daemon, then escalate to
+          // SIGKILL only if SIGTERM does not terminate the process.
+          sigtermSent = true;
+          if (escalateSignal("SIGTERM") === "esrch") {
+            finish(true);
+            return;
+          }
+          const sigtermWaitMs = Math.min(
+            Math.max(50, Math.floor(killFallbackMs / 2)),
+            killFallbackMs,
+          );
+          const sigkillWaitMs = Math.max(50, killFallbackMs - sigtermWaitMs);
+          sigtermTimer = setTimeout(() => {
+            sigtermTimer = undefined;
+            if (checkProcessExited(true)) {
+              finish(true);
+              return;
+            }
+            if (escalateSignal("SIGKILL") === "esrch") {
+              finish(true);
+              return;
+            }
+            armKillFallbackTimer(sigkillWaitMs);
+          }, sigtermWaitMs);
+          sigtermTimer.unref?.();
+          return;
+        }
+        if (verifiedPid !== undefined) {
+          if (escalateSignal("SIGKILL") === "esrch") {
+            finish(true);
+            return;
+          }
+        }
+        armKillFallbackTimer(killFallbackMs);
       }, stopGraceMs);
       graceTimer.unref?.();
 
@@ -5372,24 +5453,33 @@ export class ComputerDaemonModule implements Module {
             }
           }, PID_EXIT_POLL_INTERVAL_MS);
           pollInterval.unref?.();
-          const allowIntermediateSigterm =
-            !attachedIdentity || attachedIdentity.platform !== "win32";
-          if (options?.bridgeClosed && allowIntermediateSigterm) {
-            sendSigtermOnce();
-          } else if (stopGraceMs > 0 && allowIntermediateSigterm) {
-            const termDelayMs = Math.min(
-              Math.max(10, Math.floor(stopGraceMs / 2)),
-              stopGraceMs,
-            );
-            sigtermTimer = setTimeout(() => {
-              sigtermTimer = undefined;
+          if (!attachedIdentity) {
+            if (options?.bridgeClosed) {
               sendSigtermOnce();
-            }, termDelayMs);
-            sigtermTimer.unref?.();
+            } else if (stopGraceMs > 0) {
+              const termDelayMs = Math.min(
+                Math.max(10, Math.floor(stopGraceMs / 2)),
+                stopGraceMs,
+              );
+              sigtermTimer = setTimeout(() => {
+                sigtermTimer = undefined;
+                sendSigtermOnce();
+              }, termDelayMs);
+              sigtermTimer.unref?.();
+            }
           }
         }
       } else {
-        child.onExit(() => finish(true));
+        child.onExit((code) => {
+          // For attached socket handles without a verified PID, force-kill
+          // escalation or non-zero bridge exit only drops our local socket and
+          // never confirms the remote daemon exited.
+          if (child.mode === "socket" && (forceKillEscalated || code !== 0)) {
+            finish(false);
+            return;
+          }
+          finish(true);
+        });
       }
 
       if (settled) return;
@@ -5421,6 +5511,7 @@ export class ComputerDaemonModule implements Module {
       | {
           readonly shutdownReason?: string;
           readonly stopManagedServices?: boolean;
+          readonly failOnUnconfirmedExit?: boolean;
         },
   ): Promise<void> {
     const options =
@@ -5523,10 +5614,20 @@ export class ComputerDaemonModule implements Module {
               : {}),
           });
         }
-      } else if (activeAttachedIdentity && !exited) {
+      } else if (!exited) {
         this.#ctx?.log.warn("computer_daemon.attached_exit_unconfirmed", {
-          pid: activeAttachedIdentity.pid,
+          ...(activeAttachedIdentity
+            ? { pid: activeAttachedIdentity.pid }
+            : activeAttachedPid !== undefined
+              ? { pid: activeAttachedPid }
+              : {}),
         });
+        if (options?.failOnUnconfirmedExit) {
+          this.#setState("stopped");
+          throw new Error(
+            "Previous Local Computer Daemon did not confirm exit before binary rotation",
+          );
+        }
       }
     } finally {
       if (this.#activeTermination === activeTerm) {
@@ -6027,13 +6128,26 @@ function spawnDetachedSocketDaemon(
         clearTimeout(preConnectStopTimer);
         preConnectStopTimer = undefined;
       }
+      let peerPidMismatch = false;
       socket = conn;
       conn.on("error", () => {});
       rl = createInterface({ input: conn });
       rl.on("line", (line) => {
-        if (detached || exited) return;
+        if (detached || exited || peerPidMismatch) return;
         if (line.startsWith("{")) {
-          if (parseStatusFrame(line)) {
+          const parsedStatus = parseStatusFrame(line);
+          if (parsedStatus) {
+            if (
+              isSafeKillableChildPid(child.pid) &&
+              parsedStatus.pid !== undefined &&
+              parsedStatus.pid !== child.pid
+            ) {
+              // Connected to a different (still-running previous) daemon on the
+              // shared socket path; never treat its status frame as our child.
+              peerPidMismatch = true;
+              conn.destroy();
+              return;
+            }
             hasConnected = true;
             reconnectAttempts = 0;
           }
@@ -6047,7 +6161,11 @@ function spawnDetachedSocketDaemon(
         const wasCurrent = socket === conn;
         if (wasCurrent) socket = undefined;
         if (detached || stopping || exited || !wasCurrent) return;
-        handleReconnectOrFail("desktop bridge socket closed");
+        handleReconnectOrFail(
+          peerPidMismatch
+            ? "desktop bridge peer pid mismatch"
+            : "desktop bridge socket closed",
+        );
       });
       if (conn.writable) {
         conn.write(

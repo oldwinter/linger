@@ -28,6 +28,7 @@ function buildLockingSocketDaemonScript(options: {
   readonly appVersion: string;
   readonly shutdownHoldMs: number;
   readonly hangAfterBridgeClose?: boolean;
+  readonly ignoreShutdown?: boolean;
   readonly failStartupWithError?: string;
   readonly omitStatusPid?: boolean;
 }): string {
@@ -159,6 +160,10 @@ const server = createServer((socket) => {
     }
     if (msg.type === "shutdown") {
       logEvent({ event: "shutdown_received", reason: msg.reason || "", version: ${JSON.stringify(options.appVersion)} });
+      if (${JSON.stringify(Boolean(options.ignoreShutdown))}) {
+        // Keep serving desktop-bridge.sock and holding the lease while ignoring shutdown.
+        return;
+      }
       // Reproduce an unpatched old daemon: close socket & unlink desktop-bridge.sock
       // IMMEDIATELY while still holding the instance lease during teardown!
       try { socket.end(); } catch {}
@@ -181,7 +186,7 @@ const server = createServer((socket) => {
 });
 
 process.on("SIGTERM", () => {
-  if (${JSON.stringify(Boolean(options.hangAfterBridgeClose))}) {
+  if (${JSON.stringify(Boolean(options.hangAfterBridgeClose || options.ignoreShutdown))}) {
     logEvent({ event: "sigterm_ignored", version: ${JSON.stringify(options.appVersion)} });
     return;
   }
@@ -586,6 +591,239 @@ describe.skipIf(process.platform === "win32")(
       expect(switchOk).toBe(true);
       expect(f.daemon.state()).toBe("ready");
       expect(f.daemon.attachedAppVersion()).toBe("0.16.3");
+
+      await f.coordinator.stop();
+      await f.daemon.stop("quit");
+    }, 20_000);
+
+    it("fails closed without logging deferred_upgrade.completed when old daemon ignores shutdown under signal EPERM (R1-P1-1)", async () => {
+      const f = createFixture({
+        oldDaemon: {
+          appVersion: "0.16.1",
+          shutdownHoldMs: 0,
+          ignoreShutdown: true,
+        },
+        newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
+        stopGraceMs: 150,
+        killFallbackMs: 150,
+      });
+
+      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+        cwd: f.root,
+        stdio: "ignore",
+        detached: true,
+      });
+      const oldPid = oldProc.pid!;
+      cleanups.push(() => killQuietly(oldPid));
+      await until(
+        () => existsSync(f.sockPath) && existsSync(f.tokenPath),
+        5_000,
+        "ignoring old daemon bridge to listen",
+      );
+
+      await f.daemon.start(f.ctx);
+      await until(
+        () => f.daemon.pendingBinaryRotation(),
+        5_000,
+        "pending binary rotation",
+      );
+      await f.coordinator.start(f.ctx);
+      f.coordinator.registerPending({
+        component: "seed",
+        runningVersion: "0.16.1",
+        targetVersion: "0.16.3",
+      });
+
+      const realKill = process.kill.bind(process);
+      const killSpy = vi
+        .spyOn(process, "kill")
+        .mockImplementation((pid: number, signal?: string | number) => {
+          if (
+            pid === oldPid &&
+            (signal === "SIGTERM" || signal === "SIGKILL")
+          ) {
+            const err = new Error("kill EPERM") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          }
+          return realKill(pid, signal);
+        });
+      cleanups.push(() => killSpy.mockRestore());
+
+      const switchOk = await f.coordinator.forceSwitchNow();
+      expect(switchOk).toBe(false);
+      expect(f.coordinator.state().phase).toBe("failed");
+      expect(f.commitSeed).not.toHaveBeenCalled();
+      expect(f.daemon.state()).not.toBe("ready");
+      expect(
+        f.logEvents.some(
+          (entry) => entry.event === "deferred_upgrade.completed",
+        ),
+      ).toBe(false);
+      expect(
+        f.logEvents.some((entry) => entry.event === "deferred_upgrade.failed"),
+      ).toBe(true);
+      expect(
+        readEvents(f.eventsFile).filter(
+          (entry) => entry.event === "lease_collision",
+        ),
+      ).toEqual([]);
+
+      killSpy.mockRestore();
+      await f.coordinator.stop();
+      await f.daemon.stop("quit");
+    }, 20_000);
+
+    it("fails closed without logging deferred_upgrade.completed when a pidless old daemon ignores shutdown (R1-P1-1)", async () => {
+      const f = createFixture({
+        oldDaemon: {
+          appVersion: "0.16.1",
+          shutdownHoldMs: 0,
+          omitStatusPid: true,
+          ignoreShutdown: true,
+        },
+        newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
+        stopGraceMs: 150,
+        killFallbackMs: 150,
+      });
+
+      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+        cwd: f.root,
+        stdio: "ignore",
+        detached: true,
+      });
+      cleanups.push(() => killQuietly(oldProc.pid));
+      await until(
+        () => existsSync(f.sockPath) && existsSync(f.tokenPath),
+        5_000,
+        "pidless ignoring old daemon bridge to listen",
+      );
+
+      await f.daemon.start(f.ctx);
+      await until(
+        () => f.daemon.pendingBinaryRotation(),
+        5_000,
+        "pending binary rotation on pidless ignoring daemon",
+      );
+      await f.coordinator.start(f.ctx);
+      f.coordinator.registerPending({
+        component: "seed",
+        runningVersion: "0.16.1",
+        targetVersion: "0.16.3",
+      });
+
+      const switchOk = await f.coordinator.forceSwitchNow();
+      expect(switchOk).toBe(false);
+      expect(f.coordinator.state().phase).toBe("failed");
+      expect(f.commitSeed).not.toHaveBeenCalled();
+      expect(f.daemon.state()).not.toBe("ready");
+      expect(
+        f.logEvents.some(
+          (entry) => entry.event === "deferred_upgrade.completed",
+        ),
+      ).toBe(false);
+      expect(
+        readEvents(f.eventsFile).filter(
+          (entry) => entry.event === "lease_collision",
+        ),
+      ).toEqual([]);
+
+      await f.coordinator.stop();
+      await f.daemon.stop("quit");
+    }, 20_000);
+
+    it("rejects mismatched-PID status frames from a still-running old daemon when spawning a replacement (R1-P1-1 defense-in-depth)", async () => {
+      const f = createFixture({
+        oldDaemon: {
+          appVersion: "0.16.1",
+          shutdownHoldMs: 0,
+          ignoreShutdown: true,
+        },
+        newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
+      });
+
+      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+        cwd: f.root,
+        stdio: "ignore",
+        detached: true,
+      });
+      cleanups.push(() => killQuietly(oldProc.pid));
+      await until(
+        () => existsSync(f.sockPath) && existsSync(f.tokenPath),
+        5_000,
+        "old daemon listening on shared socket",
+      );
+
+      const child = spawnDaemon(f.newBin, path.join(f.root, "collision.log"))(
+        path.join(f.root, "config.json"),
+        { HOME: f.root, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        { desktopSocket: f.sockPath, desktopTokenPath: f.tokenPath },
+      );
+      const receivedLines: string[] = [];
+      child.onLine((line) => receivedLines.push(line));
+      const exitResult = await new Promise<{
+        code: number | null;
+        reason?: string;
+      }>((resolve) => {
+        child.onExit((code, reason) => resolve({ code, reason }));
+      });
+      expect(exitResult.code).toBe(1);
+      expect(exitResult.reason).toContain(
+        "Local Computer Daemon is already running",
+      );
+      expect(receivedLines).toEqual([]);
+    }, 15_000);
+
+    it("honors the full stopGraceMs window without premature SIGTERM for a 1300ms graceful exit inside a 2000ms grace window (R1-P2-5)", async () => {
+      const f = createFixture({
+        oldDaemon: { appVersion: "0.16.1", shutdownHoldMs: 1_300 },
+        newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
+        stopGraceMs: 2_000,
+        killFallbackMs: 1_000,
+      });
+
+      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+        cwd: f.root,
+        stdio: "ignore",
+        detached: true,
+      });
+      cleanups.push(() => killQuietly(oldProc.pid));
+      await until(
+        () => existsSync(f.sockPath) && existsSync(f.tokenPath),
+        5_000,
+        "slow-graceful old daemon listening",
+      );
+
+      await f.daemon.start(f.ctx);
+      await until(
+        () => f.daemon.pendingBinaryRotation(),
+        5_000,
+        "pending binary rotation",
+      );
+      await f.coordinator.start(f.ctx);
+
+      const switchOk = await f.coordinator.forceSwitchNow();
+      expect(switchOk).toBe(true);
+      expect(f.daemon.state()).toBe("ready");
+      expect(f.daemon.attachedAppVersion()).toBe("0.16.3");
+
+      const daemonEvents = readEvents(f.eventsFile);
+      expect(
+        daemonEvents.filter((entry) => entry.event === "sigterm_received"),
+      ).toEqual([]);
+      expect(
+        daemonEvents.filter((entry) => entry.event === "lease_collision"),
+      ).toEqual([]);
+      expect(
+        daemonEvents.some(
+          (entry) =>
+            entry.event === "lease_released_and_exit" &&
+            entry.version === "0.16.1",
+        ),
+      ).toBe(true);
+      expect(
+        f.logEvents.some((entry) => entry.event === "computer_daemon.kill"),
+      ).toBe(false);
 
       await f.coordinator.stop();
       await f.daemon.stop("quit");

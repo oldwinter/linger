@@ -275,14 +275,20 @@ func run(args []string) (resultErr error) {
 			slog.Warn("desktop.protect_private_directories_failed", "error", err)
 		}
 	}
-	// Keep desktopBridgeServer.Close() deferred BEFORE instanceLease acquisition
-	// so LIFO teardown closes the bridge listener/connections and removes
-	// desktop-bridge.sock/token only AFTER subsystems tear down and
-	// instanceLease.Release() completes.
+	// LIFO shutdown ordering for desktopBridgeServer + instanceLease:
+	//   1. Quiesce() (deferred right after Start): stop status/RPC callbacks
+	//      while keeping active client connection open.
+	//   2. Subsystem teardown defers (registered below).
+	//   3. CleanupTransportFiles() (deferred immediately after Release): close
+	//      listener and delete owned socket/token files WHILE instanceLease is
+	//      still held (active client connection remains open).
+	//   4. instanceLease.Release(): release the OS instance lock.
+	//   5. CloseConnections() (deferred before AcquireLease): close ONLY
+	//      in-memory client connections with zero filesystem touches.
 	var desktopBridgeServer *desktopBridge
 	defer func() {
 		if desktopBridgeServer != nil {
-			resultErr = errors.Join(resultErr, desktopBridgeServer.Close())
+			resultErr = errors.Join(resultErr, desktopBridgeServer.CloseConnections())
 		}
 	}()
 	instanceLease, err := lingercontrol.AcquireLease(context.Background(), computer.StateDirectory)
@@ -293,6 +299,11 @@ func run(args []string) (resultErr error) {
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer releaseCancel()
 		resultErr = errors.Join(resultErr, instanceLease.Release(releaseCtx))
+	}()
+	defer func() {
+		if desktopBridgeServer != nil {
+			resultErr = errors.Join(resultErr, desktopBridgeServer.CleanupTransportFiles())
+		}
 	}()
 	defer setupDaemonOrphanHygiene(computer.StateDirectory)()
 	lingercontext.RepairLegacyManagedWindowsACLs(computer.StateDirectory)

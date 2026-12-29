@@ -16,9 +16,30 @@ import {
   captureAttachedProcessIdentity,
   parseDarwinPsLine,
   parseLinuxProcStat,
+  parseWindowsProcessInspectOutput,
   probeAttachedProcessExit,
   readDaemonOwnerFile,
+  type ProcessInspectExecFileSync,
 } from "./daemon-process-exit.js";
+
+function formatAnsicInTimeZone(epochMs: number, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    year: "numeric",
+    hour12: false,
+  }).formatToParts(new Date(epochMs));
+  const get = (type: string): string =>
+    parts.find((part) => part.type === type)?.value ?? "";
+  const day = get("day").padStart(2, " ");
+  const hour = get("hour") === "24" ? "00" : get("hour");
+  return `${get("weekday")} ${get("month")} ${day} ${hour}:${get("minute")}:${get("second")} ${get("year")}`;
+}
 
 describe("daemon-process-exit", () => {
   const cleanups: (() => void)[] = [];
@@ -26,6 +47,23 @@ describe("daemon-process-exit", () => {
   afterEach(() => {
     for (const fn of cleanups.splice(0)) fn();
   });
+
+  function spawnUnrelatedChild(): number {
+    const child = spawn(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1000)"],
+      { stdio: "ignore" },
+    );
+    const pid = child.pid!;
+    cleanups.push(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    });
+    return pid;
+  }
 
   it("parses Linux /proc/<pid>/stat including comm names containing spaces and parentheses", () => {
     const stat =
@@ -55,6 +93,28 @@ describe("daemon-process-exit", () => {
     });
   });
 
+  it("parses Windows process inspection JSON output cleanly", () => {
+    expect(
+      parseWindowsProcessInspectOutput(
+        '{"pid":4242,"fileTime":"133800123456789012","exe":"C:\\\\Linger\\\\linger-computer-daemon.exe"}',
+        4242,
+      ),
+    ).toEqual({
+      pid: 4242,
+      startTime: "windows:133800123456789012",
+      executablePath: "C:\\Linger\\linger-computer-daemon.exe",
+    });
+    expect(parseWindowsProcessInspectOutput('{"missing":true}', 4242)).toBe(
+      "esrch",
+    );
+    expect(
+      parseWindowsProcessInspectOutput(
+        '{"pid":9999,"fileTime":"133800123456789012","exe":"C:\\\\Linger\\\\daemon.exe"}',
+        4242,
+      ),
+    ).toBeUndefined();
+  });
+
   it("reads valid daemon.lock/owner.json and rejects malformed or unsafe pids", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "lx-owner-read-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -77,7 +137,7 @@ describe("daemon-process-exit", () => {
       nonce: "nonce-abc",
     });
 
-    // PID 1 and self PID must be rejected as unsafe.
+    // PID 1 must be rejected as unsafe.
     writeFileSync(
       path.join(lockDir, "owner.json"),
       JSON.stringify({
@@ -90,52 +150,204 @@ describe("daemon-process-exit", () => {
     expect(readDaemonOwnerFile(dir)).toBeUndefined();
   });
 
-  it("verifies Windows owner.json ownership and refuses to signal once owner.json disappears or changes nonce", () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-win-owner-"));
+  it("never authorizes signaling an unrelated live process on win32 from stale owner.json alone (R1-P1-2)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-win-stale-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const child = spawn(
-      process.execPath,
-      ["-e", "setInterval(() => {}, 1000)"],
-      {
-        stdio: "ignore",
-      },
-    );
-    const childPid = child.pid!;
-    cleanups.push(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
-    });
+    const unrelatedPid = spawnUnrelatedChild();
 
     const lockDir = path.join(dir, "daemon.lock");
     mkdirSync(lockDir, { recursive: true, mode: 0o700 });
     writeFileSync(
       path.join(lockDir, "owner.json"),
       JSON.stringify({
-        pid: childPid,
-        processGroupId: childPid,
-        startTime: "2026-12-29T08:00:00Z",
-        nonce: "win-nonce-1",
+        pid: unrelatedPid,
+        processGroupId: unrelatedPid,
+        startTime: "windows:133800100000000000",
+        nonce: "stale-win-nonce-1",
       }),
     );
 
-    const captured = captureAttachedProcessIdentity(childPid, {
+    // Case 1: Live Windows OS inspection unavailable -> owner.json alone MUST NOT authorize signaling.
+    const unverified = captureAttachedProcessIdentity(unrelatedPid, {
       platform: "win32",
       stateDirectory: dir,
+      executablePath: "C:\\Linger\\linger-computer-daemon.exe",
+    });
+    expect(unverified).toMatchObject({
+      pid: unrelatedPid,
+      platform: "win32",
+      osVerified: false,
+    });
+    expect(canSafelySignalAttachedProcess(unverified!)).toBe("skip");
+
+    // Even a manually forged osVerified=true identity refuses to signal when live inspection fails.
+    expect(
+      canSafelySignalAttachedProcess({ ...unverified!, osVerified: true }),
+    ).toBe("skip");
+
+    // Case 2: Live Windows OS inspection reports an unrelated process (different creation time & exe).
+    const unrelatedWinExec: ProcessInspectExecFileSync = () =>
+      JSON.stringify({
+        pid: unrelatedPid,
+        fileTime: "133800999999999999",
+        exe: "C:\\Windows\\System32\\sleep.exe",
+      });
+    expect(
+      captureAttachedProcessIdentity(unrelatedPid, {
+        platform: "win32",
+        stateDirectory: dir,
+        executablePath: "C:\\Linger\\linger-computer-daemon.exe",
+        execFile: unrelatedWinExec,
+      }),
+    ).toBeUndefined();
+
+    // Case 3: Live Windows OS inspection positively matches creation time & executable -> authorizes signaling,
+    // detects PID reuse immediately, and fails closed if live inspection subsequently errors.
+    let liveFileTime = "133800100000000000";
+    let liveExe = "C:\\Linger\\linger-computer-daemon.exe";
+    let shouldFail = false;
+    const liveWinExec: ProcessInspectExecFileSync = (_file, _args, opts) => {
+      expect(opts.windowsHide).toBe(true);
+      if (shouldFail) throw new Error("Access denied");
+      return JSON.stringify({
+        pid: unrelatedPid,
+        fileTime: liveFileTime,
+        exe: liveExe,
+      });
+    };
+    const verified = captureAttachedProcessIdentity(unrelatedPid, {
+      platform: "win32",
+      stateDirectory: dir,
+      executablePath: "C:\\Linger\\linger-computer-daemon.exe",
+      execFile: liveWinExec,
+    });
+    expect(verified).toMatchObject({
+      pid: unrelatedPid,
+      platform: "win32",
+      osVerified: true,
+      startTime: "windows:133800100000000000",
+    });
+    expect(
+      canSafelySignalAttachedProcess(verified!, { execFile: liveWinExec }),
+    ).toBe("signal");
+
+    // If live inspection fails with access denied -> fail closed ("skip").
+    shouldFail = true;
+    expect(
+      canSafelySignalAttachedProcess(verified!, { execFile: liveWinExec }),
+    ).toBe("skip");
+
+    // If OS reused the PID for sleep.exe -> report "exited" and never signal.
+    shouldFail = false;
+    liveFileTime = "133800999999999999";
+    liveExe = "C:\\Windows\\System32\\sleep.exe";
+    expect(
+      probeAttachedProcessExit(verified!, {
+        deepCheck: true,
+        execFile: liveWinExec,
+      }),
+    ).toBe(true);
+    expect(
+      canSafelySignalAttachedProcess(verified!, { execFile: liveWinExec }),
+    ).toBe("exited");
+  });
+
+  it("never authorizes signaling an unrelated live process on macOS when /bin/ps fails with EPERM (R1-P1-2)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-eperm-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const unrelatedPid = spawnUnrelatedChild();
+
+    const lockDir = path.join(dir, "daemon.lock");
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(lockDir, "owner.json"),
+      JSON.stringify({
+        pid: unrelatedPid,
+        processGroupId: unrelatedPid,
+        startTime: "Tue Dec 29 08:00:00 2026",
+        nonce: "stale-darwin-nonce-1",
+      }),
+    );
+
+    const epermPs: ProcessInspectExecFileSync = () => {
+      const err = new Error("spawn EPERM") as NodeJS.ErrnoException;
+      err.code = "EPERM";
+      throw err;
+    };
+
+    const captured = captureAttachedProcessIdentity(unrelatedPid, {
+      platform: "darwin",
+      stateDirectory: dir,
+      expectedUid: 501,
+      execFile: epermPs,
     });
     expect(captured).toMatchObject({
-      pid: childPid,
-      platform: "win32",
-      verification: "owner_file",
-      ownerNonce: "win-nonce-1",
+      pid: unrelatedPid,
+      platform: "darwin",
+      osVerified: false,
     });
-    expect(canSafelySignalAttachedProcess(captured!)).toBe("signal");
+    // Stale owner.json + EPERM on /bin/ps MUST refuse to signal ("skip").
+    expect(
+      canSafelySignalAttachedProcess(captured!, { execFile: epermPs }),
+    ).toBe("skip");
+    // Even if previously osVerified, a subsequent /bin/ps EPERM MUST refuse to signal.
+    expect(
+      canSafelySignalAttachedProcess(
+        { ...captured!, osVerified: true },
+        { execFile: epermPs },
+      ),
+    ).toBe("skip");
+  });
 
-    // Once owner.json nonce changes (or disappears after lease release), signaling is skipped.
-    rmSync(lockDir, { recursive: true, force: true });
-    expect(canSafelySignalAttachedProcess(captured!)).toBe("skip");
+  it("pins LC_ALL=C and TZ=UTC on macOS /bin/ps so changing process.env.TZ does not falsely mark a live child exited (R1-P2-3)", () => {
+    const originalTz = process.env.TZ;
+    cleanups.push(() => {
+      if (originalTz === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTz;
+    });
+
+    const childPid = spawnUnrelatedChild();
+    const fixedStartEpochMs = Date.UTC(2026, 11, 29, 7, 47, 53);
+    const seenEnvs: Array<{ lcAll?: string; tz?: string }> = [];
+
+    // Simulate real macOS /bin/ps -o lstart= which formats start time in options.env.TZ.
+    const tzSensitivePs: ProcessInspectExecFileSync = (_file, _args, opts) => {
+      seenEnvs.push({ lcAll: opts.env?.LC_ALL, tz: opts.env?.TZ });
+      const effectiveTz = opts.env?.TZ || process.env.TZ || "UTC";
+      const formatted = formatAnsicInTimeZone(fixedStartEpochMs, effectiveTz);
+      return `  501 Ss   ${formatted} /Applications/Linger.app/Contents/Resources/linger-computer-daemon --config /tmp/c.json\n`;
+    };
+
+    process.env.TZ = "America/Los_Angeles";
+    const captured = captureAttachedProcessIdentity(childPid, {
+      platform: "darwin",
+      executablePath:
+        "/Applications/Linger.app/Contents/Resources/linger-computer-daemon",
+      expectedUid: 501,
+      execFile: tzSensitivePs,
+    });
+    expect(captured).toBeDefined();
+    expect(captured!.osVerified).toBe(true);
+    expect(captured!.startTime).toBe("Tue Dec 29 07:47:53 2026");
+
+    // Switching process.env.TZ to UTC and Asia/Shanghai must NOT break live identity verification.
+    for (const nextTz of ["UTC", "Asia/Shanghai", "America/New_York"]) {
+      process.env.TZ = nextTz;
+      expect(
+        probeAttachedProcessExit(captured!, {
+          deepCheck: true,
+          execFile: tzSensitivePs,
+        }),
+      ).toBe(false);
+      expect(
+        canSafelySignalAttachedProcess(captured!, { execFile: tzSensitivePs }),
+      ).toBe("signal");
+    }
+
+    expect(seenEnvs.length).toBeGreaterThanOrEqual(7);
+    for (const env of seenEnvs) {
+      expect(env).toEqual({ lcAll: "C", tz: "UTC" });
+    }
   });
 
   it.skipIf(process.platform !== "linux")(
@@ -173,6 +385,7 @@ describe("daemon-process-exit", () => {
       });
       expect(byExe).toBeDefined();
       expect(byExe!.verification).toBe("proc_stat");
+      expect(byExe!.osVerified).toBe(true);
       expect(probeAttachedProcessExit(byExe!)).toBe(false);
       expect(canSafelySignalAttachedProcess(byExe!)).toBe("signal");
 
@@ -197,8 +410,9 @@ describe("daemon-process-exit", () => {
         stateDirectory: dir,
       });
       expect(byOwner?.verification).toBe("owner_file");
+      expect(byOwner?.osVerified).toBe(true);
 
-      // Simulated PID reuse (different startTime): must treat original as exited and never signal!
+      // Simulated PID reuse (different startTime): must treat original as exited and never signal.
       const reused = {
         ...byOwner!,
         startTime: `${parsedStat!.startTime}999`,

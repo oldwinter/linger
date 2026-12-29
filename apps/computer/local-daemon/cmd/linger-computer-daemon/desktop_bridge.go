@@ -322,12 +322,17 @@ type desktopBridge struct {
 
 	// drainTransitionMu serializes drain_enter, drain_exit, interrupt_for_update
 	// admission transitions, terminal shutdown start, and disconnect release.
-	// Lock order is strictly drainTransitionMu -> mu.
+	// Lock order is strictly cleanupMu -> drainTransitionMu -> mu.
+	cleanupMu         sync.Mutex
 	drainTransitionMu sync.Mutex
 
 	mu                        sync.Mutex
 	listener                  net.Listener
 	ownedSocket               bool
+	ownedSocketInfo           os.FileInfo
+	ownedTokenInfo            os.FileInfo
+	ownedTokenValue           string
+	transportCleaned          bool
 	authToken                 string
 	started                   bool
 	quiescing                 bool
@@ -363,6 +368,7 @@ type desktopBridge struct {
 	shutdown                  func(reason string)
 	shutdownOnce              sync.Once
 
+	acceptWG sync.WaitGroup
 	statusWG sync.WaitGroup
 	rpcWG    sync.WaitGroup
 	wg       sync.WaitGroup
@@ -485,10 +491,31 @@ func (b *desktopBridge) SetRuntimeProxyUpdateHandler(onUpdate func(override comp
 	b.mu.Unlock()
 }
 
+type desktopBridgeOwnedFiles struct {
+	socketPath string
+	tokenPath  string
+	socketInfo os.FileInfo
+	tokenInfo  os.FileInfo
+	tokenValue string
+}
+
 type desktopBridgeTransport struct {
 	listener   net.Listener
 	socketPath string
 	tokenPath  string
+	socketInfo os.FileInfo
+	tokenInfo  os.FileInfo
+	tokenValue string
+}
+
+func (t desktopBridgeTransport) ownedFiles() desktopBridgeOwnedFiles {
+	return desktopBridgeOwnedFiles{
+		socketPath: t.socketPath,
+		tokenPath:  t.tokenPath,
+		socketInfo: t.socketInfo,
+		tokenInfo:  t.tokenInfo,
+		tokenValue: t.tokenValue,
+	}
 }
 
 func generateDesktopBridgeToken() (string, error) {
@@ -523,7 +550,7 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 		statusCancel()
 		transportCancel()
 		_ = tr.listener.Close()
-		_ = cleanupDesktopBridgeTransport(tr.socketPath, tr.tokenPath)
+		_ = cleanupDesktopBridgeTransport(tr.ownedFiles())
 		return errors.New("desktop bridge is already closed")
 	}
 	b.socketPath = tr.socketPath
@@ -531,6 +558,10 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 	b.authToken = authToken
 	b.listener = tr.listener
 	b.ownedSocket = true
+	b.ownedSocketInfo = tr.socketInfo
+	b.ownedTokenInfo = tr.tokenInfo
+	b.ownedTokenValue = tr.tokenValue
+	b.transportCleaned = false
 	b.started = true
 	b.statusCtx = statusCtx
 	b.statusCancel = statusCancel
@@ -539,6 +570,7 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 	b.statusSource = source
 	b.shutdown = shutdown
 	b.wg.Add(2)
+	b.acceptWG.Add(1)
 	b.statusWG.Add(1)
 	b.mu.Unlock()
 
@@ -550,24 +582,34 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 // Quiesce stops status/orphan reporting, aborts unauthenticated handshakes,
 // fails pending permission requests, and waits for in-flight status and RPC
 // callbacks to finish without closing the active bridge connection or removing
-// transport files. Call Close after subsystem teardown and instanceLease release
-// so socket/token removal acts as a strict happens-after barrier for lease release.
+// transport files. Call CleanupTransportFiles after subsystem teardown while
+// instanceLease is still held, then release instanceLease, then call
+// CloseConnections so client EOF strictly happens after both file cleanup and
+// lease release without risking deleting a successor daemon's fresh files.
 func (b *desktopBridge) Quiesce() {
 	b.mu.Lock()
-	if b.closed || b.quiescing || !b.started {
+	if !b.started {
 		b.mu.Unlock()
 		return
 	}
+	alreadyQuiescing := b.quiescing || b.closed
 	b.quiescing = true
-	statusCancel := b.statusCancel
-	active := b.active
-	handshaking := make([]net.Conn, 0, len(b.handshaking))
-	for conn := range b.handshaking {
-		handshaking = append(handshaking, conn)
+	var (
+		statusCancel context.CancelFunc
+		active       *desktopBridgeClient
+		handshaking  []net.Conn
+	)
+	if !alreadyQuiescing {
+		statusCancel = b.statusCancel
+		active = b.active
+		handshaking = make([]net.Conn, 0, len(b.handshaking))
+		for conn := range b.handshaking {
+			handshaking = append(handshaking, conn)
+		}
+		clear(b.handshaking)
+		b.permissions = false
+		b.failPendingLocked()
 	}
-	clear(b.handshaking)
-	b.permissions = false
-	b.failPendingLocked()
 	b.mu.Unlock()
 
 	if statusCancel != nil {
@@ -584,13 +626,86 @@ func (b *desktopBridge) Quiesce() {
 	b.rpcWG.Wait()
 }
 
-// Close shuts down the listener, disconnects any active or handshaking clients,
-// fails pending permission requests, waits for all bridge goroutines, and
-// removes owned transport artifacts (socket/token files).
-func (b *desktopBridge) Close() error {
+// CleanupTransportFiles closes the bridge listener, waits for the accept loop
+// and in-flight status/RPC callbacks to finish, and removes only the owned
+// socket/token artifacts while keeping any active client connection open as a
+// shutdown completion barrier. Call after subsystem teardown and strictly
+// BEFORE instanceLease.Release so a successor daemon acquiring the lease can
+// never have its fresh socket or token files removed by this process.
+func (b *desktopBridge) CleanupTransportFiles() error {
+	b.cleanupMu.Lock()
+	defer b.cleanupMu.Unlock()
+
+	b.mu.Lock()
+	if !b.started {
+		b.mu.Unlock()
+		return nil
+	}
+	alreadyCleaned := b.transportCleaned
+	b.quiescing = true
+	b.transportCleaned = true
+	listener := b.listener
+	b.listener = nil
+	statusCancel := b.statusCancel
+	active := b.active
+	var owned *desktopBridgeOwnedFiles
+	if b.ownedSocket {
+		owned = &desktopBridgeOwnedFiles{
+			socketPath: b.socketPath,
+			tokenPath:  b.tokenPath,
+			socketInfo: b.ownedSocketInfo,
+			tokenInfo:  b.ownedTokenInfo,
+			tokenValue: b.ownedTokenValue,
+		}
+		b.ownedSocket = false
+		b.ownedSocketInfo = nil
+		b.ownedTokenInfo = nil
+		b.ownedTokenValue = ""
+	}
+	b.authToken = ""
+	b.permissions = false
+	handshaking := make([]net.Conn, 0, len(b.handshaking))
+	for conn := range b.handshaking {
+		handshaking = append(handshaking, conn)
+	}
+	clear(b.handshaking)
+	b.failPendingLocked()
+	b.mu.Unlock()
+
+	if statusCancel != nil {
+		statusCancel()
+	}
+	for _, conn := range handshaking {
+		_ = conn.Close()
+	}
+	if active != nil {
+		active.abortWrites.Store(true)
+		_ = active.conn.SetWriteDeadline(time.Unix(1, 0))
+	}
+	if listener != nil {
+		_ = listener.Close()
+	}
+	b.acceptWG.Wait()
+	b.statusWG.Wait()
+	b.rpcWG.Wait()
+
+	if alreadyCleaned || owned == nil {
+		return nil
+	}
+	return cleanupDesktopBridgeTransport(*owned)
+}
+
+// CloseConnections tears down all remaining in-memory desktop bridge client
+// connections and waits for bridge goroutines to exit without touching any
+// files on disk. Call after instanceLease.Release so client EOF proves both
+// file cleanup and lease release completed while guaranteeing zero filesystem
+// writes or removals after the lease is freed.
+func (b *desktopBridge) CloseConnections() error {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		b.wg.Wait()
+		b.rpcWG.Wait()
 		return nil
 	}
 	b.quiescing = true
@@ -599,9 +714,6 @@ func (b *desktopBridge) Close() error {
 	active := b.active
 	statusCancel := b.statusCancel
 	transportCancel := b.transportCancel
-	ownedSocket := b.ownedSocket
-	socketPath := b.socketPath
-	tokenPath := b.tokenPath
 	handshaking := make([]net.Conn, 0, len(b.handshaking))
 	for conn := range b.handshaking {
 		handshaking = append(handshaking, conn)
@@ -620,13 +732,6 @@ func (b *desktopBridge) Close() error {
 	if listener != nil {
 		_ = listener.Close()
 	}
-	// Remove owned socket/token artifacts BEFORE closing active client connections
-	// so a Desktop client waiting on bridge EOF never spawns a replacement daemon
-	// whose fresh socket/token files could race with this cleanup.
-	var cleanupErr error
-	if ownedSocket {
-		cleanupErr = cleanupDesktopBridgeTransport(socketPath, tokenPath)
-	}
 	if transportCancel != nil {
 		transportCancel()
 	}
@@ -639,8 +744,15 @@ func (b *desktopBridge) Close() error {
 	}
 	b.wg.Wait()
 	b.rpcWG.Wait()
+	return nil
+}
 
-	return cleanupErr
+// Close cleans up owned transport files (if not already cleaned up) and then
+// closes all remaining active and handshaking client connections.
+func (b *desktopBridge) Close() error {
+	cleanupErr := b.CleanupTransportFiles()
+	closeErr := b.CloseConnections()
+	return errors.Join(cleanupErr, closeErr)
 }
 
 func (b *desktopBridge) currentAuthToken() string {
@@ -679,6 +791,7 @@ func (b *desktopBridge) requestShutdown(reason string) {
 
 func (b *desktopBridge) acceptLoop(transportCtx, statusCtx context.Context, listener net.Listener, source desktopStatusSource) {
 	defer b.wg.Done()
+	defer b.acceptWG.Done()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -686,7 +799,7 @@ func (b *desktopBridge) acceptLoop(transportCtx, statusCtx context.Context, list
 				return
 			}
 			b.mu.Lock()
-			closed := b.closed
+			closed := b.closed || b.transportCleaned
 			b.mu.Unlock()
 			if closed {
 				return
@@ -947,10 +1060,24 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 		}
 	}()
 
-	if source != nil && !b.isStatusStopped() {
-		if err := b.sendClientStatus(client, buildDesktopStatus(source, b.identity), "initial_status"); err != nil && !isDesktopBridgeWriteTimeout(err) {
-			disconnectReason = "write_error"
-			return
+	if source != nil {
+		b.mu.Lock()
+		canSendInitial := !b.closed && !b.quiescing && (b.statusCtx == nil || b.statusCtx.Err() == nil)
+		if canSendInitial {
+			b.rpcWG.Add(1)
+		}
+		b.mu.Unlock()
+		if canSendInitial {
+			var err error
+			func() {
+				defer b.rpcWG.Done()
+				current := buildDesktopStatus(source, b.identity)
+				err = b.sendClientStatus(client, current, "initial_status")
+			}()
+			if err != nil && !isDesktopBridgeWriteTimeout(err) {
+				disconnectReason = "write_error"
+				return
+			}
 		}
 	}
 
@@ -1171,16 +1298,29 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		return false
 	case "computer_use.stop_app":
 		cb := b.onStopComputerUseApp
+		if cb != nil {
+			b.rpcWG.Add(1)
+		}
 		b.mu.Unlock()
 		if cb != nil {
-			go cb(line.BundleID, line.PID)
+			bundleID, pid := line.BundleID, line.PID
+			go func() {
+				defer b.rpcWG.Done()
+				cb(bundleID, pid)
+			}()
 		}
 		return false
 	case "computer_use.stop_all":
 		cb := b.onStopAllComputerUse
+		if cb != nil {
+			b.rpcWG.Add(1)
+		}
 		b.mu.Unlock()
 		if cb != nil {
-			go cb()
+			go func() {
+				defer b.rpcWG.Done()
+				cb()
+			}()
 		}
 		return false
 	case "drain_enter":

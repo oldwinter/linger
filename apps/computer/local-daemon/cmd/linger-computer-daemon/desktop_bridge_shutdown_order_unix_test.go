@@ -315,27 +315,164 @@ func TestDesktopBridgeQuiesceKeepsBarrierUntilClose(t *testing.T) {
 		t.Fatalf("expected active connection to remain open (timeout) before Close, got err=%v", client.scanner.Err())
 	}
 
-	// Phase 2: Release lease first, then Close bridge.
-	privatefs.ReleaseLock(leaseFile)
-	leaseFile = nil
-	if err := bridge.Close(); err != nil {
-		t.Fatalf("bridge.Close: %v", err)
+	// Phase 2: CleanupTransportFiles while lease is STILL held (keeps active
+	// connection open), then release lease, then CloseConnections (zero disk touches).
+	if err := bridge.CleanupTransportFiles(); err != nil {
+		t.Fatalf("bridge.CleanupTransportFiles: %v", err)
 	}
-
-	// Socket and token are gone, client observes EOF, and fresh lease acquisition succeeds immediately.
 	if _, err := os.Lstat(socketPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("socket still exists after Close: %v", err)
+		t.Fatalf("socket still exists after CleanupTransportFiles: %v", err)
 	}
 	if _, err := os.Lstat(tokenPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("token still exists after Close: %v", err)
+		t.Fatalf("token still exists after CleanupTransportFiles: %v", err)
 	}
+
+	// Active client STILL has not observed EOF until after lease release.
+	_ = client.conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if client.scanner.Scan() {
+		t.Fatalf("unexpected frame after CleanupTransportFiles: %q", client.scanner.Text())
+	}
+	if !isDesktopBridgeWriteTimeout(client.scanner.Err()) {
+		t.Fatalf("expected active connection open before CloseConnections, got err=%v", client.scanner.Err())
+	}
+
+	privatefs.ReleaseLock(leaseFile)
+	leaseFile = nil
+	if err := bridge.CloseConnections(); err != nil {
+		t.Fatalf("bridge.CloseConnections: %v", err)
+	}
+
+	// Client observes EOF and fresh lease acquisition succeeds immediately.
 	_ = client.conn.SetReadDeadline(time.Now().Add(time.Second))
 	if client.scanner.Scan() {
-		t.Fatalf("expected EOF after Close, got %q", client.scanner.Text())
+		t.Fatalf("expected EOF after CloseConnections, got %q", client.scanner.Text())
 	}
 	freshLock, freshAcquired, freshErr := privatefs.AcquireLock(leaseLockPath)
 	if freshErr != nil || !freshAcquired {
-		t.Fatalf("fresh AcquireLock after Close failed: acquired=%v err=%v", freshAcquired, freshErr)
+		t.Fatalf("fresh AcquireLock after CloseConnections failed: acquired=%v err=%v", freshAcquired, freshErr)
 	}
 	privatefs.ReleaseLock(freshLock)
+}
+
+// TestDesktopBridgePostLeaseReleaseDoesNotDeleteSuccessorFiles proves that even
+// if an old daemon pauses between instanceLease.Release and final
+// CloseConnections while a successor daemon acquires the fresh lease and writes
+// brand-new desktop-bridge.sock and desktop-bridge.token files, resuming the old
+// daemon leaves both successor files completely intact.
+func TestDesktopBridgePostLeaseReleaseDoesNotDeleteSuccessorFiles(t *testing.T) {
+	dir := shortTempSocketDir(t)
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir stateDir: %v", err)
+	}
+	socketPath := filepath.Join(stateDir, desktopBridgeSocketName)
+	tokenPath := desktopBridgeTokenPath(socketPath)
+	leaseLockPath := filepath.Join(stateDir, "daemon-instance.lock")
+
+	oldLease, acquired, err := privatefs.AcquireLock(leaseLockPath)
+	if err != nil || !acquired {
+		t.Fatalf("acquire old lease: acquired=%v err=%v", acquired, err)
+	}
+	defer func() {
+		if oldLease != nil {
+			privatefs.ReleaseLock(oldLease)
+		}
+	}()
+
+	oldCtx, oldCancel := context.WithCancel(t.Context())
+	defer oldCancel()
+	oldBridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 10 * time.Millisecond,
+		OrphanTimeout:  time.Minute,
+	})
+	if err := oldBridge.Start(oldCtx, &fakeStatusSource{state: "connected"}, func(string) { oldCancel() }); err != nil {
+		t.Fatalf("oldBridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = oldBridge.Close() })
+
+	oldClient := dialBridgeClient(t, socketPath)
+	_ = oldClient.nextStatus(t, 2*time.Second)
+
+	// Steps 1-4 on old daemon: Quiesce -> CleanupTransportFiles (under lease) -> ReleaseLease.
+	oldCancel()
+	oldBridge.Quiesce()
+	if err := oldBridge.CleanupTransportFiles(); err != nil {
+		t.Fatalf("oldBridge.CleanupTransportFiles: %v", err)
+	}
+	privatefs.ReleaseLock(oldLease)
+	oldLease = nil
+
+	// Pause old daemon right here (BEFORE Step 5 CloseConnections) and start a
+	// successor daemon under a fresh lock creating brand-new socket & token files.
+	newLease, newAcquired, newLockErr := privatefs.AcquireLock(leaseLockPath)
+	if newLockErr != nil || !newAcquired {
+		t.Fatalf("successor AcquireLock failed: acquired=%v err=%v", newAcquired, newLockErr)
+	}
+	defer privatefs.ReleaseLock(newLease)
+
+	newCtx, newCancel := context.WithCancel(t.Context())
+	defer newCancel()
+	newBridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 10 * time.Millisecond,
+		OrphanTimeout:  time.Minute,
+	})
+	if err := newBridge.Start(newCtx, &fakeStatusSource{state: "connected"}, func(string) { newCancel() }); err != nil {
+		t.Fatalf("newBridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = newBridge.Close() })
+
+	successorSockInfo, err := os.Lstat(socketPath)
+	if err != nil {
+		t.Fatalf("stat successor socket: %v", err)
+	}
+	successorTokenInfo, err := os.Lstat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat successor token: %v", err)
+	}
+	successorTokenBytes, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("read successor token: %v", err)
+	}
+
+	newClient := dialBridgeClient(t, socketPath)
+	_ = newClient.nextStatus(t, 2*time.Second)
+
+	// Resume old daemon: Step 5 CloseConnections (and redundant Close) MUST close
+	// oldClient without touching the successor's socket or token on disk.
+	if err := oldBridge.CloseConnections(); err != nil {
+		t.Fatalf("oldBridge.CloseConnections: %v", err)
+	}
+	if err := oldBridge.Close(); err != nil {
+		t.Fatalf("oldBridge.Close after CloseConnections: %v", err)
+	}
+
+	_ = oldClient.conn.SetReadDeadline(time.Now().Add(time.Second))
+	if oldClient.scanner.Scan() {
+		t.Fatalf("expected oldClient EOF after CloseConnections, got %q", oldClient.scanner.Text())
+	}
+
+	afterSockInfo, err := os.Lstat(socketPath)
+	if err != nil {
+		t.Fatalf("oldBridge deleted successor socket: %v", err)
+	}
+	if !os.SameFile(successorSockInfo, afterSockInfo) {
+		t.Fatal("successor socket inode changed after oldBridge CloseConnections")
+	}
+	afterTokenInfo, err := os.Lstat(tokenPath)
+	if err != nil {
+		t.Fatalf("oldBridge deleted successor token: %v", err)
+	}
+	if !os.SameFile(successorTokenInfo, afterTokenInfo) {
+		t.Fatal("successor token inode changed after oldBridge CloseConnections")
+	}
+	afterTokenBytes, err := os.ReadFile(tokenPath)
+	if err != nil || !bytes.Equal(successorTokenBytes, afterTokenBytes) {
+		t.Fatalf("successor token altered after oldBridge CloseConnections: err=%v", err)
+	}
+
+	// Verify a fresh client can still dial and authenticate to the live successor.
+	verifyClient := dialBridgeClient(t, socketPath)
+	_ = verifyClient.nextStatus(t, 2*time.Second)
 }

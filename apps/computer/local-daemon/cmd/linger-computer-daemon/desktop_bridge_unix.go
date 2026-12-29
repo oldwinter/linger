@@ -218,7 +218,7 @@ func isReusablePrivateSubdir(dir string, expectedUID int) bool {
 	return info.Mode().Perm()&0o077 == 0
 }
 
-func removeOwnedRegularFile(filePath string) {
+func removeOwnedRegularFile(filePath string, expectedInfo os.FileInfo, expectedToken string) {
 	if filePath == "" {
 		return
 	}
@@ -233,6 +233,15 @@ func removeOwnedRegularFile(filePath string) {
 	expectedUID := os.Geteuid()
 	if !ok || expectedUID < 0 || uint64(stat.Uid) != uint64(expectedUID) {
 		return
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, info) {
+		return
+	}
+	if expectedToken != "" {
+		raw, readErr := os.ReadFile(filePath)
+		if readErr != nil || strings.TrimSpace(string(raw)) != expectedToken {
+			return
+		}
 	}
 	_ = os.Remove(filePath)
 }
@@ -307,7 +316,7 @@ func bindDesktopBridge(
 		if removeErr := os.Remove(socketPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return desktopBridgeTransport{}, removeErr
 		}
-		removeOwnedRegularFile(tokenPath)
+		removeOwnedRegularFile(tokenPath, nil, "")
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return desktopBridgeTransport{}, statErr
 	}
@@ -317,8 +326,8 @@ func bindDesktopBridge(
 		return desktopBridgeTransport{}, err
 	}
 	// Defer socket removal exclusively to cleanupDesktopBridgeTransport inside
-	// desktopBridge.Close so desktop-bridge.sock never disappears before bridge
-	// goroutines exit and instanceLease.Release completes.
+	// CleanupTransportFiles (before instanceLease.Release) so closing the
+	// listener never unlinks the socket outside owned inode verification.
 	if unixListener, ok := listener.(*net.UnixListener); ok {
 		unixListener.SetUnlinkOnClose(false)
 	}
@@ -327,25 +336,52 @@ func bindDesktopBridge(
 		_ = os.Remove(socketPath)
 		return desktopBridgeTransport{}, err
 	}
+	socketInfo, err := os.Lstat(socketPath)
+	if err != nil {
+		_ = listener.Close()
+		_ = os.Remove(socketPath)
+		return desktopBridgeTransport{}, fmt.Errorf("stat desktop bridge socket: %w", err)
+	}
 	if err := privatefs.WriteFile(tokenPath, []byte(token+"\n"), false); err != nil {
 		_ = listener.Close()
 		_ = os.Remove(socketPath)
 		return desktopBridgeTransport{}, fmt.Errorf("write desktop bridge auth token: %w", err)
 	}
+	tokenInfo, err := os.Lstat(tokenPath)
+	if err != nil {
+		_ = listener.Close()
+		_ = os.Remove(socketPath)
+		removeOwnedRegularFile(tokenPath, nil, token)
+		return desktopBridgeTransport{}, fmt.Errorf("stat desktop bridge auth token: %w", err)
+	}
 	return desktopBridgeTransport{
 		listener:   listener,
 		socketPath: socketPath,
 		tokenPath:  tokenPath,
+		socketInfo: socketInfo,
+		tokenInfo:  tokenInfo,
+		tokenValue: token,
 	}, nil
 }
 
-func cleanupDesktopBridgeTransport(socketPath, tokenPath string) error {
-	removeOwnedRegularFile(tokenPath)
-	if socketPath != "" {
-		if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+func cleanupDesktopBridgeTransport(owned desktopBridgeOwnedFiles) error {
+	removeOwnedRegularFile(owned.tokenPath, owned.tokenInfo, owned.tokenValue)
+	if owned.socketPath != "" {
+		info, err := os.Lstat(owned.socketPath)
+		if err == nil {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			expectedUID := os.Geteuid()
+			sameOwner := ok && expectedUID >= 0 && uint64(stat.Uid) == uint64(expectedUID)
+			sameSocket := owned.socketInfo == nil || os.SameFile(owned.socketInfo, info)
+			if info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 && sameOwner && sameSocket {
+				if removeErr := os.Remove(owned.socketPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return removeErr
+				}
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		parent := filepath.Dir(socketPath)
+		parent := filepath.Dir(owned.socketPath)
 		if isDesktopBridgeFallbackDirName(filepath.Base(parent)) {
 			_ = os.Remove(parent)
 		}

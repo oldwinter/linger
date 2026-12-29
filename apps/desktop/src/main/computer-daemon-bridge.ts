@@ -666,25 +666,30 @@ export async function waitForSocketRemoval(
   socketPath: string,
   timeoutMs: number,
   tokenPath?: string,
-): Promise<void> {
+): Promise<boolean> {
   const probePath = isWindowsNamedPipePath(socketPath)
     ? tokenPath && !isWindowsNamedPipePath(tokenPath)
       ? tokenPath
       : undefined
     : socketPath;
-  if (!probePath) return;
+  if (!probePath) return true;
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (Date.now() < deadline) {
     try {
       lstatSync(probePath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      return;
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
     }
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 25);
       timer.unref?.();
     });
+  }
+  try {
+    lstatSync(probePath);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
@@ -815,8 +820,12 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
     rl.close();
     if (detached) return;
     if (stopping) {
-      void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).finally(
-        () => notifyExit(0),
+      void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).then(
+        (removed) =>
+          notifyExit(
+            removed ? 0 : null,
+            removed ? undefined : "desktop bridge socket removal timed out",
+          ),
       );
       return;
     }
@@ -871,8 +880,12 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
         socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
       }
       if (socket.destroyed) {
-        void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).finally(
-          () => notifyExit(0),
+        void waitForSocketRemoval(socketPath, stopGraceMs, tokenPath).then(
+          (removed) =>
+            notifyExit(
+              removed ? 0 : null,
+              removed ? undefined : "desktop bridge socket removal timed out",
+            ),
         );
       }
     },
