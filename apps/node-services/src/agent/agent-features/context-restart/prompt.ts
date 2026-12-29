@@ -9,6 +9,7 @@ export const renderCompactInstructions = (): string =>
 - work in progress, and commitments made to whom;
 - what you are waiting for, and from whom;
 - Task ids and their current state;
+- still-valid initial human requirements and later corrections verbatim, with message ids; later overrides supersede only conflicting requirements; exclude deleted or retracted requests;
 - the latest human requests verbatim, with their message ids;
 - agreements already settled in this Room;
 - ids and paths of produced documents and files;
