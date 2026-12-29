@@ -9,8 +9,11 @@ import (
 )
 
 const (
-	defaultOMLXRestartDrainTimeout = 15 * time.Second
-	defaultOMLXRestartPollInterval = 100 * time.Millisecond
+	defaultOMLXRestartDrainTimeout       = 15 * time.Second
+	defaultOMLXRestartPollInterval       = 100 * time.Millisecond
+	defaultOMLXRestartHealthTimeout      = 15 * time.Second
+	defaultOMLXRestartHealthPollInterval = 50 * time.Millisecond
+	defaultOMLXRestartRollbackTimeout    = 20 * time.Second
 )
 
 // OMLXRestartTuning summarizes restart-bound oMLX runtime knobs.
@@ -33,12 +36,15 @@ type OMLXRestartTuningPatch struct {
 // OMLXRestartTuningOptions allows injecting drain/lifecycle hooks in tests
 // while defaulting to live oMLX activity polling and Stop/Start/Healthy.
 type OMLXRestartTuningOptions struct {
-	DrainTimeout   time.Duration
-	PollInterval   time.Duration
-	ActiveRequests func(ctx context.Context) (int, error)
-	StopFn         func(ctx context.Context) error
-	StartFn        func(ctx context.Context, cfg OMLXConfig, baseEnv map[string]string) error
-	HealthFn       func(ctx context.Context) bool
+	DrainTimeout       time.Duration
+	PollInterval       time.Duration
+	HealthTimeout      time.Duration
+	HealthPollInterval time.Duration
+	RollbackTimeout    time.Duration
+	ActiveRequests     func(ctx context.Context) (int, error)
+	StopFn             func(ctx context.Context) error
+	StartFn            func(ctx context.Context, cfg OMLXConfig, baseEnv map[string]string) error
+	HealthFn           func(ctx context.Context) bool
 }
 
 // IsManaged reports whether this OMLXBackend supervises a managed headless binary.
@@ -462,6 +468,9 @@ func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
 	ownerModel string,
 	updateOwner bool,
 ) (OMLXTuningApplyResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	drainTimeout := opts.DrainTimeout
 	if drainTimeout <= 0 {
 		drainTimeout = defaultOMLXRestartDrainTimeout
@@ -469,6 +478,18 @@ func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
 	pollInterval := opts.PollInterval
 	if pollInterval <= 0 {
 		pollInterval = defaultOMLXRestartPollInterval
+	}
+	healthTimeout := opts.HealthTimeout
+	if healthTimeout <= 0 {
+		healthTimeout = defaultOMLXRestartHealthTimeout
+	}
+	healthPollInterval := opts.HealthPollInterval
+	if healthPollInterval <= 0 {
+		healthPollInterval = defaultOMLXRestartHealthPollInterval
+	}
+	rollbackTimeout := opts.RollbackTimeout
+	if rollbackTimeout <= 0 {
+		rollbackTimeout = defaultOMLXRestartRollbackTimeout
 	}
 
 	if err := b.waitForActiveRequestsDrain(ctx, drainTimeout, pollInterval, opts.ActiveRequests); err != nil {
@@ -574,18 +595,35 @@ func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
 	if stopFn == nil {
 		stopFn = b.Stop
 	}
-	startFn := opts.StartFn
-	if startFn == nil {
-		startFn = func(startCtx context.Context, cfg OMLXConfig, env map[string]string) error {
-			b.mu.Lock()
-			b.cfg = cfg
-			b.mu.Unlock()
-			return b.Start(startCtx, env)
+	managedStart := opts.StartFn == nil
+	startWithExit := func(startCtx context.Context, cfg OMLXConfig) (<-chan struct{}, error) {
+		if !managedStart {
+			return nil, opts.StartFn(startCtx, cfg, baseEnv)
 		}
+		b.mu.Lock()
+		b.cfg = cfg
+		b.mu.Unlock()
+		if err := b.Start(startCtx, baseEnv); err != nil {
+			return nil, err
+		}
+		b.mu.Lock()
+		exited := b.exited
+		running := b.running
+		b.mu.Unlock()
+		if !running || exited == nil {
+			closed := make(chan struct{})
+			close(closed)
+			return closed, nil
+		}
+		return exited, nil
 	}
 	healthFn := opts.HealthFn
+	pollHealth := opts.HealthFn == nil || opts.HealthTimeout > 0
 	if healthFn == nil {
 		healthFn = b.Healthy
+		if b.telemetry == nil {
+			pollHealth = false
+		}
 	}
 
 	if err := stopFn(ctx); err != nil {
@@ -596,26 +634,63 @@ func (b *OMLXBackend) applyRuntimeRestartTuningLocked(
 	b.cfg = nextCfg
 	b.mu.Unlock()
 
-	if err := startFn(ctx, nextCfg, baseEnv); err != nil || !healthFn(ctx) {
-		startErr := err
+	primaryExitedCh, primaryStartErr := startWithExit(ctx, nextCfg)
+	primaryHealthy := false
+	primaryChildExited := false
+	if primaryStartErr == nil {
+		primaryHealthy, primaryChildExited = b.waitForRestartHealth(
+			ctx,
+			healthFn,
+			pollHealth,
+			healthTimeout,
+			healthPollInterval,
+			primaryExitedCh,
+		)
+	}
+	if primaryStartErr != nil || !primaryHealthy {
+		startErr := primaryStartErr
 		if startErr == nil {
-			startErr = errors.New("omlx failed health check after restart tuning")
+			switch {
+			case ctx.Err() != nil:
+				startErr = fmt.Errorf("omlx restart tuning interrupted before healthy: %w", ctx.Err())
+			case primaryChildExited:
+				startErr = errors.New("omlx failed health check after restart tuning: process exited during startup")
+			default:
+				startErr = errors.New("omlx failed health check after restart tuning")
+			}
 		}
-		rbCtx := context.WithoutCancel(ctx)
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer rbCancel()
 		rbStopErr := stopFn(rbCtx)
 		b.mu.Lock()
 		b.cfg = prevCfg
 		b.mu.Unlock()
-		rbStartErr := startFn(rbCtx, prevCfg, baseEnv)
-		rbHealthy := rbStartErr == nil && healthFn(rbCtx)
+		rbExitedCh, rbStartErr := startWithExit(rbCtx, prevCfg)
+		rbHealthy := false
+		rbChildExited := false
+		if rbStartErr == nil {
+			rbHealthy, rbChildExited = b.waitForRestartHealth(
+				rbCtx,
+				healthFn,
+				pollHealth,
+				healthTimeout,
+				healthPollInterval,
+				rbExitedCh,
+			)
+		}
 		var rbErrs []error
 		if rbStopErr != nil {
 			rbErrs = append(rbErrs, fmt.Errorf("rollback stop omlx: %w", rbStopErr))
 		}
 		if !rbHealthy {
-			if rbStartErr != nil {
+			switch {
+			case rbStartErr != nil:
 				rbErrs = append(rbErrs, fmt.Errorf("rollback start omlx: %w", rbStartErr))
-			} else {
+			case rbChildExited:
+				rbErrs = append(rbErrs, errors.New("rollback health check failed: process exited during startup"))
+			case rbCtx.Err() != nil:
+				rbErrs = append(rbErrs, fmt.Errorf("rollback health check failed: %w", rbCtx.Err()))
+			default:
 				rbErrs = append(rbErrs, errors.New("rollback health check failed"))
 			}
 		}
@@ -1065,11 +1140,140 @@ func (b *OMLXBackend) RollbackTuningTx(
 	return true, nil
 }
 
+func isClosedChan(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *OMLXBackend) waitForRestartHealth(
+	ctx context.Context,
+	healthFn func(context.Context) bool,
+	pollEnabled bool,
+	timeout time.Duration,
+	pollInterval time.Duration,
+	exitedCh <-chan struct{},
+) (healthy bool, childExited bool) {
+	if healthFn == nil {
+		return false, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, false
+	}
+	if isClosedChan(exitedCh) {
+		return false, true
+	}
+	if !pollEnabled {
+		if !healthFn(ctx) {
+			return false, isClosedChan(exitedCh)
+		}
+		if isClosedChan(exitedCh) {
+			return false, true
+		}
+		if ctx.Err() != nil {
+			return false, false
+		}
+		return true, false
+	}
+	if timeout <= 0 {
+		timeout = defaultOMLXRestartHealthTimeout
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultOMLXRestartHealthPollInterval
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	timer := time.NewTimer(pollInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	for {
+		if isClosedChan(exitedCh) {
+			return false, true
+		}
+		if waitCtx.Err() != nil {
+			return false, false
+		}
+		if healthFn(waitCtx) {
+			if isClosedChan(exitedCh) {
+				return false, true
+			}
+			if waitCtx.Err() != nil || ctx.Err() != nil {
+				return false, false
+			}
+			return true, false
+		}
+		if isClosedChan(exitedCh) {
+			return false, true
+		}
+		if waitCtx.Err() != nil {
+			return false, false
+		}
+		timer.Reset(pollInterval)
+		select {
+		case <-exitedCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return false, true
+		case <-waitCtx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return false, isClosedChan(exitedCh)
+		case <-timer.C:
+		}
+	}
+}
+
+func drainWaitError(ctx, drainCtx context.Context) error {
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("cancelled waiting for active oMLX requests to drain before restart: %w", err)
+	}
+	if err := drainCtx.Err(); err != nil {
+		return fmt.Errorf("timed out waiting for active oMLX requests to drain before restart: %w", err)
+	}
+	return errors.New("timed out waiting for active oMLX requests to drain before restart")
+}
+
 func (b *OMLXBackend) waitForActiveRequestsDrain(
 	ctx context.Context,
 	timeout, poll time.Duration,
 	activeFn func(context.Context) (int, error),
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = defaultOMLXRestartDrainTimeout
+	}
+	if poll <= 0 {
+		poll = defaultOMLXRestartPollInterval
+	}
+	if err := ctx.Err(); err != nil {
+		return drainWaitError(ctx, ctx)
+	}
 	checkActive := activeFn
 	if checkActive == nil {
 		checkActive = func(checkCtx context.Context) (int, error) {
@@ -1088,17 +1292,29 @@ func (b *OMLXBackend) waitForActiveRequestsDrain(
 	defer cancel()
 
 	if active, err := checkActive(drainCtx); err == nil && active <= 0 {
+		if ctx.Err() != nil {
+			return drainWaitError(ctx, drainCtx)
+		}
 		return nil
+	}
+	if drainCtx.Err() != nil {
+		return drainWaitError(ctx, drainCtx)
 	}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-drainCtx.Done():
-			return errors.New("timed out waiting for active oMLX requests to drain before restart")
+			return drainWaitError(ctx, drainCtx)
 		case <-ticker.C:
 			if active, err := checkActive(drainCtx); err == nil && active <= 0 {
+				if ctx.Err() != nil {
+					return drainWaitError(ctx, drainCtx)
+				}
 				return nil
+			}
+			if drainCtx.Err() != nil {
+				return drainWaitError(ctx, drainCtx)
 			}
 		}
 	}
