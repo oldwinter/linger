@@ -8,7 +8,7 @@ import (
 
 const (
 	piRawToolCallMaxScanBytes   = 256 * 1024
-	piRawToolCallMaxDetectBytes = 4 * 1024 * 1024
+	piRawToolCallMaxDetectBytes = 32 * 1024 * 1024
 	piRawToolCallMaxBlockBytes  = 32 * 1024
 
 	piRawToolCallOpenTag        = "<tool_call>"
@@ -57,19 +57,11 @@ func piModelIDIsByokOrGateway(id string) bool {
 	if m == "" {
 		return false
 	}
-	if piIsByokOrGatewayToken(m) {
-		return true
-	}
-	if strings.HasSuffix(m, "/localmodels-byok") {
+	if piIsByokOrGatewayToken(m) || strings.HasSuffix(m, "/localmodels-byok") {
 		return true
 	}
 	if head, rest, ok := strings.Cut(m, "/"); ok {
-		if piIsByokOrGatewayToken(head) {
-			return true
-		}
-		if head == "localmodels-library" && piModelIDIsByokOrGateway(rest) {
-			return true
-		}
+		return piIsByokOrGatewayToken(head) || (head == "localmodels-library" && piModelIDIsByokOrGateway(rest))
 	}
 	return false
 }
@@ -83,14 +75,11 @@ func piIsCanonicalLocalProvider(provider string) bool {
 		return strings.TrimSpace(rest) != "" && !piIsByokOrGatewayToken(rest)
 	}
 	switch {
-	case p == "localmodels",
-		p == "localmodels-library",
-		p == "localmodels-llm",
+	case p == "localmodels", p == "localmodels-library", p == "localmodels-llm",
 		strings.HasPrefix(p, "localmodels-lib-"),
 		p == "omlx", p == "o-mlx", p == "omlx-server", p == "omlx-serve",
-		strings.HasPrefix(p, "omlx-"), strings.HasPrefix(p, "o-mlx-"),
-		p == "mlx", p == "mlx-lm",
-		p == "ollama",
+		p == "omlx_managed", p == "omlx_attached",
+		p == "mlx", p == "mlx-lm", p == "ollama",
 		p == "llama.cpp", p == "llamacpp", p == "llama-cpp",
 		p == "lmstudio", p == "lm-studio",
 		p == "polystrata", p == "strata", p == "strata-poly":
@@ -118,46 +107,26 @@ func piIsLocalRawToolCallModel(localEngine, pinnedModel, provider, model string)
 	if m == "pi-default" || m == "default" {
 		m = ""
 	}
-
-	// Authoritative provider check first: any non-empty provider outside the
-	// canonical local provider set immediately returns false.
 	if p != "" {
-		if !piIsCanonicalLocalProvider(p) {
-			return false
-		}
-		return !piModelIDIsByokOrGateway(m)
+		return piIsCanonicalLocalProvider(p) && !piModelIDIsByokOrGateway(m)
 	}
-
-	// Next check an explicit qualified provider prefix on model (e.g.
-	// "amazon-bedrock/demo" or "openrouter/mlx-community/test").
 	if m != "" {
 		if piModelIDIsByokOrGateway(m) {
 			return false
 		}
 		if mp, rest, ok := strings.Cut(m, "/"); ok && strings.TrimSpace(mp) != "" {
-			if !piIsCanonicalLocalProvider(mp) {
-				return false
-			}
-			return !piModelIDIsByokOrGateway(rest)
+			return piIsCanonicalLocalProvider(mp) && !piModelIDIsByokOrGateway(rest)
 		}
 	}
-
-	// Next check pinnedModel when provided (e.g. OperationSpec.Model).
 	if pinned != "" {
 		if piModelIDIsByokOrGateway(pinned) {
 			return false
 		}
 		if pp, rest, ok := strings.Cut(pinned, "/"); ok && strings.TrimSpace(pp) != "" {
-			if !piIsCanonicalLocalProvider(pp) {
-				return false
-			}
-			return !piModelIDIsByokOrGateway(rest)
+			return piIsCanonicalLocalProvider(pp) && !piModelIDIsByokOrGateway(rest)
 		}
 		return piIsCanonicalLocalProvider(pinned)
 	}
-
-	// Only fall back to localEngine when neither provider nor qualified model
-	// identifies a model (e.g. pi-default / default local run).
 	return normalizePiLocalEngine(localEngine) != ""
 }
 
@@ -181,11 +150,20 @@ func piMatchesASCIICaseInsensitiveAt(text string, pos int, lowerTarget string) b
 	return true
 }
 
-func piFindLineEnd(text string, pos int) int {
-	if idx := strings.IndexByte(text[pos:], '\n'); idx >= 0 {
-		return pos + idx
+func piLineBreakWidth(text string, pos, limit int) int {
+	if pos >= limit {
+		return 0
 	}
-	return len(text)
+	if text[pos] == '\n' {
+		return 1
+	}
+	if text[pos] == '\r' {
+		if pos+1 < limit && text[pos+1] == '\n' {
+			return 2
+		}
+		return 1
+	}
+	return 0
 }
 
 func piIsTrimSpaceRune(r rune) bool {
@@ -196,303 +174,101 @@ func piTrimToolPayloadSpace(s string) string {
 	return strings.TrimFunc(s, piIsTrimSpaceRune)
 }
 
-func piNextCol(col int, b byte) int {
-	if b == '\t' {
-		return col + (4 - (col % 4))
+func piStripOptionalInnerJSONFence(body string) string {
+	trimmed := piTrimToolPayloadSpace(body)
+	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return trimmed
 	}
-	return col + 1
-}
-
-func piIsLineBlankRange(text string, start, lineEnd int) bool {
-	for i := start; i < lineEnd; i++ {
-		switch text[i] {
-		case ' ', '\t', '\r':
-		default:
-			return false
-		}
+	ch := trimmed[0]
+	fenceLen := 0
+	for fenceLen < len(trimmed) && trimmed[fenceLen] == ch {
+		fenceLen++
 	}
-	return true
-}
-
-func piAdvanceSpacesMaxCols(text string, pos, lineEnd, col, maxColExclusive int) (int, int) {
-	for pos < lineEnd {
-		b := text[pos]
-		if b != ' ' && b != '\t' {
+	if fenceLen < 3 {
+		return trimmed
+	}
+	lineEnd, contentStart := -1, -1
+	for i := fenceLen; i < len(trimmed); i++ {
+		if w := piLineBreakWidth(trimmed, i, len(trimmed)); w > 0 {
+			lineEnd, contentStart = i, i+w
 			break
 		}
-		next := piNextCol(col, b)
-		if next >= maxColExclusive {
-			break
+	}
+	if lineEnd < 0 {
+		return trimmed
+	}
+	if header := strings.ToLower(piTrimToolPayloadSpace(trimmed[fenceLen:lineEnd])); header != "" && header != "json" {
+		return trimmed
+	}
+	inner := trimmed[contentStart:]
+	if closer := strings.Repeat(string(ch), fenceLen); strings.HasSuffix(inner, closer) {
+		before := inner[:len(inner)-fenceLen]
+		for len(before) > 0 && (before[len(before)-1] == ' ' || before[len(before)-1] == '\t' || before[len(before)-1] == ch) {
+			before = before[:len(before)-1]
 		}
-		col = next
-		pos++
-	}
-	return pos, col
-}
-
-func piAdvanceAllSpaces(text string, pos, lineEnd, col int) (int, int) {
-	for pos < lineEnd {
-		b := text[pos]
-		if b != ' ' && b != '\t' {
-			break
-		}
-		col = piNextCol(col, b)
-		pos++
-	}
-	return pos, col
-}
-
-func piIsThematicBreakAt(text string, pos, lineEnd int) bool {
-	if pos >= lineEnd {
-		return false
-	}
-	marker := text[pos]
-	if marker != '-' && marker != '*' && marker != '_' {
-		return false
-	}
-	count := 0
-	for i := pos; i < lineEnd; i++ {
-		b := text[i]
-		switch b {
-		case marker:
-			count++
-		case ' ', '\t', '\r':
-		default:
-			return false
+		if len(before) == 0 || before[len(before)-1] == '\n' || before[len(before)-1] == '\r' {
+			inner = before
 		}
 	}
-	return count >= 3
+	return piTrimToolPayloadSpace(inner)
 }
 
-func piIsSetextUnderlineAt(text string, pos, lineEnd int) bool {
-	if pos >= lineEnd {
-		return false
+func piPayloadLooksJSONLike(raw string) bool {
+	trimmed := piStripOptionalInnerJSONFence(raw)
+	return trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[')
+}
+
+// piPayloadLooksToolAttempt reports whether a closed raw <tool_call> body looks
+// like a valid, malformed, or empty tool-call payload while preserving the
+// non-empty plain-prose documentation exception (<tool_call>plain prose example</tool_call>).
+func piPayloadLooksToolAttempt(raw string) bool {
+	trimmed := piStripOptionalInnerJSONFence(raw)
+	if trimmed == "" {
+		return true
 	}
-	marker := text[pos]
-	if marker != '=' && marker != '-' {
-		return false
+	switch trimmed[0] {
+	case '{', '[', '"', '<':
+		return true
 	}
-	count := 0
-	for i := pos; i < lineEnd; i++ {
-		b := text[i]
-		if b == marker {
-			if count < 0 {
-				return false
+	last := trimmed[len(trimmed)-1]
+	return last == '}' || last == ']' || strings.Contains(trimmed, `":`)
+}
+
+func piScanTagHeaderClose(text string, afterName, limit int) (endPos int, selfClose, closed bool, steps int) {
+	if afterName >= limit {
+		return limit, false, false, 0
+	}
+	if text[afterName] == '>' {
+		return afterName + 1, false, true, 1
+	}
+	var quote byte
+	last := text[afterName]
+	for cursor := afterName + 1; cursor < limit; cursor++ {
+		steps++
+		ch := text[cursor]
+		if quote != 0 {
+			if ch == quote {
+				quote, last = 0, ch
 			}
-			count++
 			continue
 		}
-		if b == ' ' || b == '\t' || b == '\r' {
-			if count == 0 {
-				return false
-			}
-			for j := i + 1; j < lineEnd; j++ {
-				if text[j] != ' ' && text[j] != '\t' && text[j] != '\r' {
-					return false
-				}
-			}
-			return true
+		if ch == '\'' || ch == '"' {
+			quote, last = ch, ch
+			continue
 		}
-		return false
-	}
-	return count > 0
-}
-
-func piIsATXHeadingAt(text string, pos, lineEnd int) bool {
-	count := 0
-	i := pos
-	for i < lineEnd && text[i] == '#' && count < 7 {
-		count++
-		i++
-	}
-	if count < 1 || count > 6 {
-		return false
-	}
-	if i >= lineEnd {
-		return true
-	}
-	return text[i] == ' ' || text[i] == '\t' || text[i] == '\r'
-}
-
-type piFenceOpen struct {
-	fenceChar    byte
-	fenceLen     int
-	info         string
-	contentStart int
-}
-
-func piMatchFenceOpenAtPos(text string, pos, lineEnd int) (piFenceOpen, bool) {
-	if pos >= lineEnd {
-		return piFenceOpen{}, false
-	}
-	ch := text[pos]
-	if ch != '`' && ch != '~' {
-		return piFenceOpen{}, false
-	}
-	count := 0
-	for pos+count < lineEnd && text[pos+count] == ch {
-		count++
-	}
-	if count < 3 {
-		return piFenceOpen{}, false
-	}
-	infoRaw := strings.TrimSuffix(text[pos+count:lineEnd], "\r")
-	if ch == '`' && strings.IndexByte(infoRaw, '`') >= 0 {
-		return piFenceOpen{}, false
-	}
-	contentStart := lineEnd
-	if lineEnd < len(text) {
-		contentStart = lineEnd + 1
-	}
-	return piFenceOpen{
-		fenceChar:    ch,
-		fenceLen:     count,
-		info:         strings.ToLower(strings.TrimSpace(infoRaw)),
-		contentStart: contentStart,
-	}, true
-}
-
-func piMatchFenceCloseAtPos(text string, pos, lineEnd int, fenceChar byte, fenceLen int) int {
-	count := 0
-	for pos+count < lineEnd && text[pos+count] == fenceChar {
-		count++
-	}
-	if count < fenceLen {
-		return -1
-	}
-	for j := pos + count; j < lineEnd; j++ {
-		switch text[j] {
-		case ' ', '\t', '\r':
-		default:
-			return -1
+		if ch == '>' {
+			return cursor + 1, last == '/', true, steps
 		}
+		last = ch
 	}
-	if lineEnd < len(text) {
-		return lineEnd + 1
-	}
-	return len(text)
+	return limit, false, false, steps
 }
 
-func piMatchListMarkerAt(text string, pos, lineEnd, col int, interruptingParagraph bool) (nextPos, nextCol, contentCol int, ok bool) {
-	if pos >= lineEnd {
-		return 0, 0, 0, false
-	}
-	ch := text[pos]
-	var markerEnd int
-	var afterMarkerCol int
-	isOrdered := false
-	isOne := false
-	if ch == '-' || ch == '*' || ch == '+' {
-		if piIsThematicBreakAt(text, pos, lineEnd) {
-			return 0, 0, 0, false
-		}
-		markerEnd = pos + 1
-		afterMarkerCol = col + 1
-	} else if ch >= '0' && ch <= '9' {
-		d := pos
-		for d < lineEnd && text[d] >= '0' && text[d] <= '9' && d-pos < 9 {
-			d++
-		}
-		if d == pos || d >= lineEnd || (text[d] != '.' && text[d] != ')') {
-			return 0, 0, 0, false
-		}
-		isOrdered = true
-		isOne = (d-pos == 1 && text[pos] == '1')
-		markerEnd = d + 1
-		afterMarkerCol = col + (markerEnd - pos)
-	} else {
-		return 0, 0, 0, false
-	}
-
-	if interruptingParagraph && isOrdered && !isOne {
-		return 0, 0, 0, false
-	}
-	if markerEnd < lineEnd && text[markerEnd] != ' ' && text[markerEnd] != '\t' && text[markerEnd] != '\r' {
-		return 0, 0, 0, false
-	}
-	wsEnd, wsCol := piAdvanceAllSpaces(text, markerEnd, lineEnd, afterMarkerCol)
-	restBlank := piIsLineBlankRange(text, wsEnd, lineEnd)
-	if interruptingParagraph && restBlank {
-		return 0, 0, 0, false
-	}
-	if restBlank {
-		return wsEnd, wsCol, afterMarkerCol + 1, true
-	}
-	if wsCol-afterMarkerCol > 4 {
-		// CommonMark Section 5.2: >4 spaces after marker starts indented code;
-		// only 1 column belongs to the list marker itself.
-		if text[markerEnd] == ' ' {
-			return markerEnd + 1, afterMarkerCol + 1, afterMarkerCol + 1, true
-		}
-		return markerEnd + 1, piNextCol(afterMarkerCol, '\t'), afterMarkerCol + 1, true
-	}
-	return wsEnd, wsCol, wsCol, true
-}
-
-const (
-	piScanContainerQuote uint8 = 1
-	piScanContainerList  uint8 = 2
-)
-
-const (
-	piScanLeafNone uint8 = iota
-	piScanLeafParagraph
-	piScanLeafIndented
-	piScanLeafFence
-)
-
-type piScanContainer struct {
-	kind       uint8
-	contentCol int
-}
-
-func piContainersHaveQuote(containers []piScanContainer) bool {
-	for _, c := range containers {
-		if c.kind == piScanContainerQuote {
-			return true
-		}
-	}
-	return false
-}
-
-func piIsLazyContinuationRemainder(text string, pos, col, baseCol, lineEnd int) bool {
-	if piIsLineBlankRange(text, pos, lineEnd) {
-		return false
-	}
-	p, c := piAdvanceSpacesMaxCols(text, pos, lineEnd, col, baseCol+4)
-	if p >= lineEnd {
-		return false
-	}
-	if text[p] == ' ' || text[p] == '\t' {
-		// >= 4 columns of indentation does not interrupt an open paragraph.
-		return true
-	}
-	if c-baseCol > 3 {
-		return true
-	}
-	if text[p] == '>' {
-		return false
-	}
-	if _, isFence := piMatchFenceOpenAtPos(text, p, lineEnd); isFence {
-		return false
-	}
-	if piIsThematicBreakAt(text, p, lineEnd) || piIsATXHeadingAt(text, p, lineEnd) {
-		return false
-	}
-	if _, _, _, isList := piMatchListMarkerAt(text, p, lineEnd, c, true); isList {
-		return false
-	}
-	return true
-}
-
-// piSkipPrivateControlSpanAt consumes a private XML reasoning block (<think>,
-// <thinking>, <scratchpad>, <thought>, <reasoning>, <analysis>) or a Harmony
-// private channel span (<|analysis|>, <|channel|>analysis..., etc.) starting at
-// text[pos] == '<', mirroring pi_markup.go so private reasoning text can never
-// be converted into an executable tool call or corrupt public Markdown fences.
-func piSkipPrivateControlSpanAt(text string, pos, limit int) (endPos int, crossedNewline bool, steps int, matched bool) {
+// piSkipLeadingPrivateSpanAt consumes a Stage A private XML reasoning block or
+// Harmony channel/delimiter token starting at text[pos] == '<'.
+func piSkipLeadingPrivateSpanAt(text string, pos, limit int) (endPos int, steps int, matched bool) {
 	if pos >= limit || text[pos] != '<' {
-		return pos, false, 0, false
+		return pos, 0, false
 	}
 	j := pos + 1
 	for j < limit && j-pos < piAngleLimit-1 && (piNameByte(text[j]) || text[j] == '|') {
@@ -500,74 +276,24 @@ func piSkipPrivateControlSpanAt(text string, pos, limit int) (endPos int, crosse
 		j++
 	}
 	if j >= limit {
-		return pos, false, steps, false
+		return pos, steps, false
 	}
-	body := text[pos+1 : j]
-	c := text[j]
+	body, c := text[pos+1:j], text[j]
 
-	// 1. Private XML reasoning block (<think>, <think attr="...">, <think/>).
 	if body != "" && piIsPrivateBlockTag(body) && (c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/') {
-		openName := strings.ToLower(body)
-		cursor := j
-		if c != '>' {
-			var attrQuote byte
-			lastByte := c
-			if c == '\n' {
-				crossedNewline = true
-			}
-			cursor++
-			closedHeader := false
-			for cursor < limit {
-				steps++
-				ch := text[cursor]
-				if ch == '\n' {
-					crossedNewline = true
-				}
-				if attrQuote != 0 {
-					if ch == attrQuote {
-						attrQuote = 0
-						lastByte = ch
-					}
-					cursor++
-					continue
-				}
-				if ch == '\'' || ch == '"' {
-					attrQuote = ch
-					lastByte = ch
-					cursor++
-					continue
-				}
-				if ch == '>' {
-					closedHeader = true
-					cursor++
-					if lastByte == '/' {
-						return cursor, crossedNewline, steps, true
-					}
-					break
-				}
-				lastByte = ch
-				cursor++
-			}
-			if !closedHeader {
-				return limit, crossedNewline, steps, true
-			}
-		} else {
-			cursor++
+		cursor, selfClose, closed, hdrSteps := piScanTagHeaderClose(text, j, limit)
+		steps += hdrSteps
+		if !closed || selfClose {
+			return cursor, steps, true
 		}
-
-		stack := []string{openName}
+		stack := []string{strings.ToLower(body)}
 		mismatch := false
 		for cursor < limit {
 			steps++
-			ch := text[cursor]
-			if ch == '\n' {
-				crossedNewline = true
-			}
-			if ch != '<' {
+			if text[cursor] != '<' {
 				cursor++
 				continue
 			}
-			// Check closing tag </name>.
 			if cursor+2 < limit && text[cursor+1] == '/' {
 				k := cursor + 2
 				for k < limit && k-cursor < piAngleLimit && piNameByte(text[k]) {
@@ -575,13 +301,12 @@ func piSkipPrivateControlSpanAt(text string, pos, limit int) (endPos int, crosse
 					k++
 				}
 				if k < limit && text[k] == '>' {
-					closeName := strings.ToLower(text[cursor+2 : k])
-					if piIsPrivateBlockTag(closeName) || piToolTagNames[closeName] {
+					if closeName := strings.ToLower(text[cursor+2 : k]); piIsPrivateBlockTag(closeName) || piToolTagNames[closeName] {
 						cursor = k + 1
 						if !mismatch && len(stack) > 0 && stack[len(stack)-1] == closeName {
 							stack = stack[:len(stack)-1]
 							if len(stack) == 0 {
-								return cursor, crossedNewline, steps, true
+								return cursor, steps, true
 							}
 						} else {
 							mismatch = true
@@ -590,122 +315,69 @@ func piSkipPrivateControlSpanAt(text string, pos, limit int) (endPos int, crosse
 					}
 				}
 			}
-			// Check nested unified opening tag <name> or <name attr...>.
 			k := cursor + 1
 			for k < limit && k-cursor < piAngleLimit-1 && piNameByte(text[k]) {
 				steps++
 				k++
 			}
 			if k > cursor+1 && k < limit {
-				nestedName := strings.ToLower(text[cursor+1 : k])
-				nc := text[k]
+				nestedName, nc := strings.ToLower(text[cursor+1:k]), text[k]
 				if (piIsPrivateBlockTag(nestedName) || piToolTagNames[nestedName]) &&
 					(nc == '>' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '/') {
-					if nc == '>' {
-						cursor = k + 1
+					nextPos, nestedSelf, nestedClosed, attrSteps := piScanTagHeaderClose(text, k, limit)
+					steps += attrSteps
+					if !nestedClosed {
+						return limit, steps, true
+					}
+					if !nestedSelf {
 						if len(stack) >= piPrivateMaxDepth || mismatch {
 							mismatch = true
 						} else {
 							stack = append(stack, nestedName)
 						}
-						continue
 					}
-					var attrQuote byte
-					lastByte := nc
-					if nc == '\n' {
-						crossedNewline = true
-					}
-					k++
-					closedAttr := false
-					for k < limit {
-						steps++
-						ac := text[k]
-						if ac == '\n' {
-							crossedNewline = true
-						}
-						if attrQuote != 0 {
-							if ac == attrQuote {
-								attrQuote = 0
-								lastByte = ac
-							}
-							k++
-							continue
-						}
-						if ac == '\'' || ac == '"' {
-							attrQuote = ac
-							lastByte = ac
-							k++
-							continue
-						}
-						if ac == '>' {
-							closedAttr = true
-							k++
-							if lastByte != '/' {
-								if len(stack) >= piPrivateMaxDepth || mismatch {
-									mismatch = true
-								} else {
-									stack = append(stack, nestedName)
-								}
-							}
-							break
-						}
-						lastByte = ac
-						k++
-					}
-					if !closedAttr {
-						return limit, crossedNewline, steps, true
-					}
-					cursor = k
+					cursor = nextPos
 					continue
 				}
 			}
 			cursor++
 		}
-		return limit, crossedNewline, steps, true
+		return limit, steps, true
 	}
 
-	// 2. Harmony special token (<|channel|>..., <|analysis|>, ...).
 	if c == '>' && len(body) >= 2 && body[0] == '|' {
 		core := strings.Trim(body, "|")
 		if core != "" && !strings.Contains(core, "|") {
-			lowerCore := strings.ToLower(core)
-			cursor := j + 1
-			enterSuppress := false
-			if lowerCore == "channel" {
-				nextPos, chanPrivate, chanNL, chanSteps := piReadHarmonyChannelAfterHeader(text, cursor, limit)
+			lowerCore, cursor := strings.ToLower(core), j+1
+			switch lowerCore {
+			case "end", "return", "final":
+				if body[len(body)-1] == '|' {
+					return cursor, steps, true
+				}
+			case "channel":
+				nextPos, chanPrivate, chanSteps := piReadHarmonyChannelAfterHeader(text, cursor, limit)
 				steps += chanSteps
-				if chanNL {
-					crossedNewline = true
-				}
-				cursor = nextPos
 				if !chanPrivate {
-					return cursor, crossedNewline, steps, true
+					return nextPos, steps, true
 				}
-				enterSuppress = true
-			} else if lowerCore != "tool_call" && piPrivateDirectTokens[lowerCore] {
-				enterSuppress = true
-			}
-			if enterSuppress {
-				endIdx, supNL, supSteps := piSkipHarmonySuppressedChannel(text, cursor, limit)
-				steps += supSteps
-				if supNL {
-					crossedNewline = true
+				endIdx, supSteps := piSkipHarmonySuppressedChannel(text, nextPos, limit)
+				return endIdx, steps + supSteps, true
+			default:
+				if lowerCore != "tool_call" && piPrivateDirectTokens[lowerCore] {
+					endIdx, supSteps := piSkipHarmonySuppressedChannel(text, cursor, limit)
+					return endIdx, steps + supSteps, true
 				}
-				return endIdx, crossedNewline, steps, true
 			}
 		}
 	}
-	return pos, false, steps, false
+	return pos, steps, false
 }
 
-func piReadHarmonyChannelAfterHeader(text string, pos, limit int) (nextPos int, isPrivate bool, crossedNewline bool, steps int) {
+func piReadHarmonyChannelAfterHeader(text string, pos, limit int) (nextPos int, isPrivate bool, steps int) {
 	i := pos
 	for i < limit {
 		r, width := utf8.DecodeRuneInString(text[i:min(limit, i+utf8.UTFMax)])
 		steps += width
-		if r == '\n' {
-			crossedNewline = true
-		}
 		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
 			i += width
 			continue
@@ -717,27 +389,19 @@ func piReadHarmonyChannelAfterHeader(text string, pos, limit int) (nextPos int, 
 		steps++
 		i++
 	}
-	nameEnd := min(i, nameStart+128)
-	name := strings.ToLower(text[nameStart:nameEnd])
+	name := strings.ToLower(text[nameStart:min(i, nameStart+128)])
 	isPrivate = name != "" && name != "final"
-	if piMatchesASCIICaseInsensitiveAt(text, i, "<|message|>") {
+	if piMatchesASCIICaseInsensitiveAt(text[:limit], i, "<|message|>") {
 		steps += len("<|message|>")
 		i += len("<|message|>")
 	}
-	return i, isPrivate, crossedNewline, steps
+	return i, isPrivate, steps
 }
 
-func piSkipHarmonySuppressedChannel(text string, pos, limit int) (nextPos int, crossedNewline bool, steps int) {
-	i := pos
-	for i < limit {
+func piSkipHarmonySuppressedChannel(text string, pos, limit int) (nextPos int, steps int) {
+	for i := pos; i < limit; {
 		steps++
-		ch := text[i]
-		if ch == '\n' {
-			crossedNewline = true
-			i++
-			continue
-		}
-		if ch != '<' {
+		if text[i] != '<' {
 			i++
 			continue
 		}
@@ -748,20 +412,15 @@ func piSkipHarmonySuppressedChannel(text string, pos, limit int) (nextPos int, c
 		}
 		if k < limit && text[k] == '>' {
 			body := text[i+1 : k]
-			core := strings.Trim(body, "|")
-			if core != "" && !strings.Contains(core, "|") && (body[0] == '|' || body[len(body)-1] == '|') {
-				lowerCore := strings.ToLower(core)
-				switch lowerCore {
+			if core := strings.Trim(body, "|"); core != "" && !strings.Contains(core, "|") && (body[0] == '|' || body[len(body)-1] == '|') {
+				switch strings.ToLower(core) {
 				case "end", "return", "final":
-					return k + 1, crossedNewline, steps
+					return k + 1, steps
 				case "channel":
-					afterChan, chanPrivate, chanNL, chanSteps := piReadHarmonyChannelAfterHeader(text, k+1, limit)
+					afterChan, chanPrivate, chanSteps := piReadHarmonyChannelAfterHeader(text, k+1, limit)
 					steps += chanSteps
-					if chanNL {
-						crossedNewline = true
-					}
 					if !chanPrivate {
-						return afterChan, crossedNewline, steps
+						return afterChan, steps
 					}
 					i = afterChan
 					continue
@@ -772,214 +431,120 @@ func piSkipHarmonySuppressedChannel(text string, pos, limit int) (nextPos int, c
 		}
 		i++
 	}
-	return limit, crossedNewline, steps
+	return limit, steps
 }
 
-const piSmallTickBucketCap = 64
-
-type piTickBucket struct {
-	gen    int
-	cursor int
-	starts []int
+func piMatchToolCallTagOpenAt(text string, pos, limit int) (openLower, closeLower, kind string) {
+	if pos >= limit || text[pos] != '<' {
+		return "", "", ""
+	}
+	sub := text[:limit]
+	if piMatchesASCIICaseInsensitiveAt(sub, pos, piRawToolCallOpenTag) {
+		return piRawToolCallOpenTag, piRawToolCallCloseTag, "xml_tool_call"
+	}
+	if piMatchesASCIICaseInsensitiveAt(sub, pos, piRawSpecialToolCallOpenTag) {
+		return piRawSpecialToolCallOpenTag, piRawSpecialToolCallClose, "special_tool_call"
+	}
+	return "", "", ""
 }
 
-// piInlineCodeIndex lazily indexes backtick runs in the current paragraph in
-// one linear pass using generation-stamped buckets so paragraph resets are
-// strictly O(1) without clearing retained maps across paragraphs.
-type piInlineCodeIndex struct {
-	paraStart int
-	paraEnd   int
-	gen       int
-	small     [piSmallTickBucketCap]piTickBucket
-	overflow  map[int]*piTickBucket
-	steps     int
+type piToolCallFenceHeader struct {
+	fenceChar    byte
+	fenceLen     int
+	contentStart int
+	hasNewline   bool
 }
 
-func (idx *piInlineCodeIndex) bucketForWrite(runLen int) *piTickBucket {
-	var b *piTickBucket
-	if runLen < piSmallTickBucketCap {
-		b = &idx.small[runLen]
-	} else {
-		if idx.overflow == nil {
-			idx.overflow = make(map[int]*piTickBucket)
+func piMatchToolCallFenceOpenAt(text string, pos, limit int) (piToolCallFenceHeader, int, bool) {
+	if pos >= limit || (text[pos] != '`' && text[pos] != '~') {
+		return piToolCallFenceHeader{}, 0, false
+	}
+	ch := text[pos]
+	steps, fenceLen := 0, 0
+	for pos+fenceLen < limit && text[pos+fenceLen] == ch {
+		steps++
+		fenceLen++
+	}
+	if fenceLen < 3 {
+		return piToolCallFenceHeader{}, steps, false
+	}
+	k := pos + fenceLen
+	for k < limit && (text[k] == ' ' || text[k] == '\t') {
+		steps++
+		k++
+	}
+	const word = "tool_call"
+	if k+len(word) > limit {
+		return piToolCallFenceHeader{}, steps, false
+	}
+	for idx := 0; idx < len(word); idx++ {
+		steps++
+		if piAsciiLowerByte(text[k+idx]) != word[idx] {
+			return piToolCallFenceHeader{}, steps, false
 		}
-		b = idx.overflow[runLen]
-		if b == nil {
-			b = &piTickBucket{}
-			idx.overflow[runLen] = b
+	}
+	k += len(word)
+	for k < limit && (text[k] == ' ' || text[k] == '\t') {
+		steps++
+		k++
+	}
+	if k == limit {
+		return piToolCallFenceHeader{fenceChar: ch, fenceLen: fenceLen, contentStart: limit}, steps, true
+	}
+	if w := piLineBreakWidth(text, k, limit); w > 0 {
+		return piToolCallFenceHeader{fenceChar: ch, fenceLen: fenceLen, contentStart: k + w, hasNewline: true}, steps + w, true
+	}
+	return piToolCallFenceHeader{}, steps, false
+}
+
+func piIsDisallowedPreambleLineStart(text string, pos, limit int) (bool, int) {
+	if pos >= limit {
+		return true, 0
+	}
+	b := text[pos]
+	switch b {
+	case '>', '#', '`', '~', '<', '{', '}', '[', ']', '|', '=':
+		return true, 1
+	case '-', '*', '+':
+		if pos+1 >= limit {
+			return true, 1
 		}
+		next := text[pos+1]
+		return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == b, 2
+	case '_':
+		return pos+1 < limit && text[pos+1] == '_', 2
 	}
-	if b.gen != idx.gen {
-		b.gen = idx.gen
-		b.cursor = 0
-		b.starts = b.starts[:0]
-	}
-	return b
-}
-
-func (idx *piInlineCodeIndex) bucketForRead(runLen int) *piTickBucket {
-	var b *piTickBucket
-	if runLen < piSmallTickBucketCap {
-		b = &idx.small[runLen]
-	} else if idx.overflow != nil {
-		b = idx.overflow[runLen]
-	}
-	if b == nil || b.gen != idx.gen {
-		return nil
-	}
-	return b
-}
-
-func piLineInterruptsInlineParagraph(text string, lineStart, limit int) bool {
-	lineEnd := min(limit, piFindLineEnd(text, lineStart))
-	if piIsLineBlankRange(text, lineStart, lineEnd) {
-		return true
-	}
-	p, c := piAdvanceSpacesMaxCols(text, lineStart, lineEnd, 0, 4)
-	if p >= lineEnd || text[p] == ' ' || text[p] == '\t' || c > 3 {
-		return false
-	}
-	if text[p] == '>' {
-		return true
-	}
-	if _, isFence := piMatchFenceOpenAtPos(text, p, lineEnd); isFence {
-		return true
-	}
-	if piIsThematicBreakAt(text, p, lineEnd) || piIsATXHeadingAt(text, p, lineEnd) {
-		return true
-	}
-	if _, _, _, isList := piMatchListMarkerAt(text, p, lineEnd, c, true); isList {
-		return true
-	}
-	return false
-}
-
-func (idx *piInlineCodeIndex) ensureParagraph(text string, start, limit int) {
-	if start >= idx.paraStart && start < idx.paraEnd {
-		return
-	}
-	idx.gen++
-	idx.steps++
-	idx.paraStart = start
-	i := start
-	for i < limit {
-		idx.steps++
-		if text[i] == '\n' {
-			lineStart := i + 1
-			if lineStart >= limit || piLineInterruptsInlineParagraph(text, lineStart, limit) {
-				idx.paraEnd = lineStart
-				return
-			}
-			i++
-			continue
+	if b >= '0' && b <= '9' {
+		steps, d := 0, pos
+		for d < limit && text[d] >= '0' && text[d] <= '9' && d-pos < 9 {
+			steps++
+			d++
 		}
-		if text[i] == '<' {
-			if nextPos, _, privSteps, ok := piSkipPrivateControlSpanAt(text, i, limit); ok {
-				idx.steps += privSteps
-				i = nextPos
-				continue
+		if d > pos && d < limit && (text[d] == '.' || text[d] == ')') {
+			steps++
+			if d+1 >= limit || text[d+1] == ' ' || text[d+1] == '\t' || text[d+1] == '\r' || text[d+1] == '\n' {
+				return true, steps
 			}
 		}
-		if text[i] == '`' {
-			runStart := i
-			for i < limit && text[i] == '`' {
-				idx.steps++
-				i++
-			}
-			b := idx.bucketForWrite(i - runStart)
-			b.starts = append(b.starts, runStart)
-			continue
-		}
-		i++
+		return false, steps
 	}
-	idx.paraEnd = limit
+	return false, 1
 }
 
-func (idx *piInlineCodeIndex) findEnd(text string, start, limit int) int {
-	tickLen := 0
-	for start+tickLen < limit && text[start+tickLen] == '`' {
-		idx.steps++
-		tickLen++
-	}
-	if tickLen == 0 {
-		return -1
-	}
-	idx.ensureParagraph(text, start, limit)
-	b := idx.bucketForRead(tickLen)
-	if b == nil {
-		return -1
-	}
-	for b.cursor < len(b.starts) && b.starts[b.cursor] <= start {
-		idx.steps++
-		b.cursor++
-	}
-	if b.cursor < len(b.starts) {
-		return b.starts[b.cursor] + tickLen
-	}
-	return -1
-}
-
-func piStripOptionalLeadingJSONFence(body string) string {
-	trimmed := piTrimToolPayloadSpace(body)
-	if !strings.HasPrefix(trimmed, "```") {
-		return trimmed
-	}
-	firstNL := strings.IndexByte(trimmed, '\n')
-	if firstNL < 0 {
-		return trimmed
-	}
-	header := strings.ToLower(piTrimToolPayloadSpace(strings.TrimSuffix(trimmed[3:firstNL], "\r")))
-	if header != "" && header != "json" {
-		return trimmed
-	}
-	inner := trimmed[firstNL+1:]
-	if closeIdx := strings.LastIndex(inner, "\n```"); closeIdx >= 0 && piTrimToolPayloadSpace(inner[closeIdx+4:]) == "" {
-		inner = inner[:closeIdx]
-	}
-	return piTrimToolPayloadSpace(inner)
-}
-
-func piPayloadLooksJSONLike(raw string) bool {
-	trimmed := piStripOptionalLeadingJSONFence(raw)
-	if trimmed == "" {
+func piIsDisallowedPreambleInlineByte(b byte) bool {
+	switch b {
+	case '`', '~', '>', '{', '}', '[', ']', '|':
+		return true
+	default:
 		return false
 	}
-	return trimmed[0] == '{' || trimmed[0] == '['
-}
-
-// piPayloadLooksToolAttempt reports whether a closed raw <tool_call> body looks
-// like a valid or malformed tool-call payload (JSON object/array, missing-brace
-// JSON fields such as "name":"read", or XML <function=...> calls) while
-// preserving the plain-prose documentation exception (<tool_call>plain prose example</tool_call>).
-func piPayloadLooksToolAttempt(raw string) bool {
-	trimmed := piStripOptionalLeadingJSONFence(raw)
-	if trimmed == "" {
-		return false
-	}
-	switch trimmed[0] {
-	case '{', '[', '"':
-		return true
-	}
-	last := trimmed[len(trimmed)-1]
-	if last == '}' || last == ']' {
-		return true
-	}
-	if strings.Contains(trimmed, `":`) {
-		return true
-	}
-	lower := strings.ToLower(trimmed)
-	return strings.HasPrefix(lower, "<function=") ||
-		strings.HasPrefix(lower, "<function ") ||
-		strings.HasPrefix(lower, "<tool=") ||
-		strings.HasPrefix(lower, "<invoke")
 }
 
 func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, closeLower string, maxBlockBytes int) (closePos int, nested bool, steps int) {
 	limit := min(textLimit, contentStart+maxBlockBytes+len(closeLower))
-	jsonLike := piPayloadLooksToolAttempt(text[contentStart:limit])
-	inString := false
-	escaped := false
-	fallbackClose := -1
+	sub, rawWindow := text[:limit], text[contentStart:limit]
+	jsonLike := piStripOptionalInnerJSONFence(rawWindow) != "" && piPayloadLooksToolAttempt(rawWindow)
+	inString, escaped, fallbackClose := false, false, -1
 	for i := contentStart; i < limit; i++ {
 		steps++
 		ch := text[i]
@@ -990,20 +555,18 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 				escaped = true
 			} else if ch == '"' {
 				inString = false
-			} else if !jsonLike && fallbackClose == -1 && ch == '<' && piMatchesASCIICaseInsensitiveAt(text, i, closeLower) {
+			} else if !jsonLike && fallbackClose == -1 && ch == '<' && piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
 				fallbackClose = i
 			}
 			continue
 		}
 		if ch == '"' {
 			inString = true
-			continue
-		}
-		if ch == '<' {
-			if piMatchesASCIICaseInsensitiveAt(text, i, closeLower) {
+		} else if ch == '<' {
+			if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
 				return i, false, steps
 			}
-			if piMatchesASCIICaseInsensitiveAt(text, i, openLower) {
+			if piMatchesASCIICaseInsensitiveAt(sub, i, openLower) {
 				return -1, true, steps
 			}
 		}
@@ -1014,371 +577,335 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 	return -1, false, steps
 }
 
-// piExtractRawToolCallBlocks scans text in strictly linear O(N) time for
-// top-level raw <tool_call>, <|tool_call|>, and fenced ```tool_call blocks
-// while skipping private reasoning/channel spans, opaque markdown code fences
-// (including inside list items and blockquotes), CommonMark indented code
-// lines, inline backtick spans, list items, and blockquotes (including lazy
-// continuation lines).
+func piFindToolCallFenceClose(text string, contentStart, limit int, fenceChar byte, fenceLen int, maxBlockBytes int) (closeLineStart, closeEnd int, exceeded bool, steps int) {
+	for lineCursor := contentStart; lineCursor < limit; {
+		p, spaces, hasTab := lineCursor, 0, false
+		for p < limit && (text[p] == ' ' || text[p] == '\t') {
+			steps++
+			if text[p] == '\t' {
+				hasTab = true
+			} else {
+				spaces++
+			}
+			p++
+		}
+		if !hasTab && spaces <= 3 && p < limit && text[p] == fenceChar {
+			count := 0
+			for p+count < limit && text[p+count] == fenceChar {
+				steps++
+				count++
+			}
+			if count >= fenceLen {
+				k := p + count
+				for k < limit && (text[k] == ' ' || text[k] == '\t') {
+					steps++
+					k++
+				}
+				if k == limit {
+					return lineCursor, limit, lineCursor-contentStart > maxBlockBytes, steps
+				}
+				if w := piLineBreakWidth(text, k, limit); w > 0 {
+					return lineCursor, k + w, lineCursor-contentStart > maxBlockBytes, steps + w
+				}
+			}
+		}
+		if lineCursor-contentStart > maxBlockBytes {
+			return -1, -1, true, steps
+		}
+		for p < limit {
+			steps++
+			if w := piLineBreakWidth(text, p, limit); w > 0 {
+				p += w
+				break
+			}
+			p++
+		}
+		lineCursor = p
+		if lineCursor-contentStart > maxBlockBytes {
+			return -1, -1, true, steps
+		}
+	}
+	return -1, -1, limit-contentStart > maxBlockBytes, steps
+}
+
+func piReadLineIndent(text string, pos, limit int) (nextPos, spaces int, hasTab bool, steps int) {
+	i := pos
+	for i < limit && (text[i] == ' ' || text[i] == '\t') {
+		steps++
+		if text[i] == '\t' {
+			hasTab = true
+		} else {
+			spaces++
+		}
+		i++
+	}
+	return i, spaces, hasTab, steps
+}
+
+// piExtractRawToolCallBlocks validates text against the single-pass linear O(n)
+// positive allowlist grammar for raw local-model tool-call turns:
+//   - Stage A: optional unindented (0..3 spaces, no tabs) leading private blocks
+//   - Stage B: optional brief single-paragraph plain non-Markdown preamble
+//   - Stage C: one or more top-level <tool_call>, <|tool_call|>, or ```tool_call
+//     blocks separated only by ASCII whitespace through end-of-message.
 func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 	if len(text) == 0 {
 		return piRawToolCallScan{}
 	}
 	var res piRawToolCallScan
-	scanLimit := len(text)
-	if scanLimit > piRawToolCallMaxScanBytes {
+	if len(text) > piRawToolCallMaxScanBytes {
 		res.ExceededBounds = true
-		scanLimit = min(scanLimit, piRawToolCallMaxDetectBytes)
 	}
+	scanLimit := min(len(text), piRawToolCallMaxDetectBytes)
 
-	var inlineIdx piInlineCodeIndex
-	var containers []piScanContainer
-	leaf := piScanLeafNone
-	var fenceChar byte
-	fenceLen := 0
+	steps, i, lineSpaces, lineHasTab := 0, 0, 0, false
 
-	steps := 0
-	i := 0
-	atLineStart := true
-	allowToolCallOnLine := true
-
+	// Stage A: Optional unindented leading private reasoning/channel blocks.
 	for i < scanLimit {
-		steps++
-		if atLineStart {
-			lineEnd := min(scanLimit, piFindLineEnd(text, i))
-			pos := i
-			col := 0
-			baseCol := 0
-			matched := 0
-
-			for matched < len(containers) {
-				c := containers[matched]
-				if c.kind == piScanContainerQuote {
-					p, pc := piAdvanceSpacesMaxCols(text, pos, lineEnd, col, baseCol+4)
-					if pc-baseCol <= 3 && p < lineEnd && text[p] == '>' {
-						pos = p + 1
-						col = pc + 1
-						if pos < lineEnd && text[pos] == ' ' {
-							pos++
-							col++
-							baseCol = col
-						} else if pos < lineEnd && text[pos] == '\t' {
-							baseCol = col + 1
-							col = piNextCol(col, '\t')
-							pos++
-						} else {
-							baseCol = col
-						}
-						matched++
-						continue
-					}
-					break
-				}
-				if piIsLineBlankRange(text, pos, lineEnd) {
-					pos = lineEnd
-					matched++
-					continue
-				}
-				p, pc := pos, col
-				for p < lineEnd && pc < c.contentCol && (text[p] == ' ' || text[p] == '\t') {
-					pc = piNextCol(pc, text[p])
-					p++
-				}
-				if pc >= c.contentCol {
-					pos = p
-					col = pc
-					baseCol = c.contentCol
-					matched++
-					continue
-				}
-				break
-			}
-
-			steps += pos - i
-
-			lazyQuote := false
-			if matched < len(containers) {
-				if leaf == piScanLeafFence {
-					containers = containers[:matched]
-					leaf = piScanLeafNone
-				} else if leaf == piScanLeafParagraph &&
-					piContainersHaveQuote(containers) &&
-					piIsLazyContinuationRemainder(text, pos, col, baseCol, lineEnd) {
-					lazyQuote = true
-				} else {
-					containers = containers[:matched]
-					leaf = piScanLeafNone
-				}
-			}
-
-			if leaf == piScanLeafFence {
-				p, pc := piAdvanceSpacesMaxCols(text, pos, lineEnd, col, baseCol+4)
-				if pc-baseCol <= 3 {
-					if closeEnd := piMatchFenceCloseAtPos(text, p, lineEnd, fenceChar, fenceLen); closeEnd != -1 {
-						steps += closeEnd - pos
-						leaf = piScanLeafNone
-						i = closeEnd
-						atLineStart = true
-						continue
-					}
-				}
-				// Still inside an opaque fence: scan the line only for private
-				// spans (so private tags inside fences cannot leak out).
-				allowToolCallOnLine = false
-				i = pos
-				atLineStart = false
-				continue
-			}
-
-			if lazyQuote {
-				allowToolCallOnLine = false
-				i = pos
-				atLineStart = false
-				continue
-			}
-
-			for {
-				p, pc := piAdvanceSpacesMaxCols(text, pos, lineEnd, col, baseCol+4)
-				if p >= lineEnd || text[p] == ' ' || text[p] == '\t' || pc-baseCol > 3 {
-					break
-				}
-				if text[p] == '>' {
-					containers = append(containers, piScanContainer{kind: piScanContainerQuote})
-					leaf = piScanLeafNone
-					pos = p + 1
-					col = pc + 1
-					if pos < lineEnd && text[pos] == ' ' {
-						pos++
-						col++
-						baseCol = col
-					} else if pos < lineEnd && text[pos] == '\t' {
-						baseCol = col + 1
-						col = piNextCol(col, '\t')
-						pos++
-					} else {
-						baseCol = col
-					}
-					continue
-				}
-				if nextPos, nextCol, contentCol, ok := piMatchListMarkerAt(text, p, lineEnd, pc, leaf == piScanLeafParagraph); ok {
-					containers = append(containers, piScanContainer{kind: piScanContainerList, contentCol: contentCol})
-					leaf = piScanLeafNone
-					pos = nextPos
-					col = nextCol
-					baseCol = contentCol
-					continue
-				}
-				break
-			}
-
-			if piIsLineBlankRange(text, pos, lineEnd) {
-				leaf = piScanLeafNone
-				steps += lineEnd - pos
-				if lineEnd < scanLimit {
-					i = lineEnd + 1
-				} else {
-					i = scanLimit
-				}
-				atLineStart = true
-				continue
-			}
-
-			p, pc := piAdvanceAllSpaces(text, pos, lineEnd, col)
-			steps += p - pos
-			if pc-baseCol >= 4 {
-				if leaf != piScanLeafParagraph {
-					leaf = piScanLeafIndented
-				}
-				allowToolCallOnLine = false
-				i = p
-				atLineStart = false
-				continue
-			}
-
-			if (leaf == piScanLeafParagraph && piIsSetextUnderlineAt(text, p, lineEnd)) ||
-				piIsThematicBreakAt(text, p, lineEnd) ||
-				piIsATXHeadingAt(text, p, lineEnd) {
-				leaf = piScanLeafNone
-				allowToolCallOnLine = false
-				i = p
-				atLineStart = false
-				continue
-			}
-
-			if fence, ok := piMatchFenceOpenAtPos(text, p, lineEnd); ok {
-				steps += fence.contentStart - p
-				if fence.info == "tool_call" && len(containers) == 0 {
-					lineCursor := fence.contentStart
-					closeEnd := -1
-					closeLineStart := -1
-					for lineCursor < scanLimit {
-						cLineEnd := min(scanLimit, piFindLineEnd(text, lineCursor))
-						cp, cCol := piAdvanceSpacesMaxCols(text, lineCursor, cLineEnd, 0, 4)
-						if cCol <= 3 && (cp >= cLineEnd || (text[cp] != ' ' && text[cp] != '\t')) {
-							if matchedEnd := piMatchFenceCloseAtPos(text, cp, cLineEnd, fence.fenceChar, fence.fenceLen); matchedEnd != -1 {
-								steps += matchedEnd - lineCursor
-								closeLineStart = lineCursor
-								closeEnd = matchedEnd
-								break
-							}
-						}
-						steps += cLineEnd - lineCursor + 1
-						if cLineEnd < scanLimit {
-							lineCursor = cLineEnd + 1
-						} else {
-							lineCursor = scanLimit
-						}
-					}
-					res.UnrecoveredCandidate = true
-					if closeEnd == -1 {
-						res.Malformed = true
-						if piPayloadLooksJSONLike(text[fence.contentStart:scanLimit]) {
-							res.UnclosedJSONLike = true
-						}
-						break
-					}
-					raw := text[fence.contentStart:closeLineStart]
-					if len(raw) > piRawToolCallMaxBlockBytes {
-						res.ExceededBounds = true
-						break
-					}
-					if !res.ExceededBounds {
-						res.Blocks = append(res.Blocks, piRawToolCallBlock{
-							Kind: "fenced_tool_call",
-							Raw:  raw,
-						})
-					}
-					i = closeEnd
-					atLineStart = true
-					continue
-				}
-				leaf = piScanLeafFence
-				fenceChar = fence.fenceChar
-				fenceLen = fence.fenceLen
-				allowToolCallOnLine = false
-				i = fence.contentStart
-				atLineStart = true
-				continue
-			}
-
-			leaf = piScanLeafParagraph
-			allowToolCallOnLine = len(containers) == 0
-			i = p
-			atLineStart = false
+		nextPos, sp, tab, indSteps := piReadLineIndent(text, i, scanLimit)
+		i, lineSpaces, lineHasTab, steps = nextPos, lineSpaces+sp, lineHasTab || tab, steps+indSteps
+		if i >= scanLimit {
+			res.scanSteps = steps
+			return res
+		}
+		if w := piLineBreakWidth(text, i, scanLimit); w > 0 {
+			steps, i, lineSpaces, lineHasTab = steps+w, i+w, 0, false
 			continue
 		}
-
-		ch := text[i]
-		if ch == '<' {
-			if nextPos, crossedNL, privSteps, ok := piSkipPrivateControlSpanAt(text, i, scanLimit); ok {
-				steps += privSteps
-				i = nextPos
-				if i > 0 && text[i-1] == '\n' {
-					atLineStart = true
-				} else {
-					atLineStart = false
-					if crossedNL && leaf != piScanLeafFence {
-						allowToolCallOnLine = len(containers) == 0
-					}
+		if lineHasTab || lineSpaces >= 4 {
+			res.scanSteps = steps
+			return res
+		}
+		if text[i] == '<' {
+			if endPos, privSteps, ok := piSkipLeadingPrivateSpanAt(text, i, scanLimit); ok {
+				steps, i = steps+privSteps, endPos
+				if i >= scanLimit {
+					res.scanSteps = steps
+					return res
 				}
 				continue
 			}
 		}
+		break
+	}
+	if i >= scanLimit {
+		res.scanSteps = steps
+		return res
+	}
 
-		if leaf != piScanLeafFence && ch == '`' {
-			if spanEnd := inlineIdx.findEnd(text, i, scanLimit); spanEnd != -1 {
-				i = spanEnd
-				atLineStart = i > 0 && text[i-1] == '\n'
-				continue
+	isStageCLineOpener := func(pos int) bool {
+		if _, _, kind := piMatchToolCallTagOpenAt(text, pos, scanLimit); kind != "" {
+			return true
+		}
+		_, fenceSteps, ok := piMatchToolCallFenceOpenAt(text, pos, scanLimit)
+		steps += fenceSteps
+		return ok
+	}
+
+	stageCAtLineStart := true
+	enterStageC := isStageCLineOpener(i)
+
+	// Stage B: Optional single-paragraph plain non-Markdown preamble.
+	if !enterStageC {
+		preambleClosedByBlank := false
+		for i < scanLimit {
+			if preambleClosedByBlank {
+				res.scanSteps = steps
+				return res
 			}
-			for i < scanLimit && text[i] == '`' {
+			badStart, startSteps := piIsDisallowedPreambleLineStart(text, i, scanLimit)
+			steps += startSteps
+			if badStart {
+				res.scanSteps = steps
+				return res
+			}
+			for i < scanLimit {
+				if w := piLineBreakWidth(text, i, scanLimit); w > 0 {
+					steps, i = steps+w, i+w
+					break
+				}
 				steps++
+				ch := text[i]
+				if piIsDisallowedPreambleInlineByte(ch) {
+					res.scanSteps = steps
+					return res
+				}
+				if ch == '<' {
+					if _, _, kind := piMatchToolCallTagOpenAt(text, i, scanLimit); kind != "" {
+						stageCAtLineStart, enterStageC = false, true
+						break
+					}
+					res.scanSteps = steps
+					return res
+				}
 				i++
 			}
-			atLineStart = false
-			continue
+			if enterStageC || i >= scanLimit {
+				break
+			}
+			for {
+				nextPos, sp, tab, indSteps := piReadLineIndent(text, i, scanLimit)
+				i, lineSpaces, lineHasTab, steps = nextPos, sp, tab, steps+indSteps
+				if i >= scanLimit {
+					res.scanSteps = steps
+					return res
+				}
+				if w := piLineBreakWidth(text, i, scanLimit); w > 0 {
+					steps, i, preambleClosedByBlank = steps+w, i+w, true
+					continue
+				}
+				break
+			}
+			if lineHasTab || lineSpaces >= 4 {
+				res.scanSteps = steps
+				return res
+			}
+			if isStageCLineOpener(i) {
+				stageCAtLineStart, enterStageC = true, true
+				break
+			}
+		}
+	}
+	if !enterStageC {
+		res.scanSteps = steps
+		return res
+	}
+
+	// Stage C: Strictly one or more top-level raw tool-call blocks to EOF.
+	canOpenFence := stageCAtLineStart
+	for i < scanLimit {
+		if openLower, closeLower, kind := piMatchToolCallTagOpenAt(text, i, scanLimit); kind != "" {
+			steps += len(openLower)
+			contentStart := i + len(openLower)
+			closePos, nested, tagSteps := piFindTagBlockClose(text, contentStart, scanLimit, openLower, closeLower, piRawToolCallMaxBlockBytes)
+			steps += tagSteps
+			if nested || closePos == -1 {
+				res.UnrecoveredCandidate = true
+				jsonLike := piPayloadLooksJSONLike(text[contentStart:min(scanLimit, contentStart+piRawToolCallMaxBlockBytes)])
+				if !nested && len(text)-contentStart > piRawToolCallMaxBlockBytes {
+					res.ExceededBounds = true
+				} else {
+					res.Malformed, res.UnclosedJSONLike = true, jsonLike
+				}
+				break
+			}
+			raw := text[contentStart:closePos]
+			if len(raw) > piRawToolCallMaxBlockBytes {
+				res.ExceededBounds, res.UnrecoveredCandidate = true, true
+				break
+			}
+			res.Blocks = append(res.Blocks, piRawToolCallBlock{Kind: kind, Raw: raw})
+			i = closePos + len(closeLower)
+		} else if canOpenFence {
+			fence, fenceSteps, ok := piMatchToolCallFenceOpenAt(text, i, scanLimit)
+			steps += fenceSteps
+			if !ok {
+				res.Blocks, res.scanSteps = nil, steps
+				return res
+			}
+			if !fence.hasNewline {
+				res.UnrecoveredCandidate, res.Malformed = true, true
+				break
+			}
+			closeLineStart, closeEnd, exceeded, bodySteps := piFindToolCallFenceClose(
+				text, fence.contentStart, scanLimit, fence.fenceChar, fence.fenceLen, piRawToolCallMaxBlockBytes,
+			)
+			steps += bodySteps
+			if exceeded {
+				res.UnrecoveredCandidate, res.ExceededBounds = true, true
+				break
+			}
+			if closeEnd == -1 {
+				res.UnrecoveredCandidate, res.Malformed = true, true
+				res.UnclosedJSONLike = piPayloadLooksJSONLike(text[fence.contentStart:scanLimit])
+				break
+			}
+			res.Blocks = append(res.Blocks, piRawToolCallBlock{Kind: "fenced_tool_call", Raw: text[fence.contentStart:closeLineStart]})
+			i = closeEnd
+		} else {
+			res.Blocks, res.scanSteps = nil, steps
+			return res
 		}
 
-		if allowToolCallOnLine && ch == '<' {
-			openLower, closeLower, kind := "", "", ""
-			if piMatchesASCIICaseInsensitiveAt(text, i, piRawToolCallOpenTag) {
-				openLower = piRawToolCallOpenTag
-				closeLower = piRawToolCallCloseTag
-				kind = "xml_tool_call"
-			} else if piMatchesASCIICaseInsensitiveAt(text, i, piRawSpecialToolCallOpenTag) {
-				openLower = piRawSpecialToolCallOpenTag
-				closeLower = piRawSpecialToolCallClose
-				kind = "special_tool_call"
+		crossedLine := i > 0 && (text[i-1] == '\n' || text[i-1] == '\r')
+		indentSpaces, hasTabIndent := 0, false
+		for i < scanLimit {
+			if w := piLineBreakWidth(text, i, scanLimit); w > 0 {
+				steps, i, crossedLine, indentSpaces, hasTabIndent = steps+w, i+w, true, 0, false
+				continue
 			}
-			if kind != "" {
-				contentStart := i + len(openLower)
-				closePos, nested, tagSteps := piFindTagBlockClose(text, contentStart, scanLimit, openLower, closeLower, piRawToolCallMaxBlockBytes)
-				steps += tagSteps
-				if nested || closePos == -1 {
-					res.UnrecoveredCandidate = true
-					jsonLike := piPayloadLooksJSONLike(text[contentStart:min(scanLimit, contentStart+piRawToolCallMaxBlockBytes)])
-					if !nested && len(text)-contentStart > piRawToolCallMaxBlockBytes {
-						res.ExceededBounds = true
+			if text[i] == ' ' || text[i] == '\t' {
+				steps++
+				if crossedLine {
+					if text[i] == '\t' {
+						hasTabIndent = true
 					} else {
-						res.Malformed = true
-						res.UnclosedJSONLike = jsonLike
+						indentSpaces++
 					}
-					break
 				}
-				raw := text[contentStart:closePos]
-				if len(raw) > piRawToolCallMaxBlockBytes {
-					res.ExceededBounds = true
-					res.UnrecoveredCandidate = true
-					break
+				i++
+				continue
+			}
+			break
+		}
+		if i >= scanLimit {
+			break
+		}
+		sub := text[:scanLimit]
+		for _, delim := range []string{"<|end|>", "<|return|>"} {
+			if piMatchesASCIICaseInsensitiveAt(sub, i, delim) {
+				steps, i = steps+len(delim), i+len(delim)
+				for i < scanLimit && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+					steps++
+					i++
 				}
-				if piPayloadLooksToolAttempt(raw) {
-					res.UnrecoveredCandidate = true
+				if i < scanLimit {
+					res.Blocks, res.scanSteps = nil, steps
+					return res
 				}
-				if !res.ExceededBounds {
-					res.Blocks = append(res.Blocks, piRawToolCallBlock{
-						Kind: kind,
-						Raw:  raw,
-					})
-				}
-				i = closePos + len(closeLower)
-				atLineStart = false
+				break
+			}
+		}
+		if i >= scanLimit {
+			break
+		}
+		if crossedLine && (hasTabIndent || indentSpaces >= 4) {
+			res.Blocks, res.scanSteps = nil, steps
+			return res
+		}
+		canOpenFence = crossedLine
+		if _, _, nextKind := piMatchToolCallTagOpenAt(text, i, scanLimit); nextKind != "" {
+			continue
+		}
+		if canOpenFence {
+			if _, _, ok := piMatchToolCallFenceOpenAt(text, i, scanLimit); ok {
 				continue
 			}
 		}
-
-		atLineStart = ch == '\n'
-		i++
+		res.Blocks, res.scanSteps = nil, steps
+		return res
 	}
 
+	if !res.Malformed && !res.UnclosedJSONLike {
+		for _, blk := range res.Blocks {
+			if blk.Kind != "xml_tool_call" || piPayloadLooksToolAttempt(blk.Raw) {
+				res.UnrecoveredCandidate = true
+				break
+			}
+		}
+	}
 	if res.ExceededBounds {
 		res.Blocks = nil
 	}
-	res.scanSteps = steps + inlineIdx.steps
+	res.scanSteps = steps
 	return res
 }
 
-// piHasUnrecoveredRawToolCall reports whether raw assistant text contains an
-// unrecovered top-level raw <tool_call>, <|tool_call|>, or ```tool_call block
-// (closed, unclosed, malformed, or oversized) outside private spans, markdown
-// code fences, CommonMark indented code blocks, inline backticks, list items,
-// and blockquotes.
+// piHasUnrecoveredRawToolCall reports whether raw assistant text matches the
+// positive raw tool-call turn grammar and contains an unrecovered top-level raw
+// <tool_call>, <|tool_call|>, or ```tool_call attempt (closed, empty, unclosed,
+// malformed, or oversized).
 func piHasUnrecoveredRawToolCall(text string) bool {
 	scan := piExtractRawToolCallBlocks(text)
-	if scan.UnrecoveredCandidate || scan.UnclosedJSONLike || scan.Malformed {
-		return true
-	}
-	for _, blk := range scan.Blocks {
-		if blk.Kind == "fenced_tool_call" || piPayloadLooksToolAttempt(blk.Raw) {
-			return true
-		}
-	}
-	if len(text) > piRawToolCallMaxDetectBytes {
-		tail := strings.ToLower(text[piRawToolCallMaxDetectBytes-32:])
-		if strings.Contains(tail, "<tool_call>") ||
-			strings.Contains(tail, "<|tool_call|>") ||
-			strings.Contains(tail, "```tool_call") {
-			return true
-		}
-	}
-	return false
+	return scan.UnrecoveredCandidate || scan.UnclosedJSONLike || scan.Malformed
 }

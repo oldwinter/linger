@@ -138,30 +138,68 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			t.Fatalf("indented JSON body inside top-level tag: scan = %+v", scan)
 		}
 
-		// Public top-level <tool_call> after a closed private block, list, or blank-terminated quote still extracts.
+		// Public top-level <tool_call> after unindented closed private blocks or single-paragraph plain preamble still extracts.
 		for _, validAfterContext := range []string{
 			"<think>plan</think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"<think>\n> quote inside think\n```xml\n</think>\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
-			"- Checked step 1\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
-			"> Example:\n\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"<|channel|>\u0085analysis<|message|>plan<|end|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"Let me inspect the file.\n\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 		} {
 			if scan := piExtractRawToolCallBlocks(validAfterContext); len(scan.Blocks) != 1 || !piHasUnrecoveredRawToolCall(validAfterContext) {
 				t.Fatalf("validAfterContext %q: scan = %+v", validAfterContext, scan)
 			}
 		}
+
+		// R4 positive allowlist rejections: indented multiline private spans, CommonMark/GFM/HTML/setext/CR constructs,
+		// fence-header private tags, leading control JSON envelopes, list/quote preambles, and trailing prose after </tool_call>.
+		r4Rejected := []string{
+			"- Checked step 1\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"> Example:\n\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"    <think>NOTE\n    </think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"\t<|analysis|>NOTE\n\t<|final|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"  <think>NOTE</think>  <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"\\` `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>`",
+			"`\n===\n`<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>`",
+			"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n---",
+			"Example\r\r    <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"```xml <think>NOTE\n```\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n</think>Visible",
+			"<|channel|>\u0085analysis<|message|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call><|end|>Visible",
+			`{"action":"NO_REPLY","content":"<tool_call>{}</tool_call>"}`,
+			`{"action":"NO_REPLY","content":<tool_call>{"name":"read","arguments":{"path":"fixture.txt"}}</tool_call>`,
+			"Use <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call> to read files.",
+			"Paragraph 1.\n\nParagraph 2.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"~~~xml\n" + strings.Repeat("a", 4_194_400) + "\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n~~~",
+		}
+		for _, text := range r4Rejected {
+			scan := piExtractRawToolCallBlocks(text)
+			if len(scan.Blocks) != 0 || scan.Malformed || scan.UnrecoveredCandidate {
+				t.Fatalf("r4Rejected len=%d: unexpected scan = %+v", len(text), scan)
+			}
+			if piHasUnrecoveredRawToolCall(text) {
+				t.Fatalf("r4Rejected len=%d: piHasUnrecoveredRawToolCall = true, want false", len(text))
+			}
+		}
 	})
 
-	t.Run("flags unclosed, malformed fenced, and oversized raw tool calls while ignoring non-JSON xml prose", func(t *testing.T) {
+	t.Run("flags unclosed, empty closed, malformed fenced, and oversized raw tool calls while ignoring non-JSON xml prose", func(t *testing.T) {
 		t.Parallel()
 		detected := []string{
 			`<tool_call>{}`,
 			"Working. <tool_call>",
 			"Working. <tool_call>   ",
+			"Working. <tool_call></tool_call>",
+			"Working. <tool_call>  </tool_call>",
+			"Working. <|tool_call|><|/tool_call|>",
+			"Working. <tool_call><think>NOTE",
 			`Working. <tool_call>"name":"read"</tool_call>`,
 			"Working. <tool_call>" + strings.Repeat(" ", 513) + "{",
 			"Working. <tool_call>{" + strings.Repeat("x", 262144),
 			strings.Repeat("a", piRawToolCallMaxScanBytes+64) + `<tool_call>{"name":"read"}</tool_call>`,
+			strings.Repeat("a", 4_194_400) + "\n~~~tool_call\n{}\n~~~",
 			`Working. <tool_call>{<tool_call>{}</tool_call>TAIL}</tool_call>`,
+			"```tool_call" + strings.Repeat(" ", 256) + "\n{\"name\":\"absent\"}\n```",
+			"<tool_call>~~~json\n{\"name\":\"absent\",\"arguments\":{\"path\":\"</tool_call>TAIL\"}}\n~~~\n</tool_call>",
+			strings.Repeat("<|tool_call|>", 33) + "{}" + strings.Repeat("<|/tool_call|>", 32) + "TAIL<|/tool_call|>",
 			"```tool_call\n{}\n```",
 			"```tool_call\n{broken",
 			"```tool_call\nread(path='a.go')\n```",
@@ -226,6 +264,9 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"<tool_call>" + strings.Repeat(",   ", 8_000) + "</tool_call>",
 			strings.Repeat("> <tool_call>{\"name\":\"read\"}</tool_call>\n", 4_000),
 			strings.Repeat("    <tool_call>{\"name\":\"read\"}</tool_call>\n", 4_000),
+			strings.Repeat("- ", 8_000) + "x",
+			strings.Repeat("+ ", 8_000) + "x\n" + strings.Repeat("  ", 8_000) + "y",
+			strings.Repeat("+ ", 8_000) + "> a\n" + strings.Repeat("z\n", 8_000),
 		}
 		for idx, in := range inputs {
 			scan := piExtractRawToolCallBlocks(in)
@@ -355,6 +396,7 @@ func TestPiIsLocalRawToolCallModel(t *testing.T) {
 		{"xai cloud", "llama.cpp", "xai/grok-4", "xai", "grok-4"},
 		{"deepseek cloud", "llama.cpp", "deepseek/deepseek-r1", "deepseek", "deepseek-r1"},
 		{"arbitrary unknown cloud provider", "llama.cpp", "", "my-cloud-vendor", "mlx-community/qwen"},
+		{"omlx-cloud-proxy non-canonical prefix", "omlx", "omlx-cloud-proxy/qwen3-8b", "omlx-cloud-proxy", "qwen3-8b"},
 		{"BYOK with localEngine", "polystrata", "localmodels-byok/qwen3-8b", "localmodels-byok", "qwen3-8b"},
 		{"localmodels-library/localmodels-byok nested", "polystrata", "localmodels-library/localmodels-byok/qwen3-8b", "localmodels-library", "localmodels-byok/qwen3-8b"},
 		{"localmodels-library/localmodels-byok pinned", "polystrata", "localmodels-library/localmodels-byok/qwen3-8b", "", ""},
@@ -381,13 +423,18 @@ func TestPiMarkupFilterRawToolCallsAndMarkdownProtection(t *testing.T) {
 	}{
 		{"unclosed xml json", "<tool_call>{}", "", true},
 		{"fenced tool_call", "```tool_call\n{}\n```", "", true},
-		{"fenced tool_call with surrounding prose", "Before\n```tool_call\n{\"name\":\"read\"}\n```\nAfter", "Before\nAfter", true},
+		{"padded fenced tool_call", "```tool_call" + strings.Repeat(" ", 256) + "\n{\"name\":\"absent\",\"arguments\":{\"path\":\"</tool_call>TAIL\"}}\n```", "", true},
+		{"tilde inner json wrapper", "<tool_call>~~~json\n{\"name\":\"absent\",\"arguments\":{\"path\":\"</tool_call>TAIL\"}}\n~~~\n</tool_call>", "", true},
+		{"depth-33 special tool_call", strings.Repeat("<|tool_call|>", 33) + "{}" + strings.Repeat("<|/tool_call|>", 32) + "TAIL<|/tool_call|>", "", true},
+		{"empty closed xml tool_call", "Working. <tool_call>  </tool_call>", "Working. ", true},
+		{"empty closed special tool_call", "Working. <|tool_call|><|/tool_call|>", "Working. ", true},
+		{"fenced tool_call with surrounding prose", "Before\n```tool_call\n{\"name\":\"read\"}\n```\nAfter", "Before\nAfter", false},
 		{"quoted close tag in json string", `<tool_call>{"text":"foo </tool_call> bar"}</tool_call>`, "", true},
-		{"quoted close tag with trailing prose", `<tool_call>{"text":"foo </tool_call> bar"}</tool_call>Done`, "Done", true},
-		{"escaped quote before quoted close tag", `<tool_call>{"text":"a \" </tool_call> b \\"} </tool_call>Done`, "Done", true},
+		{"quoted close tag with trailing prose", `<tool_call>{"text":"foo </tool_call> bar"}</tool_call>Done`, "Done", false},
+		{"escaped quote before quoted close tag", `<tool_call>{"text":"a \" </tool_call> b \\"} </tool_call>Done`, "Done", false},
 		{"unclosed quoted close tag", `<tool_call>{"text":"foo </tool_call> bar"`, "", true},
-		{"inner json fence with quoted close tag", "<tool_call>\n```json\n{\"text\":\"foo </tool_call> bar\"}\n```\n</tool_call>OK", "OK", true},
-		{"special tool_call with quoted close tag", `<|tool_call|>{"text":"<|/tool_call|>"}<|/tool_call|>OK`, "OK", true},
+		{"inner json fence with quoted close tag", "<tool_call>\n```json\n{\"text\":\"foo </tool_call> bar\"}\n```\n</tool_call>OK", "OK", false},
+		{"special tool_call with quoted close tag", `<|tool_call|>{"text":"<|/tool_call|>"}<|/tool_call|>OK`, "OK", false},
 	}
 	for _, tc := range suppressed {
 		if got := piHasUnrecoveredRawToolCall(tc.input); got != tc.detected {
@@ -867,6 +914,10 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			"- ~~~xml\n  <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n  ~~~",
 			"1. ```xml\n   <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n   ```",
 			"> Example:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"Example `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>` here.",
+			"Example ``<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>`` here.",
+			"\\` `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>`",
+			"# Heading <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 		}
 		for _, text := range preservedExamples {
 			outcome, prompts, _ := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
@@ -899,6 +950,14 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			{
 				text: "\t<|analysis|><tool_call>{\"name\":\"read\"}</tool_call><|final|>Visible",
 				want: "\tVisible",
+			},
+			{
+				text: "    <think>NOTE\n    </think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+				want: "    <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			},
+			{
+				text: `{"action":"NO_REPLY","content":"<tool_call>{}</tool_call>"}`,
+				want: "",
 			},
 		}
 		for _, tc := range privateExamples {

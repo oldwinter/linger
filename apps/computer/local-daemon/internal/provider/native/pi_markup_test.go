@@ -173,6 +173,31 @@ var piMarkupExamples = map[string]string{
 	"<tool_call>\u00a0" + `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}</tool_call>`: "",
 	"<tool_call>\n```json" + strings.Repeat(" ", 40) + "\n" + `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}` + "\n```\n</tool_call>After": "After",
 	`<|tool_call|>{<|tool_call|>{}<|/tool_call|>TAIL}<|/tool_call|>After`:                                                                           "After",
+
+	// P1-8 R4: indented multiline private spans retain public line indentation,
+	// escaped backticks / multi-backtick / multiline inline code / ATX headings /
+	// lone-CR indentation preserve documentation examples, fence headers strip
+	// embedded private spans, padded tool_call headers and tilde/4-backtick inner
+	// wrappers never expose payloads, depth-33 special tokens stay suppressed,
+	// and unclosed XML tool blocks with nested private tags drop cleanly at EOF.
+	"    <think>NOTE\n    </think><tool_call>{\"name\":\"read\"}</tool_call>":                                                "    <tool_call>{\"name\":\"read\"}</tool_call>",
+	"  <think>NOTE</think>  <tool_call>{\"name\":\"read\"}</tool_call>":                                                      "    <tool_call>{\"name\":\"read\"}</tool_call>",
+	"\t<|analysis|>NOTE\n\t<|final|><tool_call>{\"name\":\"read\"}</tool_call>":                                              "\t<tool_call>{\"name\":\"read\"}</tool_call>",
+	"\\` `<tool_call>{\"name\":\"read\"}</tool_call>`":                                                                       "\\` `<tool_call>{\"name\":\"read\"}</tool_call>`",
+	"`\n===\n`<tool_call>{\"name\":\"read\"}</tool_call>`":                                                                   "`\n===\n`<tool_call>{\"name\":\"read\"}</tool_call>`",
+	"Example\r\r    <tool_call>{\"name\":\"read\"}</tool_call>":                                                              "Example\r\r    <tool_call>{\"name\":\"read\"}</tool_call>",
+	"```xml <think>NOTE\n```\n<tool_call>{\"name\":\"read\"}</tool_call>\n</think>Visible":                                   "```xml Visible",
+	"Working. <tool_call>  </tool_call>":                                                                                     "Working. ",
+	"Working. <|tool_call|><|/tool_call|>":                                                                                   "Working. ",
+	"```tool_call" + strings.Repeat(" ", 256) + "\n{\"name\":\"absent\",\"arguments\":{\"path\":\"</tool_call>TAIL\"}}\n```": "",
+	"<tool_call>~~~json\n{\"name\":\"absent\",\"arguments\":{\"path\":\"</tool_call>TAIL\"}}\n~~~\n</tool_call>":             "",
+	"<tool_call>````json\n{\"name\":\"absent\",\"arguments\":{\"path\":\"</tool_call>TAIL\"}}\n````\n</tool_call>":           "",
+	strings.Repeat("<|tool_call|>", 33) + "{}" + strings.Repeat("<|/tool_call|>", 32) + "TAIL<|/tool_call|>":                 "",
+	"Example `<tool_call>{\"name\":\"read\"}</tool_call>` here.":                                                             "Example `<tool_call>{\"name\":\"read\"}</tool_call>` here.",
+	"Example ``<tool_call>{\"name\":\"read\"}</tool_call>`` here.":                                                           "Example ``<tool_call>{\"name\":\"read\"}</tool_call>`` here.",
+	"Example `<tool_call>\n{\"name\":\"read\"}\n</tool_call>` here.":                                                         "Example `<tool_call>\n{\"name\":\"read\"}\n</tool_call>` here.",
+	"# Heading <tool_call>{\"name\":\"read\"}</tool_call>":                                                                   "# Heading <tool_call>{\"name\":\"read\"}</tool_call>",
+	"Working. <tool_call><think>NOTE":                                                                                        "Working. ",
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {

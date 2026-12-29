@@ -90,11 +90,28 @@ interface PiMcpModule {
   resolveDeferComputerMcp: (opts?: Record<string, unknown>) => boolean;
 }
 
+function isPiMcpModule(mod: unknown): mod is PiMcpModule {
+  return (
+    typeof mod === "object" &&
+    mod !== null &&
+    "default" in mod &&
+    typeof mod.default === "function" &&
+    "extractRawToolCallBlocks" in mod &&
+    typeof mod.extractRawToolCallBlocks === "function" &&
+    "repairRawToolCallsFromMessage" in mod &&
+    typeof mod.repairRawToolCallsFromMessage === "function"
+  );
+}
+
 let piMcp: PiMcpModule;
 
 beforeAll(async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
-  piMcp = (await import(entry)) as PiMcpModule;
+  const loaded: unknown = await import(entry);
+  if (!isPiMcpModule(loaded)) {
+    throw new Error("tools/pi-mcp.mjs missing expected exports");
+  }
+  piMcp = loaded;
 });
 
 interface FakeToolDef {
@@ -450,6 +467,14 @@ describe("Gap A: context-aware computer MCP exposure", () => {
         id: "mlx-community/test",
         contextWindow: 32768,
         engine: "llama.cpp",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "omlx-cloud-proxy",
+        id: "qwen3-8b",
+        contextWindow: 32768,
+        engine: "omlx",
       }),
     ).toBe(false);
     expect(
@@ -1257,6 +1282,21 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<|analysis|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|final|>Visible',
       '<|channel|>analysis<|message|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|channel|>final<|message|>Visible',
       '<|channel|>\u00a0analysis<|message|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|end|>Visible',
+      '<|channel|>\u0085analysis<|message|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|end|>Visible',
+      '    <think>NOTE\n    </think><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '\t<|analysis|>NOTE\n\t<|final|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '  <think>NOTE</think>  <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '\\` `<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>`',
+      '`\n===\n`<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>`',
+      'Example <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>\n---',
+      'Example\r\r    <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '```xml <think>NOTE\n```\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>\n</think>Visible',
+      '{"action":"NO_REPLY","content":<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '{"action":"NO_REPLY","content":"<tool_call>{}</tool_call>"}',
+      '- Checked step 1\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '> Example:\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      'Use <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call> to read files.',
+      'Paragraph 1.\n\nParagraph 2.\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
     ];
 
     for (const text of examples) {
@@ -1285,16 +1325,72 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<tool_call>\n    {"name": "read", "arguments": {"path": "a.ts"}}\n</tool_call>';
     expect(piMcp.extractRawToolCallBlocks(indentedBody).blocks).toHaveLength(1);
 
-    // Public top-level <tool_call> after closed <think>, list, or blank-terminated quote still repairs,
+    // Public top-level <tool_call> after unindented closed private blocks or single-paragraph plain preamble still repairs,
     // and literal <think> inside a JSON string argument is preserved untouched.
     for (const validAfter of [
       '<think>plan</think><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '<think>\n> quote\n```xml\n</think>\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
-      '- Checked step 1\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
-      '> Example:\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '<|channel|>\u0085analysis<|message|>plan<|end|><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      'Let me inspect.\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
     ]) {
       expect(piMcp.extractRawToolCallBlocks(validAfter).blocks).toHaveLength(1);
     }
+
+    // Split assistant text blocks evaluate private and Markdown context across the full combined turn text (R3-11).
+    for (const splitProtected of [
+      [
+        "<think>",
+        '<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+        "</think>Visible",
+      ],
+      [
+        "<|analysis|>",
+        '<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+        "<|final|>Visible",
+      ],
+      [
+        "```xml\n",
+        '<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+        "\n```",
+      ],
+    ]) {
+      expect(
+        piMcp.repairRawToolCallsFromMessage(
+          {
+            role: "assistant",
+            stopReason: "stop",
+            content: splitProtected.map((text) => ({ type: "text", text })),
+          },
+          pi,
+          { model: localQwen },
+        ),
+      ).toBeUndefined();
+    }
+    const splitRepaired = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          { type: "text", text: "Let me check.\n<tool_" },
+          {
+            type: "text",
+            text: 'call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+          },
+        ],
+      },
+      pi,
+      { model: localQwen },
+    );
+    expect(splitRepaired?.repairedCount).toBe(1);
+    expect(splitRepaired?.message.content).toEqual([
+      { type: "text", text: "Let me check." },
+      {
+        type: "toolCall",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
+        name: "read",
+        arguments: { path: "a.ts" },
+      },
+    ]);
     const writeWithThinkLiteral = piMcp.repairRawToolCallsFromMessage(
       {
         role: "assistant",
@@ -1571,6 +1667,9 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       `${'> <tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}`,
       `${'    <tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}`,
       `${"[".repeat(10_000)}${"]".repeat(10_000)}`,
+      `${"- ".repeat(8_000)}x`,
+      `${"+ ".repeat(8_000)}x\n${"  ".repeat(8_000)}y`,
+      `${"+ ".repeat(8_000)}> a\n${"z\n".repeat(8_000)}`,
     ];
 
     for (const input of adversarialInputs) {
