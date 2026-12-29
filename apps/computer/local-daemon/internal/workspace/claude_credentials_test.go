@@ -182,7 +182,7 @@ func TestClaudeModelInvokeEnvironmentKeepsANativeRefreshAcrossCalls(t *testing.T
 	_, environment := claudeSource(t)
 	stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"host","expiresAt":1}}`)
 	configRoot := filepath.Join(t.TempDir(), "model-invoke", ".claude")
-	prepared, err := ClaudeModelInvokeEnvironment(configRoot, environment)
+	prepared, err := ClaudeModelInvokeEnvironment(t.Context(), configRoot, environment)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestClaudeModelInvokeEnvironmentKeepsANativeRefreshAcrossCalls(t *testing.T
 	if err := os.WriteFile(filepath.Join(configRoot, ".credentials.json"), []byte(refreshed), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ClaudeModelInvokeEnvironment(configRoot, environment); err != nil {
+	if _, err := ClaudeModelInvokeEnvironment(t.Context(), configRoot, environment); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(configRoot, ".credentials.json"))
@@ -358,7 +358,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 				t.Fatal(err)
 			}
 		}
-		if _, err := ConfigureClaudeContextHome(home, workspaceDir, "", environment, nil); err != nil {
+		if _, err := ConfigureClaudeContextHome(t.Context(), home, workspaceDir, "", environment, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := privatefs.CheckPath(configRoot, "directory", true); err != nil {
@@ -442,7 +442,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 				t.Fatal(err)
 			}
 		}
-		if _, err := ClaudeModelInvokeEnvironment(configRoot, environment); err != nil {
+		if _, err := ClaudeModelInvokeEnvironment(t.Context(), configRoot, environment); err != nil {
 			t.Fatal(err)
 		}
 		if err := privatefs.CheckPath(configRoot, "directory", true); err != nil {

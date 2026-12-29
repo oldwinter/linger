@@ -24,6 +24,12 @@ var claudeKeychainRemove = removeClaudeKeychain
 // retireResident stops a parked Claude process on configRoot before any store
 // changes; nil means no process can be using configRoot.
 func configureClaudeCredentials(ctx context.Context, configRoot string, environment map[string]string, retireResident func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	source := environment["CLAUDE_CONFIG_DIR"]
 	keychainRoot := source // Empty selects Claude's default, unsuffixed login.
 	if source == "" {
@@ -198,7 +204,9 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
-			_ = claudeKeychainRemove(context.Background(), configRoot)
+			if ctx.Err() == nil {
+				_ = claudeKeychainRemove(ctx, configRoot)
+			}
 			_ = removeRoot()
 		})
 	}
@@ -213,9 +221,28 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 	return prepared, release, nil
 }
 
-// claudeModelInvokeMu serializes credential reconciliation on the shared
-// model invocation configuration root.
-var claudeModelInvokeMu sync.Mutex
+// claudeModelInvokeSem serializes credential reconciliation on the shared
+// model invocation configuration root while remaining context-cancelable.
+var claudeModelInvokeSem = make(chan struct{}, 1)
+
+func acquireContextLock(ctx context.Context, sem chan struct{}) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // ClaudeModelInvokeEnvironment points a model call at configRoot, a
 // Daemon-owned Claude configuration root that outlives the call. Claude writes
@@ -224,7 +251,13 @@ var claudeModelInvokeMu sync.Mutex
 // from the stale Host login again. Like a Context Runtime home, the root keeps
 // its newer native refresh until the Host login itself changes; the Host login
 // is never written.
-func ClaudeModelInvokeEnvironment(configRoot string, environment map[string]string) (map[string]string, error) {
+func ClaudeModelInvokeEnvironment(ctx context.Context, configRoot string, environment map[string]string) (map[string]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(configRoot) {
 		return nil, errors.New("Claude model invocation configuration root must be absolute")
 	}
@@ -232,8 +265,10 @@ func ClaudeModelInvokeEnvironment(configRoot string, environment map[string]stri
 	for name, value := range environment {
 		prepared[name] = value
 	}
-	claudeModelInvokeMu.Lock()
-	defer claudeModelInvokeMu.Unlock()
+	if err := acquireContextLock(ctx, claudeModelInvokeSem); err != nil {
+		return nil, err
+	}
+	defer func() { <-claudeModelInvokeSem }()
 	if err := privatefs.EnsureDir(configRoot); err != nil {
 		return nil, err
 	}
@@ -244,7 +279,7 @@ func ClaudeModelInvokeEnvironment(configRoot string, environment map[string]stri
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("Claude configuration must be a managed directory")
 	}
-	if err := configureClaudeCredentials(context.Background(), configRoot, prepared, nil); err != nil {
+	if err := configureClaudeCredentials(ctx, configRoot, prepared, nil); err != nil {
 		return nil, err
 	}
 	return prepared, nil

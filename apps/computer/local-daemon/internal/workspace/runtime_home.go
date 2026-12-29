@@ -49,9 +49,6 @@ const (
 	runtimeHomeEvictingPrefix   = ".evicting-"
 )
 
-// Authentication checks cannot make a newly arriving Operation fail its home claim.
-var claudeAuthCheckMu sync.Mutex
-
 var (
 	// ErrRuntimeHomeInUse reports that another active Operation or eviction
 	// currently owns the requested Runtime home directory.
@@ -159,11 +156,10 @@ func PrepareCodexRuntimeHomeForWorkingDir(ctx context.Context, root, sharedHome 
 }
 
 func PrepareClaudeRuntimeHome(ctx context.Context, root string, identity RuntimeHomeIdentity) (*RuntimeHome, error) {
-	claudeAuthCheckMu.Lock()
-	defer claudeAuthCheckMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := acquireClaudeAuthCheckLock(ctx); err != nil {
 		return nil, err
 	}
+	defer releaseClaudeAuthCheckLock()
 	if identity.ProviderType != "claude" {
 		return nil, errors.New("Claude Runtime home identity is invalid")
 	}

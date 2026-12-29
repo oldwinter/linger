@@ -45,7 +45,9 @@ func runClaudeKeychain(ctx context.Context, action, configRoot string) ([]byte, 
 	}
 	keychainCtx, cancel := context.WithTimeout(ctx, claudeKeychainTimeout)
 	defer cancel()
-	output, err := exec.CommandContext(keychainCtx, "security", args...).Output()
+	cmd := exec.CommandContext(keychainCtx, "security", args...)
+	cmd.WaitDelay = 200 * time.Millisecond
+	output, err := cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 44 {
 		return nil, nil

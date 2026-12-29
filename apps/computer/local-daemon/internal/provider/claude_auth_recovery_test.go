@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -481,6 +482,148 @@ echo '{"loggedIn":true}'
 		}
 		if got := strings.Count(string(rawTrace), "\n"); got != 2 {
 			t.Fatalf("ran %d probes for [0, -1s, cap, 3s], want 2 (1 coalesced default + 1 explicit short):\n%s", got, rawTrace)
+		}
+	})
+}
+
+func TestRefreshRuntimeAuthenticationNeverFlipsToReadyAfterCallerDeadline(t *testing.T) {
+	root := t.TempDir()
+	homes := filepath.Join(root, "runtime-homes")
+	managedConfig := filepath.Join(homes, "claude", strings.Repeat("f", 64), ".claude")
+	if err := os.MkdirAll(managedConfig, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	managedCred := `{"claudeAiOauth":{"accessToken":"managed-token","expiresAt":4102448400000}}`
+	if err := os.WriteFile(filepath.Join(managedConfig, ".credentials.json"), []byte(managedCred), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	securityPath := filepath.Join(root, "security")
+	if err := os.WriteFile(securityPath, []byte("#!/bin/sh\nexit 44\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	tracePath := filepath.Join(root, "managed-cli-trace")
+	executable := filepath.Join(root, "claude")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR\" >> \"$AUTH_TRACE\"\necho '{\"loggedIn\":true}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	origClaude := runtimeDetectionPolicies["claude"]
+	t.Cleanup(func() { runtimeDetectionPolicies["claude"] = origClaude })
+
+	var mu sync.Mutex
+	var currentParentDone <-chan struct{}
+	runtimeDetectionPolicies["claude"] = runtimeDetectionPolicy{
+		authenticationProbe: func(ctx context.Context, _ string, _ map[string]string, _ time.Duration, _ probeOptions) runtimeProbeOutcome {
+			mu.Lock()
+			parentDone := currentParentDone
+			mu.Unlock()
+			select {
+			case <-parentDone:
+				// Return ready strictly after the caller's deadline has fired.
+				return runtimeProbeOutcome{Status: "ready"}
+			case <-ctx.Done():
+				return canceledProbeOutcome(context.Cause(ctx))
+			}
+		},
+		authenticationBeforeProtocol: true,
+		authenticationRefresh:        true,
+	}
+
+	current := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+		Type:           "claude",
+		Status:         "authentication_required",
+		ExecutablePath: executable,
+		Error:          &DiagnosticError{Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Claude Code login is required"},
+	}}}
+	opts := DiscoveryOptions{
+		RuntimeHomeRoot: homes,
+		Timeout:         0,
+		Environment: map[string]string{
+			"HOME":       root,
+			"PATH":       root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"AUTH_TRACE": tracePath,
+		},
+	}
+
+	logged := captureSyncProbeLog(t)
+	readyFlips := 0
+	for iter := range 100 {
+		parentCtx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		mu.Lock()
+		currentParentDone = parentCtx.Done()
+		mu.Unlock()
+		refreshed, err := RefreshRuntimeAuthentication(parentCtx, current, opts)
+		cancel()
+		if err != nil {
+			t.Fatalf("iter %d: RefreshRuntimeAuthentication error = %v", iter, err)
+		}
+		if len(refreshed.Diagnostics) != 1 {
+			t.Fatalf("iter %d: diagnostics len = %d, want 1", iter, len(refreshed.Diagnostics))
+		}
+		if refreshed.Diagnostics[0].Status == "ready" {
+			readyFlips++
+		}
+		if refreshed.Diagnostics[0].Status != "error" || !refreshed.Diagnostics[0].authProbeTimedOut {
+			t.Fatalf("iter %d: refreshed diagnostic = %+v, want timed-out error (never ready)", iter, refreshed.Diagnostics[0])
+		}
+	}
+	if readyFlips != 0 {
+		t.Fatalf("late ready after caller deadline flipped authentication_required -> ready %d/100 times, want 0/100", readyFlips)
+	}
+	if strings.Contains(logged.String(), "runner.runtime_auth.context_check_incomplete") {
+		t.Fatalf("late ready after caller deadline emitted spurious context_check_incomplete warning:\n%s", logged.String())
+	}
+	if rawTrace, err := os.ReadFile(tracePath); err == nil && len(strings.TrimSpace(string(rawTrace))) > 0 {
+		t.Fatalf("late ready after caller deadline still ran managed CLI probes:\n%s", rawTrace)
+	}
+
+	// Multi-waiter check: Waiter 1 expires BEFORE host publishes ready while
+	// Waiter 2 stays alive; Waiter 1 must get timeout error (not ready) and
+	// Waiter 2 must receive ready.
+	t.Run("multi_waiter_rejects_late_ready_for_expired_waiter_only", func(t *testing.T) {
+		sf := newAuthProbeSingleFlight()
+		waiter1Expired := make(chan struct{})
+		releaseReady := make(chan struct{})
+		leaderDone := make(chan runtimeProbeOutcome, 1)
+
+		go func() {
+			out, _ := sf.do(t.Context(), "claude-late-ready-multi-waiter", func(flightCtx context.Context) runtimeProbeOutcome {
+				<-releaseReady
+				publishOptionalAuthScanState(flightCtx, "claude", runtimeProbeOutcome{Status: "ready"})
+				return runtimeProbeOutcome{Status: "ready"}
+			})
+			leaderDone <- out
+		}()
+		waiter1Ctx, cancel1 := context.WithTimeout(t.Context(), 25*time.Millisecond)
+		defer cancel1()
+		// Wait until leader has registered the flight before joining as Waiter 1.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sf.mu.Lock()
+			_, ok := sf.inFlight["claude-late-ready-multi-waiter"]
+			sf.mu.Unlock()
+			if ok {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		go func() {
+			<-waiter1Ctx.Done()
+			close(waiter1Expired)
+			close(releaseReady)
+		}()
+		out1, shared1 := sf.do(waiter1Ctx, "claude-late-ready-multi-waiter", func(context.Context) runtimeProbeOutcome {
+			t.Error("waiter 1 started duplicate flight")
+			return runtimeProbeOutcome{Status: "ready"}
+		})
+		<-waiter1Expired
+		outLeader := <-leaderDone
+		if !shared1 || out1.Status != "error" || !out1.timedOut || out1.failureKind != runtimeProbeFailureTimeout {
+			t.Fatalf("expired waiter 1 got (shared=%v, %+v), want timeout error (not ready)", shared1, out1)
+		}
+		if outLeader.Status != "ready" {
+			t.Fatalf("live leader got %+v, want ready", outLeader)
 		}
 	})
 }

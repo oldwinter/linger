@@ -1164,7 +1164,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 
 		case "claude":
 			var inherited []string
-			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(runtimeHome.Path, spec.ContextWorkspaceDir(), spec.PluginSkills.Root, environment, func() error {
+			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(ctx, runtimeHome.Path, spec.ContextWorkspaceDir(), spec.PluginSkills.Root, environment, func() error {
 				return retireClaudeResident(runtimeHome.Path)
 			})
 			if capabilityErr == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.AnthropicBaseURL) != "" {

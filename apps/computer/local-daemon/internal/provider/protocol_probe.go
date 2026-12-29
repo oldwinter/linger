@@ -392,8 +392,16 @@ func probeClaudeAuthentication(ctx context.Context, executable string, environme
 			timedOut: errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(hostCtx), context.DeadlineExceeded),
 		}
 	}
-	defer release()
-	return probeClaudeAuthStatus(hostCtx, executable, prepared, effectiveTimeout)
+	outcome := probeClaudeAuthStatus(hostCtx, executable, prepared, effectiveTimeout)
+	release()
+	if outcome.Status == "ready" && (ctx.Err() != nil || hostCtx.Err() != nil) {
+		cause := context.Cause(ctx)
+		if cause == nil {
+			cause = context.Cause(hostCtx)
+		}
+		return canceledProbeOutcome(cause)
+	}
+	return outcome
 }
 
 func probeClaudeAuthStatus(ctx context.Context, executable string, prepared map[string]string, timeout time.Duration) runtimeProbeOutcome {
@@ -567,7 +575,9 @@ func runRuntimeAuthenticationProbe(ctx context.Context, runtimeType, executable 
 	if runtimeType != "claude" || outcome.Status != "ready" || options.runtimeHomeRoot == "" || ctx.Err() != nil {
 		return outcome
 	}
-	publishOptionalAuthScanState(ctx, runtimeType, outcome)
+	if !publishOptionalAuthScanState(ctx, runtimeType, outcome) {
+		return outcome
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancel()
 	err := localworkspace.VisitClaudeAuthEnvironments(probeCtx, options.runtimeHomeRoot, environment, retireClaudeResident, func(prepared map[string]string) error {

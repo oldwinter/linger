@@ -202,4 +202,62 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"fixture"}}'
 			t.Fatalf("readClaudeKeychain(exit 1) err = %v, want generic non-timeout error without stderr", err)
 		}
 	})
+
+	// Configured daemon root (ClaudeModelInvokeEnvironment) and resident
+	// context home (ConfigureClaudeContextHome) propagate caller cancellation
+	// and deadlines promptly instead of blocking for 5s.
+	t.Run("configured_root_and_context_home_respect_caller_cancellation_and_deadline", func(t *testing.T) {
+		t.Setenv("EXIT_CODE_STUB", "")
+		t.Setenv("SLEEP_STUB", "1")
+
+		configuredRoot := filepath.Join(root, "configured-daemon-root", ".claude")
+		ctxDeadline, cancelDeadline := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancelDeadline()
+		started := time.Now()
+		if _, err := ClaudeModelInvokeEnvironment(ctxDeadline, configuredRoot, map[string]string{"HOME": root}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ClaudeModelInvokeEnvironment(150ms) err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(started); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("ClaudeModelInvokeEnvironment blocked for %v past 150ms deadline", elapsed)
+		}
+
+		ctxHome := filepath.Join(root, "context-home")
+		ctxWorkspace := filepath.Join(root, "context-workspace")
+		if err := os.MkdirAll(ctxWorkspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		homeDeadline, homeCancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer homeCancel()
+		homeStarted := time.Now()
+		if _, err := ConfigureClaudeContextHome(homeDeadline, ctxHome, ctxWorkspace, "", map[string]string{"HOME": root}, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ConfigureClaudeContextHome(150ms) err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(homeStarted); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("ConfigureClaudeContextHome blocked for %v past 150ms deadline", elapsed)
+		}
+
+		// Probe cleanup release() also aborts promptly when the probe context
+		// expires during delete-generic-password instead of stalling 5s.
+		t.Setenv("SLEEP_STUB", "0")
+		probeCtx, probeCancel := context.WithCancel(t.Context())
+		prepared, release, err := ClaudeProbeEnvironment(probeCtx, map[string]string{"HOME": root}, filepath.Join(root, "release-tmp"))
+		if err != nil {
+			probeCancel()
+			t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+		}
+		probeDir := filepath.Dir(prepared["CLAUDE_CONFIG_DIR"])
+		t.Setenv("SLEEP_STUB", "1")
+		releaseStarted := time.Now()
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			probeCancel()
+		}()
+		release()
+		if elapsed := time.Since(releaseStarted); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("ClaudeProbeEnvironment release blocked for %v after context cancel", elapsed)
+		}
+		if _, err := os.Stat(probeDir); !os.IsNotExist(err) {
+			t.Fatalf("ClaudeProbeEnvironment release leaked probe dir %q: err=%v", probeDir, err)
+		}
+	})
 }

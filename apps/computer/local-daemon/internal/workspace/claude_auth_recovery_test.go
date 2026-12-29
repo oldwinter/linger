@@ -226,3 +226,86 @@ func TestClaudeAuthCheckCostDoesNotGrowWithIdleHomes(t *testing.T) {
 		t.Fatalf("reconciled %d homes, want %d: %v", len(reconciled), claudeAuthCheckHomes, err)
 	}
 }
+
+func TestVisitClaudeAuthEnvironmentsCanceledScanDoesNotBlockBehindActiveScan(t *testing.T) {
+	root := t.TempDir()
+	stubClaudeKeychain(t, hostClaudeFixture)
+	identity := RuntimeHomeIdentity{TenantID: "t", OwnerActorID: "u", AgentID: "a", ScopeID: "s", ProviderType: "claude"}
+	home, err := PrepareClaudeRuntimeHome(t.Context(), root, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home.Path, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = home.Close()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan error, 1)
+	environment := map[string]string{"HOME": t.TempDir()}
+	go func() {
+		firstDone <- VisitClaudeAuthEnvironments(t.Context(), root, environment, func(string) error { return nil }, func(map[string]string) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	defer func() {
+		close(release)
+		if firstErr := <-firstDone; firstErr != nil {
+			t.Errorf("active scan failed: %v", firstErr)
+		}
+	}()
+
+	// A second scan whose deadline expires while the first scan holds the
+	// shared lock must abort promptly instead of blocking behind the active scan.
+	timeoutCtx, timeoutCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer timeoutCancel()
+	started := time.Now()
+	err = VisitClaudeAuthEnvironments(timeoutCtx, root, environment, func(string) error { return nil }, func(map[string]string) error {
+		t.Fatal("timed-out scan entered visit callback while active scan held lock")
+		return nil
+	})
+	elapsed := time.Since(started)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed-out scan err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("timed-out scan blocked for %v behind active scan", elapsed)
+	}
+
+	// An explicitly canceled scan aborts promptly as well.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancelDone := make(chan error, 1)
+	cancelStarted := time.Now()
+	go func() {
+		cancelDone <- VisitClaudeAuthEnvironments(cancelCtx, root, environment, func(string) error { return nil }, func(map[string]string) error {
+			return errors.New("canceled scan entered visit callback while active scan held lock")
+		})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	if cancelErr := <-cancelDone; !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("canceled scan err = %v, want context.Canceled", cancelErr)
+	}
+	if cancelElapsed := time.Since(cancelStarted); cancelElapsed >= 500*time.Millisecond {
+		t.Fatalf("canceled scan blocked for %v behind active scan", cancelElapsed)
+	}
+
+	// A canceled Operation home preparation also aborts promptly instead of
+	// blocking behind the in-flight authentication check.
+	opCtx, opCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer opCancel()
+	opStarted := time.Now()
+	if opHome, opErr := PrepareClaudeRuntimeHome(opCtx, root, identity); !errors.Is(opErr, context.DeadlineExceeded) || opHome != nil {
+		if opHome != nil {
+			_ = opHome.Close()
+		}
+		t.Fatalf("canceled PrepareClaudeRuntimeHome = (%v, %v), want (nil, context.DeadlineExceeded)", opHome, opErr)
+	}
+	if opElapsed := time.Since(opStarted); opElapsed >= 500*time.Millisecond {
+		t.Fatalf("canceled PrepareClaudeRuntimeHome blocked for %v behind active scan", opElapsed)
+	}
+}
