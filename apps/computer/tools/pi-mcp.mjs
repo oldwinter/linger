@@ -4918,9 +4918,18 @@ export function registerCompactionGuard(
   }
   let runPhase = "idle";
   let pendingPreRunOverflow = null;
+  let retryAt = 0;
+  let failures = 0;
+  const resetCooldown = (ctx) => {
+    failures = 0;
+    if (retryAt) ctx?.ui?.setStatus?.("linger.compaction_cooldown", "0");
+    retryAt = 0;
+  };
+  pi.on("session_compact", (_event, ctx) => resetCooldown(ctx));
   let lastAgentEndCleanReply = false;
 
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
+    resetCooldown(ctx);
     runPhase = "idle";
     pendingPreRunOverflow = null;
     lastAgentEndCleanReply = false;
@@ -4936,6 +4945,11 @@ export function registerCompactionGuard(
 
   pi.on("session_before_compact", async (event, ctx) => {
     pendingPreRunOverflow = null;
+    // Pause proactive threshold work only. An actual overflow still needs
+    // recovery or the existing fail-fast verdict before any model request.
+    if (event?.reason === "manual" || (Date.now() >= retryAt && retryAt !== 0))
+      resetCooldown(ctx);
+    if (event?.reason === "threshold" && retryAt) return { cancel: true };
     const branch =
       ctx?.sessionManager?.getBranch?.() ?? event?.branchEntries ?? [];
     let preparation = event?.preparation
@@ -5190,6 +5204,14 @@ export function registerCompactionGuard(
     }
     if (result.status === "aborted") {
       return { cancel: true };
+    }
+    if (
+      event.reason === "threshold" &&
+      result.status === "failed" &&
+      ++failures >= 2
+    ) {
+      retryAt = Date.now() + 300_000;
+      ctx?.ui?.setStatus?.("linger.compaction_cooldown", String(retryAt));
     }
     const isPreOrMidRun = phaseAtStart !== "post_run";
     if (isPreOrMidRun) {

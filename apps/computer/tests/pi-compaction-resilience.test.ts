@@ -107,3 +107,45 @@ it.each(["remove", "retract"])(
     expect(model).toContain("DEADLINE_UPDATED_Y2");
   },
 );
+
+it("allows three short turns without another compression attempt and recovers on manual retry", async () => {
+  const compact = vi.fn(async () => ({
+    firstKeptEntryId: "keep",
+    summary: "done",
+    tokensBefore: 2000,
+  }));
+  compact
+    .mockRejectedValueOnce(new Error("failure"))
+    .mockRejectedValueOnce(new Error("failure"));
+  const hook = await guard(compact);
+  const branchEntries = [user("first", "first"), user("keep", "last")];
+  const session = { ...ctx, abort: vi.fn(), ui: { setStatus: vi.fn() } };
+  const attempt = (reason: string) =>
+    hook("session_before_compact")(
+      { reason, preparation, branchEntries },
+      session,
+    );
+  for (let i = 0; i < 2; i++)
+    expect(await attempt("threshold")).toEqual({ cancel: true });
+  expect(compact).toHaveBeenCalledTimes(2);
+  expect(session.ui.setStatus).toHaveBeenCalledWith(
+    "linger.compaction_cooldown",
+    expect.any(String),
+  );
+  compact.mockClear();
+  for (const text of ["ok", "next", "go"]) {
+    expect(await attempt("threshold")).toEqual({ cancel: true });
+    await hook("before_agent_start")({ prompt: text }, session);
+    await hook("agent_start")({}, session);
+    await hook("agent_settled")({}, session);
+  }
+  expect(compact).toHaveBeenCalledTimes(0);
+  expect(session.abort).not.toHaveBeenCalled();
+  expect((await attempt("manual"))?.compaction?.summary).toContain("done");
+  expect(session.ui.setStatus).toHaveBeenLastCalledWith(
+    "linger.compaction_cooldown",
+    "0",
+  );
+  expect((await attempt("threshold"))?.compaction?.summary).toContain("done");
+  expect(compact).toHaveBeenCalledTimes(2);
+});

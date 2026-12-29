@@ -8,10 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localhealth"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -112,7 +114,12 @@ func (a *App) piCompactionThreshold(c *gin.Context, target collaboration.RoomCom
 		return
 	}
 	info := localhealth.ComputerInfo{TenantID: target.TenantID, ComputerID: target.ComputerID, OwnerActorID: target.SponsorID}
-	payload := map[string]any{"model": target.Model, "context_window": target.Window}
+	key, err := agentruntimestate.EncodeContextRef(agentruntimestate.ContextRef{Kind: "meta", RoomID: target.RoomID, AgentID: target.AgentID})
+	if err != nil {
+		c.JSON(http.StatusOK, httpapi.RoomContextCompactResult{Status: "unavailable"})
+		return
+	}
+	payload := map[string]any{"model": target.Model, "context_window": target.Window, "context_key": key}
 	if req.ThresholdPercent != nil {
 		payload["threshold_percent"] = *req.ThresholdPercent
 	}
@@ -121,6 +128,8 @@ func (a *App) piCompactionThreshold(c *gin.Context, target collaboration.RoomCom
 	encoded, _ := json.Marshal(data)
 	if err != nil || json.Unmarshal(encoded, &result) != nil || !validPiThresholdReceipt(req, result, target.Window) {
 		result = httpapi.RoomContextCompactResult{Status: "unavailable"}
+	} else if ms, ok := data["cooldown_ms"].(float64); ok && ms > 0 && ms <= 300000 && result.Status == "inspected" {
+		c.Header("X-Linger-Compaction-Cooldown-Ms", strconv.Itoa(int(ms)))
 	}
 	c.JSON(http.StatusOK, result)
 }

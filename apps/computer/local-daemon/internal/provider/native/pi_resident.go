@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
@@ -212,4 +213,21 @@ func piShapeArgsUseLocalModel(joinedArgs string) bool {
 		}
 	}
 	return false
+}
+
+// PiCompactionCooldownMillis reports only the remaining pause for the
+// authorized parked session. No transcript or process identity crosses RPC.
+func PiCompactionCooldownMillis(contextKey string) int64 {
+	if contextKey == "" {
+		return 0
+	}
+	piResidents.mu.Lock()
+	defer piResidents.mu.Unlock()
+	for _, entry := range piResidents.entries {
+		p := entry.proc
+		if !entry.retiring && p.res.contextKey == contextKey && !p.res.isPrestart() && piResidents.live(p) {
+			return max(0, p.compactionRetryAt.Load()-time.Now().UnixMilli())
+		}
+	}
+	return 0
 }

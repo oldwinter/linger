@@ -3,6 +3,8 @@ package native
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -116,6 +118,12 @@ func (p *piProcess) answerDialog(frame []byte) {
 	if request.Method == "setStatus" && request.StatusKey == piProviderRequestStatusKey {
 		if turn := p.boundTurn(); turn != nil {
 			turn.observeProviderRequest(request.StatusText)
+		}
+		return
+	}
+	if request.Method == "setStatus" && request.StatusKey == "linger.compaction_cooldown" {
+		if deadline, err := strconv.ParseInt(request.StatusText, 10, 64); err == nil && deadline >= 0 && deadline <= time.Now().Add(5*time.Minute).UnixMilli() {
+			p.compactionRetryAt.Store(deadline)
 		}
 		return
 	}

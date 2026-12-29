@@ -58,6 +58,7 @@ async function open(
   working = false,
   busy = false,
   canManage = true,
+  cooldown = 0,
 ) {
   const { server, client } = createTestTeamHubRuntime();
   const cache = new QueryClient({
@@ -137,9 +138,13 @@ async function open(
       compaction_threshold_tokens: (threshold_percent ?? 70) * 100,
     };
   });
-  server.on("POST", "/v0/rooms/{roomId}/context-compact", ({ body }) =>
-    post(body),
-  );
+  server.on("POST", "/v0/rooms/{roomId}/context-compact", ({ body }) => {
+    const result = post(body);
+    if (result.status === "compacted") cooldown = 0;
+    return Response.json(result, {
+      headers: { "X-Linger-Compaction-Cooldown-Ms": String(cooldown) },
+    });
+  });
   render(
     <QueryClientProvider client={cache}>
       <MemoryRouter>
@@ -289,4 +294,24 @@ describe("context compaction from the Composer", () => {
       onlineManager.setOnline(true);
     }
   });
+});
+
+it("reports measured headroom, distinguishes low space from cooldown and retries via the manual action", async () => {
+  const { refresh, post } = await open("pi", false, false, true, 300000);
+  const retry = await screen.findByRole("button", {
+    name: "Retry compaction now",
+  });
+  expect(screen.getByText(/temporarily paused/)).toBeVisible();
+  expect(screen.queryByText(/Low context space/)).toBeNull();
+  await refresh(9610);
+  expect(await screen.findByText(/390 tokens left/)).toBeVisible();
+  fireEvent.click(retry);
+  await waitFor(() =>
+    expect(screen.queryByText(/temporarily paused/)).toBeNull(),
+  );
+  expect(post).toHaveBeenCalledWith({
+    action: "compact",
+    agent_actor_id: "agent",
+  });
+  expect(screen.queryByText(/Low context space/)).toBeNull();
 });
