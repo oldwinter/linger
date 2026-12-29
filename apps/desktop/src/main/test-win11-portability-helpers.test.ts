@@ -361,44 +361,127 @@ describe("updater-staged-bundle Windows retry helpers", () => {
   });
 
   it.runIf(process.platform === "win32")(
-    "fails promptly on persistent Windows exclusive lock and succeeds on 350ms transient lock",
+    "fails promptly on persistent Windows lock under concurrent reader, succeeds on 350ms transient lock, and rejects immediately on early locker exit",
     async () => {
       const py = resolveRunnablePython3();
       const dir = tempDirectory();
-      const holdLock = async (filePath: string, holdSeconds: number) => {
+
+      const stopLocker = async (child: ReturnType<typeof spawn>) => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = new Promise<void>((resolve) => {
+          child.once("exit", () => resolve());
+          child.once("close", () => resolve());
+        });
+        child.kill();
+        await exited;
+      };
+
+      const holdLock = async (
+        filePath: string,
+        holdSeconds: number,
+        readyTimeoutMs = 5_000,
+      ) => {
         const child = spawn(
           py.command,
           [
             ...py.prefixArgs,
             "-u",
             "-c",
-            'import sys, time; fp = open(sys.argv[1], "r+b"); print("LOCKED", flush=True); time.sleep(float(sys.argv[2])); fp.close()',
+            'import sys, time; fp = open(sys.argv[1], "rb"); print("LOCKED", flush=True); time.sleep(float(sys.argv[2])); fp.close()',
             filePath,
             String(holdSeconds),
           ],
           { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
         );
-        await new Promise<void>((resolve, reject) => {
-          child.once("error", reject);
-          child.stdout.once("data", () => resolve());
-        });
-        return child;
+        let stdoutBuf = "";
+        let stderrBuf = "";
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            let exitGraceTimer: NodeJS.Timeout | undefined;
+            const finish = (error?: Error) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              clearTimeout(exitGraceTimer);
+              child.off("error", onError);
+              child.off("exit", onExit);
+              child.off("close", onClose);
+              child.stdout.off("data", onStdout);
+              child.stderr.off("data", onStderr);
+              if (error) reject(error);
+              else resolve();
+            };
+            const onStdout = (chunk: Buffer | string) => {
+              stdoutBuf += String(chunk);
+              if (stdoutBuf.includes("LOCKED")) finish();
+            };
+            const onStderr = (chunk: Buffer | string) => {
+              stderrBuf += String(chunk);
+            };
+            const onError = (error: Error) => {
+              finish(
+                new Error(
+                  `Windows lock helper spawn failed: ${error.message}; stderr=${stderrBuf.trim()}`,
+                ),
+              );
+            };
+            const failWithExit = (
+              code: number | null,
+              signal: NodeJS.Signals | null,
+            ) => {
+              finish(
+                new Error(
+                  `Windows lock helper exited before LOCKED (code=${String(code)}, signal=${String(signal)}): ${stderrBuf.trim()}`,
+                ),
+              );
+            };
+            const onExit = (
+              code: number | null,
+              signal: NodeJS.Signals | null,
+            ) => {
+              exitGraceTimer = setTimeout(
+                () => failWithExit(code, signal),
+                250,
+              );
+              exitGraceTimer.unref?.();
+            };
+            const onClose = (
+              code: number | null,
+              signal: NodeJS.Signals | null,
+            ) => {
+              failWithExit(code, signal);
+            };
+            const timer = setTimeout(() => {
+              finish(
+                new Error(
+                  `Windows lock helper timed out waiting for LOCKED after ${readyTimeoutMs}ms: ${stderrBuf.trim()}`,
+                ),
+              );
+            }, readyTimeoutMs);
+            timer.unref?.();
+            child.stdout.on("data", onStdout);
+            child.stderr.on("data", onStderr);
+            child.once("error", onError);
+            child.once("exit", onExit);
+            child.once("close", onClose);
+          });
+          return child;
+        } catch (error) {
+          await stopLocker(child);
+          throw error;
+        }
       };
 
-      const stopLocker = async (child: ReturnType<typeof spawn>) => {
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        const exited = new Promise<void>((resolve) =>
-          child.once("exit", () => resolve()),
-        );
-        child.kill();
-        await exited;
-      };
-
-      // 1. Persistent exclusive lock fails closed with EBUSY within one bounded loop (~0.9-1.5s, never 112s).
+      // 1. Competing concurrent read handle (e.g. Defender/scanner) on newly created
+      //    persistent.tar.gz must not prevent read-only locker readiness, and
+      //    persistent lock must still fail closed with EBUSY within ~1s (never 112s).
       const lockedFile = path.join(dir, "persistent.tar.gz");
       writeFileSync(lockedFile, "locked");
-      const persistentLocker = await holdLock(lockedFile, 10);
+      const competingReader = await holdLock(lockedFile, 0.35);
+      let persistentLocker: ReturnType<typeof spawn> | undefined;
       try {
+        persistentLocker = await holdLock(lockedFile, 10);
         const startedAt = Date.now();
         await expect(
           removeArchiveAfterExtract(lockedFile, {
@@ -411,7 +494,8 @@ describe("updater-staged-bundle Windows retry helpers", () => {
         expect(elapsedMs).toBeLessThan(3_500);
         expect(existsSync(lockedFile)).toBe(true);
       } finally {
-        await stopLocker(persistentLocker);
+        await stopLocker(competingReader);
+        if (persistentLocker) await stopLocker(persistentLocker);
       }
 
       // 2. Short transient lock (350ms) retries cleanly and removes the archive.
@@ -430,6 +514,14 @@ describe("updater-staged-bundle Windows retry helpers", () => {
       } finally {
         await stopLocker(transientLocker);
       }
+
+      // 3. Early locker exit rejects immediately with exit code and stderr (never hangs 15s).
+      const missingFile = path.join(dir, "missing-locker-target.tar.gz");
+      const earlyStart = Date.now();
+      await expect(holdLock(missingFile, 10)).rejects.toThrow(
+        /exited before LOCKED \(code=1, signal=null\):.*FileNotFoundError/s,
+      );
+      expect(Date.now() - earlyStart).toBeLessThan(3_000);
     },
   );
 
