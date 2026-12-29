@@ -2041,6 +2041,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if data, code, handled, err := r.dispatchWorldRadioAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
+		if data, code, handled, err := r.dispatchPersonalPulseAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }

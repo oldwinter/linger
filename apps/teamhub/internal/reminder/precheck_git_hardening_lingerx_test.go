@@ -231,8 +231,6 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 	setup("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "initial")
 	write("sample.foo", "after\n")
 	write("driver", "#!/bin/sh\n: > driver-called\n")
-	setup("config", "diff.foo.command", "./driver")
-	setup("config", "diff.foo.textconv", "./driver")
 	if got := setup("check-attr", "diff", "sample.foo"); got != "sample.foo: diff: foo" {
 		t.Fatalf("fixture has no active diff attribute: %q", got)
 	}
@@ -259,6 +257,46 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 				t.Fatalf("%q started a driver: stat=%v", command, err)
 			}
 		}
+	}
+
+	// Repository-configured diff.*.command and diff.*.textconv drivers must be
+	// rejected fail-closed at config inspection (#3213) and never executed.
+	setup("config", "diff.foo.command", "./driver")
+	setup("config", "diff.foo.textconv", "./driver")
+	for _, dir := range []string{repo, home} {
+		prefix := "git "
+		if dir == home {
+			prefix = "git -C repo "
+		}
+		runner := NewPrecheckRunner(PrecheckRunnerConfig{
+			Enabled: true,
+			WorkDir: dir,
+			BaseEnv: func() []string {
+				return []string{"HOME=" + dir, "PATH=" + filepath.Dir(git), "GIT_EXTERNAL_DIFF=./driver",
+					"GIT_CONFIG_GLOBAL=missing", "GIT_CONFIG_SYSTEM=missing"}
+			},
+		})
+		for _, sub := range []string{"diff", "show -p HEAD", "log -p -1", "blame sample.foo", "status --short", "rev-parse HEAD"} {
+			command := prefix + sub
+			res, err := runner(t.Context(), Reminder{PrecheckCommand: &command})
+			if err != nil || res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+				t.Fatalf("repo diff driver %q = %+v, %v; want RejectedByPolicy=true", command, res, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "driver-called")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%q started a driver: stat=%v", command, err)
+			}
+		}
+	}
+
+	// Defense-in-depth: hardened CLI flags alone also neutralize diff drivers.
+	directCmd := exec.CommandContext(t.Context(), git, hardenGitPrecheckArgs([]string{"diff"})...)
+	directCmd.Dir = repo
+	directCmd.Env = []string{"HOME=" + home, "PATH=" + filepath.Dir(git), "GIT_CONFIG_NOSYSTEM=1"}
+	if out, err := directCmd.CombinedOutput(); err != nil {
+		t.Fatalf("hardened direct git diff failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "driver-called")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hardened direct git diff started a driver: stat=%v", err)
 	}
 	setup("config", "filter.foo.clean", "./driver")
 	write(".gitattributes", "*.foo diff=foo filter=foo\n")
