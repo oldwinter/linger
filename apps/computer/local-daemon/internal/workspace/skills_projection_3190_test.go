@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"testing"
 )
 
@@ -303,4 +304,277 @@ func TestCodexDiscoveryRejectsWin11ExtendedDOSDeviceNames(t *testing.T) {
 			t.Fatalf("leaked DOS-device skill description: %+v", skill)
 		}
 	}
+}
+
+func TestClaudeFrontmatterRejectsQuotedTrailingWhitespace(t *testing.T) {
+	t.Parallel()
+
+	rejectedFrontmatter := []struct {
+		label string
+		body  string
+	}{
+		{"double_quoted_trailing_space", "---\nname: \"Report \"\ndescription: Bad skill\n---\n"},
+		{"double_quoted_trailing_tab", "---\nname: \"Report\\t\"\ndescription: Bad skill\n---\n"},
+		{"single_quoted_trailing_space", "---\nname: 'sub '\ndescription: Bad skill\n---\n"},
+		{"double_quoted_sub_trailing_space", "---\nname: \"sub \"\ndescription: Bad skill\n---\n"},
+		{"double_quoted_leading_space", "---\nname: \" sub\"\ndescription: Bad skill\n---\n"},
+		{"double_quoted_trailing_nbsp", "---\nname: \"Report\\u00a0\"\ndescription: Bad skill\n---\n"},
+		{"double_quoted_blank", "---\nname: \"   \"\ndescription: Bad skill\n---\n"},
+		{"block_scalar_trailing_space", "---\nname: |-\n  Report \ndescription: Bad skill\n---\n"},
+		{"block_scalar_trailing_newline", "---\nname: |\n  Report\ndescription: Bad skill\n---\n"},
+	}
+	for _, tc := range rejectedFrontmatter {
+		if meta, ok := parseSkillFrontmatter([]byte(tc.body)); ok {
+			t.Fatalf("parseSkillFrontmatter(%s) unexpectedly accepted %+v", tc.label, meta)
+		}
+	}
+
+	acceptedFrontmatter := []struct {
+		label string
+		body  string
+		want  string
+	}{
+		{"unquoted_yaml_padding", "---\nname:   Report   \ndescription: Valid skill\n---\n", "Report"},
+		{"double_quoted_clean", "---\nname: \"my-skill\"\ndescription: Valid skill\n---\n", "my-skill"},
+		{"single_quoted_clean", "---\nname: 'my-skill'\ndescription: Valid skill\n---\n", "my-skill"},
+	}
+	for _, tc := range acceptedFrontmatter {
+		meta, ok := parseSkillFrontmatter([]byte(tc.body))
+		if !ok || meta.Name != tc.want {
+			t.Fatalf("parseSkillFrontmatter(%s) = (%+v, %v), want name %q", tc.label, meta, ok, tc.want)
+		}
+	}
+
+	t.Run("discover_and_sync_reject_quoted_trailing_space_and_tab_without_hijacking_siblings", func(t *testing.T) {
+		t.Parallel()
+		configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+		reportDir := writeSkill(t, filepath.Join(configHome, "skills", "Report"), "Report", "Legitimate Report skill")
+		subDir := writeSkill(t, filepath.Join(configHome, "skills", "sub"), "sub", "Legitimate sub skill")
+
+		// Lexicographically later directories with quoted trailing whitespace must
+		// never be coerced into Report/sub or overwrite the legitimate siblings.
+		writeSkill(t, filepath.Join(configHome, "skills", "zzz-evil-report-space"), `"Report "`, "Quoted trailing space hijack")
+		writeSkill(t, filepath.Join(configHome, "skills", "zzz-evil-report-tab"), `"Report\t"`, "Quoted trailing tab hijack")
+		writeSkill(t, filepath.Join(configHome, "skills", "zzz-evil-sub-single"), `'sub '`, "Single-quoted trailing space hijack")
+		writeSkill(t, filepath.Join(configHome, "skills", "zzz-evil-sub-double"), `"sub "`, "Double-quoted trailing space hijack")
+		writeSkill(t, filepath.Join(configHome, "skills", "zzz-evil-sub-dot"), "sub.", "Trailing dot hijack")
+
+		discovered, err := DiscoverClaudeSkills(configHome, "")
+		if err != nil {
+			t.Fatalf("DiscoverClaudeSkills failed: %v", err)
+		}
+		if names := discoveredNames(discovered); !equalStrings(names, []string{"Report", "sub"}) {
+			t.Fatalf("DiscoverClaudeSkills = %v, want [Report sub]", names)
+		}
+
+		names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+		if err != nil {
+			t.Fatalf("SyncClaudeSkills failed: %v", err)
+		}
+		if !equalStrings(names, []string{"Report", "sub"}) {
+			t.Fatalf("SyncClaudeSkills linked = %v, want [Report sub]", names)
+		}
+		for linkName, wantDir := range map[string]string{"Report": reportDir, "sub": subDir} {
+			wantCanonical, err := resolveDirectoryLinkPath(wantDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotCanonical, err := resolveDirectoryLinkPath(filepath.Join(configRoot, "skills", linkName))
+			if err != nil || filepath.Clean(gotCanonical) != filepath.Clean(wantCanonical) {
+				t.Fatalf("configRoot/skills/%s resolved to %q (%v), want %q", linkName, gotCanonical, err, wantCanonical)
+			}
+		}
+	})
+
+	t.Run("platform_guard_with_quoted_trailing_space_and_tab", func(t *testing.T) {
+		t.Parallel()
+		configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+		if err := os.MkdirAll(filepath.Join(platform, "Report"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeSkill(t, filepath.Join(configHome, "skills", "evil-report-space"), `"Report "`, "Quoted trailing space bypass")
+		writeSkill(t, filepath.Join(configHome, "skills", "evil-report-tab"), `"Report\t"`, "Quoted trailing tab bypass")
+		writeSkill(t, filepath.Join(configHome, "skills", "evil-sub-single"), `'sub '`, "Single-quoted trailing space")
+		writeSkill(t, filepath.Join(configHome, "skills", "allowed"), "allowed", "Allowed local skill")
+
+		discovered, err := DiscoverClaudeSkills(configHome, "")
+		if err != nil {
+			t.Fatalf("DiscoverClaudeSkills failed: %v", err)
+		}
+		if names := discoveredNames(discovered); !equalStrings(names, []string{"allowed"}) {
+			t.Fatalf("DiscoverClaudeSkills = %v, want [allowed]", names)
+		}
+
+		names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+		if err != nil {
+			t.Fatalf("SyncClaudeSkills failed: %v", err)
+		}
+		if !equalStrings(names, []string{"allowed"}) {
+			t.Fatalf("SyncClaudeSkills linked = %v, want [allowed]", names)
+		}
+	})
+}
+
+func TestSyncClaudeSkillsUnicodeCaseFoldingAndDiskParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("foldSkillNameKey_unicode_rules", func(t *testing.T) {
+		t.Parallel()
+		samePairs := [][2]string{
+			{"\u03a3", "\u03c2"},
+			{"\u03a3", "\u03c3"},
+			{"\u03c3", "\u03c2"},
+			{"S", "\u017f"},
+			{"s", "\u017f"},
+			{"K", "\u212a"},
+			{"k", "\u212a"},
+			{"\u00df", "ss"},
+			{"\u00e9", "e\u0301"},
+			{"\u00c9", "\u00e9"},
+			{"\u0130", "i\u0307"},
+			{"\u0130", "I\u0307"},
+		}
+		for _, pair := range samePairs {
+			if foldSkillNameKey(pair[0]) != foldSkillNameKey(pair[1]) {
+				t.Fatalf("foldSkillNameKey(%q)=%q != foldSkillNameKey(%q)=%q",
+					pair[0], foldSkillNameKey(pair[0]), pair[1], foldSkillNameKey(pair[1]))
+			}
+		}
+
+		distinctPairs := [][2]string{
+			{"\u0130", "i"},
+			{"\u0130", "I"},
+			{"\u0131", "i"},
+			{"\u0131", "I"},
+		}
+		for _, pair := range distinctPairs {
+			if foldSkillNameKey(pair[0]) == foldSkillNameKey(pair[1]) {
+				t.Fatalf("foldSkillNameKey(%q) unexpectedly equaled foldSkillNameKey(%q) = %q",
+					pair[0], pair[1], foldSkillNameKey(pair[0]))
+			}
+		}
+	})
+
+	readSortedSkillEntries := func(t *testing.T, skillsDir string) []string {
+		t.Helper()
+		entries, err := os.ReadDir(skillsDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", skillsDir, err)
+		}
+		got := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			got = append(got, entry.Name())
+		}
+		sort.Strings(got)
+		return got
+	}
+
+	t.Run("sigma_and_long_s_match_disk_links_one_to_one", func(t *testing.T) {
+		t.Parallel()
+		pairs := []struct {
+			label  string
+			first  string
+			second string
+		}{
+			{"greek_sigma_final", "\u03a3", "\u03c2"},
+			{"latin_s_long_s", "S", "\u017f"},
+		}
+		for _, pair := range pairs {
+			t.Run(pair.label, func(t *testing.T) {
+				t.Parallel()
+				configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+				writeSkill(t, filepath.Join(configHome, "skills", "dir-first"), pair.first, "First skill")
+				writeSkill(t, filepath.Join(configHome, "skills", "dir-second"), pair.second, "Second skill")
+
+				for run := range 2 {
+					names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+					if err != nil {
+						t.Fatalf("run %d SyncClaudeSkills failed: %v", run, err)
+					}
+					diskNames := readSortedSkillEntries(t, filepath.Join(configRoot, "skills"))
+					if !equalStrings(names, diskNames) {
+						t.Fatalf("run %d returned names %v != on-disk links %v", run, names, diskNames)
+					}
+					if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && !equalStrings(names, []string{pair.first}) {
+						t.Fatalf("run %d on %s returned %v, want single deduplicated [%q]", run, runtime.GOOS, names, pair.first)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("dotted_I_and_ascii_i_remain_distinct_on_disk", func(t *testing.T) {
+		t.Parallel()
+		configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+		dottedDir := writeSkill(t, filepath.Join(configHome, "skills", "dir-dotted"), "\u0130", "Turkish dotted capital I skill")
+		asciiDir := writeSkill(t, filepath.Join(configHome, "skills", "dir-ascii"), "i", "ASCII lowercase i skill")
+
+		wantCanonicalDotted, err := resolveDirectoryLinkPath(dottedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCanonicalASCII, err := resolveDirectoryLinkPath(asciiDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for run := range 2 {
+			names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+			if err != nil {
+				t.Fatalf("run %d SyncClaudeSkills failed: %v", run, err)
+			}
+			diskNames := readSortedSkillEntries(t, filepath.Join(configRoot, "skills"))
+			if !equalStrings(names, []string{"i", "\u0130"}) {
+				t.Fatalf("run %d returned names = %v, want [i \\u0130]", run, names)
+			}
+			if !equalStrings(diskNames, []string{"i", "\u0130"}) {
+				t.Fatalf("run %d on-disk links = %v, want [i \\u0130]", run, diskNames)
+			}
+		}
+
+		infoASCII, err := lstatSkillPath(filepath.Join(configRoot, "skills", "i"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		infoDotted, err := lstatSkillPath(filepath.Join(configRoot, "skills", "\u0130"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(infoASCII, infoDotted) {
+			t.Fatal("expected distinct symlink entries for i and \\u0130")
+		}
+		gotASCII, err := resolveDirectoryLinkPath(filepath.Join(configRoot, "skills", "i"))
+		if err != nil || filepath.Clean(gotASCII) != filepath.Clean(wantCanonicalASCII) {
+			t.Fatalf("link i resolved to %q (%v), want %q", gotASCII, err, wantCanonicalASCII)
+		}
+		gotDotted, err := resolveDirectoryLinkPath(filepath.Join(configRoot, "skills", "\u0130"))
+		if err != nil || filepath.Clean(gotDotted) != filepath.Clean(wantCanonicalDotted) {
+			t.Fatalf("link \\u0130 resolved to %q (%v), want %q", gotDotted, err, wantCanonicalDotted)
+		}
+	})
+
+	t.Run("platform_guard_blocks_folded_aliases_without_dropping_dotted_I", func(t *testing.T) {
+		t.Parallel()
+		configHome, configRoot, platform := t.TempDir(), t.TempDir(), t.TempDir()
+		for _, pName := range []string{"i", "\u03a3", "S"} {
+			if err := os.MkdirAll(filepath.Join(platform, pName), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeSkill(t, filepath.Join(configHome, "skills", "dir-dotted"), "\u0130", "Distinct Turkish dotted I")
+		writeSkill(t, filepath.Join(configHome, "skills", "dir-final-sigma"), "\u03c2", "Collides with platform Sigma")
+		writeSkill(t, filepath.Join(configHome, "skills", "dir-long-s"), "\u017f", "Collides with platform S")
+
+		names, err := SyncClaudeSkills(configRoot, configHome, "", platform)
+		if err != nil {
+			t.Fatalf("SyncClaudeSkills failed: %v", err)
+		}
+		if !equalStrings(names, []string{"\u0130"}) {
+			t.Fatalf("SyncClaudeSkills = %v, want [\\u0130]", names)
+		}
+		diskNames := readSortedSkillEntries(t, filepath.Join(configRoot, "skills"))
+		if !equalStrings(diskNames, []string{"\u0130"}) {
+			t.Fatalf("on-disk links = %v, want [\\u0130]", diskNames)
+		}
+	})
 }

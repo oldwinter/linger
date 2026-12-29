@@ -306,7 +306,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 				continue
 			}
 			meta, ok := parseSkillFrontmatter(raw)
-			if !ok {
+			if !ok || !safeSkillComponent(meta.Name) {
 				continue
 			}
 			foldKey := foldSkillPathKey(canonicalDir)
@@ -445,9 +445,12 @@ func parseSkillFrontmatter(raw []byte) (skillFrontmatter, bool) {
 	if yaml.Unmarshal([]byte(block), &meta) != nil {
 		return skillFrontmatter{}, false
 	}
-	meta.Name = strings.TrimSpace(meta.Name)
+	// Preserve exact quoted/block scalar values (yaml.v3 already strips YAML
+	// delimiter whitespace around unquoted plain scalars) so trailing spaces,
+	// tabs, or leading whitespace inside quoted names are rejected rather than
+	// silently coerced into a sibling Skill name before safeSkillComponent.
 	meta.Description = strings.TrimSpace(meta.Description)
-	if meta.Name == "" || meta.Description == "" || len([]rune(meta.Name)) > 64 {
+	if meta.Name == "" || meta.Name != strings.TrimSpace(meta.Name) || meta.Description == "" || len([]rune(meta.Name)) > 64 {
 		return skillFrontmatter{}, false
 	}
 	if description := []rune(meta.Description); len(description) > 1024 {
@@ -516,11 +519,21 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, stripPathError(err)
 	}
+	isPlatformSkill := func(name, folded string) bool {
+		if platform[folded] {
+			return true
+		}
+		if platformSkillRoot == "" {
+			return false
+		}
+		_, statErr := lstatSkillPath(filepath.Join(platformSkillRoot, name))
+		return statErr == nil
+	}
 	expected := map[string]string{}
 	seenFold := map[string]bool{}
 	for _, skill := range skills {
 		folded := foldSkillNameKey(skill.Name)
-		if !skill.Enabled || !safeSkillComponent(skill.Name) || platform[folded] {
+		if !skill.Enabled || !safeSkillComponent(skill.Name) || isPlatformSkill(skill.Name, folded) {
 			continue
 		}
 		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
@@ -571,10 +584,29 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	linkedNames := make([]string, 0, len(names))
+	linkedInfos := make([]os.FileInfo, 0, len(names))
 	for _, name := range names {
-		if err := ensureSymlink(expected[name], filepath.Join(root, name)); err != nil {
+		dest := filepath.Join(root, name)
+		if existingInfo, statErr := lstatSkillPath(dest); statErr == nil {
+			collides := false
+			for _, prior := range linkedInfos {
+				if os.SameFile(prior, existingInfo) {
+					collides = true
+					break
+				}
+			}
+			if collides {
+				continue
+			}
+		}
+		if err := ensureSymlink(expected[name], dest); err != nil {
 			return nil, stripPathError(err)
 		}
+		if info, statErr := lstatSkillPath(dest); statErr == nil {
+			linkedInfos = append(linkedInfos, info)
+		}
+		linkedNames = append(linkedNames, name)
 	}
-	return names, nil
+	return linkedNames, nil
 }
