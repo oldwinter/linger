@@ -378,4 +378,31 @@ final class Wave8BriefingAndPinnedCardsTests: XCTestCase {
             XCTAssertNotEqual(store.activeOpenRoomId, Wave3DemoFixtures.weeklyRoomId)
         }
     }
+
+    @MainActor
+    func testBriefingUnmatchedLiveRecapClearsFullStackedMoreAndChatHistory() async {
+        let store = LingerAppStore(
+            bridge: BriefingPinnedMockBridge(),
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore()
+        )
+        store.core.demoMode = false
+        store.homeTab = .feed
+        store.activeTab = .more
+        store.route = .main(.more)
+        store.moreNavigationPath = [.worldRadio, .briefing]
+        store.chatNavigationPath = [.chat("room_parent", bot: nil), .chat("room_child", bot: nil)]
+
+        store.openRoomsListFromCompanionSurface()
+
+        XCTAssertTrue(store.moreNavigationPath.isEmpty)
+        XCTAssertTrue(store.chatNavigationPath.isEmpty)
+        XCTAssertEqual(store.activeTab, .rooms)
+        XCTAssertEqual(store.route, .main(.rooms))
+        XCTAssertEqual(store.homeTab, .sessions)
+        XCTAssertNotEqual(store.activeOpenRoomId, Wave3DemoFixtures.weeklyRoomId)
+    }
 }

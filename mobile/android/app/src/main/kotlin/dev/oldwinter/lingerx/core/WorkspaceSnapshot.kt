@@ -169,13 +169,31 @@ internal class WorkspaceSnapshot(
             // Only the explicit unlock handler releases a locally held lock.
             val mergedCore = core.copy(biometricLocked = locked, suspended = prev.core.suspended)
                 .let { if (locked) it.scrubbedForBiometricLock() else it }
+            val rawCoreDetailKind = classifyOfflineBannerDetail(mergedCore.transientError)
             val sanitizedCoreErr = sanitizeCoreErrorMessage(mergedCore.transientError)
-            val resolvedBanner = if (WorkIdentityScopeKey.from(prev.nativeCoreActive, mergedCore) != prev.identityKey())
-                sanitizedCoreErr else resolveBannerErrorOnCoreSnapshot(
-                previousBannerError = prev.bannerError,
-                previousCoreError = prev.lastCoreTransientError,
-                incomingCoreError = sanitizedCoreErr,
-            )
+            val identityChanged = WorkIdentityScopeKey.from(prev.nativeCoreActive, mergedCore) != prev.identityKey()
+            val coreErrorReplaced = identityChanged ||
+                sanitizedCoreErr != prev.lastCoreTransientError ||
+                (sanitizedCoreErr != null && rawCoreDetailKind != prev.lastCoreTransientDetailKind)
+            val resolvedBanner = if (coreErrorReplaced) {
+                sanitizedCoreErr
+            } else {
+                resolveBannerErrorOnCoreSnapshot(
+                    previousBannerError = prev.bannerError,
+                    previousCoreError = prev.lastCoreTransientError,
+                    incomingCoreError = sanitizedCoreErr,
+                )
+            }
+            val resolvedBannerOrigin = if (coreErrorReplaced) {
+                BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK
+            } else {
+                prev.bannerErrorOrigin
+            }
+            val resolvedBannerDetailKind = if (coreErrorReplaced) {
+                if (sanitizedCoreErr != null) rawCoreDetailKind else OfflineBannerDetailKind.NONE
+            } else {
+                prev.bannerErrorDetailKind
+            }
             val relayTransition = resolveRelayApprovalTransition(
                 isOnConnectRoute = prev.route is AppRoute.Connect,
                 wasAwaitingRelayApproval = prev.awaitingRelayApproval,
@@ -196,8 +214,11 @@ internal class WorkspaceSnapshot(
                 conflictingHost = if (blocked) prev.conflictingHost ?: host ?: expected ?: prev.core.activeHost else null,
                 verifyingHost = if (waiting && !blocked) expected ?: if (provisional) host?.copy(accountId = null) else host else null,
                 lastCoreTransientError = sanitizedCoreErr,
+                lastCoreTransientDetailKind = rawCoreDetailKind,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
+                bannerErrorOrigin = if (relayJustApproved) BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK else resolvedBannerOrigin,
+                bannerErrorDetailKind = if (relayJustApproved) OfflineBannerDetailKind.NONE else resolvedBannerDetailKind,
                 roomsHydratedForAlerts = if (identityReset) false else next.roomsHydratedForAlerts,
                 liveHydratedForAlerts = if (identityReset) false else next.liveHydratedForAlerts,
                 route = when {

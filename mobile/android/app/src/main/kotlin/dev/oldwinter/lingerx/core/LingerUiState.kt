@@ -112,7 +112,10 @@ data class LingerUiState(
     val libraryDocs: List<LibraryDocDto> = emptyList(),
     val isRefreshing: Boolean = false,
     val bannerError: String? = null,
+    val bannerErrorOrigin: BannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+    val bannerErrorDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
     val lastCoreTransientError: String? = null,
+    val lastCoreTransientDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
     val connectReturnRoute: AppRoute? = null,
     val busy: Boolean = false,
     val awaitingRelayApproval: Boolean = false,
@@ -213,3 +216,25 @@ internal fun LingerUiState.ownsVoiceSession(expected: VoicePreparedSessionDto) =
 internal fun LingerUiState.hasVoiceSurface(session: VoicePreparedSessionDto): Boolean =
     !core.suspended && !core.biometricLocked &&
         ((route as? AppRoute.Voice)?.roomId == session.roomId || minimizedVoice?.roomId == session.roomId)
+
+internal fun LingerUiState.withTrustedBannerError(message: String): LingerUiState = copy(
+    bannerError = message,
+    bannerErrorOrigin = BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE,
+    bannerErrorDetailKind = OfflineBannerDetailKind.NONE,
+)
+
+internal fun LingerUiState.withUntrustedBannerError(rawMessage: String?): LingerUiState {
+    val rawDetail = classifyOfflineBannerDetail(rawMessage)
+    val sanitized = sanitizeCoreErrorMessage(rawMessage)
+    return copy(
+        bannerError = sanitized,
+        bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+        bannerErrorDetailKind = if (sanitized != null) rawDetail else OfflineBannerDetailKind.NONE,
+    )
+}
+
+internal fun LingerUiState.clearBannerErrorState(): LingerUiState = copy(
+    bannerError = null,
+    bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+    bannerErrorDetailKind = OfflineBannerDetailKind.NONE,
+)

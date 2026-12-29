@@ -32,6 +32,7 @@ import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.OfflineBannerDetailKind
 import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerMode
 import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerState
+import dev.oldwinter.lingerx.core.sanitizeHostDisplayLabel
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -196,7 +197,7 @@ internal fun OfflineWorkspaceBanner(
     val accent = if (isReconnecting) colors.warnText else colors.danger
     val bg = if (isReconnecting) colors.warnSoft else colors.dangerSoft
 
-    val hostLabel = state.hostLabel
+    val hostLabel = sanitizeHostDisplayLabel(state.hostLabel)
     val titleText = when {
         isReconnecting && !hostLabel.isNullOrEmpty() ->
             stringResource(R.string.offline_workspace_banner_title_reconnecting, hostLabel)

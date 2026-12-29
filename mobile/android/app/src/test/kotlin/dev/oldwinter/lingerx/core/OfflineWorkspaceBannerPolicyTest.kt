@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,6 +28,7 @@ class OfflineWorkspaceBannerPolicyTest {
         route: AppRoute = AppRoute.Main(RootTab.ROOMS),
         sessionExpiredBannerVisible: Boolean = false,
         rawErrorHint: String? = null,
+        preClassifiedDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
     ): OfflineWorkspaceBannerState? = resolveOfflineWorkspaceBannerState(
         demoMode = demoMode,
         activeHostId = activeHostId,
@@ -45,6 +47,7 @@ class OfflineWorkspaceBannerPolicyTest {
         route = route,
         sessionExpiredBannerVisible = sessionExpiredBannerVisible,
         rawErrorHint = rawErrorHint,
+        preClassifiedDetailKind = preClassifiedDetailKind,
     )
 
     @Test
@@ -95,23 +98,52 @@ class OfflineWorkspaceBannerPolicyTest {
     }
 
     @Test
-    fun `manual reconnect gate blocks concurrent duplicate taps until released`() {
-        val gate = ManualReconnectGate()
+    fun `token-owned ReconnectFlightGate blocks stale completion release from freeing successor lease`() {
+        val gate = ReconnectFlightGate()
         assertFalse(gate.inFlight.value)
-        assertTrue(gate.tryAcquire())
+
+        // Job A acquires
+        val tokenA = gate.tryAcquire()
+        assertNotNull(tokenA)
         assertTrue(gate.inFlight.value)
-        assertFalse(gate.tryAcquire())
+        assertNull(gate.tryAcquire())
+
+        // Job A finally block releases tokenA
+        assertTrue(gate.release(tokenA!!))
+        assertFalse(gate.inFlight.value)
+
+        // Job B immediately acquires tokenB
+        val tokenB = gate.tryAcquire()
+        assertNotNull(tokenB)
+        assertTrue(tokenB!! != tokenA)
         assertTrue(gate.inFlight.value)
 
-        gate.release()
+        // Job A invokeOnCompletion runs late with tokenA: MUST NOT release Job B's gate!
+        assertFalse(gate.release(tokenA))
+        assertTrue(gate.inFlight.value)
+
+        // Job C MUST still be rejected while Job B holds the lease
+        assertNull(gate.tryAcquire())
+        assertTrue(gate.inFlight.value)
+
+        // Invalid zero token release is ignored
+        assertFalse(gate.release(0L))
+        assertTrue(gate.inFlight.value)
+
+        // Job B releases tokenB -> gate is free and Job C can now acquire
+        assertTrue(gate.release(tokenB))
         assertFalse(gate.inFlight.value)
-        assertTrue(gate.tryAcquire())
-        gate.release()
+        assertFalse(gate.release(tokenB))
+
+        val tokenC = gate.tryAcquire()
+        assertNotNull(tokenC)
+        assertTrue(gate.inFlight.value)
+        assertTrue(gate.release(tokenC!!))
         assertFalse(gate.inFlight.value)
     }
 
     @Test
-    fun `hides banner when activeHostId is blank or pendingPairConfirmation is active`() {
+    fun `hides banner and blocks global and local choosers on blank host ID, pairing gate, and expired phase`() {
         assertNull(resolve(activeHostId = null, online = false, phase = "disconnected"))
         assertNull(resolve(activeHostId = "", online = false, phase = "disconnected"))
         assertNull(resolve(activeHostId = "   ", online = false, phase = "disconnected"))
@@ -144,6 +176,118 @@ class OfflineWorkspaceBannerPolicyTest {
                 sessionExpiredBannerVisible = false,
             ),
         )
+
+        // BotHome local device chooser opens during reconnecting, then MUST clear & block on expired
+        assertTrue(
+            shouldShowLocalDeviceChooser(
+                requested = true,
+                sessionExpiredBannerVisible = false,
+                hasPendingPairConfirmation = false,
+                biometricLocked = false,
+                restricted = false,
+                phase = "reconnecting",
+            ),
+        )
+        assertTrue(
+            isHardRecoveryGateActive(
+                sessionExpiredBannerVisible = false,
+                hasPendingPairConfirmation = false,
+                biometricLocked = false,
+                restricted = false,
+                phase = "expired",
+            ),
+        )
+        assertFalse(
+            shouldShowLocalDeviceChooser(
+                requested = true,
+                sessionExpiredBannerVisible = false,
+                hasPendingPairConfirmation = false,
+                biometricLocked = false,
+                restricted = false,
+                phase = "expired",
+            ),
+        )
+        assertFalse(
+            shouldShowLocalDeviceChooser(
+                requested = true,
+                sessionExpiredBannerVisible = true,
+                hasPendingPairConfirmation = false,
+                biometricLocked = false,
+                restricted = false,
+                phase = "reconnecting",
+            ),
+        )
+        assertFalse(
+            shouldShowLocalDeviceChooser(
+                requested = true,
+                sessionExpiredBannerVisible = false,
+                hasPendingPairConfirmation = true,
+                biometricLocked = false,
+                restricted = false,
+                phase = "connected",
+            ),
+        )
+    }
+
+    @Test
+    fun `single stable outer status-bar inset ownership stays invariant across offline, 180ms exit, and healthy states`() {
+        val workspaceRoutes = listOf(
+            AppRoute.Main(RootTab.FEED),
+            AppRoute.Main(RootTab.SESSIONS),
+            AppRoute.Main(RootTab.ROOMS),
+            AppRoute.Main(RootTab.MORE),
+            AppRoute.RoomChat(roomId = "room_1"),
+            AppRoute.WorldRadio(),
+            AppRoute.Briefing(),
+        )
+        for (route in workspaceRoutes) {
+            val offlineOrHealthy = resolveTopStatusBarInsetOwnership(
+                route = route,
+                hasMinimizedVoice = false,
+                showSessionExpiredBanner = false,
+            )
+            val expired = resolveTopStatusBarInsetOwnership(
+                route = route,
+                hasMinimizedVoice = false,
+                showSessionExpiredBanner = true,
+            )
+            val withVoice = resolveTopStatusBarInsetOwnership(
+                route = route,
+                hasMinimizedVoice = true,
+                showSessionExpiredBanner = false,
+            )
+            for (ownership in listOf(offlineOrHealthy, expired, withVoice)) {
+                assertTrue("Outer shell must own status bar on $route", ownership.outerOwnsStatusBarInset)
+                assertFalse("Banner must not duplicate status bar on $route", ownership.bannerAppliesStatusBarPadding)
+                assertTrue("Content pane must consume status bar on $route", ownership.contentConsumesStatusBarInsets)
+            }
+        }
+
+        // Immersive Connect (without minimized voice) and Voice routes own their own edge-to-edge status bar
+        val connectImmersive = resolveTopStatusBarInsetOwnership(
+            route = AppRoute.Connect,
+            hasMinimizedVoice = false,
+            showSessionExpiredBanner = false,
+        )
+        assertFalse(connectImmersive.outerOwnsStatusBarInset)
+        assertFalse(connectImmersive.contentConsumesStatusBarInsets)
+
+        val connectWithMinimizedVoice = resolveTopStatusBarInsetOwnership(
+            route = AppRoute.Connect,
+            hasMinimizedVoice = true,
+            showSessionExpiredBanner = false,
+        )
+        assertTrue(connectWithMinimizedVoice.outerOwnsStatusBarInset)
+        assertFalse(connectWithMinimizedVoice.bannerAppliesStatusBarPadding)
+        assertTrue(connectWithMinimizedVoice.contentConsumesStatusBarInsets)
+
+        val voiceImmersive = resolveTopStatusBarInsetOwnership(
+            route = AppRoute.Voice("r1", "Room", "a1"),
+            hasMinimizedVoice = false,
+            showSessionExpiredBanner = false,
+        )
+        assertFalse(voiceImmersive.outerOwnsStatusBarInset)
+        assertFalse(voiceImmersive.contentConsumesStatusBarInsets)
     }
 
     @Test
@@ -295,10 +439,48 @@ class OfflineWorkspaceBannerPolicyTest {
     }
 
     @Test
-    fun `strict allowlist error classification and host label sanitization block all raw leaks`() {
-        // Codex R1 repro payloads MUST collapse strictly to NONE (zero raw passthrough)
+    fun `strict host display label allowlist blocks auth headers, JSON, URLs, and allows clean names`() {
+        // Legitimate human host names pass cleanly (including CJK via Unicode escapes)
+        assertEquals("Office Mac", sanitizeHostDisplayLabel("  Office   Mac  "))
+        assertEquals("MacBook Pro (M4)", sanitizeHostDisplayLabel("MacBook Pro (M4)"))
+        assertEquals("Alice's Studio-1_2", sanitizeHostDisplayLabel("Alice's Studio-1_2"))
+        assertEquals("\u5DE5\u4F5C\u5BA4\u4E3B\u529B\u673A", sanitizeHostDisplayLabel("\u5DE5\u4F5C\u5BA4\u4E3B\u529B\u673A"))
+
+        // Codex R1 & R2 adversarial host names MUST sanitize strictly to null
+        assertNull(sanitizeHostDisplayLabel("Bearer SYNTHETIC"))
+        assertNull(sanitizeHostDisplayLabel("""["synthetic"]"""))
+        assertNull(sanitizeHostDisplayLabel("""{"a":1}"""))
+        assertNull(sanitizeHostDisplayLabel("token=abc"))
+        assertNull(sanitizeHostDisplayLabel("token_abc"))
+        assertNull(sanitizeHostDisplayLabel("Basic credentials"))
+        assertNull(sanitizeHostDisplayLabel("api_key host"))
+        assertNull(sanitizeHostDisplayLabel("session_id 123"))
+        assertNull(sanitizeHostDisplayLabel("jwt payload"))
+        assertNull(sanitizeHostDisplayLabel("null"))
+        assertNull(sanitizeHostDisplayLabel("undefined"))
+        assertNull(sanitizeHostDisplayLabel("https://host.example/x"))
+        assertNull(sanitizeHostDisplayLabel("ws://10.0.0.1:48220"))
+        assertNull(sanitizeHostDisplayLabel("http://192.168.1.42:48210"))
+        assertNull(sanitizeHostDisplayLabel("ftp://example.test/path"))
+        assertNull(sanitizeHostDisplayLabel("10.0.0.1:48220"))
+        assertNull(sanitizeHostDisplayLabel("10.0.0.1"))
+        assertNull(sanitizeHostDisplayLabel("studio.local:48210"))
+        assertNull(sanitizeHostDisplayLabel("/relay?code=123456&sig=DEMO"))
+        assertNull(sanitizeHostDisplayLabel("""{"password":"synthetic"}"""))
+        assertNull(sanitizeHostDisplayLabel("user@host"))
+        assertNull(sanitizeHostDisplayLabel("line1\nline2"))
+        assertNull(sanitizeHostDisplayLabel("a".repeat(49)))
+        assertNull(sanitizeHostDisplayLabel("   "))
+        assertNull(sanitizeHostDisplayLabel(null))
+    }
+
+    @Test
+    fun `strict allowlist error classification retains categories before and after WorkspaceSnapshot prefix stripping`() {
+        // Adversarial payloads collapse strictly to NONE
         assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("/relay?code=123456&sig=DEMO"))
         assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("""{"password":"synthetic"}"""))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("""["synthetic"]"""))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("request_id=sample&key=synthetic"))
         assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("ftp://example.test/path"))
         assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"))
         assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("token=secret timeout"))
@@ -308,54 +490,175 @@ class OfflineWorkspaceBannerPolicyTest {
 
         // Allowed structured transport categories map cleanly to static enum values
         assertEquals(OfflineBannerDetailKind.TIMEOUT, classifyOfflineBannerDetail("corebridge: i/o timeout"))
-        assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, classifyOfflineBannerDetail("api 503 HOST_UNREACHABLE: no such host"))
         assertEquals(OfflineBannerDetailKind.TLS_ERROR, classifyOfflineBannerDetail("x509: certificate signed by unknown authority"))
-        assertEquals(OfflineBannerDetailKind.AUTH_REQUIRED, classifyOfflineBannerDetail("api 401 UNAUTHORIZED"))
         assertEquals(OfflineBannerDetailKind.CONNECTION_REFUSED, classifyOfflineBannerDetail("dial tcp: connection refused"))
         assertEquals(OfflineBannerDetailKind.NETWORK_OFFLINE, classifyOfflineBannerDetail("network unavailable"))
 
-        // Host label sanitization rejects URL/IP/path/JSON fallbacks and preserves clean display names
-        assertEquals("Studio Mac", sanitizeOfflineHostLabel("  Studio Mac  "))
-        assertNull(sanitizeOfflineHostLabel("https://host.example/x"))
-        assertNull(sanitizeOfflineHostLabel("ws://10.0.0.1:48220"))
-        assertNull(sanitizeOfflineHostLabel("http://192.168.1.42:48210"))
-        assertNull(sanitizeOfflineHostLabel("ftp://example.test/path"))
-        assertNull(sanitizeOfflineHostLabel("10.0.0.1:48220"))
-        assertNull(sanitizeOfflineHostLabel("studio.local:48210"))
-        assertNull(sanitizeOfflineHostLabel("/relay?code=123456&sig=DEMO"))
-        assertNull(sanitizeOfflineHostLabel("""{"password":"synthetic"}"""))
-        assertNull(sanitizeOfflineHostLabel("user@host"))
-        assertNull(sanitizeOfflineHostLabel("line1\nline2"))
-        assertNull(sanitizeOfflineHostLabel("a".repeat(65)))
+        // Codex R2 P3-1: wrapped API errors retain non-NONE category BOTH before and after sanitizeCoreErrorMessage stripping
+        val rawUnreachable = "api 503 HOST_UNREACHABLE: Desktop did not respond in time."
+        assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, classifyOfflineBannerDetail(rawUnreachable))
+        val strippedUnreachable = sanitizeCoreErrorMessage(rawUnreachable)
+        assertEquals("Desktop did not respond in time.", strippedUnreachable)
+        assertEquals(OfflineBannerDetailKind.TIMEOUT, classifyOfflineBannerDetail(strippedUnreachable))
+
+        val rawUnauth = "api 401 UNAUTHORIZED: Sign in again."
+        assertEquals(OfflineBannerDetailKind.AUTH_REQUIRED, classifyOfflineBannerDetail(rawUnauth))
+        val strippedUnauth = sanitizeCoreErrorMessage(rawUnauth)
+        assertEquals("Sign in again.", strippedUnauth)
+        assertEquals(OfflineBannerDetailKind.AUTH_REQUIRED, classifyOfflineBannerDetail(strippedUnauth))
+
+        // End-to-end WorkspaceSnapshot.merge preserves pre-strip DNS_UNREACHABLE and AUTH_REQUIRED categories
+        val host = HostProfileDto(
+            id = "host_studio",
+            name = "Studio Mac",
+            primaryUrl = "https://studio.local:48210",
+            accountId = "acc_1",
+            tenantId = "ten_1",
+        )
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human", displayName = "Owner")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val baseCore = CoreScopeDto(
+            demoMode = false,
+            activeHost = host,
+            phase = "connected",
+            online = true,
+            tenantId = "ten_1",
+            identity = identity,
+        )
+        val baseState = LingerUiState(
+            route = AppRoute.Main(RootTab.ROOMS),
+            nativeCoreActive = true,
+            core = baseCore,
+            settingsScope = SettingsScopeDto(hosts = listOf(host), activeHost = host),
+        )
+        val snap503Core = baseCore.copy(phase = "disconnected", online = false, transientError = rawUnreachable)
+        val merged503 = requireNotNull(
+            WorkspaceSnapshot(
+                SnapshotResponseDto(
+                    ok = true,
+                    rev = 2,
+                    data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(snap503Core)),
+                ),
+                baseState.identityKey(),
+            ).merge(baseState),
+        )
+        assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, merged503.bannerErrorOrigin)
+        assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, merged503.bannerErrorDetailKind)
+        assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, merged503.lastCoreTransientDetailKind)
+        val slot503 = resolveWorkspaceRecoverySlot(merged503).slot as? WorkspaceRecoverySlot.Offline
+        assertNotNull(slot503)
+        assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, slot503!!.banner.detailKind)
+        assertEquals(
+            BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.DNS_UNREACHABLE),
+            resolveBannerToastContent(merged503.bannerError, merged503.bannerErrorOrigin, merged503.bannerErrorDetailKind),
+        )
+
+        val snap401Core = baseCore.copy(phase = "disconnected", online = false, transientError = rawUnauth)
+        val merged401 = requireNotNull(
+            WorkspaceSnapshot(
+                SnapshotResponseDto(
+                    ok = true,
+                    rev = 3,
+                    data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(snap401Core)),
+                ),
+                merged503.identityKey(),
+            ).merge(merged503),
+        )
+        assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, merged401.bannerErrorOrigin)
+        assertEquals(OfflineBannerDetailKind.AUTH_REQUIRED, merged401.bannerErrorDetailKind)
+        assertEquals(
+            BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.AUTH_REQUIRED),
+            resolveBannerToastContent(merged401.bannerError, merged401.bannerErrorOrigin, merged401.bannerErrorDetailKind),
+        )
     }
 
     @Test
-    fun `banner toast sanitization suppresses raw transientError payloads and preserves safe app strings`() {
-        // Core transientError origin strictly uses allowlist only
-        assertNull(resolveBannerToastContent("/relay?code=123456&sig=DEMO", isFromCoreTransientError = true))
-        assertNull(resolveBannerToastContent("""{"password":"synthetic"}""", isFromCoreTransientError = true))
-        assertNull(resolveBannerToastContent("ftp://example.test/path", isFromCoreTransientError = true))
-        assertNull(resolveBannerToastContent("Unknown arbitrary server string", isFromCoreTransientError = true))
+    fun `typed BannerErrorOrigin blocks untrusted reconnect errors from ever reaching SafeText`() {
+        // Untrusted Core/reconnect/network errors NEVER emit SafeText (Codex R2 P1-2)
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = """["synthetic"]""",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = "request_id=sample&key=synthetic",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = "/relay?code=123456&sig=DEMO",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = """{"password":"synthetic"}""",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = "ftp://example.test/path",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = "Unknown arbitrary server string",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
+        )
         assertEquals(
             BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.TIMEOUT),
-            resolveBannerToastContent("Get https://10.0.0.1:48210/v0/ping: i/o timeout", isFromCoreTransientError = true),
+            resolveBannerToastContent(
+                rawBannerError = "Get https://10.0.0.1:48210/v0/ping: i/o timeout",
+                origin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+            ),
         )
 
-        // Non-transientError app strings reject leaks while keeping friendly localized app copy
-        assertNull(resolveBannerToastContent("/relay?code=123456&sig=DEMO", isFromCoreTransientError = false))
-        assertNull(resolveBannerToastContent("""{"password":"synthetic"}""", isFromCoreTransientError = false))
-        assertNull(resolveBannerToastContent("ftp://example.test/path", isFromCoreTransientError = false))
+        // State helper withUntrustedBannerError tags origin explicitly and pre-classifies before stripping
+        val untrustedReconnectState = LingerUiState().withUntrustedBannerError("""["synthetic"]""")
+        assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, untrustedReconnectState.bannerErrorOrigin)
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = untrustedReconnectState.bannerError,
+                origin = untrustedReconnectState.bannerErrorOrigin,
+                preClassifiedDetailKind = untrustedReconnectState.bannerErrorDetailKind,
+            ),
+        )
+        val untrustedQueryState = LingerUiState().withUntrustedBannerError("request_id=sample&key=synthetic")
+        assertNull(
+            resolveBannerToastContent(
+                rawBannerError = untrustedQueryState.bannerError,
+                origin = untrustedQueryState.bannerErrorOrigin,
+                preClassifiedDetailKind = untrustedQueryState.bannerErrorDetailKind,
+            ),
+        )
+
+        // Trusted local Android string resource passes cleanly while still blocking unsafe shapes
+        val trustedState = LingerUiState().withTrustedBannerError("Couldn't sync that change. Try again.")
+        assertEquals(BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE, trustedState.bannerErrorOrigin)
         assertEquals(
             BannerToastContent.SafeText("Couldn't sync that change. Try again."),
-            resolveBannerToastContent("Couldn't sync that change. Try again.", isFromCoreTransientError = false),
+            resolveBannerToastContent(
+                rawBannerError = trustedState.bannerError,
+                origin = trustedState.bannerErrorOrigin,
+            ),
         )
+        assertNull(resolveBannerToastContent("""["synthetic"]""", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE))
+        assertNull(resolveBannerToastContent("request_id=sample&key=synthetic", BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE))
     }
 
     @Test
-    fun `uiState overload suppresses URL host names, raw transient errors, blank IDs, and pending pair gate`() {
+    fun `uiState overload suppresses adversarial host names, raw transient errors, blank IDs, and pending pair gate`() {
         val urlHost = HostProfileDto(
             id = "host_studio",
-            name = "https://host.example/x",
+            name = "Bearer SYNTHETIC",
             primaryUrl = "https://host.example/x",
             accountId = "acc_1",
             tenantId = "ten_1",

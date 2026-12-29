@@ -277,9 +277,13 @@ public actor MockCoreBridge: CoreBridgeClient {
 
         switch type {
         case "prefs.setTheme":
-            if let next = payload?.objectValue?["theme"]?.stringValue { prefs.theme = next }
+            if let next = payload?.objectValue?["theme"]?.stringValue {
+                prefs.theme = Self.normalizeThemePreference(next)
+            }
         case "prefs.setLanguage":
-            if let next = payload?.objectValue?["language"]?.stringValue { prefs.language = next }
+            if let next = payload?.objectValue?["language"]?.stringValue {
+                prefs.language = Self.normalizeLanguagePreference(next)
+            }
         case "prefs.setHaptics":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.hapticsDisabled = !enabled }
         case "prefs.setBiometric":
@@ -287,13 +291,19 @@ public actor MockCoreBridge: CoreBridgeClient {
         case "prefs.setComposerReturnSends":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
         case "prefs.update":
-            if let obj = payload?.objectValue {
-                if let theme = obj["theme"]?.stringValue { prefs.theme = theme }
-                if let language = obj["language"]?.stringValue { prefs.language = language }
-                if let bio = obj["biometric_lock"]?.boolValue { prefs.biometricLock = bio }
-                if let haptics = obj["haptics_disabled"]?.boolValue { prefs.hapticsDisabled = haptics }
-                if let ret = obj["composer_return_sends"]?.boolValue { prefs.composerReturnSends = ret }
-            }
+            // Mirror Go corebridge (`bridge.go` + `state/store.go`): decode a fresh
+            // AppPreferences replacement payload and normalize absent/invalid theme
+            // and language fields to "system" instead of mutating prior values in place.
+            let obj = payload?.objectValue ?? [:]
+            prefs = AppPreferencesDTO(
+                theme: Self.normalizeThemePreference(obj["theme"]?.stringValue ?? ""),
+                language: Self.normalizeLanguagePreference(obj["language"]?.stringValue ?? ""),
+                hapticsDisabled: obj["haptics_disabled"]?.boolValue ?? false,
+                biometricLock: obj["biometric_lock"]?.boolValue ?? false,
+                compactMode: obj["compact_mode"]?.boolValue ?? false,
+                composerReturnSends: obj["composer_return_sends"]?.boolValue ?? false,
+                activeHostId: obj["active_host_id"]?.stringValue
+            )
         case "lifecycle.setBiometricLocked":
             if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
         case "lifecycle.setSuspended":
@@ -884,6 +894,40 @@ public actor MockCoreBridge: CoreBridgeClient {
     public func eventStream() async -> AsyncStream<EventEnvelopeDTO> {
         AsyncStream { continuation in
             continuation.finish()
+        }
+    }
+
+    private static func normalizeThemePreference(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "light":
+            return "light"
+        case "dark":
+            return "dark"
+        default:
+            return "system"
+        }
+    }
+
+    private static func normalizeLanguagePreference(_ raw: String) -> String {
+        let norm = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
+        switch norm {
+        case "", "system", "auto":
+            return "system"
+        case "en":
+            return "en"
+        case "zh":
+            return "zh-Hans"
+        default:
+            if norm.hasPrefix("en-") {
+                return "en"
+            }
+            if norm.hasPrefix("zh-") {
+                return "zh-Hans"
+            }
+            return "system"
         }
     }
 }

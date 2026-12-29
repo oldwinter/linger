@@ -150,6 +150,64 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
         XCTAssertEqual(recordedOpenTitles.count, 3)
     }
 
+    func testAPNsCategoryRegistrarReRegistersWhenPartialPrefsUpdateNormalizesLanguageToSystem() async {
+        var recordedOpenTitles: [String] = []
+        let apns = APNsNotificationManager { categories in
+            if let decision = categories.first(where: { $0.identifier == APNsNotificationManager.decisionCategoryIdentifier }),
+               let openAction = decision.actions.first(where: { $0.identifier == APNsNotificationManager.openActionIdentifier })
+            {
+                recordedOpenTitles.append(openAction.title)
+            }
+        }
+        let mock = MockCoreBridge()
+        let store = LingerAppStore(
+            bridge: mock,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore(),
+            apnsManager: apns
+        )
+
+        apns.configure(
+            onTokenReady: { _ in },
+            onRouteTap: { _ in },
+            isQuietNow: { false },
+            language: .zhHans
+        )
+        await store.setLanguage(.zhHans)
+        XCTAssertEqual(store.core.prefs.language, "zh-Hans")
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "zh-Hans")
+        let countBeforePartial = recordedOpenTitles.count
+
+        // Partial prefs.update containing only "theme" mirrors Go full-replacement semantics:
+        // absent language normalizes to "system" instead of retaining "zh-Hans".
+        await store.updatePreferencesBatch(["theme": .string("dark")])
+        XCTAssertEqual(store.core.prefs.theme, "dark")
+        XCTAssertEqual(store.core.prefs.language, "system")
+        XCTAssertEqual(store.languagePreference, .system)
+
+        let systemCode = AppLanguagePreference.system.resolvedCode
+        let expectedSystemOpen = TownL10n.text(.notifActionOpen, language: .system)
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, systemCode)
+        if systemCode != "zh-Hans" {
+            XCTAssertEqual(recordedOpenTitles.count, countBeforePartial + 1)
+            XCTAssertEqual(recordedOpenTitles.last, expectedSystemOpen)
+        } else {
+            // Even on zh-Hans system runners, starting from explicit .en MUST re-register on partial update.
+            await store.setLanguage(.en)
+            XCTAssertEqual(apns.lastRegisteredLanguageCode, "en")
+            let countBeforeOpposite = recordedOpenTitles.count
+            await store.updatePreferencesBatch(["theme": .string("light")])
+            XCTAssertEqual(store.core.prefs.language, "system")
+            XCTAssertEqual(store.languagePreference, .system)
+            XCTAssertEqual(apns.lastRegisteredLanguageCode, systemCode)
+            XCTAssertEqual(recordedOpenTitles.count, countBeforeOpposite + 1)
+            XCTAssertEqual(recordedOpenTitles.last, expectedSystemOpen)
+        }
+    }
+
     func testHostBridgeRouterWiredPushHandlersReplaceWave1Stubs() {
         let router = HostBridgeRouter(secretStore: InMemorySecretStore())
         let token = "apns:" + String(repeating: "fe", count: 32)

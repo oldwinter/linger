@@ -46,6 +46,7 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -79,8 +80,11 @@ import dev.oldwinter.lingerx.ui.screens.LocalBotOperations
 import dev.oldwinter.lingerx.ui.screens.rememberBotOperations
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -110,10 +114,14 @@ import dev.oldwinter.lingerx.core.BriefingPlaybackService
 import dev.oldwinter.lingerx.core.LaunchIntentGuard
 import dev.oldwinter.lingerx.core.NotificationActionBridge
 import dev.oldwinter.lingerx.core.NotificationActionPolicy
+import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerMode
 import dev.oldwinter.lingerx.core.PredictiveBackPolicy
 import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
 import dev.oldwinter.lingerx.core.WorkspaceRecoverySlot
+import dev.oldwinter.lingerx.core.WorldRadioGlobeTheme
+import dev.oldwinter.lingerx.core.isHardRecoveryGateActive
 import dev.oldwinter.lingerx.core.resolveBannerToastContent
+import dev.oldwinter.lingerx.core.resolveTopStatusBarInsetOwnership
 import dev.oldwinter.lingerx.core.resolveWorkspaceRecoverySlot
 import dev.oldwinter.lingerx.core.shouldShowOfflineHostSwitcher
 import dev.oldwinter.lingerx.core.connectBackDestination
@@ -173,6 +181,7 @@ import dev.oldwinter.lingerx.ui.screens.RenderRoomsWithHelpers
 import dev.oldwinter.lingerx.ui.screens.helpersRouteContentKey
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
+import dev.oldwinter.lingerx.ui.screens.worldRadioPaletteFor
 import dev.oldwinter.lingerx.ui.screens.LocalChatScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
@@ -773,6 +782,18 @@ class MainActivity : FragmentActivity() {
                         reconnectInFlight = reconnectInFlight,
                     )
                     val showSessionExpiredBanner = recovery.slot is WorkspaceRecoverySlot.SessionExpired
+                    val hardRecoveryGateActive = isHardRecoveryGateActive(
+                        sessionExpiredBannerVisible = showSessionExpiredBanner,
+                        hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+                        biometricLocked = state.core.biometricLocked,
+                        restricted = state.restricted,
+                        phase = state.core.phase,
+                    )
+                    val insetOwnership = resolveTopStatusBarInsetOwnership(
+                        route = state.route,
+                        hasMinimizedVoice = showMinimizedVoice,
+                        showSessionExpiredBanner = showSessionExpiredBanner,
+                    )
                     var lastOfflineBanner by remember(state.identityKey()) {
                         mutableStateOf((recovery.slot as? WorkspaceRecoverySlot.Offline)?.banner)
                     }
@@ -790,24 +811,90 @@ class MainActivity : FragmentActivity() {
                         state.core.suspended,
                         state.route is AppRoute.Connect,
                     ) { mutableStateOf(false) }
-                    LaunchedEffect(
-                        state.pendingPairConfirmation != null,
-                        state.core.biometricLocked,
-                        state.restricted,
-                        showSessionExpiredBanner,
-                    ) {
-                        if (state.pendingPairConfirmation != null ||
-                            state.core.biometricLocked ||
-                            state.restricted ||
-                            showSessionExpiredBanner
-                        ) {
+                    LaunchedEffect(hardRecoveryGateActive) {
+                        if (hardRecoveryGateActive) {
                             showOfflineHostSwitcher = false
                         }
                     }
                     val reduceMotion = TownTheme.powerState.reduceMotion
+                    val worldRadioTopBackdrop = if (state.route is AppRoute.WorldRadio) {
+                        val radioState by viewModel.worldRadio.state.collectAsState()
+                        val activeGlobeTheme = if (radioState.themeUserSelected || radioState.catalogLoaded) {
+                            radioState.prefs.resolveGlobeTheme(isDark)
+                        } else {
+                            WorldRadioGlobeTheme.defaultForSystemTheme(isDark)
+                        }
+                        worldRadioPaletteFor(activeGlobeTheme).screenBg
+                    } else {
+                        null
+                    }
+                    val routeBackdrop = when (val route = state.route) {
+                        is AppRoute.Connect -> colors.viewfinderTop
+                        is AppRoute.RoomChat, is AppRoute.LocalChat -> colors.canvasChat
+                        is AppRoute.Main -> if (route.tab == RootTab.PREFERENCES) {
+                            colors.canvas
+                        } else {
+                            colors.canvasFlush
+                        }
+                        is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.SettingsDetail,
+                        is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.HelperDetail,
+                        is AppRoute.ArchivedHelpers -> colors.canvas
+                        is AppRoute.WorldRadio -> worldRadioTopBackdrop ?: colors.canvasFlush
+                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector,
+                        is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals,
+                        is AppRoute.TerminalDetail -> colors.canvasFlush
+                    }
+                    val hasFullWidthTopChrome = showMinimizedVoice || recovery.hasActiveBanner
+                    val targetStatusBarBackdrop = when {
+                        showMinimizedVoice -> routeBackdrop
+                        recovery.slot is WorkspaceRecoverySlot.SessionExpired -> colors.dangerSoft
+                        recovery.slot is WorkspaceRecoverySlot.Offline -> {
+                            if (recovery.slot.banner.mode == OfflineWorkspaceBannerMode.RECONNECTING) {
+                                colors.warnSoft
+                            } else {
+                                colors.dangerSoft
+                            }
+                        }
+                        else -> routeBackdrop
+                    }
+                    val animatedStatusBarBackdrop by animateColorAsState(
+                        targetValue = targetStatusBarBackdrop,
+                        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 160),
+                        label = "outer_status_bar_backdrop",
+                    )
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.fillMaxSize()) {
+                            if (insetOwnership.outerOwnsStatusBarInset) {
+                                if (showNavRail && !hasFullWidthTopChrome) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .windowInsetsTopHeight(WindowInsets.statusBars),
+                                    ) {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .width(adaptive.navRailWidth)
+                                                .fillMaxHeight()
+                                                .background(colors.sidebar),
+                                        )
+                                        Spacer(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                                .background(animatedStatusBarBackdrop),
+                                        )
+                                    }
+                                } else {
+                                    Spacer(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .windowInsetsTopHeight(WindowInsets.statusBars)
+                                            .background(animatedStatusBarBackdrop),
+                                    )
+                                }
+                            }
+
                             AnimatedVisibility(
                                 visible = showMinimizedVoice,
                                 enter = expandVertically(
@@ -821,22 +908,17 @@ class MainActivity : FragmentActivity() {
                             ) {
                                 val minVoice = lastMinimizedVoice
                                 if (minVoice != null) {
-                                    val barBackdrop = when (val route = state.route) {
-                                        is AppRoute.Connect -> colors.viewfinderTop
-                                        is AppRoute.RoomChat, is AppRoute.LocalChat -> colors.canvasChat
-                                        is AppRoute.Main -> if (route.tab == RootTab.MORE) {
-                                            colors.canvas
-                                        } else {
-                                            colors.canvasFlush
-                                        }
-                                        is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> colors.canvas
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards -> colors.canvasFlush
-                                    }
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .background(barBackdrop)
-                                            .statusBarsPadding()
+                                            .background(routeBackdrop)
+                                            .then(
+                                                if (insetOwnership.bannerAppliesStatusBarPadding) {
+                                                    Modifier.statusBarsPadding()
+                                                } else {
+                                                    Modifier
+                                                },
+                                            )
                                             .padding(horizontal = 16.dp, vertical = 6.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
@@ -857,7 +939,7 @@ class MainActivity : FragmentActivity() {
                             when (recovery.slot) {
                                 is WorkspaceRecoverySlot.SessionExpired -> {
                                     SessionExpiredRecoveryBanner(
-                                        applyStatusBarPadding = !showMinimizedVoice,
+                                        applyStatusBarPadding = insetOwnership.bannerAppliesStatusBarPadding,
                                         onRePair = { viewModel.openConnect(returnTo = state.route) },
                                         onReconnect = { viewModel.reconnectActiveHost() },
                                     )
@@ -891,7 +973,7 @@ class MainActivity : FragmentActivity() {
                                             if (shownBanner != null) {
                                                 OfflineWorkspaceBanner(
                                                     state = shownBanner,
-                                                    applyStatusBarPadding = !showMinimizedVoice,
+                                                    applyStatusBarPadding = insetOwnership.bannerAppliesStatusBarPadding,
                                                     onReconnect = { viewModel.reconnectActiveHost() },
                                                     onSwitchHost = { showOfflineHostSwitcher = true },
                                                 )
@@ -906,7 +988,7 @@ class MainActivity : FragmentActivity() {
                                     .weight(1f)
                                     .fillMaxWidth()
                                     .then(
-                                        if (showMinimizedVoice || recovery.hasActiveBanner) {
+                                        if (insetOwnership.contentConsumesStatusBarInsets) {
                                             Modifier.consumeWindowInsets(WindowInsets.statusBars)
                                         } else {
                                             Modifier
@@ -921,6 +1003,8 @@ class MainActivity : FragmentActivity() {
                                         cameraGranted = cameraGranted,
                                         biometricAvailable = biometricAvailable,
                                         suppressLocalReconnectHint = recovery.hasActiveBanner,
+                                        hardRecoveryGateActive = hardRecoveryGateActive,
+                                        applyBotHomeStatusBarPadding = !insetOwnership.outerOwnsStatusBarInset,
                                         onRequestCameraPermission = {
                                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                         },
@@ -975,6 +1059,7 @@ class MainActivity : FragmentActivity() {
                                 restricted = state.restricted,
                                 hasPendingPairConfirmation = state.pendingPairConfirmation != null,
                                 sessionExpiredBannerVisible = showSessionExpiredBanner,
+                                phase = state.core.phase,
                             )
                         ) {
                             DeviceChooser(state = state, vm = viewModel) {
@@ -1628,7 +1713,8 @@ internal fun rememberActiveToast(
     if (!banner.isNullOrBlank() && state.route !is AppRoute.Connect) {
         val safeContent = resolveBannerToastContent(
             rawBannerError = banner,
-            isFromCoreTransientError = banner == state.lastCoreTransientError,
+            origin = state.bannerErrorOrigin,
+            preClassifiedDetailKind = state.bannerErrorDetailKind,
         )
         val safeMessage = when (safeContent) {
             is BannerToastContent.LocalizedDetail ->
@@ -1708,6 +1794,8 @@ private fun LingerRootRouter(
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
     suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
     onRequestCameraPermission: () -> Unit,
 ) {
     val holder = androidx.compose.runtime.key(state.identityKey()) { rememberSaveableStateHolder() }
@@ -1732,6 +1820,8 @@ private fun LingerRootRouter(
                 cameraGranted = cameraGranted,
                 biometricAvailable = biometricAvailable,
                 suppressLocalReconnectHint = suppressLocalReconnectHint,
+                hardRecoveryGateActive = hardRecoveryGateActive,
+                applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
                 onRequestCameraPermission = onRequestCameraPermission,
             )
         }
@@ -1750,6 +1840,8 @@ private fun WorkspaceRouter(
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
     suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
@@ -1772,6 +1864,8 @@ private fun WorkspaceRouter(
             biometricAvailable = biometricAvailable,
             activeMainTab = activeMainTab,
             suppressLocalReconnectHint = suppressLocalReconnectHint,
+            hardRecoveryGateActive = hardRecoveryGateActive,
+            applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
             onRequestCameraPermission = onRequestCameraPermission,
         )
         return
@@ -2149,6 +2243,8 @@ private fun WorkspaceRouter(
                             viewModel = viewModel,
                             biometricAvailable = biometricAvailable,
                             suppressLocalReconnectHint = suppressLocalReconnectHint,
+                            hardRecoveryGateActive = hardRecoveryGateActive,
+                            applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
                         )
                     }
 
@@ -2179,6 +2275,8 @@ private fun FoldableWorkspaceRouter(
     biometricAvailable: Boolean,
     activeMainTab: RootTab,
     suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
     onRequestCameraPermission: () -> Unit,
 ) {
     val route = state.route
@@ -2439,6 +2537,8 @@ private fun FoldableWorkspaceRouter(
                                     viewModel = viewModel,
                                     biometricAvailable = biometricAvailable,
                                     suppressLocalReconnectHint = suppressLocalReconnectHint,
+                                    hardRecoveryGateActive = hardRecoveryGateActive,
+                                    applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
                                 )
                             }
                             is AppRoute.RoomChat -> RenderRoomChatDestination(
@@ -2521,6 +2621,8 @@ private fun RenderMainTabContent(
     viewModel: LingerAppViewModel,
     biometricAvailable: Boolean,
     suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
 ) {
     when (tab) {
         RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY ->
@@ -2530,6 +2632,8 @@ private fun RenderMainTabContent(
                     state = state,
                     vm = viewModel,
                     suppressLocalReconnectHint = suppressLocalReconnectHint,
+                    hardRecoveryGateActive = hardRecoveryGateActive,
+                    applyStatusBarPadding = applyBotHomeStatusBarPadding,
                 )
             }
         RootTab.PREFERENCES -> RenderMoreDestination(state, viewModel, biometricAvailable, null, true)

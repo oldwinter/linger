@@ -83,13 +83,23 @@ internal fun BotHome(
     state: LingerUiState,
     vm: LingerAppViewModel,
     suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyStatusBarPadding: Boolean = true,
 ) {
     val index = LocalBotWorkspace.current
     val selected = state.profile?.takeIf { it.first == tab }?.second
     var create by rememberSaveable { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
-    LaunchedEffect(state.pendingPairConfirmation != null) {
-        if (state.pendingPairConfirmation != null) {
+    val localChooserBlocked = hardRecoveryGateActive ||
+        dev.oldwinter.lingerx.core.isHardRecoveryGateActive(
+            sessionExpiredBannerVisible = false,
+            hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+            biometricLocked = state.core.biometricLocked,
+            restricted = state.restricted,
+            phase = state.core.phase,
+        )
+    LaunchedEffect(localChooserBlocked) {
+        if (localChooserBlocked) {
             devices = false
         }
     }
@@ -119,8 +129,9 @@ internal fun BotHome(
                     online = online,
                     offline = offline,
                     suppressLocalReconnectHint = suppressLocalReconnectHint,
+                    applyStatusBarPadding = applyStatusBarPadding,
                     ops = ops,
-                    devices = { devices = true },
+                    devices = { if (!localChooserBlocked) devices = true },
                     create = {
                         if (vm.canStartSession(state)) create = true
                     },
@@ -133,17 +144,28 @@ internal fun BotHome(
         create = false
         vm.createRoom(name, description, origin = state)
     }
-    if (devices && state.pendingPairConfirmation == null) DeviceChooser(state, vm) { devices = false }
+    if (dev.oldwinter.lingerx.core.shouldShowLocalDeviceChooser(
+            requested = devices,
+            sessionExpiredBannerVisible = hardRecoveryGateActive,
+            hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+            biometricLocked = state.core.biometricLocked,
+            restricted = state.restricted,
+            phase = state.core.phase,
+        )
+    ) {
+        DeviceChooser(state, vm) { devices = false }
+    }
     if (online && bot == null && tab == RootTab.BOTS) AgentSheets(opsUi, ops, vm::openDirectRoomWithAgent)
 }
 
 @Composable
 private fun BotListContent(
     tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String,
-    suppressLocalReconnectHint: Boolean, ops: OpsController,
+    suppressLocalReconnectHint: Boolean, applyStatusBarPadding: Boolean, ops: OpsController,
     devices: () -> Unit, create: () -> Unit, canPrompt: Boolean,
 ) {
-    Column(Modifier.fillMaxSize().statusBarsPadding()
+    Column(Modifier.fillMaxSize()
+        .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
         .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
         .imePadding()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),

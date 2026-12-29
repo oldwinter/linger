@@ -264,9 +264,7 @@ extension LingerAppStore {
 
     public func openRoomsListFromCompanionSurface() {
         companionSurfacesController.dismissQuickTalk()
-        if moreNavigationPath.last == .briefing {
-            moreNavigationPath.removeLast()
-        }
+        moreNavigationPath.removeAll()
         chatNavigationPath.removeAll()
         selectHome(.sessions)
         if activeTab != .rooms || route != .main(.rooms) {
