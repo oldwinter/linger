@@ -379,3 +379,214 @@ func TestPathSecurityRejectsTrailingSpaceAndDotSegments(t *testing.T) {
 		})
 	}
 }
+
+func TestPathSecurityRejectsWindowsReservedDeviceNames(t *testing.T) {
+	vaultDir := createTestVault(t, false)
+	if err := os.MkdirAll(filepath.Join(vaultDir, "Inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reservedPaths := []string{
+		"CON",
+		"CON.md",
+		"con.tar.md",
+		"NUL.md",
+		"AUX.md",
+		"PRN.md",
+		"COM0.md",
+		"COM1.md",
+		"COM9.md",
+		"LPT0.md",
+		"LPT1.md",
+		"LPT9.md",
+		"COM\u00b9.md",
+		"LPT\u00b2.md",
+		"LPT\u00b3.md",
+		"CONIN$.md",
+		"CONOUT$.md",
+		"CON/note.md",
+		"NUL.bak/note.md",
+		"Docs/COM1.txt/note.md",
+	}
+
+	for _, bad := range reservedPaths {
+		t.Run("reject/"+bad, func(t *testing.T) {
+			if norm, err := ValidateRelativePath(bad); err == nil {
+				t.Errorf("ValidateRelativePath(%q) unexpectedly succeeded with norm=%q", bad, norm)
+			} else {
+				assertVaultErrCode(t, err, ErrCodeInvalidPath)
+			}
+			if IsMarkdownFile(bad) {
+				t.Errorf("IsMarkdownFile(%q) = true, want false", bad)
+			}
+			if _, norm, err := SafeReadFile(vaultDir, bad, MaxNoteFileBytes); err == nil {
+				t.Errorf("SafeReadFile(%q) unexpectedly succeeded with norm=%q", bad, norm)
+			} else {
+				assertVaultErrCode(t, err, ErrCodeInvalidPath)
+			}
+			if norm, realPath, err := SafeResolveFile(vaultDir, bad); err == nil {
+				t.Errorf("SafeResolveFile(%q) unexpectedly succeeded with norm=%q real=%q", bad, norm, realPath)
+			} else {
+				assertVaultErrCode(t, err, ErrCodeInvalidPath)
+			}
+			if rel, _, _, err := SafeAppendInboxFile(vaultDir, "Inbox", bad, "payload", "append", ""); err == nil {
+				t.Errorf("SafeAppendInboxFile(%q) unexpectedly succeeded with rel=%q", bad, rel)
+			} else {
+				assertVaultErrCode(t, err, ErrCodeWriteOutsideInbox, ErrCodeInvalidPath)
+			}
+		})
+	}
+
+	// Legitimate filenames sharing prefixes with reserved names remain allowed.
+	allowedNames := []string{
+		"config.md",
+		"console.md",
+		"null.md",
+		"auxiliary.md",
+		"com10.md",
+		"My Note v1.2.md",
+	}
+	for _, name := range allowedNames {
+		t.Run("allow/"+name, func(t *testing.T) {
+			if isWindowsReservedDeviceName(name) {
+				t.Fatalf("isWindowsReservedDeviceName(%q) = true, want false", name)
+			}
+			if !IsMarkdownFile(name) {
+				t.Fatalf("IsMarkdownFile(%q) = false, want true", name)
+			}
+			if norm, err := ValidateRelativePath(name); err != nil || norm != name {
+				t.Fatalf("ValidateRelativePath(%q) got norm=%q err=%v", name, norm, err)
+			}
+			full := filepath.Join(vaultDir, name)
+			if err := os.WriteFile(full, []byte("# Allowed\n\nBody.\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			data, norm, err := SafeReadFile(vaultDir, name, MaxNoteFileBytes)
+			if err != nil || norm != name || !strings.Contains(string(data), "Body.") {
+				t.Fatalf("SafeReadFile(%q) got norm=%q err=%v", name, norm, err)
+			}
+			rel, _, created, err := SafeAppendInboxFile(vaultDir, "Inbox", name, "inbox note", "create_only", "")
+			if err != nil || rel != "Inbox/"+name || !created {
+				t.Fatalf("SafeAppendInboxFile(%q) got rel=%q created=%v err=%v", name, rel, created, err)
+			}
+		})
+	}
+
+	// Dotfiles are not classified as Windows reserved device names; they remain blocked
+	// by the existing hidden-dotfile policy.
+	if isWindowsReservedDeviceName(".hidden.md") {
+		t.Fatal("isWindowsReservedDeviceName(.hidden.md) = true, want false")
+	}
+	if _, err := ValidateRelativePath(".hidden.md"); err == nil {
+		t.Fatal("ValidateRelativePath(.hidden.md) unexpectedly succeeded")
+	} else {
+		assertVaultErrCode(t, err, ErrCodeSensitivePath)
+	}
+}
+
+func TestHardlinkReadAndAppendInboxFailClosedWithoutMutatingOutsideInode(t *testing.T) {
+	ctx := context.Background()
+	outsideDir := t.TempDir()
+	const outsideSentinel = "OUTSIDE_SECRET_DO_NOT_READ_OR_MUTATE\n"
+	outsideFile := filepath.Join(outsideDir, "secret-outside.md")
+	if err := os.WriteFile(outsideFile, []byte(outsideSentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vaultDir := createTestVault(t, false)
+	inboxDir := filepath.Join(vaultDir, "Inbox")
+	if err := os.MkdirAll(inboxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	normalRead := filepath.Join(vaultDir, "normal.md")
+	if err := os.WriteFile(normalRead, []byte("# Normal\n\nSingle-link content.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	normalInbox := filepath.Join(inboxDir, "normal-append.md")
+	if err := os.WriteFile(normalInbox, []byte("initial line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	readLink := filepath.Join(vaultDir, "hardlink-read.md")
+	if err := os.Link(outsideFile, readLink); err != nil {
+		t.Fatalf("os.Link(readLink): %v", err)
+	}
+	writeLink := filepath.Join(inboxDir, "hardlink-write.md")
+	if err := os.Link(outsideFile, writeLink); err != nil {
+		t.Fatalf("os.Link(writeLink): %v", err)
+	}
+
+	svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	st, err := svc.Mount(ctx, MountRequest{
+		RootPath:        vaultDir,
+		AccessMode:      AccessAppendInbox,
+		WritableSubpath: "Inbox",
+	})
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+
+	// Single-link baseline read and append continue to work normally.
+	data, norm, err := SafeReadFile(vaultDir, "normal.md", MaxNoteFileBytes)
+	if err != nil || norm != "normal.md" || !strings.Contains(string(data), "Single-link content.") {
+		t.Fatalf("SafeReadFile(normal.md) failed: norm=%q err=%v", norm, err)
+	}
+	if _, _, _, err := SafeAppendInboxFile(vaultDir, "Inbox", "normal-append.md", "appended line", "append", ""); err != nil {
+		t.Fatalf("SafeAppendInboxFile(normal-append.md) failed: %v", err)
+	}
+
+	// Hardlink read/resolve must fail closed and never leak outside bytes.
+	if _, _, err := SafeResolveFile(vaultDir, "hardlink-read.md"); err == nil {
+		t.Fatal("SafeResolveFile unexpectedly accepted hardlink")
+	} else {
+		assertVaultErrCode(t, err, ErrCodeSymlinkEscape)
+	}
+	if got, _, err := SafeReadFile(vaultDir, "hardlink-read.md", MaxNoteFileBytes); err == nil || len(got) != 0 {
+		t.Fatalf("SafeReadFile unexpectedly accepted hardlink: len=%d err=%v", len(got), err)
+	} else {
+		assertVaultErrCode(t, err, ErrCodeSymlinkEscape)
+	}
+	if _, err := svc.ResolveFile(ctx, st.VaultID, "hardlink-read.md"); err == nil {
+		t.Fatal("Service.ResolveFile unexpectedly accepted hardlink")
+	} else {
+		assertVaultErrCode(t, err, ErrCodeSymlinkEscape)
+	}
+	if _, err := svc.Read(ctx, ReadRequest{Vault: st.VaultID, Path: "hardlink-read.md"}, nil); err == nil {
+		t.Fatal("Service.Read unexpectedly accepted hardlink")
+	} else {
+		assertVaultErrCode(t, err, ErrCodeSymlinkEscape)
+	}
+
+	// Hardlink append/create_only must fail closed without mutating the outside inode.
+	for _, mode := range []string{"append", "create_only"} {
+		if _, _, _, err := SafeAppendInboxFile(vaultDir, "Inbox", "hardlink-write.md", "MUTATION_ATTEMPT", mode, "Injected"); err == nil {
+			t.Fatalf("SafeAppendInboxFile(mode=%s) unexpectedly accepted hardlink", mode)
+		} else {
+			assertVaultErrCode(t, err, ErrCodeSymlinkEscape)
+		}
+		if _, err := svc.AppendInbox(ctx, AppendInboxRequest{
+			Vault:        st.VaultID,
+			RelativePath: "hardlink-write.md",
+			Content:      "MUTATION_ATTEMPT",
+			Mode:         mode,
+		}, nil); err == nil {
+			t.Fatalf("Service.AppendInbox(mode=%s) unexpectedly accepted hardlink", mode)
+		} else {
+			assertVaultErrCode(t, err, ErrCodeSymlinkEscape)
+		}
+	}
+
+	// Verify the outside inode is 100% byte-for-byte unmutated.
+	outsideAfter, err := os.ReadFile(outsideFile)
+	if err != nil {
+		t.Fatalf("os.ReadFile(outsideFile): %v", err)
+	}
+	if string(outsideAfter) != outsideSentinel {
+		t.Fatalf("outside hard-link target inode was mutated: got=%q want=%q", string(outsideAfter), outsideSentinel)
+	}
+}

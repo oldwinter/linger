@@ -185,10 +185,40 @@ func IsIgnoredDirName(name string) bool {
 	return strings.HasPrefix(trimmed, ".")
 }
 
+// isWindowsReservedDeviceName reports whether a path segment matches a
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+// COM0-COM9, LPT0-LPT9, including Win32 superscript digits 1-3), bare or with
+// extensions, colons, or trailing ASCII spaces/dots before the stem.
+func isWindowsReservedDeviceName(seg string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(seg), ". ")
+	if trimmed == "" {
+		return false
+	}
+	stem, _, _ := strings.Cut(trimmed, ".")
+	stem, _, _ = strings.Cut(stem, ":")
+	stem = strings.TrimRight(stem, " ")
+	upper := strings.ToUpper(stem)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	runes := []rune(upper)
+	if len(runes) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		d := runes[3]
+		return (d >= '0' && d <= '9') || d == '\u00b9' || d == '\u00b2' || d == '\u00b3'
+	}
+	return false
+}
+
 // IsMarkdownFile reports whether a filename is an indexable Markdown note.
 func IsMarkdownFile(name string) bool {
 	if name == "" || strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
 		return false
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(name, `\`, "/"), "/") {
+		if isWindowsReservedDeviceName(seg) {
+			return false
+		}
 	}
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" || strings.HasPrefix(lower, ".") {
@@ -515,6 +545,9 @@ func ValidateRelativePath(raw string) (string, error) {
 		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
 			return "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
 		}
+		if isWindowsReservedDeviceName(seg) {
+			return "", newVaultError(ErrCodeInvalidPath, "Reserved Windows device names are not allowed in vault paths.", http.StatusBadRequest)
+		}
 		cleanParts = append(cleanParts, seg)
 	}
 	normalized := path.Join(cleanParts...)
@@ -628,9 +661,36 @@ func SafeResolveFile(rootReal, relPath string, exclude ...string) (string, strin
 		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
 			return "", "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
 		}
+		if isWindowsReservedDeviceName(seg) {
+			return "", "", newVaultError(ErrCodeInvalidPath, "Reserved Windows device names are not allowed in vault paths.", http.StatusBadRequest)
+		}
 		if isSensitiveVaultPath(seg) || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
 			return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
 		}
+	}
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		return "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot open vault root"), http.StatusInternalServerError)
+	}
+	defer root.Close()
+	f, err := root.Open(normRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", normRel), http.StatusNotFound)
+		}
+		return "", "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Refused to open vault note"), http.StatusForbidden)
+	}
+	finfo, ferr := f.Stat()
+	singleLink := ferr == nil && finfo.Mode().IsRegular() && openedFileSingleLink(f, finfo)
+	_ = f.Close()
+	if ferr != nil {
+		return "", "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(ferr, "Cannot stat vault note"), http.StatusBadRequest)
+	}
+	if !finfo.Mode().IsRegular() {
+		return "", "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
+	}
+	if !singleLink {
+		return "", "", newVaultError(ErrCodeSymlinkEscape, "Hard links inside local vaults are blocked.", http.StatusForbidden)
 	}
 	return normRel, realTarget, nil
 }
@@ -666,6 +726,9 @@ func SafeReadFile(rootReal, relPath string, maxBytes int64, exclude ...string) (
 	}
 	if !info.Mode().IsRegular() {
 		return nil, "", newVaultError(ErrCodeInvalidPath, "Vault target must be a regular file.", http.StatusBadRequest)
+	}
+	if !openedFileSingleLink(f, info) {
+		return nil, "", newVaultError(ErrCodeSymlinkEscape, "Hard links inside local vaults are blocked.", http.StatusForbidden)
 	}
 	if info.Size() > maxBytes {
 		return nil, "", newVaultError(ErrCodeFileTooLarge, fmt.Sprintf("Vault note exceeds %d bytes.", maxBytes), http.StatusRequestEntityTooLarge)
