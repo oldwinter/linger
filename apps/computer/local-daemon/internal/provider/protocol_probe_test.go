@@ -659,6 +659,12 @@ func TestProtocolProbeTimeoutForAntigravityDefaultAndExplicit(t *testing.T) {
 		if got := protocolProbeTimeout(other, 5*time.Second, false); got != 5*time.Second {
 			t.Fatalf("protocolProbeTimeout(%s, 5s, false) = %v, want 5s", other, got)
 		}
+		if got := protocolProbeTimeout(other, 0, true); got != discoveryStageBudget {
+			t.Fatalf("protocolProbeTimeout(%s, 0, true) = %v, want %v", other, got, discoveryStageBudget)
+		}
+	}
+	if got := protocolProbeTimeout("antigravity", 0, false); got != discoveryStageBudget {
+		t.Fatalf("protocolProbeTimeout(antigravity, 0, false) = %v, want %v", got, discoveryStageBudget)
 	}
 }
 

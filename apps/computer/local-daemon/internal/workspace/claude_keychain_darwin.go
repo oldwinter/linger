@@ -14,6 +14,33 @@ import (
 	"time"
 )
 
+// claudeKeychainTimeout bounds a single macOS Keychain lookup; tests lower it
+// while no lookup runs.
+var claudeKeychainTimeout = 5 * time.Second
+
+type claudeKeychainBinaryKey struct{}
+
+func captureClaudeKeychainBinary() string {
+	if path, err := exec.LookPath("security"); err == nil {
+		return path
+	}
+	return "security"
+}
+
+func withClaudeKeychainBinary(ctx context.Context, binary string) context.Context {
+	if binary == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeKeychainBinaryKey{}, binary)
+}
+
+func claudeKeychainDetachedCleanupBudget() time.Duration {
+	if claudeKeychainTimeout > 0 {
+		return claudeKeychainTimeout
+	}
+	return 5 * time.Second
+}
+
 func claudeKeychainService(configRoot string) string {
 	service := "Claude Code-credentials"
 	if configRoot != "" {
@@ -24,7 +51,13 @@ func claudeKeychainService(configRoot string) string {
 	return service
 }
 
-func runClaudeKeychain(action, configRoot string) ([]byte, error) {
+func runClaudeKeychain(ctx context.Context, action, configRoot string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	account, err := user.Current()
 	if err != nil {
 		return nil, errors.New("Claude Keychain account could not be resolved")
@@ -33,27 +66,39 @@ func runClaudeKeychain(action, configRoot string) ([]byte, error) {
 	if action == "find-generic-password" {
 		args = append(args, "-w")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	keychainCtx, cancel := context.WithTimeout(ctx, claudeKeychainTimeout)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "security", args...).Output()
+	binary := "security"
+	if captured, ok := ctx.Value(claudeKeychainBinaryKey{}).(string); ok && captured != "" {
+		binary = captured
+	}
+	cmd := exec.CommandContext(keychainCtx, binary, args...)
+	cmd.WaitDelay = 200 * time.Millisecond
+	output, err := cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 44 {
 		return nil, nil
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if keychainCtx.Err() != nil {
+			return nil, keychainCtx.Err()
+		}
 		return nil, errors.New("Claude Keychain credential could not be accessed")
 	}
 	return bytes.TrimSpace(output), nil
 }
 
-func readClaudeKeychain(configRoot string) ([]byte, error) {
-	return runClaudeKeychain("find-generic-password", configRoot)
+func readClaudeKeychain(ctx context.Context, configRoot string) ([]byte, error) {
+	return runClaudeKeychain(ctx, "find-generic-password", configRoot)
 }
 
-func removeClaudeKeychain(configRoot string) error {
+func removeClaudeKeychain(ctx context.Context, configRoot string) error {
 	if configRoot == "" {
 		return errors.New("refusing to remove the Host Claude login")
 	}
-	_, err := runClaudeKeychain("delete-generic-password", configRoot)
+	_, err := runClaudeKeychain(ctx, "delete-generic-password", configRoot)
 	return err
 }

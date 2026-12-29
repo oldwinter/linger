@@ -19,17 +19,17 @@ func TestClaudeCredentialChangeRetiresTheResidentFirst(t *testing.T) {
 		retired = append(retired, string(body))
 		return nil
 	}
-	if err := configureClaudeCredentials(root, environment(), retire); err != nil {
+	if err := configureClaudeCredentials(t.Context(), root, environment(), retire); err != nil {
 		t.Fatal(err)
 	}
 	retired = nil
 	// Unchanged source: nothing changes, the resident stays.
-	if err := configureClaudeCredentials(root, environment(), retire); err != nil || len(retired) != 0 {
+	if err := configureClaudeCredentials(t.Context(), root, environment(), retire); err != nil || len(retired) != 0 {
 		t.Fatalf("unchanged login retired resident: %v %v", retired, err)
 	}
 	// Relogin: the resident is stopped while the old login is still on disk.
 	entries[""] = []byte(strings.ReplaceAll(hostClaudeFixture, "host", "relogin"))
-	if err := configureClaudeCredentials(root, environment(), retire); err != nil {
+	if err := configureClaudeCredentials(t.Context(), root, environment(), retire); err != nil {
 		t.Fatal(err)
 	}
 	if len(retired) != 1 || retired[0] != hostClaudeFixture {
@@ -41,13 +41,13 @@ func TestClaudeCredentialChangeKeepsOldLoginWhenResidentSurvives(t *testing.T) {
 	root := t.TempDir()
 	entries := map[string][]byte{"": []byte(hostClaudeFixture)}
 	stubClaudeKeychainEntries(t, entries)
-	if err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	entries[""] = []byte(strings.ReplaceAll(hostClaudeFixture, "host", "relogin"))
 	entries[root] = []byte(refreshedClaudeFixture)
 	stuck := errors.New("unconfirmed")
-	if err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir()}, func() error { return stuck }); !errors.Is(err, stuck) {
+	if err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir()}, func() error { return stuck }); !errors.Is(err, stuck) {
 		t.Fatalf("err = %v", err)
 	}
 	body, _ := os.ReadFile(filepath.Join(root, ".credentials.json"))
@@ -68,7 +68,7 @@ func TestClaudeAuthCheckSkipsHomeWhoseResidentCannotStop(t *testing.T) {
 	if err := os.MkdirAll(config, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(config, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), config, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	_ = home.Close()
@@ -92,14 +92,14 @@ func TestClaudeCredentialMirrorOfNativeRefreshKeepsTheResident(t *testing.T) {
 	root := t.TempDir()
 	entries := map[string][]byte{"": []byte(hostClaudeFixture)}
 	stubClaudeKeychainEntries(t, entries)
-	if err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The parked CLI refreshed natively; the new login lives only in the
 	// scoped Keychain entry, which shadows the file Claude would read.
 	entries[root] = []byte(refreshedClaudeFixture)
 	retired := 0
-	if err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir()}, func() error { retired++; return nil }); err != nil {
+	if err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir()}, func() error { retired++; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	body, _ := os.ReadFile(filepath.Join(root, ".credentials.json"))
