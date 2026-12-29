@@ -20,6 +20,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatUpdatedAt } from "@/lib/date-format";
 
+import { toSafeStorageCount } from "./storage-count-format";
 import { formatStorageBytes } from "./storage-manager-client";
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
@@ -437,7 +438,9 @@ export function StorageLargeFilesPanel({
                         {scopeLabel}
                       </span>
                       <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                        {t(m.byOwnerDocsCount, { count: row.documents_count })}
+                        {t(m.byOwnerDocsCount, {
+                          count: toSafeStorageCount(row.documents_count),
+                        })}
                       </span>
                     </div>
                     <div className="shrink-0 text-right tabular-nums">

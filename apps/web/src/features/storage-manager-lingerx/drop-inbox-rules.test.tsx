@@ -567,4 +567,28 @@ describe("StorageAssistantFoldersPanel Living Drop-Folder rules modal (#45)", ()
     );
     expect(screen.queryByTestId("drop-inbox-toggle-btn")).toBeNull();
   });
+
+  it("normalizes omitted sibling drop-inbox counter without leaking placeholders", async () => {
+    const partialStatus = {
+      ...makeDropStatus({
+        enabled: true,
+        rules: { ...DEFAULT_DROP_INBOX_RULES, enabled: true },
+        rules_exists: true,
+        watcher_running: true,
+        watcher_active: true,
+        processed_count: 3,
+      }),
+    } as Record<string, unknown>;
+    delete partialStatus.rejected_count;
+
+    openRules(partialStatus as unknown as DesktopAssistantDropInboxStatus);
+
+    const dialog = await screen.findByTestId("drop-inbox-rules-dialog");
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent("3 processed · 0 skipped"),
+    );
+    expect(dialog.textContent).not.toMatch(
+      /\{rejected\}|\{processed\}|NaN|null/,
+    );
+  });
 });
