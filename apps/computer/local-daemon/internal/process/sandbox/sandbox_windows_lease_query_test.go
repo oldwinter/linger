@@ -549,12 +549,21 @@ func TestWindowsACLLeaseQueryPendingJournalOpsSyncOwnerModeAndRemoveOwner(t *tes
 
 func TestWindowsPendingJournalOpEnqueuePopulatesPathAliasesAndFileID(t *testing.T) {
 	journalDir := useIsolatedWindowsJournalDir(t)
+	windowsSealMu.Lock()
 	prevSchedule := windowsPendingRetrySchedule
 	windowsPendingRetrySchedule = nil
+	clear(windowsPendingJournalOps)
+	wakePendingRetryWorkerLocked()
+	windowsSealMu.Unlock()
+	mustWaitForWindowsRetryWorkerIdle(t)
 	t.Cleanup(func() {
-		windowsPendingRetrySchedule = prevSchedule
 		windowsSealMu.Lock()
 		clear(windowsPendingJournalOps)
+		wakePendingRetryWorkerLocked()
+		windowsSealMu.Unlock()
+		waitForWindowsRetryWorkerIdle(t)
+		windowsSealMu.Lock()
+		windowsPendingRetrySchedule = prevSchedule
 		windowsSealMu.Unlock()
 	})
 
@@ -565,14 +574,33 @@ func TestWindowsPendingJournalOpEnqueuePopulatesPathAliasesAndFileID(t *testing.
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		// Normalize to the canonical long path so runners with 8.3 temp
+		// directories (e.g. RUNNER~1) record a single alias and deterministically
+		// exercise handleStaleAliasUnlock's removeOwnerOnly -> RemoveOwner queue
+		// path instead of the surviving-alias finishTransitionWithSlot branch.
+		if longDir := expandWindowsLongPathAlias(dir); longDir != "" {
+			dir = longDir
+		}
 		filePath := filepath.Join(dir, "config.json")
 		if err := os.WriteFile(filePath, []byte(`{}`), 0o600); err != nil {
 			t.Fatal(err)
+		}
+		if longFile := expandWindowsLongPathAlias(filePath); longFile != "" {
+			filePath = longFile
 		}
 		fileID := testWindowsFileIdentityForPath(t, filePath)
 		if err := SealReadOnlyPath(filePath); err != nil {
 			t.Fatalf("SealReadOnlyPath: %v", err)
 		}
+		t.Cleanup(func() {
+			sealKey := makeWindowsSealKey(filePath, toInternalWindowsFileIdentity(fileID), true)
+			windowsSealMu.Lock()
+			if st, ok := windowsSealState[sealKey]; ok {
+				st.closePinHandle()
+				deleteWindowsSealEntryLocked(sealKey, st)
+			}
+			windowsSealMu.Unlock()
+		})
 		if err := os.Remove(filePath); err != nil {
 			t.Fatalf("Remove sealed file: %v", err)
 		}
@@ -584,7 +612,6 @@ func TestWindowsPendingJournalOpEnqueuePopulatesPathAliasesAndFileID(t *testing.
 		if err := UnlockPath(filePath); err == nil {
 			t.Fatal("expected UnlockPath on deleted file to return journal remove error")
 		}
-		windowsACLJournalRemoveFn = prevRemove
 
 		opKey := windowsPendingJournalOpKey{
 			journalDir: normalizeWindowsSealPath(journalDir),
@@ -649,8 +676,6 @@ func TestWindowsPendingJournalOpEnqueuePopulatesPathAliasesAndFileID(t *testing.
 		if err := SealReadOnlyPath(dir); err == nil {
 			t.Fatal("expected SealReadOnlyPath upgrade to fail on injected apply + rollback error")
 		}
-		applyWindowsSDDLToHandleFn = prevApply
-		windowsACLJournalWriteFn = prevWrite
 
 		opKey := windowsPendingJournalOpKey{
 			journalDir: normalizeWindowsSealPath(journalDir),
