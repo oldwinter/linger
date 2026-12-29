@@ -77,6 +77,16 @@ export const REQUIRED_POSTGRES_BINARIES = Object.freeze([
   "pg_dump",
   "pg_restore",
 ]);
+export const PG_TRGM_DEFAULT_VERSION = "1.6";
+export const PG_TRGM_EXTENSION_SCRIPTS = Object.freeze([
+  "pg_trgm--1.0--1.1.sql",
+  "pg_trgm--1.1--1.2.sql",
+  "pg_trgm--1.2--1.3.sql",
+  "pg_trgm--1.3.sql",
+  "pg_trgm--1.3--1.4.sql",
+  "pg_trgm--1.4--1.5.sql",
+  "pg_trgm--1.5--1.6.sql",
+]);
 export const PRUNED_DIRECTORIES = Object.freeze([
   "include",
   "lib/pgxs",
@@ -183,6 +193,49 @@ function isWindowsSystemDll(name) {
   return WINDOWS_SYSTEM_DLL_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 /**
+ * Verifies post-prune that the staged PostgreSQL prefix contains the complete
+ * pinned runtime manifests for both `pgvector` and `pg_trgm` (loadable module,
+ * `.control` file with expected `default_version`, and all required SQL scripts)
+ * on every supported target, independent of whether `smokeTestPostgres` can
+ * start a cluster as the current OS user.
+ */
+export async function verifyRequiredPostgresExtensions(prefix, target) {
+  const extSuffix = target.startsWith("win32")
+    ? "dll"
+    : target.startsWith("darwin")
+      ? "dylib"
+      : "so";
+  const requiredFiles = [
+    `lib/vector.${extSuffix}`,
+    "share/extension/vector.control",
+    `share/extension/vector--${SOURCES.pgvector.version}.sql`,
+    `lib/pg_trgm.${extSuffix}`,
+    "share/extension/pg_trgm.control",
+    ...PG_TRGM_EXTENSION_SCRIPTS.map((script) => `share/extension/${script}`),
+  ];
+  const missing = [];
+  for (const relative of requiredFiles) {
+    const info = await stat(path.join(prefix, relative)).catch(() => undefined);
+    if (!info?.isFile()) missing.push(relative);
+  }
+  if (missing.length > 0)
+    throw new Error(
+      `PostgreSQL ${target} prefix is missing required extension files: ${missing.join(", ")}`,
+    );
+  for (const [name, expectedVersion] of [
+    ["vector", SOURCES.pgvector.version],
+    ["pg_trgm", PG_TRGM_DEFAULT_VERSION],
+  ]) {
+    const controlFile = `share/extension/${name}.control`;
+    const controlText = await readFile(path.join(prefix, controlFile), "utf8");
+    const match = /^\s*default_version\s*=\s*'([^']+)'/m.exec(controlText);
+    if (!match || match[1] !== expectedVersion)
+      throw new Error(
+        `PostgreSQL ${target} ${controlFile} has default_version=${match?.[1] ?? "<missing>"}, want ${expectedVersion}`,
+      );
+  }
+}
+/**
  * Verifies that every kept Windows PostgreSQL executable and backend extension
  * (plus every transitively imported non-system DLL) has all required DLLs
  * present in `prefix/bin/`. Prevents pruning from breaking runtime startup.
@@ -197,7 +250,7 @@ export async function verifyWindowsPostgresDependencies(prefix) {
   const roots = binFiles
     .filter((name) => /\.exe$/i.test(name))
     .map((name) => ({ label: `bin/${name}`, file: path.join(binDir, name) }));
-  for (const ext of ["vector.dll", "plpgsql.dll"]) {
+  for (const ext of ["vector.dll", "pg_trgm.dll", "plpgsql.dll"]) {
     const full = path.join(libDir, ext);
     if ((await stat(full).catch(() => undefined))?.isFile())
       roots.push({ label: `lib/${ext}`, file: full });
@@ -424,6 +477,9 @@ async function prepareWindows(work, prefix) {
   for (const file of ["lib/vector.dll", "share/extension/vector.control"])
     if (!(await stat(path.join(prefix, file)).catch(() => undefined))?.isFile())
       throw new Error(`pgvector did not install ${file}`);
+  for (const file of ["lib/pg_trgm.dll", "share/extension/pg_trgm.control"])
+    if (!(await stat(path.join(prefix, file)).catch(() => undefined))?.isFile())
+      throw new Error(`Windows PostgreSQL archive did not include ${file}`);
   for (const file of await windowsRuntimeFiles(process.env.VCToolsRedistDir))
     await cp(file, path.join(prefix, "bin", path.basename(file)));
   await licenses(prefix, [
@@ -440,6 +496,7 @@ async function prepareWindows(work, prefix) {
     ) + "\n",
   );
   await prunePostgresPrefix(prefix, "win32-x64");
+  await verifyRequiredPostgresExtensions(prefix, "win32-x64");
   await verifyWindowsPostgresDependencies(prefix);
 }
 async function isMachoFile(file) {
@@ -514,7 +571,10 @@ async function buildFromSource(work, prefix, target) {
   );
   run("make", [`-j${jobs}`], pg, env);
   run("make", ["install"], pg, env);
-  const pgConfig = `PG_CONFIG=${path.join(prefix, "bin/pg_config")}`;
+  run("make", ["-C", "contrib/pg_trgm", `-j${jobs}`], pg, env);
+  run("make", ["-C", "contrib/pg_trgm", "install"], pg, env);
+  const pgConfigBin = path.join(prefix, "bin/pg_config");
+  const pgConfig = `PG_CONFIG=${pgConfigBin}`;
   run("make", [`-j${jobs}`, pgConfig, "OPTFLAGS="], vector, env);
   run("make", ["install", pgConfig], vector, env);
   await mkdir(path.join(prefix, "licenses"));
@@ -563,8 +623,8 @@ async function buildFromSource(work, prefix, target) {
         );
       }
   } else {
-    // Preserve .dynsym for loadable extensions (vector.so, plpgsql.so) while
-    // removing local symbols and debug sections.
+    // Preserve .dynsym for loadable extensions (vector.so, pg_trgm.so,
+    // plpgsql.so) while removing local symbols and debug sections.
     for (const directory of ["bin", "lib"])
       for (const file of await listRegularFiles(path.join(prefix, directory))) {
         if (!(await isElfFile(file))) continue;
@@ -587,7 +647,7 @@ async function allocateEphemeralPort() {
 }
 /**
  * Runs an isolated end-to-end cluster check (initdb, postgres, pg_ctl, psql,
- * pgvector extension, pg_dump, pg_restore) against `prefix`.
+ * pgvector and pg_trgm extensions, pg_dump, pg_restore) against `prefix`.
  */
 export async function smokeTestPostgres(prefix, work) {
   const windows = process.platform === "win32";
@@ -596,7 +656,12 @@ export async function smokeTestPostgres(prefix, work) {
   for (const binary of REQUIRED_POSTGRES_BINARIES)
     run(bin(binary), ["--version"], work);
   // PostgreSQL refuses to initialize or start as uid 0 in root containers.
-  if (process.getuid?.() === 0) return;
+  if (process.getuid?.() === 0) {
+    process.stderr.write(
+      "Skipping PostgreSQL cluster smoke test under uid 0; binary --version and required extension manifests were verified.\n",
+    );
+    return;
+  }
   const smokeDir = await mkdtemp(
     path.join(windows ? os.tmpdir() : "/tmp", "lpg-"),
   );
@@ -645,7 +710,7 @@ export async function smokeTestPostgres(prefix, work) {
         "-v",
         "ON_ERROR_STOP=1",
         "-c",
-        "CREATE EXTENSION vector; CREATE TABLE items (id int primary key, embedding vector(3)); INSERT INTO items VALUES (1, '[1,2,3]');",
+        "CREATE EXTENSION vector; CREATE EXTENSION pg_trgm; CREATE TABLE items (id int primary key, embedding vector(3), body text not null); CREATE INDEX items_body_trgm_idx ON items USING gin (lower(body) gin_trgm_ops); INSERT INTO items VALUES (1, '[1,2,3]', 'KrakenDeploy 100% snake_case ready');",
       ],
       smokeDir,
     );
@@ -666,6 +731,23 @@ export async function smokeTestPostgres(prefix, work) {
     ).trim();
     if (distance !== "1")
       throw new Error(`Unexpected pgvector smoke query result: ${distance}`);
+    const trgmMatches = run(
+      bin("psql"),
+      [
+        ...connArgs,
+        "-d",
+        "smoke_src",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-tAc",
+        String.raw`SELECT count(*) FROM items WHERE lower(body) LIKE '%krakendeploy%' ESCAPE '\' AND cardinality(show_trgm('kraken')) > 0;`,
+      ],
+      smokeDir,
+      {},
+      true,
+    ).trim();
+    if (trgmMatches !== "1")
+      throw new Error(`Unexpected pg_trgm smoke query result: ${trgmMatches}`);
     run(
       bin("pg_dump"),
       [...connArgs, "-Fc", "-f", dumpFile, "smoke_src"],
@@ -686,7 +768,7 @@ export async function smokeTestPostgres(prefix, work) {
         "-v",
         "ON_ERROR_STOP=1",
         "-tAc",
-        "SELECT count(*) FROM items;",
+        String.raw`SELECT count(*) FROM items WHERE lower(body) LIKE '%krakendeploy%' ESCAPE '\' AND EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AND EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = 'public.items_body_trgm_idx'::regclass AND indisvalid);`,
       ],
       smokeDir,
       {},
@@ -722,6 +804,7 @@ export async function prepareNativePostgres({
   try {
     if (target === "win32-x64") await prepareWindows(work, prefix);
     else await buildFromSource(work, prefix, target);
+    await verifyRequiredPostgresExtensions(prefix, target);
     await smokeTestPostgres(prefix, work);
     const pending = path.join(work, "postgres.tar.gz");
     await createRuntimeArchive(prefix, pending);

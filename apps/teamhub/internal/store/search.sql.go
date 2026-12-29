@@ -24,11 +24,57 @@ func (q *Queries) LimitSearchStatementTime(ctx context.Context) error {
 }
 
 const searchTenantMessagesForAccount = `-- name: SearchTenantMessagesForAccount :many
-WITH page AS (
-  SELECT m.id, m.created_at
-  FROM messages m
-  JOIN rooms r ON r.id=m.room_id
-  JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$1::text AND caller.kind='human'
+WITH cursor_anchor AS (
+  SELECT created_at, id
+  FROM messages
+  WHERE $1::text <> ''
+    AND id = $1::text
+),
+target_room AS MATERIALIZED (
+  SELECT r.id AS room_id,
+         r.tenant_id,
+         departure.room_id AS departure_room_id,
+         frozen.left_room_seq
+  FROM rooms r
+  JOIN actors caller
+    ON caller.tenant_id=r.tenant_id
+   AND caller.account_id=$2::text
+   AND caller.kind='human'
+  JOIN rooms access_room
+    ON access_room.id=COALESCE(r.parent_room_id, r.id)
+   AND access_room.deleted_at IS NULL
+   AND access_room.deletion_started_at IS NULL
+  JOIN active_room_members membership
+    ON membership.room_id=access_room.id AND membership.actor_id=caller.id
+  LEFT JOIN room_member_states departure
+    ON departure.room_id=access_room.id AND departure.actor_id=caller.id
+   AND departure.participation_epoch_id=membership.membership_epoch_id
+   AND departure.left_at IS NOT NULL
+  LEFT JOIN room_member_states frozen
+    ON frozen.room_id=r.id AND frozen.actor_id=caller.id
+   AND frozen.participation_epoch_id=membership.membership_epoch_id
+   AND frozen.left_at IS NOT NULL
+  WHERE $3::text <> ''
+    AND r.id=$3::text
+    AND r.tenant_id=$4::text
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+    AND r.side_chat_kind <> 'btw'
+    AND NOT EXISTS (
+      SELECT 1 FROM work_item_room_links work_room
+      WHERE work_room.tenant_id=r.tenant_id AND work_room.room_id=r.id AND work_room.link_type='work'
+    )
+),
+readable_rooms AS MATERIALIZED (
+  SELECT r.id AS room_id,
+         r.tenant_id,
+         departure.room_id AS departure_room_id,
+         frozen.left_room_seq
+  FROM rooms r
+  JOIN actors caller
+    ON caller.tenant_id=r.tenant_id
+   AND caller.account_id=$2::text
+   AND caller.kind='human'
   JOIN rooms access_room
     ON access_room.id=COALESCE(r.parent_room_id, r.id)
    AND access_room.deleted_at IS NULL
@@ -46,28 +92,87 @@ WITH page AS (
     ON frozen.room_id=r.id AND frozen.actor_id=caller.id
    AND frozen.participation_epoch_id=membership.membership_epoch_id
    AND frozen.left_at IS NOT NULL
-  WHERE r.tenant_id=$2::text
+  WHERE $3::text = ''
+    AND r.tenant_id=$4::text
     AND r.deleted_at IS NULL
     AND r.deletion_started_at IS NULL
     AND r.side_chat_kind <> 'btw'
-    AND ($3::text='' OR r.id=$3::text)
-    AND m.message_kind='conversation'
-    AND m.card_context_message_id IS NULL
-    AND (departure.room_id IS NULL OR EXISTS (
-      SELECT 1 FROM room_events saved
-      WHERE saved.tenant_id=r.tenant_id AND saved.room_id=r.id AND saved.resource_id=m.id
-        AND saved.event_type='message.created' AND saved.room_seq<=frozen.left_room_seq
-    ))
     AND NOT EXISTS (
       SELECT 1 FROM work_item_room_links work_room
       WHERE work_room.tenant_id=r.tenant_id AND work_room.room_id=r.id AND work_room.link_type='work'
     )
-    AND strpos(lower(m.body),lower($4::text))>0
-    AND ($5::text='' OR (m.created_at,m.id) < (
-      SELECT created_at,id FROM messages WHERE id=$5::text
-    ))
-  ORDER BY m.created_at DESC, m.id DESC
-  LIMIT $6::int
+),
+matched AS MATERIALIZED (
+  SELECT m.id, m.room_id, m.created_at
+  FROM messages m
+  WHERE $3::text = ''
+    AND m.tenant_id=$4::text
+    AND m.message_kind='conversation'
+    AND m.card_context_message_id IS NULL
+    AND lower(m.body) LIKE ('%' || replace(replace(replace(lower($5::text), '\', '\\'), '%', '\%'), '_', '\_') || '%') ESCAPE '\'
+    AND ($1::text='' OR (m.created_at, m.id) < (SELECT created_at, id FROM cursor_anchor))
+),
+page AS (
+  (
+    SELECT m.id, m.created_at
+    FROM messages m
+    WHERE $3::text <> ''
+      AND $1::text = ''
+      AND EXISTS (SELECT 1 FROM target_room)
+      AND m.room_id=$3::text
+      AND m.tenant_id=$4::text
+      AND m.message_kind='conversation'
+      AND m.card_context_message_id IS NULL
+      AND strpos(lower(m.body), lower($5::text)) > 0
+      AND EXISTS (
+        SELECT 1 FROM target_room tr
+        WHERE tr.departure_room_id IS NULL OR EXISTS (
+          SELECT 1 FROM room_events saved
+          WHERE saved.tenant_id=tr.tenant_id AND saved.room_id=tr.room_id AND saved.resource_id=m.id
+            AND saved.event_type='message.created' AND saved.room_seq<=tr.left_room_seq
+        )
+      )
+    ORDER BY m.created_at DESC, m.id DESC
+    LIMIT $6::int
+  )
+  UNION ALL
+  (
+    SELECT m.id, m.created_at
+    FROM messages m
+    WHERE $3::text <> ''
+      AND $1::text <> ''
+      AND EXISTS (SELECT 1 FROM target_room)
+      AND m.room_id=$3::text
+      AND m.tenant_id=$4::text
+      AND m.message_kind='conversation'
+      AND m.card_context_message_id IS NULL
+      AND (m.created_at, m.id) < (SELECT created_at, id FROM cursor_anchor)
+      AND strpos(lower(m.body), lower($5::text)) > 0
+      AND EXISTS (
+        SELECT 1 FROM target_room tr
+        WHERE tr.departure_room_id IS NULL OR EXISTS (
+          SELECT 1 FROM room_events saved
+          WHERE saved.tenant_id=tr.tenant_id AND saved.room_id=tr.room_id AND saved.resource_id=m.id
+            AND saved.event_type='message.created' AND saved.room_seq<=tr.left_room_seq
+        )
+      )
+    ORDER BY m.created_at DESC, m.id DESC
+    LIMIT $6::int
+  )
+  UNION ALL
+  (
+    SELECT m.id, m.created_at
+    FROM matched m
+    JOIN readable_rooms rr ON rr.room_id=m.room_id
+    WHERE $3::text = ''
+      AND (rr.departure_room_id IS NULL OR EXISTS (
+        SELECT 1 FROM room_events saved
+        WHERE saved.tenant_id=rr.tenant_id AND saved.room_id=rr.room_id AND saved.resource_id=m.id
+          AND saved.event_type='message.created' AND saved.room_seq<=rr.left_room_seq
+      ))
+    ORDER BY m.created_at DESC, m.id DESC
+    LIMIT $6::int
+  )
 )
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments, m.message_kind, m.delivery_mode,
        m.card_context_message_id, m.card_title, m.card_kind, m.created_at,
@@ -95,11 +200,11 @@ ORDER BY page.created_at DESC, page.id DESC
 `
 
 type SearchTenantMessagesForAccountParams struct {
-	AccountID string `json:"account_id"`
-	TenantID  string `json:"tenant_id"`
-	RoomID    string `json:"room_id"`
-	Query     string `json:"query"`
 	Cursor    string `json:"cursor"`
+	AccountID string `json:"account_id"`
+	RoomID    string `json:"room_id"`
+	TenantID  string `json:"tenant_id"`
+	Query     string `json:"query"`
 	PageLimit int32  `json:"page_limit"`
 }
 
@@ -140,17 +245,28 @@ type SearchTenantMessagesForAccountRow struct {
 // Messages up to each Room's own frozen left_room_seq. The Room list
 // exclusions also apply, so every hit opens through an existing route. An
 // empty room_id searches every Room, and a Room the caller cannot read matches
-// nothing, so a scoped search never reveals whether that Room exists. The query
-// is one substring; both sides are lower-cased here. The page is chosen from
-// narrow rows first and only its hits are joined to authors and Rooms, so a
-// word found in every Message sorts ids instead of whole rows.
+// nothing, so a scoped search never reveals whether that Room exists.
+//
+// Single-room searches (non-empty room_id) authorize the target Room once in
+// target_room and walk only that Room's messages via messages_room_created_idx
+// (with cursor pushed directly into the B-tree key when cursor is non-empty),
+// avoiding tenant-wide materialization or GIN scans on short high-frequency
+// queries. Tenant-wide searches (empty room_id) match escaped literal
+// substrings via lower(m.body) LIKE ... ESCAPE '\' inside materialized
+// readable_rooms and matched CTEs (with cursor pushed into matched) so
+// PostgreSQL uses the partial pg_trgm GIN index on lower(messages.body) once
+// per query without Nested Loop rescans under generic plans, and degrades
+// cleanly when pg_trgm is absent.
+// The page is chosen from narrow rows first and only its hits are joined to
+// authors and Rooms, so a word found in every Message sorts ids instead of
+// whole rows.
 func (q *Queries) SearchTenantMessagesForAccount(ctx context.Context, arg SearchTenantMessagesForAccountParams) ([]SearchTenantMessagesForAccountRow, error) {
 	rows, err := q.db.Query(ctx, searchTenantMessagesForAccount,
-		arg.AccountID,
-		arg.TenantID,
-		arg.RoomID,
-		arg.Query,
 		arg.Cursor,
+		arg.AccountID,
+		arg.RoomID,
+		arg.TenantID,
+		arg.Query,
 		arg.PageLimit,
 	)
 	if err != nil {
