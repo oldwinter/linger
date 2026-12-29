@@ -168,7 +168,7 @@ func (s *VaultStore) search(ctx context.Context, record VaultRecord, req SearchR
 	if req.hasIndexFilters() && result.index != "ready" {
 		return result
 	}
-	needle := strings.ToLower(strings.TrimSpace(req.Query))
+	needle := normalizeFilenameNeedle(req.Query)
 	var filenames []SearchHit
 	if req.Mode == "filename" || (req.Mode != "content" && needle != "") {
 		filenames, err = s.filenameHits(ctx, root, record, req, needle, limit)
@@ -214,6 +214,23 @@ func (s *VaultStore) search(ctx context.Context, record VaultRecord, req SearchR
 		}
 	}
 	return result
+}
+
+// normalizeFilenameNeedle canonicalizes a user query for POSIX relative path
+// matching without altering literal content/FTS queries.
+func normalizeFilenameNeedle(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	if trimmed := strings.Trim(s, "/"); trimmed != "" {
+		return trimmed
+	}
+	return s
 }
 
 // Exact paths, basenames and stems outrank any body-only match. Partial

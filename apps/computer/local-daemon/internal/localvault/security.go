@@ -187,6 +187,9 @@ func IsIgnoredDirName(name string) bool {
 
 // IsMarkdownFile reports whether a filename is an indexable Markdown note.
 func IsMarkdownFile(name string) bool {
+	if name == "" || strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+		return false
+	}
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" || strings.HasPrefix(lower, ".") {
 		return false
@@ -509,6 +512,9 @@ func ValidateRelativePath(raw string) (string, error) {
 		if strings.HasPrefix(trimmed, ".") || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
 			return "", newVaultError(ErrCodeSensitivePath, "Hidden or ignored vault paths are not accessible.", http.StatusForbidden)
 		}
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
+		}
 		cleanParts = append(cleanParts, seg)
 	}
 	normalized := path.Join(cleanParts...)
@@ -619,6 +625,9 @@ func SafeResolveFile(rootReal, relPath string, exclude ...string) (string, strin
 	for _, seg := range strings.Split(canonRel, "/") {
 		trimmed := strings.TrimSpace(seg)
 		winTrimmed := strings.TrimRight(trimmed, ". ")
+		if strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
+			return "", "", newVaultError(ErrCodeInvalidPath, "Path segments must not end with a space or dot.", http.StatusBadRequest)
+		}
 		if isSensitiveVaultPath(seg) || ignoredDirNames[strings.ToLower(trimmed)] || ignoredDirNames[strings.ToLower(winTrimmed)] {
 			return "", "", newVaultError(ErrCodeSensitivePath, "Sensitive file is blocked.", http.StatusForbidden)
 		}

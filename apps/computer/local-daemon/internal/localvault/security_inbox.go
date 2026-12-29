@@ -329,12 +329,12 @@ func SafeAppendInboxFile(
 	if err != nil {
 		return "", 0, false, err
 	}
-	trimmedRel := strings.TrimSpace(rawRelPath)
+	relTarget := rawRelPath
 	// Strip a redundant leading "<writableSubpath>/" prefix if caller included it.
-	if strings.HasPrefix(trimmedRel, normSub+"/") {
-		trimmedRel = strings.TrimPrefix(trimmedRel, normSub+"/")
+	if strings.HasPrefix(relTarget, normSub+"/") {
+		relTarget = strings.TrimPrefix(relTarget, normSub+"/")
 	}
-	normTarget, err := ValidateRelativePath(trimmedRel)
+	normTarget, err := ValidateRelativePath(relTarget)
 	if err != nil {
 		var ve *VaultError
 		if errors.As(err, &ve) && ve.Code == ErrCodeInvalidPath {
