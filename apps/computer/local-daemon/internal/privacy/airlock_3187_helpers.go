@@ -291,7 +291,7 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 		rawNextTok := s[wsEnd:tokEnd]
 		nextTok := rawNextTok
 		if closeDelim == 0 {
-			nextTok = strings.TrimRight(nextTok, `'"<>)]}.!?;,:`)
+			nextTok = trimRightDataURIWrapperRunes3290(nextTok, true)
 		}
 		if nextTok == "" || !isBase64OrPercentToken(nextTok) {
 			break

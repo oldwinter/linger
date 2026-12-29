@@ -287,6 +287,8 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 			})
 		} else if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
 			findings = append(findings, dotFindings...)
+		} else if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
+			findings = append(findings, embeddedFindings...)
 		}
 
 		// 2. Bearer / Basic auth tokens (capture only the credential value).
