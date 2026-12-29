@@ -18,11 +18,14 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
-type modelOperationResolver struct{ fakeOperationResolver }
+type modelOperationResolver struct {
+	fakeOperationResolver
+	pluginID string
+}
 
 func (r modelOperationResolver) Resolve(ctx context.Context, command protocol.Command, request json.RawMessage) (provider.OperationSpec, error) {
 	spec, err := r.fakeOperationResolver.Resolve(ctx, command, request)
-	spec.Model = "gpt-pro-only"
+	spec.Model, spec.RequestedModel, spec.PluginID = "gpt-pro-only", "requested-name", r.pluginID
 	return spec, err
 }
 
@@ -33,16 +36,18 @@ func TestDaemonReportsAModelTheLoginRefused(t *testing.T) {
 	offeredTwo := 2
 	for _, tc := range []struct {
 		name    string
+		plugin  string
 		outcome native.Outcome
 		want    []string
 	}{
-		{"refused", native.Outcome{Status: "failed", Error: "model refused", FailureCode: "model_unavailable"}, []string{"codex", "gpt-pro-only"}},
-		{"model_not_offered_rejected_model", native.Outcome{Status: "failed", Error: "model not offered", FailureCode: "model_not_offered", ModelRejected: true, OfferedModelsCount: &offeredTwo}, []string{"codex", "gpt-pro-only"}},
-		{"model_not_offered_effort_only", native.Outcome{Status: "failed", Error: "effort not offered", FailureCode: "model_not_offered", ModelRejected: false}, nil},
-		{"transient_model_service_error_does_not_reject", native.Outcome{Status: "failed", Error: native.FormatAntigravityModelCatalogUnavailable("gpt-pro-only"), PublicDetail: native.FormatAntigravityModelCatalogUnavailable("gpt-pro-only"), FailureCode: "model_service_error", ModelRejected: false}, nil},
-		{"refused by Codex", native.Outcome{Status: "failed", Error: "refused", Diagnostics: native.RuntimeFailureDiagnostics{Code: "modelNotFound"}}, []string{"codex", "gpt-pro-only"}},
-		{"other failure", native.Outcome{Status: "failed", Error: "model refused", Diagnostics: native.RuntimeFailureDiagnostics{Code: "unauthorized"}}, nil},
-		{"prose about the model", native.Outcome{Status: "failed", Error: "model_not_found: the model gpt-pro-only does not exist", Diagnostics: native.RuntimeFailureDiagnostics{Code: "other"}}, nil},
+		{"refused", "", native.Outcome{Status: "failed", Error: "model refused", FailureCode: "model_unavailable"}, []string{"codex", "gpt-pro-only"}},
+		{"model_not_offered_rejected_model", "", native.Outcome{Status: "failed", Error: "model not offered", FailureCode: "model_not_offered", ModelRejected: true, OfferedModelsCount: &offeredTwo}, []string{"codex", "gpt-pro-only"}},
+		{"model_not_offered_effort_only", "", native.Outcome{Status: "failed", Error: "effort not offered", FailureCode: "model_not_offered", ModelRejected: false}, nil},
+		{"transient_model_service_error_does_not_reject", "", native.Outcome{Status: "failed", Error: native.FormatAntigravityModelCatalogUnavailable("gpt-pro-only"), PublicDetail: native.FormatAntigravityModelCatalogUnavailable("gpt-pro-only"), FailureCode: "model_service_error", ModelRejected: false}, nil},
+		{"refused by Codex", "", native.Outcome{Status: "failed", Error: "refused", Diagnostics: native.RuntimeFailureDiagnostics{Code: "modelNotFound"}}, []string{"codex", "gpt-pro-only"}},
+		{"refused by a plugin", "alpha", native.Outcome{Status: "failed", Error: "model refused", FailureCode: "model_unavailable"}, []string{"codex", "requested-name"}},
+		{"other failure", "", native.Outcome{Status: "failed", Error: "model refused", Diagnostics: native.RuntimeFailureDiagnostics{Code: "unauthorized"}}, nil},
+		{"prose about the model", "", native.Outcome{Status: "failed", Error: "model_not_found: the model gpt-pro-only does not exist", Diagnostics: native.RuntimeFailureDiagnostics{Code: "other"}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			device, err := transport.GenerateIdentity()
@@ -78,7 +83,7 @@ func TestDaemonReportsAModelTheLoginRefused(t *testing.T) {
 			var reported []string
 			daemon, err := newTestDaemon(t, Options{
 				ComputerID:        "computer-1",
-				OperationResolver: modelOperationResolver{},
+				OperationResolver: modelOperationResolver{pluginID: tc.plugin},
 				ControlPlane:      fakeControlPlane{stream: stream},
 				IdentityStore:     fakeStore{value: device},
 				Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {

@@ -90,6 +90,7 @@ func readFirstSSELine(t *testing.T, body io.Reader) string {
 }
 
 func TestByokPathProxyStreamingCancelPropagatesToUpstream(t *testing.T) {
+	t.Parallel()
 	up := newSlowSSEUpstream(t)
 	proxy, err := startByokPathProxy(
 		ByokCredentials{
@@ -183,6 +184,7 @@ func TestByokPathProxyStreamingCancelPropagatesToUpstream(t *testing.T) {
 }
 
 func TestByokPathProxyWithAirlockStreamingCancelNoRace(t *testing.T) {
+	t.Parallel()
 	up := newSlowSSEUpstream(t)
 	vault := privacy.NewVault(privacy.VaultConfig{})
 	detector := privacy.NewHybridDetector(privacy.DetectorConfig{EnableHighEntropy: false})
@@ -270,6 +272,7 @@ func TestByokPathProxyWithAirlockStreamingCancelNoRace(t *testing.T) {
 }
 
 func TestExternalGatewayProxyStreamingCancelPropagatesToUpstream(t *testing.T) {
+	t.Parallel()
 	for _, airlockOn := range []bool{false, true} {
 		name := "airlock_off"
 		if airlockOn {
@@ -479,6 +482,7 @@ func TestCancelClosingRoundTripperClosesBlockedBodyOnCancel(t *testing.T) {
 }
 
 func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
+	t.Parallel()
 	activeCtx := t.Context()
 	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 	dialDeadlineErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -591,6 +595,7 @@ func (s *stubAudioSidecar) ensureSidecar(_ context.Context, forceRestart bool) (
 }
 
 func TestRunAudioRetryHonorsCancelAndDialTimeouts(t *testing.T) {
+	t.Parallel()
 	keyFile, err := os.CreateTemp(t.TempDir(), "sidecar-*.key")
 	if err != nil {
 		t.Fatalf("create temp key: %v", err)
@@ -696,6 +701,7 @@ func TestRunAudioRetryHonorsCancelAndDialTimeouts(t *testing.T) {
 }
 
 func TestByokPathProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		upstreamEr error
@@ -774,6 +780,7 @@ func TestByokPathProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testi
 }
 
 func TestExternalGatewayProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		upstreamEr error
@@ -899,6 +906,7 @@ func (s *switchableAudioSidecar) ensureSidecar(ctx context.Context, forceRestart
 }
 
 func TestKitAudioHeaderTimeoutNeverReplaysASRAndTTS(t *testing.T) {
+	t.Parallel()
 	keyFile := writeTestSidecarKeyFile(t)
 
 	cases := []struct {
@@ -1652,6 +1660,7 @@ func (c *epipeAfterIdleConn) Write(p []byte) (int, error) {
 }
 
 func TestKitAudioReusedSocketEPIPERedialTimeoutRecoversASRAndTTS(t *testing.T) {
+	t.Parallel()
 	keyFile := writeTestSidecarKeyFile(t)
 	validWAV := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
 
@@ -2150,6 +2159,7 @@ func TestKitAudioReusedSocketEPIPERedialTimeoutRecoversASRAndTTS(t *testing.T) {
 }
 
 func TestKitAudioDispatchTrackerPerAttemptSemantics(t *testing.T) {
+	t.Parallel()
 	t.Run("reused_epipe_then_getconn_redial_clears_provisional_state", func(t *testing.T) {
 		var tracker audioDispatchTracker
 		body1 := tracker.wrapBody(io.NopCloser(bytes.NewReader([]byte("payload"))))
@@ -2218,6 +2228,7 @@ func TestKitAudioDispatchTrackerPerAttemptSemantics(t *testing.T) {
 }
 
 func TestKitAudioReusedConnWroteRequestConfirmedNeverReplaysASRAndTTS(t *testing.T) {
+	t.Parallel()
 	keyFile := writeTestSidecarKeyFile(t)
 	validWAV := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
 

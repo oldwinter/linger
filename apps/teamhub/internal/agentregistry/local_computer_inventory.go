@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -37,6 +36,7 @@ var defaultLocalRuntimeModels = map[string]httpapi.AgentModel{
 	"opencode":    {Id: "opencode-default", Label: "OpenCode default"},
 	"hermes":      {Id: "hermes-default", Label: "Hermes default"},
 	"dsh":         {Id: "dsh-default", Label: "DeepSeek Harness default"},
+	"acp":         {Id: "acp-default", Label: "ACP default"},
 }
 
 type storedRuntimeDiagnostic struct {
@@ -103,6 +103,41 @@ type storedWorkspaceGrant struct {
 	Mode     string  `json:"mode"`
 }
 
+const localComputerModelSnapshotBatchSize = 500
+
+func loadLocalComputerModelSnapshots(ctx context.Context, queries *store.Queries, computerIDs []string) (map[string][]byte, error) {
+	if len(computerIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(computerIDs))
+	unique := make([]string, 0, len(computerIDs))
+	for _, id := range computerIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	snapshots := make(map[string][]byte, len(unique))
+	for start := 0; start < len(unique); start += localComputerModelSnapshotBatchSize {
+		end := min(start+localComputerModelSnapshotBatchSize, len(unique))
+		rows, err := queries.ListLocalComputerModelSnapshotsByComputerIDs(ctx, unique[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			snapshots[row.ComputerID] = row.Snapshot
+		}
+	}
+	return snapshots, nil
+}
+
 // listOwnedLocalComputers projects the owner's Computers from what the Runner
 // Gateway recorded at hello and heartbeat. An offline Computer keeps its last
 // reported Runtimes and models so an Agent can be placed on it. A Computer
@@ -112,15 +147,20 @@ func listOwnedLocalComputers(ctx context.Context, queries *store.Queries, tenant
 	if err != nil {
 		return nil, err
 	}
+	if len(rows) == 0 {
+		return []httpapi.LocalComputer{}, nil
+	}
+	computerIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		computerIDs = append(computerIDs, row.ComputerID)
+	}
+	snapshotsByComputer, err := loadLocalComputerModelSnapshots(ctx, queries, computerIDs)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]httpapi.LocalComputer, 0, len(rows))
 	for _, row := range rows {
-		var localSnapshot []byte
-		if snap, snapErr := queries.GetLocalComputerModelSnapshot(ctx, row.ComputerID); snapErr == nil {
-			localSnapshot = snap.Snapshot
-		} else if !errors.Is(snapErr, pgx.ErrNoRows) {
-			return nil, snapErr
-		}
-		item, listed, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, true, localSnapshot)
+		item, listed, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, true, snapshotsByComputer[row.ComputerID])
 		if err != nil {
 			return nil, err
 		}
@@ -185,6 +225,18 @@ func projectStoredLocalComputerWithGrantsAndSnapshot(row store.RuntimeLocalCompu
 		UpgradeRequired: row.Status == "upgrade_required",
 		Runtimes:        runtimes, WorkspaceGrants: grants,
 	}
+	if len(row.PluginInventory) != 0 {
+		var inventory struct {
+			Plugins         []httpapi.LocalComputerPlugin `json:"plugins"`
+			AllowUnverified bool                          `json:"allow_unverified"`
+		}
+		if err := json.Unmarshal(row.PluginInventory, &inventory); err != nil {
+			return httpapi.LocalComputer{}, false, err
+		}
+		plugins := projectPlugins(inventory.Plugins)
+		item.LocalPlugins = &plugins
+		item.AllowUnverifiedPlugins = &inventory.AllowUnverified
+	}
 	if online {
 		item.Status, item.ActiveOperations = httpapi.LocalComputerStatusOnline, int(row.ActiveOperations)
 	}
@@ -222,6 +274,9 @@ func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpap
 	for _, diagnostic := range diagnostics {
 		status := httpapi.LocalRuntimeDiagnosticStatus(diagnostic.Status)
 		if !agentruntimestate.IsSupportedLocalRuntimeType(diagnostic.Type) || !status.Valid() {
+			continue
+		}
+		if diagnostic.Type == "acp" && diagnostic.Status == "not_installed" && (diagnostic.Models == nil || len(*diagnostic.Models) == 0) {
 			continue
 		}
 		runtime := httpapi.LocalComputerRuntime{
@@ -437,6 +492,91 @@ func isValidStoredPassportRepoSegment(segment string) bool {
 	return true
 }
 
+// Reject unknown enums on reload as an older server can read a newer snapshot.
+func projectPlugins(stored []httpapi.LocalComputerPlugin) []httpapi.LocalComputerPlugin {
+	out := make([]httpapi.LocalComputerPlugin, 0, len(stored))
+	for _, p := range stored {
+		if p.Id == "" || p.Name == "" || !p.Status.Valid() || !p.Source.Valid() {
+			continue
+		}
+		if p.IconSvg != nil && len(*p.IconSvg) > 16384 {
+			p.IconSvg = nil
+		}
+		if p.ErrorCode != nil && !p.ErrorCode.Valid() {
+			p.ErrorCode = nil
+		}
+		if p.AllowedEnv == nil {
+			p.AllowedEnv = []httpapi.PluginEnvKeySpec{}
+		}
+		if p.ConfiguredEnvKeys == nil {
+			p.ConfiguredEnvKeys = []string{}
+		}
+		if p.Models == nil {
+			p.Models = []httpapi.AgentModel{}
+		}
+		for i := range p.Models {
+			model := &p.Models[i]
+			if model.AllowedReasoningEffort != nil {
+				preferred := ""
+				if model.DefaultReasoningEffort != nil {
+					preferred = *model.DefaultReasoningEffort
+				}
+				setModelEfforts(model, *model.AllowedReasoningEffort, preferred)
+			} else {
+				model.DefaultReasoningEffort = nil
+			}
+		}
+		if p.Capabilities != nil {
+			var valid []httpapi.PluginCapability
+			for _, capability := range *p.Capabilities {
+				if capability.Valid() && !slices.Contains(valid, capability) {
+					valid = append(valid, capability)
+				}
+			}
+			p.Capabilities = nil
+			if len(valid) > 0 {
+				p.Capabilities = &valid
+			}
+		}
+		if p.Skills != nil {
+			valid := slices.DeleteFunc(*p.Skills, func(skill httpapi.PluginSkill) bool { return skill.Name == "" || skill.Description == "" })
+			p.Skills = nil
+			if len(valid) > 0 {
+				p.Skills = &valid
+			}
+		}
+		if p.Channels != nil {
+			valid := (*p.Channels)[:0]
+			for _, channel := range *p.Channels {
+				if channel.Id == "" || channel.Name == "" || (channel.Status != nil && !channel.Status.Valid()) {
+					continue
+				}
+				if channel.Capabilities != nil && slices.ContainsFunc(*channel.Capabilities, func(c httpapi.LocalComputerPluginChannelsCapabilities) bool { return !c.Valid() }) {
+					continue
+				}
+				valid = append(valid, channel)
+			}
+			p.Channels = nil
+			if len(valid) > 0 {
+				p.Channels = &valid
+			}
+		}
+		if p.Connectors != nil {
+			valid := slices.DeleteFunc(*p.Connectors, func(c httpapi.PluginConnector) bool {
+				return c.Id == "" || c.Name == "" || !c.Status.Valid() || !c.Transport.Valid() || c.ToolCount < 0 || c.ToolCount > 128 ||
+					(c.Authorization != nil && !c.Authorization.Valid()) ||
+					(c.AuthorizationAttempt != nil && !c.AuthorizationAttempt.Valid())
+			})
+			p.Connectors = nil
+			if len(valid) > 0 {
+				p.Connectors = &valid
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // storedPreferredRuntime is the Runtime the Computer reports as the one its
 // person chose at installation, or "" when it reports none.
 func storedPreferredRuntime(raw []byte) (string, error) {
@@ -512,21 +652,7 @@ func storedRuntimeModelsWithLocalModels(
 	models := make([]httpapi.AgentModel, 0, len(*diagnostic.Models))
 	for _, stored := range *diagnostic.Models {
 		model := httpapi.AgentModel{Id: stored.ID, Label: stored.Label}
-		allowed := make([]httpapi.AgentReasoningEffort, 0, min(len(stored.AllowedReasoningEffort), maxRuntimeModelReasoningEfforts))
-		for _, value := range stored.AllowedReasoningEffort {
-			if len(allowed) >= maxRuntimeModelReasoningEfforts {
-				break
-			}
-			if isValidReasoningEffortToken(value) && !slices.Contains(allowed, value) {
-				allowed = append(allowed, value)
-			}
-		}
-		if len(allowed) > 0 {
-			model.AllowedReasoningEffort = &allowed
-			if effort := resolveDefaultReasoningEffort(allowed, stored.DefaultReasoningEffort); effort != "" {
-				model.DefaultReasoningEffort = &effort
-			}
-		}
+		setModelEfforts(&model, stored.AllowedReasoningEffort, stored.DefaultReasoningEffort)
 		if stored.IsDefault {
 			isDefault := true
 			model.IsDefault = &isDefault
@@ -541,6 +667,25 @@ func storedRuntimeModelsWithLocalModels(
 		models = append(models, model)
 	}
 	return models
+}
+
+func setModelEfforts(model *httpapi.AgentModel, values []string, preferred string) {
+	model.AllowedReasoningEffort, model.DefaultReasoningEffort = nil, nil
+	allowed := make([]httpapi.AgentReasoningEffort, 0, min(len(values), maxRuntimeModelReasoningEfforts))
+	for _, value := range values {
+		if len(allowed) >= maxRuntimeModelReasoningEfforts {
+			break
+		}
+		if isValidReasoningEffortToken(value) && !slices.Contains(allowed, value) {
+			allowed = append(allowed, value)
+		}
+	}
+	if len(allowed) > 0 {
+		model.AllowedReasoningEffort = &allowed
+		if effort := resolveDefaultReasoningEffort(allowed, preferred); effort != "" {
+			model.DefaultReasoningEffort = &effort
+		}
+	}
 }
 
 // resolveDefaultReasoningEffort picks preferred when allowed, else prefers

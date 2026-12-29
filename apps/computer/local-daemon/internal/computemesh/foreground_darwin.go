@@ -3,6 +3,7 @@
 package computemesh
 
 import (
+	"bytes"
 	"context"
 	"os/exec"
 	"strings"
@@ -13,9 +14,11 @@ import (
 )
 
 const (
-	foregroundProbeTimeout  = 400 * time.Millisecond
-	foregroundASNCacheTTL   = 60 * time.Second
-	foregroundASNCacheLimit = 64
+	foregroundProbeTimeout        = 400 * time.Millisecond
+	foregroundProbeWaitDelay      = 200 * time.Millisecond
+	foregroundProbeMaxOutputBytes = 64 << 10
+	foregroundASNCacheTTL         = 60 * time.Second
+	foregroundASNCacheLimit       = 64
 )
 
 type cachedForegroundASN struct {
@@ -46,7 +49,7 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 	}
 	now := time.Now()
 	foregroundASNCacheMu.Lock()
-	if cached, found := foregroundASNCache[asn]; found && now.Sub(cached.cachedAt) < foregroundASNCacheTTL {
+	if cached, found := foregroundASNCache[asn]; found && isForegroundCacheFresh(now, cached.cachedAt) {
 		foregroundASNCacheMu.Unlock()
 		return ForegroundContext{
 			ProcessName:  cached.appName,
@@ -63,6 +66,7 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 	if appName == "" {
 		return ForegroundContext{}
 	}
+	storedAt := time.Now()
 	foregroundASNCacheMu.Lock()
 	if len(foregroundASNCache) >= foregroundASNCacheLimit {
 		clear(foregroundASNCache)
@@ -70,7 +74,7 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 	foregroundASNCache[asn] = cachedForegroundASN{
 		appName:  appName,
 		bundleID: bundleID,
-		cachedAt: now,
+		cachedAt: storedAt,
 	}
 	foregroundASNCacheMu.Unlock()
 	return ForegroundContext{
@@ -79,14 +83,37 @@ func ProbeForegroundContext(ctx context.Context) ForegroundContext {
 	}
 }
 
+func isForegroundCacheFresh(now, cachedAt time.Time) bool {
+	age := now.Sub(cachedAt)
+	return age >= 0 && age < foregroundASNCacheTTL
+}
+
+type limitedForegroundBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedForegroundBuffer) Write(p []byte) (int, error) {
+	if rem := l.max - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
 func runForegroundCmd(parent context.Context, name string, args ...string) (string, bool) {
 	ctx, cancel := context.WithTimeout(parent, foregroundProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	process.Prepare(cmd)
-	out, err := cmd.Output()
-	if err != nil {
+	cmd.WaitDelay = foregroundProbeWaitDelay
+	out := &limitedForegroundBuffer{max: foregroundProbeMaxOutputBytes}
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
 		return "", false
 	}
-	return string(out), true
+	return out.buf.String(), true
 }

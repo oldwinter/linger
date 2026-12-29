@@ -98,10 +98,9 @@ export function MoveFolderPickerDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
-      onClose={() => {
-        if (!pending) onCancel();
-      }}
+      closeDisabled={pending}
+      closeOnBackdrop
+      onClose={onCancel}
       size="lg"
       title={label ? t(m.moveTo, { name: label }) : t(m.moveDocumentTo)}
       footer={

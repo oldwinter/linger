@@ -2948,6 +2948,133 @@ LEARN MORE
 {"command":["figma","read"],"description":"Read a shallow design-file tree or a single node.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["fileKey"],"properties":{"fileKey":{"type":"string","minLength":1},"nodeId":{"type":"string","minLength":1},"depth":{"type":"integer","minimum":1,"maximum":5,"default":1},"account":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["account","file"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"file":{"type":"object","additionalProperties":false,"required":["fileKey","name","document"],"properties":{"fileKey":{"type":"string","minLength":1},"name":{"type":"string"},"version":{"type":"string"},"lastModified":{"type":"string"},"document":{"type":"object","additionalProperties":true}}}}},"cli":{"usage":["teamhub figma read <file-key|url> [flags]"],"arguments":[],"options":{"--node":{"description":"Read one node; a URL may include the node-id."},"--depth":{"description":"Tree depth 1–5; default 1."},"--account":{"description":"Select a connection ID or complete account label; when authorization is missing, an authorization card is shown in the chat."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Figma Design only; FigJam, Slides, whole-file export, and PDF merge are out of scope.","Help and schema are available offline; TeamHub checks current access at execution time."]}}
 ",
   },
+  "gallery clear": {
+    "help": "exit 0
+teamhub gallery clear [--origin all|generated|uploaded] [--room-id <id>] [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+Request bulk soft-hide of visible Library Gallery images behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Options:
+  --origin <value>  Optional origin scope to soft-hide: all (default), generated, or uploaded.
+  --room-id <value>  Optional Room ID scope to soft-hide.
+  --rationale <value>  Optional reason displayed on the Sponsor's confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor approval on a cli_action_confirmation card (action_code: gallery.clear, exits with code 6).
+Soft-hiding is reversible via \`teamhub gallery restore-all\`; source conversations remain untouched.
+Use --dry-run to inspect the affected count and state version without creating a confirmation card (exits with code 0).
+Examples:
+teamhub gallery clear --origin generated --dry-run --json
+teamhub gallery clear --room-id room_01 --rationale "Declutter generated drafts" --json
+",
+    "schema": "exit 0
+{"command":["gallery","clear"],"description":"Request bulk soft-hide of visible Library Gallery images behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"origin":{"enum":["all","generated","uploaded"]},"room_id":{"type":"string","minLength":1,"maxLength":64},"rationale":{"type":"string","minLength":1,"maxLength":240},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[--origin all|generated|uploaded] [--room-id <id>] [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":[],"options":{"--origin":{"description":"Optional origin scope to soft-hide: all (default), generated, or uploaded."},"--room-id":{"description":"Optional Room ID scope to soft-hide."},"--rationale":{"description":"Optional reason displayed on the Sponsor's confirmation card (1-240 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a cli_action_confirmation card (action_code: gallery.clear, exits with code 6).","Soft-hiding is reversible via \`teamhub gallery restore-all\`; source conversations remain untouched.","Use --dry-run to inspect the affected count and state version without creating a confirmation card (exits with code 0)."]}}
+",
+  },
+  "gallery hide": {
+    "help": "exit 0
+teamhub gallery hide <document-version-id> [--dry-run] [--expected-version <token>] [flags]
+Soft-hide one accessible image version from your Sponsor's Library Gallery without altering source messages.
+
+Arguments:
+  <document-version-id>  Accessible raster image Document Version ID to soft-hide.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reversible via \`teamhub gallery restore <document-version-id>\` or \`teamhub gallery restore-all\`; source conversations and documents remain untouched.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version.
+Examples:
+teamhub gallery hide doc_ver_01 --dry-run --json
+teamhub gallery hide doc_ver_01 --json
+",
+    "schema": "exit 0
+{"command":["gallery","hide"],"description":"Soft-hide one accessible image version from your Sponsor's Library Gallery without altering source messages.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["document_version_id"],"properties":{"document_version_id":{"type":"string","minLength":1,"maxLength":64},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["document_version_id","hidden"],"properties":{"document_version_id":{"type":"string","minLength":1,"maxLength":64},"hidden":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<document-version-id> [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<document-version-id>  Accessible raster image Document Version ID to soft-hide."],"options":{"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Reversible via \`teamhub gallery restore <document-version-id>\` or \`teamhub gallery restore-all\`; source conversations and documents remain untouched.","Supports Plan -> Verify -> Apply via --dry-run and --expected-version."]}}
+",
+  },
+  "gallery list": {
+    "help": "exit 0
+teamhub gallery list [--origin all|generated|uploaded] [--room-id <id>] [--query <text>] [--hidden-only] [--limit <1-100>] [--cursor <token>] [flags]
+List cross-conversation Library Gallery raster images visible or soft-hidden for your Sponsor.
+
+Options:
+  --origin <value>  Filter by image origin: all (default), generated, or uploaded.
+  --room-id <value>  Optional Room ID filter.
+  --query <value>  Optional filename or room search substring (up to 200 characters; use --query=<text> for values starting with '-').
+  --hidden-only  List only soft-hidden gallery images instead of visible images.
+  --limit <value>  Maximum images per page (1-100, default 30).
+  --cursor <value>  Opaque pagination cursor returned by a previous page.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only read-only Tier A query backed by GET /api/agent/v1/library/gallery with Cache-Control: no-store.
+Supports global output budget flags (--fields, --compact, --max-tokens).
+Examples:
+teamhub gallery list --json
+teamhub gallery list --origin generated --limit 20 --json
+teamhub gallery list --hidden-only --fields items,total_count,hidden_count --json
+",
+    "schema": "exit 0
+{"command":["gallery","list"],"description":"List cross-conversation Library Gallery raster images visible or soft-hidden for your Sponsor.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"origin":{"enum":["all","generated","uploaded"]},"room_id":{"type":"string","minLength":1,"maxLength":64},"query":{"type":"string","maxLength":200},"hidden_only":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":{"type":"string","minLength":1,"maxLength":1024}}},"output_schema":{"type":"object","additionalProperties":false,"required":["items","total_count","hidden_count","rooms","has_more"],"properties":{"items":{"type":"array","maxItems":100,"items":{"type":"object","additionalProperties":false,"required":["document_version_id","document_id","message_id","room_id","room_name","filename","media_type","size_bytes","sha256","origin","author","created_at"],"properties":{"document_version_id":{"type":"string","minLength":1,"maxLength":64},"document_id":{"type":"string","minLength":1,"maxLength":64},"message_id":{"type":"string","minLength":1,"maxLength":64},"room_id":{"type":"string","minLength":1,"maxLength":64},"room_name":{"type":"string","maxLength":200},"parent_room_id":{"type":"string","minLength":1,"maxLength":64},"filename":{"type":"string","maxLength":255},"media_type":{"type":"string","maxLength":128},"size_bytes":{"type":"integer","minimum":0},"sha256":{"type":"string","maxLength":64},"image_width":{"type":"integer","minimum":1},"image_height":{"type":"integer","minimum":1},"origin":{"enum":["generated","uploaded"]},"author":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"kind":{"enum":["human","agent"]},"display_name":{"type":"string","maxLength":120}}},"created_at":{"type":"string","format":"date-time"}}}},"total_count":{"type":"integer","minimum":0},"hidden_count":{"type":"integer","minimum":0},"rooms":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","name","image_count"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","maxLength":200},"image_count":{"type":"integer","minimum":0}}}},"has_more":{"type":"boolean"},"next_cursor":{"type":"string","minLength":1,"maxLength":1024}}},"cli":{"usage":["[--origin all|generated|uploaded] [--room-id <id>] [--query <text>] [--hidden-only] [--limit <1-100>] [--cursor <token>] [flags]"],"arguments":[],"options":{"--origin":{"description":"Filter by image origin: all (default), generated, or uploaded."},"--room-id":{"description":"Optional Room ID filter."},"--query":{"description":"Optional filename or room search substring (up to 200 characters; use --query=<text> for values starting with '-')."},"--hidden-only":{"description":"List only soft-hidden gallery images instead of visible images.","boolean":true},"--limit":{"description":"Maximum images per page (1-100, default 30)."},"--cursor":{"description":"Opaque pagination cursor returned by a previous page."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["AnotherMe-only read-only Tier A query backed by GET /api/agent/v1/library/gallery with Cache-Control: no-store.","Supports global output budget flags (--fields, --compact, --max-tokens)."]}}
+",
+  },
+  "gallery restore": {
+    "help": "exit 0
+teamhub gallery restore <document-version-id> [--dry-run] [--expected-version <token>] [flags]
+Restore one soft-hidden raster image version to your Sponsor's Library Gallery.
+
+Arguments:
+  <document-version-id>  Soft-hidden raster image Document Version ID to restore.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version.
+Examples:
+teamhub gallery restore doc_ver_01 --dry-run --json
+teamhub gallery restore doc_ver_01 --json
+",
+    "schema": "exit 0
+{"command":["gallery","restore"],"description":"Restore one soft-hidden raster image version to your Sponsor's Library Gallery.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["document_version_id"],"properties":{"document_version_id":{"type":"string","minLength":1,"maxLength":64},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["document_version_id","restored"],"properties":{"document_version_id":{"type":"string","minLength":1,"maxLength":64},"restored":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<document-version-id> [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<document-version-id>  Soft-hidden raster image Document Version ID to restore."],"options":{"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Supports Plan -> Verify -> Apply via --dry-run and --expected-version."]}}
+",
+  },
+  "gallery restore-all": {
+    "help": "exit 0
+teamhub gallery restore-all [--dry-run] [--expected-version <token>] [flags]
+Restore all soft-hidden Library Gallery images for your Sponsor in the authenticated Tenant.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version.
+Examples:
+teamhub gallery restore-all --dry-run --json
+teamhub gallery restore-all --json
+",
+    "schema": "exit 0
+{"command":["gallery","restore-all"],"description":"Restore all soft-hidden Library Gallery images for your Sponsor in the authenticated Tenant.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["restored_count"],"properties":{"restored_count":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[--dry-run] [--expected-version <token>] [flags]"],"arguments":[],"options":{"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Supports Plan -> Verify -> Apply via --dry-run and --expected-version."]}}
+",
+  },
   "gcal calendars": {
     "help": "exit 0
 List available calendars.
@@ -9005,6 +9132,7 @@ Commands:
   events
   feishu-mail
   figma
+  gallery
   gcal
   gdrive
   github
@@ -10765,6 +10893,104 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub figma read --help
+",
+  "gallery": "exit 0
+teamhub gallery list [--origin all|generated|uploaded] [--room-id <id>] [--query <text>] [--hidden-only] [--limit <1-100>] [--cursor <token>] [flags]
+List cross-conversation Library Gallery raster images visible or soft-hidden for your Sponsor.
+
+Options:
+  --origin <value>  Filter by image origin: all (default), generated, or uploaded.
+  --room-id <value>  Optional Room ID filter.
+  --query <value>  Optional filename or room search substring (up to 200 characters; use --query=<text> for values starting with '-').
+  --hidden-only  List only soft-hidden gallery images instead of visible images.
+  --limit <value>  Maximum images per page (1-100, default 30).
+  --cursor <value>  Opaque pagination cursor returned by a previous page.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+AnotherMe-only read-only Tier A query backed by GET /api/agent/v1/library/gallery with Cache-Control: no-store.
+Supports global output budget flags (--fields, --compact, --max-tokens).
+Examples:
+teamhub gallery list --json
+teamhub gallery list --origin generated --limit 20 --json
+teamhub gallery list --hidden-only --fields items,total_count,hidden_count --json
+
+teamhub gallery hide <document-version-id> [--dry-run] [--expected-version <token>] [flags]
+Soft-hide one accessible image version from your Sponsor's Library Gallery without altering source messages.
+
+Arguments:
+  <document-version-id>  Accessible raster image Document Version ID to soft-hide.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Reversible via \`teamhub gallery restore <document-version-id>\` or \`teamhub gallery restore-all\`; source conversations and documents remain untouched.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version.
+Examples:
+teamhub gallery hide doc_ver_01 --dry-run --json
+teamhub gallery hide doc_ver_01 --json
+
+teamhub gallery restore <document-version-id> [--dry-run] [--expected-version <token>] [flags]
+Restore one soft-hidden raster image version to your Sponsor's Library Gallery.
+
+Arguments:
+  <document-version-id>  Soft-hidden raster image Document Version ID to restore.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version.
+Examples:
+teamhub gallery restore doc_ver_01 --dry-run --json
+teamhub gallery restore doc_ver_01 --json
+
+teamhub gallery restore-all [--dry-run] [--expected-version <token>] [flags]
+Restore all soft-hidden Library Gallery images for your Sponsor in the authenticated Tenant.
+
+Options:
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version.
+Examples:
+teamhub gallery restore-all --dry-run --json
+teamhub gallery restore-all --json
+
+teamhub gallery clear [--origin all|generated|uploaded] [--room-id <id>] [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
+Request bulk soft-hide of visible Library Gallery images behind a Sponsor confirmation card (Tier C, exits with code 6).
+
+Options:
+  --origin <value>  Optional origin scope to soft-hide: all (default), generated, or uploaded.
+  --room-id <value>  Optional Room ID scope to soft-hide.
+  --rationale <value>  Optional reason displayed on the Sponsor's confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Requires explicit Sponsor approval on a cli_action_confirmation card (action_code: gallery.clear, exits with code 6).
+Soft-hiding is reversible via \`teamhub gallery restore-all\`; source conversations remain untouched.
+Use --dry-run to inspect the affected count and state version without creating a confirmation card (exits with code 0).
+Examples:
+teamhub gallery clear --origin generated --dry-run --json
+teamhub gallery clear --room-id room_01 --rationale "Declutter generated drafts" --json
 ",
   "gcal": "exit 0
 gcal common operations.

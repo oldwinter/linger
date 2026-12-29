@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1641,5 +1642,280 @@ func TestHistoryReclaimRechecksArchivedTaskAfterActivityRead(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "new work" || result.CleanedItems != 0 || result.SkippedActiveItems != 1 {
 		t.Fatalf("fresh task content = %q, err = %v, cleaned = %d, protected = %d", data, err, result.CleanedItems, result.SkippedActiveItems)
+	}
+}
+
+func setupAutoHygieneTestService(
+	t *testing.T,
+	activeOps func() []ActiveOperation,
+) (*Service, string) {
+	t.Helper()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-20 * 24 * time.Hour)
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	taskDir := filepath.Join(stateDir, "task-workspaces", "tenants", "t1", "agents", "a1", "rooms", "r1", "tasks", "workitem_lifecycle")
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatalf("mkdir taskDir: %v", err)
+	}
+	// Retain a non-cache deliverable so every auto-hygiene ExecuteHistoryReclaim
+	// pass continues to visit this task and invoke ActiveOperations.
+	if err := os.WriteFile(filepath.Join(taskDir, "deliverable.md"), []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write deliverable: %v", err)
+	}
+	setTreeModTime(t, taskDir, oldTime)
+
+	svc := NewService(Dependencies{
+		StateDirectory:   stateDir,
+		HomeDirectory:    homeDir,
+		Now:              func() time.Time { return now },
+		ActiveOperations: activeOps,
+	})
+	svc.autoHygieneStartDelay = 5 * time.Millisecond
+	svc.autoHygieneInterval = 10 * time.Millisecond
+
+	enabled := true
+	if _, err := svc.UpdateHistoryReclaimPolicy(HistoryReclaimPolicyUpdateRequest{Enabled: &enabled}); err != nil {
+		t.Fatalf("enable auto-hygiene policy: %v", err)
+	}
+	return svc, taskDir
+}
+
+func TestHistoryReclaimAutoHygieneIdempotentStartAndBlockingStop(t *testing.T) {
+	t.Parallel()
+
+	var (
+		inFlight      atomic.Int32
+		maxConcurrent atomic.Int32
+		totalPasses   atomic.Int32
+		enteredFirst  = make(chan struct{})
+		releaseFirst  = make(chan struct{})
+		enteredOnce   sync.Once
+	)
+
+	svc, _ := setupAutoHygieneTestService(t, func() []ActiveOperation {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if totalPasses.Add(1) == 1 {
+			enteredOnce.Do(func() { close(enteredFirst) })
+			<-releaseFirst
+		}
+		return nil
+	})
+	t.Cleanup(svc.StopHistoryReclaimAutoHygiene)
+
+	// Safe no-ops before start and on nil/already-canceled context.
+	svc.StopHistoryReclaimAutoHygiene()
+	svc.StartHistoryReclaimAutoHygiene(nil) //nolint:staticcheck // verify nil-context guard
+	canceledCtx, cancelImmediate := context.WithCancel(context.Background())
+	cancelImmediate()
+	svc.StartHistoryReclaimAutoHygiene(canceledCtx)
+	if svc.isHistoryReclaimAutoHygieneRunning() {
+		t.Fatal("auto-hygiene must not start on nil or canceled context")
+	}
+
+	// Double and concurrent Start calls must spawn only one background goroutine.
+	baseCtx := context.Background()
+	var startWG sync.WaitGroup
+	for range 8 {
+		startWG.Add(1)
+		go func() {
+			defer startWG.Done()
+			svc.StartHistoryReclaimAutoHygiene(baseCtx)
+		}()
+	}
+	startWG.Wait()
+	svc.StartHistoryReclaimAutoHygiene(baseCtx)
+
+	select {
+	case <-enteredFirst:
+	case <-time.After(5 * time.Second):
+		t.Fatal("auto-hygiene pass did not start")
+	}
+
+	// Give any hypothetical leaked second goroutine time to fire its startDelay.
+	time.Sleep(30 * time.Millisecond)
+	if got := totalPasses.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 in-flight pass across concurrent starts, got %d", got)
+	}
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("expected max concurrency 1, got %d", got)
+	}
+
+	// StopHistoryReclaimAutoHygiene MUST block until the in-flight pass finishes.
+	stopReturned := make(chan struct{})
+	go func() {
+		svc.StopHistoryReclaimAutoHygiene()
+		close(stopReturned)
+	}()
+
+	select {
+	case <-stopReturned:
+		t.Fatal("StopHistoryReclaimAutoHygiene returned before in-flight reclaim pass completed")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+
+	select {
+	case <-stopReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopHistoryReclaimAutoHygiene did not return after in-flight pass completed")
+	}
+
+	if svc.isHistoryReclaimAutoHygieneRunning() {
+		t.Fatal("auto-hygiene still marked running after StopHistoryReclaimAutoHygiene")
+	}
+	passesAfterStop := totalPasses.Load()
+
+	// Verify ticker stopped and repeated concurrent Stop calls are safe no-ops.
+	time.Sleep(40 * time.Millisecond)
+	if got := totalPasses.Load(); got != passesAfterStop {
+		t.Fatalf("passes continued after Stop: before=%d after=%d", passesAfterStop, got)
+	}
+	var stopWG sync.WaitGroup
+	for range 4 {
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			svc.StopHistoryReclaimAutoHygiene()
+		}()
+	}
+	stopWG.Wait()
+}
+
+func TestHistoryReclaimAutoHygieneRestartAndParentContextCancel(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		passCount   int
+		passSignal  = make(chan int, 16)
+		blockPassAt int
+		enteredBlk  chan struct{}
+		releaseBlk  chan struct{}
+	)
+
+	svc, _ := setupAutoHygieneTestService(t, func() []ActiveOperation {
+		mu.Lock()
+		passCount++
+		n := passCount
+		shouldBlock := blockPassAt == n
+		entered := enteredBlk
+		release := releaseBlk
+		mu.Unlock()
+
+		select {
+		case passSignal <- n:
+		default:
+		}
+		if shouldBlock {
+			close(entered)
+			<-release
+		}
+		return nil
+	})
+	t.Cleanup(svc.StopHistoryReclaimAutoHygiene)
+
+	waitForPass := func(minCount int) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case n := <-passSignal:
+				if n >= minCount {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for auto-hygiene pass >= %d", minCount)
+			}
+		}
+	}
+
+	// 1. Start -> Stop -> Start -> Stop cycle.
+	svc.StartHistoryReclaimAutoHygiene(context.Background())
+	waitForPass(1)
+	svc.StopHistoryReclaimAutoHygiene()
+	if svc.isHistoryReclaimAutoHygieneRunning() {
+		t.Fatal("still running after first Stop")
+	}
+
+	mu.Lock()
+	afterFirstStop := passCount
+	mu.Unlock()
+
+	svc.StartHistoryReclaimAutoHygiene(context.Background())
+	waitForPass(afterFirstStop + 1)
+	svc.StopHistoryReclaimAutoHygiene()
+	if svc.isHistoryReclaimAutoHygieneRunning() {
+		t.Fatal("still running after second Stop")
+	}
+
+	// 2. Parent ctx cancel cleans up state and allows subsequent restart.
+	parentCtx1, cancelParent1 := context.WithCancel(context.Background())
+	svc.StartHistoryReclaimAutoHygiene(parentCtx1)
+	mu.Lock()
+	beforeParentCancel := passCount
+	mu.Unlock()
+	waitForPass(beforeParentCancel + 1)
+	cancelParent1()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for svc.isHistoryReclaimAutoHygieneRunning() {
+		if time.Now().After(deadline) {
+			t.Fatal("auto-hygiene did not mark itself stopped after parent context cancellation")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 3. Immediate restart racing with parent ctx cancellation while a pass is in flight
+	// must wait for the canceled pass to finish with zero WaitGroup reuse race.
+	mu.Lock()
+	blockPassAt = passCount + 1
+	enteredBlk = make(chan struct{})
+	releaseBlk = make(chan struct{})
+	nextPass := blockPassAt
+	mu.Unlock()
+
+	parentCtx2, cancelParent2 := context.WithCancel(context.Background())
+	svc.StartHistoryReclaimAutoHygiene(parentCtx2)
+	select {
+	case <-enteredBlk:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked pass did not enter")
+	}
+
+	cancelParent2()
+	restarted := make(chan struct{})
+	go func() {
+		svc.StartHistoryReclaimAutoHygiene(context.Background())
+		close(restarted)
+	}()
+
+	// Start must wait for the canceled in-flight pass before starting the new loop.
+	select {
+	case <-restarted:
+		t.Fatal("StartHistoryReclaimAutoHygiene restarted before canceled in-flight pass exited")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseBlk)
+	select {
+	case <-restarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartHistoryReclaimAutoHygiene did not complete restart after canceled pass exited")
+	}
+
+	waitForPass(nextPass + 1)
+	svc.StopHistoryReclaimAutoHygiene()
+	if svc.isHistoryReclaimAutoHygieneRunning() {
+		t.Fatal("still running after final Stop")
 	}
 }

@@ -9,6 +9,7 @@ import { domAnimation, LazyMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { readModuleActivity } from "@/features/desktop-update/release-unbox-model";
@@ -61,6 +62,7 @@ import {
   matchesSpineTickVersion,
   matchesVersionMinorSeries,
   resolveCurrentVersionTag,
+  resolveReleaseAnchorNode,
   type EvolutionEpochId,
   type EvolutionLineageId,
   type EvolutionNodeDefinition,
@@ -72,7 +74,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "agent-ops-canvas-v015";
+const DEFAULT_SELECTED_NODE_ID = "html-artifact-preview-workbench-v0161";
 
 interface DesktopVersionHost {
   readonly version?: string;
@@ -432,7 +434,10 @@ export function EvolutionAtlasPage() {
       mobileEpochRefs.current.get(epochId),
     );
     if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "start",
+      });
       return true;
     }
     return false;
@@ -457,7 +462,7 @@ export function EvolutionAtlasPage() {
     );
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({
-        behavior: "smooth",
+        behavior: navigationScrollBehavior(),
         block: "center",
         inline: "nearest",
       });
@@ -672,10 +677,21 @@ export function EvolutionAtlasPage() {
   const handleSelectSpineTick = useCallback(
     (tick: MilestoneTick) => {
       const findExactTickMatch = (pool: readonly EvolutionNodeDefinition[]) => {
-        if (tick.focusNodeId) {
-          const direct = pool.find((node) => node.id === tick.focusNodeId);
-          if (direct) return direct;
+        const direct = tick.focusNodeId
+          ? pool.find((node) => node.id === tick.focusNodeId)
+          : undefined;
+        if (
+          direct &&
+          direct.version.trim().toLowerCase() ===
+            tick.label.trim().toLowerCase()
+        ) {
+          return direct;
         }
+        const byExactLabel = resolveReleaseAnchorNode(tick.label, pool, {
+          exactOnly: true,
+        });
+        if (byExactLabel) return byExactLabel;
+        if (direct) return direct;
         if (tick.versionMatch) {
           const byVersion = pool.find((node) =>
             matchesVersionMinorSeries(node.version, tick.versionMatch),
@@ -761,6 +777,12 @@ export function EvolutionAtlasPage() {
   const handleLocateVersionFromTheater = useCallback(
     (version: string) => {
       setActiveTheaterVersion(null);
+      const releaseAnchor = resolveReleaseAnchorNode(version);
+      if (releaseAnchor) {
+        handleSelectFromInspector(releaseAnchor.id);
+        setDesktopInspectorOpen(true);
+        return;
+      }
       const ticks = buildSpineTicksWithPublishedFilms(currentVersionTag);
       const matchedTick =
         ticks.find((tick) => matchesSpineTickVersion(version, tick)) ?? null;
@@ -769,7 +791,7 @@ export function EvolutionAtlasPage() {
         setDesktopInspectorOpen(true);
       }
     },
-    [currentVersionTag, handleSelectSpineTick],
+    [currentVersionTag, handleSelectFromInspector, handleSelectSpineTick],
   );
 
   const handleToggleDesktopInspector = useCallback(() => {

@@ -35,7 +35,39 @@ func Python(t testing.TB) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return python
+	return resolvePythonExecutable(python)
+}
+
+var (
+	resolvedPythonMu    sync.Mutex
+	resolvedPythonCache = make(map[string]string)
+)
+
+// resolvePythonExecutable resolves version-manager shims (such as mise or
+// pyenv) to sys.executable once per process while preserving virtualenvs.
+func resolvePythonExecutable(candidate string) string {
+	resolvedPythonMu.Lock()
+	if cached, ok := resolvedPythonCache[candidate]; ok {
+		resolvedPythonMu.Unlock()
+		return cached
+	}
+	resolvedPythonMu.Unlock()
+
+	resolved := candidate
+	cmd := exec.Command(candidate, "-c", "import sys; print(sys.executable)")
+	process.HideWindow(cmd)
+	if out, err := cmd.Output(); err == nil {
+		if trimmed := strings.TrimSpace(string(out)); trimmed != "" && filepath.IsAbs(trimmed) {
+			if info, statErr := os.Stat(trimmed); statErr == nil && info.Mode().IsRegular() {
+				resolved = trimmed
+			}
+		}
+	}
+
+	resolvedPythonMu.Lock()
+	resolvedPythonCache[candidate] = resolved
+	resolvedPythonMu.Unlock()
+	return resolved
 }
 
 // Activate installs the native adapter for a single non-parallel test.

@@ -379,6 +379,23 @@ export function RoomChatTimelineSection({
       : unreadDivider.kind === "beyond-page"
         ? 0
         : unreadDivider.index;
+  const peer = actions.directAgentRegistration;
+  const placement = peer?.runtime.placement;
+  const authorizationComputer =
+    room.kind === "direct" &&
+    !isChannelRoom &&
+    room.participation !== "left" &&
+    !actions.directPeerState.deleted &&
+    currentActorId &&
+    peer?.created_by.id === currentActorId &&
+    room.direct_peer?.id === peer.actor.id &&
+    placement?.type === "local"
+      ? localComputers.find(
+          (computer) =>
+            computer.computer_id === placement.computer_id &&
+            computer.status === "online",
+        )
+      : undefined;
   const terminalNotice =
     room.participation === "left"
       ? t(chatMessages.leftRoom)
@@ -676,6 +693,7 @@ export function RoomChatTimelineSection({
       <MessageSkillOpenProvider onOpenSkill={onOpenSkill}>
         <RoomTimelineViewport
           agentComputerByActorId={agentComputerByActorId}
+          authorizationComputer={authorizationComputer}
           resolveLocalModelMetricsTarget={(message, context) =>
             resolveLocalModelMetricsTarget({
               agents: agentDirectory.data?.items,

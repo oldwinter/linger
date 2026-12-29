@@ -355,12 +355,18 @@ var errDriverGone = codedErrorf("COMPUTER_DRIVER_RESTARTED", "the desktop driver
 var errDriverStopped = codedError("COMPUTER_DRIVER_RESTARTED", "macOS stopped the desktop driver during this call, usually for low memory, so the call may or may not have taken effect. The next computer call starts a new driver: read the window again first, because earlier element tokens no longer work")
 
 func (c *cuaSession) serviceProcessExited() bool {
-	if c.servicePID == 0 || c.client == nil || !c.client.closed() {
+	if c.servicePID == 0 || c.client == nil || (!c.client.closed() && !c.client.isClosing()) {
 		return false
 	}
 	process, err := os.FindProcess(c.servicePID)
 	if err != nil {
 		return false
+	}
+	// When the stdio proxy was intentionally closed/reclaimed by the daemon
+	// rather than closed unexpectedly by a dying service, run a single instant
+	// liveness probe without sleeping through the 1s reap grace window.
+	if c.client.isClosing() {
+		return errors.Is(process.Signal(syscall.Signal(0)), os.ErrProcessDone)
 	}
 	// The proxy can notice the closed socket before the service is reaped.
 	for deadline := time.Now().Add(time.Second); ; {

@@ -490,12 +490,13 @@ type normalizedPresentationEvent struct {
 }
 
 type workingStatusEvent struct {
-	Type       string     `json:"type"`
-	Status     string     `json:"status"`
-	Stage      *string    `json:"stage,omitempty"`
-	QueueAhead *int32     `json:"queue_ahead,omitempty"`
-	Title      *string    `json:"title,omitempty"`
-	GoalState  *GoalState `json:"goal_state,omitempty"`
+	Type         string        `json:"type"`
+	Status       string        `json:"status"`
+	Stage        *string       `json:"stage,omitempty"`
+	QueueAhead   *int32        `json:"queue_ahead,omitempty"`
+	Title        *string       `json:"title,omitempty"`
+	GoalState    *GoalState    `json:"goal_state,omitempty"`
+	McpDiagnosis *McpDiagnosis `json:"mcp_diagnosis,omitempty"`
 }
 
 type stoppedStatusEvent struct {
@@ -526,12 +527,13 @@ type activityProgress struct {
 }
 
 type activityStartedEvent struct {
-	Type       string                 `json:"type"`
-	ActivityID string                 `json:"activity_id"`
-	Kind       string                 `json:"kind"`
-	Title      string                 `json:"title"`
-	Content    []activityContentBlock `json:"content,omitempty"`
-	Progress   *activityProgress      `json:"progress,omitempty"`
+	Type             string                 `json:"type"`
+	ActivityID       string                 `json:"activity_id"`
+	Kind             string                 `json:"kind"`
+	Title            string                 `json:"title"`
+	Content          []activityContentBlock `json:"content,omitempty"`
+	Progress         *activityProgress      `json:"progress,omitempty"`
+	ToolActivityKind *string                `json:"tool_activity_kind,omitempty"`
 }
 
 type activityUpdatedEvent struct {
@@ -641,6 +643,13 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 			}
 			event.GoalState = normalizedGoal
 		}
+		if event.McpDiagnosis != nil {
+			normalized, err := ValidateAndNormalizeMcpDiagnosis(event.McpDiagnosis)
+			if err != nil {
+				return normalizedPresentationEvent{}, ErrInvalid
+			}
+			event.McpDiagnosis = normalized
+		}
 		return normalizedEvent(event.Type, event)
 	case "plan.updated":
 		var event planUpdatedEvent
@@ -661,7 +670,7 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		if strictJSON(raw, &event) != nil || event.Type != "activity.started" ||
 			!activityIDPattern.MatchString(event.ActivityID) || !validActivityKind(event.Kind) ||
 			strings.TrimSpace(event.Title) == "" || len([]rune(event.Title)) > 200 || !validActivityContent(event.Content) ||
-			!validActivityProgress(event.Progress) {
+			!validActivityProgress(event.Progress) || !validToolActivityKind(event.ToolActivityKind) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}
 		normalized, err := normalizedEvent(event.Type, event)

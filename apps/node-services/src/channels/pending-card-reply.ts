@@ -53,6 +53,8 @@ export interface PendingCardReplyResult {
   readonly outcomeKind?: CardActionOutcome;
 }
 
+const MAX_HANDLED_CARD_IDS = 100;
+
 export async function handlePendingCardReply(
   runner: PendingCardReplyRunner,
   ctx: PendingCardReplyContext,
@@ -180,6 +182,20 @@ export async function handlePendingCardReply(
     return { handled: false, patchPersisted: false };
   }
 
+  const cursorBased = typeof adapterStatePatch?.cursor === "string";
+  if (cursorBased) {
+    const priorHandled = runner.handledCardExternalIds
+      ? [...runner.handledCardExternalIds]
+      : [];
+    const nextHandled = priorHandled.includes(externalId)
+      ? priorHandled
+      : [...priorHandled, externalId];
+    adapterStatePatch = {
+      ...adapterStatePatch,
+      handled_card_ids: nextHandled.slice(-MAX_HANDLED_CARD_IDS),
+    };
+  }
+
   const entrySupersedingWal = findSupersedingQuestionWalForCard(
     runner,
     card.decisionId,
@@ -271,6 +287,23 @@ export async function handlePendingCardReply(
   const approvalMeta = readPendingApprovalReactionMeta(card);
   const preSubmitPersistedRoomId = runner.persistedOutboundRoomId;
   const preSubmitRoomEpoch = runner.outboundRoomEpoch;
+  // Pin the external reply before TeamHub can close the decision. A crash
+  // between that side effect and cursor commit may retry only this version.
+  if (cursorBased) {
+    const claim = {
+      external_id: externalId,
+      decision_id: step.decisionId,
+      version: step.version,
+    };
+    if (
+      !(await ctx.teamHub.reportStatus(runner.bindingId, {
+        adapter_state_patch: { card_claim: claim },
+      }))
+    ) {
+      throw new Error("Could not persist decision receipt");
+    }
+    runner.cardClaim = claim;
+  }
   const outcome =
     step.action === "submit_question"
       ? await ctx.teamHub.decideCard(
@@ -306,7 +339,7 @@ export async function handlePendingCardReply(
     throw new Error("Could not submit pending card decision");
   }
 
-  if (outcome === "forbidden") {
+  if (outcome === "forbidden" && !cursorBased) {
     ctx.logger.log("warn", "channels.pending_card_decision_forbidden", {
       binding_id: runner.bindingId,
       decision_id: step.decisionId,
@@ -367,6 +400,9 @@ export async function handlePendingCardReply(
       clear_pending_card_decision_id: step.decisionId,
       adapter_state_patch: finalPatch,
     });
+    if (!saved && cursorBased) {
+      throw new Error("Could not persist decision cursor");
+    }
     if (saved) {
       recordRoomCasSuccess(runner, cardRoomId, submitCas);
       if (settledProgress) {
@@ -396,6 +432,7 @@ export async function handlePendingCardReply(
         runner.outboundRoomEpoch !== undefined &&
         runner.outboundRoomEpoch !== preSubmitRoomEpoch),
     );
+    let saved = false;
     if (!roomChanged) {
       const conflictCasFields = buildPinnedSameRoomCardClearCasFields(
         cardRoomId,
@@ -403,17 +440,38 @@ export async function handlePendingCardReply(
         preSubmitRoomEpoch,
       );
       if (conflictCasFields) {
-        await ctx.teamHub.reportStatus(runner.bindingId, {
+        saved = await ctx.teamHub.reportStatus(runner.bindingId, {
           ...conflictCasFields,
           clear_pending_card: true,
           clear_pending_card_decision_id: step.decisionId,
+          ...(cursorBased && adapterStatePatch
+            ? { adapter_state_patch: adapterStatePatch }
+            : {}),
+        });
+      } else if (cursorBased) {
+        saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+          clear_pending_card: true,
+          clear_pending_card_decision_id: step.decisionId,
+          ...(adapterStatePatch
+            ? { adapter_state_patch: adapterStatePatch }
+            : {}),
         });
       }
+    } else if (cursorBased) {
+      saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+        clear_pending_card: true,
+        clear_pending_card_decision_id: step.decisionId,
+        ...(adapterStatePatch
+          ? { adapter_state_patch: adapterStatePatch }
+          : {}),
+      });
     }
-    // If a user typed free-form text (or an out-of-range number like "2026")
-    // while an old question card was already closed in Linger, deliver it as
-    // a normal chat message instead of swallowing it.
-    if (card.kind === "question") {
+    if (!saved && cursorBased) {
+      throw new Error("Could not persist decision cursor");
+    }
+    // Adapters without cursors can still pass free-form replies to closed
+    // prompts through as chat. A claimed reply can never change meaning.
+    if (!cursorBased && card.kind === "question") {
       const currentQuestion = card.questions[card.currentIndex];
       const isValidNumberedPick =
         currentQuestion !== undefined &&
@@ -430,11 +488,14 @@ export async function handlePendingCardReply(
     await ctx.sendNotice(
       "That prompt was already answered or changed in Linger.",
     );
-    return { handled: true, patchPersisted: false, outcomeKind: "stale" };
+    return {
+      handled: true,
+      patchPersisted: cursorBased && saved,
+      outcomeKind: "stale",
+    };
   }
 
   // forbidden or invalid
-  ctx.rememberHandledCard(externalId);
   const invalidRoomChanged = Boolean(
     (cardRoomId && runner.roomId && runner.roomId !== cardRoomId) ||
     (cardRoomId &&
@@ -444,6 +505,7 @@ export async function handlePendingCardReply(
       runner.outboundRoomEpoch !== undefined &&
       runner.outboundRoomEpoch !== preSubmitRoomEpoch),
   );
+  let invalidSaved = false;
   if (!invalidRoomChanged) {
     const invalidCasFields = buildPinnedSameRoomCardClearCasFields(
       cardRoomId,
@@ -451,13 +513,38 @@ export async function handlePendingCardReply(
       preSubmitRoomEpoch,
     );
     if (invalidCasFields) {
-      await ctx.teamHub.reportStatus(runner.bindingId, {
+      invalidSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
         ...invalidCasFields,
         clear_pending_card: true,
         clear_pending_card_decision_id: step.decisionId,
+        ...(cursorBased && adapterStatePatch
+          ? { adapter_state_patch: adapterStatePatch }
+          : {}),
+      });
+    } else if (cursorBased) {
+      invalidSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+        clear_pending_card: true,
+        clear_pending_card_decision_id: step.decisionId,
+        ...(adapterStatePatch
+          ? { adapter_state_patch: adapterStatePatch }
+          : {}),
       });
     }
+  } else if (cursorBased) {
+    invalidSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+      clear_pending_card: true,
+      clear_pending_card_decision_id: step.decisionId,
+      ...(adapterStatePatch ? { adapter_state_patch: adapterStatePatch } : {}),
+    });
   }
+  if (!invalidSaved && cursorBased) {
+    throw new Error("Could not persist decision cursor");
+  }
+  ctx.rememberHandledCard(externalId);
   await ctx.sendNotice("Please open Linger to complete this prompt.");
-  return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+  return {
+    handled: true,
+    patchPersisted: cursorBased && invalidSaved,
+    outcomeKind: "invalid",
+  };
 }

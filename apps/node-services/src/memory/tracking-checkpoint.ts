@@ -42,7 +42,7 @@ export async function recordSessionTrackingCompleted(
     evidenceVersion: session.evidenceVersion,
     updatedAt: new Date().toISOString(),
   };
-  await writeAtomicJsonFile(receiptPath, receipt);
+  await writeAtomicJsonFile(receiptPath, receipt, memoryRoot);
 }
 
 /**
@@ -65,7 +65,7 @@ export async function isSessionTrackingCompleted(
   if (!receiptPath) return false;
   let value: unknown;
   try {
-    value = await readJsonFile<unknown>(receiptPath);
+    value = await readJsonFile<unknown>(receiptPath, { rootDir: memoryRoot });
   } catch (error) {
     // The receipt is an optional dedup cache: any local read failure (e.g.
     // EISDIR, EACCES, corrupt JSON) falls back to full nightly reconciliation

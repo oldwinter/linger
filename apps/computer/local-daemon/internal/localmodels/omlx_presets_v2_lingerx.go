@@ -1253,7 +1253,8 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 	probeCtx, cancel := context.WithTimeout(ctx, defaultOMLXUpdateCheckTimeout)
 	defer cancel()
 
-	client := wrapDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
+	client := wrapOneShotDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
+	defer closeOwnedHTTPTransport(client)
 	statusBody, statusCode, err := getLoopbackJSON(probeCtx, client, baseURL+"/api/status", b.apiKey, maxOMLXAdminResponseBytes)
 	if err != nil {
 		b.InvalidateOMLXRuntimeProbe()
@@ -1272,7 +1273,7 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 		return OMLXRuntimeProbeSnapshot{}, fmt.Errorf("omlx status probe returned HTTP %d", statusCode)
 	}
 
-	if updateSnap, updErr := FetchOMLXUpdateCheck(probeCtx, baseURL, b.apiKey, client, defaultOMLXUpdateCheckTimeout); updErr == nil {
+	if updateSnap, updErr := FetchOMLXUpdateCheck(probeCtx, omlxPublishedOpenAIBaseURL(baseURL), b.apiKey, client, defaultOMLXUpdateCheckTimeout); updErr == nil {
 		if snap.Version == "" && updateSnap.CurrentVersion != "" {
 			snap.Version = updateSnap.CurrentVersion
 		}
@@ -1462,7 +1463,7 @@ func (c *OMLXTelemetryClient) FetchUpdateCheck(ctx context.Context) (OMLXUpdateC
 	if c == nil {
 		return OMLXUpdateCheckSnapshot{}, errors.New("omlx telemetry client is nil")
 	}
-	return FetchOMLXUpdateCheck(ctx, c.baseURL, c.apiKey, c.client, defaultOMLXUpdateCheckTimeout)
+	return FetchOMLXUpdateCheck(ctx, omlxPublishedOpenAIBaseURL(c.baseURL), c.apiKey, c.client, defaultOMLXUpdateCheckTimeout)
 }
 
 // FetchOMLXUpdateCheck reads GET /admin/api/update-check from a validated
@@ -1487,7 +1488,8 @@ func FetchOMLXUpdateCheck(
 	if timeout > maxOMLXUpdateCheckTimeout {
 		timeout = maxOMLXUpdateCheckTimeout
 	}
-	client := wrapDirectLoopbackHTTPClient(httpClient, timeout)
+	client := wrapOneShotDirectLoopbackHTTPClient(httpClient, timeout)
+	defer closeOwnedHTTPTransport(client)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

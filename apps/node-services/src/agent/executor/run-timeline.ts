@@ -16,6 +16,7 @@ const MAX_TURN_METRICS_STEPS = 32;
 export const DEFAULT_MID_TURN_USAGE_THROTTLE_MS = 2_000;
 const ACP_RUNTIME_TYPES = new Set([
   "antigravity",
+  "acp",
   "gemini",
   "cursor",
   "opencode",
@@ -110,6 +111,7 @@ export function normalizeLocalRuntimeType(
     case "claude":
     case "pi":
     case "antigravity":
+    case "acp":
     case "gemini":
     case "cursor":
     case "opencode":

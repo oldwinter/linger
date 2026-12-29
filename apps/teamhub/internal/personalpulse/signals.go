@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lifealchemy"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -875,12 +876,27 @@ func clueLeaningForFeedback(action string) string {
 	}
 }
 
+func normalizeMomentKind(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !utf8.ValidString(trimmed) {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r == 0 || unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return truncateRunes(trimmed, 48)
+}
+
 func inferMomentKindFromKey(momentKey, providedKind string) string {
-	if trimmed := strings.TrimSpace(providedKind); trimmed != "" {
-		return truncateRunes(trimmed, 48)
+	if kind := normalizeMomentKind(providedKind); kind != "" {
+		return kind
 	}
 	if idx := strings.IndexByte(momentKey, ':'); idx > 0 {
-		return truncateRunes(momentKey[:idx], 48)
+		if kind := normalizeMomentKind(momentKey[:idx]); kind != "" {
+			return kind
+		}
 	}
 	return "moment"
 }

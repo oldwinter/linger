@@ -613,6 +613,9 @@ func (s *Service) ApplyTranscriptEdit(
 		if err != nil {
 			return fmt.Errorf("encode transcript revision: %w", err)
 		}
+		if len(encoded) > MaxTranscriptRevisionBytes {
+			return fmt.Errorf("%w: transcript revision exceeds max payload size", ErrInvalidTranscriptEdit)
+		}
 
 		if currentVersion == 0 {
 			if _, err := q.InsertMeetingTranscriptRevisionInitial(ctx, store.InsertMeetingTranscriptRevisionInitialParams{
@@ -921,16 +924,20 @@ type CreateTemplateInput struct {
 // then persists a custom summary template.
 func (s *Service) CreateTemplate(ctx context.Context, tenantID, ownerActorID string, input CreateTemplateInput) (Template, error) {
 	slug := strings.TrimSpace(strings.ToLower(input.Slug))
-	nameEn := strings.TrimSpace(input.NameEn)
-	nameZhCN := strings.TrimSpace(input.NameZhCN)
-	descEn := strings.TrimSpace(input.DescriptionEn)
-	descZhCN := strings.TrimSpace(input.DescriptionZhCN)
-	if !templateSlugPattern.MatchString(slug) || nameEn == "" || utf8.RuneCountInString(nameEn) > MaxTemplateNameRunes {
+	rawNameEn := strings.TrimSpace(input.NameEn)
+	rawNameZhCN := strings.TrimSpace(input.NameZhCN)
+	rawDescEn := strings.TrimSpace(input.DescriptionEn)
+	rawDescZhCN := strings.TrimSpace(input.DescriptionZhCN)
+	nameEn := sanitizeSingleLineTemplateText(rawNameEn)
+	nameZhCN := sanitizeSingleLineTemplateText(rawNameZhCN)
+	descEn := sanitizeSingleLineTemplateText(rawDescEn)
+	descZhCN := sanitizeSingleLineTemplateText(rawDescZhCN)
+	if !templateSlugPattern.MatchString(slug) || nameEn == "" || utf8.RuneCountInString(rawNameEn) > MaxTemplateNameRunes {
 		return Template{}, fmt.Errorf("%w: invalid template slug or name_en", ErrInvalidInput)
 	}
-	if utf8.RuneCountInString(nameZhCN) > MaxTemplateNameRunes ||
-		utf8.RuneCountInString(descEn) > MaxTemplateDescriptionRunes ||
-		utf8.RuneCountInString(descZhCN) > MaxTemplateDescriptionRunes {
+	if utf8.RuneCountInString(rawNameZhCN) > MaxTemplateNameRunes ||
+		utf8.RuneCountInString(rawDescEn) > MaxTemplateDescriptionRunes ||
+		utf8.RuneCountInString(rawDescZhCN) > MaxTemplateDescriptionRunes {
 		return Template{}, fmt.Errorf("%w: template name_zh_cn or description exceeds max length", ErrInvalidInput)
 	}
 	if IsBuiltinTemplate(slug) {
@@ -1024,32 +1031,33 @@ func (s *Service) UpdateTemplate(ctx context.Context, tenantID, ownerActorID, te
 		return Template{}, err
 	}
 	if input.NameEn != nil {
-		v := strings.TrimSpace(*input.NameEn)
-		if v == "" || utf8.RuneCountInString(v) > MaxTemplateNameRunes {
+		raw := strings.TrimSpace(*input.NameEn)
+		v := sanitizeSingleLineTemplateText(raw)
+		if v == "" || utf8.RuneCountInString(raw) > MaxTemplateNameRunes {
 			return Template{}, fmt.Errorf("%w: invalid name_en", ErrInvalidInput)
 		}
 		existing.Name.En = v
 	}
 	if input.NameZhCN != nil {
-		v := strings.TrimSpace(*input.NameZhCN)
-		if utf8.RuneCountInString(v) > MaxTemplateNameRunes {
+		raw := strings.TrimSpace(*input.NameZhCN)
+		if utf8.RuneCountInString(raw) > MaxTemplateNameRunes {
 			return Template{}, fmt.Errorf("%w: name_zh_cn exceeds max length", ErrInvalidInput)
 		}
-		existing.Name.ZhCN = v
+		existing.Name.ZhCN = sanitizeSingleLineTemplateText(raw)
 	}
 	if input.DescriptionEn != nil {
-		v := strings.TrimSpace(*input.DescriptionEn)
-		if utf8.RuneCountInString(v) > MaxTemplateDescriptionRunes {
+		raw := strings.TrimSpace(*input.DescriptionEn)
+		if utf8.RuneCountInString(raw) > MaxTemplateDescriptionRunes {
 			return Template{}, fmt.Errorf("%w: description_en exceeds max length", ErrInvalidInput)
 		}
-		existing.Description.En = v
+		existing.Description.En = sanitizeSingleLineTemplateText(raw)
 	}
 	if input.DescriptionZhCN != nil {
-		v := strings.TrimSpace(*input.DescriptionZhCN)
-		if utf8.RuneCountInString(v) > MaxTemplateDescriptionRunes {
+		raw := strings.TrimSpace(*input.DescriptionZhCN)
+		if utf8.RuneCountInString(raw) > MaxTemplateDescriptionRunes {
 			return Template{}, fmt.Errorf("%w: description_zh_cn exceeds max length", ErrInvalidInput)
 		}
-		existing.Description.ZhCN = v
+		existing.Description.ZhCN = sanitizeSingleLineTemplateText(raw)
 	}
 	if input.Sections != nil {
 		if len(*input.Sections) > MaxTemplateSections {
@@ -1556,7 +1564,9 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 		} else {
 			meetingTitle = "Meeting " + capture.CreatedAt.Time.UTC().Format(time.DateOnly)
 		}
-		if capture.TranscriptStartOffsetMs.Valid && capture.TranscriptEndOffsetMs.Valid && capture.TranscriptEndOffsetMs.Int64 > capture.TranscriptStartOffsetMs.Int64 {
+		if capture.TranscriptStartOffsetMs.Valid && capture.TranscriptEndOffsetMs.Valid &&
+			capture.TranscriptStartOffsetMs.Int64 >= 0 &&
+			capture.TranscriptEndOffsetMs.Int64 > capture.TranscriptStartOffsetMs.Int64 {
 			durationLabel = formatDurationLabel(capture.TranscriptEndOffsetMs.Int64 - capture.TranscriptStartOffsetMs.Int64)
 		}
 		if ws, wsErr := s.buildTranscriptWorkspace(ctx, s.queries, capture, tenantID, ownerActorID); wsErr == nil {
@@ -2056,19 +2066,22 @@ func normalizeAndValidateSections(items []TemplateSection) ([]TemplateSection, e
 	out := make([]TemplateSection, 0, len(items))
 	for _, item := range items {
 		key := strings.TrimSpace(item.Key)
-		headingEn := strings.TrimSpace(item.HeadingEn)
-		headingZhCN := strings.TrimSpace(item.HeadingZhCN)
-		guidance := strings.TrimSpace(item.Guidance)
-		if key == "" || utf8.RuneCountInString(key) > MaxSectionKeyRunes {
-			return nil, fmt.Errorf("%w: section key must be 1..%d characters", ErrInvalidInput, MaxSectionKeyRunes)
+		rawHeadingEn := strings.TrimSpace(item.HeadingEn)
+		rawHeadingZhCN := strings.TrimSpace(item.HeadingZhCN)
+		rawGuidance := strings.TrimSpace(item.Guidance)
+		if key == "" || utf8.RuneCountInString(key) > MaxSectionKeyRunes || containsControlOrFormatRune(key) {
+			return nil, fmt.Errorf("%w: section key must be 1..%d printable characters", ErrInvalidInput, MaxSectionKeyRunes)
 		}
-		if headingEn == "" || utf8.RuneCountInString(headingEn) > MaxSectionHeadingRunes {
+		headingEn := sanitizeSingleLineTemplateText(rawHeadingEn)
+		headingZhCN := sanitizeSingleLineTemplateText(rawHeadingZhCN)
+		guidance := sanitizeSingleLineTemplateText(rawGuidance)
+		if headingEn == "" || utf8.RuneCountInString(rawHeadingEn) > MaxSectionHeadingRunes {
 			return nil, fmt.Errorf("%w: section heading_en must be 1..%d characters", ErrInvalidInput, MaxSectionHeadingRunes)
 		}
-		if utf8.RuneCountInString(headingZhCN) > MaxSectionHeadingRunes {
+		if utf8.RuneCountInString(rawHeadingZhCN) > MaxSectionHeadingRunes {
 			return nil, fmt.Errorf("%w: section heading_zh_cn exceeds max length", ErrInvalidInput)
 		}
-		if utf8.RuneCountInString(guidance) > MaxSectionGuidanceRunes {
+		if utf8.RuneCountInString(rawGuidance) > MaxSectionGuidanceRunes {
 			return nil, fmt.Errorf("%w: section guidance exceeds max length", ErrInvalidInput)
 		}
 		out = append(out, TemplateSection{

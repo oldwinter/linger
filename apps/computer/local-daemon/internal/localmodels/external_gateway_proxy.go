@@ -381,29 +381,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 
-			// Strip client-controlled forwarding, privacy, and auth headers so
-			// only server-side validated identity and attribution reach Magpie.
-			for _, hdr := range []string{
-				"Authorization",
-				"Proxy-Authorization",
-				"Cookie",
-				"X-Api-Key",
-				"Api-Key",
-				"X-Goog-Api-Key",
-				ExternalGatewayHeaderSession,
-				privacy.HeaderSessionID,
-				privacy.HeaderDecisionChoice,
-				"X-Linger-Room-ID",
-				"X-Linger-Run-ID",
-				"X-Linger-Task-ID",
-				"X-Linger-Privacy-Origin",
-				"X-Forwarded-For",
-				"X-Forwarded-Host",
-				"X-Forwarded-Proto",
-				"Forwarded",
-			} {
-				pr.Out.Header.Del(hdr)
-			}
+			stripExternalGatewayClientHeaders(pr.Out.Header)
 
 			if lease, ok := pr.In.Context().Value(extgwCtxKeyLease).(*externalGatewayLeaseRecord); ok && lease != nil {
 				pr.Out.Header.Set(ExternalGatewayHeaderSession, lease.magpieSessionID)
@@ -673,15 +651,15 @@ func (p *ExternalGatewayProxy) Close() {
 }
 
 func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request, revProxy *httputil.ReverseProxy) {
-	if !isLoopbackProxyHost(r.Host, p.boundPort) {
+	if !isExternalGatewayLoopbackHost(r.Host, p.boundPort) {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Forbidden host.")
 		return
 	}
-	if r.Header.Get("Origin") != "" {
+	if len(r.Header.Values("Origin")) > 0 {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Cross-origin requests are not allowed.")
 		return
 	}
-	if r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Sec-Fetch-Mode") != "" {
+	if isBrowserFetchRequest(r) {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Browser fetch requests are not allowed.")
 		return
 	}

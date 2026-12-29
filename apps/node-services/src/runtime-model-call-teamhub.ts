@@ -1,6 +1,9 @@
 import { isRecord } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
-import type { ModelInvoked } from "@linger/wire-contracts/runner-gateway/types";
+import type {
+  ModelInvoke,
+  ModelInvoked,
+} from "@linger/wire-contracts/runner-gateway/types";
 import { createTeamHubAgentRuntimeStateClient } from "@linger/wire-contracts/teamhub-internal/client";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
@@ -18,6 +21,7 @@ export type LocalRuntimeType =
   | "claude"
   | "pi"
   | "antigravity"
+  | "acp"
   | "gemini"
   | "cursor"
   | "opencode"
@@ -99,7 +103,7 @@ export interface BackgroundCallOutcome {
 /** One Runtime invocation's token usage passed to usage accounting. */
 export interface ModelCallUsageReport {
   readonly kind: string;
-  readonly runtimeType: LocalRuntimeType;
+  readonly runtimeType: ModelInvoke["runtime_type"];
   readonly model?: string;
   readonly outcome: ModelInvoked["outcome"];
   readonly usage: NonNullable<ModelInvoked["usage"]>;
@@ -257,6 +261,7 @@ function isLocalRuntimeType(value: unknown): value is LocalRuntimeType {
     value === "claude" ||
     value === "pi" ||
     value === "antigravity" ||
+    value === "acp" ||
     value === "gemini" ||
     value === "cursor" ||
     value === "opencode" ||

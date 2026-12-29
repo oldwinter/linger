@@ -57,18 +57,89 @@ func (key CredentialBinding) proof(h HostProfile) []byte {
 	return mac.Sum(nil)
 }
 
+func workspaceBindingChanged(prev, next HostProfile) bool {
+	return prev.ID != next.ID ||
+		prev.Mode != next.Mode ||
+		prev.HostPublicKey != next.HostPublicKey ||
+		prev.PrimaryURL != next.PrimaryURL ||
+		prev.AccountID != next.AccountID ||
+		prev.TenantID != next.TenantID ||
+		prev.DeviceID != next.DeviceID ||
+		prev.PhoneID != next.PhoneID ||
+		!prev.AddedAt.Equal(next.AddedAt)
+}
+
 func (s *Store) CanResumeWorkspace(h HostProfile, key CredentialBinding) bool {
 	want := key.proof(h)
+	if len(want) == 0 {
+		return false
+	}
+	s.mu.RLock()
+	var embedded []byte
+	if proof := s.workspaceProofs[h.ID]; len(proof) > 0 {
+		embedded = append([]byte(nil), proof...)
+	}
+	migrated := s.workspaceProofMigrated[h.ID]
+	s.mu.RUnlock()
+	if len(embedded) > 0 {
+		return hmac.Equal(want, embedded)
+	}
+	if migrated {
+		return false
+	}
 	var saved []byte
-	return len(want) > 0 && s.prefs.Get(workspaceProofKey(h.ID), &saved) && hmac.Equal(want, saved)
+	return s.prefs.Get(workspaceProofKey(h.ID), &saved) && hmac.Equal(want, saved)
 }
 
 func (s *Store) RememberWorkspace(h HostProfile, key CredentialBinding) error {
-	return s.prefs.Set(workspaceProofKey(h.ID), key.proof(h))
+	proof := key.proof(h)
+	s.mu.Lock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == h.ID {
+			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+			nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+			nextMigrated[h.ID] = true
+			if len(proof) > 0 {
+				nextProofs[h.ID] = append([]byte(nil), proof...)
+			} else {
+				delete(nextProofs, h.ID)
+			}
+			err := s.persistHostsLocked(s.hosts, nextProofs, nextMigrated)
+			if err == nil {
+				s.workspaceProofs = nextProofs
+				s.workspaceProofMigrated = nextMigrated
+			}
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			_ = s.prefs.Delete(workspaceProofKey(h.ID))
+			return nil
+		}
+	}
+	s.mu.Unlock()
+	return s.prefs.Set(workspaceProofKey(h.ID), proof)
 }
 
 func (s *Store) ForgetWorkspaceProof(id string) error {
-	return s.prefs.Delete(workspaceProofKey(id))
+	if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.workspaceProofs[id]) == 0 {
+		return nil
+	}
+	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+	delete(nextProofs, id)
+	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+	nextMigrated[id] = true
+	if err := s.persistHostsLocked(s.hosts, nextProofs, nextMigrated); err != nil {
+		return err
+	}
+	s.workspaceProofs = nextProofs
+	s.workspaceProofMigrated = nextMigrated
+	return nil
 }
 
 // SavePairing brackets preference and secure-storage writes with a durable

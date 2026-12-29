@@ -24,7 +24,7 @@ import (
 
 type stubIMCollab struct{}
 
-func (stubIMCollab) OpenAnotherMeChannel(context.Context, string, string, httpapi.RoomChannel) (collaboration.DirectRoom, error) {
+func (stubIMCollab) OpenAnotherMeChannel(context.Context, string, string, httpapi.RoomChannel, string) (collaboration.DirectRoom, error) {
 	return collaboration.DirectRoom{}, pgx.ErrNoRows
 }
 
@@ -46,7 +46,8 @@ type stubIMNodeClient struct {
 	revokeCalls []string
 }
 
-func (n *stubIMNodeClient) Reconcile(context.Context) (int, error) { return 0, nil }
+func (n *stubIMNodeClient) Plugins(context.Context) ([]imchannel.Plugin, error) { return nil, nil }
+func (n *stubIMNodeClient) Reconcile(context.Context) (int, error)              { return 0, nil }
 func (n *stubIMNodeClient) RevokeBinding(_ context.Context, bindingID, _ string) error {
 	n.mu.Lock()
 	n.revokeCalls = append(n.revokeCalls, bindingID)
@@ -61,7 +62,7 @@ func (n *stubIMNodeClient) calls() []string {
 	return append([]string(nil), n.revokeCalls...)
 }
 func (n *stubIMNodeClient) WakeRoom(context.Context, string) error { return nil }
-func (n *stubIMNodeClient) StartPairing(context.Context, string) (imchannel.NodePairingResult, error) {
+func (n *stubIMNodeClient) StartPairing(context.Context, string, *imchannel.ChannelTarget) (imchannel.NodePairingResult, error) {
 	return imchannel.NodePairingResult{}, nil
 }
 func (n *stubIMNodeClient) PollPairing(context.Context, string) (imchannel.NodePairingResult, error) {

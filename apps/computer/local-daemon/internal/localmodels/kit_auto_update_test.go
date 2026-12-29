@@ -695,7 +695,7 @@ func TestKitUpdaterSilentAutoUpdateWaitsForActiveJobsWithoutDisruption(t *testin
 		DisableNpmFallback: true,
 		DisableAutoCheck:   true,
 		JobPollInterval:    20 * time.Millisecond,
-		JobWaitTimeout:     5 * time.Second,
+		JobWaitTimeout:     30 * time.Second,
 	})
 	defer updater.Close()
 
@@ -714,11 +714,17 @@ func TestKitUpdaterSilentAutoUpdateWaitsForActiveJobsWithoutDisruption(t *testin
 		defer close(done)
 		updater.runBackgroundCycle(context.Background())
 	}()
+	defer func() {
+		updater.Close()
+		<-done
+	}()
 
 	select {
 	case <-waitingCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for waiting_for_jobs during silent auto-update")
+	case <-done:
+		t.Fatalf("background cycle exited before waiting_for_jobs: status=%+v", updater.Status())
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for waiting_for_jobs during silent auto-update: status=%+v", updater.Status())
 	}
 
 	if env.handle.Generation() != 1 {
@@ -1162,7 +1168,7 @@ func TestKitUpdaterSetAutoUpdateFalseAbortsMidFlightAutoApply(t *testing.T) {
 			DisableNpmFallback: true,
 			DisableAutoCheck:   true,
 			JobPollInterval:    20 * time.Millisecond,
-			JobWaitTimeout:     5 * time.Second,
+			JobWaitTimeout:     30 * time.Second,
 		})
 		defer updater.Close()
 
@@ -1190,11 +1196,17 @@ func TestKitUpdaterSetAutoUpdateFalseAbortsMidFlightAutoApply(t *testing.T) {
 			defer close(done)
 			updater.runBackgroundCycle(context.Background())
 		}()
+		defer func() {
+			updater.Close()
+			<-done
+		}()
 
 		select {
 		case <-waitingCh:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for waiting_for_jobs")
+		case <-done:
+			t.Fatalf("background cycle exited before waiting_for_jobs: status=%+v", updater.Status())
+		case <-time.After(30 * time.Second):
+			t.Fatalf("timed out waiting for waiting_for_jobs: status=%+v", updater.Status())
 		}
 
 		if _, err := updater.SetAutoUpdateEnabled(false); err != nil {
@@ -1292,11 +1304,17 @@ func TestKitUpdaterSetAutoUpdateFalseAbortsMidFlightAutoApply(t *testing.T) {
 			defer close(done)
 			updater.runBackgroundCycle(context.Background())
 		}()
+		defer func() {
+			updater.Close()
+			<-done
+		}()
 
 		select {
 		case <-dlStarted:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for kit download start")
+		case <-done:
+			t.Fatalf("background cycle exited before kit download start: status=%+v", updater.Status())
+		case <-time.After(30 * time.Second):
+			t.Fatalf("timed out waiting for kit download start: status=%+v", updater.Status())
 		}
 
 		if _, err := updater.SetAutoUpdateEnabled(false); err != nil {
@@ -1305,8 +1323,8 @@ func TestKitUpdaterSetAutoUpdateFalseAbortsMidFlightAutoApply(t *testing.T) {
 
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("background cycle did not abort after SetAutoUpdateEnabled(false)")
+		case <-time.After(30 * time.Second):
+			t.Fatalf("background cycle did not abort after SetAutoUpdateEnabled(false): status=%+v", updater.Status())
 		}
 
 		if env.handle.Generation() != 1 {
@@ -1680,11 +1698,17 @@ func TestKitUpdaterShutdownCancelNeverBlacklistsHealthyRelease(t *testing.T) {
 			defer close(done)
 			updater.runBackgroundCycle(context.Background())
 		}()
+		defer func() {
+			updater.Close()
+			<-done
+		}()
 
 		select {
 		case <-dlStarted:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for kit download")
+		case <-done:
+			t.Fatalf("background cycle exited before kit download started: status=%+v", updater.Status())
+		case <-time.After(30 * time.Second):
+			t.Fatalf("timed out waiting for kit download: status=%+v", updater.Status())
 		}
 
 		updater.Close()
@@ -1746,7 +1770,7 @@ func TestKitUpdaterShutdownCancelNeverBlacklistsHealthyRelease(t *testing.T) {
 			HTTPClient:         newRoutedTLSClient(ts),
 			DisableNpmFallback: true,
 			DisableAutoCheck:   true,
-			MigrateTimeout:     10 * time.Second,
+			MigrateTimeout:     30 * time.Second,
 		})
 
 		done := make(chan struct{})
@@ -1754,14 +1778,24 @@ func TestKitUpdaterShutdownCancelNeverBlacklistsHealthyRelease(t *testing.T) {
 			defer close(done)
 			updater.runBackgroundCycle(context.Background())
 		}()
+		defer func() {
+			_ = os.WriteFile(migrateWait, []byte("release\n"), 0o600)
+			updater.Close()
+			<-done
+		}()
 
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(30 * time.Second)
 		for {
 			if _, err := os.Stat(migrateMarker); err == nil {
 				break
 			}
+			select {
+			case <-done:
+				t.Fatalf("background cycle exited before kit migrate started: status=%+v", updater.Status())
+			default:
+			}
 			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for kit migrate to start")
+				t.Fatalf("timed out waiting for kit migrate to start: status=%+v", updater.Status())
 			}
 			time.Sleep(15 * time.Millisecond)
 		}

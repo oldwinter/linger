@@ -4,7 +4,7 @@ import {
   RotateLeft01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -15,6 +15,7 @@ import { useWikiVersionRollback } from "./use-wiki-version-rollback";
 import { wikiRollbackMessages as m } from "./wiki-rollback.messages";
 import {
   createRollbackIdempotencyKey,
+  safeRollbackVersionNumber,
   type WikiRollbackSettledOutcome,
 } from "./wiki-rollback-model";
 
@@ -63,49 +64,108 @@ export function WikiRollbackUndoBar({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const noticeIdentity = getNoticeIdentity(notice);
+  const fullNoticeIdentity = `${tenantId}:${documentId}:${noticeIdentity}`;
   const [undoErrorState, setUndoErrorState] = useState<{
     identity: string;
     message: string;
   } | null>(null);
   const undoKeyRef = useRef<{ identity: string; key: string } | null>(null);
+  const undoInFlightRef = useRef(false);
+  const undoAttemptIdRef = useRef(0);
+  const activeIdentityRef = useRef(fullNoticeIdentity);
+  const isMountedRef = useRef(true);
   const rollback = useWikiVersionRollback({ client, tenantId, documentId });
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      undoAttemptIdRef.current += 1;
+      undoInFlightRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeIdentityRef.current !== fullNoticeIdentity) {
+      activeIdentityRef.current = fullNoticeIdentity;
+      undoAttemptIdRef.current += 1;
+      undoInFlightRef.current = false;
+      undoKeyRef.current = null;
+    }
+  }, [fullNoticeIdentity]);
+
   const undoError =
-    undoErrorState && undoErrorState.identity === noticeIdentity
+    undoErrorState && undoErrorState.identity === fullNoticeIdentity
       ? undoErrorState.message
       : null;
 
   if (!notice) return null;
 
   async function handleUndo() {
-    if (notice?.kind !== "restored") return;
+    if (
+      notice?.kind !== "restored" ||
+      undoInFlightRef.current ||
+      rollback.isPending
+    ) {
+      return;
+    }
+    undoInFlightRef.current = true;
+    const attemptId = undoAttemptIdRef.current + 1;
+    undoAttemptIdRef.current = attemptId;
+    const expectedIdentity = fullNoticeIdentity;
     setUndoErrorState(null);
-    if (undoKeyRef.current?.identity !== noticeIdentity) {
+    if (undoKeyRef.current?.identity !== expectedIdentity) {
       undoKeyRef.current = {
-        identity: noticeIdentity,
+        identity: expectedIdentity,
         key: createRollbackIdempotencyKey(),
       };
     }
     const idempotencyKey = undoKeyRef.current.key;
+    const targetVersionId = notice.outcome.previousVersionId;
+    const expectedCurrentVersionId = notice.outcome.newVersionId;
+    const fallbackVersionNumber = safeRollbackVersionNumber(
+      notice.outcome.previousVersionNumber,
+    );
     try {
       const result = await rollback.mutateAsync({
-        targetVersionId: notice.outcome.previousVersionId,
-        expectedCurrentVersionId: notice.outcome.newVersionId,
+        targetVersionId,
+        expectedCurrentVersionId,
         idempotencyKey,
       });
+      if (
+        !isMountedRef.current ||
+        undoAttemptIdRef.current !== attemptId ||
+        activeIdentityRef.current !== expectedIdentity
+      ) {
+        return;
+      }
       undoKeyRef.current = null;
       onNoticeChange({
         kind: "undone",
-        restoredVersionNumber: result.version.version_number,
+        restoredVersionNumber: safeRollbackVersionNumber(
+          result.version?.version_number,
+          fallbackVersionNumber,
+        ),
       });
     } catch (error) {
+      if (
+        !isMountedRef.current ||
+        undoAttemptIdRef.current !== attemptId ||
+        activeIdentityRef.current !== expectedIdentity
+      ) {
+        return;
+      }
       setUndoErrorState({
-        identity: noticeIdentity,
+        identity: expectedIdentity,
         message:
           error instanceof Error && error.message
             ? error.message
             : t(m.undoFailedToast),
       });
+    } finally {
+      if (undoAttemptIdRef.current === attemptId) {
+        undoInFlightRef.current = false;
+      }
     }
   }
 
@@ -162,6 +222,9 @@ export function WikiRollbackUndoBar({
               aria-label={t(m.dismissNotice)}
               data-voice-close
               onClick={() => {
+                undoAttemptIdRef.current += 1;
+                undoInFlightRef.current = false;
+                undoKeyRef.current = null;
                 setUndoErrorState(null);
                 onNoticeChange(null);
               }}

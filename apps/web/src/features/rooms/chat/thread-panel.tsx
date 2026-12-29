@@ -296,6 +296,7 @@ function ThreadPanelContent({
     rowContext.agents,
     rowContext.members,
     skillManifests.data ?? [],
+    localComputers.data?.items ?? [],
     tenantId,
   );
   const localSkillOptions = useRoomLocalSkillOptions({

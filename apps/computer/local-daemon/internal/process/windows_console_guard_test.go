@@ -44,7 +44,7 @@ var allowedWindowsConsoleSpawns = map[string]string{
 
 	// Visible GUI application and browser launches must not hide their GUI windows.
 	"internal/platform/winupdate/apply_windows.go:launchDetached":                  "Relaunches Electron GUI Linger.exe detached without hiding its main window",
-	"internal/computercli/setup.go:openBrowser":                                    "Opens the user's visible browser (open/xdg-open on POSIX, GUI rundll32.exe on Windows)",
+	"internal/platform/browser/open.go:Open":                                       "Opens the user's visible browser (open/xdg-open on POSIX, GUI rundll32.exe on Windows)",
 	"internal/lingercli/cmd_open.go:openExternalURI":                               "Opens a visible linger:// or lingerx:// URI via process.RunWindowed",
 	"internal/linger/localtools/agent_browser_win.go:windowsAgentBrowserLaunch":    "Launches the user's visible GUI browser window for Computer Use",
 	"internal/linger/localtools/browser_pairing.go:launchChromeURL":                "Launches the user's visible Chrome GUI window for extension pairing",

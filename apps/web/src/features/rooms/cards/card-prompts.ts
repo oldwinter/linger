@@ -80,11 +80,26 @@ export function decisionCardHeading(
         return t(m.roomCreation, { name: card.room_creation.name });
       break;
     case "agent_change":
-      if (card.agent_change)
+      if (card.agent_change) {
+        if (card.agent_change.action === "skill_install") {
+          return t(m.skillInstall, {
+            name:
+              card.agent_change.skill_review?.skill_name ||
+              card.agent_change.agent_name,
+          });
+        }
+        if (card.agent_change.action === "skill_publish") {
+          return t(m.skillPublish, {
+            name:
+              card.agent_change.skill_review?.skill_name ||
+              card.agent_change.agent_name,
+          });
+        }
         return t(
           card.agent_change.action === "create" ? m.agentCreate : m.agentChange,
           { name: card.agent_change.agent_name },
         );
+      }
       break;
   }
   return card.title;

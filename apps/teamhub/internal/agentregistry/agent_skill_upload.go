@@ -17,11 +17,21 @@ import (
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 // ErrSkillDefaultNameConflict reports an uploaded Skill whose name belongs to a managed system default.
 var ErrSkillDefaultNameConflict = errors.New("Skill name is a managed system default")
+
+// errSkillPublishDecisionNotExecuting reports that a confirmation-gated Skill
+// publish attempt lost its race because the decision is no longer executing.
+var errSkillPublishDecisionNotExecuting = errors.New("skill confirmation decision is no longer executing")
+
+// errSkillPublishDecisionPayloadLockMismatch reports that the locked decision
+// row failed explicit approval or payload-digest re-verification inside the
+// publish transaction.
+var errSkillPublishDecisionPayloadLockMismatch = errors.New("skill confirmation decision payload lock mismatch")
 
 var emptySkillConfigSchema = json.RawMessage(`{"type":"object","additionalProperties":false}`)
 
@@ -59,11 +69,14 @@ func RuntimeSkillUploadCaller() skillUploadCaller {
 // SkillPackageUploadOptions can guard an existing binding by identity and revision
 // or customize the initial configuration of a newly imported Skill.
 type SkillPackageUploadOptions struct {
-	ExpectedBindingVersion int64
-	ExpectedSkillID        string
-	ConfigSchema           json.RawMessage
-	InitialEnabled         *bool
-	InitialConfig          map[string]any
+	ExpectedBindingVersion       int64
+	ExpectedSkillID              string
+	ConfirmDecisionID            string
+	ConfirmClaimToken            string
+	ConfirmApprovedPayloadDigest string
+	ConfigSchema                 json.RawMessage
+	InitialEnabled               *bool
+	InitialConfig                map[string]any
 }
 
 func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUploadCaller, tenantID, agentID, key string, pkg skill.Package, files []storedSkillPackageFile, opts SkillPackageUploadOptions) (idempotency.Result, bool, error) {
@@ -87,6 +100,52 @@ func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUpl
 		}
 	}
 	q := store.New(tx)
+	// When publishing for an approved confirmation decision, lock the decision
+	// row FIRST (before AcquireUnifiedSkillPolicyExclusiveLock) so concurrent
+	// finishDecision and stale executor attempts strictly serialize without
+	// deadlock, and a stale executor can never commit after the decision left
+	// executing status.
+	if opts.ConfirmDecisionID != "" {
+		var (
+			decisionStatus string
+			dbView         json.RawMessage
+			dbRequest      json.RawMessage
+			dbAnswer       json.RawMessage
+			dbClaimToken   string
+		)
+		if err = tx.QueryRow(
+			ctx,
+			`SELECT status, view, request, answer, coalesce(result->>'claim_token', '')
+FROM decisions
+WHERE tenant_id = $1 AND id = $2
+FOR UPDATE`,
+			tenantID, opts.ConfirmDecisionID,
+		).Scan(&decisionStatus, &dbView, &dbRequest, &dbAnswer, &dbClaimToken); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
+			}
+			return idempotency.Result{}, false, err
+		}
+		if decisionStatus != "executing" {
+			return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
+		}
+		if opts.ConfirmClaimToken != "" && dbClaimToken != opts.ConfirmClaimToken {
+			return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
+		}
+		if err = typedcard.VerifyApprovedDecisionPayloadLock(typedcard.DecisionKindAgentChange, dbView, dbRequest, dbAnswer); err != nil {
+			return idempotency.Result{}, false, errSkillPublishDecisionPayloadLockMismatch
+		}
+		if opts.ConfirmApprovedPayloadDigest != "" {
+			dbApprovedDigest, ok := typedcard.ApprovedDecisionPayloadDigest(dbAnswer)
+			if !ok || !typedcard.PayloadDigestsEqual(dbApprovedDigest, opts.ConfirmApprovedPayloadDigest) {
+				return idempotency.Result{}, false, errSkillPublishDecisionPayloadLockMismatch
+			}
+		}
+		pub, ok := decodeSkillPublishRequest(dbRequest)
+		if !ok || pub.PackageSHA256 != hex.EncodeToString(pkg.SHA256[:]) {
+			return idempotency.Result{}, false, errSkillPublishDecisionPayloadLockMismatch
+		}
+	}
 	if err = q.AcquireUnifiedSkillPolicyExclusiveLock(ctx); err != nil {
 		return idempotency.Result{}, false, err
 	}

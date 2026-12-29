@@ -70,6 +70,7 @@ type Vault struct {
 	now                  func() time.Time
 	accessSeq            uint64
 	sessions             map[string]*vaultSession
+	opaqueTokens         *opaqueTokenStore
 }
 
 // NewVault creates a new in-memory Vault with the supplied configuration.
@@ -96,6 +97,7 @@ func NewVault(cfg VaultConfig) *Vault {
 		maxEntriesPerSession: maxEntries,
 		now:                  clock,
 		sessions:             make(map[string]*vaultSession),
+		opaqueTokens:         newOpaqueTokenStore(ttl, maxSessions, clock),
 	}
 }
 
@@ -261,21 +263,23 @@ func (v *Vault) RehydrateJSONStringText(sessionID, text string) (string, int) {
 // Purge immediately removes and clears all mappings for sessionID from memory.
 func (v *Vault) Purge(sessionID string) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	if sess, ok := v.sessions[sessionID]; ok {
 		clearSession(sess)
 		delete(v.sessions, sessionID)
 	}
+	v.mu.Unlock()
+	v.opaqueTokens.purge(sessionID)
 }
 
 // PurgeAll clears every active session from memory.
 func (v *Vault) PurgeAll() {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	for id, sess := range v.sessions {
 		clearSession(sess)
 		delete(v.sessions, id)
 	}
+	v.mu.Unlock()
+	v.opaqueTokens.purgeAll()
 }
 
 // SweepExpired evicts every session whose idle duration exceeds SessionTTL
@@ -286,8 +290,24 @@ func (v *Vault) SweepExpired() int {
 	}
 	now := v.now()
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.sweepExpiredLocked(now)
+	evicted := v.sweepExpiredLocked(now)
+	v.mu.Unlock()
+	v.opaqueTokens.sweepExpired(now)
+	return evicted
+}
+
+func (v *Vault) recordOpaqueToken(sessionID string, kind opaqueTokenKind, value string) {
+	if v == nil {
+		return
+	}
+	v.opaqueTokens.record(sessionID, kind, value)
+}
+
+func (v *Vault) hasOpaqueToken(sessionID string, kind opaqueTokenKind, value string) bool {
+	if v == nil {
+		return false
+	}
+	return v.opaqueTokens.has(sessionID, kind, value)
 }
 
 // SessionCount returns the number of session maps currently retained in RAM.

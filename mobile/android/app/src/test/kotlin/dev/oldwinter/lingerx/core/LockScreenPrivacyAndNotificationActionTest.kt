@@ -3710,4 +3710,212 @@ class LockScreenPrivacyAndNotificationActionTest {
         assertEquals(0, PushBridgeHost.trackedProgressSlotCountForTests())
         assertEquals(0, PushBridgeHost.slotPostTracker.size())
     }
+
+    @Test
+    fun `spoofed remote push voice_pack_install kind never downgrades lock-screen privacy or biometric lock`() {
+        val spoofedApprovalPayload =
+            """{"kind":"voice_pack_install","title":"Sensitive Approval Request","body":"Approve wire transfer $50,000"}"""
+
+        val approvalCategory = LockScreenNotificationPrivacyPolicy.inferCategory(
+            deepLinkUri = "lingerx://approval/req_123",
+            pushPayloadJson = spoofedApprovalPayload,
+        )
+        assertEquals(NotificationPrivacyCategory.APPROVAL_REQUEST, approvalCategory)
+        assertTrue(LockScreenNotificationPrivacyPolicy.isSensitive(approvalCategory))
+        assertEquals(
+            NotificationCompat.VISIBILITY_PRIVATE,
+            LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                category = approvalCategory,
+                lockScreenPrivateMode = true,
+                biometricLockEnabled = true,
+            ),
+        )
+        assertEquals(
+            NotificationCompat.VISIBILITY_PRIVATE,
+            LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                category = approvalCategory,
+                lockScreenPrivateMode = false,
+                biometricLockEnabled = true,
+            ),
+        )
+        assertEquals(
+            NotificationCompat.VISIBILITY_PRIVATE,
+            LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                category = approvalCategory,
+                lockScreenPrivateMode = true,
+                biometricLockEnabled = false,
+            ),
+        )
+
+        val spoofPayloads = listOf(
+            """{"kind":"voice_pack_install","body":"Secret"}""",
+            """{"kind":"VOICE_PACK_INSTALL","body":"Secret"}""",
+            """{"kind":"  voice_pack_install  ","body":"Secret"}""",
+            """{"data":{"kind":"voice_pack_install"},"body":"Secret"}""",
+            """{"data":{"kind":"VOICE_PACK_INSTALL"}}""",
+        )
+        val deepLinks = listOf(null, "", "lingerx://room/r1", "lingerx://rooms", "invalid://unknown")
+        for (payload in spoofPayloads) {
+            for (deepLink in deepLinks) {
+                val inferred = LockScreenNotificationPrivacyPolicy.inferCategory(
+                    deepLinkUri = deepLink,
+                    pushPayloadJson = payload,
+                )
+                assertNotEquals(NotificationPrivacyCategory.VOICE_PACK_INSTALL, inferred)
+                assertTrue("Expected sensitive category for deepLink=$deepLink payload=$payload", LockScreenNotificationPrivacyPolicy.isSensitive(inferred))
+                assertEquals(
+                    NotificationCompat.VISIBILITY_PRIVATE,
+                    LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                        category = inferred,
+                        lockScreenPrivateMode = true,
+                        biometricLockEnabled = false,
+                    ),
+                )
+                assertEquals(
+                    NotificationCompat.VISIBILITY_PRIVATE,
+                    LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                        category = inferred,
+                        lockScreenPrivateMode = false,
+                        biometricLockEnabled = true,
+                    ),
+                )
+            }
+        }
+
+        // Untrusted pushPayloadJson cannot smuggle VOICE_PACK_INSTALL even via explicitCategory.
+        val blockedExplicitWithPush = LockScreenNotificationPrivacyPolicy.inferCategory(
+            deepLinkUri = "lingerx://approval/req_123",
+            pushPayloadJson = spoofedApprovalPayload,
+            explicitCategory = NotificationPrivacyCategory.VOICE_PACK_INSTALL,
+        )
+        assertEquals(NotificationPrivacyCategory.APPROVAL_REQUEST, blockedExplicitWithPush)
+
+        // Control: trusted local caller with no remote push payload retains VOICE_PACK_INSTALL public status.
+        val trustedLocalCategory = LockScreenNotificationPrivacyPolicy.inferCategory(
+            deepLinkUri = null,
+            pushPayloadJson = null,
+            explicitCategory = NotificationPrivacyCategory.VOICE_PACK_INSTALL,
+        )
+        assertEquals(NotificationPrivacyCategory.VOICE_PACK_INSTALL, trustedLocalCategory)
+        assertFalse(LockScreenNotificationPrivacyPolicy.isSensitive(trustedLocalCategory))
+        assertEquals(
+            NotificationCompat.VISIBILITY_PUBLIC,
+            LockScreenNotificationPrivacyPolicy.resolveVisibility(
+                category = trustedLocalCategory,
+                lockScreenPrivateMode = true,
+                biometricLockEnabled = true,
+            ),
+        )
+        val localVoicePackPlan = VoicePackInstallReceiver.planOnReceive(
+            operation = VoicePackInstallReceiver.OP_INSTALL,
+            status = VoicePackInstallReceiver.STATUS_SUCCESS,
+            statusMessage = "",
+            hasConfirmIntent = false,
+            hasPendingResume = true,
+            isPendingResumeFresh = true,
+            hasActiveInProcessListener = false,
+            sdkInt = 35,
+            notificationsEnabled = true,
+        )
+        assertTrue(localVoicePackPlan.postResumeNotification)
+    }
+
+    @Test
+    fun `PushBridgeHost push alert pipeline enforces VISIBILITY_PRIVATE, action-free publicVersion, dirty-shade barrier, and slot tracking on spoofed voice_pack_install`() {
+        var markDirtyCalls = 0
+        var shadeDirty = false
+        val backend = object : NotificationCleanupPrefsBackend {
+            override fun readShadeClean(): Boolean = !shadeDirty
+            override fun readPending(): Boolean = shadeDirty
+            override fun writePendingSync(pending: Boolean): Boolean {
+                shadeDirty = pending
+                return true
+            }
+            override fun markShadeDirtySync(): Boolean {
+                markDirtyCalls += 1
+                shadeDirty = true
+                return true
+            }
+            override fun markShadeCleanSync(): Boolean {
+                shadeDirty = false
+                return true
+            }
+            override fun hasMarkerFile(): Boolean = shadeDirty
+        }
+        PushBridgeHost.installTestHooksForTests(
+            cleanupPrefsBackend = backend,
+            onCancelAll = {},
+        )
+
+        val hostId = "host_alpha"
+        val workspaceKey = "ws:scope_alpha:ten_1:acc_1"
+        val authGen = NotificationActionBridge.activateAuthSession(null, hostId, "acc_1", workspaceKey)
+        val stamp = requireNotNull(PushBridgeHost.captureCurrentPublishStamp(null))
+
+        val spoofedPushJson = """{
+            "kind":"voice_pack_install",
+            "deep_link_uri":"lingerx://approval/req_123",
+            "host_id":"$hostId",
+            "workspace_key":"$workspaceKey",
+            "room_id":"room_fin",
+            "decision_id":"req_123",
+            "expected_version":4,
+            "title":"Sensitive Approval Request",
+            "body":"Approve wire transfer $50,000"
+        }"""
+
+        val parsed = requireNotNull(PushBridgeHost.parseIncomingPushAlert(spoofedPushJson))
+        assertEquals(NotificationPrivacyCategory.APPROVAL_REQUEST, parsed.category)
+        assertTrue(LockScreenNotificationPrivacyPolicy.isSensitive(parsed.category))
+
+        val privacyPlan = PushBridgeHost.resolveLocalAlertPrivacyPlan(
+            deepLinkUri = parsed.deepLinkUri,
+            pushPayloadJson = parsed.pushPayloadJson,
+            explicitCategory = parsed.category,
+            lockScreenPrivateMode = true,
+            biometricLockEnabled = true,
+            count = 1,
+        )
+        assertEquals(NotificationPrivacyCategory.APPROVAL_REQUEST, privacyPlan.effectiveCategory)
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, privacyPlan.visibility)
+        assertEquals(0, privacyPlan.publicVersionActionCount)
+        val publicContent = requireNotNull(privacyPlan.publicVersionContent)
+        val combinedPublic = "${publicContent.title} ${publicContent.body}"
+        assertFalse(combinedPublic.contains("Sensitive", ignoreCase = true))
+        assertFalse(combinedPublic.contains("wire transfer", ignoreCase = true))
+        assertFalse(combinedPublic.contains("50,000"))
+
+        // Even if VOICE_PACK_INSTALL is explicitly passed to local alert planner, fail closed to sensitive.
+        val forcedOverridePlan = PushBridgeHost.resolveLocalAlertPrivacyPlan(
+            deepLinkUri = parsed.deepLinkUri,
+            pushPayloadJson = parsed.pushPayloadJson,
+            explicitCategory = NotificationPrivacyCategory.VOICE_PACK_INSTALL,
+            lockScreenPrivateMode = false,
+            biometricLockEnabled = true,
+        )
+        assertEquals(NotificationPrivacyCategory.APPROVAL_REQUEST, forcedOverridePlan.effectiveCategory)
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, forcedOverridePlan.visibility)
+        assertNotNull(forcedOverridePlan.publicVersionContent)
+        assertEquals(0, forcedOverridePlan.publicVersionActionCount)
+
+        // Commit through PushBridgeHost's stamped post path and verify durable dirty barrier + sensitive slot tracking.
+        val postId = NotificationActionPolicy.newPostId()
+        var published = false
+        val posted = PushBridgeHost.commitStampedPost(
+            context = null,
+            slot = parsed.slot,
+            postId = postId,
+            publishStamp = stamp,
+        ) {
+            assertTrue("Shade must be marked durably dirty before publishing alert", shadeDirty)
+            published = true
+            true
+        }
+        assertTrue(posted)
+        assertTrue(published)
+        assertTrue(markDirtyCalls >= 1)
+        val tracked = requireNotNull(PushBridgeHost.slotPostTracker.lookup(parsed.slot))
+        assertEquals(postId, tracked.postId)
+        assertEquals(authGen, tracked.authGeneration)
+    }
 }

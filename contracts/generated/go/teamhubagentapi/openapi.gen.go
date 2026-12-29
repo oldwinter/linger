@@ -1112,6 +1112,63 @@ func (e AgentKnowledgeSearchRequestScope) Valid() bool {
 	}
 }
 
+// Defines values for AgentLibraryGalleryAuthorKind.
+const (
+	AgentLibraryGalleryAuthorKindAgent AgentLibraryGalleryAuthorKind = "agent"
+	AgentLibraryGalleryAuthorKindHuman AgentLibraryGalleryAuthorKind = "human"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryGalleryAuthorKind enum.
+func (e AgentLibraryGalleryAuthorKind) Valid() bool {
+	switch e {
+	case AgentLibraryGalleryAuthorKindAgent:
+		return true
+	case AgentLibraryGalleryAuthorKindHuman:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLibraryGalleryItemOrigin.
+const (
+	AgentLibraryGalleryItemOriginGenerated AgentLibraryGalleryItemOrigin = "generated"
+	AgentLibraryGalleryItemOriginUploaded  AgentLibraryGalleryItemOrigin = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryGalleryItemOrigin enum.
+func (e AgentLibraryGalleryItemOrigin) Valid() bool {
+	switch e {
+	case AgentLibraryGalleryItemOriginGenerated:
+		return true
+	case AgentLibraryGalleryItemOriginUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLibraryGalleryOriginFilter.
+const (
+	AgentLibraryGalleryOriginFilterAll       AgentLibraryGalleryOriginFilter = "all"
+	AgentLibraryGalleryOriginFilterGenerated AgentLibraryGalleryOriginFilter = "generated"
+	AgentLibraryGalleryOriginFilterUploaded  AgentLibraryGalleryOriginFilter = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryGalleryOriginFilter enum.
+func (e AgentLibraryGalleryOriginFilter) Valid() bool {
+	switch e {
+	case AgentLibraryGalleryOriginFilterAll:
+		return true
+	case AgentLibraryGalleryOriginFilterGenerated:
+		return true
+	case AgentLibraryGalleryOriginFilterUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentLocalArenaPersonaInputPresetId.
 const (
 	AgentLocalArenaPresetCostController     AgentLocalArenaPersonaInputPresetId = "cost_controller"
@@ -4897,6 +4954,7 @@ func (e JuryVoteStance) Valid() bool {
 
 // Defines values for LocalRuntimeType.
 const (
+	LocalRuntimeTypeAcp         LocalRuntimeType = "acp"
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
@@ -4911,6 +4969,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalRuntimeType enum.
 func (e LocalRuntimeType) Valid() bool {
 	switch e {
+	case LocalRuntimeTypeAcp:
+		return true
 	case LocalRuntimeTypeAntigravity:
 		return true
 	case LocalRuntimeTypeClaude:
@@ -8762,6 +8822,169 @@ type AgentKnowledgeSearchRequest struct {
 
 // AgentKnowledgeSearchRequestScope Return only one list with the whole result size, summaries (Wiki pages and Daily/Weekly reports) or originals (conversations, recordings, mail, documents, notes, the Profile). Omit to get both.
 type AgentKnowledgeSearchRequestScope string
+
+// AgentLibraryGalleryAuthor defines model for AgentLibraryGalleryAuthor.
+type AgentLibraryGalleryAuthor struct {
+	DisplayName string `json:"display_name"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Kind Kind of actor that authored the source message for a gallery image.
+	Kind AgentLibraryGalleryAuthorKind `json:"kind"`
+}
+
+// AgentLibraryGalleryAuthorKind Kind of actor that authored the source message for a gallery image.
+type AgentLibraryGalleryAuthorKind string
+
+// AgentLibraryGalleryClearRequest defines model for AgentLibraryGalleryClearRequest.
+type AgentLibraryGalleryClearRequest struct {
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or hiding images.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+
+	// Origin Origin filter for Library Image Gallery queries and clear operations.
+	Origin    *AgentLibraryGalleryOriginFilter `json:"origin,omitempty"`
+	Rationale *string                          `json:"rationale,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// AgentLibraryGalleryClearResponse defines model for AgentLibraryGalleryClearResponse.
+type AgentLibraryGalleryClearResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryHideRequest defines model for AgentLibraryGalleryHideRequest.
+type AgentLibraryGalleryHideRequest struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id `json:"document_version_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without hiding the image.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryGalleryHideResponse defines model for AgentLibraryGalleryHideResponse.
+type AgentLibraryGalleryHideResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryHideResult defines model for AgentLibraryGalleryHideResult.
+type AgentLibraryGalleryHideResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Hidden            bool `json:"hidden"`
+}
+
+// AgentLibraryGalleryItem Sanitized Library Image Gallery raster item metadata scoped to the calling AnotherMe's bound Human owner. Never exposes account_id, host filesystem paths, credentials, or signed download URLs.
+type AgentLibraryGalleryItem struct {
+	Author AgentLibraryGalleryAuthor `json:"author"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id     `json:"document_version_id"`
+	Filename          string `json:"filename"`
+	ImageHeight       *int   `json:"image_height,omitempty"`
+	ImageWidth        *int   `json:"image_width,omitempty"`
+	MediaType         string `json:"media_type"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// Origin Whether a gallery image originated from an Agent or a Human upload.
+	Origin AgentLibraryGalleryItemOrigin `json:"origin"`
+
+	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentRoomId *Id `json:"parent_room_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id     `json:"room_id"`
+	RoomName  string `json:"room_name"`
+	Sha256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// AgentLibraryGalleryItemOrigin Whether a gallery image originated from an Agent or a Human upload.
+type AgentLibraryGalleryItemOrigin string
+
+// AgentLibraryGalleryListResponse defines model for AgentLibraryGalleryListResponse.
+type AgentLibraryGalleryListResponse struct {
+	HasMore     bool                             `json:"has_more"`
+	HiddenCount int                              `json:"hidden_count"`
+	Items       []AgentLibraryGalleryItem        `json:"items"`
+	NextCursor  *string                          `json:"next_cursor,omitempty"`
+	Rooms       []AgentLibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount  int                              `json:"total_count"`
+}
+
+// AgentLibraryGalleryOriginFilter Origin filter for Library Image Gallery queries and clear operations.
+type AgentLibraryGalleryOriginFilter string
+
+// AgentLibraryGalleryRestoreAllRequest defines model for AgentLibraryGalleryRestoreAllRequest.
+type AgentLibraryGalleryRestoreAllRequest struct {
+	// DryRun When true, authorizes and returns a canonical dry-run plan without restoring hidden images.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryGalleryRestoreAllResponse defines model for AgentLibraryGalleryRestoreAllResponse.
+type AgentLibraryGalleryRestoreAllResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryRestoreAllResult defines model for AgentLibraryGalleryRestoreAllResult.
+type AgentLibraryGalleryRestoreAllResult struct {
+	RestoredCount int `json:"restored_count"`
+}
+
+// AgentLibraryGalleryRestoreRequest defines model for AgentLibraryGalleryRestoreRequest.
+type AgentLibraryGalleryRestoreRequest struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id `json:"document_version_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without restoring the image.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryGalleryRestoreResponse defines model for AgentLibraryGalleryRestoreResponse.
+type AgentLibraryGalleryRestoreResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryRestoreResult defines model for AgentLibraryGalleryRestoreResult.
+type AgentLibraryGalleryRestoreResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Restored          bool `json:"restored"`
+}
+
+// AgentLibraryGalleryRoomSummary defines model for AgentLibraryGalleryRoomSummary.
+type AgentLibraryGalleryRoomSummary struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id     `json:"id"`
+	ImageCount int    `json:"image_count"`
+	Name       string `json:"name"`
+}
 
 // AgentListAgentAvatarsRequest Lists all active Sponsor-owned Agents (Another Me and General) with their avatars and primary colors.
 type AgentListAgentAvatarsRequest = map[string]interface{}
@@ -15685,6 +15908,16 @@ type GetAgentNeedsYouInboxParams struct {
 	Limit          *int  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListAgentLibraryGalleryParams defines parameters for ListAgentLibraryGallery.
+type ListAgentLibraryGalleryParams struct {
+	Origin     *AgentLibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId     *Id                              `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q          *string                          `form:"q,omitempty" json:"q,omitempty"`
+	HiddenOnly *bool                            `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
+	Cursor     *string                          `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit      *int                             `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetAgentCliLookAroundConfigParams defines parameters for GetAgentCliLookAroundConfig.
 type GetAgentCliLookAroundConfigParams struct {
 	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
@@ -15999,6 +16232,18 @@ type ReadAgentKnowledgeJSONRequestBody = AgentKnowledgeReadRequest
 
 // SearchAgentKnowledgeJSONRequestBody defines body for SearchAgentKnowledge for application/json ContentType.
 type SearchAgentKnowledgeJSONRequestBody = AgentKnowledgeSearchRequest
+
+// ClearAgentLibraryGalleryJSONRequestBody defines body for ClearAgentLibraryGallery for application/json ContentType.
+type ClearAgentLibraryGalleryJSONRequestBody = AgentLibraryGalleryClearRequest
+
+// HideAgentLibraryGalleryItemJSONRequestBody defines body for HideAgentLibraryGalleryItem for application/json ContentType.
+type HideAgentLibraryGalleryItemJSONRequestBody = AgentLibraryGalleryHideRequest
+
+// RestoreAgentLibraryGalleryItemJSONRequestBody defines body for RestoreAgentLibraryGalleryItem for application/json ContentType.
+type RestoreAgentLibraryGalleryItemJSONRequestBody = AgentLibraryGalleryRestoreRequest
+
+// RestoreAllAgentLibraryGalleryItemsJSONRequestBody defines body for RestoreAllAgentLibraryGalleryItems for application/json ContentType.
+type RestoreAllAgentLibraryGalleryItemsJSONRequestBody = AgentLibraryGalleryRestoreAllRequest
 
 // RunAgentLocalArenaDebateJSONRequestBody defines body for RunAgentLocalArenaDebate for application/json ContentType.
 type RunAgentLocalArenaDebateJSONRequestBody = AgentLocalArenaDebateRequest
@@ -16779,6 +17024,254 @@ func (t AgentExecuteAppToolResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentExecuteAppToolResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentLibraryGalleryClearResponse as a AgentCliPendingConfirmationResponse
+func (t AgentLibraryGalleryClearResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentLibraryGalleryClearResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentLibraryGalleryClearResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentLibraryGalleryClearResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentLibraryGalleryClearResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryClearResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryClearResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryClearResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryClearResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryClearResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryClearResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryClearResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryClearResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryGalleryHideResult returns the union data inside the AgentLibraryGalleryHideResponse as a AgentLibraryGalleryHideResult
+func (t AgentLibraryGalleryHideResponse) AsAgentLibraryGalleryHideResult() (AgentLibraryGalleryHideResult, error) {
+	var body AgentLibraryGalleryHideResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryGalleryHideResult overwrites any union data inside the AgentLibraryGalleryHideResponse as the provided AgentLibraryGalleryHideResult
+func (t *AgentLibraryGalleryHideResponse) FromAgentLibraryGalleryHideResult(v AgentLibraryGalleryHideResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryGalleryHideResult performs a merge with any union data inside the AgentLibraryGalleryHideResponse, using the provided AgentLibraryGalleryHideResult
+func (t *AgentLibraryGalleryHideResponse) MergeAgentLibraryGalleryHideResult(v AgentLibraryGalleryHideResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryHideResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryHideResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryHideResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryHideResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryHideResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryHideResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryHideResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryHideResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryGalleryRestoreAllResult returns the union data inside the AgentLibraryGalleryRestoreAllResponse as a AgentLibraryGalleryRestoreAllResult
+func (t AgentLibraryGalleryRestoreAllResponse) AsAgentLibraryGalleryRestoreAllResult() (AgentLibraryGalleryRestoreAllResult, error) {
+	var body AgentLibraryGalleryRestoreAllResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryGalleryRestoreAllResult overwrites any union data inside the AgentLibraryGalleryRestoreAllResponse as the provided AgentLibraryGalleryRestoreAllResult
+func (t *AgentLibraryGalleryRestoreAllResponse) FromAgentLibraryGalleryRestoreAllResult(v AgentLibraryGalleryRestoreAllResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryGalleryRestoreAllResult performs a merge with any union data inside the AgentLibraryGalleryRestoreAllResponse, using the provided AgentLibraryGalleryRestoreAllResult
+func (t *AgentLibraryGalleryRestoreAllResponse) MergeAgentLibraryGalleryRestoreAllResult(v AgentLibraryGalleryRestoreAllResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryRestoreAllResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryRestoreAllResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryRestoreAllResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreAllResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryRestoreAllResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreAllResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryRestoreAllResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryRestoreAllResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryGalleryRestoreResult returns the union data inside the AgentLibraryGalleryRestoreResponse as a AgentLibraryGalleryRestoreResult
+func (t AgentLibraryGalleryRestoreResponse) AsAgentLibraryGalleryRestoreResult() (AgentLibraryGalleryRestoreResult, error) {
+	var body AgentLibraryGalleryRestoreResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryGalleryRestoreResult overwrites any union data inside the AgentLibraryGalleryRestoreResponse as the provided AgentLibraryGalleryRestoreResult
+func (t *AgentLibraryGalleryRestoreResponse) FromAgentLibraryGalleryRestoreResult(v AgentLibraryGalleryRestoreResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryGalleryRestoreResult performs a merge with any union data inside the AgentLibraryGalleryRestoreResponse, using the provided AgentLibraryGalleryRestoreResult
+func (t *AgentLibraryGalleryRestoreResponse) MergeAgentLibraryGalleryRestoreResult(v AgentLibraryGalleryRestoreResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryRestoreResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryRestoreResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryRestoreResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryRestoreResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryRestoreResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryRestoreResponse) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

@@ -43,7 +43,8 @@ export const m = defineMessages("agentTower", {
   directory: "Floors and rooms",
   floor: "Floor {number}",
   close: "Close",
-  cameraHint: "Drag to orbit · Scroll to zoom · Double-click to reset",
+  cameraHint:
+    "Drag to orbit · Shift/right-drag to pan · Scroll to zoom · Double-click to reset",
   fallback: "The 3D view is unavailable here",
   back: "Open 2D Studio",
   needs_you: "Needs you",
@@ -118,4 +119,7 @@ export const m = defineMessages("agentTower", {
   retry: "Try again",
   unavailable: "This scene could not open.",
   seasonal: "Seasonal show available",
+  nextApproval: "Next approval",
+  loadingModels: "Loading figures · {loaded}/{total}",
+  moreAgents: "+{count} more",
 });

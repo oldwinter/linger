@@ -71,6 +71,7 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
+  TeamHubLocalComputer,
   TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubMessageFileSegment,
@@ -206,6 +207,7 @@ const inspectTraceMessage: Message<"Inspect trace"> = {
 };
 
 interface MessageRowProps {
+  authorizationComputer?: TeamHubLocalComputer;
   actorDisplayNames: Readonly<Record<string, string>>;
   /** Resolved host computer identity for Agent authors when multi-computer disambiguation applies. */
   authorComputerIdentity?: AgentComputerIdentity;
@@ -467,6 +469,7 @@ const EMPTY_ATTACHMENTS: TeamHubPresentedAttachment[] = [];
 const EMPTY_SEGMENTS: TeamHubMessageSegment[] = [];
 
 function ConversationMessageRow({
+  authorizationComputer,
   actorDisplayNames,
   authorComputerIdentity,
   currentActorId,
@@ -856,6 +859,7 @@ function ConversationMessageRow({
           sourceStart={block.sourceStart}
         >
           <AdaptiveMessageBody
+            authorizationComputer={authorizationComputer}
             authorKind={message.author.kind}
             body={cleanBody}
             documentTitles={documentTitles}

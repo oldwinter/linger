@@ -11,6 +11,10 @@ import {
 } from "@linger/local-installation/release-descriptor";
 
 import type { HealthProbe } from "./health-watchdog.js";
+import type {
+  LocalmodelsApplyOptions,
+  LocalmodelsApplyOutcome,
+} from "./release-orchestrator.js";
 import { compareVersions } from "./update-manifest.js";
 
 export interface LocalInstancePorts {
@@ -197,13 +201,6 @@ export async function resolveColdStartDaemonLaunch(
     };
   }
 
-  if (options.isLocalMode === false) {
-    return {
-      daemonPath: options.shellDaemonPath,
-      teamhubCliDirectory: options.shellTeamhubCliDirectory,
-      source: "shell",
-    };
-  }
   const platform = options.platform ?? process.platform;
   const exists = options.exists ?? existsSync;
   const daemonName =
@@ -231,6 +228,10 @@ export async function resolveColdStartDaemonLaunch(
     ...(shellToolsNodePath ? { toolsNodePath: shellToolsNodePath } : {}),
     source: "shell",
   };
+
+  // Setup can start the standalone gateway before a local instance exists.
+  // It needs the Shell runtime, but must ignore any local release pointer.
+  if (options.isLocalMode === false) return shellFallback;
 
   try {
     const pointer = await readJsonIfExists(
@@ -482,4 +483,103 @@ export function buildV2HealthProbes(
   }
 
   return probes;
+}
+
+export interface CreateApplyLocalmodelsHookOptions {
+  readonly bundleStore: {
+    readSignedManifestSnapshot(appVersion: string): Promise<
+      | {
+          readonly rawBytes: Buffer;
+          readonly signature: string;
+        }
+      | undefined
+    >;
+    localmodelsArchivePath(
+      moduleId: "localmodels" | "localmodels-python",
+      artifactId: string,
+    ): string;
+  };
+  readonly daemon: {
+    waitUntilReady(timeoutMs?: number, signal?: AbortSignal): Promise<boolean>;
+    applyUnifiedLocalmodels(request: {
+      readonly appManifestRaw: string;
+      readonly appManifestSignature: string;
+      readonly target: string;
+      readonly kitArchivePath: string;
+      readonly pythonArchivePath?: string;
+    }): Promise<LocalmodelsApplyOutcome>;
+  };
+  readonly target: string;
+  readonly readyTimeoutMs?: number;
+}
+
+/**
+ * Builds the `applyLocalmodels` hook for `ReleaseOrchestratorModule`.
+ * Re-checks cancellation before and after awaiting daemon readiness so a
+ * superseded update source switch never dispatches a stale hot-swap RPC.
+ */
+export function createApplyLocalmodelsHook(
+  options: CreateApplyLocalmodelsHookOptions,
+): (
+  release: LocalReleaseDescriptor,
+  applyOptions?: LocalmodelsApplyOptions,
+) => Promise<LocalmodelsApplyOutcome> {
+  const readyTimeoutMs = options.readyTimeoutMs ?? 15_000;
+  return async (release, applyOptions) => {
+    const isCanceled = (): boolean =>
+      Boolean(applyOptions?.shouldCancel?.() || applyOptions?.signal?.aborted);
+    if (isCanceled()) {
+      return { ok: false, canceled: true, errorCode: "canceled" };
+    }
+    const lmEntry = release.modules.localmodels;
+    if (!lmEntry || lmEntry.source === "shell") {
+      return { ok: true, noOp: true };
+    }
+    const signed = await options.bundleStore.readSignedManifestSnapshot(
+      release.appVersion,
+    );
+    if (isCanceled()) {
+      return { ok: false, canceled: true, errorCode: "canceled" };
+    }
+    if (!signed) {
+      return {
+        ok: false,
+        errorCode: "missing_manifest_snapshot",
+        error: `Signed app-manifest.json snapshot missing for ${release.appVersion}`,
+      };
+    }
+    const kitArchivePath = options.bundleStore.localmodelsArchivePath(
+      "localmodels",
+      lmEntry.artifactId,
+    );
+    const pyEntry = release.modules["localmodels-python"];
+    const pythonArchivePath =
+      pyEntry && pyEntry.source !== "shell"
+        ? options.bundleStore.localmodelsArchivePath(
+            "localmodels-python",
+            pyEntry.artifactId,
+          )
+        : undefined;
+    const ready = await options.daemon.waitUntilReady(
+      readyTimeoutMs,
+      applyOptions?.signal,
+    );
+    if (isCanceled()) {
+      return { ok: false, canceled: true, errorCode: "canceled" };
+    }
+    if (!ready) {
+      return {
+        ok: false,
+        errorCode: "daemon_unavailable",
+        error: "Local computer daemon did not become ready in time",
+      };
+    }
+    return await options.daemon.applyUnifiedLocalmodels({
+      appManifestRaw: signed.rawBytes.toString("utf8"),
+      appManifestSignature: signed.signature,
+      target: options.target,
+      kitArchivePath,
+      ...(pythonArchivePath ? { pythonArchivePath } : {}),
+    });
+  };
 }

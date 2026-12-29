@@ -195,7 +195,7 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
         const button = screen.getByRole("button", {
           name: `${copy.multimodalActionUninstallEngine} ${engine}`,
         });
-        expect(button).toHaveAttribute("data-voice-risk", "confirm");
+        expect(button).toHaveAttribute("data-voice-risk", "never");
         expect(button).not.toHaveAccessibleDescription();
         fireEvent.click(button);
         expect(onManageAction).toHaveBeenLastCalledWith({

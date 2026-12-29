@@ -1,6 +1,13 @@
 import type { JobContext } from "@livekit/agents";
 import { AutoSubscribe, defineAgent, log } from "@livekit/agents";
-import { RemoteAudioTrack, RoomEvent, TrackSource } from "@livekit/rtc-node";
+import {
+  RemoteAudioTrack,
+  type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
+  RoomEvent,
+  TrackSource,
+} from "@livekit/rtc-node";
 import { TeamHubVoiceRuntimeClient } from "@linger/wire-contracts/teamhub-internal/client";
 
 import { CaptureRecorder } from "./capture-recorder.js";
@@ -24,47 +31,68 @@ export async function runCaptureRecorder(
   const publisher = `publisher-${voiceSessionFromRoom(roomName)}`;
   const recorder = new CaptureRecorder({ client });
   let track: RemoteAudioTrack | undefined;
-  ctx.room.on(RoomEvent.RoomMetadataChanged, (metadata) =>
-    recorder.followMetadata(metadata),
-  );
-  ctx.room.on(
-    RoomEvent.TrackSubscribed,
-    (subscribed, publication, participant) => {
-      if (
-        !(subscribed instanceof RemoteAudioTrack) ||
-        participant.identity !== publisher ||
-        publication.source !== TrackSource.SOURCE_MICROPHONE
-      )
-        return;
-      track = subscribed;
-      recorder.setTrack(subscribed);
-    },
-  );
-  ctx.room.on(RoomEvent.TrackUnsubscribed, (unsubscribed) => {
+  let idleTimer: ReturnType<typeof setInterval> | undefined;
+  const onMetadataChanged = (metadata: string) =>
+    recorder.followMetadata(metadata);
+  const onTrackSubscribed = (
+    subscribed: RemoteTrack,
+    publication: RemoteTrackPublication,
+    participant: RemoteParticipant,
+  ) => {
+    if (
+      !(subscribed instanceof RemoteAudioTrack) ||
+      participant.identity !== publisher ||
+      publication.source !== TrackSource.SOURCE_MICROPHONE
+    )
+      return;
+    track = subscribed;
+    recorder.setTrack(subscribed);
+  };
+  const onTrackUnsubscribed = (unsubscribed: RemoteTrack) => {
     if (unsubscribed !== track) return;
     track = undefined;
     recorder.setTrack(undefined);
-  });
-  // As in the ASR worker, subscribe on join in microphone-only Recording Rooms.
-  await ctx.connect(undefined, AutoSubscribe.SUBSCRIBE_ALL);
-  recorder.followMetadata(ctx.room.metadata);
-  let lastPublisherAt = Date.now();
-  const idleTimer = setInterval(() => {
-    if (
-      [...ctx.room.remoteParticipants.values()].some(
-        (participant) => participant.identity === publisher,
-      )
-    ) {
-      lastPublisherAt = Date.now();
-    } else if (Date.now() - lastPublisherAt >= publisherAbsentShutdownMs) {
+  };
+  const detachListeners = () => {
+    ctx.room.off?.(RoomEvent.RoomMetadataChanged, onMetadataChanged);
+    ctx.room.off?.(RoomEvent.TrackSubscribed, onTrackSubscribed);
+    ctx.room.off?.(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+  };
+  try {
+    ctx.room.on(RoomEvent.RoomMetadataChanged, onMetadataChanged);
+    ctx.room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
+    ctx.room.on(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+    // As in the ASR worker, subscribe on join in microphone-only Recording Rooms.
+    await ctx.connect(undefined, AutoSubscribe.SUBSCRIBE_ALL);
+    recorder.followMetadata(ctx.room.metadata);
+    let lastPublisherAt = Date.now();
+    idleTimer = setInterval(() => {
+      if (
+        [...ctx.room.remoteParticipants.values()].some(
+          (participant) => participant.identity === publisher,
+        )
+      ) {
+        lastPublisherAt = Date.now();
+      } else if (Date.now() - lastPublisherAt >= publisherAbsentShutdownMs) {
+        clearInterval(idleTimer);
+        idleTimer = undefined;
+        ctx.shutdown("voice publisher absent");
+      }
+    }, 1_000);
+    idleTimer.unref?.();
+    ctx.addShutdownCallback(async () => {
       clearInterval(idleTimer);
-      ctx.shutdown("voice publisher absent");
-    }
-  }, 1_000);
-  ctx.addShutdownCallback(async () => {
+      idleTimer = undefined;
+      detachListeners();
+      await recorder.close();
+    });
+  } catch (error) {
     clearInterval(idleTimer);
-    await recorder.close();
-  });
+    idleTimer = undefined;
+    detachListeners();
+    await recorder.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 export default defineAgent({

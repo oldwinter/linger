@@ -51,10 +51,10 @@ jobs:
       - uses: actions/cache/restore@v6
         with:
           path: ~/.cache/go-build
-          key: go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
+          key: go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
-            go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
-            go-computer-go-${{ runner.os }}-
+            go-computer-go-race-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
+            go-computer-go-race-${{ runner.os }}-
       - name: Run Go race detector stress suite
         working-directory: apps/computer/local-daemon
         env:

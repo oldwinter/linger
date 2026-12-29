@@ -59,6 +59,7 @@ export class MattermostWebSocketClient {
   #closedPromise: Promise<void> = Promise.resolve();
   #recordActiveClose: ((state: "failed" | "cancelled") => void) | undefined;
   #socketClosed = false;
+  #closeRequested = false;
   #closeReason: "failed" | "cancelled" | undefined;
   readonly #options: MattermostWebSocketClientOptions;
   constructor(options: MattermostWebSocketClientOptions) {
@@ -68,7 +69,17 @@ export class MattermostWebSocketClient {
   waitUntilClosed(): Promise<void> {
     return this.#closedPromise;
   }
+  #detachExternalListeners(): void {
+    const offAirgap = this.#offAirgap;
+    this.#offAirgap = undefined;
+    offAirgap?.();
+    const offAbort = this.#offAbort;
+    this.#offAbort = undefined;
+    offAbort?.();
+  }
   async connect(): Promise<void> {
+    this.#closeRequested = false;
+    this.#closeReason = undefined;
     const checkedServerUrl = await assertSafeSelfHostedTarget(
       this.#options.serverUrl,
       this.#options.allowPrivateNetwork,
@@ -85,12 +96,14 @@ export class MattermostWebSocketClient {
     if (this.#options.signal?.aborted) {
       throw new Error("Mattermost WebSocket aborted");
     }
+    if (this.#closeRequested) {
+      throw new Error("Mattermost WebSocket closed");
+    }
     const factory =
       this.#options.factory ?? ((value: string) => new WebSocket(value));
     const socket = factory(url);
     this.#socket = socket;
     this.#socketClosed = false;
-    this.#closeReason = undefined;
     this.#closedPromise = new Promise<void>((resolve) => {
       this.#resolveClosed = resolve;
     });
@@ -99,25 +112,59 @@ export class MattermostWebSocketClient {
       this.#resolveClosed = undefined;
       done?.();
     };
-    this.#offAirgap = onNodeAirgapChange((enabled) => {
-      if (enabled) {
+    let airgapTriggered = false;
+    try {
+      // Abort, airgap activation, or close() can run synchronously during
+      // factory(url), onNodeAirgapChange, or AbortSignal listener setup.
+      if (isNodeAirgapBlockingOutbound()) {
         recordNodeAirgapBlocked("channel", "sync", url);
-        this.close();
+        throw new AirgapBlockedError("Air-Gapped Mode is active.");
       }
-    });
-    if (this.#options.signal) {
-      const onSignalAbort = () => this.close();
-      if (this.#options.signal.aborted) {
-        onSignalAbort();
-      } else {
+      if (this.#options.signal?.aborted) {
+        throw new Error("Mattermost WebSocket aborted");
+      }
+      if (this.#closeRequested) {
+        throw new Error("Mattermost WebSocket closed");
+      }
+      this.#offAirgap = onNodeAirgapChange((enabled) => {
+        if (enabled) {
+          airgapTriggered = true;
+          recordNodeAirgapBlocked("channel", "sync", url);
+          this.close();
+        }
+      });
+      if (airgapTriggered || isNodeAirgapBlockingOutbound()) {
+        if (!airgapTriggered) {
+          recordNodeAirgapBlocked("channel", "sync", url);
+        }
+        throw new AirgapBlockedError("Air-Gapped Mode is active.");
+      }
+      if (this.#options.signal?.aborted) {
+        throw new Error("Mattermost WebSocket aborted");
+      }
+      if (this.#closeRequested || this.#socketClosed) {
+        throw new Error("Mattermost WebSocket closed");
+      }
+      if (this.#options.signal) {
+        const onSignalAbort = () => this.close();
         this.#options.signal.addEventListener("abort", onSignalAbort, {
           once: true,
         });
         this.#offAbort = () => {
           this.#options.signal?.removeEventListener("abort", onSignalAbort);
         };
+        if (this.#options.signal.aborted) {
+          throw new Error("Mattermost WebSocket aborted");
+        }
+        if (this.#closeRequested || this.#socketClosed) {
+          throw new Error("Mattermost WebSocket closed");
+        }
       }
+    } catch (error) {
+      this.close();
+      throw error;
     }
+    const parsedUrl = new URL(url);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       let closedRecorded = false;
@@ -134,7 +181,7 @@ export class MattermostWebSocketClient {
         recordNodeNetworkActivity({
           source: "channel",
           kind: "sync",
-          targetUrlOrHost: `${new URL(url).hostname}${new URL(url).pathname}`,
+          targetUrlOrHost: `${parsedUrl.hostname}${parsedUrl.pathname}`,
           boundary: "internet",
           sent: 0,
           received: 0,
@@ -153,16 +200,19 @@ export class MattermostWebSocketClient {
       const closeSocketOnce = (
         state: "failed" | "cancelled" = this.#closeReason ?? "failed",
       ) => {
-        if (this.#socketClosed) return;
+        if (this.#socketClosed) {
+          cleanup();
+          this.#detachExternalListeners();
+          resolveClosedOnce();
+          return;
+        }
         this.#socketClosed = true;
         if (this.#socket === socket) this.#socket = undefined;
-        this.#recordActiveClose?.(state);
+        const recordActiveClose = this.#recordActiveClose;
         this.#recordActiveClose = undefined;
+        recordActiveClose?.(state);
         cleanup();
-        this.#offAirgap?.();
-        this.#offAirgap = undefined;
-        this.#offAbort?.();
-        this.#offAbort = undefined;
+        this.#detachExternalListeners();
         try {
           socket.close(1000, "LingerX stopped");
         } catch {
@@ -187,27 +237,45 @@ export class MattermostWebSocketClient {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        socket.removeEventListener?.("open", onOpen);
         this.#rejectConnection = undefined;
         resolve();
       };
       this.#recordActiveClose = (state) => recordClosed(state);
       const onOpen = () => {
-        socket.send(
-          JSON.stringify({
-            seq: 1,
-            action: "authentication_challenge",
-            data: { token: this.#options.accessToken },
-          }),
-        );
+        if (this.#socketClosed) return;
+        try {
+          socket.send(
+            JSON.stringify({
+              seq: 1,
+              action: "authentication_challenge",
+              data: { token: this.#options.accessToken },
+            }),
+          );
+        } catch (error) {
+          finish(
+            new Error(
+              redactMattermostToken(
+                error instanceof Error
+                  ? error.message
+                  : "Mattermost WebSocket authentication send failed",
+                this.#options.accessToken,
+              ),
+            ),
+          );
+          return;
+        }
+        if (this.#socketClosed) return;
         recordNodeNetworkActivity({
           source: "channel",
           kind: "sync",
-          targetUrlOrHost: new URL(url).hostname,
+          targetUrlOrHost: parsedUrl.hostname,
           boundary: "internet",
           state: "active",
         });
       };
       const onMessage = (event: MattermostWebSocketEventLike) => {
+        if (this.#socketClosed) return;
         const raw = typeof event.data === "string" ? event.data : "";
         let parsed: Record<string, unknown>;
         try {
@@ -248,6 +316,7 @@ export class MattermostWebSocketClient {
         this.#options.onEvent(parsed);
       };
       const onClose = () => {
+        if (this.#socketClosed) return;
         if (settled) {
           closeSocketOnce();
           return;
@@ -255,6 +324,7 @@ export class MattermostWebSocketClient {
         finish(new Error("Mattermost WebSocket closed"));
       };
       const onError = () => {
+        if (this.#socketClosed) return;
         this.#options.onFatalError?.("MATTERMOST_WS_ERROR");
         if (settled) {
           closeSocketOnce();
@@ -271,29 +341,50 @@ export class MattermostWebSocketClient {
       };
       this.#cleanupConnection = cleanup;
       this.#rejectConnection = () =>
-        finish(new Error("Mattermost WebSocket closed"));
-      socket.addEventListener("open", onOpen);
-      socket.addEventListener("message", onMessage);
-      socket.addEventListener("close", onClose);
-      socket.addEventListener("error", onError);
+        finish(
+          airgapTriggered
+            ? new AirgapBlockedError("Air-Gapped Mode is active.")
+            : new Error(
+                this.#options.signal?.aborted
+                  ? "Mattermost WebSocket aborted"
+                  : "Mattermost WebSocket closed",
+              ),
+        );
+      try {
+        if (!this.#socketClosed) socket.addEventListener("open", onOpen);
+        if (!this.#socketClosed) socket.addEventListener("message", onMessage);
+        if (!this.#socketClosed) socket.addEventListener("close", onClose);
+        if (!this.#socketClosed) socket.addEventListener("error", onError);
+      } catch (error) {
+        finish(
+          error instanceof Error
+            ? error
+            : new Error("Mattermost WebSocket listener registration failed"),
+        );
+        return;
+      }
+      if (this.#socketClosed) {
+        cleanup();
+      }
     });
   }
   close(): void {
+    this.#closeRequested = true;
     this.#closeReason = "cancelled";
-    this.#rejectConnection?.();
+    const rejectConnection = this.#rejectConnection;
     this.#rejectConnection = undefined;
+    rejectConnection?.();
+    const cleanupConnection = this.#cleanupConnection;
+    this.#cleanupConnection = undefined;
+    cleanupConnection?.();
+    this.#detachExternalListeners();
     if (this.#socket && !this.#socketClosed) {
       this.#socketClosed = true;
       const socket = this.#socket;
       this.#socket = undefined;
-      this.#recordActiveClose?.("cancelled");
+      const recordActiveClose = this.#recordActiveClose;
       this.#recordActiveClose = undefined;
-      this.#cleanupConnection?.();
-      this.#cleanupConnection = undefined;
-      this.#offAirgap?.();
-      this.#offAirgap = undefined;
-      this.#offAbort?.();
-      this.#offAbort = undefined;
+      recordActiveClose?.("cancelled");
       try {
         socket.close(1000, "LingerX stopped");
       } catch {

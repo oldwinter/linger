@@ -765,3 +765,56 @@ Paragraph three explains rollback steps and canary monitoring thresholds.`
 		t.Fatalf("unexpected compiled memory extraction: %+v", compiled)
 	}
 }
+
+func TestCompareSynthesisCursorTotalOrderAndScheduleDefaults(t *testing.T) {
+	t.Parallel()
+
+	t1 := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	ordered := []synthesisCursor{
+		{hasGeneratedAt: false, tenantID: "ten_A", ownerActorID: "act_1"},
+		{hasGeneratedAt: false, tenantID: "ten_A", ownerActorID: "act_2"},
+		{hasGeneratedAt: false, tenantID: "ten_a", ownerActorID: "act_1"},
+		{hasGeneratedAt: true, generatedAt: t1, tenantID: "ten_0", ownerActorID: "act_1"},
+		{hasGeneratedAt: true, generatedAt: t1, tenantID: "ten_0", ownerActorID: "act_2"},
+		{hasGeneratedAt: true, generatedAt: t2, tenantID: "ten_0", ownerActorID: "act_0"},
+	}
+
+	for i := range ordered {
+		if got := compareSynthesisCursor(ordered[i], ordered[i]); got != 0 {
+			t.Fatalf("compareSynthesisCursor(%d, %d) = %d, want 0", i, i, got)
+		}
+		for j := i + 1; j < len(ordered); j++ {
+			if got := compareSynthesisCursor(ordered[i], ordered[j]); got >= 0 {
+				t.Fatalf("expected ordered[%d] < ordered[%d], got %d", i, j, got)
+			}
+			if got := compareSynthesisCursor(ordered[j], ordered[i]); got <= 0 {
+				t.Fatalf("expected ordered[%d] > ordered[%d], got %d", j, i, got)
+			}
+		}
+	}
+
+	svc := &Service{}
+	pageSize, enqueueBudget, maxScanRows, startCursor := svc.synthesisScheduleConfig()
+	if pageSize != defaultSynthesisPageSize || enqueueBudget != defaultSynthesisEnqueueBudget || maxScanRows != defaultSynthesisMaxScanRows || startCursor != nil {
+		t.Fatalf("unexpected defaults: page=%d enqueue=%d scan=%d cursor=%v", pageSize, enqueueBudget, maxScanRows, startCursor)
+	}
+
+	svc.setSynthesisScheduleBudgets(200, 50, 80)
+	pageSize, enqueueBudget, maxScanRows, _ = svc.synthesisScheduleConfig()
+	if pageSize != 80 || enqueueBudget != 50 || maxScanRows != 80 {
+		t.Fatalf("expected pageSize clamped to maxScanRows=80, got page=%d enqueue=%d scan=%d", pageSize, enqueueBudget, maxScanRows)
+	}
+
+	// Verify context cancellation while sweep lock is held returns ctx.Err().
+	release, err := svc.acquireSynthesisSweepLock(context.Background())
+	if err != nil {
+		t.Fatalf("acquire lock: %v", err)
+	}
+	defer release()
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.acquireSynthesisSweepLock(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled while sweep lock held, got %v", err)
+	}
+}

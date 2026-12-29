@@ -60,7 +60,7 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"cmd/linger-pi-launcher/main.go#run":                          {count: 1, reason: "Windows launcher runs bundled Node via winprocess.RunInKillOnCloseJob"},
 	"cmd/linger-teamhub-launcher/main.go#run":                     {count: 1, reason: "Windows launcher runs TeamHub CLI via winprocess.RunInKillOnCloseJob"},
 	"internal/computercli/launcher.go#startDetachedDaemon":        {count: 1, reason: "Command builder passed to startDetached (Setsid / DETACHED_PROCESS + HideWindow)"},
-	"internal/computercli/setup.go#openBrowser":                   {count: 3, reason: "Opens visible user web browser via open / xdg-open / rundll32.exe"},
+	"internal/platform/browser/open.go#Open":                      {count: 3, reason: "Opens visible user web browser via open / xdg-open / rundll32.exe"},
 	"internal/platform/winupdate/apply_windows.go#launchDetached": {count: 1, reason: "Relaunches visible GUI Linger.exe detached after Windows update"},
 	"internal/selfupdate/stager.go#runInstaller":                  {count: 1, reason: "Unix bash installer uses custom SIGINT group handling (interruptInstallerGroup) for rollback trap"},
 	"internal/selfupdate/windows_stager.go#command":               {count: 1, reason: "Command builder passed to startInstaller (HideWindow + CREATE_NO_WINDOW + breakaway)"},

@@ -90,6 +90,7 @@ const EXPECTED_EXPERT_HREFS = [
   "/t/tenant-northstar/settings/voice",
   "/t/tenant-northstar/settings/mcp",
   "/t/tenant-northstar/settings/skills",
+  "/t/tenant-northstar/settings/plugins",
   "/t/tenant-northstar/settings/tools",
   "/t/tenant-northstar/settings/computers",
   "/t/tenant-northstar/settings/phones",
@@ -905,7 +906,7 @@ describe("Browser preferences", () => {
       within(extensions)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["MCP", "Skills", "Tools"]);
+    ).toEqual(["MCP", "Skills", "Plugins", "Tools"]);
 
     const devices =
       within(settingsNav).getByText("Devices & Channels").parentElement!;

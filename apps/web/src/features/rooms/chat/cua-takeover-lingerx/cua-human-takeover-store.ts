@@ -177,7 +177,8 @@ export interface CuaTakeoverHintCapsuleActionOptions {
 export function rememberCuaTakeoverHint(
   options: CuaTakeoverHintCapsuleActionOptions,
 ): Promise<OpenKitchenActionResult> {
-  const capsuleId = options.capsuleId.trim();
+  const capsuleId =
+    typeof options.capsuleId === "string" ? options.capsuleId.trim() : "";
   if (!capsuleId) {
     return Promise.resolve({
       ok: false,
@@ -204,7 +205,8 @@ export function rememberCuaTakeoverHint(
 export function dismissCuaTakeoverHint(
   options: CuaTakeoverHintCapsuleActionOptions,
 ): Promise<OpenKitchenActionResult> {
-  const capsuleId = options.capsuleId.trim();
+  const capsuleId =
+    typeof options.capsuleId === "string" ? options.capsuleId.trim() : "";
   if (!capsuleId) {
     return Promise.resolve({
       ok: false,
@@ -249,7 +251,7 @@ export function deleteCuaTakeoverHint(
   hintId: string,
   agentId?: string,
 ): Promise<OpenKitchenActionResult> {
-  const trimmed = hintId.trim();
+  const trimmed = typeof hintId === "string" ? hintId.trim() : "";
   if (!trimmed) {
     return Promise.resolve({
       ok: false,

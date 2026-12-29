@@ -244,6 +244,45 @@ describe("Motion frame loop continuity across tests", () => {
       await screen.findByText("Notice", {}, { timeout: 1_000 }),
     ).toBeInTheDocument();
   });
+
+  it("leaves a skipAnimations motion frame.update -> frame.render cascade pending at afterEach cleanup", async () => {
+    const { frame } = await import("motion/react");
+    // Mirrors animateMotionValue's skipAnimations path, where an update
+    // callback schedules a render step during processBatch and causes
+    // motion-dom's batcher to queue one empty follow-up frame.
+    frame.update(() => {
+      frame.render(() => undefined);
+    });
+  });
+
+  it("still runs non-reduced-motion animations after an earlier test left a cascading Motion frame batch", async () => {
+    const { motion, MotionGlobalConfig } = await import("motion/react");
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0.92, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Reveal",
+        ),
+      );
+      const element = screen.getByText("Reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
 });
 
 describe("shared jsdom clipboard and execCommand descriptor isolation", () => {

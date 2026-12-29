@@ -4,6 +4,7 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => queryClient,
 }));
 import { renderHook } from "@testing-library/react";
+import { StrictMode, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -12,7 +13,10 @@ import type {
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 
-import { useRoomAgentStreamingStatus } from "./use-room-agent-streaming-status";
+import {
+  mergeRunStatuses,
+  useRoomAgentStreamingStatus,
+} from "./use-room-agent-streaming-status";
 
 const queryClient = vi.hoisted(() => ({
   invalidateQueries: vi.fn().mockResolvedValue(undefined),
@@ -563,6 +567,51 @@ describe("Room Agent streaming status", () => {
     );
 
     expect(result.current.runStatuses).toEqual([runningSnapshot]);
+  });
+
+  it("skips null run entries and runs with null agent while preserving valid sibling runs under StrictMode", () => {
+    const validRun = runStatus(agentRef());
+    const nullAgentRun = {
+      ...runStatus(agentRef()),
+      agent: null as unknown as TeamHubRunStatus["agent"],
+      id: "run-null-agent",
+      run_id: "run-null-agent",
+    };
+    const blankAgentIdRun = {
+      ...runStatus(agentRef()),
+      agent: { display_name: "Ghost", id: "   ", kind: "agent" as const },
+      id: "run-blank-agent-id",
+      run_id: "run-blank-agent-id",
+    };
+
+    const merged = mergeRunStatuses(
+      [null, nullAgentRun, blankAgentIdRun, validRun],
+      [null, { ...nullAgentRun, status: "completed" }],
+    );
+    expect(merged).toEqual([validRun]);
+
+    runStatusState.current = [
+      null as unknown as TeamHubRunStatus,
+      nullAgentRun,
+      validRun,
+    ];
+    historicalRunStatusState.current = [null as unknown as TeamHubRunStatus];
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <StrictMode>{children}</StrictMode>
+    );
+    const { result } = renderHook(
+      () =>
+        useRoomAgentStreamingStatus({
+          messages: messageState.current,
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }),
+      { wrapper },
+    );
+
+    expect(result.current.runStatuses).toEqual([validRun]);
+    expect(runtimePresentationInputState.syncedRunStatuses).toEqual([validRun]);
   });
 });
 

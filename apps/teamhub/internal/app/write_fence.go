@@ -8,13 +8,17 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 const (
-	writeFenceRetryAfterSeconds = "5"
-	writeFenceErrorCode         = "service_upgrading"
-	writeFenceErrorMessage      = "Service upgrade in progress; please retry shortly"
-	defaultWriteFencePollPeriod = 100 * time.Millisecond
+	writeFenceHeaderName           = "X-TeamHub-Write-Fence"
+	writeFenceHeaderValue          = "upgrading"
+	writeFenceRetryAfterSeconds    = "5"
+	writeFenceRetryAfterSecondsInt = 5
+	writeFenceErrorCode            = "service_upgrading"
+	writeFenceErrorMessage         = "Service upgrade in progress; please retry shortly"
+	defaultWriteFencePollPeriod    = 100 * time.Millisecond
 )
 
 func writeFenceActive(fenceFile string) bool {
@@ -45,6 +49,21 @@ func (a *App) writeFenceMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if writeFenceActive(fenceFile) && !isWriteFenceExempt(c.Request.Method, c.Request.URL.Path) {
 			c.Header("Retry-After", writeFenceRetryAfterSeconds)
+			c.Header(writeFenceHeaderName, writeFenceHeaderValue)
+			if isAgentLibraryGalleryPath(c.Request.URL.Path) {
+				retryAfter := writeFenceRetryAfterSecondsInt
+				a.writeAgentAPIErrorWithDetails(
+					c,
+					http.StatusServiceUnavailable,
+					teamhubagentapi.AgentApiErrorCodeDependencyUnavailable,
+					writeFenceErrorMessage,
+					&teamhubagentapi.AgentApiErrorDetails{
+						RetryAfterSeconds: &retryAfter,
+					},
+				)
+				c.Abort()
+				return
+			}
 			a.writeRetryableError(c, http.StatusServiceUnavailable, writeFenceErrorCode, writeFenceErrorMessage)
 			c.Abort()
 			return

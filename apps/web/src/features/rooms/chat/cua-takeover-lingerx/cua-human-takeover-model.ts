@@ -4,6 +4,7 @@ import type {
   CuaHumanTakeoverPreferences,
   CuaHumanTakeoverResumeDelaySeconds,
   CuaHumanTakeoverState,
+  CuaTakeoverHintEntry,
   OpenKitchenSnapshot,
 } from "@/features/open-kitchen/open-kitchen-types";
 
@@ -87,13 +88,76 @@ export function sanitizeTakeoverCapsuleSummary(
 }
 
 export function isTakeoverCapsuleExpired(
-  capsule: CuaHumanTakeoverHintCapsule,
+  capsule: CuaHumanTakeoverHintCapsule | null | undefined,
   nowMs: number = Date.now(),
 ): boolean {
-  if (!capsule.expiresAt) return false;
+  if (!capsule || typeof capsule.expiresAt !== "string" || !capsule.expiresAt) {
+    return false;
+  }
   const expiresMs = Date.parse(capsule.expiresAt);
   if (!Number.isFinite(expiresMs)) return false;
   return expiresMs <= nowMs;
+}
+
+/**
+ * Defensively normalizes raw daemon `hints` payloads into valid
+ * `CuaTakeoverHintEntry` items: drops `null`, primitives, arrays, duplicate
+ * IDs, and entries without a non-empty string `id`, and safely coerces
+ * optional/nullable metadata fields.
+ */
+export function normalizeCuaTakeoverHints(
+  raw: unknown,
+): readonly CuaTakeoverHintEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const normalized: CuaTakeoverHintEntry[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string") continue;
+    const id = rec.id.trim();
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const appBundleId =
+      typeof rec.appBundleId === "string"
+        ? rec.appBundleId.trim()
+        : typeof rec.bundleId === "string"
+          ? rec.bundleId.trim()
+          : "";
+    const appName =
+      typeof rec.appName === "string" && rec.appName.trim().length > 0
+        ? rec.appName.trim()
+        : undefined;
+    const windowTitlePattern =
+      typeof rec.windowTitlePattern === "string"
+        ? rec.windowTitlePattern.trim()
+        : "";
+    const conciseHint =
+      typeof rec.conciseHint === "string" ? rec.conciseHint.trim() : "";
+    const createdAt = typeof rec.createdAt === "string" ? rec.createdAt : "";
+    const lastUsedAt = typeof rec.lastUsedAt === "string" ? rec.lastUsedAt : "";
+    const useCount =
+      typeof rec.useCount === "number" &&
+      Number.isFinite(rec.useCount) &&
+      rec.useCount > 0
+        ? Math.floor(rec.useCount)
+        : 0;
+
+    normalized.push({
+      id,
+      appBundleId,
+      ...(appName ? { appName } : {}),
+      windowTitlePattern,
+      conciseHint,
+      createdAt,
+      lastUsedAt,
+      useCount,
+    });
+  }
+  return normalized;
 }
 
 /**
@@ -115,14 +179,18 @@ export function resolvePendingTakeoverCapsule(
   let outcome: CuaHumanTakeoverCapsuleOutcome | undefined;
 
   if (roomId) {
-    const roomState = ht.roomStates?.[roomId];
-    if (roomState) {
+    const roomState =
+      ht.roomStates && typeof ht.roomStates === "object"
+        ? ht.roomStates[roomId]
+        : undefined;
+    if (roomState && typeof roomState === "object") {
       candidate = roomState.pendingCapsule;
       outcome = roomState.lastCapsuleOutcome;
     }
     if (
       !candidate &&
       ht.pendingCapsule &&
+      typeof ht.pendingCapsule === "object" &&
       ht.pendingCapsule.roomId === roomId
     ) {
       candidate = ht.pendingCapsule;
@@ -130,11 +198,18 @@ export function resolvePendingTakeoverCapsule(
     if (
       !outcome &&
       ht.lastCapsuleOutcome &&
+      typeof ht.lastCapsuleOutcome === "object" &&
       ht.lastCapsuleOutcome.roomId === roomId
     ) {
       outcome = ht.lastCapsuleOutcome;
     }
-    if (candidate?.roomId && candidate.roomId !== roomId) {
+    if (
+      candidate &&
+      typeof candidate === "object" &&
+      typeof candidate.roomId === "string" &&
+      candidate.roomId &&
+      candidate.roomId !== roomId
+    ) {
       return null;
     }
   } else {
@@ -142,17 +217,24 @@ export function resolvePendingTakeoverCapsule(
     outcome = ht.lastCapsuleOutcome;
   }
 
-  if (!candidate || candidate.sensitiveSkipped) {
+  if (
+    !candidate ||
+    typeof candidate !== "object" ||
+    candidate.sensitiveSkipped
+  ) {
     return null;
   }
   if (
-    outcome?.sensitiveSkipped &&
+    outcome &&
+    typeof outcome === "object" &&
+    outcome.sensitiveSkipped &&
+    typeof candidate.pauseId === "string" &&
     candidate.pauseId &&
     outcome.pauseId === candidate.pauseId
   ) {
     return null;
   }
-  if (!candidate.capsuleId?.trim()) {
+  if (typeof candidate.capsuleId !== "string" || !candidate.capsuleId.trim()) {
     return null;
   }
   if (!sanitizeTakeoverCapsuleSummary(candidate.summary)) {

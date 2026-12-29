@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   DEFAULT_FEED_URL,
   RELEASE_TAG_PREFIX,
+  VERSION_PATTERN,
   isAllowedUpdateFeedUrl,
   isRestrictedNetworkHost,
   isValidVersion,
@@ -36,7 +37,7 @@ export const UPDATE_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAWLMTyNYGKXGTauGyWI58wfECwYhrEOjtce9CHEbKh/0=
 -----END PUBLIC KEY-----`;
 
-const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
+const VERSION = VERSION_PATTERN;
 const SHA256 = /^[0-9a-f]{64}$/;
 const HEX40 = /^[0-9a-f]{40}$/;
 const TOOL_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;

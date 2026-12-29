@@ -4,27 +4,32 @@ package process
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 )
 
 type groupSignalOps struct {
-	selfPID              int
-	snapshot             func() ([]lineageProcessInfo, error)
-	snapshotStatus       func() (lineageSnapshotResult, error)
-	inspectPID           func(pid int) (lineageProcessInfo, bool)
-	probe                func(pid int, startToken string) ProcessProbeStatus
-	registry             func() []TrackedLineageEntry
-	snapshotRegistryWith func(fn func(entries []TrackedLineageEntry))
-	activeOps            func() map[string]bool
-	isProtectedResident  func(pid int, opID string, ancestorPIDs []int) bool
-	liveResidentPIDs     func() []int
-	killGroup            func(pgid int, sig syscall.Signal) error
-	killPID              func(pid int, sig syscall.Signal) error
-	probeGroup           func(pgid int) error
-	signalProc           verifiedProcessSignaler
-	signalAtomic         atomicProcessSignaler
+	selfPID                 int
+	snapshot                func() ([]lineageProcessInfo, error)
+	snapshotStatus          func() (lineageSnapshotResult, error)
+	inspectPID              func(pid int) (lineageProcessInfo, bool)
+	probe                   func(pid int, startToken string) ProcessProbeStatus
+	registry                func() []TrackedLineageEntry
+	snapshotRegistryWith    func(fn func(entries []TrackedLineageEntry))
+	activeOps               func() map[string]bool
+	isProtectedResident     func(pid int, opID string, ancestorPIDs []int) bool
+	liveResidentPIDs        func() []int
+	killGroup               func(pgid int, sig syscall.Signal) error
+	killPID                 func(pid int, sig syscall.Signal) error
+	probeGroup              func(pgid int) error
+	signalProc              verifiedProcessSignaler
+	signalAtomic            atomicProcessSignaler
+	freezeParentsForSIGKILL bool
+	guard                   *launchGuardState
 }
 
 var (
@@ -34,17 +39,18 @@ var (
 
 func defaultGroupSignalOps() groupSignalOps {
 	return groupSignalOps{
-		selfPID:              os.Getpid(),
-		snapshotStatus:       snapshotLineageProcessesWithStatus,
-		inspectPID:           inspectLiveLineageProcess,
-		probe:                probeProcessIdentity,
-		snapshotRegistryWith: snapshotTrackedLineageWithPlatform,
-		activeOps:            currentActiveOperationIDs,
-		isProtectedResident:  isProtectedByLiveResident,
-		liveResidentPIDs:     currentLiveResidentPIDs,
-		killGroup:            killProcessGroup,
-		probeGroup:           probeProcessGroup,
-		signalAtomic:         signalVerifiedLineageProcessAtomic,
+		selfPID:                 os.Getpid(),
+		snapshotStatus:          snapshotLineageProcessesWithStatus,
+		inspectPID:              inspectLiveLineageProcess,
+		probe:                   probeProcessIdentity,
+		snapshotRegistryWith:    snapshotTrackedLineageWithPlatform,
+		activeOps:               currentActiveOperationIDs,
+		isProtectedResident:     isProtectedByLiveResident,
+		liveResidentPIDs:        currentLiveResidentPIDs,
+		killGroup:               killProcessGroup,
+		probeGroup:              probeProcessGroup,
+		signalAtomic:            signalVerifiedLineageProcessAtomic,
+		freezeParentsForSIGKILL: true,
 	}
 }
 
@@ -91,6 +97,7 @@ func normalizeGroupSignalOps(ops groupSignalOps) groupSignalOps {
 	}
 	if ops.signalAtomic == nil && ops.signalProc == nil && ops.killPID == nil {
 		ops.signalAtomic = signalVerifiedLineageProcessAtomic
+		ops.freezeParentsForSIGKILL = true
 	}
 	return ops
 }
@@ -175,21 +182,25 @@ func probeProcessGroup(pgid int) error {
 	return syscall.Kill(-pgid, 0)
 }
 
-func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, rootPID int, rootStartToken string, tracked bool, tags LineageTags) error {
+func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, rootPID int, rootStartToken string, tracked bool, tags LineageTags, guard *launchGuardState) error {
 	if pgid <= 0 {
 		return os.ErrProcessDone
 	}
 	if sig == 0 {
 		return killProcessGroup(pgid, sig)
 	}
-	return signalOwnedGroupWith(pgid, sig, rootPID, rootStartToken, tracked, tags, activeGroupSignalOps())
+	ops := activeGroupSignalOps()
+	ops.guard = guard
+	return signalOwnedGroupWith(pgid, sig, rootPID, rootStartToken, tracked, tags, ops)
 }
 
-func isOwnedGroupEmptyPlatform(pgid int, rootPID int, rootStartToken string, tracked bool, tags LineageTags) (bool, error) {
+func isOwnedGroupEmptyPlatform(pgid int, rootPID int, rootStartToken string, tracked bool, tags LineageTags, guard *launchGuardState) (bool, error) {
 	if pgid <= 0 {
 		return false, os.ErrProcessDone
 	}
-	return isOwnedGroupEmptyWith(pgid, rootPID, rootStartToken, tracked, tags, activeGroupSignalOps())
+	ops := activeGroupSignalOps()
+	ops.guard = guard
+	return isOwnedGroupEmptyWith(pgid, rootPID, rootStartToken, tracked, tags, ops)
 }
 
 func isVerifiedRootProcess(p lineageProcessInfo, rootPID int, rootStartToken string) bool {
@@ -223,22 +234,31 @@ func hasMatchingOwnerRegistryEntry(
 	pid int,
 	startToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
 	regIndex map[lineageTargetKey][]TrackedLineageEntry,
 ) bool {
-	if !tracked || ownerOpID == "" || pid <= 1 || startToken == "" || len(regIndex) == 0 {
+	if !tracked || (ownerOpID == "" && ownerLaunchID == "") || pid <= 1 || startToken == "" || len(regIndex) == 0 {
 		return false
 	}
 	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if entry.OperationID != ownerOpID {
+		if ownerLaunchID != "" {
+			if entry.LaunchID != ownerLaunchID || ownerOpID == "" || entry.OperationID != ownerOpID {
+				continue
+			}
+		} else if ownerOpID != "" && entry.OperationID != ownerOpID {
 			continue
 		}
 		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
 			continue
 		}
-		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+		if ownerLaunchID != "" {
+			if targetInstance == "" || entry.DaemonInstance != targetInstance {
+				continue
+			}
+		} else if targetInstance != "" && hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
 			continue
 		}
 		return true
@@ -251,6 +271,7 @@ func hasProvenOwnerIdentity(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -262,13 +283,27 @@ func hasProvenOwnerIdentity(
 	if isVerifiedRootProcess(p, rootPID, rootStartToken) {
 		return true
 	}
-	if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+	if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
 		return true
 	}
-	if tracked && ownerOpID != "" && p.envKnown() && p.isManaged() &&
-		p.envValue(EnvOperationID) == ownerOpID &&
+	if tracked && p.envKnown() && p.isManaged() &&
 		!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
-		return true
+		if ownerLaunchID != "" {
+			// Launch-scoped ownership requires all four non-empty identity fields
+			// (LaunchID, OperationID, DaemonInstance, DaemonPID) to match strictly;
+			// an empty owner OperationID must never act as a wildcard.
+			return ownerOpID != "" &&
+				p.envValue(EnvLaunchID) == ownerLaunchID &&
+				p.envValue(EnvOperationID) == ownerOpID &&
+				targetInstance != "" &&
+				p.envValue(EnvDaemonInstance) == targetInstance &&
+				targetPID > 1 &&
+				p.envValue(EnvDaemonPID) == strconv.Itoa(targetPID)
+		}
+		if ownerOpID != "" && p.envValue(EnvOperationID) == ownerOpID {
+			return (targetInstance == "" || p.envValue(EnvDaemonInstance) == targetInstance) &&
+				(targetPID <= 1 || p.envValue(EnvDaemonPID) == strconv.Itoa(targetPID))
+		}
 	}
 	return false
 }
@@ -306,6 +341,7 @@ func isProcessProtectedFromGroupOwner(
 	selfPID int,
 	selfAncestors map[int]bool,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -336,11 +372,17 @@ func isProcessProtectedFromGroupOwner(
 		}
 	}
 	if tracked {
+		if hasOtherLaunchEnv(p, ownerLaunchID) || hasOtherRegistryLaunch(p.PID, p.StartToken, ownerLaunchID, regIndex) {
+			return true
+		}
 		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) ||
 			hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) {
 			return true
 		}
 		for _, anc := range ancInfos {
+			if hasOtherLaunchEnv(anc, ownerLaunchID) || hasOtherRegistryLaunch(anc.PID, anc.StartToken, ownerLaunchID, regIndex) {
+				return true
+			}
 			if processOwnedByDifferentOrMissingDaemon(anc, targetInstance, targetPID) ||
 				hasForeignRegistryDaemon(anc.PID, anc.StartToken, targetInstance, targetPID, regIndex) {
 				return true
@@ -391,7 +433,17 @@ func isProcessProtectedFromGroupOwner(
 			}
 		}
 	}
-	provenOwner := hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex)
+	provenOwner := hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex)
+	// Launch-scoped group signaling requires positive 4-field launch proof
+	// (verified root, valid pinned birth in lineageRegistry, or all 4 matching
+	// LINGERX_* launch env fields) for EVERY member of the group — even while
+	// the root process is still live — so an unrelated or incomplete-tag
+	// process in the same PGID can never receive a whole-group or fallback
+	// signal. Legacy operation-only callers (ownerLaunchID == "") retain
+	// their existing live-root behavior.
+	if tracked && ownerLaunchID != "" && !provenOwner {
+		return true
+	}
 	// Fail closed when environment read failed/truncated: never pretend an
 	// unreadable environment is a verified untagged process. Only a pinned
 	// birth-verified root or a previously verified (PID, StartToken) registry
@@ -400,10 +452,10 @@ func isProcessProtectedFromGroupOwner(
 		return true
 	}
 	// Fail closed when rootPID was reused (or exited/unverified on a tracked
-	// operation): refuse to expand through the process group to unproven
+	// launch/operation): refuse to expand through the process group to unproven
 	// members such as children spawned by a reused rootPID. Only previously
-	// proven orphans of this operation remain eligible.
-	if (rootReused || (tracked && ownerOpID != "" && rootNotLiveVerified)) && !provenOwner {
+	// proven descendants of this launch/operation remain eligible.
+	if (rootReused || (tracked && (ownerOpID != "" || ownerLaunchID != "") && rootNotLiveVerified)) && !provenOwner {
 		return true
 	}
 	return false
@@ -455,6 +507,7 @@ func makeOwnedPIDRevalidator(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -480,6 +533,7 @@ func makeOwnedPIDRevalidator(
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
+			ownerLaunchID,
 			targetInstance,
 			targetPID,
 			tracked,
@@ -497,23 +551,24 @@ func signalOwnedPID(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
 	ops groupSignalOps,
-) bool {
+) (bool, error) {
 	if ops.signalProc != nil {
-		revalidate := makeOwnedPIDRevalidator(pid, startToken, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
-		return ops.signalProc(pid, startToken, sig, revalidate)
+		revalidate := makeOwnedPIDRevalidator(pid, startToken, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+		return ops.signalProc(pid, startToken, sig, revalidate), nil
 	}
-	runCritical := func(send func() bool) bool {
+	runCritical := func(send func() error) (bool, error) {
 		// Perform all slow OS inspection outside lineageRegistry.mu (while
 		// pidfd pins the process on Linux), then execute final registry +
 		// activeOps + resident checks AND the non-blocking signal syscall
 		// inside the exact same lineageRegistry.mu critical section.
 		live, selfAncestors, liveAncInfos, liveAncPIDs, liveRootReused, liveRootNotVerified, ok := inspectOwnedPIDContext(pid, startToken, rootPID, rootStartToken, ops)
 		if !ok {
-			return false
+			return false, nil
 		}
 		var snapshotWith func(func([]TrackedLineageEntry))
 		switch {
@@ -525,8 +580,7 @@ func signalOwnedPID(
 		default:
 			snapshotWith = snapshotTrackedLineageWithPlatform
 		}
-		delivered := false
-		_, _ = ExecuteAtomicVerifiedSignalWith(
+		return ExecuteAtomicVerifiedSignalWith(
 			snapshotWith,
 			ops.activeOps,
 			func(freshReg []TrackedLineageEntry, freshActive map[string]bool) bool {
@@ -542,6 +596,7 @@ func signalOwnedPID(
 					ops.selfPID,
 					selfAncestors,
 					ownerOpID,
+					ownerLaunchID,
 					targetInstance,
 					targetPID,
 					tracked,
@@ -550,16 +605,12 @@ func signalOwnedPID(
 					ops.isProtectedResident,
 				)
 			},
-			func() error {
-				delivered = send()
-				return nil
-			},
+			send,
 		)
-		return delivered
 	}
 	if ops.killPID != nil {
-		return runCritical(func() bool {
-			return ops.killPID(pid, sig) == nil
+		return runCritical(func() error {
+			return ops.killPID(pid, sig)
 		})
 	}
 	signalAtomic := ops.signalAtomic
@@ -575,6 +626,73 @@ type pgidMemberSnapshot struct {
 	ancPIDs  []int
 }
 
+func resumeStoppedOwnedPID(pid int, startToken string, ops groupSignalOps) error {
+	if pid <= 1 || startToken == "" {
+		return nil
+	}
+	// If the exact stopped birth has already exited or been replaced by a
+	// different process birth, no SIGCONT recovery is needed.
+	live, liveOK := ops.inspectPID(pid)
+	if !liveOK {
+		if ops.probe(pid, startToken) == ProbeExited {
+			return nil
+		}
+	} else if live.StartToken != startToken {
+		return nil
+	}
+
+	if ops.signalProc != nil {
+		resumed := ops.signalProc(pid, startToken, syscall.SIGCONT, func() bool {
+			cur, ok := ops.inspectPID(pid)
+			return ok && cur.StartToken == startToken
+		})
+		if resumed || ops.probe(pid, startToken) == ProbeExited {
+			return nil
+		}
+		if cur, ok := ops.inspectPID(pid); ok && cur.StartToken != startToken {
+			return nil
+		}
+		return fmt.Errorf("%w: pid %d", errStoppedProcessResumeFailed, pid)
+	}
+	if ops.killPID != nil {
+		cur, ok := ops.inspectPID(pid)
+		if !ok {
+			if ops.probe(pid, startToken) == ProbeExited {
+				return nil
+			}
+			return fmt.Errorf("%w: pid %d", errStoppedProcessResumeFailed, pid)
+		}
+		if cur.StartToken != startToken {
+			return nil
+		}
+		if err := ops.killPID(pid, syscall.SIGCONT); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("%w: pid %d: %w", errStoppedProcessResumeFailed, pid, err)
+		}
+		return nil
+	}
+	signalAtomic := ops.signalAtomic
+	if signalAtomic == nil {
+		signalAtomic = signalVerifiedLineageProcessAtomic
+	}
+	sent, sendErr := signalAtomic(pid, startToken, syscall.SIGCONT, func(send func() error) (bool, error) {
+		cur, ok := ops.inspectPID(pid)
+		if !ok || cur.StartToken != startToken {
+			return false, nil
+		}
+		return true, send()
+	})
+	if (sent && sendErr == nil) || errors.Is(sendErr, syscall.ESRCH) || errors.Is(sendErr, os.ErrProcessDone) || ops.probe(pid, startToken) == ProbeExited {
+		return nil
+	}
+	if cur, ok := ops.inspectPID(pid); ok && cur.StartToken != startToken {
+		return nil
+	}
+	if sent && sendErr != nil {
+		return fmt.Errorf("%w: pid %d: %w", errStoppedProcessResumeFailed, pid, sendErr)
+	}
+	return fmt.Errorf("%w: pid %d", errStoppedProcessResumeFailed, pid)
+}
+
 func signalOwnedGroupWith(
 	pgid int,
 	sig syscall.Signal,
@@ -583,7 +701,7 @@ func signalOwnedGroupWith(
 	tracked bool,
 	tags LineageTags,
 	ops groupSignalOps,
-) error {
+) (retErr error) {
 	ops = normalizeGroupSignalOps(ops)
 	targetInstance := tags.DaemonInstance
 	if targetInstance == "" {
@@ -594,13 +712,14 @@ func signalOwnedGroupWith(
 		targetPID = ops.selfPID
 	}
 	ownerOpID := tags.OperationID
+	ownerLaunchID := tags.LaunchID
 
 	snapResult, err := ops.snapshotWithStatus()
 	if err != nil {
 		// Enumeration failed: cannot prove pgid exclusivity, so NEVER send a
-		// whole-group -pgid signal. Fall back to strict per-PID validated signals.
-		signalUnverifiedGroupPerPID(pgid, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
-		return nil //nolint:nilerr // Intentional conservative per-PID fallback when process-table enumeration fails.
+		// whole-group -pgid signal. Fall back to ordered, verified per-PID
+		// signaling with parent-freeze safety checks for SIGKILL.
+		return signalUnverifiedGroupPerPID(pgid, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
 	}
 	snapshot := snapResult.processes
 
@@ -610,6 +729,9 @@ func signalOwnedGroupWith(
 	}
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
 	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
+	if rootReused && ops.guard != nil {
+		invalidateLaunchGuardPlatform(ops.guard)
+	}
 	rootLiveVerifiedInPGID := isRootLiveVerifiedInPGID(rootPID, pgid, rootStartToken, byPID)
 
 	// Read lineage registry and live activeOps atomically inside lineageRegistry.mu
@@ -637,7 +759,7 @@ func signalOwnedGroupWith(
 			continue
 		}
 		ancInfos := collectAncestorInfos(p.PID, byPID)
-		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
 			if live, ok := ops.inspectPID(p.PID); ok && live.StartToken == p.StartToken && live.envKnown() {
 				p = live
 				byPID[p.PID] = live
@@ -661,6 +783,7 @@ func signalOwnedGroupWith(
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
+			ownerLaunchID,
 			targetInstance,
 			targetPID,
 			tracked,
@@ -764,6 +887,7 @@ func signalOwnedGroupWith(
 					ops.selfPID,
 					selfAncestors,
 					ownerOpID,
+					ownerLaunchID,
 					targetInstance,
 					targetPID,
 					tracked,
@@ -821,14 +945,227 @@ func signalOwnedGroupWith(
 	}
 
 	// Shared or unverified PGID: strictly forbid -pgid group signaling and
-	// deliver signals per-PID with atomic pre-signal revalidation + kill.
+	// deliver signals per-PID leaves-first (bottom-up, with rootPID strictly
+	// last) with atomic pre-signal revalidation + parent freeze on SIGKILL.
+	// On an incomplete snapshot (even with err == nil), complete missing
+	// ancestor edges via inspectPID and refuse leaf SIGKILL if any live
+	// same-group parent cannot be verified and frozen first.
+	if snapResult.incomplete && sig == syscall.SIGKILL && ops.freezeParentsForSIGKILL {
+		if completeAndVerifyParentTreeForSIGKILL(pgid, rootPID, eligible, byPID, ops) {
+			return fmt.Errorf("%w: %w (unverifiable parent tree on incomplete snapshot)", ErrCleanupUnconfirmed, errParentFreezeFailed)
+		}
+	}
+	return deliverPerPIDOrderedSignals(
+		eligible,
+		byPID,
+		sig,
+		rootPID,
+		rootStartToken,
+		ownerOpID,
+		ownerLaunchID,
+		targetInstance,
+		targetPID,
+		tracked,
+		ops,
+	)
+}
+
+// deliverPerPIDOrderedSignals delivers sig per-PID leaves-first (rootPID last)
+// with atomic pre-signal revalidation. For SIGKILL with freezeParentsForSIGKILL
+// enabled on a multi-process tree, it freezes actual parent nodes (derived from
+// verified parent->child edges in byPID, never depth heuristics) top-down with
+// SIGSTOP before killing leaves. If stopping a live or uncertain parent fails,
+// it aborts before killing children and returns an explicit unconfirmed error;
+// deferred SIGCONT rollback resumes any earlier stopped parent that did not
+// receive confirmed SIGKILL and is not proven exited, surfacing any resume failure.
+func deliverPerPIDOrderedSignals(
+	eligible []lineageProcessInfo,
+	byPID map[int]lineageProcessInfo,
+	sig syscall.Signal,
+	rootPID int,
+	rootStartToken string,
+	ownerOpID string,
+	ownerLaunchID string,
+	targetInstance string,
+	targetPID int,
+	tracked bool,
+	ops groupSignalOps,
+) (retErr error) {
+	if len(eligible) == 0 {
+		return nil
+	}
+	var depths map[int]int
+	var isParent map[int]bool
+	if len(eligible) > 1 {
+		depths = make(map[int]int, len(eligible))
+		eligibleSet := make(map[int]bool, len(eligible))
+		for _, p := range eligible {
+			eligibleSet[p.PID] = true
+		}
+		isParent = make(map[int]bool, len(eligible))
+		for _, p := range eligible {
+			ancInfos := collectAncestorInfos(p.PID, byPID)
+			depths[p.PID] = len(ancInfos)
+			// Mark actual parent nodes strictly from verified parent->child
+			// edges in byPID so shallow leaves in asymmetric trees are never
+			// mistaken for parents.
+			for _, anc := range ancInfos {
+				if anc.PID != p.PID && eligibleSet[anc.PID] {
+					isParent[anc.PID] = true
+				}
+			}
+		}
+		slices.SortStableFunc(eligible, func(a, b lineageProcessInfo) int {
+			if a.PID == rootPID && b.PID != rootPID {
+				return 1
+			}
+			if b.PID == rootPID && a.PID != rootPID {
+				return -1
+			}
+			if depths[a.PID] != depths[b.PID] {
+				return depths[b.PID] - depths[a.PID]
+			}
+			return b.PID - a.PID
+		})
+	}
+	var stoppedParents []lineageProcessInfo
+	killed := make(map[int]bool, len(eligible))
+	defer func() {
+		if len(stoppedParents) == 0 {
+			return
+		}
+		var resumeErrs []error
+		for _, p := range stoppedParents {
+			if killed[p.PID] {
+				continue
+			}
+			if err := resumeStoppedOwnedPID(p.PID, p.StartToken, ops); err != nil {
+				resumeErrs = append(resumeErrs, err)
+			}
+		}
+		if len(resumeErrs) > 0 {
+			retErr = errors.Join(retErr, errors.Join(resumeErrs...))
+		}
+	}()
+	if sig == syscall.SIGKILL && len(eligible) > 1 && ops.freezeParentsForSIGKILL {
+		for i := len(eligible) - 1; i >= 0; i-- {
+			p := eligible[i]
+			if p.StartToken == "" || !isParent[p.PID] {
+				continue
+			}
+			sent, sendErr := signalOwnedPID(p.PID, p.StartToken, syscall.SIGSTOP, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+			if sent && sendErr == nil {
+				stoppedParents = append(stoppedParents, p)
+				continue
+			}
+			// Stopping parent failed: distinguish a confirmed-exited birth
+			// (which cannot wake and spawn replacements) from a live or
+			// uncertain parent. Never kill children under a live/uncertain
+			// unfrozen parent; abort so deferred rollback resumes earlier stops.
+			parentExited := false
+			if cur, curOK := ops.inspectPID(p.PID); curOK {
+				if cur.StartToken != p.StartToken {
+					parentExited = true
+				}
+			} else if ops.probe(p.PID, p.StartToken) == ProbeExited {
+				parentExited = true
+			}
+			if !parentExited {
+				if sent && sendErr != nil && !errors.Is(sendErr, syscall.ESRCH) && !errors.Is(sendErr, os.ErrProcessDone) {
+					return fmt.Errorf("%w: %w (pid %d): %w", ErrCleanupUnconfirmed, errParentFreezeFailed, p.PID, sendErr)
+				}
+				return fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errParentFreezeFailed, p.PID)
+			}
+		}
+	}
 	for _, p := range eligible {
 		if p.StartToken == "" {
 			continue
 		}
-		signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		sent, sendErr := signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+		if sent && sendErr == nil {
+			killed[p.PID] = true
+			continue
+		}
+		realSendErr := sent && sendErr != nil && !errors.Is(sendErr, syscall.ESRCH) && !errors.Is(sendErr, os.ErrProcessDone)
+		if sig == syscall.SIGTERM {
+			if realSendErr {
+				retErr = errors.Join(retErr, sendErr)
+			}
+			continue
+		}
+		if sig == syscall.SIGKILL && isVerifiedRootProcess(p, rootPID, rootStartToken) {
+			rootExited := false
+			if cur, curOK := ops.inspectPID(p.PID); curOK {
+				if cur.StartToken != p.StartToken {
+					rootExited = true
+				}
+			} else if ops.probe(p.PID, p.StartToken) == ProbeExited {
+				rootExited = true
+			}
+			if !rootExited {
+				if realSendErr {
+					retErr = errors.Join(retErr, fmt.Errorf("%w: %w (pid %d): %w", ErrCleanupUnconfirmed, errSignalDeliveryFailed, p.PID, sendErr))
+				} else {
+					retErr = errors.Join(retErr, fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errSignalDeliveryFailed, p.PID))
+				}
+			}
+		} else if realSendErr {
+			retErr = errors.Join(retErr, sendErr)
+		}
 	}
-	return nil
+	return retErr
+}
+
+// completeAndVerifyParentTreeForSIGKILL completes missing ancestor chains for
+// eligible targets via ops.inspectPID so deliverPerPIDOrderedSignals sees real
+// parent->child edges even when the initial snapshot was incomplete or failed.
+// It returns true if a live same-group parent is missing from eligible (and
+// therefore would remain unfrozen) or cannot be inspected above a non-root
+// descendant.
+func completeAndVerifyParentTreeForSIGKILL(
+	pgid int,
+	rootPID int,
+	eligible []lineageProcessInfo,
+	byPID map[int]lineageProcessInfo,
+	ops groupSignalOps,
+) bool {
+	eligibleSet := make(map[int]bool, len(eligible))
+	for _, p := range eligible {
+		eligibleSet[p.PID] = true
+	}
+	unverifiedTree := false
+	for _, p := range eligible {
+		seen := make(map[int]bool, 8)
+		cur := p
+		for steps := 0; steps < 128; steps++ {
+			if cur.PPID <= 1 || cur.PPID == cur.PID || seen[cur.PPID] {
+				break
+			}
+			seen[cur.PPID] = true
+			anc, exists := byPID[cur.PPID]
+			if !exists {
+				inspected, ok := ops.inspectPID(cur.PPID)
+				if !ok {
+					// Cannot verify whether a live unfrozen parent exists in
+					// this PGID above non-root candidate p.
+					if p.PID != rootPID {
+						unverifiedTree = true
+					}
+					break
+				}
+				anc = inspected
+				byPID[anc.PID] = anc
+			}
+			if anc.PGID == pgid && !eligibleSet[anc.PID] {
+				// Found a live parent in this PGID that is NOT in our
+				// freezeable eligible set: killing p would wake anc unfrozen.
+				unverifiedTree = true
+			}
+			cur = anc
+		}
+	}
+	return unverifiedTree
 }
 
 func signalUnverifiedGroupPerPID(
@@ -837,26 +1174,38 @@ func signalUnverifiedGroupPerPID(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
 	ops groupSignalOps,
-) {
+) error {
 	// Every fallback candidate MUST carry an immutable pinned StartToken.
 	// Never read a fresh OS StartToken for rootPID or pgid as proof of identity.
 	candidates := make(map[int]string)
 	if rootPID > 1 && rootStartToken != "" {
 		candidates[rootPID] = rootStartToken
 	}
-	if tracked && ownerOpID != "" {
+	if tracked && (ownerOpID != "" || ownerLaunchID != "") {
 		for _, entry := range ops.snapshotRegistryEntries() {
-			if entry.OperationID != ownerOpID || entry.PID <= 1 || entry.StartToken == "" {
+			if entry.PID <= 1 || entry.StartToken == "" {
+				continue
+			}
+			if ownerLaunchID != "" {
+				if entry.LaunchID != ownerLaunchID || ownerOpID == "" || entry.OperationID != ownerOpID {
+					continue
+				}
+			} else if ownerOpID != "" && entry.OperationID != ownerOpID {
 				continue
 			}
 			if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
 				continue
 			}
-			if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+			if ownerLaunchID != "" {
+				if targetInstance == "" || entry.DaemonInstance != targetInstance {
+					continue
+				}
+			} else if targetInstance != "" && hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
 				continue
 			}
 			if entry.PID == rootPID && (rootStartToken == "" || entry.StartToken != rootStartToken) {
@@ -865,6 +1214,11 @@ func signalUnverifiedGroupPerPID(
 			candidates[entry.PID] = entry.StartToken
 		}
 	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	eligible := make([]lineageProcessInfo, 0, len(candidates))
+	byPID := make(map[int]lineageProcessInfo, len(candidates)*2)
 	for pid, expectedStartToken := range candidates {
 		if expectedStartToken == "" {
 			continue
@@ -876,8 +1230,31 @@ func signalUnverifiedGroupPerPID(
 		if live.PGID != pgid {
 			continue
 		}
-		signalOwnedPID(live.PID, expectedStartToken, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		eligible = append(eligible, live)
+		byPID[live.PID] = live
 	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	// Populate ancestor chains for all verified fallback candidates so
+	// deliverPerPIDOrderedSignals computes real parent->child edges and ordering.
+	unverifiedTree := completeAndVerifyParentTreeForSIGKILL(pgid, rootPID, eligible, byPID, ops)
+	if sig == syscall.SIGKILL && ops.freezeParentsForSIGKILL && unverifiedTree {
+		return fmt.Errorf("%w: %w (unverifiable parent tree on enumeration error)", ErrCleanupUnconfirmed, errParentFreezeFailed)
+	}
+	return deliverPerPIDOrderedSignals(
+		eligible,
+		byPID,
+		sig,
+		rootPID,
+		rootStartToken,
+		ownerOpID,
+		ownerLaunchID,
+		targetInstance,
+		targetPID,
+		tracked,
+		ops,
+	)
 }
 
 func isOwnedGroupEmptyWith(
@@ -891,6 +1268,9 @@ func isOwnedGroupEmptyWith(
 	ops = normalizeGroupSignalOps(ops)
 	err := ops.probeGroup(pgid)
 	if errors.Is(err, syscall.ESRCH) {
+		if ops.guard != nil {
+			invalidateLaunchGuardPlatform(ops.guard)
+		}
 		return true, nil
 	}
 	if err != nil && !errors.Is(err, syscall.EPERM) {
@@ -918,8 +1298,12 @@ func isOwnedGroupEmptyWith(
 		targetPID = ops.selfPID
 	}
 	ownerOpID := tags.OperationID
+	ownerLaunchID := tags.LaunchID
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
 	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
+	if rootReused && ops.guard != nil {
+		invalidateLaunchGuardPlatform(ops.guard)
+	}
 	regEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 	regIndex := indexRegistryEntriesByIdentity(regEntries)
 
@@ -932,10 +1316,10 @@ func isOwnedGroupEmptyWith(
 		ancInfos := collectAncestorInfos(p.PID, byPID)
 		ancPIDs := collectAncestorsSlice(p.PID, byPID)
 		// If environment could not be read and this member is neither proven
-		// owned by this launch nor proven to belong to a reused root / foreign
+		// owned by this launch nor explicitly vetoed as a reused root / foreign
 		// owner / resident, fail closed so WaitEmpty never falsely confirms
 		// cleanup while an identity-unknown process remains in pgid.
-		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
 			if !rootReused && !isProcessProtectedFromGroupOwner(
 				lineageProcessInfo{PID: p.PID, PPID: p.PPID, PGID: p.PGID, UID: p.UID, StartToken: p.StartToken, Name: p.Name, ExecPath: p.ExecPath, Args: p.Args, Env: p.Env, CWD: p.CWD},
 				ancInfos,
@@ -947,6 +1331,7 @@ func isOwnedGroupEmptyWith(
 				ops.selfPID,
 				selfAncestors,
 				ownerOpID,
+				"",
 				targetInstance,
 				targetPID,
 				tracked,
@@ -968,6 +1353,7 @@ func isOwnedGroupEmptyWith(
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
+			ownerLaunchID,
 			targetInstance,
 			targetPID,
 			tracked,
@@ -997,6 +1383,7 @@ func isOwnedGroupEmptyWith(
 				ops.selfPID,
 				selfAncestors,
 				ownerOpID,
+				ownerLaunchID,
 				targetInstance,
 				targetPID,
 				tracked,

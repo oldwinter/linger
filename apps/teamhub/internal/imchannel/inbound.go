@@ -187,8 +187,16 @@ func (s *Service) IngestInbound(ctx context.Context, bindingID string, input Inb
 	if err != nil {
 		return InboundResult{}, ErrInvalid
 	}
-	botID := stringField(decodeObjectJSON(binding.ConfigJson), "bot_id")
-	key := buildScopedInboundIdempotencyKey(binding.Provider, botID, input.ExternalID)
+	var key string
+	if collaboration.IsPluginChannel(binding.Provider) {
+		// A local session is sealed once per pairing. Pause/resume rotates the
+		// binding ID but preserves that seal and the delivery cursor.
+		scope := sha256.Sum256(binding.SealedCredentials)
+		key = buildInboundIdempotencyKey(binding.Provider, string(scope[:])+"\x00"+input.ExternalID)
+	} else {
+		botID := stringField(decodeObjectJSON(binding.ConfigJson), "bot_id")
+		key = buildScopedInboundIdempotencyKey(binding.Provider, botID, input.ExternalID)
+	}
 
 	mergedInTx := false
 	txGuard := func(txCtx context.Context, q txBindingStore) error {
@@ -318,7 +326,7 @@ func (s *Service) mapCreateMessageError(bindingID, key string, err error) error 
 		return ErrNotFound
 	case errors.Is(err, idempotency.ErrConflict):
 		s.logger.Warn("imchannel.inbound_idempotency_conflict", "binding_id", bindingID, "idempotency_key", key)
-		return ErrConflict
+		return errors.Join(ErrConflict, idempotency.ErrConflict)
 	case errors.Is(err, collaboration.ErrDirectRoomPeerInactive),
 		errors.Is(err, collaboration.ErrAttachmentUploadUnavailable):
 		return ErrConflict

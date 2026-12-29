@@ -37,22 +37,51 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	scope, err := queries.GetRoomDocumentCommentMutationScope(ctx, input.CommentID)
-	if err != nil {
-		return CommentResult{}, err
+	var preflightThreadID, preflightDocumentID, preflightTenantID string
+	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
+	if len(referenceActorIDs) > 0 {
+		var commentThreadID, commentDocumentID, commentTenantID string
+		if err := tx.QueryRow(ctx,
+			`SELECT thread_id,document_id,tenant_id FROM room_document_comments WHERE id=$1`,
+			input.CommentID,
+		).Scan(&commentThreadID, &commentDocumentID, &commentTenantID); err != nil {
+			return CommentResult{}, err
+		}
+		thread, err := queries.GetRoomDocumentCommentThreadForAccount(ctx, store.GetRoomDocumentCommentThreadForAccountParams{
+			AccountID: input.AccountID, ThreadID: commentThreadID,
+		})
+		if err != nil {
+			return CommentResult{}, err
+		}
+		if thread.DocumentID != commentDocumentID || thread.CreatorTenantID != commentTenantID {
+			return CommentResult{}, pgx.ErrNoRows
+		}
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, thread.CreatorTenantID, input.AccountID, ""); err != nil {
+			return CommentResult{}, err
+		}
+		preflightThreadID = thread.ID
+		preflightDocumentID = thread.DocumentID
+		preflightTenantID = thread.CreatorTenantID
+		referenceActors, err = prepareHumanAgentMentionReferences(
+			ctx, queries, thread.DocumentID, input.CurrentContext,
+			mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
+		)
+		if err != nil {
+			return CommentResult{}, err
+		}
 	}
-	referenceActors, err := prepareHumanAgentMentionReferences(
-		ctx, queries, scope.DocumentID, input.CurrentContext,
-		mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
+	candidateRoomID := ""
+	if input.CurrentContext != nil {
+		candidateRoomID = input.CurrentContext.ContextID
+	}
+	authority, err := lockAndConfirmCommentMutationAuthority(
+		ctx, tx, queries, input.AccountID, input.CommentID, candidateRoomID, false,
 	)
 	if err != nil {
 		return CommentResult{}, err
 	}
-	authority, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, store.GetRoomDocumentCommentMutationAuthorityParams{
-		AccountID: input.AccountID, CommentID: input.CommentID,
-	})
-	if err != nil {
-		return CommentResult{}, err
+	if preflightDocumentID != "" && (authority.DocumentID != preflightDocumentID || authority.ThreadID != preflightThreadID || authority.TenantID != preflightTenantID) {
+		return CommentResult{}, pgx.ErrNoRows
 	}
 	if authority.CallerActorID != authority.AuthorActorID {
 		return CommentResult{}, ErrCommentForbidden
@@ -86,7 +115,11 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	if err != nil {
 		return CommentResult{}, err
 	}
-	return finishCommentMutation(ctx, tx, queries, authority.DocumentID, comment)
+	return finishCommentMutation(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.CallerActorID, ActorKind: "human", AccountID: input.AccountID,
+		CurrentContext: input.CurrentContext,
+	}, comment)
 }
 
 // Delete removes one Comment.
@@ -100,9 +133,9 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	authority, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, store.GetRoomDocumentCommentMutationAuthorityParams{
-		AccountID: input.AccountID, CommentID: input.CommentID,
-	})
+	authority, err := lockAndConfirmCommentMutationAuthority(
+		ctx, tx, queries, input.AccountID, input.CommentID, "", true,
+	)
 	if err != nil {
 		return CommentResult{}, err
 	}
@@ -125,14 +158,66 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 	}, nil); err != nil {
 		return CommentResult{}, err
 	}
-	return finishCommentMutation(ctx, tx, queries, authority.DocumentID, comment)
+	return finishCommentMutation(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.CallerActorID, ActorKind: "human", AccountID: input.AccountID,
+	}, comment)
+}
+
+// lockAndConfirmCommentMutationAuthority acquires the canonical row locks
+// (Thread + Comment -> Room -> active Document KEY SHARE), then re-reads
+// mutation authority and active Enterprise membership in separate READ
+// COMMITTED statements so membership, Room, or Document changes committed
+// while waiting on any row lock are observed before writing.
+func lockAndConfirmCommentMutationAuthority(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	accountID, commentID, roomID string,
+	useLegacyRoom bool,
+) (store.GetRoomDocumentCommentMutationAuthorityRow, error) {
+	params := store.GetRoomDocumentCommentMutationAuthorityParams{
+		AccountID: accountID, CommentID: commentID,
+	}
+	locked, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, params)
+	if err != nil {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
+	}
+	lockRoomID := roomID
+	if useLegacyRoom {
+		lockRoomID = legacyRoomID(locked.RoomID)
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, locked.TenantID, lockRoomID, locked.DocumentID, true); err != nil {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
+	}
+	confirmed, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, params)
+	if err != nil {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
+	}
+	if confirmed.ID != locked.ID ||
+		confirmed.ThreadID != locked.ThreadID ||
+		confirmed.DocumentID != locked.DocumentID ||
+		confirmed.TenantID != locked.TenantID ||
+		confirmed.CurrentAnchorID != locked.CurrentAnchorID ||
+		confirmed.AuthorActorID != locked.AuthorActorID ||
+		confirmed.AuthorKind != locked.AuthorKind ||
+		confirmed.CallerActorID != locked.CallerActorID ||
+		confirmed.VersionNumber != locked.VersionNumber ||
+		confirmed.DeletedAt.Valid != locked.DeletedAt.Valid ||
+		(confirmed.DeletedAt.Valid && !confirmed.DeletedAt.Time.Equal(locked.DeletedAt.Time)) {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, pgx.ErrNoRows
+	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, confirmed.TenantID, accountID, confirmed.CallerActorID); err != nil {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
+	}
+	return confirmed, nil
 }
 
 func finishCommentMutation(
 	ctx context.Context,
 	tx pgx.Tx,
 	queries *store.Queries,
-	documentID string,
+	commitCheck commentCommitAuthority,
 	comment Comment,
 ) (CommentResult, error) {
 	if _, err := queries.TouchRoomDocumentCommentThread(ctx, comment.ThreadID); err != nil {
@@ -142,10 +227,13 @@ func finishCommentMutation(
 	if err != nil {
 		return CommentResult{}, err
 	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commitCheck); err != nil {
+		return CommentResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CommentResult{}, err
 	}
-	return CommentResult{Comment: comment, Body: body, Status: http.StatusOK, DocumentID: documentID}, nil
+	return CommentResult{Comment: comment, Body: body, Status: http.StatusOK, DocumentID: commitCheck.DocumentID}, nil
 }
 
 func commentFromMutation(

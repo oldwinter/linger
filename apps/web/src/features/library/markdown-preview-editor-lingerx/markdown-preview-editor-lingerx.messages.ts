@@ -71,7 +71,7 @@ export const markdownPreviewEditorMessages = defineMessages(
       "Enter a safe link address (https://, http://, mailto:, or a relative path).",
     applyLink: "Apply",
     externalImageBlocked: "External image not loaded automatically",
-    emptyDocumentPlaceholder: "Click here to start writing\u2026",
+    emptyDocumentPlaceholder: "Start writing\u2026",
     sourceEditorAria: "Document source editor",
     previewCanvasAria: "Editable document preview",
     toggleTaskAria: "Toggle task: {label}",

@@ -271,6 +271,7 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		fake := newFakeTool(t)
 		fake.write("status.json", status(model(storageTestModel, "idle")))
 		library := newLibrary(t, fake, &recorder{}, time.Second)
+		library.bgRefreshDelay = 0
 		library.Refresh(context.Background())
 		fake.script("remove", fakeScript{
 			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 600}},
@@ -285,6 +286,7 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		fake := newFakeTool(t)
 		fake.write("status.json", status(model(storageTestModel, "idle")))
 		library := newLibrary(t, fake, &recorder{}, time.Second)
+		library.bgRefreshDelay = 0
 		library.Refresh(context.Background())
 		fake.script("remove", fakeScript{
 			Lines:       []fakeLine{{Line: resultLine(storageTestModel), DelayMS: 600}},
@@ -299,7 +301,6 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		}
 		defer func() {
 			_ = os.Remove(gate)
-			time.Sleep(300 * time.Millisecond)
 		}()
 		handler := NewModelStorageHTTPHandler(ModelStorageOptions{Library: library})
 		rec := httptest.NewRecorder()
@@ -312,5 +313,9 @@ func TestPermanentDeleteTimeoutReturnsUnconfirmed(t *testing.T) {
 		if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), "DELETE_OUTCOME_UNCONFIRMED") {
 			t.Fatalf("HTTP = %d %s, want 504 DELETE_OUTCOME_UNCONFIRMED", rec.Code, rec.Body.String())
 		}
+		waitFor(t, "async status refresh to reach gate", func() bool {
+			_, err := os.Stat(filepath.Join(fake.state, "status-entered"))
+			return err == nil
+		})
 	})
 }

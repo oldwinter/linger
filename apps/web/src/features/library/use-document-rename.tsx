@@ -96,10 +96,9 @@ export function useDocumentRename(tenantId: string) {
 
   const dialog = document ? (
     <ModalDialog
-      closeOnBackdrop={!pending}
-      onClose={() => {
-        if (!pending) setDocument(null);
-      }}
+      closeDisabled={pending}
+      closeOnBackdrop
+      onClose={() => setDocument(null)}
       size="sm"
       title={t(m.renameFile)}
       footer={

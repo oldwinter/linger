@@ -1,6 +1,10 @@
 import path from "node:path";
 
 import { packageRoot } from "../paths.js";
+import {
+  assertNoAlternateDataStream,
+  UnsafeDirectoryError,
+} from "./filesystem-lock.js";
 
 export const promptRoot = path.join(packageRoot, "prompts", "memory");
 
@@ -30,6 +34,7 @@ export function resolveMemoryOutputPath(
   dataRoot: string,
   relativePath: string,
 ): string {
+  assertNoAlternateDataStream(dataRoot, "Unsafe Memory output path");
   for (let i = 0; i < relativePath.length; i++) {
     const code = relativePath.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) {
@@ -47,6 +52,14 @@ export function resolveMemoryOutputPath(
     segments.some((segment) => !segment || segment === "." || segment === "..")
   ) {
     throw new Error(`Memory output path is invalid: ${relativePath}`);
+  }
+  if (
+    agentId.includes(":") ||
+    segments.some((segment) => segment.includes(":"))
+  ) {
+    throw new UnsafeDirectoryError(
+      "Unsafe Memory output path: alternate data stream",
+    );
   }
   if (
     !["me", "timeline", "knowledge", "evidence"].includes(segments[0]!) &&

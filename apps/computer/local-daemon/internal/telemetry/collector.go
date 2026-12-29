@@ -156,6 +156,7 @@ type Collector struct {
 	sampleCacheTTL                 time.Duration
 
 	mu                    sync.Mutex
+	closed                bool
 	cachedSnapshot        *wire.SystemTelemetrySnapshot
 	cachedAt              time.Time
 	lastSampleAt          time.Time
@@ -262,10 +263,26 @@ func NewCollector(options Options) *Collector {
 }
 
 // Close releases resources owned by the Collector (such as the SQLite rollup DB
-// and idle loopback HTTP connections).
+// and idle loopback HTTP connections, including cached oMLX telemetry clients).
 func (c *Collector) Close() error {
 	if c == nil {
 		return nil
+	}
+	c.mu.Lock()
+	c.closed = true
+	var cachedOMLX []*omlxClient
+	if len(c.omlxClients) > 0 {
+		cachedOMLX = make([]*omlxClient, 0, len(c.omlxClients))
+		for _, client := range c.omlxClients {
+			if client != nil {
+				cachedOMLX = append(cachedOMLX, client)
+			}
+		}
+		clear(c.omlxClients)
+	}
+	c.mu.Unlock()
+	for _, client := range cachedOMLX {
+		client.CloseIdleConnections()
 	}
 	if c.ownsHTTPClient && c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()

@@ -878,6 +878,12 @@ describe("3+1 unified localmodels runtime hot-swap", () => {
     });
     await host.start();
 
+    // Aborting signal cancels waitUntilReady immediately before daemon is ready.
+    const abortController = new AbortController();
+    const abortedWait = daemon.waitUntilReady(15_000, abortController.signal);
+    abortController.abort();
+    expect(await abortedWait).toBe(false);
+
     // Mark daemon ready.
     lineCb?.(
       JSON.stringify({

@@ -1660,7 +1660,7 @@ describe("LocalModelsPage", () => {
     [
       "TOOL_INACTIVE",
       "Local models are off on lab-118",
-      "The Kit is installed",
+      "LingerX Model Runtime is installed",
     ],
     [
       "TOOL_FAILED",
@@ -2511,6 +2511,162 @@ describe("Model source", () => {
     return { listings, switches, tests };
   }
 
+  it.each([true, false])(
+    "discovers and switches self-hosted models without editing BYOK (Kit %s)",
+    async (kit) => {
+      const fixture = setup([labView()]);
+      const status = {
+        ...byokStatus,
+        direct_pi: true,
+        runtime: "pi",
+        self_hosted: {
+          active: false,
+          kit: false,
+          audio: false,
+          endpoint: { configured: false, key_saved: false },
+        },
+      };
+      const { switches, tests } = withSource(fixture, status);
+      const listings: unknown[] = [];
+      const endpoint = {
+        base_url: "https://studio.example.org",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+      };
+      fixture.runtime.server
+        .on("POST", modelsPath, ({ body }) => {
+          listings.push(body);
+          return Response.json({
+            kit,
+            audio: kit,
+            models: [{ id: "qwen", context_window: 32768, concurrency: 2 }],
+            url: endpoint.base_url + "/v1/models",
+          });
+        })
+        .on("POST", switchPath, ({ body, params }) => {
+          switches.push(body);
+          if (switches.length === 2)
+            return Response.json({
+              computer_id: params.computerId,
+              online: true,
+              viewer_is_owner: true,
+              status,
+            });
+          return Response.json({
+            computer_id: params.computerId,
+            online: true,
+            viewer_is_owner: true,
+            updated_agent_count: 0,
+            status: {
+              ...status,
+              mode: kit ? "local" : "byok",
+              self_hosted: {
+                kit,
+                audio: false,
+                active: true,
+                endpoint: {
+                  ...endpoint,
+                  model_id: "qwen",
+                  configured: true,
+                  key_saved: true,
+                },
+              },
+            },
+          });
+        });
+      await renderPage(fixture);
+      fireEvent.click(await screen.findByRole("tab", { name: "Self-hosted" }));
+      const url = screen.getByLabelText("Server URL");
+      expect(screen.getByLabelText("API key")).not.toHaveAttribute(
+        "placeholder",
+        "Saved",
+      );
+      fireEvent.change(url, { target: { value: endpoint.base_url } });
+      fireEvent.change(screen.getByLabelText("API key"), {
+        target: { value: "test-key" },
+      });
+      fireEvent.change(screen.getByLabelText("Model"), {
+        target: { value: "qwen" },
+      });
+      expect(
+        screen.getByRole("button", { name: "Save & Switch" }),
+      ).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Test" }));
+      expect(
+        await screen.findByText(
+          kit ? "LingerX Model Runtime" : "OpenAI compatible",
+        ),
+      ).toBeInTheDocument();
+      expect(listings).toEqual([
+        { ...endpoint, api_key: "test-key", self_hosted: true },
+      ]);
+      expect(tests).toEqual([]);
+      if (kit)
+        expect(
+          screen.getByRole("checkbox", { name: /Send audio/ }),
+        ).not.toBeChecked();
+      else
+        expect(
+          screen.queryByRole("checkbox", { name: /Send audio/ }),
+        ).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Save & Switch" }));
+      expect(await screen.findByText(/Model saved/)).toBeInTheDocument();
+      expect(switches).toEqual([
+        {
+          mode: kit ? "local" : "byok",
+          runtime: "pi",
+          self_hosted: { ...endpoint, api_key: "test-key", model_id: "qwen" },
+          ...(kit ? { kit_audio: false } : {}),
+        },
+      ]);
+      expect(screen.getByLabelText("API key")).toHaveValue("");
+      if (kit) expect(screen.getByLabelText(/Send audio/)).not.toBeChecked();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Remove connection" }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+      expect(await screen.findByText(/Connection removed/)).toBeInTheDocument();
+      expect(switches[1]).toEqual({ mode: "byok", forget_self_hosted: true });
+      fireEvent.click(screen.getByRole("tab", { name: /BYOK/u }));
+      expect(screen.getByLabelText("Model")).toHaveValue("vendor/model");
+    },
+  );
+
+  it("separates the server type from the empty model list hint", async () => {
+    const fixture = setup([labView()]);
+    withSource(fixture, {
+      ...byokStatus,
+      direct_pi: true,
+      runtime: "pi",
+      self_hosted: {
+        active: false,
+        kit: false,
+        audio: false,
+        endpoint: { configured: false, key_saved: false },
+      },
+    });
+    fixture.runtime.server.on("POST", modelsPath, () =>
+      Response.json({
+        kit: true,
+        audio: false,
+        models: [],
+        url: "https://studio.example.org/v1/runtimes",
+      }),
+    );
+    await renderPage(fixture);
+    fireEvent.click(await screen.findByRole("tab", { name: "Self-hosted" }));
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://studio.example.org" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    expect(
+      await screen.findByText(
+        "LingerX Model Runtime · No chat models are loaded. Load one on the server and refresh.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("distinguishes an independent model from an empty on-device library", async () => {
     const fixture = setup([
       labView({
@@ -2523,11 +2679,11 @@ describe("Model source", () => {
     withSource(fixture, {
       mode: "local",
       runtime: "pi",
-      runtime_model: "localmodels-lib-remote.abc123/qwen-4b",
+      runtime_model: "localmodels-lib-remote.abc123/local-qwen-4b",
     });
     await renderPage(fixture);
     expect(
-      await screen.findByText(/qwen-4b · Independent Kit/),
+      await screen.findByText(/^Qwen 4B · Self-hosted model/),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("region", { name: "Models on lab-118" }),

@@ -15,15 +15,16 @@ const maxRuntimeFailureDetailRunes = 500
 // PublicRuntimeFailure carries the structured public failure classification and
 // an optional redacted, single-line diagnostic detail for Activity display.
 type PublicRuntimeFailure struct {
-	Code                     string `json:"code"`
-	RuntimeType              string `json:"runtime_type,omitempty"`
-	RuntimeVersion           string `json:"runtime_version,omitempty"`
-	Detail                   string `json:"detail,omitempty"`
-	QuotaResetsAt            string `json:"quota_resets_at,omitempty"`
-	ProfileID                string `json:"profile_id,omitempty"`
-	AccountEmail             string `json:"account_email,omitempty"`
-	ExecutableOverride       string `json:"executable_override,omitempty"`
-	ExecutableOverrideSource string `json:"executable_override_source,omitempty"`
+	Code                     string        `json:"code"`
+	RuntimeType              string        `json:"runtime_type,omitempty"`
+	RuntimeVersion           string        `json:"runtime_version,omitempty"`
+	Detail                   string        `json:"detail,omitempty"`
+	QuotaResetsAt            string        `json:"quota_resets_at,omitempty"`
+	ProfileID                string        `json:"profile_id,omitempty"`
+	AccountEmail             string        `json:"account_email,omitempty"`
+	ExecutableOverride       string        `json:"executable_override,omitempty"`
+	ExecutableOverrideSource string        `json:"executable_override_source,omitempty"`
+	McpDiagnosis             *McpDiagnosis `json:"mcp_diagnosis,omitempty"`
 }
 
 var runtimeVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$`)
@@ -53,7 +54,7 @@ func terminalRuntimeFailure(raw json.RawMessage) (*PublicRuntimeFailure, error) 
 	}
 	// A failure observed without a selected Runtime names none.
 	switch failure.RuntimeType {
-	case "", "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
+	case "", "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh", "acp":
 	default:
 		return nil, ErrInvalid
 	}
@@ -92,6 +93,13 @@ func terminalRuntimeFailure(raw json.RawMessage) (*PublicRuntimeFailure, error) 
 	case "", "env", "config":
 	default:
 		return nil, ErrInvalid
+	}
+	if failure.McpDiagnosis != nil {
+		normalized, err := ValidateAndNormalizeMcpDiagnosis(failure.McpDiagnosis)
+		if err != nil {
+			return nil, ErrInvalid
+		}
+		failure.McpDiagnosis = normalized
 	}
 	return &failure, nil
 }
@@ -173,6 +181,9 @@ func PublicRuntimeFailureModel(failure *PublicRuntimeFailure) *httpapi.AgentRunt
 				model.ExecutableOverrideSource = &src
 			}
 		}
+	}
+	if failure.McpDiagnosis != nil {
+		model.McpDiagnosis = PublicMcpDiagnosisModel(failure.McpDiagnosis)
 	}
 	return model
 }

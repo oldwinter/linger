@@ -54,7 +54,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,7 +84,6 @@ import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
-import kotlinx.coroutines.launch
 
 private const val TERMINAL_OUTPUT_CHUNK_LINES = 40
 
@@ -155,7 +153,6 @@ fun TerminalDetailScreen(
     val outputChunks = remember(displayed) { chunkTerminalOutput(displayed) }
 
     val listState = rememberLazyListState()
-    val coroutineScope = rememberCoroutineScope()
     var autoFollow by remember(address, computerId) { mutableStateOf(true) }
     var userScrolled by remember(address, computerId) { mutableStateOf(false) }
     var sharedHScrollPx by remember(address, computerId, detail.wrapLines) { mutableIntStateOf(0) }
@@ -195,12 +192,8 @@ fun TerminalDetailScreen(
         haptics?.tick()
         autoFollow = true
         userScrolled = false
+        // The sequence change drives the same single scroll as incoming output.
         controller.requestScrollToBottom()
-        if (outputChunks.isNotEmpty()) {
-            coroutineScope.launch {
-                listState.animateScrollToItem(outputChunks.size)
-            }
-        }
     }
 
     val headerAndPlate: @Composable (Modifier) -> Unit = { topMod ->

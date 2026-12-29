@@ -92,7 +92,7 @@ func (r rpcRequest) startsCatalog() bool {
 
 func (p *proxy) observeCatalog(request rpcRequest, status int, contentType string, body []byte, complete bool) {
 	if status < 200 || status > 299 {
-		p.catalog.finish(fmt.Errorf("%s returned HTTP %d", request.Method, status))
+		p.catalog.finish(HTTPStatusError{Method: request.Method, StatusCode: status})
 		return
 	}
 	if !complete {

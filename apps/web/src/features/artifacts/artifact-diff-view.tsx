@@ -78,6 +78,26 @@ function splitCellClassName(line: ArtifactDiffLine | null): string {
   return "text-app-body";
 }
 
+function isValidDocumentVersion(
+  entry: unknown,
+): entry is TeamHubDocumentVersion {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    return false;
+  }
+  const record = entry as Record<string, unknown>;
+  return (
+    typeof record.id === "string" &&
+    record.id.trim().length > 0 &&
+    typeof record.version_number === "number" &&
+    Number.isFinite(record.version_number)
+  );
+}
+
+function normalizeDocumentVersions(raw: unknown): TeamHubDocumentVersion[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isValidDocumentVersion);
+}
+
 function useArtifactDiffData({
   client,
   currentText,
@@ -113,7 +133,7 @@ function useArtifactDiffData({
     )
       .then((response) => {
         if (!active || controller.signal.aborted) return;
-        const sorted = [...(response.items ?? [])].sort(
+        const sorted = normalizeDocumentVersions(response?.items).sort(
           (left, right) => right.version_number - left.version_number,
         );
         setVersionsState({ items: sorted, status: "ready" });

@@ -35,8 +35,12 @@ func (c *KitClient) remoteProvider(id string) string {
 }
 
 func remoteProvider(origin, id string) string {
+	return endpointProvider(remoteKitPrefix, origin, id)
+}
+
+func endpointProvider(prefix, origin, id string) string {
 	sum := sha256.Sum256([]byte(origin + "/" + id))
-	return fmt.Sprintf("%s%x", remoteKitPrefix, sum[:12])
+	return fmt.Sprintf("%s%x", prefix, sum[:12])
 }
 
 // Check the inference surface at connection time. Earlier HTTP Kits only
@@ -68,12 +72,12 @@ func (c *KitClient) offersChat(ctx context.Context, specs ...DirectPiModelSpec) 
 }
 
 func (c *KitClient) remoteSpec(ctx context.Context, id string, requireAudio, connecting bool) (DirectPiModelSpec, error) {
+	if !validRemoteKitSelectorLength(id) {
+		return DirectPiModelSpec{}, invalidHostedEndpoint()
+	}
 	r, legacy, err := c.runtimeFor(ctx, id, requireAudio)
 	if err != nil {
-		if errors.Is(err, airgap.ErrBlocked) {
-			return DirectPiModelSpec{}, err
-		}
-		return DirectPiModelSpec{}, errors.New("no matching Kit chat model")
+		return DirectPiModelSpec{}, err
 	}
 	if r.Inference.Protocol != "openai-chat" {
 		return DirectPiModelSpec{}, errors.New("no matching Kit chat model")
@@ -152,6 +156,9 @@ func readRemoteConnection(state, selector string) (remoteConnection, error) {
 }
 
 func (m *ModelSource) saveRemoteLocked(spec DirectPiModelSpec, paths map[string]string, audio bool) (wire.ModelSourceStatus, error) {
+	if len(spec.PiModel) > maxRuntimeModelSelectorBytes {
+		return wire.ModelSourceStatus{}, invalidHostedEndpoint()
+	}
 	path := connectionPath(m.stateDir, spec.Provider)
 	prior, err := privatefs.ReadFile(path, 8192)
 	missing := errors.Is(err, os.ErrNotExist)
@@ -203,29 +210,11 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 	defer cancel()
 	stop := context.AfterFunc(l.ctx, cancel)
 	defer stop()
-	// Serialize only updates for this selector. Waiting consumes the same
-	// admission budget as discovery and can be interrupted by cancellation.
-	for {
-		l.mu.Lock()
-		wait := l.remoteChecks[selector]
-		if wait == nil {
-			l.remoteChecks[selector] = make(chan struct{})
-			l.mu.Unlock()
-			break
-		}
-		l.mu.Unlock()
-		select {
-		case <-probe.Done():
-			return probe.Err()
-		case <-wait:
-		}
+	release, err := l.lockRemote(probe, selector)
+	if err != nil {
+		return err
 	}
-	defer func() {
-		l.mu.Lock()
-		close(l.remoteChecks[selector])
-		delete(l.remoteChecks, selector)
-		l.mu.Unlock()
-	}()
+	defer release()
 	if probe.Err() != nil {
 		return probe.Err()
 	}
@@ -235,8 +224,9 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 		if prior != nil {
 			l.mu.Lock()
 			delete(l.remote, selector)
-			l.cancelPrefixWarmupLocked(selector)
+			_, cancels := l.cancelPrefixWarmupLocked(selector)
 			l.mu.Unlock()
+			invokeCancelFuncs(cancels)
 			prior.spec.kit.Close()
 			l.runtimeChanged()
 		}
@@ -261,8 +251,9 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 		if prior != nil {
 			l.mu.Lock()
 			delete(l.remote, selector)
-			l.cancelPrefixWarmupLocked(selector)
+			_, cancels := l.cancelPrefixWarmupLocked(selector)
 			l.mu.Unlock()
+			invokeCancelFuncs(cancels)
 			if prior.spec.kit != c {
 				prior.spec.kit.Close()
 			}
@@ -277,21 +268,29 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 		}
 		return failed
 	}
-	changed := prior == nil || prior.spec.kit != c || prior.spec.runtime.instanceID != spec.runtime.instanceID || prior.spec.runtime.revision != spec.runtime.revision
 	if !managedPiMatchesLocalSpec(l.stateDirectory, spec) {
 		if _, _, err := upsertLocalPiModelSpecs(l.stateDirectory, []DirectPiModelSpec{spec}, ""); err != nil {
 			c.Close()
 			return failed
 		}
 	}
+	return l.registerRemote(spec)
+}
+
+// Use the same observed load for initial discovery and later admission.
+func (l *Library) registerRemote(spec DirectPiModelSpec) error {
+	id, selector, c := spec.libraryID, spec.PiModel, spec.kit
+	l.mu.Lock()
+	prior := l.remote[selector]
+	changed := prior == nil || prior.spec.kit != c || prior.spec.runtime.instanceID != spec.runtime.instanceID || prior.spec.runtime.revision != spec.runtime.revision
 	if !changed {
+		l.mu.Unlock()
 		return nil
 	}
 	load := &remoteLoad{spec: spec, instance: &PiModelInstance{id, selector, spec.BaseURL}}
 	if prior != nil && prior.spec.kit == c && prior.spec.runtime.instanceID == spec.runtime.instanceID {
 		load.instance = prior.instance
 	}
-	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		c.Close()
@@ -305,4 +304,32 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 	}
 	l.runtimeChanged()
 	return nil
+}
+
+// Connection removal must wait for in-flight admission to finish writing
+// its Pi profile so an old response cannot recreate a deleted credential.
+func (l *Library) lockRemote(ctx context.Context, selector string) (func(), error) {
+	// Serialize only updates for this selector. Waiting consumes the same
+	// admission budget as discovery and can be interrupted by cancellation.
+	for {
+		l.mu.Lock()
+		wait := l.remoteChecks[selector]
+		if wait == nil {
+			l.remoteChecks[selector] = make(chan struct{})
+			l.mu.Unlock()
+			break
+		}
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wait:
+		}
+	}
+	return func() {
+		l.mu.Lock()
+		close(l.remoteChecks[selector])
+		delete(l.remoteChecks, selector)
+		l.mu.Unlock()
+	}, nil
 }

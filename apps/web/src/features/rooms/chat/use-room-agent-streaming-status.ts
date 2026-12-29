@@ -85,17 +85,36 @@ export function useRoomAgentStreamingStatus({
   };
 }
 
-function mergeRunStatuses(
-  liveRunStatuses: readonly TeamHubRunStatus[],
-  historicalRunStatuses: readonly TeamHubRunStatus[],
+function isValidRunStatusEntry(
+  runStatus: TeamHubRunStatus | null | undefined,
+): runStatus is TeamHubRunStatus {
+  return (
+    runStatus != null &&
+    typeof runStatus === "object" &&
+    typeof runStatus.id === "string" &&
+    runStatus.id.trim().length > 0 &&
+    runStatus.agent != null &&
+    typeof runStatus.agent === "object" &&
+    typeof runStatus.agent.id === "string" &&
+    runStatus.agent.id.trim().length > 0
+  );
+}
+
+export function mergeRunStatuses(
+  liveRunStatuses: readonly (TeamHubRunStatus | null | undefined)[],
+  historicalRunStatuses: readonly (TeamHubRunStatus | null | undefined)[],
 ) {
   const runStatusesById = new Map<string, TeamHubRunStatus>();
-  for (const runStatus of historicalRunStatuses) {
-    if (runStatus.status === "active") continue;
+  for (const runStatus of historicalRunStatuses ?? []) {
+    if (!isValidRunStatusEntry(runStatus) || runStatus.status === "active") {
+      continue;
+    }
     mergeRunStatusSnapshot(runStatusesById, runStatus);
   }
-  for (const runStatus of liveRunStatuses)
+  for (const runStatus of liveRunStatuses ?? []) {
+    if (!isValidRunStatusEntry(runStatus)) continue;
     mergeRunStatusSnapshot(runStatusesById, runStatus);
+  }
 
   const latestActiveRunStatusByAgentId = new Map<string, TeamHubRunStatus>();
   for (const runStatus of runStatusesById.values()) {
@@ -113,11 +132,15 @@ function mergeRunStatuses(
         latestActiveRunStatusByAgentId.get(runStatus.agent.id)?.id ===
           runStatus.id,
     )
-    .sort((left, right) =>
-      left.created_at === right.created_at
+    .sort((left, right) => {
+      const leftCreatedAt =
+        typeof left.created_at === "string" ? left.created_at : "";
+      const rightCreatedAt =
+        typeof right.created_at === "string" ? right.created_at : "";
+      return leftCreatedAt === rightCreatedAt
         ? left.id.localeCompare(right.id)
-        : left.created_at.localeCompare(right.created_at),
-    );
+        : leftCreatedAt.localeCompare(rightCreatedAt);
+    });
 }
 
 function mergeRunStatusSnapshot(

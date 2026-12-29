@@ -20,14 +20,14 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   firstForkPr: 4,
   firstForkCommit: "28df5e91",
   firstForkDate: "2026-11-13",
-  // Snapshot of v0.15.0 at b8cbb57b8, excluding this Evolution Atlas PR.
-  latestReleaseTag: "v0.15.0",
-  latestReleaseDate: "2026-12-27",
-  forkExclusiveCommits: 3185,
-  formalReleases: 35,
-  upstreamSyncs: 150,
-  evolutionDays: 45,
-  mergedPrs: 1678,
+  // Snapshot of v0.16.1 at 22efbfc55, excluding this Evolution Atlas PR.
+  latestReleaseTag: "v0.16.1",
+  latestReleaseDate: "2026-12-28",
+  forkExclusiveCommits: 3333,
+  formalReleases: 37,
+  upstreamSyncs: 151,
+  evolutionDays: 46,
+  mergedPrs: 1826,
 };
 
 export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
@@ -121,6 +121,12 @@ export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
     epochId: "craft",
     versionMatch: "v0.15",
     focusNodeId: "agent-ops-canvas-v015",
+  },
+  {
+    label: "v0.16.1",
+    epochId: "craft",
+    versionMatch: "v0.16",
+    focusNodeId: "html-artifact-preview-workbench-v0161",
   },
 ];
 
@@ -262,6 +268,73 @@ export function resolveCurrentVersionTag(
   return /^\d/u.test(bare) ? `v${bare}` : cleaned;
 }
 
+function normalizeVersionKey(version: string | undefined): string | null {
+  if (typeof version !== "string") return null;
+  const trimmed = version.trim();
+  if (!trimmed) return null;
+  const normalized = /^\d/u.test(trimmed) ? `v${trimmed}` : trimmed;
+  return normalized.toLowerCase();
+}
+
+/**
+ * Resolves the canonical milestone anchor for a specific release tag (e.g.
+ * `"v0.16.0"` vs `"v0.16.1"`). Matches by exact release version first—preferring
+ * a declared spine `focusNodeId` of that exact version, then an anchor node of
+ * that exact version, then the first node of that exact version—and falls back
+ * to minor-series matching only when no exact-version node exists (unless
+ * `exactOnly` is set).
+ */
+export function resolveReleaseAnchorNode(
+  version: string | undefined,
+  nodes: readonly EvolutionNodeDefinition[] = EVOLUTION_NODES,
+  options: { readonly exactOnly?: boolean } = {},
+): EvolutionNodeDefinition | undefined {
+  const targetKey = normalizeVersionKey(version);
+  if (!targetKey) return undefined;
+
+  const exactSpine = FORMAL_SPINE_RELEASES.find(
+    (entry) => normalizeVersionKey(entry.label) === targetKey,
+  );
+  if (exactSpine?.focusNodeId) {
+    const spineNode = nodes.find((node) => node.id === exactSpine.focusNodeId);
+    if (spineNode && normalizeVersionKey(spineNode.version) === targetKey) {
+      return spineNode;
+    }
+  }
+
+  const exactMatches = nodes.filter(
+    (node) => normalizeVersionKey(node.version) === targetKey,
+  );
+  if (exactMatches.length > 0) {
+    return (
+      exactMatches.find((node) => node.prominence === "anchor") ??
+      exactMatches[0]
+    );
+  }
+
+  if (options.exactOnly) return undefined;
+
+  const minorSpine = FORMAL_SPINE_RELEASES.find((entry) =>
+    matchesSpineTickVersion(version, entry),
+  );
+  if (minorSpine?.focusNodeId) {
+    const spineNode = nodes.find((node) => node.id === minorSpine.focusNodeId);
+    if (spineNode) return spineNode;
+  }
+
+  const minorMatches = nodes.filter((node) =>
+    matchesVersionMinorSeries(node.version, version),
+  );
+  if (minorMatches.length > 0) {
+    return (
+      minorMatches.find((node) => node.prominence === "anchor") ??
+      minorMatches[0]
+    );
+  }
+
+  return undefined;
+}
+
 export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
   {
     id: "genesis",
@@ -284,8 +357,8 @@ export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
   {
     id: "craft",
     numeral: "IV",
-    versionSpan: "v0.4.2 – v0.15.0",
-    dateSpan: "2026-12-12 – 12-27",
+    versionSpan: "v0.4.2 – v0.16.1",
+    dateSpan: "2026-12-12 – 12-28",
   },
   {
     id: "horizon",
@@ -1658,7 +1731,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["privacy-airlock-magpie"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: { kind: "route", pathSuffix: "/temporary-chat" },
   },
@@ -1675,7 +1747,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["markdown-inline-preview-editor-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1696,7 +1767,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["token-efficiency-forget"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1717,7 +1787,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["markdown-inline-preview-editor-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1738,7 +1807,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["cli-parity-tierc"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/tools/cli-tools" },
   },
@@ -1755,7 +1823,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["resumable-project-terminals"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     action: { kind: "terminal" },
   },
   {
@@ -1771,7 +1838,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["privacy-airlock-magpie"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1792,7 +1858,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["side-chat-btw"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1813,7 +1878,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["horizon-my-helpers"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     action: { kind: "helpers" },
   },
   {
@@ -1829,7 +1893,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["skills-hub-routines"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/skills" },
   },
@@ -1846,7 +1909,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["single-reply-read-aloud-atlas-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1867,7 +1929,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["custom-rail-town-polish"],
     platforms: ["desktop"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "route",
@@ -1888,7 +1949,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["group-threads-steer-calm-ux"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1909,7 +1969,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["cua-human-takeover-guard-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/computers" },
   },
@@ -1926,7 +1985,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["cli-parity-tierc"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     action: { kind: "terminal" },
   },
   {
@@ -1942,7 +2000,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["companion-cloud-e2ee"],
     platforms: ["web", "desktop", "android", "ios"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/phones" },
   },
@@ -1959,7 +2016,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["multimodal-hub-hardware-fit-v013"],
     platforms: ["desktop"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "models",
     action: { kind: "route", pathSuffix: "/settings/models" },
   },
@@ -1976,7 +2032,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["local-models-voice-gateway-v012"],
     platforms: ["desktop"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "models",
     action: { kind: "route", pathSuffix: "/settings/models" },
   },
@@ -1993,7 +2048,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["multimodal-hub-hardware-fit-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "models",
     action: { kind: "route", pathSuffix: "/settings/models" },
   },
@@ -2010,7 +2064,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["single-reply-read-aloud-atlas-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2031,7 +2084,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["group-threads-steer-calm-ux"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2059,7 +2111,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["cua-human-takeover-guard-v013"],
     platforms: ["desktop"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2080,7 +2131,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["chat-controls-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2101,7 +2151,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["chat-controls-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2122,7 +2171,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["custom-rail-town-polish"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2143,7 +2191,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["town-dark-cmdk"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     action: {
       kind: "info",
       repoPath: "apps/web/src/features/search/command-palette-lingerx",
@@ -2163,7 +2210,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["custom-rail-town-polish"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "route",
@@ -2184,7 +2230,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["privacy-airlock-magpie"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     action: {
       kind: "info",
       repoPath: "apps/web/src/features/auth/local-authenticated-state.ts",
@@ -2204,7 +2249,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["multimodal-hub-hardware-fit-v013"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2225,7 +2269,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["group-threads-steer-calm-ux"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2246,7 +2289,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["ios-swift-android-local-v011"],
     platforms: ["android", "ios"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/phones" },
   },
@@ -2263,7 +2305,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["ios-swift-android-local-v011"],
     platforms: ["android", "ios"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/phones" },
   },
@@ -2280,7 +2321,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["simple-expert-modes", "desktop-controls-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "route",
@@ -2301,7 +2341,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["seamless-updates-about"],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "info",
@@ -2322,7 +2361,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["storage-files-library-trash-v012"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "wiki",
     action: { kind: "route", pathSuffix: "/library/gallery" },
   },
@@ -2339,7 +2377,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["browser-choice-v014", "cua-human-takeover-guard-v013"],
     platforms: ["desktop"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "computers",
     action: {
       kind: "route",
@@ -2360,7 +2397,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["model-storage-v014", "multimodal-hub-hardware-fit-v013"],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "models",
     action: { kind: "route", pathSuffix: "/settings/models" },
   },
@@ -2377,7 +2413,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["local-model-metrics-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "models",
     action: {
       kind: "route",
@@ -2398,7 +2433,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["chat-controls-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2419,7 +2453,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["safe-cleanup-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2440,7 +2473,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["assistant-background-v014", "horizon-another-me-crew"],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "route",
@@ -2461,7 +2493,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["terminal-health-v014", "resumable-project-terminals"],
     platforms: ["web", "desktop"],
     tier: "expert",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "terminal" },
   },
@@ -2478,7 +2509,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["paused-follow-ups-v014"],
     platforms: ["web", "desktop", "android", "ios"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2507,7 +2537,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["codex-follow-up-v014", "companion-connection-v014"],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "route", pathSuffix: "/settings/computers" },
   },
@@ -2524,7 +2553,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["android-hybrid-v2"],
     platforms: ["android"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/phones" },
   },
@@ -2550,7 +2578,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["live-studio-bot-fm", "verification-apps-stop-v014"],
     platforms: ["web", "desktop"],
     tier: "labs",
-    recentDelta: true,
     labFeatureId: "live-studio",
     activityModule: "studio",
     action: {
@@ -2572,7 +2599,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["verification-apps-stop-v014", "needs-you-inbox"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -2593,7 +2619,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["nine-im-channels-sidechat-v012", "daemon-quota-hygiene-v014"],
     platforms: ["web", "desktop"],
     tier: "expert",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/channels" },
   },
@@ -2617,7 +2642,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["ios-swift-android-local-v011", "mobile-workspace-v014"],
     platforms: ["android"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/phones" },
   },
@@ -2645,7 +2669,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["android", "ios", "web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/phones" },
   },
@@ -2662,7 +2685,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["watch-pip-v014", "browser-choice-v014"],
     platforms: ["desktop", "web"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "route", pathSuffix: "/settings/computers" },
   },
@@ -2679,7 +2701,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["shared-cli-v014", "message-receipts-v014"],
     platforms: ["desktop", "web"],
     tier: "expert",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "route", pathSuffix: "/settings/tools/cli-tools" },
   },
@@ -2696,7 +2717,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["agent-cli-diagnostics-dryrun-v015"],
     platforms: ["desktop", "web"],
     tier: "expert",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "route", pathSuffix: "/settings/mcp" },
   },
@@ -2713,7 +2733,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["terminal-workbench-v014"],
     platforms: ["web", "desktop"],
     tier: "expert",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "terminal" },
   },
@@ -2733,7 +2752,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "wiki",
     action: { kind: "route", pathSuffix: "/library/meetings" },
   },
@@ -2750,7 +2768,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["image-gallery-v014", "quote-block-v014"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "wiki",
     action: { kind: "route", pathSuffix: "/library/gallery" },
   },
@@ -2767,7 +2784,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["living-wiki-diff", "storage-files-library-trash-v012"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "wiki",
     action: { kind: "route", pathSuffix: "/library/wiki" },
   },
@@ -2787,7 +2803,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "models",
     action: { kind: "route", pathSuffix: "/settings/gateway" },
   },
@@ -2808,7 +2823,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "route",
@@ -2829,7 +2843,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["daemon-quota-hygiene-v014", "model-recovery-v014"],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "computers",
     action: { kind: "route", pathSuffix: "/settings/computers" },
   },
@@ -2857,7 +2870,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: {
       kind: "route",
@@ -2882,7 +2894,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: { kind: "route", pathSuffix: "/temporary-chat" },
   },
@@ -2902,9 +2913,639 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     ],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: { kind: "route", pathSuffix: "/wrapped" },
+  },
+
+  // --- v0.16.0 Milestones ---
+  {
+    id: "artifact-diff-offline-export-v016",
+    epochId: "craft",
+    lineageId: "knowledge",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2728],
+    commits: ["2a811c2e"],
+    parentIds: [
+      "markdown-inline-preview-editor-v013",
+      "wiki-rollback-drop-inbox-v015",
+    ],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: {
+      kind: "route",
+      pathSuffix: "/rooms",
+      labelKey: "actionOpenRooms",
+    },
+  },
+  {
+    id: "personal-voice-vocab-wiki-v016",
+    epochId: "craft",
+    lineageId: "knowledge",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2756, 2778, 2763],
+    commits: ["e779aa69", "5751b815", "f25b2dcf"],
+    parentIds: [
+      "meeting-workspace-3view-v015",
+      "chat-infographics-media-annotation-v015",
+    ],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "voice",
+    action: {
+      kind: "info",
+      repoPath: "docs/anarlog-wave1-contract.md",
+      prNumber: 2756,
+    },
+  },
+  {
+    id: "calm-composer-activity-summary-v016",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2638, 2286, 2668, 2733, 2678, 2679],
+    commits: [
+      "85dc0656",
+      "19eef9d1",
+      "4773fbf2",
+      "ee8ac6d1",
+      "b8062c5b",
+      "510a04a3",
+    ],
+    parentIds: ["everyday-mode-declutter-v015", "assistant-background-v014"],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: {
+      kind: "route",
+      pathSuffix: "/rooms",
+      labelKey: "actionOpenRooms",
+    },
+  },
+  {
+    id: "offline-dictation-capsule-v016",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2785, 2773, 2650],
+    commits: ["7c904e2e", "7236a842", "7a2b571f"],
+    parentIds: ["hud-island-handoff", "local-models-voice-gateway-v012"],
+    platforms: ["desktop"],
+    tier: "desktop",
+    recentDelta: true,
+    activityModule: "voice",
+    action: {
+      kind: "info",
+      repoPath: "docs/anarlog-wave2-contract.md",
+      prNumber: 2785,
+    },
+  },
+  {
+    id: "ops-canvas-context-zones-v016",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2732, 2755, 2781],
+    commits: ["c8637963", "6d993bdf", "a4f9b150"],
+    parentIds: ["agent-ops-canvas-v015"],
+    platforms: ["web", "desktop"],
+    tier: "labs",
+    recentDelta: true,
+    labFeatureId: "live-studio",
+    activityModule: "studio",
+    action: {
+      kind: "lab-route",
+      featureId: "live-studio",
+      pathSuffix: "/studio",
+    },
+  },
+  {
+    id: "automations-quota-approval-guard-v016",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2592],
+    commits: ["ecf6e6a6"],
+    parentIds: ["automation-wave2-events", "active-goal-steering-v015"],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/automations" },
+  },
+  {
+    id: "cua-blocked-apps-privacy-v016",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2577, 2591],
+    commits: ["f7335d1e", "33acc9d6"],
+    parentIds: [
+      "desktop-cua-pip-containers-v015",
+      "privacy-shield-sandbox-passport-v015",
+    ],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "computers",
+    action: {
+      kind: "route",
+      pathSuffix: "/settings/computers?tab=computer-use",
+      labelKey: "actionOpenComputers",
+    },
+  },
+  {
+    id: "omlx-prefill-abort-keychain-v016",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2738, 2737, 2652, 2764],
+    commits: ["49291b79", "88148a1d", "5e2f25e3", "74669b8a"],
+    parentIds: [
+      "model-runtime-presets-v014",
+      "local-reading-progress-v014",
+      "daemon-adaptive-memory-v015",
+    ],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "models",
+    action: { kind: "route", pathSuffix: "/settings/models" },
+  },
+  {
+    id: "cli-brief-catchup-preflight-v016",
+    epochId: "craft",
+    lineageId: "workbench",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2730, 2765, 2771, 2661, 2784],
+    commits: ["5ee7abd7", "e4388699", "d69a8e46", "8321c6f0", "964e58b4"],
+    parentIds: [
+      "agent-cli-diagnostics-dryrun-v015",
+      "cli-approval-stream-mcp-v015",
+    ],
+    platforms: ["desktop", "web"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "computers",
+    action: { kind: "route", pathSuffix: "/settings/tools/cli-tools" },
+    secondaryAction: {
+      kind: "terminal",
+      labelKey: "actionOpenTerminal",
+    },
+  },
+  {
+    id: "airgap-security-perf-tlc-v016",
+    epochId: "craft",
+    lineageId: "workbench",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [
+      2632, 2643, 2640, 2646, 2633, 2657, 2725, 2724, 2757, 2775, 2729, 2782,
+    ],
+    commits: [
+      "3bed3d88",
+      "9e725265",
+      "040c2b16",
+      "d72bd2cc",
+      "cb060c73",
+      "c1e54ffa",
+      "7dc6fc8a",
+      "6ac002cf",
+      "755d49fc",
+      "a1869783",
+      "b5ca1660",
+      "9bca03ab",
+    ],
+    parentIds: [
+      "formal-tla-foundation",
+      "privacy-shield-sandbox-passport-v015",
+      "standalone-unified-gateway-v015",
+    ],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    action: {
+      kind: "info",
+      repoPath: ".agents/skills/document-durability",
+      prNumber: 2782,
+    },
+  },
+  {
+    id: "android-hexagon-voice-continuity-v016",
+    epochId: "craft",
+    lineageId: "horizon",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2758, 2701, 2760, 2766],
+    commits: ["d92d177e", "3f7eac3f", "ca36fa09", "5eb52493"],
+    parentIds: [
+      "android-multi-engine-ai-v015",
+      "mobile-dual-mode-tactile-v015",
+    ],
+    platforms: ["android", "ios"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/phones" },
+  },
+  {
+    id: "live-studio-pocket-ensemble-v016",
+    epochId: "craft",
+    lineageId: "horizon",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.0",
+    date: "2026-12-27",
+    prs: [2723],
+    commits: ["4df15d49"],
+    parentIds: ["agent-ops-canvas-v015", "live-studio-bot-fm"],
+    platforms: ["web", "desktop"],
+    tier: "labs",
+    recentDelta: true,
+    labFeatureId: "live-studio",
+    activityModule: "studio",
+    action: {
+      kind: "lab-route",
+      featureId: "live-studio",
+      pathSuffix: "/studio",
+    },
+  },
+
+  // --- v0.16.1 Milestones ---
+  {
+    id: "html-artifact-preview-workbench-v0161",
+    epochId: "craft",
+    lineageId: "knowledge",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2858, 2886],
+    commits: ["36a9e66b", "c74b1c77"],
+    parentIds: [
+      "artifact-diff-offline-export-v016",
+      "chat-infographics-media-annotation-v015",
+    ],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: {
+      kind: "route",
+      pathSuffix: "/rooms",
+      labelKey: "actionOpenRooms",
+    },
+  },
+  {
+    id: "personal-pulse-v2-engine-v0161",
+    epochId: "craft",
+    lineageId: "knowledge",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2772, 2787, 2947],
+    commits: ["6db9f189", "fa907546", "a0d0e35f"],
+    parentIds: ["personal-pulse-workspace", "wiki-rollback-drop-inbox-v015"],
+    platforms: ["web", "desktop"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "wiki",
+    action: {
+      kind: "info",
+      repoPath: "docs/personal-pulse-v2-contract.md",
+      prNumber: 2772,
+    },
+  },
+  {
+    id: "everyday-mode-models-hub-v0161",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2780, 2777, 2847, 2587, 2946],
+    commits: ["e3217df1", "8e18b0e2", "ac6d51ca", "1886775a", "3115c30a"],
+    parentIds: [
+      "everyday-mode-declutter-v015",
+      "calm-composer-activity-summary-v016",
+    ],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/models" },
+    secondaryAction: {
+      kind: "route",
+      pathSuffix: "/settings/general",
+      labelKey: "actionOpenGeneralSettings",
+    },
+  },
+  {
+    id: "agent-activity-loading-ring-v0161",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2791, 2786, 2842, 2936],
+    commits: ["925d38ac", "70141a03", "915837d5", "e20d43ff"],
+    parentIds: ["sidebar-status-v014", "calm-composer-activity-summary-v016"],
+    platforms: ["web", "desktop"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: {
+      kind: "route",
+      pathSuffix: "/rooms",
+      labelKey: "actionOpenRooms",
+    },
+  },
+  {
+    id: "ops-canvas-workflow-templates-v0161",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2731, 2674, 2839, 2937],
+    commits: ["572b3659", "0896a131", "184efd8d", "b6e0ec9f"],
+    parentIds: ["ops-canvas-context-zones-v016"],
+    platforms: ["web", "desktop"],
+    tier: "labs",
+    recentDelta: true,
+    labFeatureId: "live-studio",
+    activityModule: "studio",
+    action: {
+      kind: "info",
+      repoPath: "docs/ops-canvas-phase3-contract.md",
+      prNumber: 2731,
+    },
+  },
+  {
+    id: "meeting-call-detector-focus-voice-v0161",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2809, 2870, 2944],
+    commits: ["12fb1517", "81ea70bf", "d02b0e65"],
+    parentIds: [
+      "offline-dictation-capsule-v016",
+      "meeting-workspace-3view-v015",
+    ],
+    platforms: ["desktop"],
+    tier: "desktop",
+    recentDelta: true,
+    activityModule: "voice",
+    action: {
+      kind: "info",
+      repoPath: "docs/anarlog-wave2-contract.md",
+      prNumber: 2809,
+    },
+  },
+  {
+    id: "win11-sandbox-execute-security-v0161",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2857, 2843, 2876, 2932, 2846, 2848, 2939, 2793, 2852],
+    commits: [
+      "d74eda93",
+      "a14d630f",
+      "19968cbb",
+      "7c82db4f",
+      "52fcfb44",
+      "8a5ecbf7",
+      "c04ba5d8",
+      "ba02ed36",
+      "4498d7ec",
+    ],
+    parentIds: [
+      "cua-blocked-apps-privacy-v016",
+      "privacy-shield-sandbox-passport-v015",
+    ],
+    platforms: ["desktop"],
+    tier: "desktop",
+    recentDelta: true,
+    activityModule: "computers",
+    action: {
+      kind: "info",
+      repoPath:
+        "apps/computer/local-daemon/internal/process/sandbox/sandbox_windows_acl.go",
+      prNumber: 2857,
+    },
+  },
+  {
+    id: "local-models-abort-omlx-hardening-v0161",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2811, 2734, 2881, 2882, 2869, 2878, 2900, 2940, 2856, 2895],
+    commits: [
+      "f5a0ed2c",
+      "ba2defcd",
+      "dcfff5b1",
+      "b1aa4494",
+      "8cc19bc2",
+      "2da32d88",
+      "ea6e519c",
+      "d92715a0",
+      "872700ea",
+      "ba8d648a",
+    ],
+    parentIds: [
+      "omlx-prefill-abort-keychain-v016",
+      "standalone-unified-gateway-v015",
+    ],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "models",
+    action: {
+      kind: "info",
+      repoPath: "docs/local-inference.md",
+      prNumber: 2811,
+    },
+  },
+  {
+    id: "cli-mcp-perf-upstream-sync151-v0161",
+    epochId: "craft",
+    lineageId: "workbench",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [
+      2651, 2828, 2865, 2790, 2666, 2792, 2829, 2867, 2901, 2949, 2850, 2874,
+      2891,
+    ],
+    commits: [
+      "79a994e5",
+      "ca23a6ce",
+      "a5cff9ef",
+      "bda8b42f",
+      "4c09ff58",
+      "d114aea1",
+      "b37c0da4",
+      "b483da8a",
+      "c746c5fb",
+      "8c298019",
+      "b296a494",
+      "9d492d31",
+      "0225aa7b",
+    ],
+    parentIds: [
+      "cli-brief-catchup-preflight-v016",
+      "channel-reliability-run-bridge-v015",
+    ],
+    platforms: ["desktop", "web"],
+    tier: "expert",
+    recentDelta: true,
+    activityModule: "computers",
+    action: { kind: "terminal" },
+  },
+  {
+    id: "airgap-browser-sandbox-durability-v0161",
+    epochId: "craft",
+    lineageId: "workbench",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [
+      2884, 2779, 2902, 2630, 2859, 2658, 2889, 2883, 2840, 2841, 2862, 2888,
+      2830,
+    ],
+    commits: [
+      "7cd652c9",
+      "c52a4843",
+      "cb60aada",
+      "48286132",
+      "95e5c1ab",
+      "cd609d93",
+      "763de79a",
+      "4ab1cfc5",
+      "64211899",
+      "e1c307a5",
+      "b6936094",
+      "22817663",
+      "38f3c966",
+    ],
+    parentIds: [
+      "airgap-security-perf-tlc-v016",
+      "automations-quota-approval-guard-v016",
+    ],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    recentDelta: true,
+    action: {
+      kind: "info",
+      repoPath:
+        "apps/computer/local-daemon/internal/process/sandbox/sandbox_darwin.go",
+      prNumber: 2902,
+    },
+  },
+  {
+    id: "android-native-ux-privacy-wave-v0161",
+    epochId: "craft",
+    lineageId: "horizon",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [2776, 2820, 2931, 2894, 2953],
+    commits: ["10250ba3", "42f764e3", "98599e5c", "c1769d1e", "698a2b91"],
+    parentIds: ["android-hexagon-voice-continuity-v016"],
+    platforms: ["android"],
+    tier: "core",
+    recentDelta: true,
+    action: {
+      kind: "info",
+      repoPath:
+        "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/LockScreenNotificationPrivacyPolicy.kt",
+      prNumber: 2776,
+    },
+  },
+  {
+    id: "ci-guard70-release-hardening-v0161",
+    epochId: "craft",
+    lineageId: "horizon",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.16.1",
+    date: "2026-12-28",
+    prs: [
+      2860, 2872, 2885, 2933, 2950, 2831, 2783, 2808, 2832, 2838, 2890, 2892,
+    ],
+    commits: [
+      "ac7c0a9a",
+      "2729fe04",
+      "eb2ca8e4",
+      "be6fac25",
+      "eb0c6d8b",
+      "d7e15fcc",
+      "0c1216d8",
+      "2c312efa",
+      "d647d31f",
+      "0c3b642b",
+      "edc2ee5c",
+      "f0f8e73a",
+    ],
+    parentIds: ["self-evolution-ratchet", "airgap-security-perf-tlc-v016"],
+    platforms: ["desktop", "web"],
+    tier: "core",
+    recentDelta: true,
+    action: {
+      kind: "info",
+      repoPath: "evolution/guards/wave6-post1846-dsh-hub-clitools-ratchet.mjs",
+      prNumber: 2885,
+    },
   },
 ];
 

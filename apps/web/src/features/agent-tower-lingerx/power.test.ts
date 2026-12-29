@@ -1,31 +1,64 @@
 // @vitest-environment jsdom
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { PowerLoop } from "./power";
-import { resetKey } from "./stage-controller";
+import { nextApprovalKey, resetKey } from "./stage-controller";
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
+
 describe("Studio scheduling", () => {
-  it("sleeps on a timeout while ambient and cancels both clocks when hidden", () => {
+  it("steps down from 60fps live to 30fps ambient to 12fps settled idle, and wakes instantly on interaction", () => {
     vi.useFakeTimers();
     const paint = vi.fn(),
       frames = vi.spyOn(window, "requestAnimationFrame"),
       loop = new PowerLoop(paint);
     loop.show(true);
+    expect(loop.state()).toBe("live");
+    expect(loop.cadence()).toBe(60);
+
+    // 4s..8s without explicit settle stays in 30fps ambient
     vi.advanceTimersByTime(4050);
     expect(loop.state()).toBe("ambient");
-    const calls = frames.mock.calls.length,
-      draws = paint.mock.calls.length;
+    expect(loop.cadence()).toBe(30);
+    const ambientFrames = frames.mock.calls.length,
+      ambientDraws = paint.mock.calls.length;
     vi.advanceTimersByTime(1000);
-    expect(frames.mock.calls.length).toBe(calls);
-    expect(paint.mock.calls.length - draws).toBeGreaterThanOrEqual(29);
-    expect(paint.mock.calls.length - draws).toBeLessThanOrEqual(31);
+    expect(frames.mock.calls.length).toBe(ambientFrames);
+    expect(paint.mock.calls.length - ambientDraws).toBeGreaterThanOrEqual(28);
+    expect(paint.mock.calls.length - ambientDraws).toBeLessThanOrEqual(32);
+
+    // Once settled (or after 8s idle), steps down to low-power 12fps idle
+    loop.setBusy(false);
+    expect(loop.state()).toBe("idle");
+    expect(loop.cadence()).toBe(12);
+    const idleDraws = paint.mock.calls.length;
+    vi.advanceTimersByTime(1000);
+    expect(paint.mock.calls.length - idleDraws).toBeGreaterThanOrEqual(11);
+    expect(paint.mock.calls.length - idleDraws).toBeLessThanOrEqual(13);
+
+    // Blurred + settled drops further to 6fps
+    loop.blur(true);
+    expect(loop.state()).toBe("idle");
+    expect(loop.cadence()).toBe(6);
+    const blurredDraws = paint.mock.calls.length;
+    vi.advanceTimersByTime(1000);
+    expect(paint.mock.calls.length - blurredDraws).toBeGreaterThanOrEqual(5);
+    expect(paint.mock.calls.length - blurredDraws).toBeLessThanOrEqual(7);
+
+    // Unblurring + interacting wakes immediately to 60fps live
+    loop.blur(false);
     loop.interact();
     expect(loop.state()).toBe("live");
+    expect(loop.cadence()).toBe(60);
+
+    // Busy animation while blurred stays in ambient (not full live rAF)
+    loop.setBusy(true);
     loop.blur(true);
     expect(loop.state()).toBe("ambient");
+
+    // Hidden cancels all clocks
     loop.show(false);
     paint.mockClear();
     loop.interact();
@@ -34,7 +67,28 @@ describe("Studio scheduling", () => {
     expect(paint).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
-  it("ignores form fields and browser zoom shortcuts", () => {
+
+  it("wakes an idle 12fps loop on the next animation frame without resetting to 60fps live", () => {
+    vi.useFakeTimers();
+    const paint = vi.fn();
+    const loop = new PowerLoop(paint);
+    loop.show(true);
+    vi.advanceTimersByTime(4100);
+    loop.setBusy(false);
+    expect(loop.state()).toBe("idle");
+    expect(loop.cadence()).toBe(12);
+
+    paint.mockClear();
+    loop.wake();
+    // Renders within one 60Hz frame (< 20ms) instead of waiting for the 84ms idle tick.
+    vi.advanceTimersByTime(20);
+    expect(paint).toHaveBeenCalledTimes(1);
+    expect(loop.state()).toBe("idle");
+
+    loop.show(false);
+  });
+
+  it("ignores form fields and modifier shortcuts for resetKey and nextApprovalKey", () => {
     for (const options of [
       { shiftKey: true },
       { ctrlKey: true },
@@ -44,14 +98,22 @@ describe("Studio scheduling", () => {
       expect(
         resetKey(new KeyboardEvent("keydown", { key: "0", ...options })),
       ).toBe(false);
+      expect(
+        nextApprovalKey(new KeyboardEvent("keydown", { key: "n", ...options })),
+      ).toBe(false);
     }
     for (const tag of ["select", "textarea", "input"]) {
       const el = document.createElement(tag);
-      const event = new KeyboardEvent("keydown", { key: "0" });
-      el.dispatchEvent(event);
-      expect(resetKey(event)).toBe(false);
+      const resetEvent = new KeyboardEvent("keydown", { key: "0" });
+      el.dispatchEvent(resetEvent);
+      expect(resetKey(resetEvent)).toBe(false);
+      const nextEvent = new KeyboardEvent("keydown", { key: "n" });
+      el.dispatchEvent(nextEvent);
+      expect(nextApprovalKey(nextEvent)).toBe(false);
     }
     const reset = () => resetKey(new KeyboardEvent("keydown", { key: "0" }));
+    const nextN = () =>
+      nextApprovalKey(new KeyboardEvent("keydown", { key: "n" }));
     const el = document.createElement("div");
     document.body.append(el);
     try {
@@ -60,14 +122,20 @@ describe("Studio scheduling", () => {
       for (const value of ["", "true", "plaintext-only"]) {
         el.setAttribute("contenteditable", value);
         expect(reset()).toBe(false);
+        expect(nextN()).toBe(false);
       }
       el.removeAttribute("contenteditable");
       el.setAttribute("role", "dialog");
       el.setAttribute("aria-modal", "true");
       expect(reset()).toBe(false);
+      expect(nextN()).toBe(false);
     } finally {
       el.remove();
     }
     expect(reset()).toBe(true);
+    expect(nextN()).toBe(true);
+    expect(nextApprovalKey(new KeyboardEvent("keydown", { key: "N" }))).toBe(
+      true,
+    );
   });
 });

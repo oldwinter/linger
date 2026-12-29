@@ -198,14 +198,21 @@ type Manager struct {
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
 	browserEnvMu       sync.Mutex
-	// browserEnvLockMu guards browserEnvLocks; per-env RWMutexes serialize
-	// environment deletion against concurrent launches, cookie imports, and
-	// visited-site writes. Lock order:
-	//   browserEnvLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
-	browserEnvLockMu    sync.Mutex
-	browserEnvLocks     map[string]*sync.RWMutex
-	deletingBrowserEnvs map[string]bool           // guarded by browserEnvMu
-	launchingBrowsers   map[*nativeBrowser]string // guarded by mu
+	// browserEnvLockMu guards browserEnvLocks and browserEnvCookieImportLocks;
+	// per-env RWMutexes serialize environment deletion against concurrent
+	// launches, cookie imports, and visited-site writes, while per-env import
+	// mutexes serialize cookie import transactions within one environment.
+	// Lock order:
+	//   browserEnvLocks[id] -> browserEnvCookieImportLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
+	browserEnvLockMu            sync.Mutex
+	browserEnvLocks             map[string]*sync.RWMutex
+	browserEnvCookieImportLocks map[string]*sync.Mutex
+	browserEnvGlobalJarGen      uint64                    // guarded by browserEnvMu
+	browserEnvJarGen            map[string]uint64         // guarded by browserEnvMu
+	deletingBrowserEnvs         map[string]bool           // guarded by browserEnvMu
+	launchingBrowsers           map[*nativeBrowser]string // guarded by mu
+	// afterBrowserEnvJarSavedHook is a test seam invoked after disk jar save.
+	afterBrowserEnvJarSavedHook func(envID, domain string)
 	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
 	// hosts the cross-platform throttled CUA Watch PiP feed.
 	cuaPip *cuaPipController

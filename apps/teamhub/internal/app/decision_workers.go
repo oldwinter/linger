@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/riverqueue/river"
@@ -27,10 +29,21 @@ func (*decisionRunWorker) Timeout(*river.Job[jobs.DecisionRunArgs]) time.Duratio
 
 func (w *decisionRunWorker) Work(ctx context.Context, job *river.Job[jobs.DecisionRunArgs]) error {
 	notice, err := w.app.typedCards.RunDecision(ctx, job.Args.DecisionID)
-	if err != nil {
-		return err
+	if notice.AlterEgoTaskID != "" && notice.Text != "" {
+		if deliverErr := w.app.deliverDecisionNotice(ctx, notice); deliverErr != nil {
+			if errors.Is(err, typedcard.ErrDecisionCleanupDeferred) {
+				return deliverErr
+			}
+			return errors.Join(err, deliverErr)
+		}
 	}
-	return w.app.deliverDecisionNotice(ctx, notice)
+	if errors.Is(err, typedcard.ErrDecisionCleanupDeferred) {
+		if w.app.logger != nil {
+			w.app.logger.Warn("decision post-commit staged cleanup deferred to maintenance sweep", "decision_id", job.Args.DecisionID, "error", err)
+		}
+		return nil
+	}
+	return err
 }
 
 // decisionExpireWorker expires a decision nobody made in time; expiring it
@@ -52,13 +65,19 @@ func (w *decisionExpireWorker) Work(ctx context.Context, job *river.Job[typedcar
 }
 
 // deliverDecisionNotice wakes the delegated Task whose AlterEgo asked for a
-// decision; a Room Agent was already told in the card's Room. A retried job
-// may repeat the notice, never the run.
+// decision at most once per (decisionID, status); a Room Agent was already
+// told in the card's Room.
 func (a *App) deliverDecisionNotice(ctx context.Context, notice typedcard.DecisionNotice) error {
 	if notice.AlterEgoTaskID == "" || notice.Text == "" {
 		return nil
 	}
-	return a.wakeTaskWithSystemInput(ctx, notice.AgentManagementID, notice.AlterEgoTaskID, notice.Text)
+	if err := a.wakeTaskWithSystemInput(ctx, notice.DecisionID, notice.Status, notice.AgentManagementID, notice.AlterEgoTaskID, notice.Text); err != nil {
+		return err
+	}
+	if a.typedCards != nil && strings.TrimSpace(notice.DecisionID) != "" {
+		_ = a.typedCards.MarkDelegatedNoticeDelivered(ctx, notice.DecisionID, notice.Status)
+	}
+	return nil
 }
 
 // registerDecisionExecutors installs what each decision kind runs once
@@ -80,6 +99,9 @@ func (a *App) registerDecisionExecutors() {
 	a.typedCards.RegisterDecisionExecutor(typedcard.DecisionKindAgentChange, typedcard.DecisionExecutor{
 		Rerun: true, Run: a.agents.RunAgentChangeDecision,
 	})
+	a.typedCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, a.agents.CleanupSkillPublishDecision)
+	a.typedCards.RegisterDecisionFailureReconciler(typedcard.DecisionKindAgentChange, a.agents.ReconcileCommittedSkillPublishInTx)
+	a.typedCards.RegisterDecisionNoticeDeliverer(a.deliverDecisionNotice)
 	// A Tier C CLI action may have already mutated host or service state, so it
 	// never reruns automatically on worker restart.
 	a.typedCards.RegisterDecisionExecutor(typedcard.DecisionKindCliActionConfirmation, typedcard.DecisionExecutor{

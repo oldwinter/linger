@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 235 {
-		t.Fatalf("expected 235 actions in policy table, got %d", len(all))
+	if len(all) != 240 {
+		t.Fatalf("expected 240 actions in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("whoami_capabilities"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected whoami_capabilities policy: ok=%v policy=%+v", ok, policy)
@@ -87,6 +87,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	for _, anotherMeOnlyRead := range []string{
 		"inbox_needs_you_list",
 		"wiki_preview", "wiki_graph", "wiki_annotations_list", "wiki_memory_list", "wiki_memory_get",
+		"gallery_list",
 	} {
 		if policy, ok := LookupActionPolicy(anotherMeOnlyRead); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected AnotherMe-only Tier A policy for %q: ok=%v policy=%+v", anotherMeOnlyRead, ok, policy)
@@ -142,12 +143,13 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		"wiki_refresh", "wiki_annotations_add", "wiki_annotations_update",
 		"alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
 		"briefing_tts_speak", "briefing_barge_in", "briefing_generate", "briefing_transcribe", "briefing_dj_speak",
+		"gallery_hide", "gallery_restore", "gallery_restore_all",
 	} {
 		if policy, ok := LookupActionPolicy(writeAction); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier B policy for %q: ok=%v policy=%+v", writeAction, ok, policy)
 		}
 	}
-	for _, confirmAction := range []string{"room_delete", "side_chat_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action"} {
+	for _, confirmAction := range []string{"room_delete", "side_chat_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action", "gallery_clear"} {
 		if policy, ok := LookupActionPolicy(confirmAction); !ok || policy.Tier != ActionTierC || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier C policy for %q: ok=%v policy=%+v", confirmAction, ok, policy)
 		}
@@ -962,6 +964,7 @@ func TestPersonalArtifactOwnerIsolationAndExternalNonOwnerGates(t *testing.T) {
 		"studio_snapshot", "studio_timelapse",
 		"widgets_list", "widgets_create", "widgets_update", "widgets_delete",
 		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze",
+		"gallery_list", "gallery_hide", "gallery_restore", "gallery_restore_all", "gallery_clear",
 	}
 	for _, action := range personalActions {
 		policy, ok := LookupActionPolicy(action)

@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -5987,6 +5988,128 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     await host.stop("quit");
   });
 
+  it("aborts an in-flight download on mid-download channel switch so the old-channel package never becomes ready and re-checks the new channel", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const sharedPublicKey = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const buildChannelFiles = (
+      version: string,
+      channel: "daily" | "stable",
+      pkgBytes: Buffer,
+    ) => {
+      const file = `LingerX-${version}-macos-arm64.app.tar.gz`;
+      const manifest = Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          version,
+          packages: {
+            "darwin-arm64": {
+              file,
+              sha256: createHash("sha256").update(pkgBytes).digest("hex"),
+              size: pkgBytes.length,
+            },
+          },
+        }),
+      );
+      const manifestDir = `${RELEASES}/download/desktop-channel-${channel}`;
+      return {
+        [`${manifestDir}/manifest.json`]: manifest,
+        [`${manifestDir}/manifest.json.sig`]: Buffer.from(
+          sign(null, manifest, privateKey).toString("base64"),
+        ),
+        [`${RELEASES}/download/v${version}/${file}`]: pkgBytes,
+      };
+    };
+
+    const dailyPayload = Buffer.from("daily-channel-package-content");
+    const stablePayload = Buffer.from("0.16.8");
+    const allFiles: Record<string, Buffer> = {
+      ...buildChannelFiles("0.17.0", "daily", dailyPayload),
+      ...buildChannelFiles("0.16.8", "stable", stablePayload),
+    };
+    const dailyFeed = release("0.17.0", { channel: "daily" });
+    let dailyDownloadAborted = false;
+    let chunkDelivered!: () => void;
+    const gotChunk = new Promise<void>((resolve) => {
+      chunkDelivered = resolve;
+    });
+    const observedManifestPaths: string[] = [];
+
+    const { updater, host, downloads, announced } = await setup(
+      dailyFeed,
+      {
+        publicKey: sharedPublicKey,
+        fetch: async (url, init) => {
+          if (url.pathname.endsWith("/manifest.json")) {
+            observedManifestPaths.push(url.pathname);
+          }
+          if (url.pathname.includes("/v0.17.0/")) {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(dailyPayload.subarray(0, 10));
+                chunkDelivered();
+                init?.signal?.addEventListener("abort", () => {
+                  dailyDownloadAborted = true;
+                  controller.error(init.signal?.reason ?? new Error("aborted"));
+                });
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-length": String(dailyPayload.length) },
+            });
+          }
+          const content = allFiles[url.toString()];
+          return content
+            ? new Response(new Uint8Array(content))
+            : new Response("missing", { status: 404 });
+        },
+      },
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const firstCheck = updater.check();
+      await gotChunk;
+      expect(updater.state().kind).toBe("downloading");
+
+      // Switch channel mid-download from daily -> stable.
+      host.ctx.config.update({ updateChannel: "stable" });
+      updater.onUpdatePreferencesChanged({
+        recheck: true,
+        resetPending: true,
+      });
+
+      await firstCheck;
+      expect(dailyDownloadAborted).toBe(true);
+      await waitFor(
+        () =>
+          updater.state().kind === "ready" &&
+          (updater.state() as { version?: string }).version === "0.16.8",
+      );
+
+      // Old-channel 0.17.0 must NEVER be announced or staged as ready.
+      expect(
+        announced.some(
+          (entry) => entry.kind === "ready" && entry.version === "0.17.0",
+        ),
+      ).toBe(false);
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.16.8" });
+      expect(
+        observedManifestPaths.some((p) => p.includes("desktop-channel-daily")),
+      ).toBe(true);
+      expect(
+        observedManifestPaths.some((p) => p.includes("desktop-channel-stable")),
+      ).toBe(true);
+      expect(
+        readdirSync(downloads).some((name) => name.includes("0.17.0")),
+      ).toBe(false);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
   it("auto-installs verified updates after running tasks finish and the quiet debounce window elapses", async () => {
     const feed = release("0.18.0");
     const { updater, host, setRunning, restarts, announced } = await setup(
@@ -6799,7 +6922,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       },
     });
     const seedVerified = async (desc: LocalReleaseDescriptor) => {
-      await store.writeReleaseDescriptor(desc);
+      await store.writeReleaseDescriptor(desc, { allowOverwriteActive: true });
       for (const mod of ["web", "backend"] as const) {
         const dir = store.moduleDir(mod, desc.modules[mod].artifactId);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -7003,7 +7126,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       },
     });
     const seedVerified = async (desc: LocalReleaseDescriptor) => {
-      await store.writeReleaseDescriptor(desc);
+      await store.writeReleaseDescriptor(desc, { allowOverwriteActive: true });
       for (const mod of ["web", "backend"] as const) {
         if (desc.modules[mod].source === "shell") continue;
         const dir = store.moduleDir(mod, desc.modules[mod].artifactId);
@@ -8568,6 +8691,607 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     } finally {
       writeSpy2.mockRestore();
       await secondRun.host.stop("quit");
+    }
+  });
+
+  it("keeps state idle when a channel switch fires while #peekExistingPartSize is suspended and allows a subsequent check to succeed", async () => {
+    const feed = release("0.17.0");
+    const run = await setup(feed, {}, { updateChannel: "stable" });
+    const { open: realOpen } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+
+    let enteredPeek!: () => void;
+    const peekEntered = new Promise<void>((resolve) => {
+      enteredPeek = resolve;
+    });
+    let releasePeek!: () => void;
+    const peekGate = new Promise<void>((resolve) => {
+      releasePeek = resolve;
+    });
+    let interceptedOnce = false;
+    const openSpy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(async (target, flags, mode) => {
+        const targetStr = String(target);
+        if (!interceptedOnce && targetStr.endsWith(".part")) {
+          interceptedOnce = true;
+          enteredPeek();
+          await peekGate;
+        }
+        return mode !== undefined
+          ? realOpen(target, flags, mode)
+          : realOpen(target, flags);
+      });
+
+    try {
+      const staleCheck = run.updater.check();
+      await peekEntered;
+
+      // Channel switch fires mid-#peekExistingPartSize before #setState("downloading").
+      run.host.ctx.config.update({ updateChannel: "daily" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+
+      // Resuming #peekExistingPartSize MUST NOT overwrite state back to downloading.
+      releasePeek();
+      await staleCheck;
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+      expect(run.updater.downloadProgress()).toBeUndefined();
+
+      // Subsequent check on stable succeeds cleanly.
+      openSpy.mockRestore();
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      await run.updater.check();
+      expect(run.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    } finally {
+      openSpy.mockRestore();
+      await run.host.stop("quit");
+    }
+  });
+
+  it("serializes replacement checks and isolates same-path .part cleanup by run ownership so aborted download A never deletes download B's .part file", async () => {
+    const payload = Buffer.from(
+      "same-path-resumable-archive-payload-0123456789",
+    );
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const file = "Linger-0.17.0-macos-arm64.app.tar.gz";
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const manifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.17.0",
+        packages: {
+          "darwin-arm64": { file, sha256, size: payload.length },
+        },
+      }),
+    );
+    const sig = Buffer.from(
+      sign(null, manifest, privateKey).toString("base64"),
+    );
+
+    let packageAttempt = 0;
+    const timeline: string[] = [];
+    let firstChunkDelivered!: () => void;
+    const gotFirstChunk = new Promise<void>((resolve) => {
+      firstChunkDelivered = resolve;
+    });
+    let allowCancelStreamEnd!: () => void;
+    const cancelStreamGate = new Promise<void>((resolve) => {
+      allowCancelStreamEnd = resolve;
+    });
+    let secondAttemptStarted!: () => void;
+    const gotSecondAttempt = new Promise<void>((resolve) => {
+      secondAttemptStarted = resolve;
+    });
+
+    const raceFetch = async (url: URL) => {
+      if (url.pathname.endsWith("/manifest.json")) {
+        return new Response(new Uint8Array(manifest));
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(new Uint8Array(sig));
+      }
+      packageAttempt += 1;
+      const attempt = packageAttempt;
+      if (attempt === 1) {
+        timeline.push("attempt1:fetch-start");
+        let sentFirstChunk = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirstChunk) {
+              sentFirstChunk = true;
+              controller.enqueue(new Uint8Array(payload.subarray(0, 10)));
+              timeline.push("attempt1:chunk-enqueued");
+              return;
+            }
+            // pull() runs a second time only after chunk 1 was read, written to .part,
+            // and the downloader is parked on the next reader.read() with onAttemptAbort armed.
+            firstChunkDelivered();
+          },
+          async cancel() {
+            await cancelStreamGate;
+            timeline.push("attempt1:abort-stream-error");
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      }
+      timeline.push("attempt2:fetch-start");
+      secondAttemptStarted();
+      return new Response(new Uint8Array(payload), {
+        status: 200,
+        headers: { "content-length": String(payload.length) },
+      });
+    };
+
+    const run = await setup(
+      {
+        fetch: raceFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      {},
+      { updateChannel: "daily" },
+    );
+
+    const { open: realOpen, rm: realRm } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    let firstChunkWritten!: () => void;
+    const gotFirstChunkWritten = new Promise<void>((resolve) => {
+      firstChunkWritten = resolve;
+    });
+    let observedPartPath = "";
+    let observedFirstWriteFlags: number | string | undefined;
+    let observedSecondPartPath = "";
+    let observedSecondWriteFlags: number | string | undefined;
+    let removedPartPath = "";
+    let partWriteOpens = 0;
+    const expectedWriteOpenFlags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+    const rmSpy = vi
+      .spyOn(fsPromises, "rm")
+      .mockImplementation(async (target, opts) => {
+        const result = await realRm(target, opts);
+        const targetStr = String(target);
+        if (targetStr.endsWith(".part")) {
+          removedPartPath = targetStr;
+          timeline.push("attempt1:part-removed");
+        }
+        return result;
+      });
+    const openSpy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(async (target, flags, mode) => {
+        const handle =
+          mode !== undefined
+            ? await realOpen(target, flags, mode)
+            : await realOpen(target, flags);
+        const targetStr = String(target);
+        const isWriteOpen =
+          typeof flags === "number"
+            ? (flags & (fsConstants.O_WRONLY | fsConstants.O_RDWR)) !== 0
+            : typeof flags === "string" && /[wa+]/.test(flags);
+        if (targetStr.endsWith(".part") && isWriteOpen) {
+          partWriteOpens += 1;
+          if (partWriteOpens === 1) {
+            observedPartPath = targetStr;
+            observedFirstWriteFlags = flags;
+            timeline.push("attempt1:part-open");
+            const origWrite = handle.write.bind(handle);
+            const origClose = handle.close.bind(handle);
+            handle.write = (async (
+              ...args: Parameters<typeof handle.write>
+            ) => {
+              const res = await origWrite(...args);
+              timeline.push("attempt1:part-written");
+              firstChunkWritten();
+              return res;
+            }) as typeof handle.write;
+            handle.close = async () => {
+              const res = await origClose();
+              timeline.push("attempt1:part-closed");
+              return res;
+            };
+          } else if (partWriteOpens === 2) {
+            observedSecondPartPath = targetStr;
+            observedSecondWriteFlags = flags;
+            timeline.push("attempt2:part-open");
+          }
+        }
+        return handle;
+      });
+
+    try {
+      const checkA = run.updater.check();
+      await Promise.all([gotFirstChunk, gotFirstChunkWritten]);
+      expect(run.updater.state().kind).toBe("downloading");
+      expect(observedPartPath.endsWith(".part")).toBe(true);
+      expect(existsSync(observedPartPath)).toBe(true);
+      expect(statSync(observedPartPath).size).toBe(10);
+
+      // Channel switch + immediate UI check() targeting the exact same .part path
+      // while download A's stream unwind / cleanup is still delayed.
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: true,
+      });
+      const checkB = run.updater.check();
+
+      // While download A's cleanup is still paused, download B MUST NOT start fetching or opening the .part file.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(packageAttempt).toBe(1);
+      expect(timeline).not.toContain("attempt2:fetch-start");
+      expect(timeline).not.toContain("attempt2:part-open");
+
+      // Release download A's delayed abort cleanup.
+      allowCancelStreamEnd();
+      await Promise.all([checkA, checkB, gotSecondAttempt]);
+
+      // Exact chronological ordering: attempt 1 writes, aborts, closes, and removes its .part file
+      // strictly BEFORE attempt 2 fetches or opens the exact same .part path with fresh write flags.
+      expect(packageAttempt).toBe(2);
+      expect(partWriteOpens).toBe(2);
+      expect(removedPartPath).toBe(observedPartPath);
+      expect(observedSecondPartPath).toBe(observedPartPath);
+      expect(observedFirstWriteFlags).toBe(expectedWriteOpenFlags);
+      expect(observedSecondWriteFlags).toBe(expectedWriteOpenFlags);
+      const open1Idx = timeline.indexOf("attempt1:part-open");
+      const write1Idx = timeline.indexOf("attempt1:part-written");
+      const abortIdx = timeline.indexOf("attempt1:abort-stream-error");
+      const close1Idx = timeline.indexOf("attempt1:part-closed");
+      const removeIdx = timeline.indexOf("attempt1:part-removed");
+      const attempt2FetchIdx = timeline.indexOf("attempt2:fetch-start");
+      const attempt2OpenIdx = timeline.indexOf("attempt2:part-open");
+      expect(open1Idx).toBeGreaterThan(-1);
+      expect(write1Idx).toBeGreaterThan(open1Idx);
+      expect(abortIdx).toBeGreaterThan(write1Idx);
+      expect(close1Idx).toBeGreaterThan(abortIdx);
+      expect(removeIdx).toBeGreaterThan(close1Idx);
+      expect(attempt2FetchIdx).toBeGreaterThan(removeIdx);
+      expect(attempt2OpenIdx).toBeGreaterThan(attempt2FetchIdx);
+
+      expect(run.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(
+        existsSync(path.join(run.downloads, ".LingerX-update-0.17.0")),
+      ).toBe(true);
+    } finally {
+      rmSpy.mockRestore();
+      openSpy.mockRestore();
+      await run.host.stop("quit");
+    }
+  });
+
+  it("discards stale delegated applyVerifiedShell after a source switch even when it waited behind a new-source check", async () => {
+    const oldPayload = Buffer.from("stale-channel-a-shell-archive");
+    const oldSha = createHash("sha256").update(oldPayload).digest("hex");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const upToDateStableManifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.1.0",
+        packages: {},
+      }),
+    );
+    const stableSig = Buffer.from(
+      sign(null, upToDateStableManifest, privateKey).toString("base64"),
+    );
+
+    let stableManifestEntered!: () => void;
+    const gotStableManifest = new Promise<void>((resolve) => {
+      stableManifestEntered = resolve;
+    });
+    let releaseStableManifest!: () => void;
+    const stableManifestGate = new Promise<void>((resolve) => {
+      releaseStableManifest = resolve;
+    });
+    const fetchedUrls: string[] = [];
+
+    const mockFetch = async (url: URL) => {
+      fetchedUrls.push(url.href);
+      if (url.pathname.endsWith("/manifest.json")) {
+        stableManifestEntered();
+        await stableManifestGate;
+        return new Response(new Uint8Array(upToDateStableManifest));
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(new Uint8Array(stableSig));
+      }
+      return new Response(new Uint8Array(oldPayload), {
+        status: 200,
+        headers: { "content-length": String(oldPayload.length) },
+      });
+    };
+
+    const run = await setup(
+      {
+        fetch: mockFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      {},
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const staleSourceGen = run.updater.sourceGeneration();
+      const staleShell = {
+        version: "0.99.0-daily",
+        packages: {
+          "darwin-arm64": {
+            file: "Linger-0.99.0-daily-macos-arm64.app.tar.gz",
+            url: `${RELEASES}/download/v0.99.0-daily/Linger-0.99.0-daily-macos-arm64.app.tar.gz`,
+            sha256: oldSha,
+            size: oldPayload.length,
+          },
+        },
+      };
+
+      // Switch channel daily -> stable and start new-source check on stable.
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      const newSourceCheck = run.updater.check();
+      await gotStableManifest;
+
+      // Case A: Stale delegation carrying pre-switch sourceGeneration arrives while new-source check is active.
+      const staleDelegationWithGen = run.updater.applyVerifiedShell(
+        staleShell,
+        { sourceGeneration: staleSourceGen },
+      );
+
+      // Case B: Delegation entered before another reset waits behind #checking, then source switches again before #checking settles.
+      const midFlightDelegation = run.updater.applyVerifiedShell(staleShell);
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+
+      releaseStableManifest();
+      await Promise.all([
+        newSourceCheck,
+        staleDelegationWithGen,
+        midFlightDelegation,
+      ]);
+
+      // 0 downloads of the stale channel A shell package, and state remains idle.
+      expect(fetchedUrls.some((href) => href.includes("0.99.0-daily"))).toBe(
+        false,
+      );
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+    } finally {
+      await run.host.stop("quit");
+    }
+  });
+
+  it("bounds reader.cancel() during download abort so a wedged stream never stalls retired cleanup or subsequent checks", async () => {
+    const payload = Buffer.from("bounded-cancel-update-payload-0.18.0");
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const manifestBytes = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.18.0",
+        packages: {
+          "darwin-arm64": {
+            file: "Linger-0.18.0-macos-arm64.app.tar.gz",
+            sha256,
+            size: payload.length,
+          },
+        },
+      }),
+    );
+    const sig = sign(null, manifestBytes, privateKey).toString("base64");
+
+    let firstChunkDelivered!: () => void;
+    const gotFirstChunk = new Promise<void>((resolve) => {
+      firstChunkDelivered = resolve;
+    });
+    let cancelCalled = false;
+    let packageAttempt = 0;
+
+    const wedgedFetch = async (url: URL): Promise<Response> => {
+      if (url.pathname.endsWith("/manifest.json")) {
+        return new Response(new Uint8Array(manifestBytes), { status: 200 });
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(sig, { status: 200 });
+      }
+      packageAttempt += 1;
+      if (packageAttempt === 1) {
+        let sentFirst = false;
+        const wedgedStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(new Uint8Array(payload.subarray(0, 8)));
+              return;
+            }
+            firstChunkDelivered();
+          },
+          cancel() {
+            cancelCalled = true;
+            // Intentionally never settles to simulate a wedged underlying transport stream.
+            return new Promise<void>(() => {});
+          },
+        });
+        return new Response(wedgedStream, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      }
+      return new Response(new Uint8Array(payload), {
+        status: 200,
+        headers: { "content-length": String(payload.length) },
+      });
+    };
+
+    const run = await setup(
+      {
+        fetch: wedgedFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      { streamCancelTimeoutMs: 40 },
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const checkA = run.updater.check();
+      await gotFirstChunk;
+      expect(run.updater.state().kind).toBe("downloading");
+
+      // Switch channel while download A's reader.cancel() returns a never-settling Promise.
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      const checkB = run.updater.check();
+
+      // Both retired download A and subsequent check B MUST settle promptly within the bounded cancel timeout.
+      const startedAt = Date.now();
+      await Promise.all([checkA, checkB]);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(cancelCalled).toBe(true);
+      expect(packageAttempt).toBe(2);
+      expect(run.updater.state()).toEqual({ kind: "ready", version: "0.18.0" });
+    } finally {
+      await run.host.stop("quit");
+    }
+  });
+
+  it("bounds never-settling body/reader cancel on oversized manifest and 404/error responses so subsequent checks proceed", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const validManifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.1.0",
+        packages: {},
+      }),
+    );
+    const validSig = sign(null, validManifest, privateKey).toString("base64");
+
+    type Mode =
+      | "oversized-header"
+      | "oversized-stream"
+      | "404"
+      | "500"
+      | "valid";
+    let mode: Mode = "oversized-header";
+    let wedgedCancels = 0;
+
+    const makeWedgedStream = (chunks: Uint8Array[] = []) => {
+      let index = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (index < chunks.length) {
+            controller.enqueue(chunks[index++]!);
+          }
+          // Leave stream open so body.cancel() / reader.cancel() always invokes cancel().
+        },
+        cancel() {
+          wedgedCancels += 1;
+          return new Promise<void>(() => {});
+        },
+      });
+    };
+
+    const wedgedMetaFetch = async (url: URL): Promise<Response> => {
+      if (url.pathname.endsWith("/manifest.json")) {
+        if (mode === "oversized-header") {
+          return new Response(makeWedgedStream(), {
+            status: 200,
+            headers: { "content-length": String(5 * 1024 * 1024) },
+          });
+        }
+        if (mode === "oversized-stream") {
+          return new Response(
+            makeWedgedStream([
+              new Uint8Array(600 * 1024),
+              new Uint8Array(600 * 1024),
+            ]),
+            { status: 200 },
+          );
+        }
+        if (mode === "404") {
+          return new Response(makeWedgedStream(), { status: 404 });
+        }
+        if (mode === "500") {
+          return new Response(makeWedgedStream(), { status: 500 });
+        }
+        return new Response(new Uint8Array(validManifest), { status: 200 });
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(validSig, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const run = await setup(
+      {
+        fetch: wedgedMetaFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      { streamCancelTimeoutMs: 40 },
+    );
+
+    try {
+      // 1. Oversized declared content-length with wedged body.cancel()
+      const t1 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t1).toBeLessThan(2_000);
+      expect(run.updater.state().kind).toBe("failed");
+
+      // 2. Oversized streamed chunks with wedged reader.cancel()
+      mode = "oversized-stream";
+      const t2 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t2).toBeLessThan(2_000);
+      expect(run.updater.state().kind).toBe("failed");
+
+      // 3. 404 manifest response with wedged body.cancel()
+      mode = "404";
+      const t3 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t3).toBeLessThan(2_000);
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+
+      // 4. Non-OK 500 manifest response with wedged body.cancel()
+      mode = "500";
+      const t4 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t4).toBeLessThan(2_000);
+      expect(run.updater.state().kind).toBe("failed");
+
+      // 5. Subsequent normal check runs cleanly after all wedged cancels
+      mode = "valid";
+      const t5 = Date.now();
+      await run.updater.check();
+      expect(Date.now() - t5).toBeLessThan(2_000);
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+      expect(wedgedCancels).toBe(4);
+    } finally {
+      await run.host.stop("quit");
     }
   });
 });

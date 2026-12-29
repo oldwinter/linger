@@ -11,7 +11,14 @@ import {
   RefreshIcon,
   SystemUpdate01Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -20,8 +27,11 @@ import {
   buildAtlasVideoDirectUrl,
   clearAtlasVideosCache,
   fetchAtlasVideosStatus,
+  getAtlasVideosDaemonBridge,
   observeAtlasVideoDirectPlayback,
   preflightAtlasVideoDaemonMedia,
+  promoteAtlasVideosBridge,
+  resolveCurrentAtlasVideosBridge,
   type AtlasVideosBridgeConfig,
   type AtlasVideosClearCacheResult,
   type AtlasVideosStatusResponse,
@@ -36,6 +46,9 @@ import {
   findAdjacentPlayableAtlasReleaseVideo,
   formatCacheBytes,
   formatReleaseDuration,
+  hasDaemonMediaIdentityMismatch,
+  hasHealthyDaemonVersionStatus,
+  requiresStrictDaemonMediaVerification,
   resolveAtlasReleaseVideoAvailability,
   resolveConfiguredAtlasVideoBaseUrl,
   type AtlasReleaseVideoEntry,
@@ -53,6 +66,7 @@ type StageState =
       readonly posterUrl?: string;
     }
   | { readonly kind: "air_gapped_uncached" }
+  | { readonly kind: "daemon_media_mismatch"; readonly version: string }
   | { readonly kind: "daemon_update_required" }
   | { readonly kind: "unavailable" }
   | { readonly kind: "unconfigured" }
@@ -138,39 +152,105 @@ export function AtlasReleaseTheaterModal({
   useEffect(() => {
     statusVersionsRef.current = status?.versions;
   }, [status?.versions]);
-  const [autoplayNext, setAutoplayNext] = useState(false);
-  const [reloadNonce, setReloadNonce] = useState(0);
-  const [stage, setStage] = useState<StageState>({ kind: "loading" });
-  const [confirmClearCache, setConfirmClearCache] = useState(false);
-  const [clearingCache, setClearingCache] = useState(false);
-  const [clearedNotice, setClearedNotice] = useState<string | null>(null);
-
   const entry: AtlasReleaseVideoEntry = useMemo(
     () =>
       ATLAS_RELEASE_VIDEO_BY_VERSION[version] ??
       READY_ATLAS_RELEASE_VIDEOS[READY_ATLAS_RELEASE_VIDEOS.length - 1]!,
     [version],
   );
+  const activeVersionRef = useRef(entry.version);
+  useLayoutEffect(() => {
+    activeVersionRef.current = entry.version;
+  }, [entry.version]);
+
+  const [autoplayNext, setAutoplayNext] = useState(false);
+  const [retryAttempt, setRetryAttempt] = useState<{
+    readonly version: string;
+    readonly nonce: number;
+  }>({ version: entry.version, nonce: 0 });
+  if (retryAttempt.version !== entry.version) {
+    setRetryAttempt({ version: entry.version, nonce: 0 });
+  }
+  const [stage, setStage] = useState<StageState>({ kind: "loading" });
+  const [confirmClearCache, setConfirmClearCache] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [clearedNotice, setClearedNotice] = useState<string | null>(null);
+  const [standaloneStatus, setStandaloneStatus] = useState<{
+    readonly bridge: AtlasVideosBridgeConfig | null;
+    readonly status: AtlasVideosStatusResponse;
+  } | null>(null);
+  const activeRunSeqRef = useRef(0);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeRunSeqRef.current += 1;
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
+    };
+  }, []);
+
+  const effectiveBridge = bridge
+    ? resolveCurrentAtlasVideosBridge(bridge)
+    : null;
+  const rawEffectiveStatus =
+    !onFetchStatus && standaloneStatus && standaloneStatus.bridge === bridge
+      ? standaloneStatus.status
+      : status;
+  const effectiveStatus =
+    rawEffectiveStatus && rawEffectiveStatus.ok === true
+      ? rawEffectiveStatus
+      : null;
+  const effectiveStatusVersionsRef = useRef(effectiveStatus?.versions);
+  useLayoutEffect(() => {
+    effectiveStatusVersionsRef.current = effectiveStatus?.versions;
+  }, [effectiveStatus?.versions]);
+
+  const retryNonceForEntry =
+    retryAttempt.version === entry.version ? retryAttempt.nonce : 0;
 
   const directBaseUrl = useMemo(
     () => resolveConfiguredAtlasVideoBaseUrl(directBaseUrlOverride),
     [directBaseUrlOverride],
   );
 
-  const versionCache = status?.versions[entry.version];
+  const versionCache = effectiveStatus?.versions[entry.version];
+  const mediaMismatchByStatus = useMemo(
+    () => hasDaemonMediaIdentityMismatch(entry, versionCache),
+    [entry, versionCache],
+  );
   const entryAvailability = useMemo(
-    () => resolveAtlasReleaseVideoAvailability(entry, status?.versions),
-    [entry, status?.versions],
+    () =>
+      resolveAtlasReleaseVideoAvailability(entry, effectiveStatus?.versions),
+    [entry, effectiveStatus?.versions],
   );
   const playableVideos = useMemo(
-    () => filterPlayableAtlasReleaseVideos(status?.versions),
-    [status?.versions],
+    () => filterPlayableAtlasReleaseVideos(effectiveStatus?.versions),
+    [effectiveStatus?.versions],
   );
   const isCached = Boolean(
     entryAvailability === "ready" && versionCache?.videoCached,
   );
-  const isAirGapped = Boolean(status?.airGapped ?? bridge?.airGapped);
-  const totalCacheBytes = status?.cacheDirBytes ?? 0;
+  const isAirGapped = Boolean(
+    effectiveStatus?.airGapped ?? effectiveBridge?.airGapped,
+  );
+  const pureWebAirGapped = effectiveBridge ? false : isAirGapped;
+  const totalCacheBytes = effectiveStatus?.cacheDirBytes ?? 0;
+
+  const stageRef = useRef(stage);
+  useLayoutEffect(() => {
+    stageRef.current = stage;
+  }, [stage]);
+
+  // Fail closed immediately if a refreshed /status reveals a media identity
+  // mismatch after playback already mounted.
+  useEffect(() => {
+    if (effectiveBridge && mediaMismatchByStatus && stage.kind === "playing") {
+      setStage({ kind: "daemon_media_mismatch", version: entry.version });
+    }
+  }, [effectiveBridge, entry.version, mediaMismatchByStatus, stage.kind]);
 
   const copy = getReleaseVideoCopy(entry.version, t);
   const baselineLabel =
@@ -184,19 +264,36 @@ export function AtlasReleaseTheaterModal({
       const next = findAdjacentPlayableAtlasReleaseVideo(
         entry.version,
         delta,
-        status?.versions,
+        effectiveStatus?.versions,
       );
-      if (next) {
+      if (next && next.version !== entry.version) {
         setConfirmClearCache(false);
         setClearedNotice(null);
+        activeRunSeqRef.current += 1;
+        activeControllerRef.current?.abort();
         onSelectVersion(next.version);
       }
     },
-    [entry.version, onSelectVersion, status?.versions],
+    [effectiveStatus?.versions, entry.version, onSelectVersion],
   );
+
+  // Synchronous retry trigger: aborts any in-flight request immediately and
+  // increments the entry's attempt nonce so bridge discovery, /status identity
+  // verification, and preflight all execute under one guarded sequence.
+  const handleRetry = useCallback(() => {
+    activeRunSeqRef.current += 1;
+    activeControllerRef.current?.abort();
+    setRetryAttempt((prev) => ({
+      version: entry.version,
+      nonce: prev.version === entry.version ? prev.nonce + 1 : 1,
+    }));
+  }, [entry.version]);
 
   // Resolve playback source on demand whenever the active release or retry nonce changes.
   useEffect(() => {
+    const runSeq = ++activeRunSeqRef.current;
+    const targetVersion = entry.version;
+
     if (entry.status !== "ready") {
       setStage({ kind: "unconfigured" });
       return;
@@ -208,93 +305,218 @@ export function AtlasReleaseTheaterModal({
     }
 
     const controller = new AbortController();
+    activeControllerRef.current = controller;
     let active = true;
 
+    const isCurrent = () =>
+      active &&
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      runSeq === activeRunSeqRef.current &&
+      targetVersion === activeVersionRef.current;
+
     if (bridge) {
-      if (entryAvailability === "daemon_update_required") {
-        setStage({ kind: "daemon_update_required" });
-        return;
+      const priorVersions = effectiveStatusVersionsRef.current;
+      const priorStatusMismatch = hasDaemonMediaIdentityMismatch(
+        entry,
+        priorVersions?.[entry.version],
+      );
+      const priorStageMismatch =
+        stageRef.current.kind === "daemon_media_mismatch" &&
+        stageRef.current.version === entry.version;
+      const hadKnownMismatch = priorStatusMismatch || priorStageMismatch;
+      const priorAvailability = resolveAtlasReleaseVideoAvailability(
+        entry,
+        priorVersions,
+      );
+
+      if (retryNonceForEntry === 0) {
+        if (priorStatusMismatch) {
+          setStage({ kind: "daemon_media_mismatch", version: entry.version });
+          return () => {
+            active = false;
+            activeRunSeqRef.current += 1;
+            controller.abort();
+            if (activeControllerRef.current === controller) {
+              activeControllerRef.current = null;
+            }
+          };
+        }
+        if (priorAvailability === "daemon_update_required") {
+          setStage({ kind: "daemon_update_required" });
+          return () => {
+            active = false;
+            activeRunSeqRef.current += 1;
+            controller.abort();
+            if (activeControllerRef.current === controller) {
+              activeControllerRef.current = null;
+            }
+          };
+        }
       }
 
       setStage({ kind: "loading" });
-      void preflightAtlasVideoDaemonMedia(
-        bridge,
-        entry.version,
-        "video",
-        controller.signal,
-      )
-        .then(async (result) => {
-          if (!active) return;
-          if (result.ok) {
-            const videoUrl = buildAtlasVideoDaemonMediaUrl(
-              bridge,
-              entry.version,
-              "video",
-            );
-            setStage({ kind: "playing", videoUrl });
-            void onRefreshStatusRef.current({
-              kind: result.cacheState === "miss" ? "cache_fill" : "read",
-            });
-            return;
+
+      void (async () => {
+        let targetBridge = resolveCurrentAtlasVideosBridge(bridge);
+
+        if (retryNonceForEntry > 0) {
+          const discovered = await getAtlasVideosDaemonBridge();
+          if (!isCurrent()) return;
+          if (discovered) {
+            targetBridge = promoteAtlasVideosBridge(bridge, discovered);
           }
-          switch (result.code) {
-            case "air_gapped_uncached":
-              setStage({ kind: "air_gapped_uncached" });
-              return;
-            case "atlas_video_unconfigured":
-              setStage({ kind: "unconfigured" });
-              return;
-            case "atlas_video_integrity_mismatch":
-              setStage({ kind: "integrity_error" });
-              return;
-            case "atlas_video_unavailable": {
-              // Loopback-only status check (0 B outbound) with built-in 3s timeout
-              // + caller abort distinguishes an older local-daemon manifest from
-              // a missing upstream R2 object without blocking indefinitely or
-              // bypassing the gateway. Routes through parent sequencer when present.
-              const freshStatus = onFetchStatusRef.current
-                ? await onFetchStatusRef.current({
-                    signal: controller.signal,
-                    kind: "read",
-                  })
-                : await fetchAtlasVideosStatus(bridge, controller.signal);
-              if (!active) return;
-              if (!onFetchStatusRef.current && freshStatus) {
-                void onRefreshStatusRef.current();
-              }
-              const resolved = resolveAtlasReleaseVideoAvailability(
-                entry,
-                freshStatus?.versions ?? statusVersionsRef.current,
-              );
+
+          // Re-fetch fresh /status (cache: no-store) on EVERY retry so a known
+          // trusted identity conflict can never be bypassed by clicking Retry.
+          const freshStatus = onFetchStatusRef.current
+            ? await onFetchStatusRef.current({
+                signal: controller.signal,
+                kind: "read",
+              })
+            : await fetchAtlasVideosStatus(targetBridge, controller.signal);
+          if (!isCurrent()) return;
+
+          if (hasHealthyDaemonVersionStatus(freshStatus, entry.version)) {
+            const validStatus = freshStatus!;
+            const freshEntry = validStatus.versions[entry.version];
+            effectiveStatusVersionsRef.current = validStatus.versions;
+            if (!onFetchStatusRef.current) {
+              setStandaloneStatus({ bridge, status: validStatus });
+            }
+            if (hasDaemonMediaIdentityMismatch(entry, freshEntry)) {
               setStage({
-                kind:
-                  resolved === "daemon_update_required"
-                    ? "daemon_update_required"
-                    : "unavailable",
+                kind: "daemon_media_mismatch",
+                version: entry.version,
               });
               return;
             }
-            default:
-              setStage({ kind: "error", detail: result.message });
+            if (
+              resolveAtlasReleaseVideoAvailability(
+                entry,
+                validStatus.versions,
+              ) === "daemon_update_required"
+            ) {
+              setStage({ kind: "daemon_update_required" });
+              return;
+            }
+          } else if (hadKnownMismatch) {
+            setStage({ kind: "daemon_media_mismatch", version: entry.version });
+            return;
           }
-        })
-        .catch((error: unknown) => {
-          if (!active) return;
-          if (error instanceof Error && error.name === "AbortError") return;
-          setStage({
-            kind: "error",
-            detail: error instanceof Error ? error.message : undefined,
+        }
+
+        const result = await preflightAtlasVideoDaemonMedia(
+          targetBridge,
+          entry.version,
+          "video",
+          controller.signal,
+          undefined,
+          {
+            sizeBytes: entry.sizeBytes,
+            sha256: entry.sha256,
+            videoKey: entry.videoKey,
+            posterKey: entry.posterKey,
+            strict: requiresStrictDaemonMediaVerification(entry),
+          },
+        );
+        if (!isCurrent()) return;
+
+        if (result.ok) {
+          if (
+            hasDaemonMediaIdentityMismatch(
+              entry,
+              effectiveStatusVersionsRef.current?.[entry.version],
+            )
+          ) {
+            setStage({ kind: "daemon_media_mismatch", version: entry.version });
+            return;
+          }
+          const videoUrl = buildAtlasVideoDaemonMediaUrl(
+            targetBridge,
+            entry.version,
+            "video",
+          );
+          setStage({ kind: "playing", videoUrl });
+          void onRefreshStatusRef.current({
+            kind: result.cacheState === "miss" ? "cache_fill" : "read",
           });
+          return;
+        }
+
+        switch (result.code) {
+          case "air_gapped_uncached":
+            setStage({ kind: "air_gapped_uncached" });
+            return;
+          case "atlas_video_daemon_mismatch":
+            setStage({ kind: "daemon_media_mismatch", version: entry.version });
+            void onRefreshStatusRef.current({ kind: "read" });
+            return;
+          case "atlas_video_unconfigured":
+            setStage({ kind: "unconfigured" });
+            return;
+          case "atlas_video_integrity_mismatch":
+            setStage({ kind: "integrity_error" });
+            return;
+          case "atlas_video_unavailable": {
+            // Loopback-only status check (0 B outbound) with built-in 3s timeout
+            // + caller abort distinguishes an older local-daemon manifest from
+            // a missing upstream R2 object without blocking indefinitely or
+            // bypassing the gateway. Routes through parent sequencer when present.
+            const freshStatus = onFetchStatusRef.current
+              ? await onFetchStatusRef.current({
+                  signal: controller.signal,
+                  kind: "read",
+                })
+              : await fetchAtlasVideosStatus(targetBridge, controller.signal);
+            if (!isCurrent()) return;
+            if (
+              !onFetchStatusRef.current &&
+              freshStatus &&
+              freshStatus.ok === true
+            ) {
+              setStandaloneStatus({ bridge, status: freshStatus });
+              effectiveStatusVersionsRef.current = freshStatus.versions;
+              void onRefreshStatusRef.current();
+            }
+            const resolved = resolveAtlasReleaseVideoAvailability(
+              entry,
+              freshStatus?.versions ??
+                effectiveStatusVersionsRef.current ??
+                statusVersionsRef.current,
+            );
+            setStage({
+              kind:
+                resolved === "daemon_update_required"
+                  ? "daemon_update_required"
+                  : "unavailable",
+            });
+            return;
+          }
+          default:
+            setStage({ kind: "error", detail: result.message });
+        }
+      })().catch((error: unknown) => {
+        if (!isCurrent()) return;
+        if (error instanceof Error && error.name === "AbortError") return;
+        setStage({
+          kind: "error",
+          detail: error instanceof Error ? error.message : undefined,
         });
+      });
 
       return () => {
         active = false;
+        activeRunSeqRef.current += 1;
         controller.abort();
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+        }
       };
     }
 
     // Pure Web mode (no local-daemon bridge): respect air-gapped flag and configured base URL.
-    if (isAirGapped) {
+    if (pureWebAirGapped) {
       setStage({ kind: "air_gapped_uncached" });
       return;
     }
@@ -321,9 +543,8 @@ export function AtlasReleaseTheaterModal({
     bridgeReady,
     directBaseUrl,
     entry,
-    entryAvailability,
-    isAirGapped,
-    reloadNonce,
+    pureWebAirGapped,
+    retryNonceForEntry,
   ]);
 
   // Theater keyboard controls: Left/Right switch episode, Space toggles playback.
@@ -384,12 +605,38 @@ export function AtlasReleaseTheaterModal({
             size: formatCacheBytes(result.freedBytes),
           }),
         );
+        if (!onFetchStatus) {
+          const fresh = await fetchAtlasVideosStatus(bridge);
+          if (fresh) {
+            setStandaloneStatus({ bridge, status: fresh });
+          } else {
+            setStandaloneStatus((current) =>
+              current && current.bridge === bridge
+                ? {
+                    bridge,
+                    status: {
+                      ...current.status,
+                      cacheDirBytes: result.cacheDirBytes,
+                      versions: result.versions,
+                    },
+                  }
+                : current,
+            );
+          }
+        }
         await onRefreshStatus({ kind: "cache_clear", clearedCache: result });
       }
     } finally {
       setClearingCache(false);
     }
-  }, [bridge, clearingCache, confirmClearCache, onRefreshStatus, t]);
+  }, [
+    bridge,
+    clearingCache,
+    confirmClearCache,
+    onFetchStatus,
+    onRefreshStatus,
+    t,
+  ]);
 
   const statusBadge = useMemo(() => {
     if (stage.kind === "air_gapped_uncached") {
@@ -398,7 +645,10 @@ export function AtlasReleaseTheaterModal({
         label: t(vm.theaterStatusAirGappedBlocked),
       };
     }
-    if (stage.kind === "daemon_update_required") {
+    if (
+      stage.kind === "daemon_update_required" ||
+      stage.kind === "daemon_media_mismatch"
+    ) {
       return {
         dotColor: "var(--app-status-warning-text)",
         label: t(vm.theaterStatusDaemonUpdateRequired),
@@ -422,7 +672,7 @@ export function AtlasReleaseTheaterModal({
         label: t(vm.theaterStatusUnconfigured),
       };
     }
-    if (bridge) {
+    if (effectiveBridge) {
       return {
         dotColor: entry.accentHex,
         label: t(vm.theaterStatusOnDemandDaemon),
@@ -432,7 +682,7 @@ export function AtlasReleaseTheaterModal({
       dotColor: entry.accentHex,
       label: t(vm.theaterStatusOnDemandWeb),
     };
-  }, [bridge, entry.accentHex, isCached, stage.kind, t]);
+  }, [effectiveBridge, entry.accentHex, isCached, stage.kind, t]);
 
   return (
     <ModalDialog
@@ -509,7 +759,7 @@ export function AtlasReleaseTheaterModal({
               </span>
             </span>
 
-            {bridge && totalCacheBytes > 0 ? (
+            {effectiveBridge && totalCacheBytes > 0 ? (
               <button
                 className={cn(
                   "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
@@ -595,7 +845,7 @@ export function AtlasReleaseTheaterModal({
               className="h-full w-full bg-background object-contain outline-none"
               controls
               data-testid="theater-video-element"
-              key={`${entry.version}-${reloadNonce}`}
+              key={`${entry.version}-${retryNonceForEntry}`}
               onEnded={handleVideoEnded}
               onError={() => {
                 setStage({ kind: "error" });
@@ -611,6 +861,7 @@ export function AtlasReleaseTheaterModal({
           ) : null}
 
           {stage.kind === "air_gapped_uncached" ||
+          stage.kind === "daemon_media_mismatch" ||
           stage.kind === "daemon_update_required" ||
           stage.kind === "unavailable" ||
           stage.kind === "unconfigured" ||
@@ -623,8 +874,10 @@ export function AtlasReleaseTheaterModal({
               key={entry.version}
               mode={stage.kind}
               onRetry={
-                stage.kind === "error" || stage.kind === "integrity_error"
-                  ? () => setReloadNonce((n) => n + 1)
+                stage.kind === "daemon_media_mismatch" ||
+                stage.kind === "error" ||
+                stage.kind === "integrity_error"
+                  ? handleRetry
                   : undefined
               }
             />
@@ -655,7 +908,7 @@ export function AtlasReleaseTheaterModal({
               {playableVideos.map((item) => {
                 const selected = item.version === entry.version;
                 const itemCached = Boolean(
-                  status?.versions[item.version]?.videoCached,
+                  effectiveStatus?.versions[item.version]?.videoCached,
                 );
                 return (
                   <button
@@ -671,8 +924,11 @@ export function AtlasReleaseTheaterModal({
                     data-testid={`theater-episode-${item.version}`}
                     key={item.version}
                     onClick={() => {
+                      if (item.version === entry.version) return;
                       setConfirmClearCache(false);
                       setClearedNotice(null);
+                      activeRunSeqRef.current += 1;
+                      activeControllerRef.current?.abort();
                       onSelectVersion(item.version);
                     }}
                     role="tab"
@@ -768,6 +1024,7 @@ function TheaterFallbackPoster({
   readonly durationLabel: string;
   readonly mode:
     | "air_gapped_uncached"
+    | "daemon_media_mismatch"
     | "daemon_update_required"
     | "unavailable"
     | "unconfigured"
@@ -782,31 +1039,37 @@ function TheaterFallbackPoster({
   const bannerTitle =
     mode === "air_gapped_uncached"
       ? t(vm.fallbackAirGappedTitle)
-      : mode === "daemon_update_required"
-        ? t(vm.fallbackDaemonUpdateTitle, { version: entry.version })
-        : mode === "unavailable"
-          ? t(vm.fallbackUnavailableTitle, { version: entry.version })
-          : mode === "unconfigured"
-            ? t(vm.fallbackUnconfiguredTitle)
-            : t(vm.fallbackErrorTitle, { version: entry.version });
+      : mode === "daemon_media_mismatch"
+        ? t(vm.fallbackDaemonMediaMismatchTitle, { version: entry.version })
+        : mode === "daemon_update_required"
+          ? t(vm.fallbackDaemonUpdateTitle, { version: entry.version })
+          : mode === "unavailable"
+            ? t(vm.fallbackUnavailableTitle, { version: entry.version })
+            : mode === "unconfigured"
+              ? t(vm.fallbackUnconfiguredTitle)
+              : t(vm.fallbackErrorTitle, { version: entry.version });
 
   const bannerDescription =
     mode === "air_gapped_uncached"
       ? t(vm.fallbackAirGappedDescription)
-      : mode === "daemon_update_required"
-        ? t(vm.fallbackDaemonUpdateDescription)
-        : mode === "unavailable"
-          ? t(vm.fallbackUnavailableDescription)
-          : mode === "unconfigured"
-            ? t(vm.fallbackUnconfiguredDescription)
-            : mode === "integrity_error"
-              ? t(vm.fallbackIntegrityError)
-              : t(vm.fallbackErrorDescription);
+      : mode === "daemon_media_mismatch"
+        ? t(vm.fallbackDaemonMediaMismatchDescription, {
+            version: entry.version,
+          })
+        : mode === "daemon_update_required"
+          ? t(vm.fallbackDaemonUpdateDescription)
+          : mode === "unavailable"
+            ? t(vm.fallbackUnavailableDescription)
+            : mode === "unconfigured"
+              ? t(vm.fallbackUnconfiguredDescription)
+              : mode === "integrity_error"
+                ? t(vm.fallbackIntegrityError)
+                : t(vm.fallbackErrorDescription);
 
   const bannerIcon =
     mode === "air_gapped_uncached"
       ? Airplane01Icon
-      : mode === "daemon_update_required"
+      : mode === "daemon_update_required" || mode === "daemon_media_mismatch"
         ? SystemUpdate01Icon
         : mode === "unavailable"
           ? InformationCircleIcon

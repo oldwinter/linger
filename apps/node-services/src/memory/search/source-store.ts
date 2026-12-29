@@ -1,13 +1,13 @@
 import {
   assertDirectoryLock,
+  assertNoAlternateDataStream,
   canonicalRealDirectory,
   canonicalRealFile,
-  hasFileIdentity,
   UnsafeDirectoryError,
   withDirectoryLock,
 } from "../filesystem-lock.js";
-import { createHash, randomUUID } from "node:crypto";
-import { constants, type BigIntStats, type Dirent } from "node:fs";
+import { createHash } from "node:crypto";
+import type { BigIntStats, Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
@@ -20,7 +20,13 @@ import {
 import type { PersonalKnowledgeQueryRequest } from "@linger/wire-contracts/node-services-internal/client";
 import { SESSION_ITEM_LABELS } from "@linger/knowledge-format/sections";
 import { localIsoString } from "../date.js";
-import { markMemoryChanged } from "../fs-utils.js";
+import { readOpenedRegularFileBytes } from "../fs-safe-paths.js";
+import {
+  markMemoryChanged,
+  removeSafeEntryTree,
+  removeSafeRegularFile,
+  writeAtomicTextFile,
+} from "../fs-utils.js";
 import { agentWorkspaceRoot } from "../paths.js";
 import type { AnotherMeSubject, SessionlyCollection } from "../types.js";
 import { truncateUtf16 } from "../../text-truncate.js";
@@ -730,9 +736,9 @@ export async function deleteRawSources(
         const directory = sourceDirectory(source);
         if (!directory) continue;
         assertDirectoryLock();
-        await fs.rm(path.join(workspaceRoot, directory), {
-          recursive: true,
-          force: true,
+        await removeSafeEntryTree(path.join(workspaceRoot, directory), {
+          rootDir: workspaceRoot,
+          ignoreMissing: true,
         });
       }
     });
@@ -973,7 +979,12 @@ async function safeDirectoryEntries(
   const parts = directory.split("/");
   if (
     parts.some(
-      (part) => !part || part === "." || part === ".." || part.includes("\\"),
+      (part) =>
+        !part ||
+        part === "." ||
+        part === ".." ||
+        part.includes("\\") ||
+        part.includes(":"),
     )
   ) {
     return [];
@@ -1048,7 +1059,10 @@ async function pruneSnapshots(
       entry.name !== `${keepHash}.md`
     ) {
       assertDirectoryLock();
-      await fs.unlink(path.join(verified.path, entry.name));
+      await removeSafeRegularFile(path.join(verified.path, entry.name), {
+        rootDir: verified.path,
+        ignoreMissing: true,
+      });
     }
   }
 }
@@ -1057,11 +1071,17 @@ export async function ensureSafeDirectory(
   root: string,
   relative: string,
 ): Promise<string> {
+  assertNoAlternateDataStream(root, "Unsafe source workspace");
   if (
     relative
       .split("/")
       .some(
-        (part) => !part || part === "." || part === ".." || part.includes("\\"),
+        (part) =>
+          !part ||
+          part === "." ||
+          part === ".." ||
+          part.includes("\\") ||
+          part.includes(":"),
       )
   )
     throw new Error("Invalid source directory");
@@ -1086,17 +1106,7 @@ export async function ensureSafeDirectory(
 }
 
 async function atomicWrite(target: string, content: string): Promise<void> {
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  try {
-    assertDirectoryLock();
-    await fs.writeFile(temporary, content, { flag: "wx", mode: 0o600 });
-    assertDirectoryLock();
-    await fs.rename(temporary, target);
-  } finally {
-    await fs.unlink(temporary).catch((error: unknown) => {
-      if (!isMissing(error)) throw error;
-    });
-  }
+  await writeAtomicTextFile(target, content);
 }
 
 type SafeDirectoryResult =
@@ -1153,7 +1163,12 @@ async function resolveSafeWorkspacePath(
   const parts = relativePath.split("/");
   if (
     parts.some(
-      (part) => !part || part === "." || part === ".." || part.includes("\\"),
+      (part) =>
+        !part ||
+        part === "." ||
+        part === ".." ||
+        part.includes("\\") ||
+        part.includes(":"),
     )
   ) {
     return { status: "unsafe" };
@@ -1184,42 +1199,16 @@ async function readSafeWorkspaceFile(
   | { readonly status: "unsafe" }
 > {
   try {
-    const file = await fs.open(
+    const { bytes } = await readOpenedRegularFileBytes(
       resolved.path,
-      constants.O_RDONLY | constants.O_NOFOLLOW,
+      resolved.stat,
+      maxBytes,
+      "Unsafe source read file",
     );
-    try {
-      const stat = await file.stat({ bigint: true });
-      const resolvedHasId = hasFileIdentity(resolved.stat);
-      const openHasId = hasFileIdentity(stat);
-      if (
-        !stat.isFile() ||
-        resolvedHasId !== openHasId ||
-        (resolvedHasId &&
-          openHasId &&
-          (stat.dev !== resolved.stat.dev || stat.ino !== resolved.stat.ino))
-      ) {
-        return { status: "unsafe" };
-      }
-      if (stat.size > BigInt(maxBytes)) return { status: "ok" };
-      const buffer = Buffer.alloc(maxBytes + 1);
-      let size = 0;
-      while (size < buffer.length) {
-        const { bytesRead } = await file.read(
-          buffer,
-          size,
-          buffer.length - size,
-          size,
-        );
-        if (bytesRead === 0) break;
-        size += bytesRead;
-      }
-      if (size > maxBytes) return { status: "ok" };
-      return { status: "ok", text: buffer.subarray(0, size).toString("utf8") };
-    } finally {
-      await file.close();
-    }
+    return { status: "ok", text: bytes.toString("utf8") };
   } catch (error) {
+    if (isNodeError(error, "EFBIG")) return { status: "ok" };
+    if (error instanceof UnsafeDirectoryError) return { status: "unsafe" };
     if (isMissingPath(error)) return { status: "missing" };
     if (isNodeError(error, "ELOOP")) return { status: "unsafe" };
     throw error;

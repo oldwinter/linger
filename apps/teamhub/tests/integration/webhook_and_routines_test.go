@@ -735,6 +735,14 @@ func TestRoutinesCronOnceWaitPrecheckAndModelOverride(t *testing.T) {
 	}
 
 	// 4. once_wait Routine — Branch B: deadline expires without any event arriving.
+	// Bound linear routines keep fail_loud_on_missing_source enabled by default,
+	// so Alice needs an active Linear connection for the deadline branch to fire.
+	if _, err := pool.Exec(t.Context(), `
+		INSERT INTO external_connections (id, account_id, provider, upstream_connection_id, status, identity_label)
+		VALUES ($1, $2, 'linear', $3, 'active', 'Alice Linear')
+	`, "extconn_linear_"+suffix, lookupActorAccountID(t, env, "actor_acme_alice"), "up_linear_"+suffix); err != nil {
+		t.Fatalf("seed active linear connection: %v", err)
+	}
 	status, _, raw = env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/routines", map[string]any{
 		"name":             "Watch Linear ENG-99",
 		"instruction":      "Deadline reached for ENG-99; follow up manually.",

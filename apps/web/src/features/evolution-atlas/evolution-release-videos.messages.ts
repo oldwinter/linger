@@ -57,6 +57,10 @@ export const evolutionReleaseVideoMessages = defineMessages(
     fallbackAirGappedTitle: "Offline in Air-Gapped Mode",
     fallbackAirGappedDescription:
       "Air-Gapped Mode blocks outbound fetches with 0 B sent. This release film is not cached locally yet—versions already played remain playable offline.",
+    fallbackDaemonMediaMismatchTitle:
+      "Update and restart local service to retry {version}",
+    fallbackDaemonMediaMismatchDescription:
+      "Your running local service still points to an older {version} release film or could not verify the updated media size. Playback was blocked to avoid playing the wrong cut. Update and restart LingerX local service, then try again.",
     fallbackDaemonUpdateTitle: "Update local service to watch {version}",
     fallbackDaemonUpdateDescription:
       "This release film is live, but your running local service still carries an older catalog. Update and restart LingerX local service to stream and cache it through the local gateway.",
@@ -75,7 +79,7 @@ export const evolutionReleaseVideoMessages = defineMessages(
     fallbackSummaryExpand: "Show full summary",
     fallbackSummaryCollapse: "Show less",
 
-    // 15 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 16 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -150,11 +154,17 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "371 commits unifying calm daily clarity with deep engineering power: zero-restart Everyday and Engineering dual-mode hot-switching, in-memory ephemeral chat, focus writing, single-block quotes, and a cross-conversation image gallery with annotate-and-follow-up; pre-load local model presets with oMLX memory and KV cache caps, honest >10s reading progress, and lightweight desktop Soul Growth that never alters hard rules; floating Watch PiP with automatic privacy frost on login and CAPTCHA pages, upgraded herdr-core streaming terminal with subagent drawer and shadow checkpoints, zero-credential Shared CLI tools, and one-line desktop installers.",
 
     release_v0_15_0_title:
-      "2D-to-3D Ops Canvas, Android FlashMoE, Zero-DB Gateway, CLI Dry-Run & Everyday Calm",
-    release_v0_15_0_motif:
-      "The Elevation Wire: Live Handoffs, Edge Silicon, Everyday Calm",
+      "Poster 19:30 vs. Notes 19:00 · Box OCR, Transcript Check & Live Studio 3D Ticketing",
+    release_v0_15_0_motif: "What Time Is the Show?",
     release_v0_15_0_summary:
-      "241 commits connecting live multi-agent collaboration with edge autonomy and everyday clarity: Live Studio 2D Agent Ops Canvas with persistent handoff wires (cut pending wires while active downstream tasks continue), conflict radar, Project Context Zones, JSON Canvas 1.0 export, and 3D room suites; unified macOS Floating Watch PiP with hard privacy fuse, color-tagged isolated browser containers, and Anarlog 3-view meetings; Android multi-engine SPI v2 with signed ARM64/Hexagon Split APK, FlashMoE model center, live HUD, Everyday/Engineering mobile parity, zero-DB standalone Unified Gateway (/v1/ocr, ASR verbose_json, local images, Responses), local mosaic redaction, box OCR, and zoomable offline infographics; CLI whoami/doctor, unified --dry-run plans, atomic --expected-version guards, event-driven approval wait, local teamhub mcp serve (linger://), os.Root Drop-Folder Inbox, lossless Wiki rollback, and site-wide Everyday Mode declutter.",
+      "The poster says 19:30, while the meeting notes say 19:00. Follow each step across v0.15.0: box-select the poster for text recognition, review the meeting transcript, and step from the Live Studio collaboration canvas into the 3D ticketing team. All clips are isolated v0.15.0 UI captures; personas and saved states are demo data, and selected regions are recognized by on-device Vision.",
+
+    release_v0_16_0_title:
+      "Artifact Diff & Local Export, Blocked Apps Blacklist, Project Context Zones, Calm Composer & Local Silicon",
+    release_v0_16_0_motif:
+      "The Caliper Datum: Precision Boundaries, Local First",
+    release_v0_16_0_summary:
+      "49 commits sharpening everyday creative control, privacy boundaries, and on-device fluency: text, Markdown, and HTML artifacts gain Unified and Side-by-side before/after diff, lossless append-only restore, and local multi-format export without cloud conversion (.md, .docx, .pdf, .png); the idle chat composer declutters to 3 core controls while collapsed activity groups show one-line human summaries, paired with default 90% live quota guard for online Antigravity accounts and 24-hour approval-pause timeout exemption for scheduled automations; Computer Use adds a cross-platform Blocked Apps privacy blacklist (up to 200 apps, titleless running-app picker, instant frame purge, and fail-closed pause) alongside Live Studio Project Context Zones (drag in to mount read-only Wiki refs, drag out to revoke to zero bytes); Android introduces the Qualcomm Snapdragon Hexagon HTP pack with safe-mode one-tap reprobe, proximity earpiece, flip-to-mute, and lock-screen hidden captions; Apple Silicon Mac adds live oMLX prefill progress with surgical single-request abort without unloading the model; and CLI ships teamhub brief today, room catchup, offline skills preflight, MCP linger://brief/today, and 19.15 kB Brotli Room Chat savings.",
   },
 );
 

@@ -185,6 +185,11 @@ const serviceFeaturePrestartRuntimeStages = "prestart_runtime_stages"
 // activity.updated events (including the prefilling_context response phase).
 const serviceFeatureActivityProgress = "activity_progress"
 
+// serviceFeatureMcpDiagnosis in runner.welcome's service_features says the
+// Agent Service accepts optional structured mcp_diagnosis payloads on
+// status.changed (working) events.
+const serviceFeatureMcpDiagnosis = "mcp_diagnosis"
+
 // serviceFeatureModelResponseTelemetry in runner.welcome's service_features
 // says the Agent Service accepts optional engine, native timing, and KV cache
 // telemetry fields on model.responded events.
@@ -305,6 +310,10 @@ func (d *Daemon) willLoadLocalModel(runtimeType, model string) bool {
 	return d.localModels.WillLoad(model)
 }
 
+type localModelCheckedLeaseAcquirer interface {
+	AcquireUseChecked(piModel string) (string, func(), bool)
+}
+
 // acquireLocalModelUse holds an active use lease on a Pi local model while a
 // Run or model_invoke executes. A Pi call that names no model holds every
 // loaded library model, since Pi answers it with whichever one is loaded.
@@ -313,6 +322,34 @@ func (d *Daemon) acquireLocalModelUse(runtimeType, model string) func() {
 		return func() {}
 	}
 	return d.localModels.AcquireUse(model)
+}
+
+// acquireLocalModelUseChecked holds an active use lease on a Pi local model
+// and reports whether the lease was granted. When the library implements
+// AcquireUseChecked, a rejected lease (unloading, restarting, stopping, or
+// non-loaded model) returns (noop, false) rather than running unleased.
+func (d *Daemon) acquireLocalModelUseChecked(runtimeType, model string) (func(), bool) {
+	if d.localModels == nil || runtimeType != "pi" {
+		return func() {}, true
+	}
+	if checked, ok := d.localModels.(localModelCheckedLeaseAcquirer); ok {
+		_, release, acquired := checked.AcquireUseChecked(model)
+		if !acquired {
+			if release != nil {
+				release()
+			}
+			return func() {}, false
+		}
+		if release == nil {
+			return func() {}, true
+		}
+		return release, true
+	}
+	release := d.localModels.AcquireUse(model)
+	if release == nil {
+		return func() {}, true
+	}
+	return release, true
 }
 
 // isLocalModelStandby reports whether a Pi Runtime request targets a known

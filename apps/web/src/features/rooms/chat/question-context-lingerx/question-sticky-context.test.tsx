@@ -434,9 +434,15 @@ describe("Module A: Question / Decision Card sticky context strip", () => {
     textarea.dispatchEvent(safariCtrlEnter);
     expect(onDecision).not.toHaveBeenCalled();
 
-    // macOS Cmd+Enter submits.
+    // macOS Cmd+Enter submits. Wait for the async submit cycle to finish
+    // committing (`submitting` -> `false` and `submitted` -> `true`) before
+    // firing the next shortcut so the in-flight guard does not drop it.
     fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
-    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(onDecision).toHaveBeenCalledTimes(1);
+      expect(textarea).toBeEnabled();
+      expect(screen.getByRole("status")).toBeVisible();
+    });
     expect(onDecision).toHaveBeenLastCalledWith(
       expect.objectContaining({
         answers: { "single-long": "Line 1\nLine 2" },
@@ -446,7 +452,11 @@ describe("Module A: Question / Decision Card sticky context strip", () => {
 
     // Win/Linux Ctrl+Enter also submits.
     fireEvent.keyDown(textarea, { ctrlKey: true, key: "Enter" });
-    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      expect(onDecision).toHaveBeenCalledTimes(2);
+      expect(textarea).toBeEnabled();
+      expect(screen.getByRole("status")).toBeVisible();
+    });
   });
 
   it("cleanly resets sticky strip, expanded preview, back-to-draft, and answers across card, room, and tenant switches", () => {
@@ -576,9 +586,14 @@ describe("Module A: Question / Decision Card sticky context strip", () => {
     fireEvent.click(screen.getByTestId("question-sticky-context-toggle"));
     expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
 
-    // Cmd+Enter submits instead of triggering Back to draft.
+    // Cmd+Enter submits instead of triggering Back to draft. Wait for the
+    // async submit cycle to commit before firing the second shortcut.
     fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
-    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(onDecision).toHaveBeenCalledTimes(1);
+      expect(textarea).toBeEnabled();
+      expect(screen.getByRole("status")).toBeVisible();
+    });
     expect(onDecision).toHaveBeenLastCalledWith(
       expect.objectContaining({
         answers: { "single-short": "Ship on Wednesday" },
@@ -590,7 +605,11 @@ describe("Module A: Question / Decision Card sticky context strip", () => {
 
     // Ctrl+Enter also submits instead of triggering Back to draft.
     fireEvent.keyDown(textarea, { ctrlKey: true, key: "Enter" });
-    await waitFor(() => expect(onDecision).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      expect(onDecision).toHaveBeenCalledTimes(2);
+      expect(textarea).toBeEnabled();
+      expect(screen.getByRole("status")).toBeVisible();
+    });
     expect(screen.getByTestId("question-back-to-draft-button")).toBeVisible();
   });
 

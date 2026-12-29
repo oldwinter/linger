@@ -6,15 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"golang.org/x/sys/windows"
 )
 
@@ -83,71 +83,6 @@ func CreateRestrictedChildToken() (windows.Token, error) {
 	return restricted, nil
 }
 
-// SealReadOnlyPath seals an existing file or directory on Windows with a
-// protected read-only DACL granting only read (and traverse/execute for
-// directories) to the current owner SID while keeping SYSTEM access and owner
-// implicit WRITE_DAC so UnlockPath can later restore access for cleanup.
-func SealReadOnlyPath(path string) error {
-	clean := filepath.Clean(path)
-	info, err := os.Lstat(clean)
-	if err != nil {
-		return err
-	}
-	sid, err := privatefs.CurrentSID()
-	if err != nil {
-		return fmt.Errorf("resolve current SID: %w", err)
-	}
-	return setWindowsDACL(clean, sid.String(), info.IsDir(), true)
-}
-
-// UnlockPath restores owner full-control DACL access on a Windows file or
-// directory previously sealed with SealReadOnlyPath so the Daemon can cleanly
-// update or remove managed files after a child exits.
-func UnlockPath(path string) error {
-	clean := filepath.Clean(path)
-	info, err := os.Lstat(clean)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	sid, err := privatefs.CurrentSID()
-	if err != nil {
-		return fmt.Errorf("resolve current SID: %w", err)
-	}
-	return setWindowsDACL(clean, sid.String(), info.IsDir(), false)
-}
-
-func setWindowsDACL(path, sid string, isDir, readOnly bool) error {
-	rights := "FA"
-	if readOnly {
-		if isDir {
-			rights = "FRFX"
-		} else {
-			rights = "FR"
-		}
-	}
-	sddl := fmt.Sprintf("O:%sD:P(A;;%s;;;%s)(A;;FA;;;SY)", sid, rights, sid)
-	sd, err := windows.SecurityDescriptorFromString(sddl)
-	if err != nil {
-		return err
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	return windows.SetNamedSecurityInfo(
-		path,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	)
-}
-
 // WrapCommand returns ErrSandboxUnavailable on Windows because confinement is
 // applied via Apply (protected read-only DACLs, restricted tokens, Job Object).
 func WrapCommand(_ context.Context, policy Policy, _ string, _ ...string) (*exec.Cmd, error) {
@@ -173,42 +108,209 @@ func ExecSandboxed(policy Policy, _ string, _ []string, _ []string) error {
 	return fmt.Errorf("%w: use Apply on windows", ErrSandboxUnavailable)
 }
 
-func applyPlatform(_ *exec.Cmd, policy Policy, _ ApplyOptions) (Applied, error) {
-	// Seal existing managed read-only paths with protected read-only DACLs
-	// before spawning the child, and return a cleanup callback that unlocks
-	// them top-down once the child process exits.
-	sealed := make([]string, 0, len(policy.ReadOnlyPaths))
-	var sealErrs []error
+type windowsSealCandidate struct {
+	path     string
+	normPath string
+	isDir    bool
+	depth    int
+}
+
+func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, error) {
+	// Recover any stale ACL leases from an earlier crashed process (retryable
+	// until clean), and drain any pending restores left by transient errors.
+	if recErr := ensureWindowsACLJournalRecovered(); recErr != nil {
+		windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_journal_recovery_failed", "error", recErr)
+	}
+	if retryErr := RetryPendingUnlocks(); retryErr != nil {
+		windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_pending_unlock_retry_failed", "error", retryErr)
+	}
+
+	seen := make(map[windowsSealKey]struct{}, len(policy.ReadOnlyPaths))
+	candidates := make([]windowsSealCandidate, 0, len(policy.ReadOnlyPaths))
+	existingReadOnlyPaths := make([]string, 0, len(policy.ReadOnlyPaths))
+	addCandidate := func(target string) error {
+		clean, err := canonicalCleanWindowsPath(target)
+		if err != nil {
+			return fmt.Errorf("normalize %s: %w", target, err)
+		}
+		info, statErr := lstatWindowsSealFn(clean)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("inspect %s: %w", clean, statErr)
+		}
+		// Reject unsafe ancestor junctions/symlinks and inspect target reparse tag.
+		// Never skip on ERROR_ACCESS_DENIED here: skipping before FileAttributeTagInfo
+		// and descendant traversal could hide a reparse point or writable child behind
+		// an unreadable directory (reachable via SeChangeNotifyPrivilege).
+		key, skip, inspectErr := inspectPinnedCandidate(clean)
+		if inspectErr != nil {
+			if errors.Is(inspectErr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("inspect %s: %w", clean, inspectErr)
+		}
+		if skip {
+			return nil
+		}
+		existingReadOnlyPaths = append(existingReadOnlyPaths, clean)
+		if _, dup := seen[key]; dup {
+			return nil
+		}
+		seen[key] = struct{}{}
+		normPath := normalizeWindowsSealPath(clean)
+		candidates = append(candidates, windowsSealCandidate{
+			path:     clean,
+			normPath: normPath,
+			isDir:    info.IsDir(),
+			depth:    windowsPathDepth(normPath),
+		})
+		if info.IsDir() {
+			descendants, walkErr := collectProtectedDescendants(clean)
+			if walkErr != nil {
+				return fmt.Errorf("scan protected descendants of %s: %w", clean, walkErr)
+			}
+			for _, desc := range descendants {
+				if _, dup := seen[desc.key]; dup {
+					continue
+				}
+				seen[desc.key] = struct{}{}
+				candidates = append(candidates, windowsSealCandidate{
+					path:     desc.path,
+					normPath: desc.normPath,
+					isDir:    desc.isDir,
+					depth:    windowsPathDepth(desc.normPath),
+				})
+			}
+		}
+		return nil
+	}
+
 	for _, raw := range policy.ReadOnlyPaths {
-		target := filepath.Clean(strings.TrimSpace(raw))
-		if target == "" || !filepath.IsAbs(target) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			continue
 		}
-		if _, statErr := os.Lstat(target); statErr != nil {
-			continue
+		if err := addCandidate(trimmed); err != nil {
+			return degradedWindowsApplied(err)
 		}
-		if err := SealReadOnlyPath(target); err != nil {
-			sealErrs = append(sealErrs, err)
-			continue
-		}
-		sealed = append(sealed, target)
 	}
+
+	parentPinTargets, err := collectWindowsParentPinTargets(policy.WritablePaths, existingReadOnlyPaths, seen)
+	if err != nil {
+		return degradedWindowsApplied(err)
+	}
+
+	// Order deepest-first on normalized paths (without \\?\ prefix skew) so
+	// children snapshot their original DACLs before any parent directory is
+	// sealed, and Cleanup unlocks shallowest-first (parents before children).
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].depth != candidates[j].depth {
+			return candidates[i].depth > candidates[j].depth
+		}
+		if len(candidates[i].normPath) != len(candidates[j].normPath) {
+			return len(candidates[i].normPath) > len(candidates[j].normPath)
+		}
+		return candidates[i].normPath < candidates[j].normPath
+	})
+
+	rollbackAndDegrade := func(acquired []windowsSealLease, failure error) (Applied, error) {
+		// Fail closed: roll back every acquired lease shallowest-first
+		// without stopping on individual unlock errors, and aggregate all errors.
+		errs := make([]error, 0, 1+len(acquired))
+		errs = append(errs, failure)
+		for i := len(acquired) - 1; i >= 0; i-- {
+			if uerr := releaseWindowsSealLeaseFn(acquired[i]); uerr != nil {
+				errs = append(errs, fmt.Errorf("rollback %s: %w", acquired[i].path, uerr))
+			}
+		}
+		return degradedWindowsApplied(errors.Join(errs...))
+	}
+
+	// Phase 1: seal all existing ReadOnlyPaths targets (deepest-first) with
+	// protected read-only DACLs (SE_DACL_PROTECTED) so subsequent parent-pin
+	// SetSecurityInfo auto-inheritance stops at every sealed child.
+	leases := make([]windowsSealLease, 0, len(candidates)+len(parentPinTargets))
+	for _, candidate := range candidates {
+		lease, skipped, err := sealReadOnlyPathLeaseFn(candidate.path)
+		if err != nil {
+			if isTargetAccessDenied(err) &&
+				isAlreadyNonWritable(win32SealPath(candidate.path), candidate.isDir) {
+				continue
+			}
+			return rollbackAndDegrade(leases, fmt.Errorf("seal %s: %w", candidate.path, err))
+		}
+		if !skipped {
+			leases = append(leases, lease)
+		}
+	}
+
+	// Phase 2: pin writable ancestor directories (deepest-first) with split
+	// this-folder (no FILE_DELETE_CHILD/DELETE/WRITE_DAC/WRITE_OWNER) +
+	// inherit-only (OICIIO) DACLs so a restricted child cannot unlink, rename,
+	// or directory-swap sealed targets while sibling writes stay working.
+	for _, parentPath := range parentPinTargets {
+		lease, skipped, err := sealParentPinPathLeaseFn(parentPath)
+		if err != nil {
+			if isTargetAccessDenied(err) &&
+				isAlreadyParentPinned(win32SealPath(parentPath)) {
+				continue
+			}
+			return rollbackAndDegrade(leases, fmt.Errorf("pin parent %s: %w", parentPath, err))
+		}
+		if !skipped {
+			leases = append(leases, lease)
+		}
+	}
+
+	var cleanupMu sync.Mutex
+	pending := append([]windowsSealLease(nil), leases...)
 	cleanup := func() {
-		for i := len(sealed) - 1; i >= 0; i-- {
-			_ = UnlockPath(sealed[i])
+		cleanupMu.Lock()
+		toRelease := pending
+		pending = nil
+		cleanupMu.Unlock()
+		if len(toRelease) == 0 {
+			if retryErr := RetryPendingUnlocks(); retryErr != nil {
+				windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_pending_unlock_retry_failed", "error", retryErr)
+			}
+			return
 		}
-	}
-	if len(sealErrs) > 0 && len(sealed) == 0 {
-		return Applied{
-			Enforced:       false,
-			Backend:        BackendNone,
-			FallbackReason: errors.Join(sealErrs...).Error(),
-		}, nil
+		// Unlock every acquired lease shallowest-first; never let one failure
+		// skip remaining leases. Each lease is consumed at most once so a
+		// second Cleanup call can never decrement a concurrent operation's seal;
+		// transient restore failures are tracked in pendingRestore for retry.
+		var cleanupErrs []error
+		for i := len(toRelease) - 1; i >= 0; i-- {
+			lease := toRelease[i]
+			if err := releaseWindowsSealLeaseFn(lease); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("unlock %s: %w", lease.path, err))
+			}
+		}
+		if len(cleanupErrs) > 0 {
+			windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_unlock_failed", "error", errors.Join(cleanupErrs...))
+		}
 	}
 	return Applied{
 		Enforced: true,
 		Backend:  BackendWindowsACLJob,
 		Cleanup:  cleanup,
+	}, nil
+}
+
+func windowsSandboxLogger(logger *slog.Logger) *slog.Logger {
+	if logger != nil {
+		return logger
+	}
+	return slog.Default()
+}
+
+func degradedWindowsApplied(reason error) (Applied, error) {
+	return Applied{
+		Enforced:       false,
+		Backend:        BackendNone,
+		FallbackReason: reason.Error(),
 	}, nil
 }
 

@@ -129,7 +129,7 @@ export interface WorkspaceFile {
 /** Preference for selecting a model from a different family than the original compiler. */
 export interface HeterogeneousModelPreference {
   /** Runtime type of the model that originally compiled the content. */
-  readonly runtimeType?: ModelInvoke["runtime_type"];
+  readonly runtimeType?: LocalRuntimeType;
   /** Model ID or family of the compiler model to avoid when a different family is available. */
   readonly modelId?: string;
   readonly modelFamily?: string;
@@ -1126,7 +1126,7 @@ async function resolvePlacement(
   return { placement, key };
 }
 
-const HETEROGENEOUS_RUNTIME_ORDER: readonly LocalRuntimeType[] = [
+const HETEROGENEOUS_RUNTIME_ORDER: readonly ModelInvoke["runtime_type"][] = [
   "pi",
   "claude",
   "codex",
@@ -1311,7 +1311,32 @@ export function resolveTarget(
     options?.enforceLocalOnlyConstraint === true ||
     preferHeterogeneousFrom?.localOnly === true;
   let runtimeType: ModelInvoke["runtime_type"];
-  if (placement.runtimeType === "dsh" || options?.explicitRoute === true) {
+  if (placement.runtimeType === "acp") {
+    if (options?.explicitRoute === true) {
+      const models = gateway.runtimeModels(
+        placement.computerId,
+        placement.runtimeType,
+      );
+      return {
+        runtimeType: "pi",
+        offline: models === undefined,
+        invocationBlocked: models !== undefined,
+        ...(strictLocalOnly ? { localOnlyBlocked: true } : {}),
+      };
+    }
+    if (gateway.supportsModelInvoke(placement.computerId, "pi")) {
+      runtimeType = "pi";
+    } else if (gateway.supportsModelInvoke(placement.computerId, "claude")) {
+      runtimeType = "claude";
+    } else if (gateway.supportsModelInvoke(placement.computerId, "codex")) {
+      runtimeType = "codex";
+    } else {
+      runtimeType = "pi";
+    }
+  } else if (
+    placement.runtimeType === "dsh" ||
+    options?.explicitRoute === true
+  ) {
     if (
       !gateway.supportsModelInvoke(placement.computerId, placement.runtimeType)
     ) {
@@ -1403,12 +1428,13 @@ export function resolveTarget(
         model?.id ?? placement.model,
       )
     : undefined;
-  const candidateRuntimes: readonly LocalRuntimeType[] = enforceLocalOnly
-    ? ["pi"]
-    : [
-        runtimeType,
-        ...HETEROGENEOUS_RUNTIME_ORDER.filter((rt) => rt !== runtimeType),
-      ];
+  const candidateRuntimes: readonly ModelInvoke["runtime_type"][] =
+    enforceLocalOnly
+      ? ["pi"]
+      : [
+          runtimeType,
+          ...HETEROGENEOUS_RUNTIME_ORDER.filter((rt) => rt !== runtimeType),
+        ];
 
   if (preferHeterogeneousFrom) {
     for (const candidateRuntime of candidateRuntimes) {

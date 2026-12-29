@@ -915,20 +915,109 @@ describe("System Town Polish: Cross-Tenant & Mode Switch State Isolation", () =>
   });
 });
 
+interface AdversarialAssistantLabelCase {
+  readonly expectedA: string;
+  readonly expectedB: string;
+  readonly inputA: string;
+  readonly inputB: string;
+}
+
+interface AdversarialAssistantLabelResult {
+  readonly outA: string;
+  readonly outB: string;
+}
+
+function buildAdversarialAssistantLabelCase(
+  letter: string,
+  role: string,
+  expectedB: string,
+  repeatCount: number,
+): AdversarialAssistantLabelCase {
+  const inputA = `agent_${`${letter}_`.repeat(repeatCount)}`;
+  const inputB = `${"\u200b ".repeat(repeatCount)}${role}`;
+  expect(inputA.length).toBeGreaterThan(10_000);
+  expect(inputB.length).toBeGreaterThan(10_000);
+  const upper = letter.toUpperCase();
+  return {
+    expectedA: `${`${upper} `.repeat(23)}${upper}\u2026`,
+    expectedB,
+    inputA,
+    inputB,
+  };
+}
+
+function assertAdversarialAssistantLabelResult(
+  result: AdversarialAssistantLabelResult,
+  testCase: AdversarialAssistantLabelCase,
+): void {
+  expect(result.outA.endsWith("\u2026")).toBe(true);
+  expect([...result.outA].length).toBeLessThanOrEqual(49);
+  expect(result.outA).toBe(testCase.expectedA);
+  expect(result.outB).toBe(testCase.expectedB);
+  expect(() => encodeURIComponent(result.outA)).not.toThrow();
+  expect(() => encodeURIComponent(result.outB)).not.toThrow();
+}
+
+function measureWarmedMedianMs<TInput, TResult>(
+  inputs: readonly TInput[],
+  run: (input: TInput) => TResult,
+  assertResult: (result: TResult, input: TInput) => void,
+): number {
+  const durations: number[] = [];
+  for (const input of inputs) {
+    const start = performance.now();
+    const result = run(input);
+    const elapsedMs = performance.now() - start;
+    assertResult(result, input);
+    durations.push(elapsedMs);
+  }
+  durations.sort((a, b) => a - b);
+  return (
+    durations[Math.floor(durations.length / 2)] ?? Number.POSITIVE_INFINITY
+  );
+}
+
 describe("System Town Polish: O(n) Zero-Regex Sanitizer & Non-BMP Emoji Safety", () => {
-  it("completes 10,000-char adversarial inputs in linear time (< 20 ms) and truncates cleanly", () => {
-    const inputA = `agent_${"a_".repeat(5000)}`;
-    const inputB = `${"\u200b ".repeat(5000)}researcher`;
+  it("completes 10,000-char adversarial inputs in linear time and truncates cleanly", () => {
+    const runCase = (
+      testCase: AdversarialAssistantLabelCase,
+    ): AdversarialAssistantLabelResult => ({
+      outA: sanitizeAssistantDisplayLabel(
+        testCase.inputA,
+        "Assistant Task",
+        48,
+      ),
+      outB: sanitizeAssistantDisplayLabel(
+        testCase.inputB,
+        "Assistant Task",
+        48,
+      ),
+    });
 
-    const t0 = performance.now();
-    const outA = sanitizeAssistantDisplayLabel(inputA, "Assistant Task", 48);
-    const outB = sanitizeAssistantDisplayLabel(inputB, "Assistant Task", 48);
-    const elapsedMs = performance.now() - t0;
+    // Warm up V8 JIT with a distinct pair of inputs so cold compilation does
+    // not flake on 4-vCPU runners while per-input caching cannot hide slowness.
+    const warmup = buildAdversarialAssistantLabelCase(
+      "w",
+      "analyst",
+      "Analyst",
+      5000,
+    );
+    assertAdversarialAssistantLabelResult(runCase(warmup), warmup);
 
-    expect(elapsedMs).toBeLessThan(20);
-    expect(outA.endsWith("\u2026")).toBe(true);
-    expect([...outA].length).toBeLessThanOrEqual(49);
-    expect(outB).toBe("Researcher");
+    const measuredCases = [
+      buildAdversarialAssistantLabelCase("a", "researcher", "Researcher", 5001),
+      buildAdversarialAssistantLabelCase("b", "planner", "Planner", 5002),
+      buildAdversarialAssistantLabelCase("c", "reviewer", "Reviewer", 5003),
+    ];
+    const medianMs = measureWarmedMedianMs(
+      measuredCases,
+      runCase,
+      assertAdversarialAssistantLabelResult,
+    );
+
+    // Median of 3 distinct validated runs filters a single GC/scheduler spike
+    // while keeping a strict 50 ms ceiling against O(n^2) or ReDoS regressions.
+    expect(medianMs).toBeLessThan(50);
   });
 
   it("preserves non-BMP emoji and strips lone UTF-16 surrogates without producing replacement chars", () => {

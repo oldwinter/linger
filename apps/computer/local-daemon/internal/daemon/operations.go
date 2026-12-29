@@ -21,8 +21,41 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
-func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, resultCh <-chan provider.Result) {
+func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, proxies *mcpproxy.Set, emit func(context.Context, protocol.Event) error, resultCh <-chan provider.Result) {
+	var (
+		diagDone   chan struct{}
+		cancelDiag context.CancelCauseFunc
+	)
+	if d.mcpDiagnosis.Load() && proxies != nil && proxies.HasServers() && emit != nil {
+		var diagCtx context.Context
+		diagCtx, cancelDiag = context.WithCancelCause(context.WithoutCancel(ctx))
+		defer cancelDiag(nil)
+		diagDone = make(chan struct{})
+		go func() {
+			defer close(diagDone)
+			d.observeOperationMCPReadiness(diagCtx, proxies, emit)
+		}()
+	}
 	result, ok := <-resultCh
+	// Give an in-flight MCP readiness probe a bounded grace window so fast
+	// provider completions and fast failures never drop degraded or healthy
+	// recovery diagnosis events.
+	if diagDone != nil {
+		select {
+		case <-diagDone:
+			cancelDiag(nil)
+		default:
+			grace := time.NewTimer(d.mcpDiagnosisGracePeriod())
+			select {
+			case <-diagDone:
+				grace.Stop()
+				cancelDiag(nil)
+			case <-grace.C:
+				cancelDiag(context.DeadlineExceeded)
+				<-diagDone
+			}
+		}
+	}
 	if !ok {
 		result = provider.Result{Status: "failed", Error: "provider result channel closed without a result"}
 	}
@@ -118,10 +151,15 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		}
 		if spec.Model != "" && !result.ModelLoadFailed &&
 			(classified.Code == "model_unavailable" || (classified.Code == "model_not_offered" && result.ModelRejected)) {
+			rejectedModel := spec.Model
+			if spec.PluginID != "" {
+				// The catalog lists a plugin model under its plugin's ID.
+				rejectedModel = spec.RequestedModel
+			}
 			if d.onModelUnavailableWithSnapshot != nil && active != nil && active.hasRejectionSnapshot {
-				d.onModelUnavailableWithSnapshot(spec.Provider, spec.Model, active.rejectionSnapshot)
+				d.onModelUnavailableWithSnapshot(spec.Provider, rejectedModel, active.rejectionSnapshot)
 			} else if d.onModelUnavailable != nil {
-				d.onModelUnavailable(spec.Provider, spec.Model)
+				d.onModelUnavailable(spec.Provider, rejectedModel)
 			}
 		}
 		if classified.Code == "authentication_required" {
@@ -648,7 +686,7 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 	}
 	var session map[string]any
 	switch spec.Provider {
-	case "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
+	case "codex", "antigravity", "acp", "gemini", "cursor", "opencode", "hermes", "dsh":
 		session = map[string]any{"threadId": sessionID}
 	case "claude", "pi":
 		session = map[string]any{"provider": spec.Provider, "sessionId": sessionID, "lingerMaterialized": true}

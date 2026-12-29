@@ -146,7 +146,8 @@
     `remote-kits/<provider>.json` survives Pi profile regeneration. Preserve
     older chat profiles that only have Pi credentials. Only bind chat protocols
     the Kit serves. Other deployments stay visible for management.
-    Require explicit `--kit-audio` with `--kit-url` before sending any audio or
+    Require explicit audio consent in Settings or via `--kit-audio` with
+    `--kit-url` before sending any audio or
     synthesis text to an independent Kit. Remote catalogs are read-only.
     Use the Kit HTTP client for ASR, TTS, full catalog reads and voice lists
     when the server advertises audio. Keep local lifecycle controls on the
@@ -925,9 +926,11 @@ Keep Desktop Setup and Web Settings aligned within Linger.
   `make check-desktop` builds the daemon with `build-daemon.mjs --all`.
   The Windows `teamhub-cli-windows` job builds and runs the TeamHub launcher.
   `check (computer-go-windows)` builds every daemon package for Windows and
-  runs selected tests there, including `cmd/linger-teamhub-launcher` and
-  `internal/localmodels`. Packages such as `internal/uiruntime` and
-  `internal/provider/native` get compile coverage only in that job.
+  runs selected tests there, including `cmd/linger-teamhub-launcher`,
+  `internal/localmodels`, `internal/process/sandbox`, and Windows sandboxed
+  launch tests in `internal/provider` and `internal/provider/native`.
+  Remaining packages such as `internal/uiruntime` get compile coverage only
+  in that job.
   The rest of `check-computer` stays
   local. CI does not replace the
   corresponding local verification.

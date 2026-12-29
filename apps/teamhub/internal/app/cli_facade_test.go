@@ -256,6 +256,316 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		t.Fatalf("SanitizeAgentRationale leaked host path: %q", got)
 	}
 
+	// Signed URLs containing internal parentheses and bare sig=/token= fallbacks must be redacted
+	// without swallowing surrounding Markdown link punctuation or adjacent links.
+	for _, sample := range []string{
+		"Review https://blob.example.test/images/photo(1).png?sv=2024&sig=sample now",
+		"See (https://blob.example.test/images/photo(1).png?sv=2024&sig=sample).",
+		"Pic [img](https://blob.example.test/images/photo(1).png?sv=2024&sig=sample)",
+		"Bare params sv=2024&sig=sample and token=tok_sample_123",
+		"sig=sample",
+		"token=secret",
+	} {
+		got := SanitizeAgentRationale(sample)
+		for _, leaked := range []string{"blob.example.test", "photo(1)", "sv=2024&sig", "sig=sample", "sample", "tok_sample_123", "token=secret"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("SanitizeAgentRationale(%q) leaked %q in %q", sample, leaked, got)
+			}
+		}
+	}
+	// Balanced URL boundary scanning preserves surrounding text and adjacent unsigned Markdown links.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "[doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved",
+			want: "[doc]([REDACTED_URL])\u2014NOT approved",
+		},
+		{
+			in:   "([doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved)",
+			want: "([doc]([REDACTED_URL])\u2014NOT approved)",
+		},
+		{
+			in:   "[doc](https://blob.example.test/images/photo(1).png?sv=2024&sig=sample)\u2014NOT approved",
+			want: "[doc]([REDACTED_URL])\u2014NOT approved",
+		},
+		{
+			in:   "[a](https://blob.example.test/a.png?sig=1)[b](https://example.com/ok)",
+			want: "[a]([REDACTED_URL])[b](https://example.com/ok)",
+		},
+		{
+			in:   "sig=sample,token=secret",
+			want: "[REDACTED],[REDACTED]",
+		},
+		{
+			in:   "(sig=sample)",
+			want: "([REDACTED])",
+		},
+		{
+			in:   "`X-Goog-Signature=googfixture`",
+			want: "`[REDACTED]`",
+		},
+		{
+			in:   "token=`fixture`",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig={fixture}",
+			want: "[REDACTED]",
+		},
+		{
+			in:   `sig="fixture"`,
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig='fixture'",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=(fixture)",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=[fixture]",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=<fixture>",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "token=`fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig={fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "token=`fixture` and code=`safe`",
+			want: "[REDACTED] and code=`safe`",
+		},
+		{
+			in:   "sig={fixture},token=(secret)",
+			want: "[REDACTED],[REDACTED]",
+		},
+		{
+			in:   "sig=\u2028fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=\u2029fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=\nfixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=\r\nfixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig = fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig\u2028=\u2029fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "token=`secret1 token=`secret2",
+			want: "[REDACTED] [REDACTED]",
+		},
+		{
+			in:   `sig= token="fixture"`,
+			want: "sig= [REDACTED]",
+		},
+		{
+			in:   "sig=sig=secret",
+			want: "sig=[REDACTED]",
+		},
+		{
+			in:   `sig=sig=token="fixture"`,
+			want: "sig=sig=[REDACTED]",
+		},
+		{
+			in:   "sig=sig=token={fixture}",
+			want: "sig=sig=[REDACTED]",
+		},
+		{
+			in:   `sig=sig=token= "fixture"`,
+			want: "sig=sig=[REDACTED]",
+		},
+		{
+			in:   "sig=sig=",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=sig=,ok",
+			want: "[REDACTED],ok",
+		},
+		{
+			in:   "sig=sig= sig=sig=,ok",
+			want: "[REDACTED] [REDACTED],ok",
+		},
+		{
+			in:   `sig=sig= token="fixture"`,
+			want: "[REDACTED] [REDACTED]",
+		},
+		{
+			in:   `sig="left fixture token="`,
+			want: "[REDACTED]",
+		},
+		{
+			in:   `sig="left fixture token=".`,
+			want: "[REDACTED].",
+		},
+		{
+			in:   "sig=\"left fixture token=\"\u2014NOT approved",
+			want: "[REDACTED]\u2014NOT approved",
+		},
+		{
+			in:   `sig="left fixture token=":`,
+			want: "[REDACTED]:",
+		},
+		{
+			in:   `sig="left fixture token=", ok`,
+			want: "[REDACTED], ok",
+		},
+		{
+			in:   `(sig="left fixture token=")`,
+			want: "([REDACTED])",
+		},
+		{
+			in:   "sig=abc==",
+			want: "[REDACTED]",
+		},
+	} {
+		if got := SanitizeAgentRationale(tc.in); got != tc.want {
+			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := SanitizeAgentSensitiveText(tc.in); got != tc.want {
+			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// Empty assignments separated by line breaks or Unicode separators must not consume the next key=.
+	for _, tc := range []struct {
+		in            string
+		wantSensitive string
+		wantRationale string
+	}{
+		{
+			in:            "sig=\u2028token=\"fixture\"",
+			wantSensitive: "sig=\u2028[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+		{
+			in:            "sig=\ntoken=\"fixture\"",
+			wantSensitive: "sig=\n[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+		{
+			in:            "sig=\u2029token={fixture}",
+			wantSensitive: "sig=\u2029[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+		{
+			in:            "sig=\u2028sig=sig=",
+			wantSensitive: "sig=\u2028[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+	} {
+		if got := SanitizeAgentSensitiveText(tc.in); got != tc.wantSensitive {
+			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.wantSensitive)
+		}
+		if got := SanitizeAgentRationale(tc.in); got != tc.wantRationale {
+			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.wantRationale)
+		}
+	}
+	// Linear-time stress check on 5,000 repeated same-line unclosed wrapped values (strict O(n), zero leaks).
+	const stressCount = 5000
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "unclosed_braces",
+			in:   strings.Repeat("sig={secret ", stressCount),
+			want: strings.Repeat("[REDACTED] ", stressCount),
+		},
+		{
+			name: "unclosed_braces_trailing_close",
+			in:   strings.Repeat("sig={secret ", stressCount) + "}",
+			want: strings.Repeat("[REDACTED] ", stressCount-1) + "[REDACTED]",
+		},
+		{
+			name: "repeated_unclosed_backticks",
+			in:   strings.Repeat("token=`secret ", stressCount),
+			want: strings.Repeat("[REDACTED] ", stressCount),
+		},
+		{
+			name: "single_unclosed_backtick_long_line",
+			in:   "token=`secret " + strings.Repeat("a", stressCount*8),
+			want: "[REDACTED] " + strings.Repeat("a", stressCount*8),
+		},
+	} {
+		started := time.Now()
+		got := redactSignedParams(tc.in)
+		elapsed := time.Since(started)
+		if got != tc.want {
+			t.Fatalf("stress case %s mismatch (len got=%d want=%d, leaked=%v)", tc.name, len(got), len(tc.want), strings.Contains(got, "secret"))
+		}
+		if elapsed > 10*time.Second {
+			t.Fatalf("stress case %s took %v (expected O(n) linear time even under -race)", tc.name, elapsed)
+		}
+	}
+	// Also verify end-to-end SanitizeAgentSensitiveText on repeated unclosed wrappers.
+	if got := SanitizeAgentSensitiveText(strings.Repeat("sig={secret ", 200) + strings.Repeat("token=`secret ", 200)); strings.Contains(got, "secret") {
+		t.Fatalf("SanitizeAgentSensitiveText leaked repeated unclosed wrapper secret")
+	}
+	// Non-breaking space (\u00a0) acts as a valid key boundary in both helpers.
+	if got, want := SanitizeAgentSensitiveText("note\u00a0X-Amz-Signature=fixture"), "note\u00a0[REDACTED]"; got != want {
+		t.Fatalf("SanitizeAgentSensitiveText(NBSP) = %q, want %q", got, want)
+	}
+	if got, want := SanitizeAgentRationale("note\u00a0X-Amz-Signature=fixture"), "note [REDACTED]"; got != want {
+		t.Fatalf("SanitizeAgentRationale(NBSP) = %q, want %q", got, want)
+	}
+	// Non-signed URLs and hyphenated/underscored compound parameter names stay completely intact.
+	for _, safe := range []string{
+		"Docs https://example.com/docs/v(1)/readme.md",
+		"https://example.com/photo(1).png?show-token=false",
+		"photo(1).png?show-token=false",
+		"my_sig=1",
+		"mytoken=1",
+	} {
+		if got := SanitizeAgentSensitiveText(safe); got != safe {
+			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want unchanged", safe, got)
+		}
+		if got := SanitizeAgentRationale(safe); got != safe {
+			t.Fatalf("SanitizeAgentRationale(%q) = %q, want unchanged", safe, got)
+		}
+	}
+	// 240-char rationale starting with two short home paths + trailing signed URL must redact BEFORE truncation.
+	const signedParenURL = "https://blob.example.test/images/photo(1).png?sv=2024&sig=sample"
+	const twoShortPaths = "/Users/a/1 /Users/a/2 "
+	padLen := 240 - len(twoShortPaths) - len(signedParenURL) - 1
+	boundaryRationale := twoShortPaths + strings.Repeat("x", padLen) + " " + signedParenURL
+	if utf8.RuneCountInString(boundaryRationale) != 240 {
+		t.Fatalf("test fixture length=%d want 240", utf8.RuneCountInString(boundaryRationale))
+	}
+	boundarySanitized := SanitizeAgentRationale(boundaryRationale)
+	if utf8.RuneCountInString(boundarySanitized) > 240 {
+		t.Fatalf("boundarySanitized exceeded 240 runes: %d", utf8.RuneCountInString(boundarySanitized))
+	}
+	for _, leaked := range []string{"/Users/a/1", "/Users/a/2", "blob.example.test", "photo(1)", "sv=2024", "sig=", "sample"} {
+		if strings.Contains(boundarySanitized, leaked) {
+			t.Fatalf("240-char path+signedURL rationale leaked %q in %q", leaked, boundarySanitized)
+		}
+	}
+
 	nested := map[string]any{
 		"path":   "/Users/alice/secret/file.go",
 		"items":  []any{"/home/bob/data", map[string]any{"win": `C:\Users\eve\creds.json`}},

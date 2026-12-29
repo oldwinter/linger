@@ -106,6 +106,9 @@ export function RearviewLedgerCard({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<RearviewFreezeResult | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const ackInFlightRef = useRef(false);
+  const freezeInFlightRef = useRef(false);
+  const openFolderInFlightRef = useRef(false);
 
   useEffect(() => {
     if (!client) return;
@@ -139,7 +142,10 @@ export function RearviewLedgerCard({
   }, [client]);
 
   const handleAckMilestone = useCallback(async () => {
-    if (!client || !status?.pendingMilestoneAck) return;
+    if (!client || !status?.pendingMilestoneAck || ackInFlightRef.current) {
+      return;
+    }
+    ackInFlightRef.current = true;
     try {
       const acked = await client.ack({ milestone: status.lastMilestone });
       setStatus((current) =>
@@ -153,12 +159,15 @@ export function RearviewLedgerCard({
       );
     } catch {
       // Quietly ignore transient local file contention.
+    } finally {
+      ackInFlightRef.current = false;
     }
   }, [client, status]);
 
   const handleFreeze = useCallback(
     async (selectedFilter: "all" | "issues") => {
-      if (!client || freezing) return;
+      if (!client || freezeInFlightRef.current || freezing) return;
+      freezeInFlightRef.current = true;
       setFreezing(true);
       setErrorText(null);
       try {
@@ -171,6 +180,7 @@ export function RearviewLedgerCard({
       } catch {
         setErrorText(t(m.snapshotError));
       } finally {
+        freezeInFlightRef.current = false;
         setFreezing(false);
       }
     },
@@ -179,8 +189,19 @@ export function RearviewLedgerCard({
 
   const handleOpenFolder = useCallback(
     (filename?: string) => {
-      if (!client) return;
-      void client.openSnapshotsFolder(filename ? { filename } : undefined);
+      if (!client || openFolderInFlightRef.current) return;
+      openFolderInFlightRef.current = true;
+      void (async () => {
+        try {
+          await Promise.resolve(
+            client.openSnapshotsFolder(filename ? { filename } : undefined),
+          );
+        } catch {
+          // Quietly ignore transient OS folder reveal failures.
+        } finally {
+          openFolderInFlightRef.current = false;
+        }
+      })();
     },
     [client],
   );

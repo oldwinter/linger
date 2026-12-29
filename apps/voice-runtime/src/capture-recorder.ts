@@ -224,6 +224,7 @@ class EpochRecording {
     this.startedAtMs = this.deps.now();
     this.useTrack(track);
     this.pacer = setInterval(() => this.padSilence(), 20);
+    this.pacer.unref?.();
     this.poller = this.poll();
   }
 
@@ -406,6 +407,7 @@ class EpochRecording {
   private async stopEncoder() {
     this.stopping = true;
     clearInterval(this.pacer);
+    this.pacer = undefined;
     void this.reader?.cancel().catch(() => undefined);
     const ffmpeg = this.ffmpeg;
     // Include blocked writes in the deadline, not just ffmpeg's final flush.
@@ -413,6 +415,7 @@ class EpochRecording {
       this.failure ??= "recorder_encoder";
       ffmpeg?.kill("SIGKILL");
     }, sealTimeoutMs);
+    timer.unref?.();
     if (this.failure) ffmpeg?.kill("SIGKILL");
     try {
       await this.writeTail;
@@ -509,22 +512,32 @@ export class CaptureRecorder {
       const failure = this.recording?.failed;
       if (failure) this.enqueue(() => this.abandonCurrent(failure));
     }, pollIntervalMs);
+    this.watchdog.unref?.();
   }
 
   setTrack(track: RemoteAudioTrack | undefined) {
+    if (this.closed) return;
     this.track = track;
     this.enqueue(async () => this.recording?.useTrack(track));
   }
 
   followMetadata(metadata: string | undefined) {
+    if (this.closed) return;
     this.directive = parseRecordingDirective(metadata);
     this.enqueue(() => this.reconcile());
   }
 
   /** Shutdown hands the epoch over: TeamHub recovers it in a new epoch. */
   async close() {
+    if (this.closed) {
+      await this.transitions;
+      return;
+    }
     this.closed = true;
-    clearInterval(this.watchdog);
+    if (this.watchdog) {
+      clearInterval(this.watchdog);
+      this.watchdog = undefined;
+    }
     this.enqueue(() => this.abandonCurrent("recorder_handover"));
     await this.transitions;
   }
