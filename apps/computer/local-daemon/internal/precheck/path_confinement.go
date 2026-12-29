@@ -116,6 +116,9 @@ func confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, rawPath string) (
 	if err := rejectUnsafePathSyntax(trimmed); err != nil {
 		return "", err
 	}
+	if err := validateWindowsRawAndTrimmed(rawPath, trimmed); err != nil {
+		return "", err
+	}
 	slashed := strings.ReplaceAll(trimmed, `\`, "/")
 	if hasParentTraversalSegment(slashed) {
 		return "", errors.New("path escapes workspace grant")

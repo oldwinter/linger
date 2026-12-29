@@ -795,6 +795,9 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if err := rejectUnsafePathSyntax(trimmed); err != nil {
 		return "", err
 	}
+	if err := validateWindowsRawAndTrimmed(rawPath, trimmed); err != nil {
+		return "", err
+	}
 	resolvedRoot, err := resolveGrantRoot(grantRoot)
 	if err != nil {
 		return "", err
