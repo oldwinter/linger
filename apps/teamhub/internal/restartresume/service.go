@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -469,11 +471,33 @@ func (s *Service) sleepCtx(d time.Duration) bool {
 	}
 }
 
-// HandleInterruptedRuns uses the caller's transaction for all epoch decisions,
-// including hint consumption. Only report durable outcomes after commit.
+// One clock and one settings snapshot per tenant give the whole batch a
+// consistent eligibility boundary. Dispatch checks freshness again before enqueue.
+type interruptionBatch struct {
+	now      time.Time
+	settings map[string]Settings
+	hints    map[string]store.RestartResumeShutdownHint
+}
+
+// HandleInterruptedRuns records decisions in the caller's transaction. Each
+// observed hint applies to all matching runs before it can be consumed.
 func (s *Service) HandleInterruptedRuns(ctx context.Context, queries *store.Queries, events []agentruntimestate.InterruptedRunEvent, fromEpochStart bool) (func(), error) {
+	if s == nil || s.pool == nil || queries == nil || *queries == (store.Queries{}) {
+		return nil, ErrInvalid
+	}
+	var batch interruptionBatch
+	if fromEpochStart {
+		batch.hints = make(map[string]store.RestartResumeShutdownHint)
+	}
 	results := make([]RecordResult, 0, len(events))
 	for _, ev := range events {
+		// Ordinary failures must not depend on a recovery query. A possible
+		// disconnect is checked again against the persistent start timestamp.
+		if len(ev.Terminal) > 0 {
+			if _, ok := ClassifyTerminalInterrupt(ev.Terminal, true); !ok {
+				continue
+			}
+		}
 		obs := InterruptedRunObservation{
 			RunID:                 ev.RunID,
 			ContextKey:            ev.ContextKey,
@@ -482,27 +506,34 @@ func (s *Service) HandleInterruptedRuns(ctx context.Context, queries *store.Quer
 			StartedAt:             ev.StartedAt,
 			CreatedAt:             ev.CreatedAt,
 		}
-		result, err := s.recordInterruptedRun(ctx, queries, obs)
+		result, err := s.recordInterruptedRun(ctx, queries, obs, &batch)
 		if err != nil {
 			return nil, fmt.Errorf("record interrupted run %s: %w", ev.RunID, err)
 		}
-		results = append(results, result)
+		if result.Recorded {
+			results = append(results, result)
+		}
 	}
-	if fromEpochStart {
-		cutoff, err := queries.RestartResumeDatabaseNow(ctx)
+	for _, id := range slices.Sorted(maps.Keys(batch.hints)) {
+		hint := batch.hints[id]
+		n, err := queries.ConsumeObservedShutdownHint(ctx, store.ConsumeObservedShutdownHintParams{
+			QuitLifetime: pgtype.Interval{Microseconds: ManualQuitHintTTL.Microseconds(), Valid: true},
+			ID:           id, TenantID: hint.TenantID, ComputerID: hint.ComputerID, Cause: hint.Cause,
+			ReportedAt: hint.ReportedAt, ExpiresAt: hint.ExpiresAt,
+		})
 		if err != nil {
 			return nil, err
 		}
-		if _, err := queries.ConsumeRestartResumeShutdownHintsBefore(ctx, cutoff); err != nil {
-			return nil, err
+		if n != 1 {
+			return nil, fmt.Errorf("shutdown hint changed during epoch: %w", ErrConflict)
 		}
 	}
 	return func() {
 		if fromEpochStart {
 			s.OnEpochStarted()
 		}
-		for i, result := range results {
-			s.logRecordedRun(ctx, events[i].ContextKey, result)
+		for _, result := range results {
+			s.logRecordedRun(ctx, result)
 		}
 	}, nil
 }
@@ -514,22 +545,32 @@ func (s *Service) RecordInterruptedRun(ctx context.Context, obs InterruptedRunOb
 	if s == nil || s.pool == nil || strings.TrimSpace(obs.RunID) == "" {
 		return RecordResult{}, ErrInvalid
 	}
-	result, err := s.recordInterruptedRun(ctx, store.New(s.pool), obs)
-	if err == nil {
-		s.logRecordedRun(ctx, obs.ContextKey, result)
-	}
-	return result, err
-}
-
-func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queries, obs InterruptedRunObservation) (RecordResult, error) {
-	snap, err := queries.GetRestartResumeRunSnapshot(ctx, obs.RunID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	var result RecordResult
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		result, err = s.recordInterruptedRun(ctx, store.New(tx), obs, &interruptionBatch{})
+		return err
+	})
+	if errors.Is(err, ErrNotFound) {
 		return RecordResult{}, nil
 	}
 	if err != nil {
 		return RecordResult{}, err
 	}
-	if snap.ExecContextKind == "alter_ego" {
+	s.logRecordedRun(ctx, result)
+	return result, nil
+}
+
+func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queries, obs InterruptedRunObservation, batch *interruptionBatch) (RecordResult, error) {
+	snap, err := queries.GetRestartResumeRunSnapshot(ctx, obs.RunID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecordResult{}, ErrNotFound
+	}
+	if err != nil {
+		return RecordResult{}, err
+	}
+	// An early observer must never reserve the insert for a still-active Run.
+	if snap.Status != "failed" || snap.ExecContextKind == "alter_ego" {
 		return RecordResult{}, nil
 	}
 	terminal := obs.Terminal
@@ -542,10 +583,14 @@ func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queri
 		return RecordResult{}, nil
 	}
 
-	now, err := s.databaseNow(ctx, queries)
-	if err != nil {
-		return RecordResult{}, err
+	if batch.settings == nil {
+		batch.now, err = s.databaseNow(ctx, queries)
+		if err != nil {
+			return RecordResult{}, err
+		}
+		batch.settings = make(map[string]Settings)
 	}
+	now := batch.now
 
 	runStart := snap.CreatedAt.Time.UTC()
 	if snap.StartedAt.Valid {
@@ -571,9 +616,13 @@ func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queri
 		return RecordResult{}, err
 	}
 
-	settings, err := s.getSettingsWithQueries(ctx, queries, snap.TenantID)
-	if err != nil {
-		return RecordResult{}, err
+	settings, ok := batch.settings[snap.TenantID]
+	if !ok {
+		settings, err = s.settingsAt(ctx, queries, snap.TenantID, now)
+		if err != nil {
+			return RecordResult{}, err
+		}
+		batch.settings[snap.TenantID] = settings
 	}
 
 	var priorLink *PriorRecoveryLink
@@ -628,7 +677,7 @@ func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queri
 		statusRoomID = snap.ExecRoomID
 	}
 
-	saved, err := queries.UpsertRestartRecoveryRecord(ctx, store.UpsertRestartRecoveryRecordParams{
+	saved, err := queries.InsertInterruptedRecovery(ctx, store.InsertInterruptedRecoveryParams{
 		SourceRunID:       snap.RunID,
 		RootRunID:         decision.RootRunID,
 		ContextKey:        snap.ContextKey,
@@ -641,8 +690,18 @@ func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queri
 		SuppressionReason: optionalText(decision.SuppressionReason),
 		NextEligibleAt:    optionalTimestamptz(decision.NextEligibleAt),
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RecordResult{}, nil
+	}
 	if err != nil {
 		return RecordResult{}, err
+	}
+
+	if hintErr == nil && batch.hints != nil {
+		if prev, ok := batch.hints[hint.ID]; ok && prev != hint {
+			return RecordResult{}, ErrConflict
+		}
+		batch.hints[hint.ID] = hint
 	}
 
 	if statusRoomID.Valid && statusRoomID.String != "" && isManualCTASurfaceState(decision.State) {
@@ -653,6 +712,7 @@ func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queri
 
 	return RecordResult{
 		Recorded:          true,
+		contextKey:        saved.ContextKey,
 		SourceRunID:       saved.SourceRunID,
 		RootRunID:         saved.RootRunID,
 		RecoveryState:     saved.RecoveryState,
@@ -663,14 +723,14 @@ func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queri
 	}, nil
 }
 
-func (s *Service) logRecordedRun(ctx context.Context, contextKey string, saved RecordResult) {
+func (s *Service) logRecordedRun(ctx context.Context, saved RecordResult) {
 	if !saved.Recorded {
 		return
 	}
 	s.logger.InfoContext(ctx, "restart_resume.candidate_recorded",
 		"source_run_id", saved.SourceRunID,
 		"root_run_id", saved.RootRunID,
-		"context_key", contextKey,
+		"context_key", saved.contextKey,
 		"cause", saved.InterruptedCause,
 		"recovery_state", saved.RecoveryState,
 		"suppression_reason", saved.SuppressionReason,
@@ -968,7 +1028,7 @@ func (s *Service) databaseNow(ctx context.Context, queries *store.Queries) (time
 	if dbNow.Valid {
 		return dbNow.Time.UTC(), nil
 	}
-	return s.nowFn().UTC(), nil
+	return time.Time{}, ErrInvalid
 }
 
 func runBelongsToRoom(snap store.GetRestartResumeRunSnapshotRow, roomID string) bool {

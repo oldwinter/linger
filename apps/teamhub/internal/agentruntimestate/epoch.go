@@ -113,14 +113,9 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 		result.WaitingContextKeys = append(result.WaitingContextKeys, waiting...)
 		// A later epoch only sees running work. Never commit an interrupted
 		// terminal without its recovery decision, even partway through a batch.
-		for _, hook := range s.runsInterruptedHooks() {
-			after, err := hook(ctx, queries, interruptedEvents, true)
-			if err != nil {
-				return EpochStart{}, err
-			}
-			if after != nil {
-				afterCommit = append(afterCommit, after)
-			}
+		afterCommit, err = s.recordInterruptions(ctx, queries, interruptedEvents, true)
+		if err != nil {
+			return EpochStart{}, err
 		}
 		return result, nil
 	})

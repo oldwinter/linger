@@ -25,11 +25,17 @@ func (s *Service) GetSettings(ctx context.Context, tenantID string) (Settings, e
 }
 
 func (s *Service) getSettingsWithQueries(ctx context.Context, queries *store.Queries, tenantID string) (Settings, error) {
+	return s.settingsAt(ctx, queries, tenantID, time.Time{})
+}
+
+func (s *Service) settingsAt(ctx context.Context, queries *store.Queries, tenantID string, now time.Time) (Settings, error) {
 	row, err := queries.GetRestartResumeSettings(ctx, tenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		now := time.Now().UTC()
-		if dbNow, dbErr := queries.RestartResumeDatabaseNow(ctx); dbErr == nil && dbNow.Valid {
-			now = dbNow.Time.UTC()
+		if now.IsZero() {
+			now, err = s.databaseNow(ctx, queries)
+			if err != nil {
+				return Settings{}, err
+			}
 		}
 		return DefaultSettings(tenantID, now), nil
 	}

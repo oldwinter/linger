@@ -212,10 +212,9 @@ type AgentLocalWorkSettledHook func(ctx context.Context, tenantID, agentActorID 
 // after an Agent Service epoch reset interrupts earlier-epoch Runs.
 type AgentWorkReconcileHook func(ctx context.Context) error
 
-// RunsInterruptedHook records interruptions through the supplied queries. At
-// epoch start they belong to the epoch transaction. Any in-memory changes or
-// notifications must wait for the returned callback, which runs after commit.
-// FinishLocalRun already committed when it invokes the hook.
+// RunsInterruptedHook records interruptions through the supplied queries. The
+// caller owns the transaction for both StartEpoch and FinishLocalRun. Defer
+// in-memory changes and notifications to the returned post-commit callback.
 type RunsInterruptedHook func(ctx context.Context, queries *store.Queries, events []InterruptedRunEvent, fromEpochStart bool) (afterCommit func(), err error)
 
 // OnAgentLocalWorkSettled subscribes a hook invoked when an Agent's local work
@@ -261,23 +260,21 @@ func (s *Service) OnRunsInterrupted(hook RunsInterruptedHook) {
 	s.hooksMu.Unlock()
 }
 
-func (s *Service) runsInterruptedHooks() []RunsInterruptedHook {
+func (s *Service) recordInterruptions(ctx context.Context, queries *store.Queries, events []InterruptedRunEvent, fromEpochStart bool) ([]func(), error) {
 	s.hooksMu.RLock()
-	defer s.hooksMu.RUnlock()
-	return slices.Clone(s.interruptedHooks)
-}
-
-func (s *Service) notifyRunFailed(ctx context.Context, event InterruptedRunEvent) {
-	for _, hook := range s.runsInterruptedHooks() {
-		after, err := hook(ctx, store.New(s.pool), []InterruptedRunEvent{event}, false)
+	hooks := slices.Clone(s.interruptedHooks)
+	s.hooksMu.RUnlock()
+	var afterCommit []func()
+	for _, hook := range hooks {
+		after, err := hook(ctx, queries, events, fromEpochStart)
 		if err != nil {
-			slog.WarnContext(ctx, "agent_runtime_state.runs_interrupted_hook_failed", "from_epoch_start", false, "run_id", event.RunID, "error", err)
-			continue
+			return nil, err
 		}
 		if after != nil {
-			after()
+			afterCommit = append(afterCommit, after)
 		}
 	}
+	return afterCommit, nil
 }
 
 func (s *Service) hasWorkSettledHooks() bool {

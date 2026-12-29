@@ -3,11 +3,14 @@ package restartresume_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -16,11 +19,13 @@ import (
 type epochTraceKey struct{}
 
 type epochTrace struct {
-	queries, snapshots, records     int
-	beforeRecovery, recoveryQueries int
-	begin, commit                   time.Time
-	cancel                          context.CancelFunc
-	failAt                          string
+	queries, snapshots, records                int
+	clocks, settings, invalidations, txQueries int
+	beforeRecovery, recoveryQueries            int
+	begin, commit                              time.Time
+	cancel                                     context.CancelFunc
+	failAt                                     string
+	before                                     func(string)
 }
 
 type epochTracer struct{}
@@ -31,12 +36,22 @@ func (epochTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trace
 		return ctx
 	}
 	tr.queries++
+	if tr.before != nil {
+		tr.before(d.SQL)
+	}
 	switch {
 	case d.SQL == "begin":
 		tr.begin = time.Now()
 	case strings.HasPrefix(d.SQL, "-- name: ListAgentContextsWithQueuedWork "):
 		tr.beforeRecovery = tr.queries
+	case strings.HasPrefix(d.SQL, "-- name: RestartResumeDatabaseNow "):
+		tr.clocks++
+	case strings.HasPrefix(d.SQL, "-- name: GetRestartResumeSettings "):
+		tr.settings++
+	case strings.HasPrefix(d.SQL, "-- name: PublishRoomRunStatusInvalidation "):
+		tr.invalidations++
 	case d.SQL == "commit":
+		tr.txQueries = tr.queries
 		tr.recoveryQueries = tr.queries - tr.beforeRecovery - 1
 		if tr.failAt == "commit" {
 			tr.cancel()
@@ -46,7 +61,7 @@ func (epochTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Trace
 		if tr.failAt == "second snapshot" && tr.snapshots == 2 {
 			tr.cancel()
 		}
-	case strings.HasPrefix(d.SQL, "-- name: UpsertRestartRecoveryRecord "):
+	case strings.HasPrefix(d.SQL, "-- name: UpsertRestartRecoveryRecord "), strings.HasPrefix(d.SQL, "-- name: InsertInterruptedRecovery "):
 		tr.records++
 	}
 	return ctx
@@ -64,12 +79,7 @@ func TestEpochRecoveryAtomicity(t *testing.T) {
 	f.mustExec("INSERT INTO agent_service_epochs(epoch) VALUES ('old')")
 	started := f.now.Add(-time.Minute)
 	f.seedMetaRun("first", "msg-first", "running", "foreground", "default", nil, started, started, started, "old")
-	other := &fixtureEnv{
-		t: t, pool: f.pool, tenantID: "other", accountID: "acct2",
-		humanActorID: "human2", agentActorID: "agent2", agentManagementID: "mgmt2",
-		computerID: "computer2", roomID: "room2",
-	}
-	other.seedBaseEntities("codex", "gpt-5.3-codex")
+	other := secondTenant(t, f)
 	other.seedMetaRun("second", "msg-second", "running", "foreground", "default", nil, started, started, started, "old")
 	if _, err := f.svc.RecordShutdownHint(ctx, other.tenantID, other.humanActorID, other.computerID, restartresume.ShutdownHintManualQuit); err != nil {
 		t.Fatal(err)
@@ -98,12 +108,11 @@ func TestEpochRecoveryAtomicity(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := len(result.InterruptedRunIDs)
-		// From the waiting-context read to COMMIT the fixed work is the hint
-		// cutoff and consumption. Each fresh source has at most eight queries
-		// including a possible manual CTA invalidation (fixture clock injected).
+		// Fixture clock, two distinct tenants, one manual CTA and one
+		// consumed hint. An empty epoch must perform no recovery SQL.
 		if (epoch == "new" && n != 2) || (epoch == "retry" && n != 0) ||
 			tr.snapshots != n || tr.records != n || tr.beforeRecovery == 0 ||
-			tr.recoveryQueries < 2 || tr.recoveryQueries > 2+8*n {
+			tr.recoveryQueries > 7*n {
 			t.Fatalf("%s: interrupted=%d snapshots=%d records=%d recovery queries=%d", epoch, n, tr.snapshots, tr.records, tr.recoveryQueries)
 		}
 		for id, want := range map[string]string{"first": restartresume.StateScheduled, "second": restartresume.StateSuppressedManualQuit} {
@@ -115,47 +124,128 @@ func TestEpochRecoveryAtomicity(t *testing.T) {
 	}
 }
 
-// BenchmarkEpochRecovery measures synchronous wall time and transaction duration
-// separately. Each iteration interrupts fresh runs, retaining the terminal history.
-func BenchmarkEpochRecovery(b *testing.B) {
-	f := newTracedFixture(b, -1, -1, epochTracer{})
+func secondTenant(t testing.TB, f *fixtureEnv) *fixtureEnv {
+	other := &fixtureEnv{
+		t: t, pool: f.pool, tenantID: "other", accountID: "acct2",
+		humanActorID: "human2", agentActorID: "agent2", agentManagementID: "mgmt2",
+		computerID: "computer2", roomID: "room2",
+	}
+	other.seedBaseEntities("codex", "gpt-5.3-codex")
+
+	return other
+}
+
+type epochWorkload struct {
+	runtime   *agentruntimestate.Service
+	targets   []*fixtureEnv
+	iteration int
+}
+
+func newEpochWorkload(t testing.TB) *epochWorkload {
+	f := newTracedFixture(t, -1, -1, epochTracer{})
+	tenants := []*fixtureEnv{f, secondTenant(t, f)}
 	f.mustExec("INSERT INTO agent_service_epochs(epoch) VALUES ('epoch-0')")
-	started := f.now.Add(-time.Minute)
-	type target struct{ key, room string }
-	var targets []target
-	iteration := 0
-	for _, n := range []int{0, 1, 8, 16} {
-		for len(targets) < n {
-			key, room, _, _ := f.addSecondaryMetaContext(fmt.Sprintf("bench%d", len(targets)), "codex", "gpt-5.3-codex")
-			targets = append(targets, target{key, room})
-		}
-		b.Run(fmt.Sprintf("runs_%d", n), func(b *testing.B) {
-			var txTime time.Duration
-			var queries int
-			for b.Loop() {
-				b.StopTimer()
-				prev := fmt.Sprintf("epoch-%d", iteration)
-				iteration++
-				next := fmt.Sprintf("epoch-%d", iteration)
-				for i, dst := range targets[:n] {
-					f.contextKey, f.roomID = dst.key, dst.room
-					id := fmt.Sprintf("%d-%d", iteration, i)
-					f.seedMetaRun("run"+id, "msg"+id, "running", "foreground", "default", nil, started, started, started, prev)
-				}
-				tr := &epochTrace{}
-				ctx := context.WithValue(b.Context(), epochTraceKey{}, tr)
-				b.StartTimer()
-				result, err := f.runtimeState.StartEpoch(ctx, next)
-				b.StopTimer()
-				if err != nil || len(result.InterruptedRunIDs) != n || tr.records != n || tr.commit.IsZero() {
-					b.Fatalf("runs=%d recorded=%d error=%v", len(result.InterruptedRunIDs), tr.records, err)
-				}
-				txTime += tr.commit.Sub(tr.begin)
-				queries += tr.queries
-				b.StartTimer()
+	runtime := agentruntimestate.New(f.pool)
+	t.Cleanup(runtime.Close)
+	// Exercise the production database clock and default tenant settings.
+	svc := restartresume.New(f.pool, restartresume.Options{ParentCtx: t.Context(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	t.Cleanup(svc.Close)
+	runtime.OnRunsInterrupted(svc.HandleInterruptedRuns)
+	w := &epochWorkload{runtime: runtime}
+	// Stale runs need different contexts so fresh samples never supersede them.
+	for i := range 32 {
+		owner := tenants[i%2]
+		key, room, _, _ := owner.addSecondaryMetaContext(fmt.Sprintf("bench%02d", i), "codex", "gpt-5.3-codex")
+		w.targets = append(w.targets, &fixtureEnv{t: t, pool: f.pool, contextKey: key, roomID: room, tenantID: owner.tenantID, humanActorID: owner.humanActorID})
+	}
+	return w
+}
+
+func (w *epochWorkload) seed(n int, manual bool) string {
+	f := w.targets[0]
+	f.mustExec("UPDATE local_computers SET status='online', last_seen_at=clock_timestamp()")
+	var started time.Time
+	if err := f.pool.QueryRow(f.t.Context(), "SELECT clock_timestamp() - interval '1 minute'").Scan(&started); err != nil {
+		f.t.Fatal(err)
+	}
+	targets := w.targets[:16]
+	if manual {
+		targets = w.targets[16:]
+		started = started.Add(-10 * time.Hour)
+	}
+	prev := fmt.Sprintf("epoch-%d", w.iteration)
+	w.iteration++
+	next := fmt.Sprintf("epoch-%d", w.iteration)
+	for i, dst := range targets[:n] {
+		id := fmt.Sprintf("%d-%d", w.iteration, i)
+		dst.seedMetaRun("run"+id, "msg"+id, "running", "foreground", "default", nil, started, started, started, prev)
+	}
+	return next
+}
+
+func TestEpochRecoveryWork(t *testing.T) {
+	w := newEpochWorkload(t)
+	for _, manual := range []bool{false, true} {
+		for _, n := range []int{0, 1, 8, 16} {
+			epoch := w.seed(n, manual)
+			tr := &epochTrace{}
+			result, err := w.runtime.StartEpoch(context.WithValue(t.Context(), epochTraceKey{}, tr), epoch)
+			if err != nil || len(result.InterruptedRunIDs) != n {
+				t.Fatalf("runs=%d manual=%t result=%+v err=%v", n, manual, result, err)
 			}
-			b.ReportMetric(float64(txTime.Microseconds())/float64(b.N), "tx-us/op")
-			b.ReportMetric(float64(queries)/float64(b.N), "queries/op")
-		})
+			invalidations, want := 0, restartresume.StateScheduled
+			if manual {
+				invalidations, want = n, restartresume.StateStaleManualOnly
+			}
+			// Snapshot, hint, reply, prior link and conditional insert per run.
+			// Only the batch clock, tenant preferences and actual CTA wakes are extra.
+			budget := 5*n + min(n, 1) + min(n, 2) + invalidations
+			recovery := tr.queries - tr.beforeRecovery - 1
+			t.Logf("runs=%d manual=%t total=%d tx=%d recovery=%d clocks=%d settings=%d invalidations=%d", n, manual, tr.queries, tr.txQueries, recovery, tr.clocks, tr.settings, tr.invalidations)
+			if tr.snapshots != n || tr.records != n || tr.beforeRecovery == 0 || tr.txQueries != tr.queries ||
+				tr.clocks != min(n, 1) || tr.settings != min(n, 2) || tr.invalidations != invalidations || recovery > budget {
+				t.Errorf("runs=%d manual=%t recovery work exceeds budget %d or missing required queries: %+v", n, manual, budget, tr)
+			}
+			q := store.New(w.targets[0].pool)
+			for _, id := range result.InterruptedRunIDs {
+				rec, err := q.GetRestartRecoveryBySourceRunID(t.Context(), id)
+				if err != nil || rec.RecoveryState != want {
+					t.Fatalf("run %s: state=%s err=%v", id, rec.RecoveryState, err)
+				}
+			}
+		}
+	}
+}
+
+// BenchmarkEpochRecovery times the complete call and the transaction separately.
+// Setup reopens both Computers and seeds fresh runs outside the timed region.
+func BenchmarkEpochRecovery(b *testing.B) {
+	w := newEpochWorkload(b)
+	for _, manual := range []bool{false, true} {
+		for _, n := range []int{0, 1, 8, 16} {
+			b.Run(fmt.Sprintf("manual_%t/runs_%d", manual, n), func(b *testing.B) {
+				var txTime time.Duration
+				var queries, txQueries int
+				for b.Loop() {
+					b.StopTimer()
+					next := w.seed(n, manual)
+					tr := &epochTrace{}
+					ctx := context.WithValue(b.Context(), epochTraceKey{}, tr)
+					b.StartTimer()
+					result, err := w.runtime.StartEpoch(ctx, next)
+					b.StopTimer()
+					if err != nil || len(result.InterruptedRunIDs) != n || tr.records != n || tr.commit.IsZero() {
+						b.Fatalf("runs=%d recorded=%d error=%v", n, tr.records, err)
+					}
+					txTime += tr.commit.Sub(tr.begin)
+					queries += tr.queries
+					txQueries += tr.txQueries
+					b.StartTimer()
+				}
+				b.ReportMetric(float64(txTime.Microseconds())/float64(b.N), "tx-us/op")
+				b.ReportMetric(float64(queries)/float64(b.N), "queries/op")
+				b.ReportMetric(float64(txQueries)/float64(b.N), "tx-queries/op")
+			})
+		}
 	}
 }

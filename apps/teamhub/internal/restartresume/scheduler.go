@@ -205,6 +205,25 @@ func (s *Service) dispatchCandidateTx(
 		return dispatchOutcomeDeferred, err
 	}
 
+	// A quit may commit after classification. Recheck the same device and
+	// run window under the context lock before creating any replacement.
+	cause := rec.InterruptedCause
+	if !settings.ResumeAfterManualQuit {
+		start := snap.StartedAt
+		if !start.Valid {
+			start = snap.CreatedAt
+		}
+		hint, hintErr := queries.GetActiveRestartResumeShutdownHintForRun(ctx, store.GetActiveRestartResumeShutdownHintForRunParams{
+			TenantID: snap.TenantID, ComputerID: snap.ComputerID, RunStartedAt: start,
+		})
+		if hintErr != nil && !errors.Is(hintErr, pgx.ErrNoRows) {
+			return dispatchOutcomeDeferred, hintErr
+		}
+		if hint.Cause == ShutdownHintManualQuit {
+			cause = CauseManualQuit
+		}
+	}
+
 	// Re-evaluate all invariants inside the locked transaction so races with
 	// L1 runs, new user messages, decisions, replies, cancellations, or
 	// staleness expiry can never cause a double-wake.
@@ -214,7 +233,7 @@ func (s *Service) dispatchCandidateTx(
 		ExecContextKind:          snap.ExecContextKind,
 		ResolvedVisibilityKind:   snap.ResolvedVisibilityKind,
 		ServesChat:               snap.ServesChat,
-		InterruptedCause:         rec.InterruptedCause,
+		InterruptedCause:         cause,
 		LastActivityAt:           rec.LastActivityAt.Time.UTC(),
 		StartedAt:                optionalTimePtr(snap.StartedAt),
 		FinishedAt:               optionalTimePtr(snap.FinishedAt),
@@ -246,7 +265,9 @@ func (s *Service) dispatchCandidateTx(
 			return dispatchOutcomeDeferred, err
 		}
 		if rec.StatusRoomID.Valid && rec.StatusRoomID.String != "" && isManualCTASurfaceState(decision.State) {
-			_ = publishRoomRunInvalidation(ctx, queries, rec.TenantID, rec.StatusRoomID.String)
+			if err := publishRoomRunInvalidation(ctx, queries, rec.TenantID, rec.StatusRoomID.String); err != nil {
+				return dispatchOutcomeDeferred, err
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return dispatchOutcomeDeferred, err
