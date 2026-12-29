@@ -3,10 +3,13 @@
 package provider
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,27 +20,50 @@ import (
 const (
 	formalTraceEnvVar = "ACCOUNT_CACHE_ISOLATION_FORMAL_TRACE_DIR"
 
-	formalCredC1 = "cred-rev-c1"
-	formalCredC2 = "cred-rev-c2"
-
+	formalCredC1     = "cred-rev-c1"
+	formalCredC2     = "cred-rev-c2"
 	formalAcctHashA1 = "acct-hash-a1"
 	formalAcctHashA2 = "acct-hash-a2"
-
-	formalEmailA1 = "alpha@example.com"
-	formalEmailA2 = "beta@example.com"
-
-	formalSubjectA1 = "subj-a1"
-	formalSubjectA2 = "subj-a2"
-
+	formalAcctHashA3 = "acct-hash-a3"
+	formalEmailA1    = "alpha@example.com"
+	formalEmailA2    = "beta@example.com"
+	formalSubjectA1  = "subj-a1"
+	formalSubjectA2  = "subj-a2"
 	formalLKGVersion = "1.6.4"
 )
 
 type formalTraceStep map[string]any
 
+// formalInFlightOp holds the real production OperationSpec and
+// pinnedOperationIdentity captured at operation start (no shadow fields).
+type formalInFlightOp struct {
+	modelKey string
+	spec     OperationSpec
+	pinned   pinnedOperationIdentity
+}
+
+// formalPendingRefresh holds the real BeginAntigravityQuotaRefresh closure (or
+// single-entry quotaReadLocked handle for live CLI usage refresh) plus the
+// captured antigravityQuotaRead snapshots used strictly to observe real pointer
+// and entry.version identity under tracker.mu.
+type formalPendingRefresh struct {
+	mode    string // "quota" or "live"
+	reads   map[string]antigravityQuotaRead
+	closure func(AntigravityStatusSnapshot)
+}
+
+// formalPendingLkgLookup holds the real RuntimeCatalogLKGEntry returned by
+// AntigravityLKGCache.Lookup after c.mu is released in ApplyFallback.
+type formalPendingLkgLookup struct {
+	entry RuntimeCatalogLKGEntry
+}
+
 type accountCacheTraceHarness struct {
 	t        *testing.T
 	clock    *formalClock
 	stateDir string
+	homeH2   string
+	homeH2ID string
 	execE1   string
 	execE2   string
 	tracker  *QuotaCooldownTracker
@@ -46,30 +72,18 @@ type accountCacheTraceHarness struct {
 	keyToScope map[string]string
 	scopeToKey map[string]string
 
-	// In-flight operation slot capturing real tracker.Generation("antigravity").
-	opActive bool
-	opKey    string
-	opGen    uint64
-
-	// Pending async quota refresh slot capturing real antigravityQuotaRead.
-	hasRefresh     bool
-	refreshKey     string
-	refreshRead    antigravityQuotaRead
-	refreshClosure func(AntigravityStatusSnapshot)
-
-	opCount int
-	seq     int
-	steps   []formalTraceStep
-
-	lastSurface, lastActionResult, lastRefreshQuality string
-	lastQueryAcct, lastServedAcct                     string
-	lastQueryExec, lastServedExec, lastMutatedKey     string
+	inFlight       *formalInFlightOp
+	pendingRefresh *formalPendingRefresh
+	pendingLkg     *formalPendingLkgLookup
+	steps          []formalTraceStep
 }
 
 func newAccountCacheTraceHarness(t *testing.T) *accountCacheTraceHarness {
 	t.Helper()
 	clock := newFormalClock()
 	stateDir := t.TempDir()
+	homeH2 := filepath.Clean(filepath.Join(stateDir, "home-h2"))
+	h2Sum := sha256.Sum256([]byte(homeH2))
 	execE1 := filepath.Clean(filepath.Join(stateDir, "bin-e1", "agy"))
 	execE2 := filepath.Clean(filepath.Join(stateDir, "bin-e2", "agy"))
 
@@ -80,23 +94,17 @@ func newAccountCacheTraceHarness(t *testing.T) *accountCacheTraceHarness {
 	lkg := NewAntigravityLKGCacheWithClock(stateDir, DefaultRuntimeCatalogLKGTTL, clock.Now)
 
 	h := &accountCacheTraceHarness{
-		t:                  t,
-		clock:              clock,
-		stateDir:           stateDir,
-		execE1:             execE1,
-		execE2:             execE2,
-		tracker:            tracker,
-		lkg:                lkg,
-		keyToScope:         make(map[string]string, 5),
-		scopeToKey:         make(map[string]string, 5),
-		lastSurface:        "none",
-		lastActionResult:   "none",
-		lastRefreshQuality: "none",
-		lastQueryAcct:      "none",
-		lastServedAcct:     "none",
-		lastQueryExec:      "none",
-		lastServedExec:     "none",
-		lastMutatedKey:     "none",
+		t:          t,
+		clock:      clock,
+		stateDir:   stateDir,
+		homeH2:     homeH2,
+		homeH2ID:   ":home:" + hex.EncodeToString(h2Sum[:6]),
+		execE1:     execE1,
+		execE2:     execE2,
+		tracker:    tracker,
+		lkg:        lkg,
+		keyToScope: make(map[string]string, 5),
+		scopeToKey: make(map[string]string, 5),
 	}
 
 	legacySpec := OperationSpec{Provider: "antigravity", Model: "gemini-3-pro"}
@@ -121,24 +129,19 @@ func newAccountCacheTraceHarness(t *testing.T) *accountCacheTraceHarness {
 
 var (
 	formalCredValues = map[string]string{"c1": formalCredC1, "c2": formalCredC2}
-	formalAcctHashes = map[string]string{"a1": formalAcctHashA1, "a2": formalAcctHashA2}
+	formalAcctHashes = map[string]string{"a1": formalAcctHashA1, "a2": formalAcctHashA2, "a3": formalAcctHashA3}
 	formalAcctEmails = map[string]string{"a1": formalEmailA1, "a2": formalEmailA2}
 	formalSubjects   = map[string]string{"a1": formalSubjectA1, "a2": formalSubjectA2}
 	formalKeyAuths   = map[string]string{"leg_c1_a1": "c1", "leg_c1_a2": "c1", "leg_c2_a2": "c2"}
 	formalKeyAccts   = map[string]string{"leg_c1_a1": "a1", "login_a1": "a1", "leg_c1_a2": "a2", "leg_c2_a2": "a2", "login_a2": "a2"}
+	formalLoginKeys  = []string{"login_a1", "login_a2"}
 )
 
 func formalCredValue(c string) string { return formalCredValues[c] }
 func formalAcctHash(a string) string  { return formalAcctHashes[a] }
 func formalAcctEmail(a string) string { return formalAcctEmails[a] }
 func formalSubject(a string) string   { return formalSubjects[a] }
-
-func formalOtherAcct(a string) string {
-	if a == "a1" {
-		return "a2"
-	}
-	return "a1"
-}
+func formalIsLoginKey(k string) bool  { return k == "login_a1" || k == "login_a2" }
 
 func formalKeyAuth(k string) string {
 	if v, ok := formalKeyAuths[k]; ok {
@@ -175,12 +178,14 @@ func (h *accountCacheTraceHarness) decodeExec(path string) string {
 	}
 }
 
-func decodeFormalAcct(hash string) string {
+func decodeFormalDiscHash(hash string) string {
 	switch strings.TrimSpace(hash) {
 	case formalAcctHashA1:
 		return "a1"
 	case formalAcctHashA2:
 		return "a2"
+	case formalAcctHashA3:
+		return "a3"
 	default:
 		return "none"
 	}
@@ -196,13 +201,81 @@ func decodeFormalCredFromScope(baseScope string) string {
 	return "none"
 }
 
-func formalBaseScope(cred string) string {
-	return quotaCooldownBaseScopeKey(OperationSpec{Provider: "antigravity"}, formalCredValue(cred))
+func (h *accountCacheTraceHarness) decodeHomeFromScope(baseScope string) string {
+	if strings.TrimSpace(baseScope) == "" {
+		return "none"
+	}
+	if strings.Contains(baseScope, h.homeH2ID) {
+		return "h2"
+	}
+	return "h1"
 }
 
-func (h *accountCacheTraceHarness) make429Event(key string, ttl time.Duration) QuotaLimitEvent {
+func (h *accountCacheTraceHarness) baseScope(cred, home string) string {
+	spec := OperationSpec{Provider: "antigravity"}
+	if home == "h2" {
+		spec.Environment = map[string]string{"ANTIGRAVITY_HOME": h.homeH2}
+	}
+	return quotaCooldownBaseScopeKey(spec, formalCredValue(cred))
+}
+
+// buildSpecAndPinned constructs the genuine production OperationSpec and
+// pinnedOperationIdentity for key so antigravitySubject is ALWAYS derived via
+// real pinned.quotaSubject(spec) (never synthesized for legacy/wrapper/adopted).
+func (h *accountCacheTraceHarness) buildSpecAndPinned(key string, gen uint64) (OperationSpec, pinnedOperationIdentity) {
 	acct := formalKeyAcct(key)
-	h.seq++
+	cred := formalKeyAuth(key)
+	spec := OperationSpec{
+		Provider:             "antigravity",
+		Model:                "gemini-3-pro",
+		AccountKeyHash:       formalAcctHash(acct),
+		AccountEmail:         formalAcctEmail(acct),
+		AccountIdentityKnown: true,
+	}
+	pinned := pinnedOperationIdentity{
+		credFingerprint:         formalCredValue(cred),
+		discoveryAccountKeyHash: formalAcctHash(acct),
+		accountKeyHash:          formalAcctHash(acct),
+		quotaGeneration:         gen,
+	}
+	if formalIsLoginKey(key) {
+		spec.AntigravityLoginSource = localworkspace.AntigravityStorageKeychain
+		pinned.hasHostActiveIdentity = true
+		pinned.hostKeychainActive = true
+		pinned.hostActiveIdentity = localworkspace.AntigravityPublicIdentity{
+			AccountKeyHash: formalAcctHash(acct),
+			Email:          formalAcctEmail(acct),
+			Subject:        formalSubject(acct),
+		}
+		pinned.baseScope = h.baseScope("c1", "h1")
+	} else {
+		pinned.baseScope = h.baseScope(cred, "h1")
+	}
+	return spec, pinned
+}
+
+// make429Event mirrors antigravity_identity.go:658-660: event.antigravitySubject
+// comes strictly from real pinned.quotaSubject(spec) when !shouldAdoptObserved
+// and !isWrapperObserved; legacy, wrapper, and adopted events ALWAYS get "".
+func (h *accountCacheTraceHarness) make429Event(
+	spec OperationSpec,
+	pinned pinnedOperationIdentity,
+	shouldAdoptObserved bool,
+	isWrapperObserved bool,
+	ttl time.Duration,
+) QuotaLimitEvent {
+	h.t.Helper()
+	subject := ""
+	if !isWrapperObserved && !shouldAdoptObserved {
+		subject = pinned.quotaSubject(spec)
+	}
+	if spec.AntigravityLoginSource == "" && subject != "" {
+		h.t.Fatalf("legacy spec must never receive non-empty quotaSubject, got %q", subject)
+	}
+	if (shouldAdoptObserved || isWrapperObserved) && subject != "" {
+		h.t.Fatalf("adopted/wrapper event must never receive non-empty quotaSubject, got %q", subject)
+	}
+	acct := decodeFormalDiscHash(pinned.accountKeyHash)
 	return QuotaLimitEvent{
 		Runtime:              "antigravity",
 		ModelBucket:          AntigravityQuotaBucketGemini,
@@ -210,15 +283,25 @@ func (h *accountCacheTraceHarness) make429Event(key string, ttl time.Duration) Q
 		AccountIdentityKnown: true,
 		ResetsAt:             h.clock.Now().Add(ttl),
 		ParsedResetTime:      true,
-		antigravitySubject:   formalSubject(acct),
+		antigravitySubject:   subject,
 	}
 }
 
-func (h *accountCacheTraceHarness) snapshotLiveState(
-	action string,
-	args map[string]any,
-	surface, result, quality, qAcct, sAcct, qExec, sExec, mutKey string,
-) {
+type formalWitness struct {
+	surface, result, quality   string
+	qAcct, sAcct, qCred, qHome string
+	qExec, sExec, mutKey       string
+}
+
+func emptyWitness() formalWitness {
+	return formalWitness{
+		surface: "none", result: "none", quality: "none",
+		qAcct: "none", sAcct: "none", qCred: "none", qHome: "none",
+		qExec: "none", sExec: "none", mutKey: "none",
+	}
+}
+
+func (h *accountCacheTraceHarness) snapshotLiveState(action string, args map[string]any, w formalWitness) {
 	h.t.Helper()
 	now := h.clock.Now().UTC()
 
@@ -236,21 +319,30 @@ func (h *accountCacheTraceHarness) snapshotLiveState(
 		}
 		return "expired"
 	}
+	subjOf := func(loginKey string) bool {
+		entry, ok := h.tracker.entries[h.keyToScope[loginKey]]
+		return ok && entry != nil && entry.antigravitySubject != ""
+	}
 	cdLegC1A1 := cdOf("leg_c1_a1")
 	cdLegC1A2 := cdOf("leg_c1_a2")
 	cdLegC2A2 := cdOf("leg_c2_a2")
 	cdLoginA1 := cdOf("login_a1")
 	cdLoginA2 := cdOf("login_a2")
+	cdSubjLoginA1 := subjOf("login_a1")
+	cdSubjLoginA2 := subjOf("login_a2")
 
-	obsAcct, obsBaseCred, obsExec := "none", "none", "none"
-	obsConfirmed, obsWrapper := false, false
+	obsAcct, obsBaseCred, obsHome, obsExec, obsSuperseded := "none", "none", "none", "none", "none"
+	obsConfirmed, obsWrapper, obsHasLineage := false, false, false
 	obsFromGen, obsToGen := 0, 0
 	if obs, ok := h.tracker.observedIdentities["antigravity"]; ok && obs.accountKeyHash != "" {
-		obsAcct = decodeFormalAcct(obs.accountKeyHash)
+		obsAcct = decodeFormalDiscHash(obs.accountKeyHash)
 		obsBaseCred = decodeFormalCredFromScope(obs.baseScope)
+		obsHome = h.decodeHomeFromScope(obs.baseScope)
 		obsExec = h.decodeExec(obs.executablePath)
+		obsSuperseded = decodeFormalDiscHash(obs.supersededDiscoveryHash)
 		obsConfirmed = obs.confirmed
 		obsWrapper = obs.wrapper
+		obsHasLineage = obs.hasAdoptionLineage
 		obsFromGen = int(obs.adoptedFromGen)
 		obsToGen = int(obs.adoptedToGen)
 	}
@@ -274,25 +366,39 @@ func (h *accountCacheTraceHarness) snapshotLiveState(
 		}
 	}
 
-	refreshKey := "none"
+	refreshMode := "none"
+	refreshReads := []string{}
 	refreshGen := 0
-	refreshPtrMatch := false
-	refreshVerStale := false
-	if h.hasRefresh {
-		refreshKey = h.refreshKey
-		refreshGen = int(h.refreshRead.generation)
-		liveEntry := h.tracker.entries[h.refreshRead.key]
-		if liveEntry != nil && liveEntry == h.refreshRead.entry {
-			refreshPtrMatch = true
-			refreshVerStale = liveEntry.version != h.refreshRead.version
+	refreshPtrLoginA1, refreshPtrLoginA2 := false, false
+	refreshVerStaleLoginA1, refreshVerStaleLoginA2 := false, false
+	if h.pendingRefresh != nil {
+		refreshMode = h.pendingRefresh.mode
+		for _, lk := range formalLoginKeys {
+			read, ok := h.pendingRefresh.reads[lk]
+			if !ok {
+				continue
+			}
+			refreshReads = append(refreshReads, lk)
+			refreshGen = int(read.generation)
+			liveEntry := h.tracker.entries[read.key]
+			ptrMatch := liveEntry != nil && liveEntry == read.entry
+			verStale := ptrMatch && liveEntry.version != read.version
+			if lk == "login_a1" {
+				refreshPtrLoginA1 = ptrMatch
+				refreshVerStaleLoginA1 = verStale
+			} else {
+				refreshPtrLoginA2 = ptrMatch
+				refreshVerStaleLoginA2 = verStale
+			}
 		}
+		slices.Sort(refreshReads)
 	}
 	h.tracker.mu.Unlock()
 
 	lkgMemAcct, lkgMemExec := "none", "none"
 	lkgMemExpired := false
 	if entry, ok := h.lkg.Snapshot("antigravity"); ok && len(entry.Models) > 0 {
-		lkgMemAcct = decodeFormalAcct(entry.Key.AccountKeyHash)
+		lkgMemAcct = decodeFormalDiscHash(entry.Key.AccountKeyHash)
 		lkgMemExec = h.decodeExec(entry.Key.CanonicalExecutable)
 		lkgMemExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
 	}
@@ -305,7 +411,7 @@ func (h *accountCacheTraceHarness) snapshotLiveState(
 			h.t.Fatalf("failed to parse live runtime-catalog-lkg.json: %v", uerr)
 		}
 		if entry, ok := diskFile.Entries["antigravity"]; ok && len(entry.Models) > 0 {
-			lkgDiskAcct = decodeFormalAcct(entry.Key.AccountKeyHash)
+			lkgDiskAcct = decodeFormalDiscHash(entry.Key.AccountKeyHash)
 			lkgDiskExec = h.decodeExec(entry.Key.CanonicalExecutable)
 			lkgDiskExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
 		}
@@ -313,630 +419,78 @@ func (h *accountCacheTraceHarness) snapshotLiveState(
 		h.t.Fatalf("failed to read live runtime-catalog-lkg.json: %v", err)
 	}
 
+	lkgFbAcct, lkgFbExec := "none", "none"
+	if h.pendingLkg != nil {
+		lkgFbAcct = decodeFormalDiscHash(h.pendingLkg.entry.Key.AccountKeyHash)
+		lkgFbExec = h.decodeExec(h.pendingLkg.entry.Key.CanonicalExecutable)
+	}
+
+	opActive := h.inFlight != nil
 	opKey := "none"
 	opGen := 0
-	if h.opActive {
-		opKey = h.opKey
-		opGen = int(h.opGen)
+	if h.inFlight != nil {
+		opKey = h.inFlight.modelKey
+		opGen = int(h.inFlight.pinned.quotaGeneration)
 	}
 
 	step := formalTraceStep{
-		"action":             action,
-		"gen":                gen,
-		"lastClearGen":       lastClearGen,
-		"cdLegC1A1":          cdLegC1A1,
-		"cdLegC1A2":          cdLegC1A2,
-		"cdLegC2A2":          cdLegC2A2,
-		"cdLoginA1":          cdLoginA1,
-		"cdLoginA2":          cdLoginA2,
-		"obsAcct":            obsAcct,
-		"obsBaseCred":        obsBaseCred,
-		"obsExec":            obsExec,
-		"obsConfirmed":       obsConfirmed,
-		"obsWrapper":         obsWrapper,
-		"obsFromGen":         obsFromGen,
-		"obsToGen":           obsToGen,
-		"linKind":            linKind,
-		"linTarget":          linTarget,
-		"linFromGen":         linFromGen,
-		"linToGen":           linToGen,
-		"opActive":           h.opActive,
-		"opKey":              opKey,
-		"opGen":              opGen,
-		"refreshKey":         refreshKey,
-		"refreshGen":         refreshGen,
-		"refreshPtrMatch":    refreshPtrMatch,
-		"refreshVerStale":    refreshVerStale,
-		"lkgMemAcct":         lkgMemAcct,
-		"lkgMemExec":         lkgMemExec,
-		"lkgMemExpired":      lkgMemExpired,
-		"lkgDiskAcct":        lkgDiskAcct,
-		"lkgDiskExec":        lkgDiskExec,
-		"lkgDiskExpired":     lkgDiskExpired,
-		"opCount":            h.opCount,
-		"lastSurface":        surface,
-		"lastActionResult":   result,
-		"lastRefreshQuality": quality,
-		"lastQueryAcct":      qAcct,
-		"lastServedAcct":     sAcct,
-		"lastQueryExec":      qExec,
-		"lastServedExec":     sExec,
-		"lastMutatedKey":     mutKey,
+		"action":                 action,
+		"gen":                    gen,
+		"lastClearGen":           lastClearGen,
+		"cdLegC1A1":              cdLegC1A1,
+		"cdLegC1A2":              cdLegC1A2,
+		"cdLegC2A2":              cdLegC2A2,
+		"cdLoginA1":              cdLoginA1,
+		"cdLoginA2":              cdLoginA2,
+		"cdSubjLoginA1":          cdSubjLoginA1,
+		"cdSubjLoginA2":          cdSubjLoginA2,
+		"obsAcct":                obsAcct,
+		"obsBaseCred":            obsBaseCred,
+		"obsHome":                obsHome,
+		"obsExec":                obsExec,
+		"obsSuperseded":          obsSuperseded,
+		"obsConfirmed":           obsConfirmed,
+		"obsWrapper":             obsWrapper,
+		"obsHasLineage":          obsHasLineage,
+		"obsFromGen":             obsFromGen,
+		"obsToGen":               obsToGen,
+		"linKind":                linKind,
+		"linTarget":              linTarget,
+		"linFromGen":             linFromGen,
+		"linToGen":               linToGen,
+		"opActive":               opActive,
+		"opKey":                  opKey,
+		"opGen":                  opGen,
+		"refreshMode":            refreshMode,
+		"refreshReads":           refreshReads,
+		"refreshGen":             refreshGen,
+		"refreshPtrLoginA1":      refreshPtrLoginA1,
+		"refreshPtrLoginA2":      refreshPtrLoginA2,
+		"refreshVerStaleLoginA1": refreshVerStaleLoginA1,
+		"refreshVerStaleLoginA2": refreshVerStaleLoginA2,
+		"lkgMemAcct":             lkgMemAcct,
+		"lkgMemExec":             lkgMemExec,
+		"lkgMemExpired":          lkgMemExpired,
+		"lkgDiskAcct":            lkgDiskAcct,
+		"lkgDiskExec":            lkgDiskExec,
+		"lkgDiskExpired":         lkgDiskExpired,
+		"lkgFbAcct":              lkgFbAcct,
+		"lkgFbExec":              lkgFbExec,
+		"lastSurface":            w.surface,
+		"lastActionResult":       w.result,
+		"lastRefreshQuality":     w.quality,
+		"lastQueryAcct":          w.qAcct,
+		"lastServedAcct":         w.sAcct,
+		"lastQueryCred":          w.qCred,
+		"lastQueryHome":          w.qHome,
+		"lastQueryExec":          w.qExec,
+		"lastServedExec":         w.sExec,
+		"lastMutatedKey":         w.mutKey,
 	}
-	h.lastSurface = surface
-	h.lastActionResult = result
-	h.lastRefreshQuality = quality
-	h.lastQueryAcct = qAcct
-	h.lastServedAcct = sAcct
-	h.lastQueryExec = qExec
-	h.lastServedExec = sExec
-	h.lastMutatedKey = mutKey
 	for k, v := range args {
 		step[k] = v
 	}
 	h.steps = append(h.steps, step)
-}
-
-func (h *accountCacheTraceHarness) OpStart(key string) {
-	h.t.Helper()
-	if h.opActive {
-		h.t.Fatalf("OpStart called while opActive=true")
-	}
-	h.opGen = h.tracker.Generation("antigravity")
-	h.opKey = key
-	h.opActive = true
-	h.opCount++
-	h.snapshotLiveState("OpStart", map[string]any{"key": key}, "none", "none", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) OpFinishRecord429(ttl time.Duration) {
-	h.t.Helper()
-	if !h.opActive {
-		h.t.Fatalf("OpFinishRecord429 called while opActive=false")
-	}
-	key := h.opKey
-	opGen := h.opGen
-	_, _, applied := h.tracker.RecordIfGeneration(h.keyToScope[key], h.make429Event(key, ttl), "antigravity", opGen)
-	h.opActive = false
-	h.opKey = ""
-	h.opGen = 0
-	qAcct := formalKeyAcct(key)
-	if applied {
-		h.snapshotLiveState("OpFinishRecord429", nil, "cooldown", "applied", "none", qAcct, qAcct, "none", "none", key)
-	} else {
-		h.snapshotLiveState("OpFinishRecord429", nil, "cooldown", "rejected", "none", qAcct, "none", "none", "none", "none")
-	}
-}
-
-func (h *accountCacheTraceHarness) OpFinishClear() {
-	h.t.Helper()
-	if !h.opActive {
-		h.t.Fatalf("OpFinishClear called while opActive=false")
-	}
-	key := h.opKey
-	opGen := h.opGen
-	cleared := h.tracker.ClearIfGeneration(h.keyToScope[key], "antigravity", opGen)
-	h.opActive = false
-	h.opKey = ""
-	h.opGen = 0
-	qAcct := formalKeyAcct(key)
-	if cleared {
-		h.snapshotLiveState("OpFinishClear", nil, "cooldown", "cleared", "none", qAcct, "none", "none", "none", key)
-	} else {
-		h.snapshotLiveState("OpFinishClear", nil, "cooldown", "rejected", "none", qAcct, "none", "none", "none", "none")
-	}
-}
-
-func (h *accountCacheTraceHarness) OpFinishAdoptOnly(exec string, wrapper bool) {
-	h.t.Helper()
-	if !h.opActive {
-		h.t.Fatalf("OpFinishAdoptOnly called while opActive=false")
-	}
-	key := h.opKey
-	opGen := h.opGen
-	acct := formalKeyAcct(key)
-	cred := formalKeyAuth(key)
-	applied := h.tracker.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
-		"antigravity",
-		formalBaseScope(cred),
-		h.execPath(exec),
-		formalAcctHash(formalOtherAcct(acct)),
-		formalAcctHash(acct),
-		formalAcctEmail(acct),
-		true,
-		wrapper,
-		opGen,
-	)
-	h.opActive = false
-	h.opKey = ""
-	h.opGen = 0
-	args := map[string]any{"exec": exec, "wrapper": wrapper}
-	if applied {
-		h.snapshotLiveState("OpFinishAdoptOnly", args, "observed", "applied", "none", acct, acct, exec, exec, "none")
-	} else {
-		h.snapshotLiveState("OpFinishAdoptOnly", args, "observed", "rejected", "none", acct, "none", exec, "none", "none")
-	}
-}
-
-func (h *accountCacheTraceHarness) OpFinishAdoptAndRecord(exec string, wrapper bool, ttl time.Duration) {
-	h.t.Helper()
-	if !h.opActive {
-		h.t.Fatalf("OpFinishAdoptAndRecord called while opActive=false")
-	}
-	key := h.opKey
-	opGen := h.opGen
-	acct := formalKeyAcct(key)
-	cred := formalKeyAuth(key)
-	baseScope := antigravityLoginScope
-	if cred != "none" {
-		baseScope = formalBaseScope(cred)
-	}
-	genBefore := h.tracker.Generation("antigravity")
-	_, _, applied := h.tracker.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
-		"antigravity",
-		baseScope,
-		h.execPath(exec),
-		formalAcctHash(formalOtherAcct(acct)),
-		formalAcctHash(acct),
-		formalAcctEmail(acct),
-		true,
-		wrapper,
-		h.keyToScope[key],
-		h.make429Event(key, ttl),
-		opGen,
-	)
-	genAfter := h.tracker.Generation("antigravity")
-	h.opActive = false
-	h.opKey = ""
-	h.opGen = 0
-	args := map[string]any{"exec": exec, "wrapper": wrapper}
-	if !applied {
-		h.snapshotLiveState("OpFinishAdoptAndRecord", args, "cooldown", "rejected", "none", acct, "none", exec, "none", "none")
-		return
-	}
-	servedExec := "none"
-	if genAfter > genBefore {
-		servedExec = exec
-	}
-	h.snapshotLiveState("OpFinishAdoptAndRecord", args, "cooldown", "applied", "none", acct, acct, exec, servedExec, key)
-}
-
-func (h *accountCacheTraceHarness) DirectRecord429(key string, ttl time.Duration) {
-	h.t.Helper()
-	h.tracker.Record(h.keyToScope[key], h.make429Event(key, ttl))
-	h.opCount++
-	acct := formalKeyAcct(key)
-	h.snapshotLiveState("DirectRecord429", map[string]any{"key": key}, "cooldown", "applied", "none", acct, acct, "none", "none", key)
-}
-
-func (h *accountCacheTraceHarness) DirectClear(key string) {
-	h.t.Helper()
-	cleared := h.tracker.Clear(h.keyToScope[key])
-	if !cleared {
-		h.t.Fatalf("DirectClear(%s) expected live/expired entry to be cleared", key)
-	}
-	h.opCount++
-	acct := formalKeyAcct(key)
-	h.snapshotLiveState("DirectClear", map[string]any{"key": key}, "cooldown", "cleared", "none", acct, "none", "none", "none", key)
-}
-
-func (h *accountCacheTraceHarness) DirectAdopt(key, exec string, wrapper bool) {
-	h.t.Helper()
-	acct := formalKeyAcct(key)
-	cred := formalKeyAuth(key)
-	curGen := h.tracker.Generation("antigravity")
-	applied := h.tracker.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
-		"antigravity",
-		formalBaseScope(cred),
-		h.execPath(exec),
-		formalAcctHash(formalOtherAcct(acct)),
-		formalAcctHash(acct),
-		formalAcctEmail(acct),
-		true,
-		wrapper,
-		curGen,
-	)
-	if !applied {
-		h.t.Fatalf("DirectAdopt(%s, %s, %v) failed at current gen %d", key, exec, wrapper, curGen)
-	}
-	h.opCount++
-	args := map[string]any{"key": key, "exec": exec, "wrapper": wrapper}
-	h.snapshotLiveState("DirectAdopt", args, "observed", "applied", "none", acct, acct, exec, exec, "none")
-}
-
-func (h *accountCacheTraceHarness) ClearRuntime() {
-	h.t.Helper()
-	h.tracker.ClearRuntime("antigravity")
-	h.opCount++
-	h.snapshotLiveState("ClearRuntime", nil, "cooldown", "cleared", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) InvalidateOAuth() {
-	h.t.Helper()
-	h.tracker.InvalidateAntigravityOAuth()
-	h.opCount++
-	h.snapshotLiveState("InvalidateOAuth", nil, "cooldown", "cleared", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) CredSwitch(prevCred, currCred string) {
-	h.t.Helper()
-	h.tracker.ClearRuntimeForCredentialSwitch("antigravity", formalCredValue(prevCred), formalCredValue(currCred))
-	h.opCount++
-	args := map[string]any{"prevCred": prevCred, "currCred": currCred}
-	h.snapshotLiveState("CredSwitch", args, "cooldown", "cleared", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) ClearExceptAccount(currAcct string) {
-	h.t.Helper()
-	h.tracker.ClearRuntimeExceptAccount("antigravity", formalAcctHash(currAcct))
-	h.opCount++
-	args := map[string]any{"currAcct": currAcct}
-	h.snapshotLiveState("ClearExceptAccount", args, "cooldown", "cleared", "none", currAcct, "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) ExpireCooldown(key string) {
-	h.t.Helper()
-	scope := h.keyToScope[key]
-	h.tracker.mu.Lock()
-	target, ok := h.tracker.entries[scope]
-	if !ok || target == nil || !target.resetsAt.After(h.clock.Now().UTC()) {
-		h.tracker.mu.Unlock()
-		h.t.Fatalf("ExpireCooldown(%s) requires live entry", key)
-	}
-	targetReset := target.resetsAt
-	for otherScope, otherEntry := range h.tracker.entries {
-		if otherScope == scope || otherEntry == nil {
-			continue
-		}
-		if otherEntry.resetsAt.After(h.clock.Now().UTC()) && !otherEntry.resetsAt.After(targetReset) {
-			h.tracker.mu.Unlock()
-			h.t.Fatalf("ExpireCooldown(%s) would expire %s simultaneously", key, h.scopeToKey[otherScope])
-		}
-	}
-	h.tracker.mu.Unlock()
-
-	h.clock.AdvanceTo(targetReset)
-	h.opCount++
-	h.snapshotLiveState("ExpireCooldown", map[string]any{"key": key}, "none", "none", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) CheckActive(key string) {
-	h.t.Helper()
-	_, active := h.tracker.Active(h.keyToScope[key])
-	h.opCount++
-	qAcct := formalKeyAcct(key)
-	if active {
-		h.snapshotLiveState("CheckActive", map[string]any{"key": key}, "cooldown", "hit", "none", qAcct, qAcct, "none", "none", key)
-		return
-	}
-	h.snapshotLiveState("CheckActive", map[string]any{"key": key}, "cooldown", "miss", "none", qAcct, "none", "none", "none", key)
-}
-
-func (h *accountCacheTraceHarness) ConfirmObserved(discAcct string) {
-	h.t.Helper()
-	hash := formalAcctHash(discAcct)
-	confirmed := h.tracker.ConfirmObservedAccount("antigravity", hash)
-	conflict := h.tracker.HasConflictingObservedAccount("antigravity", hash)
-	if confirmed == conflict {
-		h.t.Fatalf("ConfirmObserved(%s) expected confirmed(%v) != conflict(%v)", discAcct, confirmed, conflict)
-	}
-	h.tracker.mu.Lock()
-	obs := h.tracker.observedIdentities["antigravity"]
-	h.tracker.mu.Unlock()
-	sAcct := decodeFormalAcct(obs.accountKeyHash)
-	sExec := h.decodeExec(obs.executablePath)
-	h.opCount++
-	res := "conflict"
-	if confirmed {
-		res = "confirmed"
-	}
-	h.snapshotLiveState("ConfirmObserved", map[string]any{"discAcct": discAcct}, "observed", res, "none", discAcct, sAcct, "none", sExec, "none")
-}
-
-func (h *accountCacheTraceHarness) ResolveObserved(baseCred, exec, discAcct string, fileWrapper bool) {
-	h.t.Helper()
-	resolved, adopted, _ := h.tracker.resolveObservedIdentityForExecutable(
-		"antigravity",
-		formalBaseScope(baseCred),
-		h.execPath(exec),
-		formalAcctHash(discAcct),
-		fileWrapper,
-	)
-	h.opCount++
-	args := map[string]any{
-		"baseCred":    baseCred,
-		"exec":        exec,
-		"discAcct":    discAcct,
-		"fileWrapper": fileWrapper,
-	}
-	sAcct := decodeFormalAcct(resolved.accountKeyHash)
-	if adopted {
-		sExec := h.decodeExec(resolved.executablePath)
-		h.snapshotLiveState("ResolveObserved", args, "observed", "hit", "none", discAcct, sAcct, exec, sExec, "none")
-	} else {
-		h.snapshotLiveState("ResolveObserved", args, "observed", "miss", "none", discAcct, sAcct, exec, "none", "none")
-	}
-}
-
-func (h *accountCacheTraceHarness) BeginRefresh(key string) {
-	h.t.Helper()
-	if h.hasRefresh {
-		h.t.Fatalf("BeginRefresh(%s) while another refresh is active", key)
-	}
-	scope := h.keyToScope[key]
-	now := h.clock.Now().UTC()
-	h.tracker.mu.Lock()
-	entry, ok := h.tracker.entries[scope]
-	if !ok || entry == nil || !entry.resetsAt.After(now) {
-		h.tracker.mu.Unlock()
-		h.t.Fatalf("BeginRefresh(%s) requires live entry", key)
-	}
-	read := h.tracker.quotaReadLocked(scope, entry)
-	liveCount := 0
-	for _, e := range h.tracker.entries {
-		if e != nil && e.antigravitySubject != "" && e.resetsAt.After(now) {
-			liveCount++
-		}
-	}
-	h.tracker.mu.Unlock()
-
-	h.hasRefresh = true
-	h.refreshKey = key
-	h.refreshRead = read
-	if liveCount == 1 {
-		h.refreshClosure = h.tracker.BeginAntigravityQuotaRefresh()
-	} else {
-		h.refreshClosure = nil
-	}
-	h.snapshotLiveState("BeginRefresh", map[string]any{"key": key}, "none", "none", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) CompleteRefreshQuota(snapAcct string, inconclusive, snapFresh, clearLimit bool) {
-	h.t.Helper()
-	if !h.hasRefresh {
-		h.t.Fatalf("CompleteRefreshQuota called with no active refresh")
-	}
-	h.clock.Advance(2 * time.Second)
-	now := h.clock.Now().UTC()
-
-	h.tracker.mu.Lock()
-	liveBefore := h.tracker.entries[h.refreshRead.key]
-	var verBefore uint64
-	var limitedAt time.Time
-	if liveBefore != nil {
-		verBefore = liveBefore.version
-		limitedAt = liveBefore.limitedAt
-	}
-	h.tracker.mu.Unlock()
-
-	updatedAt := now.Add(-1 * time.Second)
-	if !snapFresh {
-		if !limitedAt.IsZero() {
-			updatedAt = limitedAt.Add(-10 * time.Second)
-		} else {
-			updatedAt = now.Add(-10 * time.Minute)
-		}
-	}
-
-	snapshot := AntigravityStatusSnapshot{
-		IdentityInconclusive: inconclusive,
-		quotaBySubject:       map[string]*orcaRateLimitSnapshot{},
-	}
-	if snapAcct != "none" {
-		snapshot.quotaBySubject[formalSubject(snapAcct)] = makeQuotaSnapshotReading(now, updatedAt, clearLimit, true)
-	}
-
-	read := h.refreshRead
-	rKey := h.refreshKey
-	closure := h.refreshClosure
-	h.hasRefresh = false
-	h.refreshKey = ""
-	h.refreshRead = antigravityQuotaRead{}
-	h.refreshClosure = nil
-
-	var applied bool
-	if closure != nil {
-		closure(snapshot)
-		h.tracker.mu.Lock()
-		liveAfter := h.tracker.entries[read.key]
-		h.tracker.mu.Unlock()
-		applied = (liveBefore != nil && liveAfter == nil) || (liveBefore != nil && liveAfter == liveBefore && liveAfter.version != verBefore)
-	} else {
-		applied = h.tracker.applyAntigravityQuota(read, snapshot)
-	}
-
-	h.tracker.mu.Lock()
-	_, stillExists := h.tracker.entries[read.key]
-	h.tracker.mu.Unlock()
-
-	quality := "valid"
-	if inconclusive {
-		quality = "inconclusive"
-	} else if !snapFresh {
-		quality = "stale_or_invalid"
-	}
-	args := map[string]any{
-		"snapAcct":     snapAcct,
-		"inconclusive": inconclusive,
-		"snapFresh":    snapFresh,
-		"clearLimit":   clearLimit,
-	}
-	if !applied {
-		h.snapshotLiveState("CompleteRefreshQuota", args, "refresh", "rejected", quality, snapAcct, "none", "none", "none", "none")
-		return
-	}
-	res := "updated"
-	if !stillExists {
-		res = "cleared"
-	}
-	h.snapshotLiveState("CompleteRefreshQuota", args, "refresh", res, quality, snapAcct, formalKeyAcct(rKey), "none", "none", rKey)
-}
-
-func (h *accountCacheTraceHarness) CompleteRefreshLive(readingValid, clearLimit bool) {
-	h.t.Helper()
-	if !h.hasRefresh {
-		h.t.Fatalf("CompleteRefreshLive called with no active refresh")
-	}
-	h.clock.Advance(2 * time.Second)
-	now := h.clock.Now().UTC()
-
-	read := h.refreshRead
-	rKey := h.refreshKey
-	h.hasRefresh = false
-	h.refreshKey = ""
-	h.refreshRead = antigravityQuotaRead{}
-	h.refreshClosure = nil
-
-	reading := makeQuotaSnapshotReading(now, now.Add(-1*time.Second), clearLimit, readingValid)
-	applied := h.tracker.applyAntigravityLiveReading(read, reading)
-
-	h.tracker.mu.Lock()
-	_, stillExists := h.tracker.entries[read.key]
-	h.tracker.mu.Unlock()
-
-	quality := "valid"
-	if !readingValid {
-		quality = "stale_or_invalid"
-	}
-	args := map[string]any{
-		"readingValid": readingValid,
-		"clearLimit":   clearLimit,
-	}
-	if !applied {
-		h.snapshotLiveState("CompleteRefreshLive", args, "refresh", "rejected", quality, "none", "none", "none", "none", "none")
-		return
-	}
-	res := "updated"
-	if !stillExists {
-		res = "cleared"
-	}
-	h.snapshotLiveState("CompleteRefreshLive", args, "refresh", res, quality, "none", formalKeyAcct(rKey), "none", "none", rKey)
-}
-
-func (h *accountCacheTraceHarness) LkgSaveReady(acct, exec string) {
-	h.t.Helper()
-	diag := RuntimeDiagnostic{
-		Type:           "antigravity",
-		Status:         "ready",
-		ExecutablePath: h.execPath(exec),
-		Version:        formalLKGVersion,
-		AccountKeyHash: formalAcctHash(acct),
-		Models: []RuntimeModel{
-			{ID: "gemini-3-pro", Label: "Gemini 3 Pro"},
-		},
-	}
-	if !h.lkg.SaveFromDiagnostic(diag) {
-		h.t.Fatalf("LkgSaveReady(%s, %s) expected SaveFromDiagnostic=true", acct, exec)
-	}
-	h.opCount++
-	args := map[string]any{"acct": acct, "exec": exec}
-	h.snapshotLiveState("LkgSaveReady", args, "lkg", "saved", "none", acct, acct, exec, exec, "none")
-}
-
-func (h *accountCacheTraceHarness) LkgSaveRejected(kind string) {
-	h.t.Helper()
-	diag := RuntimeDiagnostic{
-		Type:           "antigravity",
-		Status:         "ready",
-		ExecutablePath: h.execE1,
-		Version:        formalLKGVersion,
-		AccountKeyHash: formalAcctHashA1,
-		Models:         []RuntimeModel{{ID: "gemini-3-pro", Label: "Gemini 3 Pro"}},
-	}
-	switch kind {
-	case "degraded":
-		diag.authProbeDegraded = true
-	case "inconclusive":
-		diag.AccountIdentityInconclusive = true
-	case "empty":
-		diag.Models = nil
-	case "stale":
-		diag.Error = &DiagnosticError{Code: RuntimeErrorCodeCatalogStale, Message: "stale"}
-	default:
-		diag.Status = "error"
-		diag.Models = nil
-	}
-	if h.lkg.SaveFromDiagnostic(diag) {
-		h.t.Fatalf("LkgSaveRejected(%s) expected SaveFromDiagnostic=false", kind)
-	}
-	h.opCount++
-	h.snapshotLiveState("LkgSaveRejected", nil, "lkg", "ignored", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) LkgExpire() {
-	h.t.Helper()
-	h.clock.Advance(DefaultRuntimeCatalogLKGTTL + time.Hour)
-	h.opCount++
-	h.snapshotLiveState("LkgExpire", nil, "none", "none", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) LkgInvalidate(viaAuthRequired bool) {
-	h.t.Helper()
-	if viaAuthRequired {
-		_, used := h.lkg.ApplyFallback(RuntimeDiagnostic{
-			Type:           "antigravity",
-			Status:         "authentication_required",
-			ExecutablePath: h.execE1,
-			Version:        formalLKGVersion,
-		}, formalAcctHashA1)
-		if used {
-			h.t.Fatalf("authentication_required must never fall back to LKG")
-		}
-	} else {
-		h.lkg.Invalidate("antigravity")
-	}
-	h.opCount++
-	h.snapshotLiveState("LkgInvalidate", nil, "lkg", "cleared", "none", "none", "none", "none", "none", "none")
-}
-
-func (h *accountCacheTraceHarness) LkgLookupFallback(queryAcct, queryExec string) {
-	h.t.Helper()
-	diag := RuntimeDiagnostic{
-		Type:              "antigravity",
-		Status:            "error",
-		ExecutablePath:    h.execPath(queryExec),
-		Version:           formalLKGVersion,
-		authProbeTimedOut: true,
-		Error: &DiagnosticError{
-			Code:    RuntimeErrorCodeCatalogTimeout,
-			Message: "antigravity probe timed out",
-		},
-	}
-	fallback, used := h.lkg.ApplyFallback(diag, formalAcctHash(queryAcct))
-	h.opCount++
-	args := map[string]any{"queryAcct": queryAcct, "queryExec": queryExec}
-	if used {
-		sAcct := decodeFormalAcct(fallback.AccountKeyHash)
-		sExec := h.decodeExec(fallback.ExecutablePath)
-		h.snapshotLiveState("LkgLookupFallback", args, "lkg", "hit", "none", queryAcct, sAcct, queryExec, sExec, "none")
-	} else {
-		h.snapshotLiveState("LkgLookupFallback", args, "lkg", "miss", "none", queryAcct, "none", queryExec, "none", "none")
-	}
-}
-
-func (h *accountCacheTraceHarness) LkgRestartReload() {
-	h.t.Helper()
-	h.lkg = NewAntigravityLKGCacheWithClock(h.stateDir, DefaultRuntimeCatalogLKGTTL, h.clock.Now)
-	h.opCount++
-	sAcct, sExec := "none", "none"
-	if entry, ok := h.lkg.Snapshot("antigravity"); ok && len(entry.Models) > 0 {
-		sAcct = decodeFormalAcct(entry.Key.AccountKeyHash)
-		sExec = h.decodeExec(entry.Key.CanonicalExecutable)
-	}
-	h.snapshotLiveState("LkgRestartReload", nil, "lkg", "reloaded", "none", "none", sAcct, "none", sExec, "none")
-}
-
-func (h *accountCacheTraceHarness) Quiescent() {
-	h.t.Helper()
-	if h.opActive || h.hasRefresh {
-		h.t.Fatalf("Quiescent called while active (opActive=%v hasRefresh=%v)", h.opActive, h.hasRefresh)
-	}
-	h.snapshotLiveState(
-		"Quiescent", nil,
-		h.lastSurface, h.lastActionResult, h.lastRefreshQuality,
-		h.lastQueryAcct, h.lastServedAcct,
-		h.lastQueryExec, h.lastServedExec, h.lastMutatedKey,
-	)
 }
 
 func (h *accountCacheTraceHarness) writeTrace(dir, name string) {

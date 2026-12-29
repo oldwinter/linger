@@ -67,6 +67,17 @@ func makeQuotaSnapshotReading(now time.Time, updatedAt time.Time, clearLimit boo
 	}
 }
 
+func makeCLIUsageJSON(now time.Time, clearLimit bool, valid bool) []byte {
+	if !valid {
+		return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"gemini","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8}]}]}}}`)
+	}
+	if clearLimit {
+		return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"gemini","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.85},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80}]}]}}}`)
+	}
+	resetStr := now.Add(96 * time.Hour).UTC().Format(time.RFC3339Nano)
+	return []byte(fmt.Sprintf(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"gemini","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.0,"reset_time":%q},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]}]}}}`, resetStr))
+}
+
 const (
 	formalLongTTL  = 96 * time.Hour
 	formalShortTTL = 5 * time.Minute
@@ -79,12 +90,13 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 		name string
 		run  func(*accountCacheTraceHarness)
 	}{
-		// 1-8: LKG cross-account, cross-executable, TTL, disk purge, & restart reload isolation
+		// 1-9: LKG cross-account, cross-exec, TTL, disk purge, restart reload, & non-atomic ApplyFallback window (P1-4)
 		{
-			name: "01_lkg_same_account_hit",
+			name: "01_lkg_same_account_lookup_and_apply_current",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
-				h.LkgLookupFallback("a1", "e1")
+				h.LkgLookupBegin("a1", "e1")
+				h.LkgApplyFallbackComplete()
 				h.Quiescent()
 			},
 		},
@@ -92,7 +104,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			name: "02_lkg_cross_account_conflict_purges_mem_and_disk",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
-				h.LkgLookupFallback("a2", "e1")
+				h.LkgLookupBegin("a2", "e1")
 				h.LkgRestartReload()
 				h.Quiescent()
 			},
@@ -101,7 +113,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			name: "03_lkg_cross_executable_conflict_purges_mem_and_disk",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
-				h.LkgLookupFallback("a1", "e2")
+				h.LkgLookupBegin("a1", "e2")
 				h.LkgRestartReload()
 				h.Quiescent()
 			},
@@ -111,7 +123,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
 				h.LkgExpire()
-				h.LkgLookupFallback("a1", "e1")
+				h.LkgLookupBegin("a1", "e1")
 				h.LkgRestartReload()
 				h.Quiescent()
 			},
@@ -127,21 +139,27 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			},
 		},
 		{
-			name: "06_lkg_restart_reload_fresh_then_switch_purge",
+			name: "06_lkg_post_lookup_invalidate_and_save_honest_window",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
-				h.LkgRestartReload()
-				h.LkgLookupFallback("a1", "e1")
-				h.LkgLookupFallback("a2", "e1")
+				h.LkgLookupBegin("a1", "e1")
+				h.LkgInvalidate(true)
+				h.LkgApplyFallbackComplete()
+				h.LkgSaveReady("a1", "e1")
+				h.LkgLookupBegin("a1", "e1")
+				h.LkgSaveReady("a2", "e2")
+				h.LkgApplyFallbackComplete()
 				h.Quiescent()
 			},
 		},
 		{
-			name: "07_lkg_auth_required_invalidates_mem_and_disk",
+			name: "07_lkg_restart_reload_fresh_then_switch_purge",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
-				h.LkgInvalidate(true)
 				h.LkgRestartReload()
+				h.LkgLookupBegin("a1", "e1")
+				h.LkgApplyFallbackComplete()
+				h.LkgLookupBegin("a2", "e1")
 				h.Quiescent()
 			},
 		},
@@ -154,11 +172,12 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				h.LkgSaveRejected("inconclusive")
 				h.LkgSaveRejected("empty")
 				h.LkgSaveRejected("stale")
-				h.LkgLookupFallback("a1", "e1")
+				h.LkgLookupBegin("a1", "e1")
+				h.LkgApplyFallbackComplete()
 				h.Quiescent()
 			},
 		},
-		// 9-16: Logout, OAuth refresh, credential switch, account switch, & stale generation fencing
+		// 9-16: Logout, OAuth refresh, cred switch, account switch, & stale generation fencing
 		{
 			name: "09_clear_runtime_wipes_legacy_and_login_fences_stale_429",
 			run: func(h *accountCacheTraceHarness) {
@@ -173,7 +192,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			},
 		},
 		{
-			name: "10_invalidate_oauth_retires_legacy_preserves_login_and_late_login_429",
+			name: "10_invalidate_oauth_retires_legacy_preserves_login_and_late_429",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("leg_c1_a1", formalLongTTL)
 				h.DirectRecord429("login_a1", formalLongTTL)
@@ -210,18 +229,11 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			},
 		},
 		{
-			name: "13_cred_switch_rejects_retired_c1_stale_429",
+			name: "13_cred_switch_rejects_retired_c1_and_flipback_resurrection",
 			run: func(h *accountCacheTraceHarness) {
 				h.OpStart("leg_c1_a1")
 				h.CredSwitch("c1", "c2")
 				h.OpFinishRecord429(formalLongTTL)
-				h.CheckActive("leg_c1_a1")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "14_cred_switch_flipback_c1_c2_c1_blocks_gen0_resurrection",
-			run: func(h *accountCacheTraceHarness) {
 				h.OpStart("leg_c1_a1")
 				h.CredSwitch("c1", "c2")
 				h.CredSwitch("c2", "c1")
@@ -231,7 +243,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			},
 		},
 		{
-			name: "15_account_switch_except_a2_evicts_a1_preserves_a2_and_login",
+			name: "14_account_switch_except_a2_evicts_a1_preserves_a2_and_login",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("leg_c1_a1", formalLongTTL)
 				h.DirectRecord429("login_a1", formalLongTTL)
@@ -245,7 +257,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 			},
 		},
 		{
-			name: "16_account_switch_rejects_retired_a1_stale_429_and_stale_clear",
+			name: "15_account_switch_rejects_retired_a1_and_clears_a2_via_lineage",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("leg_c2_a2", formalLongTTL)
 				h.OpStart("leg_c1_a1")
@@ -258,9 +270,8 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				h.Quiescent()
 			},
 		},
-		// 17-22: Cooldown expiry pruning, observed identity adoption, confirmation, conflict, & wrapper resolution
 		{
-			name: "17_cooldown_expiry_prunes_on_active_read",
+			name: "16_cooldown_expiry_prunes_on_active_read",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("leg_c1_a1", formalShortTTL)
 				h.CheckActive("leg_c1_a1")
@@ -270,195 +281,255 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				h.Quiescent()
 			},
 		},
+		// 17-24: P1-2 Login-key observed adoption & P1-3 Faithful wrapper resolution (home, lineage, alias chain)
 		{
-			name: "18_direct_adopt_and_concurrent_adoption_lineage_merge",
-			run: func(h *accountCacheTraceHarness) {
-				h.OpStart("leg_c1_a2")
-				h.DirectAdopt("leg_c1_a2", "e1", true)
-				h.OpFinishRecord429(formalLongTTL)
-				h.CheckActive("leg_c1_a2")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "19_direct_adopt_a2_blocks_cross_account_a1_stale_record",
-			run: func(h *accountCacheTraceHarness) {
-				h.OpStart("leg_c1_a1")
-				h.DirectAdopt("leg_c1_a2", "e1", true)
-				h.OpFinishRecord429(formalLongTTL)
-				h.CheckActive("leg_c1_a1")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "20_op_finish_adopt_only_confirm_conflict_and_resolve",
-			run: func(h *accountCacheTraceHarness) {
-				h.OpStart("leg_c1_a2")
-				h.OpFinishAdoptOnly("e1", true)
-				h.ConfirmObserved("a1")
-				h.ConfirmObserved("a2")
-				h.ResolveObserved("c1", "e1", "a2", false)
-				h.ResolveObserved("c1", "e1", "a1", false)
-				h.ResolveObserved("c1", "e1", "none", false)
-				h.ResolveObserved("c1", "e2", "a2", true)
-				h.Quiescent()
-			},
-		},
-		{
-			name: "21_wrapper_observed_identity_survives_cred_switch_for_same_exec",
-			run: func(h *accountCacheTraceHarness) {
-				h.DirectAdopt("leg_c1_a2", "e1", true)
-				h.CredSwitch("c1", "c2")
-				h.ResolveObserved("c2", "e1", "a2", true)
-				h.ResolveObserved("c2", "e1", "a2", false)
-				h.ResolveObserved("c2", "e2", "a2", true)
-				h.Quiescent()
-			},
-		},
-		{
-			name: "22_op_finish_adopt_and_record_all_branches",
-			run: func(h *accountCacheTraceHarness) {
-				// Branch 1: adoptAndWrite at current gen
-				h.OpStart("leg_c1_a2")
-				h.OpFinishAdoptAndRecord("e1", false, formalLongTTL)
-				// Branch 2: mergeOnly via login limit across OAuth invalidation
-				h.OpStart("login_a1")
-				h.InvalidateOAuth()
-				h.OpFinishAdoptAndRecord("e1", false, formalLongTTL)
-				// Branch 3: mergeOnly via adoption lineage
-				h.OpStart("leg_c1_a2")
-				h.DirectAdopt("leg_c1_a2", "e1", true)
-				h.OpFinishAdoptAndRecord("e1", true, formalLongTTL)
-				// Branch 4: rejected after ClearRuntime
-				h.OpStart("leg_c1_a1")
-				h.ClearRuntime()
-				h.OpFinishAdoptAndRecord("e1", false, formalLongTTL)
-				// Branch 5: OpFinishAdoptOnly rejected after ClearRuntime
-				h.OpStart("leg_c1_a1")
-				h.ClearRuntime()
-				h.OpFinishAdoptOnly("e1", false)
-				h.Quiescent()
-			},
-		},
-		// 23-32: Async quota refresh pointer + version + generation + subject + quality fencing
-		{
-			name: "23_refresh_quota_valid_clears_matching_entry",
+			name: "17_login_key_observed_adopt_only_and_adopt_and_record",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.BeginRefresh("leg_c1_a1")
-				h.CompleteRefreshQuota("a1", false, true, true)
+				// Login-key adopt-only at current gen (antigravity_identity.go:599-600)
+				h.OpStart("login_a2")
+				h.OpFinishAdoptOnly("c1", "h1", "e1", false, "a1")
+				h.CheckActive("leg_c1_a1")
+				h.ResolveObserved("c1", "h1", "e1", "a1", false)
+				// Login-key adopt-and-record at current gen (antigravity_identity.go:668-669): no subject!
+				h.OpStart("login_a1")
+				h.OpFinishAdoptAndRecord("c1", "h1", "e1", false, "a2", formalLongTTL)
+				h.CheckActive("login_a1")
+				// Login-key adopt-and-record across OAuth invalidation: merge-only
+				h.OpStart("login_a2")
+				h.InvalidateOAuth()
+				h.OpFinishAdoptAndRecord("c1", "h1", "e1", false, "a1", formalLongTTL)
+				h.CheckActive("login_a2")
+				h.Quiescent()
+			},
+		},
+		{
+			name: "18_direct_adopt_and_adoption_lineage_merge_vs_cross_account_block",
+			run: func(h *accountCacheTraceHarness) {
+				h.OpStart("leg_c1_a2")
+				h.DirectAdopt("leg_c1_a2", "h1", "e1", true, "a1")
+				h.OpFinishRecord429(formalLongTTL)
+				h.CheckActive("leg_c1_a2")
+				h.OpStart("leg_c1_a1")
+				h.DirectAdopt("leg_c1_a2", "h1", "e1", true, "a1")
+				h.OpFinishRecord429(formalLongTTL)
 				h.CheckActive("leg_c1_a1")
 				h.Quiescent()
 			},
 		},
 		{
-			name: "24_refresh_quota_valid_updates_deadline",
+			name: "19_wrapper_resolution_cross_home_and_cross_exec_rejected",
+			run: func(h *accountCacheTraceHarness) {
+				h.DirectAdopt("leg_c1_a2", "h1", "e1", true, "a3")
+				h.CredSwitch("c1", "c2")
+				// Same home + same exec + fileWrapper -> independent HIT
+				h.ResolveObserved("c2", "h1", "e1", "a2", true)
+				// Different home (h2) on SAME exec -> MISS (home == oldHome check)
+				h.ResolveObserved("c2", "h2", "e1", "a2", true)
+				h.ResolveObserved("c1", "h2", "e1", "a2", false)
+				// Different exec (e2) on SAME home -> MISS
+				h.ResolveObserved("c2", "h1", "e2", "a2", true)
+				// Non-wrapper across cred switch -> MISS
+				h.ResolveObserved("c2", "h1", "e1", "a2", false)
+				h.Quiescent()
+			},
+		},
+		{
+			name: "20_confirm_wrapper_no_lineage_blocks_cross_cred_resolution",
+			run: func(h *accountCacheTraceHarness) {
+				h.ConfirmWrapper("c1", "h1", "e1", "a1")
+				// Same baseScope + exact account -> HIT
+				h.ResolveObserved("c1", "h1", "e1", "a1", true)
+				// Unconfirmed alias a2 -> MISS (supersededDiscoveryHash == "")
+				h.ResolveObserved("c1", "h1", "e1", "a2", true)
+				// Different baseCred c2 -> MISS because hasAdoptionLineage == false!
+				h.ResolveObserved("c2", "h1", "e1", "a1", true)
+				h.CredSwitch("c1", "c2")
+				h.ResolveObserved("c2", "h1", "e1", "a1", true)
+				h.Quiescent()
+			},
+		},
+		{
+			name: "21_confirmed_alias_chain_a3_to_a1_to_a2_vs_unconfirmed_rejection",
+			run: func(h *accountCacheTraceHarness) {
+				// Confirmed chain: adopt a1 superseding a3 -> confirm a1 -> re-adopt a2 with stale sup a3
+				// setObservedIdentityLocked chains obsSuperseded = a1!
+				h.DirectAdopt("leg_c1_a1", "h1", "e1", true, "a3")
+				h.ConfirmObserved("a2")
+				h.ConfirmObserved("a1")
+				h.DirectAdopt("leg_c1_a2", "h1", "e1", true, "a3")
+				// Now a1 resolves to a2 (valid alias chain!), while stale a3 MISSES!
+				h.ResolveObserved("c1", "h1", "e1", "a1", false)
+				h.ResolveObserved("c1", "h1", "e1", "a3", false)
+				h.ResolveObserved("c1", "h1", "e1", "a2", false)
+				h.Quiescent()
+			},
+		},
+		{
+			name: "22_unconfirmed_readoption_does_not_chain_alias",
+			run: func(h *accountCacheTraceHarness) {
+				// Without ConfirmObserved: re-adopting a2 with sup=a3 keeps obsSuperseded=a3 (a1 misses!)
+				h.DirectAdopt("leg_c1_a1", "h1", "e1", true, "a3")
+				h.DirectAdopt("leg_c1_a2", "h1", "e1", true, "a3")
+				h.ResolveObserved("c1", "h1", "e1", "a1", false)
+				h.ResolveObserved("c1", "h1", "e1", "a3", false)
+				h.ResolveObserved("c1", "h1", "e1", "none", false)
+				h.Quiescent()
+			},
+		},
+		{
+			name: "23_op_finish_adopt_rejected_after_clear_and_merged_via_lineage",
+			run: func(h *accountCacheTraceHarness) {
+				h.OpStart("leg_c1_a2")
+				h.DirectAdopt("leg_c1_a2", "h1", "e1", true, "a3")
+				h.OpFinishAdoptAndRecord("c1", "h1", "e1", true, "a3", formalLongTTL)
+				h.OpStart("leg_c1_a1")
+				h.ClearRuntime()
+				h.OpFinishAdoptAndRecord("c1", "h1", "e1", false, "a3", formalLongTTL)
+				h.OpStart("login_a1")
+				h.ClearRuntime()
+				h.OpFinishAdoptOnly("c1", "h1", "e1", false, "a3")
+				h.Quiescent()
+			},
+		},
+		// 24-32: P1-1 Real multi-entry BeginAntigravityQuotaRefresh & live CLI refresh fencing
+		{
+			name: "24_multi_entry_refresh_clears_only_matching_account_subject",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("login_a1", formalLongTTL)
-				h.BeginRefresh("login_a1")
-				h.CompleteRefreshQuota("a1", false, true, false)
+				h.DirectRecord429("login_a2", formalLongTTL)
+				h.BeginRefreshQuota()
+				// Snapshot only has a2 -> MUST clear login_a2 and preserve login_a1!
+				h.CompleteRefreshQuota("a2", false, true, true)
+				h.CheckActive("login_a1")
+				h.CheckActive("login_a2")
+				h.Quiescent()
+			},
+		},
+		{
+			name: "25_multi_entry_refresh_both_accounts_with_a1_version_fenced",
+			run: func(h *accountCacheTraceHarness) {
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.DirectRecord429("login_a2", formalLongTTL)
+				h.BeginRefreshQuota()
+				// Concurrent 429 bumps login_a1.version -> login_a1 fenced, login_a2 cleared!
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.CompleteRefreshQuota("both", false, true, true)
+				h.CheckActive("login_a1")
+				h.CheckActive("login_a2")
+				h.Quiescent()
+			},
+		},
+		{
+			name: "26_multi_entry_refresh_both_accounts_with_a1_pointer_replaced",
+			run: func(h *accountCacheTraceHarness) {
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.DirectRecord429("login_a2", formalLongTTL)
+				h.BeginRefreshQuota()
+				// Clear + recreate replaces login_a1 pointer (version back to 1) -> fenced, login_a2 cleared!
+				h.DirectClear("login_a1")
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.CompleteRefreshQuota("both", false, true, true)
+				h.CheckActive("login_a1")
+				h.CheckActive("login_a2")
+				h.Quiescent()
+			},
+		},
+		{
+			name: "27_multi_entry_refresh_clears_and_updates_both_accounts",
+			run: func(h *accountCacheTraceHarness) {
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.DirectRecord429("login_a2", formalLongTTL)
+				h.BeginRefreshQuota()
+				h.CompleteRefreshQuota("both", false, true, false)
+				h.BeginRefreshQuota()
+				h.CompleteRefreshQuota("both", false, true, true)
+				h.CheckActive("login_a1")
+				h.CheckActive("login_a2")
+				h.Quiescent()
+			},
+		},
+		{
+			name: "28_refresh_quota_fenced_by_oauth_gen_bump_inconclusive_and_stale",
+			run: func(h *accountCacheTraceHarness) {
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.BeginRefreshQuota()
+				h.CompleteRefreshQuota("a1", true, true, true)
+				h.BeginRefreshQuota()
+				h.CompleteRefreshQuota("a1", false, false, true)
+				h.BeginRefreshQuota()
+				h.InvalidateOAuth()
+				h.CompleteRefreshQuota("a1", false, true, true)
 				h.CheckActive("login_a1")
 				h.Quiescent()
 			},
 		},
 		{
-			name: "25_refresh_quota_fenced_by_pointer_replacement_clear_recreate",
+			name: "29_refresh_quota_skips_legacy_and_adopted_subjectless_entries",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.BeginRefresh("leg_c1_a1")
-				h.DirectClear("leg_c1_a1")
-				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.CompleteRefreshQuota("a1", false, true, true)
+				h.OpStart("login_a2")
+				h.OpFinishAdoptAndRecord("c1", "h1", "e1", false, "a1", formalLongTTL)
+				h.DirectRecord429("login_a1", formalLongTTL)
+				// Only login_a1 has antigravitySubject != "" -> refreshReads = ["login_a1"]!
+				h.BeginRefreshQuota()
+				h.CompleteRefreshQuota("both", false, true, true)
+				h.CheckActive("login_a1")
+				h.CheckActive("login_a2")
 				h.CheckActive("leg_c1_a1")
 				h.Quiescent()
 			},
 		},
 		{
-			name: "26_refresh_quota_fenced_by_concurrent_429_version_bump",
-			run: func(h *accountCacheTraceHarness) {
-				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.BeginRefresh("leg_c1_a1")
-				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.CompleteRefreshQuota("a1", false, true, true)
-				h.CheckActive("leg_c1_a1")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "27_refresh_quota_fenced_by_generation_bump_across_cred_switch",
-			run: func(h *accountCacheTraceHarness) {
-				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.BeginRefresh("leg_c1_a1")
-				h.CredSwitch("c2", "c1")
-				h.CompleteRefreshQuota("a1", false, true, true)
-				h.CheckActive("leg_c1_a1")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "28_refresh_quota_fenced_by_cross_account_subject_mismatch",
-			run: func(h *accountCacheTraceHarness) {
-				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.BeginRefresh("leg_c1_a1")
-				h.CompleteRefreshQuota("a2", false, true, true)
-				h.CheckActive("leg_c1_a1")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "29_refresh_quota_fenced_by_inconclusive_and_stale_snapshot",
-			run: func(h *accountCacheTraceHarness) {
-				h.DirectRecord429("leg_c1_a1", formalLongTTL)
-				h.BeginRefresh("leg_c1_a1")
-				h.CompleteRefreshQuota("a1", true, true, true)
-				h.BeginRefresh("leg_c1_a1")
-				h.CompleteRefreshQuota("a1", false, false, true)
-				h.CheckActive("leg_c1_a1")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "30_refresh_live_valid_clears_and_updates_invalid_rejected",
-			run: func(h *accountCacheTraceHarness) {
-				h.DirectRecord429("leg_c2_a2", formalLongTTL)
-				h.BeginRefresh("leg_c2_a2")
-				h.CompleteRefreshLive(false, true)
-				h.BeginRefresh("leg_c2_a2")
-				h.CompleteRefreshLive(true, false)
-				h.BeginRefresh("leg_c2_a2")
-				h.CompleteRefreshLive(true, true)
-				h.CheckActive("leg_c2_a2")
-				h.Quiescent()
-			},
-		},
-		{
-			name: "31_refresh_live_fenced_by_oauth_invalidation_on_login_key",
+			name: "30_refresh_live_cli_valid_clears_updates_and_invalid_rejected",
 			run: func(h *accountCacheTraceHarness) {
 				h.DirectRecord429("login_a2", formalLongTTL)
-				h.BeginRefresh("login_a2")
-				h.InvalidateOAuth()
+				h.BeginRefreshLive("login_a2")
+				h.CompleteRefreshLive(false, true)
+				h.BeginRefreshLive("login_a2")
+				h.CompleteRefreshLive(true, false)
+				h.BeginRefreshLive("login_a2")
 				h.CompleteRefreshLive(true, true)
 				h.CheckActive("login_a2")
 				h.Quiescent()
 			},
 		},
 		{
-			name: "32_combined_account_switch_lkg_and_refresh_isolation",
+			name: "31_refresh_live_fenced_by_clear_recreate_and_generation_bump",
+			run: func(h *accountCacheTraceHarness) {
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.BeginRefreshLive("login_a1")
+				h.DirectClear("login_a1")
+				h.DirectRecord429("login_a1", formalLongTTL)
+				h.CompleteRefreshLive(true, true)
+				h.BeginRefreshLive("login_a1")
+				h.InvalidateOAuth()
+				h.CompleteRefreshLive(true, true)
+				h.CheckActive("login_a1")
+				h.Quiescent()
+			},
+		},
+		{
+			name: "32_combined_switch_wrapper_lkg_and_multi_entry_refresh",
 			run: func(h *accountCacheTraceHarness) {
 				h.LkgSaveReady("a1", "e1")
 				h.DirectRecord429("leg_c1_a1", formalLongTTL)
 				h.DirectRecord429("login_a1", formalLongTTL)
-				h.BeginRefresh("login_a1")
-				h.OpStart("leg_c2_a2")
+				h.DirectRecord429("login_a2", formalLongTTL)
+				h.BeginRefreshQuota()
+				h.LkgLookupBegin("a1", "e1")
+				h.OpStart("login_a2")
 				h.ClearExceptAccount("a2")
-				h.LkgLookupFallback("a2", "e1")
-				h.CompleteRefreshQuota("a1", false, true, true)
-				h.OpFinishAdoptAndRecord("e2", true, formalLongTTL)
+				h.LkgInvalidate(false)
+				h.LkgApplyFallbackComplete()
+				h.CompleteRefreshQuota("both", false, true, true)
+				h.OpFinishAdoptAndRecord("c1", "h1", "e2", false, "a1", formalLongTTL)
 				h.LkgSaveReady("a2", "e2")
 				h.LkgRestartReload()
-				h.LkgLookupFallback("a2", "e2")
+				h.LkgLookupBegin("a2", "e2")
+				h.LkgApplyFallbackComplete()
 				h.CheckActive("login_a1")
-				h.CheckActive("leg_c2_a2")
+				h.CheckActive("login_a2")
 				h.Quiescent()
 			},
 		},
@@ -476,27 +547,28 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 	allKeys := []string{"leg_c1_a1", "leg_c1_a2", "leg_c2_a2", "login_a1", "login_a2"}
 	legacyKeys := []string{"leg_c1_a1", "leg_c1_a2", "leg_c2_a2"}
 	accounts := []string{"a1", "a2"}
+	discChoices := []string{"none", "a1", "a2", "a3"}
 	creds := []string{"c1", "c2"}
+	homes := []string{"h1", "h2"}
 	execs := []string{"e1", "e2"}
+	snapSets := []string{"none", "a1", "a2", "both"}
 	rejectKinds := []string{"error", "degraded", "inconclusive", "empty", "stale"}
 
 	for seed := int64(1); seed <= 18; seed++ {
 		name := fmt.Sprintf("rand_seed_%02d", seed)
 		t.Run(name, func(t *testing.T) {
 			h := newAccountCacheTraceHarness(t)
-			rng := rand.New(rand.NewSource(20261230 + seed*7919))
-			const maxOps = 18
+			rng := rand.New(rand.NewSource(20261231 + seed*7919))
+			opBudget := 0
+			const maxRandOps = 18
 
-			for h.opCount < maxOps {
-				// Bound generation below manifest MaxGen (25).
+			for opBudget < maxRandOps {
 				curGen := int(h.tracker.Generation("antigravity"))
 				canBumpGen := curGen < 20
-
-				// Collect live keys for refresh/clear/expire selection.
 				now := h.clock.Now().UTC()
+
 				h.tracker.mu.Lock()
-				var liveKeys []string
-				var nonEmptyKeys []string
+				var liveKeys, liveLoginKeys, subjLoginKeys, nonEmptyKeys []string
 				var earliestLiveKey string
 				var earliestReset time.Time
 				uniqueEarliest := false
@@ -508,6 +580,12 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 					nonEmptyKeys = append(nonEmptyKeys, k)
 					if e.resetsAt.After(now) {
 						liveKeys = append(liveKeys, k)
+						if formalIsLoginKey(k) {
+							liveLoginKeys = append(liveLoginKeys, k)
+							if e.antigravitySubject != "" {
+								subjLoginKeys = append(subjLoginKeys, k)
+							}
+						}
 						if earliestLiveKey == "" || e.resetsAt.Before(earliestReset) {
 							earliestLiveKey = k
 							earliestReset = e.resetsAt
@@ -524,119 +602,156 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				lkgEntry, hasLkgMem := h.lkg.Snapshot("antigravity")
 				lkgMemUnexpired := hasLkgMem && (lkgEntry.ExpiresAt.IsZero() || !now.After(lkgEntry.ExpiresAt))
 
-				choice := rng.Intn(22)
-				switch choice {
+				switch rng.Intn(25) {
 				case 0:
-					if !h.opActive {
+					if h.inFlight == nil {
 						h.OpStart(allKeys[rng.Intn(len(allKeys))])
+						opBudget++
 					}
 				case 1:
-					if h.opActive {
-						h.OpFinishRecord429(formalLongTTL + time.Duration(h.opCount)*time.Hour)
+					if h.inFlight != nil {
+						h.OpFinishRecord429(formalLongTTL + time.Duration(opBudget)*time.Hour)
 					}
 				case 2:
-					if h.opActive {
+					if h.inFlight != nil {
 						h.OpFinishClear()
 					}
 				case 3:
-					if h.opActive && formalKeyAuth(h.opKey) != "none" && canBumpGen {
-						h.OpFinishAdoptOnly(execs[rng.Intn(2)], rng.Intn(2) == 1)
+					if h.inFlight != nil && canBumpGen {
+						bc := formalKeyAuth(h.inFlight.modelKey)
+						if bc == "none" {
+							bc = creds[rng.Intn(2)]
+						}
+						h.OpFinishAdoptOnly(bc, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))])
 					}
 				case 4:
-					if h.opActive && canBumpGen {
-						if formalKeyAuth(h.opKey) != "none" || int(h.opGen) != curGen {
-							h.OpFinishAdoptAndRecord(execs[rng.Intn(2)], rng.Intn(2) == 1, formalLongTTL+time.Duration(h.opCount)*time.Hour)
+					if h.inFlight != nil && canBumpGen {
+						bc := formalKeyAuth(h.inFlight.modelKey)
+						if bc == "none" {
+							bc = creds[rng.Intn(2)]
 						}
+						h.OpFinishAdoptAndRecord(bc, "h1", execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))], formalLongTTL+time.Duration(opBudget)*time.Hour)
 					}
 				case 5:
 					k := allKeys[rng.Intn(len(allKeys))]
-					ttl := formalLongTTL + time.Duration(h.opCount)*time.Hour
+					ttl := formalLongTTL + time.Duration(opBudget)*time.Hour
 					if rng.Intn(4) == 0 && len(liveKeys) == 0 {
 						ttl = formalShortTTL
 					}
 					h.DirectRecord429(k, ttl)
+					opBudget++
 				case 6:
 					if len(nonEmptyKeys) > 0 {
 						h.DirectClear(nonEmptyKeys[rng.Intn(len(nonEmptyKeys))])
+						opBudget++
 					}
 				case 7:
 					if canBumpGen {
-						k := legacyKeys[rng.Intn(len(legacyKeys))]
-						h.DirectAdopt(k, execs[rng.Intn(2)], rng.Intn(2) == 1)
+						h.DirectAdopt(legacyKeys[rng.Intn(len(legacyKeys))], homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))])
+						opBudget++
 					}
 				case 8:
-					if canBumpGen {
-						h.ClearRuntime()
-					}
+					h.ConfirmWrapper(creds[rng.Intn(2)], homes[rng.Intn(2)], execs[rng.Intn(2)], accounts[rng.Intn(2)])
+					opBudget++
 				case 9:
 					if canBumpGen {
-						h.InvalidateOAuth()
+						h.ClearRuntime()
+						opBudget++
 					}
 				case 10:
 					if canBumpGen {
-						i := rng.Intn(2)
-						h.CredSwitch(creds[i], creds[1-i])
+						h.InvalidateOAuth()
+						opBudget++
 					}
 				case 11:
 					if canBumpGen {
-						h.ClearExceptAccount(accounts[rng.Intn(2)])
+						i := rng.Intn(2)
+						h.CredSwitch(creds[i], creds[1-i])
+						opBudget++
 					}
 				case 12:
-					if uniqueEarliest && earliestLiveKey != "" && earliestReset.Sub(now) <= 2*time.Hour {
-						h.ExpireCooldown(earliestLiveKey)
+					if canBumpGen {
+						h.ClearExceptAccount(accounts[rng.Intn(2)])
+						opBudget++
 					}
 				case 13:
-					h.CheckActive(allKeys[rng.Intn(len(allKeys))])
-				case 14:
-					if hasObs {
-						h.ConfirmObserved(accounts[rng.Intn(2)])
+					if uniqueEarliest && earliestLiveKey != "" && earliestReset.Sub(now) <= 2*time.Hour {
+						h.ExpireCooldown(earliestLiveKey)
+						opBudget++
 					}
+				case 14:
+					h.CheckActive(allKeys[rng.Intn(len(allKeys))])
+					opBudget++
 				case 15:
 					if hasObs {
-						discChoices := []string{"none", "a1", "a2"}
-						h.ResolveObserved(creds[rng.Intn(2)], execs[rng.Intn(2)], discChoices[rng.Intn(3)], rng.Intn(2) == 1)
+						h.ConfirmObserved(accounts[rng.Intn(2)])
+						opBudget++
 					}
 				case 16:
-					if !h.hasRefresh && len(liveKeys) > 0 {
-						h.BeginRefresh(liveKeys[rng.Intn(len(liveKeys))])
+					if hasObs {
+						h.ResolveObserved(creds[rng.Intn(2)], homes[rng.Intn(2)], execs[rng.Intn(2)], discChoices[rng.Intn(len(discChoices))], rng.Intn(2) == 1)
+						opBudget++
 					}
 				case 17:
-					if h.hasRefresh {
-						h.CompleteRefreshQuota(accounts[rng.Intn(2)], rng.Intn(4) == 0, rng.Intn(4) != 0, rng.Intn(2) == 1)
+					if h.pendingRefresh == nil && len(subjLoginKeys) > 0 {
+						h.BeginRefreshQuota()
 					}
 				case 18:
-					if h.hasRefresh {
-						h.CompleteRefreshLive(rng.Intn(4) != 0, rng.Intn(2) == 1)
+					if h.pendingRefresh == nil && len(liveLoginKeys) > 0 {
+						h.BeginRefreshLive(liveLoginKeys[rng.Intn(len(liveLoginKeys))])
 					}
 				case 19:
+					if h.pendingRefresh != nil && h.pendingRefresh.mode == "quota" {
+						h.CompleteRefreshQuota(snapSets[rng.Intn(len(snapSets))], rng.Intn(4) == 0, rng.Intn(4) != 0, rng.Intn(2) == 1)
+					}
+				case 20:
+					if h.pendingRefresh != nil && h.pendingRefresh.mode == "live" {
+						h.CompleteRefreshLive(rng.Intn(4) != 0, rng.Intn(2) == 1)
+					}
+				case 21:
 					if rng.Intn(3) == 0 {
 						h.LkgSaveRejected(rejectKinds[rng.Intn(len(rejectKinds))])
 					} else {
 						h.LkgSaveReady(accounts[rng.Intn(2)], execs[rng.Intn(2)])
 					}
-				case 20:
+					opBudget++
+				case 22:
 					if lkgMemUnexpired && len(liveKeys) == 0 {
 						h.LkgExpire()
+						opBudget++
 					} else if hasLkgMem {
 						h.LkgInvalidate(rng.Intn(2) == 1)
-					} else {
-						h.LkgLookupFallback(accounts[rng.Intn(2)], execs[rng.Intn(2)])
+						opBudget++
 					}
-				case 21:
-					if rng.Intn(2) == 0 {
-						h.LkgLookupFallback(accounts[rng.Intn(2)], execs[rng.Intn(2)])
+				case 23:
+					if h.pendingLkg == nil {
+						h.LkgLookupBegin(accounts[rng.Intn(2)], execs[rng.Intn(2)])
+						opBudget++
+					} else {
+						h.LkgApplyFallbackComplete()
+					}
+				case 24:
+					if h.pendingLkg != nil {
+						h.LkgApplyFallbackComplete()
 					} else {
 						h.LkgRestartReload()
+						opBudget++
 					}
 				}
 			}
 
-			// Settle any in-flight operation or pending refresh before Quiescent.
-			if h.opActive {
+			if h.inFlight != nil {
 				h.OpFinishRecord429(formalLongTTL)
 			}
-			if h.hasRefresh {
-				h.CompleteRefreshLive(true, true)
+			if h.pendingRefresh != nil {
+				if h.pendingRefresh.mode == "quota" {
+					h.CompleteRefreshQuota("both", false, true, true)
+				} else {
+					h.CompleteRefreshLive(true, true)
+				}
+			}
+			if h.pendingLkg != nil {
+				h.LkgApplyFallbackComplete()
 			}
 			h.Quiescent()
 			h.writeTrace(traceDir, name)

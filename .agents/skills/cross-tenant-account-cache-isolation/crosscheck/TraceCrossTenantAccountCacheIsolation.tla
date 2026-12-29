@@ -5,19 +5,28 @@ VARIABLE i
 
 traceVars == <<vars, i>>
 
+(*
+ * Pure live-observable state schema: intentionally omits TLC-only search bound opCount.
+ * Every key is projected directly from live Go runtime objects and on-disk LKG reads.
+ *)
 BaseKeys == {
   "action",
   "gen", "lastClearGen",
   "cdLegC1A1", "cdLegC1A2", "cdLegC2A2", "cdLoginA1", "cdLoginA2",
-  "obsAcct", "obsBaseCred", "obsExec", "obsConfirmed", "obsWrapper", "obsFromGen", "obsToGen",
+  "cdSubjLoginA1", "cdSubjLoginA2",
+  "obsAcct", "obsBaseCred", "obsHome", "obsExec", "obsSuperseded",
+  "obsConfirmed", "obsWrapper", "obsHasLineage", "obsFromGen", "obsToGen",
   "linKind", "linTarget", "linFromGen", "linToGen",
   "opActive", "opKey", "opGen",
-  "refreshKey", "refreshGen", "refreshPtrMatch", "refreshVerStale",
+  "refreshMode", "refreshReads", "refreshGen",
+  "refreshPtrLoginA1", "refreshPtrLoginA2",
+  "refreshVerStaleLoginA1", "refreshVerStaleLoginA2",
   "lkgMemAcct", "lkgMemExec", "lkgMemExpired",
   "lkgDiskAcct", "lkgDiskExec", "lkgDiskExpired",
-  "opCount",
+  "lkgFbAcct", "lkgFbExec",
   "lastSurface", "lastActionResult", "lastRefreshQuality",
   "lastQueryAcct", "lastServedAcct",
+  "lastQueryCred", "lastQueryHome",
   "lastQueryExec", "lastServedExec", "lastMutatedKey"
 }
 
@@ -25,15 +34,8 @@ TraceInit ==
   /\ Init
   /\ i = 1
 
-(*
- * Real-code observable state projection asserted on every logged step.
- * Every variable comes directly from live Go runtime observations
- * (QuotaCooldownTracker.generations, lastAntigravityClear, entries,
- * observedIdentities, switchLineages, antigravityQuotaRead pointer+version
- * checks, AntigravityLKGCache.entries, and live on-disk runtime-catalog-lkg.json
- * reads). Zero synthesized phases, zero silent steps, and exact per-action
- * DOMAIN enforcement on every trace entry.
- *)
+SeqToSet(seq) == {seq[k] : k \in 1..Len(seq)}
+
 StateMatches(e) ==
   /\ gen' = e.gen
   /\ lastClearGen' = e.lastClearGen
@@ -43,11 +45,16 @@ StateMatches(e) ==
        ELSE IF k = "leg_c2_a2" THEN e.cdLegC2A2
        ELSE IF k = "login_a1" THEN e.cdLoginA1
        ELSE e.cdLoginA2]
+  /\ cdSubj' = [lk \in LoginKeys |->
+       IF lk = "login_a1" THEN e.cdSubjLoginA1 ELSE e.cdSubjLoginA2]
   /\ obsAcct' = e.obsAcct
   /\ obsBaseCred' = e.obsBaseCred
+  /\ obsHome' = e.obsHome
   /\ obsExec' = e.obsExec
+  /\ obsSuperseded' = e.obsSuperseded
   /\ obsConfirmed' = e.obsConfirmed
   /\ obsWrapper' = e.obsWrapper
+  /\ obsHasLineage' = e.obsHasLineage
   /\ obsFromGen' = e.obsFromGen
   /\ obsToGen' = e.obsToGen
   /\ linKind' = e.linKind
@@ -57,22 +64,28 @@ StateMatches(e) ==
   /\ opActive' = e.opActive
   /\ opKey' = e.opKey
   /\ opGen' = e.opGen
-  /\ refreshKey' = e.refreshKey
+  /\ refreshMode' = e.refreshMode
+  /\ refreshReads' = SeqToSet(e.refreshReads)
   /\ refreshGen' = e.refreshGen
-  /\ refreshPtrMatch' = e.refreshPtrMatch
-  /\ refreshVerStale' = e.refreshVerStale
+  /\ refreshPtr' = [lk \in LoginKeys |->
+       IF lk = "login_a1" THEN e.refreshPtrLoginA1 ELSE e.refreshPtrLoginA2]
+  /\ refreshVerStale' = [lk \in LoginKeys |->
+       IF lk = "login_a1" THEN e.refreshVerStaleLoginA1 ELSE e.refreshVerStaleLoginA2]
   /\ lkgMemAcct' = e.lkgMemAcct
   /\ lkgMemExec' = e.lkgMemExec
   /\ lkgMemExpired' = e.lkgMemExpired
   /\ lkgDiskAcct' = e.lkgDiskAcct
   /\ lkgDiskExec' = e.lkgDiskExec
   /\ lkgDiskExpired' = e.lkgDiskExpired
-  /\ opCount' = e.opCount
+  /\ lkgFbAcct' = e.lkgFbAcct
+  /\ lkgFbExec' = e.lkgFbExec
   /\ lastSurface' = e.lastSurface
   /\ lastActionResult' = e.lastActionResult
   /\ lastRefreshQuality' = e.lastRefreshQuality
   /\ lastQueryAcct' = e.lastQueryAcct
   /\ lastServedAcct' = e.lastServedAcct
+  /\ lastQueryCred' = e.lastQueryCred
+  /\ lastQueryHome' = e.lastQueryHome
   /\ lastQueryExec' = e.lastQueryExec
   /\ lastServedExec' = e.lastServedExec
   /\ lastMutatedKey' = e.lastMutatedKey
@@ -89,15 +102,15 @@ ActionStep(e) ==
         /\ DOMAIN e = BaseKeys
         /\ OpFinishClear)
   \/ (e.action = "OpFinishAdoptOnly"
-        /\ DOMAIN e = BaseKeys \cup {"exec", "wrapper"}
-        /\ e.exec \in Execs
-        /\ e.wrapper \in BOOLEAN
-        /\ OpFinishAdoptOnlyWith(e.exec, e.wrapper))
+        /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "wrapper", "superseded"}
+        /\ e.baseCred \in Creds /\ e.home \in Homes /\ e.exec \in Execs
+        /\ e.wrapper \in BOOLEAN /\ e.superseded \in DiscHashes
+        /\ OpFinishAdoptOnlyWith(e.baseCred, e.home, e.exec, e.wrapper, e.superseded))
   \/ (e.action = "OpFinishAdoptAndRecord"
-        /\ DOMAIN e = BaseKeys \cup {"exec", "wrapper"}
-        /\ e.exec \in Execs
-        /\ e.wrapper \in BOOLEAN
-        /\ OpFinishAdoptAndRecordWith(e.exec, e.wrapper))
+        /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "wrapper", "superseded"}
+        /\ e.baseCred \in Creds /\ e.home \in Homes /\ e.exec \in Execs
+        /\ e.wrapper \in BOOLEAN /\ e.superseded \in DiscHashes
+        /\ OpFinishAdoptAndRecordWith(e.baseCred, e.home, e.exec, e.wrapper, e.superseded))
   \/ (e.action = "DirectRecord429"
         /\ DOMAIN e = BaseKeys \cup {"key"}
         /\ e.key \in CooldownKeys
@@ -107,11 +120,14 @@ ActionStep(e) ==
         /\ e.key \in CooldownKeys
         /\ DirectClearFor(e.key))
   \/ (e.action = "DirectAdopt"
-        /\ DOMAIN e = BaseKeys \cup {"key", "exec", "wrapper"}
-        /\ e.key \in LegacyKeys
-        /\ e.exec \in Execs
-        /\ e.wrapper \in BOOLEAN
-        /\ DirectAdoptFor(e.key, e.exec, e.wrapper))
+        /\ DOMAIN e = BaseKeys \cup {"key", "home", "exec", "wrapper", "superseded"}
+        /\ e.key \in LegacyKeys /\ e.home \in Homes /\ e.exec \in Execs
+        /\ e.wrapper \in BOOLEAN /\ e.superseded \in DiscHashes
+        /\ DirectAdoptFor(e.key, e.home, e.exec, e.wrapper, e.superseded))
+  \/ (e.action = "ConfirmWrapper"
+        /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "acct"}
+        /\ e.baseCred \in Creds /\ e.home \in Homes /\ e.exec \in Execs /\ e.acct \in Accounts
+        /\ ConfirmWrapperFor(e.baseCred, e.home, e.exec, e.acct))
   \/ (e.action = "ClearRuntime"
         /\ DOMAIN e = BaseKeys
         /\ ClearRuntime)
@@ -120,9 +136,7 @@ ActionStep(e) ==
         /\ InvalidateOAuth)
   \/ (e.action = "CredSwitch"
         /\ DOMAIN e = BaseKeys \cup {"prevCred", "currCred"}
-        /\ e.prevCred \in Creds
-        /\ e.currCred \in Creds
-        /\ e.prevCred /= e.currCred
+        /\ e.prevCred \in Creds /\ e.currCred \in Creds /\ e.prevCred /= e.currCred
         /\ CredSwitchFor(e.prevCred, e.currCred))
   \/ (e.action = "ClearExceptAccount"
         /\ DOMAIN e = BaseKeys \cup {"currAcct"}
@@ -141,32 +155,29 @@ ActionStep(e) ==
         /\ e.discAcct \in Accounts
         /\ ConfirmObservedFor(e.discAcct))
   \/ (e.action = "ResolveObserved"
-        /\ DOMAIN e = BaseKeys \cup {"baseCred", "exec", "discAcct", "fileWrapper"}
-        /\ e.baseCred \in Creds
-        /\ e.exec \in Execs
-        /\ e.discAcct \in OptAccounts
-        /\ e.fileWrapper \in BOOLEAN
-        /\ ResolveObservedFor(e.baseCred, e.exec, e.discAcct, e.fileWrapper))
-  \/ (e.action = "BeginRefresh"
+        /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "discAcct", "fileWrapper"}
+        /\ e.baseCred \in Creds /\ e.home \in Homes /\ e.exec \in Execs
+        /\ e.discAcct \in DiscHashes /\ e.fileWrapper \in BOOLEAN
+        /\ ResolveObservedFor(e.baseCred, e.home, e.exec, e.discAcct, e.fileWrapper))
+  \/ (e.action = "BeginRefreshQuota"
+        /\ DOMAIN e = BaseKeys
+        /\ BeginRefreshQuotaOp)
+  \/ (e.action = "BeginRefreshLive"
         /\ DOMAIN e = BaseKeys \cup {"key"}
-        /\ e.key \in CooldownKeys
-        /\ BeginRefreshFor(e.key))
+        /\ e.key \in LoginKeys
+        /\ BeginRefreshLiveFor(e.key))
   \/ (e.action = "CompleteRefreshQuota"
-        /\ DOMAIN e = BaseKeys \cup {"snapAcct", "inconclusive", "snapFresh", "clearLimit"}
-        /\ e.snapAcct \in OptAccounts
-        /\ e.inconclusive \in BOOLEAN
-        /\ e.snapFresh \in BOOLEAN
-        /\ e.clearLimit \in BOOLEAN
-        /\ CompleteRefreshQuotaWith(e.snapAcct, e.inconclusive, e.snapFresh, e.clearLimit))
+        /\ DOMAIN e = BaseKeys \cup {"snapAccts", "inconclusive", "snapFresh", "clearLimit"}
+        /\ e.snapAccts \in SnapAcctSets /\ e.inconclusive \in BOOLEAN
+        /\ e.snapFresh \in BOOLEAN /\ e.clearLimit \in BOOLEAN
+        /\ CompleteRefreshQuotaWith(e.snapAccts, e.inconclusive, e.snapFresh, e.clearLimit))
   \/ (e.action = "CompleteRefreshLive"
         /\ DOMAIN e = BaseKeys \cup {"readingValid", "clearLimit"}
-        /\ e.readingValid \in BOOLEAN
-        /\ e.clearLimit \in BOOLEAN
+        /\ e.readingValid \in BOOLEAN /\ e.clearLimit \in BOOLEAN
         /\ CompleteRefreshLiveWith(e.readingValid, e.clearLimit))
   \/ (e.action = "LkgSaveReady"
         /\ DOMAIN e = BaseKeys \cup {"acct", "exec"}
-        /\ e.acct \in Accounts
-        /\ e.exec \in Execs
+        /\ e.acct \in Accounts /\ e.exec \in Execs
         /\ LkgSaveReadyFor(e.acct, e.exec))
   \/ (e.action = "LkgSaveRejected"
         /\ DOMAIN e = BaseKeys
@@ -177,11 +188,13 @@ ActionStep(e) ==
   \/ (e.action = "LkgInvalidate"
         /\ DOMAIN e = BaseKeys
         /\ LkgInvalidate)
-  \/ (e.action = "LkgLookupFallback"
+  \/ (e.action = "LkgLookupBegin"
         /\ DOMAIN e = BaseKeys \cup {"queryAcct", "queryExec"}
-        /\ e.queryAcct \in Accounts
-        /\ e.queryExec \in Execs
-        /\ LkgLookupFallbackFor(e.queryAcct, e.queryExec))
+        /\ e.queryAcct \in Accounts /\ e.queryExec \in Execs
+        /\ LkgLookupBeginFor(e.queryAcct, e.queryExec))
+  \/ (e.action = "LkgApplyFallbackComplete"
+        /\ DOMAIN e = BaseKeys
+        /\ LkgApplyFallbackComplete)
   \/ (e.action = "LkgRestartReload"
         /\ DOMAIN e = BaseKeys
         /\ LkgRestartReloadFor)
@@ -200,12 +213,6 @@ TraceNext ==
   \/ (i <= Len(Trace) /\ Logged(Trace[i]) /\ i' = i + 1)
   \/ (i <= Len(Trace) /\ Silent /\ UNCHANGED i)
 
-(*
- * Violating TraceUnfinished (COUNTEREXAMPLE) means TLC found a valid model path
- * reproducing every logged step and observable state projection (AGREES).
- * Exhausting all states without violating TraceUnfinished (PASS) means the real
- * trace is forbidden by CrossTenantAccountCacheIsolation (DISAGREES).
- *)
 TraceUnfinished == i <= Len(Trace)
 
 =============================================================================
