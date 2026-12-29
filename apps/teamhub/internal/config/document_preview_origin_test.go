@@ -1,0 +1,385 @@
+package config
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestDocumentPreviewOriginIsolationAndListenerConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		web      string
+		cors     []string
+		preview  string
+		isolated bool
+	}{
+		{
+			name:     "same localhost origin",
+			web:      "http://localhost:3000",
+			preview:  "http://localhost:3000",
+			isolated: false,
+		},
+		{
+			name:     "same localhost hostname different port shares cookies",
+			web:      "http://localhost:3000",
+			preview:  "http://localhost:41234",
+			isolated: false,
+		},
+		{
+			name:     "same localhost hostname with trailing DNS dot shares cookies",
+			web:      "http://localhost:3000",
+			preview:  "http://localhost.:41234",
+			isolated: false,
+		},
+		{
+			name:     "child subdomain of localhost shares loopback domain hierarchy",
+			web:      "http://localhost:3000",
+			preview:  "http://preview.localhost:41234",
+			isolated: false,
+		},
+		{
+			name:     "same IPv4 loopback hostname different port shares cookies",
+			web:      "http://127.0.0.1:3000",
+			preview:  "http://127.0.0.1:41234",
+			isolated: false,
+		},
+		{
+			name:     "IPv4 loopback preview rejected when 127.0.0.1 is in CORSAllowedOrigins",
+			web:      "http://localhost:3000",
+			cors:     []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+			preview:  "http://127.0.0.1:41234",
+			isolated: false,
+		},
+		{
+			name:     "IPv4-mapped IPv6 loopback preview rejected when 127.0.0.1 is in CORSAllowedOrigins",
+			web:      "http://localhost:3000",
+			cors:     []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+			preview:  "http://[::ffff:127.0.0.1]:41234",
+			isolated: false,
+		},
+		{
+			name:     "localhost preview rejected when localhost is in CORSAllowedOrigins",
+			web:      "http://127.0.0.1:3000",
+			cors:     []string{"http://127.0.0.1:3000", "http://localhost:3000"},
+			preview:  "http://localhost:41234",
+			isolated: false,
+		},
+		{
+			name:     "IPv6 loopback preview rejected when ::1 is in CORSAllowedOrigins",
+			web:      "http://[::1]:3000",
+			cors:     []string{"http://[::1]:3000", "http://localhost:3000", "http://127.0.0.1:3000"},
+			preview:  "http://[0:0:0:0:0:0:0:1]:41234",
+			isolated: false,
+		},
+		{
+			name:     "localhost vs IPv4 loopback same port shares web proxy",
+			web:      "http://localhost:3000",
+			preview:  "http://127.0.0.1:3000",
+			isolated: false,
+		},
+		{
+			name:     "localhost vs IPv4 loopback trailing dot same port shares web proxy",
+			web:      "http://localhost:3000",
+			preview:  "http://127.0.0.1.:3000",
+			isolated: false,
+		},
+		{
+			name:     "localhost vs IPv4 loopback distinct port isolated when CORS excludes 127.0.0.1",
+			web:      "http://localhost:3000",
+			cors:     []string{"http://localhost:3000"},
+			preview:  "http://127.0.0.1:41234",
+			isolated: true,
+		},
+		{
+			name:     "IPv4 loopback vs localhost distinct port isolated when CORS excludes localhost",
+			web:      "http://127.0.0.1:3000",
+			preview:  "http://localhost:41234",
+			isolated: true,
+		},
+		{
+			name:     "IPv6 loopback distinct port isolated from localhost and 127.0.0.1 CORS origins",
+			web:      "http://localhost:3000",
+			cors:     []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+			preview:  "http://[::1]:41234",
+			isolated: true,
+		},
+		{
+			name:     "IPv6 loopback same port rejected against localhost web proxy",
+			web:      "http://localhost:3000",
+			cors:     []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+			preview:  "http://[::1]:3000",
+			isolated: false,
+		},
+		{
+			name:     "distinct IPv4 loopback address distinct port isolated from 127.0.0.1",
+			web:      "http://localhost:3000",
+			cors:     []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+			preview:  "http://127.0.0.2:41234",
+			isolated: true,
+		},
+		{
+			name:     "remote same host",
+			web:      "https://app.example.test",
+			preview:  "https://app.example.test",
+			isolated: false,
+		},
+		{
+			name:     "remote same host with trailing DNS dot",
+			web:      "https://app.example.test",
+			preview:  "https://app.example.test.",
+			isolated: false,
+		},
+		{
+			name:     "remote same host different port shares cookies",
+			web:      "https://app.example.test",
+			preview:  "https://app.example.test:8443",
+			isolated: false,
+		},
+		{
+			name:     "child subdomain rejected against apex domain",
+			web:      "https://example.com",
+			cors:     []string{"https://example.com"},
+			preview:  "https://preview.example.com",
+			isolated: false,
+		},
+		{
+			name:     "parent apex domain rejected against subdomain",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com"},
+			preview:  "https://example.com",
+			isolated: false,
+		},
+		{
+			name:     "sibling subdomain rejected under shared eTLD+1",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com"},
+			preview:  "https://preview.example.com",
+			isolated: false,
+		},
+		{
+			name:     "sibling subdomain rejected against additional CORSAllowedOrigins site",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com", "https://admin.example.org"},
+			preview:  "https://preview.example.org",
+			isolated: false,
+		},
+		{
+			name:     "multi-part public suffix same eTLD+1 rejected (example.co.uk)",
+			web:      "https://example.co.uk",
+			cors:     []string{"https://example.co.uk"},
+			preview:  "https://preview.example.co.uk",
+			isolated: false,
+		},
+		{
+			name:     "multi-part public suffix sibling subdomain rejected (example.co.uk)",
+			web:      "https://app.example.co.uk",
+			cors:     []string{"https://app.example.co.uk"},
+			preview:  "https://preview.example.co.uk",
+			isolated: false,
+		},
+		{
+			name:     "multi-part public suffix distinct eTLD+1 allowed (a.co.uk vs b.co.uk)",
+			web:      "https://a.co.uk",
+			cors:     []string{"https://a.co.uk"},
+			preview:  "https://b.co.uk",
+			isolated: true,
+		},
+		{
+			name:     "bare multi-label public suffix rejected fail-closed",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com"},
+			preview:  "https://co.uk",
+			isolated: false,
+		},
+		{
+			name:     "malformed multi-dot hostname rejected fail-closed",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com"},
+			preview:  "https://preview.example.net..",
+			isolated: false,
+		},
+		{
+			name:     "malformed CORSAllowedOrigins entry rejected fail-closed",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com", "https://bad..origin.example"},
+			preview:  "https://preview.example.net",
+			isolated: false,
+		},
+		{
+			name:     "independent cross-site preview origin allowed (.example.net vs .example.com)",
+			web:      "https://app.example.com",
+			cors:     []string{"https://app.example.com"},
+			preview:  "https://preview-artifacts.example.net",
+			isolated: true,
+		},
+		{
+			name:     "independent cross-site preview origin allowed (usercontent.dev vs linger.app)",
+			web:      "https://linger.app",
+			cors:     []string{"https://linger.app"},
+			preview:  "https://preview.usercontent.dev",
+			isolated: true,
+		},
+		{
+			name:     "remote distinct preview host is isolated",
+			web:      "https://app.example.test",
+			cors:     []string{"https://app.example.test"},
+			preview:  "https://preview.example-usercontent.test",
+			isolated: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				PublicWebURL:                tt.web,
+				CORSAllowedOrigins:          tt.cors,
+				DocumentPreviewPublicOrigin: tt.preview,
+			}
+			if got := cfg.DocumentPreviewOriginIsIsolated(); got != tt.isolated {
+				t.Fatalf("DocumentPreviewOriginIsIsolated() = %v, want %v", got, tt.isolated)
+			}
+		})
+	}
+
+	// Default local dev Load() with WEB_PUBLIC_ORIGIN=http://localhost:3000 adds
+	// http://127.0.0.1:3000 to CORSAllowedOrigins, so http://127.0.0.1:41234
+	// shares cookie hostname 127.0.0.1 and MUST NOT report isolated.
+	clearTeamHubEnvironment(t)
+	t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+	t.Setenv("WEB_PUBLIC_ORIGIN", "http://localhost:3000")
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS", "127.0.0.1:41234")
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", "http://127.0.0.1:41234")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DocumentPreviewHTTPAddress != "127.0.0.1:41234" {
+		t.Fatalf("DocumentPreviewHTTPAddress = %q", cfg.DocumentPreviewHTTPAddress)
+	}
+	if cfg.DocumentPreviewOriginIsIsolated() {
+		t.Fatalf("expected 127.0.0.1:41234 NOT to be isolated when CORSAllowedOrigins=%v includes 127.0.0.1:3000", cfg.CORSAllowedOrigins)
+	}
+	if !cfg.HasDistinctDocumentPreviewOrigin() {
+		t.Fatal("expected 127.0.0.1:41234 to remain a distinct preview origin for CORS blocking")
+	}
+	if slices.Contains(cfg.CORSAllowedOrigins, cfg.DocumentPreviewPublicOrigin) {
+		t.Fatalf("CORSAllowedOrigins unexpectedly included preview origin: %v", cfg.CORSAllowedOrigins)
+	}
+
+	// Using a distinct IPv6 loopback preview origin under default localhost
+	// Load() stays isolated from both localhost:3000 and 127.0.0.1:3000.
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS", "[::1]:41234")
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", "http://[::1]:41234")
+	ipv6Cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with [::1] preview error = %v", err)
+	}
+	if !ipv6Cfg.DocumentPreviewOriginIsIsolated() {
+		t.Fatalf("expected http://[::1]:41234 to be isolated from %v", ipv6Cfg.CORSAllowedOrigins)
+	}
+
+	// Explicit default ports and single trailing DNS root dots normalize away so
+	// browser Origin headers and dedicated preview Host matching stay consistent.
+	t.Setenv("WEB_PUBLIC_ORIGIN", "https://app.example.test:443")
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS", "")
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", "https://PREVIEW.example-usercontent.test.:443")
+	t.Setenv("LIVEKIT_API_KEY", "lk_prod_test_key")
+	t.Setenv("LIVEKIT_API_SECRET", "lk_prod_test_secret_1234567890")
+	httpsCfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with explicit :443 error = %v", err)
+	}
+	if httpsCfg.PublicWebURL != "https://app.example.test" {
+		t.Fatalf("PublicWebURL = %q, want https://app.example.test", httpsCfg.PublicWebURL)
+	}
+	if httpsCfg.DocumentPreviewPublicOrigin != "https://preview.example-usercontent.test" {
+		t.Fatalf("DocumentPreviewPublicOrigin = %q, want https://preview.example-usercontent.test", httpsCfg.DocumentPreviewPublicOrigin)
+	}
+	if !httpsCfg.DocumentPreviewOriginIsIsolated() {
+		t.Fatal("expected cross-site https://preview.example-usercontent.test to be isolated from https://app.example.test")
+	}
+
+	// Same-site preview subdomain loads cleanly (for safe sandboxed fallback)
+	// but MUST report DocumentPreviewOriginIsIsolated() == false.
+	t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", "https://preview.example.test:443")
+	sameSiteCfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with same-site preview error = %v", err)
+	}
+	if sameSiteCfg.DocumentPreviewOriginIsIsolated() {
+		t.Fatal("expected same-site https://preview.example.test NOT to be isolated from https://app.example.test")
+	}
+	if !sameSiteCfg.HasDistinctDocumentPreviewOrigin() {
+		t.Fatal("expected same-site https://preview.example.test to stay marked as a distinct preview origin")
+	}
+
+	normalized, err := ParseCORSAllowedOrigins("https://app.example.test:443,http://localhost:80,https://app.example.test:8443")
+	if err != nil {
+		t.Fatalf("ParseCORSAllowedOrigins() error = %v", err)
+	}
+	wantNormalized := []string{"https://app.example.test", "http://localhost", "https://app.example.test:8443"}
+	if !slices.Equal(normalized, wantNormalized) {
+		t.Fatalf("ParseCORSAllowedOrigins() = %v, want %v", normalized, wantNormalized)
+	}
+}
+
+func TestCanonicalOriginAndNormalizeHostnameTrailingDots(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"https://preview.example.net", "https://preview.example.net"},
+		{"https://preview.example.net.", "https://preview.example.net"},
+		{"https://PREVIEW.EXAMPLE.NET.:443", "https://preview.example.net"},
+		{"http://LOCALHOST.:80", "http://localhost"},
+		{"http://[0:0:0:0:0:0:0:1]:41234", "http://[::1]:41234"},
+		{"https://[::1]:443", "https://[::1]"},
+	} {
+		got, err := ParseOrigin(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseOrigin(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseOrigin(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"https://.",
+		"https://..",
+		"https://preview.example.net..",
+		"https://.preview.example.net",
+		"https://preview..example.net",
+		"http://127.0.0.1.:41234",
+		"https://preview.example.net:",
+		"https://preview.example.net:0",
+		"https://preview.example.net:70000",
+		"https://preview.example.net,https://preview.example.net",
+		"https://[fe80::1%25eth0]",
+	} {
+		if got, err := ParseOrigin(bad); err == nil {
+			t.Fatalf("ParseOrigin(%q) unexpectedly succeeded with %q", bad, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"Preview.Example.Net.", "preview.example.net"},
+		{"[::1]", "::1"},
+		{"0:0:0:0:0:0:0:1", "::1"},
+		{"preview.example.net..", ""},
+		{"preview..example.net", ""},
+		{".example.net", ""},
+		{".", ""},
+		{"127.0.0.1.", ""},
+		{"", ""},
+	} {
+		if got := NormalizeHostname(tc.raw); got != tc.want {
+			t.Fatalf("NormalizeHostname(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
