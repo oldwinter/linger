@@ -247,6 +247,7 @@ BEGIN
     IF NOT (v_idx_oid IS NOT NULL AND v_idx_valid)
         OR pg_catalog.strpos(v_fn_def, 'WHERE NOT EXISTS') > 0
         OR pg_catalog.strpos(v_fn_def, 'pg_advisory_xact_lock') > 0
+        OR pg_catalog.strpos(v_fn_def, 'SET search_path') = 0
     THEN
         CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
             LANGUAGE plpgsql

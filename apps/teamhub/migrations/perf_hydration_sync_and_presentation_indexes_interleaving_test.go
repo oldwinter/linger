@@ -166,7 +166,7 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059AtomicStructure(t 
 //     atomically replaced with a valid canonical index and deduplicated.
 //  4. Post-01059 steady-state 16 synchronized SERIALIZABLE + 16 REPEATABLE READ
 //     writers commit 16/16 with zero 40001/23505 and exact 1 row.
-//  5. SET search_path = ” succeeds for pre-Step-3 guard, post-Step-3 final,
+//  5. Empty search_path succeeds for pre-Step-3 guard, post-Step-3 final,
 //     and post-Down 01058 function definitions (zero 42P01).
 //  6. messages ROW EXCLUSIVE lock during Step 4 does not block river_job
 //     enqueues (<150ms), and Up -> Down -> Up cleanly cycles 8 -> 0 -> 8 valid
@@ -438,6 +438,78 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveAtomicInvarian
 				oidBefore, oidAfter, validAfter, readyAfter)
 		}
 		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after Step 4 timeout retry")
+	})
+
+	t.Run("valid_index_with_legacy_unpinned_function_upgrades_search_path_without_dropping_index", func(t *testing.T) {
+		tempDB, provider := createTempMigration01059DB(t, controlURL)
+
+		if _, err := provider.UpTo(ctx, issue2333BaseVersion); err != nil {
+			t.Fatalf("goose UpTo %d: %v", issue2333BaseVersion, err)
+		}
+
+		// Pre-create the canonical valid river_job index alongside a legacy
+		// unique_violation function body that lacks SET search_path.
+		if _, err := tempDB.ExecContext(ctx, `
+			CREATE UNIQUE INDEX river_job_document_text_sync_pending_idx
+			    ON public.river_job ((args ->> 'document_id'))
+			    WHERE kind = 'document_text.sync'::text
+			      AND state IN ('available'::public.river_job_state, 'scheduled'::public.river_job_state)
+			      AND attempted_at IS NULL;
+			CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
+			    LANGUAGE plpgsql
+			    AS $$
+			DECLARE
+			    v_constraint text;
+			BEGIN
+			    BEGIN
+			        INSERT INTO river_job(kind, queue, args, max_attempts)
+			        VALUES ('document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6);
+			        PERFORM notify_river_queue('indexing');
+			    EXCEPTION WHEN unique_violation THEN
+			        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+			        IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
+			            RAISE;
+			        END IF;
+			    END;
+			END $$;
+		`); err != nil {
+			t.Fatalf("seed valid index + legacy unpinned function: %v", err)
+		}
+
+		var oidBefore uint32
+		if err := tempDB.QueryRowContext(ctx, `
+			SELECT i.indexrelid::oid
+			FROM pg_catalog.pg_index i
+			WHERE i.indexrelid = pg_catalog.to_regclass('public.river_job_document_text_sync_pending_idx')
+		`).Scan(&oidBefore); err != nil {
+			t.Fatalf("read index OID before UpTo 1059: %v", err)
+		}
+
+		if _, err := provider.UpTo(ctx, issue2333MigrationVersion); err != nil {
+			t.Fatalf("goose UpTo %d with valid index + legacy unpinned function failed: %v", issue2333MigrationVersion, err)
+		}
+
+		var oidAfter uint32
+		if err := tempDB.QueryRowContext(ctx, `
+			SELECT i.indexrelid::oid
+			FROM pg_catalog.pg_index i
+			WHERE i.indexrelid = pg_catalog.to_regclass('public.river_job_document_text_sync_pending_idx')
+		`).Scan(&oidAfter); err != nil {
+			t.Fatalf("read index OID after UpTo 1059: %v", err)
+		}
+		if oidAfter != oidBefore {
+			t.Fatalf("UpTo 1059 unexpectedly replaced valid river_job index: oid %d -> %d", oidBefore, oidAfter)
+		}
+
+		var fnDef string
+		if err := tempDB.QueryRowContext(ctx, `SELECT pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure)`).Scan(&fnDef); err != nil {
+			t.Fatalf("read upgraded function def: %v", err)
+		}
+		if !strings.Contains(fnDef, "SET search_path") {
+			t.Fatalf("expected upgraded enqueue_document_text_sync to contain SET search_path, got:\n%s", fnDef)
+		}
+		verifyEnqueueUnderEmptySearchPath(t, ctx, tempDB, "doc_legacy_unpinned_upgraded")
+		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after upgrading legacy unpinned function")
 	})
 
 	t.Run("externally_left_invalid_index_replaced_atomically", func(t *testing.T) {
