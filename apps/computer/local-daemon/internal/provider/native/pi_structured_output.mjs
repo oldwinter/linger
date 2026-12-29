@@ -1,5 +1,6 @@
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
+import { types } from "node:util";
 
 const BUDGET_FIELD_RE = /^[a-z][a-z0-9_]{0,40}_budget(_tokens)?$/;
 const REASONING_BUDGET_FIELDS = [
@@ -54,17 +55,106 @@ function nonNegativeInt(value) {
   return value === 0 ? 0 : value;
 }
 
+function hasOwnNonEnumerableMethod(value, key) {
+  const desc = Object.getOwnPropertyDescriptor(value, key);
+  return (
+    desc !== undefined &&
+    desc.enumerable === false &&
+    typeof desc.value === "function"
+  );
+}
+
+function isPrototypeObject(value, proto) {
+  const ctorDesc = Object.getOwnPropertyDescriptor(value, "constructor");
+  if (ctorDesc !== undefined && "value" in ctorDesc) {
+    const ctor = ctorDesc.value;
+    if (typeof ctor === "function") {
+      const protoDesc = Object.getOwnPropertyDescriptor(ctor, "prototype");
+      if (
+        protoDesc !== undefined &&
+        "value" in protoDesc &&
+        protoDesc.value === value
+      ) {
+        return true;
+      }
+    }
+  }
+  return (
+    proto === null &&
+    hasOwnNonEnumerableMethod(value, "hasOwnProperty") &&
+    hasOwnNonEnumerableMethod(value, "isPrototypeOf") &&
+    hasOwnNonEnumerableMethod(value, "propertyIsEnumerable")
+  );
+}
+
+function isBuiltinOrExoticObject(value) {
+  return (
+    types.isProxy(value) ||
+    types.isArgumentsObject(value) ||
+    types.isModuleNamespaceObject(value) ||
+    types.isExternal(value) ||
+    types.isMap(value) ||
+    types.isSet(value) ||
+    types.isWeakMap(value) ||
+    types.isWeakSet(value) ||
+    types.isDate(value) ||
+    types.isRegExp(value) ||
+    types.isNativeError(value) ||
+    types.isPromise(value) ||
+    types.isBoxedPrimitive(value) ||
+    types.isAnyArrayBuffer(value) ||
+    types.isArrayBufferView(value) ||
+    types.isGeneratorObject(value) ||
+    types.isMapIterator(value) ||
+    types.isSetIterator(value) ||
+    types.isKeyObject(value) ||
+    types.isCryptoKey(value)
+  );
+}
+
 function isPlainRecord(value) {
   if (
     value === null ||
     typeof value !== "object" ||
-    Array.isArray(value) ||
-    value === Object.prototype
+    isBuiltinOrExoticObject(value) ||
+    Array.isArray(value)
   ) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  if (
+    isPrototypeObject(value, proto) ||
+    Object.hasOwn(value, Symbol.toStringTag)
+  ) {
+    return false;
+  }
+  try {
+    return Object.prototype.toString.call(value) === "[object Object]";
+  } catch {
+    return false;
+  }
+}
+
+function canWritePlainProperty(target, key) {
+  const ownDesc = Object.getOwnPropertyDescriptor(target, key);
+  if (ownDesc !== undefined) {
+    return "value" in ownDesc && ownDesc.writable === true;
+  }
+  if (!Object.isExtensible(target)) {
+    return false;
+  }
+  let proto = Object.getPrototypeOf(target);
+  while (proto !== null) {
+    const protoDesc = Object.getOwnPropertyDescriptor(proto, key);
+    if (protoDesc !== undefined) {
+      return "value" in protoDesc && protoDesc.writable === true;
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return true;
 }
 
 function isDisabledThinkingToken(value) {
@@ -746,17 +836,24 @@ function isClaudeTemperatureBlocked(
 export default function registerStructuredOutputExtension(pi) {
   let startTracking;
   if (omlxCacheStoreOff || omlxCacheOff) {
+    const omlxCacheHeaders = [];
+    if (omlxCacheStoreOff) {
+      omlxCacheHeaders.push(["X-oMLX-Cache-Store", "off"]);
+    }
+    if (omlxCacheOff) {
+      omlxCacheHeaders.push(["X-oMLX-Cache", "off"]);
+    }
     pi.on("before_provider_headers", (event, ctx) => {
+      const headers = event?.headers;
       if (
-        isPlainRecord(event?.headers) &&
-        hasStrictLoopbackTarget(event, ctx)
+        !isPlainRecord(headers) ||
+        !hasStrictLoopbackTarget(event, ctx) ||
+        !omlxCacheHeaders.every(([key]) => canWritePlainProperty(headers, key))
       ) {
-        if (omlxCacheStoreOff) {
-          event.headers["X-oMLX-Cache-Store"] = "off";
-        }
-        if (omlxCacheOff) {
-          event.headers["X-oMLX-Cache"] = "off";
-        }
+        return;
+      }
+      for (const [key, value] of omlxCacheHeaders) {
+        headers[key] = value;
       }
     });
     const requestStates = new WeakMap();
