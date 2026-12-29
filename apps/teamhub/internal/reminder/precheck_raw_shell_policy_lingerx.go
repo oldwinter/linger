@@ -261,26 +261,28 @@ func tokenizeRawShellWords(segment string) ([]rawShellWord, bool) {
 				i++
 				continue
 			}
-			if opLen := matchRawRedirectionOp(segment[i:]); opLen > 0 {
-				if inRedir {
-					break
-				}
-				cur := b.String()
-				if i > wordStart {
-					// Reject quoted/escaped numeric fd smuggling glued directly
-					// to a redirection operator (e.g. "2">/tmp/file, '1'>&2).
-					if hasQuoteOrEscape && isAllASCIIDigits(cur) {
-						return nil, false
-					}
-					if hasQuoteOrEscape || segment[i] == '&' || !isAllASCIIDigits(cur) {
+			if ch == '<' || ch == '>' || ch == '&' {
+				if opLen := matchRawRedirectionOp(segment[i:]); opLen > 0 {
+					if inRedir {
 						break
 					}
+					cur := b.String()
+					if i > wordStart {
+						// Reject quoted/escaped numeric fd smuggling glued directly
+						// to a redirection operator (e.g. "2">/tmp/file, '1'>&2).
+						if hasQuoteOrEscape && isAllASCIIDigits(cur) {
+							return nil, false
+						}
+						if hasQuoteOrEscape || segment[i] == '&' || !isAllASCIIDigits(cur) {
+							break
+						}
+					}
+					hasUnquotedMeta = true
+					b.WriteString(segment[i : i+opLen])
+					i += opLen
+					inRedir = true
+					continue
 				}
-				hasUnquotedMeta = true
-				b.WriteString(segment[i : i+opLen])
-				i += opLen
-				inRedir = true
-				continue
 			}
 			if isUnquotedShellMetaByte(ch) {
 				hasUnquotedMeta = true
@@ -314,10 +316,30 @@ func isUnquotedShellMetaByte(ch byte) bool {
 }
 
 func matchRawRedirectionOp(s string) int {
-	for _, op := range []string{"&>>", "&>", "<<<", "<<-", ">>", "<<", "<>", ">|", "<&", ">&", "<", ">"} {
-		if strings.HasPrefix(s, op) {
-			return len(op)
+	if len(s) == 0 {
+		return 0
+	}
+	switch s[0] {
+	case '&':
+		if len(s) >= 2 && s[1] == '>' {
+			if len(s) >= 3 && s[2] == '>' {
+				return 3
+			}
+			return 2
 		}
+	case '<':
+		if len(s) >= 3 && s[1] == '<' && (s[2] == '<' || s[2] == '-') {
+			return 3
+		}
+		if len(s) >= 2 && (s[1] == '<' || s[1] == '>' || s[1] == '&') {
+			return 2
+		}
+		return 1
+	case '>':
+		if len(s) >= 2 && (s[1] == '>' || s[1] == '|' || s[1] == '&') {
+			return 2
+		}
+		return 1
 	}
 	return 0
 }
@@ -419,7 +441,7 @@ func hasUnsafeRawCommandToken(w rawShellWord) bool {
 
 func isExplicitlyBlockedRawCommand(lower string) bool {
 	switch lower {
-	case "git", "jq", "ls", "stat", "test", "[", "[[", "]]":
+	case "git", "gh", "teamhub", "jq", "ls", "stat", "test", "[", "[[", "]]":
 		return true
 	case "if", "then", "else", "elif", "fi", "for", "in", "do", "done",
 		"while", "until", "case", "esac", "select", "!",
@@ -597,9 +619,9 @@ func parseRawRedirectionToken(tok string) (isRedir, consumesNext bool) {
 		pos++
 	}
 	rest := tok[pos:]
-	for _, op := range []string{"<<<", "<<-", ">>", "<<", "<>", ">|", "<&", ">&", "<", ">"} {
-		if strings.HasPrefix(rest, op) {
-			return true, len(rest) == len(op)
+	if len(rest) > 0 && (rest[0] == '<' || rest[0] == '>') {
+		if opLen := matchRawRedirectionOp(rest); opLen > 0 {
+			return true, len(rest) == opLen
 		}
 	}
 	return false, false
