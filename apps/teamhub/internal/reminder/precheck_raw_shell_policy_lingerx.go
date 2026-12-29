@@ -419,7 +419,7 @@ func hasUnsafeRawCommandToken(w rawShellWord) bool {
 
 func isExplicitlyBlockedRawCommand(lower string) bool {
 	switch lower {
-	case "git", "jq", "ls", "stat", "test", "[", "[[", "]]":
+	case "git", "gh", "teamhub", "jq", "ls", "stat", "test", "[", "[[", "]]":
 		return true
 	case "if", "then", "else", "elif", "fi", "for", "in", "do", "done",
 		"while", "until", "case", "esac", "select", "!",
