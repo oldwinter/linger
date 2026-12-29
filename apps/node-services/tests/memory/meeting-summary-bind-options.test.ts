@@ -416,10 +416,34 @@ describe("Bind accepted options on Memory enqueue", () => {
         ...opts,
         enqueueRecording: (target, ts, prepare) =>
           monitor.enqueueRecording(target, ts, prepare),
-        acceptRecordingRegeneration: (target, ts, prepare) =>
-          monitor.acceptRecordingRegeneration(target, ts, prepare),
-        touchPendingRecordingRegeneration: (key, ts, patch) =>
-          monitor.touchPendingRecordingRegeneration(key, ts, patch),
+        acceptRecordingRegeneration: (
+          target,
+          ts,
+          checkReady,
+          afterPersisted,
+          opts,
+        ) =>
+          monitor.acceptRecordingRegeneration(
+            target,
+            ts,
+            checkReady,
+            afterPersisted,
+            opts,
+          ),
+        touchPendingRecordingRegeneration: (
+          key,
+          ts,
+          patch,
+          recordingId,
+          fallbackTarget,
+        ) =>
+          monitor.touchPendingRecordingRegeneration(
+            key,
+            ts,
+            patch,
+            recordingId,
+            fallbackTarget,
+          ),
         wakeTriggers,
         now,
       });
@@ -591,18 +615,47 @@ describe("Bind accepted options on Memory enqueue", () => {
       force: true,
       enqueueRecording: (target, ts, prepare) =>
         monitor.enqueueRecording(target, ts, prepare),
-      acceptRecordingRegeneration: (target, ts, prepare) =>
-        monitor.acceptRecordingRegeneration(target, ts, prepare),
-      touchPendingRecordingRegeneration: (key, ts, patch) =>
-        monitor.touchPendingRecordingRegeneration(key, ts, patch),
+      acceptRecordingRegeneration: (
+        target,
+        ts,
+        checkReady,
+        afterPersisted,
+        opts,
+      ) =>
+        monitor.acceptRecordingRegeneration(
+          target,
+          ts,
+          checkReady,
+          afterPersisted,
+          opts,
+        ),
+      touchPendingRecordingRegeneration: (
+        key,
+        ts,
+        patch,
+        recordingId,
+        fallbackTarget,
+      ) =>
+        monitor.touchPendingRecordingRegeneration(
+          key,
+          ts,
+          patch,
+          recordingId,
+          fallbackTarget,
+        ),
       now,
     });
     // Rollover across millisecond boundary (.999999Z -> next second .000000Z).
     expect(res.accepted_at).toBe("2026-09-26T12:00:01.000000Z");
-    expect(store.pending.get(targetKey)?.target.summaryOptions).toEqual({
+    const patchedPending = store.pending.get(targetKey);
+    expect(patchedPending?.target.summaryOptions).toEqual({
       templateId: "product_review",
       lengthMode: "detailed",
     });
+    expect(patchedPending?.target.deferredForQuickNotes).toBe(true);
+    expect(Date.parse(patchedPending!.nextAttemptAt)).toBeGreaterThan(
+      now.getTime(),
+    );
     expect(
       formatIsoTimestampMicros(
         parseIsoTimestampMicros("2026-09-26T12:00:00.999999Z")! + 1n,
@@ -634,30 +687,34 @@ describe("Bind accepted options on Memory enqueue", () => {
       "content-type": "application/json",
     };
     try {
-      // Large valid custom template (>16 KiB, <64 KiB) is accepted cleanly.
+      // Large valid custom template (>20 KiB, <64 KiB) is accepted cleanly.
       const sections = Array.from({ length: 12 }, (_, idx) => ({
         key: `sec_${idx}`,
-        heading_en: `Section ${idx}`,
-        heading_zh_cn: "SectionHeading".repeat(8),
-        guidance: "g".repeat(450),
+        heading_en: `Section ${idx} ${'"x'.repeat(50)}`,
+        heading_zh_cn: '"z'.repeat(60),
+        guidance: `${"\n".repeat(498)}g`,
       }));
+      const largeValidBody = JSON.stringify({
+        tenant_id: "tenant_a",
+        owner_actor_id: "human_a",
+        options_explicit: true,
+        template_id: "tpl_custom_1",
+        length_mode: "detailed",
+        template_name_en: "Board Review",
+        template_sections: sections,
+        template_prompt_instructions: "p\n".repeat(2000),
+        template_allowed_variables: ["meeting_title", "attendees"],
+        force: true,
+      });
+      const largeValidBytes = Buffer.byteLength(largeValidBody, "utf8");
+      expect(largeValidBytes).toBeGreaterThan(20_480);
+      expect(largeValidBytes).toBeLessThan(65_536);
       const resp = await fetch(
         `${server.url}/internal/v1/memory/meetings/capture_http_1/regenerate`,
         {
           method: "POST",
           headers,
-          body: JSON.stringify({
-            tenant_id: "tenant_a",
-            owner_actor_id: "human_a",
-            options_explicit: true,
-            template_id: "tpl_custom_1",
-            length_mode: "detailed",
-            template_name_en: "Board Review",
-            template_sections: sections,
-            template_prompt_instructions: "p".repeat(3800),
-            template_allowed_variables: ["meeting_title", "attendees"],
-            force: true,
-          }),
+          body: largeValidBody,
         },
       );
       expect(resp.status).toBe(200);
@@ -682,6 +739,32 @@ describe("Bind accepted options on Memory enqueue", () => {
           force: true,
         }),
       );
+
+      // Oversized payload (>64 KiB) is rejected cleanly before invoking handler.
+      const oversizedBody = JSON.stringify({
+        tenant_id: "tenant_a",
+        owner_actor_id: "human_a",
+        options_explicit: true,
+        template_id: "tpl_custom_1",
+        template_prompt_instructions: "x".repeat(70_000),
+      });
+      expect(Buffer.byteLength(oversizedBody, "utf8")).toBeGreaterThan(65_536);
+      const oversized = await fetch(
+        `${server.url}/internal/v1/memory/meetings/capture_http_1/regenerate`,
+        {
+          method: "POST",
+          headers,
+          body: oversizedBody,
+        },
+      );
+      expect(oversized.status).toBe(400);
+      await expect(oversized.json()).resolves.toEqual({
+        error: {
+          code: "invalid_request",
+          message: "Request body is too large",
+        },
+      });
+      expect(regenerateHandler).toHaveBeenCalledTimes(1);
 
       // Unknown extra fields remain rejected with 400.
       const bad = await fetch(

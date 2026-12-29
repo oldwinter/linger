@@ -19,10 +19,12 @@ import { localDate } from "./date.js";
 import { readIndexedWiki } from "./wiki-index.js";
 import {
   MAX_SESSION_TRIGGER_ATTEMPTS,
+  QUICK_NOTES_HOLDBACK_DEFER_MS,
   sessionTriggerScanSince,
   sessionTriggerTargetKey,
   type AcceptRecordingRegenerationResult,
   type EnqueueRecordingOutcome,
+  type PendingRecordingPatch,
   type SessionTriggerTarget,
 } from "./session-triggers.js";
 import type {
@@ -435,15 +437,16 @@ export async function regenerateMeetingSummary(input: {
   acceptRecordingRegeneration?: (
     target: SessionTriggerTarget,
     now: Date,
-    prepare?: () => Promise<"enqueue" | "ready">,
+    checkReady?: () => Promise<"enqueue" | "ready">,
+    afterPersisted?: () => Promise<void>,
+    options?: { deferredUntil?: Date },
   ) => Promise<AcceptRecordingRegenerationResult>;
   touchPendingRecordingRegeneration?: (
     targetKey: string,
     now: Date,
-    patch?: {
-      summaryOptions?: BoundRecordingSummaryOptions;
-      forceRegenerate?: boolean;
-    },
+    patch?: PendingRecordingPatch,
+    recordingId?: string,
+    fallbackTarget?: SessionTriggerTarget,
   ) => Promise<string>;
   wakeTriggers?: () => void;
   now?: Date;
@@ -540,6 +543,8 @@ export async function regenerateMeetingSummary(input: {
       const acceptedAt = await input.touchPendingRecordingRegeneration?.(
         targetKey,
         now,
+        undefined,
+        row.id,
       );
       return {
         capture_id: row.id,
@@ -548,13 +553,39 @@ export async function regenerateMeetingSummary(input: {
       };
     }
     if (!activity.ready_for_trigger) {
+      // Keep the trigger deferred while Quick Notes holds discovery back; never
+      // make it due immediately or wake triggers before ready_for_trigger is true.
+      const deferredUntil = new Date(
+        now.getTime() + QUICK_NOTES_HOLDBACK_DEFER_MS,
+      );
+      const fallbackTarget: SessionTriggerTarget | undefined = !source
+        ? {
+            tenantId: input.tenantId,
+            memorySubjectKey: subject.agentManagementId,
+            roomId: row.room_id,
+            date: localDate(row.transcript_created_at),
+            recordingId: row.id,
+            version: `${row.transcript_version_id}:${row.transcript_sha256}`,
+            messageId: row.transcript_version_id,
+            messageCreatedAt: activity.ready_at.toISOString(),
+            lastActivityAt: now.toISOString(),
+            ...(summaryOptions ? { summaryOptions } : {}),
+            ...(forceRegenerate ? { forceRegenerate: true } : {}),
+            deferredForQuickNotes: true,
+          }
+        : undefined;
       const acceptedAt = await input.touchPendingRecordingRegeneration?.(
         targetKey,
         now,
         {
           ...(summaryOptions ? { summaryOptions } : {}),
           ...(forceRegenerate ? { forceRegenerate: true } : {}),
+          deferredForQuickNotes: true,
+          preserveSchedule: true,
+          nextAttemptAt: deferredUntil.toISOString(),
         },
+        row.id,
+        fallbackTarget,
       );
       return {
         capture_id: row.id,
@@ -567,10 +598,51 @@ export async function regenerateMeetingSummary(input: {
   }
   if (!activity.ready_for_trigger) {
     if (!source && activity.trigger_attempts === null) {
-      const acceptedAt = await input.touchPendingRecordingRegeneration?.(
-        targetKey,
-        now,
+      if (!input.force && !input.optionsExplicit) {
+        const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+          targetKey,
+          now,
+          undefined,
+          row.id,
+        );
+        return {
+          capture_id: row.id,
+          summary_status: "pending",
+          ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+        };
+      }
+      // Bind Web options onto a deferred pending target so bound options are
+      // never lost if Quick Notes settles right after Memory returns pending;
+      // keep it deferred (zero wakeTriggers) until Quick Notes becomes ready.
+      const deferredUntil = new Date(
+        now.getTime() + QUICK_NOTES_HOLDBACK_DEFER_MS,
       );
+      const deferredTarget: SessionTriggerTarget = {
+        tenantId: input.tenantId,
+        memorySubjectKey: subject.agentManagementId,
+        roomId: row.room_id,
+        date: localDate(row.transcript_created_at),
+        recordingId: row.id,
+        version: `${row.transcript_version_id}:${row.transcript_sha256}`,
+        messageId: row.transcript_version_id,
+        messageCreatedAt: activity.ready_at.toISOString(),
+        lastActivityAt: now.toISOString(),
+        ...(summaryOptions ? { summaryOptions } : {}),
+        ...(forceRegenerate ? { forceRegenerate: true } : {}),
+        deferredForQuickNotes: true,
+      };
+      let acceptedAt: string | undefined;
+      if (input.acceptRecordingRegeneration) {
+        ({ acceptedAt } = await input.acceptRecordingRegeneration(
+          deferredTarget,
+          now,
+          undefined,
+          undefined,
+          { deferredUntil },
+        ));
+      } else {
+        await input.enqueueRecording(deferredTarget, now);
+      }
       return {
         capture_id: row.id,
         summary_status: "pending",
@@ -609,9 +681,10 @@ export async function regenerateMeetingSummary(input: {
     ...(summaryOptions ? { summaryOptions } : {}),
     ...(forceRegenerate ? { forceRegenerate: true } : {}),
   };
-  const prepare = async (): Promise<"enqueue" | "ready"> => {
-    // Re-verify inside the trigger's per-key lane before touching disk so
-    // a concurrent or just-completed run's valid summary is never deleted.
+  let latestSummaryReady = false;
+  const checkReady = async (): Promise<"enqueue" | "ready"> => {
+    // Strictly read-only re-check inside the per-key lane BEFORE PG persistence
+    // so a PG clock or persistence failure never destroys an existing checkpoint.
     const latestSource = await readSummarySource(
       input.dataRoot,
       subject.agentManagementId,
@@ -626,13 +699,18 @@ export async function regenerateMeetingSummary(input: {
           ).pages.map((page) => [page.key, page.content])
         : [],
     );
-    if (
-      !input.force &&
-      latestSource &&
-      meetingSummary(row, latestSource, latestWikiPages)
-    ) {
+    latestSummaryReady = Boolean(
+      latestSource && meetingSummary(row, latestSource, latestWikiPages),
+    );
+    if (!input.force && latestSummaryReady) {
       return "ready";
     }
+    return "enqueue";
+  };
+  const cleanupSummarylessCheckpoint = async (): Promise<void> => {
+    // Never delete an already-ready summary checkpoint: forceRegenerate already
+    // bypasses summary cache reuse and atomically replaces it once generated.
+    if (latestSummaryReady) return;
     await removeSafeRegularFile(
       sessionlyCheckpointPath(input.dataRoot, {
         date: candidate.date,
@@ -642,11 +720,22 @@ export async function regenerateMeetingSummary(input: {
       }),
       { rootDir: input.dataRoot, ignoreMissing: true },
     );
-    return "enqueue";
   };
   const { outcome, acceptedAt } = input.acceptRecordingRegeneration
-    ? await input.acceptRecordingRegeneration(target, now, prepare)
-    : { outcome: await input.enqueueRecording(target, now, prepare) };
+    ? await input.acceptRecordingRegeneration(
+        target,
+        now,
+        checkReady,
+        cleanupSummarylessCheckpoint,
+      )
+    : {
+        outcome: await input.enqueueRecording(target, now, async () => {
+          if ((await checkReady()) === "ready") return "ready";
+          await cleanupSummarylessCheckpoint();
+          return "enqueue";
+        }),
+        acceptedAt: undefined,
+      };
   if (outcome === "ready") {
     return {
       capture_id: row.id,

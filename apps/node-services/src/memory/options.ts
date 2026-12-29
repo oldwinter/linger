@@ -14,6 +14,7 @@ export interface CliOptions {
   concurrency: number;
   summaryOptions?: BoundRecordingSummaryOptions;
   forceRegenerate?: boolean;
+  deferredForQuickNotes?: boolean;
 }
 
 export function parseOptions(args: string[]): CliOptions {

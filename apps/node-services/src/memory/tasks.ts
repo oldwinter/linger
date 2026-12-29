@@ -68,6 +68,10 @@ export interface MemoryTaskRuntime {
   listSubjects?: () => Promise<string[]>;
   generateMeetingSummary?: GenerateMeetingSummary;
   onMeetingReady?: (subject: string, captureId: string) => void;
+  /** Called right after a recording summary checkpoint commits, before downstream Wiki/Tracking work. */
+  onRecordingSummaryStaged?: () => Promise<void>;
+  /** Called when a recording run found 0 candidates because Quick Notes still holds discovery back. */
+  onRecordingDeferredForQuickNotes?: () => void;
   /** Indexes a subject's Session Raw before its Wiki refresh; the Wiki reads
    * Sessions from the index. */
   indexSessionRaw?: (agentId: string) => Promise<unknown>;
@@ -165,12 +169,17 @@ export async function runMemoryTask(
           : work();
       const meetings: StagedMeeting[] = [];
       const recordingOverrides: RecordingRegenerateOverrides | undefined =
-        input.summaryOptions !== undefined || input.forceRegenerate
+        input.summaryOptions !== undefined ||
+        input.forceRegenerate ||
+        input.deferredForQuickNotes
           ? {
               ...(input.summaryOptions
                 ? { summaryOptions: input.summaryOptions }
                 : {}),
               ...(input.forceRegenerate ? { forceRegenerate: true } : {}),
+              ...(input.deferredForQuickNotes
+                ? { deferredForQuickNotes: true }
+                : {}),
             }
           : undefined;
       const result = await serialized(async () => {
@@ -185,10 +194,18 @@ export async function runMemoryTask(
               recordingOverrides,
             )
           : await steps.wiki(args, runtime.generateMeetingSummary, onMeeting);
+        if (staged.deferredForQuickNotes) return staged;
         if (staged.updatedSessionCount > 0)
           await taskState.markWikiPending(memoryRoot, input.date, subject);
         return staged;
       });
+      if (input.recordingId && result.deferredForQuickNotes) {
+        runtime.onRecordingDeferredForQuickNotes?.();
+        return;
+      }
+      if (input.recordingId && result.updatedSessionCount > 0) {
+        await runtime.onRecordingSummaryStaged?.();
+      }
       if (
         input.recordingId &&
         runtime.generateMeetingSummary &&

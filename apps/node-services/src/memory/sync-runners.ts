@@ -6,6 +6,7 @@ import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { collectDaily, loadAnotherMeSubjects } from "./collector.js";
 import { concurrencyLimit, createSubjectLane } from "./concurrency.js";
 import { assertDateString, localTimeZone } from "./date.js";
+import { memoryDatabaseConfigured } from "./database.js";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   collectionJsonOptions,
@@ -25,6 +26,7 @@ import {
 } from "./options.js";
 import { logicalMemoryPath, memoryFilePath } from "./paths.js";
 import { weeklyLlmOutputPath, writeWeeklyPrompt } from "./prompt.js";
+import { queryMeetingSummaryActivity } from "./ready-meetings.js";
 import {
   collectRecordingSession,
   getTransientCustomVocabulary,
@@ -86,6 +88,7 @@ type SyncAction = "collect" | "prompt" | "run" | "apply";
 
 export interface SessionlyRunResult {
   updatedSessionCount: number;
+  deferredForQuickNotes?: boolean;
 }
 
 export interface StagedMeeting {
@@ -98,6 +101,7 @@ export interface StagedMeeting {
 export interface RecordingRegenerateOverrides {
   summaryOptions?: BoundRecordingSummaryOptions;
   forceRegenerate?: boolean;
+  deferredForQuickNotes?: boolean;
 }
 
 export async function runWikiSessionSources(
@@ -119,15 +123,22 @@ export async function runWikiSessionSources(
         ...(recordingOverrides.forceRegenerate
           ? { forceRegenerate: true }
           : {}),
+        ...(recordingOverrides.deferredForQuickNotes
+          ? { deferredForQuickNotes: true }
+          : {}),
       }
     : parsedOptions;
   const subjects = await prepareAnotherMeSubjects(options);
   const meetings: StagedMeeting[] = [];
-  const collections = await collectSessionlyCommand(
+  const collected = await collectSessionlyCommand(
     options,
     subjects,
     (unchanged) => meetings.push(unchanged),
   );
+  if (collected.deferredForQuickNotes) {
+    return { updatedSessionCount: 0, deferredForQuickNotes: true };
+  }
+  const collections = collected.collections;
   for (const collection of collections) {
     const staged = await stageSessionRawForWiki(
       options,
@@ -533,15 +544,20 @@ async function collectSessionlyCommand(
   options: CliOptions,
   subjects: readonly AnotherMeSubject[],
   onMeeting: (meeting: StagedMeeting) => void,
-): Promise<SessionlyCollection[]> {
+): Promise<{
+  collections: SessionlyCollection[];
+  deferredForQuickNotes?: boolean;
+}> {
   if (options.recordingId) {
     const collections: SessionlyCollection[] = [];
+    let matchedCandidates = 0;
     for (const subject of subjects) {
       const candidates = await loadRecordingCandidates(
         subject,
         new Date(0).toISOString(),
         options.recordingId,
       );
+      matchedCandidates += candidates.length;
       for (const candidate of candidates) {
         if (options.roomId && candidate.roomId !== options.roomId)
           throw new Error("Recording does not belong to the requested Room");
@@ -573,7 +589,23 @@ async function collectSessionlyCommand(
         }
       }
     }
-    return collections;
+    if (matchedCandidates === 0) {
+      if (options.deferredForQuickNotes) {
+        return { collections: [], deferredForQuickNotes: true };
+      }
+      if (memoryDatabaseConfigured()) {
+        for (const subject of subjects) {
+          const [activity] = await queryMeetingSummaryActivity(
+            subject.agentManagementId,
+            [{ captureId: options.recordingId, targetKey: "" }],
+          );
+          if (activity?.eligible_recording && !activity.ready_for_trigger) {
+            return { collections: [], deferredForQuickNotes: true };
+          }
+        }
+      }
+    }
+    return { collections };
   }
   const dayCollection = await collectDaily(
     { ...options, includeExistingMemoryFiles: false },
@@ -587,7 +619,7 @@ async function collectSessionlyCommand(
       collectionJsonOptions(options.memoryRoot),
     );
   }
-  return collections;
+  return { collections };
 }
 
 function applyBoundSummaryOptions(

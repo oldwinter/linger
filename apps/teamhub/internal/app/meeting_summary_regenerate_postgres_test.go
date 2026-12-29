@@ -36,23 +36,21 @@ func (stubQuickNotesWriter) Write(context.Context, roomagent.ModelCallOwner, str
 	return voicequicknotes.Notes{}, nil
 }
 
-// regenBarrier coordinates deterministic concurrent handler interleavings and
-// cleans itself up in LIFO order via t.Cleanup so panics or assertion failures
-// never leak blocked goroutines.
+// regenBarrier coordinates deterministic concurrent handler interleavings.
+// Callers must register t.Cleanup(func() { barrier.Release(); wg.Wait() })
+// strictly after server and app cleanups so LIFO unblocks request goroutines
+// before httptest.Server.Close runs.
 type regenBarrier struct {
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func newRegenBarrier(t *testing.T) *regenBarrier {
-	t.Helper()
-	b := &regenBarrier{
+func newRegenBarrier() *regenBarrier {
+	return &regenBarrier{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	t.Cleanup(func() { b.Release() })
-	return b
 }
 
 func (b *regenBarrier) EnterAndWait() {
@@ -273,7 +271,7 @@ func TestRegenerateIssue3113ConcurrentFailDoesNotClobberSucceededConfig(t *testi
 				}
 			}
 
-			barrierA := newRegenBarrier(t)
+			barrierA := newRegenBarrier()
 			tB := time.Date(2026, 12, 29, 9, 0, 0, 500_000, time.UTC)
 			var calls atomic.Int32
 			memoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +296,10 @@ func TestRegenerateIssue3113ConcurrentFailDoesNotClobberSucceededConfig(t *testi
 
 			application := f.newApp(t, memoryServer.URL, nil)
 			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				barrierA.Release()
+				wg.Wait()
+			})
 			var recA *httptest.ResponseRecorder
 			wg.Add(1)
 			go func() {
@@ -463,7 +465,7 @@ func TestRegenerateOutOfOrderWebHTTPResponsesConvergeToWinner(t *testing.T) {
 	f := seedRegenPGFixture(t, "web_http_ooo")
 	tA := time.Date(2026, 12, 29, 10, 0, 0, 200_000, time.UTC)
 	tB := time.Date(2026, 12, 29, 10, 0, 0, 201_000, time.UTC)
-	barrierA := newRegenBarrier(t)
+	barrierA := newRegenBarrier()
 
 	memoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -488,6 +490,10 @@ func TestRegenerateOutOfOrderWebHTTPResponsesConvergeToWinner(t *testing.T) {
 
 	application := f.newApp(t, memoryServer.URL, nil)
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		barrierA.Release()
+		wg.Wait()
+	})
 	var recA *httptest.ResponseRecorder
 	wg.Add(1)
 	go func() {

@@ -1,5 +1,5 @@
 import { safeRegularFileExists } from "./fs-utils.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type postgres from "postgres";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { createSubjectLane } from "./concurrency.js";
@@ -24,7 +24,10 @@ import {
 import type { RawSource } from "./search/source-store.js";
 import { memoryFilePath } from "./paths.js";
 import { filesystemMemoryTaskState } from "./task-state.js";
-import type { MemoryScheduledTask } from "./scheduler.js";
+import type {
+  MemoryScheduledTask,
+  MemoryTaskExecutionHooks,
+} from "./scheduler.js";
 import { writeMemoryLog } from "./run-telemetry.js";
 import type {
   AnotherMeSubject,
@@ -37,6 +40,8 @@ const MAX_QUEUED_TARGETS = 4;
 const MAX_INFLIGHT_TARGETS = 16;
 /** A version that fails this many runs is skipped until new activity. */
 export const MAX_SESSION_TRIGGER_ATTEMPTS = 5;
+/** Delay applied when a regeneration is held back waiting for Quick Notes. */
+export const QUICK_NOTES_HOLDBACK_DEFER_MS = 60_000;
 
 export interface SessionTriggerTarget {
   tenantId: string;
@@ -53,8 +58,36 @@ export interface SessionTriggerTarget {
   summaryOptions?: BoundRecordingSummaryOptions;
   /** Forces a fresh summary regeneration, bypassing cached summary reuse. */
   forceRegenerate?: boolean;
+  /** True while this trigger is parked waiting for Quick Notes to become ready. */
+  deferredForQuickNotes?: boolean;
   /** Monotonic PG-clock acceptance timestamp recorded when regeneration was accepted. */
   acceptedAt?: string;
+  /** Unique CAS token fencing cross-replica completion, retry, and cleanup writes. */
+  runToken?: string;
+}
+
+/** Patch options for updating an existing pending recording trigger in place. */
+export interface PendingRecordingPatch {
+  summaryOptions?: BoundRecordingSummaryOptions;
+  forceRegenerate?: boolean;
+  deferredForQuickNotes?: boolean;
+  preserveSchedule?: boolean;
+  nextAttemptAt?: string;
+}
+
+/** Input passed to SessionTriggerStore.savePendingAccepted for atomic PG allocation. */
+export interface SavePendingAcceptedInput {
+  recordingId?: string;
+  clockIso?: string;
+  pending?: PendingSessionTrigger;
+  patchExisting?: {
+    summaryOptions?: BoundRecordingSummaryOptions;
+    forceRegenerate?: boolean;
+    deferredForQuickNotes?: boolean;
+    preserveSchedule?: boolean;
+    nextAttemptAt: string;
+    runToken: string;
+  };
 }
 
 /** Result of accepting an explicit recording regeneration in Memory. */
@@ -133,6 +166,19 @@ export interface SessionTriggerStore {
   loadPending(): Promise<PendingSessionTrigger[]>;
   savePending(key: string, pending: PendingSessionTrigger): Promise<void>;
   removePending(key: string): Promise<void>;
+  savePendingAccepted?(
+    key: string,
+    input: SavePendingAcceptedInput,
+  ): Promise<{ acceptedAt: string; pending?: PendingSessionTrigger }>;
+  savePendingIfRunToken?(
+    key: string,
+    expectedRunToken: string | undefined,
+    pending: PendingSessionTrigger,
+  ): Promise<boolean>;
+  removePendingIfRunToken?(
+    key: string,
+    expectedRunToken: string | undefined,
+  ): Promise<boolean>;
 }
 
 /** Outcome of an explicit recording summary enqueue request. */
@@ -171,6 +217,7 @@ export class SessionTriggerMonitor {
       period: string,
       reason: "idle" | "recording",
       isReady?: () => Promise<boolean>,
+      hooks?: MemoryTaskExecutionHooks,
     ) => Promise<void>,
     readonly loadTargets: (
       now: Date,
@@ -210,24 +257,47 @@ export class SessionTriggerMonitor {
         // Preserve an explicit forced/options-bound regeneration queued for this
         // capture: periodic discovery must never delete it due to an older
         // checkpoint sharing the same recordingSourceVersion, nor drop its bound
-        // options. If transcript/private Q&A also changed, carry options forward.
+        // options. If Quick Notes just settled (discovery returned this capture)
+        // or transcript/private Q&A changed, promote it due now and carry options.
         if (existing?.target.forceRegenerate && !existing.started) {
-          if (existing.target.version !== target.version) {
+          const wasDeferredForQuickNotes = Boolean(
+            existing.target.deferredForQuickNotes,
+          );
+          const needsUpdate =
+            existing.target.version !== target.version ||
+            wasDeferredForQuickNotes;
+          if (needsUpdate) {
+            const upgradedTarget: SessionTriggerTarget = {
+              ...target,
+              ...(existing.target.summaryOptions
+                ? { summaryOptions: existing.target.summaryOptions }
+                : {}),
+              forceRegenerate: true,
+              ...(existing.target.acceptedAt
+                ? { acceptedAt: existing.target.acceptedAt }
+                : {}),
+              ...(existing.target.runToken
+                ? { runToken: existing.target.runToken }
+                : {}),
+            };
             const upgraded: PendingSessionTrigger = {
               ...existing,
-              target: {
-                ...target,
-                ...(existing.target.summaryOptions
-                  ? { summaryOptions: existing.target.summaryOptions }
-                  : {}),
-                forceRegenerate: true,
-                ...(existing.target.acceptedAt
-                  ? { acceptedAt: existing.target.acceptedAt }
-                  : {}),
-              },
+              target: upgradedTarget,
+              nextAttemptAt: wasDeferredForQuickNotes
+                ? now.toISOString()
+                : existing.nextAttemptAt,
             };
-            await this.store.savePending(key, upgraded);
-            this.#setPending(key, upgraded);
+            if (
+              await this.#savePendingCAS(
+                key,
+                existing.target.runToken,
+                upgraded,
+              )
+            ) {
+              this.#setPending(key, upgraded);
+            } else {
+              this.#deletePending(key);
+            }
           }
           return;
         }
@@ -306,15 +376,41 @@ export class SessionTriggerMonitor {
                 recording.candidate.sha256,
               ))
           ) {
-            const migrated = { ...existing, target };
-            await this.store.savePending(key, migrated);
-            this.#setPending(key, migrated);
+            const migrated = {
+              ...existing,
+              target: {
+                ...target,
+                ...(existing.target.summaryOptions
+                  ? { summaryOptions: existing.target.summaryOptions }
+                  : {}),
+                ...(existing.target.forceRegenerate
+                  ? { forceRegenerate: true }
+                  : {}),
+                ...(existing.target.runToken
+                  ? { runToken: existing.target.runToken }
+                  : {}),
+                ...(existing.target.acceptedAt
+                  ? { acceptedAt: existing.target.acceptedAt }
+                  : {}),
+              },
+            };
+            if (
+              await this.#savePendingCAS(
+                key,
+                existing.target.runToken,
+                migrated,
+              )
+            ) {
+              this.#setPending(key, migrated);
+            } else {
+              this.#deletePending(key);
+            }
             return;
           }
         }
         if (processedVersion !== undefined) {
           if (existing) {
-            await this.store.removePending(key);
+            await this.#removePendingCAS(key, existing.target.runToken);
             this.#deletePending(key);
           }
           return;
@@ -333,8 +429,32 @@ export class SessionTriggerMonitor {
           existing?.target.version !== pending.target.version ||
           existing.nextAttemptAt !== pending.nextAttemptAt
         ) {
-          await this.store.savePending(key, pending);
-          this.#setPending(key, pending);
+          if (existing?.target.runToken) {
+            const preserved: PendingSessionTrigger = {
+              ...pending,
+              target: {
+                ...pending.target,
+                runToken: existing.target.runToken,
+                ...(existing.target.acceptedAt
+                  ? { acceptedAt: existing.target.acceptedAt }
+                  : {}),
+              },
+            };
+            if (
+              await this.#savePendingCAS(
+                key,
+                existing.target.runToken,
+                preserved,
+              )
+            ) {
+              this.#setPending(key, preserved);
+            } else {
+              this.#deletePending(key);
+            }
+          } else {
+            await this.store.savePending(key, pending);
+            this.#setPending(key, pending);
+          }
         }
       });
     }
@@ -364,7 +484,7 @@ export class SessionTriggerMonitor {
           // Skipped: discovery no longer returns this version, so only new
           // activity (a new version) could have reset it.
           if (Date.parse(pending.target.messageCreatedAt) < Date.parse(since)) {
-            await this.store.removePending(key);
+            await this.#removePendingCAS(key, pending.target.runToken);
             this.#deletePending(key);
           }
           return;
@@ -465,9 +585,18 @@ export class SessionTriggerMonitor {
   async acceptRecordingRegeneration(
     target: SessionTriggerTarget,
     now: Date = this.clock(),
-    prepare?: () => Promise<"enqueue" | "ready">,
+    checkReady?: () => Promise<"enqueue" | "ready">,
+    afterPersisted?: () => Promise<void>,
+    options?: { deferredUntil?: Date },
   ): Promise<AcceptRecordingRegenerationResult> {
-    return this.#enqueueRecordingInternal(target, now, prepare, true);
+    return this.#enqueueRecordingInternal(
+      target,
+      now,
+      checkReady,
+      true,
+      afterPersisted,
+      options,
+    );
   }
 
   /**
@@ -478,31 +607,90 @@ export class SessionTriggerMonitor {
   async touchPendingRecordingRegeneration(
     key: string,
     now: Date = this.clock(),
-    patch?: {
-      summaryOptions?: BoundRecordingSummaryOptions;
-      forceRegenerate?: boolean;
-    },
+    patch?: PendingRecordingPatch,
+    recordingId?: string,
+    fallbackTarget?: SessionTriggerTarget,
   ): Promise<string> {
     await this.#load(now);
+    if (fallbackTarget) validateTarget(fallbackTarget);
     return this.#keyLane(key, async () => {
-      const acceptedAt = await this.#nextAcceptedAt(key, now);
+      const clockIso = this.queryDbClock
+        ? await this.queryDbClock()
+        : undefined;
+      const runToken = randomUUID();
+      const nextAttemptAt = patch?.nextAttemptAt ?? now.toISOString();
+      const fallbackPending: PendingSessionTrigger | undefined = fallbackTarget
+        ? {
+            target: { ...fallbackTarget, runToken },
+            attempts: 0,
+            nextAttemptAt,
+          }
+        : undefined;
+      if (this.store.savePendingAccepted) {
+        const res = await this.store.savePendingAccepted(key, {
+          ...(recordingId ? { recordingId } : {}),
+          ...(clockIso ? { clockIso } : {}),
+          ...(fallbackPending ? { pending: fallbackPending } : {}),
+          ...(patch
+            ? {
+                patchExisting: {
+                  ...(patch.summaryOptions
+                    ? { summaryOptions: patch.summaryOptions }
+                    : {}),
+                  ...(patch.forceRegenerate ? { forceRegenerate: true } : {}),
+                  ...(patch.deferredForQuickNotes
+                    ? { deferredForQuickNotes: true }
+                    : {}),
+                  ...(patch.preserveSchedule ? { preserveSchedule: true } : {}),
+                  nextAttemptAt,
+                  runToken,
+                },
+              }
+            : {}),
+        });
+        this.#recordAcceptedAt(key, res.acceptedAt);
+        if (res.pending) {
+          this.#setPending(key, res.pending);
+          this.#checkFailures.delete(key);
+        }
+        return res.acceptedAt;
+      }
+      const acceptedAt = this.#bumpLocalAcceptedAt(key, now, clockIso);
       const existing = this.#pending.get(key);
       if (patch && existing) {
+        const nextAttemptMs = patch.preserveSchedule
+          ? Math.max(
+              Date.parse(existing.nextAttemptAt),
+              Date.parse(nextAttemptAt),
+            )
+          : Date.parse(nextAttemptAt);
         const nextTarget: SessionTriggerTarget = {
           ...existing.target,
           acceptedAt,
+          runToken,
           ...(patch.summaryOptions
             ? { summaryOptions: patch.summaryOptions }
             : {}),
           ...(patch.forceRegenerate ? { forceRegenerate: true } : {}),
+          ...(patch.deferredForQuickNotes
+            ? { deferredForQuickNotes: true }
+            : {}),
         };
         const updated: PendingSessionTrigger = {
           target: nextTarget,
           attempts: 0,
-          nextAttemptAt: now.toISOString(),
+          nextAttemptAt: new Date(nextAttemptMs).toISOString(),
         };
         await this.store.savePending(key, updated);
         this.#setPending(key, updated);
+        this.#checkFailures.delete(key);
+      } else if (fallbackPending) {
+        const stored: PendingSessionTrigger = {
+          ...fallbackPending,
+          target: { ...fallbackPending.target, acceptedAt },
+        };
+        await this.store.savePending(key, stored);
+        this.#setPending(key, stored);
         this.#checkFailures.delete(key);
       }
       return acceptedAt;
@@ -514,6 +702,8 @@ export class SessionTriggerMonitor {
     now: Date,
     prepare: (() => Promise<"enqueue" | "ready">) | undefined,
     assignAcceptedAt: boolean,
+    afterPersisted?: () => Promise<void>,
+    options?: { deferredUntil?: Date },
   ): Promise<AcceptRecordingRegenerationResult> {
     await this.#load(now);
     validateTarget(target);
@@ -535,44 +725,124 @@ export class SessionTriggerMonitor {
               Date.parse(queued.messageCreatedAt))
         ) {
           if (!assignAcceptedAt) return { outcome: "running" };
-          const acceptedAt = await this.#nextAcceptedAt(key, now);
+          const clockIso = this.queryDbClock
+            ? await this.queryDbClock()
+            : undefined;
+          const acceptedAt = this.store.savePendingAccepted
+            ? (
+                await this.store.savePendingAccepted(key, {
+                  recordingId: target.recordingId,
+                  ...(clockIso ? { clockIso } : {}),
+                })
+              ).acceptedAt
+            : this.#bumpLocalAcceptedAt(key, now, clockIso);
+          this.#recordAcceptedAt(key, acceptedAt);
           return { outcome: "running", acceptedAt };
         }
         // Persist the replacement without touching the running checkpoint.
-        // Its fresh generation fences both completion and retry of the old run.
+        // Its fresh runToken and generation fence completion/retry of the old run.
       } else if (prepare && (await prepare()) === "ready") {
         return { outcome: "ready" };
       }
-      const acceptedAt = assignAcceptedAt
-        ? await this.#nextAcceptedAt(key, now)
+
+      const nextAttemptAt = (options?.deferredUntil ?? now).toISOString();
+      if (!assignAcceptedAt) {
+        const pending: PendingSessionTrigger = {
+          target,
+          attempts: 0,
+          nextAttemptAt,
+        };
+        await this.store.savePending(key, pending);
+        this.#setPending(key, pending);
+        this.#checkFailures.delete(key);
+        return { outcome: "enqueued" };
+      }
+
+      const clockIso = this.queryDbClock
+        ? await this.queryDbClock()
         : undefined;
-      const storedTarget: SessionTriggerTarget = acceptedAt
-        ? { ...target, acceptedAt }
-        : target;
-      const pending: PendingSessionTrigger = {
-        target: storedTarget,
+      const runToken = randomUUID();
+      const basePending: PendingSessionTrigger = {
+        target: { ...target, runToken },
         attempts: 0,
-        nextAttemptAt: now.toISOString(),
+        nextAttemptAt,
       };
-      await this.store.savePending(key, pending);
-      this.#setPending(key, pending);
+      let acceptedAt: string;
+      let storedPending: PendingSessionTrigger;
+      if (this.store.savePendingAccepted) {
+        const saved = await this.store.savePendingAccepted(key, {
+          recordingId: target.recordingId,
+          ...(clockIso ? { clockIso } : {}),
+          pending: basePending,
+        });
+        acceptedAt = saved.acceptedAt;
+        storedPending = saved.pending ?? {
+          ...basePending,
+          target: { ...basePending.target, acceptedAt },
+        };
+      } else {
+        acceptedAt = this.#bumpLocalAcceptedAt(key, now, clockIso);
+        storedPending = {
+          ...basePending,
+          target: { ...basePending.target, acceptedAt },
+        };
+        await this.store.savePending(key, storedPending);
+      }
+      this.#recordAcceptedAt(key, acceptedAt);
+      this.#setPending(key, storedPending);
       this.#checkFailures.delete(key);
-      return acceptedAt
-        ? { outcome: "enqueued", acceptedAt }
-        : { outcome: "enqueued" };
+      if (!active && afterPersisted) {
+        await afterPersisted();
+      }
+      return { outcome: "enqueued", acceptedAt };
     });
   }
 
-  async #nextAcceptedAt(key: string, now: Date): Promise<string> {
-    const dbIso = this.queryDbClock ? await this.queryDbClock() : undefined;
+  #bumpLocalAcceptedAt(
+    key: string,
+    now: Date,
+    clockIso: string | undefined,
+  ): string {
     const candidateUs =
-      (dbIso ? parseIsoTimestampMicros(dbIso) : undefined) ??
+      (clockIso ? parseIsoTimestampMicros(clockIso) : undefined) ??
       BigInt(now.getTime()) * 1000n;
     const prev = this.#lastAcceptedAtUs.get(key);
     const nextUs =
       prev !== undefined && candidateUs <= prev ? prev + 1n : candidateUs;
     this.#lastAcceptedAtUs.set(key, nextUs);
     return formatIsoTimestampMicros(nextUs);
+  }
+
+  #recordAcceptedAt(key: string, acceptedAt: string): void {
+    const parsed = parseIsoTimestampMicros(acceptedAt);
+    if (parsed === undefined) return;
+    const prev = this.#lastAcceptedAtUs.get(key);
+    if (prev === undefined || parsed > prev) {
+      this.#lastAcceptedAtUs.set(key, parsed);
+    }
+  }
+
+  async #savePendingCAS(
+    key: string,
+    expectedRunToken: string | undefined,
+    pending: PendingSessionTrigger,
+  ): Promise<boolean> {
+    if (this.store.savePendingIfRunToken) {
+      return this.store.savePendingIfRunToken(key, expectedRunToken, pending);
+    }
+    await this.store.savePending(key, pending);
+    return true;
+  }
+
+  async #removePendingCAS(
+    key: string,
+    expectedRunToken: string | undefined,
+  ): Promise<boolean> {
+    if (this.store.removePendingIfRunToken) {
+      return this.store.removePendingIfRunToken(key, expectedRunToken);
+    }
+    await this.store.removePending(key);
+    return true;
   }
 
   /** Return the matched checkpoint version, including a legacy version on
@@ -606,9 +876,13 @@ export class SessionTriggerMonitor {
     stageOnly: boolean,
   ): Promise<void> {
     const target = pending.target;
+    const expectedRunToken = target.runToken;
     const resume = Boolean(pending.started || pending.attempts > 0);
-    const dispatched = { ...pending, started: true };
-    let dispatchedGeneration: number | undefined;
+    let currentDispatched: PendingSessionTrigger = {
+      ...pending,
+      started: true,
+    };
+    let currentGeneration: number | undefined;
     // An hourly CRM success can clear the shared marker, but cannot
     // acknowledge this source's interrupted downstream Daily/Wiki work.
     await this.#keyLane(key, async () => {
@@ -618,10 +892,53 @@ export class SessionTriggerMonitor {
       ) {
         return;
       }
-      await this.store.savePending(key, dispatched);
-      dispatchedGeneration = this.#setPending(key, dispatched);
+      if (
+        !(await this.#savePendingCAS(key, expectedRunToken, currentDispatched))
+      ) {
+        this.#deletePending(key);
+        return;
+      }
+      currentGeneration = this.#setPending(key, currentDispatched);
     });
-    if (dispatchedGeneration === undefined) return;
+    if (currentGeneration === undefined) return;
+    let deferredForQuickNotes = false;
+    const clearForceRegenerate = async () => {
+      await this.#keyLane(key, async () => {
+        if (
+          this.#pending.get(key) !== currentDispatched ||
+          this.#pendingGeneration.get(key) !== currentGeneration
+        ) {
+          return;
+        }
+        if (
+          !currentDispatched.target.forceRegenerate &&
+          !currentDispatched.target.deferredForQuickNotes
+        ) {
+          return;
+        }
+        const settledTarget: SessionTriggerTarget = {
+          ...currentDispatched.target,
+        };
+        delete settledTarget.forceRegenerate;
+        delete settledTarget.deferredForQuickNotes;
+        const settled: PendingSessionTrigger = {
+          ...currentDispatched,
+          target: settledTarget,
+        };
+        if (await this.#savePendingCAS(key, expectedRunToken, settled)) {
+          currentDispatched = settled;
+          currentGeneration = this.#setPending(key, settled);
+        } else {
+          this.#deletePending(key);
+        }
+      });
+    };
+    const hooks: MemoryTaskExecutionHooks = {
+      onRecordingSummaryStaged: clearForceRegenerate,
+      onRecordingDeferredForQuickNotes: () => {
+        deferredForQuickNotes = true;
+      },
+    };
     try {
       await this.run(
         {
@@ -637,6 +954,9 @@ export class SessionTriggerMonitor {
             ? { summaryOptions: target.summaryOptions }
             : {}),
           ...(target.forceRegenerate ? { forceRegenerate: true } : {}),
+          ...(target.deferredForQuickNotes
+            ? { deferredForQuickNotes: true }
+            : {}),
         },
         `${key}:${target.version}`,
         target.recordingId ? "recording" : "idle",
@@ -671,30 +991,48 @@ export class SessionTriggerMonitor {
             )
           );
         },
+        hooks,
       );
-      if (!stageOnly) await this.#remove(key, dispatched, dispatchedGeneration);
-      else if (target.forceRegenerate) {
-        const stagedTarget: SessionTriggerTarget = { ...target };
-        delete stagedTarget.forceRegenerate;
-        const settled: PendingSessionTrigger = {
-          ...dispatched,
-          target: stagedTarget,
+      if (deferredForQuickNotes) {
+        const parked: PendingSessionTrigger = {
+          target: {
+            ...currentDispatched.target,
+            deferredForQuickNotes: true,
+          },
+          attempts: pending.attempts,
+          nextAttemptAt: new Date(
+            this.clock().getTime() + QUICK_NOTES_HOLDBACK_DEFER_MS,
+          ).toISOString(),
         };
         await this.#keyLane(key, async () => {
           if (
-            this.#pending.get(key) !== dispatched ||
-            this.#pendingGeneration.get(key) !== dispatchedGeneration
+            this.#pending.get(key) !== currentDispatched ||
+            this.#pendingGeneration.get(key) !== currentGeneration
           ) {
             return;
           }
-          await this.store.savePending(key, settled);
-          this.#setPending(key, settled);
+          if (await this.#savePendingCAS(key, expectedRunToken, parked)) {
+            this.#setPending(key, parked);
+          } else {
+            this.#deletePending(key);
+          }
         });
+        return;
+      }
+      if (!stageOnly)
+        await this.#remove(
+          key,
+          currentDispatched,
+          currentGeneration,
+          expectedRunToken,
+        );
+      else if (currentDispatched.target.forceRegenerate) {
+        await clearForceRegenerate();
       }
     } catch {
       const attempts = pending.attempts + 1;
       const next = {
-        ...dispatched,
+        ...currentDispatched,
         attempts,
         nextAttemptAt: new Date(
           this.clock().getTime() +
@@ -704,12 +1042,15 @@ export class SessionTriggerMonitor {
       let persisted = false;
       await this.#keyLane(key, async () => {
         if (
-          this.#pending.get(key) !== dispatched ||
-          this.#pendingGeneration.get(key) !== dispatchedGeneration
+          this.#pending.get(key) !== currentDispatched ||
+          this.#pendingGeneration.get(key) !== currentGeneration
         ) {
           return;
         }
-        await this.store.savePending(key, next);
+        if (!(await this.#savePendingCAS(key, expectedRunToken, next))) {
+          this.#deletePending(key);
+          return;
+        }
         this.#setPending(key, next);
         persisted = true;
       });
@@ -739,6 +1080,7 @@ export class SessionTriggerMonitor {
     key: string,
     expected?: PendingSessionTrigger,
     expectedGeneration?: number,
+    expectedRunToken?: string,
   ): Promise<void> {
     await this.#keyLane(key, async () => {
       if (expected !== undefined && this.#pending.get(key) !== expected) return;
@@ -747,7 +1089,7 @@ export class SessionTriggerMonitor {
         this.#pendingGeneration.get(key) !== expectedGeneration
       )
         return;
-      await this.store.removePending(key);
+      await this.#removePendingCAS(key, expectedRunToken);
       this.#deletePending(key);
     });
   }

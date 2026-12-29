@@ -13,10 +13,7 @@ import {
 } from "./scheduler-state.js";
 import { rebuildHoldsOwner, runRebuildStep } from "./rebuild.js";
 import { setMemoryLogger, writeMemoryLog } from "./run-telemetry.js";
-import {
-  queryPostgresClockIso,
-  SessionTriggerMonitor,
-} from "./session-triggers.js";
+import { SessionTriggerMonitor } from "./session-triggers.js";
 import { startMemoryServer } from "./server.js";
 import { runMemoryTask, runNightlyWikiLintForSubject } from "./tasks.js";
 import { retryDueNightlyWikiLints } from "./nightly-wiki-lint.js";
@@ -117,11 +114,8 @@ export async function startMemoryService({
   const triggers: SessionTriggerMonitor = new SessionTriggerMonitor(
     config.dataRoot,
     postgresSessionTriggerStore(memoryDatabase()),
-    (input, period, reason, isReady) =>
-      scheduler.runTarget(input, period, reason, isReady),
-    undefined,
-    undefined,
-    () => queryPostgresClockIso(memoryDatabase()),
+    (input, period, reason, isReady, hooks) =>
+      scheduler.runTarget(input, period, reason, isReady, hooks),
   );
   const lintShutdown = new AbortController();
   // Retitle search results without admitting a Wiki refresh. Periodic Raw
@@ -185,11 +179,14 @@ export async function startMemoryService({
   ];
   const scheduler: MemoryScheduler = new MemoryScheduler(
     config.schedule,
-    (input, reason, subjectLane, period) =>
+    (input, reason, subjectLane, period, hooks) =>
       isRebuildStep(input)
         ? runRebuildStep(input, { raw: chunkIndex, wiki: wikiIndex })
         : runMemoryTask(config.dataRoot, input, undefined, undefined, {
             generateMeetingSummary: meetingGenerator?.(),
+            onRecordingSummaryStaged: hooks?.onRecordingSummaryStaged,
+            onRecordingDeferredForQuickNotes:
+              hooks?.onRecordingDeferredForQuickNotes,
             // The checkpoint is already readable. A missed hint is recovered
             // by the client's resync and must never replay the model call.
             onMeetingReady: (subject, captureId) => {
@@ -243,10 +240,34 @@ export async function startMemoryService({
         ...input,
         enqueueRecording: (target, now, prepare) =>
           triggers.enqueueRecording(target, now, prepare),
-        acceptRecordingRegeneration: (target, now, prepare) =>
-          triggers.acceptRecordingRegeneration(target, now, prepare),
-        touchPendingRecordingRegeneration: (targetKey, now, patch) =>
-          triggers.touchPendingRecordingRegeneration(targetKey, now, patch),
+        acceptRecordingRegeneration: (
+          target,
+          now,
+          checkReady,
+          afterPersisted,
+          options,
+        ) =>
+          triggers.acceptRecordingRegeneration(
+            target,
+            now,
+            checkReady,
+            afterPersisted,
+            options,
+          ),
+        touchPendingRecordingRegeneration: (
+          targetKey,
+          now,
+          patch,
+          recordingId,
+          fallbackTarget,
+        ) =>
+          triggers.touchPendingRecordingRegeneration(
+            targetKey,
+            now,
+            patch,
+            recordingId,
+            fallbackTarget,
+          ),
         wakeTriggers: () => scheduler.requestPeriodic("session_triggers"),
       }),
     onPocketNoteChanged: async (change) => {
