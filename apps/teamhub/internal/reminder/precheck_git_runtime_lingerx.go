@@ -149,10 +149,10 @@ func verifyConfinedGitFollowTarget(
 
 	isRegularOnDisk := false
 	if info, lerr := os.Lstat(absTarget); lerr == nil {
-		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(absTarget, info) {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(absTarget, info) {
 			return false, false, false
 		}
-		isRegularOnDisk = info.Mode().IsRegular()
+		isRegularOnDisk = true
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		return false, false, false
 	}
@@ -166,7 +166,112 @@ func verifyConfinedGitFollowTarget(
 	if !historyOK {
 		return false, false, false
 	}
-	return isRegularOnDisk || validRecords > 0, false, false
+	if isRegularOnDisk || validRecords > 0 {
+		return true, false, false
+	}
+	return verifyConfinedGitFollowAtEndpoints(
+		runCtx, parentCtx, execPath, leadRevs, repoRelSlash, env, topLevel,
+	)
+}
+
+func collectGitFollowPositiveEndpoints(leadRevs []string) []string {
+	if len(leadRevs) == 0 {
+		return []string{"HEAD"}
+	}
+	seen := make(map[string]struct{}, len(leadRevs)+1)
+	endpoints := make([]string, 0, len(leadRevs))
+	add := func(ep string) {
+		if ep == "" {
+			return
+		}
+		if _, ok := seen[ep]; ok {
+			return
+		}
+		seen[ep] = struct{}{}
+		endpoints = append(endpoints, ep)
+	}
+	for _, raw := range leadRevs {
+		rev := strings.TrimSpace(raw)
+		if rev == "" || strings.HasPrefix(rev, "^") {
+			continue
+		}
+		if left, right, ok := strings.Cut(rev, "..."); ok {
+			if left != "" {
+				add(left)
+			} else {
+				add("HEAD")
+			}
+			if right != "" {
+				add(right)
+			} else {
+				add("HEAD")
+			}
+			continue
+		}
+		if _, right, ok := strings.Cut(rev, ".."); ok {
+			if right != "" {
+				add(right)
+			} else {
+				add("HEAD")
+			}
+			continue
+		}
+		add(rev)
+	}
+	return endpoints
+}
+
+func verifyConfinedGitFollowAtEndpoints(
+	runCtx, parentCtx context.Context,
+	execPath string,
+	leadRevs []string,
+	repoRelSlash string,
+	env []string,
+	topLevel string,
+) (allowed, timedOut, canceled bool) {
+	endpoints := collectGitFollowPositiveEndpoints(leadRevs)
+	if len(endpoints) == 0 {
+		return false, false, false
+	}
+	foundRegularBlob := false
+	for _, ep := range endpoints {
+		probeArgs := []string{"ls-tree", "-z", ep, "--", repoRelSlash}
+		cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+		cmd.Dir, cmd.Env = topLevel, env
+		out := &limitedPrecheckBuffer{limit: 16 << 10}
+		code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+		if to || canc {
+			return false, to, canc
+		}
+		if execErr != nil || code != 0 || out.Truncated() {
+			return false, false, false
+		}
+		rawOut := out.Bytes()
+		if len(rawOut) == 0 {
+			continue
+		}
+		if rawOut[len(rawOut)-1] != '\x00' {
+			return false, false, false
+		}
+		records := bytes.Split(rawOut[:len(rawOut)-1], []byte{0})
+		if len(records) != 1 {
+			return false, false, false
+		}
+		meta, entryPath, hasTab := strings.Cut(string(records[0]), "\t")
+		if !hasTab || entryPath != repoRelSlash || isProtectedPrecheckPath(entryPath) {
+			return false, false, false
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			return false, false, false
+		}
+		mode, objType := fields[0], fields[1]
+		if objType != "blob" || (mode != "100644" && mode != "100755") {
+			return false, false, false
+		}
+		foundRegularBlob = true
+	}
+	return foundRegularBlob, false, false
 }
 
 func verifyGitCommitRevOrRange(

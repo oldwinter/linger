@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -302,7 +303,7 @@ func classifyPureMetadataGitRevListFlag(arg string) (pure, consumesNext bool) {
 		}
 	}
 
-	name, _, hasEq := strings.Cut(arg, "=")
+	name, val, hasEq := strings.Cut(arg, "=")
 	switch name {
 	case "--count", "--reverse", "--all",
 		"--first-parent", "--merges", "--no-merges",
@@ -319,8 +320,10 @@ func classifyPureMetadataGitRevListFlag(arg string) (pure, consumesNext bool) {
 		return !hasEq, false
 	case "--format":
 		return hasEq, false
+	case "--min-parents", "--max-parents":
+		return hasEq && isValidGitSignedASCIIInt(val), false
 	case "--pretty", "--branches", "--tags", "--remotes",
-		"--no-walk", "--abbrev", "--min-parents", "--max-parents":
+		"--no-walk", "--abbrev":
 		return true, false
 	case "--max-count", "--skip",
 		"--since", "--until", "--after", "--before", "--since-as-filter",
@@ -331,6 +334,21 @@ func classifyPureMetadataGitRevListFlag(arg string) (pure, consumesNext bool) {
 	default:
 		return false, false
 	}
+}
+
+func isValidGitSignedASCIIInt(val string) bool {
+	if val == "" {
+		return false
+	}
+	digits := val
+	if digits[0] == '-' {
+		digits = digits[1:]
+	}
+	if digits == "" || !isAllASCIIDigits(digits) {
+		return false
+	}
+	_, err := strconv.ParseInt(val, 10, 32)
+	return err == nil
 }
 
 func gitShortlogIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
@@ -411,14 +429,35 @@ func classifyPureMetadataGitShortlogFlag(arg string) (pure, consumesNext bool) {
 }
 
 func isValidGitShortlogWidthSpec(spec string) bool {
+	const (
+		defaultWidth   = int64(76)
+		defaultIndent1 = int64(6)
+		defaultIndent2 = int64(9)
+	)
 	if spec == "" {
 		return true
 	}
-	for i := 0; i < len(spec); i++ {
-		ch := spec[i]
-		if (ch < '0' || ch > '9') && ch != ',' {
+	parts := strings.Split(spec, ",")
+	if len(parts) > 3 {
+		return false
+	}
+	vals := [3]int64{defaultWidth, defaultIndent1, defaultIndent2}
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		if !isAllASCIIDigits(part) {
 			return false
 		}
+		parsed, err := strconv.ParseInt(part, 10, 32)
+		if err != nil || parsed < 0 {
+			return false
+		}
+		vals[i] = parsed
+	}
+	width, indent1, indent2 := vals[0], vals[1], vals[2]
+	if width != 0 && (width <= indent1 || width <= indent2) {
+		return false
 	}
 	return true
 }
@@ -472,7 +511,7 @@ func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPat
 		}
 	}
 
-	name, _, hasEq := strings.Cut(arg, "=")
+	name, val, hasEq := strings.Cut(arg, "=")
 	switch name {
 	case "--no-patch":
 		return !hasEq, false, true
@@ -487,8 +526,10 @@ func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPat
 		"--regexp-ignore-case", "--basic-regexp", "--extended-regexp",
 		"--fixed-strings", "--perl-regexp", "--show-linear-break":
 		return !hasEq, false, false
+	case "--min-parents", "--max-parents":
+		return hasEq && isValidGitSignedASCIIInt(val), false, false
 	case "--format", "--pretty", "--decorate", "--branches", "--tags", "--remotes",
-		"--min-parents", "--max-parents", "--no-walk", "--abbrev":
+		"--no-walk", "--abbrev":
 		return true, false, false
 	case "--max-count", "--skip", "--since", "--until", "--after", "--before",
 		"--since-as-filter", "--max-age", "--min-age",

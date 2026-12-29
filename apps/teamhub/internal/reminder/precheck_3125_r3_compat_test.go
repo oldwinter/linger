@@ -500,3 +500,204 @@ func TestPrecheck3125R3P32ExactASCIIPOSIXLowerUpperAndCaseFoldDefense(t *testing
 		}
 	}
 }
+
+func TestPrecheck3125R4P2GitLogFollowUnchangedRangeAtPositiveEndpoint(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX paths, symlinks, and git binary")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	const dirSecret = "R4_P2_OLD_DIR_SECRET_3125"
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+	repo := filepath.Join(outer, "repo")
+	for _, dir := range []string{
+		filepath.Join(repo, "old_dir"),
+		filepath.Join(repo, "sub"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Commit 1 (HEAD~2): adds OLD.md, sub/OLD_NESTED.md, old_dir/.env, old_symlink.
+	writeFile("OLD.md", "old content\n")
+	writeFile("sub/OLD_NESTED.md", "nested old content\n")
+	writeFile("old_dir/.env", "SECRET="+dirSecret+"\n")
+	if err := os.Symlink("OLD.md", filepath.Join(repo, "old_symlink")); err != nil {
+		t.Fatalf("symlink old_symlink: %v", err)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "OLD.md", "sub/OLD_NESTED.md", "old_dir/.env", "old_symlink")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c1-add-old")
+
+	// Commit 2 (HEAD~1): touches only README.md (OLD.md unchanged in HEAD~2..HEAD~1).
+	writeFile("README.md", "readme update\n")
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "README.md")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c2-readme-only")
+
+	// Commit 3 (HEAD): renames OLD.md -> NEW.md, sub/OLD_NESTED.md -> NEW_NESTED.md, removes old_dir and old_symlink.
+	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "OLD.md", "NEW.md")
+	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/OLD_NESTED.md", "NEW_NESTED.md")
+	runGitFixtureCmd(t, repo, fixtureEnv, "rm", "-qr", "old_dir")
+	runGitFixtureCmd(t, repo, fixtureEnv, "rm", "-q", "old_symlink")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c3-rename-and-remove")
+
+	runner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		Timeout: 5 * time.Second,
+		WorkDir: repo,
+	})
+
+	// Unchanged regular blob at positive range endpoint HEAD~1 must exit 0 with empty output.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"top_level_old_md", "git log --follow HEAD~2..HEAD~1 -- OLD.md"},
+		{"nested_old_md", "git log --follow HEAD~2..HEAD~1 -- sub/OLD_NESTED.md"},
+		{"symmetric_range_old_md", "git log --follow HEAD~2...HEAD~1 -- OLD.md"},
+	} {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := tc.cmd
+			res, err := runner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			if err != nil || !res.Passed || res.RejectedByPolicy || res.ExitCode != 0 || res.Detail != "" {
+				t.Fatalf("runner(%q) = %+v err=%v, want Passed=true ExitCode=0 RejectedByPolicy=false empty Detail", cmd, res, err)
+			}
+		})
+	}
+
+	// Never-existent paths, directories, and symlinks at the positive endpoint must still fail closed.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"never_existed", "git log --follow HEAD~2..HEAD~1 -- NEVER_EXISTED.md && false"},
+		{"old_dir", "git log --follow HEAD~2..HEAD~1 -- old_dir && false"},
+		{"old_symlink", "git log --follow HEAD~2..HEAD~1 -- old_symlink && false"},
+	} {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := tc.cmd
+			res, err := runner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			assertPrecheck3125RejectedZeroLeak(t, tc.name, cmd, res, err, dirSecret)
+		})
+	}
+}
+
+func TestPrecheck3125R4P31RevListMinMaxParentsStrictIntValidation(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		name string
+		args []string
+	}{
+		{"min_parents_zero", []string{"rev-list", "--count", "--min-parents=0", "HEAD"}},
+		{"max_parents_one", []string{"rev-list", "--count", "--max-parents=1", "HEAD"}},
+		{"max_parents_neg_one", []string{"rev-list", "--count", "--max-parents=-1", "HEAD"}},
+		{"min_parents_neg_one", []string{"rev-list", "--count", "--min-parents=-1", "HEAD"}},
+	}
+	for _, tc := range validCases {
+		t.Run("pure/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			hardened := hardenGitPrecheckArgs(tc.args)
+			if hasProtectedExcludeArg(hardened) {
+				t.Fatalf("hardenGitPrecheckArgs(%v) unexpectedly appended excludes: %v", tc.args, hardened)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{"bare_min_parents", []string{"rev-list", "--min-parents", "HEAD"}},
+		{"bare_max_parents", []string{"rev-list", "--max-parents", "HEAD"}},
+		{"empty_min_parents", []string{"rev-list", "--min-parents=", "HEAD"}},
+		{"empty_max_parents", []string{"rev-list", "--max-parents=", "HEAD"}},
+		{"non_int_min_parents", []string{"rev-list", "--min-parents=abc", "HEAD"}},
+		{"trailing_junk_max_parents", []string{"rev-list", "--max-parents=1a", "HEAD"}},
+		{"dash_only_min_parents", []string{"rev-list", "--min-parents=-", "HEAD"}},
+		{"whitespace_min_parents", []string{"rev-list", "--min-parents= 1", "HEAD"}},
+		{"overflow_max_parents", []string{"rev-list", "--max-parents=99999999999999999999999", "HEAD"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			hardened := hardenGitPrecheckArgs(tc.args)
+			if !hasProtectedExcludeArg(hardened) {
+				t.Fatalf("hardenGitPrecheckArgs(%v) did NOT append excludes: %v", tc.args, hardened)
+			}
+		})
+	}
+}
+
+func TestPrecheck3125R4P32ShortlogWrapArgValidation(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		name string
+		args []string
+	}{
+		{"bare_w", []string{"shortlog", "-w", "HEAD"}},
+		{"w0", []string{"shortlog", "-w0", "HEAD"}},
+		{"w0_6_9", []string{"shortlog", "-w0,6,9", "HEAD"}},
+		{"w0_100_200", []string{"shortlog", "-w0,100,200", "HEAD"}},
+		{"w80", []string{"shortlog", "-w80", "HEAD"}},
+		{"w80_6", []string{"shortlog", "-w80,6", "HEAD"}},
+		{"w80_6_9", []string{"shortlog", "-w80,6,9", "HEAD"}},
+		{"w10_6_9", []string{"shortlog", "-w10,6,9", "HEAD"}},
+		{"w7_6_6", []string{"shortlog", "-w7,6,6", "HEAD"}},
+		{"w_default_width", []string{"shortlog", "-w,6,9", "HEAD"}},
+		{"w10_default_indents", []string{"shortlog", "-w10,,", "HEAD"}},
+		{"bundled_snw80_6_9", []string{"shortlog", "-snw80,6,9", "HEAD"}},
+	}
+	for _, tc := range validCases {
+		t.Run("pure/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			hardened := hardenGitPrecheckArgs(tc.args)
+			if hasProtectedExcludeArg(hardened) {
+				t.Fatalf("hardenGitPrecheckArgs(%v) unexpectedly appended excludes: %v", tc.args, hardened)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{"four_segments", []string{"shortlog", "-w80,6,9,0", "HEAD"}},
+		{"width_lt_indents", []string{"shortlog", "-w1,9,10", "HEAD"}},
+		{"width_eq_indent1", []string{"shortlog", "-w10,10,5", "HEAD"}},
+		{"width_eq_indent2", []string{"shortlog", "-w10,5,10", "HEAD"}},
+		{"width_eq_default_indent2", []string{"shortlog", "-w9,6,9", "HEAD"}},
+		{"width_lt_default_indent2_empty", []string{"shortlog", "-w7,6,", "HEAD"}},
+		{"negative_width", []string{"shortlog", "-w-1", "HEAD"}},
+		{"negative_indent", []string{"shortlog", "-w80,-1,9", "HEAD"}},
+		{"trailing_alpha", []string{"shortlog", "-w80,6,9a", "HEAD"}},
+		{"overflow_width", []string{"shortlog", "-w9999999999999999999999", "HEAD"}},
+		{"four_empty_segments", []string{"shortlog", "-w80,,,", "HEAD"}},
+		{"unsupported_long_width", []string{"shortlog", "--width=80", "HEAD"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			hardened := hardenGitPrecheckArgs(tc.args)
+			if !hasProtectedExcludeArg(hardened) {
+				t.Fatalf("hardenGitPrecheckArgs(%v) did NOT append excludes: %v", tc.args, hardened)
+			}
+		})
+	}
+}
