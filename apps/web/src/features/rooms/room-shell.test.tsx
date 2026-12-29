@@ -975,9 +975,12 @@ describe("Room shell mention notifications", () => {
     };
 
     const liveRegion = screen.getByTestId("another-me-arrived-live-region");
+    expect(liveRegion).not.toHaveAttribute("role", "status");
     expect(liveRegion).toHaveAttribute("aria-live", "polite");
+    expect(liveRegion).toHaveAttribute("aria-atomic", "true");
     expect(liveRegion).toHaveTextContent("");
     expect(within(liveRegion).queryAllByRole("button")).toEqual([]);
+    expect(screen.queryByRole("status")).toBeNull();
 
     pushArrival("new-arrival-1", "The notes are ready.");
     const banner = await screen.findByRole("complementary", notice);

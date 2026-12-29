@@ -324,6 +324,8 @@ function RoomShellReady({
     activeRoomId,
     agentActorId: anotherMe?.agent_actor_id,
     anotherMeRoomId,
+    client,
+    queryClient,
     rooms: roomsQuery.data?.items,
     tenantId,
   });
@@ -584,11 +586,8 @@ function RoomShellReady({
                     aria-live="polite"
                     className="sr-only"
                     data-testid="another-me-arrived-live-region"
-                    role="status"
                   >
-                    {arrived.arrival
-                      ? `${arrived.arrival.name}: ${arrived.arrival.text}`
-                      : ""}
+                    {arrived.announcement}
                   </div>
                 </>
               }

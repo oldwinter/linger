@@ -5139,9 +5139,9 @@ button.question-choice:focus-visible {
   padding: 0.625rem 0.75rem;
 }
 
-.another-me-arrived-floating[data-constrained="true"] .another-me-arrived-list {
-  padding-right: 2px;
-  padding-bottom: 2px;
+.another-me-arrived-floating[data-compact-entry="true"]
+  .another-me-arrived-card {
+  padding: 0 0.625rem;
 }
 
 .another-me-arrived-card {
