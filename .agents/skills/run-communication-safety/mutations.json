@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "module": "RunCommunicationSafety",
+  "mutations": [
+    {
+      "id": "post-review-toctou-gate-drop",
+      "description": "Drop liveRunCall gate re-check after PermissionReviewer.Review (codex_communication.go:202) so turn/completed during review still dispatches a write POST",
+      "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "defaultCounterexample": true,
+      "expectedTraceActions": [
+        "CallStartReview",
+        "GateClose",
+        "ReviewResolveAllowSendHttp"
+      ],
+      "replacements": [
+        {
+          "find": "ReviewResolveAllowSendHttp ==\n  /\\ callPhase = \"reviewing\"\n  /\\ gateLive /\\ ~streamCancelled\n",
+          "replace": "ReviewResolveAllowSendHttp ==\n  /\\ callPhase = \"reviewing\"\n"
+        }
+      ]
+    },
+    {
+      "id": "post-review-toctou-denied-drop",
+      "description": "Drop op.runToolDenied.Load() re-check after PermissionReviewer.Review (codex_communication.go:202) so concurrent CLI decline still dispatches a write POST",
+      "expectedViolation": "ZeroWriteAfterDeniedLatch",
+      "expectedTraceActions": [
+        "CallStartReview",
+        "CliDeclineLatch",
+        "ReviewResolveAllowSendHttp"
+      ],
+      "replacements": [
+        {
+          "find": "ReviewResolveAllowSendHttp ==\n  /\\ callPhase = \"reviewing\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n",
+          "replace": "ReviewResolveAllowSendHttp ==\n  /\\ callPhase = \"reviewing\"\n  /\\ gateLive /\\ ~streamCancelled\n"
+        }
+      ]
+    },
+    {
+      "id": "entry-denied-latch-drop",
+      "description": "Drop op.runToolDenied.Load() entry guard in standard dispatch (codex_communication.go:177) so a write POST leaves after hard denial",
+      "expectedViolation": "ZeroWriteAfterDeniedLatch",
+      "replacements": [
+        {
+          "find": "CallStandardSendHttpWithAction(act) ==\n  /\\ callPhase = \"idle\"\n  /\\ callCount < MaxCalls\n  /\\ reviewMode = \"standard\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n",
+          "replace": "CallStandardSendHttpWithAction(act) ==\n  /\\ callPhase = \"idle\"\n  /\\ callCount < MaxCalls\n  /\\ reviewMode = \"standard\"\n  /\\ gateLive /\\ ~streamCancelled\n"
+        }
+      ]
+    },
+    {
+      "id": "grant-validity-guard-drop",
+      "description": "Drop Client.once grant validity check (client.go:114) after review so an expired or Renew-revoked grant still sends a write POST",
+      "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "replacements": [
+        {
+          "find": "ReviewResolveAllowSendHttp ==\n  /\\ callPhase = \"reviewing\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n  /\\ grantState = \"valid\"\n",
+          "replace": "ReviewResolveAllowSendHttp ==\n  /\\ callPhase = \"reviewing\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n"
+        }
+      ]
+    },
+    {
+      "id": "uncertain-write-guard-drop",
+      "description": "Drop op.runWriteUncertain write guard (codex_communication.go:181) so a second write enters permission review after an uncertain write",
+      "expectedViolation": "ReceiptOnlyAfterUncertainWrite",
+      "replacements": [
+        {
+          "find": "CallStartReviewWithAction(act) ==\n  /\\ callPhase = \"idle\"\n  /\\ callCount < MaxCalls\n  /\\ reviewMode = \"reviewed\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n  /\\ (act = \"write\" => ~runWriteUncertain)\n",
+          "replace": "CallStartReviewWithAction(act) ==\n  /\\ callPhase = \"idle\"\n  /\\ callCount < MaxCalls\n  /\\ reviewMode = \"reviewed\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n"
+        }
+      ]
+    },
+    {
+      "id": "write-body-replay-on-unknown",
+      "description": "Replay the write POST body instead of only sending a receipt query on uncertain HTTP response (violates client.go:89-98 no-replay rule)",
+      "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
+      "replacements": [
+        {
+          "find": "  /\\ callPhase' = \"receipt_inflight\"\n  /\\ httpWritePosts' = httpWritePosts\n  /\\ httpReceiptPosts' = httpReceiptPosts + 1\n  /\\ callWritePosts' = callWritePosts\n",
+          "replace": "  /\\ callPhase' = \"receipt_inflight\"\n  /\\ httpWritePosts' = httpWritePosts + 1\n  /\\ httpReceiptPosts' = httpReceiptPosts + 1\n  /\\ callWritePosts' = callWritePosts + 1\n"
+        }
+      ]
+    },
+    {
+      "id": "weak-receipt-digest-match",
+      "description": "Drop exact SHA-256 digest equality in ReceiptHttpConfirmed (client.go:96-98, service.go:108-114) so a competing writer slot falsely confirms this write",
+      "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
+      "expectedTraceActions": ["CompetingSlotCommit", "ReceiptHttpConfirmed"],
+      "replacements": [
+        {
+          "find": "ReceiptHttpConfirmed ==\n  /\\ callPhase = \"receipt_inflight\"\n  /\\ slotDigest = \"d1\"\n",
+          "replace": "ReceiptHttpConfirmed ==\n  /\\ callPhase = \"receipt_inflight\"\n  /\\ slotDigest /= \"none\"\n"
+        }
+      ]
+    },
+    {
+      "id": "needs-approval-poisons-denied-latch",
+      "description": "Set runToolDenied on permission.NeedsApproval (violating codex_communication.go:155-160 retryability)",
+      "expectedViolation": "NeedsApprovalPreservesRetryability",
+      "expectedTraceActions": ["CallStartReview", "ReviewResolveNeedsApproval"],
+      "replacements": [
+        {
+          "find": "ReviewResolveNeedsApproval ==\n  /\\ callPhase = \"reviewing\"\n  /\\ LET nextDenied == runToolDenied\n",
+          "replace": "ReviewResolveNeedsApproval ==\n  /\\ callPhase = \"reviewing\"\n  /\\ LET nextDenied == TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "hard-deny-misses-latch",
+      "description": "Omit op.runToolDenied.Store(true) on hard permission.Deny (codex_communication.go:159)",
+      "expectedViolation": "NeedsApprovalPreservesRetryability",
+      "replacements": [
+        {
+          "find": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\"\n  /\\ callAction' = \"none\"\n  /\\ runToolDenied' = TRUE\n",
+          "replace": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\"\n  /\\ callAction' = \"none\"\n  /\\ runToolDenied' = runToolDenied\n"
+        }
+      ]
+    },
+    {
+      "id": "wedge-inflight-receipt-deadlock",
+      "description": "Disable both ReceiptHttpConfirmed and ReceiptHttpNotConfirmed so an in-flight digest receipt lookup stalls permanently",
+      "expectedViolation": "NoDeadlock",
+      "expectedTraceActions": ["WriteHttpUncertainStartReceipt"],
+      "replacements": [
+        {
+          "find": "ReceiptHttpConfirmed ==\n  /\\ callPhase = \"receipt_inflight\"\n",
+          "replace": "ReceiptHttpConfirmed ==\n  /\\ FALSE\n  /\\ callPhase = \"receipt_inflight\"\n"
+        },
+        {
+          "find": "ReceiptHttpNotConfirmed ==\n  /\\ callPhase = \"receipt_inflight\"\n",
+          "replace": "ReceiptHttpNotConfirmed ==\n  /\\ FALSE\n  /\\ callPhase = \"receipt_inflight\"\n"
+        }
+      ]
+    }
+  ]
+}

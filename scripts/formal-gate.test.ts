@@ -750,8 +750,11 @@ describe("tlc-rules: parseTlcCoverage, findZeroHitActions, and compareCoverageAc
 });
 
 describe("mutations manifest validation and replacement matching", () => {
-  it("validates both repository mutations.json manifests against their real .cfg and .tla files", () => {
+  it("validates all repository mutations.json manifests against their real .cfg and .tla files", () => {
     const manifest = loadManifest();
+    expect(manifest.models.map((entry) => entry.id)).toContain(
+      "run-communication-safety",
+    );
     for (const entry of manifest.models) {
       expect(entry.mutations).toBeTruthy();
       const cfgText = readFileSync(join(process.cwd(), entry.config), "utf8");
@@ -1330,8 +1333,11 @@ describe("crosscheck-runner: classifyCrosscheckOutcome, renderTlaValue, and fail
     );
   });
 
-  it("validates both repository crosscheck manifests and rejects malformed manifests", () => {
+  it("validates all repository crosscheck manifests and rejects malformed manifests", () => {
     const gateManifest = loadManifest();
+    expect(gateManifest.models.map((entry) => entry.id)).toContain(
+      "run-communication-safety",
+    );
     for (const entry of gateManifest.models) {
       expect(entry.crosscheck?.manifest).toBeTruthy();
       expect(entry.crosscheck?.script).toBeTruthy();

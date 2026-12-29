@@ -142,6 +142,61 @@
         "ReleaseLiveWaiter",
         "Quiescent"
       ]
+    },
+    {
+      "id": "run-communication-safety",
+      "skill": ".agents/skills/run-communication-safety",
+      "script": ".agents/skills/run-communication-safety/scripts/check.mjs",
+      "config": ".agents/skills/run-communication-safety/RunCommunicationSafety.cfg",
+      "mutations": ".agents/skills/run-communication-safety/mutations.json",
+      "runMutationsInDefaultGate": true,
+      "crosscheck": {
+        "script": ".agents/skills/run-communication-safety/crosscheck/replay.mjs",
+        "manifest": ".agents/skills/run-communication-safety/crosscheck/manifest.json",
+        "minTraces": 35
+      },
+      "expectedChecks": [
+        "NoDeadlock",
+        "ZeroWriteAfterDeniedLatch",
+        "ReceiptOnlyAfterUncertainWrite",
+        "NoWriteBodyReplayAndDigestExactReceipt",
+        "NoWriteWhenGateClosedOrGrantInvalid",
+        "NeedsApprovalPreservesRetryability"
+      ],
+      "expectedActions": [
+        "Init",
+        "GateClose",
+        "StreamCancel",
+        "CliDeclineLatch",
+        "GrantExpire",
+        "RenewFail",
+        "RenewSuccess",
+        "CompetingSlotCommit",
+        "LateWriteCommit",
+        "CallRejectedGateClosed",
+        "CallRejectedDeniedLatch",
+        "CallRejectedInvalidPayload",
+        "CallBlockedWriteUncertain",
+        "CallStartReview",
+        "CallStandardGrantDenied",
+        "CallStandardSendHttp",
+        "ReviewResolveDeny",
+        "ReviewResolveNeedsApproval",
+        "ReviewResolveUnavailable",
+        "ReviewResolveAllowPostCheckReject",
+        "ReviewResolveAllowSendHttp",
+        "WriteHttpConfirmed",
+        "WriteHttpDenied",
+        "WriteHttpConflict",
+        "WriteHttpUncertainStartReceipt",
+        "WriteHttpUncertainSkipReceipt",
+        "ReceiptHttpConfirmed",
+        "ReceiptHttpNotConfirmed",
+        "StatusHttpConfirmed",
+        "StatusHttpDenied",
+        "StatusHttpNonConfirm",
+        "Quiescent"
+      ]
     }
   ]
 }

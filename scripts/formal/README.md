@@ -3,7 +3,7 @@
 Run the repository-owned gate with `pnpm formal:check`.
 Run the full non-vacuity mutation suite across all TLC models with
 `node scripts/formal/formal-gate.mjs --mutate`.
-Run real-code TypeScript trace-replay conformance (`crosscheck`) across all
+Run real-code trace-replay conformance (`crosscheck`) across all
 TLC models with `node scripts/formal/formal-gate.mjs --crosscheck`.
 
 ## Architecture
@@ -11,8 +11,9 @@ TLC models with `node scripts/formal/formal-gate.mjs --crosscheck`.
 The gate runs two layers with bounded parallelism (`Math.min(3, os.availableParallelism())`):
 
 1. **Shared strict TLC runner** ([tlc-rules.mjs](./tlc-rules.mjs) + [tlc-runner.mjs](./tlc-runner.mjs)):
-   - Thin skill entrypoints under `.agents/skills/document-durability/scripts/check.mjs`
-     and `.agents/skills/runner-operation-lifecycle/scripts/check.mjs` delegate to
+   - Thin skill entrypoints under `.agents/skills/document-durability/scripts/check.mjs`,
+     `.agents/skills/runner-operation-lifecycle/scripts/check.mjs`, and
+     `.agents/skills/run-communication-safety/scripts/check.mjs` delegate to
      `tlc-runner.mjs` with pinned TLC v1.7.4 (`tla2tools.jar`, SHA-256 verified,
      cached under `~/.cache/linger-formal-verification/`) and a private
      `java.io.tmpdir` per invocation.
@@ -41,12 +42,14 @@ The gate runs two layers with bounded parallelism (`Math.min(3, os.availablePara
      `--counterexample` (default counterexample check) and `--mutate` (runs all
      mutations in isolated temp copies and requires each to produce
      `COUNTEREXAMPLE` on its exact expected violation). Default
-     `pnpm formal:check` also runs the fast `document-durability` mutation suite.
+     `pnpm formal:check` also runs the fast `document-durability` and
+     `run-communication-safety` mutation suites.
    - **Real-code trace-replay `crosscheck`** ([crosscheck-runner.mjs](./crosscheck-runner.mjs)):
      invoked via `node scripts/formal/formal-gate.mjs --crosscheck` (or per-skill
      `.agents/skills/<model>/crosscheck/replay.mjs`). Drives dedicated Vitest
-     recorders with `LINGER_FORMAL_CROSSCHECK_DIR=<tmp>` (standard `vitest`
-     runs remain fast and Java-free), generates temporary `TraceData.tla` and
+     recorders (`LINGER_FORMAL_CROSSCHECK_DIR=<tmp>`) and Go `-tags formal_trace`
+     recorders (`RUN_COMM_FORMAL_TRACE_DIR=<tmp>`) so default unit tests remain
+     fast and Java-free, generates temporary `TraceData.tla` and
      `MCTrace.cfg` in isolated `mkdtemp` workspaces without mutating tracked
      `.tla` files, and replays every JSONL trace through TLC v1.7.4 using
      fail-closed verdict inversion (`COUNTEREXAMPLE` strictly on
