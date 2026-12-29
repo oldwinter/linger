@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { createJsonLogger, serviceCredential } from "@linger/service-kit/node";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { startHttpHost } from "../src/http-host.js";
 import {
@@ -875,6 +875,280 @@ describe("mountLocalAiLabRoutes", () => {
       await httpHost.close();
       mockLocalLlm.closeAllConnections?.();
       await new Promise<void>((resolve) => mockLocalLlm.close(() => resolve()));
+    }
+  });
+
+  it("preserves explicit loopbackLlmUrl port 8000 provenance across cold ONNX switches and managed oMLX port migrations", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "local-ai-lab-p2-3-"));
+    tempDirs.push(dir);
+
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const onnxKeyFile = path.join(dir, "onnx-lab.key");
+    await writeFile(onnxKeyFile, "onnx-lab-canary\n", { mode: 0o600 });
+    await writeFile(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        provider: "onnx-runtime",
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: onnxKeyFile,
+      }),
+      { mode: 0o600 },
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      LINGER_SECRET_SEED: "test-local-ai-lab-8000-provenance-seed-0123456789",
+      LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+    };
+    const token = serviceCredential("node-services-internal", env)!;
+
+    const realFetch = globalThis.fetch;
+    const seen8000Urls: string[] = [];
+    const seen8000Auths: Array<string | null> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.startsWith("http://127.0.0.1:8000/")) {
+          seen8000Urls.push(url);
+          seen8000Auths.push(new Headers(init?.headers).get("authorization"));
+          if (url.endsWith("/v1/models/status")) {
+            return Response.json({
+              model_memory_used: 4 * 1024 ** 3,
+              models: [
+                {
+                  id: "explicit-lab-8000-qwen",
+                  model_type: "llm",
+                  loaded: true,
+                  memory_bytes: 4 * 1024 ** 3,
+                },
+              ],
+            });
+          }
+          if (url.endsWith("/v1/chat/completions")) {
+            return Response.json({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      verdict: "proceed",
+                      summary: "Explicit Lab :8000 answered.",
+                      consensus: [],
+                      disagreements: [],
+                      risks: [],
+                      recommended_actions: ["Ship cleanly."],
+                    }),
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 12, completion_tokens: 8 },
+            });
+          }
+        }
+        if (
+          url.startsWith("http://127.0.0.1:41234/") ||
+          url.startsWith("http://127.0.0.1:8123/")
+        ) {
+          throw new Error(`Unexpected redirected request to ${url}`);
+        }
+        return realFetch(input, init);
+      });
+
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    let handle: Awaited<ReturnType<typeof mountLocalAiLabRoutes>> | undefined;
+    try {
+      handle = await mountLocalAiLabRoutes({
+        http: httpHost,
+        logger: createJsonLogger({
+          service: "node-services-test",
+          level: "off",
+        }),
+        loopbackLlmUrl: "http://127.0.0.1:8000",
+        environment: env,
+        storageRoot: path.join(dir, "lab"),
+      });
+      httpHost.finishStartup();
+
+      const snap = await handle.syncOmlxAvailability();
+      expect(snap.localModelAvailable).toBe(true);
+      expect(snap.activeLocalModelId).toBe("explicit-lab-8000-qwen");
+
+      const debateRes = await realFetch(
+        `${httpHost.url}/internal/v1/local-arena/debates`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            topic: "Explicit port 8000 provenance during cold ONNX switch",
+            rounds: 1,
+            personas: [
+              {
+                presetId: "sharp_pm",
+                modelId: "explicit-lab-8000-qwen",
+                provider: "local",
+              },
+              {
+                presetId: "paranoid_security",
+                modelId: "explicit-lab-8000-qwen",
+                provider: "local",
+              },
+            ],
+          }),
+        },
+      );
+      const rawBody = await debateRes.text();
+      expect(debateRes.status, rawBody).toBe(200);
+      expect(seen8000Urls.some((u) => u.endsWith("/v1/chat/completions"))).toBe(
+        true,
+      );
+      expect(seen8000Auths.every((a) => a === null)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      await handle?.stop();
+      await httpHost.close();
+    }
+  });
+
+  it("keeps Arena and Hybrid Router provenance aligned for raw full-length :8000/v1/chat/completions env URL pairs while ONNX owns :41234", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "local-ai-lab-p2-1-r4-"));
+    tempDirs.push(dir);
+
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const onnxKeyFile = path.join(dir, "onnx-lab-r4.key");
+    await writeFile(onnxKeyFile, "onnx-lab-r4-canary\n", { mode: 0o600 });
+    await writeFile(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        provider: "onnx-runtime",
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: onnxKeyFile,
+      }),
+      { mode: 0o600 },
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      LINGER_SECRET_SEED: "test-local-ai-lab-raw-full-8000-seed-0123456789",
+      LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+      OMLX_BASE_URL: "http://127.0.0.1:8000/v1/chat/completions",
+    };
+    const token = serviceCredential("node-services-internal", env)!;
+
+    const realFetch = globalThis.fetch;
+    let modelPosts = 0;
+    const seen8000Auths: Array<string | null> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.startsWith("http://127.0.0.1:8000/")) {
+          seen8000Auths.push(new Headers(init?.headers).get("authorization"));
+          if (url.endsWith("/v1/models/status")) {
+            return Response.json({
+              model_memory_used: 4 * 1024 ** 3,
+              models: [
+                {
+                  id: "explicit-raw-8000-qwen",
+                  model_type: "llm",
+                  loaded: true,
+                  memory_bytes: 4 * 1024 ** 3,
+                },
+              ],
+            });
+          }
+          if (url.endsWith("/v1/chat/completions")) {
+            modelPosts += 1;
+            return Response.json({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      verdict: "proceed",
+                      summary: "Explicit raw full :8000 answered.",
+                      consensus: [],
+                      disagreements: [],
+                      risks: [],
+                      recommended_actions: ["Keep provenance explicit."],
+                    }),
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 14, completion_tokens: 9 },
+            });
+          }
+        }
+        if (url.startsWith("http://127.0.0.1:41234/")) {
+          throw new Error(`Unexpected request to ONNX port ${url}`);
+        }
+        return realFetch(input, init);
+      });
+
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    let handle: Awaited<ReturnType<typeof mountLocalAiLabRoutes>> | undefined;
+    try {
+      handle = await mountLocalAiLabRoutes({
+        http: httpHost,
+        logger: createJsonLogger({
+          service: "node-services-test",
+          level: "off",
+        }),
+        environment: env,
+        storageRoot: path.join(dir, "lab"),
+      });
+      httpHost.finishStartup();
+
+      const snap = await handle.syncOmlxAvailability();
+      expect(snap.localModelAvailable).toBe(true);
+      expect(snap.activeLocalModelId).toBe("explicit-raw-8000-qwen");
+
+      const debateRes = await realFetch(
+        `${httpHost.url}/internal/v1/local-arena/debates`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            topic: "Raw full :8000/v1/chat/completions provenance parity",
+            rounds: 1,
+            personas: [
+              {
+                presetId: "sharp_pm",
+                modelId: "explicit-raw-8000-qwen",
+                provider: "local",
+              },
+              {
+                presetId: "paranoid_security",
+                modelId: "explicit-raw-8000-qwen",
+                provider: "local",
+              },
+            ],
+          }),
+        },
+      );
+      const rawBody = await debateRes.text();
+      expect(debateRes.status, rawBody).toBe(200);
+      expect(modelPosts).toBe(3);
+      expect(seen8000Auths.every((a) => a === null)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      await handle?.stop();
+      await httpHost.close();
     }
   });
 });

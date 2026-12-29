@@ -165,3 +165,76 @@ export function authorizationLink(
   )
     return url;
 }
+
+export type OmlxDescriptorProviderClassification =
+  | { readonly kind: "omlx" }
+  | { readonly kind: "non_chat_provider"; readonly provider: string }
+  | { readonly kind: "invalid" };
+
+const NON_SPACE_PROVIDER_WHITESPACE_RE = /[^\S ]/u;
+
+function hasDisallowedProviderChars(value: string): boolean {
+  if (NON_SPACE_PROVIDER_WHITESPACE_RE.test(value)) {
+    return true;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLocalMlxChatProvider(normalized: string): boolean {
+  if (
+    normalized === "omlx" ||
+    normalized === "mlx" ||
+    normalized === "mlx-lm" ||
+    normalized === "mlx_lm" ||
+    normalized.startsWith("omlx-") ||
+    normalized.startsWith("localmodels-lib-omlx")
+  ) {
+    return true;
+  }
+  if (normalized === "localmodels-lib-mlx") {
+    return true;
+  }
+  if (normalized.startsWith("localmodels-lib-mlx-")) {
+    return (
+      !normalized.startsWith("localmodels-lib-mlx-audio") &&
+      !normalized.startsWith("localmodels-lib-mlx-video")
+    );
+  }
+  return false;
+}
+
+/**
+ * Classifies the `provider` field of a v1 `omlx-runtime.json` descriptor.
+ * Reserves the legacy oMLX default strictly for an omitted (`undefined`)
+ * `provider` field; accepts `"omlx"` and `"mlx"` local chat variants while
+ * rejecting explicit empty or whitespace-only strings, `null`, non-strings,
+ * and control characters.
+ */
+export function classifyOmlxDescriptorProvider(
+  rawProvider: unknown,
+): OmlxDescriptorProviderClassification {
+  if (rawProvider === undefined) {
+    return { kind: "omlx" };
+  }
+  if (
+    typeof rawProvider !== "string" ||
+    hasDisallowedProviderChars(rawProvider)
+  ) {
+    return { kind: "invalid" };
+  }
+  const trimmed = rawProvider.trim();
+  if (trimmed.length === 0) {
+    return { kind: "invalid" };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (isLocalMlxChatProvider(normalized)) {
+    return { kind: "omlx" };
+  }
+  return { kind: "non_chat_provider", provider: normalized };
+}
