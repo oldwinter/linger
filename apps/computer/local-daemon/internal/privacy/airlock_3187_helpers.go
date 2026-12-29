@@ -328,6 +328,8 @@ func normalizeJSONNumberForInspection(raw string) (string, bool) {
 func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, prev byte) int {
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	j := payloadStart
+	lineStart := payloadStart
+	lineContiguous := true
 	accB64Len := 0
 	sawPad := false
 	prefixNonText := false
@@ -359,6 +361,9 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 				newlines++
 				hasLineBreak = true
 			} else if s[wsEnd] == '\r' {
+				if wsEnd+1 >= limit || s[wsEnd+1] != '\n' {
+					newlines++
+				}
 				hasLineBreak = true
 			}
 			wsEnd++
@@ -392,8 +397,8 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 				break
 			}
 			if shouldStopUnwrappedBase64Continuation(
-				s, payloadStart, j, tokEnd, limit, prev,
-				nextTok, hasLineBreak, &prefixNonText,
+				s, payloadStart, lineStart, j, wsEnd, tokEnd, limit, prev,
+				lineContiguous, rawNextTok, nextTok, hasLineBreak, &prefixNonText,
 			) {
 				break
 			}
@@ -401,9 +406,157 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 		if closeDelim == 0 && len(nextTok) < len(rawNextTok) {
 			return wsEnd + len(nextTok)
 		}
+		if hasLineBreak {
+			lineStart = wsEnd
+			lineContiguous = true
+		} else {
+			lineContiguous = false
+		}
 		j = wsEnd
 	}
 	return j
+}
+
+type mimeLineTermination uint8
+
+const (
+	mimeTermInvalid mimeLineTermination = iota
+	mimeTermFinal
+	mimeTermLineBreak
+)
+
+func isMIMEClosingStructuralDelim(c byte) bool {
+	switch c {
+	case '"', '\'', ')', ']', '}', '>', ',', ';':
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyMIMELineTermination(s string, nextEnd, limit int) (mimeLineTermination, int) {
+	if nextEnd >= limit {
+		return mimeTermFinal, limit
+	}
+	c := s[nextEnd]
+	if isMIMEClosingStructuralDelim(c) {
+		return mimeTermFinal, nextEnd
+	}
+	if c == '\r' || c == '\n' {
+		return mimeTermLineBreak, nextEnd
+	}
+	if c == ' ' || c == '\t' {
+		p := nextEnd + 1
+		for p < limit && (s[p] == ' ' || s[p] == '\t') {
+			p++
+		}
+		if p >= limit {
+			return mimeTermFinal, limit
+		}
+		if s[p] == '\r' || s[p] == '\n' {
+			return mimeTermLineBreak, p
+		}
+		return mimeTermInvalid, nextEnd
+	}
+	return mimeTermInvalid, nextEnd
+}
+
+func hasValidTrailingBase64Pad(tok string) bool {
+	if len(tok) < 4 || len(tok)%4 != 0 || !strings.HasSuffix(tok, "=") {
+		return false
+	}
+	trimmed := strings.TrimRight(tok, "=")
+	padCount := len(tok) - len(trimmed)
+	if padCount < 1 || padCount > 2 || trimmed == "" {
+		return false
+	}
+	return isCompactBase64Token(tok)
+}
+
+func peekFollowingMIMELine(s string, lineBreakPos, limit int, prev byte, maxLineLen int) bool {
+	p := lineBreakPos
+	newlines := 0
+	for p < limit && isASCIIWhitespace(s[p]) {
+		if s[p] == '\n' || (s[p] == '\r' && (p+1 >= limit || s[p+1] != '\n')) {
+			newlines++
+		}
+		p++
+	}
+	if newlines >= 2 || p >= limit {
+		return false
+	}
+	tokEnd := p
+	for tokEnd < limit && !isASCIIWhitespace(s[tokEnd]) {
+		if prev == '=' && (s[tokEnd] == ']' || s[tokEnd] == ')' || s[tokEnd] == '>' || s[tokEnd] == '}' || s[tokEnd] == '"' || s[tokEnd] == '\'') {
+			break
+		}
+		tokEnd++
+	}
+	rawTok := s[p:tokEnd]
+	tok := strings.TrimRight(rawTok, `'"<>)]}.!?;,:`)
+	if tok == "" || !isBase64OrPercentToken(tok) || isOrdinaryProseWord(tok) {
+		return false
+	}
+	term, _ := classifyMIMELineTermination(s, p+len(tok), limit)
+	if term == mimeTermInvalid {
+		return false
+	}
+	unesc := unescapePercentIfNeeded(tok)
+	if unesc == "" || !isCompactBase64Token(unesc) || len(unesc) > maxLineLen {
+		return false
+	}
+	if strings.ContainsRune(unesc, '=') {
+		return hasValidTrailingBase64Pad(unesc)
+	}
+	if len(unesc) <= 12 && isPureASCIIWord(unesc) {
+		return false
+	}
+	return len(unesc)%4 == 0
+}
+
+func isStructuralMIMEWrappedContinuation(
+	s string,
+	lineStart, j, wsEnd, limit int,
+	prev byte,
+	lineContiguous bool,
+	nextTok, nextUnesc string,
+	nextDecOK bool,
+) bool {
+	if !lineContiguous || !nextDecOK || !isCompactBase64Token(nextUnesc) {
+		return false
+	}
+	if !isBase64OrPercentToken(s[lineStart:j]) {
+		return false
+	}
+	prevLineLen := len(unescapePercentIfNeeded(s[lineStart:j]))
+	if prevLineLen == 0 || prevLineLen%4 != 0 {
+		return false
+	}
+
+	nextEnd := wsEnd + len(nextTok)
+	term, nextBreakPos := classifyMIMELineTermination(s, nextEnd, limit)
+	if term == mimeTermInvalid {
+		return false
+	}
+
+	if strings.ContainsRune(nextUnesc, '=') {
+		return hasValidTrailingBase64Pad(nextUnesc)
+	}
+	if len(nextUnesc)%4 != 0 {
+		return false
+	}
+
+	if prevLineLen >= 60 {
+		if len(nextUnesc) <= 12 && isPureASCIIWord(nextUnesc) {
+			return false
+		}
+		return len(nextUnesc) <= prevLineLen
+	}
+
+	return prevLineLen >= 32 &&
+		len(nextUnesc) == prevLineLen &&
+		term == mimeTermLineBreak &&
+		peekFollowingMIMELine(s, nextBreakPos, limit, prev, prevLineLen)
 }
 
 func unescapePercentIfNeeded(raw string) string {
@@ -456,7 +609,6 @@ func isValidUnwrappedBase64PairContinuation(
 	tokEnd, limit int,
 	prev byte,
 	nextUnesc string,
-	hasLineBreak bool,
 ) bool {
 	afterTok, ok := peekNextUnwrappedBase64Token(s, tokEnd, limit, prev)
 	if !ok {
@@ -466,17 +618,16 @@ func isValidUnwrappedBase64PairContinuation(
 	if afterUnesc == "" || (len(nextUnesc)+len(afterUnesc))%4 != 0 {
 		return false
 	}
-	if pairDec, decOK := decodeBoundedBase64(nextUnesc + afterUnesc); decOK && isValidAuditableTextBytes(pairDec) {
-		return true
-	}
-	return hasLineBreak && len(nextUnesc) >= 16 && len(nextUnesc)%4 == 0 && !isPureASCIIWord(nextUnesc)
+	pairDec, decOK := decodeBoundedBase64(nextUnesc + afterUnesc)
+	return decOK && isValidAuditableTextBytes(pairDec)
 }
 
 func shouldStopUnwrappedBase64Continuation(
 	s string,
-	payloadStart, j, tokEnd, limit int,
+	payloadStart, lineStart, j, wsEnd, tokEnd, limit int,
 	prev byte,
-	nextTok string,
+	lineContiguous bool,
+	rawNextTok, nextTok string,
 	hasLineBreak bool,
 	prefixNonText *bool,
 ) bool {
@@ -495,7 +646,14 @@ func shouldStopUnwrappedBase64Continuation(
 	if nextAuditable && (len(nextUnesc)%4 == 0 || hasPad || !allUpper) {
 		return false
 	}
-	if isValidUnwrappedBase64PairContinuation(s, tokEnd, limit, prev, nextUnesc, hasLineBreak) {
+	if len(nextTok) == len(rawNextTok) &&
+		isValidUnwrappedBase64PairContinuation(s, tokEnd, limit, prev, nextUnesc) {
+		return false
+	}
+	if hasLineBreak && isStructuralMIMEWrappedContinuation(
+		s, lineStart, j, wsEnd, limit, prev, lineContiguous,
+		nextTok, nextUnesc, nextDecOK,
+	) {
 		return false
 	}
 

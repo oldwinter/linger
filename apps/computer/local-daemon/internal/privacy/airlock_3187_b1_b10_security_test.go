@@ -704,73 +704,78 @@ func TestAirlockIssue3187B7B8B9B10ProtocolHeadersNumbersDataURIQueryCompactAndZW
 
 	t.Run("b9_data_uri_whitespace_split_colon_prefix_and_query_guard", func(t *testing.T) {
 		t.Parallel()
-		b64OpenAI := base64.StdEncoding.EncodeToString([]byte(openAIKey))
-		b64NulOpenAI := base64.StdEncoding.EncodeToString([]byte("\x00" + openAIKey))
-		b64SecretSSN := base64.StdEncoding.EncodeToString([]byte("SECRET: 123-45-6789"))
-		b64Asia := base64.StdEncoding.EncodeToString([]byte(asiaKey))
+		b64 := base64.StdEncoding.EncodeToString
+		b64OpenAI, b64NulOpenAI := b64([]byte(openAIKey)), b64([]byte("\x00"+openAIKey))
+		b64SecretSSN, b64Asia := b64([]byte("SECRET: 123-45-6789")), b64([]byte(asiaKey))
+		b64Clean64, b64Clean76 := b64([]byte(strings.Repeat("hello world ", 4))), b64([]byte(strings.Repeat("hello ", 9)+"ok!"))
+		if len(b64Clean64) != 64 || len(b64Clean76) != 76 {
+			t.Fatalf("unexpected MIME wrap lengths: 64=%d 76=%d", len(b64Clean64), len(b64Clean76))
+		}
+		b64Bin64, b64Bin76 := b64(bytes.Repeat([]byte{0x00, 0xff, 0xfe}, 16)), b64(bytes.Repeat([]byte{0x00, 0xff, 0xfe}, 19))
 		for _, tc := range []struct{ name, content, leak string }{
 			{"newline_split_b64_data_uri", "check data:text/plain;base64,MTIz\nLTQ1LTY3ODk= please", "123-45-6789"},
 			{"space_split_b64_data_uri", "check data:text/plain;base64,MTIz LTQ1LTY3ODk= please", "123-45-6789"},
 			{"quoted_crlf_split_b64_data_uri", `"data:text/plain;base64,MTIz` + "\r\n" + `LTQ1LTY3ODk="`, "123-45-6789"},
 			{"space_split_openai_key_4char", "data:text/plain;base64," + b64OpenAI[:4] + " " + b64OpenAI[4:], openAIKey},
 			{"space_split_secret_u0vd_ukvu", "data:text/plain;base64," + b64SecretSSN[:4] + " " + b64SecretSSN[4:8] + " " + b64SecretSSN[8:], "123-45-6789"},
+			{"newline_split_secret_u0vd_ukvu", "data:text/plain;base64," + b64SecretSSN[:4] + "\n" + b64SecretSSN[4:8] + "\n" + b64SecretSSN[8:], "123-45-6789"},
 			{"crlf_mime_wrapped_openai_key", "data:text/plain;base64," + b64OpenAI[:16] + "\r\n" + b64OpenAI[16:], openAIKey},
 			{"benign_prefix_space_secret_b64", "data:text/plain;base64,SGVsbG8gd29ybGQh " + b64OpenAI, openAIKey},
 			{"padded_benign_prefix_space_secret_b64", "data:text/plain;base64,SGVsbG8= " + b64OpenAI, openAIKey},
 			{"benign_prefix_space_upper_chunk_asia", "data:text/plain;base64,SGVsbG8gd29ybGQh " + b64Asia[:4] + " " + b64Asia[4:], asiaKey},
 			{"space_split_4char_aws_all_upper_chunks", "data:text/plain;base64,QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
 			{"benign_prefix_space_4char_split_nul_openai", "data:text/plain;base64,SGVsbG8gd29ybGQh " + b64NulOpenAI[:4] + " " + b64NulOpenAI[4:8] + " " + b64NulOpenAI[8:], openAIKey},
+			{"mime_64_crlf_wrapped_binary", "data:text/plain;base64," + b64Clean64 + "\r\n" + b64Bin64 + "\r\n/wAA/wAA", ""},
+			{"mime_64_monotonic_short_binary_then_line3", "data:text/plain;base64," + b64Clean64 + "\n/wAA/wAA\n1234", ""},
+			{"mime_76_lf_wrapped_binary", "data:text/plain;base64," + b64Clean76 + "\n" + b64Bin76 + "\n/wAAAA==", ""},
+			{"mime_32_crlf_3line_unpadded_binary", "data:text/plain;base64," + b64Clean64[:32] + "\r\n" + strings.Repeat("A", 32) + "\r\n" + strings.Repeat("A", 16), ""},
+			{"short_newline_padded_binary", "data:text/plain;base64,SGVsbG8gd29ybGQh\n/wAAAA==", ""},
+			{"short_crlf_pdf_plus_binary", "data:text/plain;base64," + b64([]byte("%PDF-1.7\n")) + "\r\n/wAA", ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions",
-					chatMessagesBody(map[string]any{"role": "user", "content": tc.content}), tc.leak)
+				assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", chatMessagesBody(map[string]any{"role": "user", "content": tc.content}), tc.leak)
 			})
 		}
 
-		// R2 benign regression: inline complete base64 data URI followed by uppercase
-		// acronym or prose word must forward unchanged in Strict mode across H1, H2, RT.
+		// R2/R4/R5 benign regressions: inline complete base64 data URI followed by acronyms,
+		// prose, or non-MIME lines must forward unchanged in Strict mode across H1, H2, RT.
+		const benignPfx = "Read data:text/plain;base64,SGVsbG8gd29ybGQh"
 		benignDataURIs := []string{
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh JSON is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh YAML is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh HTML is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh XML is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh CSV is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh API is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh SQL is the output format.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh HTTP is the protocol.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh TEXT is plain.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh UTF8 is the encoding.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh The format is clear.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh Note that it works.",
 			"data:text/plain;base64,SGVsbG8= JSON is next",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI is supported.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON is on the next line.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI CSV export is preferred.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI UTF8 output please.",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON CSV XML",
-			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON UTF8 output",
+			"Read data:text/plain;base64,SGVsbG8h\napplication/json MIME type",
+			"Read data:text/plain;base64," + b64Clean64 + "\napplication/json MIME type",
+			"Read data:text/plain;base64," + b64Clean64 + "\nJSON",
 		}
-		for i, prompt := range benignDataURIs {
+		for _, tok := range []string{"JSON", "YAML", "HTML", "XML", "CSV", "API", "SQL"} {
+			benignDataURIs = append(benignDataURIs, benignPfx+" "+tok+" is the output format.")
+		}
+		for _, tail := range []string{
+			" HTTP is the protocol.", " TEXT is plain.", " UTF8 is the encoding.",
+			" The format is clear.", " Note that it works.", " OpenAI is supported.",
+			"\nJSON is on the next line.", " OpenAI CSV export is preferred.",
+			" OpenAI UTF8 output please.", "\nJSON CSV XML", "\nJSON UTF8 output",
+			"\napplication/json UTF8 output", "\napplication/json", "\napplication/json\nNext paragraph",
+		} {
+			benignDataURIs = append(benignDataURIs, benignPfx+tail)
+		}
+		var h2Calls atomic.Int32
+		var gotH2Body atomic.Value
+		h2Srv, h2Client := newTest3187StrictServerH2Capture(t, &h2Calls, &gotH2Body)
+		for idx, prompt := range benignDataURIs {
 			body := chatMessagesBody(map[string]any{"role": "user", "content": prompt})
 			wantRaw, _ := encodeCanonicalJSON(body)
 			assertExactUpstreamBodyBothTransports(t, PolicyModeStrict, "/v1/chat/completions", body, string(wantRaw))
-			if i == 0 || i >= 15 {
-				var h2Calls atomic.Int32
-				var gotH2Body atomic.Value
-				h2Srv, h2Client := newTest3187StrictServerH2Capture(t, &h2Calls, &gotH2Body)
-				req, _ := http.NewRequest(http.MethodPost, h2Srv.URL+"/v1/chat/completions", bytes.NewReader(wantRaw))
-				req.Header.Set("Content-Type", "application/json")
-				resp, err := h2Client.Do(req)
-				if err != nil {
-					t.Fatalf("H2 benign data URI Do: %v", err)
-				}
-				_, _ = io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				gotBody, _ := gotH2Body.Load().(string)
-				if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK || h2Calls.Load() != 1 || gotBody != string(wantRaw) {
-					t.Fatalf("H2 benign data URI: proto=%d status=%d calls=%d body=%q", resp.ProtoMajor, resp.StatusCode, h2Calls.Load(), gotBody)
-				}
+			req, _ := http.NewRequest(http.MethodPost, h2Srv.URL+"/v1/chat/completions", bytes.NewReader(wantRaw))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := h2Client.Do(req)
+			if err != nil {
+				t.Fatalf("H2 benign data URI %q Do: %v", prompt, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if gotBody, _ := gotH2Body.Load().(string); resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK || h2Calls.Load() != int32(idx+1) || gotBody != string(wantRaw) {
+				t.Fatalf("H2 benign data URI %q: proto=%d status=%d calls=%d/%d body=%q", prompt, resp.ProtoMajor, resp.StatusCode, h2Calls.Load(), idx+1, gotBody)
 			}
 		}
 

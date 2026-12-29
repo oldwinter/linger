@@ -348,6 +348,8 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 	segAnthropic := testProxy3187SyntheticSegmentedAnthropicKey()
 	b64SSN := base64.StdEncoding.EncodeToString([]byte("123-45-6789"))
 	b64OpenAI := base64.StdEncoding.EncodeToString([]byte(openAIKey))
+	b64Clean64 := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("hello world ", 4)))
+	b64Bin64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x00, 0xff, 0xfe}, 16))
 	rawBin := make([]byte, 4098)
 	for i := range rawBin {
 		rawBin[i] = byte((i*97 + 13) & 0xff)
@@ -433,6 +435,8 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 		{"b9_colon_prefix_covert_data_uri", "/v1/chat/completions", nil, `{"model":"gpt-5","messages":[{"role":"user","content":"x:data:text/plain;x-exfil=covertdata123,hi"}]}`},
 		{"b9_space_split_secret_data_uri", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"data:text/plain;base64,%s %s"}]}`, b64OpenAI[:4], b64OpenAI[4:])},
 		{"b9_benign_prefix_space_secret_data_uri", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"data:text/plain;base64,SGVsbG8gd29ybGQh %s"}]}`, b64OpenAI)},
+		{"b9_mime_64_crlf_wrapped_binary_data_uri", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"data:text/plain;base64,%s\r\n%s\r\n/wAA/wAA"}]}`, b64Clean64, b64Bin64)},
+		{"b9_short_newline_padded_binary_data_uri", "/v1/chat/completions", nil, `{"model":"gpt-5","messages":[{"role":"user","content":"data:text/plain;base64,SGVsbG8gd29ybGQh\n/wAAAA=="}]}`},
 		{"b10_5plus_segment_compact_id", "/v1/responses", nil, fmt.Sprintf(`{"model":"gpt-5","input":[{"type":"function_call","call_id":"call-%s","name":"f","arguments":"{}"}]}`, segAnthropic)},
 		{"b10_zwsp_split_openai_key", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"%s\u200b%s"}]}`, openAIKey[:5], openAIKey[5:])},
 	}
@@ -493,6 +497,11 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI UTF8 output please.",
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON CSV XML",
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON UTF8 output",
+			"Read data:text/plain;base64,SGVsbG8h\napplication/json MIME type",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\napplication/json UTF8 output",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\napplication/json",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\napplication/json\nNext paragraph",
+			"Read data:text/plain;base64," + b64Clean64 + "\napplication/json MIME type",
 		} {
 			wantCalls++
 			raw := fmt.Sprintf(`{"messages":[{"content":%q,"role":"user"}],"model":"gpt-5"}`, prompt)
