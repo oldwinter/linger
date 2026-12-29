@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { spawnFormalProcess } from "./process-spawn.mjs";
+import { normalizeLineEndings } from "./tlc-mutations.mjs";
 
 const ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -13,7 +15,6 @@ const MANIFEST_PATH = path.join(
   ROOT,
   "scripts/formal/formal-gate.manifest.json",
 );
-const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const PASS_PATTERN = /^PASS\s+(\S+)$/gm;
 const FAIL_PATTERN = /^(?:FAIL|ERROR|UNCHECKED)\s+(\S+)/gm;
 const TOOL_PATTERN = /\b(TLC)\s+v([0-9]+\.[0-9]+\.[0-9]+)/;
@@ -43,15 +44,20 @@ function parseCount(value) {
 }
 
 export function parseCheckOutput(output) {
-  const passed = [...output.matchAll(PASS_PATTERN)].map((match) => match[1]);
-  const failed = [...output.matchAll(FAIL_PATTERN)].map((match) => match[1]);
-  const tool = output.match(TOOL_PATTERN);
-  const states = output.match(STATE_PATTERN);
-  const verdictMatch = output.match(VERDICT_PATTERN);
-  const coverageMatch = output.match(COVERAGE_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const passed = [...normalized.matchAll(PASS_PATTERN)].map(
+    (match) => match[1],
+  );
+  const failed = [...normalized.matchAll(FAIL_PATTERN)].map(
+    (match) => match[1],
+  );
+  const tool = normalized.match(TOOL_PATTERN);
+  const states = normalized.match(STATE_PATTERN);
+  const verdictMatch = normalized.match(VERDICT_PATTERN);
+  const coverageMatch = normalized.match(COVERAGE_PATTERN);
   const explicitVerdict = verdictMatch ? verdictMatch[1] : undefined;
-  const uncheckedLine = UNCHECKED_LINE_PATTERN.test(output);
-  const errorLine = ERROR_LINE_PATTERN.test(output);
+  const uncheckedLine = UNCHECKED_LINE_PATTERN.test(normalized);
+  const errorLine = ERROR_LINE_PATTERN.test(normalized);
   const verdict =
     explicitVerdict ??
     (uncheckedLine
@@ -65,7 +71,7 @@ export function parseCheckOutput(output) {
   return {
     passed,
     failed,
-    incomplete: INCOMPLETE_PATTERN.test(output),
+    incomplete: INCOMPLETE_PATTERN.test(normalized),
     unchecked: uncheckedLine || verdict === "UNCHECKED",
     verdict,
     tool: tool ? { name: tool[1], version: tool[2] } : undefined,
@@ -87,15 +93,20 @@ export function parseCheckOutput(output) {
 }
 
 export function parseMutationOutput(output) {
-  const killed = [...output.matchAll(MUTATION_KILLED_PATTERN)].map((match) => ({
-    id: match[1],
-    violation: match[2],
-  }));
-  const failed = [...output.matchAll(MUTATION_FAILED_PATTERN)].map((match) => ({
-    id: match[1],
-    reason: match[2],
-  }));
-  const summaryMatch = output.match(MUTATION_SUMMARY_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const killed = [...normalized.matchAll(MUTATION_KILLED_PATTERN)].map(
+    (match) => ({
+      id: match[1],
+      violation: match[2],
+    }),
+  );
+  const failed = [...normalized.matchAll(MUTATION_FAILED_PATTERN)].map(
+    (match) => ({
+      id: match[1],
+      reason: match[2],
+    }),
+  );
+  const summaryMatch = normalized.match(MUTATION_SUMMARY_PATTERN);
   return {
     killed,
     failed,
@@ -109,11 +120,12 @@ export function parseMutationOutput(output) {
 }
 
 export function parseTlaTsOutput(output) {
-  const tool = output.match(TLA_TS_TOOL_PATTERN);
-  const states = output.match(TLA_TS_STATE_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const tool = normalized.match(TLA_TS_TOOL_PATTERN);
+  const states = normalized.match(TLA_TS_STATE_PATTERN);
   return {
-    complete: TLA_TS_COMPLETE_PATTERN.test(output),
-    incomplete: INCOMPLETE_PATTERN.test(output),
+    complete: TLA_TS_COMPLETE_PATTERN.test(normalized),
+    incomplete: INCOMPLETE_PATTERN.test(normalized),
     tool: tool ? { name: "tla-ts", version: tool[1] } : undefined,
     states: states
       ? {
@@ -256,7 +268,8 @@ export function createCrosscheckCommand(model) {
 }
 
 export function parseCrosscheckOutput(output) {
-  const reportMatch = String(output ?? "").match(CROSSCHECK_REPORT_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const reportMatch = normalized.match(CROSSCHECK_REPORT_PATTERN);
   let report;
   let parseError;
   if (reportMatch) {
@@ -266,7 +279,7 @@ export function parseCrosscheckOutput(output) {
       parseError = error instanceof Error ? error.message : String(error);
     }
   }
-  const verdictMatch = String(output ?? "").match(
+  const verdictMatch = normalized.match(
     /^Verdict:\s+(PASS|DISAGREES|ERROR)\s*$/m,
   );
   return {
@@ -516,14 +529,7 @@ export function validateCrosscheckResult(
 }
 
 export function createTlaTsCommand(model, manifest) {
-  const binary = path.join(
-    ROOT,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "tla.cmd" : "tla",
-  );
-  return [
-    binary,
+  const tlaArgs = [
     path.resolve(ROOT, model.script),
     "-noTE",
     "-frame",
@@ -532,6 +538,17 @@ export function createTlaTsCommand(model, manifest) {
     "-fp",
     String(manifest.tlaTs.fingerprintPolynomial),
   ];
+  const cliScript = path.join(ROOT, "node_modules", "tla", "dist", "cli.js");
+  if (existsSync(cliScript)) {
+    return [process.execPath, cliScript, ...tlaArgs];
+  }
+  const binary = path.join(
+    ROOT,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "tla.cmd" : "tla",
+  );
+  return [binary, ...tlaArgs];
 }
 
 function parseCliArgs(argv) {
@@ -548,52 +565,8 @@ function parseCliArgs(argv) {
   return { reportPath, mutateAll, crosscheck };
 }
 
-function appendBounded(chunks, chunk, state) {
-  if (state.bytes >= MAX_OUTPUT_BYTES) return;
-  const remaining = MAX_OUTPUT_BYTES - state.bytes;
-  if (chunk.length <= remaining) {
-    chunks.push(chunk);
-    state.bytes += chunk.length;
-  } else {
-    chunks.push(chunk.subarray(0, remaining));
-    state.bytes = MAX_OUTPUT_BYTES;
-  }
-}
-
 function spawnAsync(command) {
-  return new Promise((resolve) => {
-    const child = spawn(command[0], command.slice(1), {
-      cwd: ROOT,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    const stdoutState = { bytes: 0 };
-    const stderrState = { bytes: 0 };
-    let error;
-
-    child.stdout.on("data", (chunk) =>
-      appendBounded(stdoutChunks, chunk, stdoutState),
-    );
-    child.stderr.on("data", (chunk) =>
-      appendBounded(stderrChunks, chunk, stderrState),
-    );
-    child.on("error", (err) => {
-      error = err.message;
-    });
-    child.on("close", (code) => {
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      resolve({
-        stdout,
-        stderr,
-        output: `${stdout}${stderr}`,
-        exitCode: code,
-        error,
-      });
-    });
-  });
+  return spawnFormalProcess(command, { cwd: ROOT });
 }
 
 async function mapWithConcurrency(items, concurrency, fn) {
