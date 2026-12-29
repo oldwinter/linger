@@ -803,7 +803,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if superseded {
 			return supSession, supErr
 		}
-		_ = cs.UpsertRooms(ctx, rooms)
+		_ = s.writeRoomsToCache(ctx, session, cs, rooms)
 		_ = cs.UpsertWorkItems(ctx, workItems)
 		if tenantID != "" {
 			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)

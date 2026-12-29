@@ -702,6 +702,7 @@ public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
     public let outboxDroppedCount: Int
     public let pinsRemovedCount: Int
     public let timelineRemovedCount: Int
+    public let cacheScrubError: String
 
     enum CodingKeys: String, CodingKey {
         case workspaceScope = "workspace_scope"
@@ -716,6 +717,7 @@ public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
         case outboxDroppedCount = "outbox_dropped_count"
         case pinsRemovedCount = "pins_removed_count"
         case timelineRemovedCount = "timeline_removed_count"
+        case cacheScrubError = "cache_scrub_error"
     }
 
     public init(
@@ -730,7 +732,8 @@ public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
         outboxUpdatedCount: Int = 0,
         outboxDroppedCount: Int = 0,
         pinsRemovedCount: Int = 0,
-        timelineRemovedCount: Int = 0
+        timelineRemovedCount: Int = 0,
+        cacheScrubError: String = ""
     ) {
         self.workspaceScope = workspaceScope
         self.workspaceGeneration = workspaceGeneration
@@ -744,6 +747,7 @@ public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
         self.outboxDroppedCount = outboxDroppedCount
         self.pinsRemovedCount = pinsRemovedCount
         self.timelineRemovedCount = timelineRemovedCount
+        self.cacheScrubError = cacheScrubError
     }
 
     public init(from decoder: any Decoder) throws {
@@ -760,6 +764,7 @@ public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
         self.outboxDroppedCount = (try? c.decode(Int.self, forKey: .outboxDroppedCount)) ?? 0
         self.pinsRemovedCount = (try? c.decode(Int.self, forKey: .pinsRemovedCount)) ?? 0
         self.timelineRemovedCount = (try? c.decode(Int.self, forKey: .timelineRemovedCount)) ?? 0
+        self.cacheScrubError = (try? c.decode(String.self, forKey: .cacheScrubError)) ?? ""
     }
 }
 

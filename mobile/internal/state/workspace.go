@@ -48,7 +48,9 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
 	s.resetHelpersStateLocked()
+	s.roomBodies.stopRetryTimer()
 	s.roomBodies = roomBodySync{}
+	s.cancelAllInFlightSendsLocked()
 	s.memQuickAsks = nil
 	s.memHandoffs = nil
 	s.liveHandoff = nil
@@ -88,7 +90,11 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.roomDraftSeq = map[string]uint64{}
 	s.roomPins = map[string][]api.Message{}
 	s.retractedMessages = map[string]map[string]bool{}
+	s.retractedRoomOrder = map[string][]string{}
+	s.retractedOrder = nil
+	s.retractedTotal = 0
 	s.inferredRetractedSeq = map[string]map[string]int64{}
+	s.pendingCacheScrubs = map[string]map[string]bool{}
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}
@@ -422,9 +428,11 @@ func (s *AppStore) resumeWorkspace(ctx context.Context) {
 		if err != nil || !session.Verified {
 			return
 		}
+		_ = s.RetryPendingCacheScrubs(ctx)
 		s.drainOutboxesForSession(ctx, session)
 		return
 	}
+	_ = s.RetryPendingCacheScrubs(ctx)
 	s.drainOutboxes(ctx)
 }
 

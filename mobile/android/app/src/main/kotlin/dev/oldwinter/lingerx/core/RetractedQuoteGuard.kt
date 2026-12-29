@@ -2,16 +2,20 @@ package dev.oldwinter.lingerx.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
- * Composer-recorded provenance for a verbatim inline quote prefix inserted into a room draft
- * or queued offline message. Only prefixes with provenance are stripped on withdrawal; ordinary
- * user Markdown lines starting with ">" are never modified.
+ * Composer-recorded provenance for an inline quote prefix inserted into a room draft
+ * or queued offline message. Only prefixes with provenance (exact, CRLF-normalized, or
+ * lightly-edited matching blockquote) are stripped on withdrawal; ordinary user Markdown
+ * lines starting with ">" are never modified.
  */
 @Serializable
 data class InlineQuoteProvenance(
     @SerialName("message_id") val messageId: String = "",
     val text: String = "",
+    @SerialName("source_text") val sourceText: String = "",
 )
 
 /**
@@ -23,6 +27,49 @@ data class ComposerReplyQuoteTarget(
     val previewText: String,
     val quoteText: String,
 )
+
+@Serializable
+data class PersistedReplyQuoteTarget(
+    @SerialName("message_id") val messageId: String = "",
+    @SerialName("author_name") val authorName: String = "",
+    @SerialName("preview_text") val previewText: String = "",
+    @SerialName("quote_text") val quoteText: String = "",
+) {
+    fun toComposerTarget(): ComposerReplyQuoteTarget? {
+        val cleanId = messageId.trim()
+        if (cleanId.isEmpty()) return null
+        return ComposerReplyQuoteTarget(
+            messageId = cleanId,
+            authorName = authorName,
+            previewText = previewText,
+            quoteText = quoteText,
+        )
+    }
+}
+
+fun ComposerReplyQuoteTarget.toPersisted(): PersistedReplyQuoteTarget = PersistedReplyQuoteTarget(
+    messageId = messageId.trim(),
+    authorName = authorName,
+    previewText = previewText,
+    quoteText = quoteText,
+)
+
+/**
+ * Encrypted-at-rest draft quote provenance persisted alongside room draft text so
+ * quote stripping remains accurate after app relaunch even with empty RAM state.
+ */
+@Serializable
+data class PersistedDraftQuoteMeta(
+    @SerialName("reply_target") val replyTarget: PersistedReplyQuoteTarget? = null,
+    @SerialName("reply_to_id") val replyToId: String = "",
+    @SerialName("inline_quotes") val inlineQuotes: List<InlineQuoteProvenance> = emptyList(),
+) {
+    fun isEmpty(): Boolean =
+        replyTarget == null && replyToId.isBlank() && inlineQuotes.isEmpty()
+
+    fun effectiveReplyToId(): String =
+        replyTarget?.messageId?.trim()?.takeIf(String::isNotEmpty) ?: replyToId.trim()
+}
 
 enum class RetractedQuoteNoticeKind {
     DRAFT_QUOTE_CLEARED,
@@ -55,6 +102,7 @@ data class RetractedMessageEventDto(
     @SerialName("outbox_dropped_count") val outboxDroppedCount: Int = 0,
     @SerialName("pins_removed_count") val pinsRemovedCount: Int = 0,
     @SerialName("timeline_removed_count") val timelineRemovedCount: Int = 0,
+    @SerialName("cache_scrub_error") val cacheScrubError: String = "",
 )
 
 data class QuotePrefixCleanResult(
@@ -75,15 +123,128 @@ object RetractedQuoteGuard {
     private const val MAX_PREVIEW_CHARS = 180
     private const val MAX_QUOTE_LINES = 4
 
+    private val metaJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = false
+    }
+
+    fun encodeQuoteMeta(meta: PersistedDraftQuoteMeta): String =
+        if (meta.isEmpty()) "" else metaJson.encodeToString(meta)
+
+    fun decodeQuoteMeta(raw: String?): PersistedDraftQuoteMeta? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching { metaJson.decodeFromString<PersistedDraftQuoteMeta>(raw) }
+            .getOrNull()
+            ?.takeUnless { it.isEmpty() }
+    }
+
+    fun normalizeQuoteNewlines(text: String): String =
+        if ('\r' !in text) text else text.replace("\r\n", "\n").replace('\r', '\n')
+
+    internal fun extractLeadingBlockquote(text: String): Triple<String, String, Boolean> {
+        if (text.isEmpty()) return Triple("", text, false)
+        val lines = text.split('\n')
+        var count = 0
+        while (count < lines.size) {
+            val trimmedLeft = lines[count].trimStart(' ', '\t')
+            if (!trimmedLeft.startsWith(">")) break
+            count++
+        }
+        if (count == 0) return Triple("", text, false)
+        val block = lines.subList(0, count).joinToString("\n")
+        val remainingLines = lines.subList(count, lines.size)
+        val afterSeparator = if (remainingLines.isNotEmpty() && remainingLines[0].trim().isEmpty()) {
+            remainingLines.drop(1)
+        } else {
+            remainingLines
+        }
+        return Triple(block, afterSeparator.joinToString("\n"), true)
+    }
+
+    private fun quoteBlockSignatureLines(block: String): List<String> {
+        val norm = normalizeQuoteNewlines(block)
+        val out = mutableListOf<String>()
+        for (line in norm.split('\n')) {
+            var trimmed = line.trim()
+            while (trimmed.startsWith(">")) {
+                trimmed = trimmed.removePrefix(">").trim()
+            }
+            if (trimmed.isEmpty() || trimmed == "...") continue
+            out.add(trimmed.lowercase())
+        }
+        return out
+    }
+
+    private fun splitQuoteSignature(block: String): Pair<String, List<String>> {
+        val lines = quoteBlockSignatureLines(block)
+        if (lines.isEmpty()) return "" to emptyList()
+        if (lines.size >= 2 && lines[0].endsWith(":")) {
+            return lines[0] to lines.drop(1)
+        }
+        return "" to lines
+    }
+
+    private fun linesOverlap(a: List<String>, b: List<String>): Boolean {
+        for (x in a) {
+            for (y in b) {
+                if (x == y) return true
+                if (y.length >= 3 && x.contains(y)) return true
+                if (x.length >= 3 && y.contains(x)) return true
+            }
+        }
+        return false
+    }
+
+    private fun blockquoteMatchesProvenance(block: String, q: InlineQuoteProvenance): Boolean {
+        val (blockAuthor, blockContent) = splitQuoteSignature(block)
+        if (blockAuthor.isEmpty() && blockContent.isEmpty()) return false
+        val provAuthors = mutableListOf<String>()
+        val provContent = mutableListOf<String>()
+        fun addProv(raw: String) {
+            if (raw.isBlank()) return
+            val (author, content) = splitQuoteSignature(raw)
+            if (author.isNotEmpty()) provAuthors.add(author)
+            provContent.addAll(content)
+        }
+        addProv(q.sourceText)
+        addProv(q.text)
+        if (provAuthors.isEmpty() && provContent.isEmpty()) return false
+        if (blockContent.isNotEmpty() && provContent.isNotEmpty()) {
+            return linesOverlap(blockContent, provContent)
+        }
+        if (blockAuthor.isNotEmpty() && provAuthors.isNotEmpty()) {
+            return linesOverlap(listOf(blockAuthor), provAuthors)
+        }
+        return false
+    }
+
+    private fun matchQuoteAtPrefix(
+        remaining: String,
+        q: InlineQuoteProvenance,
+    ): Triple<String, String, Boolean> {
+        val normQuote = normalizeQuoteNewlines(q.text)
+        if (normQuote.isNotEmpty()) {
+            val (next, exact) = withoutQuotePrefix(remaining, normQuote)
+            if (exact) return Triple(normQuote, next, true)
+        }
+        val normSource = normalizeQuoteNewlines(q.sourceText)
+        if (normSource.isNotEmpty() && normSource != normQuote) {
+            val (next, exact) = withoutQuotePrefix(remaining, normSource)
+            if (exact) return Triple(normSource, next, true)
+        }
+        val (block, rest, hasBlock) = extractLeadingBlockquote(remaining)
+        if (hasBlock && blockquoteMatchesProvenance(block, q)) {
+            return Triple(block, rest, true)
+        }
+        return Triple("", remaining, false)
+    }
+
     /**
      * Builds a canonical Markdown blockquote prefix matching Web's quote-reply formatting.
      */
     fun formatInlineQuote(authorName: String, rawMessage: String): String {
         val cleanAuthor = authorName.trim()
-        val normalizedBody = rawMessage
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .trim()
+        val normalizedBody = normalizeQuoteNewlines(rawMessage).trim()
         val bodyLines = normalizedBody
             .lines()
             .map { it.trimEnd() }
@@ -140,32 +301,42 @@ object RetractedQuoteGuard {
     }
 
     /**
-     * Strips [quoteText] from the start of [body] only when it matches verbatim as a leading block.
+     * Strips [quoteText] from the start of [body] when it matches verbatim as a leading block
+     * after normalizing CRLF/CR line endings to LF.
      */
     fun withoutQuotePrefix(body: String, quoteText: String): Pair<String, Boolean> {
         if (quoteText.isEmpty()) return body to false
-        if (body == quoteText) return "" to true
-        if (body.startsWith("$quoteText\n\n")) return body.substring(quoteText.length + 2) to true
-        if (body.startsWith("$quoteText\n")) return body.substring(quoteText.length + 1) to true
+        val normBody = normalizeQuoteNewlines(body)
+        val normQuote = normalizeQuoteNewlines(quoteText)
+        if (normBody == normQuote) return "" to true
+        if (normBody.startsWith("$normQuote\n\n")) return normBody.substring(normQuote.length + 2) to true
+        if (normBody.startsWith("$normQuote\n")) return normBody.substring(normQuote.length + 1) to true
         return body to false
     }
 
     /**
-     * Keeps only provenance entries whose verbatim prefix still occupies the leading block of [body].
+     * Keeps provenance entries whose exact, CRLF-normalized, or lightly-edited blockquote
+     * still occupies the leading block of [body]. Drops provenance once deleted by the user.
      */
     fun filterActiveInlineQuotes(
         body: String,
         quotes: List<InlineQuoteProvenance>,
     ): List<InlineQuoteProvenance> {
         if (quotes.isEmpty() || body.isEmpty()) return emptyList()
-        var remaining = body
+        var remaining = normalizeQuoteNewlines(body)
         val kept = mutableListOf<InlineQuoteProvenance>()
         for (q in quotes) {
             val id = q.messageId.trim()
-            if (id.isEmpty() || q.text.isEmpty()) continue
-            val (next, ok) = withoutQuotePrefix(remaining, q.text)
+            if (id.isEmpty() || (q.text.isEmpty() && q.sourceText.isEmpty())) continue
+            val (matched, next, ok) = matchQuoteAtPrefix(remaining, q)
             if (!ok) continue
-            kept.add(InlineQuoteProvenance(messageId = id, text = q.text))
+            val normQuote = normalizeQuoteNewlines(q.text)
+            val source = when {
+                q.sourceText.isNotEmpty() -> q.sourceText
+                matched != normQuote -> normQuote
+                else -> ""
+            }
+            kept.add(InlineQuoteProvenance(messageId = id, text = matched, sourceText = source))
             remaining = next
         }
         return kept
@@ -186,19 +357,25 @@ object RetractedQuoteGuard {
                 stripped = false,
             )
         }
-        var remaining = body
+        var remaining = normalizeQuoteNewlines(body)
         val kept = mutableListOf<InlineQuoteProvenance>()
         var stripped = false
         for (q in quotes) {
             val id = q.messageId.trim()
-            if (id.isEmpty() || q.text.isEmpty()) continue
-            val (next, ok) = withoutQuotePrefix(remaining, q.text)
+            if (id.isEmpty() || (q.text.isEmpty() && q.sourceText.isEmpty())) continue
+            val (matched, next, ok) = matchQuoteAtPrefix(remaining, q)
             if (!ok) continue
             remaining = next
             if (id in withdrawnIds) {
                 stripped = true
             } else {
-                kept.add(InlineQuoteProvenance(messageId = id, text = q.text))
+                val normQuote = normalizeQuoteNewlines(q.text)
+                val source = when {
+                    q.sourceText.isNotEmpty() -> q.sourceText
+                    matched != normQuote -> normQuote
+                    else -> ""
+                }
+                kept.add(InlineQuoteProvenance(messageId = id, text = matched, sourceText = source))
             }
         }
         if (!stripped) {
@@ -220,6 +397,7 @@ object RetractedQuoteGuard {
         replyTarget: ComposerReplyQuoteTarget?,
         inlineQuotes: List<InlineQuoteProvenance>,
         withdrawnIds: Set<String>,
+        fallbackReplyToId: String = "",
     ): ComposerReconcileResult {
         if (withdrawnIds.isEmpty()) {
             return ComposerReconcileResult(
@@ -231,13 +409,24 @@ object RetractedQuoteGuard {
             )
         }
         val cleaned = cleanQuotePrefixes(draft, inlineQuotes, withdrawnIds)
-        val replyCleared = replyTarget != null && replyTarget.messageId.trim() in withdrawnIds
+        val effectiveReplyId = replyTarget?.messageId?.trim()?.takeIf(String::isNotEmpty)
+            ?: fallbackReplyToId.trim()
+        val replyCleared = effectiveReplyId.isNotEmpty() && effectiveReplyId in withdrawnIds
         val nextReply = if (replyCleared) null else replyTarget
+        var nextDraft = cleaned.body
+        var draftChanged = cleaned.stripped
+        if (replyCleared && !draftChanged && cleaned.keptQuotes.isEmpty() && nextDraft.isNotEmpty()) {
+            val (_, rest, hasBlock) = extractLeadingBlockquote(normalizeQuoteNewlines(nextDraft))
+            if (hasBlock) {
+                nextDraft = rest
+                draftChanged = true
+            }
+        }
         return ComposerReconcileResult(
-            nextDraft = cleaned.body,
+            nextDraft = nextDraft,
             nextReplyTarget = nextReply,
             nextInlineQuotes = cleaned.keptQuotes,
-            draftChanged = cleaned.stripped,
+            draftChanged = draftChanged,
             replyCleared = replyCleared,
         )
     }

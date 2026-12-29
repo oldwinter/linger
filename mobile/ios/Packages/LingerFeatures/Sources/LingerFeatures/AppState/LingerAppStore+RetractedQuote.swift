@@ -21,12 +21,60 @@ extension LingerAppStore {
         )
         let currentDraft = draftText(for: roomId)
         let nextDraft = RetractedQuoteGuard.prependQuoteToDraft(currentDraft: currentDraft, quoteText: quoteText)
-        let provenance = InlineQuoteProvenance(messageId: cleanMsgId, text: quoteText)
+        let provenance = InlineQuoteProvenance(messageId: cleanMsgId, text: quoteText, sourceText: quoteText)
         let combined = [provenance] + (inlineQuotesByRoom[roomId] ?? [])
         inlineQuotesByRoom[roomId] = RetractedQuoteGuard.filterActiveInlineQuotes(body: nextDraft, quotes: combined)
         draftReplies[roomId] = message
         retractedNoticesByRoom.removeValue(forKey: roomId)
         updateDraft(roomId: roomId, text: nextDraft, workspace: workspace)
+    }
+
+    internal func persistRoomQuoteMeta(
+        roomId: String,
+        replyTarget: MessageDTO?,
+        inlineQuotes: [InlineQuoteProvenance]
+    ) {
+        guard currentWorkspace != nil else { return }
+        let key = draftStorageKey(for: roomId)
+        let meta = PersistedDraftQuoteMeta(
+            replyTarget: replyTarget,
+            replyToId: replyTarget?.id ?? "",
+            inlineQuotes: inlineQuotes
+        )
+        isolation.scopedDrafts.setQuoteMeta(key: key, meta: meta.isEmpty ? nil : meta)
+    }
+
+    internal func hydratePersistedRoomQuoteMetaIfNeeded(roomId: String) {
+        guard currentWorkspace != nil else { return }
+        if draftReplies[roomId] != nil || !(inlineQuotesByRoom[roomId] ?? []).isEmpty {
+            return
+        }
+        let key = draftStorageKey(for: roomId)
+        guard let persisted = isolation.scopedDrafts.openQuoteMeta(key: key) else { return }
+        let draft = isolation.scopedDrafts.open(key: key)
+        let knownWithdrawn = retractedMessageIdsByRoom[roomId] ?? []
+        let reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft: draft,
+            replyTarget: persisted.replyTarget,
+            inlineQuotes: persisted.inlineQuotes,
+            withdrawnIds: knownWithdrawn,
+            fallbackReplyToId: persisted.effectiveReplyToId
+        )
+        if !reconciled.nextInlineQuotes.isEmpty {
+            inlineQuotesByRoom[roomId] = reconciled.nextInlineQuotes
+        }
+        if let restoredReply = reconciled.nextReplyTarget {
+            draftReplies[roomId] = restoredReply
+        }
+        if reconciled.draftChanged || reconciled.replyCleared {
+            isolation.scopedDrafts.edit(key: key, text: reconciled.nextDraft)
+            persistRoomQuoteMeta(
+                roomId: roomId,
+                replyTarget: reconciled.nextReplyTarget,
+                inlineQuotes: reconciled.nextInlineQuotes
+            )
+            draftRevision &+= 1
+        }
     }
 
     public func clearReplyQuote(roomId: String) {
@@ -138,11 +186,19 @@ extension LingerAppStore {
         let currentDraft = draftText(for: cleanRoom)
         let currentReply = draftReplies[cleanRoom]
         let currentQuotes = inlineQuotesByRoom[cleanRoom] ?? []
+        let persistedMeta: PersistedDraftQuoteMeta? = {
+            guard currentReply == nil, currentQuotes.isEmpty, currentWorkspace != nil else { return nil }
+            return isolation.scopedDrafts.openQuoteMeta(key: draftStorageKey(for: cleanRoom))
+        }()
+        let effectiveReply = currentReply ?? persistedMeta?.replyTarget
+        let effectiveQuotes = currentQuotes.isEmpty ? (persistedMeta?.inlineQuotes ?? []) : currentQuotes
+        let fallbackReplyId = persistedMeta?.effectiveReplyToId ?? ""
         let reconciled = RetractedQuoteGuard.reconcileComposerState(
             draft: currentDraft,
-            replyTarget: currentReply,
-            inlineQuotes: currentQuotes,
-            withdrawnIds: merged
+            replyTarget: effectiveReply,
+            inlineQuotes: effectiveQuotes,
+            withdrawnIds: merged,
+            fallbackReplyToId: fallbackReplyId
         )
         let nextDraft: String
         if reconciled.draftChanged {
@@ -162,6 +218,13 @@ extension LingerAppStore {
         }
         if replyWasCleared {
             draftReplies.removeValue(forKey: cleanRoom)
+        }
+        if currentWorkspace != nil && (draftWasCleaned || replyWasCleared || persistedMeta != nil) {
+            persistRoomQuoteMeta(
+                roomId: cleanRoom,
+                replyTarget: replyWasCleared ? nil : reconciled.nextReplyTarget,
+                inlineQuotes: reconciled.nextInlineQuotes
+            )
         }
         if draftWasCleaned && currentWorkspace != nil {
             let key = draftStorageKey(for: cleanRoom)

@@ -4,18 +4,37 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 )
 
+const (
+	defaultRoomCatchupRetryBaseDelay = 250 * time.Millisecond
+	maxRoomCatchupRetryDelay         = 8 * time.Second
+	maxRoomCatchupRetries            = 6
+)
+
 // Protected by AppStore.mu. Only the latest messages page advances applied.
 // Neither a list watermark nor a delivered event includes the message bodies.
 type roomBodySync struct {
-	current string
-	applied map[string]int64
-	pending map[string]int64
-	running bool
+	current    string
+	applied    map[string]int64
+	pending    map[string]int64
+	retries    map[string]int
+	deferred   map[string]bool
+	retryTimer *time.Timer
+	retryGen   uint64
+	running    bool
+}
+
+func (b *roomBodySync) stopRetryTimer() {
+	if b.retryTimer != nil {
+		b.retryTimer.Stop()
+		b.retryTimer = nil
+	}
+	b.retryGen++
 }
 
 func (s *AppStore) setRoomPaginationLocked(id string, page api.PageMeta) {
@@ -125,6 +144,12 @@ func (s *AppStore) catchUpCurrentRoom(ctx context.Context, gen uint64, hint real
 	s.queueRoomBodyLocked(ctx, gen, id, hint.RoomSeq)
 }
 
+func mergePendingRoomSeq(pending map[string]int64, id string, seq int64) {
+	if prev, ok := pending[id]; !ok || seq == 0 || (prev > 0 && seq > prev) {
+		pending[id] = seq
+	}
+}
+
 // One reader per stream, with at most one pending target per room. Coalesce
 // live events and hints, including a higher sequence arriving during a read.
 func (s *AppStore) queueRoomBodyLocked(ctx context.Context, gen uint64, id string, seq int64) {
@@ -137,13 +162,48 @@ func (s *AppStore) queueRoomBodyLocked(ctx context.Context, gen uint64, id strin
 	}
 	// A hint without a sequence requires a read even when a numbered
 	// hint in the same burst is covered by the in-flight response.
-	if prev, ok := b.pending[id]; !ok || seq == 0 || (prev > 0 && seq > prev) {
-		b.pending[id] = seq
+	mergePendingRoomSeq(b.pending, id, seq)
+	if b.deferred != nil {
+		delete(b.deferred, id)
 	}
 	if !b.running {
 		b.running = true
 		s.bgWG.Go(func() { s.readRoomBodies(ctx, gen) })
 	}
+}
+
+func (s *AppStore) scheduleRoomCatchupRetryLocked(ctx context.Context, gen uint64, workspaceGen uint64, attempt int) {
+	b := &s.roomBodies
+	if b.retryTimer != nil || s.connGen != gen || s.workspaceGen != workspaceGen || ctx.Err() != nil {
+		return
+	}
+	base := s.roomCatchupRetryBaseDelay
+	if base <= 0 {
+		base = defaultRoomCatchupRetryBaseDelay
+	}
+	delay := base
+	for i := 1; i < attempt && delay < maxRoomCatchupRetryDelay; i++ {
+		delay *= 2
+		if delay > maxRoomCatchupRetryDelay {
+			delay = maxRoomCatchupRetryDelay
+		}
+	}
+	b.retryGen++
+	myRetryGen := b.retryGen
+	b.retryTimer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		if s.connGen != gen || s.workspaceGen != workspaceGen || ctx.Err() != nil || s.roomBodies.retryGen != myRetryGen {
+			s.mu.Unlock()
+			return
+		}
+		s.roomBodies.retryTimer = nil
+		clear(s.roomBodies.deferred)
+		if len(s.roomBodies.pending) > 0 && !s.roomBodies.running {
+			s.roomBodies.running = true
+			s.bgWG.Go(func() { s.readRoomBodies(ctx, gen) })
+		}
+		s.mu.Unlock()
+	})
 }
 
 func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
@@ -159,11 +219,25 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 			s.mu.Unlock()
 			return
 		}
-		id := b.current
-		if _, ok := b.pending[id]; !ok {
-			for id = range b.pending {
-				break
+		id := ""
+		if b.current != "" {
+			if _, ok := b.pending[b.current]; ok && !b.deferred[b.current] {
+				id = b.current
 			}
+		}
+		if id == "" {
+			for cand := range b.pending {
+				if !b.deferred[cand] {
+					id = cand
+					break
+				}
+			}
+		}
+		if id == "" {
+			// All remaining targets are backed off awaiting retryTimer.
+			b.running = false
+			s.mu.Unlock()
+			return
 		}
 		seq := b.pending[id]
 		delete(b.pending, id)
@@ -176,6 +250,27 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 		}
 		page, err := readRoomGap(ctx, client, id, applied, loaded)
 		if err != nil {
+			s.mu.Lock()
+			if s.connGen == gen && session.Generation == s.workspaceGen && ctx.Err() == nil {
+				if b.pending == nil {
+					b.pending = make(map[string]int64)
+				}
+				if b.retries == nil {
+					b.retries = make(map[string]int)
+				}
+				if b.deferred == nil {
+					b.deferred = make(map[string]bool)
+				}
+				b.retries[id]++
+				if b.retries[id] <= maxRoomCatchupRetries {
+					mergePendingRoomSeq(b.pending, id, seq)
+					b.deferred[id] = true
+					s.scheduleRoomCatchupRetryLocked(ctx, gen, session.Generation, b.retries[id])
+				} else {
+					delete(b.retries, id)
+				}
+			}
+			s.mu.Unlock()
 			continue
 		}
 		runs, _ := client.ListRoomRunStatuses(ctx, id)
@@ -185,6 +280,8 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 			s.mu.Unlock()
 			continue
 		}
+		delete(b.retries, id)
+		delete(b.deferred, id)
 		bodyApplied, confirmedRetracted, inferredRetracted, visibleItems := s.applyRoomBodyLocked(id, page, loaded)
 		if !bodyApplied {
 			s.mu.Unlock()
@@ -197,7 +294,7 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 		cs := session.Cache
 		s.mu.Unlock()
 		if cs != nil && len(visibleItems) > 0 {
-			_ = cs.UpsertMessages(ctx, visibleItems)
+			_ = s.writeRoomMessagesToCache(ctx, session, cs, id, visibleItems)
 		}
 		if len(confirmedRetracted) > 0 || len(inferredRetracted) > 0 {
 			s.applyPageRetractionsForSession(ctx, session, id, confirmedRetracted, inferredRetracted, page.SnapshotRoomSeq, true)

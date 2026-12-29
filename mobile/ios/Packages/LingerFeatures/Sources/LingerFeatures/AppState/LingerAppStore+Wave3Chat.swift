@@ -212,12 +212,21 @@ extension LingerAppStore {
         let activeReplyId = reconciled.nextReplyTarget?.id ?? ""
         let key = draftStorageKey(for: roomId)
         isolation.scopedDrafts.edit(key: key, text: effectiveText)
+        persistRoomQuoteMeta(
+            roomId: roomId,
+            replyTarget: reconciled.nextReplyTarget,
+            inlineQuotes: activeQuotes
+        )
         draftRevision &+= 1
         let encodedQuotes: [JSONValue] = activeQuotes.map { q in
-            .object([
+            var obj: [String: JSONValue] = [
                 "message_id": .string(q.messageId),
                 "text": .string(q.text),
-            ])
+            ]
+            if !q.sourceText.isEmpty {
+                obj["source_text"] = .string(q.sourceText)
+            }
+            return .object(obj)
         }
         Task {
             guard workspace === currentWorkspace else { return }
@@ -279,6 +288,7 @@ extension LingerAppStore {
         if let focusMessageId, !focusMessageId.isEmpty {
             _ = focusCoordinator.requestFocus(roomId: roomId, messageId: focusMessageId)
         }
+        hydratePersistedRoomQuoteMetaIfNeeded(roomId: roomId)
         let loadError = await refreshRoomDetail(roomId: roomId, loadFromServer: true)
         guard generation == hubGeneration, activeOpenRoomId == roomId else { return }
         if let focusMessageId, !focusMessageId.isEmpty,
@@ -537,12 +547,20 @@ extension LingerAppStore {
         guard workspace === currentWorkspace else { return }
         let generation = hubGeneration
         let withdrawnIds = retractedMessageIdsByRoom[roomId] ?? []
-        let stagedQuotes = inlineQuotesByRoom[roomId] ?? []
+        let persistedMeta: PersistedDraftQuoteMeta? = {
+            guard draftReplies[roomId] == nil, (inlineQuotesByRoom[roomId] ?? []).isEmpty else { return nil }
+            return isolation.scopedDrafts.openQuoteMeta(key: draftStorageKey(for: roomId))
+        }()
+        let stagedReply = draftReplies[roomId] ?? persistedMeta?.replyTarget
+        let stagedQuotes = (inlineQuotesByRoom[roomId] ?? []).isEmpty
+            ? (persistedMeta?.inlineQuotes ?? [])
+            : (inlineQuotesByRoom[roomId] ?? [])
         let reconciled = RetractedQuoteGuard.reconcileComposerState(
             draft: text,
-            replyTarget: draftReplies[roomId],
+            replyTarget: stagedReply,
             inlineQuotes: stagedQuotes,
-            withdrawnIds: withdrawnIds
+            withdrawnIds: withdrawnIds,
+            fallbackReplyToId: persistedMeta?.effectiveReplyToId ?? ""
         )
         let trimmed = reconciled.nextDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveReplyId: String? = {
@@ -569,6 +587,7 @@ extension LingerAppStore {
             draftReplies.removeValue(forKey: roomId)
             let draftKey = draftStorageKey(for: roomId)
             isolation.scopedDrafts.edit(key: draftKey, text: "")
+            isolation.scopedDrafts.setQuoteMeta(key: draftKey, meta: nil)
             retractedNoticesByRoom[roomId] = RetractedQuoteNoticeState(
                 roomId: roomId,
                 kind: .draftQuoteCleared,
@@ -581,6 +600,7 @@ extension LingerAppStore {
         inlineQuotesByRoom.removeValue(forKey: roomId)
         draftReplies.removeValue(forKey: roomId)
         retractedNoticesByRoom.removeValue(forKey: roomId)
+        isolation.scopedDrafts.setQuoteMeta(key: draftStorageKey(for: roomId), meta: nil)
 
         let readyUploads = currentUploads.filter { $0.status == .uploaded && !($0.uploadId?.isEmpty ?? true) }
         let uploadIds = readyUploads.compactMap(\.uploadId)
@@ -639,10 +659,14 @@ extension LingerAppStore {
         }
         if !activeQuotes.isEmpty {
             payload["inline_quotes"] = .array(activeQuotes.map { q in
-                .object([
+                var obj: [String: JSONValue] = [
                     "message_id": .string(q.messageId),
                     "text": .string(q.text),
-                ])
+                ]
+                if !q.sourceText.isEmpty {
+                    obj["source_text"] = .string(q.sourceText)
+                }
+                return .object(obj)
             })
         }
         if !uploadIds.isEmpty {

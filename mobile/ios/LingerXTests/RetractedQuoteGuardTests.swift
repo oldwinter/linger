@@ -4,17 +4,67 @@ import LingerDomain
 @testable import LingerFeatures
 import XCTest
 
+private actor RetractedEventStreamBridge: CoreBridgeClient {
+    private let base = MockCoreBridge()
+    private let events = AsyncStream<EventEnvelopeDTO>.makeStream()
+
+    func start(config: StartConfigDTO) async throws {
+        try await base.start(config: config)
+    }
+
+    func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
+        await base.dispatch(type: type, payload: payload, id: id)
+    }
+
+    func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
+        await base.snapshot(scopes: scopes, roomId: roomId, runId: runId, sinceRev: sinceRev)
+    }
+
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        await base.dispatch(type: type, payload: payload, workspace: workspace)
+    }
+
+    func snapshot(scopes: [String], roomId: String?, workspace: WorkspaceLease) async -> SnapshotResponseDTO {
+        await base.snapshot(scopes: scopes, roomId: roomId, workspace: workspace)
+    }
+
+    func stop() async -> Int32 {
+        events.continuation.finish()
+        return await base.stop()
+    }
+
+    func diagnostics() async -> CoreBridgeDiagnostics {
+        await base.diagnostics()
+    }
+
+    func eventStream() async -> AsyncStream<EventEnvelopeDTO> {
+        events.stream
+    }
+
+    func emit(_ envelope: EventEnvelopeDTO) {
+        events.continuation.yield(envelope)
+    }
+
+    func finish() {
+        events.continuation.finish()
+    }
+}
+
 final class RetractedQuoteGuardTests: XCTestCase {
     @MainActor
-    private func makeStore(bridge: any CoreBridgeClient = MockCoreBridge()) -> LingerAppStore {
+    private func makeStore(
+        bridge: any CoreBridgeClient = MockCoreBridge(),
+        draftsSecretStore: any SecretStore = InMemorySecretStore(),
+        demoMode: Bool = true
+    ) -> LingerAppStore {
         LingerAppStore(
             bridge: bridge,
-            launchConfig: LaunchConfiguration(demoMode: true),
+            launchConfig: LaunchConfiguration(demoMode: demoMode),
             modeStorage: InMemoryKeyValueStorage(),
             hadPriorCoreDataDirectory: false,
             lockAuthenticator: MockBiometricAuthenticator(),
             lockStorage: InMemoryKeyValueStorage(),
-            draftsSecretStore: InMemorySecretStore()
+            draftsSecretStore: draftsSecretStore
         )
     }
 
@@ -49,6 +99,92 @@ final class RetractedQuoteGuardTests: XCTestCase {
         XCTAssertFalse(untouched.stripped)
         XCTAssertEqual(untouched.body, manual)
         XCTAssertTrue(untouched.keptQuotes.isEmpty)
+    }
+
+    func testQuoteHardeningCRLFEditedBlockquoteReplyOnlyAndNegativeControl() {
+        let quote = InlineQuoteProvenance(
+            messageId: "msg_secret",
+            text: "> Alice:\n> SECRET",
+            sourceText: "> Alice:\n> SECRET"
+        )
+
+        // 1. CRLF conversion strips cleanly.
+        let crlf = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: "> Alice:\r\n> SECRET\r\n\r\nKeep CRLF",
+            quotes: [quote],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertTrue(crlf.stripped)
+        XCTAssertEqual(crlf.body, "Keep CRLF")
+        XCTAssertTrue(crlf.keptQuotes.isEmpty)
+
+        // 2. Minor edit inside quoted blockquote retains provenance and strips on withdrawal.
+        let editedDraft = "> Alice:\n> SECRET!\n\nKeep edited"
+        let retained = RetractedQuoteGuard.filterActiveInlineQuotes(body: editedDraft, quotes: [quote])
+        XCTAssertEqual(retained.count, 1)
+        XCTAssertEqual(retained.first?.messageId, "msg_secret")
+        XCTAssertEqual(retained.first?.sourceText, quote.sourceText)
+        let cleanedEdited = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: editedDraft,
+            quotes: retained,
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertTrue(cleanedEdited.stripped)
+        XCTAssertEqual(cleanedEdited.body, "Keep edited")
+
+        // 3. Same-author second quote is not falsely stripped when first quote was manually deleted.
+        let q1 = InlineQuoteProvenance(messageId: "msg_1", text: "> Alice:\n> First alpha")
+        let q2 = InlineQuoteProvenance(messageId: "msg_2", text: "> Alice:\n> Second beta")
+        let onlySecond = "> Alice:\n> Second beta\n\nKeep second"
+        let keptSecond = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: onlySecond,
+            quotes: [q1, q2],
+            withdrawnIds: ["msg_1"]
+        )
+        XCTAssertFalse(keptSecond.stripped)
+        XCTAssertEqual(keptSecond.body, onlySecond)
+        XCTAssertEqual(keptSecond.keptQuotes.map(\.messageId), ["msg_2"])
+
+        // 4. Reply-only metadata strips leading blockquote while preserving plain-text replies.
+        let replyTarget = MessageDTO(
+            id: "msg_secret",
+            roomId: "room_1",
+            roomSeq: 3,
+            author: ActorRefDTO(id: "act_1", displayName: "Alice"),
+            rawMessage: "SECRET"
+        )
+        let replyBlock = RetractedQuoteGuard.reconcileComposerState(
+            draft: "> Alice:\r\n> SECRET\r\n\r\nKeep reply body",
+            replyTarget: replyTarget,
+            inlineQuotes: [],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertTrue(replyBlock.draftChanged)
+        XCTAssertTrue(replyBlock.replyCleared)
+        XCTAssertNil(replyBlock.nextReplyTarget)
+        XCTAssertEqual(replyBlock.nextDraft, "Keep reply body")
+
+        let replyPlain = RetractedQuoteGuard.reconcileComposerState(
+            draft: "Plain reply without blockquote",
+            replyTarget: replyTarget,
+            inlineQuotes: [],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertFalse(replyPlain.draftChanged)
+        XCTAssertTrue(replyPlain.replyCleared)
+        XCTAssertEqual(replyPlain.nextDraft, "Plain reply without blockquote")
+
+        // 5. Negative control: ordinary unprovenanced user Markdown stays 100% untouched.
+        let manual = "> my own note\n\nKeep"
+        let negative = RetractedQuoteGuard.reconcileComposerState(
+            draft: manual,
+            replyTarget: nil,
+            inlineQuotes: [],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertFalse(negative.draftChanged)
+        XCTAssertFalse(negative.replyCleared)
+        XCTAssertEqual(negative.nextDraft, manual)
     }
 
     func testDetectWithdrawnRespectsPaginationWindowAndScrubsMessages() {
@@ -179,6 +315,132 @@ final class RetractedQuoteGuardTests: XCTestCase {
 
         store.dismissRetractedQuoteNotice(roomId: roomId)
         XCTAssertNil(store.retractedNoticesByRoom[roomId])
+    }
+
+    @MainActor
+    func testPersistedDraftQuoteProvenanceStrippedAfterRelaunch() {
+        let sharedSecretStore = InMemorySecretStore()
+        let roomId = "room_relaunch_ios"
+
+        // Session 1: stage quote + user text and flush to Keychain-backed store.
+        let store1 = makeStore(draftsSecretStore: sharedSecretStore)
+        store1.core.demoMode = true
+        store1.workspaceLease = WorkspaceLease()
+        let msgSecret = MessageDTO(
+            id: "msg_secret",
+            roomId: roomId,
+            roomSeq: 1,
+            author: ActorRefDTO(id: "act_2", displayName: "Bob"),
+            rawMessage: "RELAUNCH_SECRET_IOS"
+        )
+        store1.stageReplyQuote(roomId: roomId, message: msgSecret)
+        let staged = store1.draftText(for: roomId)
+        store1.updateDraft(roomId: roomId, text: "\(staged)Keep after relaunch")
+        store1.isolation.scopedDrafts.flush()
+
+        // Session 2: fresh store with empty RAM sharing the same persisted secret store.
+        let store2 = makeStore(draftsSecretStore: sharedSecretStore)
+        store2.core.demoMode = true
+        store2.workspaceLease = WorkspaceLease()
+        XCTAssertNil(store2.draftReplies[roomId])
+        XCTAssertNil(store2.inlineQuotesByRoom[roomId])
+        let beforeRetract = store2.draftText(for: roomId)
+        XCTAssertTrue(beforeRetract.contains("RELAUNCH_SECRET_IOS"))
+
+        // Event does not supply draft_text; stripping must use persisted quote provenance.
+        let eventData: JSONValue = .object([
+            "room_id": .string(roomId),
+            "message_ids": .array([.string("msg_secret")]),
+        ])
+        store2.handleMessageRetractedEvent(eventData)
+        store2.isolation.scopedDrafts.flush()
+
+        let cleaned = store2.draftText(for: roomId)
+        XCTAssertEqual(cleaned, "Keep after relaunch")
+        XCTAssertFalse(cleaned.contains("RELAUNCH_SECRET_IOS"))
+        XCTAssertNil(store2.draftReplies[roomId])
+        XCTAssertNil(store2.inlineQuotesByRoom[roomId])
+        XCTAssertEqual(store2.retractedNoticesByRoom[roomId]?.kind, .draftQuoteCleared)
+
+        // Session 3: verify persisted store has zero secret text and cleared quote metadata.
+        let key = store2.draftStorageKey(for: roomId)
+        let persistedCheck = ScopedDraftsStore(secretStore: sharedSecretStore, debounceMs: 0)
+        XCTAssertEqual(persistedCheck.open(key: key), "Keep after relaunch")
+        XCTAssertNil(persistedCheck.openQuoteMeta(key: key))
+    }
+
+    @MainActor
+    func testCoreBridgeEventStreamDeliversMessageRetractedToStoreEndToEnd() async throws {
+        let bridge = RetractedEventStreamBridge()
+        let store = makeStore(bridge: bridge, demoMode: true)
+        await store.ensureStarted(systemDark: false)
+        addTeardownBlock { await bridge.finish() }
+
+        let roomId = "room_stream_e19"
+        let msgKeep = MessageDTO(
+            id: "msg_keep",
+            roomId: roomId,
+            roomSeq: 1,
+            author: ActorRefDTO(id: "act_1", displayName: "Alice"),
+            rawMessage: "Visible keep message"
+        )
+        let msgSecret = MessageDTO(
+            id: "msg_secret",
+            roomId: roomId,
+            roomSeq: 2,
+            author: ActorRefDTO(id: "act_2", displayName: "Bob"),
+            rawMessage: "STREAM_SECRET_LINE"
+        )
+        store.roomDetailsById[roomId] = RoomDetailScopeDTO(
+            roomId: roomId,
+            messages: [msgKeep, msgSecret]
+        )
+        store.pinnedMessageIdsByRoom[roomId] = ["msg_keep", "msg_secret"]
+        store.roomInspectById[roomId] = RoomInspectDTO(
+            roomId: roomId,
+            pins: [msgKeep, msgSecret]
+        )
+        store.stageReplyQuote(roomId: roomId, message: msgSecret)
+        let staged = store.draftText(for: roomId)
+        store.updateDraft(roomId: roomId, text: "\(staged)Surviving stream comment")
+
+        let envelope = EventEnvelopeDTO(
+            type: "message.retracted",
+            rev: 99,
+            data: .object([
+                "workspace_scope": .string(store.core.workspaceScope ?? ""),
+                "workspace_generation": .integer(Int64(store.core.workspaceGeneration ?? 0)),
+                "room_id": .string(roomId),
+                "message_ids": .array([.string("msg_secret")]),
+                "draft_cleared": .bool(true),
+                "draft_text": .string("Surviving stream comment"),
+                "draft_reply_cleared": .bool(true),
+                "pins_removed_count": .number(1),
+                "timeline_removed_count": .number(1),
+            ])
+        )
+        await bridge.emit(envelope)
+
+        for _ in 0 ..< 200 {
+            if store.retractedNoticesByRoom[roomId] != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let cleanedDraft = store.draftText(for: roomId)
+        let remainingIds = store.roomDetailsById[roomId]?.messages.map(\.id) ?? []
+        let remainingPinIds = store.pinnedMessageIdsByRoom[roomId] ?? []
+        let remainingInspectPinIds = store.roomInspectById[roomId]?.pins.map(\.id) ?? []
+        let noticeKind = store.retractedNoticesByRoom[roomId]?.kind
+        XCTAssertEqual(cleanedDraft, "Surviving stream comment")
+        XCTAssertFalse(cleanedDraft.contains("STREAM_SECRET_LINE"))
+        XCTAssertNil(store.draftReplies[roomId])
+        XCTAssertNil(store.inlineQuotesByRoom[roomId])
+        XCTAssertEqual(remainingIds, ["msg_keep"])
+        XCTAssertEqual(remainingPinIds, ["msg_keep"])
+        XCTAssertEqual(remainingInspectPinIds, ["msg_keep"])
+        XCTAssertEqual(noticeKind, .draftQuoteCleared)
     }
 
     @MainActor

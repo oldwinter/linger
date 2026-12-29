@@ -231,6 +231,7 @@ type RetractedMessageEventDTO struct {
 	OutboxDroppedCount   int      `json:"outbox_dropped_count"`
 	PinsRemovedCount     int      `json:"pins_removed_count"`
 	TimelineRemovedCount int      `json:"timeline_removed_count"`
+	CacheScrubError      string   `json:"cache_scrub_error,omitempty"`
 }
 
 // RunScopeDTO is returned for scope "run:<id>" or "run".

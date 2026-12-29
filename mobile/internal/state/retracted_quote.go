@@ -6,22 +6,47 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
-	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
 // ErrQuotedMessageWithdrawn is returned when sending or draining a message
 // whose entire payload consisted of a quote referencing a withdrawn message.
 var ErrQuotedMessageWithdrawn = errors.New("state: quoted message withdrawn")
 
+const (
+	maxRetractedPerRoom      = 512
+	maxRetractedPerWorkspace = 4096
+)
+
+type retractedTombstoneEntry struct {
+	roomID    string
+	messageID string
+}
+
+type inFlightSend struct {
+	roomID    string
+	refMsgIDs map[string]bool
+	cancel    context.CancelFunc
+	retracted atomic.Bool
+}
+
+type persistedRoomDraftRecord struct {
+	Text         string        `json:"text,omitempty"`
+	ReplyToID    string        `json:"reply_to_id,omitempty"`
+	InlineQuotes []InlineQuote `json:"inline_quotes,omitempty"`
+}
+
 // InlineQuote records composer provenance for an inline quote prefix inserted
 // into a room draft or queued offline outbox message. Only prefixes with
-// recorded provenance are stripped on withdrawal; ordinary user Markdown lines
-// starting with ">" are never modified.
+// recorded provenance (or a leading blockquote paired with a matching
+// reply_to_id) are stripped on withdrawal; ordinary unprovenanced user
+// Markdown lines starting with ">" are never modified.
 type InlineQuote struct {
-	MessageID string `json:"message_id"`
-	Text      string `json:"text"`
+	MessageID  string `json:"message_id"`
+	Text       string `json:"text"`
+	SourceText string `json:"source_text,omitempty"`
 }
 
 // RoomDraftMeta holds workspace-scoped reply/quote provenance accompanying a
@@ -46,64 +71,212 @@ type RetractedMessageEvent struct {
 	OutboxDroppedCount   int      `json:"outbox_dropped_count"`
 	PinsRemovedCount     int      `json:"pins_removed_count"`
 	TimelineRemovedCount int      `json:"timeline_removed_count"`
+	CacheScrubError      string   `json:"cache_scrub_error,omitempty"`
+}
+
+func normalizeQuoteNewlines(s string) string {
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
+// extractLeadingBlockquote extracts a contiguous leading Markdown blockquote
+// (one or more lines starting with ">") and the remaining body after its
+// separating newline(s).
+func extractLeadingBlockquote(s string) (block string, rest string, ok bool) {
+	if s == "" {
+		return "", s, false
+	}
+	lines := strings.Split(s, "\n")
+	count := 0
+	for count < len(lines) {
+		trimmed := strings.TrimLeft(lines[count], " \t")
+		if !strings.HasPrefix(trimmed, ">") {
+			break
+		}
+		count++
+	}
+	if count == 0 {
+		return "", s, false
+	}
+	block = strings.Join(lines[:count], "\n")
+	remainingLines := lines[count:]
+	if len(remainingLines) > 0 && strings.TrimSpace(remainingLines[0]) == "" {
+		remainingLines = remainingLines[1:]
+	}
+	rest = strings.Join(remainingLines, "\n")
+	return block, rest, true
+}
+
+func quoteBlockSignatureLines(block string) []string {
+	norm := normalizeQuoteNewlines(block)
+	rawLines := strings.Split(norm, "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		for strings.HasPrefix(trimmed, ">") {
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, ">"))
+		}
+		if trimmed == "" || trimmed == "..." {
+			continue
+		}
+		out = append(out, strings.ToLower(trimmed))
+	}
+	return out
+}
+
+func splitQuoteSignature(block string) (authorLine string, contentLines []string) {
+	lines := quoteBlockSignatureLines(block)
+	if len(lines) == 0 {
+		return "", nil
+	}
+	if len(lines) >= 2 && strings.HasSuffix(lines[0], ":") {
+		return lines[0], lines[1:]
+	}
+	return "", lines
+}
+
+func linesOverlap(a, b []string) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+			if len(y) >= 3 && strings.Contains(x, y) {
+				return true
+			}
+			if len(x) >= 3 && strings.Contains(y, x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func blockquoteMatchesProvenance(block string, q InlineQuote) bool {
+	blockAuthor, blockContent := splitQuoteSignature(block)
+	if blockAuthor == "" && len(blockContent) == 0 {
+		return false
+	}
+	var provAuthors []string
+	var provContent []string
+	addProv := func(raw string) {
+		if strings.TrimSpace(raw) == "" {
+			return
+		}
+		a, c := splitQuoteSignature(raw)
+		if a != "" {
+			provAuthors = append(provAuthors, a)
+		}
+		provContent = append(provContent, c...)
+	}
+	addProv(q.SourceText)
+	addProv(q.Text)
+	if len(provAuthors) == 0 && len(provContent) == 0 {
+		return false
+	}
+	if len(blockContent) > 0 && len(provContent) > 0 {
+		return linesOverlap(blockContent, provContent)
+	}
+	if blockAuthor != "" && len(provAuthors) > 0 {
+		return linesOverlap([]string{blockAuthor}, provAuthors)
+	}
+	return false
+}
+
+func matchQuoteAtPrefix(remaining string, q InlineQuote) (matchedText string, nextRemaining string, ok bool) {
+	normQuote := normalizeQuoteNewlines(q.Text)
+	if normQuote != "" {
+		if next, exact := WithoutQuotePrefix(remaining, normQuote); exact {
+			return normQuote, next, true
+		}
+	}
+	if q.SourceText != "" {
+		normSource := normalizeQuoteNewlines(q.SourceText)
+		if normSource != "" && normSource != normQuote {
+			if next, exact := WithoutQuotePrefix(remaining, normSource); exact {
+				return normSource, next, true
+			}
+		}
+	}
+	if block, rest, hasBlock := extractLeadingBlockquote(remaining); hasBlock {
+		if blockquoteMatchesProvenance(block, q) {
+			return block, rest, true
+		}
+	}
+	return "", remaining, false
 }
 
 // WithoutQuotePrefix removes quoteText from the start of body when it appears
-// verbatim as a complete block prefix (matching Web's retracted-quote rules).
+// verbatim as a complete block prefix (after normalizing CRLF/CR to LF).
 func WithoutQuotePrefix(body, quoteText string) (string, bool) {
 	if quoteText == "" {
 		return body, false
 	}
-	if body == quoteText {
+	normBody := normalizeQuoteNewlines(body)
+	normQuote := normalizeQuoteNewlines(quoteText)
+	if normBody == normQuote {
 		return "", true
 	}
-	if strings.HasPrefix(body, quoteText+"\n\n") {
-		return body[len(quoteText)+2:], true
+	if strings.HasPrefix(normBody, normQuote+"\n\n") {
+		return normBody[len(normQuote)+2:], true
 	}
-	if strings.HasPrefix(body, quoteText+"\n") {
-		return body[len(quoteText)+1:], true
+	if strings.HasPrefix(normBody, normQuote+"\n") {
+		return normBody[len(normQuote)+1:], true
 	}
 	return body, false
 }
 
-// FilterActiveInlineQuotes keeps only provenance entries whose verbatim text
-// still occupies the corresponding leading prefix of body.
+// FilterActiveInlineQuotes keeps provenance entries whose verbatim or
+// lightly-edited blockquote prefix still occupies the leading block of body.
+// Provenance is dropped once the user deletes the quoted blockquote.
 func FilterActiveInlineQuotes(body string, quotes []InlineQuote) []InlineQuote {
 	if len(quotes) == 0 || body == "" {
 		return nil
 	}
-	remaining := body
+	remaining := normalizeQuoteNewlines(body)
 	var kept []InlineQuote
 	for _, q := range quotes {
 		id := strings.TrimSpace(q.MessageID)
-		if id == "" || q.Text == "" {
+		if id == "" || (q.Text == "" && q.SourceText == "") {
 			continue
 		}
-		next, ok := WithoutQuotePrefix(remaining, q.Text)
+		matched, next, ok := matchQuoteAtPrefix(remaining, q)
 		if !ok {
 			continue
 		}
-		kept = append(kept, InlineQuote{MessageID: id, Text: q.Text})
+		normQuote := normalizeQuoteNewlines(q.Text)
+		source := q.SourceText
+		if source == "" && matched != normQuote {
+			source = normQuote
+		}
+		kept = append(kept, InlineQuote{
+			MessageID:  id,
+			Text:       matched,
+			SourceText: source,
+		})
 		remaining = next
 	}
 	return kept
 }
 
-// CleanQuotePrefixes strips any leading inline quote prefixes whose message ID
+// CleanQuotePrefixes strips any leading inline quote prefixes (exact, CRLF, or
+// lightly-edited blockquote blocks with matching provenance) whose message ID
 // is present in withdrawn while preserving non-withdrawn prefixes and user text.
 func CleanQuotePrefixes(body string, quotes []InlineQuote, withdrawn map[string]bool) (string, []InlineQuote, bool) {
 	if len(quotes) == 0 || len(withdrawn) == 0 || body == "" {
 		return body, FilterActiveInlineQuotes(body, quotes), false
 	}
-	remaining := body
+	remaining := normalizeQuoteNewlines(body)
 	var kept []InlineQuote
 	stripped := false
 	for _, q := range quotes {
 		id := strings.TrimSpace(q.MessageID)
-		if id == "" || q.Text == "" {
+		if id == "" || (q.Text == "" && q.SourceText == "") {
 			continue
 		}
-		next, ok := WithoutQuotePrefix(remaining, q.Text)
+		matched, next, ok := matchQuoteAtPrefix(remaining, q)
 		if !ok {
 			continue
 		}
@@ -111,7 +284,16 @@ func CleanQuotePrefixes(body string, quotes []InlineQuote, withdrawn map[string]
 		if withdrawn[id] {
 			stripped = true
 		} else {
-			kept = append(kept, InlineQuote{MessageID: id, Text: q.Text})
+			normQuote := normalizeQuoteNewlines(q.Text)
+			source := q.SourceText
+			if source == "" && matched != normQuote {
+				source = normQuote
+			}
+			kept = append(kept, InlineQuote{
+				MessageID:  id,
+				Text:       matched,
+				SourceText: source,
+			})
 		}
 	}
 	if !stripped {
@@ -129,6 +311,9 @@ func CleanQuotePrefixes(body string, quotes []InlineQuote, withdrawn map[string]
 
 // CleanDraftForRetracted removes withdrawn inline quote prefixes and clears a
 // withdrawn reply target from a room draft without disturbing user-typed text.
+// When ReplyToID points to a withdrawn message and no inline provenance entry
+// matched yet, a leading Markdown blockquote block is also stripped while
+// plain-text replies and unprovenanced Markdown without matching ReplyToID stay intact.
 func CleanDraftForRetracted(body string, meta RoomDraftMeta, withdrawn map[string]bool) (string, RoomDraftMeta, bool, bool) {
 	nextBody, keptQuotes, bodyChanged := CleanQuotePrefixes(body, meta.InlineQuotes, withdrawn)
 	replyID := strings.TrimSpace(meta.ReplyToID)
@@ -136,6 +321,13 @@ func CleanDraftForRetracted(body string, meta RoomDraftMeta, withdrawn map[strin
 	if replyID != "" && withdrawn[replyID] {
 		replyID = ""
 		replyCleared = true
+	}
+	if replyCleared && !bodyChanged && len(keptQuotes) == 0 && nextBody != "" {
+		norm := normalizeQuoteNewlines(nextBody)
+		if _, rest, hasBlock := extractLeadingBlockquote(norm); hasBlock {
+			nextBody = rest
+			bodyChanged = true
+		}
 	}
 	return nextBody, RoomDraftMeta{
 		ReplyToID:    replyID,
@@ -166,6 +358,13 @@ func CleanOutboxPayloadForRetracted(pl messageOutboxPayload, withdrawn map[strin
 			filtered = append(filtered, trimmed)
 		}
 		next.ContextMessageIDs = filtered
+	}
+	if contextChanged && !bodyChanged && len(keptQuotes) == 0 && nextBody != "" {
+		norm := normalizeQuoteNewlines(nextBody)
+		if _, rest, hasBlock := extractLeadingBlockquote(norm); hasBlock {
+			nextBody = rest
+			bodyChanged = true
+		}
 	}
 
 	changed := bodyChanged || contextChanged
@@ -347,14 +546,58 @@ func (s *AppStore) GetDraftMeta(roomID string) RoomDraftMeta {
 	}
 }
 
+func (s *AppStore) restorePersistedRoomDraftsLocked(rawByRoom map[string]string) {
+	if len(rawByRoom) == 0 {
+		return
+	}
+	if s.roomDrafts == nil {
+		s.roomDrafts = map[string]string{}
+	}
+	if s.roomDraftMeta == nil {
+		s.roomDraftMeta = map[string]RoomDraftMeta{}
+	}
+	for roomID, raw := range rawByRoom {
+		rid := strings.TrimSpace(roomID)
+		if rid == "" {
+			continue
+		}
+		if _, hasText := s.roomDrafts[rid]; hasText {
+			continue
+		}
+		if _, hasMeta := s.roomDraftMeta[rid]; hasMeta {
+			continue
+		}
+		var rec persistedRoomDraftRecord
+		if json.Unmarshal([]byte(raw), &rec) != nil {
+			continue
+		}
+		meta := RoomDraftMeta{
+			ReplyToID:    strings.TrimSpace(rec.ReplyToID),
+			InlineQuotes: FilterActiveInlineQuotes(rec.Text, rec.InlineQuotes),
+		}
+		text := rec.Text
+		if tombstones := s.retractedSetForRoomLocked(rid); len(tombstones) > 0 {
+			text, meta, _, _ = CleanDraftForRetracted(text, meta, tombstones)
+		}
+		if text != "" {
+			s.roomDrafts[rid] = text
+		}
+		if meta.ReplyToID != "" || len(meta.InlineQuotes) > 0 {
+			s.roomDraftMeta[rid] = meta
+		}
+	}
+}
+
 // SetDraftWithMetaFor stores room draft text together with reply and inline
-// quote provenance, scrubbing any references to already-retracted messages.
+// quote provenance, scrubbing any references to already-retracted messages and
+// persisting provenance to the workspace SQLite cache for relaunch safety.
 func (s *AppStore) SetDraftWithMetaFor(ctx context.Context, roomID, text, replyToID string, inlineQuotes []InlineQuote) {
 	if roomID == "" {
 		return
 	}
 	s.mu.Lock()
-	if s.biometricLocked || (s.workspaceGen != 0 && sessionFor(ctx, s.outboxSessionLocked()).Scope == "") {
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	if s.biometricLocked || (s.workspaceGen != 0 && session.Scope == "") {
 		s.mu.Unlock()
 		return
 	}
@@ -379,7 +622,13 @@ func (s *AppStore) SetDraftWithMetaFor(ctx context.Context, roomID, text, replyT
 		s.roomDraftMeta[roomID] = meta
 	}
 	s.roomDraftSeq[roomID]++
+	cs := session.Cache
+	if cs == nil {
+		cs = s.cacheStore
+	}
 	s.mu.Unlock()
+
+	s.writeRoomDraftToCache(ctx, session, cs, roomID, text, meta)
 }
 
 // RetractedMessageIDs returns the sorted list of known retracted message IDs
@@ -459,6 +708,38 @@ func (s *AppStore) RetractRoomMessages(ctx context.Context, roomID string, messa
 	return s.applyRetractionsForSession(ctx, session, roomID, messageIDs, true)
 }
 
+// PendingCacheScrubCount returns the total number of message IDs still awaiting
+// a SQLite cache scrub retry after an earlier storage error.
+func (s *AppStore) PendingCacheScrubCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	total := 0
+	for _, ids := range s.pendingCacheScrubs {
+		total += len(ids)
+	}
+	return total
+}
+
+// RetryPendingCacheScrubs retries any queued SQLite scrubs that previously
+// failed due to transient cache/lock errors.
+func (s *AppStore) RetryPendingCacheScrubs(ctx context.Context) error {
+	s.mu.RLock()
+	session := sessionFor(ctx, s.outboxSessionLocked())
+	cs := session.Cache
+	if cs == nil {
+		cs = s.cacheStore
+	}
+	s.mu.RUnlock()
+	if cs == nil {
+		return nil
+	}
+	s.cacheWriteMu.Lock()
+	defer s.cacheWriteMu.Unlock()
+	return s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+}
+
+// recordRetractedIDLocked inserts (roomID, messageID) into the confirmed
+// tombstone set with strict per-room (512) and per-workspace (4096) FIFO bounds.
 func (s *AppStore) recordRetractedIDLocked(roomID, messageID string) {
 	if roomID == "" || messageID == "" {
 		return
@@ -469,9 +750,51 @@ func (s *AppStore) recordRetractedIDLocked(roomID, messageID string) {
 	if s.retractedMessages[roomID] == nil {
 		s.retractedMessages[roomID] = map[string]bool{}
 	}
-	s.retractedMessages[roomID][messageID] = true
 	if inferred := s.inferredRetractedSeq[roomID]; inferred != nil {
 		delete(inferred, messageID)
+	}
+	if s.retractedMessages[roomID][messageID] {
+		return
+	}
+	s.retractedMessages[roomID][messageID] = true
+	s.retractedTotal++
+	if s.retractedRoomOrder == nil {
+		s.retractedRoomOrder = map[string][]string{}
+	}
+	s.retractedRoomOrder[roomID] = append(s.retractedRoomOrder[roomID], messageID)
+	s.retractedOrder = append(s.retractedOrder, retractedTombstoneEntry{roomID: roomID, messageID: messageID})
+
+	// Enforce per-room FIFO cap.
+	for len(s.retractedMessages[roomID]) > maxRetractedPerRoom && len(s.retractedRoomOrder[roomID]) > 0 {
+		oldestID := s.retractedRoomOrder[roomID][0]
+		s.retractedRoomOrder[roomID] = s.retractedRoomOrder[roomID][1:]
+		if s.retractedMessages[roomID][oldestID] {
+			delete(s.retractedMessages[roomID], oldestID)
+			s.retractedTotal--
+		}
+	}
+	// Enforce per-workspace FIFO cap.
+	for s.retractedTotal > maxRetractedPerWorkspace && len(s.retractedOrder) > 0 {
+		oldest := s.retractedOrder[0]
+		s.retractedOrder = s.retractedOrder[1:]
+		if rm := s.retractedMessages[oldest.roomID]; rm != nil && rm[oldest.messageID] {
+			delete(rm, oldest.messageID)
+			s.retractedTotal--
+			if len(rm) == 0 {
+				delete(s.retractedMessages, oldest.roomID)
+				delete(s.retractedRoomOrder, oldest.roomID)
+			}
+		}
+	}
+	// Compact backing array periodically when front-popping leaves dead prefix entries.
+	if len(s.retractedOrder) > maxRetractedPerWorkspace*2 {
+		live := make([]retractedTombstoneEntry, 0, s.retractedTotal)
+		for _, entry := range s.retractedOrder {
+			if s.retractedMessages[entry.roomID][entry.messageID] {
+				live = append(live, entry)
+			}
+		}
+		s.retractedOrder = live
 	}
 }
 
@@ -490,6 +813,22 @@ func (s *AppStore) recordInferredRetractedIDLocked(roomID, messageID string, sna
 	}
 	if prev, ok := s.inferredRetractedSeq[roomID][messageID]; !ok || snapshotSeq > prev {
 		s.inferredRetractedSeq[roomID][messageID] = snapshotSeq
+	}
+	// Keep inferred tombstones bounded per room as well.
+	if len(s.inferredRetractedSeq[roomID]) > maxRetractedPerRoom {
+		var oldestID string
+		var oldestSeq int64
+		first := true
+		for id, seq := range s.inferredRetractedSeq[roomID] {
+			if first || seq < oldestSeq {
+				oldestID = id
+				oldestSeq = seq
+				first = false
+			}
+		}
+		if oldestID != "" {
+			delete(s.inferredRetractedSeq[roomID], oldestID)
+		}
 	}
 }
 
@@ -517,549 +856,75 @@ func (s *AppStore) retractedSetForRoom(roomID string) map[string]bool {
 	return s.retractedSetForRoomLocked(roomID)
 }
 
-func scrubMessageQuoteRefs(msg api.Message, withdrawn map[string]bool) api.Message {
-	if len(withdrawn) == 0 {
-		return msg
-	}
-	if msg.ReplyToMessageID != nil && withdrawn[strings.TrimSpace(*msg.ReplyToMessageID)] {
-		msg.ReplyToMessageID = nil
-	}
-	if len(msg.ContextMessages) > 0 {
-		kept := make([]api.MessageContextPreview, 0, len(msg.ContextMessages))
-		for _, ctxMsg := range msg.ContextMessages {
-			if withdrawn[strings.TrimSpace(ctxMsg.MessageID)] {
-				continue
-			}
-			kept = append(kept, ctxMsg)
-		}
-		msg.ContextMessages = kept
-	}
-	return msg
-}
-
-func latestMessageSummaryFrom(m api.Message) *api.LatestMessageSummary {
-	var seq int64
-	if m.RoomSeq != nil {
-		seq = *m.RoomSeq
-	}
-	return &api.LatestMessageSummary{
-		ID:          m.ID,
-		RoomSeq:     seq,
-		RawMessage:  m.RawMessage,
-		MessageKind: m.MessageKind,
-		Author:      m.Author,
-		CreatedAt:   m.CreatedAt,
-	}
-}
-
-func isRetractedMessageKind(kind string) bool {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "hidden", "withdrawn", "deleted":
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *AppStore) filterMessagesAgainstTombstonesLocked(roomID string, msgs []api.Message) []api.Message {
-	if len(msgs) == 0 {
-		return nil
-	}
-	tombstones := s.retractedSetForRoomLocked(roomID)
-	out := make([]api.Message, 0, len(msgs))
-	for _, m := range msgs {
-		if m.IsRetracted() {
-			if m.ID != "" {
-				s.recordRetractedIDLocked(roomID, m.ID)
-				tombstones = s.retractedSetForRoomLocked(roomID)
-			}
-			continue
-		}
-		if len(tombstones) > 0 && tombstones[m.ID] {
-			continue
-		}
-		out = append(out, scrubMessageQuoteRefs(m, tombstones))
-	}
-	return out
-}
-
-func (s *AppStore) filterPageMessagesLocked(roomID string, page api.MessagePage) []api.Message {
-	if len(page.Items) == 0 {
-		return nil
-	}
-	confirmed := s.retractedMessages[roomID]
-	inferred := s.inferredRetractedSeq[roomID]
-	if len(inferred) > 0 && page.SnapshotRoomSeq > 0 {
-		for _, m := range page.Items {
-			if m.ID == "" || m.IsRetracted() || confirmed[m.ID] {
-				continue
-			}
-			if infSeq, ok := inferred[m.ID]; ok && page.SnapshotRoomSeq > infSeq {
-				delete(inferred, m.ID)
-			}
+func (s *AppStore) registerInFlightSend(ctx context.Context, roomID string, refIDs []string) (uint64, context.Context, *inFlightSend, bool) {
+	refSet := make(map[string]bool, len(refIDs))
+	for _, raw := range refIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			refSet[id] = true
 		}
 	}
-	return s.filterMessagesAgainstTombstonesLocked(roomID, page.Items)
-}
-
-func (s *AppStore) detectRetractedInPageLocked(roomID string, page api.MessagePage) (confirmedIDs, inferredIDs []string) {
-	seenConfirmed := make(map[string]bool)
-	seenInferred := make(map[string]bool)
-	addConfirmed := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" || seenConfirmed[id] {
-			return
-		}
-		seenConfirmed[id] = true
-		confirmedIDs = append(confirmedIDs, id)
-	}
-	addInferred := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" || seenConfirmed[id] || seenInferred[id] {
-			return
-		}
-		seenInferred[id] = true
-		inferredIDs = append(inferredIDs, id)
-	}
-
-	present := make(map[string]bool, len(page.Items))
-	for _, m := range page.Items {
-		if m.IsRetracted() {
-			addConfirmed(m.ID)
-			continue
-		}
-		if m.ID != "" {
-			present[m.ID] = true
-		}
-	}
-
-	prev := s.roomMessages[roomID]
-	if len(prev) == 0 {
-		return confirmedIDs, inferredIDs
-	}
-
-	var windowMinSeq int64
-	bounded := false
-	if !page.Page.HasMore {
-		windowMinSeq = 0
-		bounded = true
-	} else if len(page.Items) > 0 && page.Items[0].RoomSeq != nil {
-		windowMinSeq = *page.Items[0].RoomSeq
-		bounded = true
-	}
-	if !bounded {
-		return confirmedIDs, inferredIDs
-	}
-
-	for _, old := range prev {
-		if old.ID == "" || present[old.ID] {
-			continue
-		}
-		if old.RoomSeq != nil {
-			if *old.RoomSeq >= windowMinSeq && (page.SnapshotRoomSeq == 0 || *old.RoomSeq <= page.SnapshotRoomSeq) {
-				addInferred(old.ID)
-			}
-		} else if !page.Page.HasMore {
-			addInferred(old.ID)
-		}
-	}
-	return confirmedIDs, inferredIDs
-}
-
-func (s *AppStore) applyRetractionsForSession(
-	ctx context.Context,
-	session OutboxSession,
-	roomID string,
-	messageIDs []string,
-	notifyUser bool,
-) RetractedMessageEvent {
-	return s.applyRetractionsWithMode(ctx, session, roomID, messageIDs, true, 0, notifyUser)
-}
-
-func (s *AppStore) applyPageRetractionsForSession(
-	ctx context.Context,
-	session OutboxSession,
-	roomID string,
-	confirmedIDs []string,
-	inferredIDs []string,
-	snapshotSeq int64,
-	notifyUser bool,
-) RetractedMessageEvent {
-	if len(confirmedIDs) > 0 && len(inferredIDs) == 0 {
-		return s.applyRetractionsWithMode(ctx, session, roomID, confirmedIDs, true, snapshotSeq, notifyUser)
-	}
-	if len(confirmedIDs) == 0 && len(inferredIDs) > 0 {
-		return s.applyRetractionsWithMode(ctx, session, roomID, inferredIDs, false, snapshotSeq, notifyUser)
-	}
-	if len(confirmedIDs) > 0 {
-		s.applyRetractionsWithMode(ctx, session, roomID, confirmedIDs, true, snapshotSeq, false)
-	}
-	combined := append(append([]string(nil), confirmedIDs...), inferredIDs...)
-	return s.applyRetractionsWithMode(ctx, session, roomID, combined, false, snapshotSeq, notifyUser)
-}
-
-func (s *AppStore) applyRetractionsWithMode(
-	ctx context.Context,
-	session OutboxSession,
-	roomID string,
-	messageIDs []string,
-	confirmed bool,
-	inferredSeq int64,
-	notifyUser bool,
-) RetractedMessageEvent {
-	if ctx != nil && ctx.Err() != nil {
-		return RetractedMessageEvent{}
-	}
-	rid := strings.TrimSpace(roomID)
-	ids := normalizeIDList(messageIDs)
-	if rid == "" || len(ids) == 0 {
-		return RetractedMessageEvent{}
-	}
-	withdrawn := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		withdrawn[id] = true
-	}
-
 	s.mu.Lock()
-	if s.biometricLocked {
-		s.mu.Unlock()
-		return RetractedMessageEvent{}
-	}
-	cur := s.outboxSessionLocked()
-	if s.workspaceGen != 0 || session.Scope != "" || session.Generation != 0 {
-		if cur.Generation != session.Generation || cur.Scope != session.Scope || (session.connGen != 0 && cur.connGen != session.connGen) {
-			s.mu.Unlock()
-			return RetractedMessageEvent{}
-		}
-	}
-	for _, id := range ids {
-		if confirmed {
-			s.recordRetractedIDLocked(rid, id)
-		} else {
-			s.recordInferredRetractedIDLocked(rid, id, inferredSeq)
-		}
-	}
-	allWithdrawn := s.retractedSetForRoomLocked(rid)
-	withdrawnSnapshot := make(map[string]bool, len(allWithdrawn))
-	for id, v := range allWithdrawn {
-		withdrawnSnapshot[id] = v
-	}
-
-	timelineRemoved := 0
-	if existing := s.roomMessages[rid]; len(existing) > 0 {
-		kept := make([]api.Message, 0, len(existing))
-		for _, m := range existing {
-			if withdrawn[m.ID] || allWithdrawn[m.ID] {
-				timelineRemoved++
-				continue
-			}
-			kept = append(kept, scrubMessageQuoteRefs(m, allWithdrawn))
-		}
-		s.roomMessages[rid] = kept
-	}
-
-	for i := range s.rooms {
-		if s.rooms[i].ID != rid {
-			continue
-		}
-		if s.rooms[i].LatestMessage != nil && allWithdrawn[s.rooms[i].LatestMessage.ID] {
-			msgs := s.roomMessages[rid]
-			if len(msgs) > 0 {
-				s.rooms[i].LatestMessage = latestMessageSummaryFrom(msgs[len(msgs)-1])
-			} else {
-				s.rooms[i].LatestMessage = nil
+	defer s.mu.Unlock()
+	if len(refSet) > 0 {
+		tombstones := s.retractedSetForRoomLocked(roomID)
+		for id := range refSet {
+			if tombstones[id] {
+				return 0, ctx, nil, true
 			}
 		}
 	}
+	sendCtx, cancel := context.WithCancel(ctx)
+	s.nextInFlightSendID++
+	id := s.nextInFlightSendID
+	entry := &inFlightSend{
+		roomID:    roomID,
+		refMsgIDs: refSet,
+		cancel:    cancel,
+	}
+	if s.inFlightSends == nil {
+		s.inFlightSends = map[uint64]*inFlightSend{}
+	}
+	s.inFlightSends[id] = entry
+	return id, sendCtx, entry, false
+}
 
-	pinsRemoved := 0
-	if pins := s.roomPins[rid]; len(pins) > 0 {
-		keptPins := make([]api.Message, 0, len(pins))
-		for _, p := range pins {
-			if withdrawn[p.ID] || allWithdrawn[p.ID] {
-				pinsRemoved++
-				continue
-			}
-			keptPins = append(keptPins, scrubMessageQuoteRefs(p, allWithdrawn))
-		}
-		s.roomPins[rid] = keptPins
+func (s *AppStore) unregisterInFlightSend(id uint64, entry *inFlightSend) {
+	if id == 0 && entry == nil {
+		return
 	}
-
-	if len(s.needsYouDecisions) > 0 {
-		kept := s.needsYouDecisions[:0]
-		for _, d := range s.needsYouDecisions {
-			if d.RoomID == rid && allWithdrawn[d.MessageID] {
-				continue
-			}
-			kept = append(kept, d)
-		}
-		s.needsYouDecisions = kept
-	}
-	if len(s.snoozedDecisions) > 0 {
-		kept := s.snoozedDecisions[:0]
-		for _, d := range s.snoozedDecisions {
-			if d.RoomID == rid && allWithdrawn[d.MessageID] {
-				continue
-			}
-			kept = append(kept, d)
-		}
-		s.snoozedDecisions = kept
-	}
-	s.rebuildPendingDecisionsLocked()
-
-	curDraft := s.roomDrafts[rid]
-	curMeta := s.roomDraftMeta[rid]
-	nextDraft, nextMeta, draftCleared, draftReplyCleared := CleanDraftForRetracted(curDraft, curMeta, allWithdrawn)
-	if draftCleared || draftReplyCleared {
-		if nextDraft == "" {
-			delete(s.roomDrafts, rid)
-		} else {
-			s.roomDrafts[rid] = nextDraft
-		}
-		if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 {
-			delete(s.roomDraftMeta, rid)
-		} else {
-			if s.roomDraftMeta == nil {
-				s.roomDraftMeta = map[string]RoomDraftMeta{}
-			}
-			s.roomDraftMeta[rid] = nextMeta
-		}
-		s.roomDraftSeq[rid]++
-	}
-
-	cs := session.Cache
-	if cs == nil {
-		cs = s.cacheStore
-	}
-	tenantID := session.TenantID
-	if tenantID == "" {
-		tenantID = s.tenantID
-	}
-	scope := s.workspaceScope
-	gen := s.workspaceGen
-	onRetracted := s.onMessageRetracted
+	s.mu.Lock()
+	delete(s.inFlightSends, id)
 	s.mu.Unlock()
-
-	outboxUpdated := 0
-	outboxDropped := 0
-	if cs != nil {
-		_ = cs.DeleteMessages(ctx, rid, ids)
-		if items, err := cs.ListOutboxByKind(ctx, "message.create"); err == nil {
-			for _, item := range items {
-				if item.TargetID != rid {
-					continue
-				}
-				var pl messageOutboxPayload
-				if json.Unmarshal([]byte(item.PayloadJSON), &pl) != nil {
-					continue
-				}
-				if pl.TenantID != "" && tenantID != "" && pl.TenantID != tenantID {
-					continue
-				}
-				if !s.workspaceMatches(scope, gen) {
-					break
-				}
-				cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(pl, withdrawnSnapshot)
-				if !changed {
-					continue
-				}
-				if shouldDrop {
-					if cs.AckOutbox(ctx, item.ID) == nil {
-						outboxDropped++
-					}
-				} else {
-					if cs.UpdateOutboxPayload(ctx, item.ID, cleaned) == nil {
-						outboxUpdated++
-					}
-				}
-			}
-		}
-		if session.Cache != nil {
-			s.RefreshCacheStats(ctx, session)
-		} else if stats, err := cs.Stats(ctx); err == nil {
-			s.mu.Lock()
-			if s.workspaceScope == scope && s.workspaceGen == gen && s.cacheStore == cs {
-				s.cacheStats = stats
-			}
-			s.mu.Unlock()
-		}
+	if entry != nil && entry.cancel != nil {
+		entry.cancel()
 	}
-
-	ev := RetractedMessageEvent{
-		WorkspaceScope:       scope,
-		WorkspaceGeneration:  gen,
-		RoomID:               rid,
-		MessageIDs:           ids,
-		DraftCleared:         draftCleared,
-		DraftText:            nextDraft,
-		DraftReplyToID:       nextMeta.ReplyToID,
-		DraftReplyCleared:    draftReplyCleared,
-		OutboxUpdatedCount:   outboxUpdated,
-		OutboxDroppedCount:   outboxDropped,
-		PinsRemovedCount:     pinsRemoved,
-		TimelineRemovedCount: timelineRemoved,
-	}
-
-	if notifyUser {
-		toast := ""
-		switch {
-		case outboxDropped > 0:
-			toast = i18n.T("state.toast.retracted_outbox_dropped")
-		case outboxUpdated > 0:
-			toast = i18n.T("state.toast.retracted_outbox_cleared")
-		case draftCleared || draftReplyCleared:
-			toast = i18n.T("state.toast.retracted_quote_cleared")
-		}
-		if toast != "" {
-			s.mu.Lock()
-			if s.workspaceScope == scope && s.workspaceGen == gen {
-				s.statusMessage = toast
-			}
-			s.mu.Unlock()
-		}
-	}
-
-	if !s.workspaceMatches(scope, gen) {
-		return ev
-	}
-	s.notify()
-	if onRetracted != nil {
-		onRetracted(ev)
-	}
-	return ev
 }
 
-func (s *AppStore) workspaceMatches(scope string, gen uint64) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.biometricLocked {
-		return false
-	}
-	return s.workspaceScope == scope && s.workspaceGen == gen
-}
-
-func (s *AppStore) collectReferencedQuoteIDs(ctx context.Context, session OutboxSession, roomID string) []string {
-	rid := strings.TrimSpace(roomID)
-	if rid == "" {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var ids []string
-	add := func(raw string) {
-		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
-			return
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-
-	s.mu.RLock()
-	if s.workspaceGen == session.Generation && s.workspaceScope == session.Scope {
-		tombstones := s.retractedMessages[rid]
-		meta := s.roomDraftMeta[rid]
-		if meta.ReplyToID != "" && !tombstones[meta.ReplyToID] {
-			add(meta.ReplyToID)
-		}
-		for _, q := range meta.InlineQuotes {
-			if q.MessageID != "" && !tombstones[q.MessageID] {
-				add(q.MessageID)
-			}
-		}
-		for _, p := range s.roomPins[rid] {
-			if p.ID != "" && !tombstones[p.ID] {
-				add(p.ID)
-			}
-		}
-	}
-	s.mu.RUnlock()
-
-	if session.Cache != nil {
-		if items, err := session.Cache.ListOutboxByKind(ctx, "message.create"); err == nil {
-			tombstones := s.retractedSetForRoom(rid)
-			for _, item := range items {
-				if item.TargetID != rid {
-					continue
-				}
-				var pl messageOutboxPayload
-				if json.Unmarshal([]byte(item.PayloadJSON), &pl) != nil {
-					continue
-				}
-				if pl.TenantID != "" && session.TenantID != "" && pl.TenantID != session.TenantID {
-					continue
-				}
-				for _, cid := range pl.ContextMessageIDs {
-					if cid != "" && !tombstones[cid] {
-						add(cid)
-					}
-				}
-				for _, q := range pl.InlineQuotes {
-					if q.MessageID != "" && !tombstones[q.MessageID] {
-						add(q.MessageID)
-					}
-				}
-			}
-		}
-	}
-	return ids
-}
-
-// verifyRoomQuoteTargetsAsync verifies whether any message IDs currently
-// referenced by drafts, offline outbox entries, or pins in roomID are no longer
-// available on the server (403/404/410), without revoking on transient errors.
-func (s *AppStore) verifyRoomQuoteTargetsAsync(ctx context.Context, gen uint64, roomID string) {
-	rid := strings.TrimSpace(roomID)
-	if rid == "" {
+func (s *AppStore) cancelInFlightSendsLocked(roomID string, withdrawn map[string]bool) {
+	if len(s.inFlightSends) == 0 || len(withdrawn) == 0 {
 		return
 	}
-	s.mu.RLock()
-	session := s.outboxSessionLocked()
-	s.mu.RUnlock()
-	if session.connGen != gen || session.Client == nil || !session.Verified {
-		return
-	}
-	targets := s.collectReferencedQuoteIDs(ctx, session, rid)
-	if len(targets) == 0 {
-		return
-	}
-	s.bgWG.Go(func() {
-		bound, release := session.Bind(ctx)
-		defer release()
-		var withdrawn []string
-		for _, targetID := range targets {
-			if bound.Err() != nil {
-				return
-			}
-			msg, err := session.Client.GetMessage(bound, rid, targetID)
-			if err != nil {
-				if isMessageUnavailableError(err) {
-					withdrawn = append(withdrawn, targetID)
-				}
-				continue
-			}
-			if msg.IsRetracted() {
-				withdrawn = append(withdrawn, targetID)
-			}
-		}
-		if len(withdrawn) > 0 {
-			s.applyRetractionsForSession(bound, session, rid, withdrawn, true)
-		}
-	})
-}
-
-func (s *AppStore) collectOutboxInlineQuoteTargetIDs(pl messageOutboxPayload) []string {
-	if len(pl.InlineQuotes) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(pl.InlineQuotes))
-	var ids []string
-	for _, q := range pl.InlineQuotes {
-		id := strings.TrimSpace(q.MessageID)
-		if id == "" || seen[id] {
+	for _, entry := range s.inFlightSends {
+		if entry == nil || entry.roomID != roomID || len(entry.refMsgIDs) == 0 {
 			continue
 		}
-		seen[id] = true
-		ids = append(ids, id)
+		for refID := range entry.refMsgIDs {
+			if withdrawn[refID] {
+				entry.retracted.Store(true)
+				if entry.cancel != nil {
+					entry.cancel()
+				}
+				break
+			}
+		}
 	}
-	return ids
+}
+
+func (s *AppStore) cancelAllInFlightSendsLocked() {
+	for id, entry := range s.inFlightSends {
+		if entry != nil && entry.cancel != nil {
+			entry.cancel()
+		}
+		delete(s.inFlightSends, id)
+	}
 }

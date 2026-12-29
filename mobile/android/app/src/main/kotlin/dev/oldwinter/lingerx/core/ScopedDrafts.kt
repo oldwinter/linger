@@ -38,6 +38,9 @@ class ScopedDrafts(
 
     private val lock = Any()
     private val editors = LinkedHashMap<String, Editor>(16, 0.75f, true)
+    private val quoteMetaByKey = HashMap<String, PersistedDraftQuoteMeta>()
+
+    private fun quoteMetaKey(key: String): String = "$key.qmeta"
 
     private fun clampDraft(text: String): String {
         if (maxDraftChars <= 0 || text.length <= maxDraftChars) return text
@@ -105,6 +108,68 @@ class ScopedDrafts(
 
     fun open(key: String): MutableState<String> = editor(key).text
 
+    /**
+     * Reads the current draft synchronously, falling back to persisted storage when
+     * the in-memory editor has not yet been hydrated after an app relaunch.
+     */
+    fun readDraftSync(key: String): String {
+        val current = synchronized(lock) {
+            val ed = editors[key]
+            if (ed != null && (ed.revision > 0L || ed.text.value.isNotEmpty())) {
+                ed.text.value
+            } else {
+                null
+            }
+        }
+        if (current != null) return current
+        val restored = runCatching { read(key) }.getOrNull() ?: return ""
+        val bounded = clampDraft(restored)
+        val ed = editor(key)
+        synchronized(lock) {
+            if (ed.revision == 0L && editors[key] === ed) {
+                ed.text.value = bounded
+            }
+        }
+        return bounded
+    }
+
+    /**
+     * Reads persisted quote provenance (`replyTarget` + `inlineQuotes`) for [key],
+     * decoding from encrypted storage on cold relaunch if RAM cache is empty.
+     */
+    fun readQuoteMeta(key: String): PersistedDraftQuoteMeta? {
+        synchronized(lock) {
+            quoteMetaByKey[key]?.let { return it }
+        }
+        val raw = runCatching { read(quoteMetaKey(key)) }.getOrNull()
+        val decoded = RetractedQuoteGuard.decodeQuoteMeta(raw)
+        if (decoded != null) {
+            synchronized(lock) {
+                quoteMetaByKey[key] = decoded
+            }
+        }
+        return decoded
+    }
+
+    /**
+     * Persists or clears quote provenance alongside [key] in encrypted storage.
+     */
+    fun editQuoteMeta(key: String, meta: PersistedDraftQuoteMeta?) {
+        val clean = meta?.takeUnless { it.isEmpty() }
+        val encoded = if (clean != null) RetractedQuoteGuard.encodeQuoteMeta(clean) else ""
+        synchronized(lock) {
+            if (clean == null) {
+                quoteMetaByKey.remove(key)
+            } else {
+                quoteMetaByKey[key] = clean
+            }
+        }
+        val mKey = quoteMetaKey(key)
+        scope.launch(io + NonCancellable) {
+            runCatching { write(mKey, encoded) }
+        }
+    }
+
     fun edit(key: String, text: String) {
         val bounded = clampDraft(text)
         val editor = editor(key)
@@ -158,8 +223,15 @@ class ScopedDrafts(
                 }
             }
             immediateWrite?.let { (k, v) ->
+                val clearMeta = result.ok
+                if (clearMeta) {
+                    synchronized(lock) { quoteMetaByKey.remove(k) }
+                }
                 scope.launch(io + NonCancellable) {
                     runCatching { write(k, v) }
+                    if (clearMeta) {
+                        runCatching { write(quoteMetaKey(k), "") }
+                    }
                     synchronized(lock) {
                         if (editor.revision == sentRevision) editor.pendingText = null
                     }
@@ -196,6 +268,7 @@ class ScopedDrafts(
                 editor.pendingText = null
             }
             editors.clear()
+            quoteMetaByKey.clear()
             out
         }
         persistBatch(pending)
@@ -216,6 +289,7 @@ class ScopedDrafts(
                     iter.remove()
                 }
             }
+            quoteMetaByKey.keys.removeAll { it.startsWith(prefix) }
         }
         scope.launch(io + NonCancellable) {
             runCatching { deletePrefix(prefix) }
@@ -232,6 +306,7 @@ class ScopedDrafts(
                 editor.pendingText = null
             }
             editors.clear()
+            quoteMetaByKey.clear()
         }
         scope.launch(io + NonCancellable) {
             runCatching { clearStorage() }

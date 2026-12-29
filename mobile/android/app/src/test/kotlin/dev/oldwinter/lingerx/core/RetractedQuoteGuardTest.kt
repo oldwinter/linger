@@ -266,4 +266,161 @@ class RetractedQuoteGuardTest {
         controller.scrubRetractedPins("room_1", setOf("msg_secret"))
         assertEquals(listOf("msg_keep"), controller.inspector.value.inspect?.pins?.map { it.id })
     }
+
+    @Test
+    fun quoteHardeningHandlesCrlfEditedBlockquoteReplyOnlyAndNegativeControl() {
+        val quote = InlineQuoteProvenance(
+            messageId = "msg_secret",
+            text = "> Alice:\n> SECRET",
+            sourceText = "> Alice:\n> SECRET",
+        )
+
+        // 1. CRLF conversion still strips cleanly.
+        val crlf = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = "> Alice:\r\n> SECRET\r\n\r\nKeep CRLF",
+            quotes = listOf(quote),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertTrue(crlf.stripped)
+        assertEquals("Keep CRLF", crlf.body)
+        assertTrue(crlf.keptQuotes.isEmpty())
+
+        // 2. Minor edit inside quoted blockquote retains provenance and strips on withdrawal.
+        val editedDraft = "> Alice:\n> SECRET!\n\nKeep edited"
+        val retained = RetractedQuoteGuard.filterActiveInlineQuotes(editedDraft, listOf(quote))
+        assertEquals(1, retained.size)
+        assertEquals("msg_secret", retained.first().messageId)
+        assertEquals(quote.sourceText, retained.first().sourceText)
+        val cleanedEdited = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = editedDraft,
+            quotes = retained,
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertTrue(cleanedEdited.stripped)
+        assertEquals("Keep edited", cleanedEdited.body)
+
+        // 3. Same-author second quote is not falsely stripped when first quote was manually deleted.
+        val q1 = InlineQuoteProvenance(messageId = "msg_1", text = "> Alice:\n> First alpha")
+        val q2 = InlineQuoteProvenance(messageId = "msg_2", text = "> Alice:\n> Second beta")
+        val onlySecond = "> Alice:\n> Second beta\n\nKeep second"
+        val keptSecond = RetractedQuoteGuard.cleanQuotePrefixes(onlySecond, listOf(q1, q2), setOf("msg_1"))
+        assertFalse(keptSecond.stripped)
+        assertEquals(onlySecond, keptSecond.body)
+        assertEquals(listOf("msg_2"), keptSecond.keptQuotes.map { it.messageId })
+
+        // 4. Reply-only metadata strips leading blockquote while preserving plain-text replies.
+        val replyTarget = ComposerReplyQuoteTarget(
+            messageId = "msg_secret",
+            authorName = "Alice",
+            previewText = "SECRET",
+            quoteText = "> Alice:\n> SECRET",
+        )
+        val replyBlock = RetractedQuoteGuard.reconcileComposerState(
+            draft = "> Alice:\r\n> SECRET\r\n\r\nKeep reply body",
+            replyTarget = replyTarget,
+            inlineQuotes = emptyList(),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertTrue(replyBlock.draftChanged)
+        assertTrue(replyBlock.replyCleared)
+        assertNull(replyBlock.nextReplyTarget)
+        assertEquals("Keep reply body", replyBlock.nextDraft)
+
+        val replyPlain = RetractedQuoteGuard.reconcileComposerState(
+            draft = "Plain reply without quote",
+            replyTarget = replyTarget,
+            inlineQuotes = emptyList(),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertFalse(replyPlain.draftChanged)
+        assertTrue(replyPlain.replyCleared)
+        assertEquals("Plain reply without quote", replyPlain.nextDraft)
+
+        // 5. Negative control: ordinary unprovenanced user Markdown stays 100% untouched.
+        val manual = "> my own note\n\nKeep"
+        val negative = RetractedQuoteGuard.reconcileComposerState(
+            draft = manual,
+            replyTarget = null,
+            inlineQuotes = emptyList(),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertFalse(negative.draftChanged)
+        assertFalse(negative.replyCleared)
+        assertEquals(manual, negative.nextDraft)
+    }
+
+    @Test
+    fun scopedDraftsPersistsQuoteProvenanceAcrossRelaunchAndStripsOnRetract() = runBlocking {
+        val backing = LinkedHashMap<String, String>()
+        val scope = CoroutineScope(Job() + Dispatchers.Unconfined)
+        val key = draftKey(target = "host_1", roomId = "room_relaunch", hostId = "h1")
+        val msg = MessageDto(
+            id = "msg_secret",
+            roomId = "room_relaunch",
+            roomSeq = 4L,
+            author = ActorRefDto(id = "act_1", displayName = "Alice"),
+            rawMessage = "RELAUNCH_SECRET_ANDROID",
+        )
+        val target = RetractedQuoteGuard.buildReplyQuoteTarget(msg)
+        val quote = InlineQuoteProvenance(
+            messageId = msg.id,
+            text = target.quoteText,
+            sourceText = target.quoteText,
+        )
+
+        // Session 1: persist draft text + quote provenance.
+        val session1 = ScopedDrafts(
+            scope = scope,
+            read = { k -> backing[k] },
+            write = { k, v -> if (v.isEmpty()) backing.remove(k) else backing[k] = v },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            deletePrefix = { p -> backing.keys.removeAll { it.startsWith(p) } },
+            clearStorage = { backing.clear() },
+        )
+        session1.edit(key, "${target.quoteText}\n\nKeep after relaunch")
+        session1.editQuoteMeta(
+            key,
+            PersistedDraftQuoteMeta(
+                replyTarget = target.toPersisted(),
+                replyToId = target.messageId,
+                inlineQuotes = listOf(quote),
+            ),
+        )
+        session1.clearMemory()
+
+        // Session 2: brand new ScopedDrafts with empty RAM reads persisted text + quote meta.
+        val session2 = ScopedDrafts(
+            scope = scope,
+            read = { k -> backing[k] },
+            write = { k, v -> if (v.isEmpty()) backing.remove(k) else backing[k] = v },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            deletePrefix = { p -> backing.keys.removeAll { it.startsWith(p) } },
+            clearStorage = { backing.clear() },
+        )
+        val restoredDraft = session2.readDraftSync(key)
+        val restoredMeta = session2.readQuoteMeta(key)
+        assertTrue(restoredDraft.contains("RELAUNCH_SECRET_ANDROID"))
+        assertEquals("msg_secret", restoredMeta?.effectiveReplyToId())
+        assertEquals(1, restoredMeta?.inlineQuotes?.size)
+
+        val reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft = restoredDraft,
+            replyTarget = restoredMeta?.replyTarget?.toComposerTarget(),
+            inlineQuotes = restoredMeta?.inlineQuotes.orEmpty(),
+            withdrawnIds = setOf("msg_secret"),
+            fallbackReplyToId = restoredMeta?.effectiveReplyToId().orEmpty(),
+        )
+        assertTrue(reconciled.draftChanged)
+        assertTrue(reconciled.replyCleared)
+        assertEquals("Keep after relaunch", reconciled.nextDraft)
+        assertNull(reconciled.nextReplyTarget)
+        assertTrue(reconciled.nextInlineQuotes.isEmpty())
+
+        session2.edit(key, reconciled.nextDraft)
+        session2.editQuoteMeta(key, null)
+        assertEquals("Keep after relaunch", backing[key])
+        assertNull(backing["$key.qmeta"])
+    }
 }

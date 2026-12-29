@@ -2473,6 +2473,7 @@ func toRetractedMessageEventDTO(ev state.RetractedMessageEvent) RetractedMessage
 		OutboxDroppedCount:   ev.OutboxDroppedCount,
 		PinsRemovedCount:     ev.PinsRemovedCount,
 		TimelineRemovedCount: ev.TimelineRemovedCount,
+		CacheScrubError:      ev.CacheScrubError,
 	}
 }
 
