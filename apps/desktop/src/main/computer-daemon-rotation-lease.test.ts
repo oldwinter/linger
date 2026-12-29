@@ -51,7 +51,7 @@ import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
 const sockIndex = args.indexOf("--desktop-socket");
-const sockPath = sockIndex >= 0 ? args[sockIndex + 1] : "";
+const sockPath = process.env.TEST_DESKTOP_SOCKET || (sockIndex >= 0 ? args[sockIndex + 1] : "");
 const stateDir = path.dirname(sockPath);
 const tokenPath = path.join(stateDir, "desktop-bridge.token");
 const leaseLockPath = path.join(stateDir, "test-instance.lease");
@@ -382,8 +382,9 @@ describe.skipIf(process.platform === "win32")(
         newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -460,8 +461,9 @@ describe.skipIf(process.platform === "win32")(
         killFallbackMs: 500,
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -523,8 +525,9 @@ describe.skipIf(process.platform === "win32")(
         },
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -578,8 +581,9 @@ describe.skipIf(process.platform === "win32")(
         newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -619,8 +623,9 @@ describe.skipIf(process.platform === "win32")(
         killFallbackMs: 150,
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -704,8 +709,9 @@ describe.skipIf(process.platform === "win32")(
         killFallbackMs: 150,
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -764,8 +770,9 @@ describe.skipIf(process.platform === "win32")(
           newDaemon: { appVersion: "0.16.3", shutdownHoldMs: 0 },
         });
 
-        const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+        const oldProc = spawn(f.oldBin, [], {
           cwd: f.root,
+          env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
           stdio: "ignore",
           detached: true,
         });
@@ -809,8 +816,9 @@ describe.skipIf(process.platform === "win32")(
         killFallbackMs: 1_000,
       });
 
-      const oldProc = spawn(f.oldBin, ["--desktop-socket", f.sockPath], {
+      const oldProc = spawn(f.oldBin, [], {
         cwd: f.root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: f.sockPath },
         stdio: "ignore",
         detached: true,
       });

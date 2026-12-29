@@ -615,12 +615,12 @@ export function captureAttachedProcessIdentity(
       return undefined;
     }
     if (ownerMatches) {
-      const exeConflict =
-        Boolean(options?.executablePath) &&
-        !darwinExecutableMatches(proc, options?.executablePath);
+      const exeMatch = options?.executablePath
+        ? darwinExecutableMatches(proc, options.executablePath)
+        : "match";
       if (
         darwinOwnerStartTimeMatches(owner.startTime, proc.startTime) &&
-        !exeConflict
+        exeMatch === "match"
       ) {
         return {
           pid,
@@ -639,10 +639,11 @@ export function captureAttachedProcessIdentity(
           expectedUid,
         };
       }
-      // Conflicting owner.json start time or executable proves PID reuse.
+      // Conflicting owner.json start time, mismatched executable, or ambiguous
+      // flattened interpreter command cannot establish osVerified identity.
       return undefined;
     }
-    if (darwinExecutableMatches(proc, options?.executablePath)) {
+    if (darwinExecutableMatches(proc, options?.executablePath) === "match") {
       return {
         pid,
         platform,
@@ -773,11 +774,10 @@ export function probeAttachedProcessExit(
         : darwinOwnerStartTimeMatches(identity.startTime, proc.startTime);
       if (!sameStart) return true;
     }
-    if (
-      identity.executablePath &&
-      !darwinExecutableMatches(proc, identity.executablePath)
-    ) {
-      return true;
+    if (identity.executablePath) {
+      const exeMatch = darwinExecutableMatches(proc, identity.executablePath);
+      if (exeMatch === "mismatch") return true;
+      if (exeMatch === "ambiguous") return false;
     }
     return false;
   }
@@ -863,11 +863,10 @@ export function canSafelySignalAttachedProcess(
     ) {
       return "exited";
     }
-    if (
-      identity.executablePath &&
-      !darwinExecutableMatches(proc, identity.executablePath)
-    ) {
-      return "exited";
+    if (identity.executablePath) {
+      const exeMatch = darwinExecutableMatches(proc, identity.executablePath);
+      if (exeMatch === "mismatch") return "exited";
+      if (exeMatch === "ambiguous") return "skip";
     }
     return "signal";
   }

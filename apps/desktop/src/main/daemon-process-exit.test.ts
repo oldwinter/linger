@@ -584,7 +584,10 @@ describe("daemon-process-exit", () => {
     const state = { comm: "", command: "" };
     const fakeDarwinPs: ProcessInspectExecFileSync = (_file, args) =>
       `  501 S    ${psUtcLstart} ${args.includes("uid=,stat=,lstart=,comm=") ? state.comm : state.command}\n`;
-    const assertRejectedBoth = (executablePath: string): void => {
+    const assertOutcomeBoth = (
+      executablePath: string,
+      expectedSignal: "exited" | "skip",
+    ): void => {
       for (const opts of [
         { stateDirectory: dir },
         {} as Record<string, never>,
@@ -614,15 +617,26 @@ describe("daemon-process-exit", () => {
             deepCheck: true,
             execFile: fakeDarwinPs,
           }),
-        ).toBe(true);
+        ).toBe(expectedSignal === "exited");
         expect(
           canSafelySignalAttachedProcess(preCaptured, {
             execFile: fakeDarwinPs,
           }),
-        ).toBe("exited");
+        ).toBe(expectedSignal);
       }
     };
-    return { dir, livePid, state, fakeDarwinPs, assertRejectedBoth };
+    const assertRejectedBoth = (executablePath: string): void =>
+      assertOutcomeBoth(executablePath, "exited");
+    const assertAmbiguousBoth = (executablePath: string): void =>
+      assertOutcomeBoth(executablePath, "skip");
+    return {
+      dir,
+      livePid,
+      state,
+      fakeDarwinPs,
+      assertRejectedBoth,
+      assertAmbiguousBoth,
+    };
   }
 
   it("rejects Darwin binaries with spaces like 'linger-computer-daemon Helper' on both owner_file and ps_lstart paths (R4-P1-1)", () => {
@@ -647,12 +661,16 @@ describe("daemon-process-exit", () => {
       }),
     ).toBe("signal");
 
+    // On macOS, interpreter command lines with whitespace after the script are
+    // ambiguous (never signal, never falsely exited); single space-free script matches.
     f.state.comm = "/opt/homebrew/bin/node";
     f.state.command = "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs Helper";
+    f.assertAmbiguousBoth("/tmp/dir/daemon-old.mjs");
+
+    f.state.command = "/opt/homebrew/bin/node /tmp/dir/other-daemon.mjs";
     f.assertRejectedBoth("/tmp/dir/daemon-old.mjs");
 
-    f.state.command =
-      "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs --desktop-socket /tmp/s";
+    f.state.command = "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs";
     const scriptCaptured = captureAttachedProcessIdentity(f.livePid, {
       platform: "darwin",
       executablePath: "/tmp/dir/daemon-old.mjs",
@@ -695,57 +713,61 @@ describe("daemon-process-exit", () => {
     f.assertRejectedBoth(expectedBinary);
   });
 
-  it("rejects ambiguous flattened macOS interpreter command lines like '- Copy' and existing '--copy' scripts (R5-P1-2)", () => {
-    const f = setupDarwinExeFixture("lx-darwin-r5-p1-2-");
+  it("treats whitespace-containing macOS interpreter command lines as ambiguous without mutable filesystem probing (R5-P1-2, R6-P1-1)", () => {
+    const f = setupDarwinExeFixture("lx-darwin-r6-p1-1-");
     const expectedScript = path.join(f.dir, "linger-computer-daemon");
     writeFileSync(expectedScript, "#!/usr/bin/env node\n");
+    const gatewayScript = `${expectedScript} --gateway-only`;
     const dashCopyScript = `${expectedScript} - Copy`;
-    const doubleDashCopyScript = `${expectedScript} --copy`;
-    const doubleDashSockScript = `${expectedScript} --desktop-bridge-sock`;
     f.state.comm = "/opt/homebrew/bin/node";
 
-    // "- Copy" rejected both on disk and nonexistent; "--copy" rejected on disk & absent;
-    // trailing space, double-space, and existing longer daemon-flag script all fail closed.
-    writeFileSync(dashCopyScript, "#!/usr/bin/env node\n");
+    // R6 scenario 1 & 2: flattened "node <script> --gateway-only" is mathematically
+    // ambiguous regardless of whether sibling "<script> --gateway-only" exists,
+    // is created, or is renamed/deleted while running: capture=undefined,
+    // probeAttachedProcessExit=false (never falsely exited), signal="skip" (never signal).
+    f.state.command = `${f.state.comm} ${gatewayScript}`;
+    f.assertAmbiguousBoth(expectedScript);
+
+    writeFileSync(gatewayScript, "#!/usr/bin/env node\n");
+    f.assertAmbiguousBoth(expectedScript);
+
+    rmSync(gatewayScript, { force: true });
+    f.assertAmbiguousBoth(expectedScript);
+
+    // Other whitespace-containing flattened commands ("- Copy", trailing space,
+    // extra flags) also fail closed as ambiguous without filesystem probing.
     f.state.command = `${f.state.comm} ${dashCopyScript}`;
-    f.assertRejectedBoth(expectedScript);
-    rmSync(dashCopyScript, { force: true });
-    f.assertRejectedBoth(expectedScript);
-
-    writeFileSync(doubleDashCopyScript, "#!/usr/bin/env node\n");
-    f.state.command = `${f.state.comm} ${doubleDashCopyScript}`;
-    f.assertRejectedBoth(expectedScript);
-    rmSync(doubleDashCopyScript, { force: true });
-    f.assertRejectedBoth(expectedScript);
-
+    f.assertAmbiguousBoth(expectedScript);
     f.state.command = `${f.state.comm} ${expectedScript} `;
+    f.assertAmbiguousBoth(expectedScript);
+
+    // Zero-arg interpreter with no script arg or different space-free script -> mismatch ("exited").
+    f.state.command = f.state.comm;
     f.assertRejectedBoth(expectedScript);
-    f.state.command = `${f.state.comm} ${expectedScript}  --desktop-bridge-sock /tmp/s.sock`;
+    f.state.command = `${f.state.comm} ${path.join(f.dir, "other-daemon")}`;
     f.assertRejectedBoth(expectedScript);
 
-    writeFileSync(doubleDashSockScript, "#!/usr/bin/env node\n");
-    f.state.command = `${f.state.comm} ${expectedScript} --desktop-bridge-sock /tmp/s.sock`;
-    f.assertRejectedBoth(expectedScript);
-    rmSync(doubleDashSockScript, { force: true });
-
-    for (const validCommand of [
-      `${f.state.comm} ${expectedScript}`,
-      `${f.state.comm} ${expectedScript} --desktop-bridge-sock /tmp/s.sock`,
-      `${f.state.comm} --experimental-strip-types ${expectedScript} --desktop-socket /tmp/s.sock`,
-    ]) {
-      f.state.command = validCommand;
-      const captured = captureAttachedProcessIdentity(f.livePid, {
-        platform: "darwin",
-        stateDirectory: f.dir,
-        executablePath: expectedScript,
-        expectedUid: 501,
+    // Exact space-free zero-arg "node <expectedScript>" -> unambiguous "match"
+    // regardless of sibling files created on disk!
+    writeFileSync(gatewayScript, "#!/usr/bin/env node\n");
+    f.state.command = `${f.state.comm} ${expectedScript}`;
+    const captured = captureAttachedProcessIdentity(f.livePid, {
+      platform: "darwin",
+      stateDirectory: f.dir,
+      executablePath: expectedScript,
+      expectedUid: 501,
+      execFile: f.fakeDarwinPs,
+    });
+    expect(captured?.osVerified).toBe(true);
+    expect(
+      probeAttachedProcessExit(captured!, {
+        deepCheck: true,
         execFile: f.fakeDarwinPs,
-      });
-      expect(captured?.osVerified).toBe(true);
-      expect(
-        canSafelySignalAttachedProcess(captured!, { execFile: f.fakeDarwinPs }),
-      ).toBe("signal");
-    }
+      }),
+    ).toBe(false);
+    expect(
+      canSafelySignalAttachedProcess(captured!, { execFile: f.fakeDarwinPs }),
+    ).toBe("signal");
   });
 
   it.skipIf(process.platform !== "linux")(

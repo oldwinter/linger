@@ -47,7 +47,7 @@ import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
 const sockIndex = args.indexOf("--desktop-socket");
-const sockPath = sockIndex >= 0 ? args[sockIndex + 1] : "";
+const sockPath = process.env.TEST_DESKTOP_SOCKET || (sockIndex >= 0 ? args[sockIndex + 1] : "");
 const stateDir = path.dirname(sockPath);
 const tokenPath = path.join(stateDir, "desktop-bridge.token");
 const leaseLockPath = path.join(stateDir, "test-instance.lease");
@@ -179,7 +179,8 @@ describe.skipIf(process.platform === "win32")(
       chmodSync(newBin, 0o755);
 
       const sockPath = path.join(stateDir, "desktop-bridge.sock");
-      const oldChild = spawn(oldBin, ["--desktop-socket", sockPath], {
+      const oldChild = spawn(oldBin, [], {
+        env: { ...process.env, TEST_DESKTOP_SOCKET: sockPath },
         stdio: "ignore",
       });
       cleanups.push(() => {

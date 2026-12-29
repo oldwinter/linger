@@ -241,7 +241,7 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
-const sock = args[args.indexOf("--desktop-socket") + 1];
+const sock = process.env.TEST_DESKTOP_SOCKET || args[args.indexOf("--desktop-socket") + 1];
 const state = path.dirname(sock);
 const tok = path.join(state, "desktop-bridge.token");
 const lease = path.join(state, "test-instance.lease");
@@ -333,8 +333,9 @@ server.listen(sock, () => {
       );
       chmodSync(newBin, 0o755);
 
-      const oldProc = spawn(oldBin, ["--desktop-socket", sockPath], {
+      const oldProc = spawn(oldBin, [], {
         cwd: root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -449,7 +450,7 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
-const sock = args[args.indexOf("--desktop-socket") + 1];
+const sock = process.env.TEST_DESKTOP_SOCKET || args[args.indexOf("--desktop-socket") + 1];
 const state = path.dirname(sock);
 const tok = path.join(state, "desktop-bridge.token");
 const lease = path.join(state, "test-instance.lease");
@@ -525,8 +526,9 @@ process.exit(1);
       writeFileSync(newBin, newScript);
       chmodSync(newBin, 0o755);
 
-      const oldProc = spawn(oldBin, ["--desktop-socket", sockPath], {
+      const oldProc = spawn(oldBin, [], {
         cwd: root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: sockPath },
         stdio: "ignore",
         detached: true,
       });
@@ -655,7 +657,7 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
-const sock = args[args.indexOf("--desktop-socket") + 1];
+const sock = process.env.TEST_DESKTOP_SOCKET || args[args.indexOf("--desktop-socket") + 1];
 const state = path.dirname(sock);
 const tok = path.join(state, "desktop-bridge.token");
 const lockFile = path.join(state, "daemon-instance.lock");
@@ -722,7 +724,7 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
-const sock = args[args.indexOf("--desktop-socket") + 1];
+const sock = process.env.TEST_DESKTOP_SOCKET || args[args.indexOf("--desktop-socket") + 1];
 const state = path.dirname(sock);
 const tok = path.join(state, "desktop-bridge.token");
 const lockFile = path.join(state, "daemon-instance.lock");
@@ -767,8 +769,9 @@ server.listen(sock, () => {
       writeFileSync(newBin, newScript);
       chmodSync(newBin, 0o755);
 
-      const oldProc = spawn(oldBin, ["--desktop-socket", sockPath], {
+      const oldProc = spawn(oldBin, [], {
         cwd: root,
+        env: { ...process.env, TEST_DESKTOP_SOCKET: sockPath },
         stdio: "ignore",
         detached: true,
       });
