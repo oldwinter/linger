@@ -498,6 +498,39 @@ WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
   AND agent.kind = 'agent';
 
 -- name: ListWorkItemsForRoom :many
+-- Gather deduplicated candidate IDs from room-link and peer-assignment indexes
+-- before hydrating work_items so direct-room peer listings avoid tenant scans.
+WITH caller AS MATERIALIZED (
+    SELECT id
+    FROM actors
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND account_id = sqlc.arg(account_id)::text
+      AND kind = 'human'
+),
+candidate_ids AS (
+    SELECT link.work_item_id
+    FROM caller
+    JOIN work_item_room_links link
+      ON link.room_id = sqlc.arg(room_id)::text
+     AND link.tenant_id = sqlc.arg(tenant_id)::text
+     AND link.link_type IN ('origin', 'work')
+    UNION
+    SELECT assignment.work_item_id
+    FROM caller
+    JOIN actors peer
+      ON peer.id = sqlc.arg(peer_actor_id)::text
+     AND peer.tenant_id = sqlc.arg(tenant_id)::text
+     AND peer.kind = 'agent'
+    JOIN agent_registrations registration
+      ON registration.actor_id = peer.id
+     AND registration.tenant_id = sqlc.arg(tenant_id)::text
+     AND registration.status = 'active'
+     AND registration.created_by_actor_id = caller.id
+    JOIN work_item_assignments assignment
+      ON assignment.actor_id = peer.id
+     AND assignment.tenant_id = sqlc.arg(tenant_id)::text
+    WHERE sqlc.arg(peer_actor_id)::text <> ''
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
        wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
        wi.archived_at, wi.created_at, wi.updated_at,
@@ -510,42 +543,11 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
        wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
        wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
-FROM work_items wi
-WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
-  AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
-  AND EXISTS (
-      SELECT 1 FROM actors caller
-      WHERE caller.tenant_id = wi.tenant_id
-        AND caller.account_id = sqlc.arg(account_id)::text
-        AND caller.kind = 'human'
-        AND (
-            EXISTS (
-                SELECT 1 FROM work_item_room_links link
-                WHERE link.work_item_id = wi.id
-                  AND link.tenant_id = wi.tenant_id
-                  AND link.link_type IN ('origin', 'work')
-                  AND link.room_id = sqlc.arg(room_id)::text
-            )
-            OR (
-                sqlc.arg(peer_actor_id)::text <> ''
-                AND EXISTS (
-                    SELECT 1 FROM work_item_assignments assignment
-                    JOIN actors peer
-                      ON peer.id = assignment.actor_id
-                     AND peer.tenant_id = wi.tenant_id
-                     AND peer.kind = 'agent'
-                    JOIN agent_registrations registration
-                      ON registration.actor_id = assignment.actor_id
-                     AND registration.tenant_id = wi.tenant_id
-                     AND registration.status = 'active'
-                     AND registration.created_by_actor_id = caller.id
-                    WHERE assignment.work_item_id = wi.id
-                      AND assignment.tenant_id = wi.tenant_id
-                      AND assignment.actor_id = sqlc.arg(peer_actor_id)::text
-                )
-            )
-        )
-  )
+FROM candidate_ids c
+JOIN work_items wi
+  ON wi.id = c.work_item_id
+ AND wi.tenant_id = sqlc.arg(tenant_id)::text
+WHERE (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
   AND (
       NOT sqlc.arg(has_cursor)::boolean
       OR (
@@ -792,6 +794,22 @@ RETURNING id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
 SELECT now()::timestamptz;
 
 -- name: ListStrandedWaitingWorkItemsForWatchdog :many
+-- Stream due waiting Work Items in index order and split reminder anti-joins so
+-- direct work_item_id lookups and partial once_wait indexes replace tenant-wide
+-- cross-filtering while leaving lazy CTEs unexecuted when no item is due.
+WITH active_work_item_snoozes AS MATERIALIZED (
+    SELECT DISTINCT s.tenant_id, s.item_id
+    FROM needs_you_inbox_snoozes s
+    WHERE sqlc.arg(cutoff)::timestamptz IS NOT NULL
+      AND s.item_kind = 'work_item'
+      AND s.snoozed_until > sqlc.arg(now)::timestamptz
+),
+active_once_wait_reminders AS MATERIALIZED (
+    SELECT rr.tenant_id, rr.room_id, rr.wait_event_source, rr.wait_event_key
+    FROM room_reminders rr
+    WHERE rr.cadence_kind = 'once_wait' AND rr.enabled AND rr.work_item_id IS NULL
+      AND (rr.next_run_at IS NULL OR rr.next_run_at > sqlc.arg(now)::timestamptz)
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.title, wi.wait_reason, wi.wake_source,
        wi.created_by_actor_id, wi.updated_at
 FROM work_items wi
@@ -802,41 +820,33 @@ WHERE wi.archived_at IS NULL
   AND (wi.snoozed_until IS NULL OR wi.snoozed_until <= sqlc.arg(now)::timestamptz)
   AND COALESCE(wi.wake_source, '') <> 'quota_reset'
   AND NOT EXISTS (
-      SELECT 1 FROM needs_you_inbox_snoozes s
-      WHERE s.tenant_id = wi.tenant_id
-        AND s.item_kind = 'work_item'
-        AND s.item_id = wi.id
-        AND s.snoozed_until > sqlc.arg(now)::timestamptz
+      SELECT 1 FROM active_work_item_snoozes s
+      WHERE s.tenant_id = wi.tenant_id AND s.item_id = wi.id
   )
   AND NOT EXISTS (
       SELECT 1 FROM room_reminders rr
-      WHERE rr.tenant_id = wi.tenant_id
-        AND rr.enabled
+      WHERE rr.tenant_id = wi.tenant_id AND rr.work_item_id = wi.id AND rr.enabled
         AND (rr.next_run_at IS NULL OR rr.next_run_at > sqlc.arg(now)::timestamptz)
-        AND (
-            rr.work_item_id = wi.id
-            OR (
-                rr.work_item_id IS NULL
-                AND rr.cadence_kind = 'once_wait'
-                AND (
-                    rr.wait_event_key = wi.id
-                    OR (
-                        wi.wake_source IS NOT NULL
-                        AND EXISTS (
-                            SELECT 1 FROM work_item_room_links link
-                            WHERE link.work_item_id = wi.id
-                              AND link.tenant_id = wi.tenant_id
-                              AND link.room_id = rr.room_id
-                        )
-                        AND (
-                            rr.wait_event_source = wi.wake_source
-                            OR rr.wait_event_key = wi.wake_source
-                            OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
-                        )
-                    )
-                )
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM active_once_wait_reminders rr
+      WHERE rr.tenant_id = wi.tenant_id AND rr.wait_event_key = wi.id
+  )
+  AND (
+      wi.wake_source IS NULL
+      OR NOT EXISTS (
+          SELECT 1 FROM active_once_wait_reminders rr
+          WHERE rr.tenant_id = wi.tenant_id
+            AND (
+                rr.wait_event_source = wi.wake_source
+                OR rr.wait_event_key = wi.wake_source
+                OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
             )
-        )
+            AND EXISTS (
+                SELECT 1 FROM work_item_room_links link
+                WHERE link.work_item_id = wi.id AND link.tenant_id = wi.tenant_id AND link.room_id = rr.room_id
+            )
+      )
   )
 ORDER BY wi.updated_at ASC, wi.id ASC
 LIMIT sqlc.arg(batch_limit)::int;

@@ -1046,6 +1046,19 @@ func (q *Queries) ListOpenBlockingDecisionsForWorkItem(ctx context.Context, arg 
 }
 
 const listStrandedWaitingWorkItemsForWatchdog = `-- name: ListStrandedWaitingWorkItemsForWatchdog :many
+WITH active_work_item_snoozes AS MATERIALIZED (
+    SELECT DISTINCT s.tenant_id, s.item_id
+    FROM needs_you_inbox_snoozes s
+    WHERE $1::timestamptz IS NOT NULL
+      AND s.item_kind = 'work_item'
+      AND s.snoozed_until > $2::timestamptz
+),
+active_once_wait_reminders AS MATERIALIZED (
+    SELECT rr.tenant_id, rr.room_id, rr.wait_event_source, rr.wait_event_key
+    FROM room_reminders rr
+    WHERE rr.cadence_kind = 'once_wait' AND rr.enabled AND rr.work_item_id IS NULL
+      AND (rr.next_run_at IS NULL OR rr.next_run_at > $2::timestamptz)
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.title, wi.wait_reason, wi.wake_source,
        wi.created_by_actor_id, wi.updated_at
 FROM work_items wi
@@ -1056,41 +1069,33 @@ WHERE wi.archived_at IS NULL
   AND (wi.snoozed_until IS NULL OR wi.snoozed_until <= $2::timestamptz)
   AND COALESCE(wi.wake_source, '') <> 'quota_reset'
   AND NOT EXISTS (
-      SELECT 1 FROM needs_you_inbox_snoozes s
-      WHERE s.tenant_id = wi.tenant_id
-        AND s.item_kind = 'work_item'
-        AND s.item_id = wi.id
-        AND s.snoozed_until > $2::timestamptz
+      SELECT 1 FROM active_work_item_snoozes s
+      WHERE s.tenant_id = wi.tenant_id AND s.item_id = wi.id
   )
   AND NOT EXISTS (
       SELECT 1 FROM room_reminders rr
-      WHERE rr.tenant_id = wi.tenant_id
-        AND rr.enabled
+      WHERE rr.tenant_id = wi.tenant_id AND rr.work_item_id = wi.id AND rr.enabled
         AND (rr.next_run_at IS NULL OR rr.next_run_at > $2::timestamptz)
-        AND (
-            rr.work_item_id = wi.id
-            OR (
-                rr.work_item_id IS NULL
-                AND rr.cadence_kind = 'once_wait'
-                AND (
-                    rr.wait_event_key = wi.id
-                    OR (
-                        wi.wake_source IS NOT NULL
-                        AND EXISTS (
-                            SELECT 1 FROM work_item_room_links link
-                            WHERE link.work_item_id = wi.id
-                              AND link.tenant_id = wi.tenant_id
-                              AND link.room_id = rr.room_id
-                        )
-                        AND (
-                            rr.wait_event_source = wi.wake_source
-                            OR rr.wait_event_key = wi.wake_source
-                            OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
-                        )
-                    )
-                )
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM active_once_wait_reminders rr
+      WHERE rr.tenant_id = wi.tenant_id AND rr.wait_event_key = wi.id
+  )
+  AND (
+      wi.wake_source IS NULL
+      OR NOT EXISTS (
+          SELECT 1 FROM active_once_wait_reminders rr
+          WHERE rr.tenant_id = wi.tenant_id
+            AND (
+                rr.wait_event_source = wi.wake_source
+                OR rr.wait_event_key = wi.wake_source
+                OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
             )
-        )
+            AND EXISTS (
+                SELECT 1 FROM work_item_room_links link
+                WHERE link.work_item_id = wi.id AND link.tenant_id = wi.tenant_id AND link.room_id = rr.room_id
+            )
+      )
   )
 ORDER BY wi.updated_at ASC, wi.id ASC
 LIMIT $3::int
@@ -1113,6 +1118,9 @@ type ListStrandedWaitingWorkItemsForWatchdogRow struct {
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
+// Stream due waiting Work Items in index order and split reminder anti-joins so
+// direct work_item_id lookups and partial once_wait indexes replace tenant-wide
+// cross-filtering while leaving lazy CTEs unexecuted when no item is due.
 func (q *Queries) ListStrandedWaitingWorkItemsForWatchdog(ctx context.Context, arg ListStrandedWaitingWorkItemsForWatchdogParams) ([]ListStrandedWaitingWorkItemsForWatchdogRow, error) {
 	rows, err := q.db.Query(ctx, listStrandedWaitingWorkItemsForWatchdog, arg.Cutoff, arg.Now, arg.BatchLimit)
 	if err != nil {
@@ -1873,6 +1881,37 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 }
 
 const listWorkItemsForRoom = `-- name: ListWorkItemsForRoom :many
+WITH caller AS MATERIALIZED (
+    SELECT id
+    FROM actors
+    WHERE tenant_id = $1::text
+      AND account_id = $8::text
+      AND kind = 'human'
+),
+candidate_ids AS (
+    SELECT link.work_item_id
+    FROM caller
+    JOIN work_item_room_links link
+      ON link.room_id = $9::text
+     AND link.tenant_id = $1::text
+     AND link.link_type IN ('origin', 'work')
+    UNION
+    SELECT assignment.work_item_id
+    FROM caller
+    JOIN actors peer
+      ON peer.id = $10::text
+     AND peer.tenant_id = $1::text
+     AND peer.kind = 'agent'
+    JOIN agent_registrations registration
+      ON registration.actor_id = peer.id
+     AND registration.tenant_id = $1::text
+     AND registration.status = 'active'
+     AND registration.created_by_actor_id = caller.id
+    JOIN work_item_assignments assignment
+      ON assignment.actor_id = peer.id
+     AND assignment.tenant_id = $1::text
+    WHERE $10::text <> ''
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
        wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
        wi.archived_at, wi.created_at, wi.updated_at,
@@ -1885,59 +1924,28 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
        wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
        wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
-FROM work_items wi
-WHERE wi.tenant_id = $1::text
-  AND ($2::boolean OR wi.archived_at IS NULL)
-  AND EXISTS (
-      SELECT 1 FROM actors caller
-      WHERE caller.tenant_id = wi.tenant_id
-        AND caller.account_id = $3::text
-        AND caller.kind = 'human'
-        AND (
-            EXISTS (
-                SELECT 1 FROM work_item_room_links link
-                WHERE link.work_item_id = wi.id
-                  AND link.tenant_id = wi.tenant_id
-                  AND link.link_type IN ('origin', 'work')
-                  AND link.room_id = $4::text
-            )
-            OR (
-                $5::text <> ''
-                AND EXISTS (
-                    SELECT 1 FROM work_item_assignments assignment
-                    JOIN actors peer
-                      ON peer.id = assignment.actor_id
-                     AND peer.tenant_id = wi.tenant_id
-                     AND peer.kind = 'agent'
-                    JOIN agent_registrations registration
-                      ON registration.actor_id = assignment.actor_id
-                     AND registration.tenant_id = wi.tenant_id
-                     AND registration.status = 'active'
-                     AND registration.created_by_actor_id = caller.id
-                    WHERE assignment.work_item_id = wi.id
-                      AND assignment.tenant_id = wi.tenant_id
-                      AND assignment.actor_id = $5::text
-                )
-            )
-        )
-  )
+FROM candidate_ids c
+JOIN work_items wi
+  ON wi.id = c.work_item_id
+ AND wi.tenant_id = $1::text
+WHERE ($2::boolean OR wi.archived_at IS NULL)
   AND (
-      NOT $6::boolean
+      NOT $3::boolean
       OR (
           CASE
               WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
               WHEN wi.state IN ('in_progress', 'waiting') THEN 1
               WHEN wi.state = 'open' THEN 2
               ELSE 3
-          END > $7::int
+          END > $4::int
           OR (
               CASE
                   WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
                   WHEN wi.state IN ('in_progress', 'waiting') THEN 1
                   WHEN wi.state = 'open' THEN 2
                   ELSE 3
-              END = $7::int
-              AND (wi.updated_at, wi.id) < ($8::timestamptz, $9::text)
+              END = $4::int
+              AND (wi.updated_at, wi.id) < ($5::timestamptz, $6::text)
           )
       )
   )
@@ -1950,34 +1958,36 @@ ORDER BY
   END ASC,
   wi.updated_at DESC,
   wi.id DESC
-LIMIT $10::int
+LIMIT $7::int
 `
 
 type ListWorkItemsForRoomParams struct {
 	TenantID        string             `json:"tenant_id"`
 	IncludeArchived bool               `json:"include_archived"`
-	AccountID       string             `json:"account_id"`
-	RoomID          string             `json:"room_id"`
-	PeerActorID     string             `json:"peer_actor_id"`
 	HasCursor       bool               `json:"has_cursor"`
 	CursorRank      int32              `json:"cursor_rank"`
 	CursorUpdatedAt pgtype.Timestamptz `json:"cursor_updated_at"`
 	CursorID        string             `json:"cursor_id"`
 	PageLimit       int32              `json:"page_limit"`
+	AccountID       string             `json:"account_id"`
+	RoomID          string             `json:"room_id"`
+	PeerActorID     string             `json:"peer_actor_id"`
 }
 
+// Gather deduplicated candidate IDs from room-link and peer-assignment indexes
+// before hydrating work_items so direct-room peer listings avoid tenant scans.
 func (q *Queries) ListWorkItemsForRoom(ctx context.Context, arg ListWorkItemsForRoomParams) ([]WorkItem, error) {
 	rows, err := q.db.Query(ctx, listWorkItemsForRoom,
 		arg.TenantID,
 		arg.IncludeArchived,
-		arg.AccountID,
-		arg.RoomID,
-		arg.PeerActorID,
 		arg.HasCursor,
 		arg.CursorRank,
 		arg.CursorUpdatedAt,
 		arg.CursorID,
 		arg.PageLimit,
+		arg.AccountID,
+		arg.RoomID,
+		arg.PeerActorID,
 	)
 	if err != nil {
 		return nil, err
