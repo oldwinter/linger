@@ -1724,23 +1724,31 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
 
     // Status-only SSE arrives carrying old width 440 + NEW remote viewport/viewMode
     act(() => {
+      const syncStore = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      const prev = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      if (!prev) return;
+      const tSse = syncStore.beginAuthoritativeSnapshotFetch();
+      const nextSnap = syncStore.ingestAuthoritativeSnapshot(
+        {
+          ...prev,
+          layout: {
+            ...prev.layout,
+            viewMode: "lanes",
+            viewport: { x: 24, y: 12, zoom: 1 },
+          },
+          nodes: prev.nodes.map((n) =>
+            n.id === "task:t1" ? { ...n, status: "working" as const } : n,
+          ),
+          revision: "rev-status-only",
+        },
+        tSse,
+      );
+      syncStore.endAuthoritativeSnapshotFetch(tSse.fetchEpoch);
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
-        (prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            layout: {
-              ...prev.layout,
-              viewMode: "lanes",
-              viewport: { x: 24, y: 12, zoom: 1 },
-            },
-            nodes: prev.nodes.map((n) =>
-              n.id === "task:t1" ? { ...n, status: "working" as const } : n,
-            ),
-            revision: "rev-status-only",
-          };
-        },
+        nextSnap,
       );
     });
     // UI keeps unconfirmed 540px despite status-only SSE still having 440!
@@ -1776,21 +1784,29 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
 
     // [F04] While PUT #2 is in flight, a newer SSE layout arrives changing grp_plain width to 910!
     act(() => {
+      const syncStore = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      const prev = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      if (!prev) return;
+      const tSse2 = syncStore.beginAuthoritativeSnapshotFetch();
+      const nextSnap2 = syncStore.ingestAuthoritativeSnapshot(
+        {
+          ...prev,
+          layout: {
+            ...prev.layout,
+            groups: prev.layout.groups.map((g) =>
+              g.id === "grp_plain" ? { ...g, width: 910 } : g,
+            ),
+          },
+          revision: "rev-remote-910",
+        },
+        tSse2,
+      );
+      syncStore.endAuthoritativeSnapshotFetch(tSse2.fetchEpoch);
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
-        (prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            layout: {
-              ...prev.layout,
-              groups: prev.layout.groups.map((g) =>
-                g.id === "grp_plain" ? { ...g, width: 910 } : g,
-              ),
-            },
-            revision: "rev-remote-910",
-          };
-        },
+        nextSnap2,
       );
     });
     // Now PUT #2 (carrying older 540) resolves -> cache & UI MUST stay at 910!
@@ -7317,8 +7333,13 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     await waitFor(() => {
       const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      expect(
+        queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision,
+      ).toBe("rev-r25-work-items-status-settled");
+      expect(queryClient.isFetching({ exact: true, queryKey: key })).toBe(0);
       expect(store.isQueueBusy()).toBe(false);
       expect(store.hasPendingResync()).toBe(false);
+      expect(store.hasPendingNonLayoutRefresh()).toBe(false);
     });
     expect(heldGets.length).toBe(0);
 
@@ -7444,8 +7465,13 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     await waitFor(() => {
       const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      expect(
+        queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision,
+      ).toBe("rev-r18-post-put6-settled");
+      expect(queryClient.isFetching({ exact: true, queryKey: key })).toBe(0);
       expect(store.isQueueBusy()).toBe(false);
       expect(store.hasPendingResync()).toBe(false);
+      expect(store.hasPendingNonLayoutRefresh()).toBe(false);
     });
     await act(async () => {
       await Promise.resolve();
@@ -9087,6 +9113,247 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       viewA.unmount();
       viewC?.unmount();
       viewD?.unmount();
+    }
+    await waitFor(() =>
+      expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+    );
+  });
+
+  it("[R26 P2-7 & P3-2] preserves status refresh arriving during an in-flight GET under a pending layout-critical timer, while suppressing duplicate fetches when GET starts after status demand", async () => {
+    const tenantId = "t_r26_p27_mixed_debounce_status";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const baseSnap = makePerfSnapshot();
+    let getCount = 0;
+    let holdNextGets = false;
+    const heldGets: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+    }> = [];
+    const putResolvers: Array<() => void> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        if (!holdNextGets) {
+          return new Response(
+            JSON.stringify({
+              ...baseSnap,
+              revision: `rev-r26-p27-init-${getCount}`,
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          heldGets.push({
+            resolve: (snap) =>
+              resolve(
+                new Response(JSON.stringify(snap), {
+                  headers: { "Content-Type": "application/json" },
+                  status: 200,
+                }),
+              ),
+          });
+        });
+      },
+    );
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              { simple: false } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[`/tenants/${tenantId}/studio`]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/tenants/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() =>
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r26-p27-init-1",
+        ),
+      );
+      holdNextGets = true;
+
+      // 1. Idle ops-canvas invalidation arms 250ms layout-critical debounce timer
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+
+      // 2. Before timer fires, independent invalidation triggers GET #2 (sampling old status)
+      act(() => {
+        void qc.invalidateQueries({ exact: true, queryKey: key });
+      });
+      await waitFor(() => expect(heldGets.length).toBe(1));
+
+      // 3. While GET #2 is in flight, `work-items` status-only invalidation arrives!
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+
+      // 4. GET #2 completes with OLD status (clears hasPendingResync, MUST NOT clear newer status demand!)
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...baseSnap,
+          revision: "rev-r26-p27-old-status",
+        });
+      });
+      await waitFor(() =>
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r26-p27-old-status",
+        ),
+      );
+
+      // 5. Debounce timer fires -> MUST trigger trailing status refresh GET #3!
+      await waitFor(() => expect(heldGets.length).toBe(1), { timeout: 2000 });
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...baseSnap,
+          nodes: baseSnap.nodes.map((n) =>
+            n.id === "task:t1" ? { ...n, status: "done" } : n,
+          ),
+          revision: "rev-r26-p27-new-status",
+        });
+      });
+      await waitFor(() => {
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r26-p27-new-status",
+        );
+        expect(qc.isFetching({ exact: true, queryKey: key })).toBe(0);
+      });
+      expect(getCount).toBe(3);
+
+      // 6. Duplicate suppression: `work-items` arrives, then GET #4 starts strictly AFTER it
+      //    and completes before the 250ms debounce fires -> 0 duplicate GETs after 320ms!
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+      act(() => {
+        void qc.invalidateQueries({ exact: true, queryKey: key });
+      });
+      await waitFor(() => expect(heldGets.length).toBe(1));
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...baseSnap,
+          revision: "rev-r26-p27-covered-after-status",
+        });
+      });
+      await waitFor(() => {
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r26-p27-covered-after-status",
+        );
+        expect(qc.isFetching({ exact: true, queryKey: key })).toBe(0);
+      });
+      await new Promise((r) => setTimeout(r, 320));
+      expect(getCount).toBe(4);
+      expect(heldGets.length).toBe(0);
+
+      // 7. Superseded timer overlap: idle `work-items` arms 250ms timer, then while
+      //    queue is busy with an in-flight PUT, `ops-canvas` SSE cancels the older
+      //    timer and arms post-PUT resync GET #5 -> after GET #5 settles, wait past
+      //    320ms and assert 0 spurious extra GETs!
+      runtime.server.on(
+        "PUT",
+        "/v0/tenants/{tenantId}/ops-canvas/layout",
+        ({ body }) => {
+          return new Promise<Response>((resolve) => {
+            putResolvers.push(() =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    ...(body as Record<string, unknown>),
+                    updatedAt: "2026-12-29T22:26:00Z",
+                  }),
+                  {
+                    headers: { "Content-Type": "application/json" },
+                    status: 200,
+                  },
+                ),
+              ),
+            );
+          });
+        },
+      );
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+      const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+      store.recordNodePos("task:t1", 180, 80);
+      store.scheduleLayoutPut({
+        client: runtime.client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        queryClient: qc,
+        stageSize: { height: 760, width: 1200 },
+      });
+      await waitFor(() => expect(putResolvers.length).toBe(1));
+      // `ops-canvas` SSE arrives while PUT is busy -> cancels superseded `work-items` timer!
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      });
+      act(() => {
+        putResolvers.shift()!();
+      });
+      await waitFor(() => expect(heldGets.length).toBe(1));
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...baseSnap,
+          revision: "rev-r26-p27-superseded-timer-settled",
+        });
+      });
+      await waitFor(() => {
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.revision).toBe(
+          "rev-r26-p27-superseded-timer-settled",
+        );
+        expect(qc.isFetching({ exact: true, queryKey: key })).toBe(0);
+        expect(store.isQueueBusy()).toBe(false);
+      });
+      await new Promise((r) => setTimeout(r, 320));
+      expect(getCount).toBe(5);
+      expect(heldGets.length).toBe(0);
+    } finally {
+      while (putResolvers.length > 0) {
+        putResolvers.shift()!();
+      }
+      while (heldGets.length > 0) {
+        heldGets.shift()!.resolve(baseSnap);
+      }
+      view.unmount();
     }
     await waitFor(() =>
       expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),

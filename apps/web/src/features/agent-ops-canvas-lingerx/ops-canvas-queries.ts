@@ -178,8 +178,20 @@ function handleTenantSseSignal(
       return;
     }
     controller.pendingDebouncedCategory = "layout-critical";
-  } else if (controller.pendingDebouncedCategory !== "layout-critical") {
-    controller.pendingDebouncedCategory = "status-only";
+  } else {
+    // R26 [P2-7]: Always increment the monotonic non-layout status demand
+    // sequence on status-only signals (even when a `layout-critical` debounce
+    // timer is already pending!) so an authoritative GET started BEFORE this
+    // status event cannot suppress the trailing refresh, while a GET started
+    // AFTER it still satisfies it cleanly without duplicate fetches.
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    store.markPendingNonLayoutRefresh();
+    if (store.isQueueBusy()) {
+      return;
+    }
+    if (controller.pendingDebouncedCategory !== "layout-critical") {
+      controller.pendingDebouncedCategory = "status-only";
+    }
   }
 
   if (controller.debounceTimer !== undefined) {
@@ -187,21 +199,17 @@ function handleTenantSseSignal(
   }
   controller.debounceTimer = window.setTimeout(() => {
     controller.debounceTimer = undefined;
-    const debouncedCategory = controller.pendingDebouncedCategory;
     controller.pendingDebouncedCategory = null;
     if (!hasAnyVisibleSseSubscriber(controller)) return;
 
     const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
     if (store?.isQueueBusy()) {
-      if (debouncedCategory === "status-only") {
-        store.markPendingNonLayoutRefresh();
-      }
       return;
     }
     if (
-      debouncedCategory === "layout-critical" &&
       store &&
-      !store.hasPendingResync()
+      !store.hasPendingResync() &&
+      !store.hasPendingNonLayoutRefresh()
     ) {
       return;
     }

@@ -1019,8 +1019,12 @@ export class OpsCanvasTenantSyncStore {
   private fetchSeq = 0;
   private latestActiveFetchEpoch = 0;
   private lastAcceptedAuthoritativeFetchEpoch = 0;
-  private lastAcceptedAuthoritativeSnapshot: OpsCanvasSnapshotResponse | null =
-    null;
+  private lastAcceptedAuthoritativeEntry: {
+    readonly fetchEpoch: number;
+    readonly provenance: CachedSnapshotTokenProvenance | null;
+    readonly snapshot: OpsCanvasSnapshotResponse;
+    readonly writeEpoch: number;
+  } | null = null;
   private lastAcceptedConcurrencyToken: string | null = null;
   // R18/R20/R21 [P2-03 & P2-3]: Token provenance bound strictly to the current
   // authoritative snapshot + full projection signature & fetchEpoch.
@@ -1428,7 +1432,7 @@ export class OpsCanvasTenantSyncStore {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     };
   }
 
@@ -1855,8 +1859,40 @@ export class OpsCanvasTenantSyncStore {
     return this.releaseAbandonedIdleResyncOnLastUnmount();
   }
 
-  private hasPendingNonLayoutRefresh(): boolean {
+  hasPendingNonLayoutRefresh(): boolean {
     return this.nonLayoutRefreshRequestedSeq > this.nonLayoutRefreshServicedSeq;
+  }
+
+  /**
+   * R26 [P2-5]: Centralized post-lock abandoned-resync release + idle eviction.
+   * When zero subscribers, zero error consumers, zero active locks, and zero
+   * local user operations remain, releases any stranded `resyncBlockedByFailure`
+   * or pending resync/refresh demand while preserving Query-scoped
+   * `abandonedRefreshQueries` and `pendingUndeliveredConflictByQuery` markers,
+   * then schedules deferred idle eviction (0 stores, 0 QueryCache listeners).
+   */
+  private releaseAbandonedResyncAndScheduleEvictionIfIdle(): void {
+    if (
+      this.listeners.size === 0 &&
+      this.errorConsumers.length === 0 &&
+      this.activeAuthoritativeFetchEpochs.size === 0 &&
+      !this.putInFlight &&
+      !this.settlingPut &&
+      !this.resyncInFlight &&
+      !this.hasPendingLocalWork()
+    ) {
+      const hasAbandonedResync =
+        this.resyncBlockedByFailure ||
+        this.hasPendingResync() ||
+        this.hasPendingNonLayoutRefresh();
+      if (hasAbandonedResync) {
+        this.lastPutContext = null;
+        this.lastConfirmedSnapshotEntry = null;
+        this.releaseAbandonedIdleResyncOnLastUnmount();
+        return;
+      }
+    }
+    this.scheduleIdleEvictionIfIdle();
   }
 
   markPendingNonLayoutRefresh(): void {
@@ -2057,7 +2093,7 @@ export class OpsCanvasTenantSyncStore {
       this.lastPutContext = null;
       this.lastConfirmedSnapshotEntry = null;
       this.detachedProvenanceInvalidatedByExternalWrite = false;
-      this.lastAcceptedAuthoritativeSnapshot = null;
+      this.lastAcceptedAuthoritativeEntry = null;
       this.lastAcceptedConcurrencyToken = null;
       this.cachedTokenProvenance = null;
       this.lastCommittedResyncCacheRef = null;
@@ -2232,13 +2268,20 @@ export class OpsCanvasTenantSyncStore {
     }
     if (nextCached) {
       const reconcileSnapshot: OpsCanvasSnapshotResponse =
-        canBindAckProvenance || !this.lastAcceptedAuthoritativeSnapshot
+        canBindAckProvenance || !this.lastAcceptedAuthoritativeEntry
           ? nextCached
-          : { ...this.lastAcceptedAuthoritativeSnapshot, layout };
+          : { ...this.lastAcceptedAuthoritativeEntry.snapshot, layout };
       this.lastObservedRawSnapshot = null;
+      // R26 [P2-2]: Public layout ACK is authoritative strictly for persisted
+      // layout fields — NEVER for snapshot topology (`observeZones: false`,
+      // `skipTopologyAbsencePruning: true`) so an optimistically archived zone
+      // hidden in the cache is never falsely marked `authoritativelyDeleted`!
       this.reconcileWithRemoteSnapshot(reconcileSnapshot, {
         allowClearResyncFailure: false,
         authoritativeFullSnapshot: true,
+        observeZones: false,
+        skipTopologyAbsencePruning: true,
+        snapshotProvenance: canBindAckProvenance ? ackProvenance : null,
       });
       this.lastObservedRawSnapshot = nextCached;
       if (canBindAckProvenance && this.lastConfirmedSnapshotEntry) {
@@ -2294,7 +2337,7 @@ export class OpsCanvasTenantSyncStore {
       if (idx >= 0) {
         this.errorConsumers.splice(idx, 1);
       }
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     };
   }
 
@@ -2559,7 +2602,7 @@ export class OpsCanvasTenantSyncStore {
       return {
         snapshot:
           liveCached ??
-          this.lastAcceptedAuthoritativeSnapshot ??
+          this.lastAcceptedAuthoritativeEntry?.snapshot ??
           this.lastConfirmedSnapshotEntry?.snapshot ??
           normalized,
         superseded: true,
@@ -2582,7 +2625,12 @@ export class OpsCanvasTenantSyncStore {
         ...normalized,
         layout: this.lastConfirmedLayout,
       };
-      this.lastAcceptedAuthoritativeSnapshot = preservedLayoutSnapshot;
+      this.lastAcceptedAuthoritativeEntry = {
+        fetchEpoch: tokens.fetchEpoch,
+        provenance: null,
+        snapshot: preservedLayoutSnapshot,
+        writeEpoch: tokens.writeEpoch,
+      };
       // R7-07, R8-03 & R17 [P2-02]: Even when an older GET's layout is
       // superseded by a newer writeEpoch, a complete server snapshot omitting
       // a zone still proves authoritative server deletion — while NEVER
@@ -2610,7 +2658,6 @@ export class OpsCanvasTenantSyncStore {
           }
         : normalized;
 
-    this.lastAcceptedAuthoritativeSnapshot = withPreciseVp;
     this.detachedProvenanceInvalidatedByExternalWrite = false;
     // R19 [P2-1 & P2-4]: Strictly distinguish strong ETag vs weak/invalid ETag
     // vs absent ETag, and NEVER downgrade a previously tokenized tenant/Query
@@ -2637,6 +2684,15 @@ export class OpsCanvasTenantSyncStore {
       // downgraded to unconditional `"tokenless"`.
       nextProvenance = null;
     }
+    // R26 [P2-1]: Pair every accepted authoritative GET snapshot with its exact
+    // fetchEpoch, writeEpoch, and own provenance so catch replay can NEVER
+    // re-attach a newer writeEpoch's token onto an older pre-write snapshot!
+    this.lastAcceptedAuthoritativeEntry = {
+      fetchEpoch: tokens.fetchEpoch,
+      provenance: nextProvenance,
+      snapshot: withPreciseVp,
+      writeEpoch: this.writeEpoch,
+    };
     this.cachedTokenProvenance = nextProvenance;
     this.lastAcceptedConcurrencyToken =
       nextProvenance?.kind === "tokenized" ? nextProvenance.token : null;
@@ -2758,6 +2814,7 @@ export class OpsCanvasTenantSyncStore {
     this.reconcileWithRemoteSnapshot(withPreciseVp, {
       allowClearResyncFailure: canClearResyncFailure,
       authoritativeFullSnapshot: true,
+      snapshotProvenance: nextProvenance,
     });
     return { snapshot: withPreciseVp, superseded: false };
   }
@@ -2891,6 +2948,8 @@ export class OpsCanvasTenantSyncStore {
       readonly allowClearResyncFailure?: boolean;
       readonly authoritativeFullSnapshot?: boolean;
       readonly observeZones?: boolean;
+      readonly skipTopologyAbsencePruning?: boolean;
+      readonly snapshotProvenance?: CachedSnapshotTokenProvenance | null;
     },
   ): void {
     if (snapshot === this.lastObservedRawSnapshot) {
@@ -2947,7 +3006,9 @@ export class OpsCanvasTenantSyncStore {
           : normalized;
       const liveProv =
         options?.authoritativeFullSnapshot === true
-          ? this.cachedTokenProvenance
+          ? options?.snapshotProvenance !== undefined
+            ? options.snapshotProvenance
+            : this.cachedTokenProvenance
           : readQuerySnapshotTokenProvenance(this.queryClient, this.tenantId)
               .provenance;
       this.lastConfirmedSnapshotEntry = {
@@ -2975,20 +3036,27 @@ export class OpsCanvasTenantSyncStore {
 
     const isAuthoritativeFullSnapshot =
       options?.authoritativeFullSnapshot === true;
-    // R25 [F3]: Gate ALL destructive absence cleanups, delta reconciliations,
-    // and confirmed-baseline replacements strictly on authoritative server
-    // snapshots so non-authoritative cache projections (e.g. optimistic wire
-    // removals or speculative patches) NEVER erase uncommitted operations or
-    // poison confirmed server baselines. One-time cold-cache hydration still
-    // seeds initial baselines when zero local deltas exist yet.
+    const skipTopologyAbsencePruning =
+      options?.skipTopologyAbsencePruning === true;
+    // R25/R26 [F3 & P2-2]: Gate ALL destructive absence cleanups, delta
+    // reconciliations, and confirmed-baseline replacements strictly on
+    // authoritative server snapshots; layout-only hook ACKs pass
+    // `skipTopologyAbsencePruning: true` so layout fields reconcile cleanly
+    // without pruning nodes/zones based on non-authoritative cache topology.
     if (isAuthoritativeFullSnapshot) {
       if (this.hasHydratedConfirmed) {
-        this.reconcileNodeDeltas(liveNodeIds, remoteNodes, true);
+        this.reconcileNodeDeltas(
+          liveNodeIds,
+          remoteNodes,
+          true,
+          skipTopologyAbsencePruning,
+        );
         this.reconcileGroupDeltas(
           liveNodeIds,
           liveZoneById,
           remoteGroupById,
           true,
+          skipTopologyAbsencePruning,
         );
         this.reconcileViewportAndLensDeltas(remoteVp, remoteLens, true);
         // R21/R24 [P2-5]: Latch unreported conflict evidence independently of
@@ -3003,25 +3071,29 @@ export class OpsCanvasTenantSyncStore {
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         }
 
-        // Drop speculative placements for deleted nodes
-        for (const state of this.memberTransitions.values()) {
-          if (
-            state.stagedPlacement &&
-            !liveNodeIds.has(state.stagedPlacement.nodeId)
-          ) {
-            state.stagedPlacement = null;
+        // Drop speculative placements for deleted nodes (topology-authoritative only)
+        if (!skipTopologyAbsencePruning) {
+          for (const state of this.memberTransitions.values()) {
+            if (
+              state.stagedPlacement &&
+              !liveNodeIds.has(state.stagedPlacement.nodeId)
+            ) {
+              state.stagedPlacement = null;
+            }
           }
         }
       }
 
-      // R4-13: Prune obsolete nodeGen entries for removed nodes
-      for (const nodeId of this.nodeGen.keys()) {
-        if (
-          !liveNodeIds.has(nodeId) &&
-          !this.hasActiveMembershipTransitionForNode(nodeId)
-        ) {
-          this.nodeGen.delete(nodeId);
-          this.nodeIdToMemberKey.delete(nodeId);
+      // R4-13: Prune obsolete nodeGen entries for removed nodes (topology-authoritative only)
+      if (!skipTopologyAbsencePruning) {
+        for (const nodeId of this.nodeGen.keys()) {
+          if (
+            !liveNodeIds.has(nodeId) &&
+            !this.hasActiveMembershipTransitionForNode(nodeId)
+          ) {
+            this.nodeGen.delete(nodeId);
+            this.nodeIdToMemberKey.delete(nodeId);
+          }
         }
       }
 
@@ -3161,6 +3233,7 @@ export class OpsCanvasTenantSyncStore {
     liveNodeIds: ReadonlySet<string>,
     remoteNodes: Record<string, OpsCanvasNodeGeometry>,
     isAuthoritativeFullSnapshot: boolean,
+    skipTopologyAbsencePruning = false,
   ): void {
     // Advance per-axis in-flight trackers strictly on authoritative full
     // snapshots (R18 [P2-04] & R24 [P2-4]: non-authoritative projections never
@@ -3169,7 +3242,7 @@ export class OpsCanvasTenantSyncStore {
       for (const [nodeId, tracker] of this.inFlightNodeTrackers.entries()) {
         const remote = remoteNodes[nodeId];
         const delta = this.nodePos.get(nodeId);
-        const live = liveNodeIds.has(nodeId);
+        const live = skipTopologyAbsencePruning || liveNodeIds.has(nodeId);
         const nextX = this.reconcileScalarAxisInFlight(
           tracker.x,
           remote?.x,
@@ -3193,7 +3266,7 @@ export class OpsCanvasTenantSyncStore {
     }
 
     for (const [nodeId, delta] of this.nodePos.entries()) {
-      if (!liveNodeIds.has(nodeId)) {
+      if (!skipTopologyAbsencePruning && !liveNodeIds.has(nodeId)) {
         this.conflictDetectedInEditGen = true;
         this.nodePos.delete(nodeId);
         continue;
@@ -3247,6 +3320,7 @@ export class OpsCanvasTenantSyncStore {
     liveZoneById: ReadonlyMap<string, OpsCanvasProjectZone>,
     remoteGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>,
     isAuthoritativeFullSnapshot: boolean,
+    skipTopologyAbsencePruning = false,
   ): void {
     // 0. R6-02, R22 [P2-6] & R23 [F9]: Track creation echo followed by remote
     // deletion STRICTLY on trusted authoritative server snapshots (NEVER on
@@ -3555,10 +3629,12 @@ export class OpsCanvasTenantSyncStore {
         this.groupMembers.delete(groupId);
         continue;
       }
-      for (const nodeId of memberMap.keys()) {
-        if (!liveNodeIds.has(nodeId)) {
-          this.conflictDetectedInEditGen = true;
-          memberMap.delete(nodeId);
+      if (!skipTopologyAbsencePruning) {
+        for (const nodeId of memberMap.keys()) {
+          if (!liveNodeIds.has(nodeId)) {
+            this.conflictDetectedInEditGen = true;
+            memberMap.delete(nodeId);
+          }
         }
       }
       if (memberMap.size === 0) {
@@ -4884,30 +4960,26 @@ export class OpsCanvasTenantSyncStore {
       });
       return;
     }
-    // R12-03 & R25 [F6]: Unified failed-resync exit delivers any established
-    // conflict and clears `pendingPut` when zero local deltas survive, then
-    // releases abandoned idle failure guards if unmounted with no local work.
+    // R12-03 & R25/R26 [F6 & P2-5]: Unified failed-resync exit delivers any
+    // established conflict, clears `pendingPut` when zero local deltas survive,
+    // and releases abandoned idle resync guards via centralized helper.
     if (outcome === "failed") {
       this.handleFailedResyncExit(ctx, this.pendingPutFromConflictRebase);
-      if (this.listeners.size === 0 && !this.hasPendingLocalWork()) {
-        this.lastPutContext = null;
-        this.lastConfirmedSnapshotEntry = null;
-        this.releaseAbandonedIdleResyncOnLastUnmount();
-      }
       return;
     }
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
       this.finishTerminalWriteExit(ctx);
       return;
     }
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   /**
-   * R25 [F6]: Unified failed-resync exit for `drainLayoutPutQueue`.
-   * `drainPendingResyncs` has already released `resyncInFlight = false`, so
-   * deliver any established conflict immediately and retain `pendingPut` ONLY
-   * when unconfirmed local deltas actually survive.
+   * R25/R26 [F6 & P2-5]: Unified failed-resync exit for both `drainLayoutPutQueue`
+   * and `drainStandaloneResync`. `drainPendingResyncs` has already released
+   * `resyncInFlight = false`, so deliver any established conflict immediately,
+   * retain `pendingPut` ONLY when unconfirmed local deltas actually survive,
+   * and release abandoned idle resync guards if unmounted with zero local work.
    */
   private handleFailedResyncExit(
     ctx: PendingLayoutPutContext,
@@ -4920,7 +4992,7 @@ export class OpsCanvasTenantSyncStore {
       hasRemainingDeltas && fromConflictRebase;
     this.conflictObservedDuringDrain = false;
     this.notify();
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   private async drainLayoutPutQueue(options?: {
@@ -4985,16 +5057,20 @@ export class OpsCanvasTenantSyncStore {
         }
       }
 
-      // R25 [F4]: Any surviving queued deletion targeting a group absent from
-      // projected `knownGroupIds` (e.g. after uncertain creation 504) MUST run
-      // an authoritative GET BEFORE issuing another PUT so confirmed absence
-      // retires the tombstone instead of stranding it across a 200 ACK!
+      // R25/R26 [F4 & P2-6]: Any surviving queued deletion targeting a group
+      // absent from normalized `knownGroupIds` (e.g. after uncertain creation
+      // 504) MUST run an authoritative GET BEFORE issuing another PUT so
+      // confirmed absence retires the tombstone instead of stranding it across
+      // a 200 ACK! Normalize raw cache entries first so null elements never throw.
       if (this.groupDeleted.size > 0) {
-        const currentForDelete =
+        const currentForDeleteRaw =
           liveCacheForProv ?? this.lastConfirmedSnapshotEntry?.snapshot;
+        const currentForDelete = currentForDeleteRaw
+          ? normalizeOpsCanvasSnapshot(currentForDeleteRaw)
+          : undefined;
         const currentKnownGroupIds = new Set<string>([
           ...(currentForDelete?.layout?.groups ?? []).map((g) => g.id),
-          ...(currentForDelete?.zones ?? []).map((z) => z.zoneId),
+          ...safeActiveZones(currentForDelete?.zones).map((z) => z.zoneId),
         ]);
         for (const groupId of this.groupDeleted.keys()) {
           if (!currentKnownGroupIds.has(groupId)) {
@@ -5523,7 +5599,11 @@ export class OpsCanvasTenantSyncStore {
           : serverLayoutRaw?.viewport,
       };
 
-      // F05: Fall back to lastConfirmedSnapshotEntry when gcTime: 0 evicted query cache!
+      // F05 & R26 [P2-3]: Derive confirmed ACK baselines strictly from
+      // authoritative sources (live QueryCache ONLY when provenance-verified
+      // and not externally invalidated, else a newer accepted authoritative GET
+      // in the current writeEpoch, else `lastConfirmedLayout` / `baseSnapshot`),
+      // NEVER promoting speculative non-authoritative display-cache coordinates!
       const liveCacheRaw =
         ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
       const latestEffective = liveCacheRaw
@@ -5533,9 +5613,27 @@ export class OpsCanvasTenantSyncStore {
         this.reconcileWithRemoteSnapshot(liveCacheRaw);
       }
 
+      const liveCacheIsAuthoritative = Boolean(
+        liveCacheRaw &&
+        !this.detachedProvenanceInvalidatedByExternalWrite &&
+        resolveSnapshotBoundProvenance(
+          ctx.queryClient,
+          this.tenantId,
+          liveCacheRaw,
+        ) !== null,
+      );
+      const authoritativeRemoteLayout = liveCacheIsAuthoritative
+        ? (latestEffective?.layout ?? null)
+        : this.lastAcceptedAuthoritativeEntry &&
+            this.lastAcceptedAuthoritativeEntry.fetchEpoch >
+              acceptedAuthEpochAtPutStart &&
+            this.lastAcceptedAuthoritativeEntry.writeEpoch === this.writeEpoch
+          ? (this.lastAcceptedAuthoritativeEntry.snapshot.layout ?? null)
+          : (this.lastConfirmedLayout ?? baseSnapshot.layout ?? null);
+
       const reconciledLayout = this.mergeConfirmedPutLayout(
         baseSnapshot.layout,
-        latestEffective?.layout ?? null,
+        authoritativeRemoteLayout,
         serverLayout,
         sentUnroundedViewport,
         sentCreatedGroupIds,
@@ -5558,7 +5656,7 @@ export class OpsCanvasTenantSyncStore {
         reconciledLayout,
         serverLayout,
       );
-      const latestLayout = latestEffective?.layout;
+      const latestLayout = authoritativeRemoteLayout;
       const reconciledMatchesNewerCacheLayout =
         Boolean(latestLayout) &&
         layoutsMatchCommittedServerLayout(reconciledLayout, latestLayout);
@@ -5770,20 +5868,26 @@ export class OpsCanvasTenantSyncStore {
       ) {
         this.pendingPut = false;
       }
+      // R26 [P2-1 & P2-4]: Replay an in-flight authoritative GET ONLY when:
+      // 1. It was accepted strictly after this PUT started (`fetchEpoch`),
+      // 2. No newer writeEpoch (e.g. public-hook save) committed after it, AND
+      // 3. No post-settlement `forceRebase` was armed (so a precommit GET
+      //    never prematurely erases a queued deletion awaiting forced post-504 GET!).
+      // Always pair the replayed snapshot with its OWN provenance!
+      const authEntry = this.lastAcceptedAuthoritativeEntry;
       if (
-        this.lastAcceptedAuthoritativeFetchEpoch >
-          acceptedAuthEpochAtPutStart &&
-        this.lastAcceptedAuthoritativeSnapshot
+        authEntry &&
+        authEntry.fetchEpoch > acceptedAuthEpochAtPutStart &&
+        authEntry.writeEpoch === this.writeEpoch &&
+        !this.hasPendingForceRebase()
       ) {
         this.lastObservedRawSnapshot = null;
-        this.reconcileWithRemoteSnapshot(
-          this.lastAcceptedAuthoritativeSnapshot,
-          {
-            allowClearResyncFailure: false,
-            authoritativeFullSnapshot: true,
-            observeZones: false,
-          },
-        );
+        this.reconcileWithRemoteSnapshot(authEntry.snapshot, {
+          allowClearResyncFailure: false,
+          authoritativeFullSnapshot: true,
+          observeZones: false,
+          snapshotProvenance: authEntry.provenance,
+        });
       }
       this.notify();
       this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);
@@ -5803,10 +5907,10 @@ export class OpsCanvasTenantSyncStore {
         this.armPostWriteRefreshAfterPutSettlement();
       }
 
-      // R18/R25 [P2-05 & F7]: Single unified post-PUT exit path AFTER clearing
-      // `settlingPut = false` and `putInFlight = false`, guaranteeing terminal
-      // 4xx and exhausted 409 exits during unmount always schedule idle
-      // eviction (and stash any latched conflict on the warm Query).
+      // R18/R25/R26 [P2-05, F7 & P2-5]: Single unified post-PUT exit path AFTER
+      // clearing `settlingPut = false` and `putInFlight = false`, releasing any
+      // abandoned failed-resync guard and scheduling idle eviction (while
+      // preserving warm-Query abandoned-refresh & stashed conflict markers).
       if (this.pendingPut && this.lastPutContext) {
         if (!this.isWriteDispatchBlocked()) {
           void this.drainLayoutPutQueue();
@@ -5820,7 +5924,7 @@ export class OpsCanvasTenantSyncStore {
       } else {
         this.notify();
       }
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     }
   }
 
