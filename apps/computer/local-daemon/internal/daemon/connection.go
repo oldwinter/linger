@@ -43,6 +43,8 @@ func (d *Daemon) runConnectionWithCancel(daemonCtx, connCtx context.Context, dev
 	// releases a background delivery holding connectionMu on a socket write.
 	defer d.clearDiagnosticsStream(stream)
 	connectionCtx, cancelConnection := context.WithCancel(connCtx)
+	rejectWriter := newCapabilityRejectWriter(connectionCtx, stream, d.capabilityRejectQueueLimit)
+	d.capabilityRejectWriter.Store(rejectWriter)
 	defer d.cancelPreparedOperations("")
 	defer d.cancelRoomPrefixWarmup()
 	defer d.cancelProviderPrepares(providerPrepareAll, "connection_lost")
@@ -63,6 +65,8 @@ func (d *Daemon) runConnectionWithCancel(daemonCtx, connCtx context.Context, dev
 		cancelConnection()
 		dispatchErr := dispatch.shutdown()
 		d.dispatcher.CompareAndSwap(dispatch, nil)
+		rejectWriter.close()
+		d.capabilityRejectWriter.CompareAndSwap(rejectWriter, nil)
 		if dispatchErr != nil {
 			err = dispatchErr
 		}
@@ -334,78 +338,62 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		}
 		// Verifying a token can take most of a minute. Operation
 		// commands, including cancellation, must not wait behind it.
-		go func() {
-			if err := d.handleBrowserCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("browser connection outcome was not sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "browser connection outcome was not sent", func(cmdCtx context.Context) error {
+			return d.handleBrowserCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityComputerPermission:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Computer permission command uses a stale connection epoch")
 		}
 		// Starting CuaDriver or waiting on the Desktop app takes seconds;
 		// Operation commands must not wait behind it.
-		go func() {
-			if err := d.handleComputerPermissionCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("computer permission outcome was not sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "computer permission outcome was not sent", func(cmdCtx context.Context) error {
+			return d.handleComputerPermissionCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalModels:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local models command uses a stale connection epoch")
 		}
 		// Downloads and loads wait for the tool's first answer; Operation
 		// commands must not wait behind them.
-		go func() {
-			if err := d.handleLocalModelsCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_models.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_models.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalModelsCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalModelsKit:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local models kit command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalModelsKitCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_models_kit.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_models_kit.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalModelsKitCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalSpeechAction:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local speech action command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalSpeechActionCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_speech.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_speech.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalSpeechActionCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalAsrTranscribe:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local ASR transcribe command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalAsrTranscribeCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_asr.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_asr.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalAsrTranscribeCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalTtsAction:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS action command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalTtsActionCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_tts.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_tts.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalTtsActionCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalTtsSynthesize:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS synthesize command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalTtsSynthesizeCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_tts.synthesize_outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_tts.synthesize_outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalTtsSynthesizeCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalTtsStream:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS stream command uses a stale connection epoch")
@@ -424,106 +412,84 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		}
 		// Probing endpoints or mounting Bifrost can take seconds; Operation
 		// commands must not wait behind them.
-		go func() {
-			if err := d.handleModelSourceCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("model_source.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "model_source.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleModelSourceCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityDownloadSource:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Download source command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleDownloadSourceCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("download_source.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "download_source.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleDownloadSourceCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilitySystemTelemetry:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("System telemetry command uses a stale connection epoch")
 		}
 		// Host hardware and loopback inference probes run off the receive loop.
-		go func() {
-			if err := d.handleSystemTelemetryCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("system_telemetry.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "system_telemetry.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleSystemTelemetryCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalAiControl:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local AI control command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalAiControlCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_ai_control.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_ai_control.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalAiControlCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityAntigravityVault:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Antigravity account vault command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleAntigravityVaultCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("antigravity_vault.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "antigravity_vault.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleAntigravityVaultCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityGoogleDirect:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Direct Google OAuth command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleGoogleDirectCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("google_direct.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "google_direct.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleGoogleDirectCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLocalModelsStaticMetrics:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local models static metrics command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handleLocalModelsStaticMetricsCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_models_static_metrics.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_models_static_metrics.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLocalModelsStaticMetricsCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityRuntimeSetup:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Runtime setup command uses a stale connection epoch")
 		}
 		// Starting an installer or waiting for an OAuth URL takes seconds;
 		// Operation commands must not wait behind it.
-		go func() {
-			if err := d.handleRuntimeSetupCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("runtime_setup.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "runtime_setup.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleRuntimeSetupCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityRoutinePrecheck:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Routine precheck command uses a stale connection epoch")
 		}
 		// Routine prechecks are read-only host probes isolated from Operation slots.
-		go func() {
-			if err := d.handleRoutinePrecheckCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("routine_precheck.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "routine_precheck.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleRoutinePrecheckCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityLookAroundProbe:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Look Around probe command uses a stale connection epoch")
 		}
 		// Stage-0 Look Around fingerprint and wake probes run off the receive loop.
-		go func() {
-			if err := d.handleLookAroundProbeCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("look_around_probe.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "look_around_probe.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handleLookAroundProbeCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandCapabilityPlugin:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("local plugin command uses a stale connection epoch")
 		}
-		go func() {
-			if err := d.handlePluginCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("local_plugin.outcome_not_sent", "error", err)
-			}
-		}()
+		d.dispatchCapabilityCommand(connectionCtx, stream, command, "local_plugin.outcome_not_sent", func(cmdCtx context.Context) error {
+			return d.handlePluginCommand(cmdCtx, stream, command)
+		})
 	case protocol.CommandOperationCancel:
 		if !dispatch.followOperation(command, func() error { return d.handleOperationCancel(command) }) {
 			if err := d.handleOperationCancel(command); err != nil {
