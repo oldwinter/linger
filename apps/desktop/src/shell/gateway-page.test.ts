@@ -707,6 +707,103 @@ async function mountGatewayConsoleScript(options: {
 }
 
 describe("Gateway Console shell page (app://shell/gateway.html)", () => {
+  it("waits for a real gateway status before offering Start or Stop", async () => {
+    let resolveStatus!: (value: unknown) => void;
+    const status = new Promise((resolve) => {
+      resolveStatus = resolve;
+    });
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: { getStatus: () => status },
+    });
+    const toggle = mounted.byId.get("btn-gw-toggle")!;
+    const label = mounted.byId.get("gw-status-label")!;
+    const badge = mounted.byId.get("gw-status-badge")!;
+    expect(label.textContent).toBe("Checking…");
+    expect(badge.getAttribute("aria-busy")).toBe("true");
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.classList.contains("hidden")).toBe(true);
+    await toggle.dispatch("click");
+    expect(mounted.api.unifiedGateway.start).not.toHaveBeenCalled();
+    resolveStatus({ running: true, daemonReachable: true });
+    await flushMicrotasks();
+    expect(badge.getAttribute("aria-busy")).toBe("false");
+    expect(label.textContent).toBe("Running");
+    expect(toggle.textContent).toBe("Stop");
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.classList.contains("hidden")).toBe(false);
+  });
+
+  it("recovers from an unavailable gateway without suggesting a premature start", async () => {
+    const getStatus = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ running: false, daemonReachable: true });
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      unifiedGatewayOverrides: { getStatus, listModels: async () => [] },
+    });
+    const toggle = mounted.byId.get("btn-gw-toggle")!;
+    expect(mounted.byId.get("gw-status-label")!.textContent).toBe(
+      zhCN.gatewayConsole.statusOffline,
+    );
+    expect(toggle.disabled).toBe(true);
+    expect(
+      mounted.byId.get("gw-model-search")!.classList.contains("hidden"),
+    ).toBe(true);
+    await mounted.triggerPollTick();
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.textContent).toBe(zhCN.gatewayConsole.actionStart);
+    expect(mounted.api.unifiedGateway.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focused Copy button across a metrics poll", async () => {
+    const mounted = await mountGatewayConsoleScript({});
+    const endpoints = mounted.byId.get("endpoint-list")!;
+    const copy = endpoints.children[0]!.children[3]!;
+    copy.focus();
+    await mounted.triggerPollTick();
+    expect(endpoints.children[0]!.children[3]).toBe(copy);
+    expect(mounted.document.activeElement).toBe(copy);
+  });
+
+  it("keeps the last LAN settings and focus while polling recovers", async () => {
+    const status = {
+      running: true,
+      daemonReachable: true,
+      lanEnabled: true,
+      lanBaseUrls: ["http://192.0.2.1:23333/v1"],
+      autoLoadIdle: false,
+    };
+    const getStatus = vi.fn().mockResolvedValue(status);
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: { getStatus },
+    });
+    const lan = mounted.byId.get("switch-lan")!;
+    const auth = mounted.byId.get("switch-loopback-unauth")!;
+    const autoload = mounted.byId.get("switch-autoload")!;
+    const addresses = mounted.byId.get("lan-urls-box")!;
+    const copy = addresses.children[1]!.children[1]!;
+    copy.focus();
+    getStatus.mockRejectedValueOnce(new Error("connection lost"));
+    await mounted.triggerPollTick();
+    expect(lan.getAttribute("aria-checked")).toBe("true");
+    expect(autoload.getAttribute("aria-checked")).toBe("false");
+    for (const control of [lan, auth, autoload]) {
+      expect(control.disabled).toBe(true);
+      await control.dispatch("click");
+    }
+    expect(mounted.api.unifiedGateway.updateConfig).not.toHaveBeenCalled();
+    await mounted.triggerPollTick();
+    expect(lan.disabled).toBe(false);
+    expect(autoload.disabled).toBe(false);
+    expect(auth.disabled).toBe(true);
+    expect(addresses.children[1]!.children[1]).toBe(copy);
+    expect(mounted.document.activeElement).toBe(copy);
+    getStatus.mockResolvedValueOnce({ ...status, lanBaseUrls: [] });
+    await mounted.triggerPollTick();
+    expect(copy.isConnected).toBe(false);
+  });
+
   it("localizes cleanly in English and zh-CN without leaving unresolved data-t keys", () => {
     const enDoc = localizePage(
       gatewayHtml,

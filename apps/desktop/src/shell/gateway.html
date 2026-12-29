@@ -418,6 +418,7 @@
         flex: 1;
         min-width: 0;
         overflow-y: auto;
+        scrollbar-gutter: stable;
         overflow-x: hidden;
         padding: 22px 26px 40px;
       }
@@ -446,6 +447,19 @@
         justify-content: space-between;
         gap: 16px;
         flex-wrap: wrap;
+      }
+
+      .gateway-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 154px;
+        min-height: 34px;
+      }
+
+      #btn-gw-toggle {
+        min-width: 56px;
       }
 
       .page-title {
@@ -761,6 +775,14 @@
         background: var(--surface-hover);
       }
 
+      .collapsible-trigger svg {
+        transition: transform 120ms ease;
+      }
+
+      .collapsible-trigger[aria-expanded="true"] svg {
+        transform: rotate(90deg);
+      }
+
       /* Services grid */
       .service-grid {
         display: grid;
@@ -975,6 +997,7 @@
         .nav-item,
         .switch,
         .switch::after,
+        .collapsible-trigger svg,
         .progress-fill {
           transition: none;
         }
@@ -1159,25 +1182,26 @@
                     address on this computer or your local network.
                   </p>
                 </div>
-                <div style="display: flex; align-items: center; gap: 8px">
+                <div class="gateway-actions">
                   <span
                     class="chip"
                     id="gw-status-badge"
+                    role="status"
+                    aria-busy="true"
                     data-testid="gw-status-badge"
                   >
                     <span class="dot" id="gw-status-dot"></span>
-                    <span id="gw-status-label" data-t="statusStopped"
-                      >Stopped</span
+                    <span id="gw-status-label" data-t="statusChecking"
+                      >Checking…</span
                     >
                   </span>
                   <button
                     type="button"
-                    class="btn btn-primary"
+                    class="btn hidden"
+                    disabled
                     id="btn-gw-toggle"
                     data-testid="gw-toggle-button"
-                  >
-                    <span data-t="actionStart">Start</span>
-                  </button>
+                  ></button>
                 </div>
               </div>
 
@@ -1186,21 +1210,21 @@
               <div class="kpi-grid">
                 <div class="kpi">
                   <div class="kpi-label" data-t="metricRequests">Requests</div>
-                  <div class="kpi-value" id="kpi-requests">0</div>
+                  <div class="kpi-value" id="kpi-requests">—</div>
                 </div>
                 <div class="kpi">
                   <div class="kpi-label" data-t="metricActive">In-Flight</div>
-                  <div class="kpi-value" id="kpi-active">0</div>
+                  <div class="kpi-value" id="kpi-active">—</div>
                 </div>
                 <div class="kpi">
                   <div class="kpi-label" data-t="metricModels">
                     Exposed Models
                   </div>
-                  <div class="kpi-value" id="kpi-exposed">0</div>
+                  <div class="kpi-value" id="kpi-exposed">—</div>
                 </div>
                 <div class="kpi">
                   <div class="kpi-label" data-t="metricLoaded">Loaded Now</div>
-                  <div class="kpi-value" id="kpi-loaded">0</div>
+                  <div class="kpi-value" id="kpi-loaded">—</div>
                 </div>
               </div>
 
@@ -1230,11 +1254,13 @@
                   </h2>
                   <input
                     type="search"
-                    class="input"
+                    class="input hidden"
                     id="gw-model-search"
-                    style="width: 240px"
+                    style="width: 240px; max-width: 100%"
+                    data-t-aria-label="modelsSearchLabel"
+                    data-t-title="modelsSearchLabel"
                     data-t-placeholder="modelsSearchPlaceholder"
-                    placeholder="Search model ID, engine, or capability…"
+                    placeholder="Search models…"
                   />
                 </div>
                 <div id="gw-models-list"></div>
@@ -1283,10 +1309,23 @@
                   class="collapsible-trigger"
                   id="btn-toggle-advanced"
                   aria-expanded="false"
+                  aria-controls="advanced-body"
                   data-testid="toggle-advanced"
                 >
                   <span data-t="advancedTitle">Advanced Settings</span>
-                  <span id="advanced-caret">▸</span>
+                  <svg
+                    aria-hidden="true"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="m9 6 6 6-6 6" />
+                  </svg>
                 </button>
                 <div class="hidden" id="advanced-body">
                   <div class="row-item">
@@ -2157,6 +2196,7 @@
           tab: "gateway",
           gatewayMode: null,
           gwStatus: null,
+          gwAvailability: "checking",
           models: [],
           catalog: null,
           catalogLoaded: false,
@@ -2765,49 +2805,49 @@
           }
         }
 
-        function renderGatewaySection() {
+        function renderGatewayStatus() {
           const s = state.gwStatus;
-          const m = state.metrics;
-          const running = Boolean(s?.running);
-          const reachable = s?.daemonReachable !== false;
-
+          const checking = state.gwAvailability === "checking";
+          const reachable = state.gwAvailability === "ready";
+          const running = reachable && s?.running;
           const badge = $("gw-status-badge");
           const dot = $("gw-status-dot");
           const label = $("gw-status-label");
-          badge.className = running
-            ? "chip ok"
-            : reachable
-              ? "chip"
-              : "chip danger";
-          dot.className = running ? "dot ok" : reachable ? "dot" : "dot danger";
-          label.textContent = state.togglingGateway
-            ? running
-              ? t("statusStopping")
-              : t("statusStarting")
-            : !reachable
-              ? t("statusOffline")
-              : running
-                ? t("statusRunning")
-                : t("statusStopped");
+          const tone = running ? " ok" : checking || reachable ? "" : " danger";
+          badge.className = "chip" + tone;
+          dot.className = "dot" + tone;
+          let status;
+          if (checking) status = t("statusChecking");
+          else if (!reachable) status = t("statusOffline");
+          else if (state.togglingGateway)
+            status = running ? t("statusStopping") : t("statusStarting");
+          else status = running ? t("statusRunning") : t("statusStopped");
+          if (label.textContent !== status) label.textContent = status;
+          badge.setAttribute("aria-busy", String(checking));
 
           const toggleBtn = $("btn-gw-toggle");
           toggleBtn.disabled = state.togglingGateway || !reachable;
           toggleBtn.className = running ? "btn btn-danger" : "btn btn-primary";
+          toggleBtn.classList.toggle("hidden", !reachable);
           toggleBtn.textContent = running ? t("actionStop") : t("actionStart");
 
-          const errBanner = $("gw-error-banner");
-          if (s?.lastError) {
-            errBanner.textContent = s.lastError;
-            errBanner.classList.remove("hidden");
-          } else {
-            errBanner.classList.add("hidden");
+          for (const id of [
+            "switch-lan",
+            "switch-loopback-unauth",
+            "switch-autoload",
+          ]) {
+            $(id).disabled =
+              !reachable ||
+              state.inFlightActions.has(id) ||
+              (id === "switch-loopback-unauth" && Boolean(s?.lanEnabled));
           }
+          $("btn-save-port").disabled =
+            !reachable || state.inFlightActions.has("save-port");
+          $("input-port").readOnly = !reachable;
+        }
 
-          $("kpi-requests").textContent = String(m?.totalRequests ?? 0);
-          $("kpi-active").textContent = String(s?.activeRequests ?? 0);
-          $("kpi-exposed").textContent = String(s?.exposedModelCount ?? 0);
-          $("kpi-loaded").textContent = String(s?.loadedModelCount ?? 0);
-
+        let renderedEndpoints = [];
+        function renderGatewayEndpoints(s) {
           const base = s?.baseUrl ?? "http://127.0.0.1:23333/v1";
           const rawEp =
             s?.endpoints && typeof s.endpoints === "object" ? s.endpoints : {};
@@ -2856,6 +2896,10 @@
             { method: "GET", name: t("endpointModels"), url: ep.models },
           ];
           const epList = $("endpoint-list");
+          // Keep the focused Copy button when a poll only updates counters.
+          if (rows.every((row, i) => row.url === renderedEndpoints[i]?.url))
+            return;
+          renderedEndpoints = rows;
           epList.replaceChildren();
           for (const row of rows) {
             const div = document.createElement("div");
@@ -2878,10 +2922,10 @@
             div.append(mTag, nSpan, uSpan, cBtn);
             epList.appendChild(div);
           }
+        }
 
-          renderGatewayModels();
-
-          // LAN section
+        let renderedLanUrls;
+        function renderLanSection(s) {
           const lanSwitch = $("switch-lan");
           lanSwitch.setAttribute(
             "aria-checked",
@@ -2892,8 +2936,14 @@
           const lanUrlsBox = $("lan-urls-box");
           if (s?.lanEnabled && !s?.airgapLanSuspended) {
             lanUrlsBox.classList.remove("hidden");
-            lanUrlsBox.replaceChildren();
             const urls = Array.isArray(s.lanBaseUrls) ? s.lanBaseUrls : [];
+            if (
+              renderedLanUrls?.length === urls.length &&
+              urls.every((url, i) => url === renderedLanUrls[i])
+            )
+              return;
+            renderedLanUrls = urls;
+            lanUrlsBox.replaceChildren();
             if (urls.length === 0) {
               const p = document.createElement("div");
               p.className = "subtext";
@@ -2927,6 +2977,27 @@
           } else {
             lanUrlsBox.classList.add("hidden");
           }
+        }
+
+        function renderGatewaySection() {
+          renderGatewayStatus();
+          const s = state.gwStatus;
+          const m = state.metrics;
+          const errBanner = $("gw-error-banner");
+          if (s?.lastError) {
+            errBanner.textContent = s.lastError;
+            errBanner.classList.remove("hidden");
+          } else {
+            errBanner.classList.add("hidden");
+          }
+
+          $("kpi-requests").textContent = String(m?.totalRequests ?? "—");
+          $("kpi-active").textContent = String(s?.activeRequests ?? "—");
+          $("kpi-exposed").textContent = String(s?.exposedModelCount ?? "—");
+          $("kpi-loaded").textContent = String(s?.loadedModelCount ?? "—");
+          if (s) renderGatewayEndpoints(s);
+          renderGatewayModels();
+          renderLanSection(s);
 
           // Advanced settings
           const portInput = $("input-port");
@@ -2941,7 +3012,6 @@
 
           const unauthSwitch = $("switch-loopback-unauth");
           const lanLocked = Boolean(s?.lanEnabled);
-          unauthSwitch.disabled = lanLocked;
           unauthSwitch.setAttribute(
             "aria-checked",
             String(!lanLocked && Boolean(s?.allowUnauthenticatedLocalhost)),
@@ -2956,6 +3026,11 @@
 
         function renderGatewayModels() {
           const all = Array.isArray(state.models) ? state.models : [];
+          const search = $("gw-model-search");
+          search.classList.toggle(
+            "hidden",
+            !all.length && !state.search && document.activeElement !== search,
+          );
           const q = state.search.trim().toLowerCase();
           const filtered = q
             ? all.filter((item) => {
@@ -4036,11 +4111,17 @@
             api.unifiedGateway.listModels(),
             api.unifiedGateway.getMetrics(),
           ]);
-          if (statusRes.status === "fulfilled") {
-            state.gwStatus =
-              statusRes.value && typeof statusRes.value === "object"
-                ? statusRes.value
-                : null;
+          const status =
+            statusRes.status === "fulfilled" ? statusRes.value : null;
+          if (
+            typeof status?.running === "boolean" &&
+            status.daemonReachable !== false
+          ) {
+            state.gwStatus = status;
+            state.gwAvailability = "ready";
+          } else {
+            // Preserve the last known settings until a successful poll.
+            state.gwAvailability = "unavailable";
           }
           if (modelsRes.status === "fulfilled") {
             state.models = Array.isArray(modelsRes.value)
@@ -4399,9 +4480,9 @@
         }
 
         $("btn-gw-toggle").addEventListener("click", async () => {
-          if (state.togglingGateway) return;
+          if (state.togglingGateway || state.gwAvailability !== "ready") return;
           state.togglingGateway = true;
-          renderGatewaySection();
+          renderGatewayStatus();
           try {
             const res = state.gwStatus?.running
               ? await api.unifiedGateway.stop()
@@ -4430,6 +4511,7 @@
         });
 
         $("switch-lan").addEventListener("click", async () => {
+          if (state.gwAvailability !== "ready") return;
           await runLockedAction(
             "switch-lan",
             async () => {
@@ -4456,10 +4538,10 @@
           const body = $("advanced-body");
           const open = body.classList.toggle("hidden") === false;
           $("btn-toggle-advanced").setAttribute("aria-expanded", String(open));
-          $("advanced-caret").textContent = open ? "▾" : "▸";
         });
 
         $("btn-save-port").addEventListener("click", async () => {
+          if (state.gwAvailability !== "ready") return;
           const raw = Number($("input-port").value);
           if (!Number.isInteger(raw) || raw < 1024 || raw > 65535) {
             showToast(t("portValidationError"), true);
@@ -4568,7 +4650,8 @@
         });
 
         $("switch-loopback-unauth").addEventListener("click", async () => {
-          if (state.gwStatus?.lanEnabled) return;
+          if (state.gwAvailability !== "ready" || state.gwStatus?.lanEnabled)
+            return;
           await runLockedAction(
             "switch-loopback-unauth",
             async () => {
@@ -4592,6 +4675,7 @@
         });
 
         $("switch-autoload").addEventListener("click", async () => {
+          if (state.gwAvailability !== "ready") return;
           await runLockedAction(
             "switch-autoload",
             async () => {
@@ -5108,7 +5192,13 @@
           setTab(target.tab);
           if (target.focusSection === "power-awake") {
             const row = $("row-power-awake-mode");
-            row?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+            const reduce = window.matchMedia?.(
+              "(prefers-reduced-motion: reduce)",
+            )?.matches;
+            row?.scrollIntoView?.({
+              behavior: reduce ? "instant" : "smooth",
+              block: "center",
+            });
             const activeRadio =
               document.querySelector(
                 '[data-power-awake-mode][aria-checked="true"]',
@@ -5129,6 +5219,7 @@
           }
         }, 5000);
 
+        renderGatewayStatus();
         void bootstrap();
       })();
     </script>
