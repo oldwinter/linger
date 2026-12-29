@@ -373,3 +373,54 @@ func TestAllowedIMChannels(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowedPersonalPulseV2Routes(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		// Allowed tenant-scoped Personal Pulse v2 Today's Brief routes.
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments", true},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments/feedback", true},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments/seen", true},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/curation", true},
+		{"PUT", "/v0/tenants/tenant_1/personal-pulse/curation", true},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/ideas", true},
+		// Wrong HTTP methods must fail closed.
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/moments", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments/feedback", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/moments/feedback", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments/seen", false},
+		{"PATCH", "/v0/tenants/tenant_1/personal-pulse/curation", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/curation", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/ideas", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/ideas", false},
+		// Unallowlisted subpaths, destructive mutations, and extra segments stay blocked.
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/ideas/idea_1", false},
+		{"PATCH", "/v0/tenants/tenant_1/personal-pulse/ideas/idea_1", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/ideas/distill", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/ideas/idea_1/promote", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/goals", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/goals/goal_1", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/goals/goal_1/spawn-work-item", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/dream-curation-status", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments/extra", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments/feedback/extra", false},
+		{"PUT", "/v0/tenants/tenant_1/personal-pulse/curation/extra", false},
+		// Traversal, encoded delimiters, duplicate/trailing slashes, and control bytes stay blocked.
+		{"GET", "/v0/tenants/../personal-pulse/moments", false},
+		{"GET", "/v0/tenants/%2e%2e/personal-pulse/moments", false},
+		{"POST", "/v0/tenants/ten_1%2fadmin/personal-pulse/moments/feedback", false},
+		{"PUT", "/v0/tenants/ten_1%5cadmin/personal-pulse/curation", false},
+		{"POST", "/v0/tenants/ten_1/personal-pulse/ideas/", false},
+		{"GET", "/v0/tenants//personal-pulse/moments", false},
+		{"GET", "/v0/tenants/ten_1/personal-pulse/moments?refresh=true", false},
+		{"GET", "/v0/personal-pulse/moments", false},
+	} {
+		if got := allowed(tc.method, tc.path); got != tc.want {
+			t.Errorf("allowed(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+}

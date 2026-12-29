@@ -33,6 +33,7 @@ type demoState struct {
 	workingRoomIDs   map[string]bool
 	pendingDecisions []PendingDecisionDTO
 	blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	pulse            *personalPulseDemoState
 	nextSeq          int64
 }
 

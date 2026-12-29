@@ -139,6 +139,8 @@ public struct MoreShellView: View {
                     WorldRadioView(store: store)
                 case .pinnedCards:
                     PinnedCardsView(store: store)
+                case .personalPulse:
+                    PersonalPulseView(store: store)
                 case .settingsDetail(let section):
                     settingsDetailDestination(section)
                 }
@@ -333,6 +335,14 @@ public struct MoreShellView: View {
         sectionEyebrow(TownL10n.string("graphite_common", language: language))
 
         VStack(spacing: 0) {
+            workspaceRow(
+                icon: .graphiteSun,
+                title: TownL10n.string("pulse_more_entry_title", language: language)
+            ) {
+                store.openPersonalPulse()
+            }
+            TownHairline(startInset: 38)
+
             workspaceRow(
                 icon: .townLive,
                 title: TownL10n.string("mode_live", language: language),

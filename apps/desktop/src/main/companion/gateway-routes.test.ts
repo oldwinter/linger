@@ -130,3 +130,53 @@ it("maintains parity with TeamHub mobilegateway/allowlist.go and validates every
     }
   }
 });
+
+it("allows Personal Pulse v2 Today's Brief routes and rejects unallowlisted methods, subpaths, and traversal", () => {
+  const allowedCases: readonly (readonly [string, string])[] = [
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/moments/feedback"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/moments/seen"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["PUT", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas"],
+  ];
+  for (const [method, routePath] of allowedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be allowed`,
+    ).toBe(true);
+  }
+
+  const deniedCases: readonly (readonly [string, string])[] = [
+    ["POST", "/v0/tenants/ten_1/personal-pulse/moments"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/moments"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments/feedback"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments/seen"],
+    ["PATCH", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/ideas"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/ideas/idea_1"],
+    ["PATCH", "/v0/tenants/ten_1/personal-pulse/ideas/idea_1"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas/distill"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas/idea_1/promote"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/goals"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/goals/goal_1"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/goals/goal_1/spawn-work-item"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/dream-curation-status"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments/extra"],
+    ["PUT", "/v0/tenants/ten_1/personal-pulse/curation/extra"],
+    ["GET", "/v0/tenants/../personal-pulse/moments"],
+    ["GET", "/v0/tenants/%2e%2e/personal-pulse/moments"],
+    ["POST", "/v0/tenants/ten_1%2fadmin/personal-pulse/moments/feedback"],
+    ["PUT", "/v0/tenants/ten_1%5cadmin/personal-pulse/curation"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas/"],
+    ["GET", "/v0/tenants//personal-pulse/moments"],
+    ["GET", "/v0/personal-pulse/moments"],
+  ];
+  for (const [method, routePath] of deniedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be rejected`,
+    ).toBe(false);
+  }
+});
