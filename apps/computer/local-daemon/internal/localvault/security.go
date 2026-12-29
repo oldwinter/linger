@@ -186,9 +186,10 @@ func IsIgnoredDirName(name string) bool {
 }
 
 // isWindowsReservedDeviceName reports whether a path segment matches a
-// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
-// COM0-COM9, LPT0-LPT9, including Win32 superscript digits 1-3), bare or with
-// extensions, colons, or trailing ASCII spaces/dots before the stem.
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN, CONOUT,
+// CONIN$, CONOUT$, COM0-COM9, LPT0-LPT9, including Win32 superscript digits
+// 1-3), bare or with extensions, colons, or trailing ASCII spaces/dots before
+// the stem.
 func isWindowsReservedDeviceName(seg string) bool {
 	trimmed := strings.TrimRight(strings.TrimSpace(seg), ". ")
 	if trimmed == "" {
@@ -199,7 +200,7 @@ func isWindowsReservedDeviceName(seg string) bool {
 	stem = strings.TrimRight(stem, " ")
 	upper := strings.ToUpper(stem)
 	switch upper {
-	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+	case "CON", "PRN", "AUX", "NUL", "CONIN", "CONOUT", "CONIN$", "CONOUT$":
 		return true
 	}
 	runes := []rune(upper)
