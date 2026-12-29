@@ -24,6 +24,7 @@ import type {
   OpsCanvasSnapshotResponse,
   OpsCanvasStageSize,
   OpsCanvasViewport,
+  OpsCanvasZoneWikiRef,
 } from "./ops-canvas-types";
 import {
   clampViewportLive,
@@ -99,6 +100,227 @@ function sameSize(
   if (!a && !b) return true;
   if (!a || !b) return false;
   return a.width === b.width && a.height === b.height;
+}
+
+// R15-01: Bounded forward-progress threshold for queued layout PUTs during
+// sustained lifecycle `ops-canvas` invalidation bursts. Requires 4 consecutive
+// accepted full-GETs with an identical RAW topology/layout signature (`S, S, S, S`,
+// i.e. 3 consecutive unchanged comparisons) before allowing one queued PUT to
+// proceed while preserving trailing resync demand. Genuine topology/layout/re-entry
+// chains reset the streak to 0 on every change and are NEVER capped.
+const UNCHANGED_WRITE_DRAIN_FORWARD_PROGRESS_STREAK = 3;
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * R15-01: Computes a canonical structured signature over the RAW incoming
+ * snapshot's topology, zones, handoff wires, queue rules, and persisted layout
+ * BEFORE `normalizeOpsCanvasSnapshot`, `normalizeProjectZone`, `normalizeLens`,
+ * or `clampViewportLive`.
+ * - Ignores volatile lifecycle/status fields (`generatedAt`, `revision`, node
+ *   `status`/`summary`/`updatedAt`, `conflicts`, layout/zone timestamps).
+ * - Preserves raw layout tokens (e.g. `"compact"` vs `"topology"`, unclamped
+ *   zoom `0.1`/`0.2` or `3`/`4`, raw zone color `"1"` vs `"#2563EB"` vs
+ *   `"#2563eb"`) and uses JSON encoding so labels/delimiters can NEVER collide.
+ */
+export function computeRawCanvasPersistenceSignature(
+  snapshot: OpsCanvasSnapshotResponse,
+): string {
+  if (!snapshot || typeof snapshot !== "object") {
+    return "null";
+  }
+
+  const rawNodes = Array.isArray(snapshot.nodes)
+    ? snapshot.nodes
+        .filter((n): n is OpsCanvasNode => Boolean(n && typeof n === "object"))
+        .map((n) => ({
+          agentId: n.agentId ?? null,
+          approvalId: n.approvalId ?? null,
+          automationId: n.automationId ?? null,
+          id: n.id ?? null,
+          kind: n.kind ?? null,
+          parentRoomId: n.parentRoomId ?? null,
+          roomId: n.roomId ?? null,
+          taskId: n.taskId ?? null,
+        }))
+        .sort((a, b) => compareAscii(String(a.id ?? ""), String(b.id ?? "")))
+    : [];
+
+  const rawEdges = Array.isArray(snapshot.edges)
+    ? snapshot.edges
+        .filter((e) => Boolean(e && typeof e === "object"))
+        .map((e) => ({
+          fromNodeId: e.fromNodeId ?? null,
+          id: e.id ?? null,
+          kind: e.kind ?? null,
+          toNodeId: e.toNodeId ?? null,
+        }))
+        .sort((a, b) => compareAscii(String(a.id ?? ""), String(b.id ?? "")))
+    : [];
+
+  const rawQueueRules = Array.isArray(snapshot.queueRules)
+    ? snapshot.queueRules
+        .filter((r) => Boolean(r && typeof r === "object"))
+        .map((r) => ({
+          queuedNodeId: r.queuedNodeId ?? null,
+          ruleId: r.ruleId ?? null,
+          status: r.status ?? null,
+          waitForNodeId: r.waitForNodeId ?? null,
+        }))
+        .sort((a, b) =>
+          compareAscii(String(a.ruleId ?? ""), String(b.ruleId ?? "")),
+        )
+    : [];
+
+  const rawHandoffWires = Array.isArray(snapshot.handoffWires)
+    ? snapshot.handoffWires
+        .filter((w) => Boolean(w && typeof w === "object"))
+        .map((w) => ({
+          enabled: w.enabled ?? null,
+          handIn: w.handIn ?? null,
+          maxHops: w.maxHops ?? null,
+          operationId: w.operationId ?? null,
+          pendingRuns: Array.isArray(w.pendingRuns)
+            ? w.pendingRuns
+                .filter((run) => Boolean(run && typeof run === "object"))
+                .map((run) => ({
+                  approvalRequestId: run.approvalRequestId ?? null,
+                  operationId: run.operationId ?? null,
+                  status: run.status ?? null,
+                }))
+                .sort((a, b) =>
+                  compareAscii(
+                    String(a.operationId ?? ""),
+                    String(b.operationId ?? ""),
+                  ),
+                )
+            : [],
+          requireOwnerApproval: w.requireOwnerApproval ?? null,
+          sendBackLimit: w.sendBackLimit ?? null,
+          source: w.source ?? null,
+          sourceStepId: w.sourceStepId ?? null,
+          target: w.target ?? null,
+          targetStepId: w.targetStepId ?? null,
+          trigger: w.trigger ?? null,
+          wireId: w.wireId ?? null,
+          workflowTemplateId: w.workflowTemplateId ?? null,
+          youReview: w.youReview ?? null,
+        }))
+        .sort((a, b) =>
+          compareAscii(String(a.wireId ?? ""), String(b.wireId ?? "")),
+        )
+    : [];
+
+  const rawZones = Array.isArray(snapshot.zones)
+    ? snapshot.zones
+        .filter((z): z is OpsCanvasProjectZone =>
+          Boolean(z && typeof z === "object"),
+        )
+        .map((z) => ({
+          archivedAt: z.archivedAt ?? null,
+          color: z.color ?? null,
+          memberAgentIds: Array.isArray(z.memberAgentIds)
+            ? [...z.memberAgentIds].sort(compareAscii)
+            : [],
+          memberRoomIds: Array.isArray(z.memberRoomIds)
+            ? [...z.memberRoomIds].sort(compareAscii)
+            : [],
+          mountedSlotCount: z.mountedSlotCount ?? null,
+          operationId: z.operationId ?? null,
+          paused: z.paused ?? null,
+          pausedAt: z.pausedAt ?? null,
+          sharedWikiRefs: Array.isArray(z.sharedWikiRefs)
+            ? z.sharedWikiRefs
+                .filter((ref): ref is OpsCanvasZoneWikiRef =>
+                  Boolean(ref && typeof ref === "object"),
+                )
+                .map((ref) => ({
+                  documentId: ref.documentId ?? null,
+                  kind: ref.kind ?? null,
+                  readOnly: ref.readOnly ?? null,
+                  refId: ref.refId ?? null,
+                  title: ref.title ?? null,
+                  wikiPageKey: ref.wikiPageKey ?? null,
+                }))
+                .sort((a, b) =>
+                  compareAscii(
+                    `${String(a.refId ?? "")}:${String(a.kind ?? "")}:${String(a.documentId ?? "")}:${String(a.wikiPageKey ?? "")}`,
+                    `${String(b.refId ?? "")}:${String(b.kind ?? "")}:${String(b.documentId ?? "")}:${String(b.wikiPageKey ?? "")}`,
+                  ),
+                )
+            : [],
+          title: z.title ?? null,
+          zoneId: z.zoneId ?? null,
+        }))
+        .sort((a, b) =>
+          compareAscii(String(a.zoneId ?? ""), String(b.zoneId ?? "")),
+        )
+    : [];
+
+  const rawLayout = snapshot.layout;
+  const layoutSig =
+    rawLayout && typeof rawLayout === "object"
+      ? {
+          groups: Array.isArray(rawLayout.groups)
+            ? rawLayout.groups
+                .filter((g): g is OpsCanvasGroupGeometry =>
+                  Boolean(g && typeof g === "object"),
+                )
+                .map((g) => ({
+                  color: g.color ?? null,
+                  height: g.height ?? null,
+                  id: g.id ?? null,
+                  label: g.label ?? null,
+                  nodeIds: Array.isArray(g.nodeIds)
+                    ? [...g.nodeIds].sort(compareAscii)
+                    : [],
+                  width: g.width ?? null,
+                  x: g.x ?? null,
+                  y: g.y ?? null,
+                }))
+                .sort((a, b) =>
+                  compareAscii(String(a.id ?? ""), String(b.id ?? "")),
+                )
+            : [],
+          nodes:
+            rawLayout.nodes && typeof rawLayout.nodes === "object"
+              ? Object.entries(rawLayout.nodes)
+                  .sort(([a], [b]) => compareAscii(a, b))
+                  .map(([id, geom]) => [
+                    id,
+                    geom && typeof geom === "object"
+                      ? {
+                          height: geom.height ?? null,
+                          width: geom.width ?? null,
+                          x: geom.x ?? null,
+                          y: geom.y ?? null,
+                        }
+                      : null,
+                  ])
+              : [],
+          version: rawLayout.version ?? null,
+          viewMode: rawLayout.viewMode ?? null,
+          viewport:
+            rawLayout.viewport && typeof rawLayout.viewport === "object"
+              ? {
+                  x: rawLayout.viewport.x ?? null,
+                  y: rawLayout.viewport.y ?? null,
+                  zoom: rawLayout.viewport.zoom ?? null,
+                }
+              : null,
+        }
+      : null;
+
+  return JSON.stringify({
+    edges: rawEdges,
+    handoffWires: rawHandoffWires,
+    layout: layoutSig,
+    nodes: rawNodes,
+    queueRules: rawQueueRules,
+    zones: rawZones,
+  });
 }
 
 /**
@@ -511,6 +733,9 @@ export class OpsCanvasTenantSyncStore {
   private lastAcceptedAuthoritativeFetchEpoch = 0;
   private lastAcceptedAuthoritativeSnapshot: OpsCanvasSnapshotResponse | null =
     null;
+  private lastAcceptedRawPersistenceSig: string | null = null;
+  private lastWriteDrainTopologySig: string | null = null;
+  private unchangedWriteDrainGetStreak = 0;
   private activeAuthoritativeFetchEpochs = new Set<number>();
   private activeFetchSettledResolvers: Array<() => void> = [];
   private requiredResyncFetchEpoch = 0;
@@ -1226,6 +1451,8 @@ export class OpsCanvasTenantSyncStore {
       this.lastPutContext = null;
       this.lastConfirmedSnapshot = null;
       this.lastAcceptedAuthoritativeSnapshot = null;
+      this.lastAcceptedRawPersistenceSig = null;
+      this.resetWriteDrainProgress();
       this.lastObservedRawSnapshot = null;
       this.nodeGen.clear();
       this.nodeIdToMemberKey.clear();
@@ -1470,6 +1697,8 @@ export class OpsCanvasTenantSyncStore {
         : normalized;
 
     this.lastAcceptedAuthoritativeSnapshot = withPreciseVp;
+    this.lastAcceptedRawPersistenceSig =
+      computeRawCanvasPersistenceSignature(raw);
 
     if (isFreshForResync) {
       this.genuineResyncServicedSeq = Math.max(
@@ -2699,10 +2928,38 @@ export class OpsCanvasTenantSyncStore {
     this.inFlightLensTracker = null;
   }
 
+  private resetWriteDrainProgress(): void {
+    this.lastWriteDrainTopologySig = null;
+    this.unchangedWriteDrainGetStreak = 0;
+  }
+
+  private recordWriteDrainPersistenceSignature(
+    rawSignature: string | null,
+    hasQueuedWrite: boolean,
+  ): boolean {
+    if (!hasQueuedWrite || !rawSignature) {
+      return false;
+    }
+    if (
+      this.lastWriteDrainTopologySig === null ||
+      this.lastWriteDrainTopologySig !== rawSignature
+    ) {
+      this.lastWriteDrainTopologySig = rawSignature;
+      this.unchangedWriteDrainGetStreak = 0;
+      return false;
+    }
+    this.unchangedWriteDrainGetStreak += 1;
+    return (
+      this.unchangedWriteDrainGetStreak >=
+      UNCHANGED_WRITE_DRAIN_FORWARD_PROGRESS_STREAK
+    );
+  }
+
   private async performEpochGuardedResync(
     ctx: PendingLayoutPutContext,
   ): Promise<{
     readonly ok: boolean;
+    readonly rawSignature: string | null;
     readonly snapshot?: OpsCanvasSnapshotResponse;
     readonly superseded: boolean;
   }> {
@@ -2714,6 +2971,7 @@ export class OpsCanvasTenantSyncStore {
           params: { path: { tenantId: this.tenantId } },
         }),
       );
+      const rawSignature = computeRawCanvasPersistenceSignature(raw);
       const result = this.ingestAuthoritativeSnapshotWithStatus(
         raw,
         fetchTokens,
@@ -2725,8 +2983,11 @@ export class OpsCanvasTenantSyncStore {
         }
         this.notify();
       }
+      const countsForWriteDrain =
+        !result.superseded && fetchTokens.writeEpoch >= this.writeEpoch;
       return {
         ok: true,
+        rawSignature: countsForWriteDrain ? rawSignature : null,
         snapshot: result.snapshot,
         superseded: result.superseded,
       };
@@ -2738,29 +2999,34 @@ export class OpsCanvasTenantSyncStore {
         fetchTokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch ||
         fetchTokens.fetchEpoch < this.latestActiveFetchEpoch;
       this.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
-      return { ok: false, superseded };
+      return { ok: false, rawSignature: null, superseded };
     } finally {
       this.endAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
     }
   }
 
   /**
-   * Invariant B, Pillar 3 & R9-01/R11-01/R11-03: Single exclusive resync drain loop.
+   * Invariant B, Pillar 3 & R9-01/R11-01/R11-03/R15-01: Single exclusive resync drain loop.
    * - Holds `resyncInFlight = true` continuously across chained genuine
    *   layout-critical resync signals (`genuineResyncRequestedSeq > genuineResyncServicedSeq`).
    * - Awaits an already-in-flight authoritative GET covering `requiredResyncFetchEpoch`
    *   instead of firing a duplicate GET (Idle-SSE & warm-remount lock).
    * - Ignores superseded GET completions/failures (`fetchEpoch < lastAcceptedAuthoritativeFetchEpoch`
    *   or `< latestActiveFetchEpoch`) so an older GET #1 can NEVER overwrite a newer GET #2.
-   * - NEVER caps or discards genuine layout-critical invalidation chains (status-scoped
-   *   SSE hints bypass layout resync entirely via explicit server `scope: "status"`).
+   * - NEVER caps changing topology/layout/re-entry chains (streak resets to 0 on every
+   *   RAW persistence signature change), while guaranteeing bounded forward progress
+   *   for a queued layout PUT when 4 consecutive accepted full-GETs return an identical
+   *   RAW canvas persistence signature during sustained lifecycle `ops-canvas` bursts
+   *   (leaving trailing resync demand intact to drain right after PUT ACKs).
    */
   private async drainPendingResyncs(
     ctx: PendingLayoutPutContext,
-  ): Promise<boolean> {
-    if (!this.hasPendingResync()) return true;
+    options?: { readonly forQueuedWrite?: boolean },
+  ): Promise<"complete" | "bounded-forward-progress" | "failed"> {
+    if (!this.hasPendingResync()) return "complete";
     const MAX_CONSECUTIVE_RESYNC_FAILURES = 2;
     let consecutiveFailures = 0;
+    this.resetWriteDrainProgress();
     this.resyncInFlight = true;
     try {
       while (this.hasPendingResync()) {
@@ -2770,13 +3036,25 @@ export class OpsCanvasTenantSyncStore {
             this.requiredResyncFetchEpoch,
           )
         ) {
+          const prevAcceptedEpoch = this.lastAcceptedAuthoritativeFetchEpoch;
           await new Promise<void>((resolve) => {
             this.activeFetchSettledResolvers.push(resolve);
           });
           if (!this.hasPendingResync()) {
             this.resyncBlockedByFailure = false;
             this.resyncFailedAtMs = 0;
-            return true;
+            return "complete";
+          }
+          if (
+            this.lastAcceptedAuthoritativeFetchEpoch > prevAcceptedEpoch &&
+            this.recordWriteDrainPersistenceSignature(
+              this.lastAcceptedRawPersistenceSig,
+              Boolean(options?.forQueuedWrite) || this.pendingPut,
+            )
+          ) {
+            this.resyncBlockedByFailure = false;
+            this.resyncFailedAtMs = 0;
+            return "bounded-forward-progress";
           }
           if (
             this.hasActiveAuthoritativeFetchCovering(
@@ -2793,7 +3071,7 @@ export class OpsCanvasTenantSyncStore {
             ) {
               continue;
             }
-            return false;
+            return "failed";
           }
         }
 
@@ -2808,6 +3086,17 @@ export class OpsCanvasTenantSyncStore {
           }
           if (!this.hasPendingResync()) {
             break;
+          }
+          if (
+            !resyncResult.superseded &&
+            this.recordWriteDrainPersistenceSignature(
+              resyncResult.rawSignature,
+              Boolean(options?.forQueuedWrite) || this.pendingPut,
+            )
+          ) {
+            this.resyncBlockedByFailure = false;
+            this.resyncFailedAtMs = 0;
+            return "bounded-forward-progress";
           }
           continue;
         }
@@ -2834,13 +3123,14 @@ export class OpsCanvasTenantSyncStore {
           this.requiredResyncFetchEpoch,
           this.fetchSeq + 1,
         );
-        return false;
+        return "failed";
       }
       this.resyncBlockedByFailure = false;
       this.resyncFailedAtMs = 0;
-      return true;
+      return "complete";
     } finally {
       this.resyncInFlight = false;
+      this.resetWriteDrainProgress();
     }
   }
 
@@ -2848,17 +3138,30 @@ export class OpsCanvasTenantSyncStore {
     ctx: PendingLayoutPutContext,
   ): Promise<void> {
     if (this.putInFlight || this.resyncInFlight) return;
-    const ok = await this.drainPendingResyncs(ctx);
-    if (ok && this.pendingPut && this.lastPutContext && !this.putInFlight) {
+    const outcome = await this.drainPendingResyncs(ctx, {
+      forQueuedWrite: this.pendingPut,
+    });
+    if (
+      outcome !== "failed" &&
+      this.pendingPut &&
+      this.lastPutContext &&
+      !this.putInFlight
+    ) {
       this.pendingPut = false;
-      void this.drainLayoutPutQueue();
+      void this.drainLayoutPutQueue({
+        skipInitialResync: outcome === "bounded-forward-progress",
+      });
       return;
     }
     // R12-03: If the standalone resync failed (e.g. HTTP 500) AFTER the last
     // subscriber unmounted and ZERO local edits remain (e.g. ACK PUT ->
     // in-flight resync -> unmount -> gcTime:0 eviction -> 500), release the
     // abandoned idle failure guard so the store & QueryCache listener evict!
-    if (!ok && this.listeners.size === 0 && !this.hasPendingLocalWork()) {
+    if (
+      outcome === "failed" &&
+      this.listeners.size === 0 &&
+      !this.hasPendingLocalWork()
+    ) {
       this.lastPutContext = null;
       this.lastConfirmedSnapshot = null;
       this.releaseAbandonedIdleResyncOnLastUnmount();
@@ -2886,16 +3189,22 @@ export class OpsCanvasTenantSyncStore {
     this.scheduleIdleEvictionIfIdle();
   }
 
-  private async drainLayoutPutQueue(): Promise<void> {
+  private async drainLayoutPutQueue(options?: {
+    readonly skipInitialResync?: boolean;
+  }): Promise<void> {
     if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
     const ctx = this.lastPutContext;
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
 
-    // R6-03, R7-02, R8-05 & Idle-SSE: Drain EVERY armed layout-critical resync
-    // refresh under the exclusive resyncInFlight lock BEFORE projecting PUT!
-    if (this.hasPendingResync()) {
-      const resyncOk = await this.drainPendingResyncs(ctx);
-      if (!resyncOk) {
+    // R6-03, R7-02, R8-05, Idle-SSE & R15-01: Drain armed layout-critical resync
+    // refreshes under the exclusive resyncInFlight lock BEFORE projecting PUT!
+    // Proceeds on either full drain ("complete") or R15-01 bounded forward-progress
+    // ("bounded-forward-progress") while keeping trailing resync demand intact.
+    if (!options?.skipInitialResync && this.hasPendingResync()) {
+      const resyncOutcome = await this.drainPendingResyncs(ctx, {
+        forQueuedWrite: true,
+      });
+      if (resyncOutcome === "failed") {
         this.pendingPut = true;
         this.scheduleIdleEvictionIfIdle();
         return;
@@ -3050,6 +3359,7 @@ export class OpsCanvasTenantSyncStore {
       if (tomb.opId <= flushedOpId) sentDeletedGroupIds.add(groupId);
     }
 
+    this.resetWriteDrainProgress();
     this.putInFlight = true;
     this.inFlightOpId = flushedOpId;
     this.pendingPut = false;

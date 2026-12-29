@@ -591,13 +591,30 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     expect(room1).toHaveAttribute("data-ops-node-spotlight", "normal");
     expect(task1).toHaveAttribute("data-ops-node-spotlight", "normal");
 
-    // [R14-02] Selected detail & compact handoff wire buttons retain a distinct
-    // non-colliding focus-visible outline (never overridden by inline --tw-ring-color).
+    // [R14-02 & R15-04] Selected detail & compact handoff wire buttons retain
+    // distinct selection styling (ring-2 + inline --tw-ring-color on the proper
+    // container/button) AND non-colliding focus-visible outline classes.
+    const detailWireContainer = screen.getByTestId(
+      "ops-canvas-handoff-pill-hw-visible",
+    );
     const detailWireButton = screen.getByTestId(
       "ops-canvas-handoff-pill-body-hw-visible",
     );
+    // Unselected detail container has no selection ring or inline --tw-ring-color
+    expect(detailWireContainer.className).not.toContain("ring-2");
+    expect(detailWireContainer.style.getPropertyValue("--tw-ring-color")).toBe(
+      "",
+    );
+
     fireEvent.click(detailWireButton);
+    expect(detailWireContainer.className).toContain("ring-2");
+    expect(
+      detailWireContainer.style.getPropertyValue("--tw-ring-color"),
+    ).not.toBe("");
     expect(detailWireButton.className).toContain("focus-visible:outline-2");
+    expect(detailWireButton.className).toContain(
+      "focus-visible:outline-offset-2",
+    );
     expect(detailWireButton.className).toContain("focus-visible:outline-ring");
     expect(detailWireButton.className).not.toContain(
       "focus-visible:outline-none",
@@ -605,7 +622,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     expect(detailWireButton.style.getPropertyValue("--tw-ring-color")).toBe("");
 
     // Zoom out to compact mode (< 0.60) and verify compact selected pill button
-    // uses non-colliding focus-visible outline distinct from its selection ring.
+    // has both selection ring styling AND non-colliding focus-visible outline.
     const zoomOutBtn = screen.getByTestId("ops-canvas-zoom-out");
     for (let i = 0; i < 4; i += 1) {
       fireEvent.click(zoomOutBtn);
@@ -614,13 +631,30 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       "ops-canvas-handoff-pill-hw-visible",
     );
     expect(compactSelectedPill.tagName).toBe("BUTTON");
+    expect(compactSelectedPill.className).toContain("ring-2");
+    expect(
+      compactSelectedPill.style.getPropertyValue("--tw-ring-color"),
+    ).not.toBe("");
     expect(compactSelectedPill.className).toContain("focus-visible:outline-2");
+    expect(compactSelectedPill.className).toContain(
+      "focus-visible:outline-offset-2",
+    );
     expect(compactSelectedPill.className).toContain(
       "focus-visible:outline-ring",
     );
     expect(compactSelectedPill.className).not.toContain(
       "focus-visible:outline-none",
     );
+
+    // Clearing selection via Escape removes selection ring & inline color on compact pill
+    fireEvent.keyDown(window, { key: "Escape" });
+    const compactUnselectedPill = screen.getByTestId(
+      "ops-canvas-handoff-pill-hw-visible",
+    );
+    expect(compactUnselectedPill.className).not.toContain("ring-2");
+    expect(
+      compactUnselectedPill.style.getPropertyValue("--tw-ring-color"),
+    ).toBe("");
   });
 
   it("supports resizing Project Zones and ordinary Groups with clamping, PUT persistence, and pointercancel rollback", async () => {
@@ -7253,6 +7287,66 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     act(() => {
       putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-29T00:00:04Z" });
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 3. [R15-01] Sustained lifecycle `ops-canvas` invalidations arriving during
+    //    EVERY resync GET with unchanged topology MUST NOT starve queued PUT #4
+    //    (commits cleanly after 4 identical authoritative GETs)!
+    dragTaskByDx(15, 804); // 975 -> 990 (PUT #4 starts)
+    await waitFor(() => expect(putBodies.length).toBe(4));
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    dragTaskByDx(15, 805); // 990 -> 1005 (queued PUT #5 behind `ops-canvas` resync!)
+    act(() => {
+      putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-29T00:00:05Z" });
+    });
+
+    const settledSnapAt990: OpsCanvasSnapshotResponse = {
+      ...restoredSnap,
+      layout: {
+        ...restoredSnap.layout,
+        nodes: {
+          ...restoredSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 990, y: 80 },
+        },
+      },
+    };
+    for (let burst = 0; burst < 4; burst += 1) {
+      await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+      expect(putBodies.length).toBe(4);
+      // Continuous lifecycle `ops-canvas` invalidation arrives during EVERY GET!
+      act(() => {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+        heldGets.shift()!.resolve({
+          ...settledSnapAt990,
+          generatedAt: `2026-12-29T00:00:1${burst}Z`,
+          nodes: settledSnapAt990.nodes.map((n) => ({
+            ...n,
+            status: burst % 2 === 0 ? "working" : "waiting",
+            updatedAt: `2026-12-29T00:00:1${burst}Z`,
+          })),
+          revision: `rev-r15-mounted-burst-${burst}`,
+        });
+      });
+    }
+
+    // PUT #5 commits promptly after 4 unchanged GETs while preserving task:t_restored!
+    await waitFor(() => expect(putBodies.length).toBe(5));
+    expect(putBodies[4]!.nodes["task:t1"]?.x).toBe(1005);
+    expect(putBodies[4]!.nodes["task:t_restored"]).toMatchObject({
+      x: 140,
+      y: 90,
+    });
+    act(() => {
+      putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-29T00:00:20Z" });
     });
     view.unmount();
     queryClient.removeQueries({ exact: true, queryKey: key });

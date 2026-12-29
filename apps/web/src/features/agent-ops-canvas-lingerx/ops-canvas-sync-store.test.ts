@@ -10,6 +10,7 @@ import {
 } from "./ops-canvas-model";
 import {
   type OpsCanvasTenantSyncStore,
+  computeRawCanvasPersistenceSignature,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
   markQueryAbandonedRefresh,
@@ -3678,5 +3679,328 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
         .listeners.size,
     ).toBe(0);
     expect(queryClient.getQueryCache().getAll().length).toBe(0);
+  });
+
+  it("[R15-01] enforces raw persistence signature strictness, bounds sustained unchanged ops-canvas bursts to 4 GETs, and resets streak on mid-stream task re-entry", async () => {
+    const base = makeBaseSnapshot();
+
+    // 1. Collision-proof raw signature strictness (R11-08 & R12-04):
+    const twoGroupSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: [
+          {
+            height: 260,
+            id: "grp_a",
+            label: "Group A",
+            nodeIds: [],
+            width: 440,
+            x: 100,
+            y: 40,
+          },
+          {
+            height: 260,
+            id: "grp_b",
+            label: "Group B",
+            nodeIds: [],
+            width: 320,
+            x: 600,
+            y: 40,
+          },
+        ],
+      },
+    };
+    const collidingLabelSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: [
+          {
+            height: 260,
+            id: "grp_a",
+            label: "Group A,,[];grp_b:600,40,320,260,Group B",
+            nodeIds: [],
+            width: 440,
+            x: 100,
+            y: 40,
+          },
+        ],
+      },
+    };
+    expect(computeRawCanvasPersistenceSignature(twoGroupSnap)).not.toBe(
+      computeRawCanvasPersistenceSignature(collidingLabelSnap),
+    );
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        layout: { ...base.layout, viewMode: "compact" },
+      }),
+    ).not.toBe(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        layout: { ...base.layout, viewMode: "topology" },
+      }),
+    );
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        layout: { ...base.layout, viewport: { x: 0, y: 0, zoom: 0.1 } },
+      }),
+    ).not.toBe(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        layout: { ...base.layout, viewport: { x: 0, y: 0, zoom: 0.2 } },
+      }),
+    );
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        layout: { ...base.layout, viewport: { x: 0, y: 0, zoom: 3 } },
+      }),
+    ).not.toBe(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        layout: { ...base.layout, viewport: { x: 0, y: 0, zoom: 4 } },
+      }),
+    );
+    // Raw zone color tokens ("1" vs "#2563EB" and "#2563eb" vs "#2563EB") stay distinct!
+    const zoneWithColor = (color: string): OpsCanvasSnapshotResponse => ({
+      ...base,
+      zones: [
+        {
+          color,
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: [],
+          mountedSlotCount: 0,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+      ],
+    });
+    expect(computeRawCanvasPersistenceSignature(zoneWithColor("1"))).not.toBe(
+      computeRawCanvasPersistenceSignature(zoneWithColor("#2563EB")),
+    );
+    expect(
+      computeRawCanvasPersistenceSignature(zoneWithColor("#2563eb")),
+    ).not.toBe(computeRawCanvasPersistenceSignature(zoneWithColor("#2563EB")));
+
+    // Volatile status/summary/timestamp changes MUST NOT change raw persistence signature.
+    const baseSig = computeRawCanvasPersistenceSignature(base);
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...base,
+        generatedAt: "2026-12-29T12:00:00Z",
+        nodes: base.nodes.map((n) => ({
+          ...n,
+          status: "done",
+          summary: "Volatile status changed",
+          updatedAt: "2026-12-29T12:00:00Z",
+        })),
+        revision: "rev-volatile-only",
+      }),
+    ).toBe(baseSig);
+
+    // 2. Sustained 33-event lifecycle `ops-canvas` burst with unchanged topology:
+    //    queued PUT MUST commit promptly after 4 GETs (zero starvation across 33 events)
+    //    and preserve trailing resync after PUT ACKs!
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const tenantId = "t_r15_01_bounded_progress";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    commitAuthoritativeGet(store, queryClient, key, base);
+
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const getHandlers: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+    }> = [];
+
+    const mockClient = {
+      api: {
+        GET: () =>
+          new Promise((resolve) => {
+            getHandlers.push({ resolve: (data) => resolve({ data }) });
+          }),
+        PUT: (_path: string, opts: { body: unknown }) => {
+          const layout = opts.body as OpsCanvasSnapshotResponse["layout"];
+          putBodies.push(layout);
+          return new Promise((resolve) => {
+            putResolvers.push((data) => resolve({ data }));
+          });
+        },
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+
+    const ctx = {
+      client: mockClient,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      onError: () => {},
+      queryClient,
+      stageSize: { height: 800, width: 1200 },
+    };
+
+    // Start PUT #1, queue PUT #2 behind an armed `ops-canvas` invalidation.
+    store.recordNodePos("task:t1", 900, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 950, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-29T10:00:00Z" });
+    await flushMicrotasks();
+
+    // Inject continuous lifecycle `ops-canvas` invalidation during EVERY GET:
+    // GET #1..#4 return unchanged topology (only volatile status/revision change).
+    const baseAt900: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        nodes: {
+          ...base.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+        },
+      },
+    };
+    for (let i = 0; i < 4; i += 1) {
+      expect(getHandlers.length).toBe(i + 1);
+      expect(putBodies.length).toBe(1);
+      // Incoming lifecycle `ops-canvas` invalidation arrives during every GET!
+      store.markPendingResync();
+      getHandlers[i]!.resolve({
+        ...baseAt900,
+        generatedAt: `2026-12-29T10:00:0${i + 1}Z`,
+        nodes: baseAt900.nodes.map((n) => ({
+          ...n,
+          status: i % 2 === 0 ? "working" : "waiting",
+          updatedAt: `2026-12-29T10:00:0${i + 1}Z`,
+        })),
+        revision: `rev-r15-unchanged-${i + 1}`,
+      });
+      await flushMicrotasks();
+    }
+
+    // After 4 identical authoritative GETs (streak === 3), PUT #2 dispatches immediately!
+    expect(putBodies.length).toBe(2);
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
+    // Trailing resync from GET #4 is still preserved and drains after PUT #2 ACKs!
+    expect(store.hasPendingResync()).toBe(true);
+    putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-29T10:00:05Z" });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(5);
+    getHandlers[4]!.resolve({
+      ...baseAt900,
+      layout: {
+        ...baseAt900.layout,
+        nodes: {
+          ...baseAt900.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 950, y: 80 },
+        },
+      },
+      revision: "rev-r15-trailing-settled",
+    });
+    await flushMicrotasks();
+    expect(store.hasPendingResync()).toBe(false);
+
+    // 3. Mid-stream task re-entry on GET #3 resets streak & preserves saved (140, 90) + grp_saved!
+    store.recordNodePos("task:t1", 960, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(3);
+
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 980, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-29T10:01:00Z" });
+    await flushMicrotasks();
+
+    const baseAt960: OpsCanvasSnapshotResponse = {
+      ...baseAt900,
+      layout: {
+        ...baseAt900.layout,
+        nodes: {
+          ...baseAt900.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
+        },
+      },
+    };
+    // GET #6 & #7 unchanged (streak reaches 1 < 3)
+    for (let i = 0; i < 2; i += 1) {
+      store.markPendingResync();
+      getHandlers[5 + i]!.resolve({
+        ...baseAt960,
+        revision: `rev-r15-pre-reentry-${i}`,
+      });
+      await flushMicrotasks();
+    }
+    expect(putBodies.length).toBe(3);
+
+    // GET #8 brings back reopened `task:t_reopened` at (140, 90) inside `grp_saved`!
+    const reopenedSnap: OpsCanvasSnapshotResponse = {
+      ...baseAt960,
+      layout: {
+        ...baseAt960.layout,
+        groups: [
+          ...baseAt960.layout.groups,
+          {
+            height: 260,
+            id: "grp_saved",
+            label: "Saved Group",
+            nodeIds: ["task:t_reopened"],
+            width: 360,
+            x: 80,
+            y: 40,
+          },
+        ],
+        nodes: {
+          ...baseAt960.layout.nodes,
+          "task:t_reopened": { height: 144, width: 300, x: 140, y: 90 },
+        },
+      },
+      nodes: [
+        ...baseAt960.nodes,
+        {
+          blockedBy: [],
+          id: "task:t_reopened",
+          kind: "task",
+          status: "working",
+          summary: "Reopened task",
+          taskId: "t_reopened",
+          title: "Reopened Task",
+          triggers: [],
+          updatedAt: "2026-12-29T10:01:05Z",
+        },
+      ],
+      revision: "rev-r15-reentered",
+    };
+    getHandlers[7]!.resolve(reopenedSnap);
+    await flushMicrotasks();
+
+    expect(putBodies.length).toBe(4);
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(980);
+    expect(putBodies[3]!.nodes["task:t_reopened"]).toMatchObject({
+      x: 140,
+      y: 90,
+    });
+    expect(
+      putBodies[3]!.groups.find((g) => g.id === "grp_saved")?.nodeIds,
+    ).toContain("task:t_reopened");
+    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-29T10:01:06Z" });
+    await flushMicrotasks();
+    unsub();
   });
 });
