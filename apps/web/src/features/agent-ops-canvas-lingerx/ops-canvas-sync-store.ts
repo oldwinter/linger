@@ -1044,6 +1044,7 @@ export class OpsCanvasTenantSyncStore {
   private writeDrainUnchangedCount = 0;
   private writeDrainStreakLastFetchEpoch = 0;
   private activeAuthoritativeFetchEpochs = new Set<number>();
+  private failureRecoveryFollowUpWriteEpoch = -1;
   private fetchStartMeta = new Map<
     number,
     {
@@ -1052,6 +1053,7 @@ export class OpsCanvasTenantSyncStore {
       readonly nonLayoutRefreshSeq: number;
       readonly postWriteRefreshSeq: number;
       readonly transportResyncSeq: number;
+      readonly writeEpoch: number;
     }
   >();
   private activeFetchSettledResolvers: Array<() => void> = [];
@@ -1281,14 +1283,20 @@ export class OpsCanvasTenantSyncStore {
           );
         } else {
           invalidateQuerySnapshotTokenOnExternalWrite(event.query, data);
-          // R27 [P2-1]: External cache replacement invalidates any earlier
-          // accepted authoritative GET entry so a subsequent PUT failure catch
-          // can NEVER replay pre-replacement state or restore stale provenance!
-          this.lastAcceptedAuthoritativeEntry = null;
           const afterExternal = readQuerySnapshotTokenProvenance(
             this.queryClient,
             this.tenantId,
           );
+          const isSameRefBoundSnapshot =
+            Boolean(afterExternal.provenance) &&
+            querySnapshotTokenRecords.get(event.query)?.data === data;
+          if (!isSameRefBoundSnapshot) {
+            // R27/R28 [P2-1 & F1]: Genuine external cache replacement clears
+            // earlier accepted authoritative GET entry so a subsequent PUT
+            // failure catch cannot replay stale state, while same-reference
+            // cache updates preserve both token binding and accepted entry.
+            this.lastAcceptedAuthoritativeEntry = null;
+          }
           if (!afterExternal.provenance) {
             this.cachedTokenProvenance = null;
             this.lastAcceptedConcurrencyToken = null;
@@ -1411,7 +1419,7 @@ export class OpsCanvasTenantSyncStore {
     ) => OpsCanvasSnapshotResponse | undefined,
   ): void {
     this.setCacheInternally(queryClient, updater);
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   cancelPendingEviction(): void {
@@ -1533,6 +1541,31 @@ export class OpsCanvasTenantSyncStore {
     return false;
   }
 
+  private hasActiveAuthoritativeFetchCoveringStatusDemand(): boolean {
+    const targetSeq = this.nonLayoutRefreshRequestedSeq;
+    for (const ep of this.activeAuthoritativeFetchEpochs) {
+      const meta = this.fetchStartMeta.get(ep);
+      if (meta && meta.nonLayoutRefreshSeq >= targetSeq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasActiveAuthoritativeFetchAtCurrentWriteEpoch(): boolean {
+    for (const ep of this.activeAuthoritativeFetchEpochs) {
+      const meta = this.fetchStartMeta.get(ep);
+      if (
+        meta &&
+        meta.writeEpoch === this.writeEpoch &&
+        ep >= this.resyncFailureRequiredFetchEpoch
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private maxActiveAuthoritativeFetchEpoch(): number {
     let maxEp = 0;
     for (const ep of this.activeAuthoritativeFetchEpochs) {
@@ -1583,6 +1616,7 @@ export class OpsCanvasTenantSyncStore {
       nonLayoutRefreshSeq: this.nonLayoutRefreshRequestedSeq,
       postWriteRefreshSeq: this.postWriteRefreshRequiredSeq,
       transportResyncSeq: this.transportResyncRequiredSeq,
+      writeEpoch: this.writeEpoch,
     });
     return { fetchEpoch, writeEpoch: this.writeEpoch };
   }
@@ -1655,6 +1689,15 @@ export class OpsCanvasTenantSyncStore {
         this.requiredResyncFetchEpoch,
         nextFailureEpoch,
       );
+      if (
+        this.listeners.size > 0 &&
+        !this.putInFlight &&
+        !this.resyncInFlight &&
+        this.hasPendingNonLayoutRefresh() &&
+        !this.hasActiveAuthoritativeFetchCoveringStatusDemand()
+      ) {
+        this.scheduleBoundedFailedResyncStatusRefresh(this.queryClient);
+      }
     } else if (this.writeDrainTrackingActive) {
       this.resetWriteDrainProgress();
     }
@@ -1839,6 +1882,7 @@ export class OpsCanvasTenantSyncStore {
     this.resyncBlockedByFailure = false;
     this.resyncFailureRequiredFetchEpoch = 0;
     this.resyncFailedAtMs = 0;
+    this.failureRecoveryFollowUpWriteEpoch = -1;
     this.nonLayoutRefreshServicedSeq = this.nonLayoutRefreshRequestedSeq;
     this.clearStatusRefreshRetryTimer();
     if (hadPendingOrFailed) {
@@ -1859,7 +1903,7 @@ export class OpsCanvasTenantSyncStore {
    */
   releaseAbandonedIdleSseResync(armedSeq: number): boolean {
     if (this.genuineResyncServicedSeq >= armedSeq) {
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
       return false;
     }
     if (this.genuineResyncRequestedSeq !== armedSeq) {
@@ -1880,10 +1924,9 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R27 [P2-6]: Schedules ONE bounded debounced active-query refresh when a
-   * mounted standalone/queued resync fails with newly arrived uncovered
-   * `work-items` status demand, keeping `resyncBlockedByFailure = true` for
-   * writes until an authoritative GET actually succeeds.
+   * R27/R28 [P2-6 & F4]: Schedules one bounded active-query refresh when a
+   * mounted resync fails with uncovered status demand while keeping write
+   * failure gating active until an authoritative GET succeeds.
    */
   private scheduleBoundedFailedResyncStatusRefresh(
     queryClient: QueryClient,
@@ -1896,7 +1939,8 @@ export class OpsCanvasTenantSyncStore {
         this.listeners.size === 0 ||
         this.putInFlight ||
         this.resyncInFlight ||
-        !this.hasPendingNonLayoutRefresh()
+        !this.hasPendingNonLayoutRefresh() ||
+        this.hasActiveAuthoritativeFetchCoveringStatusDemand()
       ) {
         return;
       }
@@ -1909,6 +1953,42 @@ export class OpsCanvasTenantSyncStore {
         queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
       });
     }, 250);
+  }
+
+  /**
+   * R28 [F5]: Schedules one current-epoch authoritative follow-up refresh when
+   * a successful recovery GET is superseded by a newer writeEpoch while
+   * resyncBlockedByFailure still holds queued local work. Bounded strictly to
+   * once per writeEpoch; HTTP failures never enter this path.
+   */
+  private scheduleSupersededFailureRecoveryRefresh(): void {
+    if (this.failureRecoveryFollowUpWriteEpoch >= this.writeEpoch) return;
+    if (this.hasActiveAuthoritativeFetchAtCurrentWriteEpoch()) return;
+    this.failureRecoveryFollowUpWriteEpoch = this.writeEpoch;
+    this.clearStatusRefreshRetryTimer();
+    this.statusRefreshRetryTimer = setTimeout(() => {
+      this.statusRefreshRetryTimer = null;
+      if (
+        this.listeners.size === 0 ||
+        !this.resyncBlockedByFailure ||
+        this.putInFlight ||
+        this.resyncInFlight ||
+        (!this.hasUnconfirmedLayoutDeltas() &&
+          !this.pendingPut &&
+          !this.hasPendingResync()) ||
+        this.hasActiveAuthoritativeFetchAtCurrentWriteEpoch()
+      ) {
+        return;
+      }
+      this.nonLayoutRefreshServicedSeq = Math.max(
+        this.nonLayoutRefreshServicedSeq,
+        this.nonLayoutRefreshRequestedSeq,
+      );
+      void this.queryClient.invalidateQueries({
+        exact: true,
+        queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
+      });
+    }, 0);
   }
 
   /**
@@ -2139,6 +2219,7 @@ export class OpsCanvasTenantSyncStore {
       this.evictTimer = null;
       if (!this.isCompletelyIdle()) return;
       this.clearStatusRefreshRetryTimer();
+      this.failureRecoveryFollowUpWriteEpoch = -1;
       this.unsubscribeQueryCache?.();
       this.unsubscribeQueryCache = null;
       this.lastPutContext = null;
@@ -2309,6 +2390,7 @@ export class OpsCanvasTenantSyncStore {
     canBindAckProvenance: boolean,
     nextCached: OpsCanvasSnapshotResponse | undefined,
   ): void {
+    const prevAuthoritativeEntry = this.lastAcceptedAuthoritativeEntry;
     this.advanceWriteEpoch(layout);
     if (canBindAckProvenance) {
       this.cachedTokenProvenance = ackProvenance;
@@ -2350,9 +2432,9 @@ export class OpsCanvasTenantSyncStore {
     }
     if (nextCached) {
       const reconcileSnapshot: OpsCanvasSnapshotResponse =
-        canBindAckProvenance || !this.lastAcceptedAuthoritativeEntry
+        canBindAckProvenance || !prevAuthoritativeEntry
           ? nextCached
-          : { ...this.lastAcceptedAuthoritativeEntry.snapshot, layout };
+          : { ...prevAuthoritativeEntry.snapshot, layout };
       this.lastObservedRawSnapshot = null;
       // R26 [P2-2]: Public layout ACK is authoritative strictly for persisted
       // layout fields — NEVER for snapshot topology (`observeZones: false`,
@@ -2399,7 +2481,12 @@ export class OpsCanvasTenantSyncStore {
       }
       this.hasHydratedConfirmed = true;
     }
+    if (!this.hasUnconfirmedLayoutDeltas()) {
+      this.pendingPut = false;
+      this.pendingPutFromConflictRebase = false;
+    }
     this.notify();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   /**
@@ -2723,6 +2810,17 @@ export class OpsCanvasTenantSyncStore {
         new Map(),
         { authoritativeFullSnapshot: true, observeFrameRemovals: false },
       );
+      if (
+        this.resyncBlockedByFailure &&
+        this.listeners.size > 0 &&
+        (this.hasUnconfirmedLayoutDeltas() ||
+          this.pendingPut ||
+          this.hasPendingResync()) &&
+        !this.putInFlight &&
+        !this.resyncInFlight
+      ) {
+        this.scheduleSupersededFailureRecoveryRefresh();
+      }
       return { snapshot: preservedLayoutSnapshot, superseded: false };
     }
 
@@ -3117,6 +3215,7 @@ export class OpsCanvasTenantSyncStore {
       this.resyncBlockedByFailure = false;
       this.resyncFailedAtMs = 0;
       this.resyncFailureRequiredFetchEpoch = 0;
+      this.failureRecoveryFollowUpWriteEpoch = -1;
       this.pendingPutResumeOnFreshSnapshot = true;
     }
 
@@ -3225,7 +3324,7 @@ export class OpsCanvasTenantSyncStore {
     ) {
       this.deliverUnreportedConflictIfPossible();
     }
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   private resumePendingPutAfterFreshSnapshot(): void {
@@ -3408,6 +3507,23 @@ export class OpsCanvasTenantSyncStore {
     isAuthoritativeFullSnapshot: boolean,
     skipTopologyAbsencePruning = false,
   ): void {
+    const shouldPruneAbsentGroup = (groupId: string): boolean => {
+      if (
+        this.groupCreated.has(groupId) ||
+        liveZoneById.has(groupId) ||
+        this.optimisticLifecycleHiddenZones.has(groupId)
+      ) {
+        return false;
+      }
+      if (!skipTopologyAbsencePruning) {
+        return true;
+      }
+      // R28 [F2]: On a layout-only public ACK, omitting a previously confirmed
+      // ordinary group (absent from live zones and lifecycle holds) proves
+      // explicit group deletion, while edits for newly synthesized zones stay
+      // preserved until full authoritative topology arrives.
+      return this.confirmedServerGroups.has(groupId);
+    };
     // 0. R6-02, R22 [P2-6] & R23 [F9]: Track creation echo followed by remote
     // deletion STRICTLY on trusted authoritative server snapshots (NEVER on
     // non-authoritative external setQueryData projections!) so neither
@@ -3495,12 +3611,7 @@ export class OpsCanvasTenantSyncStore {
     for (const [groupId, delta] of this.groupPos.entries()) {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
-        if (
-          !skipTopologyAbsencePruning &&
-          !this.groupCreated.has(groupId) &&
-          !liveZoneById.has(groupId) &&
-          !this.optimisticLifecycleHiddenZones.has(groupId)
-        ) {
+        if (shouldPruneAbsentGroup(groupId)) {
           this.conflictDetectedInEditGen = true;
           this.groupPos.delete(groupId);
         }
@@ -3554,12 +3665,7 @@ export class OpsCanvasTenantSyncStore {
     for (const [groupId, delta] of this.groupSize.entries()) {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
-        if (
-          !skipTopologyAbsencePruning &&
-          !this.groupCreated.has(groupId) &&
-          !liveZoneById.has(groupId) &&
-          !this.optimisticLifecycleHiddenZones.has(groupId)
-        ) {
+        if (shouldPruneAbsentGroup(groupId)) {
           this.conflictDetectedInEditGen = true;
           this.groupSize.delete(groupId);
         }
@@ -3632,12 +3738,7 @@ export class OpsCanvasTenantSyncStore {
     for (const [groupId, delta] of this.groupLabel.entries()) {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
-        if (
-          !skipTopologyAbsencePruning &&
-          !this.groupCreated.has(groupId) &&
-          !liveZoneById.has(groupId) &&
-          !this.optimisticLifecycleHiddenZones.has(groupId)
-        ) {
+        if (shouldPruneAbsentGroup(groupId)) {
           this.conflictDetectedInEditGen = true;
           this.groupLabel.delete(groupId);
         }
@@ -4717,7 +4818,9 @@ export class OpsCanvasTenantSyncStore {
             () => result.snapshot,
           );
           if (nextCached) {
-            this.lastCommittedResyncCacheRef = nextCached;
+            if (fetchTokens.writeEpoch === this.writeEpoch) {
+              this.lastCommittedResyncCacheRef = nextCached;
+            }
             recordQuerySnapshotTokenProvenance(
               ctx.queryClient,
               this.tenantId,
@@ -5022,6 +5125,7 @@ export class OpsCanvasTenantSyncStore {
     const savedQueryClient =
       savedCtx?.queryClient ?? this.lastPutContext?.queryClient;
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
+      this.failureRecoveryFollowUpWriteEpoch = -1;
       this.lastPutContext = null;
       if (
         !this.hasUnconfirmedLayoutDeltas() &&
@@ -5098,7 +5202,8 @@ export class OpsCanvasTenantSyncStore {
       this.listeners.size > 0 &&
       this.hasPendingNonLayoutRefresh() &&
       !this.putInFlight &&
-      !this.resyncInFlight
+      !this.resyncInFlight &&
+      !this.hasActiveAuthoritativeFetchCoveringStatusDemand()
     ) {
       this.scheduleBoundedFailedResyncStatusRefresh(ctx.queryClient);
     }
@@ -6036,6 +6141,18 @@ export class OpsCanvasTenantSyncStore {
         this.finishTerminalWriteExit(this.lastPutContext ?? ctx);
       } else {
         this.notify();
+      }
+      if (
+        this.resyncBlockedByFailure &&
+        this.listeners.size > 0 &&
+        this.hasPendingNonLayoutRefresh() &&
+        !this.putInFlight &&
+        !this.resyncInFlight &&
+        !this.hasActiveAuthoritativeFetchCoveringStatusDemand()
+      ) {
+        this.scheduleBoundedFailedResyncStatusRefresh(
+          (this.lastPutContext ?? ctx).queryClient,
+        );
       }
       this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     }
