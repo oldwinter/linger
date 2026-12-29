@@ -597,7 +597,7 @@ func detectCreditCards(input string) []Finding {
 		if len(digits) < 13 || len(digits) > 19 {
 			continue
 		}
-		if !passesLuhn(digits) {
+		if !isValidPaymentCardIIN(digits) || !passesLuhn(digits) {
 			continue
 		}
 		findings = append(findings, Finding{
@@ -612,6 +612,31 @@ func detectCreditCards(input string) []Finding {
 		})
 	}
 	return findings
+}
+
+// isValidPaymentCardIIN checks ISO/IEC 7812 card prefixes/lengths to reject non-card numbers like Unix ms timestamps.
+func isValidPaymentCardIIN(digits string) bool {
+	n := len(digits)
+	if n < 13 || n > 19 {
+		return false
+	}
+	p2 := int(digits[0]-'0')*10 + int(digits[1]-'0')
+	p3 := p2*10 + int(digits[2]-'0')
+	p4 := p3*10 + int(digits[3]-'0')
+	switch digits[0] {
+	case '2':
+		return (p4 >= 2221 && p4 <= 2720 && n == 16) || (p4 >= 2200 && p4 <= 2204 && n >= 16)
+	case '3':
+		return ((p2 == 34 || p2 == 37) && n == 15) || (p4 >= 3528 && p4 <= 3589 && n >= 16) || (((p3 >= 300 && p3 <= 305) || p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39) && n >= 14)
+	case '4':
+		return n == 13 || n == 16 || n == 19
+	case '5':
+		return (p2 >= 51 && p2 <= 55 && n == 16) || (p2 == 50 || (p2 >= 56 && p2 <= 58))
+	case '6':
+		return (p2 == 62 && n >= 16) || ((p4 == 6011 || (p3 >= 644 && p3 <= 649) || p2 == 65) && (n == 16 || n == 19)) || p2 == 67
+	default:
+		return false
+	}
 }
 
 func passesLuhn(digits string) bool {

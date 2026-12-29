@@ -2,12 +2,104 @@ package privacy
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+// httpBoundaryResult captures the outcome of transport-level Airlock checks.
+type httpBoundaryResult struct {
+	inspected    *inspectedRequest
+	rej          *airlockRejection
+	bodyConsumed bool
+	ctxErr       error
+}
+
+type onceReadCloser struct {
+	io.Reader
+	closeFn func() error
+}
+
+func (o *onceReadCloser) Close() error {
+	return o.closeFn()
+}
+
+// roundTripBodyGuard enforces Go's http.RoundTripper contract: caller req.Body
+// is never mutated and is closed exactly once on every non-passthrough exit.
+type roundTripBodyGuard struct {
+	orig        io.ReadCloser
+	once        sync.Once
+	handedToNxt bool
+}
+
+func newRoundTripBodyGuard(req *http.Request) *roundTripBodyGuard {
+	if req == nil {
+		return &roundTripBodyGuard{}
+	}
+	return &roundTripBodyGuard{orig: req.Body}
+}
+
+func (g *roundTripBodyGuard) closeOnce() error {
+	if g == nil || g.orig == nil {
+		return nil
+	}
+	var err error
+	g.once.Do(func() { err = g.orig.Close() })
+	return err
+}
+
+func (g *roundTripBodyGuard) releaseIfOwned() {
+	if g == nil || g.handedToNxt {
+		return
+	}
+	_ = g.closeOnce()
+}
+
+func (g *roundTripBodyGuard) shallowRequestWithManagedBody(req *http.Request) *http.Request {
+	if g == nil || g.orig == nil {
+		return req
+	}
+	cp := *req
+	cp.Body = &onceReadCloser{Reader: g.orig, closeFn: g.closeOnce}
+	return &cp
+}
+
+func (g *roundTripBodyGuard) cloneForPassthrough(req *http.Request, bodyConsumed bool) *http.Request {
+	outReq := clonePassthroughRequest(req, bodyConsumed)
+	if bodyConsumed {
+		_ = g.closeOnce()
+		return outReq
+	}
+	g.handedToNxt = true
+	return outReq
+}
+
+func clonePassthroughRequest(r *http.Request, bodyConsumed bool) *http.Request {
+	outReq := r.Clone(r.Context())
+	outReq.Header.Del(HeaderSessionID)
+	outReq.Header.Del(HeaderDecisionChoice)
+	if bodyConsumed {
+		outReq.Body = http.NoBody
+		outReq.ContentLength = 0
+	}
+	return outReq
+}
+
+func cloneRewrittenRequest(r *http.Request, rewrittenBody []byte) *http.Request {
+	outReq := r.Clone(r.Context())
+	outReq.Header.Del(HeaderSessionID)
+	outReq.Header.Del(HeaderDecisionChoice)
+	outReq.Header.Del("Accept-Encoding")
+	outReq.Body = io.NopCloser(bytes.NewReader(rewrittenBody))
+	outReq.ContentLength = int64(len(rewrittenBody))
+	outReq.Header.Set("Content-Length", strconv.Itoa(len(rewrittenBody)))
+	return outReq
+}
 
 // hasNonEmptyContentEncoding inspects every Content-Encoding header value so
 // multi-value headers with a blank first entry (e.g. "" followed by "identity")
@@ -21,75 +113,109 @@ func hasNonEmptyContentEncoding(hdr http.Header) bool {
 	return false
 }
 
-// hasNonEmptyReadOnlyBody reports whether a read-only request (GET, HEAD, or
-// OPTIONS) carries any non-empty request body bytes, including chunked or
-// unknown-length streams.
-func hasNonEmptyReadOnlyBody(r *http.Request) bool {
+type readOnlyBodyPeekResult struct {
+	n   int
+	err error
+}
+
+// checkReadOnlyBody checks whether a GET, HEAD, or OPTIONS request carries any
+// non-empty request body bytes without mutating r.Body and while honoring
+// r.Context() cancellation/deadlines on unknown-length streaming bodies.
+func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, ctxErr error) {
 	if r == nil || !isSafeReadOnlyMethod(r.Method) {
-		return false
+		return false, false, nil
 	}
 	if r.ContentLength > 0 {
-		return true
+		return true, false, nil
 	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return false
+		return false, false, nil
 	}
-	var peek [1]byte
-	n, err := r.Body.Read(peek[:])
-	if n > 0 {
-		r.Body = &multiReadCloser{
-			Reader: io.MultiReader(bytes.NewReader(peek[:n]), r.Body),
-			closer: r.Body,
+	ctx := r.Context()
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	body := r.Body
+	resCh := make(chan readOnlyBodyPeekResult, 1)
+	go func() {
+		var peek [1]byte
+		for range 8 {
+			n, err := body.Read(peek[:])
+			if n > 0 || err != nil {
+				resCh <- readOnlyBodyPeekResult{n: n, err: err}
+				return
+			}
 		}
-		return true
+		resCh <- readOnlyBodyPeekResult{n: 0, err: io.ErrNoProgress}
+	}()
+	select {
+	case res := <-resCh:
+		if res.n > 0 {
+			return true, false, nil
+		}
+		if errors.Is(res.err, io.EOF) {
+			return false, true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	case <-ctx.Done():
+		return false, false, ctx.Err()
 	}
-	return err != nil && err != io.EOF
 }
 
 // guardHTTPBoundary enforces transport-level Privacy Airlock invariants across
 // both AirlockHandler and AirlockRoundTripper: URL path segments, inference
 // HTTP method rules, empty bodies on GET/HEAD/OPTIONS, query parameters, and
-// non-credential HTTP request headers.
-func (c *airlockCore) guardHTTPBoundary(r *http.Request) (*inspectedRequest, *airlockRejection) {
+// non-credential HTTP request headers. It never mutates or closes r.Body.
+func (c *airlockCore) guardHTTPBoundary(r *http.Request) httpBoundaryResult {
 	if r == nil {
-		return nil, nil
+		return httpBoundaryResult{}
 	}
 	if inspected, rej := c.inspectRequestPath(r); rej != nil {
-		return inspected, rej
+		return httpBoundaryResult{inspected: inspected, rej: rej}
 	}
 	if r.Method != http.MethodPost && isKnownInferenceRequest(r) {
-		return c.buildGuardRejection(
+		inspected, rej := c.buildGuardRejection(
 			r, ProtocolUnknown, http.StatusMethodNotAllowed,
 			"PRIVACY_AIRLOCK_METHOD_NOT_ALLOWED",
 			"Only POST requests are permitted on inference endpoints while Privacy Airlock is active.",
 			"inference_method_not_allowed",
 		)
+		return httpBoundaryResult{inspected: inspected, rej: rej}
 	}
-	if hasNonEmptyReadOnlyBody(r) {
-		if r.Body != nil {
-			_ = r.Body.Close()
-		}
-		return c.buildGuardRejection(
+	hasBody, bodyConsumed, ctxErr := checkReadOnlyBody(r)
+	if ctxErr != nil {
+		return httpBoundaryResult{ctxErr: ctxErr}
+	}
+	if hasBody {
+		inspected, rej := c.buildGuardRejection(
 			r, ProtocolUnknown, http.StatusForbidden,
 			"PRIVACY_AIRLOCK_BODY_NOT_ALLOWED",
 			"Read-only HTTP methods must not carry a request body while Privacy Airlock is active.",
 			"readonly_method_body_not_allowed",
 		)
+		return httpBoundaryResult{inspected: inspected, rej: rej}
 	}
 	if isSafeReadOnlyMethod(r.Method) && hasNonEmptyContentEncoding(r.Header) {
-		return c.buildGuardRejection(
+		inspected, rej := c.buildGuardRejection(
 			r, ProtocolUnknown, http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING",
 			"Compressed request payloads cannot be inspected while Privacy Airlock is active.",
 			"unsupported_content_encoding",
 		)
+		return httpBoundaryResult{inspected: inspected, rej: rej, bodyConsumed: bodyConsumed}
 	}
 	if r.URL != nil && r.URL.RawQuery != "" {
 		if inspected, rej := c.inspectQueryString(r); rej != nil {
-			return inspected, rej
+			return httpBoundaryResult{inspected: inspected, rej: rej, bodyConsumed: bodyConsumed}
 		}
 	}
-	return c.inspectRequestHeaders(r)
+	if inspected, rej := c.inspectRequestHeaders(r); rej != nil {
+		return httpBoundaryResult{inspected: inspected, rej: rej, bodyConsumed: bodyConsumed}
+	}
+	return httpBoundaryResult{bodyConsumed: bodyConsumed}
 }
 
 func (c *airlockCore) inspectRequestPath(r *http.Request) (*inspectedRequest, *airlockRejection) {
@@ -163,7 +289,7 @@ func (c *airlockCore) inspectRequestPath(r *http.Request) (*inspectedRequest, *a
 			if strictMode && (stringHasStrictOpaqueDataURI(seg) || exceedsStandaloneBase64InspectBudget(seg)) {
 				strictOpaque = true
 			}
-			structuredOnly := isKnownProviderIDPrefixToken(seg) || isUUIDShape(seg)
+			structuredOnly := isKnownProviderIDPrefixToken(seg) || isUUIDShape(seg) || isBenignModelPathSegment(seg)
 			appendReadOnlyTextSlot(seg, structuredOnly, &slots)
 			appendCompactTokenSubScans(seg, nil, &slots)
 			appendStringEncodedInspectionSlots(seg, nil, &slots)
@@ -208,6 +334,74 @@ func isBenignRoutingPathSegment(seg string) bool {
 	default:
 		return false
 	}
+}
+
+// isBenignModelPathSegment recognizes lowercase versioned/dated LLM model slugs
+// (e.g. "claude-3-7-sonnet-20250219", "gpt-4o-2024-11-20",
+// "gemini-2.5-pro-preview-05-06:generateContent") so they skip high-entropy
+// false positives while still receiving structured secret and base64 scans.
+func isBenignModelPathSegment(seg string) bool {
+	if len(seg) < 6 || len(seg) > 96 {
+		return false
+	}
+	base := seg
+	if idx := strings.IndexByte(seg, ':'); idx > 0 {
+		switch seg[idx+1:] {
+		case "generateContent", "streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents":
+			base = seg[:idx]
+		default:
+			return false
+		}
+	}
+	if len(base) < 4 || !strings.ContainsAny(base, "-.") || base[0] < 'a' || base[0] > 'z' {
+		return false
+	}
+	alphaWords, mixedParts, partCount, partStart := 0, 0, 0, 0
+	for i := 0; i <= len(base); i++ {
+		if i < len(base) {
+			c := base[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				continue
+			}
+			if c != '-' && c != '.' && c != '_' {
+				return false
+			}
+		}
+		part := base[partStart:i]
+		if part == "" {
+			return false
+		}
+		partCount++
+		if partCount > 8 {
+			return false
+		}
+		var hasAlpha, hasDigit bool
+		for j := 0; j < len(part); j++ {
+			if part[j] >= 'a' && part[j] <= 'z' {
+				hasAlpha = true
+			} else {
+				hasDigit = true
+			}
+		}
+		switch {
+		case hasAlpha && !hasDigit:
+			if len(part) >= 2 {
+				alphaWords++
+			}
+		case hasAlpha && hasDigit:
+			if len(part) > 10 {
+				return false
+			}
+			mixedParts++
+			if mixedParts > 2 {
+				return false
+			}
+		case len(part) > 8:
+			return false
+		}
+		partStart = i + 1
+	}
+	return alphaWords >= 1
 }
 
 func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest, *airlockRejection) {
@@ -292,8 +486,14 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 
 func appendProtocolHeaderValueSlots(trimmed string, slots *[]textSlot) {
 	appendReadOnlyTextSlot(trimmed, true, slots)
-	appendCompactTokenSubScans(trimmed, nil, slots)
-	appendStandaloneBase64InspectionSlots(trimmed, nil, slots)
+	if !strings.Contains(trimmed, ",") {
+		appendCompactTokenSubScans(trimmed, nil, slots)
+		appendStandaloneBase64InspectionSlots(trimmed, nil, slots)
+		return
+	}
+	if containsDataSchemeASCII(trimmed) {
+		appendStringEncodedInspectionSlots(trimmed, nil, slots)
+	}
 	for _, part := range strings.Split(trimmed, ",") {
 		item := strings.TrimSpace(part)
 		if item == "" || item == trimmed {

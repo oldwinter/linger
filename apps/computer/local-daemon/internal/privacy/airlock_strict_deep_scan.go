@@ -172,10 +172,11 @@ func isCompactTopLevelIDToken(raw string, allowSlash bool) bool {
 }
 
 // appendCompactTokenSubScans inspects separator-delimited sub-segments,
-// boundary prefixes/suffixes, and base64-encoded segments inside compact ID
-// tokens (e.g. "v1.AKIA...", "cache_ghp_...", "AKIA...-prod", "v1.<b64>",
-// "x_sk_live_..._20250919", "toolu-123-45-6789") while preserving underscore-
-// and hyphen-prefixed secret patterns intact.
+// bounded adjacent multi-segment slices, and base64-encoded segments inside
+// compact ID tokens (e.g. "v1.AKIA...", "cache_ghp_...", "AKIA...-prod",
+// "v1.<b64>", "x_sk_live_..._20250919", "toolu-123-45-6789") in strictly O(N)
+// linear time and slot bytes while preserving underscore- and hyphen-prefixed
+// secret patterns intact.
 func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	seen := map[string]struct{}{raw: {}}
 	seenB64 := map[string]struct{}{raw: {}}
@@ -210,61 +211,40 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 		emitStructured(strings.NewReplacer("-", " ", "/", " ", ":", " ", ".", " ").Replace(raw))
 	}
 
-	var delims []int
-	for i := 0; i < len(raw); i++ {
-		switch raw[i] {
-		case '_', '-', '.', '/', ':':
-			delims = append(delims, i)
+	type segRange struct{ start, end int }
+	var segs []segRange
+	segStart := 0
+	for i := 0; i <= len(raw); i++ {
+		if i == len(raw) || raw[i] == '_' || raw[i] == '-' || raw[i] == '.' || raw[i] == '/' || raw[i] == ':' {
+			if i > segStart {
+				segs = append(segs, segRange{start: segStart, end: i})
+			}
+			segStart = i + 1
 		}
 	}
-	if len(delims) == 0 {
+	if len(segs) <= 1 {
 		return
 	}
 
-	// Emit suffix and prefix slices at every delimiter boundary so prefixed
-	// tokens (cache_ghp_..., resp_sk_live_..., toolu-123-45-6789, v1.<b64>)
-	// and suffixed tokens (AKIA...-prod) stay intact for L1 matching.
-	for _, d := range delims {
-		if d > 0 {
-			prefix := raw[:d]
-			emitStructured(prefix)
-			emitBase64(prefix)
-		}
-		if d+1 < len(raw) {
-			suffix := raw[d+1:]
-			emitStructured(suffix)
-			emitBase64(suffix)
-		}
-	}
-
-	// Emit interior slices between delimiters (e.g. x_sk_live_..._20250919)
-	// with a tight bound to guarantee linear work on adversarial inputs.
-	if len(delims) >= 2 {
-		if len(delims) <= 12 {
-			for a := 0; a < len(delims); a++ {
-				start := delims[a] + 1
-				for b := a + 1; b < len(delims); b++ {
-					end := delims[b]
-					if end-start >= 8 {
-						span := raw[start:end]
-						emitStructured(span)
-						emitBase64(span)
-					}
-				}
-			}
-		} else {
-			start := delims[0] + 1
-			end := delims[len(delims)-1]
-			if end-start >= 8 {
-				span := raw[start:end]
+	// Emit fixed-window contiguous slices (1..4 segments) so total emitted
+	// bytes remain bounded by O(N) even on inputs with dozens of delimiters,
+	// while still isolating multi-segment secrets (ghp_..., sk_live_...,
+	// github_pat_..., sk-proj-..., sk-ant-api03-..., xoxb-..., 123-45-6789,
+	// JWTs, and delimited base64 payloads).
+	const maxCompactSubScanWindow = 4
+	for w := 1; w <= maxCompactSubScanWindow && w <= len(segs); w++ {
+		for i := 0; i+w <= len(segs); i++ {
+			span := raw[segs[i].start:segs[i+w-1].end]
+			if len(span) >= 8 {
 				emitStructured(span)
+			}
+			if len(span) >= 12 {
 				emitBase64(span)
 			}
 		}
 	}
 
-	// Also test hard-delimiter segments (keeping URL-safe base64 '-' and '_')
-	// and individual delimiter-separated segments.
+	// Also test hard-delimiter segments (keeping URL-safe base64 '-' and '_').
 	start := 0
 	for i := 0; i <= len(raw); i++ {
 		if i == len(raw) || raw[i] == '.' || raw[i] == '/' || raw[i] == ':' {
@@ -273,16 +253,6 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 			}
 			start = i + 1
 		}
-	}
-	segStart := 0
-	for _, d := range delims {
-		if d-segStart >= 12 {
-			emitBase64(raw[segStart:d])
-		}
-		segStart = d + 1
-	}
-	if len(raw)-segStart >= 12 {
-		emitBase64(raw[segStart:])
 	}
 }
 

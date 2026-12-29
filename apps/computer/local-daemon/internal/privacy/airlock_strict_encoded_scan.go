@@ -31,7 +31,7 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 	}
 	if containsDataSchemeASCII(raw) {
 		for _, cand := range findInspectionDataURICandidates(raw) {
-			inspectSingleDataURISlotDepth(cand.raw, depth, trusted, slots)
+			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
 		}
 	}
 	if looksLikeStandaloneBase64(raw) {
@@ -41,7 +41,8 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
 }
 
-func inspectSingleDataURISlotDepth(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+	raw := cand.raw
 	collectDataURIParameterSlots(raw, trusted, slots)
 	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
 		appendStandaloneBase64InspectionSlotsDepth(payload, depth+1, trusted, slots)
@@ -69,11 +70,15 @@ func inspectSingleDataURISlotDepth(raw string, depth int, trusted opaqueTokenChe
 	if !found || payload == "" {
 		return
 	}
-	unescaped := decodePercentBestEffort(payload)
 	if headerHasBase64Token(header) {
+		if cand.strictWrapperKind == 0 {
+			payload = strings.TrimRight(payload, ".!?;,:")
+		}
+		unescaped := decodePercentBestEffort(payload)
 		appendStandaloneBase64InspectionSlotsDepth(unescaped, depth+1, trusted, slots)
 		return
 	}
+	unescaped := decodePercentBestEffort(payload)
 	if unescaped != payload {
 		appendReadOnlyTextSlot(unescaped, false, slots)
 		appendDecodedTextInspectionSlots(unescaped, depth+1, trusted, slots)
@@ -447,7 +452,11 @@ func isStrictOpaqueInspectionDataURI(cand inspectionDataURICandidate) bool {
 		return true
 	}
 	if hasBase64 {
-		unescaped, err := url.PathUnescape(payload)
+		b64Payload := payload
+		if cand.strictWrapperKind == 0 {
+			b64Payload = strings.TrimRight(b64Payload, ".!?;,:")
+		}
+		unescaped, err := url.PathUnescape(b64Payload)
 		if err != nil {
 			return true
 		}

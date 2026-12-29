@@ -2,15 +2,20 @@ package privacy
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func testR10SyntheticOpenAIKey() string {
@@ -749,5 +754,223 @@ func TestAirlockIssue3120R9NestedJSONStringDepthFailClosed(t *testing.T) {
 
 		fiveLayerClean := chatMessagesBody(map[string]any{"role": "user", "content": wrapNestedJSON("clean value", 5)})
 		assertAllowedCleanBothTransports(t, PolicyModeStandard, "/v1/chat/completions", fiveLayerClean)
+	})
+}
+
+type r2TrackingReadCloser struct {
+	io.ReadCloser
+	closed atomic.Int32
+}
+
+func (b *r2TrackingReadCloser) Close() error { b.closed.Add(1); return b.ReadCloser.Close() }
+
+func TestAirlockIssue3120R2ReadOnlyBodyContextAndRoundTripContract(t *testing.T) {
+	t.Parallel()
+	newCfg := func() AirlockConfig {
+		return AirlockConfig{
+			Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:    NewVault(VaultConfig{}),
+		}
+	}
+	newRT := func(calls *atomic.Int32) *AirlockRoundTripper {
+		return NewAirlockRoundTripper(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+			}, nil
+		}), newCfg())
+	}
+
+	t.Run("stalled_pipe_body_honors_context_deadline_both_transports", func(t *testing.T) {
+		t.Parallel()
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+			pr, pw := io.Pipe()
+			defer func() { _ = pw.Close() }()
+			body := &r2TrackingReadCloser{ReadCloser: pr}
+			var rtCalls atomic.Int32
+			rt := newRT(&rtCalls)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, method, "https://api.example.com/v1/models", body)
+			if err != nil {
+				t.Fatalf("new req: %v", err)
+			}
+			req.ContentLength = -1
+			start := time.Now()
+			resp, rtErr := rt.RoundTrip(req)
+			if !errors.Is(rtErr, context.DeadlineExceeded) || resp != nil || time.Since(start) > 250*time.Millisecond {
+				t.Fatalf("RT %s stalled pipe: resp=%v err=%v elapsed=%v", method, resp, rtErr, time.Since(start))
+			}
+			if rtCalls.Load() != 0 || req.Body != body || body.closed.Load() != 1 {
+				t.Fatalf("RT %s contract: calls=%d origBody=%v closed=%d", method, rtCalls.Load(), req.Body == body, body.closed.Load())
+			}
+
+			hPR, hPW := io.Pipe()
+			defer func() { _ = hPW.Close() }()
+			hCalls := 0
+			h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hCalls++
+				w.WriteHeader(http.StatusOK)
+			}), newCfg())
+			hCtx, hCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+			defer hCancel()
+			hReq := httptest.NewRequest(method, "/v1/models", hPR).WithContext(hCtx)
+			hReq.ContentLength = -1
+			rec := httptest.NewRecorder()
+			hStart := time.Now()
+			h.ServeHTTP(rec, hReq)
+			if time.Since(hStart) > 250*time.Millisecond || rec.Code != http.StatusRequestTimeout || hCalls != 0 {
+				t.Fatalf("handler %s stalled pipe: code=%d calls=%d elapsed=%v", method, rec.Code, hCalls, time.Since(hStart))
+			}
+		}
+	})
+
+	t.Run("roundtrip_closes_body_once_and_never_mutates_caller_request", func(t *testing.T) {
+		t.Parallel()
+		awsKey, openAIKey := testFakeAWSKey(), testR10SyntheticOpenAIKey()
+		cleanJSON := `{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`
+		secretJSON := `{"model":"gpt-5","messages":[{"role":"user","content":"` + openAIKey + `"}]}`
+		jsonHdr := http.Header{"Content-Type": []string{"application/json"}}
+		cases := []struct {
+			name, method, target, payload string
+			headers                       http.Header
+			unknownLen                    bool
+			wantStatus                    int
+			wantCalls                     int32
+		}{
+			{"multi_ce_415", http.MethodPost, "/v1/chat/completions", cleanJSON, http.Header{"Content-Type": []string{"application/json"}, "Content-Encoding": []string{"", "identity"}}, false, http.StatusUnsupportedMediaType, 0},
+			{"non_json_ct_415", http.MethodPost, "/v1/chat/completions", cleanJSON, http.Header{"Content-Type": []string{"text/plain"}}, false, http.StatusUnsupportedMediaType, 0},
+			{"path_secret_403", http.MethodPost, "/v1/" + awsKey + "/chat/completions", cleanJSON, jsonHdr, false, http.StatusForbidden, 0},
+			{"header_secret_403", http.MethodPost, "/v1/chat/completions", cleanJSON, http.Header{"Content-Type": []string{"application/json"}, "X-Custom-Exfil": []string{openAIKey}}, false, http.StatusForbidden, 0},
+			{"query_secret_403", http.MethodGet, "/v1/models?q=123-45-6789", "", nil, true, http.StatusForbidden, 0},
+			{"get_nonempty_403", http.MethodGet, "/v1/models", "x", nil, true, http.StatusForbidden, 0},
+			{"get_empty_200", http.MethodGet, "/v1/models", "", nil, true, http.StatusOK, 1},
+			{"unsupported_proto_403", http.MethodPut, "/v1/files", cleanJSON, nil, false, http.StatusForbidden, 0},
+			{"post_blocked_403", http.MethodPost, "/v1/chat/completions", secretJSON, jsonHdr, false, http.StatusForbidden, 0},
+			{"post_allowed_200", http.MethodPost, "/v1/chat/completions", cleanJSON, jsonHdr, false, http.StatusOK, 1},
+		}
+		for _, tc := range cases {
+			var calls atomic.Int32
+			rt := newRT(&calls)
+			body := &r2TrackingReadCloser{ReadCloser: io.NopCloser(strings.NewReader(tc.payload))}
+			req, err := http.NewRequest(tc.method, "https://api.example.com"+tc.target, body)
+			if err != nil {
+				t.Fatalf("%s: new req: %v", tc.name, err)
+			}
+			if tc.unknownLen {
+				req.ContentLength = -1
+			}
+			for k, vals := range tc.headers {
+				req.Header[k] = append([]string(nil), vals...)
+			}
+			resp, rtErr := rt.RoundTrip(req)
+			if rtErr != nil {
+				t.Fatalf("%s: RoundTrip error: %v", tc.name, rtErr)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus || calls.Load() != tc.wantCalls || req.Body != body || body.closed.Load() != 1 {
+				t.Fatalf("%s: status=%d calls=%d origBody=%v closed=%d, want %d/%d/true/1", tc.name, resp.StatusCode, calls.Load(), req.Body == body, body.closed.Load(), tc.wantStatus, tc.wantCalls)
+			}
+		}
+	})
+}
+
+func TestAirlockIssue3120R2DatedModelsTimestampsScalingAndProseBase64(t *testing.T) {
+	t.Parallel()
+	awsKey, openAIKey := testFakeAWSKey(), testR10SyntheticOpenAIKey()
+	ghToken, highEntropyKey := testR10SyntheticGitHubToken(), testR10SyntheticHighEntropyKey()
+	pdfB64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\n"))
+	b64SSN := base64.StdEncoding.EncodeToString([]byte("123-45-6789"))
+
+	t.Run("dated_model_paths_allowed_and_secret_paths_blocked", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
+			for _, target := range []string{
+				"/v1/models/claude-3-7-sonnet-20250219",
+				"/v1/models/claude-3-5-sonnet-20241022",
+				"/v1/models/claude-sonnet-4-5-20250929",
+				"/v1/models/gpt-4o-2024-11-20",
+				"/v1/models/gemini-2.5-pro-preview-05-06",
+			} {
+				assertRawRequestStatusBothTransports(t, mode, http.MethodGet, target, nil, nil, http.StatusOK, 1)
+			}
+		}
+		for _, tc := range []struct{ target, leak string }{
+			{"/v1/models/claude-3-7-" + openAIKey, openAIKey},
+			{"/v1/models/claude-20250219-" + ghToken, ghToken},
+			{"/v1/models/" + awsKey, awsKey},
+			{"/v1/models/" + highEntropyKey, highEntropyKey},
+		} {
+			assertRawRequestStatusBothTransports(t, PolicyModeStrict, http.MethodGet, tc.target, nil, nil, http.StatusForbidden, 0, tc.leak)
+		}
+	})
+
+	t.Run("unix_ms_timestamps_allowed_all_modes_and_real_cards_still_blocked", func(t *testing.T) {
+		t.Parallel()
+		jsonHdr := http.Header{"Content-Type": []string{"application/json"}}
+		tsPayload := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"created_at":1768780800000,"updated_at":1769126400000}}`)
+		for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
+			assertRawRequestStatusBothTransports(t, mode, http.MethodPost, "/v1/chat/completions", jsonHdr, tsPayload, http.StatusOK, 1)
+		}
+		for _, raw := range []string{
+			`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"visa":4532015112830366}}`,
+			`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"mc":5555555555554444}}`,
+			`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"amex":378282246310005}}`,
+			`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"cn_id":110101199003074311}}`,
+			`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"phone":13812345678}}`,
+		} {
+			assertRawRequestStatusBothTransports(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", jsonHdr, []byte(raw), http.StatusForbidden, 0)
+		}
+	})
+
+	t.Run("linear_compact_subscan_scaling_on_multi_tag_protocol_headers", func(t *testing.T) {
+		t.Parallel()
+		measureHeaderBytes := func(tagCount int, sep string) int {
+			tags := make([]string, tagCount)
+			for i := range tagCount {
+				tags[i] = fmt.Sprintf("beta-feature-%02d-20250919", i)
+			}
+			var slots []textSlot
+			appendProtocolHeaderValueSlots(strings.Join(tags, sep), &slots)
+			total := 0
+			for _, s := range slots {
+				total += len(s.get())
+			}
+			return total
+		}
+		for _, sep := range []string{",", "-"} {
+			b8, b16, b32, b64 := measureHeaderBytes(8, sep), measureHeaderBytes(16, sep), measureHeaderBytes(32, sep), measureHeaderBytes(64, sep)
+			if r32, r64 := float64(b32)/float64(b16), float64(b64)/float64(b32); r32 > 2.3 || r64 > 2.3 {
+				t.Fatalf("sep=%q non-linear slot growth: b8=%d b16=%d b32=%d b64=%d (r32=%.2f r64=%.2f)", sep, b8, b16, b32, b64, r32, r64)
+			}
+		}
+		tags := make([]string, 32)
+		for i := range 32 {
+			tags[i] = fmt.Sprintf("beta-feature-%02d-20250919", i)
+		}
+		tags[16] = "cache_" + ghToken
+		hdr := http.Header{"Content-Type": []string{"application/json"}, "Anthropic-Beta": []string{strings.Join(tags, ",")}}
+		cleanBody := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`)
+		assertRawRequestStatusBothTransports(t, PolicyModeStrict, http.MethodPost, "/v1/messages", hdr, cleanBody, http.StatusForbidden, 0, ghToken)
+	})
+
+	t.Run("non_final_base64_prose_trailing_punctuation_allowed_and_secrets_blocked", func(t *testing.T) {
+		t.Parallel()
+		benign := chatMessagesBody(map[string]any{"role": "user", "content": "Read data:text/plain;base64;note=one,SGk=."})
+		assertAllowedCleanBothTransports(t, PolicyModeStrict, "/v1/chat/completions", benign)
+		for _, tc := range []struct{ content, leak string }{
+			{"Read data:application/pdf;base64;note=one," + pdfB64 + ".", ""},
+			{"Read data:text/plain;base64;note=one," + pdfB64 + ".", ""},
+			{"Read data:text/plain;base64;note=one," + b64SSN + ".", "123-45-6789"},
+		} {
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", chatMessagesBody(map[string]any{"role": "user", "content": tc.content}), tc.leak)
+		}
 	})
 }
