@@ -15,6 +15,7 @@ import { setDesktopAirgapEnabledFlag } from "./airgap-guard.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
+  DESKTOP_BRIDGE_PROTOCOL_VERSION,
   MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
   attachDesktopBridgeSocket,
   desktopBridgeSocketPath,
@@ -25,6 +26,7 @@ import {
   type SpawnDaemonLaunchOptions,
 } from "./computer-daemon.js";
 import { ConfigStore } from "./config.js";
+import { createCanSurviveShellRestart } from "./deferred-upgrade-wiring.js";
 import { EventBus, type ModuleContext } from "./modules.js";
 
 const TOKEN = "sr1.test-proxy-attach-0123456789abcdefghij";
@@ -542,10 +544,10 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
     }
   });
 
-  it("reports hasDesktopOwnedRuntimeProxy accurately for loopback proxy vs explicit HTTPS_PROXY/ALL_PROXY env", async () => {
-    // 1. No explicit env proxy + resolveProxy (even returning DIRECT) -> Desktop owns loopback relay.
+  it("reports hasDesktopOwnedRuntimeProxy accurately for global-DIRECT, active system proxy, and explicit env proxy", async () => {
+    // 1. Global DIRECT (no system proxy / no PAC) -> no loopback relay bound, shell survival eligible.
     {
-      const directory = createTempDir("linger-proxy-owned-direct-");
+      const directory = createTempDir("linger-proxy-global-direct-");
       const computerDir = path.join(directory, "computer");
       const { credentials, ctx } = createContextAndStores(directory);
       let spawned: SocketFakeChild | undefined;
@@ -561,20 +563,67 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
         platform: "darwin",
         env: { HOME: "/Users/me" },
         resolveProxy: async () => "DIRECT",
+        runtimeProxyWatchIntervalMs: 0,
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBeDefined());
+      spawned!.send({
+        type: "status",
+        computer_id: "computer-proxy-1",
+        gateway_state: "connected",
+        active_operations: 1,
+        pid: 71001,
+        bridge_protocol_version: DESKTOP_BRIDGE_PROTOCOL_VERSION,
+      });
+      expect(spawned!.env.LINGER_RUNTIME_HTTPS_PROXY).toBeUndefined();
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+
+      const assess = createCanSurviveShellRestart({
+        platform: "darwin",
+        shellVersion: "0.16.20",
+        installBundleRoots: [],
+        getDaemon: () => daemon,
+        getBundleStore: () => undefined,
+      });
+      expect(
+        await assess({
+          targetVersion: "0.16.21",
+          minCompatibleBridgeProtocol: 1,
+        }),
+      ).toEqual({ eligible: true });
+
+      await daemon.detachForUpdate();
+    }
+
+    // 2. Active system proxy -> Desktop owns loopback relay (even across connect timeout) until detach.
+    {
+      const directory = createTempDir("linger-proxy-owned-active-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let spawned: SocketFakeChild | undefined;
+      const daemon = new ComputerDaemonModule({
+        spawn: (_configFile, env, launchOptions) => {
+          spawned = new SocketFakeChild(71011, env, launchOptions);
+          return spawned;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me" },
+        resolveProxy: async () => "PROXY 127.0.0.1:7890",
       });
       await daemon.start(ctx);
       await vi.waitFor(() => expect(spawned).toBeDefined());
       expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
-
-      // Connect timeout keeps the child PID and its loopback proxy alive.
       spawned!.emitTimeout();
       expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
-
       await daemon.detachForUpdate();
       expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
     }
 
-    // 2. Explicit HTTPS_PROXY or ALL_PROXY in env -> external proxy wins, no loopback relay owned.
+    // 3. Explicit HTTPS_PROXY or ALL_PROXY in env -> external proxy wins, no loopback relay owned.
     for (const [envKey, envValue] of [
       ["HTTPS_PROXY", "http://127.0.0.1:7890"],
       ["ALL_PROXY", "socks5h://127.0.0.1:7891"],
@@ -814,6 +863,126 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
         ).toBe(true),
       );
       expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      await daemon.stop("quit");
+    }
+  });
+
+  it("propagates live system-proxy activation from global-DIRECT via watch/refresh and preserves opened relay when proxy later toggles off", async () => {
+    // 1. Watch timer detects live proxy activation, pushes update_runtime_proxy, and flips survival fail-closed.
+    {
+      const directory = createTempDir("linger-proxy-live-watch-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let proxyResult = "DIRECT";
+      let spawned: SocketFakeChild | undefined;
+      const daemon = new ComputerDaemonModule({
+        spawn: (_configFile, env, launchOptions) => {
+          spawned = new SocketFakeChild(73001, env, launchOptions);
+          return spawned;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me" },
+        resolveProxy: async () => proxyResult,
+        runtimeProxyWatchIntervalMs: 25,
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBeDefined());
+      spawned!.send({
+        type: "status",
+        computer_id: "computer-proxy-1",
+        gateway_state: "connected",
+        active_operations: 1,
+        pid: 73001,
+        bridge_protocol_version: DESKTOP_BRIDGE_PROTOCOL_VERSION,
+      });
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+
+      // User activates system proxy while Daemon is running.
+      proxyResult = "PROXY 127.0.0.1:7890";
+      await vi.waitFor(() =>
+        expect(
+          spawned!.written.some((msg) => msg.type === "update_runtime_proxy"),
+        ).toBe(true),
+      );
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      const pushMsg = spawned!.written.find(
+        (msg) => msg.type === "update_runtime_proxy",
+      )!;
+      const endpoint = parseProxyHostPort(String(pushMsg.https_proxy));
+      expect(await canConnectTcp(endpoint.host, endpoint.port)).toBe(true);
+
+      // Turning system proxy back off must NOT close the live relay out from under active runs.
+      proxyResult = "DIRECT";
+      await daemon.syncRuntimeProxy();
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      expect(await canConnectTcp(endpoint.host, endpoint.port)).toBe(true);
+
+      await daemon.stop("quit");
+      expect(await canConnectTcp(endpoint.host, endpoint.port)).toBe(false);
+    }
+
+    // 2. Immediate pre-survival refresh catches newly enabled proxy even before the periodic watch ticks.
+    {
+      const directory = createTempDir("linger-proxy-live-refresh-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let proxyResult = "DIRECT";
+      let spawned: SocketFakeChild | undefined;
+      const daemon = new ComputerDaemonModule({
+        spawn: (_configFile, env, launchOptions) => {
+          spawned = new SocketFakeChild(73002, env, launchOptions);
+          return spawned;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me" },
+        resolveProxy: async () => proxyResult,
+        runtimeProxyWatchIntervalMs: 0,
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBeDefined());
+      spawned!.send({
+        type: "status",
+        computer_id: "computer-proxy-1",
+        gateway_state: "connected",
+        active_operations: 1,
+        pid: 73002,
+        bridge_protocol_version: DESKTOP_BRIDGE_PROTOCOL_VERSION,
+      });
+      const assess = createCanSurviveShellRestart({
+        platform: "darwin",
+        shellVersion: "0.16.20",
+        installBundleRoots: [],
+        getDaemon: () => daemon,
+        getBundleStore: () => undefined,
+      });
+      expect(
+        await assess({
+          targetVersion: "0.16.21",
+          minCompatibleBridgeProtocol: 1,
+        }),
+      ).toEqual({ eligible: true });
+
+      // System proxy turns ON just before shell update assessment.
+      proxyResult = "PROXY 127.0.0.1:7890";
+      expect(
+        await assess({
+          targetVersion: "0.16.21",
+          minCompatibleBridgeProtocol: 1,
+        }),
+      ).toEqual({ eligible: false, reason: "desktop_owned_runtime_proxy" });
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      expect(
+        spawned!.written.some((msg) => msg.type === "update_runtime_proxy"),
+      ).toBe(true);
+
       await daemon.stop("quit");
     }
   });

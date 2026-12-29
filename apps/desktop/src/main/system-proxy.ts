@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import {
@@ -14,8 +16,17 @@ import { isPrivateLanHost, isTailscaleHost } from "./companion/network.js";
 
 // The voice websocket the services open; a PAC script is evaluated for it.
 const SONIOX_URL = "wss://stt-rt.soniox.com/transcribe-websocket";
+// Distinct external HTTPS and HTTP destinations probed when initial lookups
+// return DIRECT so destination-specific PAC/system proxies still fail closed.
+const GLOBAL_DIRECT_PROBE_URLS = [
+  "https://api.openai.com",
+  "https://api.anthropic.com",
+  "https://generativelanguage.googleapis.com",
+  "http://example.com",
+] as const;
 // A PAC, WPAD, or login-shell lookup can take seconds; startup never waits longer.
 const RESOLVE_TIMEOUT_MS = 1_500;
+const OS_PROXY_PROBE_TIMEOUT_MS = 1_000;
 
 const CHROMIUM_PROXY_SCHEMES: Readonly<Record<string, string>> = {
   "http:": "http:",
@@ -184,6 +195,154 @@ function isDirectResolution(resolution: string): boolean {
   return (resolution.split(";")[0] ?? "").trim().toUpperCase() === "DIRECT";
 }
 
+function isStrictDirectOnlyResolution(resolution: string): boolean {
+  const entries = resolution
+    .split(";")
+    .map((entry) => entry.trim().toUpperCase())
+    .filter((entry) => entry.length > 0);
+  return entries.length > 0 && entries.every((entry) => entry === "DIRECT");
+}
+
+export type OsProxyConfigState = "none" | "configured" | "unknown";
+
+export function parseMacScutilProxyState(stdout: string): OsProxyConfigState {
+  if (!stdout.includes("<dictionary>") || !stdout.includes("}")) {
+    return "unknown";
+  }
+  if (
+    /\b(?:HTTPEnable|HTTPSEnable|SOCKSEnable|ProxyAutoConfigEnable|ProxyAutoDiscoveryEnable)\s*:\s*(?:1|true)\b/i.test(
+      stdout,
+    )
+  ) {
+    return "configured";
+  }
+  return "none";
+}
+
+export function parseWindowsInternetSettingsProxyState(
+  stdout: string,
+): OsProxyConfigState {
+  if (!stdout.toLowerCase().includes("internet settings")) {
+    return "unknown";
+  }
+  const proxyEnableMatch = /\bProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)\b/i.exec(
+    stdout,
+  );
+  if (proxyEnableMatch && Number.parseInt(proxyEnableMatch[1]!, 16) !== 0) {
+    return "configured";
+  }
+  const autoConfigMatch =
+    /\bAutoConfigURL\s+REG_(?:SZ|EXPAND_SZ)\s+(\S+)/i.exec(stdout);
+  if (autoConfigMatch?.[1]?.trim()) {
+    return "configured";
+  }
+  return "none";
+}
+
+export function parseLinuxGnomeProxyMode(stdout: string): OsProxyConfigState {
+  const mode = stdout
+    .trim()
+    .replace(/^['"]|['"]$/g, "")
+    .toLowerCase();
+  if (mode === "none") return "none";
+  if (mode === "manual" || mode === "auto") return "configured";
+  return "unknown";
+}
+
+type RunCommandOutput = (
+  file: string,
+  args: readonly string[],
+  timeoutMs: number,
+) => Promise<{
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly code?: string;
+}>;
+
+const defaultRunCommandOutput: RunCommandOutput = (file, args, timeoutMs) =>
+  new Promise((resolve) => {
+    execFile(
+      file,
+      [...args],
+      { timeout: timeoutMs, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          const code =
+            typeof (error as NodeJS.ErrnoException).code === "string"
+              ? (error as NodeJS.ErrnoException).code
+              : undefined;
+          resolve({
+            ok: false,
+            stdout: typeof stdout === "string" ? stdout : "",
+            ...(code ? { code } : {}),
+          });
+          return;
+        }
+        resolve({
+          ok: true,
+          stdout: typeof stdout === "string" ? stdout : "",
+        });
+      },
+    );
+  });
+
+/**
+ * Inspects OS-level proxy/PAC configuration without network I/O so PAC rules
+ * targeting private or custom hosts fail closed even when sampled public URLs
+ * resolve to DIRECT.
+ */
+export async function detectSystemProxyConfig(options?: {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly timeoutMs?: number;
+  readonly runCommand?: RunCommandOutput;
+}): Promise<OsProxyConfigState> {
+  const env = options?.env ?? process.env;
+  if (hasEnvValue(env, "AUTO_PROXY")) return "configured";
+  const platform = options?.platform ?? process.platform;
+  const timeoutMs = Math.min(
+    options?.timeoutMs ?? OS_PROXY_PROBE_TIMEOUT_MS,
+    OS_PROXY_PROBE_TIMEOUT_MS,
+  );
+  const run = options?.runCommand ?? defaultRunCommandOutput;
+
+  if (platform === "darwin") {
+    const res = await run("/usr/sbin/scutil", ["--proxy"], timeoutMs);
+    return res.ok ? parseMacScutilProxyState(res.stdout) : "unknown";
+  }
+  if (platform === "win32") {
+    const systemRoot = env.SYSTEMROOT?.trim() || env.SystemRoot?.trim();
+    const regExe = systemRoot
+      ? path.win32.join(systemRoot, "System32", "reg.exe")
+      : "reg.exe";
+    const res = await run(
+      regExe,
+      [
+        "query",
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+      ],
+      timeoutMs,
+    );
+    return res.ok
+      ? parseWindowsInternetSettingsProxyState(res.stdout)
+      : "unknown";
+  }
+  if (platform === "linux") {
+    const res = await run(
+      "gsettings",
+      ["get", "org.gnome.system.proxy", "mode"],
+      timeoutMs,
+    );
+    if (!res.ok) {
+      // Non-GNOME / headless Linux systems without gsettings defer to
+      // multi-target Chromium resolveProxy probes.
+      return res.code === "ENOENT" ? "none" : "unknown";
+    }
+    return parseLinuxGnomeProxyMode(res.stdout);
+  }
+  return "unknown";
+}
+
 function nonLoopbackProxyHost(rawUrl: string):
   | {
       readonly url: string;
@@ -209,23 +368,37 @@ function nonLoopbackProxyHost(rawUrl: string):
   return { url: parsed.href, host };
 }
 
-interface DaemonProxy {
+export interface DaemonProxyProbeOptions {
+  /**
+   * Optional OS-level system proxy/PAC detector. Returning `"configured"` or
+   * `"unknown"` fails closed and forces the loopback relay even when sampled
+   * URL probes return `"DIRECT"`.
+   */
+  readonly detectOsProxyConfig?: () => Promise<OsProxyConfigState>;
+}
+
+export interface DaemonProxy {
   readonly env: Record<string, string>;
   readonly source: "environment" | "system";
   readonly close?: () => void;
 }
 
-// A Runtime can reach multiple providers and custom gateways in one process.
-// A single proxy URL in its environment must therefore route each connection
-// independently. CONNECT carries the authority only; TLS stays end to end.
-export async function openDaemonProxy(
+interface DaemonProxyProbeResult {
+  readonly kind: "environment" | "direct" | "relay";
+  readonly serviceProxy?: string;
+  readonly extraNoProxy: readonly string[];
+}
+
+async function probeDaemonProxyRequirement(
   env: Readonly<Record<string, string | undefined>>,
   resolveProxy: (url: string) => Promise<string>,
   directUrls: readonly string[],
-  timeoutMs = RESOLVE_TIMEOUT_MS,
-): Promise<DaemonProxy> {
-  if (hasEnvValue(env, "HTTPS_PROXY") || hasEnvValue(env, "ALL_PROXY"))
-    return { env: {}, source: "environment" };
+  timeoutMs: number,
+  options?: DaemonProxyProbeOptions,
+): Promise<DaemonProxyProbeResult> {
+  if (hasEnvValue(env, "HTTPS_PROXY") || hasEnvValue(env, "ALL_PROXY")) {
+    return { kind: "environment", extraNoProxy: [] };
+  }
 
   const lookup = (url: string) =>
     awaitBounded(
@@ -245,20 +418,134 @@ export async function openDaemonProxy(
     }
     if (!targets.has(target.host)) targets.set(target.host, target.url);
   }
-  // Detached jobs and the daemon's guarded Go clients keep their existing
-  // system proxy. Only runtime children can depend on this listener.
-  const [background, bypass] = await Promise.all([
-    systemProxy(env, resolveProxy, { timeoutMs }),
+
+  const [sonioxResult, targetResults, osProxyResult] = await Promise.all([
+    lookup(SONIOX_URL),
     Promise.all(
-      [...targets].map(async ([host, url]) => {
-        const result = await lookup(url);
-        return result.status === "resolved" && isDirectResolution(result.value)
-          ? host
-          : undefined;
-      }),
+      [...targets].map(async ([host, url]) => ({
+        host,
+        url,
+        result: await lookup(url),
+      })),
     ),
+    options?.detectOsProxyConfig
+      ? awaitBounded(
+          Promise.resolve().then(() => options.detectOsProxyConfig!()),
+          timeoutMs,
+        )
+      : Promise.resolve(undefined),
   ]);
 
+  const serviceProxy =
+    sonioxResult.status === "resolved"
+      ? proxyUrlFromResolution(sonioxResult.value)
+      : undefined;
+  const bypassHosts = targetResults
+    .filter(
+      ({ result }) =>
+        result.status === "resolved" && isDirectResolution(result.value),
+    )
+    .map(({ host }) => host);
+  const allNoProxy = [...extraNoProxy, ...bypassHosts];
+
+  const sonioxStrictDirect =
+    sonioxResult.status === "resolved" &&
+    isStrictDirectOnlyResolution(sonioxResult.value);
+  const targetsStrictDirect = targetResults.every(
+    ({ result }) =>
+      result.status === "resolved" &&
+      isStrictDirectOnlyResolution(result.value),
+  );
+  const osAllowsDirect =
+    !hasEnvValue(env, "AUTO_PROXY") &&
+    (!options?.detectOsProxyConfig ||
+      (osProxyResult?.status === "resolved" && osProxyResult.value === "none"));
+
+  if (!sonioxStrictDirect || !targetsStrictDirect || !osAllowsDirect) {
+    return {
+      kind: "relay",
+      ...(serviceProxy ? { serviceProxy } : {}),
+      extraNoProxy: allNoProxy,
+    };
+  }
+
+  // Phase 2: all initial probes and OS proxy settings indicate direct access.
+  // Probe distinct external HTTPS and HTTP destinations so destination-scoped
+  // PAC/WPAD rules still fail closed and open the loopback relay.
+  const probedUrls = new Set<string>([SONIOX_URL, ...targets.values()]);
+  const externalProbes = GLOBAL_DIRECT_PROBE_URLS.filter(
+    (url) => !probedUrls.has(url),
+  );
+  const externalResults = await Promise.all(
+    externalProbes.map((url) => lookup(url)),
+  );
+  const allExternalStrictDirect = externalResults.every(
+    (result) =>
+      result.status === "resolved" &&
+      isStrictDirectOnlyResolution(result.value),
+  );
+  if (allExternalStrictDirect) {
+    return { kind: "direct", extraNoProxy: [] };
+  }
+  return {
+    kind: "relay",
+    ...(serviceProxy ? { serviceProxy } : {}),
+    extraNoProxy: allNoProxy,
+  };
+}
+
+/**
+ * Classifies whether a managed Daemon needs an in-process Desktop loopback
+ * proxy relay (`"relay"`), inherits explicit external proxy env vars
+ * (`"environment"`), or is genuinely global-DIRECT with no active proxy/PAC
+ * (`"direct"`).
+ */
+export async function shouldOpenDaemonProxy(
+  env: Readonly<Record<string, string | undefined>>,
+  resolveProxy: (url: string) => Promise<string>,
+  directUrls: readonly string[],
+  timeoutMs = RESOLVE_TIMEOUT_MS,
+  options?: DaemonProxyProbeOptions,
+): Promise<"environment" | "direct" | "relay"> {
+  const probe = await probeDaemonProxyRequirement(
+    env,
+    resolveProxy,
+    directUrls,
+    timeoutMs,
+    options,
+  );
+  return probe.kind;
+}
+
+// A Runtime can reach multiple providers and custom gateways in one process.
+// A single proxy URL in its environment must therefore route each connection
+// independently. CONNECT carries the authority only; TLS stays end to end.
+export async function openDaemonProxy(
+  env: Readonly<Record<string, string | undefined>>,
+  resolveProxy: (url: string) => Promise<string>,
+  directUrls: readonly string[],
+  timeoutMs = RESOLVE_TIMEOUT_MS,
+  options?: DaemonProxyProbeOptions,
+): Promise<DaemonProxy> {
+  const probe = await probeDaemonProxyRequirement(
+    env,
+    resolveProxy,
+    directUrls,
+    timeoutMs,
+    options,
+  );
+  if (probe.kind === "environment") {
+    return { env: {}, source: "environment" };
+  }
+  if (probe.kind === "direct") {
+    return { env: {}, source: "system" };
+  }
+
+  const lookup = (url: string) =>
+    awaitBounded(
+      Promise.resolve().then(() => resolveProxy(url)),
+      timeoutMs,
+    );
   const { RequestError, Server } = await import("proxy-chain");
   const password = randomBytes(24).toString("hex");
   const server = new Server({
@@ -296,14 +583,14 @@ export async function openDaemonProxy(
   });
   await server.listen();
   const proxy = `http://linger:${password}@127.0.0.1:${server.port}`;
-  const serviceProxy = background.env[SYSTEM_PROXY_VARIABLE];
+  const serviceProxy = probe.serviceProxy;
   const childEnv = childProcessProxyEnv(
     {
       ...env,
       [SYSTEM_PROXY_VARIABLE]: serviceProxy ?? proxy,
       [SYSTEM_NO_PROXY_VARIABLE]: undefined,
     },
-    [...extraNoProxy, ...bypass.filter((host) => host !== undefined)],
+    probe.extraNoProxy,
   );
   childEnv.LINGER_RUNTIME_HTTPS_PROXY = proxy;
   if (childEnv.HTTP_PROXY) childEnv.LINGER_RUNTIME_HTTP_PROXY = proxy;

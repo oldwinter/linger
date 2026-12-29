@@ -5,8 +5,13 @@ import {
   type ProxyFetchSession,
   chromiumProxyConfigFromEnv,
   createProxiedFetch,
+  detectSystemProxyConfig,
   openDaemonProxy,
+  parseLinuxGnomeProxyMode,
+  parseMacScutilProxyState,
+  parseWindowsInternetSettingsProxyState,
   proxyUrlFromResolution,
+  shouldOpenDaemonProxy,
   systemProxy,
 } from "./system-proxy.js";
 
@@ -275,6 +280,169 @@ describe("system proxy", () => {
     } finally {
       proxy.close?.();
     }
+  });
+
+  it("skips binding a loopback relay when all probes and OS config are strictly DIRECT", async () => {
+    const seenUrls: string[] = [];
+    const resolve = vi.fn(async (url: string) => {
+      seenUrls.push(url);
+      return "DIRECT";
+    });
+    const proxy = await openDaemonProxy(
+      {},
+      resolve,
+      ["wss://gateway.linger.example/v1/runner-gateway"],
+      250,
+      { detectOsProxyConfig: async () => "none" },
+    );
+    expect(proxy.source).toBe("system");
+    expect(proxy.close).toBeUndefined();
+    expect(proxy.env).toEqual({});
+    expect(seenUrls).toContain("https://api.openai.com");
+    expect(seenUrls).toContain("https://api.anthropic.com");
+    expect(seenUrls).toContain("https://generativelanguage.googleapis.com");
+    expect(seenUrls).toContain("http://example.com");
+    await expect(
+      shouldOpenDaemonProxy({}, async () => "DIRECT", [], 250, {
+        detectOsProxyConfig: async () => "none",
+      }),
+    ).resolves.toBe("direct");
+  });
+
+  it("fails closed and opens loopback relay on destination-specific PAC, fallback proxy, SOCKS, probe failure, or OS proxy config", async () => {
+    const cases: Array<{
+      readonly name: string;
+      readonly env?: Record<string, string>;
+      readonly resolve: (url: string) => Promise<string>;
+      readonly detectOsProxyConfig?: () => Promise<
+        "none" | "configured" | "unknown"
+      >;
+    }> = [
+      {
+        name: "PAC proxies only api.anthropic.com while gateway and Soniox are DIRECT",
+        resolve: async (url) =>
+          url.includes("anthropic.com") ? "PROXY 127.0.0.1:7890" : "DIRECT",
+      },
+      {
+        name: "PAC returns DIRECT with proxy fallback",
+        resolve: async (url) =>
+          url.includes("openai.com")
+            ? "DIRECT; PROXY 127.0.0.1:7890"
+            : "DIRECT",
+      },
+      {
+        name: "SOCKS5 on external target",
+        resolve: async (url) =>
+          url.includes("example.com") ? "SOCKS5 127.0.0.1:7891" : "DIRECT",
+      },
+      {
+        name: "external probe rejects",
+        resolve: async (url) => {
+          if (url.includes("googleapis.com")) throw new Error("pac failure");
+          return "DIRECT";
+        },
+      },
+      {
+        name: "external probe times out",
+        resolve: (url) =>
+          url.includes("openai.com")
+            ? new Promise<string>(() => undefined)
+            : Promise.resolve("DIRECT"),
+      },
+      {
+        name: "OS config reports configured (private-host PAC)",
+        resolve: async () => "DIRECT",
+        detectOsProxyConfig: async () => "configured",
+      },
+      {
+        name: "OS config reports unknown",
+        resolve: async () => "DIRECT",
+        detectOsProxyConfig: async () => "unknown",
+      },
+      {
+        name: "AUTO_PROXY env set",
+        env: { AUTO_PROXY: "http://pac.corp/proxy.pac" },
+        resolve: async () => "DIRECT",
+      },
+    ];
+
+    for (const tc of cases) {
+      const proxy = await openDaemonProxy(
+        tc.env ?? {},
+        tc.resolve,
+        ["wss://gateway.linger.example/v1/runner-gateway"],
+        30,
+        tc.detectOsProxyConfig
+          ? { detectOsProxyConfig: tc.detectOsProxyConfig }
+          : undefined,
+      );
+      try {
+        expect(proxy.close, tc.name).toBeTypeOf("function");
+        expect(proxy.env.LINGER_RUNTIME_HTTPS_PROXY, tc.name).toMatch(
+          /^http:\/\/linger:[^@]+@127\.0\.0\.1:\d+$/,
+        );
+      } finally {
+        proxy.close?.();
+      }
+    }
+  });
+
+  it("parses macOS scutil, Windows WinINET registry, and Linux GNOME proxy states fail-closed", async () => {
+    expect(
+      parseMacScutilProxyState(
+        "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  ProxyAutoConfigEnable : 0\n  ProxyAutoDiscoveryEnable : 0\n  SOCKSEnable : 0\n}\n",
+      ),
+    ).toBe("none");
+    expect(
+      parseMacScutilProxyState(
+        "<dictionary> {\n  HTTPEnable : 0\n  __SCOPED__ : {\n    en0 : {\n      ProxyAutoConfigEnable : 1\n    }\n  }\n}\n",
+      ),
+    ).toBe("configured");
+    expect(parseMacScutilProxyState("unexpected")).toBe("unknown");
+
+    expect(
+      parseWindowsInternetSettingsProxyState(
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n",
+      ),
+    ).toBe("none");
+    expect(
+      parseWindowsInternetSettingsProxyState(
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n",
+      ),
+    ).toBe("configured");
+    expect(
+      parseWindowsInternetSettingsProxyState(
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n    AutoConfigURL    REG_SZ    http://pac.corp/proxy.pac\n",
+      ),
+    ).toBe("configured");
+    expect(parseWindowsInternetSettingsProxyState("invalid")).toBe("unknown");
+
+    expect(parseLinuxGnomeProxyMode("'none'\n")).toBe("none");
+    expect(parseLinuxGnomeProxyMode("'manual'\n")).toBe("configured");
+    expect(parseLinuxGnomeProxyMode("'auto'\n")).toBe("configured");
+    expect(parseLinuxGnomeProxyMode("weird")).toBe("unknown");
+
+    await expect(
+      detectSystemProxyConfig({
+        platform: "linux",
+        env: {},
+        runCommand: async () => ({ ok: false, stdout: "", code: "ENOENT" }),
+      }),
+    ).resolves.toBe("none");
+    await expect(
+      detectSystemProxyConfig({
+        platform: "linux",
+        env: {},
+        runCommand: async () => ({ ok: false, stdout: "", code: "ETIMEDOUT" }),
+      }),
+    ).resolves.toBe("unknown");
+    await expect(
+      detectSystemProxyConfig({
+        platform: "darwin",
+        env: {},
+        runCommand: async () => ({ ok: false, stdout: "" }),
+      }),
+    ).resolves.toBe("unknown");
   });
 });
 

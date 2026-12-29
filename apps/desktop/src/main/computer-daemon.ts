@@ -153,7 +153,12 @@ import {
   SYSTEM_PERMISSION_IDS,
   type SystemPermissions,
 } from "./system-permissions.js";
-import { openDaemonProxy } from "./system-proxy.js";
+import {
+  openDaemonProxy,
+  shouldOpenDaemonProxy,
+  type DaemonProxyProbeOptions,
+  type OsProxyConfigState,
+} from "./system-proxy.js";
 
 export interface SpawnDaemonLaunchOptions {
   readonly desktopSocket?: string;
@@ -226,6 +231,17 @@ export interface ComputerDaemonOptions {
   // into standard HTTP_PROXY / HTTPS_PROXY / NO_PROXY when the environment has
   // no explicit HTTPS_PROXY.
   readonly resolveProxy?: (url: string) => Promise<string>;
+  // Optional OS-level system proxy/PAC detector (e.g. macOS scutil / Windows
+  // WinINET) so PAC rules targeting private hosts fail closed without leaking
+  // host OS proxy state into unit tests.
+  readonly detectOsProxyConfig?: () => Promise<OsProxyConfigState>;
+  // Polling interval for detecting live system-proxy activation while running
+  // in global-DIRECT mode without an open loopback relay. Defaults to 10_000ms;
+  // set <= 0 to disable periodic polling.
+  readonly runtimeProxyWatchIntervalMs?: number;
+  // Optional hook notified when the host wakes from sleep so Desktop re-probes
+  // for newly enabled system proxy or VPN rules immediately.
+  readonly observePowerResume?: (listener: () => void) => () => void;
   // Overrides the graceful shutdown wait before SIGKILL (STOP_GRACE_MS by default).
   readonly stopGraceMs?: number;
   // Overrides the hard fallback wait after SIGKILL (KILL_FALLBACK_MS by default).
@@ -928,6 +944,7 @@ function extractDesktopRuntimeProxy(
 const DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON =
   "desktop bridge socket connect timeout";
 const PID_EXIT_POLL_INTERVAL_MS = 20;
+const DEFAULT_RUNTIME_PROXY_WATCH_INTERVAL_MS = 10_000;
 
 type DaemonInstanceKind = "standalone" | "managed";
 
@@ -1124,6 +1141,8 @@ export class ComputerDaemonModule implements Module {
     | undefined;
   #proxySyncGeneration = 0;
   #proxySyncInFlight = 0;
+  #runtimeProxyWatchTimer: NodeJS.Timeout | undefined;
+  #runtimeProxyWatchGeneration = 0;
   #observedExecutablePath: string | undefined;
   #observedBridgeProtocolVersion: number | undefined;
   #observedAppVersion: string | undefined;
@@ -1792,6 +1811,13 @@ export class ComputerDaemonModule implements Module {
         this.#onUpdateChannelChanged(),
       ),
     );
+    if (this.#options.observePowerResume) {
+      this.#unsubscribe.push(
+        this.#options.observePowerResume(() => {
+          void this.refreshRuntimeProxyIfActivated();
+        }),
+      );
+    }
     const env = this.#options.env ?? {};
     const protect = this.#protect();
     if (!(env instanceof Promise) && !protect) {
@@ -2861,6 +2887,7 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     this.#stopping = true;
+    this.#stopRuntimeProxyWatch();
     this.#cancelAllPendingRestartAttempts();
     this.#abortAllPendingAttachStatusWaits();
     this.#failPendingLocalmodelsApplies(
@@ -3053,6 +3080,7 @@ export class ComputerDaemonModule implements Module {
     reason: string = DAEMON_STOP_TASKS_SHUTDOWN_REASON,
   ): Promise<void> {
     this.#stopping = true;
+    this.#stopRuntimeProxyWatch();
     this.#cancelAllPendingRestartAttempts();
     this.#abortAllPendingAttachStatusWaits();
     this.#pendingBinaryRotation = false;
@@ -3420,10 +3448,141 @@ export class ComputerDaemonModule implements Module {
   }
 
   #closeActiveProxy(): void {
+    this.#stopRuntimeProxyWatch();
     const active = this.#activeProxy;
     this.#activeProxy = undefined;
     this.#proxySyncGeneration += 1;
     active?.close();
+  }
+
+  #daemonProxyProbeOptions(): DaemonProxyProbeOptions | undefined {
+    return this.#options.detectOsProxyConfig
+      ? { detectOsProxyConfig: this.#options.detectOsProxyConfig }
+      : undefined;
+  }
+
+  #stopRuntimeProxyWatch(): void {
+    this.#runtimeProxyWatchGeneration += 1;
+    if (this.#runtimeProxyWatchTimer !== undefined) {
+      clearTimeout(this.#runtimeProxyWatchTimer);
+      this.#runtimeProxyWatchTimer = undefined;
+    }
+  }
+
+  #scheduleRuntimeProxyWatch(child: DaemonChild): void {
+    this.#stopRuntimeProxyWatch();
+    const intervalMs =
+      this.#options.runtimeProxyWatchIntervalMs ??
+      DEFAULT_RUNTIME_PROXY_WATCH_INTERVAL_MS;
+    if (
+      intervalMs <= 0 ||
+      this.#stopping ||
+      this.#child !== child ||
+      this.#childKind === "standalone" ||
+      !this.#options.resolveProxy ||
+      this.#activeProxy !== undefined ||
+      isDesktopAirgapEnabled()
+    ) {
+      return;
+    }
+    const watchGen = this.#runtimeProxyWatchGeneration;
+    this.#runtimeProxyWatchTimer = setTimeout(() => {
+      this.#runtimeProxyWatchTimer = undefined;
+      void this.#pollRuntimeProxyActivation(child, watchGen);
+    }, intervalMs);
+    this.#runtimeProxyWatchTimer.unref?.();
+  }
+
+  async #pollRuntimeProxyActivation(
+    child: DaemonChild,
+    watchGen: number,
+  ): Promise<void> {
+    if (
+      this.#stopping ||
+      this.#child !== child ||
+      this.#childKind === "standalone" ||
+      watchGen !== this.#runtimeProxyWatchGeneration ||
+      this.#activeProxy !== undefined ||
+      !this.#options.resolveProxy ||
+      isDesktopAirgapEnabled()
+    ) {
+      return;
+    }
+    const outcome = await this.#probeAndActivateRuntimeProxyForChild(child);
+    if (
+      (outcome === "direct" || outcome === "relay") &&
+      !this.#stopping &&
+      this.#child === child &&
+      watchGen === this.#runtimeProxyWatchGeneration &&
+      this.#activeProxy === undefined &&
+      !isDesktopAirgapEnabled()
+    ) {
+      this.#scheduleRuntimeProxyWatch(child);
+    }
+  }
+
+  async #probeAndActivateRuntimeProxyForChild(
+    child: DaemonChild,
+  ): Promise<"environment" | "direct" | "relay" | "skipped"> {
+    if (
+      this.#stopping ||
+      this.#child !== child ||
+      this.#childKind === "standalone" ||
+      !this.#options.resolveProxy ||
+      isDesktopAirgapEnabled()
+    ) {
+      return "skipped";
+    }
+    if (this.#activeProxy !== undefined) {
+      return "relay";
+    }
+    const ctx = this.#ctx;
+    if (!ctx) return "skipped";
+    const config = ctx.config.get();
+    const credential = this.#options.credentials.read();
+    if (!config.computerId || !credential) return "skipped";
+    const baseEnv = this.#launchEnvironment(this.#env ?? {}, config);
+    const directUrls = [
+      credential.gatewayUrl,
+      ...(config.serverUrl ? [config.serverUrl] : []),
+    ];
+    const kind = await shouldOpenDaemonProxy(
+      baseEnv,
+      this.#options.resolveProxy,
+      directUrls,
+      undefined,
+      this.#daemonProxyProbeOptions(),
+    ).catch(() => "relay" as const);
+    if (this.#stopping || this.#child !== child || isDesktopAirgapEnabled()) {
+      return "skipped";
+    }
+    if (kind === "relay") {
+      await this.#syncRuntimeProxyForChild(
+        child,
+        this.#attachedPid ?? positiveChildPid(child.pid),
+      );
+      return "relay";
+    }
+    return kind;
+  }
+
+  /**
+   * Re-probes system proxy settings when the managed Daemon is running in
+   * global-DIRECT mode without a Desktop-owned loopback relay. If a system
+   * proxy or PAC rule has since been activated, opens the relay and pushes
+   * `update_runtime_proxy` immediately so `hasDesktopOwnedRuntimeProxy()`
+   * flips to `true` fail-closed.
+   */
+  async refreshRuntimeProxyIfActivated(): Promise<boolean> {
+    if (this.hasDesktopOwnedRuntimeProxy()) {
+      return true;
+    }
+    const child = this.#child;
+    if (!child || this.#stopping) {
+      return this.hasDesktopOwnedRuntimeProxy();
+    }
+    await this.#probeAndActivateRuntimeProxyForChild(child);
+    return this.hasDesktopOwnedRuntimeProxy();
   }
 
   /**
@@ -3457,14 +3616,17 @@ export class ComputerDaemonModule implements Module {
     const credential = this.#options.credentials.read();
     if (!config.computerId || !credential) return;
 
-    // If Desktop kept the spawn proxy alive across a bridge connect timeout
-    // and then attached to that exact live child PID, preserve that listener
-    // without interruption and push its live coordinates over Desktop Bridge.
+    // Once Desktop opens a loopback relay for a live daemon, keep it alive for
+    // that daemon's lifetime (proxy-chain resolves system proxy per request, so
+    // toggling system proxy off later stays direct without breaking active runs
+    // that already inherited the loopback port).
     if (
       this.#activeProxy &&
-      observedPid !== undefined &&
-      this.#activeProxy.pid === observedPid
+      (observedPid === undefined ||
+        this.#activeProxy.pid === undefined ||
+        this.#activeProxy.pid === observedPid)
     ) {
+      this.#stopRuntimeProxyWatch();
       this.#send(child, {
         type: "update_runtime_proxy",
         ...this.#activeProxy.payload,
@@ -3486,6 +3648,8 @@ export class ComputerDaemonModule implements Module {
           baseEnv,
           this.#options.resolveProxy,
           directUrls,
+          undefined,
+          this.#daemonProxyProbeOptions(),
         );
       } catch (error) {
         ctx.log.warn("computer_daemon.runtime_proxy_sync_failed", {
@@ -3511,6 +3675,13 @@ export class ComputerDaemonModule implements Module {
             ...(observedPid !== undefined ? { pid: observedPid } : {}),
           }
         : undefined;
+      if (this.#activeProxy) {
+        this.#stopRuntimeProxyWatch();
+      } else if (proxy.source === "system") {
+        this.#scheduleRuntimeProxyWatch(child);
+      } else {
+        this.#stopRuntimeProxyWatch();
+      }
       this.#send(child, {
         type: "update_runtime_proxy",
         ...payload,
@@ -3998,6 +4169,7 @@ export class ComputerDaemonModule implements Module {
       let startingDriver: HostDriver | undefined;
       let closeProxy: (() => void) | undefined;
       let proxyPayload: DesktopBridgeRuntimeProxy | undefined;
+      let launchProxySource: "environment" | "system" | undefined;
       let proxySyncTracked = false;
       let launchedGatewayOnly = false;
       try {
@@ -4160,7 +4332,10 @@ export class ComputerDaemonModule implements Module {
             env,
             this.#options.resolveProxy,
             directUrls,
+            undefined,
+            this.#daemonProxyProbeOptions(),
           );
+          launchProxySource = proxy.source;
           closeProxy = proxy.close;
           proxyPayload = extractDesktopRuntimeProxy(proxy.env, env);
           if (
@@ -4352,6 +4527,7 @@ export class ComputerDaemonModule implements Module {
             );
         const childPid = positiveChildPid(child.pid);
         if (closeProxy) {
+          this.#stopRuntimeProxyWatch();
           const ownedClose = closeProxy;
           const previousProxy = this.#activeProxy;
           this.#activeProxy = {
@@ -4449,6 +4625,15 @@ export class ComputerDaemonModule implements Module {
       if (features.length) this.#send(child, { type: "hello", features });
       child.onLine((line) => this.#handleChildLine(child, line));
       this.#wireChildExit(child, launchKind);
+      if (
+        launchKind === "managed" &&
+        this.#options.resolveProxy &&
+        !this.#activeProxy &&
+        !isDesktopAirgapEnabled() &&
+        launchProxySource !== "environment"
+      ) {
+        this.#scheduleRuntimeProxyWatch(child);
+      }
       ctx.bus.emit("computer.bridge_connected");
       const launchedPid = positiveChildPid(child.pid);
       return launchedPid !== undefined
@@ -4723,6 +4908,7 @@ export class ComputerDaemonModule implements Module {
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
+      this.#stopRuntimeProxyWatch();
       if (reason !== DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON) {
         this.#closeActiveProxy();
       }

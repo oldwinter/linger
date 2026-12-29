@@ -306,6 +306,22 @@ export function createCanSurviveShellRestart(options: {
     if (currentDaemon.hasDesktopOwnedRuntimeProxy()) {
       return { eligible: false, reason: "desktop_owned_runtime_proxy" };
     }
+    if (typeof currentDaemon.refreshRuntimeProxyIfActivated === "function") {
+      const proxyNowOwned =
+        await currentDaemon.refreshRuntimeProxyIfActivated();
+      const latestDaemon = options.getDaemon();
+      if (!latestDaemon || !latestDaemon.canDetachForUpdate()) {
+        return { eligible: false, reason: "daemon_not_detachable" };
+      }
+      if (
+        (latestDaemon.observedBridgeProtocolVersion() ?? 0) < requiredProtocol
+      ) {
+        return { eligible: false, reason: "incompatible_protocol" };
+      }
+      if (proxyNowOwned || latestDaemon.hasDesktopOwnedRuntimeProxy()) {
+        return { eligible: false, reason: "desktop_owned_runtime_proxy" };
+      }
+    }
     return { eligible: true };
   };
 }

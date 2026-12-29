@@ -11,8 +11,14 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { AppLifecycle } from "./app-window.js";
-import type { ComputerDaemonModule } from "./computer-daemon.js";
+import { CredentialStore } from "./computer-credential.js";
+import {
+  ComputerDaemonModule,
+  DESKTOP_BRIDGE_PROTOCOL_VERSION,
+  type DaemonChild,
+} from "./computer-daemon.js";
 import type { DesktopConfig } from "./config.js";
+import { createCanSurviveShellRestart } from "./deferred-upgrade-wiring.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
 import {
   UpdaterModule,
@@ -823,6 +829,164 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       );
     } finally {
       await host.stop("quit");
+    }
+  });
+
+  it("preserves shell-restart survival on global-DIRECT daemon and fails closed once live proxy activates until idle", async () => {
+    const runWithRealDaemon = async (initialProxy: string) => {
+      const root = tempDirectory();
+      const applications = path.join(root, "Applications");
+      const bundle = path.join(applications, "LingerX.app");
+      mkdirSync(bundle, { recursive: true });
+      writeFileSync(path.join(bundle, "version"), "0.16.7");
+      const computerDir = path.join(root, "computer");
+      const credentials = new CredentialStore(
+        path.join(root, "credential.json"),
+      );
+      credentials.write({
+        computerId: "computer-survival-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: "sr1.test-survival-token-0123456789abcdef",
+      });
+      let proxyResult = initialProxy;
+      const lines: Array<(line: string) => void> = [];
+      const processExits: Array<(code: number | null) => void> = [];
+      let childReady = false;
+      const fakeChild: DaemonChild = {
+        pid: 88001,
+        mode: "socket",
+        onExit: () => {},
+        onProcessExit: (fn) => processExits.push(fn),
+        onLine: (fn) => lines.push(fn),
+        write: () => {},
+        stop: () => {
+          for (const fn of processExits.splice(0)) fn(0);
+        },
+        kill: () => {
+          for (const fn of processExits.splice(0)) fn(null);
+        },
+        detach: async () => {},
+      };
+      const daemon = new ComputerDaemonModule({
+        spawn: () => {
+          childReady = true;
+          return fakeChild;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: root },
+        resolveProxy: async () => proxyResult,
+        runtimeProxyWatchIntervalMs: 0,
+      });
+      const restartCalls: Array<
+        { readonly cleanRestart?: boolean } | undefined
+      > = [];
+      const feed = signedRelease("0.30.0");
+      const updater = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: bundle },
+        downloadDirectory: path.join(root, "updates"),
+        logDirectory: path.join(root, "logs"),
+        restart: async (opts) => {
+          restartCalls.push(opts);
+        },
+        quit: async () => {},
+        openExternal: async () => {},
+        announce: () => {},
+        fetch: feed.fetch,
+        publicKey: feed.publicKey,
+        checkDelayMs: 60 * 60_000,
+        idleDebounceMs: 0,
+        downloadRetryDelayMs: 0,
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        canSurviveShellRestart: createCanSurviveShellRestart({
+          platform: "darwin",
+          shellVersion: "0.16.7",
+          installBundleRoots: [],
+          getDaemon: () => daemon,
+          getBundleStore: () => undefined,
+        }),
+      });
+      const host = testHost(
+        [stubModule("Config"), stubModule("WorkspaceGrants"), daemon, updater],
+        {
+          computerId: "computer-survival-1",
+          tenantId: "tenant-1",
+          autoInstallUpdatesWhenIdle: false,
+        },
+      );
+      await host.start();
+      await vi.waitFor(() => expect(childReady).toBe(true));
+      const emitStatus = (activeOperations: number) => {
+        const frame = JSON.stringify({
+          type: "status",
+          computer_id: "computer-survival-1",
+          gateway_state: "connected",
+          active_operations: activeOperations,
+          pid: 88001,
+          bridge_protocol_version: DESKTOP_BRIDGE_PROTOCOL_VERSION,
+        });
+        for (const fn of lines) fn(frame);
+      };
+      return {
+        host,
+        daemon,
+        updater,
+        restartCalls,
+        emitStatus,
+        setProxy: (next: string) => {
+          proxyResult = next;
+        },
+      };
+    };
+
+    // Case 1: Global-DIRECT with active work -> shell-restart survival proceeds immediately without cleanRestart.
+    {
+      const env = await runWithRealDaemon("DIRECT");
+      try {
+        env.emitStatus(1);
+        await env.updater.check();
+        await env.updater.install({ userInitiated: true });
+        expect(env.daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+        expect(env.restartCalls).toEqual([undefined]);
+      } finally {
+        await env.host.stop("quit");
+      }
+    }
+
+    // Case 2: Starts DIRECT, live proxy turns on -> defers with desktop_owned_runtime_proxy, installs cleanly at idle.
+    {
+      const env = await runWithRealDaemon("DIRECT");
+      try {
+        env.emitStatus(1);
+        await env.updater.check();
+        env.setProxy("PROXY 127.0.0.1:7890");
+        await env.updater.install({ userInitiated: true });
+        expect(env.daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+        expect(env.updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.30.0",
+          waitingReason: "desktop_owned_runtime_proxy",
+        });
+        expect(env.restartCalls).toEqual([]);
+
+        env.emitStatus(0);
+        await vi.waitFor(() => expect(env.restartCalls).toHaveLength(1));
+        expect(env.restartCalls[0]).toEqual({ cleanRestart: true });
+      } finally {
+        await env.host.stop("quit");
+      }
     }
   });
 });
