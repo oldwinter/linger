@@ -342,7 +342,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 
 	// Fail closed when Airlock is active: reject compressed payloads and non-JSON
 	// Content-Type so uninspected content can never bypass detection.
-	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+	if hasNonEmptyContentEncoding(r.Header) {
 		return reject(
 			http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING",
@@ -718,7 +718,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		outReq.Header.Del(HeaderDecisionChoice)
 		return t.next.RoundTrip(outReq)
 	}
-	if inspected, rej := t.core.guardMethodAndQuery(req); rej != nil {
+	if inspected, rej := t.core.guardHTTPBoundary(req); rej != nil {
 		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
 	}
 	proto := t.core.resolveWireProtocol(req)
@@ -885,7 +885,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.next.ServeHTTP(w, outReq)
 		return
 	}
-	if inspected, rej := h.core.guardMethodAndQuery(r); rej != nil {
+	if inspected, rej := h.core.guardHTTPBoundary(r); rej != nil {
 		h.core.writeRejection(w, inspected, rej)
 		return
 	}

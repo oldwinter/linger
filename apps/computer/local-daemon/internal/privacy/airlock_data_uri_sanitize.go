@@ -108,19 +108,17 @@ func pseudonymizeWithMintedSpans(
 	return out.String(), replaced, replacements
 }
 
-// recordStrictOpaqueDataURIs checks original pre-pseudonymization writable slot
-// strings for valid RFC 2397 data: URIs carrying covert parameters or
-// non-auditable media types and records the finding on the per-request checker
-// so PolicyModeStrict fails closed even when the payload also contained PII.
+// recordStrictOpaqueDataURIs checks all pre-pseudonymization slot strings
+// (including decoded base64 and unicode-unescaped views) for opaque or covert
+// data: URIs and records the finding on the per-request checker so
+// PolicyModeStrict fails closed even when the payload also contained PII.
 func recordStrictOpaqueDataURIs(slots []textSlot, trusted opaqueTokenChecker) {
 	if trusted == nil {
 		return
 	}
 	for _, slot := range slots {
-		if slot.set == nil {
-			continue
-		}
-		if stringHasStrictOpaqueDataURI(slot.get()) {
+		text := slot.get()
+		if stringHasStrictOpaqueDataURI(text) {
 			trusted(strictDataURIRecordKind, "data_uri")
 			return
 		}
@@ -128,59 +126,21 @@ func recordStrictOpaqueDataURIs(slots []textSlot, trusted opaqueTokenChecker) {
 }
 
 func findStrictOpaqueDataURI(doc map[string]any, trusted opaqueTokenChecker) (string, bool) {
-	if trusted != nil && trusted(strictDataURIQueryKind, "") {
-		return "data_uri", true
-	}
-	if valueHasStrictOpaqueDataURI(doc, 0, 0) {
-		return "data_uri", true
-	}
-	return "", false
-}
-
-func valueHasStrictOpaqueDataURI(v any, structDepth, encodedJSONDepth int) bool {
-	if structDepth > maxStrictJSONDepth || v == nil {
-		return false
-	}
-	switch typed := v.(type) {
-	case string:
-		if stringHasStrictOpaqueDataURI(typed) {
-			return true
+	if trusted != nil {
+		if trusted(strictDataURIQueryKind, "") {
+			return "data_uri", true
 		}
-		if encodedJSONDepth < maxNestedJSONStringDepth && looksLikeJSONContainerString(typed) && containsDataSchemeASCII(typed) {
-			stream := decodeStrictJSONStream(typed)
-			for _, seg := range stream.segments {
-				if valueHasStrictOpaqueDataURI(seg.value, structDepth+1, encodedJSONDepth+1) {
-					return true
-				}
-			}
+		if trusted(strictOversizedBase64QueryKind, "") {
+			return "oversized_base64", true
 		}
-	case map[string]any:
-		for _, val := range typed {
-			if valueHasStrictOpaqueDataURI(val, structDepth+1, encodedJSONDepth) {
-				return true
-			}
+		if trusted(strictNestedDepthQueryKind, "") {
+			return "nested_json_depth_exceeded", true
 		}
-	case []any:
-		for _, item := range typed {
-			if valueHasStrictOpaqueDataURI(item, structDepth+1, encodedJSONDepth) {
-				return true
-			}
+		if trusted(strictEncodingDepthQueryKind, "") {
+			return "encoding_depth_exceeded", true
 		}
 	}
-	return false
-}
-
-func stringHasStrictOpaqueDataURI(s string) bool {
-	if !containsDataSchemeASCII(s) {
-		return false
-	}
-	for _, cand := range findDataURICandidates(s) {
-		parsed, ok := parseRFC2397DataURI(s[cand.start:cand.end], nil)
-		if ok && isStrictOpaqueParsedDataURI(parsed) {
-			return true
-		}
-	}
-	return false
+	return findStrictOpaqueStringTree(doc, 0, 0)
 }
 
 func isStrictOpaqueParsedDataURI(parsed parsedDataURI) bool {

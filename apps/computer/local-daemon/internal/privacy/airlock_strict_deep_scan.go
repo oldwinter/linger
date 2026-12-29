@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"unicode/utf8"
 )
 
 // collectTopLevelProtocolSlots inspects every top-level field not already
@@ -60,6 +59,7 @@ func collectTopLevelProtocolSlots(
 						doc[currentKey] = nv
 					},
 					0,
+					trusted,
 					slots,
 					nil,
 				)
@@ -68,7 +68,7 @@ func collectTopLevelProtocolSlots(
 			}
 		}
 		if !isKnownTopLevelProtocolKeyName(origKey) {
-			registerMapKeyRenameSlot(doc, &currentKey, 0, slots, nil)
+			registerMapKeyRenameSlot(doc, &currentKey, 0, trusted, slots, nil)
 		}
 	}
 }
@@ -114,7 +114,7 @@ func collectBetasTopLevelSlots(doc map[string]any, trusted opaqueTokenChecker, s
 	}
 	for _, item := range items {
 		if raw, isStr := item.(string); isStr {
-			collectCompactTopLevelIDValue(raw, false, slots)
+			collectCompactTopLevelIDValue(raw, false, trusted, slots)
 			continue
 		}
 		collectDeepPromptStrings(item, 0, trusted, slots)
@@ -137,20 +137,20 @@ func collectCompactTopLevelIDField(
 		collectDeepPromptStrings(val, 0, trusted, slots)
 		return
 	}
-	collectCompactTopLevelIDValue(raw, allowSlash, slots)
+	collectCompactTopLevelIDValue(raw, allowSlash, trusted, slots)
 }
 
-func collectCompactTopLevelIDValue(raw string, allowSlash bool, slots *[]textSlot) {
+func collectCompactTopLevelIDValue(raw string, allowSlash bool, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if raw == "" {
 		return
 	}
 	if !isCompactTopLevelIDToken(raw, allowSlash) {
-		appendScalarInspectionSlots(raw, 0, slots)
+		appendScalarInspectionSlots(raw, 0, trusted, slots)
 		return
 	}
 	appendReadOnlyTextSlot(raw, true, slots)
-	appendCompactTokenSubScans(raw, slots)
-	appendStandaloneBase64InspectionSlots(raw, slots)
+	appendCompactTokenSubScans(raw, trusted, slots)
+	appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 }
 
 func isCompactTopLevelIDToken(raw string, allowSlash bool) bool {
@@ -171,26 +171,118 @@ func isCompactTopLevelIDToken(raw string, allowSlash bool) bool {
 	return true
 }
 
-// appendCompactTokenSubScans checks separator-delimited sub-segments inside
-// compact ID tokens (for example "resp_AKIA0000TESTFAKE9999" or "user-123-45-6789")
-// using structured-only detection so prefixing a structured secret with a
-// provider-ID-like label cannot evade L1 deterministic rules.
-func appendCompactTokenSubScans(raw string, slots *[]textSlot) {
-	if strings.ContainsAny(raw, "_/:") {
-		normalized := strings.NewReplacer("_", " ", "/", " ", ":", " ").Replace(raw)
-		if normalized != raw {
-			appendReadOnlyTextSlot(normalized, true, slots)
+// appendCompactTokenSubScans inspects separator-delimited sub-segments,
+// boundary prefixes/suffixes, and base64-encoded segments inside compact ID
+// tokens (e.g. "v1.AKIA...", "cache_ghp_...", "AKIA...-prod", "v1.<b64>",
+// "x_sk_live_..._20250919", "toolu-123-45-6789") while preserving underscore-
+// and hyphen-prefixed secret patterns intact.
+func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[]textSlot) {
+	seen := map[string]struct{}{raw: {}}
+	seenB64 := map[string]struct{}{raw: {}}
+	emitStructured := func(s string) {
+		if len(s) < 8 {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		appendReadOnlyTextSlot(s, true, slots)
+	}
+	emitBase64 := func(s string) {
+		if len(s) < 12 {
+			return
+		}
+		if _, dup := seenB64[s]; dup {
+			return
+		}
+		seenB64[s] = struct{}{}
+		appendStandaloneBase64InspectionSlots(s, trusted, slots)
+	}
+
+	if strings.ContainsAny(raw, "./:") {
+		emitStructured(strings.NewReplacer(".", " ", "/", " ", ":", " ").Replace(raw))
+	}
+	if strings.ContainsAny(raw, "_/.:") {
+		emitStructured(strings.NewReplacer("_", " ", "/", " ", ":", " ", ".", " ").Replace(raw))
+	}
+	if strings.ContainsAny(raw, "-/.:") {
+		emitStructured(strings.NewReplacer("-", " ", "/", " ", ":", " ", ".", " ").Replace(raw))
+	}
+
+	var delims []int
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '_', '-', '.', '/', ':':
+			delims = append(delims, i)
 		}
 	}
-	if strings.ContainsRune(raw, '-') {
-		for i := 0; i < len(raw); i++ {
-			if raw[i] == '-' && i+1 < len(raw) {
-				suffix := raw[i+1:]
-				if len(suffix) >= 8 {
-					appendReadOnlyTextSlot(suffix, true, slots)
+	if len(delims) == 0 {
+		return
+	}
+
+	// Emit suffix and prefix slices at every delimiter boundary so prefixed
+	// tokens (cache_ghp_..., resp_sk_live_..., toolu-123-45-6789, v1.<b64>)
+	// and suffixed tokens (AKIA...-prod) stay intact for L1 matching.
+	for _, d := range delims {
+		if d > 0 {
+			prefix := raw[:d]
+			emitStructured(prefix)
+			emitBase64(prefix)
+		}
+		if d+1 < len(raw) {
+			suffix := raw[d+1:]
+			emitStructured(suffix)
+			emitBase64(suffix)
+		}
+	}
+
+	// Emit interior slices between delimiters (e.g. x_sk_live_..._20250919)
+	// with a tight bound to guarantee linear work on adversarial inputs.
+	if len(delims) >= 2 {
+		if len(delims) <= 12 {
+			for a := 0; a < len(delims); a++ {
+				start := delims[a] + 1
+				for b := a + 1; b < len(delims); b++ {
+					end := delims[b]
+					if end-start >= 8 {
+						span := raw[start:end]
+						emitStructured(span)
+						emitBase64(span)
+					}
 				}
 			}
+		} else {
+			start := delims[0] + 1
+			end := delims[len(delims)-1]
+			if end-start >= 8 {
+				span := raw[start:end]
+				emitStructured(span)
+				emitBase64(span)
+			}
 		}
+	}
+
+	// Also test hard-delimiter segments (keeping URL-safe base64 '-' and '_')
+	// and individual delimiter-separated segments.
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i == len(raw) || raw[i] == '.' || raw[i] == '/' || raw[i] == ':' {
+			if i-start >= 12 {
+				emitBase64(raw[start:i])
+			}
+			start = i + 1
+		}
+	}
+	segStart := 0
+	for _, d := range delims {
+		if d-segStart >= 12 {
+			emitBase64(raw[segStart:d])
+		}
+		segStart = d + 1
+	}
+	if len(raw)-segStart >= 12 {
+		emitBase64(raw[segStart:])
 	}
 }
 
@@ -268,17 +360,27 @@ func isKnownTopLevelProtocolKeyName(key string) bool {
 	}
 }
 
+func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
+	raw := num.String()
+	if len(raw) < 8 {
+		return
+	}
+	appendReadOnlyTextSlot(raw, true, slots)
+}
+
 // collectDeepPromptStrings recursively collects text slots across arbitrary
 // request subtrees while honoring opaque-token provenance, media-type
-// parameter decoding, Gemini inlineData/thoughtSignature fields, and
-// MIME/CRLF-wrapped standalone base64 payloads.
+// parameter decoding, Gemini inlineData/thoughtSignature fields, bare
+// json.Number literals, and MIME/CRLF-wrapped standalone base64 payloads.
 func collectDeepPromptStrings(v any, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if depth > maxStrictJSONDepth || v == nil {
 		return
 	}
 	switch typed := v.(type) {
 	case string:
-		appendScalarInspectionSlots(typed, 0, slots)
+		appendScalarInspectionSlots(typed, 0, trusted, slots)
+	case json.Number:
+		appendJSONNumberInspectionSlot(typed, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -302,6 +404,7 @@ func collectDeepPromptStrings(v any, depth int, trusted opaqueTokenChecker, slot
 						typed[idx] = nv
 					},
 					0,
+					trusted,
 					slots,
 					nil,
 				)
@@ -322,10 +425,11 @@ func collectDeepMapEntry(
 	origKey := *currentKey
 	val := m[origKey]
 	blockType := normalizeSourceType(stringField(m, "type"))
+	normKey := normalizeFieldKey(origKey)
 
 	switch {
 	case isMediaTypeFieldKey(origKey):
-		collectMediaTypeFieldSlots(m, origKey, slots)
+		collectMediaTypeFieldSlots(m, origKey, trusted, slots)
 		return
 	case isThoughtSignatureFieldKey(origKey):
 		collectOpaqueProtectedFieldSlots(m, origKey, opaqueTokenThoughtSignature, trusted, slots)
@@ -343,18 +447,18 @@ func collectDeepMapEntry(
 		collectOpaqueProtectedFieldSlots(m, origKey, opaqueTokenRedactedThinking, trusted, slots)
 		return
 	case origKey == "data" && blockType == "base64":
-		collectStringOrNestedSlots(m, origKey, true, slots)
+		collectStringOrNestedSlots(m, origKey, true, trusted, slots)
 		return
-	case origKey == "inlineData" || origKey == "inline_data":
+	case normKey == "inlinedata":
 		collectInlineDataSlots(m, origKey, trusted, slots)
 		return
-	case origKey == "file_data" || origKey == "fileData" || origKey == "b64_json":
-		collectStringOrNestedSlots(m, origKey, true, slots)
+	case normKey == "filedata" || normKey == "b64json":
+		collectStringOrNestedSlots(m, origKey, true, trusted, slots)
 		return
 	case origKey == "type":
 		if raw, isStr := val.(string); isStr && isDatedProtocolTag(raw) {
 			appendReadOnlyTextSlot(raw, true, slots)
-			appendCompactTokenSubScans(raw, slots)
+			appendCompactTokenSubScans(raw, trusted, slots)
 			return
 		}
 	}
@@ -369,13 +473,14 @@ func collectDeepMapEntry(
 				m[*currentKey] = nv
 			},
 			0,
+			trusted,
 			slots,
 			nil,
 		)
 	} else {
 		collectDeepPromptStrings(val, depth+1, trusted, slots)
 	}
-	registerMapKeyRenameSlot(m, currentKey, 0, slots, nil)
+	registerMapKeyRenameSlot(m, currentKey, 0, trusted, slots, nil)
 }
 
 func collectInlineDataSlots(m map[string]any, key string, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -385,7 +490,7 @@ func collectInlineDataSlots(m map[string]any, key string, trusted opaqueTokenChe
 	}
 	obj, ok := val.(map[string]any)
 	if !ok {
-		collectStringOrNestedSlots(m, key, true, slots)
+		collectStringOrNestedSlots(m, key, true, trusted, slots)
 		return
 	}
 	keys := make([]string, 0, len(obj))
@@ -396,9 +501,9 @@ func collectInlineDataSlots(m map[string]any, key string, trusted opaqueTokenChe
 	for _, k := range keys {
 		switch {
 		case k == "data":
-			collectStringOrNestedSlots(obj, "data", true, slots)
+			collectStringOrNestedSlots(obj, "data", true, trusted, slots)
 		case isMediaTypeFieldKey(k):
-			collectMediaTypeFieldSlots(obj, k, slots)
+			collectMediaTypeFieldSlots(obj, k, trusted, slots)
 		default:
 			appendReadOnlyTextSlot(k, false, slots)
 			collectDeepPromptStrings(obj[k], 0, trusted, slots)
@@ -426,57 +531,6 @@ func isThoughtSignatureFieldKey(key string) bool {
 	}
 }
 
-// appendStringEncodedInspectionSlots inspects data: URI headers/bodies (both
-// standalone and embedded) and MIME/CRLF-wrapped standalone base64 strings on
-// any prompt text slot.
-func appendStringEncodedInspectionSlots(raw string, slots *[]textSlot) {
-	if raw == "" {
-		return
-	}
-	if isDataURI(raw) {
-		inspectSingleDataURISlot(raw, slots)
-		return
-	}
-	if containsDataSchemeASCII(raw) {
-		for _, cand := range findDataURICandidates(raw) {
-			inspectSingleDataURISlot(raw[cand.start:cand.end], slots)
-		}
-	}
-	appendStandaloneBase64InspectionSlots(raw, slots)
-}
-
-func inspectSingleDataURISlot(raw string, slots *[]textSlot) {
-	collectDataURIParameterSlots(raw, slots)
-	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
-		appendStandaloneBase64InspectionSlots(payload, slots)
-		return
-	}
-	appendDecodedInspectionSlot(raw, false, slots)
-}
-
-func appendStandaloneBase64InspectionSlots(raw string, slots *[]textSlot) {
-	if !looksLikeStandaloneBase64(raw) {
-		return
-	}
-	decoded, ok := decodeBoundedBase64(raw)
-	if !ok {
-		return
-	}
-	if isValidAuditableTextBytes(decoded) {
-		text := string(decoded)
-		appendReadOnlyTextSlot(text, false, slots)
-		if looksLikeJSONContainerOrString(text) {
-			harvestEmbeddedStringSecrets(text, 1, func(s string) {
-				appendReadOnlyTextSlot(s, false, slots)
-			})
-		}
-		return
-	}
-	if bytes.IndexByte(decoded, 0) < 0 && utf8.Valid(decoded) {
-		appendReadOnlyTextSlot(string(decoded), true, slots)
-	}
-}
-
 func looksLikeStandaloneBase64(raw string) bool {
 	nonWS := 0
 	for i := 0; i < len(raw); i++ {
@@ -496,7 +550,7 @@ func looksLikeStandaloneBase64(raw string) bool {
 
 // collectMediaTypeParametersResilient extracts inspection slots for every
 // non-charset MIME parameter even when the MIME header is malformed.
-func collectMediaTypeParametersResilient(raw string, slots *[]textSlot) {
+func collectMediaTypeParametersResilient(raw string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return
@@ -515,10 +569,10 @@ func collectMediaTypeParametersResilient(raw string, slots *[]textSlot) {
 		seen[sig] = struct{}{}
 		appendReadOnlyTextSlot(keyNorm, false, slots)
 		appendReadOnlyTextSlot(valNorm, false, slots)
-		appendDecodedInspectionSlot(valNorm, true, slots)
+		appendDecodedInspectionSlot(valNorm, true, trusted, slots)
 		if unescaped, err := url.PathUnescape(valNorm); err == nil && unescaped != valNorm {
 			appendReadOnlyTextSlot(unescaped, false, slots)
-			appendDecodedInspectionSlot(unescaped, true, slots)
+			appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 		}
 	}
 
@@ -542,7 +596,7 @@ func collectMediaTypeParametersResilient(raw string, slots *[]textSlot) {
 			emitParam(k, v)
 		} else {
 			appendReadOnlyTextSlot(tok, false, slots)
-			appendDecodedInspectionSlot(tok, true, slots)
+			appendDecodedInspectionSlot(tok, true, trusted, slots)
 		}
 	}
 }
@@ -551,7 +605,7 @@ func collectMediaTypeParametersResilient(raw string, slots *[]textSlot) {
 // parameter of a data: URI header so secret-bearing parameters (including
 // base64- or percent-encoded payloads such as x-exfil=MTIzLTQ1LTY3ODk) are
 // caught in Strict, Standard, and Permissive modes alike.
-func collectDataURIParameterSlots(raw string, slots *[]textSlot) {
+func collectDataURIParameterSlots(raw string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if !isDataURI(raw) {
 		return
 	}
@@ -565,7 +619,7 @@ func collectDataURIParameterSlots(raw string, slots *[]textSlot) {
 		appendReadOnlyTextSlot(baseMT, false, slots)
 		if unescaped, err := url.PathUnescape(baseMT); err == nil && unescaped != baseMT {
 			appendReadOnlyTextSlot(unescaped, false, slots)
-			appendDecodedInspectionSlot(unescaped, true, slots)
+			appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 		}
 	}
 	for _, part := range parts[1:] {
@@ -581,14 +635,14 @@ func collectDataURIParameterSlots(raw string, slots *[]textSlot) {
 			appendReadOnlyTextSlot(tok, false, slots)
 			appendReadOnlyTextSlot(strings.TrimSpace(k), false, slots)
 			appendReadOnlyTextSlot(valNorm, false, slots)
-			appendDecodedInspectionSlot(valNorm, true, slots)
+			appendDecodedInspectionSlot(valNorm, true, trusted, slots)
 			if unescaped, err := url.PathUnescape(valNorm); err == nil && unescaped != valNorm {
 				appendReadOnlyTextSlot(unescaped, false, slots)
-				appendDecodedInspectionSlot(unescaped, true, slots)
+				appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 			}
 		} else {
 			appendReadOnlyTextSlot(tok, false, slots)
-			appendDecodedInspectionSlot(tok, true, slots)
+			appendDecodedInspectionSlot(tok, true, trusted, slots)
 		}
 	}
 }
