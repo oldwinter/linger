@@ -34,19 +34,65 @@ def _completed(cmd, returncode=0, stdout=b"", stderr=b""):
 
 
 def _info_plist_for(entries):
-    """Builds `hdiutil info -plist` bytes from a list of (image_path, dev_entry) pairs."""
+    """Builds `hdiutil info -plist` bytes from a list of image spec tuples.
+
+    Each tuple may be:
+      - (image_path, dev_entry)
+      - (image_path, dev_entry, mount_point)
+      - (image_path, dev_entry, mount_point, extra_dev_entries)
+    """
     images = []
-    for image_path, dev_entry in entries:
+    for entry in entries:
+        image_path = entry[0]
+        dev_entry = entry[1]
+        mount_point = entry[2] if len(entry) >= 3 else None
+        extra_dev_entries = entry[3] if len(entry) >= 4 else ()
         entities = []
         if dev_entry is not None:
             entities.append({"content-hint": "GUID_partition_scheme", "dev-entry": dev_entry})
             if isinstance(dev_entry, str) and dev_entry.startswith("/dev/disk"):
-                entities.append({"content-hint": "Apple_HFS", "dev-entry": f"{dev_entry}s1"})
+                hfs_entity = {"content-hint": "Apple_HFS", "dev-entry": f"{dev_entry}s1"}
+                if mount_point is not None:
+                    hfs_entity["mount-point"] = mount_point
+                entities.append(hfs_entity)
+        for extra_dev in extra_dev_entries:
+            entities.append({"content-hint": "Apple_HFS", "dev-entry": extra_dev})
         record = {"system-entities": entities}
         if image_path is not None:
             record["image-path"] = image_path
         images.append(record)
     return _plist_bytes({"images": images})
+
+
+class _FakePopen:
+    """Minimal Popen stand-in for testing incremental bounded diagnostic reads."""
+
+    def __init__(self, stdout_bytes=b"", returncode=0, *, hang=False):
+        self.stdout = io.BytesIO(stdout_bytes)
+        self._returncode = returncode
+        self._hang = hang
+        self.terminated = False
+        self.killed = False
+        self.waited = False
+
+    def poll(self):
+        if self._hang and not self.terminated and not self.killed:
+            return None
+        return self._returncode
+
+    def wait(self, timeout=None):
+        self.waited = True
+        if self._hang and not self.terminated and not self.killed:
+            raise subprocess.TimeoutExpired(["lsof"], timeout or 0)
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+        self._returncode = -15
+
+    def kill(self):
+        self.killed = True
+        self._returncode = -9
 
 
 def _safe_teardown_dmg_workdir(mac, workdir, image_paths):
@@ -674,35 +720,76 @@ class DetachDmgMountTest(unittest.TestCase):
                 self.mac._detach_dmg_mount(mountpoint, device="/dev/disk6")
         run_mock.assert_not_called()
 
+    def test_raw_device_mountpoint_without_image_path_rejected_and_legacy_force_is_single_shot(self):
+        # Raw /dev/diskN or partition passed as mountpoint without image_path must fail closed.
+        for raw_dev in ("/dev/disk6", "/dev/disk6s1", "/dev/disk14s2s1"):
+            with mock.patch.object(self.mac.subprocess, "run") as run_mock:
+                with self.assertRaisesRegex(ValueError, "device requires image_path"):
+                    self.mac._detach_dmg_mount(raw_dev, attempts=2, force_attempts=4)
+            run_mock.assert_not_called()
+
+        # Legacy mountpoint-only call (no image_path) must NEVER retry -force blindly.
+        mountpoint = os.path.join(self.root, "mnt")
+        os.makedirs(mountpoint, exist_ok=True)
+        real_mp = os.path.realpath(mountpoint)
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(self.mac.os.path, "ismount", return_value=False),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaises(self.mac._UnconfirmedDmgDetachError):
+                self.mac._detach_dmg_mount(
+                    mountpoint, attempts=2, force_attempts=4, sleep_fn=lambda _: None
+                )
+
+        self.assertEqual(
+            commands,
+            [
+                ["hdiutil", "detach", real_mp],
+                ["hdiutil", "detach", real_mp],
+                ["hdiutil", "detach", "-force", real_mp],
+            ],
+        )
+
     def test_force_detach_retries_ebusy_with_backoff_reverification_and_single_mdutil_nudge(self):
         dmg_path = os.path.join(self.root, "rw-layout.dmg")
         mountpoint = os.path.join(self.root, "mnt")
         os.makedirs(mountpoint, exist_ok=True)
-        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22")])
+        real_mp = os.path.realpath(mountpoint)
+        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)])
         empty_info = _plist_bytes({"images": []})
-        commands = []
+        events = []
         sleeps = []
         force_calls = [0]
         detached = [False]
 
         def fake_subprocess_run(cmd, **kwargs):
-            commands.append(cmd)
+            events.append(tuple(cmd))
             if cmd == ["hdiutil", "info", "-plist"]:
+                self.assertIsNotNone(kwargs.get("timeout"))
                 return _completed(cmd, stdout=empty_info if detached[0] else attached_info)
             if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                self.assertIsNotNone(kwargs.get("timeout"))
                 return _completed(
                     cmd,
                     returncode=16,
                     stderr=b'hdiutil: couldn\'t eject "disk22" - Resource busy\n',
                 )
-            if cmd == ["mdutil", "-i", "off", mountpoint]:
-                self.assertEqual(kwargs.get("timeout"), self.mac._MDUTIL_TIMEOUT_SECONDS)
+            if cmd == ["mdutil", "-i", "off", real_mp]:
+                self.assertLessEqual(kwargs.get("timeout"), self.mac._MDUTIL_TIMEOUT_SECONDS)
                 return _completed(
                     cmd,
                     returncode=1,
                     stdout=b"Error: unable to perform operation.  Try as root.  (-400)\n",
                 )
             if cmd == ["hdiutil", "detach", "-force", "/dev/disk22"]:
+                self.assertIsNotNone(kwargs.get("timeout"))
                 force_calls[0] += 1
                 if force_calls[0] < 3:
                     return _completed(
@@ -714,11 +801,14 @@ class DetachDmgMountTest(unittest.TestCase):
                 return _completed(cmd, returncode=0, stdout=b'"disk22" ejected.\n')
             raise AssertionError(f"Unexpected command: {cmd}")
 
+        def fake_flush():
+            events.append(("flush",))
+
         with (
             mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subprocess_run),
             mock.patch.object(self.mac.os.path, "ismount", return_value=True),
             mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
-            mock.patch.object(self.mac, "_flush_filesystem_buffers") as flush_mock,
+            mock.patch.object(self.mac, "_flush_filesystem_buffers", side_effect=fake_flush),
             mock.patch.object(sys, "stderr", io.StringIO()),
         ):
             self.mac._detach_dmg_mount(
@@ -733,16 +823,364 @@ class DetachDmgMountTest(unittest.TestCase):
         self.assertEqual(force_calls[0], 3)
         # Regular retry sleeps [1], then -force retries sleep [1, 2] before succeeding on attempt 3.
         self.assertEqual(sleeps, [1, 1, 2])
-        self.assertEqual(commands.count(["mdutil", "-i", "off", mountpoint]), 1)
-        flush_mock.assert_called_once()
-        # Every -force call must be immediately preceded by an hdiutil info -plist verification.
-        force_indices = [
-            idx for idx, cmd in enumerate(commands) if cmd == ["hdiutil", "detach", "-force", "/dev/disk22"]
-        ]
-        self.assertEqual(len(force_indices), 3)
-        for idx in force_indices:
-            prev_hdiutil = [c for c in commands[:idx] if c[0] == "hdiutil"][-1]
-            self.assertEqual(prev_hdiutil, ["hdiutil", "info", "-plist"])
+        # Exact unfiltered call sequence: mdutil + flush MUST precede the pre-force
+        # hdiutil info check, and EVERY -force call must immediately follow hdiutil info
+        # with zero commands or flushes in between.
+        self.assertEqual(
+            events,
+            [
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "detach", "/dev/disk22"),
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "detach", "/dev/disk22"),
+                ("hdiutil", "info", "-plist"),
+                ("mdutil", "-i", "off", real_mp),
+                ("flush",),
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "detach", "-force", "/dev/disk22"),
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "detach", "-force", "/dev/disk22"),
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "detach", "-force", "/dev/disk22"),
+                ("hdiutil", "info", "-plist"),
+            ],
+        )
+
+    def test_force_detach_aborts_cleanly_when_device_recycled_during_mdutil_and_sync(self):
+        # Regression for TOCTOU window: image A detaches and unrelated image B takes
+        # /dev/disk22 during mdutil/os.sync before -force. The immediate pre-force
+        # hdiutil info check MUST detect not_attached and NEVER issue -force.
+        dmg_a = os.path.join(self.root, "image-a.dmg")
+        dmg_b = os.path.join(self.root, "image-b.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        os.makedirs(mountpoint, exist_ok=True)
+        real_mp = os.path.realpath(mountpoint)
+        events = []
+        state = {"recycled": False}
+
+        def fake_subprocess_run(cmd, **kwargs):
+            events.append(tuple(cmd))
+            if cmd == ["hdiutil", "info", "-plist"]:
+                if not state["recycled"]:
+                    return _completed(
+                        cmd,
+                        stdout=_info_plist_for([(os.path.realpath(dmg_a), "/dev/disk22", real_mp)]),
+                    )
+                return _completed(
+                    cmd,
+                    stdout=_info_plist_for([(os.path.realpath(dmg_b), "/dev/disk22", "/Volumes/Other")]),
+                )
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            if cmd == ["mdutil", "-i", "off", real_mp]:
+                # Simulate image A detaching and image B claiming /dev/disk22 during mdutil!
+                state["recycled"] = True
+                return _completed(cmd, returncode=0)
+            if cmd[:3] == ["hdiutil", "detach", "-force"]:
+                raise AssertionError("Must NEVER invoke -force on /dev/disk22 recycled to image B")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
+            mock.patch.object(self.mac, "_flush_filesystem_buffers", side_effect=lambda: events.append(("flush",))),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            self.mac._detach_dmg_mount(
+                mountpoint,
+                image_path=dmg_a,
+                device="/dev/disk22",
+                attempts=1,
+                force_attempts=4,
+                sleep_fn=lambda _: None,
+            )
+
+        self.assertEqual(
+            events,
+            [
+                ("hdiutil", "info", "-plist"),
+                ("hdiutil", "detach", "/dev/disk22"),
+                ("hdiutil", "info", "-plist"),
+                ("mdutil", "-i", "off", real_mp),
+                ("flush",),
+                ("hdiutil", "info", "-plist"),
+            ],
+        )
+
+    def test_regular_and_force_phases_fail_closed_immediately_on_unknown_or_missing_device(self):
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        attached_valid = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22")])
+        attached_no_dev = _plist_bytes(
+            {
+                "images": [
+                    {
+                        "image-path": os.path.realpath(dmg_path),
+                        "system-entities": [{"content-hint": "Apple_HFS", "dev-entry": "/Volumes/Bad"}],
+                    }
+                ]
+            }
+        )
+        unknown_info = _completed(["hdiutil", "info", "-plist"], returncode=1, stderr=b"info err\n")
+
+        # 1. Regular pre-detach: unknown OR attached-with-missing-device halts on attempt 1 (0 sleeps, 0 detach).
+        for label, first_resp in (
+            ("unknown", unknown_info),
+            ("missing_dev", _completed(["hdiutil", "info", "-plist"], stdout=attached_no_dev)),
+        ):
+            with self.subTest(phase="regular_pre", case=label):
+                commands = []
+                sleeps = []
+
+                def fake_run(cmd, _resp=first_resp, **kwargs):
+                    commands.append(cmd)
+                    if cmd == ["hdiutil", "info", "-plist"]:
+                        return _resp
+                    raise AssertionError(f"Must never run {cmd} after {label}")
+
+                with (
+                    mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(sys, "stderr", io.StringIO()),
+                ):
+                    with self.assertRaises(self.mac._UnconfirmedDmgDetachError):
+                        self.mac._detach_dmg_mount(
+                            mountpoint,
+                            image_path=dmg_path,
+                            device="/dev/disk22",
+                            attempts=5,
+                            force_attempts=4,
+                            sleep_fn=sleeps.append,
+                        )
+                self.assertEqual(commands, [["hdiutil", "info", "-plist"]])
+                self.assertEqual(sleeps, [])
+
+        # 2. Regular post-detach (after exit 0): missing_dev halts immediately with 0 retries.
+        commands = []
+        sleeps = []
+        info_calls = [0]
+
+        def fake_regular_post_missing(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd == ["hdiutil", "info", "-plist"]:
+                info_calls[0] += 1
+                return _completed(cmd, stdout=attached_valid if info_calls[0] == 1 else attached_no_dev)
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                return _completed(cmd, returncode=0)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_regular_post_missing),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaises(self.mac._UnconfirmedDmgDetachError):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=5,
+                    force_attempts=4,
+                    sleep_fn=sleeps.append,
+                )
+        self.assertEqual(
+            commands,
+            [
+                ["hdiutil", "info", "-plist"],
+                ["hdiutil", "detach", "/dev/disk22"],
+                ["hdiutil", "info", "-plist"],
+            ],
+        )
+        self.assertEqual(sleeps, [])
+
+        # 3. Force pre-detach: attached-with-missing-device halts immediately with 0 -force calls.
+        commands = []
+        info_calls = [0]
+
+        def fake_force_pre_missing(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd == ["hdiutil", "info", "-plist"]:
+                info_calls[0] += 1
+                return _completed(cmd, stdout=attached_valid if info_calls[0] == 1 else attached_no_dev)
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            raise AssertionError(f"Must never call -force without validated device: {cmd}")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_force_pre_missing),
+            mock.patch.object(self.mac, "_flush_filesystem_buffers"),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(self.mac._UnconfirmedDmgDetachError, "Refusing hdiutil detach -force"):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=1,
+                    force_attempts=4,
+                    sleep_fn=lambda _: None,
+                )
+        self.assertEqual(commands.count(["hdiutil", "detach", "-force", "/dev/disk22"]), 0)
+
+        # 4. Force post-detach: unknown OR attached-with-missing-device halts immediately after 1 -force.
+        for label, post_resp in (
+            ("unknown", unknown_info),
+            ("missing_dev", _completed(["hdiutil", "info", "-plist"], stdout=attached_no_dev)),
+        ):
+            with self.subTest(phase="force_post", case=label):
+                commands = []
+                sleeps = []
+                info_calls = [0]
+
+                def fake_force_post(cmd, _post=post_resp, **kwargs):
+                    commands.append(cmd)
+                    if cmd == ["hdiutil", "info", "-plist"]:
+                        info_calls[0] += 1
+                        if info_calls[0] <= 2:
+                            return _completed(cmd, stdout=attached_valid)
+                        return _post
+                    if cmd[:2] == ["hdiutil", "detach"]:
+                        return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+                    raise AssertionError(f"Unexpected command: {cmd}")
+
+                with (
+                    mock.patch.object(self.mac.subprocess, "run", side_effect=fake_force_post),
+                    mock.patch.object(self.mac, "_flush_filesystem_buffers"),
+                    mock.patch.object(sys, "stderr", io.StringIO()),
+                ):
+                    with self.assertRaisesRegex(
+                        self.mac._UnconfirmedDmgDetachError, "Failed to confirm DMG .* is detached"
+                    ):
+                        self.mac._detach_dmg_mount(
+                            mountpoint,
+                            image_path=dmg_path,
+                            device="/dev/disk22",
+                            attempts=1,
+                            force_attempts=4,
+                            sleep_fn=sleeps.append,
+                        )
+                self.assertEqual(commands.count(["hdiutil", "detach", "-force", "/dev/disk22"]), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_hdiutil_info_timeout_fails_closed_immediately_with_explicit_timeout(self):
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        seen_timeouts = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                seen_timeouts.append(kwargs.get("timeout"))
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+            raise AssertionError(f"Must never invoke {cmd} after hdiutil info timeout")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(self.mac._UnconfirmedDmgDetachError, "timed out"):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=3,
+                    force_attempts=4,
+                    info_timeout=12,
+                    max_total_seconds=60.0,
+                )
+
+        self.assertEqual(seen_timeouts, [12.0])
+
+    def test_hdiutil_detach_timeout_and_wall_clock_budget_exhaustion(self):
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
+        mountpoint = os.path.join(self.root, "mnt")
+        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22")])
+        clock = {"now": 100.0}
+        sleeps = []
+        seen_detach_timeouts = []
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        def fake_run(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(cmd, stdout=attached_info)
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                seen_detach_timeouts.append(kwargs.get("timeout"))
+                # First detach hangs for 7s and times out; second hangs for 4.5s (leaving 0.5s).
+                if len(seen_detach_timeouts) == 1:
+                    clock["now"] += 7.0
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+                clock["now"] += 4.5
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+            raise AssertionError(f"Should not run {cmd} once wall-clock budget expires")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(self.mac._UnconfirmedDmgDetachError, "Timed out detaching DMG"):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=5,
+                    force_attempts=4,
+                    info_timeout=15,
+                    detach_timeout=30,
+                    max_total_seconds=12.0,
+                    monotonic_fn=fake_monotonic,
+                    sleep_fn=fake_sleep,
+                )
+
+        # First detach capped to remaining 12.0s; after 7s + 1s sleep, second capped to 4.0s;
+        # then remaining is 0 -> stops immediately before entering -force!
+        self.assertEqual(seen_detach_timeouts, [12.0, 4.0])
+        self.assertEqual(sleeps, [1])
+
+        # Also test budget exhaustion capping backoff sleep inside the -force loop.
+        clock["now"] = 200.0
+        sleeps.clear()
+        force_timeouts = []
+
+        def fake_run_force_budget(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(cmd, stdout=attached_info)
+            if cmd == ["hdiutil", "detach", "/dev/disk22"]:
+                clock["now"] += 2.0
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            if cmd == ["hdiutil", "detach", "-force", "/dev/disk22"]:
+                force_timeouts.append(kwargs.get("timeout"))
+                clock["now"] += 2.5
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run_force_budget),
+            mock.patch.object(self.mac, "_flush_filesystem_buffers"),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(self.mac._UnconfirmedDmgDetachError, "Timed out detaching DMG"):
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    device="/dev/disk22",
+                    attempts=1,
+                    force_attempts=4,
+                    info_timeout=15,
+                    detach_timeout=30,
+                    max_total_seconds=5.0,
+                    monotonic_fn=fake_monotonic,
+                    sleep_fn=fake_sleep,
+                )
+
+        # 2.0s regular + 2.5s force1 -> 0.5s left -> backoff 1s capped to 0.5s -> budget hits 0 -> aborts.
+        self.assertEqual(force_timeouts, [3.0])
+        self.assertEqual(sleeps, [0.5])
 
     def test_force_detach_short_circuits_when_detached_between_retries_without_touching_recycled_device(self):
         dmg_a = os.path.join(self.root, "image-a.dmg")
@@ -886,9 +1324,10 @@ class DetachDmgMountTest(unittest.TestCase):
         dmg_path = os.path.join(self.root, "rw-layout.dmg")
         mountpoint = os.path.join(self.root, "mnt")
         os.makedirs(mountpoint, exist_ok=True)
-        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22")])
+        real_mp = os.path.realpath(mountpoint)
+        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)])
         lsof_lines = ["COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME"] + [
-            f"mds_stores  {900 + i} root  {i + 3}r   REG   1,22     4096   {100 + i} {mountpoint}/file-{i}"
+            f"mds_stores  {900 + i} root  {i + 3}r   REG   1,22     4096   {100 + i} {real_mp}/file-{i}"
             for i in range(35)
         ]
         lsof_payload = ("\n".join(lsof_lines) + "\n").encode("utf-8")
@@ -903,17 +1342,19 @@ class DetachDmgMountTest(unittest.TestCase):
                     returncode=16,
                     stderr=b'hdiutil: couldn\'t eject "disk22" - Resource busy\n',
                 )
-            if cmd == ["mdutil", "-i", "off", mountpoint]:
+            if cmd == ["mdutil", "-i", "off", real_mp]:
                 return _completed(cmd, returncode=1, stderr=b"Try as root\n")
-            if cmd[0] == "lsof":
-                seen_lsof_cmds.append((cmd, kwargs.get("timeout")))
-                return _completed(cmd, returncode=0, stdout=lsof_payload)
             raise AssertionError(f"Unexpected command: {cmd}")
+
+        def fake_popen(cmd, **kwargs):
+            seen_lsof_cmds.append(cmd)
+            return _FakePopen(stdout_bytes=lsof_payload, returncode=0)
 
         stderr_buf = io.StringIO()
         sleeps = []
         with (
             mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subprocess_run),
+            mock.patch.object(self.mac.subprocess, "Popen", side_effect=fake_popen),
             mock.patch.object(self.mac.os.path, "ismount", return_value=True),
             mock.patch.object(self.mac.shutil, "which", side_effect=lambda name: f"/usr/sbin/{name}"),
             mock.patch.object(self.mac, "_flush_filesystem_buffers"),
@@ -930,10 +1371,7 @@ class DetachDmgMountTest(unittest.TestCase):
                 )
 
         self.assertEqual(sleeps, [1, 2, 4])
-        self.assertEqual(
-            seen_lsof_cmds,
-            [(["lsof", "-nP", "+f", "--", mountpoint], self.mac._LSOF_TIMEOUT_SECONDS)],
-        )
+        self.assertEqual(seen_lsof_cmds, [["lsof", "-nP", "+f", "--", real_mp]])
         err_msg = str(ctx.exception)
         self.assertIn("mds_stores", err_msg)
         self.assertIn("... (truncated)", err_msg)
@@ -943,37 +1381,49 @@ class DetachDmgMountTest(unittest.TestCase):
         )
         self.assertIn("mds_stores", stderr_buf.getvalue())
 
-    def test_force_detach_diagnostics_device_fallback_and_graceful_degradation_on_lsof_errors(self):
+    def test_force_detach_diagnostics_discovers_dynamic_partitions_and_degrades_on_lsof_errors(self):
         dmg_path = os.path.join(self.root, "rw-layout.dmg")
         mountpoint = os.path.join(self.root, "mnt")
         os.makedirs(mountpoint, exist_ok=True)
-        attached_info = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22")])
+        real_mp = os.path.realpath(mountpoint)
+        # Fresh hdiutil info exposes s1, s2, and s3 partitions (not hardcoded s1/s2!).
+        attached_multi = _info_plist_for(
+            [
+                (
+                    os.path.realpath(dmg_path),
+                    "/dev/disk22",
+                    None,
+                    ("/dev/disk22s2", "/dev/disk22s3"),
+                )
+            ]
+        )
         real_exists = os.path.exists
 
         def fake_exists(path):
-            if path == "/dev/disk22":
+            if path in ("/dev/disk22", "/dev/disk22s1", "/dev/disk22s2", "/dev/disk22s3"):
                 return True
-            if path in ("/dev/disk22s1", "/dev/disk22s2"):
-                return False
             return real_exists(path)
 
-        # Case 1: unmounted dir (ismount=False) falls back to device-level lsof,
-        # and accepts valid stdout even when lsof exits 1.
+        # Case 1: unmounted image falls back dynamically to ALL validated device nodes from fresh hdiutil info.
+        seen_popen_cmds = []
+
         def fake_run_device_holder(cmd, **kwargs):
             if cmd == ["hdiutil", "info", "-plist"]:
-                return _completed(cmd, stdout=attached_info)
+                return _completed(cmd, stdout=attached_multi)
             if cmd[:2] == ["hdiutil", "detach"]:
                 return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
-            if cmd == ["lsof", "-nP", "--", "/dev/disk22"]:
-                return _completed(
-                    cmd,
-                    returncode=1,
-                    stdout=b"COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nmds 123 root 4r BLK 1,22 0t0 /dev/disk22\n",
-                )
             raise AssertionError(f"Unexpected command: {cmd}")
+
+        def fake_popen_device_holder(cmd, **kwargs):
+            seen_popen_cmds.append(cmd)
+            return _FakePopen(
+                stdout_bytes=b"COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nmds 123 root 4r BLK 1,22 0t0 /dev/disk22s3\n",
+                returncode=1,
+            )
 
         with (
             mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run_device_holder),
+            mock.patch.object(self.mac.subprocess, "Popen", side_effect=fake_popen_device_holder),
             mock.patch.object(self.mac.os.path, "ismount", return_value=False),
             mock.patch.object(self.mac.os.path, "exists", side_effect=fake_exists),
             mock.patch.object(self.mac.shutil, "which", return_value="/usr/sbin/lsof"),
@@ -988,44 +1438,94 @@ class DetachDmgMountTest(unittest.TestCase):
                     force_attempts=2,
                     sleep_fn=lambda _: None,
                 )
+        self.assertEqual(
+            seen_popen_cmds,
+            [["lsof", "-nP", "--", "/dev/disk22", "/dev/disk22s1", "/dev/disk22s2", "/dev/disk22s3"]],
+        )
         self.assertIn("mds 123 root", str(ctx.exception))
 
-        # Case 2: lsof timeout and OSError must never mask _UnconfirmedDmgDetachError.
-        for lsof_exc, expected_note in (
-            (subprocess.TimeoutExpired(["lsof"], 5), "timed out"),
-            (OSError("lsof unavailable"), "lsof unavailable"),
-        ):
-            def fake_run_lsof_fail(cmd, _exc=lsof_exc, **kwargs):
-                if cmd == ["hdiutil", "info", "-plist"]:
-                    return _completed(cmd, stdout=attached_info)
-                if cmd[:2] == ["hdiutil", "detach"]:
-                    return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
-                if cmd[0] == "lsof":
-                    raise _exc
-                raise AssertionError(f"Unexpected command: {cmd}")
+        # Case 2: Popen OSError and timeout must never mask _UnconfirmedDmgDetachError.
+        attached_mp = _info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)])
 
-            with (
-                mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run_lsof_fail),
-                mock.patch.object(self.mac.os.path, "ismount", return_value=True),
-                mock.patch.object(self.mac.os.path, "exists", return_value=False),
-                mock.patch.object(
-                    self.mac.shutil,
-                    "which",
-                    side_effect=lambda name: "/usr/sbin/lsof" if name == "lsof" else None,
-                ),
-                mock.patch.object(self.mac, "_flush_filesystem_buffers"),
-                mock.patch.object(sys, "stderr", io.StringIO()),
-            ):
-                with self.assertRaises(self.mac._UnconfirmedDmgDetachError) as ctx:
-                    self.mac._detach_dmg_mount(
-                        mountpoint,
-                        image_path=dmg_path,
-                        attempts=1,
-                        force_attempts=1,
-                        sleep_fn=lambda _: None,
-                    )
-            self.assertIn("still attached as /dev/disk22", str(ctx.exception))
-            self.assertIn(expected_note, str(ctx.exception))
+        def fake_run_lsof_err(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(cmd, stdout=attached_mp)
+            if cmd[:2] == ["hdiutil", "detach"]:
+                return _completed(cmd, returncode=16, stderr=b"Resource busy\n")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with (
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_run_lsof_err),
+            mock.patch.object(self.mac.subprocess, "Popen", side_effect=OSError("lsof unavailable")),
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.os.path, "exists", return_value=False),
+            mock.patch.object(
+                self.mac.shutil,
+                "which",
+                side_effect=lambda name: "/usr/sbin/lsof" if name == "lsof" else None,
+            ),
+            mock.patch.object(self.mac, "_flush_filesystem_buffers"),
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaises(self.mac._UnconfirmedDmgDetachError) as ctx:
+                self.mac._detach_dmg_mount(
+                    mountpoint,
+                    image_path=dmg_path,
+                    attempts=1,
+                    force_attempts=1,
+                    sleep_fn=lambda _: None,
+                )
+        self.assertIn("still attached as /dev/disk22", str(ctx.exception))
+        self.assertIn("lsof unavailable", str(ctx.exception))
+
+        # Case 3: lsof timeout in _run_bounded_diagnostic_command degrades gracefully.
+        hanging_proc = _FakePopen(stdout_bytes=b"", hang=True)
+        ticks = iter([0.0, 6.0, 6.0])
+        with mock.patch.object(self.mac.subprocess, "Popen", return_value=hanging_proc):
+            out, note = self.mac._run_bounded_diagnostic_command(
+                ["lsof", "-nP", "+f", "--", real_mp],
+                timeout=5,
+                monotonic_fn=lambda: next(ticks, 6.0),
+            )
+        self.assertEqual(out, "")
+        self.assertIn("timed out", note)
+        self.assertTrue(hanging_proc.terminated)
+        self.assertTrue(hanging_proc.waited)
+
+    def test_run_bounded_diagnostic_command_terminates_huge_output_process_early_without_zombies(self):
+        # Spawn a real Python process that would emit ~40 MB if buffered unboundedly,
+        # and verify incremental bounded reading stops early, truncates cleanly, and
+        # terminates + reaps the child without leaving a zombie.
+        real_popen = subprocess.Popen
+        created_procs = []
+
+        def tracking_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created_procs.append(proc)
+            return proc
+
+        noisy_script = (
+            "import sys\n"
+            "for i in range(500000):\n"
+            "    sys.stdout.write(f'mds_stores {1000 + i} root 3r REG 1,22 4096 {i} /mnt/item-{i}\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with mock.patch.object(self.mac.subprocess, "Popen", side_effect=tracking_popen):
+            output, note = self.mac._run_bounded_diagnostic_command(
+                [sys.executable, "-c", noisy_script],
+                timeout=5,
+                max_lines=10,
+                max_chars=800,
+                max_bytes=4096,
+            )
+
+        self.assertEqual(note, "")
+        self.assertIn("mds_stores 1000", output)
+        self.assertTrue(output.endswith("... (truncated)"))
+        self.assertLessEqual(len(output.splitlines()), 11)
+        self.assertLessEqual(len(output), 800 + len("\n... (truncated)"))
+        self.assertEqual(len(created_procs), 1)
+        self.assertIsNotNone(created_procs[0].poll())
 
 
 class SpotlightOptOutTest(unittest.TestCase):
@@ -1034,60 +1534,148 @@ class SpotlightOptOutTest(unittest.TestCase):
         self.root = tempfile.mkdtemp(prefix="linger-dmg-spotlight-unit-")
         self.addCleanup(shutil.rmtree, self.root, True)
 
-    def test_suppress_dmg_indexing_writes_markers_and_guards_mdutil_behind_ismount(self):
+    def test_suppress_dmg_indexing_requires_verified_mount_and_image_ownership(self):
         mp = os.path.join(self.root, "mnt")
         os.makedirs(mp, exist_ok=True)
+        real_mp = os.path.realpath(mp)
+        dmg_path = os.path.join(self.root, "rw-layout.dmg")
         seen_cmds = []
 
         def fake_subproc(cmd, **kwargs):
             seen_cmds.append((cmd, kwargs.get("timeout")))
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(
+                    cmd,
+                    stdout=_info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", real_mp)]),
+                )
             return _completed(cmd, returncode=0)
 
-        # When ismount is False, markers are written but mdutil is NOT invoked
-        # so it can never disable Spotlight on the host root volume.
+        # 1. When ismount is False -> refuses completely (no markers written, no mdutil).
         with (
             mock.patch.object(self.mac.os.path, "ismount", return_value=False),
             mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
             mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subproc),
         ):
-            self.mac._suppress_dmg_indexing(mp)
-
-        self.assertTrue(os.path.isfile(os.path.join(mp, ".metadata_never_index")))
-        self.assertEqual(os.path.getsize(os.path.join(mp, ".metadata_never_index")), 0)
-        self.assertTrue(os.path.isfile(os.path.join(mp, ".fseventsd", "no_log")))
-        self.assertEqual(os.path.getsize(os.path.join(mp, ".fseventsd", "no_log")), 0)
+            self.assertFalse(self.mac._suppress_dmg_indexing(mp, image_path=dmg_path))
+        self.assertFalse(os.path.exists(os.path.join(mp, ".metadata_never_index")))
+        self.assertFalse(os.path.exists(os.path.join(mp, ".fseventsd")))
         self.assertEqual(seen_cmds, [])
 
-        # When ismount is True, mdutil -i off <mp> runs with bounded timeout.
+        # 2. When ismount is True but hdiutil info does NOT bind image_path to mp -> refuses completely.
+        other_mp = os.path.realpath(os.path.join(self.root, "other-mnt"))
+        with (
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
+            mock.patch.object(
+                self.mac.subprocess,
+                "run",
+                return_value=_completed(
+                    ["hdiutil", "info", "-plist"],
+                    stdout=_info_plist_for([(os.path.realpath(dmg_path), "/dev/disk22", other_mp)]),
+                ),
+            ),
+        ):
+            self.assertFalse(self.mac._suppress_dmg_indexing(mp, image_path=dmg_path))
+        self.assertFalse(os.path.exists(os.path.join(mp, ".metadata_never_index")))
+        self.assertFalse(os.path.exists(os.path.join(mp, ".fseventsd")))
+
+        # 3. When ismount is True AND hdiutil info binds image_path to real_mp -> writes markers & runs mdutil.
         with (
             mock.patch.object(self.mac.os.path, "ismount", return_value=True),
             mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
             mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subproc),
         ):
-            self.mac._suppress_dmg_indexing(mp)
+            self.assertTrue(self.mac._suppress_dmg_indexing(mp, image_path=dmg_path))
 
+        self.assertTrue(os.path.isfile(os.path.join(mp, ".metadata_never_index")))
+        self.assertEqual(os.path.getsize(os.path.join(mp, ".metadata_never_index")), 0)
+        self.assertTrue(os.path.isfile(os.path.join(mp, ".fseventsd", "no_log")))
+        self.assertEqual(os.path.getsize(os.path.join(mp, ".fseventsd", "no_log")), 0)
         self.assertEqual(
             seen_cmds,
-            [(["mdutil", "-i", "off", mp], self.mac._MDUTIL_TIMEOUT_SECONDS)],
+            [
+                (["hdiutil", "info", "-plist"], self.mac._HDIUTIL_INFO_TIMEOUT_SECONDS),
+                (["mdutil", "-i", "off", real_mp], self.mac._MDUTIL_TIMEOUT_SECONDS),
+            ],
         )
 
+    def test_suppress_dmg_indexing_blocks_symlinks_without_touching_outside_targets(self):
+        outside_dir = os.path.join(self.root, "outside-dir")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_marker = os.path.join(self.root, "outside-marker.txt")
+        outside_nolog = os.path.join(self.root, "outside-nolog.txt")
+
+        # Case 1: mountpoint itself is a symlink -> refused via lstat before touching outside_dir.
+        sym_mp = os.path.join(self.root, "sym-mnt")
+        os.symlink(outside_dir, sym_mp)
+        with (
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
+            mock.patch.object(self.mac.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(self.mac._suppress_dmg_indexing(sym_mp))
+            self.assertFalse(self.mac._disable_spotlight_for_mount(sym_mp))
+        run_mock.assert_not_called()
+        self.assertEqual(os.listdir(outside_dir), [])
+
+        # Case 2: .metadata_never_index and .fseventsd inside mountpoint are symlinks to outside targets.
+        mp_sym_entries = os.path.join(self.root, "mnt-sym-entries")
+        os.makedirs(mp_sym_entries, exist_ok=True)
+        os.symlink(outside_marker, os.path.join(mp_sym_entries, ".metadata_never_index"))
+        os.symlink(outside_dir, os.path.join(mp_sym_entries, ".fseventsd"))
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.shutil, "which", return_value=None),
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            self.mac._suppress_dmg_indexing(mp_sym_entries)
+        self.assertFalse(os.path.exists(outside_marker))
+        self.assertFalse(os.path.exists(os.path.join(outside_dir, "no_log")))
+        self.assertIn("warning: failed to write", stderr_buf.getvalue())
+
+        # Case 3: .fseventsd is a real dir, but .fseventsd/no_log is a symlink to outside_nolog.
+        mp_sym_nolog = os.path.join(self.root, "mnt-sym-nolog")
+        os.makedirs(os.path.join(mp_sym_nolog, ".fseventsd"), exist_ok=True)
+        os.symlink(outside_nolog, os.path.join(mp_sym_nolog, ".fseventsd", "no_log"))
+        stderr_buf2 = io.StringIO()
+        with (
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.shutil, "which", return_value=None),
+            mock.patch.object(sys, "stderr", stderr_buf2),
+        ):
+            self.mac._suppress_dmg_indexing(mp_sym_nolog)
+        self.assertTrue(os.path.isfile(os.path.join(mp_sym_nolog, ".metadata_never_index")))
+        self.assertFalse(os.path.exists(outside_nolog))
+        self.assertIn("warning: failed to write", stderr_buf2.getvalue())
+
     def test_suppress_dmg_indexing_is_nonfatal_on_oserror_and_mdutil_failures(self):
-        missing_mp = os.path.join(self.root, "does-not-exist")
+        mp = os.path.join(self.root, "mnt-ro")
+        os.makedirs(mp, exist_ok=True)
+        real_mp = os.path.realpath(mp)
+        real_os_open = os.open
+
+        def fail_marker_open(path, flags, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None:
+                raise PermissionError("read-only volume")
+            return real_os_open(path, flags, *args, **kwargs)
+
         stderr_buf = io.StringIO()
         for effect in (
-            _completed(["mdutil", "-i", "off", missing_mp], returncode=1, stderr=b"Try as root"),
-            subprocess.TimeoutExpired(["mdutil", "-i", "off", missing_mp], 5),
+            _completed(["mdutil", "-i", "off", real_mp], returncode=1, stderr=b"Try as root"),
+            subprocess.TimeoutExpired(["mdutil", "-i", "off", real_mp], 5),
             OSError("mdutil exec error"),
         ):
             with (
                 mock.patch.object(self.mac.os.path, "ismount", return_value=True),
                 mock.patch.object(self.mac.shutil, "which", return_value="/usr/bin/mdutil"),
                 mock.patch.object(self.mac.subprocess, "run", side_effect=[effect]),
-                mock.patch.object(self.mac.os, "makedirs", side_effect=PermissionError("ro")),
+                mock.patch.object(self.mac.os, "open", side_effect=fail_marker_open),
+                mock.patch.object(self.mac.os, "mkdir", side_effect=PermissionError("ro")),
                 mock.patch.object(sys, "stderr", stderr_buf),
             ):
                 # Must never raise even when both marker writes and mdutil fail.
-                self.mac._suppress_dmg_indexing(missing_mp)
+                self.mac._suppress_dmg_indexing(mp)
         self.assertIn("warning: failed to write", stderr_buf.getvalue())
 
 
@@ -1120,14 +1708,25 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             }
         )
         attach_cmds = []
+        seen_mp = []
+        expected_rw = os.path.join(os.path.realpath(real_work), "rw-layout.dmg")
 
         def fake_run(*cmd, **kwargs):
             if cmd[:2] == ("hdiutil", "attach"):
                 attach_cmds.append(cmd)
+                seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
                 return _completed(cmd, returncode=0, stdout=attach_plist)
             if cmd[:4] == ("diskutil", "image", "create", "from"):
                 with open(cmd[-1], "wb") as out:
                     out.write(b"ULMO")
+            return _completed(cmd, returncode=0)
+
+        def fake_subproc_run(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(
+                    cmd,
+                    stdout=_info_plist_for([(expected_rw, "/dev/disk21", seen_mp[0])]),
+                )
             return _completed(cmd, returncode=0)
 
         with (
@@ -1135,6 +1734,10 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
             mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=True),
             mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subproc_run),
+            mock.patch.object(
+                self.mac.os.path, "ismount", side_effect=lambda p: bool(seen_mp and p == seen_mp[0])
+            ),
             mock.patch.object(self.mac, "_detach_dmg_mount") as detach_mock,
             mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
             mock.patch.object(sys, "stderr", io.StringIO()),
@@ -1160,20 +1763,22 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
         # rmdir refuses ENOTEMPTY instead of calling shutil.rmtree; clean up test dir.
         self.addCleanup(shutil.rmtree, mp, True)
 
-        expected_rw = os.path.join(os.path.realpath(real_work), "rw-layout.dmg")
         detach_mock.assert_called_once_with(mp, image_path=expected_rw, device="/dev/disk21")
 
     def test_build_dmg_ulmo_writes_spotlight_opt_out_before_copy_and_flushes_before_detach(self):
         stage = self._make_stage()
         workdir = os.path.join(self.root, "work")
         os.makedirs(workdir, exist_ok=True)
+        expected_rw = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
         output = os.path.join(self.root, "out", "LingerX.dmg")
         seen_mp = []
+        mounted = [False]
         events = []
 
         def fake_run(*cmd, **kwargs):
             if cmd[:2] == ("hdiutil", "attach"):
                 seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
+                mounted[0] = True
                 return _completed(
                     cmd,
                     stdout=_plist_bytes(
@@ -1194,11 +1799,20 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
                     out.write(b"ULMO")
             return _completed(cmd)
 
+        def fake_subproc_run(cmd, **kwargs):
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(
+                    cmd,
+                    stdout=_info_plist_for([(expected_rw, "/dev/disk28", seen_mp[0])]),
+                )
+            return _completed(cmd, returncode=0)
+
         def fake_flush():
             events.append(("flush",))
 
         def fake_detach(mp, **kwargs):
             events.append(("detach",))
+            mounted[0] = False
             for root_dir, dirnames, filenames in os.walk(mp, topdown=False):
                 for name in filenames:
                     os.unlink(os.path.join(root_dir, name))
@@ -1214,6 +1828,10 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
             mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=True),
             mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subproc_run),
+            mock.patch.object(
+                self.mac.os.path, "ismount", side_effect=lambda p: bool(mounted[0] and seen_mp and p == seen_mp[0])
+            ),
             mock.patch.object(self.mac, "_flush_filesystem_buffers", side_effect=fake_flush),
             mock.patch.object(self.mac, "_detach_dmg_mount", side_effect=fake_detach),
             mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
@@ -1227,6 +1845,62 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             self.assertTrue(has_nolog)
         self.assertLess(events.index(("flush",)), events.index(("detach",)))
         self.assertFalse(os.path.exists(seen_mp[0]))
+
+    def test_primary_staging_exception_not_masked_when_flush_detach_and_stderr_all_fail(self):
+        stage = self._make_stage()
+        workdir = os.path.join(self.root, "work")
+        os.makedirs(workdir, exist_ok=True)
+        expected_rw = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
+        output = os.path.join(self.root, "out", "LingerX.dmg")
+        seen_mp = []
+        primary_err = RuntimeError("primary cp failure: disk full")
+
+        class _BrokenStderr:
+            def write(self, _data):
+                raise OSError("broken stderr pipe")
+
+            def flush(self):
+                raise OSError("broken stderr pipe")
+
+        def fake_run(*cmd, **kwargs):
+            if cmd[:2] == ("hdiutil", "create"):
+                with open(expected_rw, "wb") as out:
+                    out.write(b"rw")
+                return _completed(cmd)
+            if cmd[:2] == ("hdiutil", "attach"):
+                seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
+                return _completed(
+                    cmd,
+                    stdout=_plist_bytes(
+                        {"system-entities": [{"content-hint": "GUID_partition_scheme", "dev-entry": "/dev/disk29"}]}
+                    ),
+                )
+            if cmd[0] == "cp":
+                raise primary_err
+            return _completed(cmd)
+
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_flush_filesystem_buffers", side_effect=RuntimeError("sync fail")),
+            mock.patch.object(
+                self.mac,
+                "_detach_dmg_mount",
+                side_effect=self.mac._UnconfirmedDmgDetachError("detach busy"),
+            ),
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+            mock.patch.object(sys, "stderr", _BrokenStderr()),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
+        self.addCleanup(shutil.rmtree, seen_mp[0], True)
+        self.assertIs(ctx.exception, primary_err)
+        rmtree_mock.assert_not_called()
+        # Because detach was NOT confirmed, neither mountpoint nor rw-layout.dmg was removed.
+        self.assertTrue(os.path.isdir(seen_mp[0]))
+        self.assertTrue(os.path.isfile(expected_rw))
 
     def test_remove_empty_mountpoint_refuses_ismount_or_changed_identity_and_never_uses_rmtree(self):
         mp = os.path.realpath(tempfile.mkdtemp(prefix="linger-mp-guard-", dir=self.root))
@@ -1887,14 +2561,14 @@ class RealMacOsDmgDetachSmokeTest(unittest.TestCase):
         self.assertTrue(os.path.ismount(mountpoint))
 
         try:
-            self.mac._suppress_dmg_indexing(mountpoint)
+            self.assertTrue(self.mac._suppress_dmg_indexing(mountpoint, image_path=self.rw_dmg))
             self.assertTrue(os.path.isfile(os.path.join(mountpoint, ".metadata_never_index")))
             self.assertTrue(os.path.isfile(os.path.join(mountpoint, ".fseventsd", "no_log")))
 
             with open(os.path.join(mountpoint, "holder.txt"), "w", encoding="utf-8") as hold:
                 hold.write("open-fd-for-lsof\n")
                 hold.flush()
-                holders = self.mac._collect_dmg_busy_diagnostics(mountpoint, device=dev_entry)
+                holders = self.mac._collect_dmg_busy_diagnostics(mountpoint, image_path=self.rw_dmg)
                 self.assertIn(str(os.getpid()), holders)
                 self.assertIn("holder.txt", holders)
 
