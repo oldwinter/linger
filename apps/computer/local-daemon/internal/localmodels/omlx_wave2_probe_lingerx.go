@@ -214,10 +214,19 @@ func ParseOMLXCacheProbe(body []byte, fallbackModelID string, now time.Time) (OM
 	coldTokens := firstPositiveInt(doc.ColdSSDTokens, doc.SSDTokens, doc.ColdTokens)
 	missTokens := firstPositiveInt(doc.MissTokens, doc.UncachedToks)
 
+	hotBlockWeight := float64(hotBlocks)
+	coldBlockWeight := float64(coldBlocks)
+	missBlockWeight := float64(missBlocks)
+	hotTokenWeight := float64(hotTokens)
+	coldTokenWeight := float64(coldTokens)
+	missTokenWeight := float64(missTokens)
+
 	if len(doc.Blocks) > 0 {
 		var (
-			aggHotBlocks, aggColdBlocks, aggMissBlocks int64
-			aggHotTokens, aggColdTokens, aggMissTokens int64
+			aggHotBlocks, aggColdBlocks, aggMissBlocks                int64
+			aggHotTokens, aggColdTokens, aggMissTokens                int64
+			aggHotBlockWeight, aggColdBlockWeight, aggMissBlockWeight float64
+			aggHotTokenWeight, aggColdTokenWeight, aggMissTokenWeight float64
 		)
 		for _, blk := range doc.Blocks {
 			state := strings.ToLower(strings.TrimSpace(blk.State))
@@ -228,35 +237,48 @@ func ParseOMLXCacheProbe(body []byte, fallbackModelID string, now time.Time) (OM
 				state = strings.ToLower(strings.TrimSpace(blk.Status))
 			}
 			toks := max(blk.Tokens, 0)
+			tokWeight := float64(toks)
 			switch state {
 			case "hot", "ram", "hot_ram", "memory", "hit_ram":
 				aggHotBlocks = saturatingAddInt64(aggHotBlocks, 1)
 				aggHotTokens = saturatingAddInt64(aggHotTokens, toks)
+				aggHotBlockWeight++
+				aggHotTokenWeight += tokWeight
 			case "ssd", "cold", "cold_ssd", "disk", "paged_ssd", "hit_ssd":
 				aggColdBlocks = saturatingAddInt64(aggColdBlocks, 1)
 				aggColdTokens = saturatingAddInt64(aggColdTokens, toks)
+				aggColdBlockWeight++
+				aggColdTokenWeight += tokWeight
 			default:
 				aggMissBlocks = saturatingAddInt64(aggMissBlocks, 1)
 				aggMissTokens = saturatingAddInt64(aggMissTokens, toks)
+				aggMissBlockWeight++
+				aggMissTokenWeight += tokWeight
 			}
 		}
 		if hotBlocks == 0 {
 			hotBlocks = aggHotBlocks
+			hotBlockWeight = aggHotBlockWeight
 		}
 		if coldBlocks == 0 {
 			coldBlocks = aggColdBlocks
+			coldBlockWeight = aggColdBlockWeight
 		}
 		if missBlocks == 0 {
 			missBlocks = aggMissBlocks
+			missBlockWeight = aggMissBlockWeight
 		}
 		if hotTokens == 0 {
 			hotTokens = aggHotTokens
+			hotTokenWeight = aggHotTokenWeight
 		}
 		if coldTokens == 0 {
 			coldTokens = aggColdTokens
+			coldTokenWeight = aggColdTokenWeight
 		}
 		if missTokens == 0 {
 			missTokens = aggMissTokens
+			missTokenWeight = aggMissTokenWeight
 		}
 	}
 
@@ -286,38 +308,38 @@ func ParseOMLXCacheProbe(body []byte, fallbackModelID string, now time.Time) (OM
 	hitRatio, hasHitRatio := computeRatio(doc.CacheHitRatio, doc.HitRatio)
 
 	switch {
-	case hotTokens > 0 || coldTokens > 0 || missTokens > 0:
-		tokenSum := float64(hotTokens) + float64(coldTokens) + float64(missTokens)
+	case hotTokenWeight > 0 || coldTokenWeight > 0 || missTokenWeight > 0:
+		tokenSum := hotTokenWeight + coldTokenWeight + missTokenWeight
 		denom := max(float64(explicitTotalTokens), tokenSum)
 		if denom > 0 && !math.IsNaN(denom) && !math.IsInf(denom, 0) {
 			if !hasHotRatio {
-				hotRatio = clampRatio01(float64(hotTokens) / denom)
+				hotRatio = clampRatio01(hotTokenWeight / denom)
 			}
 			if !hasColdRatio {
-				coldRatio = clampRatio01(float64(coldTokens) / denom)
+				coldRatio = clampRatio01(coldTokenWeight / denom)
 			}
 			if !hasMissRatio {
-				missRatio = clampRatio01(float64(missTokens) / denom)
+				missRatio = clampRatio01(missTokenWeight / denom)
 			}
 			if !hasHitRatio && !hasHotRatio && !hasColdRatio {
-				hitRatio = clampRatio01((float64(hotTokens) + float64(coldTokens)) / denom)
+				hitRatio = clampRatio01((hotTokenWeight + coldTokenWeight) / denom)
 			}
 		}
-	case hotBlocks > 0 || coldBlocks > 0 || missBlocks > 0:
-		blockSum := float64(hotBlocks) + float64(coldBlocks) + float64(missBlocks)
+	case hotBlockWeight > 0 || coldBlockWeight > 0 || missBlockWeight > 0:
+		blockSum := hotBlockWeight + coldBlockWeight + missBlockWeight
 		denom := max(float64(explicitTotalBlocks), blockSum)
 		if denom > 0 && !math.IsNaN(denom) && !math.IsInf(denom, 0) {
 			if !hasHotRatio {
-				hotRatio = clampRatio01(float64(hotBlocks) / denom)
+				hotRatio = clampRatio01(hotBlockWeight / denom)
 			}
 			if !hasColdRatio {
-				coldRatio = clampRatio01(float64(coldBlocks) / denom)
+				coldRatio = clampRatio01(coldBlockWeight / denom)
 			}
 			if !hasMissRatio {
-				missRatio = clampRatio01(float64(missBlocks) / denom)
+				missRatio = clampRatio01(missBlockWeight / denom)
 			}
 			if !hasHitRatio && !hasHotRatio && !hasColdRatio {
-				hitRatio = clampRatio01((float64(hotBlocks) + float64(coldBlocks)) / denom)
+				hitRatio = clampRatio01((hotBlockWeight + coldBlockWeight) / denom)
 			}
 		}
 	}

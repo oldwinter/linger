@@ -1077,7 +1077,8 @@ func TestParseOMLXCacheProbeOverflowSaturationAndExactRatios(t *testing.T) {
 				resThirds.HotRAMRatio, resThirds.ColdSSDRatio, resThirds.MissRatio, resThirds.CacheHitRatio)
 		}
 
-		// 4. Per-block array aggregation with extreme token counts must saturate without wrapping negative.
+		// 4. Per-block array aggregation with extreme token counts must saturate int64 counters
+		// without wrapping negative while preserving unsaturated same-tier token mass for ratios.
 		resBlockList, err := ParseOMLXCacheProbe([]byte(`{
 			"model_id": "m1",
 			"blocks": [
@@ -1094,6 +1095,74 @@ func TestParseOMLXCacheProbeOverflowSaturationAndExactRatios(t *testing.T) {
 		}
 		if resBlockList.HotRAMRatio != 0.5 || resBlockList.MissRatio != 0.5 || resBlockList.CacheHitRatio != 0.5 {
 			t.Fatalf("block list overflow ratios = %+v", resBlockList)
+		}
+
+		// 5. Two MaxInt64 hot blocks plus one MaxInt64 miss block must retain 2/3 hot/hit and 1/3 miss
+		// ratios rather than clipping same-tier hot token mass to 1*MaxInt64 (0.5) before division.
+		resSameTierMass, err := ParseOMLXCacheProbe([]byte(`{
+			"blocks": [
+				{"state": "hot", "tokens": 9223372036854775807},
+				{"state": "hot", "tokens": 9223372036854775807},
+				{"state": "miss", "tokens": 9223372036854775807}
+			]
+		}`), "", fixedNow)
+		if err != nil {
+			t.Fatalf("ParseOMLXCacheProbe same-tier MaxInt64 mass error: %v", err)
+		}
+		if resSameTierMass.TotalBlocks != 3 ||
+			resSameTierMass.TotalTokens != math.MaxInt64 ||
+			resSameTierMass.HotRAMBlocks != 2 ||
+			resSameTierMass.HotRAMTokens != math.MaxInt64 ||
+			resSameTierMass.MissBlocks != 1 ||
+			resSameTierMass.MissTokens != math.MaxInt64 {
+			t.Fatalf("same-tier MaxInt64 counters = %+v", resSameTierMass)
+		}
+		if math.Abs(resSameTierMass.HotRAMRatio-(2.0/3.0)) > 1e-4 ||
+			math.Abs(resSameTierMass.CacheHitRatio-(2.0/3.0)) > 1e-4 ||
+			math.Abs(resSameTierMass.MissRatio-(1.0/3.0)) > 1e-4 ||
+			resSameTierMass.ColdSSDRatio != 0 {
+			t.Fatalf("same-tier MaxInt64 ratios = (hot=%v cold=%v miss=%v hit=%v), want (~0.6667, 0, ~0.3333, ~0.6667)",
+				resSameTierMass.HotRAMRatio, resSameTierMass.ColdSSDRatio, resSameTierMass.MissRatio, resSameTierMass.CacheHitRatio)
+		}
+
+		// 6. Multi-block MaxInt64 across all three tiers (2 hot + 1 cold + 1 miss), even when
+		// explicit total_tokens is upstream-saturated at MaxInt64, yields exact 0.5 / 0.25 / 0.25 / 0.75.
+		resFourBlocks, err := ParseOMLXCacheProbe([]byte(`{
+			"total_tokens": 9223372036854775807,
+			"blocks": [
+				{"state": "hot", "tokens": 9223372036854775807},
+				{"state": "ram", "tokens": 9223372036854775807},
+				{"state": "cold_ssd", "tokens": 9223372036854775807},
+				{"state": "miss", "tokens": 9223372036854775807}
+			]
+		}`), "", fixedNow)
+		if err != nil {
+			t.Fatalf("ParseOMLXCacheProbe 4-block MaxInt64 error: %v", err)
+		}
+		if resFourBlocks.TotalBlocks != 4 || resFourBlocks.TotalTokens != math.MaxInt64 {
+			t.Fatalf("4-block MaxInt64 totals = (%d, %d), want (4, MaxInt64)", resFourBlocks.TotalBlocks, resFourBlocks.TotalTokens)
+		}
+		if resFourBlocks.HotRAMRatio != 0.5 || resFourBlocks.ColdSSDRatio != 0.25 ||
+			resFourBlocks.MissRatio != 0.25 || resFourBlocks.CacheHitRatio != 0.75 {
+			t.Fatalf("4-block MaxInt64 ratios = %+v", resFourBlocks)
+		}
+
+		// 7. Positive top-level tier counter override takes precedence over blocks without double counting.
+		resOverride, err := ParseOMLXCacheProbe([]byte(`{
+			"hot_ram_tokens": 500,
+			"blocks": [
+				{"state": "hot", "tokens": 9223372036854775807},
+				{"state": "miss", "tokens": 500}
+			]
+		}`), "", fixedNow)
+		if err != nil {
+			t.Fatalf("ParseOMLXCacheProbe override error: %v", err)
+		}
+		if resOverride.HotRAMTokens != 500 || resOverride.MissTokens != 500 || resOverride.TotalTokens != 1000 {
+			t.Fatalf("override counters = %+v, want (500, 500, 1000)", resOverride)
+		}
+		if resOverride.HotRAMRatio != 0.5 || resOverride.MissRatio != 0.5 || resOverride.CacheHitRatio != 0.5 {
+			t.Fatalf("override ratios = %+v, want 0.5/0.5/0.5", resOverride)
 		}
 	})
 

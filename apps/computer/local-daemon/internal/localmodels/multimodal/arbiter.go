@@ -3130,16 +3130,24 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		skipEvictProvider = resolvedProvider
 	}
 	const (
-		maxUnnamedUnloadPasses = 8
-		maxTotalUnloadPasses   = 32
+		maxUnnamedByteShrinkRetries = 7
+		maxChurnUnloadPasses        = 32
 	)
 	evictedResidentGen := make(map[string]uint64)
 	unloadedLLMSet := make(map[string]struct{})
+	hasInitialUnnamedCount := false
+	maxUnnamedCountShrinks := 0
+	unnamedCountShrinks := 0
+	unnamedByteShrinks := 0
+	hasInitialUnpinnedCount := false
+	maxTotalCountShrinks := 0
+	totalCountShrinks := 0
+	churnUnloadPasses := 0
 	pendingUnnamedShrinkCheck := false
-	unnamedUnloadPasses := 0
-	totalUnloadPasses := 0
+	pendingUnloadCheck := false
 	var lastUnnamedCount int
 	var lastUnnamedBytes uint64
+	var lastUnpinnedCount int
 	var yieldedModels []string
 	didYieldAny := false
 	reconciledOnce := false
@@ -3188,9 +3196,10 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 			evictableResidentBytes = saturatingAddUint64(evictableResidentBytes, r.memoryBytes)
 		}
 
-		// Track unnamed unpinned models across unload passes: attempt UnloadModel(ctx, "")
-		// at most once unless unnamed count/bytes strictly decreased, so non-shrinking
-		// unnamed entries promptly mark "" non-evictable instead of spinning.
+		// Track unnamed unpinned models across unload passes: allow strictly
+		// decreasing unnamed counts bounded by the initial unnamed count, keep a
+		// separate bounded allowance for byte-only shrink or ID churn, and mark ""
+		// non-evictable after a single unchanged or growing snapshot.
 		var curUnnamedCount int
 		var curUnnamedBytes uint64
 		for _, m := range snap.unpinnedResident {
@@ -3199,28 +3208,50 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				curUnnamedBytes = saturatingAddUint64(curUnnamedBytes, m.MemoryBytes)
 			}
 		}
+		if !hasInitialUnnamedCount && curUnnamedCount > 0 {
+			hasInitialUnnamedCount = true
+			maxUnnamedCountShrinks = curUnnamedCount
+		}
+		curUnpinnedCount := len(snap.unpinnedResident)
+		if !hasInitialUnpinnedCount && curUnpinnedCount > 0 {
+			hasInitialUnpinnedCount = true
+			maxTotalCountShrinks = curUnpinnedCount
+		}
+		unnamedCountProgressed := false
 		if pendingUnnamedShrinkCheck {
 			pendingUnnamedShrinkCheck = false
-			if curUnnamedCount > 0 {
-				unnamedShrank := (curUnnamedCount < lastUnnamedCount ||
-					(curUnnamedCount == lastUnnamedCount && curUnnamedBytes < lastUnnamedBytes)) &&
-					unnamedUnloadPasses < maxUnnamedUnloadPasses
-				if !unnamedShrank {
+			switch {
+			case curUnnamedCount < lastUnnamedCount && unnamedCountShrinks < maxUnnamedCountShrinks:
+				unnamedCountShrinks++
+				unnamedCountProgressed = true
+			case curUnnamedCount > 0 && curUnnamedCount == lastUnnamedCount &&
+				curUnnamedBytes < lastUnnamedBytes && unnamedByteShrinks < maxUnnamedByteShrinkRetries:
+				unnamedByteShrinks++
+			default:
+				if curUnnamedCount > 0 {
 					unloadedLLMSet[""] = struct{}{}
 				}
+			}
+		}
+		if pendingUnloadCheck {
+			pendingUnloadCheck = false
+			if curUnpinnedCount < lastUnpinnedCount && totalCountShrinks < maxTotalCountShrinks {
+				totalCountShrinks++
+			} else if !unnamedCountProgressed {
+				churnUnloadPasses++
 			}
 		}
 
 		// Likewise, any unpinned LLM we already attempted to unload in this
 		// Acquire pass that is still reported loaded (or after exhausting the
-		// bounded unload-pass cap) must be accounted as non-evictable remaining
-		// memory rather than assumed freed.
+		// bounded churn unload-pass cap) must be accounted as non-evictable
+		// remaining memory rather than assumed freed.
 		unpinned := make([]LoadedModelInfo, 0, len(snap.unpinnedResident))
 		var evictableLLMBytes uint64
 		stillLoadedAfterUnload := false
 		for _, m := range snap.unpinnedResident {
 			_, alreadyUnloaded := unloadedLLMSet[m.ID]
-			if alreadyUnloaded || totalUnloadPasses >= maxTotalUnloadPasses {
+			if alreadyUnloaded || churnUnloadPasses >= maxChurnUnloadPasses {
 				nonEvictableBytes = saturatingAddUint64(nonEvictableBytes, m.MemoryBytes)
 				stillLoadedAfterUnload = true
 				continue
@@ -3333,11 +3364,11 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				}
 				if hasUnnamed {
 					pendingUnnamedShrinkCheck = true
-					unnamedUnloadPasses++
 					lastUnnamedCount = curUnnamedCount
 					lastUnnamedBytes = curUnnamedBytes
 				}
-				totalUnloadPasses++
+				pendingUnloadCheck = true
+				lastUnpinnedCount = curUnpinnedCount
 				yieldedModels = append(yieldedModels, yielded...)
 				didEvictOrUnload = true
 				didYieldAny = true
@@ -3442,11 +3473,11 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				}
 				if hasUnnamed {
 					pendingUnnamedShrinkCheck = true
-					unnamedUnloadPasses++
 					lastUnnamedCount = curUnnamedCount
 					lastUnnamedBytes = curUnnamedBytes
 				}
-				totalUnloadPasses++
+				pendingUnloadCheck = true
+				lastUnpinnedCount = curUnpinnedCount
 				yieldedModels = append(yieldedModels, yielded...)
 				didEvictOrUnload = true
 				didYieldAny = true
