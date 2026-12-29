@@ -712,7 +712,7 @@ func TestSteerHardening664TargetRunTOCTOUAgentRuntimeAndSymmetricLinkTaint(t *te
 	symPayload := `{"messageId":"sym-link-input","sourceInboxIds":["room:` + roomID + `"],"acceptedNotification":{"inboxId":"room:` + roomID + `","messages":[{"id":"m-sym","messageKind":"conversation","deliveryMode":"steer","authorActorId":"actor_acme_alice"}]}}`
 	if _, err := env.pool.Exec(ctx, `
 		INSERT INTO agent_runtime_inputs(context_key,input_id,payload,payload_hash,source_kind,source_inbox_id,status,selection_result,steer_group_id)
-		VALUES($1,'sym-link-input',$2::jsonb,sha256(convert_to($2::text,'UTF8')),'inbox',$3,'steering',jsonb_build_object('selected','trusted_inbox_notification','target_run_id',$4,'steer_actor_id','actor_acme_alice'),$5)`,
+		VALUES($1,'sym-link-input',$2::jsonb,sha256(convert_to($2::text,'UTF8')),'inbox',$3,'steering',jsonb_build_object('selected','trusted_inbox_notification','target_run_id',$4::text,'steer_actor_id','actor_acme_alice'),$5)`,
 		roomKey, symPayload, "room:"+roomID, aliceR2In.RunID, symGroup); err != nil {
 		t.Fatal(err)
 	}
