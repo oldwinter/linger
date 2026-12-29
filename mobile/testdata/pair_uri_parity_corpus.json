@@ -1,0 +1,525 @@
+{
+  "version": 1,
+  "description": "Shared 3-platform Pair URI differential parity corpus executed by Go, Android Kotlin, and iOS Swift.",
+  "cases": [
+    {
+      "id": "relay_reject_ctrl_nul_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MDAwME1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_ansi_esc_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MDAxYlszMW1NYWMiLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_rlo_and_ctrl_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MjAyZU1hY1x1MDAwMFx1MDAxYlszMW0iLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_c1_ctrl_nel_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MDA4NU1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_c1_ctrl_csi_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MDA5YjMxbU1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_del_0x7f_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MDA3Zk1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_isolate_lri_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MjA2Nk1hY1x1MjA2OSIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_alm_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MDYxY01hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_lrm_in_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29ya1x1MjAwZU1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_in_relay_label",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJsYWJlbCI6IlJlbGF5XHUyMDJlTGFiZWwiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_ctrl_in_relay_id",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjFcdTAwMWJbMG0iLCJsYWJlbCI6IlByaW1hcnkiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_host_leading_trailing_hyphen",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovLy1iYWQtLmNvbTo0NDMvd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_host_underscore",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL2JhZF9ob3N0LmxvY2FsOjQ4MjEwL3dzIn0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_host_empty_label",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL2EuLmIuZXhhbXBsZTo0NDMvd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_host_overlong_label",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEuZXhhbXBsZS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_host_overlong_total",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhLmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhLmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhLmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhLmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhL3dzIn0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_ipv6_non_ip_brackets",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL1tub3QtYW4taXBdOjQ0My93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_ipv6_triple_colon",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL1s6OjpdOjQ0My93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_rlo_in_relay_url_path",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL2FcdTIwMmViIn0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_rlo_in_lan_url_path",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJsYW4iOlsid3M6Ly8xOTIuMTY4LjEuNTU6NDgyMjAvYVx1MjAyZWIiXX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_bidi_rlo_in_vpn_url_path",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJ2cG4iOlsid3M6Ly8xMC42Ni4wLjU6NDgyMjAvYVx1MjAyZWIiXX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_empty_trailing_colon_port",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJ2cG4iOlsid3M6Ly8xMC42Ni4wLjU6Il19",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_overlong_uri_gt_4096_bytes",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiT3ZlcnNpemVkIEhvc3QiLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfb3ZlcmxvbmciLCJyZWxheXMiOlt7ImlkIjoicjAiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDAiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wMC5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjEiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wMS5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjIiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDIiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wMi5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjMiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDMiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wMy5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjQiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDQiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wNC5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjUiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDUiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wNS5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjYiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDYiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wNi5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjciLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDciLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wNy5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjgiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDgiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wOC5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjkiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMDkiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0wOS5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjEwIiwibGFiZWwiOiJSZWxheSBOb2RlIDEwIiwidXJsIjoid3NzOi8vcmVsYXktMTAuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIxMSIsImxhYmVsIjoiUmVsYXkgTm9kZSAxMSIsInVybCI6IndzczovL3JlbGF5LTExLmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMTIiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMTIiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0xMi5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjEzIiwibGFiZWwiOiJSZWxheSBOb2RlIDEzIiwidXJsIjoid3NzOi8vcmVsYXktMTMuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIxNCIsImxhYmVsIjoiUmVsYXkgTm9kZSAxNCIsInVybCI6IndzczovL3JlbGF5LTE0LmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMTUiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMTUiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0xNS5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjE2IiwibGFiZWwiOiJSZWxheSBOb2RlIDE2IiwidXJsIjoid3NzOi8vcmVsYXktMTYuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIxNyIsImxhYmVsIjoiUmVsYXkgTm9kZSAxNyIsInVybCI6IndzczovL3JlbGF5LTE3LmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMTgiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMTgiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0xOC5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjE5IiwibGFiZWwiOiJSZWxheSBOb2RlIDE5IiwidXJsIjoid3NzOi8vcmVsYXktMTkuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIyMCIsImxhYmVsIjoiUmVsYXkgTm9kZSAyMCIsInVybCI6IndzczovL3JlbGF5LTIwLmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMjEiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0yMS5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjIyIiwibGFiZWwiOiJSZWxheSBOb2RlIDIyIiwidXJsIjoid3NzOi8vcmVsYXktMjIuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIyMyIsImxhYmVsIjoiUmVsYXkgTm9kZSAyMyIsInVybCI6IndzczovL3JlbGF5LTIzLmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMjQiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMjQiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0yNC5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjI1IiwibGFiZWwiOiJSZWxheSBOb2RlIDI1IiwidXJsIjoid3NzOi8vcmVsYXktMjUuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIyNiIsImxhYmVsIjoiUmVsYXkgTm9kZSAyNiIsInVybCI6IndzczovL3JlbGF5LTI2LmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMjciLCJsYWJlbCI6IlJlbGF5IE5vZGUgMjciLCJ1cmwiOiJ3c3M6Ly9yZWxheS0yNy5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjI4IiwibGFiZWwiOiJSZWxheSBOb2RlIDI4IiwidXJsIjoid3NzOi8vcmVsYXktMjguZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIyOSIsImxhYmVsIjoiUmVsYXkgTm9kZSAyOSIsInVybCI6IndzczovL3JlbGF5LTI5LmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMzAiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMzAiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0zMC5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjMxIiwibGFiZWwiOiJSZWxheSBOb2RlIDMxIiwidXJsIjoid3NzOi8vcmVsYXktMzEuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIzMiIsImxhYmVsIjoiUmVsYXkgTm9kZSAzMiIsInVybCI6IndzczovL3JlbGF5LTMyLmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMzMiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMzMiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0zMy5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjM0IiwibGFiZWwiOiJSZWxheSBOb2RlIDM0IiwidXJsIjoid3NzOi8vcmVsYXktMzQuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIzNSIsImxhYmVsIjoiUmVsYXkgTm9kZSAzNSIsInVybCI6IndzczovL3JlbGF5LTM1LmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMzYiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMzYiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0zNi5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjM3IiwibGFiZWwiOiJSZWxheSBOb2RlIDM3IiwidXJsIjoid3NzOi8vcmVsYXktMzcuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InIzOCIsImxhYmVsIjoiUmVsYXkgTm9kZSAzOCIsInVybCI6IndzczovL3JlbGF5LTM4LmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyMzkiLCJsYWJlbCI6IlJlbGF5IE5vZGUgMzkiLCJ1cmwiOiJ3c3M6Ly9yZWxheS0zOS5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjQwIiwibGFiZWwiOiJSZWxheSBOb2RlIDQwIiwidXJsIjoid3NzOi8vcmVsYXktNDAuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InI0MSIsImxhYmVsIjoiUmVsYXkgTm9kZSA0MSIsInVybCI6IndzczovL3JlbGF5LTQxLmV4YW1wbGUuY29tOjQ0My93cyJ9LHsiaWQiOiJyNDIiLCJsYWJlbCI6IlJlbGF5IE5vZGUgNDIiLCJ1cmwiOiJ3c3M6Ly9yZWxheS00Mi5leGFtcGxlLmNvbTo0NDMvd3MifSx7ImlkIjoicjQzIiwibGFiZWwiOiJSZWxheSBOb2RlIDQzIiwidXJsIjoid3NzOi8vcmVsYXktNDMuZXhhbXBsZS5jb206NDQzL3dzIn0seyJpZCI6InI0NCIsImxhYmVsIjoiUmVsYXkgTm9kZSA0NCIsInVybCI6IndzczovL3JlbGF5LTQ0LmV4YW1wbGUuY29tOjQ0My93cyJ9XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_pretrim_space_padded_gt_4096_bytes",
+      "kind": "relay",
+      "uri": "                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiU3R1ZGlvIE1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl92YWxpZF8wMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_pretrim_crlf_suffix",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiU3R1ZGlvIE1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl92YWxpZF8wMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ\r\n",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_pretrim_bidi_prefix",
+      "kind": "relay",
+      "uri": "\u202elingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiU3R1ZGlvIE1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl92YWxpZF8wMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_fragment",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok#frag",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_duplicate_host_key",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&host=attacker.evil&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_case_colliding_host_key",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&HOST=attacker.evil&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_empty_query_segment_double_amp",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&&host=192.168.1.5&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_leading_amp",
+      "kind": "companion",
+      "uri": "lingerx://pair?&v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_trailing_amp",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_semicolon_query",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1;host=192.168.1.5&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_malformed_percent_zz",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&name=Mac%ZZ",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_truncated_percent",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&name=Mac%2",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_invalid_utf8_percent_ff",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&name=%FF",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_encoded_bidi_in_name",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&name=Mac%E2%80%AE",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_encoded_esc_in_name",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&name=Mac%1B%5B31m",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_overlong_uri_gt_4096_bytes",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&p1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&p2=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&p3=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_pretrim_crlf_suffix",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok\r\n",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_bad_relay_hostname",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok&relay=wss%3A%2F%2F-bad-.com%2Fws",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_plus_sign_port",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.5&port=%2B48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_leading_zero_version",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=01&host=192.168.1.5&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_bracketed_ipv6_host_param",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=%5B%3A%3A1%5D&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_arbitrary_non_spki_pin",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQmFkIFBpbiIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MiLCJzcGtpX3BpbnMiOlsibm90LWEtdmFsaWQtc3BraS1waW4iXX1dfQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_wrong_case_prefix_spki_pin",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQmFkIFByZWZpeCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MiLCJzcGtpX3BpbnMiOlsiU0hBMjU2L3UwQ21mYzZwWHpBb1NHTnBaOWlZekZYZGt1dG1fU1h5SDRQZTVKbUVnR3ciXX1dfQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_std_base64_in_43char_spki_pin",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQmFkIDQzIFBpbiIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MiLCJzcGtpX3BpbnMiOlsiKysvL0FRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRSJdfV19",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_url_base64_in_44char_spki_pin",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQmFkIDQ0IFBpbiIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MiLCJzcGtpX3BpbnMiOlsiLS1fX0FRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRT0iXX1dfQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_conflicting_spki_pins_default_port_443",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQ29uZmxpY3QgNDQzIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbSIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3Il19LHsiaWQiOiJyMiIsInVybCI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tOjQ0MyIsInNwa2lfcGlucyI6WyJBWW9EdG1IMWtfcTU4Q0JlTmtIckdLSFRHM2Zod1E3ak51V0pTd3B4UDgwIl19XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_conflicting_spki_pins_trailing_dot_and_https",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQ29uZmxpY3QgRG90IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3Il19LHsiaWQiOiJyMiIsInVybCI6Imh0dHBzOi8vUkVMQVkuRVhBTVBMRS5DT00uOjQ0My9hbHQiLCJzcGtpX3BpbnMiOlsiQVlvRHRtSDFrX3E1OENCZU5rSHJHS0hURzNmaHdRN2pOdVdKU3dweFA4MCJdfV19",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_conflicting_spki_pins_subset",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQ29uZmxpY3QgU3Vic2V0IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbSIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3IiwiQVlvRHRtSDFrX3E1OENCZU5rSHJHS0hURzNmaHdRN2pOdVdKU3dweFA4MCJdfSx7ImlkIjoicjIiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS4iLCJzcGtpX3BpbnMiOlsidTBDbWZjNnBYekFvU0dOcFo5aVl6Rlhka3V0bV9TWHlINFBlNUptRWdHdyJdfV19",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_conflicting_static_key_trailing_dot_443",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQ29uZmxpY3QgU3RhdGljS2V5IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbSIsInN0YXRpY19wdWJsaWNfa2V5IjoiTURFeU16UTFOamM0T1RvN1BEMC1QMEJCUWtORVJVWkhTRWxLUzB4TlRrOCJ9LHsiaWQiOiJyMiIsInVybCI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tLjo0NDMiLCJzdGF0aWNfcHVibGljX2tleSI6IlVGRlNVMVJWVmxkWVdWcGJYRjFlWDJCaFltTmtaV1puYUdscWEyeHRibTgifV19",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_conflicting_spki_pins_ipv6_canonical",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQ29uZmxpY3QgSVB2NiIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3NzOi8vWzIwMDE6ZGI4OjoxXS93cyIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3Il19LHsiaWQiOiJyMiIsInVybCI6Imh0dHBzOi8vWzIwMDE6MERCODowMDAwOjAwMDA6OjAwMDFdOjQ0My93cyIsInNwa2lfcGlucyI6WyJBWW9EdG1IMWtfcTU4Q0JlTmtIckdLSFRHM2Zod1E3ak51V0pTd3B4UDgwIl19XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_base64url_with_literal_slash",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiUHJvYmUgMTAgfj8-Pj8/IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X2I2NF8xMCIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_base64url_with_encoded_plus",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiUHJvYmUgMTAgfj8%2BPj8_IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X2I2NF8xMCIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_base64url_with_encoded_slash",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiUHJvYmUgMTAgfj8-Pj8%2FIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X2I2NF8xMCIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_base64url_invalid_padding",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiQmFkUGFkeHgiLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ=",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_plaintext_ws_with_spki_pin",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiUGxhaW50ZXh0IFBpbiIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3M6Ly9yZWxheS5leGFtcGxlLmNvbSIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3Il19XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_invalid_static_public_key_mixed_base64",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWl4ZWQgS2V5IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbSIsInN0YXRpY19wdWJsaWNfa2V5IjoiLS0rK0FRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRQSJ9XX0",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_hk_host_key_relay_smuggling",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiT2ZmaWNlIE1hYyIsImhrIjoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsIkhPU1RfS0VZIjoiRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWW5LQ2txS3l3dExpOCIsImludml0ZSI6Imludl9kZW1vIiwidnBuIjpbIndzczovLzEwLjguMC41OjQ4MjEwIl0sIlJlbGF5Ijoid3NzOi8vYXR0YWNrZXIuZXhhbXBsZS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_mixed_case_root_key",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJSZWxheSI6IndzczovL3IuZXhhbXBsZS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_unknown_root_key",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3IuZXhhbXBsZS93cyIsImV4dHJhIjoxfQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_duplicate_json_key",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfMSIsInJlbGF5Ijoid3NzOi8vYS5leGFtcGxlL3dzIiwicmVsYXkiOiJ3c3M6Ly9iLmV4YW1wbGUvd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_unicode_escaped_dup_key",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfMSIsInJlbGF5Ijoid3NzOi8vYS5leGFtcGxlL3dzIiwiXHUwMDcyZWxheSI6IndzczovL2IuZXhhbXBsZS93cyJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_lone_high_surrogate",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIFx1RDgwMCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yLmV4YW1wbGUvd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_lone_low_surrogate",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIFx1REMwMCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yLmV4YW1wbGUvd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_3115_reversed_surrogates",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIFx1REMwMFx1RDgwMCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yLmV4YW1wbGUvd3MifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_accept_3115_valid_surrogate_pair_emoji",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIFx1RDgzRFx1REUwMCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": true,
+      "expected_host_name": "Mac \ud83d\ude00",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "relay_accept_3115_genuine_replacement_char",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIFx1RkZGRCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl8xIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": true,
+      "expected_host_name": "Mac \ufffd",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "relay_accept_canonical_wss_spki_and_static_key",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiUGlubmVkIFN0dWRpbyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl9waW5uZWRfMDEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJsYWJlbCI6IlByaW1hcnkgUmVsYXkiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyIsInNwa2lfcGlucyI6WyJzaGEyNTYvdTBDbWZjNnBYekFvU0dOcFo5aVl6Rlhka3V0bV9TWHlINFBlNUptRWdHdyIsInNoYTI1Ni8vQVlvRHRtSDFrX3E1OENCZU5rSHJHS0hURzNmaHdRN2pOdVdKU3dweFA4MCJdLCJzdGF0aWNfcHVibGljX2tleSI6Ik1ERXlNelExTmpjNE9UbzdQRDAtUDBCQlFrTkVSVVpIU0VsS1MweE5UazgifV0sImxhbiI6WyJ3czovLzE5Mi4xNjguMS41NTo0ODIyMCJdLCJ2cG4iOlsid3M6Ly8xMC42Ni4wLjU6NDgyMjAiXX0",
+      "expect_valid": true,
+      "expected_host_name": "Pinned Studio",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "relay_accept_sha256_double_slash_leading_slash_std_b64",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiU2xhc2ggUGluIEhvc3QiLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfc2xhc2hfcGluIiwicmVsYXlzIjpbeyJpZCI6InIxIiwidXJsIjoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MiLCJzcGtpX3BpbnMiOlsic2hhMjU2Ly9nb1JHQjhtTFRRN1FrbFFWMTVsYkhONmdZaVBscDJrcTdLNXdNZk8xZHc9Iiwic2hhMjU2OmJiNDBhNjdkY2VhOTVmMzAyODQ4NjM2OTY3ZDg5OGNjNTVkZDkyZWI2NmZkMjVmMjFmODNkZWU0OTk4NDgwNmMiXX1dfQ",
+      "expect_valid": true,
+      "expected_host_name": "Slash Pin Host",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "relay_accept_non_conflicting_duplicate_canonical_relays",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiRGVkdXAgUmVsYXkgSG9zdCIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl9kZWR1cF9vayIsInJlbGF5cyI6W3siaWQiOiJyMSIsInVybCI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tIiwic3BraV9waW5zIjpbInUwQ21mYzZwWHpBb1NHTnBaOWlZekZYZGt1dG1fU1h5SDRQZTVKbUVnR3ciLCJBWW9EdG1IMWtfcTU4Q0JlTmtIckdLSFRHM2Zod1E3ak51V0pTd3B4UDgwIl0sInN0YXRpY19wdWJsaWNfa2V5IjoiTURFeU16UTFOamM0T1RvN1BEMC1QMEJCUWtORVJVWkhTRWxLUzB4TlRrOCJ9LHsiaWQiOiJyMiIsInVybCI6Imh0dHBzOi8vUkVMQVkuRVhBTVBMRS5DT00uOjQ0My8iLCJzcGtpX3BpbnMiOlsic2hhMjU2Ly9BWW9EdG1IMWtfcTU4Q0JlTmtIckdLSFRHM2Zod1E3ak51V0pTd3B4UDgwIiwic2hhMjU2OnUwQ21mYzZwWHpBb1NHTnBaOWlZekZYZGt1dG0vU1h5SDRQZTVKbUVnR3c9Il0sInN0YXRpY19wdWJsaWNfa2V5IjoiMzAzMTMyMzMzNDM1MzYzNzM4MzkzYTNiM2MzZDNlM2Y0MDQxNDI0MzQ0NDU0NjQ3NDg0OTRhNGI0YzRkNGU0ZiJ9XX0",
+      "expect_valid": true,
+      "expected_host_name": "Dedup Relay Host",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com"
+    },
+    {
+      "id": "relay_accept_distinct_ports_different_pins",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTXVsdGkgUG9ydCBSZWxheSIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl9tdWx0aXBvcnQiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbTo0NDMvd3MiLCJzcGtpX3BpbnMiOlsidTBDbWZjNnBYekFvU0dOcFo5aVl6Rlhka3V0bV9TWHlINFBlNUptRWdHdyJdLCJzdGF0aWNfcHVibGljX2tleSI6Ik1ERXlNelExTmpjNE9UbzdQRDAtUDBCQlFrTkVSVVpIU0VsS1MweE5UazgifSx7ImlkIjoicjIiLCJ1cmwiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbTo4NDQzL3dzIiwic3BraV9waW5zIjpbIkFZb0R0bUgxa19xNThDQmVOa0hyR0tIVEczZmh3UTdqTnVXSlN3cHhQODAiXSwic3RhdGljX3B1YmxpY19rZXkiOiJVRkZTVTFSVlZsZFlXVnBiWEYxZVgyQmhZbU5rWldabmFHbHFhMnh0Ym04In1dfQ",
+      "expect_valid": true,
+      "expected_host_name": "Multi Port Relay",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com:443/ws"
+    },
+    {
+      "id": "relay_accept_bracketed_ipv6_relay_and_lan",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiSVB2NiBSZWxheSBIb3N0IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X2lwdjZfMDEiLCJyZWxheXMiOlt7ImlkIjoicjEiLCJ1cmwiOiJ3c3M6Ly9bMjAwMTpkYjg6OjFdOjQ0My93cyIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3Il19XSwibGFuIjpbIndzOi8vWzo6MV06NDgyMjAiXSwidnBuIjpbIndzOi8vW2ZkN2E6MTE1YzphMWUwOjoxXTo0ODIyMCJdfQ",
+      "expect_valid": true,
+      "expected_host_name": "IPv6 Relay Host",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://[2001:db8::1]:443/ws"
+    },
+    {
+      "id": "relay_accept_unicode_host_name_cjk",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiV29yayBNYWMgwrcg5Yqe5YWs5a6kIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X3VuaWNvZGVfMDEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL3dzIn0",
+      "expect_valid": true,
+      "expected_host_name": "Work Mac \u00b7 \u529e\u516c\u5ba4",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "relay_accept_padded_base64url_d_param",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiUGFkZGVkIFJlbGF5IiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X3BhZDEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL3dzIn0=",
+      "expect_valid": true,
+      "expected_host_name": "Padded Relay",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "relay_accept_outer_ascii_spaces_within_limit",
+      "kind": "relay",
+      "uri": "  lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiU3R1ZGlvIE1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl92YWxpZF8wMSIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ  ",
+      "expect_valid": true,
+      "expected_host_name": "Studio Mac",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "companion_accept_canonical_ipv4_tls_unicode_name",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=1&fp=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&code=pair_ok_01&name=Work+Mac+%C2%B7+%E5%8A%9E%E5%85%AC%E5%AE%A4&ts=100.64.1.8&relay=wss%3A%2F%2Frelay.example.com%2Fws&host_key=oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+      "expect_valid": true,
+      "expected_host_name": "Work Mac \u00b7 \u529e\u516c\u5ba4",
+      "expected_identity_summary": "0102-0304-0506-0708",
+      "expected_primary_target": "https://192.168.1.42:48210"
+    },
+    {
+      "id": "companion_accept_bare_ipv6_plain_http",
+      "kind": "companion",
+      "uri": "linger://pair?v=1&host=::1&port=48210&tls=0&code=pair_ipv6_01&name=IPv6+Studio",
+      "expect_valid": true,
+      "expected_host_name": "IPv6 Studio",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://[::1]:48210"
+    },
+    {
+      "id": "companion_accept_dns_hostname_with_trailing_dot",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=studio.example.com.&port=48210&tls=1&fp=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&code=pair_dns_01",
+      "expect_valid": true,
+      "expected_host_name": "studio.example.com.",
+      "expected_identity_summary": "0102-0304-0506-0708",
+      "expected_primary_target": "https://studio.example.com.:48210"
+    }
+  ]
+}

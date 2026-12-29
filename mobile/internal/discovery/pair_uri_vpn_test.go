@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -723,4 +725,122 @@ func TestRelayPairingURIStrictCrossParserParitySecurityMatrix(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSharedCrossPlatformPairURIParityCorpus(t *testing.T) {
+	t.Parallel()
+
+	type corpusCase struct {
+		ID                      string `json:"id"`
+		Kind                    string `json:"kind"`
+		URI                     string `json:"uri"`
+		ExpectValid             bool   `json:"expect_valid"`
+		ExpectedHostName        string `json:"expected_host_name"`
+		ExpectedIdentitySummary string `json:"expected_identity_summary"`
+		ExpectedPrimaryTarget   string `json:"expected_primary_target"`
+	}
+	type corpusFile struct {
+		Version int          `json:"version"`
+		Cases   []corpusCase `json:"cases"`
+	}
+
+	corpusPath := filepath.Join("..", "..", "testdata", "pair_uri_parity_corpus.json")
+	rawBytes, err := os.ReadFile(corpusPath)
+	if err != nil {
+		t.Fatalf("read shared corpus %s: %v", corpusPath, err)
+	}
+	var corpus corpusFile
+	if err := json.Unmarshal(rawBytes, &corpus); err != nil {
+		t.Fatalf("unmarshal shared corpus: %v", err)
+	}
+	if len(corpus.Cases) < 70 {
+		t.Fatalf("expected comprehensive shared corpus (>= 70 cases), got %d", len(corpus.Cases))
+	}
+
+	groupHostID := func(hostID string) string {
+		upper := strings.ToUpper(hostID)
+		if len(upper) < 16 {
+			return upper
+		}
+		return upper[0:4] + "-" + upper[4:8] + "-" + upper[8:12] + "-" + upper[12:16]
+	}
+
+	for _, tc := range corpus.Cases {
+		t.Run(tc.ID, func(t *testing.T) {
+			switch tc.Kind {
+			case "relay":
+				parsed, err := ParseRelayPairingURI(tc.URI)
+				if tc.ExpectValid {
+					if err != nil {
+						t.Fatalf("ParseRelayPairingURI unexpectedly rejected %s: %v", tc.ID, err)
+					}
+					if parsed.Name != tc.ExpectedHostName {
+						t.Fatalf("Name = %q, want %q", parsed.Name, tc.ExpectedHostName)
+					}
+					if gotID := groupHostID(parsed.HostID()); gotID != tc.ExpectedIdentitySummary {
+						t.Fatalf("identity = %q, want %q", gotID, tc.ExpectedIdentitySummary)
+					}
+					var gotTarget string
+					if relays := parsed.RelayURLs(); len(relays) > 0 {
+						gotTarget = relays[0]
+					} else if len(parsed.LAN) > 0 {
+						gotTarget = parsed.LAN[0]
+					} else if len(parsed.VPN) > 0 {
+						gotTarget = parsed.VPN[0]
+					}
+					if gotTarget != tc.ExpectedPrimaryTarget {
+						t.Fatalf("primaryTarget = %q, want %q", gotTarget, tc.ExpectedPrimaryTarget)
+					}
+				} else {
+					if err == nil {
+						t.Fatalf("ParseRelayPairingURI unexpectedly accepted %s: %+v", tc.ID, parsed)
+					}
+					if _, compErr := ParsePairingURI(tc.URI); compErr == nil {
+						t.Fatalf("ParsePairingURI unexpectedly accepted rejected relay case %s", tc.ID)
+					}
+				}
+
+			case "companion":
+				parsed, err := ParsePairingURI(tc.URI)
+				if tc.ExpectValid {
+					if err != nil {
+						t.Fatalf("ParsePairingURI unexpectedly rejected %s: %v", tc.ID, err)
+					}
+					if parsed.Name != tc.ExpectedHostName {
+						t.Fatalf("Name = %q, want %q", parsed.Name, tc.ExpectedHostName)
+					}
+					var gotID string
+					if parsed.TLSFingerprint != "" {
+						short, fpErr := ShortFingerprint(parsed.TLSFingerprint)
+						if fpErr != nil {
+							t.Fatalf("ShortFingerprint: %v", fpErr)
+						}
+						gotID = short
+					} else if parsed.HostKey != "" {
+						pub, kErr := relaytransport.ParseKey(parsed.HostKey)
+						if kErr != nil {
+							t.Fatalf("ParseKey: %v", kErr)
+						}
+						gotID = groupHostID(relaytransport.HostIDOf(pub))
+					}
+					if gotID != tc.ExpectedIdentitySummary {
+						t.Fatalf("identity = %q, want %q", gotID, tc.ExpectedIdentitySummary)
+					}
+					if gotTarget := parsed.PrimaryURL(); gotTarget != tc.ExpectedPrimaryTarget {
+						t.Fatalf("PrimaryURL = %q, want %q", gotTarget, tc.ExpectedPrimaryTarget)
+					}
+				} else {
+					if err == nil {
+						t.Fatalf("ParsePairingURI unexpectedly accepted %s: %+v", tc.ID, parsed)
+					}
+					if _, relErr := ParseRelayPairingURI(tc.URI); relErr == nil {
+						t.Fatalf("ParseRelayPairingURI unexpectedly accepted rejected companion case %s", tc.ID)
+					}
+				}
+
+			default:
+				t.Fatalf("unknown corpus case kind %q", tc.Kind)
+			}
+		})
+	}
 }

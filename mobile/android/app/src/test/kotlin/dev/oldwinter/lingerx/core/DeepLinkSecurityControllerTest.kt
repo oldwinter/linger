@@ -10,8 +10,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +23,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
@@ -1433,6 +1438,48 @@ class DeepLinkSecurityControllerTest {
             assertNotNull("Expected valid Unicode payload to succeed: $raw", parsed)
             assertEquals(expectedName, parsed!!.hostName)
             assertEquals(victimShortFp, parsed.identitySummary)
+        }
+    }
+
+    @Test
+    fun `shared cross-platform pair URI parity corpus matches Go and iOS`() {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        var corpusFile: File? = null
+        while (dir != null && corpusFile == null) {
+            val direct = File(dir, "testdata/pair_uri_parity_corpus.json")
+            val underMobile = File(dir, "mobile/testdata/pair_uri_parity_corpus.json")
+            corpusFile = when {
+                direct.isFile -> direct
+                underMobile.isFile -> underMobile
+                else -> null
+            }
+            dir = dir.parentFile
+        }
+        assertNotNull("Could not locate mobile/testdata/pair_uri_parity_corpus.json", corpusFile)
+
+        val root = CoreBridgeJson.parseToJsonElement(corpusFile!!.readText(StandardCharsets.UTF_8)).jsonObject
+        val cases = root["cases"]!!.jsonArray
+        assertTrue("Expected >= 70 shared corpus cases, got ${cases.size}", cases.size >= 70)
+
+        for (item in cases) {
+            val obj = item.jsonObject
+            val id = obj["id"]!!.jsonPrimitive.content
+            val kind = obj["kind"]!!.jsonPrimitive.content
+            val uri = obj["uri"]!!.jsonPrimitive.content
+            val expectValid = obj["expect_valid"]!!.jsonPrimitive.boolean
+
+            if (expectValid) {
+                assertTrue("[$id] expected isAcceptableDeepLink=true", PairUriPreviewParser.isAcceptableDeepLink(uri))
+                val parsed = PairUriPreviewParser.parse(uri)
+                assertNotNull("[$id] expected PairUriPreviewParser.parse to succeed", parsed)
+                assertEquals("[$id] isRelayUri mismatch", kind == "relay", parsed!!.isRelayUri)
+                assertEquals("[$id] hostName mismatch", obj["expected_host_name"]!!.jsonPrimitive.content, parsed.hostName)
+                assertEquals("[$id] identitySummary mismatch", obj["expected_identity_summary"]!!.jsonPrimitive.content, parsed.identitySummary)
+                assertEquals("[$id] targetAddress mismatch", obj["expected_primary_target"]!!.jsonPrimitive.content, parsed.targetAddress)
+            } else {
+                assertNull("[$id] expected PairUriPreviewParser.parse to reject", PairUriPreviewParser.parse(uri))
+                assertFalse("[$id] expected isAcceptableDeepLink=false", PairUriPreviewParser.isAcceptableDeepLink(uri))
+            }
         }
     }
 }

@@ -33,6 +33,12 @@ const (
 	PairingHost = "pair"
 	// CompanionProtocolVersion is the locked Companion wire protocol version.
 	CompanionProtocolVersion = 1
+	// MaxPairingURILength bounds incoming pairing URIs (pre-trim UTF-8 bytes)
+	// to match mobile/internal/deeplink and Android/iOS preview parsers.
+	MaxPairingURILength       = 4096
+	maxPairingQueryParams     = 32
+	maxPairingQueryKeyBytes   = 64
+	maxPairingQueryValueBytes = 2048
 )
 
 // PairingPayload represents a validated linger://pair?... deep-link or QR payload.
@@ -633,62 +639,24 @@ func expectJSONRelayObject(dec *json.Decoder) error {
 // ParseRelayPairingURI parses and validates a TeamHub Noise_XK pairing URI
 // (`linger://pair?d=<base64url(JSON)>` or `lingerx://pair?d=...`).
 func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
-	raw = strings.Trim(raw, " \t")
-	if raw == "" {
-		return RelayPairingPayload{}, errors.New("discovery: empty pairing URI")
-	}
-	if strings.Contains(raw, "#") {
-		return RelayPairingPayload{}, errors.New("discovery: pairing URI must not contain a fragment")
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < 0x20 || raw[i] == 0x7f {
-			return RelayPairingPayload{}, errors.New("discovery: pairing URI contains control characters")
-		}
-	}
-	u, err := url.Parse(raw)
+	rawQuery, err := parsePairingURIEnvelope(raw)
 	if err != nil {
-		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid pairing URI: %w", err)
+		return RelayPairingPayload{}, err
 	}
-	if !strings.EqualFold(u.Scheme, PairingScheme) && !strings.EqualFold(u.Scheme, LegacyPairingScheme) {
-		return RelayPairingPayload{}, fmt.Errorf("discovery: unsupported pairing scheme %q", u.Scheme)
+	params, err := parseStrictPairQuery(rawQuery)
+	if err != nil {
+		return RelayPairingPayload{}, err
 	}
-	if !strings.EqualFold(u.Host, PairingHost) || (u.Path != "" && u.Path != "/") {
-		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid pairing URI target %q%s", u.Host, u.Path)
-	}
-	if u.User != nil {
-		return RelayPairingPayload{}, errors.New("discovery: pairing URI must not contain userinfo")
-	}
-	if u.RawQuery == "" {
+	encoded, hasD := params["d"]
+	if !hasD || encoded == "" {
 		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
 	}
-	if strings.HasPrefix(u.RawQuery, "&") || strings.HasSuffix(u.RawQuery, "&") || strings.Contains(u.RawQuery, "&&") {
-		return RelayPairingPayload{}, errors.New("discovery: malformed empty query segment in relay pairing URI")
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid relay pairing query: %w", err)
-	}
-	dVals, hasD := q["d"]
-	if !hasD || len(dVals) == 0 {
-		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
-	}
-	if len(dVals) > 1 {
-		return RelayPairingPayload{}, errors.New("discovery: duplicate relay pairing data parameter d")
-	}
-	if len(q) != 1 {
+	if len(params) != 1 {
 		return RelayPairingPayload{}, errors.New("discovery: unexpected extra query parameters in relay pairing URI")
 	}
-	encoded := strings.TrimSpace(dVals[0])
-	if encoded == "" {
-		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	decoded, err := decodeStrictBase64URL(encoded)
 	if err != nil {
-		if alt, altErr := base64.URLEncoding.DecodeString(encoded); altErr == nil {
-			decoded = alt
-		} else {
-			return RelayPairingPayload{}, fmt.Errorf("discovery: decode relay pairing data: %w", err)
-		}
+		return RelayPairingPayload{}, fmt.Errorf("discovery: decode relay pairing data: %w", err)
 	}
 	if err := validateStrictRelayPairingJSON(decoded); err != nil {
 		return RelayPairingPayload{}, fmt.Errorf("discovery: strict relay pairing JSON validation: %w", err)
@@ -696,6 +664,13 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 	var wire wireParseRelayPairingPayload
 	if err := json.Unmarshal(decoded, &wire); err != nil {
 		return RelayPairingPayload{}, fmt.Errorf("discovery: parse relay pairing JSON: %w", err)
+	}
+	if containsUnsafeChars(wire.HostKey) ||
+		containsUnsafeChars(wire.Invite) ||
+		containsUnsafeChars(wire.Name) ||
+		containsUnsafeChars(wire.ExpiresAt) ||
+		containsUnsafeChars(wire.Relay) {
+		return RelayPairingPayload{}, errors.New("discovery: relay pairing payload contains unsafe or control characters")
 	}
 	payload := RelayPairingPayload{
 		Version:   wire.Version,
@@ -741,6 +716,9 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 	}
 	cleanLAN := make([]string, 0, len(payload.LAN))
 	for _, ep := range payload.LAN {
+		if containsUnsafeChars(ep) {
+			return RelayPairingPayload{}, errors.New("discovery: relay pairing LAN endpoint contains unsafe or control characters")
+		}
 		trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
 		if trimmed == "" {
 			continue
@@ -756,6 +734,9 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 		cleanVPN = make([]string, 0, len(payload.VPN))
 		seenVPN := make(map[string]struct{}, len(payload.VPN))
 		for _, ep := range payload.VPN {
+			if containsUnsafeChars(ep) {
+				return RelayPairingPayload{}, errors.New("discovery: relay pairing VPN endpoint contains unsafe or control characters")
+			}
 			trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
 			if trimmed == "" {
 				continue
@@ -863,28 +844,95 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 }
 
 // ValidateRelayURL checks that raw is a valid ws://, wss://, http://, or
-// https:// endpoint with a host, optional valid port (1..65535), and no
-// embedded credentials.
+// https:// endpoint with a validated host, optional valid port (1..65535), no
+// embedded credentials, no fragments, and no control or BiDi characters.
 func ValidateRelayURL(raw string) error {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if containsUnsafeChars(raw) {
+		return errors.New("discovery: relay URL contains unsafe or control characters")
+	}
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" {
+		return errors.New("discovery: relay URL is empty")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\\#") {
+		return errors.New("discovery: relay URL contains forbidden characters")
+	}
+	schemeSep := strings.Index(trimmed, "://")
+	if schemeSep <= 0 {
+		return errors.New("discovery: relay URL is missing scheme")
+	}
+	scheme := strings.ToLower(trimmed[:schemeSep])
+	switch scheme {
+	case "ws", "wss", "http", "https":
+	default:
+		return fmt.Errorf("discovery: unsupported relay URL scheme %q", trimmed[:schemeSep])
+	}
+	afterScheme := trimmed[schemeSep+3:]
+	pathIdx := strings.IndexAny(afterScheme, "/?")
+	authority := afterScheme
+	if pathIdx >= 0 {
+		authority = afterScheme[:pathIdx]
+	}
+	if authority == "" {
+		return errors.New("discovery: relay URL is missing host")
+	}
+	if strings.ContainsRune(authority, '@') {
+		return errors.New("discovery: relay URL must not contain userinfo")
+	}
+	if strings.HasPrefix(authority, "[") {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx < 0 {
+			return errors.New("discovery: relay URL has unclosed IPv6 literal")
+		}
+		if err := validateIPv6Host(authority[1:closeIdx]); err != nil {
+			return fmt.Errorf("discovery: invalid relay URL IPv6 host: %w", err)
+		}
+	} else {
+		hostPart := authority
+		if colonIdx := strings.IndexByte(authority, ':'); colonIdx >= 0 {
+			hostPart = authority[:colonIdx]
+		}
+		if hostPart == "" {
+			return errors.New("discovery: relay URL is missing host")
+		}
+		if strings.ContainsAny(hostPart, "[]") {
+			return errors.New("discovery: relay URL has malformed brackets in host")
+		}
+		if err := validateNonIPv6Host(hostPart); err != nil {
+			return fmt.Errorf("discovery: invalid relay URL host: %w", err)
+		}
+	}
+	if err := validateRelayURLPort(authority); err != nil {
+		return err
+	}
+	if pathIdx >= 0 && !hasValidPercentEscapes(afterScheme[pathIdx:]) {
+		return errors.New("discovery: relay URL contains malformed percent escape")
+	}
+	parsed, err := url.Parse(trimmed)
 	if err != nil {
 		return fmt.Errorf("discovery: invalid relay URL: %w", err)
 	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "ws", "wss", "http", "https":
-	default:
-		return fmt.Errorf("discovery: unsupported relay URL scheme %q", parsed.Scheme)
-	}
-	if parsed.Host == "" || parsed.Hostname() == "" {
-		return errors.New("discovery: relay URL is missing host")
-	}
-	if parsed.User != nil {
-		return errors.New("discovery: relay URL must not contain userinfo")
-	}
-	if err := validateRelayURLPort(parsed.Host); err != nil {
-		return err
+	if parsed.Opaque != "" || parsed.User != nil || parsed.Fragment != "" || parsed.Host == "" || parsed.Hostname() == "" {
+		return errors.New("discovery: invalid relay URL structure")
 	}
 	return nil
+}
+
+func hasValidPercentEscapes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		if i+2 >= len(s) || !isASCIIHexDigit(s[i+1]) || !isASCIIHexDigit(s[i+2]) {
+			return false
+		}
+		i += 2
+	}
+	return true
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 func validateRelayURLPort(authority string) error {
@@ -905,22 +953,44 @@ func validateRelayURLPort(authority string) error {
 		return fmt.Errorf("discovery: relay URL has invalid authority %q", authority)
 	}
 	portPart := afterHost[1:]
-	if portPart == "" {
-		return errors.New("discovery: relay URL has empty port")
-	}
-	for i := 0; i < len(portPart); i++ {
-		if portPart[i] < '0' || portPart[i] > '9' {
-			return fmt.Errorf("discovery: relay URL has non-numeric port %q", portPart)
-		}
-	}
-	port, err := strconv.Atoi(portPart)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("discovery: relay URL port %q out of range 1..65535", portPart)
+	if _, err := parseStrictPort(portPart); err != nil {
+		return fmt.Errorf("discovery: relay URL %w", err)
 	}
 	return nil
 }
 
+func parseStrictPort(portPart string) (int, error) {
+	if portPart == "" {
+		return 0, errors.New("has empty port")
+	}
+	for i := 0; i < len(portPart); i++ {
+		if portPart[i] < '0' || portPart[i] > '9' {
+			return 0, fmt.Errorf("has non-numeric port %q", portPart)
+		}
+	}
+	trimmed := strings.TrimLeft(portPart, "0")
+	if trimmed == "" || len(trimmed) > 5 {
+		return 0, fmt.Errorf("port %q out of range 1..65535", portPart)
+	}
+	port, err := strconv.Atoi(trimmed)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("port %q out of range 1..65535", portPart)
+	}
+	return port, nil
+}
+
 func validateAndNormalizeRelayEndpoint(r *RelayEndpoint) error {
+	if containsUnsafeChars(r.ID) ||
+		containsUnsafeChars(r.Label) ||
+		containsUnsafeChars(r.URL) ||
+		containsUnsafeChars(r.StaticPublicKey) {
+		return errors.New("discovery: relay endpoint contains unsafe or control characters")
+	}
+	for _, rawPin := range r.SPKIPins {
+		if containsUnsafeChars(rawPin) {
+			return errors.New("discovery: relay spki_pin contains unsafe or control characters")
+		}
+	}
 	r.ID = truncateUTF8Bytes(strings.TrimSpace(r.ID), 128)
 	r.Label = truncateUTF8Bytes(strings.TrimSpace(r.Label), 128)
 	r.URL = strings.TrimRight(strings.TrimSpace(r.URL), "/")
@@ -1030,55 +1100,38 @@ func ShortFingerprint(fp string) (string, error) {
 
 // ParsePairingURI parses and strictly validates a linger://pair?... URI.
 func ParsePairingURI(raw string) (PairingPayload, error) {
-	raw = strings.Trim(raw, " \t")
-	if raw == "" {
-		return PairingPayload{}, errors.New("discovery: empty pairing URI")
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < 0x20 || raw[i] == 0x7f {
-			return PairingPayload{}, errors.New("discovery: pairing URI contains control characters")
-		}
-	}
-
-	u, err := url.Parse(raw)
+	rawQuery, err := parsePairingURIEnvelope(raw)
 	if err != nil {
-		return PairingPayload{}, fmt.Errorf("discovery: invalid pairing URI: %w", err)
+		return PairingPayload{}, err
 	}
-	if !strings.EqualFold(u.Scheme, PairingScheme) && !strings.EqualFold(u.Scheme, LegacyPairingScheme) {
-		return PairingPayload{}, fmt.Errorf("discovery: unsupported pairing scheme %q", u.Scheme)
+	params, err := parseStrictPairQuery(rawQuery)
+	if err != nil {
+		return PairingPayload{}, err
 	}
-	if !strings.EqualFold(u.Host, PairingHost) || (u.Path != "" && u.Path != "/") {
-		return PairingPayload{}, fmt.Errorf("discovery: invalid pairing URI target %q%s", u.Host, u.Path)
-	}
-	if u.User != nil {
-		return PairingPayload{}, errors.New("discovery: pairing URI must not contain userinfo")
+	if _, hasD := params["d"]; hasD {
+		return PairingPayload{}, errors.New("discovery: companion pairing URI must not contain relay parameter d")
 	}
 
-	q := u.Query()
-	vStr := q.Get("v")
-	if vStr == "" {
-		return PairingPayload{}, errors.New("discovery: missing protocol version v")
-	}
-	v, err := strconv.Atoi(vStr)
-	if err != nil || v != CompanionProtocolVersion {
+	vStr := strings.TrimSpace(params["v"])
+	if vStr != strconv.Itoa(CompanionProtocolVersion) {
 		return PairingPayload{}, fmt.Errorf("discovery: unsupported protocol version %q", vStr)
 	}
 
-	host := strings.TrimSpace(q.Get("host"))
+	host := strings.TrimSpace(params["host"])
 	if err := validateHost(host); err != nil {
 		return PairingPayload{}, fmt.Errorf("discovery: invalid host: %w", err)
 	}
 
 	port := DefaultCompanionPort
-	if pStr := strings.TrimSpace(q.Get("port")); pStr != "" {
-		p, err := strconv.Atoi(pStr)
-		if err != nil || p < 1 || p > 65535 {
-			return PairingPayload{}, fmt.Errorf("discovery: invalid port %q", pStr)
+	if pStr := strings.TrimSpace(params["port"]); pStr != "" {
+		p, err := parseStrictPort(pStr)
+		if err != nil {
+			return PairingPayload{}, fmt.Errorf("discovery: invalid port %q: %w", pStr, err)
 		}
 		port = p
 	}
 
-	tlsVal := strings.TrimSpace(q.Get("tls"))
+	tlsVal := strings.TrimSpace(params["tls"])
 	var tlsEnabled bool
 	switch tlsVal {
 	case "1", "true":
@@ -1089,7 +1142,7 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 		return PairingPayload{}, fmt.Errorf("discovery: invalid tls flag %q", tlsVal)
 	}
 
-	fp := strings.TrimSpace(q.Get("fp"))
+	fp := strings.TrimSpace(params["fp"])
 	if tlsEnabled {
 		if _, err := ValidateFingerprint(fp); err != nil {
 			return PairingPayload{}, err
@@ -1100,7 +1153,7 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 		}
 	}
 
-	code := strings.TrimSpace(q.Get("code"))
+	code := strings.TrimSpace(params["code"])
 	if code == "" {
 		return PairingPayload{}, errors.New("discovery: missing pairing code")
 	}
@@ -1108,27 +1161,27 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 		return PairingPayload{}, errors.New("discovery: invalid pairing code")
 	}
 
-	name := strings.TrimSpace(q.Get("name"))
+	name := strings.TrimSpace(params["name"])
 	if name == "" {
 		name = host
 	}
 	name = truncateUTF8Bytes(name, 128)
 
-	ts := strings.TrimSpace(q.Get("ts"))
+	ts := strings.TrimSpace(params["ts"])
 	if ts != "" {
 		if err := validateHost(ts); err != nil {
 			return PairingPayload{}, fmt.Errorf("discovery: invalid tailscale host: %w", err)
 		}
 	}
 
-	relayURL := strings.TrimRight(strings.TrimSpace(q.Get("relay")), "/")
+	relayURL := strings.TrimRight(strings.TrimSpace(params["relay"]), "/")
 	if relayURL != "" {
 		if err := ValidateRelayURL(relayURL); err != nil {
 			return PairingPayload{}, err
 		}
 	}
 
-	hostKey := strings.TrimSpace(q.Get("host_key"))
+	hostKey := strings.TrimSpace(params["host_key"])
 	if hostKey != "" {
 		pub, err := relaytransport.ParseKey(hostKey)
 		if err != nil {
@@ -1138,7 +1191,7 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 	}
 
 	return PairingPayload{
-		Version:        v,
+		Version:        CompanionProtocolVersion,
 		Host:           host,
 		Port:           port,
 		TLS:            tlsEnabled,
@@ -1218,17 +1271,183 @@ func FormatPairingURI(p PairingPayload) (string, error) {
 	}).String(), nil
 }
 
-func validateHost(h string) error {
+func containsUnsafeChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' || r == '\uFEFF' {
+			return true
+		}
+		if r == '\u200E' || r == '\u200F' || r == '\u061C' ||
+			(r >= '\u202A' && r <= '\u202E') || (r >= '\u2066' && r <= '\u2069') {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePairingURIEnvelope(raw string) (string, error) {
+	if len(raw) > MaxPairingURILength {
+		return "", errors.New("discovery: pairing URI exceeds maximum length")
+	}
+	if containsUnsafeChars(raw) {
+		return "", errors.New("discovery: pairing URI contains unsafe or control characters")
+	}
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" {
+		return "", errors.New("discovery: empty pairing URI")
+	}
+	if strings.ContainsRune(trimmed, '#') {
+		return "", errors.New("discovery: pairing URI must not contain a fragment")
+	}
+	schemeSep := strings.Index(trimmed, "://")
+	if schemeSep <= 0 {
+		return "", errors.New("discovery: invalid pairing URI scheme")
+	}
+	scheme := trimmed[:schemeSep]
+	if !strings.EqualFold(scheme, PairingScheme) && !strings.EqualFold(scheme, LegacyPairingScheme) {
+		return "", fmt.Errorf("discovery: unsupported pairing scheme %q", scheme)
+	}
+	afterScheme := trimmed[schemeSep+3:]
+	queryIdx := strings.IndexByte(afterScheme, '?')
+	if queryIdx < 0 {
+		return "", errors.New("discovery: pairing URI missing query parameters")
+	}
+	authorityAndPath := afterScheme[:queryIdx]
+	if strings.ContainsAny(authorityAndPath, "@:\\") {
+		return "", errors.New("discovery: pairing URI must not contain userinfo, port, or backslash")
+	}
+	hostPart, pathPart, hasSlash := strings.Cut(authorityAndPath, "/")
+	if !strings.EqualFold(hostPart, PairingHost) || (hasSlash && pathPart != "") {
+		return "", fmt.Errorf("discovery: invalid pairing URI target %q", authorityAndPath)
+	}
+	rawQuery := afterScheme[queryIdx+1:]
+	if rawQuery == "" {
+		return "", errors.New("discovery: pairing URI missing query parameters")
+	}
+	return rawQuery, nil
+}
+
+func parseStrictPairQuery(rawQuery string) (map[string]string, error) {
+	if rawQuery == "" {
+		return nil, errors.New("discovery: empty pairing URI query")
+	}
+	parts := strings.Split(rawQuery, "&")
+	if len(parts) == 0 || len(parts) > maxPairingQueryParams {
+		return nil, errors.New("discovery: too many pairing URI query parameters")
+	}
+	out := make(map[string]string, len(parts))
+	seenLower := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			return nil, errors.New("discovery: malformed empty query segment in pairing URI")
+		}
+		if strings.ContainsRune(part, ';') {
+			return nil, errors.New("discovery: semicolon not permitted in pairing URI query")
+		}
+		rawKey, rawVal, _ := strings.Cut(part, "=")
+		key, err := decodeStrictQueryComponent(rawKey)
+		if err != nil {
+			return nil, fmt.Errorf("discovery: invalid query parameter key: %w", err)
+		}
+		val, err := decodeStrictQueryComponent(rawVal)
+		if err != nil {
+			return nil, fmt.Errorf("discovery: invalid query parameter value: %w", err)
+		}
+		if key == "" || len(key) > maxPairingQueryKeyBytes || len(val) > maxPairingQueryValueBytes {
+			return nil, errors.New("discovery: query parameter length out of bounds")
+		}
+		if containsUnsafeChars(key) || containsUnsafeChars(val) {
+			return nil, errors.New("discovery: unsafe characters in pairing URI query")
+		}
+		lowerKey := strings.ToLower(key)
+		if _, dup := seenLower[lowerKey]; dup {
+			return nil, fmt.Errorf("discovery: duplicate or case-colliding query parameter %q", key)
+		}
+		seenLower[lowerKey] = struct{}{}
+		out[key] = val
+	}
+	return out, nil
+}
+
+func decodeStrictQueryComponent(raw string) (string, error) {
+	decoded, err := url.QueryUnescape(raw)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.ValidString(decoded) {
+		return "", errors.New("invalid UTF-8 in percent-encoded query component")
+	}
+	return decoded, nil
+}
+
+func decodeStrictBase64URL(raw string) ([]byte, error) {
+	if raw == "" {
+		return nil, errors.New("empty base64url payload")
+	}
+	padIdx := -1
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+			if padIdx >= 0 {
+				return nil, errors.New("base64url padding character must only appear at end")
+			}
+			continue
+		}
+		if b == '=' {
+			if padIdx < 0 {
+				padIdx = i
+			}
+			continue
+		}
+		return nil, fmt.Errorf("invalid base64url character %q", b)
+	}
+	if padIdx >= 0 {
+		if len(raw)%4 != 0 {
+			return nil, errors.New("padded base64url length must be a multiple of 4")
+		}
+		padCount := len(raw) - padIdx
+		if padCount < 1 || padCount > 2 {
+			return nil, errors.New("invalid base64url padding length")
+		}
+		return base64.URLEncoding.DecodeString(raw)
+	}
+	if len(raw)%4 == 1 {
+		return nil, errors.New("invalid unpadded base64url length")
+	}
+	return base64.RawURLEncoding.DecodeString(raw)
+}
+
+func validateIPv6Host(h string) error {
+	if h == "" || len(h) > 253 {
+		return errors.New("IPv6 host must be 1..253 chars")
+	}
+	if containsUnsafeChars(h) || strings.ContainsAny(h, " \t\r\n/@?#\\[]%") {
+		return errors.New("IPv6 host contains forbidden characters")
+	}
+	ip := net.ParseIP(h)
+	if ip == nil || !strings.Contains(h, ":") {
+		return errors.New("invalid IPv6 literal")
+	}
+	return nil
+}
+
+func validateNonIPv6Host(h string) error {
 	if h == "" || len(h) > 253 {
 		return errors.New("host must be 1..253 chars")
 	}
-	if strings.ContainsAny(h, " \t\r\n/@?#\\") {
+	if containsUnsafeChars(h) || strings.ContainsAny(h, " \t\r\n/@?#\\:[]") {
 		return errors.New("host contains forbidden characters")
 	}
 	if ip := net.ParseIP(h); ip != nil {
 		return nil
 	}
-	labels := strings.Split(strings.TrimSuffix(h, "."), ".")
+	trimmed := strings.TrimSuffix(h, ".")
+	if trimmed == "" {
+		return errors.New("invalid empty DNS host")
+	}
+	labels := strings.Split(trimmed, ".")
 	for _, label := range labels {
 		if len(label) == 0 || len(label) > 63 {
 			return errors.New("invalid DNS label length")
@@ -1245,6 +1464,19 @@ func validateHost(h string) error {
 		}
 	}
 	return nil
+}
+
+func validateHost(h string) error {
+	if h == "" || len(h) > 253 {
+		return errors.New("host must be 1..253 chars")
+	}
+	if containsUnsafeChars(h) || strings.ContainsAny(h, " \t\r\n/@?#\\[]") {
+		return errors.New("host contains forbidden characters")
+	}
+	if strings.Contains(h, ":") {
+		return validateIPv6Host(h)
+	}
+	return validateNonIPv6Host(h)
 }
 
 func isSafeToken(s string) bool {
