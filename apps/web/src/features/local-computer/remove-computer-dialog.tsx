@@ -133,7 +133,8 @@ export function RemoveComputerDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!busy}
+      closeDisabled={busy}
+      closeOnBackdrop
       description={
         <RichMessage
           message={computersMessages.removeDescription}

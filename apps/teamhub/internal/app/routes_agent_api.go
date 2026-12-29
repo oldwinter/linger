@@ -59,6 +59,13 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/knowledge/search", nil, a.searchAgentKnowledge),
 		route(http.MethodPost, "/api/agent/v1/meetings/list", nil, a.listAgentMeetings),
 		route(http.MethodPost, "/api/agent/v1/meetings/regenerate", nil, a.regenerateAgentMeetingSummary),
+		route(http.MethodGet, "/api/agent/v1/meetings/memo", teamhubagentapi.GetAgentMeetingMemoParams{}, a.getAgentMeetingMemo),
+		route(http.MethodPost, "/api/agent/v1/meetings/memo", nil, a.putAgentMeetingMemo),
+		route(http.MethodGet, "/api/agent/v1/meetings/transcript", teamhubagentapi.GetAgentMeetingTranscriptParams{}, a.getAgentMeetingTranscript),
+		route(http.MethodPost, "/api/agent/v1/meetings/transcript/edits", nil, a.applyAgentMeetingTranscriptEdit),
+		route(http.MethodPost, "/api/agent/v1/meetings/speakers/set", nil, a.upsertAgentMeetingSpeaker),
+		route(http.MethodPost, "/api/agent/v1/meetings/speakers/delete", nil, a.deleteAgentMeetingSpeaker),
+		route(http.MethodPost, "/api/agent/v1/meetings/hide", nil, a.hideAgentMeeting),
 		route(http.MethodPost, "/api/agent/v1/memory/forget", nil, a.forgetAgentMemory),
 		route(http.MethodPost, "/api/agent/v1/memory/tidy", nil, a.tidyAgentMemory),
 		route(http.MethodPost, "/api/agent/v1/run-communication", teamhubagentapi.CommunicateAgentRunParams{}, a.communicateAgentRun),
@@ -255,6 +262,11 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodGet, "/api/agent/v1/events/stream", teamhubagentapi.StreamAgentEventsParams{}, a.streamAgentEvents),
 		route(http.MethodGet, "/api/agent/v1/brief/today", teamhubagentapi.GetAgentTodayBriefParams{}, a.getAgentTodayBrief),
 		route(http.MethodGet, "/api/agent/v1/rooms/:roomId/catchup", teamhubagentapi.GetAgentRoomCatchupParams{}, a.getAgentRoomCatchup),
+		route(http.MethodGet, "/api/agent/v1/library/gallery", teamhubagentapi.ListAgentLibraryGalleryParams{}, a.listAgentLibraryGallery),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/hide", nil, a.hideAgentLibraryGalleryItem),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/restore", nil, a.restoreAgentLibraryGalleryItem),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/restore-all", nil, a.restoreAllAgentLibraryGalleryItems),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/clear", nil, a.clearAgentLibraryGallery),
 	}
 }
 

@@ -27,6 +27,7 @@ const REMOTE_PALETTE_TONES = [
 ] as const satisfies readonly Exclude<ComputerPaletteTone, "local">[];
 
 export const RUNTIME_DISPLAY_NAMES = {
+  acp: "ACP",
   claude: "Claude Code",
   codex: "Codex",
   pi: "Pi",

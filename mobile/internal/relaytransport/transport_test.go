@@ -1132,3 +1132,284 @@ func TestRelayRouteEditClosesRemovedSession(t *testing.T) {
 		t.Fatal("last removed route stayed connected")
 	}
 }
+
+func TestTransportWelcomeBatchConflictFailClosedAndConsistentRotation(t *testing.T) {
+	t.Parallel()
+
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubOrig, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubA, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubRotated, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origKey := EncodeKey(pubOrig)
+	keyA := EncodeKey(pubA)
+	keyB := EncodeKey(pubB)
+	rotatedKey := EncodeKey(pubRotated)
+	origPin := ComputeSPKIPin([]byte("transport-welcome-orig-pin"))
+	pinA := ComputeSPKIPin([]byte("transport-welcome-pin-A"))
+	pinB := ComputeSPKIPin([]byte("transport-welcome-pin-B"))
+	rotatedPin := ComputeSPKIPin([]byte("transport-welcome-rotated-pin"))
+	targetRelay := "wss://backup.example.com"
+
+	t.Run("conflicting_welcome_pins_fail_closed_in_both_orders_leaving_state_untouched", func(t *testing.T) {
+		orders := [][]RelayEndpoint{
+			{
+				{ID: "r1", URL: targetRelay, SPKIPins: []string{pinA}},
+				{ID: "r2", URL: targetRelay + ":443", SPKIPins: []string{pinB}},
+			},
+			{
+				{ID: "r2", URL: targetRelay + ":443", SPKIPins: []string{pinB}},
+				{ID: "r1", URL: targetRelay, SPKIPins: []string{pinA}},
+			},
+		}
+		for i, relays := range orders {
+			gw := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler(), welcomeRelays: relays}
+			srv := gw.start(t)
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			var welcomeCalls atomic.Int32
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey:         hostKey.Public,
+				PhoneKey:              phoneKey,
+				RelayEndpoints:        []string{wsURL},
+				RelaySPKIPins:         map[string][]string{targetRelay: {origPin}},
+				RelayStaticPublicKeys: map[string]string{targetRelay: origKey},
+				PreferredRoute:        RouteRelay,
+				KeepaliveInterval:     -1,
+				OnWelcome:             func(WelcomePayload) { welcomeCalls.Add(1) },
+			})
+			if err != nil {
+				t.Fatalf("order %d NewTransport: %v", i, err)
+			}
+			_, err = tr.EnsureConnected(context.Background())
+			if !errors.Is(err, ErrConflictingRelaySPKIPins) {
+				_ = tr.Close()
+				t.Fatalf("order %d EnsureConnected err = %v, want ErrConflictingRelaySPKIPins", i, err)
+			}
+			if welcomeCalls.Load() != 0 {
+				_ = tr.Close()
+				t.Fatalf("order %d OnWelcome called %d times on conflicting batch, want 0", i, welcomeCalls.Load())
+			}
+			if tr.Session() != nil {
+				_ = tr.Close()
+				t.Fatalf("order %d conflicting Welcome installed active session", i)
+			}
+			if got := tr.SPKIPinsFor(targetRelay); len(got) != 1 || got[0] != origPin {
+				_ = tr.Close()
+				t.Fatalf("order %d SPKIPinsFor mutated to %v, want [%s]", i, got, origPin)
+			}
+			if got := tr.StaticPublicKeyFor(targetRelay); got != origKey {
+				_ = tr.Close()
+				t.Fatalf("order %d StaticPublicKeyFor mutated to %q, want %q", i, got, origKey)
+			}
+			_ = tr.Close()
+		}
+	})
+
+	t.Run("conflicting_welcome_static_keys_fail_closed_and_try_lan_upgrade_preserves_active_session", func(t *testing.T) {
+		okRelayGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+		okRelaySrv := okRelayGW.start(t)
+		okRelayWS := "ws" + strings.TrimPrefix(okRelaySrv.URL, "http")
+
+		badLanGW := &mockGatewayServer{
+			key:     hostKey,
+			handler: http.NotFoundHandler(),
+			welcomeRelays: []RelayEndpoint{
+				{ID: "r1", URL: targetRelay, StaticPublicKey: keyA},
+				{ID: "r2", URL: targetRelay + ".", StaticPublicKey: keyB},
+			},
+		}
+		badLanSrv := badLanGW.start(t)
+		badLanWS := "ws" + strings.TrimPrefix(badLanSrv.URL, "http")
+
+		var welcomeCalls atomic.Int32
+		tr, err := NewTransport(TransportConfig{
+			HostPublicKey:         hostKey.Public,
+			PhoneKey:              phoneKey,
+			RelayEndpoints:        []string{okRelayWS},
+			RelaySPKIPins:         map[string][]string{targetRelay: {origPin}},
+			RelayStaticPublicKeys: map[string]string{targetRelay: origKey},
+			PreferredRoute:        RouteAuto,
+			KeepaliveInterval:     -1,
+			OnWelcome:             func(WelcomePayload) { welcomeCalls.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		defer func() { _ = tr.Close() }()
+
+		initialSess, err := tr.EnsureConnected(context.Background())
+		if err != nil {
+			t.Fatalf("EnsureConnected initial: %v", err)
+		}
+		if welcomeCalls.Load() != 1 {
+			t.Fatalf("initial OnWelcome calls = %d, want 1", welcomeCalls.Load())
+		}
+
+		// Introduce LAN candidate that advertises conflicting static key aliases.
+		tr.UpdateEndpoints([]string{badLanWS}, nil, nil)
+		upgraded, _, err := tr.TryLANUpgrade(context.Background())
+		if upgraded || !errors.Is(err, ErrConflictingRelayStaticKey) {
+			t.Fatalf("TryLANUpgrade = (upgraded=%v, err=%v), want (false, ErrConflictingRelayStaticKey)", upgraded, err)
+		}
+		if welcomeCalls.Load() != 1 {
+			t.Fatalf("OnWelcome calls changed to %d after rejected upgrade, want 1", welcomeCalls.Load())
+		}
+		if tr.Session() != initialSess {
+			t.Fatal("rejected conflicting LAN upgrade replaced or closed active Relay session")
+		}
+		if got := tr.SPKIPinsFor(targetRelay); len(got) != 1 || got[0] != origPin {
+			t.Fatalf("SPKIPinsFor mutated to %v, want [%s]", got, origPin)
+		}
+		if got := tr.StaticPublicKeyFor(targetRelay); got != origKey {
+			t.Fatalf("StaticPublicKeyFor mutated to %q, want %q", got, origKey)
+		}
+
+		// Subsequent consistent rotation batch via alias cleanly upgrades and rotates pins + static key.
+		goodLanGW := &mockGatewayServer{
+			key:     hostKey,
+			handler: http.NotFoundHandler(),
+			welcomeRelays: []RelayEndpoint{
+				{ID: "r1", URL: targetRelay + ":443", SPKIPins: []string{rotatedPin}, StaticPublicKey: rotatedKey},
+				{ID: "r2", URL: "https://BACKUP.EXAMPLE.COM./", SPKIPins: []string{"sha256//" + rotatedPin}, StaticPublicKey: rotatedKey},
+			},
+		}
+		goodLanSrv := goodLanGW.start(t)
+		goodLanWS := "ws" + strings.TrimPrefix(goodLanSrv.URL, "http")
+		tr.UpdateEndpoints([]string{goodLanWS}, nil, nil)
+
+		upgraded, _, err = tr.TryLANUpgrade(context.Background())
+		if !upgraded || err != nil {
+			t.Fatalf("consistent rotation TryLANUpgrade = (upgraded=%v, err=%v), want (true, nil)", upgraded, err)
+		}
+		if welcomeCalls.Load() != 2 {
+			t.Fatalf("OnWelcome calls = %d after rotation, want 2", welcomeCalls.Load())
+		}
+		if got := tr.SPKIPinsFor(targetRelay); len(got) != 1 || got[0] != rotatedPin {
+			t.Fatalf("rotated SPKIPinsFor = %v, want [%s]", got, rotatedPin)
+		}
+		if got := tr.StaticPublicKeyFor(targetRelay); got != rotatedKey {
+			t.Fatalf("rotated StaticPublicKeyFor = %q, want %q", got, rotatedKey)
+		}
+	})
+}
+
+func TestTransportOnWelcomeSeqSuppressesSupersededWelcomeFromNestedTryLANUpgrade(t *testing.T) {
+	t.Parallel()
+
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubOld, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubNew, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := EncodeKey(pubOld)
+	newKey := EncodeKey(pubNew)
+	oldPin := ComputeSPKIPin([]byte("nested-upgrade-old-pin"))
+	newPin := ComputeSPKIPin([]byte("nested-upgrade-new-pin"))
+	targetRelay := "wss://pinned.example.com"
+
+	relayGW := &mockGatewayServer{
+		key:     hostKey,
+		handler: http.NotFoundHandler(),
+		welcomeRelays: []RelayEndpoint{
+			{ID: "r_old", URL: targetRelay, SPKIPins: []string{oldPin}, StaticPublicKey: oldKey},
+		},
+	}
+	relaySrv := relayGW.start(t)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	lanGW := &mockGatewayServer{
+		key:     hostKey,
+		handler: http.NotFoundHandler(),
+		welcomeRelays: []RelayEndpoint{
+			{ID: "r_new", URL: targetRelay + ":443", SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+		},
+	}
+	lanSrv := lanGW.start(t)
+	lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+
+	type seenWelcome struct {
+		seq uint64
+		key string
+	}
+	var (
+		mu       sync.Mutex
+		seen     []seenWelcome
+		upgraded atomic.Bool
+		tr       *Transport
+	)
+
+	tr, err = NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayWS},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+		OnRouteChanged: func(tier, _ string) {
+			if tier == RouteRelay && upgraded.CompareAndSwap(false, true) {
+				tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+				ok, _, upErr := tr.TryLANUpgrade(context.Background())
+				if upErr != nil || !ok {
+					t.Errorf("nested TryLANUpgrade failed: ok=%v err=%v", ok, upErr)
+				}
+			}
+		},
+		OnWelcomeSeq: func(w WelcomePayload, seq uint64, sec WelcomeSecuritySnapshot) {
+			mu.Lock()
+			seen = append(seen, seenWelcome{seq: seq, key: sec.StaticPublicKeys[targetRelay]})
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	if _, err := tr.EnsureConnected(context.Background()); err != nil {
+		t.Fatalf("EnsureConnected: %v", err)
+	}
+
+	mu.Lock()
+	gotSeen := append([]seenWelcome(nil), seen...)
+	mu.Unlock()
+	if len(gotSeen) != 1 || gotSeen[0].key != newKey || gotSeen[0].seq == 0 {
+		t.Fatalf("OnWelcomeSeq deliveries = %+v, want single delivery with new key %q", gotSeen, newKey)
+	}
+	if got := tr.StaticPublicKeyFor(targetRelay); got != newKey {
+		t.Fatalf("live StaticPublicKeyFor = %q, want %q", got, newKey)
+	}
+	if got := tr.SPKIPinsFor(targetRelay); len(got) != 1 || got[0] != newPin {
+		t.Fatalf("live SPKIPinsFor = %v, want [%s]", got, newPin)
+	}
+}

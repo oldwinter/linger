@@ -1748,7 +1748,8 @@ export function ComposerPrivacyShield({
 
           {confirmPurgeOpen ? (
             <ModalDialog
-              closeOnBackdrop={!purgeSession.isPending}
+              closeDisabled={purgeSession.isPending}
+              closeOnBackdrop
               description={t(pr.shieldPurgeConfirmDescription)}
               footer={
                 <>
@@ -1770,9 +1771,7 @@ export function ComposerPrivacyShield({
                   </Button>
                 </>
               }
-              onClose={() => {
-                if (!purgeSession.isPending) setConfirmPurgeOpen(false);
-              }}
+              onClose={() => setConfirmPurgeOpen(false)}
               size="sm"
               title={t(pr.shieldPurgeConfirmTitle)}
             >

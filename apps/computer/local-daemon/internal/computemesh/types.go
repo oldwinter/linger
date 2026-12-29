@@ -5,6 +5,8 @@ package computemesh
 import (
 	"errors"
 	"math"
+	"math/bits"
+	"strings"
 	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -88,6 +90,7 @@ type PeerNode struct {
 	EndpointURL     string                       `json:"endpoint_url"`
 	AltEndpoints    []PeerEndpoint               `json:"alt_endpoints,omitempty"`
 	RTTMs           float64                      `json:"rtt_ms"`
+	RTTInvalid      bool                         `json:"rtt_invalid,omitempty"`
 	LastSeenAt      time.Time                    `json:"last_seen_at"`
 	LoadedModels    []string                     `json:"loaded_models"`
 	AvailableModels []string                     `json:"available_models,omitempty"`
@@ -97,31 +100,74 @@ type PeerNode struct {
 // PeerRuntimeStatus exposes a peer's merged live telemetry and circuit-breaker state.
 type PeerRuntimeStatus struct {
 	PeerNode
-	CircuitState        CircuitState `json:"circuit_state"`
-	ConsecutiveFailures int          `json:"consecutive_failures"`
-	CircuitOpensUntil   *time.Time   `json:"circuit_opens_until,omitempty"`
-	FreeMemoryBytes     uint64       `json:"free_memory_bytes"`
-	TotalMemoryBytes    uint64       `json:"total_memory_bytes"`
-	ActiveQueueDepth    uint64       `json:"active_queue_depth"`
-	ThermallyHealthy    bool         `json:"thermally_healthy"`
+	CircuitState        CircuitState    `json:"circuit_state"`
+	ConsecutiveFailures int             `json:"consecutive_failures"`
+	CircuitOpensUntil   *time.Time      `json:"circuit_opens_until,omitempty"`
+	FreeMemoryBytes     uint64          `json:"free_memory_bytes"`
+	TotalMemoryBytes    uint64          `json:"total_memory_bytes"`
+	ActiveQueueDepth    uint64          `json:"active_queue_depth"`
+	ThermallyHealthy    bool            `json:"thermally_healthy"`
+	LiveEndpointURL     string          `json:"-"`
+	LiveDiscoverySource DiscoverySource `json:"-"`
+	LiveRTTMs           float64         `json:"-"`
+	LiveRTTValid        bool            `json:"-"`
+}
+
+type memoryHeadroom struct {
+	freeBytes  uint64
+	totalBytes uint64
+	freeKnown  bool
+	totalKnown bool
+}
+
+func isDiscreteArchitecture(arch string) bool {
+	return strings.EqualFold(strings.TrimSpace(arch), "discrete")
+}
+
+func isUMAArchitecture(arch string) bool {
+	return strings.EqualFold(strings.TrimSpace(arch), "uma")
+}
+
+func hasExplicitDiscreteVRAMFields(mem wire.SystemTelemetryMemory) bool {
+	return mem.VramTotalBytes != nil || mem.VramUsedBytes != nil || mem.VramFreeBytes != nil
+}
+
+func useDiscreteVRAMAccounting(hw wire.SystemTelemetryHardware) bool {
+	if isDiscreteArchitecture(hw.Architecture) {
+		return true
+	}
+	return !isUMAArchitecture(hw.Architecture) && hasExplicitDiscreteVRAMFields(hw.Memory)
+}
+
+func hasDiscreteGPUPoolProvenance(mem wire.SystemTelemetryMemory) bool {
+	return mem.VramTotalBytes != nil && *mem.VramTotalBytes > 0 && mem.TotalBytes > 0 && mem.TotalBytes == *mem.VramTotalBytes
 }
 
 // freeAndTotalMemoryBytes extracts effective free and total accelerator/pool memory
 // from a live telemetry snapshot (discrete VRAM on discrete rigs, working-set/unified pool on UMA).
 func freeAndTotalMemoryBytes(hw wire.SystemTelemetryHardware) (freeBytes, totalBytes uint64) {
-	if hw.Architecture == "discrete" && hw.Memory.VramTotalBytes != nil && *hw.Memory.VramTotalBytes > 0 {
-		total := *hw.Memory.VramTotalBytes
-		if hw.Memory.VramFreeBytes != nil {
-			return min(*hw.Memory.VramFreeBytes, total), total
-		}
-		if hw.Memory.VramUsedBytes != nil && total > *hw.Memory.VramUsedBytes {
-			return total - *hw.Memory.VramUsedBytes, total
-		}
-		return min(hw.Memory.FreeHeadroomBytes, total), total
+	h := resolveMemoryHeadroom(hw)
+	return h.freeBytes, h.totalBytes
+}
+
+func resolveMemoryHeadroom(hw wire.SystemTelemetryHardware) memoryHeadroom {
+	if useDiscreteVRAMAccounting(hw) {
+		return discreteMemoryHeadroom(hw.Memory)
 	}
 	if hw.Memory.RecommendedWorkingSetBytes != nil && *hw.Memory.RecommendedWorkingSetBytes > 0 {
 		total := *hw.Memory.RecommendedWorkingSetBytes
-		usedByInference := hw.Memory.ModelWeightsBytes + hw.Memory.KvCacheBytes + hw.Memory.ComputeBufferBytes
+		physicalTotal := hw.Memory.TotalBytes
+		if physicalTotal == 0 {
+			physicalTotal = hw.Memory.SystemRamTotalBytes
+		}
+		if physicalTotal > 0 && total > physicalTotal {
+			total = physicalTotal
+		}
+		usedByInference := saturatingAddUint64(
+			hw.Memory.ModelWeightsBytes,
+			hw.Memory.KvCacheBytes,
+			hw.Memory.ComputeBufferBytes,
+		)
 		var headroom uint64
 		if total > usedByInference {
 			headroom = total - usedByInference
@@ -129,17 +175,230 @@ func freeAndTotalMemoryBytes(hw wire.SystemTelemetryHardware) (freeBytes, totalB
 		if hw.Memory.FreeHeadroomBytes > 0 && hw.Memory.FreeHeadroomBytes < headroom {
 			headroom = hw.Memory.FreeHeadroomBytes
 		}
-		return headroom, total
+		// Bound working-set headroom by remaining physical unified memory so an
+		// exhausted host with FreeHeadroomBytes == 0 never reports free capacity.
+		if physicalTotal > 0 {
+			accountedUsed := saturatingAddUint64(
+				usedByInference,
+				hw.Memory.ActiveAppsBytes,
+				derefUint64Ptr(hw.Memory.PinnedRetrievalBytes),
+				derefUint64Ptr(hw.Memory.MultimodalBytes),
+				derefUint64Ptr(hw.Memory.VoiceBytes),
+				derefUint64Ptr(hw.Memory.OsWiredBytes),
+				derefUint64Ptr(hw.Memory.CompressedBytes),
+			)
+			effectiveUsed := max(hw.Memory.UsedBytes, accountedUsed)
+			if effectiveUsed >= physicalTotal {
+				headroom = 0
+			} else if effectiveUsed > 0 {
+				headroom = min(headroom, physicalTotal-effectiveUsed)
+			}
+		}
+		headroom = applyMeasuredSystemRAMBounds(headroom, hw.Memory)
+		return memoryHeadroom{
+			freeBytes:  headroom,
+			totalBytes: total,
+			freeKnown:  true,
+			totalKnown: true,
+		}
 	}
 	total := hw.Memory.TotalBytes
 	if total == 0 {
 		total = hw.Memory.SystemRamTotalBytes
 	}
-	return min(hw.Memory.FreeHeadroomBytes, total), total
+	if total == 0 {
+		return memoryHeadroom{}
+	}
+	usedByInference := saturatingAddUint64(
+		hw.Memory.ModelWeightsBytes,
+		hw.Memory.KvCacheBytes,
+		hw.Memory.ComputeBufferBytes,
+	)
+	accountedUsed := saturatingAddUint64(
+		usedByInference,
+		hw.Memory.ActiveAppsBytes,
+		derefUint64Ptr(hw.Memory.PinnedRetrievalBytes),
+		derefUint64Ptr(hw.Memory.MultimodalBytes),
+		derefUint64Ptr(hw.Memory.VoiceBytes),
+		derefUint64Ptr(hw.Memory.OsWiredBytes),
+		derefUint64Ptr(hw.Memory.CompressedBytes),
+	)
+	effectiveUsed := max(hw.Memory.UsedBytes, accountedUsed)
+	free := min(hw.Memory.FreeHeadroomBytes, total)
+	if effectiveUsed >= total {
+		free = 0
+	} else if effectiveUsed > 0 {
+		free = min(free, total-effectiveUsed)
+	}
+	free = applyMeasuredSystemRAMBounds(free, hw.Memory)
+	return memoryHeadroom{
+		freeBytes:  free,
+		totalBytes: total,
+		freeKnown:  true,
+		totalKnown: true,
+	}
+}
+
+func hasMeasuredOSPageSample(mem wire.SystemTelemetryMemory) bool {
+	return mem.ActiveAppsBytes > 0 ||
+		derefUint64Ptr(mem.OsWiredBytes) > 0 ||
+		derefUint64Ptr(mem.CompressedBytes) > 0 ||
+		mem.SwapIoMbS != nil
+}
+
+func applyMeasuredSystemRAMBounds(headroom uint64, mem wire.SystemTelemetryMemory) uint64 {
+	if mem.SystemRamAvailableBytes > 0 {
+		headroom = min(headroom, mem.SystemRamAvailableBytes)
+	}
+	if mem.SystemRamTotalBytes == 0 {
+		return headroom
+	}
+	if mem.SystemRamAvailableBytes == 0 {
+		if mem.SystemRamUsedBytes > 0 && mem.SystemRamUsedBytes < mem.SystemRamTotalBytes {
+			headroom = min(headroom, mem.SystemRamTotalBytes-mem.SystemRamUsedBytes)
+		} else if mem.SystemRamUsedBytes >= mem.SystemRamTotalBytes && (mem.FreeHeadroomBytes == 0 || hasMeasuredOSPageSample(mem)) {
+			// Measured zero physical RAM availability clamps headroom to 0 even when
+			// segment math left positive FreeHeadroomBytes, while an unmeasured vm_stat
+			// miss (no OS page counters populated and FreeHeadroomBytes > 0) does not
+			// synthesize 100% RAM exhaustion.
+			headroom = 0
+		}
+	}
+	return headroom
+}
+
+// discreteMemoryHeadroom computes discrete GPU VRAM capacity strictly from
+// direct GPU counters and verified GPU-pool provenance, never falling back to
+// host RAM or inventing a synthetic total denominator.
+func discreteMemoryHeadroom(mem wire.SystemTelemetryMemory) memoryHeadroom {
+	reconciledAI := saturatingAddUint64(
+		mem.ModelWeightsBytes,
+		mem.KvCacheBytes,
+		mem.ComputeBufferBytes,
+		derefUint64Ptr(mem.VoiceBytes),
+	)
+
+	if mem.VramTotalBytes != nil && *mem.VramTotalBytes > 0 {
+		total := *mem.VramTotalBytes
+		gpuPoolProvenance := hasDiscreteGPUPoolProvenance(mem)
+
+		reconciledUsed := reconciledAI
+		if gpuPoolProvenance {
+			reconciledUsed = saturatingAddUint64(reconciledAI, mem.ActiveAppsBytes)
+		}
+
+		hasDirectFree := mem.VramFreeBytes != nil
+		hasDirectUsed := mem.VramUsedBytes != nil
+		if !hasDirectFree && !hasDirectUsed {
+			// Total VRAM is known, but neither direct GPU free nor used counters were
+			// measured. Matching TotalBytes == VramTotalBytes proves pool identity, not
+			// that free VRAM was measured, so free capacity remains unknown.
+			return memoryHeadroom{
+				freeBytes:  0,
+				totalBytes: total,
+				freeKnown:  false,
+				totalKnown: true,
+			}
+		}
+
+		effectiveUsed := max(derefUint64Ptr(mem.VramUsedBytes), reconciledUsed)
+		if gpuPoolProvenance {
+			effectiveUsed = max(effectiveUsed, mem.UsedBytes)
+		}
+		var derivedFree uint64
+		if total > effectiveUsed {
+			derivedFree = total - effectiveUsed
+		}
+
+		if hasDirectFree {
+			free := min(*mem.VramFreeBytes, derivedFree)
+			if gpuPoolProvenance && mem.FreeHeadroomBytes > 0 && mem.FreeHeadroomBytes < free {
+				free = mem.FreeHeadroomBytes
+			}
+			return memoryHeadroom{
+				freeBytes:  free,
+				totalBytes: total,
+				freeKnown:  true,
+				totalKnown: true,
+			}
+		}
+		free := derivedFree
+		if gpuPoolProvenance && mem.FreeHeadroomBytes > 0 && mem.FreeHeadroomBytes < free {
+			free = mem.FreeHeadroomBytes
+		}
+		return memoryHeadroom{
+			freeBytes:  free,
+			totalBytes: total,
+			freeKnown:  true,
+			totalKnown: true,
+		}
+	}
+
+	// VramTotalBytes is absent or zero on a discrete GPU: never fall back to host RAM
+	// and never invent a synthetic denominator from used-only or free-only counters.
+	if mem.VramFreeBytes != nil {
+		rawFree := *mem.VramFreeBytes
+		if mem.VramUsedBytes != nil {
+			rawUsed := *mem.VramUsedBytes
+			derivedTotal := saturatingAddUint64(rawUsed, rawFree)
+			effectiveUsed := max(rawUsed, reconciledAI)
+			var free uint64
+			if rawFree > 0 && derivedTotal > effectiveUsed {
+				free = min(rawFree, derivedTotal-effectiveUsed)
+			}
+			return memoryHeadroom{
+				freeBytes:  free,
+				totalBytes: derivedTotal,
+				freeKnown:  true,
+				totalKnown: derivedTotal > 0,
+			}
+		}
+		return memoryHeadroom{
+			freeBytes:  rawFree,
+			totalBytes: 0,
+			freeKnown:  true,
+			totalKnown: false,
+		}
+	}
+	return memoryHeadroom{}
+}
+
+func derefUint64Ptr(p *uint64) uint64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func isFiniteNonNegative(v float64) bool {
+	return isFinite(v) && v >= 0
+}
+
+func saturatingAddUint64(vals ...uint64) uint64 {
+	var sum uint64
+	for _, v := range vals {
+		next, carry := bits.Add64(sum, v, 0)
+		if carry != 0 {
+			return math.MaxUint64
+		}
+		sum = next
+	}
+	return sum
 }
 
 func round1(v float64) float64 {
-	return math.Round(v*10) / 10
+	if !isFinite(v) {
+		return 0
+	}
+	r := math.Round(v*10) / 10
+	if r == 0 {
+		return 0
+	}
+	return r
 }
 
 func clampFloat(v, low, high float64) float64 {

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -26,6 +26,7 @@ import {
   matchesVersionMinorSeries,
   parseVersionMinorSeries,
   resolveCurrentVersionTag,
+  resolveReleaseAnchorNode,
   type FormalSpineRelease,
 } from "./evolution-manifest";
 import {
@@ -111,6 +112,9 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
   if (declaredPaths.has("temporary-chat")) {
     normalized.add("/temporary-chat");
   }
+  if (declaredPaths.has("library")) {
+    normalized.add("/library");
+  }
   if (declaredPaths.has("gallery")) {
     normalized.add("/library/gallery");
   }
@@ -127,27 +131,31 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
 }
 
 describe("evolution-atlas manifest invariants", () => {
-  it("keeps schema version, v0.16.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
+  it("keeps schema version, v0.16.4 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
-    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.16.0");
-    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-27");
+    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.16.4");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-29");
     expect(EVOLUTION_ATLAS_EDITION).toBe(
       `${GENESIS_TELEMETRY.latestReleaseTag.slice(1)}.${GENESIS_TELEMETRY.latestReleaseDate.replaceAll("-", "")}`,
     );
-    expect(GENESIS_TELEMETRY.formalReleases).toBe(36);
-    expect(GENESIS_TELEMETRY.evolutionDays).toBe(45);
-    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(3234);
-    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1727);
-    expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(150);
-    expect(resolveCurrentVersionTag(undefined)).toBe("v0.16.0");
-    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.16.0");
+    expect(GENESIS_TELEMETRY.formalReleases).toBe(40);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(47);
+    expect(GENESIS_TELEMETRY.forkExclusiveCommits).toBe(3403);
+    expect(GENESIS_TELEMETRY.mergedPrs).toBe(1894);
+    expect(GENESIS_TELEMETRY.upstreamSyncs).toBe(151);
+    expect(resolveCurrentVersionTag(undefined)).toBe("v0.16.4");
+    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.16.4");
+    expect(resolveCurrentVersionTag("0.16.4")).toBe("v0.16.4");
+    expect(resolveCurrentVersionTag("0.16.3")).toBe("v0.16.3");
+    expect(resolveCurrentVersionTag("0.16.2")).toBe("v0.16.2");
+    expect(resolveCurrentVersionTag("0.16.1")).toBe("v0.16.1");
     expect(resolveCurrentVersionTag("0.16.0")).toBe("v0.16.0");
     expect(resolveCurrentVersionTag("0.15.0")).toBe("v0.15.0");
     expect(resolveCurrentVersionTag("0.14.0")).toBe("v0.14.0");
     expect(resolveCurrentVersionTag("0.13.0")).toBe("v0.13.0");
     expect(resolveCurrentVersionTag("0.12.0")).toBe("v0.12.0");
     expect(resolveCurrentVersionTag("0.11.0")).toBe("v0.11.0");
-    expect(resolveCurrentVersionTag("v0.16.0-beta.1")).toBe("v0.16.0-beta.1");
+    expect(resolveCurrentVersionTag("v0.16.4-beta.1")).toBe("v0.16.4-beta.1");
 
     // Promoted v0.7.x / v0.8.0 / v0.9.0 / v0.10.0 milestones
     expect(NODE_BY_ID["horizon-restart-resume-l2"]?.status).toBe("released");
@@ -615,12 +623,348 @@ describe("evolution-atlas manifest invariants", () => {
     });
     for (const node of v016) {
       expect(node.status).toBe("released");
+      expect(node.date).toBe("2026-12-27");
+    }
+
+    const v0161 = EVOLUTION_NODES.filter((node) => node.version === "v0.16.1");
+    expect(v0161.map((node) => node.id)).toEqual([
+      "html-artifact-preview-workbench-v0161",
+      "personal-pulse-v2-engine-v0161",
+      "everyday-mode-models-hub-v0161",
+      "agent-activity-loading-ring-v0161",
+      "ops-canvas-workflow-templates-v0161",
+      "meeting-call-detector-focus-voice-v0161",
+      "win11-sandbox-execute-security-v0161",
+      "local-models-abort-omlx-hardening-v0161",
+      "cli-mcp-perf-upstream-sync151-v0161",
+      "airgap-browser-sandbox-durability-v0161",
+      "android-native-ux-privacy-wave-v0161",
+      "ci-guard70-release-hardening-v0161",
+    ]);
+    expect(NODE_BY_ID["html-artifact-preview-workbench-v0161"]).toMatchObject({
+      lineageId: "knowledge",
+      prominence: "anchor",
+      prs: [2858, 2886],
+      commits: ["36a9e66b", "c74b1c77"],
+      action: {
+        kind: "route",
+        pathSuffix: "/rooms",
+        labelKey: "actionOpenRooms",
+      },
+    });
+    expect(NODE_BY_ID["personal-pulse-v2-engine-v0161"]).toMatchObject({
+      lineageId: "knowledge",
+      prs: [2772, 2787, 2947],
+      commits: ["6db9f189", "fa907546", "a0d0e35f"],
+      action: {
+        kind: "info",
+        repoPath: "docs/personal-pulse-v2-contract.md",
+        prNumber: 2772,
+      },
+    });
+    expect(NODE_BY_ID["everyday-mode-models-hub-v0161"]).toMatchObject({
+      lineageId: "craft",
+      prominence: "anchor",
+      prs: [2780, 2777, 2847, 2587, 2946],
+      commits: ["e3217df1", "8e18b0e2", "ac6d51ca", "1886775a", "3115c30a"],
+      action: { kind: "route", pathSuffix: "/settings/models" },
+      secondaryAction: {
+        kind: "route",
+        pathSuffix: "/settings/general",
+        labelKey: "actionOpenGeneralSettings",
+      },
+    });
+    expect(NODE_BY_ID["agent-activity-loading-ring-v0161"]).toMatchObject({
+      lineageId: "craft",
+      prs: [2791, 2786, 2842, 2936],
+      commits: ["925d38ac", "70141a03", "915837d5", "e20d43ff"],
+      action: {
+        kind: "route",
+        pathSuffix: "/rooms",
+        labelKey: "actionOpenRooms",
+      },
+    });
+    expect(NODE_BY_ID["ops-canvas-workflow-templates-v0161"]).toMatchObject({
+      lineageId: "orchestration",
+      labFeatureId: "live-studio",
+      prs: [2731, 2674, 2839, 2937],
+      commits: ["572b3659", "0896a131", "184efd8d", "b6e0ec9f"],
+      action: {
+        kind: "info",
+        repoPath: "docs/ops-canvas-phase3-contract.md",
+        prNumber: 2731,
+      },
+    });
+    expect(NODE_BY_ID["meeting-call-detector-focus-voice-v0161"]).toMatchObject(
+      {
+        lineageId: "orchestration",
+        platforms: ["desktop"],
+        prs: [2809, 2870, 2944],
+        commits: ["12fb1517", "81ea70bf", "d02b0e65"],
+        action: {
+          kind: "info",
+          repoPath: "docs/anarlog-wave2-contract.md",
+          prNumber: 2809,
+        },
+      },
+    );
+    expect(NODE_BY_ID["win11-sandbox-execute-security-v0161"]).toMatchObject({
+      lineageId: "sovereignty",
+      platforms: ["desktop"],
+      prs: [2857, 2843, 2876, 2932, 2846, 2848, 2939, 2793, 2852],
+      action: {
+        kind: "info",
+        repoPath:
+          "apps/computer/local-daemon/internal/process/sandbox/sandbox_windows_acl.go",
+        prNumber: 2857,
+      },
+    });
+    expect(NODE_BY_ID["local-models-abort-omlx-hardening-v0161"]).toMatchObject(
+      {
+        lineageId: "sovereignty",
+        prs: [2811, 2734, 2881, 2882, 2869, 2878, 2900, 2940, 2856, 2895],
+        action: {
+          kind: "info",
+          repoPath: "docs/local-inference.md",
+          prNumber: 2811,
+        },
+      },
+    );
+    expect(NODE_BY_ID["cli-mcp-perf-upstream-sync151-v0161"]).toMatchObject({
+      lineageId: "workbench",
+      prs: [
+        2651, 2828, 2865, 2790, 2666, 2792, 2829, 2867, 2901, 2949, 2850, 2874,
+        2891,
+      ],
+      action: { kind: "terminal" },
+    });
+    expect(NODE_BY_ID["android-native-ux-privacy-wave-v0161"]).toMatchObject({
+      lineageId: "horizon",
+      platforms: ["android"],
+      prs: [2776, 2820, 2931, 2894, 2953],
+      commits: ["10250ba3", "42f764e3", "98599e5c", "c1769d1e", "698a2b91"],
+      action: {
+        kind: "info",
+        repoPath:
+          "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/LockScreenNotificationPrivacyPolicy.kt",
+        prNumber: 2776,
+      },
+    });
+    expect(NODE_BY_ID["ci-guard70-release-hardening-v0161"]).toMatchObject({
+      lineageId: "horizon",
+      prs: [
+        2860, 2872, 2885, 2933, 2950, 2831, 2783, 2808, 2832, 2838, 2890, 2892,
+      ],
+      action: {
+        kind: "info",
+        repoPath:
+          "evolution/guards/wave6-post1846-dsh-hub-clitools-ratchet.mjs",
+        prNumber: 2885,
+      },
+    });
+    for (const node of v0161) {
+      expect(node.status).toBe("released");
+      expect(node.date).toBe("2026-12-28");
+    }
+
+    const v0162 = EVOLUTION_NODES.filter((node) => node.version === "v0.16.2");
+    expect(v0162.map((node) => node.id)).toEqual([
+      "personal-pulse-v2-ui-v0162",
+      "voice-vocab-wiki-languages-ui-v0162",
+      "live-studio-tower-60fps-camera-v0162",
+      "calm-motion-undo-trash-lookaround-v0162",
+      "mcp-diagnosis-sponsor-confirm-v0162",
+      "html-workbench-channel-dock-v0162",
+      "library-gallery-cli-parity-v0162",
+      "desktop-dictation-win11-uia-cli-v0162",
+      "chaos-qa-r10-security-resilience-v0162",
+    ]);
+    expect(NODE_BY_ID["personal-pulse-v2-ui-v0162"]).toMatchObject({
+      lineageId: "knowledge",
+      prominence: "anchor",
+      prs: [3016, 3053],
+      commits: ["fcb4671a", "44c22d1f"],
+      action: { kind: "route", pathSuffix: "/moments" },
+    });
+    expect(NODE_BY_ID["voice-vocab-wiki-languages-ui-v0162"]).toMatchObject({
+      lineageId: "knowledge",
+      prs: [2971],
+      commits: ["5b88c6f7"],
+      action: { kind: "route", pathSuffix: "/settings/voice" },
+    });
+    expect(NODE_BY_ID["live-studio-tower-60fps-camera-v0162"]).toMatchObject({
+      lineageId: "horizon",
+      prominence: "anchor",
+      labFeatureId: "live-studio",
+      prs: [3051],
+      commits: ["57479efb"],
+      action: {
+        kind: "lab-route",
+        featureId: "live-studio",
+        pathSuffix: "/studio",
+      },
+    });
+    expect(NODE_BY_ID["calm-motion-undo-trash-lookaround-v0162"]).toMatchObject(
+      {
+        lineageId: "craft",
+        prominence: "anchor",
+        platforms: ["web", "desktop", "android", "ios"],
+        prs: [3068, 3078, 3069],
+        commits: ["93680a0c", "1cea3d82", "2e844f5f"],
+        action: { kind: "route", pathSuffix: "/library" },
+      },
+    );
+    expect(NODE_BY_ID["mcp-diagnosis-sponsor-confirm-v0162"]).toMatchObject({
+      lineageId: "orchestration",
+      prominence: "anchor",
+      prs: [2736, 2970, 3006],
+      commits: ["856f4dc5", "c13eb683", "fe370d41"],
+      action: {
+        kind: "route",
+        pathSuffix: "/rooms",
+        labelKey: "actionOpenRooms",
+      },
+    });
+    expect(NODE_BY_ID["html-workbench-channel-dock-v0162"]).toMatchObject({
+      lineageId: "knowledge",
+      prs: [2935, 2969],
+      commits: ["fcb53212", "db981a34"],
+      action: {
+        kind: "route",
+        pathSuffix: "/rooms",
+        labelKey: "actionOpenRooms",
+      },
+    });
+    expect(NODE_BY_ID["library-gallery-cli-parity-v0162"]).toMatchObject({
+      lineageId: "workbench",
+      prominence: "anchor",
+      prs: [2959, 3005],
+      commits: ["a23aa4db", "02cdeb31"],
+      action: { kind: "terminal" },
+    });
+    expect(NODE_BY_ID["desktop-dictation-win11-uia-cli-v0162"]).toMatchObject({
+      lineageId: "craft",
+      platforms: ["desktop"],
+      prs: [2957, 3007, 3055, 3071, 3064, 2851],
+      commits: [
+        "dad83d0f",
+        "4feee351",
+        "243d2d56",
+        "21a7528a",
+        "91bc9f06",
+        "342f87e9",
+      ],
+      action: {
+        kind: "info",
+        repoPath:
+          "apps/desktop/src/main/global-dictation-lingerx/audio-capture.ts",
+        prNumber: 2957,
+      },
+    });
+    expect(NODE_BY_ID["chaos-qa-r10-security-resilience-v0162"]).toMatchObject({
+      lineageId: "sovereignty",
+      prominence: "anchor",
+      platforms: ["web", "desktop", "android", "ios"],
+      prs: [
+        3075, 3076, 3060, 3021, 3059, 3052, 3017, 3074, 3079, 2966, 3054, 3058,
+        3072,
+      ],
+      action: {
+        kind: "info",
+        repoPath:
+          "apps/computer/local-daemon/internal/privacy/airlock_json_strict.go",
+        prNumber: 3076,
+      },
+    });
+    for (const node of v0162) {
+      expect(node.status).toBe("released");
+      expect(node.date).toBe("2026-12-29");
+    }
+
+    const v0163 = EVOLUTION_NODES.filter((node) => node.version === "v0.16.3");
+    expect(v0163.map((node) => node.id)).toEqual([
+      "standalone-gateway-setup-launch-v0163",
+      "localmedia-binding-cua-memory-atomic-v0163",
+    ]);
+    expect(NODE_BY_ID["standalone-gateway-setup-launch-v0163"]).toMatchObject({
+      lineageId: "sovereignty",
+      prominence: "anchor",
+      platforms: ["desktop"],
+      prs: [3087],
+      commits: ["9dea06e9"],
+      action: {
+        kind: "info",
+        repoPath: "apps/desktop/src/shell/gateway.html",
+        prNumber: 3087,
+      },
+    });
+    expect(
+      NODE_BY_ID["localmedia-binding-cua-memory-atomic-v0163"],
+    ).toMatchObject({
+      lineageId: "workbench",
+      prs: [3085, 3082, 3081, 3073],
+      commits: ["14e42c9b", "3adc521e", "1d0f948e", "95e00b16"],
+      action: {
+        kind: "info",
+        repoPath: "apps/teamhub/internal/localmedia/gateway.go",
+        prNumber: 3085,
+      },
+    });
+    for (const node of v0163) {
+      expect(node.status).toBe("released");
+      expect(node.date).toBe("2026-12-29");
+    }
+
+    const v0164 = EVOLUTION_NODES.filter((node) => node.version === "v0.16.4");
+    expect(v0164.map((node) => node.id)).toEqual([
+      "standalone-gateway-mode-readiness-v0164",
+      "win11-mcpproxy-shadowgit-probe-v0164",
+    ]);
+    expect(NODE_BY_ID["standalone-gateway-mode-readiness-v0164"]).toMatchObject(
+      {
+        lineageId: "sovereignty",
+        prominence: "anchor",
+        platforms: ["desktop"],
+        prs: [3092],
+        commits: ["6cbe0743", "c07a2d67"],
+        action: {
+          kind: "info",
+          repoPath: "apps/desktop/src/shell/gateway.html",
+          prNumber: 3092,
+        },
+      },
+    );
+    expect(NODE_BY_ID["win11-mcpproxy-shadowgit-probe-v0164"]).toMatchObject({
+      lineageId: "workbench",
+      platforms: ["desktop"],
+      prs: [3086, 3083],
+      commits: ["00c4f29b", "fe615713"],
+      action: {
+        kind: "info",
+        repoPath:
+          "apps/computer/local-daemon/internal/linger/mcpproxy/stdio.go",
+        prNumber: 3086,
+      },
+    });
+    for (const node of v0164) {
+      expect(node.status).toBe("released");
       expect(node.date).toBe(GENESIS_TELEMETRY.latestReleaseDate);
     }
+
+    const repoRoot = path.resolve(webSrcRoot, "../../..");
+    for (const node of [...v0162, ...v0163, ...v0164]) {
+      if (node.action.kind === "info") {
+        expect(
+          existsSync(path.join(repoRoot, node.action.repoPath)),
+          `missing info repoPath ${node.action.repoPath} on ${node.id}`,
+        ).toBe(true);
+      }
+    }
+
     const recent = EVOLUTION_NODES.filter((node) => node.recentDelta);
-    expect(recent).toHaveLength(30);
+    expect(recent).toHaveLength(13);
     expect(recent).toEqual(
-      EVOLUTION_NODES.filter((node) => /^v0\.(?:15|16)\./u.test(node.version)),
+      EVOLUTION_NODES.filter((node) => /^v0\.16\.[234]$/u.test(node.version)),
     );
 
     expect(EVOLUTION_EPOCHS.map((epoch) => epoch.id)).toEqual([
@@ -650,8 +994,8 @@ describe("evolution-atlas manifest invariants", () => {
     }
   });
 
-  it("never skips v0.6.0 through v0.16.0 on the Genesis spine ruler and auto-derives future minors", () => {
-    const labels = buildSpineTicks("v0.16.0").map((tick) => tick.label);
+  it("never skips v0.6.0 through v0.16.4 on the Genesis spine ruler and auto-derives future minors", () => {
+    const labels = buildSpineTicks("v0.16.4").map((tick) => tick.label);
     expect(labels).toEqual([
       "PR #4",
       "v0.1.0",
@@ -669,11 +1013,15 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.13.0",
       "v0.14.0",
       "v0.15.0",
-      "v0.16.0",
+      "v0.16.4",
     ]);
     expect(buildSpineTicks().find((t) => t.isNow)).toMatchObject({
+      label: "v0.16.4",
+      focusNodeId: "standalone-gateway-mode-readiness-v0164",
+    });
+    expect(buildSpineTicks("v0.16.0").find((t) => t.isNow)).toMatchObject({
       label: "v0.16.0",
-      focusNodeId: "artifact-diff-offline-export-v016",
+      focusNodeId: "standalone-gateway-mode-readiness-v0164",
     });
     expect(buildSpineTicks("v0.15.0").find((t) => t.isNow)).toMatchObject({
       label: "v0.15.0",
@@ -783,7 +1131,11 @@ describe("evolution-atlas manifest invariants", () => {
       ["v0.13.0", "v0.13.0"],
       ["v0.14.0", "v0.14.0"],
       ["v0.15.0", "v0.15.0"],
-      ["v0.16.0", "v0.16.0"],
+      ["v0.16.0", "v0.16.4"],
+      ["v0.16.1", "v0.16.4"],
+      ["v0.16.2", "v0.16.4"],
+      ["v0.16.3", "v0.16.4"],
+      ["v0.16.4", "v0.16.4"],
       ["v0.100.0", "v0.100.0"],
       ["v1.1.0", "v1.1.0"],
       ["v1.10.0", "v1.10.0"],
@@ -803,6 +1155,31 @@ describe("evolution-atlas manifest invariants", () => {
     const nowTick = patchNowTicks.find((tick) => tick.isNow);
     expect(nowTick?.label).toBe("v0.13.1");
     expect(nowTick?.focusNodeId).toBe("multimodal-hub-hardware-fit-v013");
+
+    // Exact-version anchor resolution distinguishes patch releases within a shared minor series
+    expect(resolveReleaseAnchorNode("v0.16.4")?.id).toBe(
+      "standalone-gateway-mode-readiness-v0164",
+    );
+    expect(resolveReleaseAnchorNode("v0.16.3")?.id).toBe(
+      "standalone-gateway-setup-launch-v0163",
+    );
+    expect(resolveReleaseAnchorNode("v0.16.2")?.id).toBe(
+      "personal-pulse-v2-ui-v0162",
+    );
+    expect(resolveReleaseAnchorNode("v0.16.1")?.id).toBe(
+      "html-artifact-preview-workbench-v0161",
+    );
+    expect(resolveReleaseAnchorNode("v0.16.0")?.id).toBe(
+      "artifact-diff-offline-export-v016",
+    );
+    expect(resolveReleaseAnchorNode("v0.15.0")?.id).toBe(
+      "agent-ops-canvas-v015",
+    );
+    expect(resolveReleaseAnchorNode("v0.14.0")?.id).toBe("model-storage-v014");
+    expect(resolveReleaseAnchorNode("v0.3.0")?.id).toBe("omlx-silicon-24gb");
+    expect(
+      resolveReleaseAnchorNode("v0.3.0", EVOLUTION_NODES, { exactOnly: true }),
+    ).toBeUndefined();
   });
 
   it("strictly isolates open Horizon PRs inside the Horizon epoch", () => {

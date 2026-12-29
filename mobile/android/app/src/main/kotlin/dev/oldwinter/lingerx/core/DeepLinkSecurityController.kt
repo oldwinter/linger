@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -28,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class PairConfirmationMode {
     LAN,
     TAILSCALE,
+    VPN,
     RELAY,
     DIRECT,
 }
@@ -51,9 +53,44 @@ data class PendingPairConfirmation(
     val identityKind: PairIdentityKind,
     val identitySummary: String,
     val secondaryEndpoint: String? = null,
+    val additionalEndpoints: List<String> = emptyList(),
+    val vpnEndpoints: List<String> = emptyList(),
     val secondaryIdentitySummary: String? = null,
     val tlsEnabled: Boolean = true,
-)
+) {
+    /**
+     * Secondary non-VPN routes shown alongside [targetAddress], deduplicated against
+     * [targetAddress] and [vpnEndpoints] so every route is shown once.
+     */
+    fun secondaryNonVpnEndpoints(): List<String> {
+        val vpnSet = vpnEndpoints.toSet()
+        val candidates = buildList {
+            addAll(additionalEndpoints)
+            if (!secondaryEndpoint.isNullOrBlank()) add(secondaryEndpoint)
+        }
+        return candidates
+            .filter { it.isNotBlank() && it != targetAddress && it !in vpnSet }
+            .distinct()
+    }
+
+    /**
+     * VPN endpoints not already displayed as [targetAddress], surfaced explicitly in the
+     * confirmation UI so hybrid or multi-VPN payloads never hide dialable endpoints.
+     */
+    fun visibleAdditionalVpnEndpoints(): List<String> =
+        vpnEndpoints
+            .filter { it.isNotBlank() && it != targetAddress }
+            .distinct()
+
+    /**
+     * Complete deduplicated set of endpoints surfaced in the confirmation UI.
+     */
+    fun allDisplayedEndpoints(): List<String> = buildList {
+        if (targetAddress.isNotBlank()) add(targetAddress)
+        addAll(secondaryNonVpnEndpoints())
+        addAll(visibleAdditionalVpnEndpoints())
+    }.distinct()
+}
 
 /**
  * Pure-Kotlin strict parser for external `lingerx://pair` and `linger://pair` URIs,
@@ -68,6 +105,24 @@ object PairUriPreviewParser {
     private const val DEFAULT_COMPANION_PORT = 48210
     private val HEX_64_RE = Regex("^[0-9a-fA-F]{64}$")
     private val ID_SEGMENT_RE = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+    private val RELAY_PAIRING_ROOT_ALLOWED_KEYS = setOf(
+        "v",
+        "name",
+        "host_key",
+        "invite",
+        "expires_at",
+        "relay",
+        "relays",
+        "lan",
+        "vpn",
+    )
+    private val RELAY_ENDPOINT_ALLOWED_KEYS = setOf(
+        "id",
+        "url",
+        "label",
+        "spki_pins",
+        "static_public_key",
+    )
     private val SUPPORTED_NON_PAIR_HOSTS = setOf(
         "room",
         "rooms",
@@ -105,6 +160,7 @@ object PairUriPreviewParser {
         val params = parseStrictQuery(rawQuery) ?: return null
         val relayData = params["d"]
         if (relayData != null) {
+            if (params.size != 1) return null
             return parseRelayPayload(trimmed, relayData)
         }
         return parseCompanionPayload(trimmed, params)
@@ -236,66 +292,411 @@ object PairUriPreviewParser {
         return target.isNotBlank() && host?.matchesNotificationHost(target) == true
     }
 
+    private fun readOptionalJsonString(obj: JsonObject, key: String): Pair<Boolean, String?> {
+        val raw = obj[key] ?: return true to null
+        if (raw is JsonNull) return true to null
+        val prim = raw as? JsonPrimitive ?: return false to null
+        if (!prim.isString) return false to null
+        return true to prim.content
+    }
+
+    private fun readStrictJsonInt(obj: JsonObject, key: String): Int? {
+        val raw = obj[key] as? JsonPrimitive ?: return null
+        if (raw.isString) return null
+        return raw.intOrNull
+    }
+
+    private fun isRetiredRelayOrigin(rawUrl: String): Boolean {
+        val host = extractUrlHost(rawUrl).trimEnd('.').lowercase(Locale.ROOT)
+        return host == "relay.heylinger.com" || host == "120.26.232.218"
+    }
+
+    private fun isEligibleAdvertisedRelay(id: String, url: String): Boolean {
+        if (url.isEmpty() || id.startsWith("relay_official_")) return false
+        if (id == "relay_companion" && !url.lowercase(Locale.ROOT).startsWith("wss://")) return false
+        if (isRetiredRelayOrigin(url) && (!id.startsWith("relay_") || id == "relay_companion")) return false
+        return true
+    }
+
+    /**
+     * Strict RFC 8259 raw JSON validator mirroring Go's `validateStrictRelayPairingJSON`.
+     * Rejects trailing tokens, exact or case-colliding duplicate keys (including Unicode
+     * escapes), unknown or non-canonical keys, and non-conforming nested field types.
+     */
+    internal fun validateStrictRelayPairingJson(rawJson: String): Boolean =
+        StrictRelayPairingJsonScanner(rawJson).validate()
+
+    private class StrictRelayPairingJsonScanner(private val src: String) {
+        private var pos: Int = 0
+
+        fun validate(): Boolean {
+            if (!parseRootObject()) return false
+            skipWs()
+            return pos == src.length
+        }
+
+        private fun parseRootObject(): Boolean {
+            val seen = HashSet<String>(RELAY_PAIRING_ROOT_ALLOWED_KEYS.size)
+            val seenFolded = HashSet<String>(RELAY_PAIRING_ROOT_ALLOWED_KEYS.size)
+            return parseObject { key ->
+                val folded = key.lowercase(Locale.ROOT)
+                if (!seen.add(key) || !seenFolded.add(folded)) return@parseObject false
+                if (key !in RELAY_PAIRING_ROOT_ALLOWED_KEYS) return@parseObject false
+                when (key) {
+                    "v" -> parseInteger()
+                    "name", "host_key", "invite", "expires_at", "relay" -> parseStringOrNull()
+                    "lan", "vpn" -> parseStringArrayOrNull()
+                    "relays" -> parseRelayArrayOrNull()
+                    else -> false
+                }
+            }
+        }
+
+        private fun parseRelayArrayOrNull(): Boolean {
+            skipWs()
+            if (consumeNull()) return true
+            return parseArray { parseRelayObject() }
+        }
+
+        private fun parseRelayObject(): Boolean {
+            val seen = HashSet<String>(RELAY_ENDPOINT_ALLOWED_KEYS.size)
+            val seenFolded = HashSet<String>(RELAY_ENDPOINT_ALLOWED_KEYS.size)
+            return parseObject { key ->
+                val folded = key.lowercase(Locale.ROOT)
+                if (!seen.add(key) || !seenFolded.add(folded)) return@parseObject false
+                if (key !in RELAY_ENDPOINT_ALLOWED_KEYS) return@parseObject false
+                when (key) {
+                    "id", "url", "label", "static_public_key" -> parseStringOrNull()
+                    "spki_pins" -> parseStringArrayOrNull()
+                    else -> false
+                }
+            }
+        }
+
+        private fun parseStringOrNull(): Boolean {
+            skipWs()
+            if (consumeNull()) return true
+            return parseString() != null
+        }
+
+        private fun parseStringArrayOrNull(): Boolean {
+            skipWs()
+            if (consumeNull()) return true
+            return parseArray { parseString() != null }
+        }
+
+        private inline fun parseObject(onEntry: (String) -> Boolean): Boolean {
+            skipWs()
+            if (!consume('{')) return false
+            skipWs()
+            if (peek() == '}') {
+                pos++
+                return true
+            }
+            while (true) {
+                skipWs()
+                val key = parseString() ?: return false
+                skipWs()
+                if (!consume(':')) return false
+                skipWs()
+                if (!onEntry(key)) return false
+                skipWs()
+                when (peek()) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return true
+                    }
+                    else -> return false
+                }
+            }
+        }
+
+        private inline fun parseArray(onElement: () -> Boolean): Boolean {
+            skipWs()
+            if (!consume('[')) return false
+            skipWs()
+            if (peek() == ']') {
+                pos++
+                return true
+            }
+            while (true) {
+                skipWs()
+                if (!onElement()) return false
+                skipWs()
+                when (peek()) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return true
+                    }
+                    else -> return false
+                }
+            }
+        }
+
+        private fun parseInteger(): Boolean {
+            skipWs()
+            if (pos >= src.length) return false
+            if (src[pos] == '-') {
+                pos++
+                if (pos >= src.length) return false
+            }
+            val first = src[pos]
+            if (first == '0') {
+                pos++
+            } else if (first in '1'..'9') {
+                pos++
+                while (pos < src.length && src[pos] in '0'..'9') {
+                    pos++
+                }
+            } else {
+                return false
+            }
+            if (pos < src.length && (src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E')) {
+                return false
+            }
+            return true
+        }
+
+        private fun parseString(): String? {
+            skipWs()
+            if (!consume('"')) return null
+            val out = StringBuilder()
+            while (pos < src.length) {
+                val ch = src[pos++]
+                when {
+                    ch == '"' -> return out.toString()
+                    ch.code < 0x20 -> return null
+                    ch == '\\' -> {
+                        if (pos >= src.length) return null
+                        when (src[pos++]) {
+                            '"' -> out.append('"')
+                            '\\' -> out.append('\\')
+                            '/' -> out.append('/')
+                            'b' -> out.append('\b')
+                            'f' -> out.append('\u000C')
+                            'n' -> out.append('\n')
+                            'r' -> out.append('\r')
+                            't' -> out.append('\t')
+                            'u' -> {
+                                val unit = parseHex4() ?: return null
+                                if (unit in 0xD800..0xDBFF) {
+                                    if (pos + 1 >= src.length || src[pos] != '\\' || src[pos + 1] != 'u') {
+                                        return null
+                                    }
+                                    pos += 2
+                                    val low = parseHex4() ?: return null
+                                    if (low !in 0xDC00..0xDFFF) return null
+                                    out.append(unit.toChar())
+                                    out.append(low.toChar())
+                                } else if (unit in 0xDC00..0xDFFF) {
+                                    return null
+                                } else {
+                                    out.append(unit.toChar())
+                                }
+                            }
+                            else -> return null
+                        }
+                    }
+                    ch.isHighSurrogate() -> {
+                        if (pos >= src.length || !src[pos].isLowSurrogate()) return null
+                        out.append(ch)
+                        out.append(src[pos++])
+                    }
+                    ch.isLowSurrogate() -> return null
+                    else -> out.append(ch)
+                }
+            }
+            return null
+        }
+
+        private fun parseHex4(): Int? {
+            if (pos + 4 > src.length) return null
+            var value = 0
+            for (i in 0 until 4) {
+                val nibble = hexNibble(src[pos++])
+                if (nibble < 0) return null
+                value = (value shl 4) or nibble
+            }
+            return value
+        }
+
+        private fun consumeNull(): Boolean {
+            if (src.startsWith("null", pos)) {
+                pos += 4
+                return true
+            }
+            return false
+        }
+
+        private fun consume(expected: Char): Boolean {
+            if (pos < src.length && src[pos] == expected) {
+                pos++
+                return true
+            }
+            return false
+        }
+
+        private fun peek(): Char? = if (pos < src.length) src[pos] else null
+
+        private fun skipWs() {
+            while (pos < src.length) {
+                when (src[pos]) {
+                    ' ', '\t', '\n', '\r' -> pos++
+                    else -> return
+                }
+            }
+        }
+    }
+
     private fun parseRelayPayload(rawUri: String, encoded: String): PendingPairConfirmation? {
         if (encoded.isBlank()) return null
         val decodedBytes = decodeBase64Url(encoded) ?: return null
-        val jsonText = decodedBytes.toString(StandardCharsets.UTF_8)
+        val jsonText = runCatching {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(decodedBytes))
+                .toString()
+        }.getOrNull() ?: return null
+        if (!validateStrictRelayPairingJson(jsonText)) return null
         val obj = runCatching { CoreBridgeJson.parseToJsonElement(jsonText) as? JsonObject }.getOrNull()
             ?: return null
 
-        val version = (obj["v"] as? JsonPrimitive)?.intOrNull ?: return null
+        val version = readStrictJsonInt(obj, "v") ?: return null
         if (version != 1) return null
 
-        val rawHostKey = ((obj["host_key"] ?: obj["hk"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val (hostKeyOk, hostKeyRaw) = readOptionalJsonString(obj, "host_key")
+        if (!hostKeyOk) return null
+        val rawHostKey = hostKeyRaw.orEmpty().trim()
         if (containsUnsafeChars(rawHostKey)) return null
         val hostKeyBytes = decode32ByteKey(rawHostKey) ?: return null
 
-        val invite = (obj["invite"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val (inviteOk, inviteRaw) = readOptionalJsonString(obj, "invite")
+        if (!inviteOk) return null
+        val invite = inviteRaw.orEmpty().trim()
         if (!isSafeToken(invite)) return null
 
+        val (nameOk, nameRaw) = readOptionalJsonString(obj, "name")
+        if (!nameOk) return null
+        val rawName = nameRaw.orEmpty().trim()
+        if (containsUnsafeChars(rawName)) return null
+
+        val (expiresOk, _) = readOptionalJsonString(obj, "expires_at")
+        if (!expiresOk) return null
+
+        val (singleRelayOk, singleRelayRaw) = readOptionalJsonString(obj, "relay")
+        if (!singleRelayOk) return null
+        val singleRelay = singleRelayRaw.orEmpty().trim().trimEnd('/')
+        if (singleRelay.isNotEmpty() && !isValidEndpointUrl(singleRelay)) return null
+
+        val rawRelays = obj["relays"]
+        if (rawRelays != null && rawRelays !is JsonNull && rawRelays !is JsonArray) return null
         val relayUrls = mutableListOf<String>()
-        (obj["relays"] as? JsonArray)?.forEach { item ->
-            val url = ((item as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
-            if (!url.isNullOrEmpty()) {
+        if (rawRelays is JsonArray) {
+            for (item in rawRelays) {
+                if (item is JsonNull) return null
+                val entry = item as? JsonObject ?: return null
+                val (idOk, idRaw) = readOptionalJsonString(entry, "id")
+                val (labelOk, _) = readOptionalJsonString(entry, "label")
+                val (urlOk, urlRaw) = readOptionalJsonString(entry, "url")
+                val (staticKeyOk, staticKeyRaw) = readOptionalJsonString(entry, "static_public_key")
+                if (!idOk || !labelOk || !urlOk || !staticKeyOk) return null
+
+                val rawPins = entry["spki_pins"]
+                if (rawPins != null && rawPins !is JsonNull && rawPins !is JsonArray) return null
+                val hasPins = (rawPins as? JsonArray)?.let { pinsArr ->
+                    for (pinItem in pinsArr) {
+                        val pinPrim = pinItem as? JsonPrimitive ?: return null
+                        if (!pinPrim.isString || pinPrim.content.trim().isEmpty()) return null
+                    }
+                    pinsArr.isNotEmpty()
+                } == true
+
+                val id = idRaw.orEmpty().trim()
+                val url = urlRaw.orEmpty().trim().trimEnd('/')
+                val staticKey = staticKeyRaw.orEmpty().trim()
+                if (url.isEmpty()) {
+                    if (hasPins || staticKey.isNotEmpty()) return null
+                    continue
+                }
                 if (!isValidEndpointUrl(url)) return null
-                if (url !in relayUrls) relayUrls += url
+                if (hasPins) {
+                    val lower = url.lowercase(Locale.ROOT)
+                    if (!lower.startsWith("wss://") && !lower.startsWith("https://")) return null
+                }
+                if (staticKey.isNotEmpty() && decode32ByteKey(staticKey) == null) return null
+                if (isEligibleAdvertisedRelay(id, url) && url !in relayUrls) {
+                    relayUrls += url
+                }
             }
-        }
-        val singleRelay = (obj["relay"] as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/').orEmpty()
-        if (singleRelay.isNotEmpty()) {
-            if (!isValidEndpointUrl(singleRelay)) return null
-            if (singleRelay !in relayUrls) relayUrls += singleRelay
+        } else if (singleRelay.isNotEmpty() && isEligibleAdvertisedRelay("", singleRelay)) {
+            relayUrls += singleRelay
         }
 
+        val rawLan = obj["lan"]
+        if (rawLan != null && rawLan !is JsonNull && rawLan !is JsonArray) return null
         val lanUrls = mutableListOf<String>()
-        (obj["lan"] as? JsonArray)?.forEach { item ->
-            val url = (item as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
-            if (!url.isNullOrEmpty()) {
+        (rawLan as? JsonArray)?.forEach { item ->
+            if (item is JsonNull) return null
+            val prim = item as? JsonPrimitive ?: return null
+            if (!prim.isString) return null
+            val url = prim.content.trim().trimEnd('/')
+            if (url.isNotEmpty()) {
                 if (!isValidEndpointUrl(url)) return null
                 if (url !in lanUrls) lanUrls += url
             }
         }
 
-        if (relayUrls.isEmpty() && lanUrls.isEmpty()) return null
+        val rawVpn = obj["vpn"]
+        if (rawVpn != null && rawVpn !is JsonNull && rawVpn !is JsonArray) return null
+        val vpnUrls = mutableListOf<String>()
+        (rawVpn as? JsonArray)?.forEach { item ->
+            if (item is JsonNull) return null
+            val prim = item as? JsonPrimitive ?: return null
+            if (!prim.isString) return null
+            val url = prim.content.trim().trimEnd('/')
+            if (url.isNotEmpty()) {
+                if (!isValidEndpointUrl(url)) return null
+                if (url !in vpnUrls) vpnUrls += url
+            }
+        }
 
-        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        if (containsUnsafeChars(rawName)) return null
+        if (relayUrls.isEmpty() && lanUrls.isEmpty() && vpnUrls.isEmpty()) return null
+
         val hostName = rawName.ifBlank { "Desktop" }.take(128)
         val keyShortCode = formatGroupedHex(sha256(hostKeyBytes))
 
         val mode: PairConfirmationMode
         val targetAddress: String
-        val secondaryEndpoint: String?
-        if (relayUrls.isNotEmpty()) {
-            mode = PairConfirmationMode.RELAY
-            targetAddress = relayUrls.first()
-            secondaryEndpoint = lanUrls.firstOrNull()
-        } else {
-            targetAddress = lanUrls.first()
-            val lanHost = extractUrlHost(targetAddress)
-            mode = if (isTailscaleHost(lanHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.LAN
-            secondaryEndpoint = lanUrls.drop(1).firstOrNull()
+        val additionalEndpoints: List<String>
+        when {
+            relayUrls.isNotEmpty() -> {
+                mode = PairConfirmationMode.RELAY
+                targetAddress = relayUrls.first()
+                additionalEndpoints = (lanUrls + vpnUrls + relayUrls.drop(1))
+                    .filter { it != targetAddress }
+                    .distinct()
+            }
+            lanUrls.isNotEmpty() -> {
+                targetAddress = lanUrls.first()
+                val lanHost = extractUrlHost(targetAddress)
+                mode = if (isTailscaleHost(lanHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.LAN
+                additionalEndpoints = (lanUrls.drop(1) + vpnUrls)
+                    .filter { it != targetAddress }
+                    .distinct()
+            }
+            else -> {
+                targetAddress = vpnUrls.first()
+                val vpnHost = extractUrlHost(targetAddress)
+                mode = if (isTailscaleHost(vpnHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.VPN
+                additionalEndpoints = vpnUrls.drop(1)
+                    .filter { it != targetAddress }
+                    .distinct()
+            }
         }
+        val secondaryEndpoint = additionalEndpoints.firstOrNull()
 
         return PendingPairConfirmation(
             rawUri = rawUri,
@@ -306,6 +707,8 @@ object PairUriPreviewParser {
             identityKind = PairIdentityKind.RELAY_HOST_KEY,
             identitySummary = keyShortCode,
             secondaryEndpoint = secondaryEndpoint,
+            additionalEndpoints = additionalEndpoints,
+            vpnEndpoints = vpnUrls,
             tlsEnabled = true,
         )
     }
@@ -352,7 +755,7 @@ object PairUriPreviewParser {
         val relayUrl = params["relay"]?.trim()?.trimEnd('/').orEmpty()
         if (relayUrl.isNotEmpty() && !isValidEndpointUrl(relayUrl)) return null
 
-        val hostKeyRaw = (params["host_key"] ?: params["hk"])?.trim().orEmpty()
+        val hostKeyRaw = params["host_key"]?.trim().orEmpty()
         val keyShort = if (hostKeyRaw.isNotEmpty()) {
             val keyBytes = decode32ByteKey(hostKeyRaw) ?: return null
             formatGroupedHex(sha256(keyBytes))
@@ -363,11 +766,11 @@ object PairUriPreviewParser {
         val name = params["name"]?.trim().orEmpty().ifBlank { host }.take(128)
         val scheme = if (tlsEnabled) "https" else "http"
         val targetAddress = "$scheme://${formatHostPort(host, port)}"
-        val secondaryEndpoint = when {
-            tsHost.isNotEmpty() -> "$scheme://${formatHostPort(tsHost, port)}"
-            relayUrl.isNotEmpty() -> relayUrl
-            else -> null
-        }
+        val additionalEndpoints = buildList {
+            if (tsHost.isNotEmpty()) add("$scheme://${formatHostPort(tsHost, port)}")
+            if (relayUrl.isNotEmpty()) add(relayUrl)
+        }.filter { it != targetAddress }.distinct()
+        val secondaryEndpoint = additionalEndpoints.firstOrNull()
         val mode = when {
             isTailscaleHost(host) -> PairConfirmationMode.TAILSCALE
             isPrivateOrLanHost(host) -> PairConfirmationMode.LAN
@@ -389,6 +792,7 @@ object PairUriPreviewParser {
             identityKind = identityKind,
             identitySummary = identitySummary,
             secondaryEndpoint = secondaryEndpoint,
+            additionalEndpoints = additionalEndpoints,
             secondaryIdentitySummary = secondaryIdentity,
             tlsEnabled = tlsEnabled,
         )
@@ -406,8 +810,9 @@ object PairUriPreviewParser {
         val parts = rawQuery.split('&')
         if (parts.isEmpty() || parts.size > MAX_QUERY_PARAMS) return null
         val out = LinkedHashMap<String, String>(parts.size)
+        val seenLower = HashSet<String>(parts.size)
         for (part in parts) {
-            if (part.isEmpty()) return null
+            if (part.isEmpty() || part.contains(';')) return null
             val eqIdx = part.indexOf('=')
             val rawKey = if (eqIdx >= 0) part.substring(0, eqIdx) else part
             val rawVal = if (eqIdx >= 0) part.substring(eqIdx + 1) else ""
@@ -418,8 +823,8 @@ object PairUriPreviewParser {
             }
             if (containsUnsafeChars(key) || containsUnsafeChars(value)) return null
             val lowerKey = key.lowercase(Locale.ROOT)
-            if (out.containsKey(lowerKey)) return null
-            out[lowerKey] = value
+            if (!seenLower.add(lowerKey)) return null
+            out[key] = value
         }
         return out
     }
@@ -504,6 +909,25 @@ object PairUriPreviewParser {
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme !in setOf("ws", "wss", "http", "https")) return false
         if (uri.userInfo != null) return false
+        val rawAuthority = uri.rawAuthority.orEmpty()
+        if (rawAuthority.isEmpty() || rawAuthority.contains('@')) return false
+        val afterHost = if (rawAuthority.startsWith('[')) {
+            val closeBracket = rawAuthority.indexOf(']')
+            if (closeBracket < 0) return false
+            rawAuthority.substring(closeBracket + 1)
+        } else {
+            val colonIdx = rawAuthority.indexOf(':')
+            if (colonIdx < 0) "" else rawAuthority.substring(colonIdx)
+        }
+        if (afterHost.isNotEmpty()) {
+            if (!afterHost.startsWith(':')) return false
+            val portPart = afterHost.substring(1)
+            if (portPart.isEmpty() || !portPart.all { it in '0'..'9' }) return false
+            val parsedPort = portPart.toIntOrNull() ?: return false
+            if (parsedPort !in 1..65535 || uri.port != parsedPort) return false
+        } else if (uri.port != -1) {
+            return false
+        }
         val host = uri.host?.trim().orEmpty()
         return host.isNotEmpty() && isValidHost(host)
     }
@@ -519,7 +943,7 @@ object PairUriPreviewParser {
 
     private fun isTailscaleHost(rawHost: String): Boolean {
         val host = rawHost.trim().trim('[', ']').lowercase(Locale.ROOT)
-        if (host.endsWith(".ts.net")) return true
+        if (host.endsWith(".ts.net") || host.startsWith("fd7a:115c:a1e0:")) return true
         val octets = parseIpv4(host) ?: return false
         return octets[0] == 100 && octets[1] in 64..127
     }
@@ -726,7 +1150,13 @@ class DeepLinkSecurityController(
     private fun stage(preview: PendingPairConfirmation) {
         updateState {
             val core = if (it.core.pendingPairUri == preview.rawUri) it.core.copy(pendingPairUri = "") else it.core
-            it.copy(pendingPairConfirmation = preview, core = core, bannerError = null)
+            it.copy(
+                pendingPairConfirmation = preview,
+                core = core,
+                bannerError = null,
+                bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+                bannerErrorDetailKind = null,
+            )
         }
     }
 

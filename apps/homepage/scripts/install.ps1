@@ -409,7 +409,7 @@ public static extern IntPtr SendMessageTimeoutW(
         $exePath = Join-Path $installDir 'LingerX.exe'
         $binDir = Join-Path $installDir 'bin'
         New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-        $cmdWrapper = "@echo off`r`n`"%~dp0..\resources\computer\linger-computer-daemon.exe`" cli %*`r`n"
+        $cmdWrapper = "@echo off`r`nsetlocal DisableDelayedExpansion`r`n`"%~dp0..\resources\computer\linger-computer-daemon.exe`" cli %*`r`n"
         [System.IO.File]::WriteAllText((Join-Path $binDir 'lingerx.cmd'), $cmdWrapper, [System.Text.Encoding]::ASCII)
         [System.IO.File]::WriteAllText((Join-Path $binDir 'linger.cmd'), $cmdWrapper, [System.Text.Encoding]::ASCII)
 
@@ -417,7 +417,7 @@ public static extern IntPtr SendMessageTimeoutW(
         $removePathPs = '$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(''Environment'', $true); if ($k) { $raw = [string]$k.GetValue(''Path'', '''', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $target = $env:LINGERX_BIN_DIR.Trim().TrimEnd(''\'',''/'').ToLowerInvariant(); $kept = @($raw.Split('';'') | Where-Object { $_ -ne '''' -and $_.Trim().TrimEnd(''\'',''/'').ToLowerInvariant() -ne $target }); $next = $kept -join '';''; if ($next -ne $raw) { $k.SetValue(''Path'', $next, [Microsoft.Win32.RegistryValueKind]::ExpandString) }; $k.Close() }'
         $uninstallLines = @(
             '@echo off',
-            'setlocal',
+            'setlocal DisableDelayedExpansion',
             'set "INSTALL_DIR=%~dp0"',
             'if "%INSTALL_DIR:~-1%"=="\" set "INSTALL_DIR=%INSTALL_DIR:~0,-1%"',
             'if exist "%INSTALL_DIR%\LingerX.exe" (',

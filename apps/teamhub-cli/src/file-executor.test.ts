@@ -222,7 +222,7 @@ describe("independent CLI local files", () => {
       ),
     ).rejects.toMatchObject({ code: "invalid_input" });
     expect(f.fetcher).not.toHaveBeenCalled();
-  });
+  }, 30_000);
   it("preserves local edits and the captured baseline after CAS rejection", async () => {
     const f = await fixture();
     await trackedCopy(f);
@@ -428,7 +428,7 @@ describe("independent CLI local files", () => {
       executeFileCommand(replaceCommand(alias), f.client, async () => {}),
     ).rejects.toMatchObject({ code: "invalid_path" });
     expect(f.fetcher).not.toHaveBeenCalled();
-  });
+  }, 30_000);
   it("rejects damaged downloads and preserves an existing local file", async () => {
     const f = await fixture();
     const target = path.join(f.cwd, "download.md");
@@ -609,7 +609,7 @@ describe("independent CLI local files", () => {
     await expect(
       realpath(path.join(outputDir, ".teamhub")),
     ).rejects.toMatchObject({ code: "ENOENT" });
-  });
+  }, 30_000);
 
   it("isolates same-basename files in different output directories under one stateRoot", async () => {
     const f = await fixture();

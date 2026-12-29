@@ -29,6 +29,7 @@ export const settingsMessages = defineMessages("settings", {
   channels: "Channels",
   models: "Models",
   systemModels: "Background models",
+  plugins: "Plugins",
   phones: "Phones",
   voice: "Voice",
   services: "Third party",

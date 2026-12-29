@@ -298,19 +298,19 @@ func (e AgentRuntimeAcceptedContextStateTargetResidency) Valid() bool {
 
 // Defines values for AgentRuntimeActivityContentBlockFormat.
 const (
-	Code AgentRuntimeActivityContentBlockFormat = "code"
-	Json AgentRuntimeActivityContentBlockFormat = "json"
-	Text AgentRuntimeActivityContentBlockFormat = "text"
+	AgentRuntimeActivityContentBlockFormatCode AgentRuntimeActivityContentBlockFormat = "code"
+	AgentRuntimeActivityContentBlockFormatJson AgentRuntimeActivityContentBlockFormat = "json"
+	AgentRuntimeActivityContentBlockFormatText AgentRuntimeActivityContentBlockFormat = "text"
 )
 
 // Valid indicates whether the value is a known member of the AgentRuntimeActivityContentBlockFormat enum.
 func (e AgentRuntimeActivityContentBlockFormat) Valid() bool {
 	switch e {
-	case Code:
+	case AgentRuntimeActivityContentBlockFormatCode:
 		return true
-	case Json:
+	case AgentRuntimeActivityContentBlockFormatJson:
 		return true
-	case Text:
+	case AgentRuntimeActivityContentBlockFormatText:
 		return true
 	default:
 		return false
@@ -595,6 +595,7 @@ func (e AgentRuntimeLocalComputerPlatform) Valid() bool {
 
 // Defines values for AgentRuntimeLocalComputerRuntimes.
 const (
+	AgentRuntimeLocalComputerRuntimesAcp         AgentRuntimeLocalComputerRuntimes = "acp"
 	AgentRuntimeLocalComputerRuntimesAntigravity AgentRuntimeLocalComputerRuntimes = "antigravity"
 	AgentRuntimeLocalComputerRuntimesClaude      AgentRuntimeLocalComputerRuntimes = "claude"
 	AgentRuntimeLocalComputerRuntimesCodex       AgentRuntimeLocalComputerRuntimes = "codex"
@@ -609,6 +610,8 @@ const (
 // Valid indicates whether the value is a known member of the AgentRuntimeLocalComputerRuntimes enum.
 func (e AgentRuntimeLocalComputerRuntimes) Valid() bool {
 	switch e {
+	case AgentRuntimeLocalComputerRuntimesAcp:
+		return true
 	case AgentRuntimeLocalComputerRuntimesAntigravity:
 		return true
 	case AgentRuntimeLocalComputerRuntimesClaude:
@@ -997,6 +1000,7 @@ func (e ConnectAgentRuntimeLocalComputerRequestPlatform) Valid() bool {
 
 // Defines values for ConnectAgentRuntimeLocalComputerRequestRuntimes.
 const (
+	ConnectAgentRuntimeLocalComputerRequestRuntimesAcp         ConnectAgentRuntimeLocalComputerRequestRuntimes = "acp"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesAntigravity ConnectAgentRuntimeLocalComputerRequestRuntimes = "antigravity"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesClaude      ConnectAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCodex       ConnectAgentRuntimeLocalComputerRequestRuntimes = "codex"
@@ -1011,6 +1015,8 @@ const (
 // Valid indicates whether the value is a known member of the ConnectAgentRuntimeLocalComputerRequestRuntimes enum.
 func (e ConnectAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	switch e {
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesAcp:
+		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesAntigravity:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesClaude:
@@ -1397,42 +1403,6 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 	}
 }
 
-// Defines values for IMChannelProvider.
-const (
-	IMChannelProviderDingtalk   IMChannelProvider = "dingtalk"
-	IMChannelProviderDiscord    IMChannelProvider = "discord"
-	IMChannelProviderFeishu     IMChannelProvider = "feishu"
-	IMChannelProviderMatrix     IMChannelProvider = "matrix"
-	IMChannelProviderMattermost IMChannelProvider = "mattermost"
-	IMChannelProviderSlack      IMChannelProvider = "slack"
-	IMChannelProviderTelegram   IMChannelProvider = "telegram"
-	IMChannelProviderWechat     IMChannelProvider = "wechat"
-)
-
-// Valid indicates whether the value is a known member of the IMChannelProvider enum.
-func (e IMChannelProvider) Valid() bool {
-	switch e {
-	case IMChannelProviderDingtalk:
-		return true
-	case IMChannelProviderDiscord:
-		return true
-	case IMChannelProviderFeishu:
-		return true
-	case IMChannelProviderMatrix:
-		return true
-	case IMChannelProviderMattermost:
-		return true
-	case IMChannelProviderSlack:
-		return true
-	case IMChannelProviderTelegram:
-		return true
-	case IMChannelProviderWechat:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for IMChannelRuntimeStatus.
 const (
 	IMChannelRuntimeStatusAuthExpired  IMChannelRuntimeStatus = "auth_expired"
@@ -1634,6 +1604,60 @@ func (e InternalIMChannelRunSummaryStopStatus) Valid() bool {
 	case IMStopUnavailable:
 		return true
 	case IMStopUnconfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalComputerPluginChannelsCapabilities.
+const (
+	LocalComputerPluginChannelsCapabilitiesFile   LocalComputerPluginChannelsCapabilities = "file"
+	LocalComputerPluginChannelsCapabilitiesImage  LocalComputerPluginChannelsCapabilities = "image"
+	LocalComputerPluginChannelsCapabilitiesText   LocalComputerPluginChannelsCapabilities = "text"
+	LocalComputerPluginChannelsCapabilitiesTyping LocalComputerPluginChannelsCapabilities = "typing"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginChannelsCapabilities enum.
+func (e LocalComputerPluginChannelsCapabilities) Valid() bool {
+	switch e {
+	case LocalComputerPluginChannelsCapabilitiesFile:
+		return true
+	case LocalComputerPluginChannelsCapabilitiesImage:
+		return true
+	case LocalComputerPluginChannelsCapabilitiesText:
+		return true
+	case LocalComputerPluginChannelsCapabilitiesTyping:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalComputerPluginChannelsStatus.
+const (
+	LocalComputerPluginChannelsStatusAuthenticationRequired LocalComputerPluginChannelsStatus = "authentication_required"
+	LocalComputerPluginChannelsStatusBlocked                LocalComputerPluginChannelsStatus = "blocked"
+	LocalComputerPluginChannelsStatusDisabled               LocalComputerPluginChannelsStatus = "disabled"
+	LocalComputerPluginChannelsStatusError                  LocalComputerPluginChannelsStatus = "error"
+	LocalComputerPluginChannelsStatusNotInstalled           LocalComputerPluginChannelsStatus = "not_installed"
+	LocalComputerPluginChannelsStatusPairable               LocalComputerPluginChannelsStatus = "pairable"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginChannelsStatus enum.
+func (e LocalComputerPluginChannelsStatus) Valid() bool {
+	switch e {
+	case LocalComputerPluginChannelsStatusAuthenticationRequired:
+		return true
+	case LocalComputerPluginChannelsStatusBlocked:
+		return true
+	case LocalComputerPluginChannelsStatusDisabled:
+		return true
+	case LocalComputerPluginChannelsStatusError:
+		return true
+	case LocalComputerPluginChannelsStatusNotInstalled:
+		return true
+	case LocalComputerPluginChannelsStatusPairable:
 		return true
 	default:
 		return false
@@ -2498,8 +2522,75 @@ func (e LocalModelsUnavailableCode) Valid() bool {
 	}
 }
 
+// Defines values for LocalPluginDiagnosticErrorCode.
+const (
+	PluginCredentialsLocked             LocalPluginDiagnosticErrorCode = "PLUGIN_CREDENTIALS_LOCKED"
+	PluginPackageUnverified             LocalPluginDiagnosticErrorCode = "PLUGIN_PACKAGE_UNVERIFIED"
+	PluginRuntimeAuthenticationRequired LocalPluginDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	PluginRuntimeDiagnosticFailed       LocalPluginDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
+	PluginRuntimeIncompatible           LocalPluginDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
+	PluginRuntimeNotInstalled           LocalPluginDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+)
+
+// Valid indicates whether the value is a known member of the LocalPluginDiagnosticErrorCode enum.
+func (e LocalPluginDiagnosticErrorCode) Valid() bool {
+	switch e {
+	case PluginCredentialsLocked:
+		return true
+	case PluginPackageUnverified:
+		return true
+	case PluginRuntimeAuthenticationRequired:
+		return true
+	case PluginRuntimeDiagnosticFailed:
+		return true
+	case PluginRuntimeIncompatible:
+		return true
+	case PluginRuntimeNotInstalled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalPluginStatus.
+const (
+	LocalPluginStatusAuthenticationRequired LocalPluginStatus = "authentication_required"
+	LocalPluginStatusDisabled               LocalPluginStatus = "disabled"
+	LocalPluginStatusDiscovered             LocalPluginStatus = "discovered"
+	LocalPluginStatusError                  LocalPluginStatus = "error"
+	LocalPluginStatusIncompatible           LocalPluginStatus = "incompatible"
+	LocalPluginStatusNotInstalled           LocalPluginStatus = "not_installed"
+	LocalPluginStatusReady                  LocalPluginStatus = "ready"
+	LocalPluginStatusUnknown                LocalPluginStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalPluginStatus enum.
+func (e LocalPluginStatus) Valid() bool {
+	switch e {
+	case LocalPluginStatusAuthenticationRequired:
+		return true
+	case LocalPluginStatusDisabled:
+		return true
+	case LocalPluginStatusDiscovered:
+		return true
+	case LocalPluginStatusError:
+		return true
+	case LocalPluginStatusIncompatible:
+		return true
+	case LocalPluginStatusNotInstalled:
+		return true
+	case LocalPluginStatusReady:
+		return true
+	case LocalPluginStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalRuntimeType.
 const (
+	LocalRuntimeTypeAcp         LocalRuntimeType = "acp"
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
@@ -2514,6 +2605,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalRuntimeType enum.
 func (e LocalRuntimeType) Valid() bool {
 	switch e {
+	case LocalRuntimeTypeAcp:
+		return true
 	case LocalRuntimeTypeAntigravity:
 		return true
 	case LocalRuntimeTypeClaude:
@@ -2993,6 +3086,111 @@ func (e PersonalWikiDocumentRevisionWikiState) Valid() bool {
 	}
 }
 
+// Defines values for PluginCapability.
+const (
+	PluginCapabilityChannel   PluginCapability = "channel"
+	PluginCapabilityConnector PluginCapability = "connector"
+	PluginCapabilityRuntime   PluginCapability = "runtime"
+	PluginCapabilitySkill     PluginCapability = "skill"
+)
+
+// Valid indicates whether the value is a known member of the PluginCapability enum.
+func (e PluginCapability) Valid() bool {
+	switch e {
+	case PluginCapabilityChannel:
+		return true
+	case PluginCapabilityConnector:
+		return true
+	case PluginCapabilityRuntime:
+		return true
+	case PluginCapabilitySkill:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorAuthorization.
+const (
+	PluginConnectorAuthorizationExpired    PluginConnectorAuthorization = "expired"
+	PluginConnectorAuthorizationPartial    PluginConnectorAuthorization = "partial"
+	PluginConnectorAuthorizationReady      PluginConnectorAuthorization = "ready"
+	PluginConnectorAuthorizationRequired   PluginConnectorAuthorization = "required"
+	PluginConnectorAuthorizationUnverified PluginConnectorAuthorization = "unverified"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorAuthorization enum.
+func (e PluginConnectorAuthorization) Valid() bool {
+	switch e {
+	case PluginConnectorAuthorizationExpired:
+		return true
+	case PluginConnectorAuthorizationPartial:
+		return true
+	case PluginConnectorAuthorizationReady:
+		return true
+	case PluginConnectorAuthorizationRequired:
+		return true
+	case PluginConnectorAuthorizationUnverified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorAuthorizationAttempt.
+const (
+	PluginConnectorAttemptFailed  PluginConnectorAuthorizationAttempt = "failed"
+	PluginConnectorAttemptPending PluginConnectorAuthorizationAttempt = "pending"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorAuthorizationAttempt enum.
+func (e PluginConnectorAuthorizationAttempt) Valid() bool {
+	switch e {
+	case PluginConnectorAttemptFailed:
+		return true
+	case PluginConnectorAttemptPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorTransport.
+const (
+	PluginConnectorTransportHTTP  PluginConnectorTransport = "http"
+	PluginConnectorTransportStdio PluginConnectorTransport = "stdio"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorTransport enum.
+func (e PluginConnectorTransport) Valid() bool {
+	switch e {
+	case PluginConnectorTransportHTTP:
+		return true
+	case PluginConnectorTransportStdio:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginSource.
+const (
+	PluginSourceBuiltin PluginSource = "builtin"
+	PluginSourceLocal   PluginSource = "local"
+)
+
+// Valid indicates whether the value is a known member of the PluginSource enum.
+func (e PluginSource) Valid() bool {
+	switch e {
+	case PluginSourceBuiltin:
+		return true
+	case PluginSourceLocal:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProactiveCrewCheckResponseAction.
 const (
 	ProactiveCrewCheckDisabled             ProactiveCrewCheckResponseAction = "disabled"
@@ -3125,45 +3323,6 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 	}
 }
 
-// Defines values for RoomChannel.
-const (
-	RoomChannelDingtalk   RoomChannel = "dingtalk"
-	RoomChannelDiscord    RoomChannel = "discord"
-	RoomChannelFeishu     RoomChannel = "feishu"
-	RoomChannelImessage   RoomChannel = "imessage"
-	RoomChannelMatrix     RoomChannel = "matrix"
-	RoomChannelMattermost RoomChannel = "mattermost"
-	RoomChannelSlack      RoomChannel = "slack"
-	RoomChannelTelegram   RoomChannel = "telegram"
-	RoomChannelWechat     RoomChannel = "wechat"
-)
-
-// Valid indicates whether the value is a known member of the RoomChannel enum.
-func (e RoomChannel) Valid() bool {
-	switch e {
-	case RoomChannelDingtalk:
-		return true
-	case RoomChannelDiscord:
-		return true
-	case RoomChannelFeishu:
-		return true
-	case RoomChannelImessage:
-		return true
-	case RoomChannelMatrix:
-		return true
-	case RoomChannelMattermost:
-		return true
-	case RoomChannelSlack:
-		return true
-	case RoomChannelTelegram:
-		return true
-	case RoomChannelWechat:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for RoutineResultsToMode.
 const (
 	RoutineResultsToModeExternalChannel RoutineResultsToMode = "external_channel"
@@ -3208,6 +3367,7 @@ func (e RuntimeHumanInteractionCreatedStatus) Valid() bool {
 
 // Defines values for RuntimePermissionActionRuntime.
 const (
+	RuntimePermissionActionRuntimeAcp         RuntimePermissionActionRuntime = "acp"
 	RuntimePermissionActionRuntimeAntigravity RuntimePermissionActionRuntime = "antigravity"
 	RuntimePermissionActionRuntimeClaude      RuntimePermissionActionRuntime = "claude"
 	RuntimePermissionActionRuntimeCodex       RuntimePermissionActionRuntime = "codex"
@@ -3222,6 +3382,8 @@ const (
 // Valid indicates whether the value is a known member of the RuntimePermissionActionRuntime enum.
 func (e RuntimePermissionActionRuntime) Valid() bool {
 	switch e {
+	case RuntimePermissionActionRuntimeAcp:
+		return true
 	case RuntimePermissionActionRuntimeAntigravity:
 		return true
 	case RuntimePermissionActionRuntimeClaude:
@@ -3721,6 +3883,7 @@ func (e TaskWorkerTransitionRequestTransition) Valid() bool {
 
 // Defines values for TouchAgentRuntimeLocalComputerRequestRuntimes.
 const (
+	TouchAgentRuntimeLocalComputerRequestRuntimesAcp         TouchAgentRuntimeLocalComputerRequestRuntimes = "acp"
 	TouchAgentRuntimeLocalComputerRequestRuntimesAntigravity TouchAgentRuntimeLocalComputerRequestRuntimes = "antigravity"
 	TouchAgentRuntimeLocalComputerRequestRuntimesClaude      TouchAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCodex       TouchAgentRuntimeLocalComputerRequestRuntimes = "codex"
@@ -3735,6 +3898,8 @@ const (
 // Valid indicates whether the value is a known member of the TouchAgentRuntimeLocalComputerRequestRuntimes enum.
 func (e TouchAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	switch e {
+	case TouchAgentRuntimeLocalComputerRequestRuntimesAcp:
+		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesAntigravity:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesClaude:
@@ -4502,7 +4667,8 @@ type AgentExecutionContext struct {
 	Ref                     AgentRuntimeContextRef `json:"ref"`
 
 	// RoomChannel External messaging channel bridged to this Room.
-	RoomChannel *RoomChannel `json:"room_channel,omitempty"`
+	RoomChannel             *RoomChannel `json:"room_channel,omitempty"`
+	RoomChannelCapabilities *[]string    `json:"room_channel_capabilities,omitempty"`
 
 	// RoomKind Trusted TeamHub Room shape. Present only for a Room-bound Meta Context and derived from TeamHub Room authority.
 	RoomKind *AgentExecutionContextRoomKind `json:"room_kind,omitempty"`
@@ -4719,6 +4885,23 @@ type AgentMemorySalvageJournalEntry struct {
 	EntryLine  string     `json:"entry_line"`
 	MonthKey   string     `json:"month_key"`
 	OccurredAt *time.Time `json:"occurred_at,omitempty"`
+}
+
+// AgentModel defines model for AgentModel.
+type AgentModel struct {
+	AllowedReasoningEffort *[]AgentReasoningEffort `json:"allowed_reasoning_effort,omitempty"`
+
+	// ContextWindow Effective model context window size in tokens when reported by the Runtime or loaded local model posture.
+	ContextWindow          *int64                `json:"context_window,omitempty"`
+	DefaultReasoningEffort *AgentReasoningEffort `json:"default_reasoning_effort,omitempty"`
+	Id                     string                `json:"id"`
+
+	// IsDefault The model the Runtime runs when none is selected.
+	IsDefault *bool  `json:"is_default,omitempty"`
+	Label     string `json:"label"`
+
+	// Link Runtime credential link mode (such as api or subscription) when reported.
+	Link *string `json:"link,omitempty"`
 }
 
 // AgentParticipantTaskResolution Managed Task identity derived from the current frozen participant snapshot. It is not a projection of mutable Work Item Assignment or access relations.
@@ -5313,17 +5496,25 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
 
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
-	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
-	Model             *string                        `json:"model,omitempty"`
-	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
-	RequestCount      int32                          `json:"request_count"`
-	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
-	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
-	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
-	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
-	ToolCount         int32                          `json:"tool_count"`
-	ToolErrorCount    int32                          `json:"tool_error_count"`
-	ToolTotalMs       int64                          `json:"tool_total_ms"`
+	LastUsageSource *AgentRuntimeLastUsageSource `json:"last_usage_source,omitempty"`
+	Model           *string                      `json:"model,omitempty"`
+
+	// PromptCacheEstimated True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry.
+	PromptCacheEstimated *bool `json:"prompt_cache_estimated,omitempty"`
+
+	// PromptCacheExpiresAt Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+	PromptCacheExpiresAt  *time.Time                     `json:"prompt_cache_expires_at,omitempty"`
+	PromptCacheTokens     *int64                         `json:"prompt_cache_tokens,omitempty"`
+	PromptCacheTtlSeconds *int32                         `json:"prompt_cache_ttl_seconds,omitempty"`
+	PromptMs              *int64                         `json:"prompt_ms,omitempty"`
+	RequestCount          int32                          `json:"request_count"`
+	RespondedAtUnixMs     *int64                         `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs       *int64                         `json:"started_at_unix_ms,omitempty"`
+	Steps                 *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond       *float64                       `json:"tokens_per_second,omitempty"`
+	ToolCount             int32                          `json:"tool_count"`
+	ToolErrorCount        int32                          `json:"tool_error_count"`
+	ToolTotalMs           int64                          `json:"tool_total_ms"`
 
 	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
 	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
@@ -6059,7 +6250,7 @@ type HerdrCoreTerminalStatus struct {
 type HerdrCoreTerminalStatusState string
 
 // IMChannelProvider Network IM channel provider identifier.
-type IMChannelProvider string
+type IMChannelProvider = string
 
 // IMChannelRuntimeStatus Live operational state of one IM channel binding.
 type IMChannelRuntimeStatus string
@@ -6099,6 +6290,7 @@ type InternalIMChannelBinding struct {
 	AdapterState     map[string]interface{} `json:"adapter_state"`
 	AnotherMeActorId *string                `json:"another_me_actor_id,omitempty"`
 	AnotherMeRoomId  *string                `json:"another_me_room_id,omitempty"`
+	CleanupPending   *bool                  `json:"cleanup_pending,omitempty"`
 	Config           map[string]interface{} `json:"config"`
 
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
@@ -6303,6 +6495,7 @@ type InternalIMChannelRunSummaryStopStatus string
 // InternalIMChannelStatusReport defines model for InternalIMChannelStatusReport.
 type InternalIMChannelStatusReport struct {
 	AdapterStatePatch *map[string]interface{} `json:"adapter_state_patch,omitempty"`
+	CleanupComplete   *bool                   `json:"cleanup_complete,omitempty"`
 	ClearCooldown     *bool                   `json:"clear_cooldown,omitempty"`
 	ClearErrorCode    *bool                   `json:"clear_error_code,omitempty"`
 	ClearPendingCard  *bool                   `json:"clear_pending_card,omitempty"`
@@ -6392,6 +6585,60 @@ type InternalResolveAgentMcpCredentialsResponse struct {
 type ListRecentlyUsedAgentRuntimeContextsResult struct {
 	Contexts []RecentlyUsedAgentRuntimeContext `json:"contexts"`
 }
+
+// LocalComputerPlugin Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included.
+type LocalComputerPlugin struct {
+	AllowUnverified *bool              `json:"allow_unverified,omitempty"`
+	AllowedEnv      []PluginEnvKeySpec `json:"allowed_env"`
+
+	// AuthorizationOrigins Exact HTTPS origins declared for the plugin's CLI sign-in links.
+	AuthorizationOrigins *[]string           `json:"authorization_origins,omitempty"`
+	Capabilities         *[]PluginCapability `json:"capabilities,omitempty"`
+	Channels             *[]struct {
+		Capabilities *[]LocalComputerPluginChannelsCapabilities `json:"capabilities,omitempty"`
+
+		// Id Stable identifier of a curated or locally registered plugin.
+		Id           PluginId                           `json:"id"`
+		MaxTextChars *int                               `json:"max_text_chars,omitempty"`
+		Name         string                             `json:"name"`
+		Status       *LocalComputerPluginChannelsStatus `json:"status,omitempty"`
+	} `json:"channels,omitempty"`
+	ConfiguredEnvKeys []string                        `json:"configured_env_keys"`
+	Connectors        *[]PluginConnector              `json:"connectors,omitempty"`
+	Description       *string                         `json:"description,omitempty"`
+	DocsUrl           *string                         `json:"docs_url,omitempty"`
+	Enabled           bool                            `json:"enabled"`
+	ErrorCode         *LocalPluginDiagnosticErrorCode `json:"error_code,omitempty"`
+	Fingerprint       *string                         `json:"fingerprint,omitempty"`
+	IconSvg           *string                         `json:"icon_svg,omitempty"`
+
+	// Id Stable identifier of a curated or locally registered plugin.
+	Id            PluginId       `json:"id"`
+	InstallHint   *string        `json:"install_hint,omitempty"`
+	Installed     bool           `json:"installed"`
+	Message       *string        `json:"message,omitempty"`
+	Models        []AgentModel   `json:"models"`
+	Name          string         `json:"name"`
+	PluginVersion *string        `json:"plugin_version,omitempty"`
+	Skills        *[]PluginSkill `json:"skills,omitempty"`
+
+	// Source Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
+	Source PluginSource `json:"source"`
+
+	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+	Status LocalPluginStatus `json:"status"`
+
+	// SubscriptionUrl Optional public HTTPS page for subscribing to or managing a runtime plan.
+	SubscriptionUrl *string `json:"subscription_url,omitempty"`
+	Uninstalled     *bool   `json:"uninstalled,omitempty"`
+	Version         *string `json:"version,omitempty"`
+}
+
+// LocalComputerPluginChannelsCapabilities defines model for LocalComputerPlugin.Channels.Capabilities.
+type LocalComputerPluginChannelsCapabilities string
+
+// LocalComputerPluginChannelsStatus defines model for LocalComputerPlugin.Channels.Status.
+type LocalComputerPluginChannelsStatus string
 
 // LocalModel One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them.
 type LocalModel struct {
@@ -6985,6 +7232,12 @@ type LocalModelsUnavailableReason struct {
 	Detail *string `json:"detail,omitempty"`
 }
 
+// LocalPluginDiagnosticErrorCode defines model for LocalPluginDiagnosticErrorCode.
+type LocalPluginDiagnosticErrorCode string
+
+// LocalPluginStatus A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+type LocalPluginStatus string
+
 // LocalRuntimeType defines model for LocalRuntimeType.
 type LocalRuntimeType string
 
@@ -7481,6 +7734,65 @@ type PersonalWikiLintWarningsWritebackResponse struct {
 	WikiRevisionId Id `json:"wiki_revision_id"`
 }
 
+// PluginCapability Product capability aspect provided by a local plugin bundle.
+type PluginCapability string
+
+// PluginConnector Redacted status and discovered tool count for one plugin MCP connector.
+type PluginConnector struct {
+	// Authorization Owner-only browser authorization state for stdio or remote HTTP MCP.
+	Authorization *PluginConnectorAuthorization `json:"authorization,omitempty"`
+
+	// AuthorizationAttempt Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+	AuthorizationAttempt *PluginConnectorAuthorizationAttempt `json:"authorization_attempt,omitempty"`
+	Description          *string                              `json:"description,omitempty"`
+
+	// HasSavedGrant A local OAuth grant can be forgotten even when the server cannot be reached.
+	HasSavedGrant *bool `json:"has_saved_grant,omitempty"`
+
+	// Id Stable identifier of a curated or locally registered plugin.
+	Id      PluginId `json:"id"`
+	Message *string  `json:"message,omitempty"`
+	Name    string   `json:"name"`
+
+	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+	Status    LocalPluginStatus `json:"status"`
+	ToolCount int               `json:"tool_count"`
+
+	// Transport Transport used by a plugin MCP connector.
+	Transport PluginConnectorTransport `json:"transport"`
+}
+
+// PluginConnectorAuthorization Owner-only browser authorization state for stdio or remote HTTP MCP.
+type PluginConnectorAuthorization string
+
+// PluginConnectorAuthorizationAttempt Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+type PluginConnectorAuthorizationAttempt string
+
+// PluginConnectorTransport Transport used by a plugin MCP connector.
+type PluginConnectorTransport string
+
+// PluginEnvKeySpec One allowlisted business environment variable declared by a trusted local local plugin.
+type PluginEnvKeySpec struct {
+	Key         string  `json:"key"`
+	Label       string  `json:"label"`
+	Placeholder *string `json:"placeholder,omitempty"`
+	Required    *bool   `json:"required,omitempty"`
+	Secret      bool    `json:"secret"`
+}
+
+// PluginId Stable identifier of a curated or locally registered plugin.
+type PluginId = string
+
+// PluginSkill Metadata of one Agent Skill bundled inside a local plugin.
+type PluginSkill struct {
+	Description string `json:"description"`
+	HasScripts  *bool  `json:"has_scripts,omitempty"`
+	Name        string `json:"name"`
+}
+
+// PluginSource Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
+type PluginSource string
+
 // ProactiveCrewCheckResponse defines model for ProactiveCrewCheckResponse.
 type ProactiveCrewCheckResponse struct {
 	Action     ProactiveCrewCheckResponseAction `json:"action"`
@@ -7724,7 +8036,7 @@ type RequeueAgentLocalRunRequest struct {
 }
 
 // RoomChannel External messaging channel bridged to this Room.
-type RoomChannel string
+type RoomChannel = string
 
 // RoutineResultsToMode defines model for RoutineResultsToMode.
 type RoutineResultsToMode string
@@ -8202,8 +8514,14 @@ type TouchAgentRuntimeLocalComputerRequest struct {
 	ActiveOperations *int `json:"active_operations,omitempty"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ComputerId         Id                                               `json:"computer_id"`
-	DaemonVersion      *string                                          `json:"daemon_version,omitempty"`
+	ComputerId    Id      `json:"computer_id"`
+	DaemonVersion *string `json:"daemon_version,omitempty"`
+
+	// PluginInventory Redacted Computer snapshot from the same diagnostics revision. Heartbeats omit it.
+	PluginInventory *struct {
+		AllowUnverified bool                  `json:"allow_unverified"`
+		Plugins         []LocalComputerPlugin `json:"plugins"`
+	} `json:"plugin_inventory,omitempty"`
 	RecommendedVersion *string                                          `json:"recommended_version,omitempty"`
 	RuntimeDiagnostics *[]map[string]interface{}                        `json:"runtime_diagnostics,omitempty"`
 	Runtimes           *[]TouchAgentRuntimeLocalComputerRequestRuntimes `json:"runtimes,omitempty"`

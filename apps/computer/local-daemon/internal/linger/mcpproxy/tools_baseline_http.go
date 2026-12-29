@@ -8,6 +8,8 @@ import (
 	"net/http"
 )
 
+// HTTPHandler returns the loopback control HTTP handler for listing,
+// approving, and rejecting MCP tools/list baselines.
 func (s *ToolBaselineStore) HTTPHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

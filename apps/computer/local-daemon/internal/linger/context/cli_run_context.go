@@ -165,6 +165,7 @@ func PrepareRunCLIWithContext(
 		return PreparedRunCLI{}, err
 	}
 	defer root.Close()
+	_, _ = repairLegacyCLIDirectory(workspace, false)
 	if scope == nil {
 		return PreparedRunCLI{}, removeCLIRunFiles(root)
 	}

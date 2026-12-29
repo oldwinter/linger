@@ -1,0 +1,218 @@
+// @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { afterEach, expect, it, vi } from "vitest";
+
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import {
+  localizePage,
+  resolvePageMessages,
+  type ResolvedPageMessages,
+} from "../i18n/page.js";
+import { gatewayMessages } from "./gateway.messages.js";
+
+const shellFile = (name: string) =>
+  readFileSync(path.join(import.meta.dirname, name), "utf8");
+const button = (language: string) =>
+  document.querySelector<HTMLButtonElement>(`[data-lang-val="${language}"]`)!;
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  document.documentElement.innerHTML = "";
+  document.documentElement.lang = "";
+});
+
+async function mountGateway(lanBaseUrls?: string[]) {
+  vi.useFakeTimers();
+  let receive: ((payload: ResolvedPageMessages) => void) | undefined;
+  const update = vi.fn();
+  const getStatus = vi.fn(async () => ({
+    running: true,
+    port: 23333,
+    lanEnabled: Boolean(lanBaseUrls),
+    lanBaseUrls,
+  }));
+  const settings = { theme: "dark", language: "en" };
+  vi.stubGlobal("lingerGatewayConsole", {
+    settings: {
+      get: async () => settings,
+      update,
+      onLanguageChanged: (fn: typeof receive) => {
+        receive = fn;
+      },
+    },
+    gatewayMode: {
+      getState: async () => ({
+        appMode: "gateway",
+        phase: "gateway",
+        installKind: "standalone",
+      }),
+      onState: vi.fn(),
+    },
+    airgap: {
+      getState: async () => ({ enabled: !lanBaseUrls }),
+      onState: vi.fn(),
+    },
+    unifiedGateway: {
+      getStatus,
+      listModels: async () => [{ id: "one", name: "Test model" }],
+      getMetrics: async () => ({}),
+    },
+    resources: { getSnapshot: async () => null },
+    networkActivity: { getSnapshot: async () => [] },
+  });
+  document.documentElement.innerHTML = localizePage(
+    shellFile("gateway.html"),
+    shellFile("messages.html"),
+    gatewayMessages,
+    "en",
+  );
+  window.eval(document.querySelector("script:not([type])")!.textContent);
+  await vi.advanceTimersByTimeAsync(0);
+  return {
+    update,
+    settings,
+    getStatus,
+    switchTo: (language: "en" | "zh-CN") =>
+      receive!(resolvePageMessages(gatewayMessages, language)),
+  };
+}
+
+it("translates cached endpoint and LAN labels without replacing copy buttons", async () => {
+  const { switchTo } = await mountGateway(["http://192.0.2.1:23333/v1"]);
+  const copy = document.querySelector<HTMLButtonElement>(
+    "#endpoint-list button",
+  )!;
+  const lanCopy = document.querySelector<HTMLButtonElement>(
+    "#lan-urls-box button",
+  )!;
+  copy.focus();
+  switchTo("zh-CN");
+  expect(document.activeElement).toBe(copy);
+  expect(copy.textContent).toBe(zhCN.gatewayConsole.actionCopy);
+  expect(lanCopy.textContent).toBe(zhCN.gatewayConsole.actionCopy);
+  expect(document.querySelector(".endpoint-name")?.textContent).toBe(
+    zhCN.gatewayConsole.endpointBase,
+  );
+  expect(document.querySelector("#lan-urls-box .subtext")?.textContent).toBe(
+    zhCN.gatewayConsole.lanAddressesLabel,
+  );
+  lanCopy.focus();
+  switchTo("en");
+  expect(document.activeElement).toBe(lanCopy);
+  expect(lanCopy.textContent).toBe("Copy");
+});
+
+it("accepts a reversal as soon as the chosen language is displayed", async () => {
+  const { update, switchTo, settings } = await mountGateway([]);
+  let finishFirst!: (value: typeof settings) => void;
+  update.mockReturnValueOnce(
+    new Promise<typeof settings>((resolve) => {
+      finishFirst = resolve;
+    }),
+  );
+  update.mockReturnValueOnce(new Promise(() => {}));
+  document.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+  button("zh-CN").click();
+  switchTo("zh-CN");
+  button("en").click();
+  expect(update).toHaveBeenNthCalledWith(2, { language: "en" });
+  expect(document.querySelector("#lan-urls-box .subtext")?.textContent).toBe(
+    zhCN.gatewayConsole.lanNoInterfaces,
+  );
+  finishFirst({ ...settings, language: "zh-CN" });
+  await vi.advanceTimersByTimeAsync(0);
+  button("en").click();
+  expect(update).toHaveBeenCalledTimes(2);
+  switchTo("en");
+  expect(button("en").getAttribute("aria-pressed")).toBe("true");
+  expect(button("zh-CN").getAttribute("aria-disabled")).toBe("false");
+});
+
+it("keeps the selected language, labels and keyboard focus together during a switch, retry and reversal", async () => {
+  const { update, switchTo, settings, getStatus } = await mountGateway();
+  const search = document.querySelector<HTMLInputElement>("#gw-model-search")!;
+  search.value = "Test";
+  search.dispatchEvent(new Event("input"));
+  document.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+  const firstModel = document.querySelector("#gw-models-list > *")!;
+  const network = document.querySelector("#network-tbody")!;
+  const en = button("en");
+  const zh = button("zh-CN");
+  let finishSwitch!: (value: typeof settings) => void;
+  update.mockReturnValueOnce(
+    new Promise<typeof settings>((resolve) => {
+      finishSwitch = resolve;
+    }),
+  );
+  zh.focus();
+  zh.click();
+  zh.click();
+  expect(update).toHaveBeenCalledExactlyOnceWith({ language: "zh-CN" });
+  expect(en.getAttribute("aria-pressed")).toBe("true");
+  switchTo("zh-CN");
+  finishSwitch({ ...settings, language: "zh-CN" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(zh);
+  expect(document.documentElement.lang).toBe("zh-CN");
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(zh.getAttribute("aria-pressed")).toBe("true");
+  expect(
+    document.querySelector("#panel-settings.active .page-title")?.textContent,
+  ).toBe(zhCN.gatewayConsole.settingsTitle);
+  expect(document.querySelector("#gw-status-label")?.textContent).toBe(
+    zhCN.gatewayConsole.statusRunning,
+  );
+  expect(document.querySelector("#btn-return-full-label")?.textContent).toBe(
+    zhCN.gatewayConsole.upgradeToFull,
+  );
+  expect(search.title).toBe(zhCN.gatewayConsole.modelsSearchLabel);
+  expect(search.value).toBe("Test");
+  expect(firstModel.isConnected).toBe(true);
+  expect(network.textContent).not.toBe(zhCN.gatewayConsole.networkEmpty);
+  expect(
+    document
+      .querySelector("#switch-settings-airgap")
+      ?.getAttribute("aria-checked"),
+  ).toBe("true");
+  zh.click();
+  expect(update).toHaveBeenCalledTimes(1);
+  update.mockRejectedValueOnce(new Error("test failure"));
+  en.focus();
+  en.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(en);
+  expect(zh.getAttribute("aria-pressed")).toBe("true");
+  expect(document.querySelector("#toast")?.textContent).toBe(
+    zhCN.gatewayConsole.settingsLanguageFailed,
+  );
+  // Cached rows must be translated before the new snapshot arrives.
+  document.querySelector<HTMLButtonElement>('[data-tab="network"]')!.click();
+  expect(network.textContent).toBe(zhCN.gatewayConsole.networkEmpty);
+  document.querySelector<HTMLButtonElement>('[data-tab="gateway"]')!.click();
+  expect(firstModel.isConnected).toBe(false);
+  expect(document.querySelector("#gw-models-heading")?.textContent).toBe(
+    zhCN.gatewayConsole.modelsSectionTitle.replace("{count}", "1"),
+  );
+  document.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+  update.mockResolvedValueOnce(settings);
+  en.click();
+  search.value = "Still here";
+  document.querySelector<HTMLButtonElement>('[data-tab="gateway"]')!.click();
+  search.focus();
+  switchTo("en");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.activeElement).toBe(search);
+  expect(search.value).toBe("Still here");
+  expect(document.documentElement.lang).toBe("en");
+  expect(en.getAttribute("aria-pressed")).toBe("true");
+  expect(document.querySelector("#toast")?.classList.contains("hidden")).toBe(
+    true,
+  );
+  expect(document.querySelector("#gw-status-label")?.textContent).toBe(
+    "Running",
+  );
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});

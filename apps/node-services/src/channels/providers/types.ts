@@ -10,6 +10,7 @@ import type { InternalIMChannelBinding } from "../teamhub-client.js";
 export interface ChannelProviderDeps {
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
 }
 
 export interface ChannelConnectivityTestResult {

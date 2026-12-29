@@ -3110,8 +3110,9 @@ describe("setup page intent-triggered Pi prewarm", () => {
     const entry = $("btn-standalone-gateway") as HTMLButtonElement;
     expect($("standalone-gw-wrap").hidden).toBe(false);
     expect($("standalone-upgrade-note").hidden).toBe(true);
+    expect(entry.textContent).toContain("Start the local model gateway only");
     expect(entry.textContent).toContain(
-      "Start as Local Model Gateway (No database or account)",
+      "No account or workspace needed. You can set up full LingerX later.",
     );
 
     entry.click();

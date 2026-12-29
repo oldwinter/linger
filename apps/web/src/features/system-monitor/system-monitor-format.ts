@@ -103,14 +103,39 @@ export function formatDurationCompact(sec: number | null | undefined): string {
   return m > 0 ? `${m}m ${s.toString().padStart(2, "0")}s` : `${s}s`;
 }
 
-export function formatTokenCapacity(tokens: number): string {
-  if (tokens >= 1024) {
-    return `${Math.round(tokens / 1024)}K`;
-  }
-  return String(Math.max(0, Math.round(tokens)));
+export function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
-export function clampPct(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(100, Math.max(0, value));
+export function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+export function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+export function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function asFiniteNumber(value: unknown): number | null {
+  return finiteNumber(value);
+}
+
+export function formatTokenCapacity(tokens: number | null | undefined): string {
+  const safe = finiteNumber(tokens);
+  if (safe == null) return "\u2014";
+  if (safe >= 1024) {
+    return `${Math.round(safe / 1024)}K`;
+  }
+  return String(Math.max(0, Math.round(safe)));
+}
+
+export function clampPct(value: number | null | undefined): number {
+  const safe = finiteNumber(value);
+  if (safe == null) return 0;
+  return Math.min(100, Math.max(0, safe));
 }

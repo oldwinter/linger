@@ -2817,6 +2817,29 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       reference_day: "2026-08-23",
       summary_narration: "",
     }))
+    .on("GET", "/v0/tenants/{tenantId}/personal-pulse/curation", () => ({
+      auto_nightly_enabled: true,
+      focus_prompt: "",
+      local_morning_hour: 7,
+      muted_topics: [],
+      timezone: "UTC",
+      updated_at: "2026-08-23T00:00:00.000Z",
+    }))
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => ({
+        active_proactive_rules: 0,
+        auto_nightly_enabled: true,
+        clues_count: 0,
+        dreaming_rules: [],
+        generating: false,
+        last_synthesized_at: "2026-08-23T00:00:00.000Z",
+        local_morning_hour: 7,
+        shadow_proactive_rules: 0,
+        timezone: "UTC",
+      }),
+    )
     .on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () => ({
       has_more: false,
       items: [],

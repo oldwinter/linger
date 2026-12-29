@@ -146,16 +146,23 @@ var agentAPIRoutePolicyTable = map[string]agentAPIRoutePolicy{
 	http.MethodGet + " /api/agent/v1/files/:documentId/content":                 actionRoutePolicy("download_agent_file"),
 
 	// Knowledge, meetings, memory, and tracking items.
-	http.MethodPost + " /api/agent/v1/knowledge/read":        actionRoutePolicy("read_knowledge"),
-	http.MethodPost + " /api/agent/v1/knowledge/search":      actionRoutePolicy("search_knowledge"),
-	http.MethodPost + " /api/agent/v1/meetings/list":         actionRoutePolicy("list_meetings"),
-	http.MethodPost + " /api/agent/v1/meetings/regenerate":   actionRoutePolicy("regenerate_meeting_summary"),
-	http.MethodPost + " /api/agent/v1/memory/forget":         actionRoutePolicy("forget_memory"),
-	http.MethodPost + " /api/agent/v1/memory/tidy":           actionRoutePolicy("tidy_memory"),
-	http.MethodPost + " /api/agent/v1/tracking-items/add":    actionRoutePolicy("add_tracking_item"),
-	http.MethodPost + " /api/agent/v1/tracking-items/done":   actionRoutePolicy("complete_tracking_item"),
-	http.MethodPost + " /api/agent/v1/tracking-items/list":   actionRoutePolicy("list_tracking_items"),
-	http.MethodPost + " /api/agent/v1/tracking-items/update": actionRoutePolicy("update_tracking_item"),
+	http.MethodPost + " /api/agent/v1/knowledge/read":            actionRoutePolicy("read_knowledge"),
+	http.MethodPost + " /api/agent/v1/knowledge/search":          actionRoutePolicy("search_knowledge"),
+	http.MethodPost + " /api/agent/v1/meetings/list":             actionRoutePolicy("list_meetings"),
+	http.MethodPost + " /api/agent/v1/meetings/regenerate":       actionRoutePolicy("regenerate_meeting_summary"),
+	http.MethodGet + " /api/agent/v1/meetings/memo":              actionRoutePolicy("meetings_memo_get"),
+	http.MethodPost + " /api/agent/v1/meetings/memo":             actionRoutePolicy("meetings_memo_set"),
+	http.MethodGet + " /api/agent/v1/meetings/transcript":        actionRoutePolicy("meetings_transcript_get"),
+	http.MethodPost + " /api/agent/v1/meetings/transcript/edits": actionRoutePolicy("meetings_transcript_edit"),
+	http.MethodPost + " /api/agent/v1/meetings/speakers/set":     actionRoutePolicy("meetings_speaker_set"),
+	http.MethodPost + " /api/agent/v1/meetings/speakers/delete":  actionRoutePolicy("meetings_speaker_delete"),
+	http.MethodPost + " /api/agent/v1/meetings/hide":             actionRoutePolicy("meetings_hide"),
+	http.MethodPost + " /api/agent/v1/memory/forget":             actionRoutePolicy("forget_memory"),
+	http.MethodPost + " /api/agent/v1/memory/tidy":               actionRoutePolicy("tidy_memory"),
+	http.MethodPost + " /api/agent/v1/tracking-items/add":        actionRoutePolicy("add_tracking_item"),
+	http.MethodPost + " /api/agent/v1/tracking-items/done":       actionRoutePolicy("complete_tracking_item"),
+	http.MethodPost + " /api/agent/v1/tracking-items/list":       actionRoutePolicy("list_tracking_items"),
+	http.MethodPost + " /api/agent/v1/tracking-items/update":     actionRoutePolicy("update_tracking_item"),
 
 	// Routines & automations.
 	http.MethodPost + " /api/agent/v1/routines":                     actionRoutePolicy("create_routine"),
@@ -360,6 +367,13 @@ var agentAPIRoutePolicyTable = map[string]agentAPIRoutePolicy{
 	// Agent composite views (Wave 6).
 	http.MethodGet + " /api/agent/v1/brief/today":           actionRoutePolicy("brief_today"),
 	http.MethodGet + " /api/agent/v1/rooms/:roomId/catchup": actionRoutePolicy("room_catchup"),
+
+	// Library Image Gallery (AnotherMe-only).
+	http.MethodGet + " /api/agent/v1/library/gallery":              actionRoutePolicy("gallery_list"),
+	http.MethodPost + " /api/agent/v1/library/gallery/hide":        actionRoutePolicy("gallery_hide"),
+	http.MethodPost + " /api/agent/v1/library/gallery/restore":     actionRoutePolicy("gallery_restore"),
+	http.MethodPost + " /api/agent/v1/library/gallery/restore-all": actionRoutePolicy("gallery_restore_all"),
+	http.MethodPost + " /api/agent/v1/library/gallery/clear":       actionRoutePolicy("gallery_clear"),
 }
 
 func (p agentAPIRoutePolicy) allowsReadOnlySweep() bool {

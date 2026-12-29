@@ -900,9 +900,10 @@ describe("bounded command runner hygiene and zero-audio-capture privacy", () => 
         (error: unknown) => ({ ok: false as const, error }),
       );
 
-    // 1. Dispose path without external AbortSignal: use generous command timeout
-    // so Node child boot under busy CPU load never races PID readiness, attach
-    // rejection observer immediately, and measure strictly dispose() -> settle.
+    // Both paths await taskkill on Windows. Allow for its startup under load
+    // while staying well below the 10 s command timeout.
+    const settleBudgetMs = process.platform === "win32" ? 2_500 : 500;
+    // 1. Measure dispose() to settlement only after the child is ready.
     const pidFile = path.join(dir, "child.pid");
     const runner = createBoundedCommandRunner({
       timeoutMs: 10_000,
@@ -947,8 +948,7 @@ describe("bounded command runner hygiene and zero-audio-capture privacy", () => 
       if (!outcome.ok) {
         expect(outcome.error).toBeInstanceOf(CallProbeAbortedError);
       }
-      // Previously hung until timeout expired instead of settling on close.
-      expect(settleMs).toBeLessThan(500);
+      expect(settleMs).toBeLessThan(settleBudgetMs);
       expect(isAlive(childPid)).toBe(false);
     } finally {
       await runner.dispose();
@@ -993,7 +993,7 @@ describe("bounded command runner hygiene and zero-audio-capture privacy", () => 
       const startedAbortAt = performance.now();
       ac.abort();
       const controlOutcome = await settledControl;
-      expect(performance.now() - startedAbortAt).toBeLessThan(500);
+      expect(performance.now() - startedAbortAt).toBeLessThan(settleBudgetMs);
       expect(controlOutcome.ok).toBe(false);
       if (!controlOutcome.ok) {
         expect(controlOutcome.error).toBeInstanceOf(CallProbeAbortedError);

@@ -23,10 +23,11 @@ const (
 	DefaultMcpSettingsRoute             = "/settings/services#mcp"
 	DefaultMcpToolsChangedSettingsRoute = "/settings/mcp"
 
-	maxMcpDiagnosisServers = 20
-	maxMcpServerIDRunes    = 64
-	maxMcpDisplayNameRunes = 64
-	maxMcpSettingsRouteLen = 200
+	maxMcpDiagnosisServers       = 20
+	maxMcpServerIDRunes          = 64
+	maxMcpSafeShortServerIDRunes = 23
+	maxMcpDisplayNameRunes       = 64
+	maxMcpSettingsRouteLen       = 200
 
 	defaultSafeMcpServerID    = "mcp_server"
 	defaultSafeMcpDisplayName = "MCP Server"
@@ -115,6 +116,57 @@ func looksLikeOpaqueMcpSecret(token string) bool {
 	return hasDigit && (hasLower || hasUpper)
 }
 
+func isRoundTripSafeMcpServerID(candidate string) bool {
+	return candidate != "" && len(candidate) <= maxMcpServerIDRunes && SanitizeMcpServerID(candidate) == candidate
+}
+
+func truncateMcpASCIIPrefix(base string, maxLen int) string {
+	if maxLen < 1 {
+		maxLen = 1
+	}
+	if len(base) <= maxLen {
+		return base
+	}
+	return base[:maxLen]
+}
+
+func allocateUniqueMcpServerID(base string, used map[string]struct{}) string {
+	if isRoundTripSafeMcpServerID(base) {
+		if _, exists := used[base]; !exists {
+			used[base] = struct{}{}
+			return base
+		}
+	}
+	for n := 2; ; n++ {
+		suffix := fmt.Sprintf("_%d", n)
+		candidate := truncateMcpASCIIPrefix(base, maxMcpServerIDRunes-len(suffix)) + suffix
+		if isRoundTripSafeMcpServerID(candidate) {
+			if _, exists := used[candidate]; !exists {
+				used[candidate] = struct{}{}
+				return candidate
+			}
+			continue
+		}
+		if shortPrefixLen := maxMcpSafeShortServerIDRunes - len(suffix); shortPrefixLen >= 1 {
+			shortCandidate := truncateMcpASCIIPrefix(base, shortPrefixLen) + suffix
+			if isRoundTripSafeMcpServerID(shortCandidate) {
+				if _, exists := used[shortCandidate]; !exists {
+					used[shortCandidate] = struct{}{}
+					return shortCandidate
+				}
+				continue
+			}
+		}
+		fallbackCandidate := truncateMcpASCIIPrefix(defaultSafeMcpServerID, maxMcpSafeShortServerIDRunes-len(suffix)) + suffix
+		if isRoundTripSafeMcpServerID(fallbackCandidate) {
+			if _, exists := used[fallbackCandidate]; !exists {
+				used[fallbackCandidate] = struct{}{}
+				return fallbackCandidate
+			}
+		}
+	}
+}
+
 // SanitizeMcpServerID enforces a strict allowlist for MCP server IDs so paths,
 // URLs, tokens, or arbitrary prose can never leak into persisted room state.
 func SanitizeMcpServerID(raw string) string {
@@ -186,7 +238,8 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 		if normalized.SettingsRoute == "" {
 			normalized.SettingsRoute = DefaultMcpSettingsRoute
 		}
-		seen := make(map[string]int, len(input.Servers))
+		explicitIDs := make(map[string]struct{}, len(input.Servers))
+		usedIDs := make(map[string]struct{}, len(input.Servers))
 		servers := make([]McpServerDiagnosis, 0, len(input.Servers))
 		anyRetryable := false
 		for _, srv := range input.Servers {
@@ -198,14 +251,13 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 			}
 			baseID := SanitizeMcpServerID(srv.ServerID)
 			displayName := SanitizeMcpDisplayName(srv.DisplayName, baseID)
-			serverID := baseID
-			if count := seen[baseID]; count > 0 {
-				if baseID != defaultSafeMcpServerID {
+			if baseID != defaultSafeMcpServerID {
+				if _, dup := explicitIDs[baseID]; dup {
 					return nil, ErrInvalid
 				}
-				serverID = fmt.Sprintf("%s_%d", baseID, count+1)
+				explicitIDs[baseID] = struct{}{}
 			}
-			seen[baseID]++
+			serverID := allocateUniqueMcpServerID(baseID, usedIDs)
 			retryable := srv.Retryable && srv.Reason != McpFailureReasonPolicyBlocked && srv.Reason != McpFailureReasonToolsChanged
 			if retryable {
 				anyRetryable = true

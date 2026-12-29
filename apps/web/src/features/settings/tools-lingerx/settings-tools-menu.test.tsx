@@ -76,6 +76,7 @@ function renderToolsSettings(
           { path: "models", element: <main>Models body</main> },
           { path: "mcp", element: <main>MCP body</main> },
           { path: "skills", element: <div>Skills body</div> },
+          { path: "plugins", element: <main>Plugins body</main> },
           {
             path: "computers",
             element: <main data-testid="computers-target">Computers body</main>,
@@ -198,7 +199,7 @@ describe("Settings Extensions & Tools horizontal single-column navigation", () =
       within(extensionsGroup!)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["MCP", "Skills", "Tools"]);
+    ).toEqual(["MCP", "Skills", "Plugins", "Tools"]);
     expect(
       within(extensionsGroup!).getByRole("link", { name: "Tools" }),
     ).toHaveAttribute("aria-current", "page");

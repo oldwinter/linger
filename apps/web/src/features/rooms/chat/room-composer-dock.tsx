@@ -5,6 +5,11 @@ import {
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
+import {
+  pluginRuntimeStatus,
+  splitPluginModelId,
+} from "@/features/local-computer/local-plugin";
+import { pluginsMessages } from "@/features/plugins/plugins.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -23,6 +28,7 @@ import { Link, useInRouterContext } from "react-router";
 import { resolveLocalRuntimeMessage } from "@/features/local-computer/local-runtime-message";
 import { runtimeDiagnosticsLingerxMessages as rdm } from "@/features/local-computer/runtime-diagnostics-lingerx.messages";
 import type {
+  TeamHubLocalComputer,
   TeamHubRoom,
   TeamHubTenantAgent,
   TeamHubTenantAgentAvailabilitySnapshot,
@@ -53,6 +59,7 @@ export function projectDirectPeerState(
   room: TeamHubRoom,
   agents: TeamHubTenantAgent[] | undefined,
   availabilitySnapshots: TeamHubTenantAgentAvailabilitySnapshot[] | undefined,
+  computers?: readonly TeamHubLocalComputer[],
 ) {
   const directAgent =
     room.kind === "direct" && room.direct_peer?.kind === "agent"
@@ -67,6 +74,22 @@ export function projectDirectPeerState(
     (!runtimeStatus.connection_status ||
       runtimeStatus.connection_status === "connected") &&
     runtimeStatus.error_code === "RUNTIME_CATALOG_STALE";
+  const placement = directAgent?.runtime.placement;
+  const pluginId =
+    placement?.runtime_type === "acp"
+      ? splitPluginModelId(directAgent?.runtime.model)?.pluginId
+      : undefined;
+  const computer = pluginId
+    ? computers?.find((c) => c.computer_id === placement?.computer_id)
+    : undefined;
+  const plugin = computer?.local_plugins?.find((p) => p.id === pluginId);
+  // A missing inventory from a legacy or disconnected Computer is inconclusive.
+  const blockedPlugin =
+    computer?.status === "online" &&
+    computer.local_plugins !== undefined &&
+    (!plugin || pluginRuntimeStatus(plugin) !== "ready")
+      ? `/t/${encodeURIComponent(room.tenant_id)}/settings/plugins?computer=${encodeURIComponent(computer.computer_id)}`
+      : undefined;
   const runtimeHealthy =
     directAgent?.runtime.placement?.type === "local" &&
     runtimeStatus?.status === "ready" &&
@@ -82,6 +105,7 @@ export function projectDirectPeerState(
       room.direct_peer?.kind === "agent" &&
       !directAgent &&
       (agents !== undefined || room.direct_peer_active !== true),
+    blockedPlugin,
     runtimeHealthy,
     runtimeStatusUnavailable:
       directAgent?.runtime.placement?.type === "local" && !runtimeStatus,
@@ -141,7 +165,19 @@ function DirectPeerAvailability({
   const dismissed = Boolean(signature && dismissedSignature === signature);
   return (
     <>
-      {!dismissed && state.runtimeStatusUnavailable ? (
+      {state.blockedPlugin ? (
+        <ChatComposerNotice
+          role="status"
+          tone="neutral"
+          action={
+            <Link className="shrink-0 underline" to={state.blockedPlugin}>
+              {t(pluginsMessages.manage)}
+            </Link>
+          }
+        >
+          {t(pluginsMessages.unavailable)}
+        </ChatComposerNotice>
+      ) : !dismissed && state.runtimeStatusUnavailable ? (
         <ChatComposerNotice
           onDismiss={
             signature

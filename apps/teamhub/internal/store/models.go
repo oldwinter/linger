@@ -1738,6 +1738,13 @@ type ImChannelBinding struct {
 	OutboundRoomEpoch     int64              `json:"outbound_room_epoch"`
 }
 
+type ImChannelPairing struct {
+	TenantID     string `json:"tenant_id"`
+	HumanActorID string `json:"human_actor_id"`
+	Provider     string `json:"provider"`
+	BindingID    string `json:"binding_id"`
+}
+
 type ImChannelPendingRevoke struct {
 	BindingID    string             `json:"binding_id"`
 	TenantID     string             `json:"tenant_id"`
@@ -1745,6 +1752,16 @@ type ImChannelPendingRevoke struct {
 	Provider     string             `json:"provider"`
 	Reason       string             `json:"reason"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
+type ImChannelSessionCleanup struct {
+	ID                string `json:"id"`
+	TenantID          string `json:"tenant_id"`
+	HumanActorID      string `json:"human_actor_id"`
+	AccountID         string `json:"account_id"`
+	Provider          string `json:"provider"`
+	SealedCredentials []byte `json:"sealed_credentials"`
+	ConfigJson        []byte `json:"config_json"`
 }
 
 type LifeFlashbackDismissal struct {
@@ -1879,6 +1896,7 @@ type LocalComputer struct {
 	RecommendedVersion    pgtype.Text        `json:"recommended_version"`
 	OwnerTenantID         string             `json:"owner_tenant_id"`
 	OwnerActorID          string             `json:"owner_actor_id"`
+	PluginInventory       []byte             `json:"plugin_inventory"`
 }
 
 type LocalComputerAppGrant struct {
@@ -3310,6 +3328,7 @@ type RuntimeLocalComputer struct {
 	RecommendedVersion    pgtype.Text        `json:"recommended_version"`
 	OwnerTenantID         string             `json:"owner_tenant_id"`
 	OwnerActorID          string             `json:"owner_actor_id"`
+	PluginInventory       []byte             `json:"plugin_inventory"`
 }
 
 type Skill struct {

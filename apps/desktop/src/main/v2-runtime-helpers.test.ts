@@ -626,6 +626,36 @@ describe("resolveColdStartDaemonLaunch", () => {
     });
   });
 
+  it.each(["linux", "darwin", "win32"] as const)(
+    "keeps the staged Node runtime for a standalone gateway before local setup on %s",
+    async (platform) => {
+      const home = await makeTempDir("linger-gateway-setup-");
+      const stagedNodePath = path.join(
+        home,
+        "store",
+        "runtime",
+        "node",
+        "abc",
+        platform === "win32" ? "node.exe" : "node",
+      );
+      const launch = await resolveColdStartDaemonLaunch({
+        home,
+        shellDaemonPath: "/shell/linger-computer-daemon",
+        shellTeamhubCliDirectory: "/shell/teamhub-cli",
+        isLocalMode: false,
+        isPackaged: true,
+        stagedNodePath,
+        platform,
+        env: {},
+        exists: (file) => file === stagedNodePath,
+      });
+      expect(launch).toMatchObject({
+        source: "shell",
+        toolsNodePath: stagedNodePath,
+      });
+    },
+  );
+
   it("populates toolsNodePath on shellFallback when staging or bundled node exists (P0-1)", async () => {
     const root = await makeTempDir("linger-cold-shell-tools-node-");
     const home = path.join(root, "home");

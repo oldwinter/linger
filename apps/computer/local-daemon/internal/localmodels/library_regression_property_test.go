@@ -892,6 +892,7 @@ func TestPropertyInstallerLock87bc233a7UntrustedFileAndCancel(t *testing.T) {
 	if _, err := conn.ExecContext(context.Background(), "CREATE TABLE t(x INTEGER)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
+	protectTestInstallerLockFile(t, realDBPath)
 	if _, err := conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
 		t.Fatalf("begin exclusive: %v", err)
 	}

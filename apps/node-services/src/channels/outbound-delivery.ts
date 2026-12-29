@@ -648,6 +648,7 @@ export async function deliverChannelEvent(
         sendAuth,
         chunkBarrier.beforePhysicalSend,
         chunkBarrier.disarmPhysicalSend,
+        "text:" + i,
       );
       if (!outcome.ok) {
         if (outcome.intentCasConflict) {

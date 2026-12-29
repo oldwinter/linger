@@ -83,6 +83,7 @@ func TestLookAroundProbeParallelDeterminism(t *testing.T) {
 	if first.RepoCount != 6 || first.WorkspaceFingerprint == "" {
 		t.Fatalf("unexpected first result: %+v", first)
 	}
+	minMs, maxMs := first.DurationMs, first.DurationMs
 	for i := 1; i < 5; i++ {
 		got, err := Run(context.Background(), req)
 		if err != nil {
@@ -91,5 +92,8 @@ func TestLookAroundProbeParallelDeterminism(t *testing.T) {
 		if got.RepoCount != first.RepoCount || got.WorkspaceFingerprint != first.WorkspaceFingerprint {
 			t.Fatalf("non-deterministic probe #%d: got=%+v want=%+v", i, got, first)
 		}
+		minMs = min(minMs, got.DurationMs)
+		maxMs = max(maxMs, got.DurationMs)
 	}
+	t.Logf("repos=%d fingerprint=%s duration_ms_min=%d duration_ms_max=%d", first.RepoCount, first.WorkspaceFingerprint, minMs, maxMs)
 }

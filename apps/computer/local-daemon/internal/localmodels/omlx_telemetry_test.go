@@ -7232,3 +7232,232 @@ func TestOMLXStallDetectorOverflow513AdvancingTailWithRotating512Peer(t *testing
 		})
 	}
 }
+
+func TestOMLXMountedV1SuffixPreservedAcrossHelpers(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		mountPrefix   string
+		configBaseURL string
+		wantSnapshot  string
+	}{
+		{
+			name:          "lowercase_custom_v1_mount",
+			mountPrefix:   "/custom/v1",
+			configBaseURL: "/custom/v1/v1",
+			wantSnapshot:  "/custom/v1/v1",
+		},
+		{
+			name:          "uppercase_custom_V1_mount",
+			mountPrefix:   "/custom/V1",
+			configBaseURL: "/custom/V1",
+			wantSnapshot:  "/custom/V1/v1",
+		},
+		{
+			name:          "root_mount",
+			mountPrefix:   "",
+			configBaseURL: "",
+			wantSnapshot:  "/v1",
+		},
+		{
+			name:          "root_mount_configured_with_v1",
+			mountPrefix:   "",
+			configBaseURL: "/v1",
+			wantSnapshot:  "/v1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				healthHits       atomic.Int32
+				activityHits     atomic.Int32
+				statsHits        atomic.Int32
+				modelsStatusHits atomic.Int32
+				statusHits       atomic.Int32
+				updateCheckHits  atomic.Int32
+				abortHits        atomic.Int32
+				unexpectedMu     sync.Mutex
+				unexpectedPaths  []string
+			)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/health":
+					healthHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/admin/api/activity":
+					activityHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"active_models":{"models":[{"id":"Qwen3.5-9B","prefilling":[{"request_id":"req-99","processed":450,"total":1000,"speed":950.0,"phase":"prefill"}]}]}}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/admin/api/stats":
+					statsHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"loaded_models":1,"native_kernel_status":{"enabled":true},"ane_prefill":{"patch_available":false,"enabled":false},"custom_kernels":{"paged_attn":{"available":true}}}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/v1/models/status":
+					modelsStatusHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"models":[{"id":"Qwen3.5-9B","loaded":true}]}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/api/status":
+					statusHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"version":"0.8.6","models_loaded":1,"native_kernel_status":{"enabled":true}}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/admin/api/update-check":
+					updateCheckHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"current_version":"0.8.6","latest_version":"0.8.6","update_available":false}`))
+				case r.Method == http.MethodPost && r.URL.Path == tc.mountPrefix+"/admin/api/models/Qwen3.5-9B/requests/req-99/abort":
+					abortHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"aborted":true}`))
+				default:
+					unexpectedMu.Lock()
+					unexpectedPaths = append(unexpectedPaths, r.Method+" "+r.URL.Path)
+					unexpectedMu.Unlock()
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			assertNoUnexpected := func(step string) {
+				t.Helper()
+				unexpectedMu.Lock()
+				got := append([]string(nil), unexpectedPaths...)
+				unexpectedMu.Unlock()
+				if len(got) > 0 {
+					t.Fatalf("%s sent requests to unexpected paths for mount %q: %v", step, tc.mountPrefix, got)
+				}
+			}
+
+			cfg := OMLXConfig{
+				BaseURL: srv.URL + tc.configBaseURL,
+				APIKey:  "admin-secret",
+			}
+			backend, err := NewOMLXBackend(cfg)
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+			wantRoot := srv.URL + tc.mountPrefix
+			if got := backend.BaseURL(); got != wantRoot {
+				t.Fatalf("backend.BaseURL() = %q, want %q", got, wantRoot)
+			}
+			if got := backend.Telemetry().BaseURL(); got != wantRoot {
+				t.Fatalf("backend.Telemetry().BaseURL() = %q, want %q", got, wantRoot)
+			}
+
+			ctx := context.Background()
+
+			// 1. Health + prefill activity probe via AssessHealth.
+			health := backend.AssessHealth(ctx)
+			if !health.Healthy || !health.HealthEndpointOK || !health.ActivityChecked {
+				t.Fatalf("AssessHealth = %+v, want healthy with health+activity checked", health)
+			}
+			if healthHits.Load() != 1 || activityHits.Load() != 1 {
+				t.Fatalf("AssessHealth hits = health:%d activity:%d, want 1/1", healthHits.Load(), activityHits.Load())
+			}
+			assertNoUnexpected("AssessHealth")
+
+			// 2. Direct prefill poll via Telemetry().FetchActivity.
+			activity, err := backend.Telemetry().FetchActivity(ctx)
+			if err != nil {
+				t.Fatalf("FetchActivity: %v", err)
+			}
+			if entry, found := activity.FindPrefill("req-99"); !found || entry.Processed != 450 {
+				t.Fatalf("FindPrefill(req-99) = (%+v, %v), want found with processed=450", entry, found)
+			}
+			if activityHits.Load() != 2 {
+				t.Fatalf("activityHits = %d, want 2", activityHits.Load())
+			}
+			assertNoUnexpected("FetchActivity")
+
+			// 3. Stats via Telemetry().FetchStats.
+			if _, err := backend.Telemetry().FetchStats(ctx); err != nil {
+				t.Fatalf("FetchStats: %v", err)
+			}
+			if statsHits.Load() != 1 {
+				t.Fatalf("statsHits = %d, want 1", statsHits.Load())
+			}
+			assertNoUnexpected("FetchStats")
+
+			// 4. Single-request abort via backend.AbortRequest.
+			if err := backend.AbortRequest(ctx, "Qwen3.5-9B", "req-99"); err != nil {
+				t.Fatalf("AbortRequest: %v", err)
+			}
+			if abortHits.Load() != 1 {
+				t.Fatalf("abortHits = %d, want 1", abortHits.Load())
+			}
+			assertNoUnexpected("AbortRequest")
+
+			// 5. Update check via Telemetry().FetchUpdateCheck and RefreshOMLXRuntimeProbe.
+			if upd, err := backend.Telemetry().FetchUpdateCheck(ctx); err != nil || upd.CurrentVersion != "0.8.6" {
+				t.Fatalf("Telemetry().FetchUpdateCheck = (%+v, %v), want version 0.8.6", upd, err)
+			}
+			if updateCheckHits.Load() != 1 {
+				t.Fatalf("updateCheckHits = %d, want 1", updateCheckHits.Load())
+			}
+			if probeSnap, err := backend.RefreshOMLXRuntimeProbe(ctx); err != nil || probeSnap.Version != "0.8.6" {
+				t.Fatalf("RefreshOMLXRuntimeProbe = (%+v, %v), want version 0.8.6", probeSnap, err)
+			}
+			if statusHits.Load() != 1 || updateCheckHits.Load() != 2 {
+				t.Fatalf("RefreshOMLXRuntimeProbe hits = status:%d updateCheck:%d, want 1/2", statusHits.Load(), updateCheckHits.Load())
+			}
+			assertNoUnexpected("RefreshOMLXRuntimeProbe")
+
+			// 6. Snapshot publishes mounted /v1 endpoint without stripping the mount prefix.
+			snap, specs, err := backend.Snapshot(ctx, time.Now())
+			if err != nil {
+				t.Fatalf("Snapshot: %v", err)
+			}
+			wantPublished := srv.URL + tc.wantSnapshot
+			if len(snap.Models) != 1 || snap.Models[0].Endpoint == nil || snap.Models[0].Endpoint.BaseURL != wantPublished {
+				t.Fatalf("Snapshot endpoint = %+v, want %q", snap.Models, wantPublished)
+			}
+			if len(specs) != 1 || specs[0].BaseURL != wantPublished {
+				t.Fatalf("Snapshot DirectPiModelSpec = %+v, want %q", specs, wantPublished)
+			}
+			if modelsStatusHits.Load() != 1 {
+				t.Fatalf("modelsStatusHits = %d, want 1", modelsStatusHits.Load())
+			}
+			assertNoUnexpected("Snapshot")
+
+			// 7. Engine telemetry scrapers preserve the mount prefix.
+			healthBefore := healthHits.Load()
+			activityBefore := activityHits.Load()
+			statsBefore := statsHits.Load()
+			modelsBefore := modelsStatusHits.Load()
+			statusBefore := statusHits.Load()
+
+			engSnap, err := ScrapeOMLXBackendsTelemetry(ctx, backend)
+			if err != nil || engSnap.OMLX == nil || !engSnap.OMLX.Healthy || engSnap.OMLX.BaseURL != wantRoot {
+				t.Fatalf("ScrapeOMLXBackendsTelemetry = (%+v, %v), want healthy root %q", engSnap.OMLX, err, wantRoot)
+			}
+			if healthHits.Load() != healthBefore+1 || activityHits.Load() != activityBefore+1 ||
+				statsHits.Load() != statsBefore+1 || modelsStatusHits.Load() != modelsBefore+1 ||
+				statusHits.Load() != statusBefore+1 {
+				t.Fatalf("ScrapeOMLXBackendsTelemetry deltas = health:%d activity:%d stats:%d models:%d status:%d, want 1/1/1/1/1",
+					healthHits.Load()-healthBefore, activityHits.Load()-activityBefore,
+					statsHits.Load()-statsBefore, modelsStatusHits.Load()-modelsBefore,
+					statusHits.Load()-statusBefore)
+			}
+			assertNoUnexpected("ScrapeOMLXBackendsTelemetry")
+
+			rtStatus, _ := ProbeOMLXEngineTelemetry(ctx, cfg)
+			if !rtStatus.Healthy || rtStatus.BaseURL != wantRoot {
+				t.Fatalf("ProbeOMLXEngineTelemetry = %+v, want healthy root %q", rtStatus, wantRoot)
+			}
+			if healthHits.Load() != healthBefore+2 || activityHits.Load() != activityBefore+2 ||
+				statsHits.Load() != statsBefore+2 || modelsStatusHits.Load() != modelsBefore+2 ||
+				statusHits.Load() != statusBefore+2 {
+				t.Fatalf("ProbeOMLXEngineTelemetry deltas = health:%d activity:%d stats:%d models:%d status:%d, want 2/2/2/2/2",
+					healthHits.Load()-healthBefore, activityHits.Load()-activityBefore,
+					statsHits.Load()-statsBefore, modelsStatusHits.Load()-modelsBefore,
+					statusHits.Load()-statusBefore)
+			}
+			assertNoUnexpected("ProbeOMLXEngineTelemetry")
+		})
+	}
+}

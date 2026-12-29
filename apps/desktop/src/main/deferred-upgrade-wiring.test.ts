@@ -2,7 +2,12 @@ import { setImmediate as flush } from "node:timers/promises";
 
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { createDesktopDeferredUpgradeCoordinator } from "./deferred-upgrade-wiring.js";
+import type { BundleStoreModule } from "./bundle-store.js";
+import type { ComputerDaemonModule } from "./computer-daemon.js";
+import {
+  createCanSurviveShellRestart,
+  createDesktopDeferredUpgradeCoordinator,
+} from "./deferred-upgrade-wiring.js";
 import { EventBus } from "./modules.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
 import { WindowManagerModule } from "./window-manager.js";
@@ -280,5 +285,99 @@ describe("deferred upgrade main window navigation", () => {
     await flush();
     expect(contents.loadURL).not.toHaveBeenCalled();
     expect(contents.reloadIgnoringCache).toHaveBeenCalledOnce();
+  });
+});
+
+describe("createCanSurviveShellRestart desktop-owned runtime proxy gate", () => {
+  const makeDaemonStub = (state: {
+    detachable: boolean;
+    hasProxy: boolean;
+    protocol?: number;
+  }): ComputerDaemonModule =>
+    ({
+      canDetachForUpdate: () => state.detachable,
+      hasDesktopOwnedRuntimeProxy: () => state.hasProxy,
+      observedBridgeProtocolVersion: () => state.protocol ?? 1,
+      attachedAppVersion: () => "0.16.20",
+      activeRuntimePaths: () => ({
+        executablePath: "/safe/store/runtime/daemon/linger-computer-daemon",
+      }),
+    }) as unknown as ComputerDaemonModule;
+
+  it("fails closed with desktop_owned_runtime_proxy when active and succeeds when no desktop proxy is owned", async () => {
+    const state = { detachable: true, hasProxy: true };
+    const assess = createCanSurviveShellRestart({
+      platform: "darwin",
+      shellVersion: "0.16.20",
+      installBundleRoots: ["/Applications/LingerX.app"],
+      getDaemon: () => makeDaemonStub(state),
+      getBundleStore: () => undefined,
+    });
+
+    expect(
+      await assess({
+        targetVersion: "0.16.21",
+        minCompatibleBridgeProtocol: 1,
+      }),
+    ).toEqual({
+      eligible: false,
+      reason: "desktop_owned_runtime_proxy",
+    });
+
+    state.hasProxy = false;
+    expect(
+      await assess({
+        targetVersion: "0.16.21",
+        minCompatibleBridgeProtocol: 1,
+      }),
+    ).toEqual({ eligible: true });
+  });
+
+  it("re-checks proxy and detachability synchronously after bundleStore.readCurrent resolves", async () => {
+    const state = { detachable: true, hasProxy: false };
+    let resolveCurrent!: (
+      value: { readonly appVersion: string } | undefined,
+    ) => void;
+    const bundleStore = {
+      readCurrent: () =>
+        new Promise<{ readonly appVersion: string } | undefined>((resolve) => {
+          resolveCurrent = resolve;
+        }),
+    } as unknown as BundleStoreModule;
+
+    const assess = createCanSurviveShellRestart({
+      platform: "darwin",
+      shellVersion: "0.16.20",
+      installBundleRoots: ["/Applications/LingerX.app"],
+      getDaemon: () => makeDaemonStub(state),
+      getBundleStore: () => bundleStore,
+    });
+
+    const pending = assess({
+      targetVersion: "0.16.21",
+      minCompatibleBridgeProtocol: 1,
+    });
+    // Proxy opens while readCurrent() is still in flight.
+    state.hasProxy = true;
+    resolveCurrent({ appVersion: "0.16.20" });
+
+    expect(await pending).toEqual({
+      eligible: false,
+      reason: "desktop_owned_runtime_proxy",
+    });
+
+    // Daemon loses detachability while readCurrent() is in flight.
+    state.hasProxy = false;
+    const pendingDetachRace = assess({
+      targetVersion: "0.16.21",
+      minCompatibleBridgeProtocol: 1,
+    });
+    state.detachable = false;
+    resolveCurrent({ appVersion: "0.16.20" });
+
+    expect(await pendingDetachRace).toEqual({
+      eligible: false,
+      reason: "daemon_not_detachable",
+    });
   });
 });

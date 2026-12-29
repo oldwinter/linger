@@ -372,7 +372,7 @@ export function CrewDiffList({
               return (
                 <li
                   className={cn(
-                    "space-y-2.5 rounded-xl border border-border bg-card p-3.5 transition-all motion-reduce:transition-none",
+                    "space-y-2.5 rounded-xl border border-border bg-card p-3.5 transition-[background-color,border-color,opacity] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none",
                     selectable
                       ? "hover:border-foreground/20"
                       : "bg-muted/30 opacity-85",

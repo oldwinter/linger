@@ -3,8 +3,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   type SpanCursor,
+  TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
+  isAsciiWhitespace,
+  scanTagEnd,
+  stripDangerousMarkdownLinks,
   stripUnclosedForbiddenTags,
 } from "./artifact-export-markdown-spans";
 import {
@@ -19,6 +23,20 @@ import {
   stripLingerPreviewScriptsFromMarkdown,
   stripUnsafeCssUrls,
 } from "./artifact-export-sanitize";
+import {
+  FIXTURE_EXT,
+  FIXTURE_PNG,
+  FIXTURE_RECT,
+  FIXTURE_SVG_OPEN,
+  HTML_EXACT_PARITY_CASES,
+  HTML_STRIP_VECTOR_CASES,
+  MD_LEGITIMATE_VERBATIM_CASES,
+  MD_PROSE_BOUNDARY_CASES,
+  MD_STRIP_EXACT_CASES,
+  SVG_EXACT_PARITY_CASES,
+  SVG_META_STRIP_CASES,
+  buildScaledRefImageDoc,
+} from "./artifact-export-sanitize.fixtures";
 
 const SAFE_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
 
@@ -714,5 +732,199 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     expect(cleaned).toContain('`<base href="docs"`');
     expect(cleaned).not.toMatch(/<Script/iu);
     expect(cleaned).not.toContain("evil.example");
+  });
+
+  it("strips nested, escaped, multiline, CommonMark-escaped, HTML-block/tilde-separated, and Unicode-folded ref Markdown links/images with 999 code-point and scale boundaries (#2991)", () => {
+    const md = stripLingerPreviewScriptsFromMarkdown;
+    for (const [inp, exp] of MD_STRIP_EXACT_CASES) {
+      expect(md(inp)).toBe(exp);
+    }
+    expect(md("\\` [click](javascript:void(0)) `")).not.toContain(
+      "javascript:",
+    );
+    expect(
+      stripDangerousMarkdownLinks(
+        `~~~\n[x]: ${FIXTURE_PNG}\n~~~\n\n![alt][x]\n\n[x]: ${FIXTURE_EXT}`,
+      ),
+    ).toBe(`~~~\n[x]: ${FIXTURE_PNG}\n~~~\n\nalt\n\n`);
+    expect(
+      stripDangerousMarkdownLinks(
+        `[${"a".repeat(500)}\r\n${"b".repeat(498)}]: javascript:void(0)\r\nKeep`,
+      ),
+    ).toBe("\r\nKeep");
+    for (const prose of MD_PROSE_BOUNDARY_CASES) {
+      expect(md(prose)).toBe(prose);
+    }
+    expect([
+      typeof TAG_NAME_AT_RE.exec,
+      isAsciiWhitespace(" "),
+      scanTagEnd("a>", 0, "tag").closed,
+    ]).toEqual(["function", true, true]);
+    const refs = buildOfflineMarkdownString({
+      content:
+        '[foo\\]]:\n  javascript\\:void(0)\n  "title"\nKeep1\n\n[multi\nref]:\n  <javascript:void(0)>\nKeep2\n\n> [qref]:\n> javascript:void(0)\n> Keep3\n\n> [click\n> here](\n> javascript:void(0)\n> )',
+      kind: "markdown",
+    });
+    for (const k of ["Keep1", "Keep2", "> Keep3", "> click\n> here"])
+      expect(refs).toContain(k);
+    expect(refs).not.toMatch(/javascript|void\(0\)/iu);
+  });
+
+  it("preserves legitimate escaped, multiline, nested, referenced, code-literal, blank-line-fenced, and commented Markdown verbatim (#2991)", () => {
+    for (const input of MD_LEGITIMATE_VERBATIM_CASES) {
+      expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(input);
+      expect(
+        buildOfflineMarkdownString({ content: input, kind: "markdown" }),
+      ).toBe(input);
+    }
+  });
+
+  it("matches HTML5 </style>, <style/> vs XML self-closing, multiline templates, single-pass CSS entities, trailing prose, and foreign CDATA boundaries with DOM parity (#2991)", () => {
+    const ht = stripLingerPreviewScriptsFromHtml;
+    const md = stripLingerPreviewScriptsFromMarkdown;
+    for (const p of HTML_STRIP_VECTOR_CASES) {
+      const pr = buildOfflinePrintableHtml({
+        content: p,
+        kind: "html",
+        title: "S",
+      });
+      for (const out of [ht(p), md(p), pr])
+        expect(out).not.toMatch(/onerror|example\.invalid/iu);
+    }
+    for (const [inp, exp] of HTML_EXACT_PARITY_CASES) {
+      // Legacy DOMSerializer expands <rect/> in HTML-foreign SVG to <rect></rect>.
+      const expected = inp.includes("<rect/></svg>")
+        ? exp.replace("<rect/>", "<rect></rect>")
+        : exp;
+      expect(ht(inp)).toBe(expected);
+    }
+    // Legacy HTML5 DOM serialization expands foreign <style/>/<rect/> to explicit end tags.
+    expect(ht("<div><svg><style/>a{color:red}<rect/></svg></div>")).toBe(
+      "<div><svg><style></style>a{color:red}<rect></rect></svg></div>",
+    );
+    expect(
+      ht(
+        `<p style="content: &quot;&eacute; &Copy; &foo123;&quot;; background: url(${FIXTURE_EXT})">Keep</p>`,
+      ),
+    ).toBe(
+      '<p style="content: &quot;\u00e9 &amp;Copy; &amp;foo123;&quot;; background: none">Keep</p>',
+    );
+    expect(
+      md('<style data-linger-preview="1">.a{color:red}</style/x><p>Keep</p>'),
+    ).toBe("<p>Keep</p>");
+    const nc = "<style>/* </stylex> */ .ok{color:blue}</style><p>Safe</p>";
+    expect(ht(nc)).toContain(".ok{color:blue}");
+    expect(md(nc)).toContain(".ok{color:blue}");
+  });
+
+  it("strips SVG PIs/DTDs, partitions legitimate CDATA, enforces XML-only style closing and single-pass entities, and preserves Safe/desc (#2991)", () => {
+    const sv = sanitizeSvgForOfflineExport;
+    const ok = (x: string) =>
+      expect(
+        new DOMParser()
+          .parseFromString(x, "image/svg+xml")
+          .querySelector("parsererror"),
+      ).toBeNull();
+    for (const inp of SVG_META_STRIP_CASES) {
+      const c = sv(inp);
+      expect(c).toContain("<rect");
+      expect(c).not.toMatch(
+        /xml-stylesheet|custom-pi|<!doctype|<!entity|<\?|example\.invalid/iu,
+      );
+      ok(c);
+    }
+    for (const [inp, exp] of SVG_EXACT_PARITY_CASES) {
+      const c = sv(inp);
+      expect(c).toBe(exp);
+      ok(c);
+    }
+    for (const tag of ["</STYLE>", "</style/x>"]) {
+      const c = sv(
+        `${FIXTURE_SVG_OPEN}<style>/* ${tag} */ a{fill:red}</style><desc>Safe</desc></svg>`,
+      );
+      expect(c).toContain("a{fill:red}");
+      expect(c).toContain("<desc>Safe</desc>");
+    }
+    const mal = sv(
+      `<?xml-stylesheet href="https://example.invalid/a.css"?><!DOCTYPE svg [<!ENTITY ext SYSTEM "https://example.invalid/e.svg">]>${FIXTURE_SVG_OPEN}<?xml-stylesheet href="https://example.invalid/b.css"?>${FIXTURE_RECT}<unclosed`,
+    );
+    expect(mal).toContain("<rect");
+    expect(mal).not.toMatch(
+      /xml-stylesheet|<!doctype|<!entity|<\?|example\.invalid/iu,
+    );
+    const leg = sv(
+      `${FIXTURE_SVG_OPEN}<!-- Diagram v1 --><title>Chart</title><desc>Offline summary</desc><metadata><author>Linger</author></metadata><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><style><![CDATA[text { fill: #111; }]]></style><text fill="url(#g1)">A &amp; B</text></svg>`,
+    );
+    for (const k of "<title>Chart</title>|<desc>Offline summary</desc>|<metadata>|url(#g1)|A &amp; B".split(
+      "|",
+    ))
+      expect(leg).toContain(k);
+    ok(leg);
+  });
+
+  it("handles nested brackets, unclosed preview/tag/template/end-tag blocks, long blank lines, long namespaces/meta/ids, and SVG DTD/PI stress inputs in linear time (#2991)", () => {
+    const ht = stripLingerPreviewScriptsFromHtml;
+    const md = stripLingerPreviewScriptsFromMarkdown;
+    const sv = sanitizeSvgForOfflineExport;
+    const r = (s: string, n = 3000) => s.repeat(n);
+    const t0 = performance.now();
+    const ns = `${r("a", 4000)}:style`;
+    const tpl = `${r("<template>")}<b>x</b></template><p>Safe</p>`;
+    const s1 = `${r("[", 6000)}${r("]", 6000)}`;
+    const s2 = `${r("[a](")}end)`;
+    expect([md(s1), md(s2)]).toEqual([s1, s2]);
+    expect(md(`${r('<script a="1" ')}>`)).toBeDefined();
+    expect(md(`${r('<a a="" b="')}>`)).toBeDefined();
+    expect(ht(r("<!-- linger-preview ", 4000))).toBeDefined();
+    expect(
+      ht(`${r('<style data-linger-preview="1">', 4000)}</p>`),
+    ).not.toContain("data-linger-preview");
+    expect(
+      ht(`<style id="${r("linger")}">a{color:red}</style><p>ok</p>`),
+    ).toContain("<p>ok</p>");
+    expect(
+      ht(`<meta ${r("a ")}http-equiv="refresh" content="0"><p>ok</p>`),
+    ).toBe("<p>ok</p>");
+    expect(ht(`${r("<script>")}</p>`)).not.toContain("<script");
+    expect(ht(tpl)).not.toContain("<template");
+    expect(md(tpl)).toContain("<p>Safe</p>");
+    expect(ht(`<script>${r("</script a ", 4000)}`)).toBeDefined();
+    expect(ht(`<template>${r("</template a ", 4000)}`)).toBeDefined();
+    expect(md(`a${r(`\n${" ".repeat(20)}`, 4000)}b`)).toContain("b");
+    expect(md(`${r("<template a=1\n", 3000)}\n\n>`)).toBeDefined();
+    const nsIn = `<${ns}>${r(`</${r("a", 4000)}x>`, 6)}</${ns}><img src=x onerror="void(0)">`;
+    const stIn = `<style>${r("</stylex>")}a{color:red}</style/x><img src=x onerror="void(0)">`;
+    expect(ht(nsIn)).not.toMatch(/onerror/iu);
+    expect(md(stIn)).not.toMatch(/onerror/iu);
+    const sIn = `<!DOCTYPE svg [${r("<?pi don't ]> ?>", 2000)}]>${FIXTURE_SVG_OPEN}${r('<?pi x="1"?>', 2000)}<rect width="1" height="1"/></svg>`;
+    expect(sv(sIn)).toContain("<rect");
+    expect(sv(sIn)).not.toContain("<?pi");
+    expect(
+      md(`${r("`x` ", 2000)}${r("<script>a</script>", 2000)}Keep`),
+    ).toContain("Keep");
+    expect(
+      md(`${r("`x` ", 2000)}${r("<template>a</template>", 2000)}Keep`),
+    ).toContain("Keep");
+    expect(
+      md(`${r("`x` ", 2000)}${r("<style>a</style>", 2000)}Keep`),
+    ).toContain("Keep");
+    expect(md(`${r("<style>a{color:red} `c` ", 2000)}Trailing`)).toContain(
+      "Trailing",
+    );
+    expect(
+      md(
+        `${Array.from({ length: 1000 }, (_, i) => `<a${i}:style> \`c\``).join(" ")} Keep`,
+      ),
+    ).toContain("Keep");
+    const scaled200 = buildScaledRefImageDoc(200);
+    const scaled800 = buildScaledRefImageDoc(800);
+    const tRefStart = performance.now();
+    expect(md(scaled200.input)).toBe(scaled200.expected);
+    const tRef200 = performance.now() - tRefStart;
+    const tRef800Start = performance.now();
+    expect(md(scaled800.input)).toBe(scaled800.expected);
+    const tRef800 = performance.now() - tRef800Start;
+    expect(tRef800).toBeLessThan(Math.max(tRef200 * 12, 250));
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 });

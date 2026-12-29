@@ -54,23 +54,7 @@ func newAgyHarness(t *testing.T, mode string, extra map[string]string) agyHarnes
 // requests returns the recorded client requests by method, in order.
 func (h agyHarness) requests(t *testing.T) map[string][]map[string]any {
 	t.Helper()
-	file, err := os.Open(h.record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	out := map[string][]map[string]any{}
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-	for scanner.Scan() {
-		var frame map[string]any
-		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
-			t.Fatalf("recorded frame is not JSON: %s", scanner.Text())
-		}
-		method, _ := frame["method"].(string)
-		out[method] = append(out[method], frame)
-	}
-	return out
+	return readACPRequests(t, h.record)
 }
 
 func drainAgy(t *testing.T, run *Run) ([]Event, Outcome) {
@@ -971,24 +955,267 @@ func TestAntigravityPublishesRedactedToolProgressForOpenCalls(t *testing.T) {
 	}
 }
 
-func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCleanly(t *testing.T) {
-	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
-	h := newAgyHarness(t, "load-hang", nil)
+type managedAgyRun struct {
+	t               *testing.T
+	run             *Run
+	cancel          context.CancelFunc
+	eventsClosed    bool
+	outcomeConsumed bool
+}
+
+func startManagedAgyRun(t *testing.T, h agyHarness, prompt string, spec RunSpec) *managedAgyRun {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	run, err := h.runtime.Start(ctx, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+	run, err := h.runtime.Start(ctx, prompt, spec)
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
-	select {
-	case ev := <-run.Events:
-		t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
-	case <-time.After(150 * time.Millisecond):
+	mr := &managedAgyRun{t: t, run: run, cancel: cancel}
+	// Registered after Start (and therefore after shortenForTest / t.TempDir) so
+	// Go's LIFO cleanup always cancels and reaps the fake subprocess before
+	// package globals like antigravityExitWait are restored.
+	t.Cleanup(mr.cleanup)
+	return mr
+}
+
+func (m *managedAgyRun) cleanup() {
+	m.cancel()
+	if m.outcomeConsumed {
+		return
 	}
-	cancel()
-	events, outcome := drainAgy(t, run)
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for !m.eventsClosed {
+		select {
+		case _, ok := <-m.run.Events:
+			if !ok {
+				m.eventsClosed = true
+			}
+		case <-timer.C:
+			m.t.Errorf("cleanup timed out draining Antigravity events")
+			return
+		}
+	}
+	select {
+	case <-m.run.Outcome:
+		m.outcomeConsumed = true
+	case <-timer.C:
+		m.t.Errorf("cleanup timed out waiting for Antigravity outcome")
+	}
+}
+
+func (m *managedAgyRun) failOnPrematureEvent(ev Event, ok bool) {
+	m.t.Helper()
+	if !ok {
+		m.eventsClosed = true
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case out, outOK := <-m.run.Outcome:
+			m.outcomeConsumed = true
+			if !outOK {
+				m.t.Fatal("resumed run closed events and outcome prematurely before session resolved")
+			}
+			if out.Diagnostics.ExitCode != nil {
+				m.t.Fatalf("resumed run closed events prematurely before session resolved (exit_code=%d): outcome=%+v", *out.Diagnostics.ExitCode, out)
+			}
+			m.t.Fatalf("resumed run closed events prematurely before session resolved: outcome=%+v", out)
+		case <-timer.C:
+			m.t.Fatal("resumed run closed events prematurely before session resolved and timed out waiting for outcome")
+		}
+	}
+	m.t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
+}
+
+func (m *managedAgyRun) awaitGateStarted(gate string, timeout time.Duration) {
+	m.t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	startedPath := gate + ".started"
+	for {
+		if _, err := os.Stat(startedPath); err == nil {
+			return
+		}
+		select {
+		case ev, ok := <-m.run.Events:
+			m.failOnPrematureEvent(ev, ok)
+		case <-ticker.C:
+		case <-deadline.C:
+			m.t.Fatalf("timed out waiting for fake session gate %s", startedPath)
+		}
+	}
+}
+
+func (m *managedAgyRun) assertNoEvent(hold time.Duration) {
+	m.t.Helper()
+	timer := time.NewTimer(hold)
+	defer timer.Stop()
+	select {
+	case ev, ok := <-m.run.Events:
+		m.failOnPrematureEvent(ev, ok)
+	case <-timer.C:
+	}
+}
+
+func (m *managedAgyRun) assertNoPendingEvent() {
+	m.t.Helper()
+	select {
+	case ev, ok := <-m.run.Events:
+		m.failOnPrematureEvent(ev, ok)
+	default:
+	}
+}
+
+func (m *managedAgyRun) drain() ([]Event, Outcome) {
+	m.t.Helper()
+	var events []Event
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for !m.eventsClosed {
+		select {
+		case event, ok := <-m.run.Events:
+			if !ok {
+				m.eventsClosed = true
+				break
+			}
+			events = append(events, event)
+		case <-timer.C:
+			m.t.Fatal("Antigravity run did not finish")
+		}
+	}
+	select {
+	case outcome, ok := <-m.run.Outcome:
+		m.outcomeConsumed = true
+		if !ok {
+			m.t.Fatal("outcome closed without a value")
+		}
+		return events, outcome
+	case <-timer.C:
+		m.t.Fatal("Antigravity run closed events without delivering outcome")
+		return nil, Outcome{}
+	}
+}
+
+func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCleanly(t *testing.T) {
+	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
+	gate := filepath.Join(t.TempDir(), "load-hang.gate")
+	h := newAgyHarness(t, "load-hang", map[string]string{agyFakeGateEnv: gate})
+	mr := startManagedAgyRun(t, h, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+	mr.awaitGateStarted(gate, 5*time.Second)
+	mr.assertNoEvent(150 * time.Millisecond)
+	mr.cancel()
+	events, outcome := mr.drain()
 	if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
 		t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+	}
+	requests := h.requests(t)
+	if len(requests["session/load"]) != 1 || len(requests["session/prompt"]) != 0 {
+		t.Fatalf("requests=%v, want 1 session/load and 0 session/prompt before cancel", requests)
+	}
+}
+
+func TestAntigravityResumedRunLoadHangSurvivesSingleProcsAcrossLoadAndResume(t *testing.T) {
+	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
+	cases := []struct {
+		name         string
+		capabilities string
+		wantMethod   string
+	}{
+		{name: "session_load", wantMethod: "session/load"},
+		{name: "session_resume", capabilities: "full", wantMethod: "session/resume"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := filepath.Join(t.TempDir(), "load-hang.gate")
+			extra := map[string]string{
+				"GOMAXPROCS":   "1",
+				agyFakeGateEnv: gate,
+			}
+			if tc.capabilities != "" {
+				extra[agyFakeCapabilitiesEnv] = tc.capabilities
+			}
+			h := newAgyHarness(t, "load-hang", extra)
+			mr := startManagedAgyRun(t, h, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+			mr.awaitGateStarted(gate, 5*time.Second)
+			mr.assertNoEvent(150 * time.Millisecond)
+			mr.cancel()
+			events, outcome := mr.drain()
+			if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
+				t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+			}
+			requests := h.requests(t)
+			if len(requests[tc.wantMethod]) != 1 || len(requests["session/prompt"]) != 0 {
+				t.Fatalf("requests=%v, want 1 %s and 0 session/prompt before cancel", requests, tc.wantMethod)
+			}
+		})
+	}
+}
+
+func TestAntigravityResumedRunEmitsTurnStartedOnlyAfterSessionResolves(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		capabilities string
+		wantMethod   string
+	}{
+		{name: "session_load", wantMethod: "session/load"},
+		{name: "session_resume", capabilities: "full", wantMethod: "session/resume"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gate := filepath.Join(t.TempDir(), "load-gate.gate")
+			extra := map[string]string{
+				"GOMAXPROCS":   "1",
+				agyFakeGateEnv: gate,
+			}
+			if tc.capabilities != "" {
+				extra[agyFakeCapabilitiesEnv] = tc.capabilities
+			}
+			h := newAgyHarness(t, "load-gate", extra)
+			mr := startManagedAgyRun(t, h, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+			mr.awaitGateStarted(gate, 5*time.Second)
+			mr.assertNoEvent(150 * time.Millisecond)
+			tmpGate := gate + ".tmp"
+			if err := os.WriteFile(tmpGate, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mr.assertNoPendingEvent()
+			releasedAt := time.Now()
+			if err := os.Rename(tmpGate, gate); err != nil {
+				_ = os.Remove(tmpGate)
+				t.Fatal(err)
+			}
+			events, outcome := mr.drain()
+			if outcome.Status != statusCompleted || outcome.SessionID != "earlier-session" || outcome.Output != "Found a.txt" || !outcome.ExitConfirmed {
+				t.Fatalf("outcome=%+v, want completed resumed run on earlier-session", outcome)
+			}
+			if len(events) == 0 {
+				t.Fatal("expected run.started and turn events after session resolved, got none")
+			}
+			var starts []Event
+			for _, ev := range events {
+				if ev.Kind == EventStatus && ev.TurnID != "" {
+					starts = append(starts, ev)
+				}
+				if ev.Kind == EventText && ev.Body == "earlier reply" {
+					t.Fatalf("replayed history leaked into turn events: %+v", ev)
+				}
+			}
+			if len(starts) != 1 || events[0].Kind != EventStatus || events[0].TurnID == "" || events[0].SessionID != "earlier-session" {
+				t.Fatalf("events[0]=%+v starts=%+v, want single leading run.started carrying earlier-session", events[0], starts)
+			}
+			if events[0].SentAt.Before(releasedAt) {
+				t.Fatalf("run.started SentAt=%v precedes gate release %v", events[0].SentAt, releasedAt)
+			}
+			requests := h.requests(t)
+			if len(requests[tc.wantMethod]) != 1 || len(requests["session/prompt"]) != 1 {
+				t.Fatalf("requests=%v, want 1 %s and 1 session/prompt", requests, tc.wantMethod)
+			}
+		})
 	}
 }
 
@@ -1596,7 +1823,7 @@ func TestAntigravityStopHookBlocksOnceAndGuardsReentry(t *testing.T) {
 				<-releaseInitialHandle
 			})
 			turn.handle(frame)
-		})
+		}, func() {})
 		runCtx, cancelRun := context.WithCancel(t.Context())
 		defer cancelRun()
 		proc := &acpProcess{
@@ -1715,7 +1942,7 @@ func TestAntigravityStopHookBlocksOnceAndGuardsReentry(t *testing.T) {
 		var turn *antigravityTurn
 		conn := newACPConn(io.Discard, func(frame acpFrame) {
 			turn.handle(frame)
-		})
+		}, func() {})
 		runCtx, cancelRun := context.WithCancel(t.Context())
 		defer cancelRun()
 		proc := &acpProcess{
@@ -2383,8 +2610,8 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 
 	t.Run("unconfirmed_shutdown_keeps_explicit_logout", func(t *testing.T) {
 		check := func(_ *exec.Cmd, budget time.Duration) bool { return budget != antigravityGroupWait }
-		previous := antigravityTreeCheck.Swap(&check)
-		t.Cleanup(func() { antigravityTreeCheck.Store(previous) })
+		previous := acpTreeCheck.Swap(&check)
+		t.Cleanup(func() { acpTreeCheck.Store(previous) })
 		for _, mode := range []string{"turn", "signed-out", "signed-out-on-retry"} {
 			h := newAgyHarness(t, mode, map[string]string{agyFakeEmptySessionsEnv: "1"})
 			probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{SkipModelCatalog: mode == "turn"})
@@ -2815,7 +3042,7 @@ func TestAntigravityACPErrorFailureClassificationAndPropagation(t *testing.T) {
 				Message: "upstream unavailable",
 				Data:    json.RawMessage(`{"status":503,"code":"UNAVAILABLE"}`),
 			},
-		}, nil)
+		}, nil, func() {})
 		close(conn.closed)
 
 		exited := make(chan struct{})
@@ -3672,7 +3899,7 @@ func TestAntigravityPromptQueuePreservesErrorBeforeCloseAndWireOrder(t *testing.
 					conn.serve(strings.NewReader(frame))
 				}
 				return len(p), nil
-			}), nil)
+			}), nil, func() {})
 
 			exited := make(chan struct{})
 			close(exited)
@@ -3747,7 +3974,7 @@ func TestAntigravityPromptQueuePreservesErrorBeforeCloseAndWireOrder(t *testing.
 					_ = stdoutW.Close()
 				}(gen1ID, append([]byte(nil), req.ID...))
 				return len(p), nil
-			}), nil)
+			}), nil, func() {})
 			go func() {
 				defer close(serveDone)
 				conn.serve(stdoutR)

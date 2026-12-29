@@ -1,12 +1,15 @@
-import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { isWindowsReservedName } from "@linger/service-kit";
 import { assertDirectoryLock, withDirectoryLock } from "./filesystem-lock.js";
 import {
+  ensureSafeMemoryDirectory,
   markMemoryChanged,
+  readSafeTextFile,
+  removeSafeRegularFile,
   walkFiles,
   writeAtomicJsonFile,
+  writeAtomicTextFile,
 } from "./fs-utils.js";
 import { localMeetingTime, localDate } from "./date.js";
 import { parseMemoryMarkdown } from "./markdown.js";
@@ -163,8 +166,9 @@ export async function publishMemoryWiki(
   pages: readonly PublishedFile[],
   meetings: ReadonlyMap<string, PublishedMeetingMeta>,
 ): Promise<void> {
+  const workspace = agentWorkspaceRoot(dataRoot, agent);
   const root = agentMemoryRoot(dataRoot, agent);
-  const state = path.join(agentWorkspaceRoot(dataRoot, agent), "memory-state");
+  const state = path.join(workspace, "memory-state");
   const { files, paths } = memoryWikiFiles(pages, meetings);
   await withDirectoryLock(state, async () => {
     let changed = false;
@@ -181,31 +185,27 @@ export async function publishMemoryWiki(
             .normalize("NFC");
           if (!files.has(current) && names.has(current.toLowerCase())) {
             assertDirectoryLock();
-            await fs.unlink(file);
+            await removeSafeRegularFile(file, { rootDir: root });
             changed = true;
           }
         }
       }
       for (const [name, content] of files) {
         const file = path.join(root, name);
-        await fs.mkdir(path.dirname(file), { recursive: true });
-        const current = await fs
-          .readFile(file, "utf8")
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== "ENOENT") throw error;
-            return undefined;
-          });
+        await ensureSafeMemoryDirectory(root, path.dirname(file));
+        const current = await readSafeTextFile(file, {
+          rootDir: root,
+        }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        });
         if (current === content) continue;
-        const tmp = path.join(state, randomUUID());
-        try {
-          assertDirectoryLock();
-          await fs.writeFile(tmp, content, { flag: "wx", mode: 0o600 });
-          assertDirectoryLock();
-          await fs.rename(tmp, file);
-          changed = true;
-        } finally {
-          await fs.rm(tmp, { force: true });
-        }
+        await writeAtomicTextFile(file, content, {
+          rootDir: workspace,
+          stagingDir: state,
+          useFsWriteFile: true,
+        });
+        changed = true;
       }
       for (const folder of ["knowledge", "timeline/meetings"])
         for await (const file of walkFiles(path.join(root, folder))) {
@@ -219,7 +219,7 @@ export async function publishMemoryWiki(
             )
           ) {
             assertDirectoryLock();
-            await fs.unlink(file);
+            await removeSafeRegularFile(file, { rootDir: root });
             changed = true;
           }
         }
@@ -246,16 +246,13 @@ export async function readWikiFilePathsMap(
   dataRoot: string,
   agent: string,
 ): Promise<WikiMirrorPathMaps> {
-  const mapPath = path.join(
-    agentWorkspaceRoot(dataRoot, agent),
-    "memory-state",
-    "wiki-file-paths.json",
-  );
+  const state = path.join(agentWorkspaceRoot(dataRoot, agent), "memory-state");
+  const mapPath = path.join(state, "wiki-file-paths.json");
   const localByCanonicalKey = new Map<string, string>();
   const canonicalKeyByMirrorPath = new Map<string, string>();
   let raw: string;
   try {
-    raw = await fs.readFile(mapPath, "utf8");
+    raw = await readSafeTextFile(mapPath, { rootDir: state });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
       return { localByCanonicalKey, canonicalKeyByMirrorPath };
@@ -301,8 +298,9 @@ export async function syncLintedPagesToLocalMirror(
   if (lintedByPageKey.size === 0) return 0;
   const { localByCanonicalKey } = await readWikiFilePathsMap(dataRoot, agent);
   if (localByCanonicalKey.size === 0) return 0;
+  const workspace = agentWorkspaceRoot(dataRoot, agent);
   const root = agentMemoryRoot(dataRoot, agent);
-  const state = path.join(agentWorkspaceRoot(dataRoot, agent), "memory-state");
+  const state = path.join(workspace, "memory-state");
   let synced = 0;
   await withDirectoryLock(state, async () => {
     let changed = false;
@@ -311,26 +309,22 @@ export async function syncLintedPagesToLocalMirror(
         const localRel = localByCanonicalKey.get(pageKey);
         if (!localRel) continue;
         const target = path.join(root, localRel);
-        const current = await fs
-          .readFile(target, "utf8")
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== "ENOENT") throw error;
-            return undefined;
-          });
+        const current = await readSafeTextFile(target, {
+          rootDir: root,
+        }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        });
         if (current === undefined) continue;
         const next = transform(current);
         if (next === current) continue;
-        const tmp = path.join(state, randomUUID());
-        try {
-          assertDirectoryLock();
-          await fs.writeFile(tmp, next, { flag: "wx", mode: 0o600 });
-          assertDirectoryLock();
-          await fs.rename(tmp, target);
-          synced += 1;
-          changed = true;
-        } finally {
-          await fs.rm(tmp, { force: true });
-        }
+        await writeAtomicTextFile(target, next, {
+          rootDir: workspace,
+          stagingDir: state,
+          useFsWriteFile: true,
+        });
+        synced += 1;
+        changed = true;
       }
     } finally {
       if (changed) await markMemoryChanged(dataRoot, agent);

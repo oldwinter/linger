@@ -1842,14 +1842,31 @@ func TestComputeMeshLocalPeerSelfRegistrationAndGameModeLoop(t *testing.T) {
 		},
 	})
 
-	waitForCondition("game mode resuming after cooldown", func() bool {
-		return ctrl.GameModeController().Status().State == computemesh.YieldStateNormal
+	waitForCondition("game mode resuming after cooldown and draining yield actions", func() bool {
+		if ctrl.GameModeController().Status().State != computemesh.YieldStateNormal {
+			return false
+		}
+		actionsMu.Lock()
+		defer actionsMu.Unlock()
+		seenPause := false
+		seenResume := false
+		for _, act := range actions {
+			if act.Kind == computemesh.YieldActionPauseBackgroundModels {
+				seenPause = true
+			}
+			if act.Kind == computemesh.YieldActionResumeAfterCooldown {
+				seenResume = true
+			}
+		}
+		return seenPause && seenResume
 	})
 
 	actionsMu.Lock()
+	snapshotActions := append([]computemesh.YieldAction(nil), actions...)
+	actionsMu.Unlock()
 	seenPause := false
 	seenResume := false
-	for _, act := range actions {
+	for _, act := range snapshotActions {
 		if act.Kind == computemesh.YieldActionPauseBackgroundModels {
 			seenPause = true
 		}
@@ -1857,9 +1874,8 @@ func TestComputeMeshLocalPeerSelfRegistrationAndGameModeLoop(t *testing.T) {
 			seenResume = true
 		}
 	}
-	actionsMu.Unlock()
 	if !seenPause || !seenResume {
-		t.Fatalf("expected both pause and resume actions, got %+v", actions)
+		t.Fatalf("expected both pause and resume actions, got %+v", snapshotActions)
 	}
 
 	// 4. Context cancellation stops the background loop promptly.

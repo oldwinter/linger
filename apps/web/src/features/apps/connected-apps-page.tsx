@@ -17,12 +17,15 @@ import {
   useRef,
   useState,
 } from "react";
-import { useParams, useSearchParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { cn } from "@/lib/cn";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
@@ -70,6 +73,7 @@ import {
   externalConnectionsQueryOptions,
 } from "./connected-apps-queries";
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
+import { pluginConnectorRows } from "./plugin-connectors";
 import { connectorMessages as m } from "./connectors.messages";
 import {
   googleDirectOAuthQueryOptions,
@@ -174,10 +178,22 @@ export function ConnectedAppsPage() {
     retry: false,
     staleTime: 60_000,
   });
+  const identity = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: !tenantId,
+  });
   const tenantItems = Array.isArray(tenantsQuery.data?.items)
     ? tenantsQuery.data.items
     : [];
   const directGoogleTenantId = tenantId ?? tenantItems[0]?.id ?? "";
+  const activeTenantId =
+    tenantId ??
+    identity.data?.actors[0]?.tenant_id ??
+    (directGoogleTenantId || undefined);
+  const localComputers = useQuery({
+    ...localComputersQueryOptions(client, activeTenantId ?? ""),
+    enabled: Boolean(activeTenantId),
+  });
   const directGoogleQuery = useQuery(
     googleDirectOAuthQueryOptions(client, directGoogleTenantId),
   );
@@ -275,6 +291,22 @@ export function ConnectedAppsPage() {
           searchBackends.length > 0 ||
           webSearch.isPending ||
           Boolean(webSearch.error))));
+  const visiblePluginConnectors = (localComputers.data?.items ?? [])
+    .flatMap((computer) => pluginConnectorRows(computer, t))
+    .filter((row) => !connectedOnly || row.connected)
+    .filter(
+      (row) =>
+        !hasSearch ||
+        row.connector.name.toLowerCase().includes(normalizedQuery) ||
+        row.plugin.name.toLowerCase().includes(normalizedQuery) ||
+        row.computer.display_name.toLowerCase().includes(normalizedQuery),
+    );
+  const showPluginConnectors =
+    !webhooksFilter &&
+    !searchFilter &&
+    effectiveFilter === "all" &&
+    Boolean(activeTenantId) &&
+    visiblePluginConnectors.length > 0;
   const directGoogleConnected = isDirectGoogleOAuthConnected(
     directGoogleQuery.data,
   );
@@ -323,6 +355,7 @@ export function ConnectedAppsPage() {
     (!filteredApps ||
       filteredApps.length > 0 ||
       (!showSearch &&
+        !showPluginConnectors &&
         !showWebhooksShortcut &&
         !showDirectGoogle &&
         !showConnectorProvider));
@@ -611,7 +644,7 @@ export function ConnectedAppsPage() {
                 >
                   {filteredApps.map(renderApp)}
                 </section>
-              ) : (
+              ) : !showPluginConnectors ? (
                 <div className="flex flex-col items-center py-12 text-center">
                   <p className="text-sm text-muted-foreground" role="status">
                     {emptyMessage}
@@ -627,7 +660,7 @@ export function ConnectedAppsPage() {
                     </Button>
                   ) : null}
                 </div>
-              )
+              ) : null
             ) : groups.length ? (
               <div aria-label={t(m.applicationConnections)} role="region">
                 {groups.map(({ group, apps: groupApps }) => (
@@ -656,6 +689,28 @@ export function ConnectedAppsPage() {
             ) : (
               <PageMessage>{emptyMessage}</PageMessage>
             )}
+            {showPluginConnectors && activeTenantId ? (
+              <section
+                aria-labelledby="connector-group-plugin-connectors"
+                className={showApps ? "mt-7" : undefined}
+              >
+                <h2
+                  className="mb-2.5 text-[14px] font-medium text-muted-foreground"
+                  id="connector-group-plugin-connectors"
+                >
+                  {t(m.pluginConnectorsSection)}
+                </h2>
+                <div className={APP_GRID_CLASS}>
+                  {visiblePluginConnectors.map((row) => (
+                    <PluginConnectorCard
+                      row={row}
+                      key={`${row.computer.computer_id}:${row.plugin.id}:${row.connector.id}`}
+                      tenantId={activeTenantId}
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : null}
             {emptySearchTab ? (
               <div className="flex flex-col items-center py-12 text-center">
                 <p className="text-sm text-muted-foreground" role="status">
@@ -675,7 +730,9 @@ export function ConnectedAppsPage() {
             ) : showSearch ? (
               <WebSearchSection
                 backends={searchBackends}
-                className={showApps ? "mt-7" : undefined}
+                className={
+                  showApps || showPluginConnectors ? "mt-7" : undefined
+                }
                 heading={!searchFilter}
                 list={webSearch}
               />
@@ -691,7 +748,11 @@ export function ConnectedAppsPage() {
             ) : null}
             {showDirectGoogle ? (
               <GoogleDirectOAuthSection
-                className={showApps || showSearch ? "mt-7" : undefined}
+                className={
+                  showApps || showPluginConnectors || showSearch
+                    ? "mt-7"
+                    : undefined
+                }
                 tenantId={directGoogleTenantId || undefined}
               />
             ) : null}
@@ -700,7 +761,10 @@ export function ConnectedAppsPage() {
                 aria-label={t(m.webhooksShortcutTitle)}
                 className={cn(
                   "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3",
-                  showApps || showSearch || showDirectGoogle
+                  showApps ||
+                    showPluginConnectors ||
+                    showSearch ||
+                    showDirectGoogle
                     ? "mt-7"
                     : undefined,
                 )}
@@ -733,6 +797,7 @@ export function ConnectedAppsPage() {
                 aria-labelledby="connector-provider-heading"
                 className={
                   showApps ||
+                  showPluginConnectors ||
                   showSearch ||
                   showDirectGoogle ||
                   showWebhooksShortcut
@@ -949,6 +1014,66 @@ function CatalogAppCard({
           onClose={() => setDisconnecting(null)}
         />
       ) : null}
+    </article>
+  );
+}
+
+function PluginConnectorCard({
+  row,
+  tenantId,
+}: {
+  row: ReturnType<typeof pluginConnectorRows>[number];
+  tenantId: string;
+}) {
+  const t = useT();
+  const {
+    computer,
+    connector,
+    plugin,
+    connected: ready,
+    statusText: statusLabel,
+  } = row;
+  const manageUrl = `/t/${tenantId}/settings/plugins?computer=${encodeURIComponent(
+    computer.computer_id,
+  )}`;
+
+  return (
+    <article className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl px-4 py-3 transition-colors duration-150 hover:bg-accent motion-reduce:transition-none">
+      <Link
+        aria-label={connector.name}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={manageUrl}
+      >
+        <span className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-muted/30 text-foreground">
+          <PluginLogo active={ready} iconSvg={plugin.icon_svg} size={22} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-foreground">
+            {connector.name}
+          </span>
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span
+              aria-hidden
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                ready
+                  ? "bg-[var(--app-status-success-text)]"
+                  : "bg-[var(--app-status-warning-text)]",
+              )}
+            />
+            <span className="truncate" title={statusLabel}>
+              {statusLabel}
+            </span>
+          </span>
+        </span>
+      </Link>
+      <Link
+        aria-label={t(m.manageApp, { app: connector.name })}
+        className="inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={manageUrl}
+      >
+        {t(m.manage)}
+      </Link>
     </article>
   );
 }

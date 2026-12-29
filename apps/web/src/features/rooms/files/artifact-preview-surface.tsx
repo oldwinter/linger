@@ -1394,9 +1394,11 @@ function ArtifactPreviewSidebarActions({
     </>
   );
 
-  // Dock actions into an in-flow utility strip during diff mode so they never
-  // overlap the diff toolbar's layout toggle or version badges.
-  if (diffActive) {
+  // Dock actions into an in-flow utility strip during diff mode and HTML
+  // workbench previews so they never overlap the diff toolbar or
+  // HtmlArtifactWorkbench's top controls.
+  const dockActions = diffActive || preview?.decision.kind === "html";
+  if (dockActions) {
     return (
       <div
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-surface px-3 py-1.5"

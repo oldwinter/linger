@@ -17,6 +17,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
+// ToolBaselineStore persists approved MCP server tools/list baseline digests
+// and tracks pending drifts and process-local verifications.
 type ToolBaselineStore struct {
 	mu               sync.Mutex
 	filePath         string

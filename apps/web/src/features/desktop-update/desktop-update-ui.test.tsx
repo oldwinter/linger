@@ -1527,6 +1527,26 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     );
   });
 
+  it("explains desktop_owned_runtime_proxy waitingReason inside DesktopUpdateSheet", async () => {
+    installMockUpdater({
+      initialState: {
+        kind: "waiting",
+        version: "0.17.0",
+        waitingReason: "desktop_owned_runtime_proxy",
+      },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+
+    render(<DesktopUpdateEntry />);
+    const orb = await screen.findByRole("button");
+    fireEvent.click(orb);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(
+      desktopUpdateMessages.subWaitingCleanRestart.source,
+    );
+  });
+
   it("shows a one-time completion toast after a 2+1 hot-update, opens release notes with installed clarity, and acknowledges via markChangelogSeen", async () => {
     const mock = installMockUpdater({
       initialState: { kind: "idle" },

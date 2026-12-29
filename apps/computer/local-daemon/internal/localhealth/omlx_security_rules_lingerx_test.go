@@ -101,8 +101,33 @@ func TestOMLXSecurityVersionRuleMatrix(t *testing.T) {
 			if f.Severity != FindingSeverityCritical || f.ActionKind != ActionKindManualGuide || f.Writable {
 				t.Fatalf("unexpected security finding shape: %+v", f)
 			}
-			if len(f.ManualCommands) < 2 {
-				t.Fatalf("expected read-only DMG + CLI manual commands, got %+v", f.ManualCommands)
+			if len(f.ManualCommands) < 3 {
+				t.Fatalf("expected read-only DMG + Homebrew Cask + pip manual commands, got %+v", f.ManualCommands)
+			}
+			hasDMG := false
+			hasBrew := false
+			hasPip := false
+			for _, cmd := range f.ManualCommands {
+				switch cmd.LabelCode {
+				case "local_health.manual.omlx_upgrade_dmg":
+					if cmd.Command == OMLXOfficialReleasesURL && cmd.Kind == ManualCommandKindUIInstruction {
+						hasDMG = true
+					}
+				case "local_health.manual.omlx_upgrade_brew":
+					if cmd.Command == OMLXRecommendedUpgradeBrewCmd && cmd.Kind == ManualCommandKindShell {
+						hasBrew = true
+					}
+				case "local_health.manual.omlx_upgrade_cli":
+					if cmd.Command == OMLXRecommendedUpgradeCLICmd && cmd.Kind == ManualCommandKindShell {
+						hasPip = true
+					}
+				}
+			}
+			if !hasDMG || !hasBrew || !hasPip {
+				t.Fatalf("missing expected read-only upgrade hints (dmg=%v brew=%v pip=%v): %+v", hasDMG, hasBrew, hasPip, f.ManualCommands)
+			}
+			if brewCmd, _ := f.BenefitParams["brew_command"].(string); brewCmd != "brew install --cask omlx" {
+				t.Fatalf("expected benefit_params.brew_command=%q, got %#v", "brew install --cask omlx", f.BenefitParams["brew_command"])
 			}
 			// Without validated update-check info, update_available must remain false (no hardcoded || true).
 			if updAvail, ok := f.BenefitParams["update_available"].(bool); !ok || updAvail {

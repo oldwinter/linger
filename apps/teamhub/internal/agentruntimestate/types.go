@@ -46,6 +46,7 @@ type Context struct {
 	TenantID                string        `json:"tenant_id"`
 	AgentActorID            string        `json:"agent_actor_id"`
 	RoomKind                string        `json:"room_kind,omitempty"`
+	RoomChannelCapabilities []string      `json:"room_channel_capabilities,omitempty"`
 	RoomChannel             string        `json:"room_channel,omitempty"`
 	SideChatOfRoomID        string        `json:"side_chat_of_room_id,omitempty"`
 	ForkedFromMessageID     string        `json:"forked_from_message_id,omitempty"`

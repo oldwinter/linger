@@ -166,7 +166,8 @@ public extension LingerAppStore {
             },
             isQuietNow: { [weak self] in
                 self?.settingsDepthController.quietHours.isQuiet() ?? false
-            }
+            },
+            language: languagePreference
         )
 
         // 2. Replace Wave 1 HostBridge push stubs with live APNs registration callbacks

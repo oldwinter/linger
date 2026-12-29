@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+// ComputeToolsBaselineDiff summarizes added, removed, and changed tools between
+// the previously approved baseline and the live tools/list catalog.
 func ComputeToolsBaselineDiff(baseline, live []CanonicalTool, initialUnverified bool) ToolBaselineDiff {
 	baseByName := make(map[string]CanonicalTool, len(baseline))
 	for _, t := range baseline {

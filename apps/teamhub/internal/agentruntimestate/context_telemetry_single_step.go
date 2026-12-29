@@ -169,6 +169,8 @@ type opUsageSelection struct {
 	compacted    bool
 	model        string
 	anyModel     string
+	provider     string
+	anyProvider  string
 }
 
 func buildOpUsageSelection(
@@ -184,6 +186,8 @@ func buildOpUsageSelection(
 		opCompacted     bool
 		opModel         string
 		opAnyModel      string
+		opProvider      string
+		opAnyProvider   string
 		opFallbackTotal RunTokenCounts
 	)
 	for _, entry := range entries {
@@ -194,10 +198,13 @@ func buildOpUsageSelection(
 	}
 	for _, entry := range entries {
 		entryModel := strings.TrimSpace(entry.Model)
+		entryProvider := strings.TrimSpace(entry.Provider)
 		if entryModel != "" && (opAnyModel == "" || sameTelemetryModel(runtimeType, entryModel, configuredModel)) {
 			opAnyModel = entryModel
+			opAnyProvider = entryProvider
 			opFallbackTotal = entry.RunTokenCounts
 		} else if opAnyModel == "" && opFallbackTotal == (RunTokenCounts{}) {
+			opAnyProvider = entryProvider
 			opFallbackTotal = entry.RunTokenCounts
 		}
 		candidate := entry.Last
@@ -220,6 +227,7 @@ func buildOpUsageSelection(
 			opTotal = entry.RunTokenCounts
 			opExplicit = explicit
 			opModel = entryModel
+			opProvider = entryProvider
 		}
 	}
 	sel := opUsageSelection{
@@ -229,13 +237,16 @@ func buildOpUsageSelection(
 		explicit:     opExplicit,
 		compacted:    opCompacted,
 		anyModel:     opAnyModel,
+		anyProvider:  opAnyProvider,
 	}
 	if opLast != nil {
 		sel.total = opTotal
 		sel.model = opModel
+		sel.provider = opProvider
 	} else {
 		sel.total = opFallbackTotal
 		sel.model = opAnyModel
+		sel.provider = opAnyProvider
 	}
 	return sel
 }
@@ -418,12 +429,17 @@ func SelectRunContextUsageWithHint(
 			}
 		}
 	}
+	provider := chosen.provider
+	if provider == "" {
+		provider = chosen.anyProvider
+	}
 	return SelectedRunContextUsage{
 		Last:             chosen.last,
 		Total:            chosen.total,
 		Explicit:         chosen.explicit,
 		Model:            chosen.model,
 		AnyModel:         anyModel,
+		Provider:         provider,
 		HasEntries:       true,
 		AmbiguousOpOrder: ambiguous,
 		Compacted:        chosen.compacted,

@@ -231,7 +231,8 @@ func sanitizeDryRunFieldText(raw string, maxRunes int) string {
 	if raw == "" {
 		return ""
 	}
-	cleaned := SanitizeAgentSensitiveText(raw)
+	cleaned := stripGalleryControlAndBidi(raw)
+	cleaned = SanitizeAgentSensitiveText(cleaned)
 	var b strings.Builder
 	b.Grow(len(cleaned))
 	for _, r := range cleaned {

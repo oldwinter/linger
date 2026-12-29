@@ -260,6 +260,7 @@ export interface MessageComposerProps {
   /** Direct Room Agent peer; lets `/` open Skills and resolve skill references without a typed `@Agent`. */
   directAgent?: TeamHubActorRef;
   disabled?: boolean;
+  sendBlocked?: boolean;
   documentMentionsEnabled?: boolean;
   documentOptions?: MessageDocumentOption[];
   documentOptionsReady?: boolean;
@@ -426,6 +427,7 @@ function useMessageComposer(
     commandHints = false,
     directAgent,
     disabled = false,
+    sendBlocked = false,
     documentMentionsEnabled = true,
     documentOptions: catalogDocumentOptions = EMPTY_CATALOG_DOCUMENT_OPTIONS,
     documentOptionsReady,
@@ -503,11 +505,16 @@ function useMessageComposer(
   // relies on: material sync, attachment cleanup, handle and layout, then the
   // Voice Mode session binding.
   const voice = useComposerVoiceState(voiceModeTarget);
+  const effectiveDirectAgent =
+    directAgent ??
+    (voiceModeTarget?.recipient?.kind === "agent"
+      ? voiceModeTarget.recipient
+      : undefined);
   const draft = useComposerDraft({
     admittableAgentIds,
     agentOptionsReady,
     catalogDocumentOptions,
-    directAgent,
+    directAgent: effectiveDirectAgent,
     documentOptionsReady,
     draftDocumentIssues,
     initialDocumentContexts,
@@ -537,7 +544,7 @@ function useMessageComposer(
   }, [hasFiles, onHasFilesChange]);
 
   const picker = useComposerPicker({
-    directAgent,
+    directAgent: effectiveDirectAgent,
     documentMentionsEnabled,
     draft,
     everyoneMentionAgentCount,
@@ -683,7 +690,7 @@ function useMessageComposer(
   const blockQuote = useComposerBlockQuote({
     options: blockQuotes,
     draft,
-    directAgent,
+    directAgent: effectiveDirectAgent,
     disabled: disabled || voice.voiceMode.entered,
     stagedSourceId: quoteReply.stagedQuoteReply?.sourceMessageId,
     conflict:
@@ -694,7 +701,7 @@ function useMessageComposer(
     blockQuote,
     attachments,
     deliveryMode: activeDeliveryMode,
-    disabled,
+    disabled: disabled || sendBlocked,
     draft,
     history,
     onDidSend: (sentMode) => {
@@ -709,6 +716,7 @@ function useMessageComposer(
     onStageAttachment,
     picker,
     resolveDocumentLink,
+    skillOptions,
     voice,
     voiceModeTarget,
   });
@@ -942,7 +950,7 @@ function useMessageComposer(
     syncHighlightScroll,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
-    directAgent,
+    directAgent: effectiveDirectAgent,
     documentContexts: draft.documentContexts,
     atPickerItems: picker.atPickerItems,
     autoFocus,
@@ -952,6 +960,7 @@ function useMessageComposer(
     deliveryMode: activeDeliveryMode,
     disabled,
     documentMentionsEnabled,
+    sendBlocked,
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
     everyoneMentionEnabled,
@@ -1713,6 +1722,7 @@ function ComposerSendControls({
     body,
     deliveryMode,
     disabled,
+    sendBlocked,
     documentContexts,
     draftHasMentions,
     unresolvedDocuments,
@@ -1848,6 +1858,7 @@ function ComposerSendControls({
       keepSendWithVoice={voiceHasMaterials && !voiceMode.entered}
       sendDisabled={
         disabled ||
+        sendBlocked ||
         submitting ||
         resolvingDocumentLinks > 0 ||
         unresolvedDocuments.length > 0 ||

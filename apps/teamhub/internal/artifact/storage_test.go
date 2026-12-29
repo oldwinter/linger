@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"testing"
 	"time"
@@ -387,6 +388,116 @@ func TestDeleteDetachedIgnoresParentCancellationAndIsBounded(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("detached delete exceeded bound: %s", elapsed)
+	}
+}
+
+func TestDeleteDetachedIgnoresTightLiveParentDeadline(t *testing.T) {
+	// Non-batch callers pass HTTP request contexts with short deadlines;
+	// DeleteDetached must detach BOTH cancellation and the short request deadline
+	// so rollback cleanup still completes within its own bounded timeout.
+	parent, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	slow := &delayedDeleteStore{delay: 80 * time.Millisecond}
+	if err := DeleteDetachedWithTimeout(parent, slow, "object_0123456789abcdef0123456789abcdef", 2*time.Second); err != nil {
+		t.Fatalf("DeleteDetached truncated by short parent deadline: %v", err)
+	}
+	if !slow.completed {
+		t.Fatal("expected delayed delete to complete past short parent deadline")
+	}
+}
+
+type delayedDeleteStore struct {
+	ObjectStore
+	delay     time.Duration
+	completed bool
+}
+
+func (s *delayedDeleteStore) Delete(ctx context.Context, _ string) error {
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		s.completed = true
+		return nil
+	}
+}
+
+func TestValidateObjectKeyDecisionBoundStagedKeysAndErrNotFoundSentinel(t *testing.T) {
+	baseObjectKeyPattern := regexp.MustCompile(`^object_[a-f0-9]{32}$`)
+
+	legacyKey := "object_0123456789abcdef0123456789abcdef"
+	if err := ValidateObjectKey(legacyKey); err != nil {
+		t.Fatalf("ValidateObjectKey rejected valid legacy key: %v", err)
+	}
+	if IsDecisionBoundStagedSkillKey(legacyKey) {
+		t.Fatalf("IsDecisionBoundStagedSkillKey unexpectedly matched legacy key %q", legacyKey)
+	}
+
+	decisionA := "decision_11111111111111111111111111111111"
+	decisionB := "decision_22222222222222222222222222222222"
+	for range 64 {
+		stagedKey, err := NewDecisionBoundStagedSkillKey("tenant_a", decisionA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stagedKey) != 39 || !baseObjectKeyPattern.MatchString(stagedKey) {
+			t.Fatalf("staged key %q (len=%d) failed unmodified BASE pattern %s", stagedKey, len(stagedKey), baseObjectKeyPattern.String())
+		}
+		if err := ValidateObjectKey(stagedKey); err != nil {
+			t.Fatalf("ValidateObjectKey rejected valid staged key %q: %v", stagedKey, err)
+		}
+		if !IsDecisionBoundStagedSkillKey(stagedKey) {
+			t.Fatalf("IsDecisionBoundStagedSkillKey(%q) = false, want true", stagedKey)
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionA, stagedKey); err != nil {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey rejected matching tenant+decision key: %v", err)
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_b", decisionA, stagedKey); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted foreign tenant: %v", err)
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionB, stagedKey); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted mismatched same-tenant decision: %v", err)
+		}
+		flippedLast := stagedKey[:len(stagedKey)-1] + "0"
+		if flippedLast == stagedKey {
+			flippedLast = stagedKey[:len(stagedKey)-1] + "1"
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionA, flippedLast); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted tampered tag: %v", err)
+		}
+	}
+	if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionA, legacyKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted untagged legacy key: %v", err)
+	}
+	if _, err := NewDecisionBoundStagedSkillKey("", decisionA); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("NewDecisionBoundStagedSkillKey accepted empty tenant: %v", err)
+	}
+	if _, err := NewDecisionBoundStagedSkillKey("tenant_a", ""); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("NewDecisionBoundStagedSkillKey accepted empty decision: %v", err)
+	}
+	if _, err := NewDecisionBoundStagedSkillKey("tenant\x00a", decisionA); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("NewDecisionBoundStagedSkillKey accepted null byte tenant: %v", err)
+	}
+	for _, bad := range []string{
+		"",
+		"../object_0123456789abcdef0123456789abcdef",
+		"tenant/skill/blob",
+		"OBJECT_0123456789abcdef0123456789abcdef",
+		"object_short",
+		"object_skillstage_0123456789abcdef_0123456789abcdef0123456789abcdef_0123456789abcdef0123456789abcdef",
+	} {
+		if err := ValidateObjectKey(bad); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateObjectKey(%q) = %v, want ErrInvalidObjectKey", bad, err)
+		}
+	}
+	store, err := NewLocalStore(t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Open(t.Context(), legacyKey); !errors.Is(err, ErrNotFound) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Open(missing) = %v, want ErrNotFound / os.ErrNotExist", err)
 	}
 }
 

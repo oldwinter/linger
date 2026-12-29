@@ -83,7 +83,7 @@ func (a *App) writeAgentAPIErrorWithIssues(
 	issues []teamhubagentapi.AgentApiErrorIssue,
 ) {
 	requestID := c.GetString("request_id")
-	if requestID == "" {
+	if !isValidRequestID(requestID) {
 		requestID = idgen.New("request")
 	}
 	model := teamhubagentapi.AgentApiError{
@@ -92,6 +92,7 @@ func (a *App) writeAgentAPIErrorWithIssues(
 	if len(issues) > 0 {
 		model.Issues = &issues
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(status, teamhubagentapi.AgentApiErrorEnvelope{Error: model})
 }
 
@@ -105,9 +106,10 @@ func (a *App) writeAgentAPIErrorWithDetails(
 	details *teamhubagentapi.AgentApiErrorDetails,
 ) {
 	requestID := c.GetString("request_id")
-	if requestID == "" {
+	if !isValidRequestID(requestID) {
 		requestID = idgen.New("request")
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(status, teamhubagentapi.AgentApiErrorEnvelope{Error: teamhubagentapi.AgentApiError{
 		Code: code, Message: message, RequestId: requestID, Details: details,
 	}})

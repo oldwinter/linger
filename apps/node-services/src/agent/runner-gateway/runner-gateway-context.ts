@@ -21,6 +21,7 @@ import type {
   ModelInvoked,
   RunTokenCounts,
   RunnerCapability,
+  PluginInventory,
   RunnerHello,
   SessionCompact,
   SessionCompacted,
@@ -43,6 +44,7 @@ import {
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
   type LocalRuntimeModelCatalog,
+  type LocalRuntimeType,
 } from "./local-computer-management.js";
 import type { LocalComputerRegistry } from "./local-computer-registry.js";
 import type { LiveVoicePrefix } from "../prompt/index.js";
@@ -203,16 +205,7 @@ export interface RunnerRunOperationRecord {
   readonly epoch: string;
   readonly runId: string;
   readonly operationId: string;
-  readonly runtimeType:
-    | "codex"
-    | "claude"
-    | "pi"
-    | "antigravity"
-    | "gemini"
-    | "cursor"
-    | "opencode"
-    | "hermes"
-    | "dsh";
+  readonly runtimeType: LocalRuntimeType;
   /** What queued the Run, when specified on the operation target. */
   readonly runKind?: RunKind;
   /** Effective reasoning effort configured on the operation start request. */
@@ -346,10 +339,12 @@ export interface ConnectedRunner {
   readonly connectionEpoch: number;
   readonly pendingOperations: readonly RunnerOperationState[];
   reportedActiveOperations: RunnerHello["active_operations"];
-  /** True while waiting for the Daemon's post-welcome dsh_runtime sync frame
-   * (carrying DSH diagnostics, active_operations, and agent_runners withheld
-   * from runner.hello) before declaring retained DSH operations lost. */
+  /** True while waiting for the Daemon's post-welcome sync frame (carrying
+   * dsh_runtime / local_plugins diagnostics, active_operations, and
+   * agent_runners withheld from runner.hello) before declaring retained
+   * operations lost. */
   awaitingPostWelcomeDshSync?: boolean;
+  deferredPostWelcomeRuntimes?: Set<LocalRuntimeType>;
   postWelcomeDshSyncTimer?: ReturnType<typeof setTimeout>;
   /** True while the Daemon completes deferred startup Runtime diagnostics. */
   awaitingInitialRuntimeDiagnosticsSync?: boolean;
@@ -376,6 +371,7 @@ export interface ConnectedRunner {
   runtimeDiagnosticsRevision: number;
   /** Number of runner.runtime_diagnostics envelopes currently refreshing placements. */
   pendingDiagnosticsRefreshes?: number;
+  pluginInventory?: PluginInventory;
   /** Whether the Windows Computer reported a usable non-WSL Git Bash runtime post-welcome. */
   windowsGitBash: boolean;
   /** Whether this Computer positively advertised dsh_extensions support post-welcome. */

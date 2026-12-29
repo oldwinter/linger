@@ -11,6 +11,7 @@ import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../types.js";
 import {
   assertSafeSelfHostedUrl,
+  cancelSelfHostedResponseBody,
   fetchSelfHosted,
   redactSelfHostedSecret,
   selfHostedPath,
@@ -261,42 +262,46 @@ export async function matrixRequest<T>(
         { cause: error },
       );
     }
-    if (response.status >= 300 && response.status < 400)
-      throw new MatrixApiError({
-        path: options.path,
-        httpStatus: response.status,
-        message: "redirects are not followed",
-        confirmedNotSent: !physicalFetchStarted,
-      });
-    const responseConfirmedNotSent =
-      response.status >= 400 &&
-      response.status < 500 &&
-      response.status !== 408;
-    if (responseConfirmedNotSent)
-      await disarmAfterConfirmedNotSent(
-        options.disarmPhysicalSend,
-        options.path,
-        guarded.signal,
-      );
     let raw: Uint8Array;
     try {
-      raw =
-        (await readBoundedBytes(response, MATRIX_MAX_API_RESPONSE_BYTES)) ??
-        new Uint8Array();
-    } catch (error) {
+      if (response.status >= 300 && response.status < 400)
+        throw new MatrixApiError({
+          path: options.path,
+          httpStatus: response.status,
+          message: "redirects are not followed",
+          confirmedNotSent: !physicalFetchStarted,
+        });
+      const responseConfirmedNotSent =
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408;
       if (responseConfirmedNotSent)
-        throw makeError(options.path, response.status, undefined, false);
-      if (
-        options.nonIdempotentDelivery &&
-        physicalFetchStarted &&
-        response.status >= 200 &&
-        response.status < 600
-      )
-        throw new MatrixAmbiguousDeliveryError(
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
           options.path,
-          "response body could not be read safely",
+          guarded.signal,
         );
-      throw error;
+      try {
+        raw =
+          (await readBoundedBytes(response, MATRIX_MAX_API_RESPONSE_BYTES)) ??
+          new Uint8Array();
+      } catch (error) {
+        if (responseConfirmedNotSent)
+          throw makeError(options.path, response.status, undefined, false);
+        if (
+          options.nonIdempotentDelivery &&
+          physicalFetchStarted &&
+          response.status >= 200 &&
+          response.status < 600
+        )
+          throw new MatrixAmbiguousDeliveryError(
+            options.path,
+            "response body could not be read safely",
+          );
+        throw error;
+      }
+    } finally {
+      cancelSelfHostedResponseBody(response);
     }
     let payload: unknown = undefined;
     if (raw.byteLength > 0) {
@@ -496,21 +501,25 @@ export async function matrixUploadMedia(
         started = true;
       },
     );
-    const responseConfirmedNotSent =
-      res.status >= 400 && res.status < 500 && res.status !== 408;
-    if (responseConfirmedNotSent)
-      await disarmAfterConfirmedNotSent(
-        options.disarmPhysicalSend,
-        MATRIX_MEDIA_PREFIX,
-        guarded.signal,
-      );
     let raw: Uint8Array | undefined;
     try {
-      raw = await readBoundedBytes(res, MATRIX_MAX_API_RESPONSE_BYTES);
-    } catch (error) {
+      const responseConfirmedNotSent =
+        res.status >= 400 && res.status < 500 && res.status !== 408;
       if (responseConfirmedNotSent)
-        throw makeError(MATRIX_MEDIA_PREFIX, res.status, undefined, false);
-      throw error;
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
+          MATRIX_MEDIA_PREFIX,
+          guarded.signal,
+        );
+      try {
+        raw = await readBoundedBytes(res, MATRIX_MAX_API_RESPONSE_BYTES);
+      } catch (error) {
+        if (responseConfirmedNotSent)
+          throw makeError(MATRIX_MEDIA_PREFIX, res.status, undefined, false);
+        throw error;
+      }
+    } finally {
+      cancelSelfHostedResponseBody(res);
     }
     let payload: unknown;
     try {
@@ -672,15 +681,21 @@ export async function matrixDownloadMedia(
         options.fetchImpl,
         options.lookupImpl,
       );
-      if (response.status === 404 && path !== paths[paths.length - 1]) continue;
-      if (!response.ok)
-        throw new MatrixApiError({
-          path,
-          httpStatus: response.status,
-          message: "Matrix media download failed.",
-          confirmedNotSent: true,
-        });
-      const bytes = await readBoundedBytes(response, maxBytes);
+      let bytes: Uint8Array | undefined;
+      try {
+        if (response.status === 404 && path !== paths[paths.length - 1])
+          continue;
+        if (!response.ok)
+          throw new MatrixApiError({
+            path,
+            httpStatus: response.status,
+            message: "Matrix media download failed.",
+            confirmedNotSent: true,
+          });
+        bytes = await readBoundedBytes(response, maxBytes);
+      } finally {
+        cancelSelfHostedResponseBody(response);
+      }
       if (!bytes)
         throw new MatrixPermanentError(
           "MEDIA_TOO_LARGE",
@@ -724,7 +739,10 @@ export async function matrixDownloadMedia(
 export async function testMatrixConnection(
   credentials: Record<string, unknown>,
   config: Record<string, unknown> | undefined,
-  deps: { readonly fetchImpl?: typeof fetch },
+  deps: {
+    readonly fetchImpl?: typeof fetch;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<ChannelConnectivityTestResult> {
   const homeserverUrl =
     typeof credentials.homeserver_url === "string"
@@ -747,6 +765,7 @@ export async function testMatrixConnection(
       accessToken,
       allowPrivateNetwork: allowPrivate,
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.signal ? { abortSignal: deps.signal } : {}),
     });
     const userId = typeof me.user_id === "string" ? me.user_id.trim() : "";
     return { ok: true, botId: userId, displayLabel: userId || "Matrix" };
@@ -773,8 +792,9 @@ export async function testMatrixConnection(
         message: error.message,
       };
     if (
-      error instanceof MatrixPreSendBlockedError ||
-      error instanceof AirgapBlockedError
+      error instanceof AirgapBlockedError ||
+      (error instanceof MatrixPreSendBlockedError &&
+        isNodeAirgapBlockingOutbound())
     )
       return {
         ok: false,

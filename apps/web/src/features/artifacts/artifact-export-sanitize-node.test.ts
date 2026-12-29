@@ -3,8 +3,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   type SpanCursor,
+  TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
+  isAsciiWhitespace,
+  scanTagEnd,
+  stripDangerousMarkdownLinks,
   stripUnclosedForbiddenTags,
 } from "./artifact-export-markdown-spans";
 import {
@@ -18,6 +22,20 @@ import {
   stripLingerPreviewScriptsFromMarkdown,
   stripUnsafeCssUrls,
 } from "./artifact-export-sanitize";
+import {
+  FIXTURE_EXT,
+  FIXTURE_PNG,
+  FIXTURE_RECT,
+  FIXTURE_SVG_OPEN,
+  HTML_EXACT_PARITY_CASES,
+  HTML_STRIP_VECTOR_CASES,
+  MD_LEGITIMATE_VERBATIM_CASES,
+  MD_PROSE_BOUNDARY_CASES,
+  MD_STRIP_EXACT_CASES,
+  SVG_EXACT_PARITY_CASES,
+  SVG_META_STRIP_CASES,
+  buildScaledRefImageDoc,
+} from "./artifact-export-sanitize.fixtures";
 
 const SAFE_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
 
@@ -586,5 +604,265 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     expect(cleaned).toContain('`<base href="docs"`');
     expect(cleaned).not.toMatch(/<Script/iu);
     expect(cleaned).not.toContain("evil.example");
+  });
+
+  it("strips nested, escaped, multiline, CommonMark-escaped, HTML-block/tilde-separated, and Unicode-folded reference Markdown links/images with 999 code-point and scale boundaries in node fallback (#2991)", () => {
+    for (const [input, expected] of MD_STRIP_EXACT_CASES) {
+      expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(expected);
+    }
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        "\\` [click](javascript:void(0)) `",
+      ),
+    ).not.toContain("javascript:");
+    expect(
+      stripDangerousMarkdownLinks(
+        `~~~\n[x]: ${FIXTURE_PNG}\n~~~\n\n![alt][x]\n\n[x]: ${FIXTURE_EXT}`,
+      ),
+    ).toBe(`~~~\n[x]: ${FIXTURE_PNG}\n~~~\n\nalt\n\n`);
+    expect(
+      stripDangerousMarkdownLinks(
+        `[${"a".repeat(500)}\r\n${"b".repeat(498)}]: javascript:void(0)\r\nKeep`,
+      ),
+    ).toBe("\r\nKeep");
+    for (const prose of MD_PROSE_BOUNDARY_CASES) {
+      expect(stripLingerPreviewScriptsFromMarkdown(prose)).toBe(prose);
+    }
+    expect([
+      typeof TAG_NAME_AT_RE.exec,
+      isAsciiWhitespace(" "),
+      scanTagEnd("a>", 0, "tag").closed,
+    ]).toEqual(["function", true, true]);
+
+    const cleanRefs = buildOfflineMarkdownString({
+      content: [
+        '[foo\\]]:\n  javascript\\:void(0)\n  "title"\nKeep after escaped ref',
+        "[multi\nref]:\n  <javascript:void(0)>\nKeep after multiline label",
+        "> [qref]:\n> javascript:void(0)\n> Keep quote",
+        "> [click\n> here](\n> javascript:void(0)\n> )",
+      ].join("\n\n"),
+      kind: "markdown",
+    });
+    expect(cleanRefs).toContain("Keep after escaped ref");
+    expect(cleanRefs).toContain("Keep after multiline label");
+    expect(cleanRefs).toContain("> Keep quote");
+    expect(cleanRefs).toContain("> click\n> here");
+    expect(cleanRefs).not.toMatch(/javascript|void\(0\)/iu);
+  });
+
+  it("preserves legitimate escaped, multiline, nested, referenced, code-literal, blank-line-fenced, and commented Markdown verbatim in node fallback (#2991)", () => {
+    for (const input of MD_LEGITIMATE_VERBATIM_CASES) {
+      expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(input);
+      expect(
+        buildOfflineMarkdownString({ content: input, kind: "markdown" }),
+      ).toBe(input);
+    }
+  });
+
+  it("matches HTML5 </style>, <style/> vs XML self-closing, multiline templates, single-pass CSS entities, trailing prose, and foreign CDATA boundaries in node fallback with DOM parity (#2991)", () => {
+    for (const payload of HTML_STRIP_VECTOR_CASES) {
+      for (const out of [
+        stripLingerPreviewScriptsFromHtml(payload),
+        stripLingerPreviewScriptsFromMarkdown(payload),
+        buildOfflinePrintableHtml({
+          content: payload,
+          kind: "html",
+          title: "Style Boundary",
+        }),
+      ]) {
+        expect(out).not.toMatch(/onerror/iu);
+        expect(out).not.toContain("example.invalid");
+      }
+    }
+    for (const [input, expected] of HTML_EXACT_PARITY_CASES) {
+      expect(stripLingerPreviewScriptsFromHtml(input)).toBe(expected);
+    }
+    // Node pure-string fallback preserves compact self-closing syntax on foreign <style/>/<rect/>.
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        "<div><svg><style/>a{color:red}<rect/></svg></div>",
+      ),
+    ).toBe("<div><svg><style/>a{color:red}<rect/></svg></div>");
+    // Unknown named HTML references stay declared verbatim without double-decoding or double-escaping.
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<p style="content: &quot;&eacute; &Copy; &foo123;&quot;; background: url(${FIXTURE_EXT})">Keep</p>`,
+      ),
+    ).toBe(
+      '<p style="content: &quot;&eacute; &Copy; &foo123;&quot;; background: none">Keep</p>',
+    );
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        '<div><svg><style>.a::after { content: "&eacute; &Copy; &foo123;"; }</style></svg></div>',
+      ),
+    ).toBe(
+      '<div><svg><style>.a::after { content: "&eacute; &Copy; &foo123;"; }</style></svg></div>',
+    );
+
+    const nonClose =
+      "<style>/* </stylex> */ .ok{color:blue}</style><p>Safe</p>";
+    expect(stripLingerPreviewScriptsFromHtml(nonClose)).toContain(
+      ".ok{color:blue}",
+    );
+    expect(stripLingerPreviewScriptsFromMarkdown(nonClose)).toContain(
+      ".ok{color:blue}",
+    );
+  });
+
+  it("strips SVG PIs/DTDs, partitions legitimate CDATA, enforces XML-only style closing and single-pass entities, and preserves Safe/desc in node fallback (#2991)", () => {
+    const cleanExpected = `${FIXTURE_SVG_OPEN}${FIXTURE_RECT}</svg>`;
+    for (const input of SVG_META_STRIP_CASES) {
+      expect(sanitizeSvgForOfflineExport(input)).toBe(cleanExpected);
+    }
+    for (const [input, expected] of SVG_EXACT_PARITY_CASES) {
+      expect(sanitizeSvgForOfflineExport(input)).toBe(expected);
+    }
+    for (const xmlStyleEdge of [
+      `${FIXTURE_SVG_OPEN}<style>/* </STYLE> */ a{fill:red}</style><desc>Safe</desc></svg>`,
+      `${FIXTURE_SVG_OPEN}<style>/* </style/x> */ a{fill:red}</style><desc>Safe</desc></svg>`,
+    ]) {
+      const clean = sanitizeSvgForOfflineExport(xmlStyleEdge);
+      expect(clean).toContain("a{fill:red}");
+      expect(clean).toContain("<desc>Safe</desc>");
+    }
+
+    const cleanUnclosedPi = sanitizeSvgForOfflineExport(
+      `${FIXTURE_SVG_OPEN}${FIXTURE_RECT}<?xml-stylesheet href="https://example.invalid/unclosed.css"`,
+    );
+    expect(cleanUnclosedPi).toContain("<rect");
+    expect(cleanUnclosedPi).not.toMatch(/example\.invalid|<\?/u);
+
+    const cleanLegit = sanitizeSvgForOfflineExport(
+      `${FIXTURE_SVG_OPEN}<!-- Diagram v1 --><title>Chart</title><desc>Offline summary</desc><metadata><author>Linger</author></metadata><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><style><![CDATA[text { fill: #111; }]]></style><text fill="url(#g1)">A &amp; B</text></svg>`,
+    );
+    expect(cleanLegit).toContain("<!-- Diagram v1 -->");
+    expect(cleanLegit).toContain("<title>Chart</title>");
+    expect(cleanLegit).toContain("<desc>Offline summary</desc>");
+    expect(cleanLegit).toContain(
+      "<metadata><author>Linger</author></metadata>",
+    );
+    expect(cleanLegit).toContain("url(#g1)");
+    expect(cleanLegit).toContain("A &amp; B");
+  });
+
+  it("handles nested brackets, unclosed preview/tag/template/end-tag blocks, long blank lines, long namespaces/meta/ids, and SVG DTD/PI stress inputs in linear time in node fallback (#2991)", () => {
+    const t0 = performance.now();
+    const nestedBrackets = `${"[".repeat(6000)}${"]".repeat(6000)}`;
+    expect(stripLingerPreviewScriptsFromMarkdown(nestedBrackets)).toBe(
+      nestedBrackets,
+    );
+    const unclosedLinkParens = `${"[a](".repeat(3000)}end)`;
+    expect(stripLingerPreviewScriptsFromMarkdown(unclosedLinkParens)).toBe(
+      unclosedLinkParens,
+    );
+    expect(
+      stripLingerPreviewScriptsFromHtml("<!-- linger-preview ".repeat(4000)),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `${'<style data-linger-preview="1">'.repeat(4000)}</p>`,
+      ),
+    ).not.toContain("data-linger-preview");
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<style id="${"linger".repeat(3000)}">a{color:red}</style><p>ok</p>`,
+      ),
+    ).toContain("<p>ok</p>");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${'<script a="1" '.repeat(3000)}>`,
+      ),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(`${'<a a="" b="'.repeat(3000)}>`),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<meta ${"a ".repeat(3000)}http-equiv="refresh" content="0"><p>ok</p>`,
+      ),
+    ).toBe("<p>ok</p>");
+    expect(
+      stripLingerPreviewScriptsFromHtml(`${"<script>".repeat(3000)}</p>`),
+    ).not.toContain("<script");
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `${"<template>".repeat(3000)}<b>x</b></template><p>Safe</p>`,
+      ),
+    ).toContain("<p>Safe</p>");
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<script>${"</script a ".repeat(4000)}`,
+      ),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<template>${"</template a ".repeat(4000)}`,
+      ),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `a${`\n${" ".repeat(20)}`.repeat(4000)}b`,
+      ),
+    ).toContain("b");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"<template a=1\n".repeat(3000)}\n\n>`,
+      ),
+    ).toBeDefined();
+    const longNs = `${"a".repeat(4000)}:style`;
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<${longNs}>${`</${"a".repeat(4000)}x>`.repeat(6)}</${longNs}><img src=x onerror="void(0)">`,
+      ),
+    ).not.toMatch(/onerror/iu);
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<style>${"</stylex>".repeat(3000)}a{color:red}</style/x><img src=x onerror="void(0)">`,
+      ),
+    ).not.toMatch(/onerror/iu);
+    expect(
+      sanitizeSvgForOfflineExport(
+        `<!DOCTYPE svg [${"<?pi don't ]> ?>".repeat(2000)}]>${FIXTURE_SVG_OPEN}${'<?pi x="1"?>'.repeat(2000)}<rect width="1" height="1"/></svg>`,
+      ),
+    ).toBe(`${FIXTURE_SVG_OPEN}<rect width="1" height="1"/></svg>`);
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"`x` ".repeat(2000)}${"<script>a</script>".repeat(2000)}Keep`,
+      ),
+    ).toContain("Keep");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"`x` ".repeat(2000)}${"<template>a</template>".repeat(2000)}Keep`,
+      ),
+    ).toContain("Keep");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"`x` ".repeat(2000)}${"<style>a</style>".repeat(2000)}Keep`,
+      ),
+    ).toContain("Keep");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"<style>a{color:red} `c` ".repeat(2000)}Trailing`,
+      ),
+    ).toContain("Trailing");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${Array.from({ length: 1000 }, (_, i) => `<a${i}:style> \`c\``).join(" ")} Keep`,
+      ),
+    ).toContain("Keep");
+    const scaled200 = buildScaledRefImageDoc(200);
+    const scaled800 = buildScaledRefImageDoc(800);
+    const tRefStart = performance.now();
+    expect(stripLingerPreviewScriptsFromMarkdown(scaled200.input)).toBe(
+      scaled200.expected,
+    );
+    const tRef200 = performance.now() - tRefStart;
+    const tRef800Start = performance.now();
+    expect(stripLingerPreviewScriptsFromMarkdown(scaled800.input)).toBe(
+      scaled800.expected,
+    );
+    const tRef800 = performance.now() - tRef800Start;
+    expect(tRef800).toBeLessThan(Math.max(tRef200 * 12, 250));
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 });

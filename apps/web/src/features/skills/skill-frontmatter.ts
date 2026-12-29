@@ -1,5 +1,8 @@
-import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
+import type { TeamHubLocalSkillImportRequest } from "@/features/teamhub/teamhub-types";
 import { iterateGraphemes } from "@/lib/unicode-slice";
+
+export type LocalSkillRuntimeType =
+  TeamHubLocalSkillImportRequest["runtime_type"];
 
 export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const MAX_SKILL_NAME_LENGTH = 64;
@@ -17,7 +20,7 @@ export function limitSkillDescription(value: string): string {
 }
 
 export interface LocalSkillRuntimeMeta {
-  readonly id: TeamHubLocalRuntimeType;
+  readonly id: LocalSkillRuntimeType;
   readonly label: string;
   readonly pathsHint: string;
 }
@@ -81,7 +84,7 @@ export function formatLocalSkillRuntimeLabel(runtimeType: string): string {
 
 export function isLocalSkillRuntime(
   value: string,
-): value is TeamHubLocalRuntimeType {
+): value is LocalSkillRuntimeType {
   return runtimeLabelMap.has(value);
 }
 

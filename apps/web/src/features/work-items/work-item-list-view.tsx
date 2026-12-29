@@ -14,6 +14,7 @@ import {
 } from "react";
 import { Link } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
@@ -259,7 +260,7 @@ export function WorkItemListView({
         ? desktopNode
         : (mobileNode ?? desktopNode);
     target?.scrollIntoView?.({
-      behavior: "smooth",
+      behavior: navigationScrollBehavior(),
       block: "nearest",
     });
   }

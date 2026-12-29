@@ -78,6 +78,300 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
         XCTAssertEqual(blockedRes, .crossHostBlocked(targetHostId: "host_other_office", activeHostId: "host_studio"))
     }
 
+    func testAPNsNotificationCategoriesUseLocalizedOpenActionTitle() {
+        XCTAssertEqual(APNsNotificationManager.localizedOpenActionTitle(language: .en), "Open")
+        XCTAssertEqual(APNsNotificationManager.localizedOpenActionTitle(language: .zhHans), "\u{6253}\u{5F00}")
+
+        let enCategories = APNsNotificationManager.buildNotificationCategories(language: .en)
+        let zhCategories = APNsNotificationManager.buildNotificationCategories(language: .zhHans)
+        XCTAssertEqual(enCategories.count, 4)
+        XCTAssertEqual(zhCategories.count, 4)
+
+        for category in enCategories {
+            let openAction = category.actions.first { $0.identifier == APNsNotificationManager.openActionIdentifier }
+            XCTAssertEqual(openAction?.title, "Open")
+        }
+        for category in zhCategories {
+            let openAction = category.actions.first { $0.identifier == APNsNotificationManager.openActionIdentifier }
+            XCTAssertEqual(openAction?.title, "\u{6253}\u{5F00}")
+        }
+    }
+
+    func testAPNsCategoryRegistrarSpyHonorsPreConfigureGuardSetLanguageAndSnapshotUpdates() async {
+        var recordedOpenTitles: [String] = []
+        let apns = APNsNotificationManager { categories in
+            let titles = Set(
+                categories.compactMap { category in
+                    category.actions.first { $0.identifier == APNsNotificationManager.openActionIdentifier }?.title
+                }
+            )
+            if let title = titles.first, titles.count == 1 {
+                recordedOpenTitles.append(title)
+            }
+        }
+        let mock = MockCoreBridge()
+        let store = LingerAppStore(
+            bridge: mock,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore(),
+            apnsManager: apns
+        )
+
+        // Calling setLanguage BEFORE configure MUST NOT touch UNUserNotificationCenter or invoke registrar
+        await store.setLanguage(.en)
+        XCTAssertTrue(recordedOpenTitles.isEmpty)
+        XCTAssertNil(apns.lastRegisteredLanguageCode)
+
+        // Configure registers localized categories for initial language (1 call)
+        apns.configure(
+            onTokenReady: { _ in },
+            onRouteTap: { _ in },
+            isQuietNow: { false },
+            language: .en
+        )
+        XCTAssertEqual(recordedOpenTitles, ["Open"])
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "en")
+
+        // Switching language via setLanguage re-registers with zh-Hans title (2 calls)
+        await store.setLanguage(.zhHans)
+        XCTAssertEqual(recordedOpenTitles, ["Open", "\u{6253}\u{5F00}"])
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "zh-Hans")
+
+        // Core snapshot updating language preference via prefs.update re-registers (3 calls)
+        await store.updatePreferencesBatch(["language": .string("en")])
+        XCTAssertEqual(recordedOpenTitles, ["Open", "\u{6253}\u{5F00}", "Open"])
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "en")
+
+        // Redundant snapshot with unchanged language MUST NOT re-register unnecessarily
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(recordedOpenTitles.count, 3)
+    }
+
+    func testAPNsCategoryRegistrarReRegistersWhenPartialPrefsUpdateNormalizesLanguageToSystem() async {
+        var recordedOpenTitles: [String] = []
+        let apns = APNsNotificationManager { categories in
+            if let decision = categories.first(where: { $0.identifier == LingerNotificationCategory.decision.rawValue }),
+               let openAction = decision.actions.first(where: { $0.identifier == APNsNotificationManager.openActionIdentifier })
+            {
+                recordedOpenTitles.append(openAction.title)
+            }
+        }
+        let mock = MockCoreBridge()
+        let store = LingerAppStore(
+            bridge: mock,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore(),
+            apnsManager: apns
+        )
+
+        apns.configure(
+            onTokenReady: { _ in },
+            onRouteTap: { _ in },
+            isQuietNow: { false },
+            language: .zhHans
+        )
+        await store.setLanguage(.zhHans)
+        XCTAssertEqual(store.core.prefs.language, "zh-Hans")
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "zh-Hans")
+        let countBeforePartial = recordedOpenTitles.count
+
+        // Partial prefs.update containing only "theme" mirrors Go full-replacement semantics:
+        // absent language normalizes to "system" instead of retaining "zh-Hans", and
+        // active_host_id in prefs.update MUST preserve the existing activeHostId.
+        let initialActiveHostId = store.core.prefs.activeHostId
+        XCTAssertEqual(initialActiveHostId, "host_studio_mac")
+        await store.updatePreferencesBatch([
+            "theme": .string("dark"),
+            "active_host_id": .string("host_other"),
+        ])
+        XCTAssertEqual(store.core.prefs.theme, "dark")
+        XCTAssertEqual(store.core.prefs.language, "system")
+        XCTAssertEqual(store.core.prefs.activeHostId, initialActiveHostId)
+        XCTAssertEqual(store.languagePreference, .system)
+
+        let systemCode = AppLanguagePreference.system.resolvedCode
+        let expectedSystemOpen = TownL10n.string("notif_action_open", language: .system)
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, systemCode)
+        if systemCode != "zh-Hans" {
+            XCTAssertEqual(recordedOpenTitles.count, countBeforePartial + 1)
+            XCTAssertEqual(recordedOpenTitles.last, expectedSystemOpen)
+        } else {
+            // Even on zh-Hans system runners, starting from explicit .en MUST re-register on partial update.
+            await store.setLanguage(.en)
+            XCTAssertEqual(apns.lastRegisteredLanguageCode, "en")
+            let countBeforeOpposite = recordedOpenTitles.count
+            await store.updatePreferencesBatch(["theme": .string("light")])
+            XCTAssertEqual(store.core.prefs.language, "system")
+            XCTAssertEqual(store.languagePreference, .system)
+            XCTAssertEqual(apns.lastRegisteredLanguageCode, systemCode)
+            XCTAssertEqual(recordedOpenTitles.count, countBeforeOpposite + 1)
+            XCTAssertEqual(recordedOpenTitles.last, expectedSystemOpen)
+        }
+
+        // Wrong JSON types in prefs.update (top-level, nested, and Go case-insensitive keys)
+        // MUST fail with INVALID_PAYLOAD and leave prefs completely unchanged.
+        await store.setLanguage(.zhHans)
+        let prefsBeforeInvalid = store.core.prefs
+        for invalidPayload: [String: JSONValue] in [
+            ["theme": .bool(true)],
+            ["THEME": .bool(true)],
+            ["language": .integer(42)],
+            ["LANGUAGE": .integer(42)],
+            ["edge_ai": .object(["enabled": .integer(1)])],
+            ["edge_ai": .object(["ENABLED": .integer(1)])],
+            ["EDGE_AI": .object(["ENABLED": .integer(1)])],
+            ["edge_ai": .bool(true)],
+            ["updates": .string("bad")],
+            ["world_radio": .integer(1)],
+        ] {
+            let resp = await mock.dispatch(type: "prefs.update", payload: .object(invalidPayload))
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs, prefsBeforeInvalid)
+
+        // Go encoding/json wire-order & null-as-noop parity (deterministic raw JSON strings,
+        // zero reliance on unordered Swift Dictionary serialization):
+        let wireLightWins = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"theme":"dark","THEME":"light","Language":"zh-Hans"}"#
+        )
+        XCTAssertTrue(wireLightWins.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "light")
+        XCTAssertEqual(store.core.prefs.language, "zh-Hans")
+        XCTAssertEqual(store.core.prefs.activeHostId, initialActiveHostId)
+
+        let wireDarkWins = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"THEME":"light","theme":"dark","language":"zh-Hans"}"#
+        )
+        XCTAssertTrue(wireDarkWins.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "dark")
+
+        // JSON null is a no-op on already-populated fields regardless of wire position
+        for rawNullColliding in [
+            #"{"theme":null,"THEME":"dark"}"#,
+            #"{"THEME":"dark","theme":null}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.update", rawJSONPayload: rawNullColliding)
+            XCTAssertTrue(resp.ok)
+            await store.refreshAllScopes(scopes: ["core"])
+            XCTAssertEqual(store.core.prefs.theme, "dark")
+        }
+
+        let bothNullResp = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"theme":null,"THEME":null}"#
+        )
+        XCTAssertTrue(bothNullResp.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "system")
+
+        // Any colliding occurrence with wrong type MUST fail with INVALID_PAYLOAD without mutation
+        _ = await mock.dispatchRawJSON(type: "prefs.update", rawJSONPayload: #"{"theme":"dark","language":"zh-Hans"}"#)
+        await store.refreshAllScopes(scopes: ["core"])
+        let prefsBeforeCollidingErr = store.core.prefs
+        for badRaw in [
+            #"{"theme":"dark","THEME":true}"#,
+            #"{"THEME":true,"theme":"dark"}"#,
+            #"{"edge_ai":{"ENABLED":1}}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.update", rawJSONPayload: badRaw)
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs, prefsBeforeCollidingErr)
+
+        // Nested struct wire-order merge + null nested struct no-op + nullable array elements
+        let nestedAndNullArraysResp = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"theme":"dark","Language":"zh-Hans","edge_ai":{"enabled":true},"EDGE_AI":null,"world_radio":{"favorites":[null,{"languages":["en",null],"tags":[null]}],"custom_stations":[null],"explored_countries":["US",null],"skip_known_languages":[null],"whitelist_languages":[null]}}"#
+        )
+        XCTAssertTrue(nestedAndNullArraysResp.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "dark")
+        XCTAssertEqual(store.core.prefs.language, "zh-Hans")
+        XCTAssertEqual(store.core.prefs.activeHostId, initialActiveHostId)
+
+        // Go parity (`bridge.go:1804-1825`): prefs.setTheme / prefs.setLanguage accept JSON null
+        // -> "system", follow wire-order + null-as-noop on colliding keys, and reject wrong types.
+        let setThemeWireLight = await mock.dispatchRawJSON(
+            type: "prefs.setTheme",
+            rawJSONPayload: #"{"theme":"dark","THEME":"light"}"#
+        )
+        XCTAssertTrue(setThemeWireLight.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "light")
+
+        for rawThemeNull in [
+            #"{"theme":null,"THEME":"dark"}"#,
+            #"{"THEME":"dark","theme":null}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.setTheme", rawJSONPayload: rawThemeNull)
+            XCTAssertTrue(resp.ok)
+            await store.refreshAllScopes(scopes: ["core"])
+            XCTAssertEqual(store.core.prefs.theme, "dark")
+        }
+
+        let setLangWireZh = await mock.dispatchRawJSON(
+            type: "prefs.setLanguage",
+            rawJSONPayload: #"{"language":"en","LANGUAGE":"zh-Hans"}"#
+        )
+        XCTAssertTrue(setLangWireZh.ok)
+        let setLangNullNoop = await mock.dispatchRawJSON(
+            type: "prefs.setLanguage",
+            rawJSONPayload: #"{"LANGUAGE":"zh-Hans","language":null}"#
+        )
+        XCTAssertTrue(setLangNullNoop.ok)
+
+        for badSetThemeRaw in [
+            #"{"THEME":true}"#,
+            #"{"theme":"light","THEME":true}"#,
+            #"{"THEME":true,"theme":"light"}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.setTheme", rawJSONPayload: badSetThemeRaw)
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
+        for badSetLangRaw in [
+            #"{"LANGUAGE":123}"#,
+            #"{"language":"en","LANGUAGE":123}"#,
+            #"{"LANGUAGE":123,"language":"en"}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.setLanguage", rawJSONPayload: badSetLangRaw)
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "dark")
+        XCTAssertEqual(store.core.prefs.language, "zh-Hans")
+
+        let nullThemeResp = await mock.dispatchRawJSON(type: "prefs.setTheme", rawJSONPayload: #"{"theme":null,"THEME":null}"#)
+        XCTAssertTrue(nullThemeResp.ok)
+        let countBeforeNullLang = recordedOpenTitles.count
+        let nullLangResp = await mock.dispatchRawJSON(type: "prefs.setLanguage", rawJSONPayload: #"{"language":null,"LANGUAGE":null}"#)
+        XCTAssertTrue(nullLangResp.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "system")
+        XCTAssertEqual(store.core.prefs.language, "system")
+        XCTAssertEqual(store.languagePreference, .system)
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, systemCode)
+        if systemCode != "zh-Hans" {
+            XCTAssertEqual(recordedOpenTitles.count, countBeforeNullLang + 1)
+            XCTAssertEqual(recordedOpenTitles.last, expectedSystemOpen)
+        }
+    }
+
     func testHostBridgeRouterWiredPushHandlersReplaceWave1Stubs() {
         let router = HostBridgeRouter(secretStore: InMemorySecretStore())
         let token = "apns:" + String(repeating: "fe", count: 32)

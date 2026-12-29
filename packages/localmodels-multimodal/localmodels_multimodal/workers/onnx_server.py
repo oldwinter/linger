@@ -17,6 +17,7 @@ import binascii
 import errno
 import hmac
 import io
+import ipaddress
 import json
 import math
 import os
@@ -219,13 +220,105 @@ def _check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
         raise ClientDisconnectedError("client disconnected during ONNX inference")
 
 
+_IPV6_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in (
+        "EAFNOSUPPORT",
+        "EPROTONOSUPPORT",
+        "EADDRNOTAVAIL",
+        "WSAEAFNOSUPPORT",
+        "WSAEPROTONOSUPPORT",
+        "WSAEADDRNOTAVAIL",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _is_valid_port(port_text: str) -> bool:
+    if not port_text or len(port_text) > 5 or not port_text.isascii() or not port_text.isdigit():
+        return False
+    port = int(port_text)
+    return 1 <= port <= 65535
+
+
 def _is_loopback_host(host: str) -> bool:
-    cleaned = host.strip().lower()
-    if cleaned.startswith("[") and "]" in cleaned:
-        cleaned = cleaned[1 : cleaned.index("]")]
-    elif ":" in cleaned and cleaned.count(":") == 1:
-        cleaned = cleaned.split(":", 1)[0]
-    return cleaned in ("127.0.0.1", "localhost", "::1")
+    """Validate an RFC 3986 HTTP Host header value targeting loopback only."""
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip(" \t")
+    if not cleaned:
+        return False
+    for ch in cleaned:
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "@/\\?#":
+            return False
+
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end <= 1:
+            return False
+        rest = cleaned[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not _is_valid_port(rest[1:]):
+                return False
+        inner = cleaned[1:end]
+        if "[" in inner or "]" in inner or "%" in inner:
+            return False
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            return False
+        return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is None and ip.is_loopback
+
+    if "[" in cleaned or "]" in cleaned:
+        return False
+
+    if ":" in cleaned:
+        hostname, port_text = cleaned.split(":", 1)
+        if ":" in port_text or not _is_valid_port(port_text):
+            return False
+    else:
+        hostname = cleaned
+
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip.is_loopback
+
+
+def _normalize_loopback_bind_host(host: str) -> Tuple[str, int]:
+    """Validate and normalize a server bind host, returning (host, address_family)."""
+    if not isinstance(host, str):
+        raise ValueError("Bind host must be a non-empty loopback address.")
+    cleaned = host.strip(" \t")
+    if not cleaned:
+        raise ValueError("Bind host must be a non-empty loopback address.")
+    for ch in cleaned:
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "@/\\?#[]%":
+            raise ValueError(f"Invalid loopback bind host: {host!r}")
+    if cleaned.lower() == "localhost":
+        return "localhost", socket.AF_INET
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Invalid loopback bind host: {host!r}") from exc
+    if isinstance(ip, ipaddress.IPv4Address):
+        if not ip.is_loopback:
+            raise ValueError(f"Refusing to bind to non-loopback IPv4 address: {host!r}")
+        return str(ip), socket.AF_INET
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None or not ip.is_loopback:
+            raise ValueError(f"Refusing to bind to non-loopback IPv6 address: {host!r}")
+        if not socket.has_ipv6:
+            raise ValueError(
+                f"Cannot bind to IPv6 loopback host {str(ip)!r}: IPv6 is not supported on this host."
+            )
+        return str(ip), socket.AF_INET6
+    raise ValueError(f"Refusing to bind to non-loopback host: {host!r}")
 
 
 def _detect_image_mime(raw: bytes) -> Optional[str]:
@@ -1476,9 +1569,53 @@ class _ONNXHTTPServer(ThreadingHTTPServer):
         runtime: ONNXInferenceRuntime,
         auth_token: str,
     ) -> None:
+        raw_host, port = server_address
+        bind_host, family = _normalize_loopback_bind_host(raw_host)
+        if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
+            raise ValueError(f"Port must be in range 0..65535, got {port!r}")
+        self.address_family = family
+        self._bind_host = bind_host
         self.runtime = runtime
         self.auth_token = auth_token
-        super().__init__(server_address, _ONNXRequestHandler)
+        try:
+            super().__init__((bind_host, port), _ONNXRequestHandler)
+        except OSError as exc:
+            self._raise_if_ipv6_unsupported(exc, bind_host)
+            raise
+
+    def _raise_if_ipv6_unsupported(self, exc: OSError, bind_host: str) -> None:
+        if self.address_family != socket.AF_INET6:
+            return
+        winerror = getattr(exc, "winerror", None)
+        if isinstance(exc, socket.gaierror) or (
+            exc.errno in _IPV6_UNSUPPORTED_ERRNOS or winerror in _IPV6_UNSUPPORTED_ERRNOS
+        ):
+            raise ValueError(
+                f"Cannot bind to IPv6 loopback host {bind_host!r}: {exc}"
+            ) from exc
+
+    def server_bind(self) -> None:
+        try:
+            super().server_bind()
+        except OSError as exc:
+            bind_host = getattr(self, "_bind_host", str(self.server_address[0]))
+            self._raise_if_ipv6_unsupported(exc, bind_host)
+            raise
+
+
+class _ONNXHTTPServerV6(_ONNXHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _create_onnx_http_server(
+    host: str,
+    port: int,
+    runtime: ONNXInferenceRuntime,
+    auth_token: str,
+) -> _ONNXHTTPServer:
+    bind_host, family = _normalize_loopback_bind_host(host)
+    server_cls = _ONNXHTTPServerV6 if family == socket.AF_INET6 else _ONNXHTTPServer
+    return server_cls((bind_host, port), runtime, auth_token)
 
 
 class _ONNXRequestHandler(BaseHTTPRequestHandler):
@@ -1528,8 +1665,8 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"error": {"code": code, "message": message}})
 
     def _check_security_and_auth(self) -> bool:
-        host_header = self.headers.get("Host", "").strip()
-        if host_header and not _is_loopback_host(host_header):
+        host_header = self.headers.get("Host")
+        if host_header is not None and host_header != "" and not _is_loopback_host(host_header):
             self._send_error_json(
                 HTTPStatus.FORBIDDEN,
                 "FORBIDDEN_HOST",
@@ -1761,8 +1898,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if not _is_loopback_host(args.host):
-        sys.stderr.write("Refusing to bind ONNX server to non-loopback address.\n")
+    try:
+        bind_host, _family = _normalize_loopback_bind_host(args.host)
+    except ValueError as exc:
+        sys.stderr.write(f"Refusing to bind ONNX server: {exc}\n")
         return 2
     if args.port < 0 or args.port > 65535:
         sys.stderr.write("Port must be in range 0..65535.\n")
@@ -1777,7 +1916,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rerank_dir=Path(args.rerank_dir) if args.rerank_dir else None,
         ocr_dir=Path(args.ocr_dir) if args.ocr_dir else None,
     )
-    server = _ONNXHTTPServer((args.host, args.port), runtime, token)
+    try:
+        server = _create_onnx_http_server(bind_host, args.port, runtime, token)
+    except (ValueError, OSError) as exc:
+        sys.stderr.write(f"Failed to bind ONNX server: {exc}\n")
+        return 2
     bound_host, bound_port = server.server_address[:2]
 
     def _shutdown_signal(_signum: int, _frame: Any) -> None:

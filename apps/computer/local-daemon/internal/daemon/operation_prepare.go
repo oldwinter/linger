@@ -337,6 +337,10 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 		})
 	}
 	mcpPrepareFailed := false
+	// A speculative catalog cannot pin an incomplete set of tools to a later turn.
+	if err == nil && proxies != nil && proxies.LocalToolsPending {
+		err = errors.New("local connector discovery is pending")
+	}
 	if err == nil {
 		spec.MCPConfig = proxies.Config()
 		spec.TrustedLocalMCPTools = proxies.LocalToolNames()

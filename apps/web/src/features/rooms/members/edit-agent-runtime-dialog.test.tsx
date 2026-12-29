@@ -639,6 +639,75 @@ describe("EditAgentRuntimeDialog", () => {
     expect(screen.getByRole("button", { name: "Save Runtime" })).toBeDisabled();
   });
 
+  it("keeps the selected ACP plugin through sign-in and only submits its model", async () => {
+    const onSave = vi.fn();
+    const queryClient = new QueryClient();
+    const first = [{ id: "first/ready", label: "First · Ready" }];
+    const second = [
+      { id: "second/basic", label: "Basic" },
+      { id: "second/pro", label: "Pro", is_default: true },
+    ];
+    function inventory(ready: boolean): TeamHubLocalComputerPage {
+      const pc = localComputer("computer-old", "Old Mac", "online");
+      const runtime = {
+        capabilities: ["runtime" as const],
+        enabled: true,
+        installed: true,
+        source: "local" as const,
+        allowed_env: [],
+        configured_env_keys: [],
+      };
+      return {
+        items: [
+          {
+            ...pc,
+            runtimes: [
+              ...pc.runtimes,
+              {
+                type: "acp",
+                status: "ready",
+                models: ready ? [...first, ...second] : first,
+              },
+            ],
+            local_plugins: [
+              {
+                ...runtime,
+                id: "first",
+                name: "First",
+                status: "ready",
+                models: first,
+              },
+              {
+                ...runtime,
+                id: "second",
+                name: "Second",
+                status: ready ? "ready" : "authentication_required",
+                models: ready ? second : [],
+              },
+            ],
+          },
+        ],
+      };
+    }
+    renderDialog({ computersOverride: inventory(false), onSave, queryClient });
+    await choose("Runtime", "Second", "Sign-in required");
+    expect(setting("Runtime")).toHaveTextContent("Second");
+    expect(setting("Model")).toBeDisabled();
+    const save = screen.getByRole("button", { name: "Save Runtime" });
+    expect(save).toBeDisabled();
+    await act(async () => {
+      queryClient.setQueryData(
+        localComputersQueryKey("tenant-northstar"),
+        inventory(true),
+      );
+    });
+    await waitFor(() => expect(setting("Model")).toHaveTextContent("Pro"));
+    fireEvent.click(save);
+    expect(onSave).toHaveBeenCalledWith({
+      runtime: expect.objectContaining({ model: "second/pro" }),
+    });
+  });
+
   it("ignores stale model entries on a non-ready runtime until it turns ready", async () => {
     const onSave = vi.fn<(input: AgentRuntimeUpdateInput) => void>();
     const computer = localComputer("computer-old", "Old Mac", "online");
@@ -1647,6 +1716,76 @@ describe("EditAgentRuntimeDialog", () => {
         }),
       }),
     });
+  });
+
+  it("tells an imported local model from a downloaded one of the same name", async () => {
+    const downloaded = "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B";
+    const imported = "localmodels-lib-local-qwen3-4b-q4-k-m/Qwen3-4B";
+    const row = (id: string, piModel: string) => ({
+      model: {
+        availability: { downloadable: true },
+        context_tokens: 32_768,
+        description: "",
+        display_name: "Qwen3 4B",
+        download_bytes: 2_600_000_000,
+        fit: "gpu" as const,
+        id,
+        memory_bytes: 3_000_000_000,
+        name: "Qwen3 4B (Q4_K_M)",
+        pi_model: piModel,
+        pool: "gpu:0",
+        quant: "Q4_K_M",
+        recommended: false,
+        state: "loaded" as const,
+        vision: false,
+      },
+      used_by: [],
+    });
+    const agent = localCodexAgent();
+    renderDialog({
+      api: mockLocalModelsApi({
+        models: [
+          row("qwen3-4b:Q4_K_M", downloaded),
+          row("local-qwen3-4b:Q4_K_M", imported),
+        ],
+      }),
+      computersOverride: {
+        items: [
+          localComputer("computer-old", "GPU Rig", "online", {
+            runtimes: [
+              {
+                models: [downloaded, imported].map((id) => ({
+                  id,
+                  label: "Qwen3 4B (Q4_K_M)",
+                })),
+                status: "ready",
+                type: "pi",
+              },
+            ],
+          }),
+        ],
+      },
+      onSave: vi.fn(),
+      registration: {
+        ...agent,
+        runtime: {
+          ...agent.runtime,
+          model: downloaded,
+          placement: { ...agent.runtime.placement!, runtime_type: "pi" },
+        },
+      },
+    });
+
+    const list = await openSetting("Model");
+    await within(list).findByText("Local · Imported");
+    expect(
+      within(list)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      expect.stringMatching(/^Qwen3 4B.*Local$/u),
+      expect.stringMatching(/^Qwen3 4B.*Local · Imported$/u),
+    ]);
   });
 
   it("renders PolyStrata/llama.cpp engine pills, without quantization or running state, for dual-engine local Pi installs", async () => {

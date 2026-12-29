@@ -16,7 +16,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -120,7 +119,7 @@ func (d *Daemon) handleProviderPrepareWithComposeSeq(ctx context.Context, stream
 		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Runtime is not enabled on this Computer", 0)
 	}
 	if !supportsProviderPrepareRuntime(command.RuntimeType) {
-		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, and Antigravity", 0)
+		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, Antigravity, and ACP", 0)
 	}
 	key := command.ExecutionContextKey
 	runtimeModel := providerPrepareRequestedModel(command.RuntimeType, request.Runtime)
@@ -203,7 +202,8 @@ func (d *Daemon) handleProviderPrepareWithComposeSeq(ctx context.Context, stream
 	}
 	// Only a cold predecessor owns the runtime home. Recheck residency after
 	// canceling a read-only resolve so its replacement stays off the start path.
-	if supersedes == nil && touchParked(command.RuntimeType, key) {
+	// External runtimes must compare the plugin identity in the launch shape.
+	if supersedes == nil && command.RuntimeType != "acp" && touchParked(command.RuntimeType, key) {
 		// Every presence hint is a prepare; a Context that already has a parked
 		// process for the requested Runtime is ready without resolving or
 		// projecting anything again, while renewing an unadopted prestart's
@@ -259,7 +259,7 @@ func (d *Daemon) handleProviderPrepareWithComposeSeq(ctx context.Context, stream
 }
 
 func supportsProviderPrepareRuntime(runtimeType string) bool {
-	return runtimeType == "codex" || runtimeType == "claude" || runtimeType == "pi" || runtimeType == "antigravity"
+	return runtimeType == "codex" || runtimeType == "claude" || runtimeType == "pi" || runtimeType == "antigravity" || runtimeType == "acp"
 }
 
 func (d *Daemon) runProviderPrepare(connCtx, ctx context.Context, stream transport.Stream, command protocol.Command, request providerPrepareRequest, entry *providerPrepare, supersedes *providerPrepare) {
@@ -325,7 +325,7 @@ func (d *Daemon) runProviderPrepare(connCtx, ctx context.Context, stream transpo
 
 func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protocol.Command, request providerPrepareRequest, parkedOnly bool) (provider.OperationSpec, string, string) {
 	if !supportsProviderPrepareRuntime(command.RuntimeType) {
-		return provider.OperationSpec{}, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, and Antigravity"
+		return provider.OperationSpec{}, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, Antigravity, and ACP"
 	}
 	start := map[string]any{
 		"kind": "run.start", "runtime": request.Runtime,
@@ -344,7 +344,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	canProject := !parkedOnly && !d.contextHasActiveOperation(command)
 	if canProject {
 		if err := d.ensureContextView(ctx, command, command.ContextViewRef); err != nil {
-			return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+			return provider.OperationSpec{}, "not_eligible", "Context View unavailable: " + preAdmissionFailureReason(err, "ensure_failed")
 		}
 	}
 	spec, err := d.operationResolver.Resolve(ctx, command, payload)
@@ -352,7 +352,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 		if parkedOnly {
 			return provider.OperationSpec{}, "already_ready", "Provider process is already parked for this Context"
 		}
-		return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+		return provider.OperationSpec{}, "not_eligible", "Operation resolve failed: " + preAdmissionFailureReason(err, "resolve_failed")
 	}
 	spec = bindOperationSpec(command, spec)
 	// Provider prepares for Meta Rooms are the only prepares whose later
@@ -361,9 +361,9 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	_, _, isMetaRoom := parseMetaRoomContextKey(command.ExecutionContextKey)
 	spec.PrepareRunCommunicationShape = isMetaRoom && d.runCommunicationPrepareAllowed(command.ExecutionContextKey) &&
 		command.RuntimeType != "codex" && native.RuntimeSupportsRunCommunication(command.RuntimeType)
-	// A Claude or Pi pre-start may create its session. Codex and Antigravity
+	// A Claude or Pi pre-start may create its session. Codex, Antigravity, and ACP
 	// also prepare blank rooms that have no retained session yet.
-	resumable := command.RuntimeType == "codex" || command.RuntimeType == "antigravity" || spec.ResumeSessionID != "" || spec.CreateProviderSessionID != ""
+	resumable := command.RuntimeType == "codex" || command.RuntimeType == "antigravity" || command.RuntimeType == "acp" || spec.ResumeSessionID != "" || spec.CreateProviderSessionID != ""
 	if spec.Provider != command.RuntimeType || spec.OperationKind != "run.start" || !resumable {
 		if parkedOnly {
 			return provider.OperationSpec{}, "already_ready", "Provider process is already parked for this Context"
@@ -386,7 +386,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 			}
 		} else if localmodels.IsByokRuntimeModel(spec.Model) {
 			if _, err := d.ensureModelGateway(ctx, spec.Provider, spec.Model, false); err != nil {
-				return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+				return provider.OperationSpec{}, "not_eligible", "Model gateway unavailable: " + preAdmissionFailureReason(err, "gateway_unavailable")
 			}
 		}
 	}
@@ -394,20 +394,21 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	// run.start will populate, only for a Context with a locally bound CLI.
 	if canProject && spec.Environment["TEAMHUB_CONFIG"] != "" {
 		if err := lingercontext.PrepareCLIDirectory(spec.ContextWorkspaceDir()); err != nil {
-			return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+			return provider.OperationSpec{}, "not_eligible", "TeamHub CLI directory unavailable: " + preAdmissionFailureReason(err, "prepare_failed")
 		}
 	}
 	d.applyLocalModelPiProfile(&spec)
 	spec.SupportsActivityProgress = d.activityProgress.Load()
 	spec.SupportsModelResponseTelemetry = d.modelResponseTelemetry.Load()
 	spec.SupportsModelResponseTruncation = d.modelResponseTruncation.Load()
+	spec.SupportsModelResponsePromptCache = d.modelResponsePromptCache.Load()
 	d.applyPinnedMinimalSkills(&spec)
 	return spec, "", ""
 }
 
 // executeProviderPrepare resolves the start's spec through the same resolver
 // as run.start, without input, and parks a resumed thread (Codex) or a
-// pre-started CLI (Claude, Pi, Antigravity). It never submits a turn and never
+// pre-started CLI (Claude, Pi, Antigravity, ACP). It never submits a turn and never
 // fails a real start.
 func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Command, request providerPrepareRequest, entry *providerPrepare, parkedOnly bool) (outcome, reason string, resolved provider.OperationSpec, specReady bool) {
 	spec, earlyOutcome, earlyReason := d.resolveProviderPrepareSpec(ctx, command, request, parkedOnly)
@@ -434,9 +435,9 @@ func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Co
 			return "failed", "Provider prepare deadline exceeded", provider.OperationSpec{}, false
 		}
 		if errors.Is(err, native.ErrProviderPrepareNotEligible) {
-			return "not_eligible", redact.Text(err.Error()), provider.OperationSpec{}, false
+			return "not_eligible", "Provider session is not eligible for provider preparation", provider.OperationSpec{}, false
 		}
-		return "failed", redact.Text(err.Error()), provider.OperationSpec{}, false
+		return "failed", "Provider preparation failed: " + preAdmissionFailureReason(err, "prepare_failed"), provider.OperationSpec{}, false
 	}
 	if result.PreparedParked {
 		return "ready", "", spec, true
@@ -556,7 +557,7 @@ func (d *Daemon) sendProviderPrepared(ctx context.Context, stream transport.Stre
 	}
 	slog.Info("runner.provider.prepare", "phase", outcome, "prepare_id", prepareID,
 		"execution_context_key", command.ExecutionContextKey, "duration_ms", duration.Milliseconds(),
-		"reason", redact.Text(payload.Reason))
+		"reason", payload.Reason)
 	return stream.Send(ctx, protocol.Event{
 		Type: protocol.EventProviderPrepared, ProtocolVersion: command.ProtocolVersion, CommandID: command.CommandID,
 		SentAt: time.Now().UTC(), Payload: mustJSON(payload),

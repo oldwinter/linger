@@ -12,7 +12,11 @@ import type { Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
 import {
+  asNonEmptyString,
+  asRecord,
+  asString,
   clampPct,
+  finiteNumber,
   formatInteger,
   formatMs,
   formatRate,
@@ -41,67 +45,69 @@ function stageBadgeTone(
 }
 
 function resolveDisplayedSlots(
-  inference: SystemTelemetryInference,
+  inference: SystemTelemetryInference | null | undefined,
 ): readonly SystemTelemetrySlot[] {
-  const slots = Array.isArray(inference.slots)
-    ? inference.slots.filter((slot): slot is SystemTelemetrySlot =>
-        Boolean(slot && typeof slot === "object"),
+  const slots = Array.isArray(inference?.slots)
+    ? inference.slots.filter(
+        (slot): slot is SystemTelemetrySlot => asRecord(slot) !== null,
       )
     : [];
   if (slots.length > 0) {
     return slots.slice(0, 8);
   }
-  if (!(inference.total_slots > 0)) {
+  const totalSlots = finiteNumber(inference?.total_slots) ?? 0;
+  if (!(totalSlots > 0)) {
     return [];
   }
-  const requests = Array.isArray(inference.requests)
-    ? inference.requests.filter((request): request is SystemTelemetryRequest =>
-        Boolean(request && typeof request === "object"),
+  const requests = Array.isArray(inference?.requests)
+    ? inference.requests.filter(
+        (request): request is SystemTelemetryRequest =>
+          asRecord(request) !== null,
       )
     : [];
-  const loadedModels = Array.isArray(inference.loaded_models)
+  const loadedModels = Array.isArray(inference?.loaded_models)
     ? inference.loaded_models.filter(
-        (model): model is NonNullable<typeof model> =>
-          Boolean(model && typeof model === "object"),
+        (model): model is NonNullable<typeof model> => asRecord(model) !== null,
       )
     : [];
-  return Array.from(
-    { length: Math.min(8, inference.total_slots) },
-    (_, index) => {
-      const matchingReq = requests.find(
-        (request) =>
-          request.slot_id === index &&
-          (request.stage === "prefilling" || request.stage === "decoding"),
-      );
-      return {
-        id: index,
-        model_id: matchingReq?.model_id ?? loadedModels[0]?.id ?? "local",
-        busy: Boolean(matchingReq),
-        n_ctx: loadedModels[0]?.context_window ?? null,
-        prompt_tokens: matchingReq?.prompt_tokens ?? null,
-        prompt_processed: matchingReq?.prompt_processed ?? null,
-        cached_prompt_tokens: matchingReq?.cached_prompt_tokens ?? null,
-        decoded_tokens: matchingReq?.decoded_tokens ?? null,
-        live_decode_tok_s: matchingReq?.live_decode_tok_s ?? null,
-        client: matchingReq?.client ?? null,
-      };
-    },
-  );
+  return Array.from({ length: Math.min(8, totalSlots) }, (_, index) => {
+    const matchingReq = requests.find(
+      (request) =>
+        request.slot_id === index &&
+        (request.stage === "prefilling" || request.stage === "decoding"),
+    );
+    return {
+      id: index,
+      model_id:
+        asNonEmptyString(matchingReq?.model_id) ??
+        asNonEmptyString(loadedModels[0]?.id) ??
+        "local",
+      busy: Boolean(matchingReq),
+      n_ctx: finiteNumber(loadedModels[0]?.context_window),
+      prompt_tokens: finiteNumber(matchingReq?.prompt_tokens),
+      prompt_processed: finiteNumber(matchingReq?.prompt_processed),
+      cached_prompt_tokens: finiteNumber(matchingReq?.cached_prompt_tokens),
+      decoded_tokens: finiteNumber(matchingReq?.decoded_tokens),
+      live_decode_tok_s: finiteNumber(matchingReq?.live_decode_tok_s),
+      client: asNonEmptyString(matchingReq?.client),
+    };
+  });
 }
 
 export function InferenceLedgerPanel({
   inference,
 }: {
-  readonly inference: SystemTelemetryInference;
+  readonly inference: SystemTelemetryInference | null | undefined;
 }) {
   const { language, t } = useTranslation();
-  const requests = Array.isArray(inference.requests)
-    ? inference.requests.filter((request): request is SystemTelemetryRequest =>
-        Boolean(request && typeof request === "object"),
+  const requests = Array.isArray(inference?.requests)
+    ? inference.requests.filter(
+        (request): request is SystemTelemetryRequest =>
+          asRecord(request) !== null,
       )
     : [];
   const [expandedReqId, setExpandedReqId] = useState<string | null>(
-    () => requests[0]?.id ?? null,
+    () => asNonEmptyString(requests[0]?.id) ?? null,
   );
   const displayedSlots = resolveDisplayedSlots(inference);
 
@@ -127,19 +133,21 @@ export function InferenceLedgerPanel({
 
       {requests.length > 0 ? (
         <div className="mt-3 divide-y divide-border overflow-hidden rounded-xl border border-border">
-          {requests.slice(0, 8).map((request) => (
-            <RequestLedgerRow
-              isOpen={expandedReqId === request.id}
-              key={request.id}
-              language={language}
-              onToggle={() =>
-                setExpandedReqId(
-                  expandedReqId === request.id ? null : request.id,
-                )
-              }
-              request={request}
-            />
-          ))}
+          {requests.slice(0, 8).map((request, index) => {
+            const reqKey = asNonEmptyString(request.id) ?? `req-${index}`;
+            return (
+              <RequestLedgerRow
+                isOpen={expandedReqId === reqKey}
+                key={reqKey}
+                language={language}
+                onToggle={() =>
+                  setExpandedReqId(expandedReqId === reqKey ? null : reqKey)
+                }
+                request={request}
+                requestKey={reqKey}
+              />
+            );
+          })}
         </div>
       ) : (
         <div className="mt-3 border-t border-border/60 px-1 pt-5 pb-3 text-center text-xs text-muted-foreground">
@@ -155,16 +163,16 @@ function SlotStripGrid({
   language,
   slots,
 }: {
-  readonly inference: SystemTelemetryInference;
+  readonly inference: SystemTelemetryInference | null | undefined;
   readonly language: Language;
   readonly slots: readonly SystemTelemetrySlot[];
 }) {
   const { t } = useTranslation();
-  const deferredCount = inference.requests_deferred ?? 0;
+  const deferredCount = finiteNumber(inference?.requests_deferred) ?? 0;
 
   const safeSlots = Array.isArray(slots)
-    ? slots.filter((slot): slot is SystemTelemetrySlot =>
-        Boolean(slot && typeof slot === "object"),
+    ? slots.filter(
+        (slot): slot is SystemTelemetrySlot => asRecord(slot) !== null,
       )
     : [];
 
@@ -198,43 +206,50 @@ function SlotStripGrid({
   return (
     <div className="mt-3 space-y-2">
       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-        {safeSlots.map((slot) => {
-          const loadedModels = Array.isArray(inference.loaded_models)
+        {safeSlots.map((slot, index) => {
+          const loadedModels = Array.isArray(inference?.loaded_models)
             ? inference.loaded_models.filter(
                 (model): model is NonNullable<typeof model> =>
-                  Boolean(model && typeof model === "object"),
+                  asRecord(model) !== null,
               )
             : [];
+          const slotId = finiteNumber(slot.id) ?? index;
+          const slotModelId = asString(slot.model_id);
+          const slotClient = asNonEmptyString(slot.client);
+          const slotNCtx = finiteNumber(slot.n_ctx);
+          const modelCtx = finiteNumber(
+            loadedModels.find((model) => model.id === slotModelId)
+              ?.context_window,
+          );
           const cap =
-            slot.n_ctx && slot.n_ctx > 0
-              ? slot.n_ctx
-              : (loadedModels.find((model) => model.id === slot.model_id)
-                  ?.context_window ?? 32_768);
-          const cached = slot.cached_prompt_tokens ?? 0;
-          const processed = slot.prompt_processed ?? 0;
-          const decoded = slot.decoded_tokens ?? 0;
+            slotNCtx && slotNCtx > 0 ? slotNCtx : (modelCtx ?? 32_768);
+          const cached = finiteNumber(slot.cached_prompt_tokens) ?? 0;
+          const processed = finiteNumber(slot.prompt_processed) ?? 0;
+          const decoded = finiteNumber(slot.decoded_tokens) ?? 0;
+          const liveDecode = finiteNumber(slot.live_decode_tok_s);
           const cachedPct = clampPct((cached / Math.max(1, cap)) * 100);
           const prefillPct = clampPct(
             (Math.max(0, processed - cached) / Math.max(1, cap)) * 100,
           );
           const decodePct = clampPct((decoded / Math.max(1, cap)) * 100);
 
-          const statusDetail = !slot.busy
-            ? t(m.slotIdle)
-            : slot.live_decode_tok_s != null && slot.live_decode_tok_s > 0
-              ? `${slot.client ? `${slot.client} · ` : ""}${formatRate(slot.live_decode_tok_s, language)} ${t(m.tokPerSec)}`
-              : slot.client
-                ? `${slot.client} · ${t(m.slotPrefilling)}`
-                : t(m.slotBusy);
+          const statusDetail =
+            slot.busy !== true
+              ? t(m.slotIdle)
+              : liveDecode != null && liveDecode > 0
+                ? `${slotClient ? `${slotClient} \u00b7 ` : ""}${formatRate(liveDecode, language)} ${t(m.tokPerSec)}`
+                : slotClient
+                  ? `${slotClient} \u00b7 ${t(m.slotPrefilling)}`
+                  : t(m.slotBusy);
 
           return (
             <div
               className="rounded-lg border border-border/80 bg-background/60 px-2.5 py-2 text-[11px] tabular-nums"
-              key={`${slot.model_id}-${slot.id}`}
+              key={`${slotModelId}-${slotId}`}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="shrink-0 font-mono font-medium text-foreground">
-                  {t(m.slotLabel, { id: slot.id })}
+                  {t(m.slotLabel, { id: slotId })}
                 </span>
                 <span className="min-w-0 truncate text-muted-foreground">
                   {statusDetail}
@@ -290,11 +305,13 @@ function RequestLedgerRow({
   language,
   onToggle,
   request,
+  requestKey,
 }: {
   readonly isOpen: boolean;
   readonly language: Language;
   readonly onToggle: () => void;
   readonly request: SystemTelemetryRequest;
+  readonly requestKey: string;
 }) {
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
@@ -308,24 +325,27 @@ function RequestLedgerRow({
           ? t(m.stageDecoding)
           : request.stage === "completed"
             ? t(m.stageCompleted)
-            : String(request.stage ?? "");
+            : asString(request.stage);
 
-  const gw = Math.max(0, request.gateway_ms);
-  const pre = Math.max(0, request.prefill_ms);
-  const dec = Math.max(0, request.decode_ms);
+  const clientLabel = asString(request.client);
+  const modelNameLabel = asString(request.model_name);
+  const liveDecodeTokS = finiteNumber(request.live_decode_tok_s);
+  const contextUsedPct = finiteNumber(request.context_used_pct);
+  const gw = Math.max(0, finiteNumber(request.gateway_ms) ?? 0);
+  const pre = Math.max(0, finiteNumber(request.prefill_ms) ?? 0);
+  const dec = Math.max(0, finiteNumber(request.decode_ms) ?? 0);
   const barTotal = Math.max(1, gw + pre + dec);
+  const promptTokens = finiteNumber(request.prompt_tokens) ?? 0;
+  const cachedPromptTokens = finiteNumber(request.cached_prompt_tokens) ?? 0;
   const cachedRatio =
-    request.prompt_tokens > 0 && request.cached_prompt_tokens > 0
-      ? Math.min(
-          1,
-          Math.max(0, request.cached_prompt_tokens / request.prompt_tokens),
-        )
+    promptTokens > 0 && cachedPromptTokens > 0
+      ? Math.min(1, Math.max(0, cachedPromptTokens / promptTokens))
       : 0;
   const cachedPre = pre * cachedRatio;
   const freshPre = Math.max(0, pre - cachedPre);
   const prefixHitPct =
-    request.prompt_tokens > 0
-      ? Math.round((request.cached_prompt_tokens / request.prompt_tokens) * 100)
+    promptTokens > 0
+      ? Math.round((cachedPromptTokens / promptTokens) * 100)
       : null;
 
   return (
@@ -346,10 +366,10 @@ function RequestLedgerRow({
             {stageText}
           </StatusPill>
           <span className="min-w-0 truncate font-medium text-foreground">
-            {request.client}
+            {clientLabel}
           </span>
           <span className="hidden min-w-0 truncate text-muted-foreground sm:inline">
-            {request.model_name}
+            {modelNameLabel}
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-0.5 pl-5 font-mono text-[11px] tabular-nums text-muted-foreground sm:justify-end sm:pl-0">
@@ -362,8 +382,8 @@ function RequestLedgerRow({
             {formatInteger(request.decoded_tokens, language)} {t(m.tokensUnit)}
           </span>
           <span className="font-semibold text-foreground sm:w-18 sm:text-right">
-            {request.live_decode_tok_s != null && request.live_decode_tok_s > 0
-              ? `${formatRate(request.live_decode_tok_s, language)} ${t(m.tokPerSec)}`
+            {liveDecodeTokS != null && liveDecodeTokS > 0
+              ? `${formatRate(liveDecodeTokS, language)} ${t(m.tokPerSec)}`
               : t(m.unavailableValue)}
           </span>
         </div>
@@ -374,7 +394,7 @@ function RequestLedgerRow({
           <motionElem.div
             animate={{ opacity: 1, y: 0 }}
             className="border-t border-border/60 bg-muted/30 px-3 py-2.5 text-[11px] tabular-nums"
-            data-request-waterfall={request.id}
+            data-request-waterfall={requestKey}
             exit={{ opacity: 0, y: -2 }}
             initial={
               reducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: -2 }
@@ -472,9 +492,9 @@ function RequestLedgerRow({
                 <strong className="text-foreground">
                   {formatMs(request.decode_ms, language)}
                 </strong>
-                {request.context_used_pct != null
-                  ? ` · ${t(m.waterfallContext, {
-                      pct: formatInteger(request.context_used_pct, language),
+                {contextUsedPct != null
+                  ? ` \u00b7 ${t(m.waterfallContext, {
+                      pct: formatInteger(contextUsedPct, language),
                     })}`
                   : ""}
               </span>

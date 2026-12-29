@@ -668,6 +668,27 @@ describe("offline capabilities search", () => {
       ["\u6bcf\u65e5\u7b80\u62a5", "brief today"],
       ["\u623f\u95f4\u901f\u89c8", "room catchup"],
       ["\u6280\u80fd\u81ea\u68c0", "skills preflight"],
+      ["\u56fe\u5e93", "gallery list"],
+      ["\u9690\u85cf\u56fe\u5e93\u56fe\u7247", "gallery hide"],
+      ["\u6062\u590d\u56fe\u5e93\u56fe\u7247", "gallery restore"],
+      [
+        "\u6062\u590d\u5168\u90e8\u56fe\u5e93\u56fe\u7247",
+        "gallery restore-all",
+      ],
+      ["\u6e05\u7a7a\u56fe\u5e93", "gallery clear"],
+      ["\u67e5\u770b\u4f1a\u8bae\u5907\u5fd8", "meetings memo get"],
+      ["\u4fdd\u5b58\u4f1a\u8bae\u5907\u5fd8", "meetings memo set"],
+      ["\u67e5\u770b\u4f1a\u8bae\u9010\u5b57\u7a3f", "meetings transcript get"],
+      [
+        "\u7f16\u8f91\u4f1a\u8bae\u9010\u5b57\u7a3f",
+        "meetings transcript edit",
+      ],
+      ["\u6807\u6ce8\u8bf4\u8bdd\u4eba", "meetings speakers set"],
+      [
+        "\u5220\u9664\u8bf4\u8bdd\u4eba\u6807\u6ce8",
+        "meetings speakers delete",
+      ],
+      ["\u9690\u85cf\u4f1a\u8bae", "meetings hide"],
     ];
     for (const [query, expectedCommand] of zhQueries) {
       const res = await runOffline(["capabilities", "search", query, "--json"]);

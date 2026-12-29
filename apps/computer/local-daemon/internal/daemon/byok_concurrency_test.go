@@ -109,7 +109,7 @@ func TestByokConcurrencyWelcomeGatingAndDisconnectReset(t *testing.T) {
 			t.Fatalf("expected post-welcome runtime_diagnostics with concurrency=4, got %+v", stream.snapshotEvents())
 		}
 
-		if err := d.UpdateRuntimeInventory(context.Background(), []string{"pi"}, diagWithConcurrency6, nil); err != nil {
+		if err := d.UpdateRuntimeInventory(context.Background(), []string{"pi"}, diagWithConcurrency6, nil, nil); err != nil {
 			t.Fatalf("UpdateRuntimeInventory: %v", err)
 		}
 		waitForEvents(t, stream, 3)
@@ -179,7 +179,7 @@ func TestByokConcurrencyWelcomeGatingAndDisconnectReset(t *testing.T) {
 				t.Fatalf("unexpected post-welcome runtime_diagnostics without feature: %+v", ev)
 			}
 		}
-		if err := d.UpdateRuntimeInventory(context.Background(), []string{"pi"}, diagWithConcurrency6, nil); err != nil {
+		if err := d.UpdateRuntimeInventory(context.Background(), []string{"pi"}, diagWithConcurrency6, nil, nil); err != nil {
 			t.Fatalf("UpdateRuntimeInventory: %v", err)
 		}
 		waitForEvents(t, stream, 2)

@@ -4,6 +4,13 @@ export const LOCAL_MODELS_UX_IPC = {
   localModelsUxGetModelPreset: "local-models-ux.get-model-preset",
   localModelsUxSaveModelPreset: "local-models-ux.save-model-preset",
   localModelsUxDeleteModelPreset: "local-models-ux.delete-model-preset",
+  localModelsUxGetOmlxHfRecommendations:
+    "local-models-ux.get-omlx-hf-recommendations",
+  localModelsUxGetOmlxMoeOffloadFit: "local-models-ux.get-omlx-moe-offload-fit",
+  localModelsUxClearOmlxHotCache: "local-models-ux.clear-omlx-hot-cache",
+  localModelsUxClearOmlxSsdCache: "local-models-ux.clear-omlx-ssd-cache",
+  localModelsUxProbeOmlxCache: "local-models-ux.probe-omlx-cache",
+  localModelsUxDownloadOmlxModel: "local-models-ux.download-omlx-model",
   localModelsUxGetModelStorage: "local-models-ux.get-model-storage",
   localModelsUxPreflightRelocate: "local-models-ux.preflight-relocate",
   localModelsUxRelocateModels: "local-models-ux.relocate-models",
@@ -59,10 +66,17 @@ export type LocalModelResetDefaultsResult =
 
 export type LocalModelKVCacheCompression = "" | "off" | "affine8" | "affine4";
 
+export type LocalModelSpeculativeDecoding = "" | "off" | "dflash" | "mtp";
+
 export const LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MIN = 10;
 export const LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MAX = 120;
 export const LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MIN = 256;
 export const LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MAX = 32_768;
+export const LOCAL_MODEL_PRESET_SPECULATIVE_DRAFTER_MAX_LEN = 160;
+export const LOCAL_MODEL_PRESET_LORA_ADAPTER_MAX_LEN = 160;
+export const LOCAL_MODEL_OMLX_CACHE_PROBE_MAX_PROMPT_BYTES = 65_536;
+export const LOCAL_MODEL_OMLX_SELECTED_FILES_MAX_COUNT = 64;
+export const LOCAL_MODEL_OMLX_SELECTED_FILE_MAX_LEN = 256;
 
 export interface LocalModelRuntimePreset {
   readonly contextLength?: number;
@@ -75,6 +89,10 @@ export interface LocalModelRuntimePreset {
   readonly skipVisionEncoder?: boolean;
   readonly gpuPowerLimitW?: number | null;
   readonly thinkingBudgetTokens?: number | null;
+  readonly speculativeDecoding?: LocalModelSpeculativeDecoding;
+  readonly speculativeDrafter?: string;
+  readonly loraAdapter?: string;
+  readonly moeOffloadEnabled?: boolean;
   readonly updatedAt?: string;
 }
 
@@ -113,6 +131,12 @@ export interface LocalModelPresetCapabilities {
   readonly supportsSkipVisionEncoder: boolean;
   readonly supportsGpuPowerLimit: boolean;
   readonly supportsThinkingBudget: boolean;
+  readonly supportsSpeculativeDecoding: boolean;
+  readonly hasActiveLora?: boolean;
+  readonly moeOffloadEnabled?: boolean;
+  readonly hasActiveSpeculative?: boolean;
+  readonly liveConflictsUnknown?: boolean;
+  readonly liveConflictsUnknownReason?: string;
   readonly supportsReloadApply: boolean;
   readonly kvCacheCompressionRequiresReload?: boolean;
   readonly kvCacheCompressionInvalidatesLegacyPrefixCache?: boolean;
@@ -176,6 +200,112 @@ export interface LocalModelPresetDeleteData {
 }
 
 export type LocalModelPresetResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface OmlxHfRecommendationItem {
+  readonly id: string;
+  readonly repoId?: string;
+  readonly catalogModelId?: string;
+  readonly name?: string;
+  readonly category?: string;
+  readonly quantization?: string;
+  readonly estimatedTokS?: number;
+  readonly estimatedMemoryGb?: number;
+  readonly estimatedDiskGb?: number;
+  readonly fitTier?: string;
+  readonly moeOffloadSupported?: boolean;
+  readonly selectedFiles?: readonly string[];
+  readonly reason?: string;
+}
+
+export interface OmlxHfRecommendationsData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly chipGeneration?: string;
+  readonly totalMemoryGb?: number;
+  readonly memoryBandwidthGbps?: number;
+  readonly metalBudgetGb?: number;
+  readonly hardwareTier?: string;
+  readonly recommendations: readonly OmlxHfRecommendationItem[];
+  readonly truncated?: boolean;
+  readonly observedAt?: string;
+}
+
+export interface OmlxMoeOffloadFitRequest {
+  readonly modelId: string;
+}
+
+export interface OmlxMoeOffloadFitData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly modelId?: string;
+  readonly isMoe: boolean;
+  readonly fitsInMemory: boolean;
+  readonly ssdOffloadFeasible: boolean;
+  readonly offloadRecommended: boolean;
+  readonly expertResidentRatio: number;
+  readonly activeMemoryGb?: number;
+  readonly totalModelSizeGb?: number;
+  readonly residentMemoryGb?: number;
+  readonly offloadedMemoryGb?: number;
+  readonly availableMemoryGb?: number;
+  readonly estimatedDecodeTokS?: number;
+  readonly recommendedCacheSizeGb?: number;
+  readonly summary?: string;
+  readonly observedAt?: string;
+}
+
+export interface OmlxCacheClearData {
+  readonly supported: boolean;
+  readonly cleared: boolean;
+  readonly scope: "hot" | "ssd";
+  readonly reason?: string;
+  readonly freedBytes: number;
+  readonly clearedEntries: number;
+  readonly message?: string;
+  readonly observedAt?: string;
+}
+
+export interface OmlxCacheProbeRequest {
+  readonly prompt: string;
+  readonly modelId?: string;
+}
+
+export interface OmlxCacheProbeData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly modelId?: string;
+  readonly totalTokens: number;
+  readonly totalBlocks: number;
+  readonly hotRamBlocks: number;
+  readonly hotRamTokens: number;
+  readonly hotRamRatio: number;
+  readonly coldSsdBlocks: number;
+  readonly coldSsdTokens: number;
+  readonly coldSsdRatio: number;
+  readonly missBlocks: number;
+  readonly missTokens: number;
+  readonly missRatio: number;
+  readonly cacheHitRatio: number;
+  readonly observedAt?: string;
+}
+
+export interface OmlxDownloadModelRequest {
+  readonly modelId: string;
+  readonly selectedFiles?: readonly string[];
+}
+
+export interface OmlxDownloadModelData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly modelId: string;
+  readonly accepted: boolean;
+  readonly selectedFiles?: readonly string[];
+  readonly weightsDir?: string;
+}
+
+export type OmlxWave2Result<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
@@ -258,6 +388,20 @@ export interface DesktopLocalModelsUxApi {
   deleteModelPreset(
     request?: LocalModelPresetDeleteRequest,
   ): Promise<LocalModelPresetResult<LocalModelPresetDeleteData>>;
+  getOmlxHfRecommendations(): Promise<
+    OmlxWave2Result<OmlxHfRecommendationsData>
+  >;
+  getOmlxMoeOffloadFit(
+    request: OmlxMoeOffloadFitRequest,
+  ): Promise<OmlxWave2Result<OmlxMoeOffloadFitData>>;
+  clearOmlxHotCache(): Promise<OmlxWave2Result<OmlxCacheClearData>>;
+  clearOmlxSsdCache(): Promise<OmlxWave2Result<OmlxCacheClearData>>;
+  probeOmlxCache(
+    request: OmlxCacheProbeRequest,
+  ): Promise<OmlxWave2Result<OmlxCacheProbeData>>;
+  downloadOmlxModel(
+    request: OmlxDownloadModelRequest,
+  ): Promise<OmlxWave2Result<OmlxDownloadModelData>>;
   getModelStorage(): Promise<
     LocalModelStorageResult<LocalModelStorageSnapshot>
   >;

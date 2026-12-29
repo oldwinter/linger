@@ -189,33 +189,8 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
 export type ContextTargetResidency = "active" | "suspended";
 export type MetaRoomKind = "direct" | "collaboration";
 export type MetaRoomChannel =
-  | "imessage"
-  | "wechat"
-  | "telegram"
-  | "discord"
-  | "slack"
-  | "dingtalk"
-  | "matrix"
-  | "mattermost";
-
-export const META_ROOM_CHANNELS: ReadonlySet<MetaRoomChannel> = new Set([
-  "imessage",
-  "wechat",
-  "telegram",
-  "discord",
-  "slack",
-  "dingtalk",
-
-  "matrix",
-  "mattermost",
-]);
-
-export function isMetaRoomChannel(value: unknown): value is MetaRoomChannel {
-  return (
-    typeof value === "string" &&
-    META_ROOM_CHANNELS.has(value as MetaRoomChannel)
-  );
-}
+  | string
+  | { readonly capabilities: readonly string[] };
 
 /**
  * TeamHub-trusted identity of the shared Task directory a Context reads

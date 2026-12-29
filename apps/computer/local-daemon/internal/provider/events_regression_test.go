@@ -872,3 +872,78 @@ func TestEventProjectionGatesModelResponseTruncatedReason(t *testing.T) {
 		t.Fatalf("truncated_reason = %v, want %q", wireOn["truncated_reason"], native.TruncatedReasonMaxTokens)
 	}
 }
+
+func TestModelRespondedPromptCacheGatedByCapability(t *testing.T) {
+	started := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	observed := started.Add(2 * time.Second)
+	response := native.ModelResponse{
+		Model:                 "claude-sonnet-4-5",
+		StartedAt:             started,
+		FirstItemAt:           started.Add(300 * time.Millisecond),
+		Granularity:           native.GranularityBlock,
+		Usage:                 native.TokenCount{Input: 1200, CacheRead: 18000, CacheWrite: 2000, Output: 400},
+		Engine:                "claude",
+		PromptCacheTTLSeconds: 3600,
+	}
+
+	projOff := eventProjection{
+		operationID:                      "op-cache-off",
+		supportsModelResponseTelemetry:   true,
+		supportsModelResponsePromptCache: false,
+	}
+	wireOff := projOff.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: observed,
+		Response:   &response,
+	})[0].(map[string]any)
+	if _, exists := wireOff["prompt_cache_ttl_seconds"]; exists {
+		t.Fatalf("prompt_cache_ttl_seconds must stay omitted when capability is off: %v", wireOff)
+	}
+	if _, exists := wireOff["prompt_cache_expires_at"]; exists {
+		t.Fatalf("prompt_cache_expires_at must stay omitted when capability is off: %v", wireOff)
+	}
+
+	projOn := eventProjection{
+		operationID:                      "op-cache-on",
+		supportsModelResponseTelemetry:   true,
+		supportsModelResponsePromptCache: true,
+	}
+	wireOn := projOn.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: observed,
+		Response:   &response,
+	})[0].(map[string]any)
+	if wireOn["prompt_cache_ttl_seconds"] != 3600 {
+		t.Fatalf("prompt_cache_ttl_seconds = %v, want 3600", wireOn["prompt_cache_ttl_seconds"])
+	}
+	wantExpires := observed.UTC().Add(time.Hour).Format(time.RFC3339)
+	if wireOn["prompt_cache_expires_at"] != wantExpires {
+		t.Fatalf("prompt_cache_expires_at = %v, want %q", wireOn["prompt_cache_expires_at"], wantExpires)
+	}
+	if _, exists := wireOn["prompt_cache_estimated"]; exists {
+		t.Fatalf("prompt_cache_estimated must stay omitted when exact: %v", wireOn)
+	}
+
+	mixedResponse := response
+	mixedResponse.PromptCacheTTLSeconds = 300
+	mixedResponse.PromptCacheEstimated = true
+	wireMixedOff := projOff.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: observed,
+		Response:   &mixedResponse,
+	})[0].(map[string]any)
+	if _, exists := wireMixedOff["prompt_cache_estimated"]; exists {
+		t.Fatalf("prompt_cache_estimated must stay omitted when capability is off: %v", wireMixedOff)
+	}
+	wireMixedOn := projOn.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: observed,
+		Response:   &mixedResponse,
+	})[0].(map[string]any)
+	if wireMixedOn["prompt_cache_ttl_seconds"] != 300 {
+		t.Fatalf("mixed prompt_cache_ttl_seconds = %v, want 300", wireMixedOn["prompt_cache_ttl_seconds"])
+	}
+	if wireMixedOn["prompt_cache_estimated"] != true {
+		t.Fatalf("mixed prompt_cache_estimated = %v, want true", wireMixedOn["prompt_cache_estimated"])
+	}
+}

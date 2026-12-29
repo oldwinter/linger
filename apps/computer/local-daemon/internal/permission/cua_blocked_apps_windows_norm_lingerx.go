@@ -44,6 +44,14 @@ var cuaAppExecutableSuffixes = []string{
 	".bat",
 	".cmd",
 	".msi",
+	".vbs",
+	".vbe",
+	".ps1",
+	".hta",
+	".wsf",
+	".wsh",
+	".js",
+	".jse",
 }
 
 func stripAppSuffixNormalized(lower string) string {
@@ -154,7 +162,10 @@ func ExtractGenericWebURIExeBase(raw string) string {
 		return ""
 	}
 	lowBase := strings.ToLower(base)
-	for _, suffix := range []string{".exe", ".lnk", ".url", ".appref-ms", ".scr", ".pif", ".bat", ".cmd", ".msi"} {
+	for _, suffix := range []string{
+		".exe", ".lnk", ".url", ".appref-ms", ".com", ".scr", ".pif", ".bat", ".cmd", ".msi",
+		".vbs", ".vbe", ".ps1", ".hta", ".wsf", ".wsh", ".js", ".jse",
+	} {
 		if strings.HasSuffix(lowBase, suffix) {
 			return base
 		}

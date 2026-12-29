@@ -142,26 +142,271 @@ func mapStatus(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, error) 
 	return snapshot, err
 }
 
+const maxRawClaimFilePaths = 4096
+
+// rawModelOwnershipClaim captures a valid catalog row's identity, engine,
+// source URL, and raw storage path claims BEFORE sanitizeStorage, the
+// 1,024-row display cap, backend merge eviction, or job-window row restoration.
+// Because status.json and backend snapshots are bounded in size, collecting
+// compact claims across all valid rows remains strictly bounded.
+type rawModelOwnershipClaim struct {
+	ModelID                string
+	Engine                 string
+	SourceURL              string
+	Dir                    string
+	DedicatedDir           bool
+	PrimaryPath            string
+	FilePaths              []string
+	IndeterminateInventory bool
+}
+
+func rawModelClaimFromModel(model wire.LocalModel) rawModelOwnershipClaim {
+	claim := rawModelOwnershipClaim{
+		ModelID:   strings.TrimSpace(model.ID),
+		Engine:    model.Engine,
+		SourceURL: model.SourceURL,
+	}
+	if model.Storage != nil {
+		claim.Dir = strings.TrimSpace(model.Storage.Dir)
+		claim.DedicatedDir = model.Storage.DedicatedDir
+		claim.PrimaryPath = strings.TrimSpace(model.Storage.PrimaryPath)
+		if len(model.Storage.Files) > 0 {
+			claim.FilePaths = make([]string, 0, len(model.Storage.Files))
+			for _, f := range model.Storage.Files {
+				if p := strings.TrimSpace(f.Path); p != "" {
+					claim.FilePaths = append(claim.FilePaths, p)
+				}
+			}
+		}
+	}
+	return claim
+}
+
+func rawPathHasParentSegment(raw string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(raw), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeRawStorageClaimPath(rawVal json.RawMessage) (cleaned string, present bool, malformed bool) {
+	val := bytes.TrimSpace(rawVal)
+	if len(val) == 0 || bytes.Equal(val, []byte("null")) {
+		return "", false, false
+	}
+	var text string
+	if json.Unmarshal(val, &text) != nil {
+		return "", true, true
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", true, false
+	}
+	if rawPathHasParentSegment(text) {
+		return filepath.Clean(text), true, true
+	}
+	return filepath.Clean(text), true, false
+}
+
+func lookupRawJSONFieldCI(fields map[string]json.RawMessage, exactKey string) (json.RawMessage, bool) {
+	if raw, ok := fields[exactKey]; ok {
+		return raw, true
+	}
+	var keys []string
+	for k := range fields {
+		if strings.EqualFold(k, exactKey) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, false
+	}
+	slices.Sort(keys)
+	return fields[keys[0]], true
+}
+
+// rawModelClaimFromModelAndRawStorage extracts compact ownership and storage
+// path claims directly from the raw status.json storage payload BEFORE
+// sanitizeStorage drops malformed/overflowed inventories for the public wire
+// contract. Public model.Storage remains strictly governed by sanitizeStorage.
+func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.RawMessage) rawModelOwnershipClaim {
+	claim := rawModelClaimFromModel(model)
+	if model.State == "absent" {
+		return claim
+	}
+	trimmed := bytes.TrimSpace(rawStorage)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return claim
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &fields) != nil {
+		claim.IndeterminateInventory = true
+		return claim
+	}
+	if rawDir, ok := lookupRawJSONFieldCI(fields, "dir"); ok {
+		dir, _, bad := decodeRawStorageClaimPath(rawDir)
+		if bad || (dir != "" && !filepath.IsAbs(dir)) {
+			claim.IndeterminateInventory = true
+		}
+		if dir != "" && claim.Dir == "" {
+			claim.Dir = dir
+		}
+	}
+	if rawDedicated, ok := lookupRawJSONFieldCI(fields, "dedicated_dir"); ok {
+		val := bytes.TrimSpace(rawDedicated)
+		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+			var dedicated bool
+			if json.Unmarshal(val, &dedicated) == nil {
+				claim.DedicatedDir = claim.DedicatedDir || dedicated
+			} else {
+				claim.IndeterminateInventory = true
+			}
+		}
+	}
+	if rawPrimary, ok := lookupRawJSONFieldCI(fields, "primary_path"); ok {
+		primary, _, bad := decodeRawStorageClaimPath(rawPrimary)
+		if bad || (primary != "" && !filepath.IsAbs(primary)) {
+			claim.IndeterminateInventory = true
+		}
+		if primary != "" && claim.PrimaryPath == "" {
+			claim.PrimaryPath = primary
+		}
+	}
+	filesPresent := false
+	if rawFilesPresent, ok := lookupRawJSONFieldCI(fields, "files_present"); ok {
+		val := bytes.TrimSpace(rawFilesPresent)
+		if len(val) > 0 {
+			var fp bool
+			if json.Unmarshal(val, &fp) == nil && !bytes.Equal(val, []byte("null")) {
+				filesPresent = fp
+			} else {
+				claim.IndeterminateInventory = true
+			}
+		}
+	}
+	hasPositiveDiskBytes := false
+	if rawDiskBytes, ok := lookupRawJSONFieldCI(fields, "disk_bytes"); ok {
+		val := bytes.TrimSpace(rawDiskBytes)
+		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+			var db float64
+			if json.Unmarshal(val, &db) == nil && db > 0 {
+				hasPositiveDiskBytes = true
+			}
+		}
+	}
+	usablePresentFiles := 0
+	if rawFilesVal, ok := lookupRawJSONFieldCI(fields, "files"); ok {
+		val := bytes.TrimSpace(rawFilesVal)
+		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+			var rawEntries []json.RawMessage
+			if json.Unmarshal(val, &rawEntries) != nil {
+				claim.IndeterminateInventory = true
+				return claim
+			}
+			if len(rawEntries) > maxRawClaimFilePaths {
+				claim.IndeterminateInventory = true
+			}
+			limit := min(len(rawEntries), maxRawClaimFilePaths)
+			seen := make(map[string]struct{}, len(claim.FilePaths)+limit)
+			for _, p := range claim.FilePaths {
+				seen[p] = struct{}{}
+			}
+			for i := 0; i < limit; i++ {
+				var entryFields map[string]json.RawMessage
+				if json.Unmarshal(rawEntries[i], &entryFields) != nil {
+					claim.IndeterminateInventory = true
+					continue
+				}
+				presentFile := true
+				if rawPresent, hasPresent := lookupRawJSONFieldCI(entryFields, "present"); hasPresent {
+					pv := bytes.TrimSpace(rawPresent)
+					if len(pv) > 0 && !bytes.Equal(pv, []byte("null")) {
+						var b bool
+						if json.Unmarshal(pv, &b) == nil {
+							presentFile = b
+						} else {
+							claim.IndeterminateInventory = true
+						}
+					}
+				}
+				rawPath, _ := lookupRawJSONFieldCI(entryFields, "path")
+				cleaned, _, bad := decodeRawStorageClaimPath(rawPath)
+				if bad {
+					claim.IndeterminateInventory = true
+				}
+				if cleaned == "" {
+					if presentFile {
+						claim.IndeterminateInventory = true
+					}
+					continue
+				}
+				if !filepath.IsAbs(cleaned) {
+					if presentFile {
+						claim.IndeterminateInventory = true
+					}
+					continue
+				}
+				if presentFile {
+					usablePresentFiles++
+				}
+				if _, dup := seen[cleaned]; !dup {
+					seen[cleaned] = struct{}{}
+					claim.FilePaths = append(claim.FilePaths, cleaned)
+				}
+			}
+		}
+	}
+	if (filesPresent || hasPositiveDiskBytes) && usablePresentFiles == 0 {
+		claim.IndeterminateInventory = true
+	}
+	return claim
+}
+
+func cloneRawModelOwnershipClaims(claims []rawModelOwnershipClaim) []rawModelOwnershipClaim {
+	if len(claims) == 0 {
+		return nil
+	}
+	out := make([]rawModelOwnershipClaim, len(claims))
+	for i, c := range claims {
+		copied := c
+		if len(c.FilePaths) > 0 {
+			copied.FilePaths = slices.Clone(c.FilePaths)
+		}
+		out[i] = copied
+	}
+	return out
+}
+
 // mapStatusWithSpecs turns one library-status/v1 document into the wire
 // snapshot plus internal direct-mode Pi specs emitted on loaded models.
 // Structural and security invariants still reject an invalid document, while
 // extensible display/diagnostic enums degrade forward-compatibly so a newer
 // localmodels catalog or diagnostic release never bricks the entire library.
 func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
-	return mapStatusWithPolicy(encoded, now, kitpolicy.Current())
+	snapshot, specs, _, _, err := mapStatusWithPolicyAndRawClaims(encoded, now, kitpolicy.Current())
+	return snapshot, specs, err
 }
 
-func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+// mapStatusWithSpecsAndRawClaims preserves both pre-deduplication duplicate
+// model IDs and compact ownership/path claims across ALL valid rows in the
+// bounded status.json document BEFORE the 1,024-row display cap.
+func mapStatusWithSpecsAndRawClaims(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, []rawModelOwnershipClaim, error) {
+	return mapStatusWithPolicyAndRawClaims(encoded, now, kitpolicy.Current())
+}
+
+func mapStatusWithPolicyAndRawClaims(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, []rawModelOwnershipClaim, error) {
 	catalog := policy.Catalog
 	var status libraryStatus
 	if err := json.Unmarshal(encoded, &status); err != nil {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("decode library status: %w", err)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("decode library status: %w", err)
 	}
 	if status.Schema != statusSchema {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("library status schema is %q", status.Schema)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("library status schema is %q", status.Schema)
 	}
 	if status.Host == nil {
-		return wire.LocalModelsSnapshot{}, nil, errors.New("library status has no host")
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, errors.New("library status has no host")
 	}
 	host := *status.Host
 	// The tool reports the machine's own architecture name; the wire knows two.
@@ -172,7 +417,7 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 		host.Arch = "arm64"
 	}
 	if !slices.Contains([]string{"linux", "darwin", "windows"}, host.Platform) || (host.Arch != "x86_64" && host.Arch != "arm64") {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("library status host %s/%s is outside the contract", status.Host.Platform, status.Host.Arch)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("library status host %s/%s is outside the contract", status.Host.Platform, status.Host.Arch)
 	}
 	host.OsLabel, host.EngineLabel = clip(host.OsLabel, 200), clip(host.EngineLabel, 200)
 	host.ModelsDir = clip(strings.TrimSpace(host.ModelsDir), 4096)
@@ -241,14 +486,15 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 	}
 	var specs []DirectPiModelSpec
 	seenModels := make(map[string]struct{}, len(status.Models))
+	rawClaims := make([]rawModelOwnershipClaim, 0, len(status.Models))
+	var duplicateIDs map[string]bool
+	limitLogged := false
 	for _, rawModel := range status.Models {
-		if len(snapshot.Models) >= maxLocalModelsSnapshotModels {
-			slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", "model count exceeds contract limit")
-			break
-		}
 		var entry libraryModel
 		if err := json.Unmarshal(rawModel, &entry); err != nil {
-			slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", err.Error())
+			if len(snapshot.Models) < maxLocalModelsSnapshotModels {
+				slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", err.Error())
+			}
 			continue
 		}
 		model := entry.LocalModel
@@ -263,14 +509,37 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 		applyCatalogMeta(&model, entry, catalog)
 		sanitizeModel(&model, catalog)
 		if err := checkModel(model); err != nil {
-			slog.Warn("local_models.row_skipped_incompatible", "model_id", clip(strings.TrimSpace(model.ID), 160), "reason", err.Error())
+			if len(snapshot.Models) < maxLocalModelsSnapshotModels {
+				slog.Warn("local_models.row_skipped_incompatible", "model_id", clip(strings.TrimSpace(model.ID), 160), "reason", err.Error())
+			}
 			continue
 		}
+		// Record every valid row's compact ownership and raw storage path claims
+		// BEFORE sanitizeStorage drops malformed/overflowed inventories, BEFORE
+		// duplicate deduplication, and BEFORE the 1,024-row display cap so
+		// downstream mixed-owner and physical path overlap checks never lose
+		// visibility of truncated, sanitized-to-nil, or shadowed peer entries.
+		rawClaims = append(rawClaims, rawModelClaimFromModelAndRawStorage(model, entry.Storage))
 		if _, dup := seenModels[model.ID]; dup {
+			if duplicateIDs == nil {
+				duplicateIDs = make(map[string]bool)
+			}
+			duplicateIDs[model.ID] = true
 			slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "duplicate model id")
 			continue
 		}
 		seenModels[model.ID] = struct{}{}
+		if len(snapshot.Models) >= maxLocalModelsSnapshotModels {
+			if !limitLogged {
+				limitLogged = true
+				slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "model count exceeds contract limit")
+			}
+			// Continue scanning remaining rows in the 4 MiB-bounded status input
+			// strictly so duplicate IDs and raw ownership/path claims past the
+			// 1,024-row display cap are still captured without growing
+			// snapshot.Models past the contract limit.
+			continue
+		}
 		model.Description = clip(model.Description, 2000)
 		// Only a loaded model answers at an endpoint; Agents reach it through
 		// Pi by pi_model.
@@ -302,9 +571,9 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 		snapshot.Models = append(snapshot.Models, model)
 	}
 	if len(status.Models) > 0 && len(snapshot.Models) == 0 {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("library status dropped all %d model rows during mapping", len(status.Models))
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("library status dropped all %d model rows during mapping", len(status.Models))
 	}
-	return snapshot, specs, nil
+	return snapshot, specs, duplicateIDs, rawClaims, nil
 }
 
 func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage {
