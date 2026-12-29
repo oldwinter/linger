@@ -1,0 +1,109 @@
+import { expect, it, vi } from "vitest";
+import {
+  buildSessionProjection,
+  convertToLlm,
+} from "@earendil-works/pi-coding-agent";
+
+interface Outcome {
+  compaction?: { summary: string; firstKeptEntryId: string; details: unknown };
+  cancel?: boolean;
+}
+type Hook = (event: unknown, ctx: unknown) => Promise<Outcome | undefined>;
+async function guard(
+  compactFn: (prep: {
+    previousSummary?: string;
+    firstKeptEntryId: string;
+  }) => Promise<unknown>,
+) {
+  const hooks = new Map<string, Hook>();
+  const pi = await import(new URL("../tools/pi-mcp.mjs", import.meta.url).href);
+  pi.registerCompactionGuard(
+    { on: (name: string, fn: Hook) => hooks.set(name, fn) },
+    { compactFn, retryDelayMs: 0 },
+  );
+  return (name: string) => hooks.get(name)!;
+}
+const ctx = {
+  model: { contextWindow: 65536 },
+  modelRegistry: { streamSimple: vi.fn() },
+};
+const preparation = {
+  firstKeptEntryId: "keep",
+  tokensBefore: 2000,
+  messagesToSummarize: [],
+  turnPrefixMessages: [],
+  isSplitTurn: false,
+  fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+};
+const user = (id: string, content: string) => ({
+  type: "message",
+  id,
+  message: { role: "user", content, timestamp: 1 },
+});
+function payload(branch: Record<string, unknown>[]) {
+  const entries = branch.map((entry, i) => ({
+    ...entry,
+    parentId: branch[i - 1]?.id ?? null,
+    timestamp: new Date(0).toISOString(),
+  }));
+  return JSON.stringify(
+    convertToLlm(
+      buildSessionProjection(
+        entries as Parameters<typeof buildSessionProjection>[0],
+      ).messages,
+    ),
+  );
+}
+
+it.each(["remove", "retract"])(
+  "rebuilds initial and corrected requests across two cuts and a third after %s",
+  async (mode) => {
+    const before = (
+      await guard(async (prep) => ({
+        firstKeptEntryId: prep.firstKeptEntryId,
+        summary: prep.previousSummary ?? "progress",
+        tokensBefore: 2000,
+      }))
+    )("session_before_compact");
+    const branch: Record<string, unknown>[] = [
+      user("one", "READ_ONLY_CONSTRAINT_X1"),
+      user("two", "DEADLINE_UPDATED_Y2"),
+      user("keep", "continue"),
+    ];
+    let previousSummary: string | undefined;
+    async function round(id: string, reason: string) {
+      const result = await before(
+        {
+          reason,
+          branchEntries: branch,
+          preparation: {
+            ...preparation,
+            previousSummary,
+            firstKeptEntryId: branch.at(-1)?.id,
+          },
+        },
+        ctx,
+      );
+      previousSummary = result!.compaction!.summary;
+      branch.push({ type: "compaction", id, ...result!.compaction });
+      return payload(branch);
+    }
+    for (const reason of ["threshold", "manual"]) {
+      const model = await round(reason, reason);
+      expect(model.match(/READ_ONLY_CONSTRAINT_X1/g)).toHaveLength(1);
+      expect(model.match(/DEADLINE_UPDATED_Y2/g)).toHaveLength(1);
+      branch.push(user("after-" + reason, "next"));
+    }
+    if (mode === "remove") branch.shift();
+    else
+      branch.splice(-1, 0, {
+        type: "context_edit",
+        id: "edit",
+        targetId: "one",
+        replacement: null,
+      });
+    const model = await round("third", "threshold");
+    expect(model).not.toContain("READ_ONLY_CONSTRAINT_X1");
+    expect(model).toContain("DEADLINE_UPDATED_Y2");
+  },
+);

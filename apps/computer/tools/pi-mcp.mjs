@@ -13,7 +13,10 @@ import {
   positiveInt,
   stripLeadingUiInvalidateBaselinesDirectives,
 } from "./pi-ui-obs-meta.mjs";
-import { buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl } from "./pi-ui-compaction.mjs";
+import {
+  compactedRequests,
+  buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl,
+} from "./pi-ui-compaction.mjs";
 import { registerUiObservationMasking as registerUiObservationMaskingImpl } from "./pi-ui-masking.mjs";
 import {
   THINKING_GEAR_REACTION_TOKENS,
@@ -4885,6 +4888,7 @@ export const AUTO_COMPACTION_KEEP_INSTRUCTIONS = `Keep, for whoever continues th
 - work in progress, and commitments made to whom;
 - what you are waiting for, and from whom;
 - Task ids and their current state;
+- still-valid initial human requirements and later corrections verbatim, with message ids; later overrides supersede only conflicting requirements; exclude deleted or retracted requests;
 - the latest human requests verbatim, with their message ids;
 - agreements already settled in this Room;
 - ids and paths of produced documents and files;
@@ -4932,19 +4936,67 @@ export function registerCompactionGuard(
 
   pi.on("session_before_compact", async (event, ctx) => {
     pendingPreRunOverflow = null;
-    if (event?.reason === "manual") {
-      return undefined;
-    }
-    const preparation = event?.preparation
-      ? carryManagedCompactionFileOps(event.preparation, event.branchEntries)
+    const branch =
+      ctx?.sessionManager?.getBranch?.() ?? event?.branchEntries ?? [];
+    let preparation = event?.preparation
+      ? carryManagedCompactionFileOps(event.preparation, branch)
       : undefined;
+    const pins =
+      preparation && compactedRequests(branch, preparation.firstKeptEntryId);
+    const previous = branch.findLast((entry) => entry.type === "compaction");
+    const prior = previous?.details?.requestPins;
+    if (pins && prior && preparation.previousSummary) {
+      // Drop stale prose too: it can quote or paraphrase a removed request.
+      const valid =
+        compactedRequests(branch, previous.firstKeptEntryId)?.digest ===
+        prior.digest;
+      preparation = {
+        ...preparation,
+        previousSummary: valid
+          ? preparation.previousSummary.slice(prior.length)
+          : undefined,
+      };
+    }
+    const finish = (result) => ({
+      compaction: pins
+        ? {
+            ...result,
+            summary: pins.prefix + result.summary,
+            details: {
+              ...result.details,
+              requestPins: { digest: pins.digest, length: pins.prefix.length },
+            },
+          }
+        : result,
+    });
+    if (event?.reason === "manual") {
+      // Keep Pi's native single manual compression and caller instructions.
+      if (
+        !pins ||
+        !ctx?.model ||
+        typeof ctx.modelRegistry?.streamSimple !== "function"
+      )
+        return undefined;
+      return finish(
+        await compactFn(
+          preparation,
+          ctx.model,
+          undefined,
+          undefined,
+          event.customInstructions,
+          event.signal,
+          ctx.thinkingLevel,
+          ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
+        ),
+      );
+    }
     if (preparation) {
       const zeroLlmCompaction = buildZeroLlmUiCompaction(
         { ...event, preparation },
         ctx,
       );
       if (zeroLlmCompaction) {
-        return { compaction: zeroLlmCompaction };
+        return finish(zeroLlmCompaction);
       }
     }
     const phaseAtStart = runPhase;
@@ -5134,7 +5186,7 @@ export function registerCompactionGuard(
     });
 
     if (result.status === "compacted") {
-      return { compaction: result.compaction };
+      return finish(result.compaction);
     }
     if (result.status === "aborted") {
       return { cancel: true };
