@@ -197,7 +197,7 @@ export function FigurePicker({
           data-testid="tower-figure-search"
           spellCheck={false}
           autoComplete="off"
-          className="min-w-0 flex-1 bg-transparent text-xs text-app-ink outline-none placeholder:text-app-muted"
+          className="min-w-0 flex-1 bg-transparent text-xs text-app-ink outline-none placeholder:text-app-placeholder"
           onChange={(e) => setQuery(e.target.value)}
         />
         {query && (

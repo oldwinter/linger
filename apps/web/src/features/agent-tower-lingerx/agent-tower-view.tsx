@@ -1,5 +1,4 @@
 import {
-  Album02Icon,
   Cancel01Icon,
   RefreshIcon,
   Maximize01Icon,
@@ -67,7 +66,11 @@ import {
   saveStowed,
   type CharacterMode,
 } from "./preferences";
-import { FigurePicker } from "./figure-picker";
+import { TowerAppearancePanel } from "./appearance-panel";
+import {
+  TowerCharacterModeSwitch,
+  TowerGalleryButton,
+} from "./tower-mode-controls";
 import type { Player } from "./pocket/album/seating";
 import { deskIdentity, findDesk, pendingFor, type Desk } from "./pocket/return";
 import PocketDialog from "./pocket/dialog";
@@ -80,7 +83,7 @@ import {
   type Destination,
   type Stop,
 } from "./pocket/controls";
-import { outfits, type Outfit } from "./wardrobe";
+import type { Outfit } from "./wardrobe";
 import { statusColor } from "./tower-builder";
 import { m } from "./tower.messages";
 import { useTower } from "./use-tower";
@@ -1594,34 +1597,10 @@ function Headquarters({
             >
               {t(m[layout])}
             </button>
-            <div
-              role="group"
-              aria-label={t(m.characterMode)}
-              data-testid="tower-character-mode"
-              className="flex items-center border-l border-border pl-1"
-            >
-              <button
-                type="button"
-                data-testid="tower-mode-bots"
-                title={t(m.modeBotsFull)}
-                aria-pressed={characterMode === "bots"}
-                className={choice(characterMode === "bots")}
-                onClick={() => changeCharacterMode("bots")}
-              >
-                {t(m.modeBots)}
-              </button>
-              <button
-                type="button"
-                data-testid="tower-mode-minis"
-                title={t(m.modeMinisFull)}
-                aria-pressed={characterMode === "minis"}
-                className={choice(characterMode === "minis")}
-                onClick={() => changeCharacterMode("minis")}
-              >
-                <span>{t(m.modeMinis)}</span>
-                <span className="tabular-nums opacity-75">81</span>
-              </button>
-            </div>
+            <TowerCharacterModeSwitch
+              characterMode={characterMode}
+              onChange={changeCharacterMode}
+            />
           </div>
           <div
             className={
@@ -1649,17 +1628,9 @@ function Headquarters({
                 </kbd>
               </button>
             )}
-            <button
-              type="button"
-              data-testid="tower-81-gallery-button"
-              aria-label={t(m.gallery81Label)}
-              title={t(m.gallery81Label)}
-              className={pill}
+            <TowerGalleryButton
               onClick={() => travel("album", owner?.figure)}
-            >
-              <Icon icon={Album02Icon} size={15} />
-              <span className="tabular-nums">{t(m.gallery81)}</span>
-            </button>
+            />
             <button
               type="button"
               className={choice(panel === "theme")}
@@ -1946,7 +1917,7 @@ function Headquarters({
           data-tower-overlay=""
           className={
             glass +
-            " absolute bottom-3 left-3 z-10 flex max-h-[58%] max-w-[calc(100%-100px)] flex-col gap-1.5 overflow-y-auto overscroll-contain p-3 sm:max-h-[78%] " +
+            " absolute bottom-3 left-3 z-10 flex max-h-[60%] max-w-[calc(100%-100px)] flex-col gap-1.5 overflow-y-auto overscroll-contain p-3 sm:max-h-[75%] " +
             (panel === "outfit" ? "w-80" : "w-72")
           }
         >
@@ -1967,85 +1938,18 @@ function Headquarters({
             {close}
           </header>
           {panel === "outfit" ? (
-            <>
-              <div
-                role="tablist"
-                aria-label={t(m.characterMode)}
-                className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft/75 p-0.5"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={appearanceTab === "minis"}
-                  data-testid="tower-tab-minis"
-                  className={
-                    "rounded-lg px-2 py-1.5 text-xs font-medium tabular-nums transition-colors focus-visible:ring-2 focus-visible:ring-ring " +
-                    (appearanceTab === "minis"
-                      ? "bg-app-ink text-app-surface shadow-xs"
-                      : "text-app-muted hover:text-app-ink")
-                  }
-                  onClick={() => setAppearanceTab("minis")}
-                >
-                  {t(m.tabMinis)}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={appearanceTab === "outfits"}
-                  data-testid="tower-tab-outfits"
-                  className={
-                    "rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring " +
-                    (appearanceTab === "outfits"
-                      ? "bg-app-ink text-app-surface shadow-xs"
-                      : "text-app-muted hover:text-app-ink")
-                  }
-                  onClick={() => setAppearanceTab("outfits")}
-                >
-                  {t(m.tabOutfits)}
-                </button>
-              </div>
-              {appearanceTab === "minis" ? (
-                <FigurePicker
-                  currentFigure={actor.figure}
-                  hasOverride={Object.hasOwn(figureOverrides, actor.id)}
-                  characterMode={characterMode}
-                  onSelect={(figureId) => changeFigure(actor.id, figureId)}
-                  onReset={() => changeFigure(actor.id)}
-                  onSwitchToMinis={() => changeCharacterMode("minis")}
-                />
-              ) : (
-                <>
-                  <p className="text-xs text-app-muted">{t(m.wardrobe)}</p>
-                  <div className="grid grid-cols-4 gap-1">
-                    {(Object.keys(outfits) as Outfit[]).map((k) => (
-                      <button
-                        type="button"
-                        key={k}
-                        title={t(m[k])}
-                        aria-pressed={actor.outfit === k}
-                        className="rounded-xl p-1 hover:bg-app-hover"
-                        data-voice-risk="confirm"
-                        onClick={() => changeOutfit(actor.id, k)}
-                      >
-                        <img
-                          src={outfits[k].portrait}
-                          className="w-full"
-                          alt={t(m[k])}
-                        />
-                      </button>
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    className={pill}
-                    data-voice-risk="confirm"
-                    onClick={() => changeOutfit(actor.id)}
-                  >
-                    {t(m.automatic)}
-                  </button>
-                </>
-              )}
-            </>
+            <TowerAppearancePanel
+              actorId={actor.id}
+              actorOutfit={actor.outfit}
+              actorFigure={actor.figure}
+              hasFigureOverride={Object.hasOwn(figureOverrides, actor.id)}
+              characterMode={characterMode}
+              appearanceTab={appearanceTab}
+              onTabChange={setAppearanceTab}
+              onSelectFigure={changeFigure}
+              onSelectOutfit={changeOutfit}
+              onSwitchToMinis={() => changeCharacterMode("minis")}
+            />
           ) : (
             <>
               {(decision || (owner && actor.target)) && (

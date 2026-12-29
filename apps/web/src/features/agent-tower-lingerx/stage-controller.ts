@@ -12,12 +12,8 @@ import {
 import { Effects, type Perk } from "./fx";
 import { disposeTree } from "./geometry";
 import { Models } from "./models";
-import {
-  createNameplateScratch,
-  placeNameplates,
-  type Bounds,
-  type ProjectedSeat,
-} from "./nameplates";
+import type { Bounds } from "./nameplates";
+import { PinOverlay } from "./pin-overlay";
 import type { Plan } from "./plan";
 import type { CharacterMode } from "./preferences";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
@@ -77,12 +73,6 @@ interface World {
   floorFigurines: FloorDeskFigurines;
   outside: T.Group;
   root: T.Group;
-}
-interface PinStyleCache {
-  hidden: boolean;
-  opacity: string;
-  pointerEvents: string;
-  transform: string;
 }
 interface CachedRect {
   left: number;
@@ -196,7 +186,6 @@ export class AgentTowerStageController {
   private shadowDirty = true;
   private moving = false;
   private lastShadow = -Infinity;
-  private lastOverflow = 0;
   private pointer = new T.Vector2();
   private ray = new T.Raycaster();
 
@@ -209,15 +198,10 @@ export class AgentTowerStageController {
     kind: "desk",
     center: this.scratchDetailCenter,
   };
-  private scratchHead = new T.Vector3();
-  private scratchFeet = new T.Vector3();
   private scratchSphere = new T.Sphere(new T.Vector3(), 0.56);
   private scratchHitPoint = new T.Vector3();
   private scratchFrustum = new T.Frustum();
   private scratchProjScreen = new T.Matrix4();
-  private scratchSeats: ProjectedSeat[] = [];
-  private seatPool: ProjectedSeat[] = [];
-  private scratchNameplates = createNameplateScratch();
   private crewFloorVisible = (f: number) =>
     !!this.world?.tower.floors[f]?.visible;
   private scratchCrewOptions = {
@@ -236,9 +220,7 @@ export class AgentTowerStageController {
       this.fail();
     }
   });
-  private pins = new Map<string, HTMLElement>();
-  private pinSizes = new WeakMap<Element, ResizeObserverSize>();
-  private pinStyles = new WeakMap<HTMLElement, PinStyleCache>();
+  private pinOverlay: PinOverlay;
   private controlBounds: Bounds[] = [];
   private peek?: HTMLCanvasElement | null;
   rebuilds = 0;
@@ -247,6 +229,7 @@ export class AgentTowerStageController {
     private host: HTMLDivElement,
     private events: Events,
   ) {
+    this.pinOverlay = new PinOverlay(events.overflow);
     try {
       const surface = host.ownerDocument.createElement("canvas");
       const attributes = {
@@ -569,13 +552,10 @@ export class AgentTowerStageController {
       this.resize = new ResizeObserver((entries = []) => {
         if (!entries.length || entries.some((entry) => entry.target === host))
           this.measure();
-        if (!this.pins.size) return;
+        if (!this.pinOverlay.size) return;
         // Cache HTML measurements on resize, never force layout in the render loop.
         this.measureControls();
-        for (const entry of entries) {
-          const size = entry.borderBoxSize[0];
-          if (size?.inlineSize) this.pinSizes.set(entry.target, size);
-        }
+        this.pinOverlay.recordResize(entries);
         this.power.invalidate();
       });
       this.resize.observe(host);
@@ -1183,11 +1163,19 @@ export class AgentTowerStageController {
     this.tether(detail ? null : (this.hover ?? selected));
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
-    if (!detail && this.pins.size) {
-      this.positionPins(c, crew, focus, selected);
-    } else if (this.lastOverflow !== 0) {
-      this.lastOverflow = 0;
-      this.events.overflow?.(0);
+    if (!detail && this.pinOverlay.size) {
+      this.pinOverlay.position(
+        c,
+        crew,
+        focus,
+        selected,
+        this.controlBounds,
+        this.width,
+        this.height,
+        this.host.ownerDocument,
+      );
+    } else {
+      this.pinOverlay.resetOverflow();
     }
     if (this.camera.focused) {
       this.backdrop.render(
@@ -1202,156 +1190,8 @@ export class AgentTowerStageController {
       this.renderer!.render(this.scene, c);
     }
   }
-  private applyPinStyle(
-    pin: HTMLElement,
-    hidden: boolean,
-    opacity: string,
-    pointerEvents: string,
-    transform: string,
-  ) {
-    const prev = this.pinStyles.get(pin);
-    if (hidden) {
-      if (prev) {
-        if (prev.hidden) return;
-        pin.hidden = true;
-        prev.hidden = true;
-      } else {
-        pin.hidden = true;
-        this.pinStyles.set(pin, {
-          hidden: true,
-          opacity: pin.style.opacity,
-          pointerEvents: pin.style.pointerEvents,
-          transform: pin.style.transform,
-        });
-      }
-      return;
-    }
-    const wasHidden = !prev || prev.hidden;
-    if (
-      !wasHidden &&
-      prev.opacity === opacity &&
-      prev.pointerEvents === pointerEvents &&
-      prev.transform === transform
-    )
-      return;
-    if (wasHidden) pin.hidden = false;
-    if (wasHidden || prev.opacity !== opacity) pin.style.opacity = opacity;
-    if (wasHidden || prev.pointerEvents !== pointerEvents)
-      pin.style.pointerEvents = pointerEvents;
-    if (wasHidden || prev.transform !== transform)
-      pin.style.transform = transform;
-    if (prev) {
-      prev.hidden = false;
-      prev.opacity = opacity;
-      prev.pointerEvents = pointerEvents;
-      prev.transform = transform;
-    } else {
-      this.pinStyles.set(pin, {
-        hidden: false,
-        opacity,
-        pointerEvents,
-        transform,
-      });
-    }
-  }
-  private positionPins(
-    camera: T.Camera,
-    crew: Crew,
-    focus: Focus,
-    selected: string | null,
-  ) {
-    const seats = this.scratchSeats;
-    seats.length = 0;
-    let poolIndex = 0;
-    // Moving a pointer target between pointerdown and click cancels the click.
-    const active = this.host.ownerDocument.activeElement;
-    const focused = active?.matches(":focus-visible") ? active : null;
-    for (const [key, pin] of this.pins) {
-      const person = crew.people.get(key);
-      if (
-        !person?.group.visible ||
-        (focus.room && person.slot.room !== focus.room)
-      ) {
-        this.applyPinStyle(pin, true, "", "", "");
-        continue;
-      }
-      const base = person.group.position;
-      this.scratchHead.set(base.x, base.y + 1.55, base.z).project(camera);
-      const offscreen =
-        Math.abs(this.scratchHead.x) > 1 || Math.abs(this.scratchHead.y) > 1;
-      if (offscreen) {
-        this.applyPinStyle(pin, true, "", "", "");
-        continue;
-      }
-      this.scratchFeet.copy(base).project(camera);
-      const size = this.pinSizes.get(pin);
-      const quiet =
-        this.width < 650 && !focus.room && person.slot.siblings.length < 2;
-      let entry = this.seatPool[poolIndex++];
-      if (!entry) {
-        entry = {
-          key,
-          x: 0,
-          head: 0,
-          feet: 0,
-          width: 96,
-          height: 24,
-          priority: 0,
-          focused: false,
-        };
-        this.seatPool.push(entry);
-      }
-      entry.key = key;
-      entry.x = ((this.scratchHead.x + 1) * this.width) / 2;
-      entry.head = ((1 - this.scratchHead.y) * this.height) / 2;
-      entry.feet = ((1 - this.scratchFeet.y) * this.height) / 2 + 3;
-      entry.width = Math.ceil(size?.inlineSize ?? 96);
-      entry.height = Math.ceil(size?.blockSize ?? 24);
-      entry.priority = key === selected ? 2 : quiet ? -1 : 0;
-      entry.focused = pin === focused;
-      seats.push(entry);
-    }
-    const positions = placeNameplates(
-      seats,
-      this.controlBounds,
-      this.width,
-      this.height,
-      this.scratchNameplates,
-    );
-    const fallbackTop = Math.round(this.height * 0.22);
-    let hiddenOverflow = 0;
-    for (let i = 0; i < seats.length; i++) {
-      const key = seats[i]!.key;
-      const pin = this.pins.get(key)!;
-      const box = positions.get(key);
-      if (!box) hiddenOverflow++;
-      // Dense views still expose each visible desk to keyboard and screen readers.
-      const opacity = box || pin === focused ? "1" : "0";
-      const pointerEvents = box ? "auto" : "none";
-      const transform = box
-        ? `translate(${Math.round(box.left)}px,${Math.round(box.top)}px)`
-        : `translate(12px,${fallbackTop}px)`;
-      this.applyPinStyle(pin, false, opacity, pointerEvents, transform);
-    }
-    if (hiddenOverflow !== this.lastOverflow) {
-      this.lastOverflow = hiddenOverflow;
-      this.events.overflow?.(hiddenOverflow);
-    }
-  }
   bind(key: string, pin: HTMLElement | null) {
-    const old = this.pins.get(key);
-    if (old && old !== pin) {
-      this.resize?.unobserve(old);
-      this.pinStyles.delete(old);
-    }
-    if (pin) {
-      if (old !== pin) {
-        this.pins.set(key, pin);
-        this.resize?.observe(pin);
-      }
-    } else {
-      this.pins.delete(key);
-    }
+    this.pinOverlay.bind(key, pin, this.resize);
   }
   preview(canvas: HTMLCanvasElement | null) {
     this.peek = canvas;
@@ -1394,10 +1234,7 @@ export class AgentTowerStageController {
   }
   private clearWorld() {
     this.backdrop.release();
-    if (this.lastOverflow !== 0) {
-      this.lastOverflow = 0;
-      this.events.overflow?.(0);
-    }
+    this.pinOverlay.resetOverflow();
     const w = this.world;
     if (!w) return;
     w.crew.dispose();
@@ -1438,6 +1275,6 @@ export class AgentTowerStageController {
     this.renderer?.domElement.remove();
     this.renderer?.dispose();
     this.renderer?.forceContextLoss();
-    this.pins.clear();
+    this.pinOverlay.clear();
   }
 }
