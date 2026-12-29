@@ -71,6 +71,29 @@ type calendarPatch struct {
 	Attendees []string   `json:"attendees"`
 }
 
+const (
+	// minVoiceCalendarYear and maxVoiceCalendarYear bound draft timestamps to
+	// non-negative Unix-epoch 4-digit RFC 3339 years, rejecting year 0000
+	// (which bypasses time.Time.IsZero) and out-of-range timezone offsets.
+	minVoiceCalendarYear = 1970
+	maxVoiceCalendarYear = 9999
+
+	// maxVoiceCalendarAttendees caps invitees per voice calendar draft,
+	// matching the 50-attendee limit enforced by calendar CLI connectors so
+	// send_updates="all" cannot blast hundreds of external invitations.
+	maxVoiceCalendarAttendees = 50
+)
+
+func validVoiceCalendarTime(t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	year := t.Year()
+	utcYear := t.UTC().Year()
+	return year >= minVoiceCalendarYear && year <= maxVoiceCalendarYear &&
+		utcYear >= minVoiceCalendarYear && utcYear <= maxVoiceCalendarYear
+}
+
 // Apply to a copy so rejected revisions cannot change the approved content.
 func (e calendarEvent) apply(p calendarPatch) (calendarEvent, bool) {
 	duration := e.End.Sub(e.Start)
@@ -101,20 +124,33 @@ func (e calendarEvent) apply(p calendarPatch) (calendarEvent, bool) {
 		e.Notes = strings.TrimSpace(*p.Notes)
 	}
 	if p.Attendees != nil {
-		e.Attendees = p.Attendees
-		for _, address := range e.Attendees {
+		if len(p.Attendees) > maxVoiceCalendarAttendees {
+			return e, false
+		}
+		attendees := make([]string, 0, len(p.Attendees))
+		seen := make(map[string]struct{}, len(p.Attendees))
+		for _, address := range p.Attendees {
 			parsed, err := mail.ParseAddress(address)
 			if err != nil || parsed.Address != address || len(address) > 320 || strings.ContainsAny(address, " \r\n\x00") {
 				return e, false
 			}
+			key := strings.ToLower(address)
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			attendees = append(attendees, address)
 		}
+		e.Attendees = attendees
 	}
 	if e.Attendees == nil {
 		e.Attendees = []string{}
 	}
 	return e, e.Title != "" && len(e.Title) <= 1024 && len(e.Location) <= 1024 &&
 		!strings.ContainsAny(e.Title+e.Location, "\r\n\x00") && len(e.Notes) <= 8192 && !strings.ContainsRune(e.Notes, 0) &&
-		!e.Start.IsZero() && e.End.After(e.Start) && e.End.Year() <= 9999 && e.Start.Add(e.End.Sub(e.Start)).Equal(e.End)
+		len(e.Attendees) <= maxVoiceCalendarAttendees &&
+		validVoiceCalendarTime(e.Start) && validVoiceCalendarTime(e.End) &&
+		e.End.After(e.Start) && e.Start.Add(e.End.Sub(e.Start)).Equal(e.End)
 }
 
 func (s *Service) removeCalendarDraftLocked(scope calendarScope) {
