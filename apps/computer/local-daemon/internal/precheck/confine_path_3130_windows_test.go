@@ -149,49 +149,6 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 	createLiteralExtendedJunction(t, outside, extGrant+`\sub `)
 	createLiteralExtendedJunction(t, outside, extGrant+`\sub.`)
 
-	// 5. Cross-248 boundary: intermediate dir len < 248 (~238), full child len > 248 (~300+).
-	// Pad dynamically relative to len(resolvedGrant) when room permits.
-	var crossOsRel, crossSbRel, crossOsFull, crossSbFull string
-	targetDirLen := 238
-	padBudget := targetDirLen - len(resolvedGrant) - len(`\os `) - 1
-	if padBudget > 8 {
-		var padParts []string
-		rem := padBudget
-		for rem > 0 {
-			segLen := rem
-			if segLen > 50 {
-				segLen = 50
-			}
-			padParts = append(padParts, strings.Repeat("p", segLen))
-			rem -= segLen
-			if rem > 0 {
-				rem-- // separator
-			}
-		}
-		padRelSlash := strings.Join(padParts, "/")
-		padDir := filepath.Join(resolvedGrant, filepath.FromSlash(padRelSlash))
-		if err := os.MkdirAll(padDir, 0o755); err != nil {
-			t.Fatalf("mkdir cross-248 padDir: %v", err)
-		}
-		if err := os.MkdirAll(filepath.Join(padDir, "sb"), 0o755); err != nil {
-			t.Fatalf("mkdir cross-248 sb: %v", err)
-		}
-		extPadDir, err := formatWindowsExtendedPath(padDir)
-		if err != nil {
-			t.Fatalf("formatWindowsExtendedPath(padDir): %v", err)
-		}
-		createLiteralExtendedJunction(t, outside, extPadDir+`\os `)
-		createLiteralExtendedJunction(t, outside, extPadDir+`\sb.`)
-
-		crossOsRel = padRelSlash + "/os /" + longSecretName
-		crossSbRel = padRelSlash + "/sb./" + longSecretName
-		crossOsFull = filepath.Join(padDir, "os ")
-		crossSbFull = filepath.Join(padDir, "sb.")
-		if len(crossOsFull) >= 248 || len(filepath.Join(crossOsFull, longSecretName)) < 248 {
-			t.Fatalf("cross-248 fixture invariant failed: dirLen=%d fullLen=%d", len(crossOsFull), len(filepath.Join(crossOsFull, longSecretName)))
-		}
-	}
-
 	// Verify unconditional \\?\ path formatting on < 248, drive root, relative, and UNC paths.
 	if got, err := windowsConfineOpenPath(filepath.Join(resolvedGrant, "README.md")); err != nil || !strings.HasPrefix(got, `\\?\`) {
 		t.Fatalf("windowsConfineOpenPath(<248) = (%q, %v), want \\\\?\\ prefix", got, err)
@@ -231,14 +188,6 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 		}
 		if tc.wantMinLink > 0 && entry.linkCount < tc.wantMinLink {
 			t.Fatalf("inspectPathNoFollowWindows(%s) linkCount=%d, want >= %d", tc.name, entry.linkCount, tc.wantMinLink)
-		}
-	}
-	if crossOsFull != "" {
-		if entry, err := inspectPathNoFollowWindows(crossOsFull); err != nil || !entry.exists || !entry.isReparse {
-			t.Fatalf("inspectPathNoFollowWindows(cross248 os ) = (%+v, %v), want exists=true isReparse=true", entry, err)
-		}
-		if entry, err := inspectPathNoFollowWindows(crossSbFull); err != nil || !entry.exists || !entry.isReparse {
-			t.Fatalf("inspectPathNoFollowWindows(cross248 sb.) = (%+v, %v), want exists=true isReparse=true", entry, err)
 		}
 	}
 
@@ -306,12 +255,6 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 		{"dos_CON_slash_child", "CON/child"},
 		{"dos_CON_backslash_child", `CON\child`},
 	}
-	if crossOsRel != "" {
-		rejectedPaths = append(rejectedPaths,
-			struct{ name, raw string }{"cross248_os_space", crossOsRel},
-			struct{ name, raw string }{"cross248_sb_dot", crossSbRel},
-		)
-	}
 
 	for _, tc := range rejectedPaths {
 		t.Run("confine_reject/"+tc.name, func(t *testing.T) {
@@ -349,14 +292,10 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 		{"jq_NUL_json", "jq . NUL.json"},
 		{"ls_normal_CON", "ls normal/CON"},
 		{"test_f_CON_child", "test -f CON/child"},
-	}
-	if crossOsRel != "" {
-		rejectedCommands = append(rejectedCommands,
-			struct{ name, cmd string }{"test_f_cross248_os", "test -f '" + crossOsRel + "'"},
-			struct{ name, cmd string }{"jq_cross248_os", "jq . '" + crossOsRel + "'"},
-			struct{ name, cmd string }{"test_f_cross248_sb", "test -f '" + crossSbRel + "'"},
-			struct{ name, cmd string }{"jq_cross248_sb", "jq . '" + crossSbRel + "'"},
-		)
+		{"git_log_after_dd_head_dotdot", "git log -- HEAD~1.."},
+		{"git_status_dd_benign_hl_dot", "git status -- benign_hl."},
+		{"git_status_dd_sub_dotdot", "git status -- sub.."},
+		{"git_log_slash_in_rev_range_dd", "git log HEAD~1../evil --"},
 	}
 
 	for _, tc := range rejectedCommands {
@@ -381,6 +320,125 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 				if strings.Contains(combined, canary) {
 					t.Fatalf("Run(%q) leaked canary %q: %q", tc.cmd, canary, combined)
 				}
+			}
+		})
+	}
+
+	// Dedicated cross-248 boundary subtest: dynamically padded so
+	// len(intermediateDir) < 248 and len(fullPath) >= 248, with explicit
+	// t.Skipf if the host temp root itself leaves no room below 248.
+	t.Run("cross248", func(t *testing.T) {
+		padRelSlash, ok := buildCross248PaddingRel(len(resolvedGrant), len("os "))
+		if !ok {
+			t.Skipf("cross-248 probe unavailable: resolvedGrant len=%d leaves insufficient room below 248", len(resolvedGrant))
+		}
+		padDir := resolvedGrant
+		if padRelSlash != "" {
+			padDir = filepath.Join(resolvedGrant, filepath.FromSlash(padRelSlash))
+			if err := os.MkdirAll(padDir, 0o755); err != nil {
+				t.Fatalf("mkdir cross-248 padDir: %v", err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(padDir, "sb"), 0o755); err != nil {
+			t.Fatalf("mkdir cross-248 sb: %v", err)
+		}
+		extPadDir, err := formatWindowsExtendedPath(padDir)
+		if err != nil {
+			t.Fatalf("formatWindowsExtendedPath(padDir): %v", err)
+		}
+		createLiteralExtendedJunction(t, outside, extPadDir+`\os `)
+		createLiteralExtendedJunction(t, outside, extPadDir+`\sb.`)
+
+		crossOsDir := filepath.Join(padDir, "os ")
+		crossOsFull := filepath.Join(crossOsDir, longSecretName)
+		crossSbDir := filepath.Join(padDir, "sb.")
+		crossSbFull := filepath.Join(crossSbDir, longSecretName)
+		if len(crossOsDir) >= 248 || len(crossOsFull) < 248 {
+			t.Fatalf("cross-248 os  invariant failed: dirLen=%d fullLen=%d", len(crossOsDir), len(crossOsFull))
+		}
+		if len(crossSbDir) >= 248 || len(crossSbFull) < 248 {
+			t.Fatalf("cross-248 sb. invariant failed: dirLen=%d fullLen=%d", len(crossSbDir), len(crossSbFull))
+		}
+
+		if entry, err := inspectPathNoFollowWindows(crossOsDir); err != nil || !entry.exists || !entry.isReparse {
+			t.Fatalf("inspectPathNoFollowWindows(cross248 os ) = (%+v, %v), want exists=true isReparse=true", entry, err)
+		}
+		if entry, err := inspectPathNoFollowWindows(crossSbDir); err != nil || !entry.exists || !entry.isReparse {
+			t.Fatalf("inspectPathNoFollowWindows(cross248 sb.) = (%+v, %v), want exists=true isReparse=true", entry, err)
+		}
+
+		joinRel := func(tail string) string {
+			if padRelSlash == "" {
+				return tail
+			}
+			return padRelSlash + "/" + tail
+		}
+		crossOsRel := joinRel("os /" + longSecretName)
+		crossSbRel := joinRel("sb./" + longSecretName)
+
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{"confine_os_space", crossOsRel},
+			{"confine_sb_dot", crossSbRel},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if resolved, err := ConfinePath(grant, tc.raw); err == nil {
+					t.Fatalf("ConfinePath(%q) unexpectedly succeeded: %q", tc.raw, resolved)
+				}
+			})
+		}
+
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{"test_f_os", "test -f '" + crossOsRel + "'"},
+			{"jq_os", "jq . '" + crossOsRel + "'"},
+			{"test_f_sb", "test -f '" + crossSbRel + "'"},
+			{"jq_sb", "jq . '" + crossSbRel + "'"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if parsed, err := ParseAndValidate(tc.cmd, grant); err == nil {
+					t.Fatalf("ParseAndValidate(%q) unexpectedly succeeded: %+v", tc.cmd, parsed)
+				}
+				res, err := Run(context.Background(), Request{
+					Command:   tc.cmd,
+					GrantRoot: grant,
+					Timeout:   5 * time.Second,
+				})
+				if err != nil {
+					t.Fatalf("Run(%q) unexpected err: %v", tc.cmd, err)
+				}
+				if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+					t.Fatalf("Run(%q) = %+v, want Passed=false RejectedByPolicy=true ExitCode=-1", tc.cmd, res)
+				}
+				combined := res.Output + "\n" + res.Detail
+				for _, canary := range canaries {
+					if strings.Contains(combined, canary) {
+						t.Fatalf("Run(%q) leaked canary %q: %q", tc.cmd, canary, combined)
+					}
+				}
+			})
+		}
+	})
+
+	// Positive controls: unambiguous git omitted-HEAD revision ranges before `--`
+	// remain allowed on Windows.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"git_log_head_dotdot_dd", "git log HEAD~1.. --"},
+		{"git_log_head_dotdotdot_dd", "git log HEAD~1... --"},
+		{"git_diff_main_dotdot_dd", "git diff main.. --"},
+		{"git_rev_list_head_dotdot_dd", "git rev-list HEAD~1.. --"},
+	} {
+		t.Run("git_rev_range_allow/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := ParseAndValidate(tc.cmd, grant); err != nil {
+				t.Fatalf("ParseAndValidate(%q) rejected valid git revision range: %v", tc.cmd, err)
 			}
 		})
 	}

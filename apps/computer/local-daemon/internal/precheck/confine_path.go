@@ -49,15 +49,17 @@ func (f confineFS) withDefaults() confineFS {
 	return f
 }
 
+var precheckConfineFS = defaultConfineFS
+
 func verifyConfinedSegments(resolvedRoot, rel string) error {
-	return verifyConfinedSegmentsWithFS(resolvedRoot, rel, defaultConfineFS())
+	return verifyConfinedSegmentsWithFS(resolvedRoot, rel, precheckConfineFS())
 }
 
 // validateWindowsRawAndTrimmed enforces Windows-specific path segment rules
 // (trailing dot/space and reserved DOS device names) on both raw and trimmed
 // candidate inputs before path cleaning when running under Windows confinement.
 func validateWindowsRawAndTrimmed(rawPath, trimmed string) error {
-	return validateWindowsRawAndTrimmedWithFS(rawPath, trimmed, defaultConfineFS())
+	return validateWindowsRawAndTrimmedWithFS(rawPath, trimmed, precheckConfineFS())
 }
 
 func validateWindowsRawAndTrimmedWithFS(rawPath, trimmed string, fs confineFS) error {
@@ -369,7 +371,7 @@ func verifySingleLinkCount(linkCount int64) error {
 }
 
 func evalSymlinksWithMissingTail(resolvedRoot, target string) (string, error) {
-	return evalSymlinksWithMissingTailWithFS(resolvedRoot, target, defaultConfineFS())
+	return evalSymlinksWithMissingTailWithFS(resolvedRoot, target, precheckConfineFS())
 }
 
 func evalSymlinksWithMissingTailWithFS(resolvedRoot, target string, fs confineFS) (string, error) {

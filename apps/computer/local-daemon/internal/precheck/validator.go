@@ -383,8 +383,9 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	expectExcludePatternNext := false
 	expectNonPathValueNext := false
 	isLineLogSubcmd := inv.Subcommand == "log" || inv.Subcommand == "show"
+	doubleDashIdx := findGitDoubleDashIndex(inv.Subcommand, inv.SubArgs)
 
-	for _, arg := range inv.SubArgs {
+	for i, arg := range inv.SubArgs {
 		if expectPathNext {
 			expectPathNext = false
 			if err := confineRelative(arg); err != nil {
@@ -491,6 +492,11 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				return err
 			}
 			continue
+		}
+		if !afterDoubleDash && i < doubleDashIdx && isGitRevisionRangeSubcommand(inv.Subcommand) {
+			if _, ok := isUnambiguousGitOmittedHeadRange(arg); ok {
+				continue
+			}
 		}
 		// Confine every positional argument unconditionally so relative symlink
 		// paths before `--` cannot escape the workspace grant (for example via

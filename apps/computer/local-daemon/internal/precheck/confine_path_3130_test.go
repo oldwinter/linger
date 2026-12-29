@@ -1,13 +1,50 @@
 package precheck
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
+
+// buildCross248PaddingRel dynamically computes a relative padding directory
+// under a root of length rootLen so that joining root + pad + leafDir stays
+// strictly below 248 bytes (targeting ~238 bytes) while adding a long child
+// filename crosses >= 248 bytes. Returns ok=false only if even a direct child
+// under root is already >= 248 bytes.
+func buildCross248PaddingRel(rootLen, leafDirLen int) (string, bool) {
+	baseDirLen := rootLen + 1 + leafDirLen
+	if baseDirLen >= 248 {
+		return "", false
+	}
+	const targetDirLen = 238
+	padBudget := targetDirLen - baseDirLen - 1
+	if padBudget <= 0 {
+		return "", true
+	}
+	var parts []string
+	rem := padBudget
+	for rem > 0 {
+		if len(parts) > 0 {
+			if rem == 1 {
+				break
+			}
+			rem--
+		}
+		segLen := rem
+		if segLen > 50 {
+			segLen = 50
+		}
+		parts = append(parts, strings.Repeat("p", segLen))
+		rem -= segLen
+	}
+	return strings.Join(parts, "/"), true
+}
 
 func TestIssue3130WindowsTrailingDotSpaceAndNoAltCurRewrite(t *testing.T) {
 	t.Parallel()
@@ -38,13 +75,6 @@ func TestIssue3130WindowsTrailingDotSpaceAndNoAltCurRewrite(t *testing.T) {
 		t.Fatalf("resolveGrantRoot: %v", err)
 	}
 
-	// Construct a cross-248 path shape matching Issue #3130 (dirLen ~238, fullLen ~298).
-	padDirName := strings.Repeat("p", 90)
-	padDir := filepath.Join(grant, padDirName, padDirName)
-	if err := os.MkdirAll(padDir, 0o755); err != nil {
-		t.Fatalf("mkdir padDir: %v", err)
-	}
-	crossPadRel := padDirName + "/" + padDirName
 	longSecretName := "long_secret_" + strings.Repeat("s", 60) + ".json"
 
 	// Mock FS 1: simulates pre-fix Windows < 248 Win32 trailing-space/dot
@@ -110,8 +140,6 @@ func TestIssue3130WindowsTrailingDotSpaceAndNoAltCurRewrite(t *testing.T) {
 		{"trailing_space_git_intermediate", "onlygit /config"},
 		{"trailing_space_realdir_hardlink_slash", "realsp /hl_env.json"},
 		{"trailing_space_realdir_hardlink_backslash", `realsp \hl_env.json`},
-		{"trailing_space_cross248_dir", crossPadRel + "/os /" + longSecretName},
-		{"trailing_dot_cross248_sibling", crossPadRel + "/sb./" + longSecretName},
 		{"sibling_leaf_trailing_space", "benign_hl "},
 		{"sibling_leaf_trailing_dot", "benign_hl."},
 		{"sibling_leaf_trailing_dot_space", "benign_hl. "},
@@ -157,6 +185,64 @@ func TestIssue3130WindowsTrailingDotSpaceAndNoAltCurRewrite(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("cross248", func(t *testing.T) {
+		padRelSlash, ok := buildCross248PaddingRel(len(resolvedRoot), len("os "))
+		if !ok {
+			t.Skipf("cross-248 probe unavailable: resolvedRoot len=%d leaves insufficient room below 248", len(resolvedRoot))
+		}
+		padBase := resolvedRoot
+		if padRelSlash != "" {
+			padBase = filepath.Join(resolvedRoot, filepath.FromSlash(padRelSlash))
+			if err := os.MkdirAll(padBase, 0o755); err != nil {
+				t.Fatalf("mkdir cross-248 padBase: %v", err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(padBase, "sb"), 0o755); err != nil {
+			t.Fatalf("mkdir cross-248 sb: %v", err)
+		}
+
+		crossOsDir := filepath.Join(padBase, "os ")
+		crossOsFull := filepath.Join(crossOsDir, longSecretName)
+		crossSbDir := filepath.Join(padBase, "sb.")
+		crossSbFull := filepath.Join(crossSbDir, longSecretName)
+		if len(crossOsDir) >= 248 || len(crossOsFull) < 248 {
+			t.Fatalf("cross-248 os  invariant failed: dirLen=%d fullLen=%d", len(crossOsDir), len(crossOsFull))
+		}
+		if len(crossSbDir) >= 248 || len(crossSbFull) < 248 {
+			t.Fatalf("cross-248 sb. invariant failed: dirLen=%d fullLen=%d", len(crossSbDir), len(crossSbFull))
+		}
+
+		joinRel := func(tail string) string {
+			if padRelSlash == "" {
+				return tail
+			}
+			return padRelSlash + "/" + tail
+		}
+		for _, tc := range []struct {
+			name string
+			rel  string
+		}{
+			{"trailing_space_cross248_dir", joinRel("os /" + longSecretName)},
+			{"trailing_dot_cross248_sibling", joinRel("sb./" + longSecretName)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := validateWindowsRawAndTrimmedWithFS(tc.rel, strings.TrimSpace(tc.rel), simWinMissingFS); err == nil {
+					t.Fatalf("validateWindowsRawAndTrimmedWithFS(%q) succeeded unexpectedly", tc.rel)
+				}
+				if err := verifyConfinedSegmentsWithFS(resolvedRoot, tc.rel, simWinMissingFS); err == nil {
+					t.Fatalf("verifyConfinedSegmentsWithFS(%q, missingFS) succeeded unexpectedly", tc.rel)
+				}
+				if err := verifyConfinedSegmentsWithFS(resolvedRoot, tc.rel, simWinSiblingFS); err == nil {
+					t.Fatalf("verifyConfinedSegmentsWithFS(%q, siblingFS) succeeded unexpectedly", tc.rel)
+				}
+				rawTarget := resolvedRoot + "/" + tc.rel
+				if resolved, evalErr := evalSymlinksWithMissingTailWithFS(resolvedRoot, rawTarget, simWinMissingFS); evalErr == nil {
+					t.Fatalf("evalSymlinksWithMissingTailWithFS(%q) = %q, nil; want error", tc.rel, resolved)
+				}
+			})
+		}
+	})
 
 	mu.Lock()
 	inspectedCount := len(inspected)
@@ -485,5 +571,134 @@ func TestFormatWindowsExtendedPathUnconditional(t *testing.T) {
 				t.Fatalf("formatWindowsExtendedPath(%q) = %q, nil; want error", tc.in, got)
 			}
 		})
+	}
+}
+
+// TestIssue3130WindowsModeGitRevisionRanges runs sequentially (not t.Parallel)
+// to safely override precheckConfineFS with Windows confinement flags enabled
+// and prove git omitted-HEAD revision ranges before `--` pass while pathspecs
+// after `--`, `-C` args, and ambiguous or non-revision trailing-dot args fail.
+func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
+	_, grant := setupTestGrantRoot(t)
+	if err := os.WriteFile(filepath.Join(grant, "benign_hl"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write benign_hl: %v", err)
+	}
+
+	orig := precheckConfineFS
+	t.Cleanup(func() { precheckConfineFS = orig })
+	precheckConfineFS = func() confineFS {
+		fs := orig()
+		fs.checkWindowsDotSpace = true
+		fs.rejectSymlinks = true
+		return fs
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"git_log_head_tilde_dotdot_dd", "git log HEAD~1.. --"},
+		{"git_log_head_tilde_dotdotdot_dd", "git log HEAD~1... --"},
+		{"git_diff_main_dotdot_dd", "git diff main.. --"},
+		{"git_diff_main_dotdotdot_dd", "git diff main... --"},
+		{"git_rev_list_head_tilde_dotdot_dd", "git rev-list HEAD~1.. --"},
+		{"git_show_head_tilde_dotdot_dd", "git show HEAD~1.. --"},
+		{"git_shortlog_main_dotdot_dd", "git shortlog main.. --"},
+		{"git_rev_parse_head_tilde_dotdot_dd", "git rev-parse HEAD~1.. --"},
+		{"git_log_range_dd_safe_path", "git log HEAD~1.. -- README.md"},
+		{"git_log_opts_and_range_dd", "git log -n 5 --oneline HEAD~1.. --"},
+		{"git_C_src_log_range_dd", "git -C src log HEAD~1.. --"},
+		{"git_log_at_tilde_dotdot_dd", "git log @~1.. --"},
+	}
+
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if _, err := ParseAndValidate(tc.cmd, grant); err != nil {
+				t.Fatalf("ParseAndValidate(%q) rejected valid git revision range under Windows mode: %v", tc.cmd, err)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"git_log_after_dd_head_dotdot", "git log -- HEAD~1.."},
+		{"git_log_after_dd_head_dotdotdot", "git log -- HEAD~1..."},
+		{"git_log_range_then_dd_trailing_dot_file", "git log HEAD~1.. -- benign_hl."},
+		{"git_log_range_then_dd_sub_dotdot", "git log HEAD~1.. -- sub.."},
+		{"git_status_dd_benign_hl_dot", "git status -- benign_hl."},
+		{"git_status_dd_sub_dotdot", "git status -- sub.."},
+		{"git_status_bare_sub_dotdot", "git status sub.."},
+		{"git_C_onlysp_show", "git -C 'onlysp ' show HEAD:README.md"},
+		{"git_C_main_dotdot_status", "git -C main.. status"},
+		{"git_log_slash_in_rev_range_dd", "git log HEAD~1../evil --"},
+		{"git_log_backslash_in_rev_range_dd", `git log 'HEAD~1..\evil' --`},
+		{"git_log_onlysp_slash_rev_dd", "git log 'onlysp /HEAD~1..' --"},
+		{"git_log_no_dd_foo_dotdot", "git log foo.."},
+		{"git_diff_no_dd_main_dotdot", "git diff main.."},
+		{"git_log_single_dot_before_dd", "git log sub. --"},
+		{"git_log_four_dots_before_dd", "git log HEAD~1.... --"},
+		{"git_log_bare_dotdot_before_dd", "git log .. --"},
+		{"git_log_bare_dotdotdot_before_dd", "git log ... --"},
+		{"git_log_dos_device_lhs_dd", "git log CON.. --"},
+		{"git_log_dotenv_lhs_dd", "git log .env.. --"},
+		{"git_log_dotgit_lhs_dd", "git log .git.. --"},
+		{"git_diff_skip_to_dd_smuggle", "git diff --skip-to -- main.."},
+		{"git_log_grep_dd_smuggle", "git log --grep -- main.."},
+		{"git_ls_files_sub_dotdot_dd", "git ls-files sub.. --"},
+	}
+
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			if parsed, err := ParseAndValidate(tc.cmd, grant); err == nil {
+				t.Fatalf("ParseAndValidate(%q) unexpectedly succeeded under Windows mode: %+v", tc.cmd, parsed)
+			}
+		})
+	}
+
+	// End-to-end execution proof with real git under Windows confinement mode.
+	if _, err := exec.LookPath("git"); err == nil {
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = grant
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Tester",
+				"GIT_AUTHOR_EMAIL=tester@example.test",
+				"GIT_COMMITTER_NAME=Tester",
+				"GIT_COMMITTER_EMAIL=tester@example.test",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v (%s)", args, err, out)
+			}
+		}
+		runGit("init", "-q")
+		runGit("add", "README.md")
+		runGit("commit", "-q", "-m", "first")
+		if err := os.WriteFile(filepath.Join(grant, "README.md"), []byte("# repo v2\n"), 0o644); err != nil {
+			t.Fatalf("update README.md: %v", err)
+		}
+		runGit("add", "README.md")
+		runGit("commit", "-q", "-m", "second")
+
+		for _, cmd := range []string{
+			"git log --oneline HEAD~1.. --",
+			"git log --oneline HEAD~1... --",
+			"git diff HEAD~1.. --",
+			"git rev-list HEAD~1.. --",
+		} {
+			res, err := Run(context.Background(), Request{
+				Command:   cmd,
+				GrantRoot: grant,
+				Timeout:   5 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("Run(%q) unexpected err: %v", cmd, err)
+			}
+			if res.RejectedByPolicy || !res.Passed || res.ExitCode != 0 {
+				t.Fatalf("Run(%q) failed under Windows mode: %+v", cmd, res)
+			}
+		}
 	}
 }

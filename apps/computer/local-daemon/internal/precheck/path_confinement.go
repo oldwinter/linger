@@ -635,3 +635,121 @@ func confineGitShowObjectSpec(arg, resolvedRoot, effectiveDir string) error {
 	}
 	return nil
 }
+
+func isGitRevisionRangeSubcommand(subcommand string) bool {
+	switch subcommand {
+	case "log", "diff", "rev-list", "shortlog", "show", "blame", "rev-parse":
+		return true
+	default:
+		return false
+	}
+}
+
+func findGitDoubleDashIndex(subcommand string, subArgs []string) int {
+	expectPathNext := false
+	expectLineRangeNext := false
+	expectExcludePatternNext := false
+	expectNonPathValueNext := false
+	isLineLogSubcmd := subcommand == "log" || subcommand == "show"
+
+	for i, arg := range subArgs {
+		if expectPathNext {
+			expectPathNext = false
+			continue
+		}
+		if expectLineRangeNext {
+			expectLineRangeNext = false
+			continue
+		}
+		if expectExcludePatternNext {
+			expectExcludePatternNext = false
+			continue
+		}
+		if expectNonPathValueNext {
+			expectNonPathValueNext = false
+			if arg == "" || strings.HasPrefix(arg, "-") {
+				return -1
+			}
+			continue
+		}
+		if arg == "--" {
+			return i
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if _, _, hasEq := strings.Cut(arg, "="); hasEq {
+			continue
+		}
+		if subcommand == "ls-files" && arg == "--exclude" {
+			expectExcludePatternNext = true
+			continue
+		}
+		if subcommand == "ls-files" {
+			if _, expectNext, ok := extractGitLSFilesExcludeShortArg(arg); ok {
+				if expectNext {
+					expectExcludePatternNext = true
+				}
+				continue
+			}
+		}
+		if isGitSeparatePathValueFlag(arg) {
+			expectPathNext = true
+			continue
+		}
+		if isLineLogSubcmd {
+			if _, expectNext, ok := extractGitLineRangeShortArg(arg); ok {
+				if expectNext {
+					expectLineRangeNext = true
+				}
+				continue
+			}
+		}
+		if isGitSeparateNonPathValueFlag(subcommand, arg) {
+			expectNonPathValueNext = true
+			continue
+		}
+	}
+	return -1
+}
+
+// isUnambiguousGitOmittedHeadRange reports whether arg is a single-segment git
+// revision range with an omitted HEAD right-hand side (`<rev>..` or `<rev>...`)
+// containing no path separators, colons, whitespace, or protected/device names.
+// Callers must only invoke this strictly before an explicit `--` separator in a
+// revision-range git subcommand, never after `--` and never for path arguments.
+func isUnambiguousGitOmittedHeadRange(arg string) (string, bool) {
+	if arg == "" || strings.ContainsRune(arg, '\x00') || arg != strings.TrimSpace(arg) {
+		return "", false
+	}
+	if strings.ContainsAny(arg, " \t\r\n/\\:") {
+		return "", false
+	}
+	var lhs string
+	switch {
+	case strings.HasSuffix(arg, "..."):
+		lhs = strings.TrimSuffix(arg, "...")
+	case strings.HasSuffix(arg, ".."):
+		lhs = strings.TrimSuffix(arg, "..")
+	default:
+		return "", false
+	}
+	if lhs == "" || strings.HasPrefix(lhs, "-") || strings.HasPrefix(lhs, ".") ||
+		strings.HasPrefix(lhs, "~") || strings.HasPrefix(lhs, "^") ||
+		strings.HasSuffix(lhs, ".") || strings.Contains(lhs, "..") {
+		return "", false
+	}
+	for i := 0; i < len(lhs); i++ {
+		c := lhs[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+		case c == '.' || c == '_' || c == '-' || c == '+' || c == '~' || c == '^' || c == '@':
+		default:
+			return "", false
+		}
+	}
+	if hasProtectedDotEnvSegment(lhs) || permission.IsProtectedWorkspaceSegment(lhs) || isWindowsReservedDeviceName(lhs) {
+		return "", false
+	}
+	return lhs, true
+}
