@@ -8,9 +8,11 @@ import { describe, test } from "node:test";
 
 import {
   DEFAULT_REPO_ROOT,
+  GATE_CAPS,
   SAFE_24GIB_CEILING_BYTES,
   SCORECARD_SCHEMA_VERSION,
   SEAM_IDS,
+  buildLiveTestGoEnv,
   checkSeam6ScorecardHygiene,
   countLines,
   evaluateRuntimeCouplingScorecard,
@@ -18,8 +20,10 @@ import {
   formatScorecardJson,
   formatScorecardMarkdown,
   isStrictAscii,
+  parseBlockStatements,
   parseGoUintExpr,
   runCli,
+  runDefaultLiveTests,
   stripCStyleComments,
 } from "./local-runtime-coupling-scorecard.mjs";
 
@@ -35,6 +39,7 @@ const FIXTURE_FILES = [
   "apps/computer/local-daemon/internal/localmodels/prefix_warmup.go",
   "apps/computer/local-daemon/internal/daemon/room_prefix_warmup.go",
   "apps/computer/tools/pi-think-gears.mjs",
+  "apps/computer/tools/pi-ui-obs-meta.mjs",
   "apps/computer/local-daemon/internal/provider/native/pi_compaction_settings.go",
   "apps/computer/local-daemon/internal/provider/native/pi_compaction_tuning.go",
   "apps/computer/local-daemon/internal/provider/native/pi_omlx_sampling.go",
@@ -51,6 +56,8 @@ const FIXTURE_FILES = [
   "scripts/bench-local-pi-omlx.mjs",
   "apps/computer/local-daemon/internal/localmodels/benchmark/benchmark.go",
   "scripts/local-runtime-coupling-scorecard.mjs",
+  "scripts/local-runtime-coupling-seams.mjs",
+  "evolution/guards/local-runtime-coupling.test.mjs",
 ];
 
 const FIXTURE_FAMILIES = [
@@ -116,6 +123,17 @@ function assertOnlySeamFails(report, expectedFailedId) {
   assert.ok(report.seams[expectedFailedId].violations.length > 0);
 }
 
+function assertMutationFailsSeam(rel, target, replacement, expectedFailedId) {
+  withFixtureRepo(
+    (root) => editFixture(root, rel, target, replacement),
+    (root) =>
+      assertOnlySeamFails(
+        evaluateRuntimeCouplingScorecard(root),
+        expectedFailedId,
+      ),
+  );
+}
+
 describe("P1-11 6-Seam Local Runtime-Coupling Scorecard - Live Repo", () => {
   test("live repository passes all 6 seams deterministically (< 2s)", () => {
     const report = evaluateRuntimeCouplingScorecard(DEFAULT_REPO_ROOT);
@@ -145,9 +163,15 @@ describe("P1-11 6-Seam Local Runtime-Coupling Scorecard - Live Repo", () => {
     const s3 = report.seams.seam_3_memory_arbiter_stall_abort.contracts;
     assert.equal(s3.safe_24gib_budget_bytes, SAFE_24GIB_CEILING_BYTES);
     assert.equal(s3.safe_24gib_budget_gib, 15.5);
+
+    const s6 = report.seams.seam_6_scorecard_regression_gate.contracts;
+    assert.deepEqual(
+      Object.keys(s6.gate_file_line_counts),
+      Object.keys(GATE_CAPS),
+    );
   });
 
-  test("parser helpers handle Go raw backtick backslashes and 64-bit shifts", () => {
+  test("parser helpers handle Go raw backticks, JS regex character-class quotes, and 64-bit shifts", () => {
     const goSample = [
       "// comment with <!-- LINGER_STATIC_PREFIX_END -->",
       'func Demo(dir string) string { if dir == `~\\` { return "{ok}" }; return "" }',
@@ -156,6 +180,20 @@ describe("P1-11 6-Seam Local Runtime-Coupling Scorecard - Live Repo", () => {
     assert.equal(stripped.includes("LINGER_STATIC_PREFIX_END"), false);
     const body = extractFunctionBody(stripped, /\bfunc\s+Demo\s*\(/, "go");
     assert.ok(body?.includes('return "{ok}"'));
+
+    const jsRegexSample = [
+      "const RE = /([1-5]\\d{2})(?=$|[\\s:\"'({[])/iu;",
+      "export function demo(x) { if (isWarm(x)) { return undefined; } return x; }",
+    ].join("\n");
+    const jsBody = extractFunctionBody(
+      jsRegexSample,
+      /\bexport\s+function\s+demo\s*\(/,
+      "js",
+    );
+    const jsStmts = parseBlockStatements(jsBody, "js");
+    assert.equal(jsStmts.length, 2);
+    assert.equal(jsStmts[0].kind, "if");
+
     assert.equal(
       parseGoUintExpr("(15 << 30) + (512 << 20)"),
       SAFE_24GIB_CEILING_BYTES,
@@ -169,19 +207,27 @@ describe("P1-11 6-Seam Local Runtime-Coupling Scorecard - Live Repo", () => {
   });
 });
 
-function assertMutationFailsSeam(rel, target, replacement, expectedFailedId) {
-  withFixtureRepo(
-    (root) => editFixture(root, rel, target, replacement),
-    (root) =>
-      assertOnlySeamFails(
-        evaluateRuntimeCouplingScorecard(root),
-        expectedFailedId,
-      ),
-  );
-}
-
-describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
-  test("Seam 1 fails on leaked static prefix marker, return 0, nil stub, or poisoned prefixWarmed", () => {
+describe("P1-11 Negative Mutation Proofs Across All 6 Seams (Including All 6 Codex R1 Adversarial Mutations)", () => {
+  test("Seam 1 fails on R1 P1-1 discarded cut result (_ = before), marker leak, stubbed warmup, or poisoned prefixWarmed", () => {
+    // Codex R1 P1-1 adversarial mutation: discarding strings.Cut result leaves staticPart unstripped.
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/linger/context/resolver.go",
+      "staticPart = before",
+      "_ = before",
+      "seam_1_omlx_prefix_warmup",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/linger/context/resolver.go",
+      "; hasMarker {",
+      "; false && hasMarker {",
+      "seam_1_omlx_prefix_warmup",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/cmd/linger-computer-daemon/omlx_prefix_warmup.go",
+      "os.WriteFile(instructionsPath, []byte(assembled), 0o600)",
+      "os.WriteFile(instructionsPath, []byte(entry.prefix), 0o600)",
+      "seam_1_omlx_prefix_warmup",
+    );
     assertMutationFailsSeam(
       "apps/computer/local-daemon/internal/linger/context/resolver.go",
       "return assembleStaticSystemPromptSection(staticPart, daemonStaticGuides)",
@@ -200,13 +246,44 @@ describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
       "case err != nil:\n\t\t\t\tl.prefixWarmed[target.ModelID] = fp",
       "seam_1_omlx_prefix_warmup",
     );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/daemon/room_prefix_warmup.go",
+      "if err == nil && warmCtx.Err() == nil && warmedTokens > 0 && !d.roomWarmupBlockedLocked() {",
+      "if true || (err == nil && warmCtx.Err() == nil && warmedTokens > 0 && !d.roomWarmupBlockedLocked()) {",
+      "seam_1_omlx_prefix_warmup",
+    );
   });
 
-  test("Seam 2 fails on legacy 114,688 compaction cliff, bloated think-gears, or broken OMLXFamilyProfile", () => {
+  test("Seam 2 fails on R1 P2-1 disabled warmup bypass, broken 400/422 fallback, legacy 114,688 cliff, or bloated gears", () => {
+    // Codex R1 P2-1 adversarial mutation: disabling warmup bypass while retaining helper/constants.
+    assertMutationFailsSeam(
+      "apps/computer/tools/pi-think-gears.mjs",
+      "if (isWarmupRequest(payload, reader.read, extractRequestMaxTokens)) {",
+      "if (false && isWarmupRequest(payload, reader.read, extractRequestMaxTokens)) {",
+      "seam_2_thinking_gears_compaction",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/tools/pi-think-gears.mjs",
+      "return extractRequestMaxTokens(view) === 1;",
+      "return false && extractRequestMaxTokens(view) === 1;",
+      "seam_2_thinking_gears_compaction",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/tools/pi-think-gears.mjs",
+      "if (isUnsupportedBudgetStatus(status)) {",
+      "if (false && isUnsupportedBudgetStatus(status)) {",
+      "seam_2_thinking_gears_compaction",
+    );
     assertMutationFailsSeam(
       "apps/computer/local-daemon/internal/provider/native/pi_compaction_settings.go",
       "piLocalSoftCompaction128KTrigger       = 32 * 1024",
       "piLocalSoftCompaction128KTrigger       = 114688",
+      "seam_2_thinking_gears_compaction",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/provider/native/pi_compaction_settings.go",
+      "if !IsLocalPiCompactionModel(modelID) ||",
+      "if true || !IsLocalPiCompactionModel(modelID) ||",
       "seam_2_thinking_gears_compaction",
     );
     withFixtureRepo(
@@ -230,7 +307,20 @@ describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
     );
   });
 
-  test("Seam 3 fails on uint64 budget overflow, >15.5 GiB ceiling, unnamed spin, stall, discovery G1, or ONNX abort", () => {
+  test("Seam 3 fails on R1 P2-2 always-stalled detector, uint64 overflow, >15.5 GiB ceiling, unnamed spin, or ONNX abort", () => {
+    // Codex R1 P2-2 adversarial mutation: forcing stall detector to always return true.
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/localmodels/omlx_telemetry.go",
+      "return ok && reportedIdle >= stallTimeout",
+      "return true || (ok && reportedIdle >= stallTimeout)",
+      "seam_3_memory_arbiter_stall_abort",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/localmodels/omlx_telemetry.go",
+      "if activity.ActiveRequests <= 0 {",
+      "if false && activity.ActiveRequests <= 0 {",
+      "seam_3_memory_arbiter_stall_abort",
+    );
     assertMutationFailsSeam(
       "apps/computer/local-daemon/internal/localmodels/multimodal/arbiter.go",
       "metalBound := mulPercentFloor(metalWorkingSetBytes, 90)",
@@ -277,7 +367,38 @@ describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
     );
   });
 
-  test("Seam 4 fails on wildcard 0.0.0.0 BYOK listener or missing Airlock local-fallback / fail-closed guard", () => {
+  test("Seam 4 fails on R1 P1-2 fail-open origin guard, disabled loopback host check, wildcard listener, or fallback drift", () => {
+    // Codex R1 P1-2 adversarial mutation: bypassing unverified-origin rejection while preserving substring.
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/privacy/airlock_proxy.go",
+      "if !ok || !origin.Verified {",
+      "if false && (!ok || !origin.Verified) {",
+      "seam_4_privacy_airlock_boundary",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/privacy/airlock_proxy.go",
+      "Verified: origin.Verified,",
+      "Verified: true,",
+      "seam_4_privacy_airlock_boundary",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/privacy/airlock_proxy.go",
+      "if hasNonEmptyContentEncoding(r.Header) {",
+      "if false && hasNonEmptyContentEncoding(r.Header) {",
+      "seam_4_privacy_airlock_boundary",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/localmodels/byok_proxy.go",
+      "if !isLoopbackProxyHost(r.Host, boundPort) {",
+      "if false && !isLoopbackProxyHost(r.Host, boundPort) {",
+      "seam_4_privacy_airlock_boundary",
+    );
+    assertMutationFailsSeam(
+      "apps/computer/local-daemon/internal/localmodels/byok_proxy.go",
+      'return lowered == "127.0.0.1" || lowered == "localhost" || lowered == "::1"',
+      'return true || (lowered == "127.0.0.1" || lowered == "localhost" || lowered == "::1")',
+      "seam_4_privacy_airlock_boundary",
+    );
     assertMutationFailsSeam(
       "apps/computer/local-daemon/internal/localmodels/byok_proxy.go",
       'net.Listen("tcp4", "127.0.0.1:0")',
@@ -298,7 +419,26 @@ describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
     );
   });
 
-  test("Seam 5 fails on unreachable ModelStatePaused, missing lease accounting, or non-loopback/unredacted bridge", () => {
+  test("Seam 5 fails on R1 P1-3 non-loopback IP bypass, early return bypass, DNS dialer bypass, paused state, or redaction", () => {
+    // Codex R1 P1-3 adversarial mutation: disabling !ip.IsLoopback() while retaining token text.
+    assertMutationFailsSeam(
+      "mobile/internal/edgemodel/bridge_engine.go",
+      "if ip == nil || !ip.IsLoopback() {",
+      "if ip == nil || (false && !ip.IsLoopback()) {",
+      "seam_5_mobile_edgemodel_budget",
+    );
+    assertMutationFailsSeam(
+      "mobile/internal/edgemodel/bridge_engine.go",
+      'trimmed := strings.Trim(rawURL, " ")',
+      'if true { return rawURL, nil }\n\ttrimmed := strings.Trim(rawURL, " ")',
+      "seam_5_mobile_edgemodel_budget",
+    );
+    assertMutationFailsSeam(
+      "mobile/internal/edgemodel/bridge_engine.go",
+      "if !ip.IsLoopback() {",
+      "if false && !ip.IsLoopback() {",
+      "seam_5_mobile_edgemodel_budget",
+    );
     assertMutationFailsSeam(
       "mobile/internal/edgemodel/engine.go",
       "for _, lease := range m.inFlightLeases {",
@@ -313,19 +453,59 @@ describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
     );
     assertMutationFailsSeam(
       "mobile/internal/edgemodel/bridge_engine.go",
-      "!ip.IsLoopback()",
-      "false",
-      "seam_5_mobile_edgemodel_budget",
-    );
-    assertMutationFailsSeam(
-      "mobile/internal/edgemodel/bridge_engine.go",
       'strings.ReplaceAll(s, token, "[REDACTED]")',
       "s",
       "seam_5_mobile_edgemodel_budget",
     );
   });
 
-  test("Seam 6 fails on 24 GiB benchmark ceiling drift, unsorted keys, or failed --run-live-tests hook", () => {
+  test("Seam 6 fails on R1 P2-3 missing gate files, ceiling drift, unsorted keys, and handles GOTOOLCHAIN live-test resilience", () => {
+    // Codex R1 P2-3 adversarial mutation: minimal fixture missing GATE_CAPS files must fail closed.
+    const baseReport = evaluateRuntimeCouplingScorecard(DEFAULT_REPO_ROOT);
+    const validDraft = {
+      schema_version: SCORECARD_SCHEMA_VERSION,
+      seams: Object.fromEntries(
+        SEAM_IDS.slice(0, 5).map((id) => [id, baseReport.seams[id]]),
+      ),
+    };
+    const minTmp = fs.mkdtempSync(path.join(os.tmpdir(), "lx-p111-min-"));
+    try {
+      for (const rel of [
+        "scripts/bench-local-pi-omlx.mjs",
+        "apps/computer/local-daemon/internal/localmodels/benchmark/benchmark.go",
+      ]) {
+        const dst = path.join(minTmp, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(DEFAULT_REPO_ROOT, rel), dst);
+      }
+      const minSeam6 = checkSeam6ScorecardHygiene(validDraft, {
+        repoRoot: minTmp,
+      });
+      assert.equal(minSeam6.status, "fail");
+      assert.deepEqual(minSeam6.contracts.gate_file_line_counts, {});
+      for (const gateRel of Object.keys(GATE_CAPS)) {
+        assert.ok(
+          minSeam6.violations.some((v) =>
+            v.includes(`${gateRel}: missing contract file`),
+          ),
+          `expected missing violation for ${gateRel}`,
+        );
+      }
+    } finally {
+      fs.rmSync(minTmp, { recursive: true, force: true });
+    }
+
+    for (const gateRel of Object.keys(GATE_CAPS)) {
+      withFixtureRepo(
+        (root) => fs.rmSync(path.join(root, gateRel)),
+        (root) =>
+          assertOnlySeamFails(
+            evaluateRuntimeCouplingScorecard(root),
+            "seam_6_scorecard_regression_gate",
+          ),
+      );
+    }
+
     assertMutationFailsSeam(
       "scripts/bench-local-pi-omlx.mjs",
       "maxMultimodalCeilingGiB: 15.5",
@@ -343,19 +523,47 @@ describe("P1-11 Negative Mutation Proofs Across All 6 Seams", () => {
     assert.equal(badOrder.status, "fail");
     assert.ok(badOrder.violations.length >= 2);
 
-    const failedLive = evaluateRuntimeCouplingScorecard({
+    // Host Go toolchain resilience: unset GOTOOLCHAIN defaults to auto; explicit GOTOOLCHAIN=local fails closed with diagnostic.
+    assert.equal(buildLiveTestGoEnv({}).GOTOOLCHAIN, "auto");
+    assert.equal(
+      buildLiveTestGoEnv({ GOTOOLCHAIN: "local" }).GOTOOLCHAIN,
+      "local",
+    );
+    const livePass = evaluateRuntimeCouplingScorecard({
       repoRoot: DEFAULT_REPO_ROOT,
       runLiveTests: true,
-      liveTestRunner: () => [
-        {
-          name: "synthetic_probe",
-          status: "fail",
-          exit_code: 1,
-          duration_ms: 1,
-        },
-      ],
+      env: { ...process.env, GOTOOLCHAIN: "" },
     });
-    assertOnlySeamFails(failedLive, "seam_6_scorecard_regression_gate");
+    assert.equal(
+      livePass.overall_status,
+      "pass",
+      livePass.seams.seam_6_scorecard_regression_gate.violations.join("; "),
+    );
+
+    withFixtureRepo(
+      (root) => {
+        const modDir = path.join(root, "mobile");
+        fs.mkdirSync(modDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(modDir, "go.mod"),
+          "module github.com/oldwinter/linger/mobile\n\ngo 1.99.0\n",
+          "utf8",
+        );
+      },
+      (root) => {
+        const runs = runDefaultLiveTests(root, {
+          ...process.env,
+          GOTOOLCHAIN: "local",
+        });
+        assert.equal(runs[0].status, "pass");
+        assert.equal(runs[1].name, "go_edgemodel_paused");
+        assert.equal(runs[1].status, "fail");
+        assert.ok(runs[1].diagnostic?.includes("GOTOOLCHAIN=local"));
+        assert.ok(
+          runs[1].diagnostic?.includes("mobile/go.mod requires go 1.99.0"),
+        );
+      },
+    );
   });
 });
 

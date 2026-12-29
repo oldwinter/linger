@@ -5,493 +5,584 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+
+import * as S from "./local-runtime-coupling-seams.mjs";
+
+export * from "./local-runtime-coupling-seams.mjs";
 
 export const SCORECARD_SCHEMA_VERSION =
   "linger.local-runtime-coupling-scorecard/v1";
-export const GIB_BYTES = 1024 ** 3;
-export const SAFE_24GIB_CEILING_BYTES = 15.5 * GIB_BYTES;
-export const G1_NEW_FILE_MAX_LINES = 1000;
-export const THINK_GEARS_CONCISE_MAX_LINES = 450;
-export const SCORECARD_SCRIPT_MAX_LINES = 650;
+export const SCORECARD_SCRIPT_MAX_LINES = 750;
+export const SCORECARD_SEAMS_MAX_LINES = 650;
 export const EVOLUTION_GUARD_MAX_LINES = 80;
 export const SEAM_IDS = Object.freeze(
   "seam_1_omlx_prefix_warmup seam_2_thinking_gears_compaction seam_3_memory_arbiter_stall_abort seam_4_privacy_airlock_boundary seam_5_mobile_edgemodel_budget seam_6_scorecard_regression_gate".split(
     " ",
   ),
 );
-export const DEFAULT_REPO_ROOT = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-);
-const LD = "apps/computer/local-daemon";
-const MARKER = "<!-- LINGER_STATIC_PREFIX_END -->";
+export const GATE_CAPS = Object.freeze({
+  "scripts/local-runtime-coupling-scorecard.mjs": SCORECARD_SCRIPT_MAX_LINES,
+  "scripts/local-runtime-coupling-seams.mjs": SCORECARD_SEAMS_MAX_LINES,
+  "evolution/guards/local-runtime-coupling.test.mjs": EVOLUTION_GUARD_MAX_LINES,
+});
+
 const CLI_USAGE =
   "Usage: node scripts/local-runtime-coupling-scorecard.mjs [--json|--markdown] [--out <path>] [--check] [--repo-root <dir>] [--run-live-tests] [--help]";
-const GO_STR = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`/g;
-const JS_STR = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
-const GO_TOK = new RegExp(`//[^\\n]*|/\\*[\\s\\S]*?\\*/|${GO_STR.source}`, "g");
-const JS_TOK = new RegExp(`//[^\\n]*|/\\*[\\s\\S]*?\\*/|${JS_STR.source}`, "g");
+const SPAWN_OPTS = { timeout: 60_000, encoding: "utf8", maxBuffer: 1 << 20 };
+const all = (arr) => arr.every(Boolean);
 
-const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-const roundMs = (ms) => Math.round(Math.max(0, ms) * 1000) / 1000;
-const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
-const hits = (s, re) => (s ? [...s.matchAll(re)].length : 0);
-const has = (s, spec) =>
-  Boolean(s) && spec.split("|").every((t) => s.includes(t));
-const inRange = (n, lo, hi) => typeof n === "number" && n >= lo && n <= hi;
-const expandRel = (r) => (r.startsWith("@/") ? `${LD}/${r.slice(2)}` : r);
-
-export function countLines(s) {
-  if (!s.length) return 0;
-  const n = s.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  return (n.endsWith("\n") ? n.slice(0, -1) : n).split("\n").length;
-}
-
-export function isStrictAscii(s) {
-  for (let i = 0; i < s.length; i += 1)
-    if (s.charCodeAt(i) > 0x7f) return false;
-  return true;
-}
-
-export const stripCStyleComments = (src, lang = "go") =>
-  src.replace(lang === "go" ? GO_TOK : JS_TOK, (m) =>
-    m.startsWith("//") ? "" : m.startsWith("/*") ? m.replace(/[^\n]/g, "") : m,
+function verifyPiThinkGearsAst(jsCode) {
+  const top = S.parseBlockStatements(jsCode, "js");
+  const warm = S.jsFnStmts(jsCode, "isWarmupRequest");
+  const reg = S.jsFnStmts(jsCode, "registerThinkingBudgetGears");
+  const pConst = "export const THINKING_GEAR_REACTION_TOKENS = 96";
+  const pBad =
+    "const isUnsupportedBudgetStatus = (status) => status === 400 || status === 422";
+  const pFn = 'typeof extractRequestMaxTokens === "function"';
+  const pFb =
+    'positiveInt(read("max_completion_tokens")) === 1 || positiveInt(read("max_tokens")) === 1';
+  const hook = (ev) =>
+    reg.find(
+      (s) =>
+        s.callbacks?.length &&
+        S.hasSubseq(s.callbacks[0].head, `pi.on("${ev}",`, "js"),
+    )?.callbacks[0].body ?? [];
+  const addsBad = (s) =>
+    S.hasStmt(
+      s.thenBlock,
+      "unsupportedModels.add(pendingInjectedModelKey)",
+      "js",
+    );
+  const pAfter =
+    "pendingInjectedModelKey && !assistantStreaming && isUnsupportedBudgetStatus(event?.status)";
+  const pWarm =
+    "isWarmupRequest(payload, reader.read, extractRequestMaxTokens)";
+  const pCopy =
+    "const nextPayload = reader.copyWith(hint.field, reactionTokens)";
+  const before = hook("before_provider_request");
+  const idx = before.findIndex(
+    (s) => s.kind === "if" && S.eqToks(s.cond, pWarm, "js"),
   );
-
-export function extractFunctionBody(code, sigRe, lang = "go") {
-  const m = code ? sigRe.exec(code) : null;
-  if (!m) return null;
-  const mask = code.replace(lang === "go" ? GO_STR : JS_STR, (s) =>
-    " ".repeat(s.length),
-  );
-  let i = m.index + m[0].length;
-  for (let p = hits(m[0], /\(/g) - hits(m[0], /\)/g); i < mask.length; i += 1) {
-    if (mask[i] === "(") p += 1;
-    else if (mask[i] === ")") p = Math.max(0, p - 1);
-    else if (mask[i] === "{" && p === 0) break;
-    else if (mask[i] === ";" && p === 0) return null;
-  }
-  for (let start = i, d = 0; i < mask.length; i += 1) {
-    if (mask[i] === "{") d += 1;
-    else if (mask[i] === "}" && --d === 0) return code.slice(start, i + 1);
-  }
-  return null;
+  const prior = idx >= 0 ? before.slice(0, idx) : [];
+  return all([
+    S.hasStmt(top, pConst, "js") && S.hasStmt(top, pBad, "js"),
+    warm.length === 2 &&
+      warm[0].kind === "if" &&
+      S.eqToks(warm[0].cond, pFn, "js"),
+    S.hasRet(warm[0]?.thenBlock, "extractRequestMaxTokens(view) === 1", "js"),
+    S.isRet(warm[1], pFb, "js"),
+    S.countIf(hook("after_provider_response"), pAfter, addsBad, "js") === 1,
+    S.countIf(
+      hook("message_end"),
+      "isUnsupportedBudgetStatus(status)",
+      addsBad,
+      "js",
+    ) === 1,
+    idx >= 0 &&
+      !before[idx].elseBlock.length &&
+      S.isRet(before[idx].thenBlock.at(-1), "undefined", "js"),
+    !prior.some((s) => s.kind === "return") &&
+      S.countIf(prior, "assistantStreaming", undefined, "js") === 1 &&
+      S.countIf(prior, "!isPlainRecord(payload)", undefined, "js") === 1,
+    S.collectReturns(prior).every((r) => S.isRet(r, "undefined", "js")),
+    !prior.some((s) => s.tokens?.includes("copyWith")),
+    idx >= 0 && S.hasStmt(before.slice(idx + 1), pCopy, "js"),
+  ]);
 }
 
-const goFn = (code, name) =>
-  extractFunctionBody(
-    code,
-    new RegExp(`\\bfunc(?:\\s*\\([^)]+\\))?\\s+${name}\\s*\\(`),
-  );
-
-export function parseGoUintExpr(raw) {
-  const toks = String(raw ?? "")
-    .trim()
-    .match(/<<|[+\-*()]|0x[0-9a-f_]+|\d[\d_]*|\S+/gi);
-  if (!toks?.length) return null;
-  let p = 0;
-  const precOf = (op) =>
-    op === "*" || op === "<<" ? 2 : op === "+" || op === "-" ? 1 : 0;
-  function parse(prec) {
-    const t = toks[p++];
-    let l =
-      t === "("
-        ? (() => {
-            const x = parse(0);
-            return x !== null && toks[p++] === ")" ? x : null;
-          })()
-        : t && /^(?:0x[0-9a-f_]+|\d[\d_]*)$/i.test(t)
-          ? BigInt(t.replaceAll("_", ""))
-          : null;
-    while (l !== null && precOf(toks[p]) > prec) {
-      const op = toks[p++];
-      const r = parse(precOf(op));
-      if (r === null || (op === "<<" && (r < 0n || r > 62n))) return null;
-      l =
-        op === "<<" ? l << r : op === "*" ? l * r : op === "+" ? l + r : l - r;
-    }
-    return l;
-  }
-  const val = parse(0);
-  return val !== null && p === toks.length && val >= 0n ? Number(val) : null;
-}
-
-const goConst = (code, name) => {
-  const m = code
-    ? new RegExp(`\\b${name}\\b(?:\\s+u?int(?:64)?)?\\s*=\\s*([^\\n]+)`).exec(
-        code,
-      )
-    : null;
-  return m ? parseGoUintExpr(m[1]) : null;
-};
-
-function readRawFile(root, rel, id, violations) {
-  const full = expandRel(rel);
-  const p = path.join(root, full);
-  try {
-    const st = fs.lstatSync(p);
-    if (st.isFile() && !st.isSymbolicLink()) return fs.readFileSync(p, "utf8");
-    violations.push(`[${id}] ${full}: not a regular file`);
-  } catch {
-    violations.push(`[${id}] ${full}: missing contract file`);
-  }
-  return null;
-}
-
-function readGoFamilyDir(root, relDir, prefix, id, violations) {
-  const dir = expandRel(relDir);
-  let entries;
-  try {
-    entries = fs.readdirSync(path.join(root, dir), { withFileTypes: true });
-  } catch {
-    violations.push(`[${id}] ${dir}: missing package directory`);
-    return { files: {}, code: "", count: 0 };
-  }
-  const names = entries
-    .filter(
-      (e) => e.isFile() && !e.isSymbolicLink() && e.name.startsWith(prefix),
-    )
-    .map((e) => e.name)
-    .filter((n) => n.endsWith(".go") && !n.endsWith("_test.go"))
-    .sort(cmp);
-  const files = {};
-  let code = "";
-  for (const n of names) {
-    const s = readRawFile(root, `${dir}/${n}`, id, violations);
-    if (s === null) continue;
-    files[n] = countLines(s);
-    code += `\n${stripCStyleComments(s)}`;
-  }
-  if (!names.length) violations.push(`[${id}] ${dir}/${prefix}*.go: missing`);
-  return { files, code, count: names.length };
-}
-
-function createSeamCtx(id, root) {
-  const t0 = performance.now();
-  const [violations, contracts] = [[], {}];
-  const check = (ok, msg) =>
-    ok ? true : (violations.push(`[${id}] ${msg}`), false);
-  const rule = (key, ok) => (contracts[key] = check(ok, `${key} failed`));
-  const raw = (rel) => readRawFile(root, rel, id, violations);
-  const go = (rel) => {
-    const s = raw(rel);
-    return s === null ? null : stripCStyleComments(s, "go");
-  };
-  const family = (d, pre) => readGoFamilyDir(root, d, pre, id, violations);
-  const done = () => ({
-    id,
-    status: violations.length ? "fail" : "pass",
-    duration_ms: roundMs(performance.now() - t0),
-    contracts,
-    violations,
-  });
-  return { violations, contracts, check, rule, raw, go, family, done };
-}
-
-export function checkSeam1PrefixWarmupParity(root = DEFAULT_REPO_ROOT) {
-  const c = createSeamCtx("seam_1_omlx_prefix_warmup", root);
-  const omlx = c.go("@/cmd/linger-computer-daemon/omlx_prefix_warmup.go");
-  const res = c.go("@/internal/linger/context/resolver.go");
-  const pi = c.go("@/internal/provider/native/pi_prefix_warmup.go");
-  const lib = c.go("@/internal/localmodels/prefix_warmup.go");
-  const room = c.go("@/internal/daemon/room_prefix_warmup.go");
-  const asm = goFn(res, "AssembleOMLXWarmupSystemPrompt");
-  const okAsm =
-    has(omlx, "lingercontext.AssembleOMLXWarmupSystemPrompt(") &&
-    !/\bAssembleWarmupSystemPrompt\s*\(/.test(omlx ?? "");
-  const okCut =
-    has(asm, "strings.Cut(staticPart, StaticPrefixEndMarker)") &&
-    !/\+\s*StaticPrefixEndMarker\b/.test(asm ?? "");
-  const noLeak = !omlx?.includes(MARKER) && !asm?.includes(MARKER);
-  c.rule("marker_stripped_in_omlx_warmup", okAsm && okCut && noLeak);
-  const gdnSpec = "UnifiedMemory24GiBThresholdBytes|IsOMLXHybridGDNModel";
-  c.rule("constrained_24gib_single_meta_and_gdn_fork", has(omlx, gdnSpec));
-  const f1 = goFn(pi, "WarmupPiPrefixWithResult");
-  const f2 = goFn(pi, "WarmupPiOMLXPrefixWithResult");
-  const fc = goFn(pi, "warmupPiPrefixCore");
-  const noStub = [f1, f2, fc].every(
-    (b) => Boolean(b) && !/\breturn\s+0\s*,\s*nil\b/.test(b),
-  );
-  const wired =
-    has(f1, "warmupPiPrefixCore(") &&
-    has(fc, "return int(totalPromptTokens), nil");
-  const tokOk = Boolean(pi) && !pi.includes(MARKER) && noStub && wired;
-  c.rule("warmup_returns_measured_tokens", tokOk);
-  const rFn = goFn(room, "runRoomPrefixWarmup") ?? "";
-  const libOkRe =
-    /case\s+done\s*&&\s*err\s*==\s*nil\s*:[\s\S]{0,260}?canRecordPrefixWarmedLocked[\s\S]{0,200}?l\.prefixWarmed\[/;
-  const libErrRe =
-    /case\s+err\s*!=\s*nil\s*:[\s\S]{0,400}?l\.prefixWarmed\[[^\]]+\]\s*=[^=]/;
-  const roomOkRe =
-    /if\s+err\s*==\s*nil\s*&&\s*warmCtx\.Err\(\)\s*==\s*nil\s*&&\s*warmedTokens\s*>\s*0[\s\S]{0,280}?putBoundedTTLMap\s*\(\s*&d\.roomWarmupWarmed\b/;
-  const libSafe =
-    hits(lib, /\bl\.prefixWarmed\[[^\]]+\]\s*=[^=]/g) === 1 &&
-    libOkRe.test(lib ?? "") &&
-    !libErrRe.test(lib ?? "");
-  const roomPuts = hits(rFn, /putBoundedTTLMap\s*\(\s*&d\.roomWarmupWarmed\b/g);
-  const roomRawW = hits(rFn, /\bd\.roomWarmupWarmed\[[^\]]+\]\s*=[^=]/g);
-  const rNoLeak = Boolean(room) && !room.includes(MARKER);
-  const roomSafe =
-    rNoLeak && roomPuts === 1 && roomRawW === 0 && roomOkRe.test(rFn);
-  c.rule("transient_error_never_poisons_prefix_warmed", libSafe && roomSafe);
-  return c.done();
-}
-
-export function checkSeam2ThinkingGearsAndCompaction(root = DEFAULT_REPO_ROOT) {
-  const c = createSeamCtx("seam_2_thinking_gears_compaction", root);
+export function checkSeam2ThinkingGearsAndCompaction(
+  root = S.DEFAULT_REPO_ROOT,
+) {
+  const c = S.createSeamCtx("seam_2_thinking_gears_compaction", root);
   const gRaw = c.raw("apps/computer/tools/pi-think-gears.mjs");
   const comp = c.go("@/internal/provider/native/pi_compaction_settings.go");
   const tune = c.go("@/internal/provider/native/pi_compaction_tuning.go");
   const samp = c.go("@/internal/provider/native/pi_omlx_sampling.go");
   const prof = c.go("@/internal/localmodels/omlx_profile.go");
-  const gLines = gRaw ? countLines(gRaw) : 0;
-  const g = gRaw ? stripCStyleComments(gRaw, "js") : "";
+  const gLines = gRaw ? S.countLines(gRaw) : 0;
+  const g = gRaw ? S.stripCStyleComments(gRaw, "js") : "";
   const rTok = Number(
     /\bTHINKING_GEAR_REACTION_TOKENS\s*=\s*(\d+)\b/.exec(g)?.[1] ?? NaN,
   );
   c.contracts.pi_think_gears_lines = gLines;
   c.contracts.reaction_gear_tokens = Number.isFinite(rTok) ? rTok : null;
-  c.check(inRange(gLines, 1, THINK_GEARS_CONCISE_MAX_LINES), "gears line cap");
-  const gExp = /\bexport\s+function\s+registerThinkingBudgetGears\s*\(/.test(g);
-  const gReq = has(g, "isWarmupRequest(|status === 400 || status === 422");
-  c.check(rTok === 96 && gExp && gReq, "pi-think-gears contract");
+  c.check(
+    S.inRange(gLines, 1, S.THINK_GEARS_CONCISE_MAX_LINES),
+    "gears line cap",
+  );
+  c.check(rTok === 96 && verifyPiThinkGearsAst(g), "pi-think-gears contract");
   const [at_32k, at_64k, at_128k] = ["32K", "64K", "128K"].map((k) =>
-    goConst(comp, `piLocalSoftCompaction${k}Trigger`),
+    S.goConst(comp, `piLocalSoftCompaction${k}Trigger`),
   );
   c.contracts.local_compaction_triggers_tokens = { at_32k, at_64k, at_128k };
-  const curveOk =
-    inRange(at_32k, 16384, at_64k ?? -1) &&
-    inRange(at_64k, 24576, at_128k ?? -1) &&
-    inRange(at_128k, 24576, 32768);
-  const winOk =
-    goConst(comp, "piLocalSoftCompaction128KWindow") === 131072 &&
-    Boolean(comp) &&
-    !/\b114_?688\b/.test(comp);
-  const fnSpec =
-    "IsLocalPiCompactionModel(modelID)|piLocalSoftCompaction128KTrigger|reserveTokens = contextWindow - softTrigger";
-  const fnOk =
-    has(tune, "PiCompactionThresholdsForModel(") &&
-    has(goFn(comp, "PiCompactionThresholdsForModel"), fnSpec);
-  c.check(curveOk && winOk && fnOk, "local compaction 24K-32K cap");
-  const sOk = has(
-    samp,
-    "type OMLXFamilyProfile struct|FastSampling|ThinkSampling|func ResolveOMLXProfile(",
+  const th = S.goStmts(comp, "PiCompactionThresholdsForModel");
+  const pLocal =
+    "!IsLocalPiCompactionModel(modelID) || contextWindow <= piLocalSoftCompactionMinWindow";
+  const is128k = (cs) =>
+    cs.kind === "default" &&
+    S.hasStmt(cs.body, "softTrigger = piLocalSoftCompaction128KTrigger");
+  const capOk = all([
+    S.inRange(at_32k, 16384, at_64k ?? -1) &&
+      S.inRange(at_64k, 24576, at_128k ?? -1),
+    S.inRange(at_128k, 24576, 32768),
+    S.goConst(comp, "piLocalSoftCompaction128KWindow") === 131072,
+    Boolean(comp) && !/\b114_?688\b/.test(comp),
+    S.isIfGuard(th[1], pLocal, "PiCompactionThresholds(contextWindow)"),
+    S.hasStmt(th, "reserveTokens = contextWindow - softTrigger"),
+    S.collectNodes(th, (s) => s.kind === "switch").some((sw) =>
+      sw.cases.some(is128k),
+    ),
+    S.has(tune, "PiCompactionThresholdsForModel("),
+  ]);
+  c.check(capOk, "local compaction 24K-32K cap");
+  const sSpec =
+    "type OMLXFamilyProfile struct|FastSampling|ThinkSampling|func ResolveOMLXProfile(";
+  const pSpec =
+    "OMLXFamilyProfile = native.OMLXFamilyProfile|OMLXMergeSamplingSettings(";
+  c.rule(
+    "omlx_family_profile_sampling_wired",
+    S.has(samp, sSpec) && S.has(prof, pSpec),
   );
-  const pOk = has(
-    prof,
-    "OMLXFamilyProfile = native.OMLXFamilyProfile|OMLXMergeSamplingSettings(",
-  );
-  c.rule("omlx_family_profile_sampling_wired", sOk && pOk);
   return c.done();
 }
 
-export function checkSeam3MemoryArbiterStallAndAbort(root = DEFAULT_REPO_ROOT) {
-  const c = createSeamCtx("seam_3_memory_arbiter_stall_abort", root);
+function verifyExplicitStallDetector(tel) {
+  const san = S.goStmts(tel, "sanitizeReportedIdleDuration");
+  const fn = S.goStmts(tel, "isOMLXActivityExplicitlyStalled");
+  const [idleVar, , okVar] = fn[2]?.kind === "stmt" ? fn[2].tokens : [];
+  const pSanEnd = "time.Duration(v * float64(time.Second)), true";
+  const pCall = `${idleVar}, ${okVar} := sanitizeReportedIdleDuration(activity.LastActivityAgeSeconds)`;
+  return all([
+    S.isIfGuard(san[0], "raw == nil", "0, false") &&
+      S.isRet(san.at(-1), pSanEnd),
+    fn.length === 4 &&
+      S.isIfGuard(fn[0], "activity.ActiveRequests <= 0", "false"),
+    fn[1]?.kind === "if" &&
+      !fn[1].elseBlock.length &&
+      S.eqToks(fn[1].cond, "stallTimeout <= 0"),
+    fn[1]?.thenBlock.length === 1 &&
+      S.isStmt(fn[1].thenBlock[0], "stallTimeout = defaultOMLXStallTimeout"),
+    S.validVars(idleVar, okVar) && S.isStmt(fn[2], pCall),
+    S.isRet(fn[3], `${okVar} && ${idleVar} >= stallTimeout`),
+  ]);
+}
+
+export function checkSeam3MemoryArbiterStallAndAbort(
+  root = S.DEFAULT_REPO_ROOT,
+) {
+  const c = S.createSeamCtx("seam_3_memory_arbiter_stall_abort", root);
   const mm = c.go("@/internal/localmodels/multimodal/arbiter.go");
   const lm = c.go("@/internal/localmodels/memory_arbiter.go");
   const tel = c.go("@/internal/localmodels/omlx_telemetry.go");
-  const pyPath =
-    "packages/localmodels-multimodal/localmodels_multimodal/workers/onnx_server.py";
-  const pyRaw = c.raw(pyPath);
+  const pyRaw = c.raw(
+    "packages/localmodels-multimodal/localmodels_multimodal/workers/onnx_server.py",
+  );
   const disc = c.family("@/internal/localmodels", "omlx_discovery");
-  const budget = goConst(mm, "Default24GBSafeBudgetBytes");
+  const budget = S.goConst(mm, "Default24GBSafeBudgetBytes");
   c.contracts.safe_24gib_budget_bytes = budget;
   c.contracts.safe_24gib_budget_gib =
-    budget === null ? null : budget / GIB_BYTES;
-  c.check(inRange(budget, 1, SAFE_24GIB_CEILING_BYTES), "budget > 15.5 GiB");
-  const bFn = goFn(mm, "ComputeSafeMultimodalBudget");
-  const noMul90 = !/metalWorkingSetBytes\s*\*\s*90\b/.test(bFn ?? "");
+    budget === null ? null : budget / S.GIB_BYTES;
+  c.check(
+    S.inRange(budget, 1, S.SAFE_24GIB_CEILING_BYTES),
+    "budget > 15.5 GiB",
+  );
+  const bFn = S.goFn(mm, "ComputeSafeMultimodalBudget") ?? "";
+  const mul = S.goStmts(mm, "mulPercentFloor");
+  const pMul = "(bytes / 100) * pct + ((bytes % 100) * pct) / 100";
+  const pBound = "metalBound := mulPercentFloor(metalWorkingSetBytes, 90)";
+  const boundCnt = S.collectNodes(S.parseBlockStatements(bFn), (s) =>
+    S.isStmt(s, pBound),
+  ).length;
   const ovfOk =
-    has(bFn, "mulPercentFloor(metalWorkingSetBytes, 90)") &&
-    noMul90 &&
-    has(goFn(mm, "mulPercentFloor"), "(bytes/100)*pct");
+    mul.length === 2 &&
+    S.isIfGuard(mul[0], "pct >= 100", "bytes") &&
+    S.isRet(mul[1], pMul) &&
+    !/metalWorkingSetBytes\s*\*\s*90\b/.test(bFn) &&
+    boundCnt === 1;
   c.rule("overflow_free_compute_safe_multimodal_budget", ovfOk);
-  const admit = goFn(mm, "admitWithSlot");
-  const b1 = inRange(goConst(admit, "maxUnnamedByteShrinkRetries"), 1, 32);
-  const b2 = inRange(goConst(admit, "maxChurnUnloadPasses"), 1, 64);
+  const admit = S.goFn(mm, "admitWithSlot");
   const skipRe =
     /if\s+m\.ID\s*!=\s*""\s*\{\s*if\s+_,\s*alreadyUnloaded\s*:=\s*unloadedLLMSet\[m\.ID\]/;
   const spinSpec =
     'unloadedLLMSet[""] = struct{}{}|churnUnloadPasses >= maxChurnUnloadPasses';
   const codeSpec =
     "CodeMemoryArbiterExclusiveLeaseActive|CodeMemoryArbiterInsufficientHeadroom";
-  const spinOk = b1 && b2 && !skipRe.test(admit ?? "") && has(admit, spinSpec);
-  c.rule("unnamed_eviction_spin_bounded", spinOk && has(lm, codeSpec));
-  const sFn = goFn(tel, "isOMLXActivityExplicitlyStalled");
-  const red = goConst(tel, "UnifiedMemory24GiBSafeRedlineBytes");
-  const stallStruct = /\btype\s+OMLXStallDetector\s+struct\b/.test(tel ?? "");
-  const stallIdle =
-    has(sFn, "activity.LastActivityAgeSeconds") &&
-    !sFn?.includes("OldestActiveSeconds");
+  const spinOk = all([
+    S.inRange(S.goConst(admit, "maxUnnamedByteShrinkRetries"), 1, 32),
+    S.inRange(S.goConst(admit, "maxChurnUnloadPasses"), 1, 64),
+    !skipRe.test(admit ?? "") && S.has(admit, spinSpec) && S.has(lm, codeSpec),
+  ]);
+  c.rule("unnamed_eviction_spin_bounded", spinOk);
+  const redOk =
+    S.goConst(tel, "UnifiedMemory24GiBSafeRedlineBytes") ===
+    S.SAFE_24GIB_CEILING_BYTES;
   c.rule(
     "omlx_stall_detector_explicit_idle",
-    red === SAFE_24GIB_CEILING_BYTES && stallStruct && stallIdle,
+    redOk &&
+      /\btype\s+OMLXStallDetector\s+struct\b/.test(tel ?? "") &&
+      verifyExplicitStallDetector(tel),
   );
   c.contracts.omlx_discovery_layout_mode =
     disc.count >= 2 ? "modular_g1" : "non_modular";
   c.contracts.omlx_discovery_files = disc.files;
   c.check(disc.count >= 2, "omlx_discovery*.go must stay modular (>= 2 files)");
-  for (const [name, lines] of Object.entries(disc.files)) {
-    c.check(lines <= G1_NEW_FILE_MAX_LINES, `${name}: ${lines} > G1 cap 1000`);
-  }
+  for (const [name, lines] of Object.entries(disc.files))
+    c.check(
+      lines <= S.G1_NEW_FILE_MAX_LINES,
+      `${name}: ${lines} > G1 cap 1000`,
+    );
   const probeSpec =
     "ErrOMLXAttachEndpointUnavailable|OMLXProbeConnRefused|OMLXProbeBusyStatus";
-  if (disc.count) c.check(has(disc.code, probeSpec), "omlx_discovery probes");
+  if (disc.count) c.check(S.has(disc.code, probeSpec), "omlx_discovery probes");
   const py = (pyRaw ?? "").replace(/^\s*#.*$/gm, "");
   const hooks =
     "class ClientDisconnectedError|def _should_abort_on_eof(|X-Linger-Cancel-On-Close|def _is_client_socket_disconnected(|def _check_cancelled(";
   c.rule(
     "onnx_abort_hooks_wired",
     Boolean(pyRaw) &&
-      has(py, hooks) &&
-      hits(py, /\b_check_cancelled\s*\(/g) >= 3,
+      S.has(py, hooks) &&
+      S.hits(py, /\b_check_cancelled\s*\(/g) >= 3,
   );
   return c.done();
 }
 
-export function checkSeam4PrivacyAirlockBoundary(root = DEFAULT_REPO_ROOT) {
-  const c = createSeamCtx("seam_4_privacy_airlock_boundary", root);
+function verifyAirlockFailClosedAst(airCode) {
+  const orig = S.goStmts(airCode, "RequestOriginFromContext");
+  const [oVar, , okVar] = orig[1]?.kind === "stmt" ? orig[1].tokens : [];
+  const fRet = "RequestOrigin{}, false";
+  const pCast = `${oVar}, ${okVar} := ctx.Value(contextKeyRequestOrigin).(RequestOrigin)`;
+  const pEmpty = `${oVar}.RoomID == "" && ${oVar}.RunID == "" && ${oVar}.TaskID == ""`;
+  const insp = S.goStmts(airCode, "inspectAndRewriteRequest");
+  const hasCode = (s, code) =>
+    s.thenBlock.some((r) => r.kind === "return" && r.expr.includes(code));
+  const pEnc = "hasNonEmptyContentEncoding(r.Header)";
+  const pStrict =
+    "out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict";
+  const isOpaque = (s) =>
+    S.hasSubseq(s.init, "findOpaqueMultimodalField(") &&
+    hasCode(s, '"PRIVACY_AIRLOCK_OPAQUE_MULTIMODAL"');
+  const trimOk = ["RoomID", "RunID", "TaskID"].every((f, k) =>
+    S.isStmt(orig[3 + k], `${oVar}.${f} = strings.TrimSpace(${oVar}.${f})`),
+  );
+  const withOrig = S.tokTexts(S.goFn(airCode, "WithRequestOrigin") ?? "");
+  return all([
+    orig.length === 8 && S.validVars(oVar, okVar) && trimOk,
+    S.hasSubseq(withOrig, "Verified: origin.Verified"),
+    S.isIfGuard(orig[0], "ctx == nil", fRet) && S.isStmt(orig[1], pCast),
+    S.isIfGuard(orig[2], `!${okVar} || !${oVar}.Verified`, fRet),
+    S.isIfGuard(orig[6], pEmpty, fRet) && S.isRet(orig[7], `${oVar}, true`),
+    S.collectReturns(orig.slice(0, -1)).every((r) => S.isRet(r, fRet)),
+    S.countIf(insp, pEnc, (s) =>
+      hasCode(s, '"PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING"'),
+    ) === 1,
+    S.countIf(
+      insp,
+      pStrict,
+      (o) => S.countIf(o.thenBlock, "opaque", isOpaque) === 1,
+    ) === 1,
+  ]);
+}
+
+function verifyByokLoopbackProxyAst(byok) {
+  const wild = /net\.Listen\s*\(\s*"tcp[46]?"\s*,\s*"(?:0\.0\.0\.0|:|\[::\])/;
+  if (!byok || wild.test(byok)) return false;
+  const host = S.goStmts(byok, "isLoopbackProxyHost");
+  const prx = S.goStmts(byok, "startByokPathProxyWithAirlock");
+  const hSt =
+    prx.find(
+      (s) =>
+        s.callbacks?.length &&
+        S.hasSubseq(s.callbacks[0].head, "handler := http.HandlerFunc(func("),
+    )?.callbacks[0].body ?? [];
+  const pPort = 'port != "" && boundPort != "" && port != boundPort';
+  const pLoop =
+    'lowered == "127.0.0.1" || lowered == "localhost" || lowered == "::1"';
+  const pCt =
+    "subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) != 1";
+  const pCap =
+    "strippedPath, ok := stripCapabilityPrefix(r.URL.Path, capabilityToken)";
+  const pRt = "airlockRT = privacy.NewAirlockRoundTripper(transport, cfg)";
+  const pGap = "airgap.Enabled() && airgap.CheckURL(creds.BaseURL) != nil";
+  const capIdx = hSt.findIndex((s) => S.isStmt(s, pCap));
+  return all([
+    host.length >= 5 && S.isIfGuard(host[0], 'requestHost == ""', "false"),
+    S.countIf(host, pPort, (s) => S.hasRet(s.thenBlock, "false")) === 1,
+    S.collectReturns(host.slice(0, -1)).every((r) => S.isRet(r, "false")),
+    S.isRet(host.at(-1), pLoop),
+    S.countIf(S.goStmts(byok, "stripCapabilityPrefix"), pCt, (s) =>
+      S.hasRet(s.thenBlock, '"", false'),
+    ) === 1,
+    S.hasStmt(prx, 'listener, err := net.Listen("tcp4", "127.0.0.1:0")'),
+    S.collectNodes(prx, (s) => S.isStmt(s, pRt)).length === 1,
+    S.isIfGuard(hSt[0], "!isLoopbackProxyHost(r.Host, boundPort)", null),
+    capIdx > 0 && S.isIfGuard(hSt[capIdx + 1], "!ok", null),
+    S.countIf(hSt, pGap, (s) => s.thenBlock.at(-1)?.kind === "return") === 1,
+  ]);
+}
+
+export function checkSeam4PrivacyAirlockBoundary(root = S.DEFAULT_REPO_ROOT) {
+  const c = S.createSeamCtx("seam_4_privacy_airlock_boundary", root);
   const pol = c.go("@/internal/privacy/policy.go");
   const byok = c.go("@/internal/localmodels/byok_proxy.go");
   const air = c.family("@/internal/privacy", "airlock_proxy");
   const ctrl = c.family("@/internal/daemon", "local_ai_control");
-  for (const [n, ln] of Object.entries(air.files)) {
+  for (const [n, ln] of Object.entries(air.files))
     if (n !== "airlock_proxy.go")
-      c.check(ln <= G1_NEW_FILE_MAX_LINES, `${n}: > G1`);
-  }
-  const fcSpec =
-    "PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING|PRIVACY_AIRLOCK_OPAQUE_MULTIMODAL|!ok || !origin.Verified";
-  const fcOk = air.count > 0 && has(air.code, fcSpec);
-  c.rule("airlock_fail_closed_boundary", fcOk);
-  const polSpec = "ErrAirlockFallbackLocal|DecisionFallbackLocal";
-  const applyFn = goFn(pol, "ApplyDecision");
-  const fbHits = hits(applyFn, /\bFallbackLocal\s*:\s*true\b/g) >= 2;
+      c.check(ln <= S.G1_NEW_FILE_MAX_LINES, `${n}: > G1`);
+  c.rule(
+    "airlock_fail_closed_boundary",
+    air.count > 0 && verifyAirlockFailClosedAst(air.code),
+  );
+  const applyFn = S.goFn(pol, "ApplyDecision") ?? "";
   const fbOk =
-    has(pol, polSpec) &&
-    fbHits &&
-    has(air.code, "PRIVACY_AIRLOCK_FALLBACK_LOCAL");
-  c.rule("local_fallback_decision_contract", fbOk);
-  const wild = /net\.Listen\s*\(\s*"tcp[46]?"\s*,\s*"(?:0\.0\.0\.0|:|\[::\])/;
-  const byokSpec =
-    'net.Listen("tcp4", "127.0.0.1:0")|!isLoopbackProxyHost(r.Host, boundPort)|stripCapabilityPrefix(r.URL.Path, capabilityToken)|privacy.NewAirlockRoundTripper(|airgap.Enabled()';
-  const proxyOk = Boolean(byok) && !wild.test(byok) && has(byok, byokSpec);
-  c.rule("byok_loopback_proxy_enforced", proxyOk);
+    S.has(pol, "ErrAirlockFallbackLocal|DecisionFallbackLocal") &&
+    S.hits(applyFn, /\bFallbackLocal\s*:\s*true\b/g) >= 2 &&
+    !/\bFallbackLocal\s*:\s*false\b/.test(applyFn);
+  c.rule(
+    "local_fallback_decision_contract",
+    fbOk && S.has(air.code, "PRIVACY_AIRLOCK_FALLBACK_LOCAL"),
+  );
+  c.rule("byok_loopback_proxy_enforced", verifyByokLoopbackProxyAst(byok));
+  const resDec = S.goStmts(ctrl.code, "resolveBlockedDecision");
   const ctrlSpec =
     'func (c *LocalAiController) AirlockConfig()|func (c *LocalAiController) AirlockActive()|"is_local_fallback"';
-  const ctrlOk = ctrl.count > 0 && has(ctrl.code, ctrlSpec);
-  c.rule("daemon_controller_airlock_wired", ctrlOk);
+  const roomCond =
+    'ov.roomID != "" && (!hasOrigin || origin.RoomID != ov.roomID)';
+  const hasOrig = S.hasStmt(
+    resDec,
+    "origin, hasOrigin := privacy.RequestOriginFromContext(ctx)",
+  );
+  c.rule(
+    "daemon_controller_airlock_wired",
+    ctrl.count > 0 &&
+      S.has(ctrl.code, ctrlSpec) &&
+      hasOrig &&
+      S.countIf(resDec, roomCond) === 1,
+  );
   return c.done();
 }
 
-export function checkSeam5MobileEdgeModelRuntime(root = DEFAULT_REPO_ROOT) {
-  const c = createSeamCtx("seam_5_mobile_edgemodel_budget", root);
-  const typ = c.go("mobile/internal/edgemodel/types.go");
-  const eng = c.go("mobile/internal/edgemodel/engine.go");
-  const br = c.go("mobile/internal/edgemodel/bridge_engine.go");
+function verifyMobileLoopbackAst(br) {
+  if (!br) return false;
+  const val = S.goStmts(br, "ValidateLoopbackBridgeURL");
+  const n = val.length;
+  const nilRets = S.collectReturns(val).filter(
+    (r) => S.secondReturnElem(r.expr)[0] === "nil",
+  );
+  const nils = ['"", nil', '"unix://" + sock, nil', "uStr, nil", "uStr, nil"];
+  const eLoop = '"", ErrBridgeNotLoopback';
+  const dial = S.goStmts(br, "dialLoopbackOnly");
+  const newBody = S.goFn(br, "NewLocalBridgeEngineWithToken") ?? "";
+  const [newSt, newToks] = [
+    S.parseBlockStatements(newBody, "go"),
+    S.tokTexts(newBody),
+  ];
+  const red = S.goStmts(br, "redactTokenString");
+  const pTok = "unicode.IsSpace(r) || r < 0x21 || r > 0x7e";
+  const pUnix = 'strings.HasPrefix(strings.ToLower(uStr), "unix://")';
+  return all([
+    n >= 10 && S.isIfGuard(val[1], 'trimmed == ""', '"", nil'),
+    S.countIf(val, pUnix) === 1,
+    val.some((s) =>
+      S.isIfGuard(s, 'u.Scheme != "http" && u.Scheme != "https"', eLoop),
+    ),
+    S.isStmt(
+      val[n - 5],
+      "host := strings.ToLower(strings.TrimSpace(u.Hostname()))",
+    ),
+    S.isIfGuard(val[n - 4], 'host == "localhost"', "uStr, nil"),
+    S.isStmt(val[n - 3], "ip := net.ParseIP(host)"),
+    S.isIfGuard(val[n - 2], "ip == nil || !ip.IsLoopback()", eLoop),
+    S.isRet(val[n - 1], "uStr, nil") && nilRets.length === 4,
+    nilRets.every((r, idx) => S.isRet(r, nils[idx])),
+    S.countIf(dial, "!ip.IsLoopback()", (s) =>
+      S.hasRet(s.thenBlock, "nil, ErrBridgeNotLoopback"),
+    ) === 1,
+    S.countIf(dial, "resolved.IP == nil || !resolved.IP.IsLoopback()") === 1,
+    S.isRet(dial.at(-1), "nil, ErrBridgeNotLoopback"),
+    S.isStmt(newSt[0], "cleaned, err := ValidateLoopbackBridgeURL(rawURL)"),
+    S.isIfGuard(newSt[1], "err != nil", "nil, err"),
+    S.hasSubseq(newToks, "Proxy: nil") &&
+      S.hasSubseq(newToks, "tr.DialContext = dialLoopbackOnly"),
+    red.length === 2 && S.isIfGuard(red[0], 's == "" || token == ""', "s"),
+    S.isRet(red[1], 'strings.ReplaceAll(s, token, "[REDACTED]")'),
+    S.countIf(S.goStmts(br, "validateBearerToken"), pTok, (s) =>
+      S.hasRet(s.thenBlock, '"", ErrInvalidBridgeToken'),
+    ) === 1,
+  ]);
+}
+
+export function checkSeam5MobileEdgeModelRuntime(root = S.DEFAULT_REPO_ROOT) {
+  const c = S.createSeamCtx("seam_5_mobile_edgemodel_budget", root);
+  const [typ, eng, br] = ["types.go", "engine.go", "bridge_engine.go"].map(
+    (f) => c.go(`mobile/internal/edgemodel/${f}`),
+  );
   const cumSpec =
     "range m.bridgeResident|range m.inFlightLeases|range m.inFlightUnloads|range m.retainedEvictions|addInt64BytesSaturating(|maxFootprintBytes(";
-  const satOk =
-    has(eng, "ErrMemoryBudgetExceeded") &&
-    has(goFn(eng, "addInt64BytesSaturating"), "math.MaxInt64");
-  const cumOk = satOk && has(goFn(eng, "residentBridgeBytesLocked"), cumSpec);
+  const cumOk =
+    S.has(eng, "ErrMemoryBudgetExceeded") &&
+    S.has(S.goFn(eng, "addInt64BytesSaturating"), "math.MaxInt64") &&
+    S.has(S.goFn(eng, "residentBridgeBytesLocked"), cumSpec);
   c.rule("cumulative_resident_and_lease_accounting", cumOk);
-  const stFn = extractFunctionBody(
+  const stBody = S.extractFunctionBody(
     eng,
     /\bfunc\s*\([^)]+\)\s*Status\s*\(\s*\)\s*EngineStatus/,
   );
+  const cases = S.collectNodes(
+    S.parseBlockStatements(stBody, "go"),
+    (s) => s.kind === "switch",
+  ).flatMap((sw) => sw.cases);
+  const hasCase = (cond) =>
+    cases.some(
+      (cs) =>
+        cs.kind === "case" &&
+        S.eqToks(cs.cond, cond) &&
+        S.collectNodes(cs.body, (s) =>
+          S.isStmt(s, "prof.State = ModelStatePaused"),
+        ).length === 1,
+    );
   const pDecl = /\bModelStatePaused\s+ModelState\s*=\s*"paused"/.test(
     typ ?? "",
   );
-  const pOk =
-    pDecl &&
-    hits(stFn, /\bprof\.State\s*=\s*ModelStatePaused\b/g) >= 2 &&
-    has(stFn, "m.loadPaused[prof.ID]");
-  c.rule("model_state_paused_reachable_in_status", pOk);
-  const urlOk = has(
-    goFn(br, "ValidateLoopbackBridgeURL"),
-    "ErrBridgeNotLoopback|!ip.IsLoopback()",
-  );
-  const tokOk =
-    has(goFn(br, "redactTokenString"), '"[REDACTED]"') &&
-    has(br, "func validateBearerToken(|ErrInvalidBridgeToken");
   c.rule(
-    "loopback_and_bearer_redaction_enforced",
-    urlOk && tokOk && /\bProxy\s*:\s*nil\b/.test(br ?? ""),
+    "model_state_paused_reachable_in_status",
+    pDecl &&
+      hasCase("prof.State == ModelStateLoaded") &&
+      hasCase("m.loadPaused[prof.ID]"),
   );
+  c.rule("loopback_and_bearer_redaction_enforced", verifyMobileLoopbackAst(br));
   return c.done();
 }
 
-function defaultLiveTestRunner(root) {
-  const env = { ...process.env, GOMAXPROCS: "2" };
-  const probe =
-    "import('./apps/computer/tools/pi-think-gears.mjs').then((m)=>{if(m.THINKING_GEAR_REACTION_TOKENS!==96||typeof m.registerThinkingBudgetGears!=='function')process.exit(1);}).catch(()=>process.exit(1));";
-  const goRun = "^TestModelStatePausedReachabilityGuardrailsAndCleanRecovery$";
-  const specs = [
-    ["node_pi_think_gears_smoke", root, process.execPath, ["-e", probe]],
-    [
-      "go_edgemodel_paused",
-      path.join(root, "mobile"),
-      "go",
-      ["test", "-p", "2", "-run", goRun, "./internal/edgemodel"],
-    ],
-  ];
-  return specs.map(([name, cwd, cmd, args]) => {
-    const t0 = performance.now();
-    const r = spawnSync(cmd, args, { cwd, env, timeout: 60_000 });
-    const exit_code = r.status ?? 1;
-    const duration_ms = roundMs(performance.now() - t0);
-    return {
-      name,
-      status: exit_code === 0 && !r.error ? "pass" : "fail",
-      exit_code,
-      duration_ms,
-    };
-  });
+export function buildLiveTestGoEnv(baseEnv = process.env) {
+  const explicit =
+    typeof baseEnv.GOTOOLCHAIN === "string" ? baseEnv.GOTOOLCHAIN.trim() : "";
+  return { ...baseEnv, GOMAXPROCS: "2", GOTOOLCHAIN: explicit || "auto" };
 }
 
-const GATE_CAPS = {
-  "scripts/local-runtime-coupling-scorecard.mjs": SCORECARD_SCRIPT_MAX_LINES,
-  "evolution/guards/local-runtime-coupling.test.mjs": EVOLUTION_GUARD_MAX_LINES,
-};
+function readModGo(goModPath) {
+  try {
+    return /^go\s+(\S+)/m.exec(fs.readFileSync(goModPath, "utf8"))?.[1] ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function runSubprocessSpec(name, cwd, cmd, args, env, hint = "") {
+  const t0 = performance.now();
+  const r = spawnSync(cmd, args, { ...SPAWN_OPTS, cwd, env });
+  const exit_code = r.status ?? 1;
+  const passed = exit_code === 0 && !r.error;
+  const entry = {
+    name,
+    status: passed ? "pass" : "fail",
+    exit_code,
+    duration_ms: S.roundMs(performance.now() - t0),
+  };
+  if (!passed) {
+    const raw =
+      r.error instanceof Error
+        ? r.error.message
+        : `${String(r.stderr ?? "")}\n${String(r.stdout ?? "")}`;
+    const first =
+      raw
+        .split(/\r?\n/)
+        .find((l) => l.trim())
+        ?.trim() ?? `exit ${String(exit_code)}`;
+    const clean = first.replace(/[^\x20-\x7e]/g, "?").slice(0, 220);
+    entry.diagnostic = hint ? `${clean} (${hint})` : clean;
+  }
+  return entry;
+}
+
+export function runDefaultLiveTests(
+  root = S.DEFAULT_REPO_ROOT,
+  baseEnv = process.env,
+) {
+  const nodeEnv = { ...baseEnv, GOMAXPROCS: "2" };
+  const goEnv = buildLiveTestGoEnv(baseEnv);
+  const mobileDir = path.join(root, "mobile");
+  const reqGo = readModGo(path.join(mobileDir, "go.mod"));
+  const parts = [`GOTOOLCHAIN=${goEnv.GOTOOLCHAIN}`];
+  if (reqGo) parts.push(`mobile/go.mod requires go ${reqGo}`);
+  if (goEnv.GOTOOLCHAIN === "local")
+    parts.push("set GOTOOLCHAIN=auto or install the required Go toolchain");
+  const probe =
+    "import('./apps/computer/tools/pi-think-gears.mjs').then((m)=>{if(m.THINKING_GEAR_REACTION_TOKENS!==96||typeof m.registerThinkingBudgetGears!=='function')process.exit(1);}).catch(()=>process.exit(1));";
+  const goArgs =
+    "test -p 2 -run ^TestModelStatePausedReachabilityGuardrailsAndCleanRecovery$ ./internal/edgemodel".split(
+      " ",
+    );
+  return [
+    runSubprocessSpec(
+      "node_pi_think_gears_smoke",
+      root,
+      process.execPath,
+      ["-e", probe],
+      nodeEnv,
+    ),
+    runSubprocessSpec(
+      "go_edgemodel_paused",
+      mobileDir,
+      "go",
+      goArgs,
+      goEnv,
+      parts.join("; "),
+    ),
+  ];
+}
+
 const isValidEntry = (e) =>
-  isObj(e) &&
+  S.isObj(e) &&
   (e.status === "pass" || e.status === "fail") &&
-  inRange(e.duration_ms, 0, Infinity) &&
-  isObj(e.contracts) &&
+  S.inRange(e.duration_ms, 0, Infinity) &&
+  S.isObj(e.contracts) &&
   Array.isArray(e.violations);
 
 export function checkSeam6ScorecardHygiene(draft, options = {}) {
-  const root = options.repoRoot ?? DEFAULT_REPO_ROOT;
-  const c = createSeamCtx("seam_6_scorecard_regression_gate", root);
-  const js = stripCStyleComments(
-    c.raw("scripts/bench-local-pi-omlx.mjs") ?? "",
-    "js",
-  );
+  const root = options.repoRoot ?? S.DEFAULT_REPO_ROOT;
+  const c = S.createSeamCtx("seam_6_scorecard_regression_gate", root);
+  const benchRaw = c.raw("scripts/bench-local-pi-omlx.mjs");
+  const js = benchRaw ? S.stripCStyleComments(benchRaw, "js") : "";
   const benchGo = c.go("@/internal/localmodels/benchmark/benchmark.go");
   const ceil = Number(
     /\bmaxMultimodalCeilingGiB\s*:\s*([0-9.]+)/.exec(js)?.[1] ?? NaN,
   );
+  const pSafe = "safeBudget = multimodal.Default24GBSafeBudgetBytes";
+  const stressOk =
+    S.countIf(
+      S.goStmts(benchGo, "Run24GBMultimodalStress"),
+      "safeBudget == 0",
+      (s) => S.hasStmt(s.thenBlock, pSafe),
+    ) === 1;
   c.contracts.schema_version = SCORECARD_SCHEMA_VERSION;
-  const aligned =
-    ceil === 15.5 && has(benchGo, "multimodal.Default24GBSafeBudgetBytes");
-  c.rule("benchmark_24gib_threshold_aligned", aligned);
+  c.rule(
+    "benchmark_24gib_threshold_aligned",
+    ceil === 15.5 &&
+      js.includes("PHASE3_THRESHOLDS.maxMultimodalCeilingGiB") &&
+      stressOk,
+  );
+  const gateEntries = Object.entries(GATE_CAPS);
   const gateLines = {};
-  for (const [rel, cap] of Object.entries(GATE_CAPS)) {
-    const abs = path.join(root, rel);
-    if (!fs.existsSync(abs)) continue;
-    const s = fs.readFileSync(abs, "utf8");
-    gateLines[rel] = countLines(s);
-    c.check(isStrictAscii(s), `${rel}: non-ASCII bytes found`);
+  for (const [rel, cap] of gateEntries) {
+    const s = c.raw(rel);
+    if (s === null) continue;
+    gateLines[rel] = S.countLines(s);
+    c.check(S.isStrictAscii(s), `${rel}: non-ASCII bytes found`);
     c.check(gateLines[rel] <= cap, `${rel}: ${gateLines[rel]} > cap ${cap}`);
   }
   c.contracts.gate_file_line_counts = gateLines;
+  c.check(
+    Object.keys(gateLines).length === gateEntries.length,
+    "missing required gate files",
+  );
   c.check(
     draft?.schema_version === SCORECARD_SCHEMA_VERSION,
     "schema mismatch",
   );
   const want = SEAM_IDS.slice(0, 5);
-  const got = isObj(draft?.seams) ? Object.keys(draft.seams) : [];
+  const got = S.isObj(draft?.seams) ? Object.keys(draft.seams) : [];
   if (
     c.check(
       got.length === want.length && got.every((k, i) => k === want[i]),
@@ -503,9 +594,16 @@ export function checkSeam6ScorecardHygiene(draft, options = {}) {
   }
   let liveTests = { mode: "skipped_by_default", runs: [] };
   if (options.runLiveTests) {
-    const runs = (options.liveTestRunner ?? defaultLiveTestRunner)(root);
+    const runner =
+      options.liveTestRunner ??
+      ((dir) => runDefaultLiveTests(dir, options.env ?? process.env));
+    const runs = runner(root);
     liveTests = { mode: "executed", runs };
-    runs.forEach((r) => c.check(r.status === "pass", `${r.name} failed`));
+    for (const r of runs)
+      c.check(
+        r.status === "pass",
+        r.diagnostic ? `${r.name} failed: ${r.diagnostic}` : `${r.name} failed`,
+      );
   }
   c.contracts.deterministic_sorted_seam_keys = c.violations.length === 0;
   c.contracts.live_tests = liveTests;
@@ -514,37 +612,47 @@ export function checkSeam6ScorecardHygiene(draft, options = {}) {
 
 export function evaluateRuntimeCouplingScorecard(input = {}) {
   const opts = typeof input === "string" ? { repoRoot: input } : (input ?? {});
-  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_REPO_ROOT);
+  const repoRoot = path.resolve(opts.repoRoot ?? S.DEFAULT_REPO_ROOT);
   const t0 = performance.now();
-  const prior = [
-    checkSeam1PrefixWarmupParity(repoRoot),
-    checkSeam2ThinkingGearsAndCompaction(repoRoot),
-    checkSeam3MemoryArbiterStallAndAbort(repoRoot),
-    checkSeam4PrivacyAirlockBoundary(repoRoot),
-    checkSeam5MobileEdgeModelRuntime(repoRoot),
+  const fns = [
+    S.checkSeam1PrefixWarmupParity,
+    checkSeam2ThinkingGearsAndCompaction,
+    checkSeam3MemoryArbiterStallAndAbort,
+    checkSeam4PrivacyAirlockBoundary,
+    checkSeam5MobileEdgeModelRuntime,
   ];
-  const draft = { schema_version: SCORECARD_SCHEMA_VERSION, seams: {} };
-  for (const r of prior) draft.seams[r.id] = r;
-  const seam6 = checkSeam6ScorecardHygiene(draft, { ...opts, repoRoot });
-  const ordered = [...prior, seam6].sort((a, b) => cmp(a.id, b.id));
+  const prior = fns.map((fn) => fn(repoRoot));
+  const draft = {
+    schema_version: SCORECARD_SCHEMA_VERSION,
+    seams: Object.fromEntries(prior.map((r) => [r.id, r])),
+  };
+  const ordered = [
+    ...prior,
+    checkSeam6ScorecardHygiene(draft, { ...opts, repoRoot }),
+  ].sort((a, b) => S.cmp(a.id, b.id));
   const passed = ordered.filter((e) => e.status === "pass").length;
   const total = ordered.length;
-  const summary = { total_seams: total, passed_seams: passed };
-  summary.failed_seams = total - passed;
-  summary.total_duration_ms = roundMs(performance.now() - t0);
-  summary.target_memory_tier_gib = 24;
-  summary.safe_multimodal_ceiling_gib = 15.5;
-  const seams = Object.fromEntries(ordered.map((e) => [e.id, e]));
-  const overall_status = passed === total ? "pass" : "fail";
-  const schema_version = SCORECARD_SCHEMA_VERSION;
-  return { schema_version, overall_status, summary, seams };
+  const summary = {
+    total_seams: total,
+    passed_seams: passed,
+    failed_seams: total - passed,
+    total_duration_ms: S.roundMs(performance.now() - t0),
+    target_memory_tier_gib: 24,
+    safe_multimodal_ceiling_gib: 15.5,
+  };
+  return {
+    schema_version: SCORECARD_SCHEMA_VERSION,
+    overall_status: passed === total ? "pass" : "fail",
+    summary,
+    seams: Object.fromEntries(ordered.map((e) => [e.id, e])),
+  };
 }
 
 export const formatScorecardJson = (r) => `${JSON.stringify(r, null, 2)}\n`;
 
 export function formatScorecardMarkdown(report) {
   const rows = Object.keys(report.seams)
-    .sort(cmp)
+    .sort(S.cmp)
     .map((id) => {
       const s = report.seams[id];
       const kv = Object.entries(s.contracts)
@@ -557,20 +665,17 @@ export function formatScorecardMarkdown(report) {
       return `| \`${s.id}\` | ${s.status.toUpperCase()} | ${s.duration_ms} | ${raw.replaceAll("|", "\\|")} |`;
     });
   const sum = report.summary;
-  const st = report.overall_status.toUpperCase();
   let md = "# LingerX 6-Seam Local Runtime-Coupling & 24 GiB Scorecard\n\n";
   md += `- Schema: \`${report.schema_version}\`\n`;
-  md += `- Overall Status: **${st}** (${sum.passed_seams}/${sum.total_seams} seams passed)\n`;
+  md += `- Overall Status: **${report.overall_status.toUpperCase()}** (${sum.passed_seams}/${sum.total_seams} seams passed)\n`;
   md += `- Target Host Tier: ${sum.target_memory_tier_gib} GiB unified memory (safe ceiling ${sum.safe_multimodal_ceiling_gib} GiB)\n`;
   md += `- Measured Verification Duration: ${sum.total_duration_ms} ms\n\n`;
-  md += "| Seam | Status | Duration (ms) | Verified Contract Highlights |\n";
-  md += `| --- | --- | ---: | --- |\n${rows.join("\n")}\n`;
-  return md;
+  return `${md}| Seam | Status | Duration (ms) | Verified Contract Highlights |\n| --- | --- | ---: | --- |\n${rows.join("\n")}\n`;
 }
 
 export function parseCliArgs(argv) {
   const o = { format: "json", outPath: "", check: false, help: false };
-  o.repoRoot = DEFAULT_REPO_ROOT;
+  o.repoRoot = S.DEFAULT_REPO_ROOT;
   o.runLiveTests = false;
   let [seenJson, seenMd] = [false, false];
   for (let i = 0; i < argv.length; i += 1) {
