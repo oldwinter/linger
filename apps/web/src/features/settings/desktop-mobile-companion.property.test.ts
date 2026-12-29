@@ -139,14 +139,55 @@ describe("computeCompanionReachableUrls property invariants [57ad26e46]", () => 
             expect(url).not.toContain("[[");
             expect(url).not.toContain("]]");
             const parsed = new URL(url);
+            const expectedParsedPort =
+              (tls && port === 443) || (!tls && port === 80)
+                ? ""
+                : String(port);
             expect(parsed.hostname.startsWith("[")).toBe(true);
             expect(parsed.hostname.endsWith("]")).toBe(true);
-            expect(parsed.port).toBe(String(port));
+            expect(parsed.port).toBe(expectedParsedPort);
+            expect(url.endsWith(`:${String(port)}`)).toBe(true);
           }
         },
       ),
       { numRuns: 80 },
     );
+  });
+
+  it("handles IPv6 literals on WHATWG default and cross-scheme ports deterministically", () => {
+    const cases: readonly {
+      readonly expectedParsedPort: string;
+      readonly port: number;
+      readonly scheme: "http" | "https";
+      readonly tls: boolean;
+    }[] = [
+      { tls: false, scheme: "http", port: 80, expectedParsedPort: "" },
+      { tls: true, scheme: "https", port: 443, expectedParsedPort: "" },
+      { tls: false, scheme: "http", port: 443, expectedParsedPort: "443" },
+      { tls: true, scheme: "https", port: 80, expectedParsedPort: "80" },
+    ];
+
+    for (const { tls, scheme, port, expectedParsedPort } of cases) {
+      const urls = computeCompanionReachableUrls(
+        makeCompanionState({
+          addresses: { lan: ["[fe80::1]", "[2001:db8::1]"], tailscale: [] },
+          config: { customHost: "[fe80::1]", port, tls },
+        }),
+      );
+      expect(urls).toEqual([
+        `${scheme}://[fe80::1]:${String(port)}`,
+        `${scheme}://[2001:db8::1]:${String(port)}`,
+      ]);
+      for (const url of urls) {
+        expect(url).not.toContain("[[");
+        expect(url).not.toContain("]]");
+        expect(url.endsWith(`:${String(port)}`)).toBe(true);
+        const parsed = new URL(url);
+        expect(parsed.hostname.startsWith("[")).toBe(true);
+        expect(parsed.hostname.endsWith("]")).toBe(true);
+        expect(parsed.port).toBe(expectedParsedPort);
+      }
+    }
   });
 
   it("returns empty array when port is 0 and prefers explicit reachableUrls when provided", () => {
