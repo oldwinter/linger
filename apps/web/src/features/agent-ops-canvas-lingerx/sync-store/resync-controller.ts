@@ -1,18 +1,6 @@
-import { normalizeLens, safeStringArray } from "../ops-canvas-model";
-import type {
-  OpsCanvasGroupGeometry,
-  OpsCanvasSnapshotResponse,
-} from "../ops-canvas-types";
-import {
-  clampViewportLive,
-  isExactSerializedViewportEcho,
-} from "../ops-canvas-viewport";
+import type { OpsCanvasSnapshotResponse } from "../ops-canvas-types";
 
-import {
-  normalizeOpsCanvasSnapshot,
-  samePersistedGroupGeometry,
-  sameViewport,
-} from "./layout-math";
+import { normalizeOpsCanvasSnapshot } from "./layout-math";
 import {
   readQuerySnapshotTokenProvenance,
   recordQuerySnapshotTokenProvenance,
@@ -20,12 +8,12 @@ import {
 import { SyncStoreSnapshotIngest } from "./snapshot-ingest";
 import {
   type PendingLayoutPutContext,
-  type PutPayloadMaterialization,
+  type PendingUncertainPutContext,
   UNCHANGED_WRITE_DRAIN_FORWARD_PROGRESS_STREAK,
-  type UncertainDispatchedMemberOp,
   opsCanvasSnapshotQueryKey,
   parseOpsCanvasETag,
 } from "./types";
+import { applyUncertainPutConfirmation } from "./uncertain-put-confirm";
 
 export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest {
   scheduleLayoutPut(context: PendingLayoutPutContext): void {
@@ -165,6 +153,8 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
     this.inFlightGroupMemberTrackers.clear();
     this.inFlightViewportTracker = null;
     this.inFlightLensTracker = null;
+    this.inFlightExpectedGroupById.clear();
+    this.inFlightAuthoritativeClearedKeys.clear();
   }
 
   protected resetWriteDrainProgress(): void {
@@ -650,171 +640,35 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
     this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
-  protected advanceMaterializedBaselinesFromAuthoritativeReplay(
+  protected applyPendingUncertainPutConfirmation(
     replayLayout: OpsCanvasSnapshotResponse["layout"] | undefined,
-    mat: PutPayloadMaterialization,
-    dispatchedMembers?: readonly UncertainDispatchedMemberOp[],
-    payloadGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>,
+    ctx: PendingUncertainPutContext,
   ): void {
-    if (!replayLayout) return;
-    const replayVp = replayLayout.viewport
-      ? clampViewportLive(replayLayout.viewport)
-      : null;
-    // R33 [P2-6]: For `absent`-baseline untracked viewport materialization,
-    // require exact match against the serialized wire viewport so a remote
-    // precision edit matching only the unrounded fallback never advances an
-    // absent baseline; reserve directional rounding echo for established
-    // `present`-baseline untracked PUTs (`[R32 F8]`).
-    if (this.viewportDelta && replayVp) {
-      const isAbsentMatch =
-        this.viewportDelta.base.kind === "absent" &&
-        mat.untrackedViewportSerialized !== null &&
-        sameViewport(mat.untrackedViewportSerialized, replayVp);
-      const isPresentRoundedEcho =
-        this.viewportDelta.base.kind === "present" &&
-        mat.untrackedViewportUnrounded !== null &&
-        sameViewport(
-          this.viewportDelta.base.value,
-          mat.untrackedViewportUnrounded,
-        ) &&
-        (sameViewport(mat.untrackedViewportUnrounded, replayVp) ||
-          isExactSerializedViewportEcho(
-            mat.untrackedViewportUnrounded,
-            replayVp,
-          ));
-      if (isAbsentMatch || isPresentRoundedEcho) {
-        this.viewportDelta.base = { kind: "present", value: replayVp };
-        this.confirmedViewport = replayVp;
-      }
-    }
-
-    const replayLens = replayLayout.viewMode
-      ? normalizeLens(replayLayout.viewMode)
-      : null;
-    if (
-      this.lensDelta &&
-      replayLens &&
-      mat.untrackedLensSent &&
-      this.lensDelta.base.kind === "absent" &&
-      replayLens === mat.untrackedLensSent
-    ) {
-      this.lensDelta.base = { kind: "present", value: replayLens };
-      this.confirmedLens = replayLens;
-    }
-
-    const replayNodes = replayLayout.nodes ?? {};
-    for (const [id, delta] of this.nodePos.entries()) {
-      const replayN = replayNodes[id];
-      const payloadN = mat.payloadNodes[id];
-      if (!replayN || !payloadN) continue;
-      if (
-        delta.x &&
-        delta.x.base.kind === "absent" &&
-        !mat.trackedNodeXIds.has(id) &&
-        replayN.x === payloadN.x
-      ) {
-        delta.x.base = { kind: "present", value: replayN.x };
-      }
-      if (
-        delta.y &&
-        delta.y.base.kind === "absent" &&
-        !mat.trackedNodeYIds.has(id) &&
-        replayN.y === payloadN.y
-      ) {
-        delta.y.base = { kind: "present", value: replayN.y };
-      }
-    }
-
-    const replayGroupsById = new Map<string, OpsCanvasGroupGeometry>();
-    for (const g of replayLayout.groups ?? []) {
-      replayGroupsById.set(g.id, g);
-    }
-    for (const [id, delta] of this.groupPos.entries()) {
-      const replayG = replayGroupsById.get(id);
-      const payloadG = mat.payloadGroupById.get(id);
-      if (!replayG || !payloadG) continue;
-      if (
-        delta.x &&
-        delta.x.base.kind === "absent" &&
-        !mat.trackedGroupXIds.has(id) &&
-        replayG.x === payloadG.x
-      ) {
-        delta.x.base = { kind: "present", value: replayG.x };
-      }
-      if (
-        delta.y &&
-        delta.y.base.kind === "absent" &&
-        !mat.trackedGroupYIds.has(id) &&
-        replayG.y === payloadG.y
-      ) {
-        delta.y.base = { kind: "present", value: replayG.y };
-      }
-    }
-    for (const [id, delta] of this.groupSize.entries()) {
-      const replayG = replayGroupsById.get(id);
-      const payloadG = mat.payloadGroupById.get(id);
-      if (!replayG || !payloadG) continue;
-      if (
-        delta.width &&
-        delta.width.base.kind === "absent" &&
-        !mat.trackedGroupWIds.has(id) &&
-        replayG.width === payloadG.width
-      ) {
-        delta.width.base = { kind: "present", value: replayG.width };
-      }
-      if (
-        delta.height &&
-        delta.height.base.kind === "absent" &&
-        !mat.trackedGroupHIds.has(id) &&
-        replayG.height === payloadG.height
-      ) {
-        delta.height.base = { kind: "present", value: replayG.height };
-      }
-    }
-    for (const [id, delta] of this.groupLabel.entries()) {
-      const replayG = replayGroupsById.get(id);
-      const payloadG = mat.payloadGroupById.get(id);
-      if (!replayG || !payloadG) continue;
-      if (
-        delta.base.kind === "absent" &&
-        !mat.trackedGroupLabelIds.has(id) &&
-        replayG.label === payloadG.label
-      ) {
-        delta.base = { kind: "present", value: replayG.label };
-      }
-    }
-    // R33 [P2-4]: When an uncertain PUT had a non-overridden dispatched member
-    // edit whose group matches the dispatched group geometry in the confirming
-    // authoritative GET (no competing group mutation), advance a queued reverse
-    // member delta's baseline so it survives cleanly instead of false-conflicting.
-    if (dispatchedMembers && dispatchedMembers.length > 0 && payloadGroupById) {
-      const replayMemberSets = new Map<string, ReadonlySet<string>>();
-      for (const op of dispatchedMembers) {
-        const replayG = replayGroupsById.get(op.groupId);
-        const payloadG = payloadGroupById.get(op.groupId);
-        if (!replayG || !payloadG) continue;
-        if (!samePersistedGroupGeometry(replayG, payloadG)) continue;
-        const pending = this.groupMembers.get(op.groupId)?.get(op.nodeId);
-        if (!pending) continue;
-        let memberSet = replayMemberSets.get(op.groupId);
-        if (!memberSet) {
-          memberSet = new Set(safeStringArray(replayG.nodeIds));
-          replayMemberSets.set(op.groupId, memberSet);
-        }
-        const replayHas = memberSet.has(op.nodeId);
-        if (replayHas === (op.action === "add")) {
-          pending.basePresent = replayHas;
-        }
-      }
-    }
+    const target = {
+      confirmedLens: this.confirmedLens,
+      confirmedServerGroups: this.confirmedServerGroups,
+      confirmedServerNodes: this.confirmedServerNodes,
+      confirmedViewport: this.confirmedViewport,
+      groupCreated: this.groupCreated,
+      groupLabel: this.groupLabel,
+      groupMembers: this.groupMembers,
+      groupPos: this.groupPos,
+      groupSize: this.groupSize,
+      lensDelta: this.lensDelta,
+      nodePos: this.nodePos,
+      viewportDelta: this.viewportDelta,
+    };
+    applyUncertainPutConfirmation(target, replayLayout, ctx);
+    this.confirmedViewport = target.confirmedViewport;
+    this.confirmedLens = target.confirmedLens;
+    this.viewportDelta = target.viewportDelta;
+    this.lensDelta = target.lensDelta;
   }
 
   protected reconcileSurvivingQueuedDeltasAfterPutClear(
     acceptedAuthEpochAtPutStart: number,
     writeEpochAtPutStart: number,
-    putMaterialization?: PutPayloadMaterialization,
-    dispatchedMembers?: readonly UncertainDispatchedMemberOp[],
-    payloadGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>,
+    uncertainCtx?: PendingUncertainPutContext,
   ): boolean {
     if (
       !this.hasUnconfirmedLayoutDeltas() ||
@@ -829,12 +683,10 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
       authEntry.fetchEpoch > acceptedAuthEpochAtPutStart &&
       authEntry.writeEpoch === this.writeEpoch
     ) {
-      if (putMaterialization) {
-        this.advanceMaterializedBaselinesFromAuthoritativeReplay(
+      if (uncertainCtx) {
+        this.applyPendingUncertainPutConfirmation(
           authEntry.snapshot.layout,
-          putMaterialization,
-          dispatchedMembers,
-          payloadGroupById,
+          uncertainCtx,
         );
       }
       this.lastObservedRawSnapshot = null;
@@ -846,22 +698,20 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
       });
       return true;
     }
-    // R29/R32 [P2-1, F7, F8]: Reconcile surviving queued fields against a newer
-    // committed layout from an intervening public ACK using layout-only
-    // authority so stale queued coordinates retire with conflict while
-    // confirmed own materializations / rounded viewport echoes advance cleanly.
+    // R29/R32/R34 [P2-1, F7, F8, F10]: Reconcile surviving queued fields against
+    // a newer committed layout from an intervening public ACK using layout-only
+    // authority so stale queued coordinates retire with conflict while confirmed
+    // own materializations / rounded viewport echoes advance cleanly.
     if (this.writeEpoch > writeEpochAtPutStart && this.lastConfirmedLayout) {
       const baseSnap =
         this.queryClient.getQueryData<OpsCanvasSnapshotResponse>(
           opsCanvasSnapshotQueryKey(this.tenantId),
         ) ?? this.lastConfirmedSnapshotEntry?.snapshot;
       if (baseSnap) {
-        if (putMaterialization) {
-          this.advanceMaterializedBaselinesFromAuthoritativeReplay(
+        if (uncertainCtx) {
+          this.applyPendingUncertainPutConfirmation(
             this.lastConfirmedLayout,
-            putMaterialization,
-            dispatchedMembers,
-            payloadGroupById,
+            uncertainCtx,
           );
         }
         const committedLayoutSnap: OpsCanvasSnapshotResponse = {

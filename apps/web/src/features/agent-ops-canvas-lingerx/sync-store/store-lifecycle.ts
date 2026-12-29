@@ -62,11 +62,7 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
    * exists when idle). Distinguishes in-flight PUT `X`'s own deltas from truly
    * queued follow-up work when cancelling an unsent create+delete pair.
    */
-  protected hasQueuedLayoutDeltasAfterInFlight(): boolean {
-    if (!this.putInFlight) {
-      return this.hasUnconfirmedLayoutDeltas();
-    }
-    const minOpId = this.inFlightOpId;
+  protected hasQueuedLayoutDeltasAfterOpId(minOpId: number): boolean {
     for (const d of this.nodePos.values()) {
       if (d.opId > minOpId) return true;
     }
@@ -93,6 +89,13 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
     if (this.viewportDelta && this.viewportDelta.opId > minOpId) return true;
     if (this.lensDelta && this.lensDelta.opId > minOpId) return true;
     return false;
+  }
+
+  protected hasQueuedLayoutDeltasAfterInFlight(): boolean {
+    if (!this.putInFlight) {
+      return this.hasUnconfirmedLayoutDeltas();
+    }
+    return this.hasQueuedLayoutDeltasAfterOpId(this.inFlightOpId);
   }
 
   protected hasAnyActiveMembershipTransition(): boolean {
@@ -224,9 +227,18 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
    * `"tokenless"` provenance on the store, live Query, detached
    * `lastConfirmedSnapshotEntry`, and pending authoritative commit!
    */
-  recordObservedStrongTokenCapability(): void {
+  recordObservedStrongTokenCapability(options?: {
+    readonly fromStrongGet?: boolean;
+  }): void {
+    const wasTokenized = isTenantEverTokenized(this.queryClient, this.tenantId);
     markTenantEverTokenized(this.queryClient, this.tenantId);
     markQueryEverTokenized(this.queryClient, this.tenantId);
+    if (!wasTokenized && !options?.fromStrongGet) {
+      this.lastCommittedResyncCacheRef = null;
+      if (this.resyncInFlight) {
+        this.markForceRebaseResync();
+      }
+    }
     if (this.cachedTokenProvenance?.kind === "tokenless") {
       this.cachedTokenProvenance = null;
       this.lastAcceptedConcurrencyToken = null;

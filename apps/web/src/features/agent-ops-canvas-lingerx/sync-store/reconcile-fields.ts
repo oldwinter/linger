@@ -73,10 +73,10 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
   ): FieldDelta<number> | undefined {
     if (!deltaAxis) return undefined;
     if (remoteVal === undefined) {
-      if (
-        deltaAxis.base.kind === "present" &&
-        (!this.putInFlight || deltaAxis.opId <= this.inFlightOpId)
-      ) {
+      // R34 [F2]: Authoritative absence retires any pre-clear `present`-baseline
+      // untracked axis immediately (including queued successors `opId > inFlightOpId`)
+      // while preserving genuine `absent`-baseline first edits.
+      if (deltaAxis.base.kind === "present") {
         this.conflictDetectedInEditGen = true;
         return undefined;
       }
@@ -194,6 +194,20 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
     isAuthoritativeFullSnapshot: boolean,
     skipTopologyAbsencePruning = false,
   ): void {
+    // R34 [F3]: Track authoritative `present -> absent` live-zone / group
+    // clears during an in-flight PUT independently of tracker ownership so
+    // delayed 200 ACK never resurrects an untracked cleared frame.
+    if (this.putInFlight && isAuthoritativeFullSnapshot) {
+      for (const groupId of this.confirmedServerGroups.keys()) {
+        if (!remoteGroupById.has(groupId)) {
+          this.inFlightAuthoritativeClearedKeys.add(groupId);
+        }
+      }
+      for (const groupId of remoteGroupById.keys()) {
+        this.inFlightAuthoritativeClearedKeys.delete(groupId);
+      }
+    }
+
     const shouldPruneAbsentGroup = (groupId: string): boolean => {
       if (
         this.groupCreated.has(groupId) ||
@@ -489,14 +503,14 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           this.groupLabel.delete(groupId);
           continue;
         }
-        // R33 [P2-3]: Evaluate cleared live-zone persisted frames against
-        // `undefined` so pre-clear `present` label baselines retire with conflict.
+        // R33/R34 [P2-3, F2]: Evaluate cleared live-zone persisted frames
+        // against `undefined` so pre-clear `present` label baselines retire
+        // immediately (including queued successors) while keeping absent first edits.
         if (
           isAuthoritativeFullSnapshot &&
           !this.groupCreated.has(groupId) &&
           !(this.putInFlight && this.inFlightGroupLabelTrackers.has(groupId)) &&
-          delta.base.kind === "present" &&
-          (!this.putInFlight || delta.opId <= this.inFlightOpId)
+          delta.base.kind === "present"
         ) {
           this.conflictDetectedInEditGen = true;
           this.groupLabel.delete(groupId);
@@ -559,6 +573,14 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
         const createdSentMembers = createTracker
           ? new Set(safeStringArray(createTracker.sentGroup.nodeIds))
           : null;
+        // R34 [F4, F5, N2]: Compute expected post-merge whole-group match ONCE
+        // per group so a competing writer's divergent group edit (e.g., color
+        // changed blue -> red alongside adding `t1`) cannot provisionally
+        // advance a queued reverse member removal's `basePresent` before `504`.
+        const expectedGroup = this.inFlightExpectedGroupById.get(groupId);
+        const groupMatchesExpected =
+          expectedGroup !== undefined &&
+          samePersistedGroupGeometry(remote, expectedGroup);
         for (const [nodeId, tracker] of trackerMap.entries()) {
           const remoteHas = remoteSet.has(nodeId);
           const sentHas = tracker.action === "add";
@@ -573,7 +595,10 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           if (!tracker.remoteOverridden && remoteHas === sentHas) {
             tracker.echoSeen = true;
             const pending = pendingMap?.get(nodeId);
-            if (pending) {
+            if (
+              pending &&
+              (pending.opId <= this.inFlightOpId || groupMatchesExpected)
+            ) {
               pending.basePresent = remoteHas;
             }
           } else if (
@@ -692,6 +717,9 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
     isAuthoritativeFullSnapshot: boolean,
   ): void {
     if (remoteVp) {
+      if (this.putInFlight && isAuthoritativeFullSnapshot) {
+        this.inFlightAuthoritativeClearedKeys.delete("__viewport__");
+      }
       if (this.putInFlight && this.inFlightViewportTracker) {
         if (isAuthoritativeFullSnapshot) {
           // R6-08 / R32 [F3, F5]: Use exact serialized-echo matching ONLY
@@ -758,19 +786,31 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           }
         }
       }
-    } else if (
-      isAuthoritativeFullSnapshot &&
-      this.putInFlight &&
-      this.inFlightViewportTracker &&
-      (this.inFlightViewportTracker.echoSeen ||
-        this.inFlightViewportTracker.base.kind === "present")
-    ) {
-      this.inFlightViewportTracker.remoteOverridden = true;
-      this.inFlightViewportTracker.remoteClearedToAbsent = true;
+    } else if (isAuthoritativeFullSnapshot) {
+      // R34 [F3]: Detect authoritative `present -> absent` viewport clears
+      // independently of whether the in-flight PUT owned a viewport tracker.
+      if (this.putInFlight && this.confirmedViewport !== null) {
+        this.inFlightAuthoritativeClearedKeys.add("__viewport__");
+      }
       if (
+        this.putInFlight &&
+        this.inFlightViewportTracker &&
+        (this.inFlightViewportTracker.echoSeen ||
+          this.inFlightViewportTracker.base.kind === "present")
+      ) {
+        this.inFlightViewportTracker.remoteOverridden = true;
+        this.inFlightViewportTracker.remoteClearedToAbsent = true;
+        if (
+          this.viewportDelta &&
+          (this.viewportDelta.opId <= this.inFlightOpId ||
+            this.viewportDelta.base.kind === "present")
+        ) {
+          this.conflictDetectedInEditGen = true;
+          this.viewportDelta = null;
+        }
+      } else if (
         this.viewportDelta &&
-        (this.viewportDelta.opId <= this.inFlightOpId ||
-          this.viewportDelta.base.kind === "present")
+        this.viewportDelta.base.kind === "present"
       ) {
         this.conflictDetectedInEditGen = true;
         this.viewportDelta = null;

@@ -31,18 +31,15 @@ import {
 import {
   type CachedSnapshotTokenProvenance,
   type ParsedOpsCanvasETag,
-  type PutPayloadMaterialization,
-  type UncertainDispatchedMemberOp,
+  type PendingUncertainPutContext,
   isValidStrongOpsCanvasToken,
   opsCanvasSnapshotQueryKey,
 } from "./types";
 
 export abstract class SyncStoreSnapshotIngest extends SyncStoreDeltaMutations {
-  protected abstract advanceMaterializedBaselinesFromAuthoritativeReplay(
+  protected abstract applyPendingUncertainPutConfirmation(
     replayLayout: OpsCanvasSnapshotResponse["layout"] | undefined,
-    mat: PutPayloadMaterialization,
-    dispatchedMembers?: readonly UncertainDispatchedMemberOp[],
-    payloadGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>,
+    ctx: PendingUncertainPutContext,
   ): void;
   protected resolveEchoedViewportPrecision(
     incoming: OpsCanvasViewport | null | undefined,
@@ -138,7 +135,7 @@ export abstract class SyncStoreSnapshotIngest extends SyncStoreDeltaMutations {
             : { kind: "absent" }
         : { kind: "absent" });
     if (parsedETag.kind === "strong") {
-      this.recordObservedStrongTokenCapability();
+      this.recordObservedStrongTokenCapability({ fromStrongGet: true });
     }
 
     // R9-01 & R11-01: Enforce monotonic fetchEpoch acceptance so an older
@@ -383,21 +380,23 @@ export abstract class SyncStoreSnapshotIngest extends SyncStoreDeltaMutations {
       (this.resyncBlockedByFailure &&
         tokens.fetchEpoch >= this.resyncFailureRequiredFetchEpoch);
 
-    // R33 [P2-4, P2-5]: Consume bounded single-shot uncertain-PUT confirmation
-    // context on the very next eligible current-epoch authoritative GET (never
-    // persisting across multiple GETs or advancing without real confirmation).
+    // R33/R34 [P2-4, P2-5, F6, F8]: Consume bounded single-shot uncertain-PUT
+    // confirmation context ONLY once an eligible current-epoch authoritative
+    // GET settles AFTER any armed force-rebase requirement is satisfied (never
+    // consuming or clearing on an ineligible precommit retry GET `e < e+1`).
     if (!this.putInFlight && this.pendingUncertainPutContext !== null) {
       const pendingCtx = this.pendingUncertainPutContext;
-      this.pendingUncertainPutContext = null;
-      if (
+      if (tokens.writeEpoch > pendingCtx.writeEpoch) {
+        this.pendingUncertainPutContext = null;
+      } else if (
         tokens.writeEpoch === pendingCtx.writeEpoch &&
-        tokens.fetchEpoch >= pendingCtx.minConfirmationFetchEpoch
+        tokens.fetchEpoch >= pendingCtx.minConfirmationFetchEpoch &&
+        !this.hasPendingForceRebase()
       ) {
-        this.advanceMaterializedBaselinesFromAuthoritativeReplay(
+        this.pendingUncertainPutContext = null;
+        this.applyPendingUncertainPutConfirmation(
           withPreciseVp.layout,
-          pendingCtx.materialization,
-          pendingCtx.dispatchedMembers,
-          pendingCtx.payloadGroupById,
+          pendingCtx,
         );
       }
     }

@@ -5,10 +5,7 @@ import {
   TeamHubError,
 } from "@/features/teamhub/teamhub-client";
 
-import {
-  type prepareLayoutUpdatePayload,
-  sanitizeDetailReason,
-} from "../ops-canvas-model";
+import { sanitizeDetailReason } from "../ops-canvas-model";
 import type {
   OpsCanvasActionError,
   OpsCanvasGroupGeometry,
@@ -417,6 +414,18 @@ export interface UncertainDispatchedMemberOp {
   readonly nodeId: string;
 }
 
+export interface UncertainDispatchedScalars {
+  readonly groupH: ReadonlyMap<string, number>;
+  readonly groupLabel: ReadonlyMap<string, string>;
+  readonly groupW: ReadonlyMap<string, number>;
+  readonly groupX: ReadonlyMap<string, number>;
+  readonly groupY: ReadonlyMap<string, number>;
+  readonly lens: OpsCanvasLens | null;
+  readonly nodeX: ReadonlyMap<string, number>;
+  readonly nodeY: ReadonlyMap<string, number>;
+  readonly viewport: OpsCanvasViewport | null;
+}
+
 export interface PutPayloadMaterialization {
   readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
   readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
@@ -434,21 +443,22 @@ export interface PutPayloadMaterialization {
 
 export interface PendingUncertainPutContext {
   readonly dispatchedMembers: readonly UncertainDispatchedMemberOp[];
+  readonly dispatchedScalars: UncertainDispatchedScalars;
+  readonly expectedGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
+  readonly flushedOpId: number;
   readonly materialization: PutPayloadMaterialization;
   readonly minConfirmationFetchEpoch: number;
-  readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
   readonly writeEpoch: number;
 }
 
 export interface PreparedPutDispatch {
   readonly acceptedAuthEpochAtPutStart: number;
   readonly baseSnapshot: OpsCanvasSnapshotResponse;
+  readonly expectedGroupById: Map<string, OpsCanvasGroupGeometry>;
   readonly flushedOpId: number;
   readonly payloadGroupById: Map<string, OpsCanvasGroupGeometry>;
-  readonly prepared: Extract<
-    ReturnType<typeof prepareLayoutUpdatePayload>,
-    { readonly ok: true }
-  >;
+  readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
+  readonly payloadViewMode: OpsCanvasLens;
   readonly putMaterialization: PutPayloadMaterialization;
   readonly putRequestBody: OpsCanvasLayoutUpdateRequest;
   readonly sentCreatedGroupIds: Set<string>;

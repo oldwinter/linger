@@ -226,10 +226,18 @@ export abstract class SyncStoreCore {
     null;
   protected inFlightLensTracker: InFlightFieldTracker<OpsCanvasLens> | null =
     null;
-  // R33 [P2-4, P2-5]: Bounded single-shot confirmation context retained strictly
-  // across an uncertain 504/network failure until the next eligible current-epoch
-  // authoritative GET (or cleared on dispatch, terminal rejection, writeEpoch
-  // advance, external invalidation, or eviction).
+  // R34 [F3, F4, F5]: Per-PUT expected post-merge group geometries (preserving
+  // hidden server members outside `knownNodeIds`) and keys authoritatively
+  // observed transitioning `present -> absent` during this in-flight PUT.
+  protected inFlightExpectedGroupById = new Map<
+    string,
+    OpsCanvasGroupGeometry
+  >();
+  protected inFlightAuthoritativeClearedKeys = new Set<string>();
+  // R33/R34 [P2-4, P2-5, F6-F8]: Bounded single-shot confirmation context
+  // retained strictly across an uncertain 504/network failure until the next
+  // eligible current-epoch authoritative GET (or cleared on dispatch, terminal
+  // rejection, writeEpoch advance, external invalidation, or eviction).
   protected pendingUncertainPutContext: PendingUncertainPutContext | null =
     null;
 

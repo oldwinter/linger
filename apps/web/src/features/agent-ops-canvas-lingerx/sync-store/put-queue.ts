@@ -1,4 +1,5 @@
 import {
+  areCanvasLayoutsEqual,
   normalizeLens,
   safeIdString,
   safeStringArray,
@@ -9,10 +10,7 @@ import type {
 } from "../ops-canvas-types";
 import { clampViewportLive } from "../ops-canvas-viewport";
 
-import {
-  layoutsMatchCommittedServerLayout,
-  normalizeOpsCanvasSnapshot,
-} from "./layout-math";
+import { normalizeOpsCanvasSnapshot } from "./layout-math";
 import {
   isTenantEverTokenized,
   readQuerySnapshotTokenProvenance,
@@ -23,13 +21,15 @@ import { SyncStorePutPrepare } from "./put-queue-prepare";
 import {
   type CachedSnapshotTokenProvenance,
   MAX_TOTAL_LAYOUT_CONFLICT_ATTEMPTS,
-  type UncertainDispatchedMemberOp,
+  type PendingUncertainPutContext,
+  type PreparedPutDispatch,
   extractSyncError,
   isOpsCanvasLayoutConflictError,
   isTerminalLayoutRejectionError,
   opsCanvasSnapshotQueryKey,
   parseOpsCanvasETag,
 } from "./types";
+import { collectUncertainDispatchedEvidence } from "./uncertain-put-confirm";
 
 export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
   protected async drainLayoutPutQueue(options?: {
@@ -38,14 +38,59 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
     if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
     const ctx = this.lastPutContext;
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
-    const dispatch = await this.preparePutDispatch(ctx, options);
+    // R34 [F1]: Fast path (no resync needed) runs 100% synchronously straight
+    // into `buildAndSealPutDispatchSync` + `ctx.client.api.PUT` with ZERO
+    // `await`; resync path awaits `drainPendingResyncs` then synchronously
+    // seals final provenance + payload and initiates `PUT` in the exact same turn!
+    let dispatch: PreparedPutDispatch | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const pre = this.preparePrePutResyncSync(ctx, options);
+      if (!pre) return;
+      let phase = pre;
+      if (pre.needsResync) {
+        const resyncOutcome = await this.drainPendingResyncs(ctx, {
+          forQueuedWrite: true,
+        });
+        if (
+          resyncOutcome === "failed" ||
+          resyncOutcome === "superseded-by-write-epoch"
+        ) {
+          this.handleFailedResyncExit(
+            ctx,
+            pre.fromConflictRebase,
+            resyncOutcome === "superseded-by-write-epoch",
+          );
+          return;
+        }
+        if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
+        this.pendingPutFromConflictRebase = false;
+        phase = {
+          ...pre,
+          didInitialResync: true,
+          dispatchedViaBoundedEscape:
+            pre.dispatchedViaBoundedEscape ||
+            resyncOutcome === "bounded-forward-progress",
+          needsResync: false,
+        };
+      }
+      const sealed = this.buildAndSealPutDispatchSync(ctx, options, phase);
+      if (sealed.kind === "abort") return;
+      if (sealed.kind === "needs_resync") {
+        this.markForceRebaseResync();
+        continue;
+      }
+      dispatch = sealed.dispatch;
+      break;
+    }
     if (!dispatch) return;
     const {
       acceptedAuthEpochAtPutStart,
       baseSnapshot,
+      expectedGroupById,
       flushedOpId,
       payloadGroupById,
-      prepared,
+      payloadNodes,
+      payloadViewMode,
       putMaterialization,
       putRequestBody,
       sentCreatedGroupIds,
@@ -137,35 +182,41 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
           ? (this.lastAcceptedAuthoritativeEntry.snapshot.layout ?? null)
           : (this.lastConfirmedLayout ?? baseSnapshot.layout ?? null);
 
-      const reconciledLayout = this.mergeConfirmedPutLayout(
-        baseSnapshot.layout,
-        authoritativeRemoteLayout,
-        serverLayout,
-        sentUnroundedViewport,
-        sentCreatedGroupIds,
-        sentDeletedGroupIds,
-      );
+      const { confirmedWireViewport, reconciledLayout } =
+        this.mergeConfirmedPutLayout(
+          baseSnapshot.layout,
+          authoritativeRemoteLayout,
+          serverLayout,
+          sentUnroundedViewport,
+          sentCreatedGroupIds,
+          sentDeletedGroupIds,
+        );
 
-      // R19/R20 [P2-1, P2-04, P2-5 & P2-06]:
-      // 1. Bind PUT 200 ETag STRICTLY when reconciledLayout matches serverLayout
+      // R19/R20/R34 [P2-1, P2-04, P2-5, P2-06 & F10]:
+      // 1. Compare exact wire layouts (`reconciledWireLayout`, keeping display-
+      //    precision restoration separate from wire confirmation) so a remote
+      //    precision edit (0.254 -> 0.254032 under T2) is NEVER treated as equal
+      //    to delayed ACK's 0.254 under stale T1!
+      // 2. Bind PUT 200 ETag STRICTLY when reconciledWireLayout === serverLayout
       //    AND parsedPutETag is a valid strong 64-hex validator.
-      // 2. If reconciledLayout retained newer remote state (e.g. newer group
-      //    color from a concurrent GET) and matches latestEffective.layout
-      //    whose Query already holds a valid strong ETag_2, RETAIN ETag_2!
-      // 3. Otherwise (hybrid merge, weak ETag, or tokenized server omitting
-      //    ETag), set provenance to unknown (`null`) so the next write runs a
-      //    guarded authoritative refresh!
+      // 3. If reconciledWireLayout retained newer remote state (e.g. newer group
+      //    color or precision viewport from a concurrent GET) and matches
+      //    authoritativeRemoteLayout whose Query holds strong ETag_2, RETAIN ETag_2!
       const prevCacheTokenState = liveCacheRaw
         ? readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
         : null;
-      const cacheMatchesServerLayout = layoutsMatchCommittedServerLayout(
-        reconciledLayout,
+      const reconciledWireLayout: OpsCanvasSnapshotResponse["layout"] = {
+        ...reconciledLayout,
+        viewport: confirmedWireViewport ?? undefined,
+      };
+      const cacheMatchesServerLayout = areCanvasLayoutsEqual(
+        reconciledWireLayout,
         serverLayout,
       );
       const latestLayout = authoritativeRemoteLayout;
       const reconciledMatchesNewerCacheLayout =
         latestLayout !== null &&
-        layoutsMatchCommittedServerLayout(reconciledLayout, latestLayout);
+        areCanvasLayoutsEqual(reconciledWireLayout, latestLayout);
       const wasTokenized = isTenantEverTokenized(
         ctx.queryClient,
         this.tenantId,
@@ -240,13 +291,12 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
         }
       }
 
-      const representedNodeIds = new Set<string>(
-        Object.keys(prepared.payload.nodes ?? {}),
-      );
+      const representedNodeIds = new Set<string>(Object.keys(payloadNodes));
       this.ackDeltasAndAdvanceBaselines(flushedOpId, reconciledLayout, {
+        confirmedWireViewport,
         payloadGroupById,
-        payloadLens: normalizeLens(prepared.payload.viewMode),
-        payloadNodes: prepared.payload.nodes ?? {},
+        payloadLens: payloadViewMode,
+        payloadNodes,
         payloadViewportSerialized: sentSerializedViewport,
         payloadViewportUnrounded: sentUnroundedViewport,
         representedNodeIds,
@@ -296,21 +346,16 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
       // R23 [F1]: Evaluate overridden queued deletions BEFORE clearing
       // in-flight trackers on ALL failure paths (409, 4xx, 5xx, lost response)!
       this.abortOverriddenQueuedDeletes(flushedOpId);
-      const uncertainDispatchedMembers: UncertainDispatchedMemberOp[] = [];
-      for (const [
-        groupId,
-        trackerMap,
-      ] of this.inFlightGroupMemberTrackers.entries()) {
-        for (const [nodeId, tracker] of trackerMap.entries()) {
-          if (!tracker.remoteOverridden) {
-            uncertainDispatchedMembers.push({
-              action: tracker.action,
-              groupId,
-              nodeId,
-            });
-          }
-        }
-      }
+      const { dispatchedMembers, dispatchedScalars } =
+        collectUncertainDispatchedEvidence({
+          groupLabelTrackers: this.inFlightGroupLabelTrackers,
+          groupMemberTrackers: this.inFlightGroupMemberTrackers,
+          groupPosTrackers: this.inFlightGroupPosTrackers,
+          groupSizeTrackers: this.inFlightGroupSizeTrackers,
+          lensTracker: this.inFlightLensTracker,
+          nodeTrackers: this.inFlightNodeTrackers,
+          viewportTracker: this.inFlightViewportTracker,
+        });
       this.clearInFlightTrackers();
       // R19 [P3-2]: Bind each in-flight PUT strictly to its originating
       // `sentEditGen`. A 409 on an OLD edit generation NEVER charges an attempt
@@ -389,31 +434,39 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
           break;
         }
       }
+      const uncertainCtx: PendingUncertainPutContext = {
+        dispatchedMembers,
+        dispatchedScalars,
+        expectedGroupById,
+        flushedOpId,
+        materialization: putMaterialization,
+        minConfirmationFetchEpoch: acceptedAuthEpochAtPutStart + 1,
+        writeEpoch: this.writeEpoch,
+      };
       const replayedAfterFailure =
         this.reconcileSurvivingQueuedDeltasAfterPutClear(
           acceptedAuthEpochAtPutStart,
           writeEpochAtPutStart,
-          putMaterialization,
-          uncertainDispatchedMembers,
-          payloadGroupById,
+          uncertainCtx,
         );
-      // R33 [P2-4, P2-5]: When an uncertain 504/network failure had no
-      // post-dispatch authoritative snapshot ready to replay immediately (e.g.
-      // busy SSE deferred GET or pending force-rebase GET), persist bounded
-      // single-shot confirmation evidence strictly until the next eligible
-      // current-epoch authoritative GET!
+      // R33/R34 [P2-4, P2-5, F6, F7, F8]: When an uncertain 504/network failure
+      // had no post-dispatch authoritative snapshot ready to replay immediately,
+      // persist bounded single-shot confirmation evidence until the next
+      // eligible current-epoch authoritative GET, and arm `markForceRebaseResync`
+      // whenever dependent queued edits are about to redispatch so stale T0
+      // never destroys the context before confirmation!
       if (
         !replayedAfterFailure &&
         this.hasUnconfirmedLayoutDeltas() &&
         !this.detachedProvenanceInvalidatedByExternalWrite
       ) {
-        this.pendingUncertainPutContext = {
-          dispatchedMembers: uncertainDispatchedMembers,
-          materialization: putMaterialization,
-          minConfirmationFetchEpoch: acceptedAuthEpochAtPutStart + 1,
-          payloadGroupById,
-          writeEpoch: this.writeEpoch,
-        };
+        this.pendingUncertainPutContext = uncertainCtx;
+        if (
+          this.pendingPut ||
+          this.hasQueuedLayoutDeltasAfterOpId(flushedOpId)
+        ) {
+          this.markForceRebaseResync();
+        }
       } else {
         this.pendingUncertainPutContext = null;
       }

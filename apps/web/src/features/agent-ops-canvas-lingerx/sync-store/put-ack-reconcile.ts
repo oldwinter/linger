@@ -23,8 +23,11 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
     sentUnroundedViewport: OpsCanvasViewport,
     sentCreatedGroupIds: ReadonlySet<string>,
     sentDeletedGroupIds: ReadonlySet<string>,
-  ): OpsCanvasSnapshotResponse["layout"] {
-    // 1. Viewport (F01 + F14)
+  ): {
+    readonly confirmedWireViewport: OpsCanvasViewport | null;
+    readonly reconciledLayout: OpsCanvasSnapshotResponse["layout"];
+  } {
+    // 1. Viewport (F01, F14, R34 [F3, F9, F10])
     const serverVpRaw = serverLayout.viewport
       ? clampViewportLive(serverLayout.viewport)
       : undefined;
@@ -37,19 +40,28 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
       ? clampViewportLive(cachedLayout.viewport)
       : undefined;
 
-    const viewportClearedToAbsent = Boolean(
-      this.inFlightViewportTracker?.remoteClearedToAbsent && !cachedVp,
-    );
+    // R34 [F3]: Detect authoritative `present -> absent` viewport clears
+    // independently of tracker ownership so delayed 200 ACK never resurrects
+    // a remotely cleared viewport (whether originally present or materialized).
+    const viewportClearedToAbsent =
+      !cachedVp &&
+      (Boolean(this.inFlightViewportTracker?.remoteClearedToAbsent) ||
+        this.inFlightAuthoritativeClearedKeys.has("__viewport__") ||
+        (cachedLayout !== null && Boolean(baseLayout?.viewport)));
     let nextViewport: OpsCanvasViewport | undefined;
+    let confirmedWireViewport: OpsCanvasViewport | null;
     if (viewportClearedToAbsent) {
       nextViewport = undefined;
+      confirmedWireViewport = null;
     } else if (
       this.inFlightViewportTracker &&
       !this.inFlightViewportTracker.remoteOverridden
     ) {
       nextViewport = preciseServerVp ?? cachedVp;
+      confirmedWireViewport = serverVpRaw ?? cachedVp ?? null;
     } else {
       nextViewport = cachedVp ?? preciseServerVp;
+      confirmedWireViewport = cachedVp ?? serverVpRaw ?? null;
     }
 
     // 2. Lens
@@ -153,6 +165,7 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
         const clearedSizeTracker = this.inFlightGroupSizeTrackers.get(id);
         const clearedLabelTracker = this.inFlightGroupLabelTrackers.get(id);
         if (
+          this.inFlightAuthoritativeClearedKeys.has(id) ||
           clearedPosTracker?.x?.remoteClearedToAbsent ||
           clearedPosTracker?.y?.remoteClearedToAbsent ||
           clearedSizeTracker?.width?.remoteClearedToAbsent ||
@@ -224,13 +237,16 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
     }
 
     return {
-      ...serverLayout,
-      groups: nextGroups,
-      nodes: nextNodes,
-      viewMode: nextLens,
-      viewport: viewportClearedToAbsent
-        ? undefined
-        : (nextViewport ?? serverLayout.viewport),
+      confirmedWireViewport,
+      reconciledLayout: {
+        ...serverLayout,
+        groups: nextGroups,
+        nodes: nextNodes,
+        viewMode: nextLens,
+        viewport: viewportClearedToAbsent
+          ? undefined
+          : (nextViewport ?? serverLayout.viewport),
+      },
     };
   }
 
@@ -238,6 +254,7 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
     flushedOpId: number,
     reconciledLayout: OpsCanvasSnapshotResponse["layout"],
     ackMeta: {
+      readonly confirmedWireViewport: OpsCanvasViewport | null;
       readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
       readonly payloadLens: OpsCanvasLens;
       readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
@@ -633,9 +650,10 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
       if (this.viewportDelta.opId <= flushedOpId) {
         this.viewportDelta = null;
       } else {
-        // R33 [P2-6]: Compare `absent`-baseline viewport materialization
-        // strictly against the actual serialized wire viewport, reserving
-        // unrounded directional echo matching for an established `present` baseline.
+        // R33/R34 [P2-6, F9]: Compare `absent`-baseline untracked viewport
+        // materialization strictly against the actual server wire viewport
+        // (`confirmedWireViewport`), keeping display-precision restoration
+        // separate from wire confirmation evidence!
         const isAbsentMaterialization =
           this.viewportDelta.base.kind === "absent";
         const canMatchPresentRoundedEcho =
@@ -652,10 +670,14 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
             : canMatchPresentRoundedEcho
               ? ackMeta.payloadViewportUnrounded
               : undefined;
+        const vpConfirmedForCheck =
+          isAbsentMaterialization && !this.inFlightViewportTracker
+            ? (ackMeta.confirmedWireViewport ?? undefined)
+            : (confirmedVp ?? undefined);
         this.viewportDelta =
           reconcileSurvivingScalarOnAck(
             this.viewportDelta,
-            confirmedVp ?? undefined,
+            vpConfirmedForCheck,
             this.inFlightViewportTracker ?? undefined,
             sentViewportCandidate,
             false,

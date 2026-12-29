@@ -1,5 +1,4 @@
 import {
-  areCanvasLayoutsEqual,
   normalizeLens,
   safeIdString,
   safeStringArray,
@@ -13,10 +12,7 @@ import type {
   OpsCanvasViewport,
   OpsCanvasZoneWikiRef,
 } from "../ops-canvas-types";
-import {
-  clampViewportLive,
-  isExactSerializedViewportEcho,
-} from "../ops-canvas-viewport";
+import { clampViewportLive } from "../ops-canvas-viewport";
 import {
   type OpsCanvasZoneMemberRef,
   computeZoneMountedSlotCountClient,
@@ -89,26 +85,6 @@ export function samePersistedGroupGeometry(
     if (aIds[i] !== bIds[i]) return false;
   }
   return true;
-}
-
-export function layoutsMatchCommittedServerLayout(
-  reconciled: OpsCanvasSnapshotResponse["layout"],
-  server: OpsCanvasSnapshotResponse["layout"],
-): boolean {
-  if (areCanvasLayoutsEqual(reconciled, server)) {
-    return true;
-  }
-  if (
-    reconciled.viewport &&
-    server.viewport &&
-    isExactSerializedViewportEcho(reconciled.viewport, server.viewport)
-  ) {
-    return areCanvasLayoutsEqual(
-      { ...reconciled, viewport: server.viewport },
-      server,
-    );
-  }
-  return false;
 }
 
 function compareAscii(a: string, b: string): number {

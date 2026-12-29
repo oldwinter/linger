@@ -1,4 +1,5 @@
 import {
+  OPS_CANVAS_MAX_LAYOUT_PAYLOAD_BYTES,
   normalizeLens,
   prepareLayoutUpdatePayload,
   safeStringArray,
@@ -25,14 +26,35 @@ import {
   type PreparedPutDispatch,
   opsCanvasSnapshotQueryKey,
 } from "./types";
+import { buildExpectedCommittedGroupById } from "./uncertain-put-confirm";
+
+export interface PrePutResyncPhaseResult {
+  readonly didInitialResync: boolean;
+  readonly dispatchedViaBoundedEscape: boolean;
+  readonly fromConflictRebase: boolean;
+  readonly hadDeltasAtDrainStart: boolean;
+  readonly needsResync: boolean;
+}
+
+export type SealedPutDispatchResult =
+  | { readonly kind: "ready"; readonly dispatch: PreparedPutDispatch }
+  | { readonly kind: "needs_resync" }
+  | { readonly kind: "abort" };
 
 export abstract class SyncStorePutPrepare extends SyncStorePutAck {
-  protected async preparePutDispatch(
+  /**
+   * R34 [F1]: 100% synchronous pre-PUT check. Returns `needsResync: true` ONLY
+   * when an async guarded resync is genuinely required; otherwise callers
+   * proceed synchronously into `buildAndSealPutDispatchSync` +
+   * `ctx.client.api.PUT` with ZERO microtask yield (`isQueueBusy() === true`
+   * synchronously and zero window for concurrent `everTokenized` races!).
+   */
+  protected preparePrePutResyncSync(
     ctx: PendingLayoutPutContext,
     options?: {
       readonly skipInitialResync?: boolean;
     },
-  ): Promise<PreparedPutDispatch | null> {
+  ): PrePutResyncPhaseResult | null {
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
     const fromConflictRebase = this.pendingPutFromConflictRebase;
     const hadDeltasAtDrainStart = this.hasUnconfirmedLayoutDeltas();
@@ -45,7 +67,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       return null;
     }
     this.conflictObservedDuringDrain = false;
-    let dispatchedViaBoundedEscape = Boolean(options?.skipInitialResync);
+    const dispatchedViaBoundedEscape = Boolean(options?.skipInitialResync);
 
     // R18/R19 [P2-03 & P2-4]: Strictly distinguish unknown provenance (forcing
     // a guarded authoritative GET regardless of `everTokenized`, e.g. cold
@@ -114,42 +136,51 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       }
     }
 
-    // R6-03, R7-02, R8-05, Idle-SSE, R15-01 & R17/R18/R19: Drain armed
-    // layout-critical resync refreshes under the exclusive resyncInFlight lock
-    // BEFORE projecting PUT!
-    let didInitialResync = false;
     this.lastCommittedResyncCacheRef = null;
-    if (
+    const needsResync =
       (!options?.skipInitialResync || this.hasPendingForceRebase()) &&
-      this.hasPendingResync()
-    ) {
-      didInitialResync = true;
-      const resyncOutcome = await this.drainPendingResyncs(ctx, {
-        forQueuedWrite: true,
-      });
-      if (
-        resyncOutcome === "failed" ||
-        resyncOutcome === "superseded-by-write-epoch"
-      ) {
-        this.handleFailedResyncExit(
-          ctx,
-          fromConflictRebase,
-          resyncOutcome === "superseded-by-write-epoch",
-        );
-        return null;
-      }
-      if (resyncOutcome === "bounded-forward-progress") {
-        dispatchedViaBoundedEscape = true;
-      }
-      if (this.isWriteDispatchBlocked() || !this.lastPutContext) return null;
+      this.hasPendingResync();
+    if (!needsResync) {
+      this.pendingPutFromConflictRebase = false;
     }
+    return {
+      didInitialResync: false,
+      dispatchedViaBoundedEscape,
+      fromConflictRebase,
+      hadDeltasAtDrainStart,
+      needsResync,
+    };
+  }
 
-    this.pendingPutFromConflictRebase = false;
+  /**
+   * R34 [F1]: 100% synchronous final provenance seal, payload construction,
+   * and `putInFlight = true` transition executed directly before calling
+   * `ctx.client.api.PUT` with ZERO intervening `await`.
+   */
+  protected buildAndSealPutDispatchSync(
+    ctx: PendingLayoutPutContext,
+    options:
+      | {
+          readonly skipInitialResync?: boolean;
+        }
+      | undefined,
+    phase: PrePutResyncPhaseResult,
+  ): SealedPutDispatchResult {
+    if (this.isWriteDispatchBlocked() || !this.lastPutContext) {
+      return { kind: "abort" };
+    }
+    const {
+      didInitialResync,
+      dispatchedViaBoundedEscape,
+      fromConflictRebase,
+      hadDeltasAtDrainStart,
+    } = phase;
+    const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
 
-    // R20/R21/R22 [P2-03, P2-3 & P2-4]: Revalidate live Query (or detached
-    // atomic entry) provenance IMMEDIATELY AFTER awaiting resync and IMMEDIATELY
-    // BEFORE projection, enforcing `everTokenized` on every path!
-    let liveCacheRaw =
+    // R20/R21/R22/R34 [P2-03, P2-3, P2-4 & F1]: Revalidate live Query (or
+    // detached atomic entry) provenance SYNCHRONOUSLY right before sealing
+    // the PUT, enforcing `everTokenized` with zero microtask gap!
+    const liveCacheRaw =
       ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
     if (liveCacheRaw !== undefined) {
       const liveProv = this.sanitizeProvenanceForDispatch(
@@ -166,41 +197,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
         const alreadyCommittedByOwnResync =
           didInitialResync && liveCacheRaw === this.lastCommittedResyncCacheRef;
         if (!options?.skipInitialResync && !alreadyCommittedByOwnResync) {
-          this.markForceRebaseResync();
-          const revalidateOutcome = await this.drainPendingResyncs(ctx, {
-            forQueuedWrite: true,
-          });
-          if (
-            revalidateOutcome === "failed" ||
-            revalidateOutcome === "superseded-by-write-epoch"
-          ) {
-            this.handleFailedResyncExit(
-              ctx,
-              fromConflictRebase,
-              revalidateOutcome === "superseded-by-write-epoch",
-            );
-            return null;
-          }
-          if (this.isWriteDispatchBlocked() || !this.lastPutContext)
-            return null;
-          liveCacheRaw =
-            ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
-          if (liveCacheRaw !== undefined) {
-            const refreshedProv = this.sanitizeProvenanceForDispatch(
-              readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
-                .provenance,
-            );
-            this.cachedTokenProvenance = refreshedProv;
-            this.lastAcceptedConcurrencyToken =
-              refreshedProv?.kind === "tokenized" ? refreshedProv.token : null;
-          } else {
-            const detachedProv = this.sanitizeProvenanceForDispatch(
-              this.lastConfirmedSnapshotEntry?.provenance ?? null,
-            );
-            this.cachedTokenProvenance = detachedProv;
-            this.lastAcceptedConcurrencyToken =
-              detachedProv?.kind === "tokenized" ? detachedProv.token : null;
-          }
+          return { kind: "needs_resync" };
         }
       }
     } else {
@@ -215,40 +212,14 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
         !options?.skipInitialResync &&
         !didInitialResync
       ) {
-        this.markForceRebaseResync();
-        const revalidateOutcome = await this.drainPendingResyncs(ctx, {
-          forQueuedWrite: true,
-        });
-        if (
-          revalidateOutcome === "failed" ||
-          revalidateOutcome === "superseded-by-write-epoch"
-        ) {
-          this.handleFailedResyncExit(
-            ctx,
-            fromConflictRebase,
-            revalidateOutcome === "superseded-by-write-epoch",
-          );
-          return null;
-        }
-        if (this.isWriteDispatchBlocked() || !this.lastPutContext) return null;
-        liveCacheRaw =
-          ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
-        const refreshedProv = this.sanitizeProvenanceForDispatch(
-          liveCacheRaw
-            ? readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
-                .provenance
-            : (this.lastConfirmedSnapshotEntry?.provenance ?? null),
-        );
-        this.cachedTokenProvenance = refreshedProv;
-        this.lastAcceptedConcurrencyToken =
-          refreshedProv?.kind === "tokenized" ? refreshedProv.token : null;
+        return { kind: "needs_resync" };
       }
     }
 
     const rawCached = liveCacheRaw ?? this.lastConfirmedSnapshotEntry?.snapshot;
     if (!rawCached) {
       this.pendingPut = this.hasUnconfirmedLayoutDeltas();
-      return null;
+      return { kind: "abort" };
     }
     const baseSnapshot = normalizeOpsCanvasSnapshot(rawCached);
     this.cachedTokenProvenance = this.sanitizeProvenanceForDispatch(
@@ -281,7 +252,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
         ctx.onError,
       );
       this.finishTerminalWriteExit(savedCtx);
-      return null;
+      return { kind: "abort" };
     }
 
     // R21/R24 [P2-7 & P2-1]: Before projecting/dispatching any queued group
@@ -335,7 +306,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       const savedCtx = this.lastPutContext;
       this.clearLocalLayoutDeltas();
       this.finishTerminalWriteExit(savedCtx);
-      return null;
+      return { kind: "abort" };
     }
 
     const projected = this.projectLayout(baseSnapshot, {
@@ -368,7 +339,34 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       // R18 [P3-02]: Unified terminal cleanup clears rejected deltas so idle
       // eviction succeeds AND flushes trailing genuine + non-layout refreshes.
       this.finishTerminalWriteExit(savedCtx);
-      return null;
+      return { kind: "abort" };
+    }
+
+    // R34 [F10]: When the user did NOT edit the viewport (`viewportDelta === null`)
+    // and the server already holds a persisted viewport (e.g. `0.254032`),
+    // preserve that untouched remote viewport precision instead of rounding it
+    // down to 3 decimals on an unrelated node/group PUT.
+    const untouchedRemoteViewport =
+      !this.viewportDelta && baseSnapshot.layout?.viewport
+        ? clampViewportLive(baseSnapshot.layout.viewport)
+        : null;
+    const payloadToSend: OpsCanvasLayoutUpdateRequest = untouchedRemoteViewport
+      ? { ...prepared.payload, viewport: untouchedRemoteViewport }
+      : prepared.payload;
+    if (
+      untouchedRemoteViewport &&
+      new TextEncoder().encode(JSON.stringify(payloadToSend)).byteLength >=
+        OPS_CANVAS_MAX_LAYOUT_PAYLOAD_BYTES
+    ) {
+      const savedCtx = this.lastPutContext;
+      this.deliverUnreportedConflictIfPossible(ctx.onError);
+      this.clearLocalLayoutDeltas();
+      this.dispatchErrorToRecipient(
+        { code: "OPS_CANVAS_PAYLOAD_TOO_LARGE" },
+        ctx.onError,
+      );
+      this.finishTerminalWriteExit(savedCtx);
+      return { kind: "abort" };
     }
 
     const flushedOpId = this.opSeq;
@@ -600,12 +598,18 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       if (t.width) trackedGroupWIds.add(id);
       if (t.height) trackedGroupHIds.add(id);
     }
-    const sentSerializedViewport = prepared.payload.viewport
-      ? clampViewportLive(prepared.payload.viewport)
+    const sentSerializedViewport = payloadToSend.viewport
+      ? clampViewportLive(payloadToSend.viewport)
       : sentUnroundedViewport;
+    const expectedGroupById = buildExpectedCommittedGroupById(
+      payloadGroupById,
+      baseSnapshot.layout?.groups,
+      projected.liveNodeIds,
+    );
+    this.inFlightExpectedGroupById = new Map(expectedGroupById);
     const putMaterialization = {
       payloadGroupById,
-      payloadNodes: prepared.payload.nodes ?? {},
+      payloadNodes: payloadToSend.nodes ?? {},
       trackedGroupHIds,
       trackedGroupLabelIds: new Set<string>(
         this.inFlightGroupLabelTrackers.keys(),
@@ -617,7 +621,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       trackedNodeYIds,
       untrackedLensSent: this.inFlightLensTracker
         ? null
-        : normalizeLens(prepared.payload.viewMode),
+        : normalizeLens(payloadToSend.viewMode),
       untrackedViewportSerialized: this.inFlightViewportTracker
         ? null
         : sentSerializedViewport,
@@ -626,7 +630,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
         : sentUnroundedViewport,
     };
     // R22 [P2-2]: Freeze effective deleted group IDs strictly as groups absent
-    // from `prepared.payload.groups` AND explicitly present in `knownGroupIds`!
+    // from `payloadToSend.groups` AND explicitly present in `knownGroupIds`!
     const sentDeletedGroupIds = new Set<string>();
     for (const [groupId, tomb] of this.groupDeleted.entries()) {
       if (
@@ -649,7 +653,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
         ? this.cachedTokenProvenance.token
         : null;
     const putRequestBody = {
-      ...prepared.payload,
+      ...payloadToSend,
       ...(expectedConcurrencyToken ? { expectedConcurrencyToken } : {}),
       knownGroupIds,
       knownNodeIds,
@@ -670,21 +674,26 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
     void ctx.queryClient.cancelQueries({ exact: true, queryKey });
 
     return {
-      acceptedAuthEpochAtPutStart,
-      baseSnapshot,
-      flushedOpId,
-      payloadGroupById,
-      prepared,
-      putMaterialization,
-      putRequestBody,
-      sentCreatedGroupIds,
-      sentDeletedGroupIds,
-      sentEditGen,
-      sentGroupMemberAdditions,
-      sentGroupMemberRemovals,
-      sentSerializedViewport,
-      sentUnroundedViewport,
-      writeEpochAtPutStart,
+      dispatch: {
+        acceptedAuthEpochAtPutStart,
+        baseSnapshot,
+        expectedGroupById,
+        flushedOpId,
+        payloadGroupById,
+        payloadNodes: payloadToSend.nodes ?? {},
+        payloadViewMode: normalizeLens(payloadToSend.viewMode),
+        putMaterialization,
+        putRequestBody,
+        sentCreatedGroupIds,
+        sentDeletedGroupIds,
+        sentEditGen,
+        sentGroupMemberAdditions,
+        sentGroupMemberRemovals,
+        sentSerializedViewport,
+        sentUnroundedViewport,
+        writeEpochAtPutStart,
+      },
+      kind: "ready",
     };
   }
 }
