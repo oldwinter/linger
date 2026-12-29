@@ -77,6 +77,16 @@ if [ "$EXIT_CODE_STUB" != "" ]; then
   fi
   exit "$EXIT_CODE_STUB"
 fi
+if [ "$1" = "delete-generic-password" ] && [ -n "$SLEEP_FIRST_DELETE_MARKER" ]; then
+  if [ ! -f "$SLEEP_FIRST_DELETE_MARKER" ]; then
+    printf 'first\n' > "$SLEEP_FIRST_DELETE_MARKER"
+    exec /bin/sleep 30
+  fi
+  if [ -n "$DELETED_AFTER_RETRY_MARKER" ]; then
+    printf '%s\n' "$*" > "$DELETED_AFTER_RETRY_MARKER"
+  fi
+  exit 0
+fi
 if [ "$SLEEP_STUB" = "1" ]; then
   exec /bin/sleep 30
 fi
@@ -253,13 +263,49 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"fixture"}}'
 			t.Fatalf("ClaudeProbeEnvironment(live) setup: %v", err)
 		}
 		liveDir := filepath.Dir(livePrepared["CLAUDE_CONFIG_DIR"])
-		t.Setenv("SLEEP_STUB", "1")
+		liveScopedService := claudeKeychainService(livePrepared["CLAUDE_CONFIG_DIR"])
+		countScopedDeletes := func(service string) int {
+			t.Helper()
+			raw, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatalf("read keychain trace: %v", err)
+			}
+			matches := 0
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if strings.Contains(line, "delete-generic-password") && strings.Contains(line, service) {
+					matches++
+				}
+			}
+			return matches
+		}
+		liveDeletesBeforeRelease := countScopedDeletes(liveScopedService)
+		firstDeleteMarker := filepath.Join(root, "live-first-delete")
+		retryRemovedMarker := filepath.Join(root, "live-retry-removed")
+		t.Setenv("SLEEP_FIRST_DELETE_MARKER", firstDeleteMarker)
+		t.Setenv("DELETED_AFTER_RETRY_MARKER", retryRemovedMarker)
 		if err := liveRelease(); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("liveRelease() on internal Keychain timeout err = %v, want context.DeadlineExceeded", err)
 		}
 		if _, err := os.Stat(liveDir); !os.IsNotExist(err) {
 			t.Fatalf("liveRelease leaked probe dir %q: err=%v", liveDir, err)
 		}
+		// Wait for the bounded retry on internal deletion timeout and confirm
+		// it deleted the synthetic scoped entry (2 delete attempts during release)
+		// and released its cleanup slot.
+		WaitForClaudeKeychainCleanup()
+		retryRaw, err := os.ReadFile(retryRemovedMarker)
+		if err != nil || !strings.Contains(string(retryRaw), "delete-generic-password") || !strings.Contains(string(retryRaw), liveScopedService) {
+			t.Fatalf("bounded retry did not delete scoped service %s after internal timeout: err=%v raw=%q", liveScopedService, err, string(retryRaw))
+		}
+		if deleteMatches := countScopedDeletes(liveScopedService) - liveDeletesBeforeRelease; deleteMatches != 2 {
+			traceBytes, _ := os.ReadFile(trace)
+			t.Fatalf("liveRelease delete attempts for %s = %d, want 2 (1 timed-out sync + 1 bounded retry)\ntrace:\n%s", liveScopedService, deleteMatches, string(traceBytes))
+		}
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked after liveRelease retry: len=%d", used)
+		}
+		t.Setenv("SLEEP_FIRST_DELETE_MARKER", "")
+		t.Setenv("DELETED_AFTER_RETRY_MARKER", "")
 
 		t.Setenv("SLEEP_STUB", "0")
 		probeCtx, probeCancel := context.WithCancel(t.Context())
@@ -292,6 +338,9 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"fixture"}}'
 		traceBytes, err := os.ReadFile(trace)
 		if err != nil || !strings.Contains(string(traceBytes), "delete-generic-password") || !strings.Contains(string(traceBytes), scopedService) {
 			t.Fatalf("detached cleanup did not invoke delete-generic-password for %s: err=%v trace=%q", scopedService, err, string(traceBytes))
+		}
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked after canceled release detached cleanup: len=%d", used)
 		}
 	})
 }

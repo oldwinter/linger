@@ -18,6 +18,7 @@ import (
 // Test seams never read or change the developer's login.
 var claudeKeychainRead = readClaudeKeychain
 var claudeKeychainRemove = removeClaudeKeychain
+var claudeProbeTempRoot = PrivateTempRoot
 
 // Reconcile both stores Claude actually reads. A scoped Keychain entry on
 // macOS shadows .credentials.json, including when its OAuth tokens are empty.
@@ -179,26 +180,48 @@ func explicitClaudeAuthEnvironment(environment map[string]string) bool {
 	return false
 }
 
-var claudeKeychainCleanupWG sync.WaitGroup
+const maxConcurrentClaudeProbeCleanupSlots = 8
+
+var (
+	claudeKeychainCleanupWG sync.WaitGroup
+	claudeProbeCleanupSlots = make(chan struct{}, maxConcurrentClaudeProbeCleanupSlots)
+)
 
 // WaitForClaudeKeychainCleanup blocks until any detached macOS Keychain cleanup
-// goroutines scheduled by canceled ClaudeProbeEnvironment releases finish.
+// goroutines scheduled by canceled or timed-out ClaudeProbeEnvironment releases
+// finish.
 func WaitForClaudeKeychainCleanup() {
 	claudeKeychainCleanupWG.Wait()
 }
 
-func scheduleDetachedClaudeKeychainRemove(removeFn func(context.Context, string) error, capturedBinary, configRoot string) {
+func isClaudeKeychainTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeoutErr interface{ Timeout() bool }
+	return errors.As(err, &timeoutErr) && timeoutErr.Timeout()
+}
+
+func scheduleDetachedClaudeKeychainRemove(
+	removeFn func(context.Context, string) error,
+	capturedBinary, configRoot string,
+	releaseSlot func(),
+) bool {
 	if removeFn == nil || configRoot == "" {
-		return
+		return false
 	}
 	budget := claudeKeychainDetachedCleanupBudget()
 	claudeKeychainCleanupWG.Add(1)
 	go func() {
 		defer claudeKeychainCleanupWG.Done()
+		if releaseSlot != nil {
+			defer releaseSlot()
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
 		_ = removeFn(withClaudeKeychainBinary(cleanupCtx, capturedBinary), configRoot)
 	}()
+	return true
 }
 
 // ClaudeProbeEnvironment prepares an isolated temporary Claude configuration
@@ -211,44 +234,75 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := acquireContextLock(ctx, claudeProbeCleanupSlots); err != nil {
 		return nil, nil, err
 	}
+	var slotOnce sync.Once
+	releaseSlot := func() {
+		slotOnce.Do(func() {
+			<-claudeProbeCleanupSlots
+		})
+	}
+	handoff := false
+	defer func() {
+		if !handoff {
+			releaseSlot()
+		}
+	}()
+
 	prepared := make(map[string]string, len(environment)+1)
 	for name, value := range environment {
 		prepared[name] = value
 	}
-	root, removeRoot, err := PrivateTempRoot(baseDir, "linger-claude-probe-")
+	tempRootFn := claudeProbeTempRoot
+	removeFn := claudeKeychainRemove
+	capturedBinary := captureClaudeKeychainBinary()
+	root, removeRoot, err := tempRootFn(baseDir, "linger-claude-probe-")
 	if err != nil {
 		return nil, nil, err
 	}
 	configRoot := filepath.Join(root, ".claude")
-	removeFn := claudeKeychainRemove
-	capturedBinary := captureClaudeKeychainBinary()
 	var releaseOnce sync.Once
 	var releaseErr error
 	release := func() error {
 		releaseOnce.Do(func() {
+			detachedScheduled := false
+			defer func() {
+				if !detachedScheduled {
+					releaseSlot()
+				}
+			}()
+			keychainCleaned := false
 			if ctx.Err() == nil {
 				if err := removeFn(withClaudeKeychainBinary(ctx, capturedBinary), configRoot); err != nil {
 					releaseErr = err
-					if ctx.Err() != nil {
+					if ctx.Err() != nil || isClaudeKeychainTimeoutError(err) {
 						// Synchronous delete was aborted by caller cancellation
-						// or deadline; finish removing any scoped Keychain entry
-						// asynchronously without blocking caller return.
-						scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot)
+						// or hit its internal deletion timeout; preserve the
+						// error and schedule one bounded detached retry on the
+						// already-reserved cleanup slot.
+						detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
 					}
+				} else {
+					keychainCleaned = true
 				}
 			} else {
 				// Caller context already ended; report the cancellation/deadline
 				// consistently and delete any synthetic scoped Keychain entry
-				// asynchronously with a bounded budget so caller cancellation
-				// returns promptly without leaking entries.
+				// asynchronously on the reserved cleanup slot.
 				releaseErr = ctx.Err()
-				scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot)
+				detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
 			}
 			if err := removeRoot(); err != nil && releaseErr == nil {
 				releaseErr = err
+			}
+			if err := ctx.Err(); err != nil {
+				if !keychainCleaned && !detachedScheduled {
+					detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
+				}
+				if releaseErr == nil {
+					releaseErr = err
+				}
 			}
 		})
 		return releaseErr
@@ -261,6 +315,7 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 		_ = removeRoot()
 		return nil, nil, err
 	}
+	handoff = true
 	return prepared, release, nil
 }
 

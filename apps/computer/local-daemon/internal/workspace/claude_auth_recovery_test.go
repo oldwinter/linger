@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -210,6 +211,347 @@ func TestClaudeProbeReleasesNativeKeychainEvenAfterContextCancel(t *testing.T) {
 	if exists {
 		t.Fatal("scoped Keychain entry still present after detached cleanup")
 	}
+	if used := len(claudeProbeCleanupSlots); used != 0 {
+		t.Fatalf("cleanup slot leaked after detached cleanup: len=%d", used)
+	}
+}
+
+func TestClaudeProbeDetachedCleanupConcurrencyIsBounded(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		entries        = map[string][]byte{"": []byte(hostClaudeFixture)}
+		readCount      atomic.Int32
+		activeCleanups atomic.Int32
+		maxActive      atomic.Int32
+		releaseCleanup = make(chan struct{})
+		cleanupEntered = make(chan struct{}, 64)
+	)
+	previousRead, previousRemove := claudeKeychainRead, claudeKeychainRemove
+	claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) {
+		readCount.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		return entries[root], nil
+	}
+	claudeKeychainRemove = func(ctx context.Context, root string) error {
+		if root == "" {
+			return errors.New("attempted to delete Host login")
+		}
+		current := activeCleanups.Add(1)
+		for {
+			seen := maxActive.Load()
+			if current <= seen || maxActive.CompareAndSwap(seen, current) {
+				break
+			}
+		}
+		defer activeCleanups.Add(-1)
+		cleanupEntered <- struct{}{}
+		select {
+		case <-releaseCleanup:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		mu.Lock()
+		delete(entries, root)
+		mu.Unlock()
+		return nil
+	}
+	var workersWG sync.WaitGroup
+	t.Cleanup(func() {
+		select {
+		case <-releaseCleanup:
+		default:
+			close(releaseCleanup)
+		}
+		workersWG.Wait()
+		WaitForClaudeKeychainCleanup()
+		claudeKeychainRead, claudeKeychainRemove = previousRead, previousRemove
+	})
+
+	const totalProbes = 32
+	homeDir := t.TempDir()
+	tempBase := filepath.Join(t.TempDir(), "probe-base")
+	errCh := make(chan error, totalProbes)
+
+	for range totalProbes {
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			probeCtx, cancel := context.WithCancel(t.Context())
+			prepared, release, err := ClaudeProbeEnvironment(probeCtx, map[string]string{"HOME": homeDir}, tempBase)
+			if err != nil {
+				cancel()
+				errCh <- fmt.Errorf("ClaudeProbeEnvironment: %w", err)
+				return
+			}
+			configRoot := prepared["CLAUDE_CONFIG_DIR"]
+			mu.Lock()
+			entries[configRoot] = []byte(refreshedClaudeFixture)
+			mu.Unlock()
+			cancel()
+			if relErr := release(); !errors.Is(relErr, context.Canceled) {
+				errCh <- fmt.Errorf("release after cancel = %w, want context.Canceled", relErr)
+				return
+			}
+			if _, statErr := os.Stat(filepath.Dir(configRoot)); !os.IsNotExist(statErr) {
+				errCh <- fmt.Errorf("probe dir %q survived release: %w", filepath.Dir(configRoot), statErr)
+			}
+		}()
+	}
+
+	// Wait until all fixed cleanup slots are occupied by blocked detached cleanups.
+	for range maxConcurrentClaudeProbeCleanupSlots {
+		select {
+		case <-cleanupEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %d detached cleanups to start (active=%d)", maxConcurrentClaudeProbeCleanupSlots, activeCleanups.Load())
+		}
+	}
+	if peak := maxActive.Load(); peak != maxConcurrentClaudeProbeCleanupSlots {
+		t.Fatalf("concurrent detached cleanups peak = %d, want exactly %d", peak, maxConcurrentClaudeProbeCleanupSlots)
+	}
+
+	// While all slots are occupied, a new caller whose context expires must fail
+	// promptly BEFORE touching temp dirs or Keychain.
+	readsBeforeOverflow := readCount.Load()
+	overflowBase := filepath.Join(t.TempDir(), "overflow-base")
+	overflowCtx, overflowCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer overflowCancel()
+	overflowStarted := time.Now()
+	if _, _, err := ClaudeProbeEnvironment(overflowCtx, map[string]string{"HOME": homeDir}, overflowBase); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("saturated ClaudeProbeEnvironment err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(overflowStarted); elapsed >= 500*time.Millisecond {
+		t.Fatalf("saturated ClaudeProbeEnvironment blocked for %v past 50ms deadline", elapsed)
+	}
+	if _, err := os.Stat(overflowBase); !os.IsNotExist(err) {
+		t.Fatalf("saturated ClaudeProbeEnvironment created overflow temp base before acquiring slot: %v", err)
+	}
+	if gotReads := readCount.Load(); gotReads != readsBeforeOverflow {
+		t.Fatalf("saturated ClaudeProbeEnvironment touched Keychain (%d reads -> %d)", readsBeforeOverflow, gotReads)
+	}
+
+	// Release blocked cleanups and verify all 32 probes drain cleanly without
+	// exceeding the semaphore bound or leaking any slot or Keychain entry.
+	close(releaseCleanup)
+	workersWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+	WaitForClaudeKeychainCleanup()
+
+	if peak := maxActive.Load(); peak > maxConcurrentClaudeProbeCleanupSlots {
+		t.Fatalf("concurrent detached cleanups exceeded cap: peak=%d cap=%d", peak, maxConcurrentClaudeProbeCleanupSlots)
+	}
+	mu.Lock()
+	remaining := len(entries)
+	mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("remaining Keychain entries = %d, want 1 (host only)", remaining)
+	}
+	if used := len(claudeProbeCleanupSlots); used != 0 {
+		t.Fatalf("cleanup slots leaked after draining 32 probes: len=%d", used)
+	}
+}
+
+func TestClaudeProbeRetriesInternalKeychainDeleteTimeoutOnce(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		entries        = map[string][]byte{"": []byte(hostClaudeFixture)}
+		deleteAttempts atomic.Int32
+	)
+	previousRead, previousRemove := claudeKeychainRead, claudeKeychainRemove
+	claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return entries[root], nil
+	}
+	claudeKeychainRemove = func(_ context.Context, root string) error {
+		if root == "" {
+			return errors.New("attempted to delete Host login")
+		}
+		attempt := deleteAttempts.Add(1)
+		if attempt == 1 {
+			return context.DeadlineExceeded
+		}
+		mu.Lock()
+		delete(entries, root)
+		mu.Unlock()
+		return nil
+	}
+	t.Cleanup(func() {
+		WaitForClaudeKeychainCleanup()
+		claudeKeychainRead, claudeKeychainRemove = previousRead, previousRemove
+	})
+
+	liveCtx, liveCancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer liveCancel()
+	prepared, release, err := ClaudeProbeEnvironment(liveCtx, map[string]string{"HOME": t.TempDir()}, "")
+	if err != nil {
+		t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+	}
+	configRoot := prepared["CLAUDE_CONFIG_DIR"]
+	mu.Lock()
+	entries[configRoot] = []byte(refreshedClaudeFixture)
+	mu.Unlock()
+
+	if err := release(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("release() on internal Keychain timeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if _, err := os.Stat(filepath.Dir(configRoot)); !os.IsNotExist(err) {
+		t.Fatalf("probe temp dir leaked after internal Keychain timeout: %v", err)
+	}
+
+	WaitForClaudeKeychainCleanup()
+	if attempts := deleteAttempts.Load(); attempts != 2 {
+		t.Fatalf("deleteAttempts = %d, want 2 (1 timed-out sync + 1 bounded retry)", attempts)
+	}
+	mu.Lock()
+	_, stillPresent := entries[configRoot]
+	mu.Unlock()
+	if stillPresent {
+		t.Fatal("scoped Keychain entry survived bounded retry after internal deletion timeout")
+	}
+	if used := len(claudeProbeCleanupSlots); used != 0 {
+		t.Fatalf("cleanup slot leaked after internal timeout retry: len=%d", used)
+	}
+}
+
+func TestClaudeProbeReleaseReportsContextCancelDuringRemoveRoot(t *testing.T) {
+	t.Run("cancel_mid_removeRoot_returns_and_caches_ctx_err", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			entries = map[string][]byte{"": []byte(hostClaudeFixture)}
+		)
+		previousRead, previousRemove, previousTempRoot := claudeKeychainRead, claudeKeychainRemove, claudeProbeTempRoot
+		claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return entries[root], nil
+		}
+		claudeKeychainRemove = func(_ context.Context, root string) error {
+			mu.Lock()
+			delete(entries, root)
+			mu.Unlock()
+			return nil
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		claudeProbeTempRoot = func(baseDir, prefix string) (string, func() error, error) {
+			dir, origRemove, err := previousTempRoot(baseDir, prefix)
+			if err != nil {
+				return "", nil, err
+			}
+			wrappedRemove := func() error {
+				// Simulate cancellation arriving mid-directory removal after
+				// synchronous Keychain cleanup already succeeded.
+				cancel()
+				return origRemove()
+			}
+			return dir, wrappedRemove, nil
+		}
+		t.Cleanup(func() {
+			WaitForClaudeKeychainCleanup()
+			claudeKeychainRead, claudeKeychainRemove, claudeProbeTempRoot = previousRead, previousRemove, previousTempRoot
+		})
+
+		prepared, release, err := ClaudeProbeEnvironment(ctx, map[string]string{"HOME": t.TempDir()}, "")
+		if err != nil {
+			t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+		}
+		probeDir := filepath.Dir(prepared["CLAUDE_CONFIG_DIR"])
+		for i := range 32 {
+			if err := os.WriteFile(filepath.Join(probeDir, fmt.Sprintf("extra-%02d.tmp", i)), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := release(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("first release() after mid-removeRoot cancel err = %v, want context.Canceled", err)
+		}
+		if err := release(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("second cached release() after mid-removeRoot cancel err = %v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(probeDir); !os.IsNotExist(err) {
+			t.Fatalf("probe dir %q was not cleanly removed: %v", probeDir, err)
+		}
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked after mid-removeRoot cancel: len=%d", used)
+		}
+	})
+
+	t.Run("cancel_mid_removeRoot_still_schedules_detached_keychain_cleanup_if_sync_delete_failed", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			entries        = map[string][]byte{"": []byte(hostClaudeFixture)}
+			deleteAttempts atomic.Int32
+		)
+		previousRead, previousRemove, previousTempRoot := claudeKeychainRead, claudeKeychainRemove, claudeProbeTempRoot
+		claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return entries[root], nil
+		}
+		claudeKeychainRemove = func(_ context.Context, root string) error {
+			if deleteAttempts.Add(1) == 1 {
+				return errors.New("transient keychain lock error")
+			}
+			mu.Lock()
+			delete(entries, root)
+			mu.Unlock()
+			return nil
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		claudeProbeTempRoot = func(baseDir, prefix string) (string, func() error, error) {
+			dir, origRemove, err := previousTempRoot(baseDir, prefix)
+			if err != nil {
+				return "", nil, err
+			}
+			return dir, func() error {
+				cancel()
+				return origRemove()
+			}, nil
+		}
+		t.Cleanup(func() {
+			WaitForClaudeKeychainCleanup()
+			claudeKeychainRead, claudeKeychainRemove, claudeProbeTempRoot = previousRead, previousRemove, previousTempRoot
+		})
+
+		prepared, release, err := ClaudeProbeEnvironment(ctx, map[string]string{"HOME": t.TempDir()}, "")
+		if err != nil {
+			t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+		}
+		configRoot := prepared["CLAUDE_CONFIG_DIR"]
+		mu.Lock()
+		entries[configRoot] = []byte(refreshedClaudeFixture)
+		mu.Unlock()
+
+		if err := release(); err == nil {
+			t.Fatal("release() returned nil after sync delete failure and mid-removeRoot cancel")
+		}
+		WaitForClaudeKeychainCleanup()
+		if attempts := deleteAttempts.Load(); attempts != 2 {
+			t.Fatalf("deleteAttempts = %d, want 2 (sync failure + detached cleanup)", attempts)
+		}
+		mu.Lock()
+		_, stillPresent := entries[configRoot]
+		mu.Unlock()
+		if stillPresent {
+			t.Fatal("scoped Keychain entry leaked after mid-removeRoot cancel")
+		}
+		if _, err := os.Stat(filepath.Dir(configRoot)); !os.IsNotExist(err) {
+			t.Fatalf("probe dir leaked: %v", err)
+		}
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked: len=%d", used)
+		}
+	})
 }
 
 func TestClaudeConfiguredSourceUsesItsOwnKeychain(t *testing.T) {
