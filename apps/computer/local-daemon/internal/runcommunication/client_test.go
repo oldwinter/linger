@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -186,6 +187,16 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type trackingReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *trackingReadCloser) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
 func TestExecuteGuardedPreHandoffCancelReturnsDeniedWithoutUncertain(t *testing.T) {
 	t.Parallel()
 	t.Run("pre_handoff_allowSend_false", func(t *testing.T) {
@@ -215,6 +226,25 @@ func TestExecuteGuardedPreHandoffCancelReturnsDeniedWithoutUncertain(t *testing.
 		got := c.ExecuteGuarded(ctx, Request{Action: "reply", Text: "Canceled at handoff"}, func() bool {
 			cancel()
 			return false
+		})
+		if got != Denied || calls.Load() != 0 {
+			t.Fatalf("got %q calls=%d, want denied calls=0", got, calls.Load())
+		}
+	})
+
+	t.Run("pre_handoff_ctx_canceled_after_allowSend_true", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		c := New(runTokenFixture("http://127.0.0.1:1"))
+		c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"state":"confirmed"}`))}, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		got := c.ExecuteGuarded(ctx, Request{Action: "reply", Text: "Canceled after allowSend"}, func() bool {
+			cancel()
+			return true
 		})
 		if got != Denied || calls.Load() != 0 {
 			t.Fatalf("got %q calls=%d, want denied calls=0", got, calls.Load())
@@ -263,11 +293,75 @@ func TestExecuteGuardedPreHandoffCancelReturnsDeniedWithoutUncertain(t *testing.
 			calls.Add(1)
 			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
 		})
+		// Callback 1 is the write transport guard, callback 2 is ExecuteGuarded's
+		// pre-receipt check, and callback 3 is the receipt's preHandoffRoundTripper guard.
 		got := c.ExecuteGuarded(t.Context(), Request{Action: "reply", Text: "Uncertain write"}, func() bool {
-			return allowCount.Add(1) == 1
+			return allowCount.Add(1) <= 2
 		})
-		if got != Unknown || calls.Load() != 1 {
-			t.Fatalf("got %q calls=%d, want unknown calls=1", got, calls.Load())
+		if got != Unknown || calls.Load() != 1 || allowCount.Load() != 3 {
+			t.Fatalf("got %q calls=%d allowCount=%d, want unknown calls=1 allowCount=3", got, calls.Load(), allowCount.Load())
+		}
+	})
+
+	t.Run("pre_handoff_round_tripper_closes_req_body_on_early_refusal", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			prepare func(context.Context) (context.Context, func() bool)
+		}{
+			{
+				name: "ctx_canceled_before_allowSend",
+				prepare: func(parent context.Context) (context.Context, func() bool) {
+					ctx, cancel := context.WithCancel(parent)
+					cancel()
+					return ctx, func() bool { return true }
+				},
+			},
+			{
+				name: "allowSend_false",
+				prepare: func(parent context.Context) (context.Context, func() bool) {
+					return parent, func() bool { return false }
+				},
+			},
+			{
+				name: "ctx_canceled_after_allowSend_true",
+				prepare: func(parent context.Context) (context.Context, func() bool) {
+					ctx, cancel := context.WithCancel(parent)
+					return ctx, func() bool {
+						cancel()
+						return true
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var baseCalls atomic.Int32
+				ctx, allowSend := tc.prepare(t.Context())
+				body := &trackingReadCloser{Reader: strings.NewReader(`{"action":"reply","text":"hi"}`)}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:1/api/agent/v1/run-communication", body)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				rt := preHandoffRoundTripper{
+					base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						baseCalls.Add(1)
+						return nil, nil
+					}),
+					allowSend: allowSend,
+				}
+				resp, err := rt.RoundTrip(req)
+				if resp != nil || !errors.Is(err, errCanceledBeforeTransport) {
+					t.Fatalf("RoundTrip = (%v, %v), want (nil, errCanceledBeforeTransport)", resp, err)
+				}
+				if baseCalls.Load() != 0 {
+					t.Fatalf("base RoundTrip calls = %d, want 0", baseCalls.Load())
+				}
+				if !body.closed.Load() {
+					t.Fatal("expected preHandoffRoundTripper to close req.Body on early refusal")
+				}
+			})
 		}
 	})
 }

@@ -112,8 +112,21 @@ func (call codexRunCall) request() (runcommunication.Request, bool) {
 	return r, r.Options == nil
 }
 
+func (op *codexOperation) transportDead() bool {
+	if op.proc == nil || op.proc.transport == nil || op.proc.transport.dead == nil {
+		return false
+	}
+	select {
+	case <-op.proc.transport.dead:
+		return true
+	default:
+		return false
+	}
+}
+
 func (op *codexOperation) liveRunCallLocked(c codexRunCall) bool {
-	return op.gateArmed && !op.gateClosed && !op.runToolClosed && op.gateTurn == c.TurnID && op.turnID == c.TurnID && op.steerable && !op.terminalSeen
+	return op.gateArmed && !op.gateClosed && !op.runToolClosed && !op.transportDead() &&
+		op.gateTurn == c.TurnID && op.turnID == c.TurnID && op.steerable && !op.terminalSeen
 }
 
 func (op *codexOperation) liveRunCall(c codexRunCall) bool {

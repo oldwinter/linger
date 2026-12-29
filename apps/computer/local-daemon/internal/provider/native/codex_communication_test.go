@@ -662,28 +662,39 @@ func (*blockingReviewRequester) Forget(string) {}
 func TestCodexRunToolPermanentFenceOnFinishAndNonRetryFailure(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name    string
-		trigger func(*codexOperation)
+		name               string
+		expectRunToolClose bool
+		trigger            func(*codexOperation)
 	}{
 		{
-			name: "non_retry_error_notification",
+			name:               "non_retry_error_notification",
+			expectRunToolClose: true,
 			trigger: func(op *codexOperation) {
 				op.errorNotification(&codexNotification{Message: "fatal protocol error", WillRetry: false})
 			},
 		},
 		{
-			name: "timeout_failure_before_retirement",
+			name:               "timeout_failure_before_retirement",
+			expectRunToolClose: true,
 			trigger: func(op *codexOperation) {
 				_ = op.timeoutFailure(CodexSemanticInactivityMarker, time.Second)
 			},
 		},
 		{
-			name: "finish_retirement_fence",
+			name:               "finish_retirement_fence",
+			expectRunToolClose: true,
 			trigger: func(op *codexOperation) {
 				op.proc.mu.Lock()
 				op.proc.confirmed = true
 				op.proc.mu.Unlock()
 				_ = op.finish(op.streamCtx, codexFailure{status: statusFailed, err: "disconnect"})
+			},
+		},
+		{
+			name:               "transport_dead_before_wait_turn_consumes_dead",
+			expectRunToolClose: false,
+			trigger: func(op *codexOperation) {
+				op.proc.transport.fail(errCodexChildGone)
 			},
 		},
 	}
@@ -714,7 +725,8 @@ func TestCodexRunToolPermanentFenceOnFinishAndNonRetryFailure(t *testing.T) {
 			if client == nil {
 				t.Fatal("failed to build client")
 			}
-			proc := &codexProcess{threadID: "thread"}
+			transport := &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+			proc := &codexProcess{threadID: "thread", transport: transport}
 			spec := RunSpec{
 				Communication:       client,
 				PermissionReviewer:  &permission.Reviewer{Requester: requester, Environment: permission.Environment{RuntimeVersion: "0.179.0"}},
@@ -746,6 +758,20 @@ func TestCodexRunToolPermanentFenceOnFinishAndNonRetryFailure(t *testing.T) {
 			go func() {
 				done <- op.runToolResult(call)
 			}()
+			joined := false
+			defer func() {
+				if joined {
+					return
+				}
+				op.cancelStream(nil)
+				timer := time.NewTimer(5 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-done:
+				case <-timer.C:
+					t.Errorf("timed out joining runToolResult worker during cleanup")
+				}
+			}()
 
 			var respond func(json.RawMessage) error
 			select {
@@ -762,8 +788,23 @@ func TestCodexRunToolPermanentFenceOnFinishAndNonRetryFailure(t *testing.T) {
 			if op.streamCtx.Err() != nil {
 				t.Fatalf("parent streamCtx should remain live during retirement, got %v", op.streamCtx.Err())
 			}
+			op.mu.Lock()
+			closedFlag := op.runToolClosed
+			op.mu.Unlock()
+			if tc.expectRunToolClose && !closedFlag {
+				t.Fatal("expected permanent runToolClosed fence to be set")
+			}
+			if op.runToolDenied.Load() {
+				t.Fatal("fence/transport death must reject independently of runToolDenied")
+			}
+			if op.liveRunCall(call) || op.canDispatchRunTool(call) {
+				t.Fatal("liveRunCall/canDispatchRunTool must reject once fenced or transport dead")
+			}
+			if _, _, ok := op.beginRunToolCall(call); ok {
+				t.Fatal("beginRunToolCall must reject once fenced or transport dead")
+			}
 
-			// Deliver delayed Allow after fence is closed.
+			// Deliver delayed Allow after fence/disconnect is active.
 			allowRaw, err := json.Marshal(permission.Verdict{Decision: permission.Allow})
 			if err != nil {
 				t.Fatalf("marshal verdict: %v", err)
@@ -774,6 +815,7 @@ func TestCodexRunToolPermanentFenceOnFinishAndNonRetryFailure(t *testing.T) {
 
 			select {
 			case res := <-done:
+				joined = true
 				if res.state != runcommunication.Denied {
 					t.Fatalf("delayed Allow after fence = %q, want denied", res.state)
 				}
@@ -798,6 +840,86 @@ func TestCodexRunToolPermanentFenceOnFinishAndNonRetryFailure(t *testing.T) {
 	}
 }
 
+func TestCodexRunToolClosedFenceAndTransportDeadIndependentOfDeniedLatch(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		trigger func(*codexOperation, *codexTransport)
+	}{
+		{
+			name: "non_retry_error_sets_runToolClosed_without_denied_latch",
+			trigger: func(op *codexOperation, _ *codexTransport) {
+				op.errorNotification(&codexNotification{Message: "fatal", WillRetry: false})
+			},
+		},
+		{
+			name: "transport_dead_blocks_without_wait_turn_or_denied_latch",
+			trigger: func(_ *codexOperation, tr *codexTransport) {
+				tr.fail(errCodexChildGone)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hits atomic.Int32
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				_, _ = w.Write([]byte(`{"state":"confirmed"}`))
+			}))
+			defer hub.Close()
+
+			op, _, call := newTestCodexCommOperation(t, hub.URL)
+			tr := &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+			tr.setDeadHook(func() {
+				if current := op.proc.currentOp(); current != nil {
+					current.closeRunTools()
+				}
+			})
+			op.proc.transport = tr
+
+			// Register an active derived callCtx to confirm transport death / fence cancels it immediately.
+			activeCtx, releaseActive, ok := op.beginRunToolCall(call)
+			if !ok {
+				t.Fatal("expected initial beginRunToolCall to succeed")
+			}
+			defer releaseActive()
+
+			tc.trigger(op, tr)
+
+			if !errors.Is(activeCtx.Err(), context.Canceled) {
+				t.Fatalf("active callCtx err = %v, want context.Canceled", activeCtx.Err())
+			}
+			if op.streamCtx.Err() != nil {
+				t.Fatalf("parent streamCtx must remain live, got %v", op.streamCtx.Err())
+			}
+			if op.runToolDenied.Load() {
+				t.Fatal("runToolDenied must stay false before any tool refusal")
+			}
+			if op.liveRunCall(call) || op.canDispatchRunTool(call) {
+				t.Fatal("liveRunCall/canDispatchRunTool must reject with runToolDenied=false")
+			}
+			if _, _, ok := op.beginRunToolCall(call); ok {
+				t.Fatal("beginRunToolCall must reject with runToolDenied=false")
+			}
+			// Admission rejection returns Denied early without latching runToolDenied or hitting HTTP.
+			if res := op.runToolResult(call); res.state != runcommunication.Denied {
+				t.Fatalf("runToolResult = %q, want denied", res.state)
+			}
+			if op.runToolDenied.Load() {
+				t.Fatal("admission rejection on closed fence must not require or latch runToolDenied")
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("HTTP hits = %d, want 0", hits.Load())
+			}
+			if !op.admit("item/completed", "turn", "") {
+				t.Fatal("cleanup notices must still be admitted")
+			}
+			assertNoLeakedRunToolCancels(t, op)
+		})
+	}
+}
+
 func TestCodexRunToolPreHandoffCancelAvoidsUncertainLatch(t *testing.T) {
 	t.Parallel()
 	var hits atomic.Int32
@@ -814,7 +936,7 @@ func TestCodexRunToolPreHandoffCancelAvoidsUncertainLatch(t *testing.T) {
 	}
 
 	// Register callCtx under op.mu, then trigger W3 inside allowSend right at transport handoff
-	// (after Client.once L115 grant check passed, before base.RoundTrip runs).
+	// (after Client.once grant check passed, before base.RoundTrip runs).
 	callCtx, releaseCall, ok := op.beginRunToolCall(call)
 	if !ok {
 		t.Fatal("expected beginRunToolCall to succeed")
@@ -835,6 +957,10 @@ func TestCodexRunToolPreHandoffCancelAvoidsUncertainLatch(t *testing.T) {
 	}
 	if !errors.Is(callCtx.Err(), context.Canceled) {
 		t.Fatalf("derived callCtx err = %v, want context.Canceled", callCtx.Err())
+	}
+	// Verify op.runToolResult itself settles a pre-transport Denied outcome without latching runWriteUncertain.
+	if res := op.runToolResult(call); res.state != runcommunication.Denied {
+		t.Fatalf("runToolResult after pre-handoff decline = %q, want denied", res.state)
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("HTTP hits = %d, want 0", hits.Load())

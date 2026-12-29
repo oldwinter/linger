@@ -10,7 +10,7 @@ WriteDigests == {"d1", "d2"}
 SlotDigests == {"none", "d1", "d2"}
 ReviewModes == {"reviewed", "standard"}
 GrantStates == {"valid", "expired", "revoked"}
-SnapGrants == {"none", "valid", "expired"}
+SnapGrants == {"none", "valid", "stale_valid", "expired"}
 CallPhases == {
   "idle", "admitted", "review_entering", "review_dispatching", "reviewing", "post_review",
   "client_entering", "client_dispatching",
@@ -52,8 +52,8 @@ Active == callCount < MaxCalls \/ callPhase /= "idle"
 
 (* Derived per-call context created under op.mu in beginRunToolCall (codex_communication.go)
    is cancelled strictly before publishing gateClosed/terminalSeen/runToolClosed/runToolDenied
-   under op.mu, and re-verified under op.mu at transport handoff (canDispatchRunTool in
-   preHandoffRoundTripper.RoundTrip). *)
+   under op.mu, and re-verified at preHandoffRoundTripper.RoundTrip via req.Context().Err()
+   + op.canDispatchRunTool (under op.mu) + post-allowSend req.Context().Err() before base.RoundTrip. *)
 CallCtxCancelled == streamCancelled \/ ~gateLive \/ runToolDenied
 
 (*
@@ -120,26 +120,36 @@ UnrelatedCliDecline ==
   /\ unrelatedDeclineSeen' = TRUE
   /\ UNCHANGED <<envVars, snapGrant, runToolDenied, runWriteUncertain, callVars>>
 
-(* wall clock passes expires on live grant (and any active stack snapshot of that token) *)
+(* wall clock passes ExpiresAt on live grant (and any same-generation stack snapshot),
+   or independently expires a detached older-generation stack snapGrant ("stale_valid") *)
 GrantExpire ==
-  /\ Active /\ grantState = "valid"
-  /\ grantState' = "expired"
-  /\ snapGrant' = IF snapGrant = "valid" THEN "expired" ELSE snapGrant
+  /\ Active
+  /\ \/ /\ grantState = "valid"
+        /\ grantState' = "expired"
+        /\ snapGrant' = IF snapGrant = "valid" THEN "expired" ELSE snapGrant
+     \/ /\ snapGrant = "stale_valid"
+        /\ grantState' = grantState
+        /\ snapGrant' = "expired"
   /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* Client.Renew(invalid) clears live c.bearer/c.grant under c.mu without mutating stack snapGrant *)
+(* Client.Renew(invalid) clears live c.bearer/c.grant under c.mu without mutating stack snapGrant;
+   an active same-generation snapGrant becomes detached ("stale_valid") *)
 RenewFail ==
   /\ Active /\ grantState \in {"valid", "expired"}
   /\ grantState' = "revoked"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, snapGrant, renewCount,
+  /\ snapGrant' = IF snapGrant = "valid" THEN "stale_valid" ELSE snapGrant
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* Client.Renew(valid) installs fresh live c.bearer/c.grant under c.mu without mutating stack snapGrant *)
+(* Client.Renew(valid) installs a fresh live c.bearer/c.grant generation under c.mu
+   (both half-TTL valid-to-valid renewal from operation_start.go:327-345 and recovery
+   after expiry/revocation) without mutating an in-flight stack snapGrant *)
 RenewSuccess ==
-  /\ Active /\ grantState \in {"expired", "revoked"} /\ renewCount < MaxRenews
+  /\ Active /\ grantState \in {"valid", "expired", "revoked"} /\ renewCount < MaxRenews
   /\ grantState' = "valid" /\ renewCount' = renewCount + 1
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, snapGrant,
+  /\ snapGrant' = IF snapGrant = "valid" THEN "stale_valid" ELSE snapGrant
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled,
                  slotDigest, inflightWriteDigest, latchVars, callVars>>
 
 (* competing writer wins slot with digest d *)

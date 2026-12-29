@@ -105,12 +105,21 @@ type observedHTTP struct {
 	slotAfter      string
 }
 
+type issuedGrantInfo struct {
+	gen       int
+	bearer    string
+	expiresAt time.Time
+}
+
 type formalHTTPArrival struct {
 	kind           string
 	reqAction      string
 	reqReceipt     string
 	reqDigestLabel string
 	reqDigestHex   string
+	reqGrantHeader string
+	reqGrantGen    int
+	observedAt     time.Time
 	unblock        chan struct{}
 	done           chan observedHTTP
 }
@@ -119,6 +128,7 @@ type runtimeSnapshot struct {
 	gateLive             bool
 	streamCancelled      bool
 	grantState           string
+	liveGrant            string
 	snapGrant            string
 	renewCount           int
 	slotDigest           string
@@ -134,7 +144,7 @@ type runtimeSnapshot struct {
 type formalTraceHarness struct {
 	t                      *testing.T
 	reviewMode, grantState string
-	snapGrant              string
+	activeSnapGrantHeader  string
 	standard               bool
 	useSynctest            bool
 	tokenTTL               time.Duration
@@ -152,6 +162,9 @@ type formalTraceHarness struct {
 	digestByCanonicalHex map[string]string
 
 	srvMu                  sync.Mutex
+	grantGen               int
+	liveGrant              string
+	issuedGrants           map[string]issuedGrantInfo
 	slotDigest             string
 	slotHex                string
 	inflightWriteDigest    string
@@ -162,6 +175,8 @@ type formalTraceHarness struct {
 	protocolViolationErrMu sync.Mutex
 	protocolViolationErr   string
 
+	lastWriteGrantGen    int
+	lastReceiptGrantGen  int
 	renewCount           int
 	unrelatedDeclineSeen bool
 	callCount            int
@@ -268,11 +283,11 @@ func newFormalTraceHarnessOpts(t *testing.T, reviewMode string, reviewTimeout, t
 		},
 		canonicalHexByDigest: map[string]string{"d1": hexD1, "d2": hexD2},
 		digestByCanonicalHex: map[string]string{hexD1: "d1", hexD2: "d2"},
+		issuedGrants:         map[string]issuedGrantInfo{},
 		slotDigest:           "none",
 		inflightWriteDigest:  "none",
 		httpArrived:          make(chan formalHTTPArrival, 4),
 		grantState:           "valid",
-		snapGrant:            "none",
 		callPhase:            "idle",
 		callAction:           "none",
 		callDigest:           "none",
@@ -303,6 +318,9 @@ func newFormalTraceHarnessOpts(t *testing.T, reviewMode string, reviewTimeout, t
 
 	issued := h.validToken()
 	h.expiresAt = issued.ExpiresAt
+	h.srvMu.Lock()
+	h.liveGrant = issued.CommunicationGrant
+	h.srvMu.Unlock()
 	h.client = runcommunication.New(h.tokenReq, issued)
 	if h.client == nil {
 		t.Fatal("failed to build runcommunication.Client")
@@ -370,20 +388,76 @@ func (h *formalTraceHarness) validToken() clicredential.IssuedRunToken {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
+	expiresAt := time.Now().Add(ttl)
+	h.srvMu.Lock()
+	h.grantGen++
+	gen := h.grantGen
+	grant := fmt.Sprintf("grant-formal-gen-%d", gen)
+	bearer := fmt.Sprintf("th_run_synthetic.formaltrace-gen-%d", gen)
+	h.issuedGrants[grant] = issuedGrantInfo{gen: gen, bearer: bearer, expiresAt: expiresAt}
+	h.srvMu.Unlock()
 	return clicredential.IssuedRunToken{
-		AccessToken: "th_run_synthetic.formaltrace", CommunicationGrant: "grant-formal-synthetic",
+		AccessToken: bearer, CommunicationGrant: grant,
 		CommunicationStandard: h.standard, RunID: h.tokenReq.RunID, ContextKind: h.tokenReq.ContextKind,
-		ContextID: h.tokenReq.ContextID, PolicyMode: h.tokenReq.PolicyMode, ExpiresAt: time.Now().Add(ttl),
+		ContextID: h.tokenReq.ContextID, PolicyMode: h.tokenReq.PolicyMode, ExpiresAt: expiresAt,
 		Profile: clicredential.Profile{TenantID: h.tokenReq.TenantID, AgentID: h.tokenReq.AgentID, URL: h.hubURL},
 	}
 }
 
+func (h *formalTraceHarness) invalidToken(kind int) clicredential.IssuedRunToken {
+	ttl := h.tokenTTL
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	bad := clicredential.IssuedRunToken{
+		AccessToken: "th_run_synthetic.formaltrace-invalid", CommunicationGrant: "grant-formal-invalid",
+		CommunicationStandard: h.standard, RunID: h.tokenReq.RunID, ContextKind: h.tokenReq.ContextKind,
+		ContextID: h.tokenReq.ContextID, PolicyMode: h.tokenReq.PolicyMode, ExpiresAt: time.Now().Add(ttl),
+		Profile: clicredential.Profile{TenantID: h.tokenReq.TenantID, AgentID: h.tokenReq.AgentID, URL: h.hubURL},
+	}
+	switch kind % 4 {
+	case 0:
+		bad.CommunicationGrant = ""
+	case 1:
+		bad.ExternalNonOwner = true
+	case 2:
+		bad.CommunicationStandard = !h.standard
+	default:
+		bad.PolicyMode = "read_only_sweep"
+	}
+	return bad
+}
+
+func (h *formalTraceHarness) snapGrantForHeader(header, liveGrant, grantState string, now time.Time) string {
+	if header == "" {
+		return "none"
+	}
+	h.srvMu.Lock()
+	info, ok := h.issuedGrants[header]
+	h.srvMu.Unlock()
+	if !ok {
+		h.t.Fatalf("observed untracked synthetic grant header %q", header)
+	}
+	if !now.Before(info.expiresAt) {
+		return "expired"
+	}
+	if grantState == "valid" && header == liveGrant {
+		return "valid"
+	}
+	return "stale_valid"
+}
+
 func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Request) {
+	gotGrant := r.Header.Get("X-TeamHub-Run-Grant")
+	gotAuth := r.Header.Get("Authorization")
+	h.srvMu.Lock()
+	grantInfo, knownGrant := h.issuedGrants[gotGrant]
+	h.srvMu.Unlock()
 	if r.Method != http.MethodPost || r.URL.Path != "/api/agent/v1/run-communication" ||
-		r.Header.Get("X-TeamHub-Run-Grant") != "grant-formal-synthetic" ||
+		!knownGrant || gotAuth != "Bearer "+grantInfo.bearer ||
 		r.Header.Get("X-TeamHub-Expected-Tenant-Id") != h.tokenReq.TenantID ||
 		r.Header.Get("X-TeamHub-Expected-Agent-Id") != h.tokenReq.AgentID {
-		h.noteServerViolation("unexpected HTTP headers or path")
+		h.noteServerViolation(fmt.Sprintf("unexpected HTTP headers or path (grant=%q known=%v)", gotGrant, knownGrant))
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -442,6 +516,7 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 	if !sendWithin(h.httpArrived, formalHTTPArrival{
 		kind: kind, reqAction: req.Action, reqReceipt: req.Receipt,
 		reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
+		reqGrantHeader: gotGrant, reqGrantGen: grantInfo.gen, observedAt: time.Now(),
 		unblock: unblock, done: done,
 	}, formalChanTimeout) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -584,13 +659,19 @@ func (h *formalTraceHarness) captureSnapshot() runtimeSnapshot {
 	if h.callPhase == "idle" {
 		h.syncUncertainIdle()
 	}
+	h.srvMu.Lock()
+	slotDigest := h.slotDigest
+	liveGrant := h.liveGrant
+	h.srvMu.Unlock()
+	snapGrant := h.snapGrantForHeader(h.activeSnapGrantHeader, liveGrant, h.grantState, time.Now())
 	return runtimeSnapshot{
 		gateLive:             h.op.liveRunCall(h.probeCall()),
 		streamCancelled:      h.op.streamCtx.Err() != nil,
 		grantState:           h.grantState,
-		snapGrant:            h.snapGrant,
+		liveGrant:            liveGrant,
+		snapGrant:            snapGrant,
 		renewCount:           h.renewCount,
-		slotDigest:           h.slot(),
+		slotDigest:           slotDigest,
 		inflightWriteDigest:  h.inflightWriteDigest,
 		denied:               h.op.runToolDenied.Load(),
 		uncertain:            h.runWriteUncertain,
@@ -684,9 +765,6 @@ func (h *formalTraceHarness) grantExpire() {
 		h.t.Fatal("virtual clock failed to advance past token expiry")
 	}
 	h.grantState = "expired"
-	if h.snapGrant == "valid" {
-		h.snapGrant = "expired"
-	}
 	h.record("GrantExpire", "", "", nil, "")
 }
 
@@ -694,32 +772,25 @@ func (h *formalTraceHarness) renewFail(kind int) {
 	if h.grantState == "revoked" {
 		return
 	}
-	bad := h.validToken()
-	switch kind % 4 {
-	case 0:
-		bad.CommunicationGrant = ""
-	case 1:
-		bad.ExternalNonOwner = true
-	case 2:
-		bad.CommunicationStandard = !h.standard
-	default:
-		bad.PolicyMode = "read_only_sweep"
-	}
+	bad := h.invalidToken(kind)
 	if h.client.Renew(bad) {
 		h.t.Fatal("expected invalid Renew to fail")
 	}
+	h.srvMu.Lock()
+	h.liveGrant = ""
+	h.srvMu.Unlock()
 	h.grantState = "revoked"
 	h.record("RenewFail", "", "", nil, "")
 }
 
 func (h *formalTraceHarness) renewSuccess() {
-	if h.grantState == "valid" {
-		return
-	}
 	fresh := h.validToken()
 	if !h.client.Renew(fresh) {
 		h.t.Fatal("expected valid Renew to succeed")
 	}
+	h.srvMu.Lock()
+	h.liveGrant = fresh.CommunicationGrant
+	h.srvMu.Unlock()
 	h.expiresAt, h.grantState = fresh.ExpiresAt, "valid"
 	h.renewCount++
 	h.record("RenewSuccess", "", "", nil, "")

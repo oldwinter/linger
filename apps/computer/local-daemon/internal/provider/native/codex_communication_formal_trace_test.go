@@ -170,10 +170,10 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		h.recordAtSnapshot("ExecStandardToPostCheck", "", "", nil, "", preCall)
 		h.callPhase = "client_entering"
 		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preCall)
+		h.activeSnapGrantHeader = arr.reqGrantHeader
 		h.callPhase = "client_dispatching"
-		h.snapGrant = "valid"
 		acqSnap := preCall
-		acqSnap.snapGrant = "valid"
+		acqSnap.snapGrant = h.snapGrantForHeader(arr.reqGrantHeader, preCall.liveGrant, preCall.grantState, arr.observedAt)
 		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", acqSnap)
 		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
@@ -243,7 +243,7 @@ func (h *formalTraceHarness) recordAdmit(stepAction, callDigest string, preCall 
 
 func (h *formalTraceHarness) settleIdleFromResult(res runToolResult, stepAction, callDigest, actionName string) {
 	h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
-	h.snapGrant = "none"
+	h.activeSnapGrantHeader = ""
 	h.lastResultAction = stepAction
 	if stepAction == "write" {
 		h.lastWriteDigest = callDigest
@@ -307,10 +307,10 @@ func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, exp
 		h.recordAtSnapshot("ReviewResolveAllow", "", "", nil, "", preResolve)
 		h.callPhase = "client_entering"
 		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preResolve)
+		h.activeSnapGrantHeader = arr.reqGrantHeader
 		h.callPhase = "client_dispatching"
-		h.snapGrant = "valid"
 		acqSnap := preResolve
-		acqSnap.snapGrant = "valid"
+		acqSnap.snapGrant = h.snapGrantForHeader(arr.reqGrantHeader, preResolve.liveGrant, preResolve.grantState, arr.observedAt)
 		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", acqSnap)
 		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
@@ -362,6 +362,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		if arr.reqDigestLabel != callDigest || arr.reqDigestHex != h.canonicalHexByDigest[callDigest] {
 			h.t.Fatalf("write HTTP digest mismatch: got label=%q hex=%q, want label=%q", arr.reqDigestLabel, arr.reqDigestHex, callDigest)
 		}
+		h.lastWriteGrantGen = arr.reqGrantGen
 		h.callPhase = "write_inflight"
 	} else {
 		if arr.kind != "status" || arr.reqReceipt != expectedReq.Receipt || arr.reqDigestHex != "" {
@@ -388,12 +389,12 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 			h.settleIdleFromResult(res, "status", "none", "StatusHttpDenied")
 		case obs.statusCode == http.StatusConflict && res.state == runcommunication.Conflict:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
-			h.snapGrant = "none"
+			h.activeSnapGrantHeader = ""
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "conflict", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "conflict")
 		case isHTTPUncertainStatus(obs.statusCode, obs.respState) && res.state == runcommunication.Unknown:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
-			h.snapGrant = "none"
+			h.activeSnapGrantHeader = ""
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "unknown", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "unknown")
 		default:
@@ -424,17 +425,16 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		} else if committed {
 			h.inflightWriteDigest = "none"
 		}
+		h.activeSnapGrantHeader = ""
 		preReceipt := h.captureSnapshot()
 		preReceipt.receipts = int(h.httpReceipts.Load()) - 1
 		h.callPhase = "write_receipt_check"
-		h.snapGrant = "none"
-		uncertSnap := preReceipt
-		uncertSnap.snapGrant = "none"
-		h.recordAtSnapshot("WriteHttpUncertain", "", "", &committed, "", uncertSnap)
+		h.recordAtSnapshot("WriteHttpUncertain", "", "", &committed, "", preReceipt)
+		h.activeSnapGrantHeader = recArr.reqGrantHeader
+		h.lastReceiptGrantGen = recArr.reqGrantGen
 		h.callPhase = "receipt_dispatching"
-		h.snapGrant = "valid"
 		recAcqSnap := preReceipt
-		recAcqSnap.snapGrant = "valid"
+		recAcqSnap.snapGrant = h.snapGrantForHeader(recArr.reqGrantHeader, preReceipt.liveGrant, preReceipt.grantState, recArr.observedAt)
 		h.recordAtSnapshot("ReceiptAcquireGrant", "", "", nil, "", recAcqSnap)
 		h.callPhase = "receipt_inflight"
 		h.record("ReceiptSendHttp", "", "", nil, "")
@@ -482,7 +482,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 				h.inflightWriteDigest = "none"
 			}
 			h.callPhase = "write_receipt_check"
-			h.snapGrant = "none"
+			h.activeSnapGrantHeader = ""
 			h.record("WriteHttpUncertain", "", "", &committed, "")
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptSkipInvalidCtxOrGrant")
 		default:
@@ -775,6 +775,22 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 			c.inFlight = (*formalTraceHarness).cliDecline
 			h.runCall(c)
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
+		{"33_valid_to_valid_half_ttl_renewal", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			// Half-TTL valid-to-valid renewal advances live grant from gen-1 to gen-2.
+			h.renewSuccess()
+			c := wCall("d1", permission.Allow, "503", true, "match")
+			// Second valid-to-valid renewal while write (carrying gen-2) is in flight advances live grant to gen-3.
+			c.inFlight = (*formalTraceHarness).renewSuccess
+			res := h.runCall(c)
+			if res.state != runcommunication.Confirmed {
+				t.Fatalf("valid-to-valid renewal receipt = %q, want confirmed", res.state)
+			}
+			if h.lastWriteGrantGen != 2 || h.lastReceiptGrantGen != 3 {
+				t.Fatalf("observed grant generations write=%d receipt=%d, want write=2 receipt=3", h.lastWriteGrantGen, h.lastReceiptGrantGen)
+			}
 			return h.steps
 		}},
 	}

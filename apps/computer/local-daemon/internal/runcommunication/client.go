@@ -93,8 +93,20 @@ type preHandoffRoundTripper struct {
 }
 
 func (t preHandoffRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Context().Err() != nil || (t.allowSend != nil && !t.allowSend()) {
+	refuse := func() (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, errCanceledBeforeTransport
+	}
+	if req.Context().Err() != nil {
+		return refuse()
+	}
+	if t.allowSend != nil && !t.allowSend() {
+		return refuse()
+	}
+	if req.Context().Err() != nil {
+		return refuse()
 	}
 	base := t.base
 	if base == nil {

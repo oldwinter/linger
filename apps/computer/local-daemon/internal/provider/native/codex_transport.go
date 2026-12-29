@@ -79,14 +79,28 @@ type codexTransport struct {
 	replies     chan []byte
 	inputClosed atomic.Bool
 
-	mu      sync.Mutex
-	nextID  int64
-	pending map[int64]*codexPending
-	deadErr error
-	dead    chan struct{}
+	mu       sync.Mutex
+	nextID   int64
+	pending  map[int64]*codexPending
+	deadErr  error
+	dead     chan struct{}
+	deadHook func()
 
 	noticeHook     func(method string, params json.RawMessage)
 	serverCallHook func(id json.RawMessage, method string, params json.RawMessage)
+}
+
+func (t *codexTransport) setDeadHook(fn func()) {
+	t.mu.Lock()
+	if t.deadErr != nil {
+		t.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	t.deadHook = fn
+	t.mu.Unlock()
 }
 
 func newCodexTransport(stdin io.WriteCloser) *codexTransport {
@@ -112,7 +126,11 @@ func (t *codexTransport) fail(err error) {
 	pending := t.pending
 	t.pending = map[int64]*codexPending{}
 	close(t.dead)
+	deadHook := t.deadHook
 	t.mu.Unlock()
+	if deadHook != nil {
+		deadHook()
+	}
 	for _, entry := range pending {
 		entry.deliver(codexReply{err: err})
 	}
