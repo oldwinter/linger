@@ -11074,12 +11074,19 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       expect(putBodies).toHaveLength(0);
       expect(store.isBlockedByResyncFailure()).toBe(true);
 
-      // 6. Recovery GET #6 succeeds -> updates task:t1 status to done, clears write guard, commits room:r2=620!
+      // 6. Recovery GET #6 succeeds with a distinct persisted layout (grp_plain renamed) -> updates task:t1 status to done, clears write guard, commits room:r2=620!
+      const freshRecoveredLayout = {
+        ...publicAckedLayout,
+        groups: publicAckedLayout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, label: "Plain Group Fresh" } : g,
+        ),
+        updatedAt: "2026-12-30T00:14:25Z",
+      };
       act(() => {
         heldGets.shift()!.resolve(
           {
             ...baseSnap,
-            layout: publicAckedLayout,
+            layout: freshRecoveredLayout,
             nodes: baseSnap.nodes.map((n) =>
               n.id === "task:t1" ? { ...n, status: "done" } : n,
             ),
@@ -11093,6 +11100,9 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       expect(putBodies[0]!.expectedConcurrencyToken).toBe(tokFresh);
       expect(putBodies[0]!.nodes["room:r2"]?.x).toBe(620);
       expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(265);
+      expect(
+        putBodies[0]!.groups.find((g) => g.id === "grp_plain")?.label,
+      ).toBe("Plain Group Fresh");
       await waitFor(() => {
         const cached = qc.getQueryData<OpsCanvasSnapshotResponse>(key);
         expect(cached?.revision).toBe("rev-r30-f5-status-recovered");
@@ -11552,12 +11562,19 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       expect(putBodies).toHaveLength(0);
       expect(store.isBlockedByResyncFailure()).toBe(true);
 
-      // 7. Follow-up GET #5 resolves 200 with tokFresh -> clears write guard and commits room:r2=630!
+      // 7. Follow-up GET #5 resolves 200 with a distinct persisted layout (grp_plain renamed) and tokFresh -> clears write guard and commits room:r2=630!
+      const freshFollowupLayout = {
+        ...publicAckedLayout,
+        groups: publicAckedLayout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, label: "Plain Group Fresh" } : g,
+        ),
+        updatedAt: "2026-12-30T00:57:45Z",
+      };
       act(() => {
         heldGets.shift()!.resolve(
           {
             ...baseSnap,
-            layout: publicAckedLayout,
+            layout: freshFollowupLayout,
             revision: "rev-r31-p27-followup-5-fresh",
           },
           tokFresh,
@@ -11568,6 +11585,9 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       expect(putBodies[0]!.expectedConcurrencyToken).toBe(tokFresh);
       expect(putBodies[0]!.nodes["room:r2"]?.x).toBe(630);
       expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(275);
+      expect(
+        putBodies[0]!.groups.find((g) => g.id === "grp_plain")?.label,
+      ).toBe("Plain Group Fresh");
       await waitFor(() => {
         expect(store.isBlockedByResyncFailure()).toBe(false);
         expect(store.isQueueBusy()).toBe(false);

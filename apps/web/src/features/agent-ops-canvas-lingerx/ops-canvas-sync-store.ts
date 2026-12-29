@@ -3399,22 +3399,25 @@ export class OpsCanvasTenantSyncStore {
           this.conflictDetectedInEditGen = true;
           return undefined;
         }
-        if (deltaAxis && deltaAxis.opId > this.inFlightOpId) {
-          deltaAxis.base = { kind: "absent" };
-        }
       }
       return deltaAxis;
     }
     const status = advanceFieldTracker(tracker, remoteVal, (a, b) => a === b);
     if (!deltaAxis) return undefined;
-    // R30 [F2]: Advance delta baseline on authoritative matching echo for BOTH
-    // original in-flight deltas and queued successors so fresh edits made
-    // after a confirmed echo inherit the echoed baseline across 504 replay.
+    // R30/R32 [F2, F5]: Advance delta baseline on authoritative matching echo
+    // for BOTH original in-flight deltas and queued successors, and also
+    // advance a queued successor whenever the authoritative remote value
+    // already equals `deltaAxis.value` independently of tracker override.
     if (status === "echo") {
       deltaAxis.base = { kind: "present", value: remoteVal };
     } else if (status === "overridden" && deltaAxis.opId <= this.inFlightOpId) {
       this.conflictDetectedInEditGen = true;
       return undefined;
+    } else if (
+      deltaAxis.opId > this.inFlightOpId &&
+      remoteVal === deltaAxis.value
+    ) {
+      deltaAxis.base = { kind: "present", value: remoteVal };
     }
     return deltaAxis;
   }
@@ -3754,8 +3757,6 @@ export class OpsCanvasTenantSyncStore {
               // shows remote group deletion overriding an in-flight rename!
               this.conflictDetectedInEditGen = true;
               this.groupLabel.delete(groupId);
-            } else if (delta && delta.opId > this.inFlightOpId) {
-              delta.base = { kind: "absent" };
             }
           }
           continue;
@@ -3772,6 +3773,11 @@ export class OpsCanvasTenantSyncStore {
         } else if (status === "overridden" && delta.opId <= this.inFlightOpId) {
           this.conflictDetectedInEditGen = true;
           this.groupLabel.delete(groupId);
+        } else if (
+          delta.opId > this.inFlightOpId &&
+          remote.label === delta.value
+        ) {
+          delta.base = { kind: "present", value: remote.label };
         }
       }
     }
@@ -3881,8 +3887,16 @@ export class OpsCanvasTenantSyncStore {
         for (const [nodeId, entry] of memberMap.entries()) {
           if (inFlightTrackers?.has(nodeId)) continue;
           const remoteHas = remoteSet.has(nodeId);
-          if (remoteHas === (entry.action === "add")) {
+          const desiredHas = entry.action === "add";
+          if (remoteHas === desiredHas) {
             entry.basePresent = remoteHas;
+          } else if (
+            remoteHas !== entry.basePresent &&
+            !this.isUnEchoedGroupCreation(groupId) &&
+            (!this.putInFlight || entry.opId <= this.inFlightOpId)
+          ) {
+            this.conflictDetectedInEditGen = true;
+            memberMap.delete(nodeId);
           }
         }
       }
@@ -3954,15 +3968,20 @@ export class OpsCanvasTenantSyncStore {
     if (remoteVp) {
       if (this.putInFlight && this.inFlightViewportTracker) {
         if (isAuthoritativeFullSnapshot) {
-          // R6-08: Use exact serialized-echo matching ONLY (never round both
-          // sides) so a genuine remote precision edit (e.g. 0.253955 after echo
-          // 0.254 from local 0.254032) is recognized as a remote override before ACK.
+          // R6-08 / R32 [F3, F5]: Use exact serialized-echo matching ONLY
+          // (never round both sides) so a genuine remote precision edit (e.g.
+          // 0.253955 after echo 0.254 from local 0.254032) is recognized as a
+          // remote override before ACK, keep `remoteOverridden` permanently
+          // sticky once set, and advance a queued successor baseline whenever
+          // the authoritative remote value already matches it.
           const tracker = this.inFlightViewportTracker;
           const isEcho =
             sameViewport(remoteVp, tracker.sent) ||
             isExactSerializedViewportEcho(tracker.sent, remoteVp);
           let status: "echo" | "overridden" | "unchanged" = "unchanged";
-          if (isEcho) {
+          if (tracker.remoteOverridden) {
+            status = "overridden";
+          } else if (isEcho) {
             tracker.echoSeen = true;
             status = "echo";
           } else {
@@ -3983,6 +4002,13 @@ export class OpsCanvasTenantSyncStore {
           ) {
             this.conflictDetectedInEditGen = true;
             this.viewportDelta = null;
+          } else if (
+            this.viewportDelta &&
+            this.viewportDelta.opId > this.inFlightOpId &&
+            (sameViewport(remoteVp, this.viewportDelta.value) ||
+              isExactSerializedViewportEcho(this.viewportDelta.value, remoteVp))
+          ) {
+            this.viewportDelta.base = { kind: "present", value: remoteVp };
           }
         }
       } else if (this.viewportDelta) {
@@ -4025,6 +4051,12 @@ export class OpsCanvasTenantSyncStore {
           ) {
             this.conflictDetectedInEditGen = true;
             this.lensDelta = null;
+          } else if (
+            this.lensDelta &&
+            this.lensDelta.opId > this.inFlightOpId &&
+            remoteLens === this.lensDelta.value
+          ) {
+            this.lensDelta.base = { kind: "present", value: remoteLens };
           }
         }
       } else if (this.lensDelta) {
@@ -5304,9 +5336,155 @@ export class OpsCanvasTenantSyncStore {
     this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
+  private advanceMaterializedBaselinesFromAuthoritativeReplay(
+    replayLayout: OpsCanvasSnapshotResponse["layout"] | undefined,
+    mat: {
+      readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
+      readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
+      readonly trackedGroupHIds: ReadonlySet<string>;
+      readonly trackedGroupLabelIds: ReadonlySet<string>;
+      readonly trackedGroupWIds: ReadonlySet<string>;
+      readonly trackedGroupXIds: ReadonlySet<string>;
+      readonly trackedGroupYIds: ReadonlySet<string>;
+      readonly trackedNodeXIds: ReadonlySet<string>;
+      readonly trackedNodeYIds: ReadonlySet<string>;
+      readonly untrackedLensSent: OpsCanvasLens | null;
+      readonly untrackedViewportSent: OpsCanvasViewport | null;
+    },
+  ): void {
+    if (!replayLayout) return;
+    const replayVp = replayLayout.viewport
+      ? clampViewportLive(replayLayout.viewport)
+      : null;
+    if (
+      this.viewportDelta &&
+      replayVp &&
+      mat.untrackedViewportSent &&
+      (this.viewportDelta.base.kind === "absent" ||
+        sameViewport(
+          this.viewportDelta.base.value,
+          mat.untrackedViewportSent,
+        )) &&
+      (sameViewport(mat.untrackedViewportSent, replayVp) ||
+        isExactSerializedViewportEcho(mat.untrackedViewportSent, replayVp))
+    ) {
+      this.viewportDelta.base = { kind: "present", value: replayVp };
+      this.confirmedViewport = replayVp;
+    }
+
+    const replayLens = replayLayout.viewMode
+      ? normalizeLens(replayLayout.viewMode)
+      : null;
+    if (
+      this.lensDelta &&
+      replayLens &&
+      mat.untrackedLensSent &&
+      this.lensDelta.base.kind === "absent" &&
+      replayLens === mat.untrackedLensSent
+    ) {
+      this.lensDelta.base = { kind: "present", value: replayLens };
+      this.confirmedLens = replayLens;
+    }
+
+    const replayNodes = replayLayout.nodes ?? {};
+    for (const [id, delta] of this.nodePos.entries()) {
+      const replayN = replayNodes[id];
+      const payloadN = mat.payloadNodes[id];
+      if (!replayN || !payloadN) continue;
+      if (
+        delta.x &&
+        delta.x.base.kind === "absent" &&
+        !mat.trackedNodeXIds.has(id) &&
+        replayN.x === payloadN.x
+      ) {
+        delta.x.base = { kind: "present", value: replayN.x };
+      }
+      if (
+        delta.y &&
+        delta.y.base.kind === "absent" &&
+        !mat.trackedNodeYIds.has(id) &&
+        replayN.y === payloadN.y
+      ) {
+        delta.y.base = { kind: "present", value: replayN.y };
+      }
+    }
+
+    const replayGroupsById = new Map<string, OpsCanvasGroupGeometry>();
+    for (const g of replayLayout.groups ?? []) {
+      replayGroupsById.set(g.id, g);
+    }
+    for (const [id, delta] of this.groupPos.entries()) {
+      const replayG = replayGroupsById.get(id);
+      const payloadG = mat.payloadGroupById.get(id);
+      if (!replayG || !payloadG) continue;
+      if (
+        delta.x &&
+        delta.x.base.kind === "absent" &&
+        !mat.trackedGroupXIds.has(id) &&
+        replayG.x === payloadG.x
+      ) {
+        delta.x.base = { kind: "present", value: replayG.x };
+      }
+      if (
+        delta.y &&
+        delta.y.base.kind === "absent" &&
+        !mat.trackedGroupYIds.has(id) &&
+        replayG.y === payloadG.y
+      ) {
+        delta.y.base = { kind: "present", value: replayG.y };
+      }
+    }
+    for (const [id, delta] of this.groupSize.entries()) {
+      const replayG = replayGroupsById.get(id);
+      const payloadG = mat.payloadGroupById.get(id);
+      if (!replayG || !payloadG) continue;
+      if (
+        delta.width &&
+        delta.width.base.kind === "absent" &&
+        !mat.trackedGroupWIds.has(id) &&
+        replayG.width === payloadG.width
+      ) {
+        delta.width.base = { kind: "present", value: replayG.width };
+      }
+      if (
+        delta.height &&
+        delta.height.base.kind === "absent" &&
+        !mat.trackedGroupHIds.has(id) &&
+        replayG.height === payloadG.height
+      ) {
+        delta.height.base = { kind: "present", value: replayG.height };
+      }
+    }
+    for (const [id, delta] of this.groupLabel.entries()) {
+      const replayG = replayGroupsById.get(id);
+      const payloadG = mat.payloadGroupById.get(id);
+      if (!replayG || !payloadG) continue;
+      if (
+        delta.base.kind === "absent" &&
+        !mat.trackedGroupLabelIds.has(id) &&
+        replayG.label === payloadG.label
+      ) {
+        delta.base = { kind: "present", value: replayG.label };
+      }
+    }
+  }
+
   private reconcileSurvivingQueuedDeltasAfterPutClear(
     acceptedAuthEpochAtPutStart: number,
     writeEpochAtPutStart: number,
+    putMaterialization?: {
+      readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
+      readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
+      readonly trackedGroupHIds: ReadonlySet<string>;
+      readonly trackedGroupLabelIds: ReadonlySet<string>;
+      readonly trackedGroupWIds: ReadonlySet<string>;
+      readonly trackedGroupXIds: ReadonlySet<string>;
+      readonly trackedGroupYIds: ReadonlySet<string>;
+      readonly trackedNodeXIds: ReadonlySet<string>;
+      readonly trackedNodeYIds: ReadonlySet<string>;
+      readonly untrackedLensSent: OpsCanvasLens | null;
+      readonly untrackedViewportSent: OpsCanvasViewport | null;
+    },
   ): void {
     if (
       !this.hasUnconfirmedLayoutDeltas() ||
@@ -5321,6 +5499,12 @@ export class OpsCanvasTenantSyncStore {
       authEntry.fetchEpoch > acceptedAuthEpochAtPutStart &&
       authEntry.writeEpoch === this.writeEpoch
     ) {
+      if (putMaterialization) {
+        this.advanceMaterializedBaselinesFromAuthoritativeReplay(
+          authEntry.snapshot.layout,
+          putMaterialization,
+        );
+      }
       this.lastObservedRawSnapshot = null;
       this.reconcileWithRemoteSnapshot(authEntry.snapshot, {
         allowClearResyncFailure: false,
@@ -5330,15 +5514,22 @@ export class OpsCanvasTenantSyncStore {
       });
       return;
     }
-    // R29 [P2-1]: Reconcile surviving queued fields against a newer committed
-    // layout from an intervening public ACK using layout-only authority so
-    // stale queued coordinates retire with conflict before the next PUT.
+    // R29/R32 [P2-1, F7, F8]: Reconcile surviving queued fields against a newer
+    // committed layout from an intervening public ACK using layout-only
+    // authority so stale queued coordinates retire with conflict while
+    // confirmed own materializations / rounded viewport echoes advance cleanly.
     if (this.writeEpoch > writeEpochAtPutStart && this.lastConfirmedLayout) {
       const baseSnap =
         this.queryClient.getQueryData<OpsCanvasSnapshotResponse>(
           opsCanvasSnapshotQueryKey(this.tenantId),
         ) ?? this.lastConfirmedSnapshotEntry?.snapshot;
       if (baseSnap) {
+        if (putMaterialization) {
+          this.advanceMaterializedBaselinesFromAuthoritativeReplay(
+            this.lastConfirmedLayout,
+            putMaterialization,
+          );
+        }
         const committedLayoutSnap: OpsCanvasSnapshotResponse = {
           ...normalizeOpsCanvasSnapshot(baseSnap),
           layout: this.lastConfirmedLayout,
@@ -5888,8 +6079,63 @@ export class OpsCanvasTenantSyncStore {
           remoteDiverged: false,
           sentGroup: frozenSent,
         });
+        const createdNodeIds = safeStringArray(frozenSent.nodeIds);
+        if (createdNodeIds.length > 0) {
+          let trackerMap = this.inFlightGroupMemberTrackers.get(groupId);
+          if (!trackerMap) {
+            trackerMap = new Map();
+            this.inFlightGroupMemberTrackers.set(groupId, trackerMap);
+          }
+          for (const nodeId of createdNodeIds) {
+            if (!trackerMap.has(nodeId)) {
+              trackerMap.set(nodeId, {
+                action: "add",
+                basePresent: false,
+                echoSeen: false,
+                remoteOverridden: false,
+              });
+            }
+          }
+        }
       }
     }
+    const trackedNodeXIds = new Set<string>();
+    const trackedNodeYIds = new Set<string>();
+    for (const [id, t] of this.inFlightNodeTrackers.entries()) {
+      if (t.x) trackedNodeXIds.add(id);
+      if (t.y) trackedNodeYIds.add(id);
+    }
+    const trackedGroupXIds = new Set<string>();
+    const trackedGroupYIds = new Set<string>();
+    for (const [id, t] of this.inFlightGroupPosTrackers.entries()) {
+      if (t.x) trackedGroupXIds.add(id);
+      if (t.y) trackedGroupYIds.add(id);
+    }
+    const trackedGroupWIds = new Set<string>();
+    const trackedGroupHIds = new Set<string>();
+    for (const [id, t] of this.inFlightGroupSizeTrackers.entries()) {
+      if (t.width) trackedGroupWIds.add(id);
+      if (t.height) trackedGroupHIds.add(id);
+    }
+    const putMaterialization = {
+      payloadGroupById,
+      payloadNodes: prepared.payload.nodes ?? {},
+      trackedGroupHIds,
+      trackedGroupLabelIds: new Set<string>(
+        this.inFlightGroupLabelTrackers.keys(),
+      ),
+      trackedGroupWIds,
+      trackedGroupXIds,
+      trackedGroupYIds,
+      trackedNodeXIds,
+      trackedNodeYIds,
+      untrackedLensSent: this.inFlightLensTracker
+        ? null
+        : normalizeLens(prepared.payload.viewMode),
+      untrackedViewportSent: this.inFlightViewportTracker
+        ? null
+        : sentUnroundedViewport,
+    };
     // R22 [P2-2]: Freeze effective deleted group IDs strictly as groups absent
     // from `prepared.payload.groups` AND explicitly present in `knownGroupIds`!
     const sentDeletedGroupIds = new Set<string>();
@@ -6250,6 +6496,7 @@ export class OpsCanvasTenantSyncStore {
       this.reconcileSurvivingQueuedDeltasAfterPutClear(
         acceptedAuthEpochAtPutStart,
         writeEpochAtPutStart,
+        putMaterialization,
       );
       if (
         !this.hasUnconfirmedLayoutDeltas() &&
@@ -6668,7 +6915,6 @@ export class OpsCanvasTenantSyncStore {
       const supersededBySentDelete = ackMeta.sentDeletedGroupIds.has(id);
       const tracker = this.inFlightGroupPosTrackers.get(id);
       const payloadGroup = ackMeta.payloadGroupById.get(id);
-      const createdByThisPut = ackMeta.sentCreatedGroupIds.has(id);
       const preserveIfAbsent = this.groupCreated.has(id);
       if (delta.x) {
         if (delta.x.opId <= flushedOpId && wasRepresented) {
@@ -6682,9 +6928,7 @@ export class OpsCanvasTenantSyncStore {
             delta.x,
             confirmed?.x,
             tracker?.x,
-            createdByThisPut || delta.x.base.kind === "absent"
-              ? payloadGroup?.x
-              : undefined,
+            delta.x.base.kind === "absent" ? payloadGroup?.x : undefined,
             preserveIfAbsent,
           );
         }
@@ -6701,9 +6945,7 @@ export class OpsCanvasTenantSyncStore {
             delta.y,
             confirmed?.y,
             tracker?.y,
-            createdByThisPut || delta.y.base.kind === "absent"
-              ? payloadGroup?.y
-              : undefined,
+            delta.y.base.kind === "absent" ? payloadGroup?.y : undefined,
             preserveIfAbsent,
           );
         }
@@ -6719,7 +6961,6 @@ export class OpsCanvasTenantSyncStore {
       const supersededBySentDelete = ackMeta.sentDeletedGroupIds.has(id);
       const tracker = this.inFlightGroupSizeTrackers.get(id);
       const payloadGroup = ackMeta.payloadGroupById.get(id);
-      const createdByThisPut = ackMeta.sentCreatedGroupIds.has(id);
       const preserveIfAbsent = this.groupCreated.has(id);
       if (delta.width) {
         if (delta.width.opId <= flushedOpId && wasRepresented) {
@@ -6733,7 +6974,7 @@ export class OpsCanvasTenantSyncStore {
             delta.width,
             confirmed?.width,
             tracker?.width,
-            createdByThisPut || delta.width.base.kind === "absent"
+            delta.width.base.kind === "absent"
               ? payloadGroup?.width
               : undefined,
             preserveIfAbsent,
@@ -6752,7 +6993,7 @@ export class OpsCanvasTenantSyncStore {
             delta.height,
             confirmed?.height,
             tracker?.height,
-            createdByThisPut || delta.height.base.kind === "absent"
+            delta.height.base.kind === "absent"
               ? payloadGroup?.height
               : undefined,
             preserveIfAbsent,
@@ -6779,15 +7020,12 @@ export class OpsCanvasTenantSyncStore {
         const confirmed = confirmedGroupsById.get(id);
         const tracker = this.inFlightGroupLabelTrackers.get(id);
         const payloadGroup = ackMeta.payloadGroupById.get(id);
-        const createdByThisPut = ackMeta.sentCreatedGroupIds.has(id);
         const preserveIfAbsent = this.groupCreated.has(id);
         const reconciled = reconcileSurvivingScalarOnAck(
           delta,
           confirmed?.label,
           tracker,
-          createdByThisPut || delta.base.kind === "absent"
-            ? payloadGroup?.label
-            : undefined,
+          delta.base.kind === "absent" ? payloadGroup?.label : undefined,
           preserveIfAbsent,
         );
         if (!reconciled) {
@@ -6804,12 +7042,6 @@ export class OpsCanvasTenantSyncStore {
       const sentAdds = ackMeta.sentGroupMemberAdditions.get(groupId);
       const sentRemoves = ackMeta.sentGroupMemberRemovals.get(groupId);
       const memberTrackers = this.inFlightGroupMemberTrackers.get(groupId);
-      const sentCreatedGroup = ackMeta.sentCreatedGroupIds.has(groupId)
-        ? ackMeta.payloadGroupById.get(groupId)
-        : undefined;
-      const sentCreatedMemberSet = sentCreatedGroup
-        ? new Set(safeStringArray(sentCreatedGroup.nodeIds))
-        : null;
       for (const [nodeId, entry] of memberMap.entries()) {
         if (entry.opId <= flushedOpId) {
           // R22 [P2-2]: Acknowledge ONLY if the exact (groupId, nodeId, action)
@@ -6846,14 +7078,7 @@ export class OpsCanvasTenantSyncStore {
             !tracker.remoteOverridden &&
             confirmedHas === (tracker.action === "add"),
           );
-          const matchesCreatedByThisPut =
-            sentCreatedMemberSet !== null &&
-            confirmedHas === sentCreatedMemberSet.has(nodeId);
-          if (
-            confirmedHas === desiredHas ||
-            matchesCreatedByThisPut ||
-            trackerConfirmedA
-          ) {
+          if (confirmedHas === desiredHas || trackerConfirmedA) {
             entry.basePresent = confirmedHas;
           } else if (confirmedHas !== entry.basePresent) {
             memberMap.delete(nodeId);
@@ -6948,14 +7173,19 @@ export class OpsCanvasTenantSyncStore {
       if (this.viewportDelta.opId <= flushedOpId) {
         this.viewportDelta = null;
       } else {
+        const canMatchPayloadViewport =
+          !this.inFlightViewportTracker &&
+          (this.viewportDelta.base.kind === "absent" ||
+            sameViewport(
+              this.viewportDelta.base.value,
+              ackMeta.payloadViewport,
+            ));
         this.viewportDelta =
           reconcileSurvivingScalarOnAck(
             this.viewportDelta,
             confirmedVp ?? undefined,
             this.inFlightViewportTracker ?? undefined,
-            this.viewportDelta.base.kind === "absent"
-              ? ackMeta.payloadViewport
-              : undefined,
+            canMatchPayloadViewport ? ackMeta.payloadViewport : undefined,
             false,
             sameViewport,
             (sent, remote) =>
