@@ -579,23 +579,32 @@ export function useLegacyOpsCanvasFallback(
   ]);
 }
 
+interface LayoutWriteSeqEntry {
+  inFlight: number;
+  seq: number;
+}
+
 const latestLayoutWriteSeqByClient = new WeakMap<
   QueryClient,
-  Map<string, number>
+  Map<string, LayoutWriteSeqEntry>
 >();
 const layoutResponseETags = new WeakMap<object, ParsedOpsCanvasETag>();
 
-function nextLayoutWriteSeq(
+function beginLayoutWriteSeq(
   queryClient: QueryClient,
   tenantId: string,
 ): number {
   let byTenant = latestLayoutWriteSeqByClient.get(queryClient);
   if (!byTenant) {
-    byTenant = new Map<string, number>();
+    byTenant = new Map<string, LayoutWriteSeqEntry>();
     latestLayoutWriteSeqByClient.set(queryClient, byTenant);
   }
-  const seq = (byTenant.get(tenantId) ?? 0) + 1;
-  byTenant.set(tenantId, seq);
+  const prev = byTenant.get(tenantId);
+  const seq = (prev?.seq ?? 0) + 1;
+  byTenant.set(tenantId, {
+    inFlight: (prev?.inFlight ?? 0) + 1,
+    seq,
+  });
   return seq;
 }
 
@@ -603,7 +612,23 @@ function getLatestLayoutWriteSeq(
   queryClient: QueryClient,
   tenantId: string,
 ): number | undefined {
-  return latestLayoutWriteSeqByClient.get(queryClient)?.get(tenantId);
+  return latestLayoutWriteSeqByClient.get(queryClient)?.get(tenantId)?.seq;
+}
+
+function endLayoutWriteSeq(queryClient: QueryClient, tenantId: string): void {
+  const byTenant = latestLayoutWriteSeqByClient.get(queryClient);
+  const entry = byTenant?.get(tenantId);
+  if (!byTenant || !entry) return;
+  entry.inFlight -= 1;
+  if (entry.inFlight <= 0) {
+    byTenant.delete(tenantId);
+  }
+}
+
+export function getActiveLayoutWriteSeqTenantCount(
+  queryClient: QueryClient,
+): number {
+  return latestLayoutWriteSeqByClient.get(queryClient)?.size ?? 0;
 }
 
 export type SaveOpsCanvasLayoutVariables =
@@ -644,7 +669,7 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
     }
   >({
     onMutate: () => {
-      const seq = nextLayoutWriteSeq(queryClient, tenantId);
+      const seq = beginLayoutWriteSeq(queryClient, tenantId);
       const baseSnapshot = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
       );
@@ -822,6 +847,11 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
           nextCached,
           ackProvenance,
         );
+      }
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      if (context) {
+        endLayoutWriteSeq(queryClient, context.tenantId);
       }
     },
   });

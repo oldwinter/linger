@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,18 +90,34 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	scope := Scope{TenantID: "ten_cas", AccountID: "acc_cas", HumanActorID: "human_cas"}
 	ctx := context.Background()
 
-	// 0. [P3-1] Verify context cancellation interrupts blocked local layout lock acquisition immediately.
+	const waitLimit = 5 * time.Second
+
+	// 0. [R22 P3-1] Verify context cancellation interrupts blocked local layout
+	//    lock acquisition immediately, with bounded timeouts on every channel wait.
 	lockHeld := make(chan struct{})
 	releaseLock := make(chan struct{})
 	holderDone := make(chan error, 1)
+	var releasePreliminaryOnce sync.Once
+	releasePreliminaryLock := func() { releasePreliminaryOnce.Do(func() { close(releaseLock) }) }
+	defer releasePreliminaryLock()
+	var preliminaryHoldTimedOut atomic.Bool
 	go func() {
 		holderDone <- svcA.store.withLayoutLockCtx(ctx, scope.TenantID, scope.AccountID, func() error {
 			close(lockHeld)
-			<-releaseLock
-			return nil
+			select {
+			case <-releaseLock:
+				return nil
+			case <-time.After(waitLimit):
+				preliminaryHoldTimedOut.Store(true)
+				return context.DeadlineExceeded
+			}
 		})
 	}()
-	<-lockHeld
+	select {
+	case <-lockHeld:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-1] timed out waiting for preliminary holder to acquire local layout lock")
+	}
 	cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer cancel()
 	if err := svcA.store.withLayoutLockCtx(cancelCtx, scope.TenantID, scope.AccountID, func() error {
@@ -108,9 +125,17 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	}); !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		t.Fatalf("[P3-1] expected context cancellation while local layout lock held, got %v", err)
 	}
-	close(releaseLock)
-	if err := <-holderDone; err != nil {
-		t.Fatalf("[P3-1] holder lock returned unexpected error: %v", err)
+	releasePreliminaryLock()
+	select {
+	case err := <-holderDone:
+		if err != nil {
+			t.Fatalf("[P3-1] holder lock returned unexpected error: %v", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-1] timed out waiting for preliminary lock holder to exit")
+	}
+	if preliminaryHoldTimedOut.Load() {
+		t.Fatalf("[P3-1] preliminary lock holder timed out waiting for release signal")
 	}
 
 	// Seed initial layout with saved t_reopened geometry and grp_saved member IDs.
@@ -145,16 +170,17 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		t.Fatalf("post-save token mismatch against second instance GetSnapshot: put=%q get=%q", tok1, got)
 	}
 
-	// 1. [R21 P3-2] Observed live OS file-lock contention between independent
-	//    *Service instances sharing DataRoot, with bounded timeouts on every wait:
+	// 1. [R22 P3-1] Observed live OS file-lock contention between independent
+	//    *Service instances sharing DataRoot, with bounded timeouts on every wait
+	//    and explicit failure if any holder timeout fires:
 	//    - svcA acquires the exclusive OS file lock and holds it until releaseA.
 	//    - svcB enters withExclusiveFileLockCtx and blocks on the OS lock.
-	//    - svcC probes the same lock with a 30ms deadline and MUST fail with
-	//      context.DeadlineExceeded while svcA holds the lock AND svcB has NOT
-	//      entered the critical section (proving actual live lock contention!).
+	//    - svcProbe enters withExclusiveFileLockCtx (signaling probeEnteringFileLock
+	//      before blocking on the OS lock) with a generous 150ms deadline, MUST fail
+	//      with context.DeadlineExceeded while svcA holds the lock, and MUST NOT
+	//      acquire the lock while svcA holds it!
 	//    - Releasing svcA lets svcB enter strictly afterward and fail cleanly
 	//      with LayoutConflictError carrying svcA's exact post-save token!
-	const waitLimit = 5 * time.Second
 	aAcquired := make(chan struct{})
 	bEnteringFileLock := make(chan struct{})
 	bAcquired := make(chan struct{})
@@ -162,12 +188,14 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	var releaseOnce sync.Once
 	releaseLockA := func() { releaseOnce.Do(func() { close(releaseA) }) }
 	defer releaseLockA()
+	var aHoldTimedOut atomic.Bool
 
 	svcA.store.onLayoutLockAcquiredHook = func() {
 		close(aAcquired)
 		select {
 		case <-releaseA:
 		case <-time.After(waitLimit):
+			aHoldTimedOut.Store(true)
 		}
 	}
 	svcB.store.onLayoutLockBeforeFileLock = func() {
@@ -196,7 +224,7 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	select {
 	case <-aAcquired:
 	case <-time.After(waitLimit):
-		t.Fatalf("[P3-2] timed out waiting for svcA to acquire layout lock")
+		t.Fatalf("[P3-1] timed out waiting for svcA to acquire layout lock")
 	}
 	go func() {
 		defer wg.Done()
@@ -209,28 +237,54 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	select {
 	case <-bEnteringFileLock:
 	case <-time.After(waitLimit):
-		t.Fatalf("[P3-2] timed out waiting for svcB to enter file-lock acquisition")
+		t.Fatalf("[P3-1] timed out waiting for svcB to enter file-lock acquisition")
 	}
 
 	// Prove live OS file-lock contention while svcA holds the lock: a 3rd
-	// independent *Service instance probing with a short deadline MUST block
-	// until DeadlineExceeded, and svcB MUST NOT have acquired the lock yet!
+	// independent *Service instance signals entry into OS file-lock acquisition
+	// BEFORE timing out with DeadlineExceeded (and never acquires the lock!).
 	svcProbe := New(Config{
 		Reader:   sharedReader,
 		DataRoot: sharedRoot,
 		Now:      func() time.Time { return now },
 	})
-	probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	probeEnteringFileLock := make(chan struct{})
+	var probeAcquired atomic.Bool
+	svcProbe.store.onLayoutLockBeforeFileLock = func() {
+		close(probeEnteringFileLock)
+	}
+	svcProbe.store.onLayoutLockAcquiredHook = func() {
+		probeAcquired.Store(true)
+	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer probeCancel()
-	_, _, probeErr := svcProbe.SaveLayoutConditional(probeCtx, scope, cloneLayout(seedLayout), SaveLayoutConditionalOptions{
-		ExpectedToken: tok1,
-	})
+	probeDone := make(chan error, 1)
+	go func() {
+		_, _, err := svcProbe.SaveLayoutConditional(probeCtx, scope, cloneLayout(seedLayout), SaveLayoutConditionalOptions{
+			ExpectedToken: tok1,
+		})
+		probeDone <- err
+	}()
+	select {
+	case <-probeEnteringFileLock:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-1] timed out waiting for svcProbe to enter OS file-lock acquisition")
+	}
+	var probeErr error
+	select {
+	case probeErr = <-probeDone:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-1] timed out waiting for svcProbe to finish after entering OS file-lock acquisition")
+	}
 	if !errors.Is(probeErr, context.DeadlineExceeded) {
-		t.Fatalf("[P3-2] expected live OS file-lock contention probe to time out with DeadlineExceeded, got: %v", probeErr)
+		t.Fatalf("[P3-1] expected live OS file-lock contention probe to time out with DeadlineExceeded, got: %v", probeErr)
+	}
+	if probeAcquired.Load() {
+		t.Fatalf("[P3-1] svcProbe unexpectedly acquired OS file lock while svcA held it")
 	}
 	select {
 	case <-bAcquired:
-		t.Fatalf("[P3-2] svcB acquired layout lock while svcA still held it")
+		t.Fatalf("[P3-1] svcB acquired layout lock while svcA still held it")
 	default:
 	}
 
@@ -238,7 +292,7 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	select {
 	case <-bAcquired:
 	case <-time.After(waitLimit):
-		t.Fatalf("[P3-2] timed out waiting for svcB to acquire layout lock after svcA released it")
+		t.Fatalf("[P3-1] timed out waiting for svcB to acquire layout lock after svcA released it")
 	}
 	wgDone := make(chan struct{})
 	go func() {
@@ -248,7 +302,10 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	select {
 	case <-wgDone:
 	case <-time.After(waitLimit):
-		t.Fatalf("[P3-2] timed out waiting for concurrent svcA/svcB goroutines to finish")
+		t.Fatalf("[P3-1] timed out waiting for concurrent svcA/svcB goroutines to finish")
+	}
+	if aHoldTimedOut.Load() {
+		t.Fatalf("[P3-1] svcA lock holder timed out waiting for release signal")
 	}
 	svcA.store.onLayoutLockAcquiredHook = nil
 	svcB.store.onLayoutLockBeforeFileLock = nil

@@ -29,6 +29,7 @@ import {
   safeStringArray,
 } from "./ops-canvas-model";
 import {
+  getActiveLayoutWriteSeqTenantCount,
   opsCanvasSnapshotQueryKey,
   useSaveOpsCanvasLayout,
 } from "./ops-canvas-queries";
@@ -8241,8 +8242,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       "OPS_CANVAS_PRECONDITION_UNRESOLVED",
     );
 
-    // (d) Meanwhile qcB sharing the SAME tenantId has its own independent sequence
-    //     and commits cleanly without being suppressed by qcA's higher seq!
+    // (d) [R22 P3-2 & P3-3] Hold Client B's PUT in flight WHILE advancing Client A's
+    //     sequence on the SAME tenantId -> resolve Client B and assert Client B's
+    //     onSuccess updates qcB cleanly without being suppressed by Client A, AND
+    //     assert settled tenant sequence entries clean up to 0 on both QueryClients!
     let putBClientPromise!: Promise<unknown>;
     act(() => {
       putBClientPromise = triggerSaveB({
@@ -8256,6 +8259,23 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       });
     });
     await waitFor(() => expect(supPutCount).toBe(2));
+    // Advance Client A's mutation sequence on the EXACT SAME tenantId while Client B is in flight!
+    await act(async () => {
+      try {
+        await triggerSaveA({
+          expectedConcurrencyToken: "e".repeat(64),
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 404, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: qcA.getQueryData<OpsCanvasSnapshotResponse>(supKey)!,
+        });
+      } catch {
+        // Expected rejection on qcA after incrementing qcA's sequence!
+      }
+    });
     await act(async () => {
       resolveSupPutBClient();
       await putBClientPromise;
@@ -8265,6 +8285,8 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         "task:t1"
       ]?.x,
     ).toBe(555);
+    expect(getActiveLayoutWriteSeqTenantCount(qcA)).toBe(0);
+    expect(getActiveLayoutWriteSeqTenantCount(qcB)).toBe(0);
 
     viewB.unmount();
     viewA.unmount();

@@ -1067,7 +1067,7 @@ export class OpsCanvasTenantSyncStore {
   private groupMembers = new Map<string, Map<string, GroupMemberOpDelta>>();
   private groupCreated = new Map<
     string,
-    { opId: number; group: OpsCanvasGroupGeometry }
+    { echoSeen: boolean; group: OpsCanvasGroupGeometry; opId: number }
   >();
   private groupDeleted = new Map<
     string,
@@ -1129,6 +1129,10 @@ export class OpsCanvasTenantSyncStore {
     readonly provenance: CachedSnapshotTokenProvenance | null;
     readonly snapshot: OpsCanvasSnapshotResponse;
   } | null = null;
+  // R22 [P2-3]: Latches whenever an external non-authoritative cache write
+  // invalidates provenance; cleared ONLY by an accepted authoritative full-GET
+  // so a delayed PUT ACK can NEVER restore a token onto externally replaced topology!
+  private detachedProvenanceInvalidatedByExternalWrite = false;
 
   // F01, F02, R6-02 & R18 [P2-04]: Per-field/per-axis in-flight trackers for the active layout PUT
   private inFlightNodeTrackers = new Map<string, InFlightPosTracker>();
@@ -1260,6 +1264,7 @@ export class OpsCanvasTenantSyncStore {
           if (!afterExternal.provenance) {
             this.cachedTokenProvenance = null;
             this.lastAcceptedConcurrencyToken = null;
+            this.detachedProvenanceInvalidatedByExternalWrite = true;
           } else {
             this.cachedTokenProvenance = afterExternal.provenance;
             this.lastAcceptedConcurrencyToken =
@@ -1979,6 +1984,7 @@ export class OpsCanvasTenantSyncStore {
       this.unsubscribeQueryCache = null;
       this.lastPutContext = null;
       this.lastConfirmedSnapshotEntry = null;
+      this.detachedProvenanceInvalidatedByExternalWrite = false;
       this.lastAcceptedAuthoritativeSnapshot = null;
       this.lastAcceptedConcurrencyToken = null;
       this.cachedTokenProvenance = null;
@@ -2031,9 +2037,10 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R20 [P2-04]: Records that this tenant/Query has observed a strong server
-   * ETag capability (e.g. from a PUT response whose ACK retained a newer remote
-   * layout), invalidating any stale `"tokenless"` provenance on both store and Query.
+   * R20/R22 [P2-04 & P2-4]: Records that this tenant/Query has observed a
+   * strong server ETag capability, immediately invalidating ANY stale
+   * `"tokenless"` provenance on the store, live Query, detached
+   * `lastConfirmedSnapshotEntry`, and pending authoritative commit!
    */
   recordObservedStrongTokenCapability(): void {
     markTenantEverTokenized(this.queryClient, this.tenantId);
@@ -2042,6 +2049,54 @@ export class OpsCanvasTenantSyncStore {
       this.cachedTokenProvenance = null;
       this.lastAcceptedConcurrencyToken = null;
     }
+    if (this.lastConfirmedSnapshotEntry?.provenance?.kind === "tokenless") {
+      this.lastConfirmedSnapshotEntry = {
+        provenance: null,
+        snapshot: this.lastConfirmedSnapshotEntry.snapshot,
+      };
+    }
+    if (
+      this.pendingAuthoritativeProvenanceCommit?.provenance?.kind ===
+      "tokenless"
+    ) {
+      this.pendingAuthoritativeProvenanceCommit = null;
+    }
+  }
+
+  /**
+   * R22 [P2-4]: Defense-in-depth at dispatch — never allow `"tokenless"`
+   * provenance once `(queryClient, tenantId)` has observed strong ETag capability.
+   */
+  private sanitizeProvenanceForDispatch(
+    prov: CachedSnapshotTokenProvenance | null,
+  ): CachedSnapshotTokenProvenance | null {
+    if (
+      prov?.kind === "tokenless" &&
+      isTenantEverTokenized(this.queryClient, this.tenantId)
+    ) {
+      return null;
+    }
+    return prov;
+  }
+
+  /**
+   * R22 [P2-5]: Centralized conflict delivery — consumes `unreportedConflictError`
+   * ONLY when a non-null handler actually receives it!
+   */
+  private deliverUnreportedConflictIfPossible(
+    handler?: (err: OpsCanvasActionError) => void,
+  ): boolean {
+    if (this.unreportedConflictError === null) return false;
+    const target = handler ?? this.lastPutContext?.onError;
+    if (!target) {
+      return false;
+    }
+    const err = this.unreportedConflictError;
+    this.unreportedConflictError = null;
+    this.conflictDetectedInEditGen = false;
+    this.deleteConflictDetectedInEditGen = false;
+    target(err);
+    return true;
   }
 
   bumpNodeGen(nodeId: string): number {
@@ -2277,6 +2332,7 @@ export class OpsCanvasTenantSyncStore {
         : normalized;
 
     this.lastAcceptedAuthoritativeSnapshot = withPreciseVp;
+    this.detachedProvenanceInvalidatedByExternalWrite = false;
     // R19 [P2-1 & P2-4]: Strictly distinguish strong ETag vs weak/invalid ETag
     // vs absent ETag, and NEVER downgrade a previously tokenized tenant/Query
     // to `"tokenless"` when a subsequent GET omits ETag!
@@ -2840,19 +2896,22 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R21 [P2-6]: True when `groupId` is a brand-new local group creation that
-   * has NEVER existed in confirmed remote state and has NOT yet been echoed by
-   * any authoritative snapshot. A pre-creation visibility GET omitting this
-   * group MUST NOT treat its absence as remote group deletion!
+   * R21/R22 [P2-6]: True when `groupId` is a brand-new local group creation
+   * that has NEVER existed in confirmed remote state and has NOT yet been
+   * echoed by any authoritative snapshot (persisted on `groupCreated[groupId]`
+   * across failed attempts!). A pre-creation visibility GET omitting this group
+   * MUST NOT treat its absence as remote group deletion!
    */
   private isUnEchoedGroupCreation(groupId: string): boolean {
+    const created = this.groupCreated.get(groupId);
+    if (created?.echoSeen) {
+      return false;
+    }
     const createTracker = this.inFlightGroupCreateTrackers.get(groupId);
     if (createTracker) {
       return !createTracker.echoSeen && !createTracker.remoteDeleted;
     }
-    return (
-      this.groupCreated.has(groupId) && !this.confirmedServerGroups.has(groupId)
-    );
+    return Boolean(created) && !this.confirmedServerGroups.has(groupId);
   }
 
   private reconcileGroupDeltas(
@@ -2860,41 +2919,48 @@ export class OpsCanvasTenantSyncStore {
     liveZoneById: ReadonlyMap<string, OpsCanvasProjectZone>,
     remoteGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>,
   ): void {
-    // 0. R6-02: Track creation echo followed by remote deletion independently
-    // of local deletion tombstones so late creation ACKs never resurrect a
-    // remotely deleted ordinary group.
-    if (this.putInFlight) {
-      for (const [
-        groupId,
-        tracker,
-      ] of this.inFlightGroupCreateTrackers.entries()) {
-        if (remoteGroupById.has(groupId)) {
-          tracker.echoSeen = true;
-        } else if (tracker.echoSeen) {
-          tracker.remoteDeleted = true;
-          const created = this.groupCreated.get(groupId);
-          if (created && created.opId <= this.inFlightOpId) {
-            this.conflictDetectedInEditGen = true;
-            this.groupCreated.delete(groupId);
-          }
-          const pos = this.groupPos.get(groupId);
-          if (pos && pos.opId <= this.inFlightOpId) {
-            this.conflictDetectedInEditGen = true;
-            this.groupPos.delete(groupId);
-          }
-          const size = this.groupSize.get(groupId);
-          if (size && size.opId <= this.inFlightOpId) {
-            this.conflictDetectedInEditGen = true;
-            this.groupSize.delete(groupId);
-          }
-          const label = this.groupLabel.get(groupId);
-          if (label && label.opId <= this.inFlightOpId) {
-            this.conflictDetectedInEditGen = true;
-            this.groupLabel.delete(groupId);
-          }
-          if (this.groupMembers.delete(groupId)) {
-            this.conflictDetectedInEditGen = true;
-          }
+    // 0. R6-02 & R22 [P2-6]: Track creation echo followed by remote deletion
+    // directly on persistent `groupCreated` entries (surviving failed PUT
+    // attempts!) as well as in-flight create trackers so a post-echo remote
+    // deletion NEVER resurrects the group on retry!
+    const createCandidateIds = new Set<string>([
+      ...this.groupCreated.keys(),
+      ...(this.putInFlight ? this.inFlightGroupCreateTrackers.keys() : []),
+    ]);
+    for (const groupId of createCandidateIds) {
+      const created = this.groupCreated.get(groupId);
+      const tracker = this.putInFlight
+        ? this.inFlightGroupCreateTrackers.get(groupId)
+        : undefined;
+      if (remoteGroupById.has(groupId)) {
+        if (created) created.echoSeen = true;
+        if (tracker) tracker.echoSeen = true;
+      } else if (created?.echoSeen || tracker?.echoSeen) {
+        if (tracker) tracker.remoteDeleted = true;
+        const maxOp = this.putInFlight
+          ? this.inFlightOpId
+          : Number.MAX_SAFE_INTEGER;
+        if (created && created.opId <= maxOp) {
+          this.conflictDetectedInEditGen = true;
+          this.groupCreated.delete(groupId);
+        }
+        const pos = this.groupPos.get(groupId);
+        if (pos && pos.opId <= maxOp) {
+          this.conflictDetectedInEditGen = true;
+          this.groupPos.delete(groupId);
+        }
+        const size = this.groupSize.get(groupId);
+        if (size && size.opId <= maxOp) {
+          this.conflictDetectedInEditGen = true;
+          this.groupSize.delete(groupId);
+        }
+        const label = this.groupLabel.get(groupId);
+        if (label && label.opId <= maxOp) {
+          this.conflictDetectedInEditGen = true;
+          this.groupLabel.delete(groupId);
+        }
+        if (this.groupMembers.delete(groupId)) {
+          this.conflictDetectedInEditGen = true;
         }
       }
     }
@@ -3462,7 +3528,7 @@ export class OpsCanvasTenantSyncStore {
     this.bumpEditGeneration();
     const opId = this.nextOpId();
     this.groupDeleted.delete(group.id);
-    this.groupCreated.set(group.id, { group, opId });
+    this.groupCreated.set(group.id, { echoSeen: false, group, opId });
     this.notify();
     return opId;
   }
@@ -4144,13 +4210,17 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R20/R21 [P2-01 & P2-1]: Surgically prunes ONLY local layout deltas at or
-   * before `maxOpId` (the rejected PUT's `flushedOpId`), keeping independent
+   * R20/R21/R22 [P2-01 & P2-1]: Surgically prunes ONLY local layout deltas at
+   * or before `maxOpId` (the rejected PUT's `flushedOpId`), keeping independent
    * newer queued edits (`opId > maxOpId`) intact — while ALSO explicitly
-   * pruning and reporting any surviving dependent edits targeting a newly
-   * created group whose parent creation was rejected!
+   * pruning and reporting ANY surviving dependent deltas (including a queued
+   * `groupDeleted` tombstone!) targeting a newly created group whose parent
+   * creation was dispatched in the rejected PUT!
    */
-  private pruneLocalLayoutDeltasUpTo(maxOpId: number): {
+  private pruneLocalLayoutDeltasUpTo(
+    maxOpId: number,
+    dispatchedCreatedGroupIds?: ReadonlySet<string>,
+  ): {
     readonly rejectedDependentGroupIds: ReadonlySet<string>;
   } {
     for (const [id, delta] of this.nodePos.entries()) {
@@ -4210,14 +4280,21 @@ export class OpsCanvasTenantSyncStore {
         }
       }
     }
+    if (dispatchedCreatedGroupIds) {
+      for (const id of dispatchedCreatedGroupIds) {
+        if (!this.confirmedServerGroups.has(id)) {
+          rejectedCreatedGroupIds.add(id);
+        }
+      }
+    }
     for (const [id, tomb] of this.groupDeleted.entries()) {
       if (tomb.opId <= maxOpId) {
         this.groupDeleted.delete(id);
       }
     }
-    // R21 [P2-1]: Explicitly prune any surviving dependent deltas targeting a
-    // group whose parent creation was just rejected so they are NEVER silently
-    // swallowed by a subsequent unrelated PUT!
+    // R21/R22 [P2-1]: Explicitly prune any surviving dependent deltas (including
+    // queued groupDeleted tombstones!) targeting a group whose parent creation
+    // was rejected so they are NEVER stranded or silently swallowed!
     const rejectedDependentGroupIds = new Set<string>();
     for (const groupId of rejectedCreatedGroupIds) {
       let prunedDependent = false;
@@ -4254,7 +4331,8 @@ export class OpsCanvasTenantSyncStore {
     this.conflictAttemptsForEditGen = 0;
     this.conflictDetectedInEditGen = false;
     this.deleteConflictDetectedInEditGen = false;
-    this.unreportedConflictError = null;
+    // R22 [P2-5]: NEVER erase `unreportedConflictError` here — it is consumed
+    // strictly by `deliverUnreportedConflictIfPossible` when delivered!
   }
 
   /**
@@ -4355,23 +4433,25 @@ export class OpsCanvasTenantSyncStore {
           ctx.queryClient,
           this.tenantId,
         );
-        if (queryTokenState.provenance) {
-          this.cachedTokenProvenance = queryTokenState.provenance;
+        const safeLiveProv = this.sanitizeProvenanceForDispatch(
+          queryTokenState.provenance,
+        );
+        if (safeLiveProv) {
+          this.cachedTokenProvenance = safeLiveProv;
           this.lastAcceptedConcurrencyToken =
-            queryTokenState.provenance.kind === "tokenized"
-              ? queryTokenState.provenance.token
-              : null;
+            safeLiveProv.kind === "tokenized" ? safeLiveProv.token : null;
         } else {
           this.cachedTokenProvenance = null;
           this.lastAcceptedConcurrencyToken = null;
           this.markForceRebaseResync();
         }
       } else {
-        // R21 [P2-3]: When live QueryCache is absent/evicted, validate against
-        // the atomic `lastConfirmedSnapshotEntry` provenance (NEVER a stale
-        // uncoupled token from an earlier snapshot!).
-        const detachedProv =
-          this.lastConfirmedSnapshotEntry?.provenance ?? null;
+        // R21/R22 [P2-3 & P2-4]: When live QueryCache is absent/evicted,
+        // validate against the atomic `lastConfirmedSnapshotEntry` provenance
+        // AND re-enforce `everTokenized` (NEVER emit unconditional PUT!).
+        const detachedProv = this.sanitizeProvenanceForDispatch(
+          this.lastConfirmedSnapshotEntry?.provenance ?? null,
+        );
         if (detachedProv) {
           this.cachedTokenProvenance = detachedProv;
           this.lastAcceptedConcurrencyToken =
@@ -4408,23 +4488,20 @@ export class OpsCanvasTenantSyncStore {
 
     this.pendingPutFromConflictRebase = false;
 
-    // R20/R21 [P2-03 & P2-3]: Revalidate live Query (or detached atomic entry)
-    // provenance IMMEDIATELY AFTER awaiting resync and IMMEDIATELY BEFORE
-    // projection so an external `setQueryData` (even followed by Query
-    // eviction!) can NEVER send a PUT pairing snapshot B with snapshot A's token!
+    // R20/R21/R22 [P2-03, P2-3 & P2-4]: Revalidate live Query (or detached
+    // atomic entry) provenance IMMEDIATELY AFTER awaiting resync and IMMEDIATELY
+    // BEFORE projection, enforcing `everTokenized` on every path!
     let liveCacheRaw =
       ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
     if (liveCacheRaw !== undefined) {
-      const liveProv = readQuerySnapshotTokenProvenance(
-        ctx.queryClient,
-        this.tenantId,
+      const liveProv = this.sanitizeProvenanceForDispatch(
+        readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
+          .provenance,
       );
-      if (liveProv.provenance) {
-        this.cachedTokenProvenance = liveProv.provenance;
+      if (liveProv) {
+        this.cachedTokenProvenance = liveProv;
         this.lastAcceptedConcurrencyToken =
-          liveProv.provenance.kind === "tokenized"
-            ? liveProv.provenance.token
-            : null;
+          liveProv.kind === "tokenized" ? liveProv.token : null;
       } else {
         this.cachedTokenProvenance = null;
         this.lastAcceptedConcurrencyToken = null;
@@ -4445,18 +4522,17 @@ export class OpsCanvasTenantSyncStore {
           liveCacheRaw =
             ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
           if (liveCacheRaw !== undefined) {
-            const refreshedProv = readQuerySnapshotTokenProvenance(
-              ctx.queryClient,
-              this.tenantId,
+            const refreshedProv = this.sanitizeProvenanceForDispatch(
+              readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
+                .provenance,
             );
-            this.cachedTokenProvenance = refreshedProv.provenance;
+            this.cachedTokenProvenance = refreshedProv;
             this.lastAcceptedConcurrencyToken =
-              refreshedProv.provenance?.kind === "tokenized"
-                ? refreshedProv.provenance.token
-                : null;
+              refreshedProv?.kind === "tokenized" ? refreshedProv.token : null;
           } else {
-            const detachedProv =
-              this.lastConfirmedSnapshotEntry?.provenance ?? null;
+            const detachedProv = this.sanitizeProvenanceForDispatch(
+              this.lastConfirmedSnapshotEntry?.provenance ?? null,
+            );
             this.cachedTokenProvenance = detachedProv;
             this.lastAcceptedConcurrencyToken =
               detachedProv?.kind === "tokenized" ? detachedProv.token : null;
@@ -4464,7 +4540,9 @@ export class OpsCanvasTenantSyncStore {
         }
       }
     } else {
-      const detachedProv = this.lastConfirmedSnapshotEntry?.provenance ?? null;
+      const detachedProv = this.sanitizeProvenanceForDispatch(
+        this.lastConfirmedSnapshotEntry?.provenance ?? null,
+      );
       this.cachedTokenProvenance = detachedProv;
       this.lastAcceptedConcurrencyToken =
         detachedProv?.kind === "tokenized" ? detachedProv.token : null;
@@ -4486,10 +4564,12 @@ export class OpsCanvasTenantSyncStore {
         if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
         liveCacheRaw =
           ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
-        const refreshedProv = liveCacheRaw
-          ? readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
-              .provenance
-          : (this.lastConfirmedSnapshotEntry?.provenance ?? null);
+        const refreshedProv = this.sanitizeProvenanceForDispatch(
+          liveCacheRaw
+            ? readQuerySnapshotTokenProvenance(ctx.queryClient, this.tenantId)
+                .provenance
+            : (this.lastConfirmedSnapshotEntry?.provenance ?? null),
+        );
         this.cachedTokenProvenance = refreshedProv;
         this.lastAcceptedConcurrencyToken =
           refreshedProv?.kind === "tokenized" ? refreshedProv.token : null;
@@ -4502,6 +4582,13 @@ export class OpsCanvasTenantSyncStore {
       return;
     }
     const baseSnapshot = normalizeOpsCanvasSnapshot(rawCached);
+    this.cachedTokenProvenance = this.sanitizeProvenanceForDispatch(
+      this.cachedTokenProvenance,
+    );
+    this.lastAcceptedConcurrencyToken =
+      this.cachedTokenProvenance?.kind === "tokenized"
+        ? this.cachedTokenProvenance.token
+        : null;
     this.lastConfirmedSnapshotEntry = {
       provenance: this.cachedTokenProvenance,
       snapshot: baseSnapshot,
@@ -4512,12 +4599,13 @@ export class OpsCanvasTenantSyncStore {
       });
     }
 
-    // R19/R20/R21 [P2-1, P2-03 & P2-4]: If even AFTER guarded authoritative
-    // refresh we STILL lack confirmed live provenance (e.g. weak W/"..." ETag,
-    // missing ETag on tokenized server, or external cache overwrite), NEVER
-    // degrade to an unconditional PUT — surface OPS_CANVAS_PRECONDITION_UNRESOLVED first!
+    // R19/R20/R21/R22 [P2-1, P2-03, P2-4 & P2-5]: If even AFTER guarded
+    // authoritative refresh we STILL lack confirmed live provenance, deliver
+    // any latched conflict BEFORE exiting (NEVER erasing it via
+    // clearLocalLayoutDeltas!) and surface OPS_CANVAS_PRECONDITION_UNRESOLVED!
     if (this.cachedTokenProvenance === null) {
       const savedCtx = this.lastPutContext;
+      this.deliverUnreportedConflictIfPossible(ctx.onError);
       this.clearLocalLayoutDeltas();
       ctx.onError?.({ code: "OPS_CANVAS_PRECONDITION_UNRESOLVED" });
       this.finishTerminalWriteExit(savedCtx);
@@ -4549,22 +4637,20 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // R19/R20/R21 [P2-6, P2-07 & P2-5]: Surface explicit
-    // OPS_CANVAS_LAYOUT_CONFLICT ONCE whenever ANY authoritative GET or
-    // delete-vs-edit check detected a conflict (including unreported conflicts
-    // preserved across subsequent unrelated edits!).
+    // R19/R20/R21/R22 [P2-6, P2-07 & P2-5]: Surface explicit
+    // OPS_CANVAS_LAYOUT_CONFLICT ONCE via centralized delivery (consuming
+    // `unreportedConflictError` ONLY when a non-null handler exists!).
     const shouldReportConflict =
       this.unreportedConflictError !== null ||
       this.conflictDetectedInEditGen ||
       this.deleteConflictDetectedInEditGen;
     if (shouldReportConflict) {
-      const conflictErr = this.unreportedConflictError ?? {
-        code: "OPS_CANVAS_LAYOUT_CONFLICT",
-      };
-      this.unreportedConflictError = null;
+      if (this.unreportedConflictError === null) {
+        this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
+      }
+      this.deliverUnreportedConflictIfPossible(ctx.onError);
       this.conflictDetectedInEditGen = false;
       this.deleteConflictDetectedInEditGen = false;
-      ctx.onError?.(conflictErr);
     }
     if (
       (fromConflictRebase || shouldReportConflict) &&
@@ -4701,17 +4787,42 @@ export class OpsCanvasTenantSyncStore {
         });
       }
     }
+    // R22 [P2-2]: Freeze exact represented member additions & removals strictly
+    // from the outgoing `prepared.payload.groups`!
+    const sentGroupMemberAdditions = new Map<string, Set<string>>();
+    const sentGroupMemberRemovals = new Map<string, Set<string>>();
     for (const [groupId, memberMap] of this.groupMembers.entries()) {
+      const sentG = payloadGroupById.get(groupId);
+      if (!sentG) continue;
+      const sentMemberSet = new Set<string>(safeStringArray(sentG.nodeIds));
       const trackerMap = new Map<string, InFlightMemberTracker>();
       for (const [nodeId, entry] of memberMap.entries()) {
-        if (entry.opId <= flushedOpId) {
-          trackerMap.set(nodeId, {
-            action: entry.action,
-            basePresent: entry.basePresent,
-            echoSeen: false,
-            remoteOverridden: false,
-          });
+        if (entry.opId > flushedOpId) continue;
+        const represented =
+          (entry.action === "add" && sentMemberSet.has(nodeId)) ||
+          (entry.action === "remove" && !sentMemberSet.has(nodeId));
+        if (!represented) continue;
+        if (entry.action === "add") {
+          let addSet = sentGroupMemberAdditions.get(groupId);
+          if (!addSet) {
+            addSet = new Set<string>();
+            sentGroupMemberAdditions.set(groupId, addSet);
+          }
+          addSet.add(nodeId);
+        } else {
+          let removeSet = sentGroupMemberRemovals.get(groupId);
+          if (!removeSet) {
+            removeSet = new Set<string>();
+            sentGroupMemberRemovals.set(groupId, removeSet);
+          }
+          removeSet.add(nodeId);
         }
+        trackerMap.set(nodeId, {
+          action: entry.action,
+          basePresent: entry.basePresent,
+          echoSeen: false,
+          remoteOverridden: false,
+        });
       }
       if (trackerMap.size > 0) {
         this.inFlightGroupMemberTrackers.set(groupId, trackerMap);
@@ -4735,19 +4846,41 @@ export class OpsCanvasTenantSyncStore {
       };
     }
 
+    // R19 [P2-2]: Attach caller-known node/group IDs so server-side locked
+    // persisted-layout CAS non-destructively preserves unseen/reopened nodes
+    // and group memberships across the snapshot-to-write window!
+    const knownNodeIds = [...projected.liveNodeIds];
+    const knownGroupIds = [
+      ...new Set([
+        ...(baseSnapshot.layout?.groups ?? []).map((g) => g.id),
+        ...projected.targetZones.map((z) => z.zoneId),
+      ]),
+    ];
+    const knownGroupIdSet = new Set<string>(knownGroupIds);
+
     const sentCreatedGroupIds = new Set<string>();
     for (const [groupId, created] of this.groupCreated.entries()) {
-      if (created.opId <= flushedOpId) {
+      if (created.opId <= flushedOpId && payloadGroupById.has(groupId)) {
         sentCreatedGroupIds.add(groupId);
+        // R22 [P2-6]: Seed in-flight tracker with persisted `created.echoSeen`
+        // so echo history is NEVER lost across failed PUT attempts!
         this.inFlightGroupCreateTrackers.set(groupId, {
-          echoSeen: false,
+          echoSeen: created.echoSeen,
           remoteDeleted: false,
         });
       }
     }
+    // R22 [P2-2]: Freeze effective deleted group IDs strictly as groups absent
+    // from `prepared.payload.groups` AND explicitly present in `knownGroupIds`!
     const sentDeletedGroupIds = new Set<string>();
     for (const [groupId, tomb] of this.groupDeleted.entries()) {
-      if (tomb.opId <= flushedOpId) sentDeletedGroupIds.add(groupId);
+      if (
+        tomb.opId <= flushedOpId &&
+        !payloadGroupById.has(groupId) &&
+        knownGroupIdSet.has(groupId)
+      ) {
+        sentDeletedGroupIds.add(groupId);
+      }
     }
 
     this.resetWriteDrainProgress();
@@ -4760,16 +4893,6 @@ export class OpsCanvasTenantSyncStore {
       this.cachedTokenProvenance?.kind === "tokenized"
         ? this.cachedTokenProvenance.token
         : null;
-    // R19 [P2-2]: Attach caller-known node/group IDs so server-side locked
-    // persisted-layout CAS non-destructively preserves unseen/reopened nodes
-    // and group memberships across the snapshot-to-write window!
-    const knownNodeIds = [...projected.liveNodeIds];
-    const knownGroupIds = [
-      ...new Set([
-        ...(baseSnapshot.layout?.groups ?? []).map((g) => g.id),
-        ...projected.targetZones.map((z) => z.zoneId),
-      ]),
-    ];
     const putRequestBody = {
       ...prepared.payload,
       ...(expectedConcurrencyToken ? { expectedConcurrencyToken } : {}),
@@ -4879,15 +5002,34 @@ export class OpsCanvasTenantSyncStore {
         ctx.queryClient,
         this.tenantId,
       );
+      // R22 [P2-3]: Preserve provenance invalidation across delayed ACK
+      // settlement whenever an external non-authoritative cache write
+      // invalidated live or detached provenance while this PUT was in flight
+      // (while preserving legitimate internal optimistic cache patches like
+      // R6-06 zone hide!).
+      const prevDetachedInvalidated =
+        this.detachedProvenanceInvalidatedByExternalWrite ||
+        (liveCacheRaw !== undefined
+          ? prevCacheTokenState?.provenance === null
+          : this.lastConfirmedSnapshotEntry !== null &&
+            this.lastConfirmedSnapshotEntry.provenance === null);
+      const canBindAckProvenanceToRetainedSnapshot = !prevDetachedInvalidated;
+
       let ackProvenance: CachedSnapshotTokenProvenance | null = null;
-      if (cacheMatchesServerLayout && parsedPutETag.kind === "strong") {
+      if (
+        canBindAckProvenanceToRetainedSnapshot &&
+        cacheMatchesServerLayout &&
+        parsedPutETag.kind === "strong"
+      ) {
         ackProvenance = { kind: "tokenized", token: parsedPutETag.token };
       } else if (
+        canBindAckProvenanceToRetainedSnapshot &&
         reconciledMatchesNewerCacheLayout &&
         prevCacheTokenState?.provenance?.kind === "tokenized"
       ) {
         ackProvenance = prevCacheTokenState.provenance;
       } else if (
+        canBindAckProvenanceToRetainedSnapshot &&
         parsedPutETag.kind === "absent" &&
         !wasTokenized &&
         this.cachedTokenProvenance?.kind === "tokenless"
@@ -4933,7 +5075,7 @@ export class OpsCanvasTenantSyncStore {
       const representedNodeIds = new Set<string>(
         Object.keys(prepared.payload.nodes ?? {}),
       );
-      this.ackDeltasAndAdvanceBaselines(
+      const ackResult = this.ackDeltasAndAdvanceBaselines(
         flushedOpId,
         reconciledLayout,
         serverLayout,
@@ -4942,8 +5084,21 @@ export class OpsCanvasTenantSyncStore {
           representedNodeIds,
           sentCreatedGroupIds,
           sentDeletedGroupIds,
+          sentGroupMemberAdditions,
+          sentGroupMemberRemovals,
         },
       );
+      // R22 [P2-7]: If a queued delete behind this PUT was aborted due to
+      // concurrent remote override (e.g. Old -> New -> Old reversal) and zero
+      // unconfirmed deltas remain, clear pendingPut so no empty follow-up PUT
+      // dispatches in `finally`!
+      if (
+        ackResult.abortedQueuedDelete &&
+        !this.hasUnconfirmedLayoutDeltas() &&
+        !this.pendingPutFromConflictRebase
+      ) {
+        this.pendingPut = false;
+      }
 
       if (
         this.pendingPut ||
@@ -4960,16 +5115,10 @@ export class OpsCanvasTenantSyncStore {
         };
       }
 
-      // R21 [P2-5]: Deliver any unreported conflict detected while this PUT
-      // was in flight (e.g. visibility GET saw remote group deletion before
-      // this delayed HTTP 200 ACK) exactly once instead of silently erasing it!
-      if (this.unreportedConflictError !== null) {
-        const pendingConflict = this.unreportedConflictError;
-        this.unreportedConflictError = null;
-        this.conflictDetectedInEditGen = false;
-        this.deleteConflictDetectedInEditGen = false;
-        ctx.onError?.(pendingConflict);
-      }
+      // R21/R22 [P2-5]: Deliver any unreported conflict (from visibility GET
+      // deletion, obsolete unrepresented ops, or same-field reversal on queued
+      // delete) ONLY when a non-null handler exists; otherwise keep latched!
+      this.deliverUnreportedConflictIfPossible(ctx.onError);
 
       this.notify();
     } catch (err: unknown) {
@@ -5008,22 +5157,32 @@ export class OpsCanvasTenantSyncStore {
         const savedCtx = this.lastPutContext;
         this.activePutRequiresPostWriteRefresh = false;
         this.clearLocalLayoutDeltas();
-        ctx.onError?.(extractSyncError(err));
+        const exhaustedErr = extractSyncError(err);
+        if (ctx.onError) {
+          this.unreportedConflictError = null;
+          ctx.onError(exhaustedErr);
+        } else {
+          this.unreportedConflictError = exhaustedErr;
+          this.deliverUnreportedConflictIfPossible();
+        }
         terminatedEarlyInCatch = true;
         this.finishTerminalWriteExit(savedCtx);
         return;
       }
-      // R19/R20/R21 [P3-3, P2-01 & P2-1]: Terminal non-retryable server
+      // R19/R20/R21/R22 [P3-3, P2-01 & P2-1]: Terminal non-retryable server
       // rejections (400/412/413/422) prune ONLY deltas `<= flushedOpId` AND
-      // any dependent deltas targeting a rejected newly created group (reporting
-      // dependent rejection explicitly!). Independent newer edits (`opId > flushedOpId`)
-      // survive intact and dispatch cleanly in `finally`!
+      // any dependent deltas (including queued groupDeleted tombstones!)
+      // targeting a dispatched newly created group whose creation was rejected!
       if (isTerminalLayoutRejectionError(err)) {
         const savedCtx = this.lastPutContext;
-        const pruneResult = this.pruneLocalLayoutDeltasUpTo(flushedOpId);
+        const pruneResult = this.pruneLocalLayoutDeltasUpTo(
+          flushedOpId,
+          sentCreatedGroupIds,
+        );
         ctx.onError?.(extractSyncError(err));
         if (pruneResult.rejectedDependentGroupIds.size > 0) {
-          ctx.onError?.({ code: "OPS_CANVAS_LAYOUT_CONFLICT" });
+          this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
+          this.deliverUnreportedConflictIfPossible(ctx.onError);
         }
         if (this.hasUnconfirmedLayoutDeltas()) {
           this.pendingPut = true;
@@ -5302,8 +5461,17 @@ export class OpsCanvasTenantSyncStore {
       readonly representedNodeIds: ReadonlySet<string>;
       readonly sentCreatedGroupIds: ReadonlySet<string>;
       readonly sentDeletedGroupIds: ReadonlySet<string>;
+      readonly sentGroupMemberAdditions: ReadonlyMap<
+        string,
+        ReadonlySet<string>
+      >;
+      readonly sentGroupMemberRemovals: ReadonlyMap<
+        string,
+        ReadonlySet<string>
+      >;
     },
-  ): void {
+  ): { readonly abortedQueuedDelete: boolean } {
+    let abortedQueuedDelete = false;
     const confirmedNodes = reconciledLayout.nodes ?? {};
     const confirmedGroupsById = new Map<string, OpsCanvasGroupGeometry>();
     for (const g of reconciledLayout.groups ?? []) {
@@ -5423,12 +5591,27 @@ export class OpsCanvasTenantSyncStore {
       const confirmedMemberSet = confirmedG
         ? new Set(safeStringArray(confirmedG.nodeIds))
         : null;
-      const wasRepresented =
-        ackMeta.payloadGroupById.has(groupId) ||
-        ackMeta.sentDeletedGroupIds.has(groupId);
+      const sentAdds = ackMeta.sentGroupMemberAdditions.get(groupId);
+      const sentRemoves = ackMeta.sentGroupMemberRemovals.get(groupId);
       for (const [nodeId, entry] of memberMap.entries()) {
-        if (entry.opId <= flushedOpId && wasRepresented) {
-          memberMap.delete(nodeId);
+        if (entry.opId <= flushedOpId) {
+          // R22 [P2-2]: Acknowledge ONLY if the exact (groupId, nodeId, action)
+          // direction was ACTUALLY represented in the outgoing PUT payload!
+          // Obsolete/filtered-out ops (e.g. targeting a tombstoned/absent group
+          // or non-live node) are explicitly rejected with a conflict!
+          const wasExactOpRepresented =
+            entry.action === "add"
+              ? Boolean(sentAdds?.has(nodeId))
+              : Boolean(sentRemoves?.has(nodeId));
+          if (wasExactOpRepresented) {
+            memberMap.delete(nodeId);
+          } else {
+            memberMap.delete(nodeId);
+            this.conflictDetectedInEditGen = true;
+            this.unreportedConflictError = {
+              code: "OPS_CANVAS_LAYOUT_CONFLICT",
+            };
+          }
         } else if (confirmedMemberSet) {
           entry.basePresent = confirmedMemberSet.has(nodeId);
         }
@@ -5448,58 +5631,91 @@ export class OpsCanvasTenantSyncStore {
 
     for (const [id, tomb] of this.groupDeleted.entries()) {
       if (tomb.opId <= flushedOpId) {
-        this.groupDeleted.delete(id);
-      } else if (ackMeta.sentCreatedGroupIds.has(id)) {
-        // R21 [P2-7]: Advance surviving tombstone after local create STRICTLY
-        // from A's own created payload (NEVER copying remote-merged fields!).
-        const sentCreated = ackMeta.payloadGroupById.get(id);
-        if (sentCreated) {
-          tomb.baseGroup = {
-            ...sentCreated,
-            nodeIds: [...safeStringArray(sentCreated.nodeIds)],
-          };
+        // R22 [P2-2]: Clear deletion tombstone ONLY when the outgoing PUT
+        // actually represented the deletion of a known group (`!inPayload &&
+        // inKnownGroupIds`) — never clear a tombstone for an unknown/unseen group!
+        if (ackMeta.sentDeletedGroupIds.has(id)) {
+          this.groupDeleted.delete(id);
         }
-      } else if (tomb.baseGroup) {
-        // R21 [P2-7]: Advance surviving queued tombstone `baseGroup` STRICTLY
-        // by A's own acknowledged local deltas so untouched remote fields
-        // (e.g. concurrent remote color edit returning with T2 before A's ACK)
-        // are NEVER absorbed into `baseGroup`!
-        const nextBase: OpsCanvasGroupGeometry = {
-          ...tomb.baseGroup,
-          nodeIds: [...safeStringArray(tomb.baseGroup.nodeIds)],
-        };
+      } else {
+        // R22 [P2-7]: If ANY in-flight op on group `id` in PUT A experienced a
+        // remote override (including same-field reversal `Old -> New -> Old`!),
+        // abort the queued destructive delete immediately and surface conflict!
         const posTracker = this.inFlightGroupPosTrackers.get(id);
-        if (posTracker?.x && !posTracker.x.remoteOverridden) {
-          nextBase.x = posTracker.x.sent;
-        }
-        if (posTracker?.y && !posTracker.y.remoteOverridden) {
-          nextBase.y = posTracker.y.sent;
-        }
         const sizeTracker = this.inFlightGroupSizeTrackers.get(id);
-        if (sizeTracker?.width && !sizeTracker.width.remoteOverridden) {
-          nextBase.width = sizeTracker.width.sent;
-        }
-        if (sizeTracker?.height && !sizeTracker.height.remoteOverridden) {
-          nextBase.height = sizeTracker.height.sent;
-        }
         const labelTracker = this.inFlightGroupLabelTrackers.get(id);
-        if (labelTracker && !labelTracker.remoteOverridden) {
-          nextBase.label = labelTracker.sent;
-        }
         const memberTrackers = this.inFlightGroupMemberTrackers.get(id);
-        if (memberTrackers && memberTrackers.size > 0) {
-          const nextMembers = new Set(nextBase.nodeIds);
-          for (const [nodeId, tracker] of memberTrackers.entries()) {
-            if (tracker.remoteOverridden) continue;
-            if (tracker.action === "add") {
-              nextMembers.add(nodeId);
-            } else {
-              nextMembers.delete(nodeId);
+        const createTracker = this.inFlightGroupCreateTrackers.get(id);
+        let anyMemberOverridden = false;
+        if (memberTrackers) {
+          for (const t of memberTrackers.values()) {
+            if (t.remoteOverridden) {
+              anyMemberOverridden = true;
+              break;
             }
           }
-          nextBase.nodeIds = [...nextMembers];
         }
-        tomb.baseGroup = nextBase;
+        const anyInFlightGroupOpOverridden = Boolean(
+          createTracker?.remoteDeleted ||
+          posTracker?.x?.remoteOverridden ||
+          posTracker?.y?.remoteOverridden ||
+          sizeTracker?.width?.remoteOverridden ||
+          sizeTracker?.height?.remoteOverridden ||
+          labelTracker?.remoteOverridden ||
+          anyMemberOverridden,
+        );
+        if (anyInFlightGroupOpOverridden) {
+          abortedQueuedDelete = true;
+          this.groupDeleted.delete(id);
+          this.conflictDetectedInEditGen = true;
+          this.deleteConflictDetectedInEditGen = true;
+          this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
+        } else if (ackMeta.sentCreatedGroupIds.has(id)) {
+          // R21 [P2-7]: Advance surviving tombstone after local create STRICTLY
+          // from A's own created payload (NEVER copying remote-merged fields!).
+          const sentCreated = ackMeta.payloadGroupById.get(id);
+          if (sentCreated) {
+            tomb.baseGroup = {
+              ...sentCreated,
+              nodeIds: [...safeStringArray(sentCreated.nodeIds)],
+            };
+          }
+        } else if (tomb.baseGroup) {
+          // R21/R22 [P2-7]: Advance surviving queued tombstone `baseGroup`
+          // STRICTLY by A's own acknowledged local deltas (never absorbing
+          // untouched remote edits!).
+          const nextBase: OpsCanvasGroupGeometry = {
+            ...tomb.baseGroup,
+            nodeIds: [...safeStringArray(tomb.baseGroup.nodeIds)],
+          };
+          if (posTracker?.x) {
+            nextBase.x = posTracker.x.sent;
+          }
+          if (posTracker?.y) {
+            nextBase.y = posTracker.y.sent;
+          }
+          if (sizeTracker?.width) {
+            nextBase.width = sizeTracker.width.sent;
+          }
+          if (sizeTracker?.height) {
+            nextBase.height = sizeTracker.height.sent;
+          }
+          if (labelTracker) {
+            nextBase.label = labelTracker.sent;
+          }
+          if (memberTrackers && memberTrackers.size > 0) {
+            const nextMembers = new Set(nextBase.nodeIds);
+            for (const [nodeId, tracker] of memberTrackers.entries()) {
+              if (tracker.action === "add") {
+                nextMembers.add(nodeId);
+              } else {
+                nextMembers.delete(nodeId);
+              }
+            }
+            nextBase.nodeIds = [...nextMembers];
+          }
+          tomb.baseGroup = nextBase;
+        }
       }
     }
 
@@ -5518,6 +5734,7 @@ export class OpsCanvasTenantSyncStore {
         this.lensDelta.base = { kind: "present", value: confirmedLens };
       }
     }
+    return { abortedQueuedDelete };
   }
 
   /**
@@ -6366,6 +6583,9 @@ export function readQuerySnapshotTokenProvenance(
     | OpsCanvasSnapshotResponse
     | undefined;
   if (liveData && rec.data === liveData && rec.provenance) {
+    if (everTokenized && rec.provenance.kind === "tokenless") {
+      return { everTokenized: true, provenance: null };
+    }
     return { everTokenized, provenance: rec.provenance };
   }
   if (!everTokenized && rec.provenance?.kind === "tokenless") {
