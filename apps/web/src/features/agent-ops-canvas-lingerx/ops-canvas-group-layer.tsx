@@ -7,7 +7,12 @@ import {
   PlayIcon,
   Settings02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  memo,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -20,6 +25,16 @@ import type {
   OpsCanvasGroupGeometry,
   OpsCanvasProjectZone,
 } from "./ops-canvas-types";
+import {
+  clampFinite,
+  OPS_CANVAS_GROUP_MAX_SIZE,
+  OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT,
+  OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH,
+  OPS_CANVAS_RESIZE_HANDLE_INSET,
+  OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT,
+  OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH,
+  roundCoord,
+} from "./ops-canvas-viewport";
 import { normalizeZoneColor } from "./ops-canvas-zone-model";
 
 export interface OpsCanvasGroupLayerProps {
@@ -33,6 +48,22 @@ export interface OpsCanvasGroupLayerProps {
   ) => void;
   readonly onRenameGroup: (groupId: string, nextLabel: string) => void;
   readonly onDeleteEmptyGroup: (groupId: string) => void;
+}
+
+export interface OpsCanvasGroupResizeOverlayProps {
+  readonly groups: readonly OpsCanvasGroupGeometry[];
+  readonly readOnly: boolean;
+  readonly activeZonesById?: ReadonlyMap<string, OpsCanvasProjectZone>;
+  readonly onGroupResizePointerDown: (
+    groupId: string,
+    isZone: boolean,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) => void;
+  readonly onKeyboardResizeGroup?: (
+    groupId: string,
+    width: number,
+    height: number,
+  ) => void;
 }
 
 interface OrdinaryGroupFrameProps {
@@ -444,10 +475,10 @@ function OpsCanvasProjectZoneFrame({
 /**
  * Translucent boundary frames mapped to `layout.groups[]` (ordinary visual groups)
  * and `snapshot.zones[]` (Project Context Zones with subtle `color-mix` tinting,
- * read-only refs badge, owner-isolated Pause/Resume, Settings, Archive, and live
- * drag-hover mount/revoke feedback).
+ * read-only refs badge, owner-isolated Pause/Resume, Settings, Archive, resize
+ * handle, and live drag-hover mount/revoke feedback).
  */
-export function OpsCanvasGroupLayer({
+export const OpsCanvasGroupLayer = memo(function OpsCanvasGroupLayer({
   groupContextExtension,
   groups,
   onDeleteEmptyGroup,
@@ -540,4 +571,174 @@ export function OpsCanvasGroupLayer({
       })}
     </>
   );
-}
+});
+
+const KEYBOARD_RESIZE_STEP = 24;
+const KEYBOARD_RESIZE_LARGE_STEP = 48;
+
+/**
+ * Dedicated top-level interaction overlay for group and Project Context Zone
+ * corner resize handles. Mounted above node cards (zIndex 25) so cards inside
+ * a compact 320x220 zone can never occlude or trap the resize corner, and
+ * supports keyboard resizing via Arrow keys and Enter.
+ */
+export const OpsCanvasGroupResizeOverlay = memo(
+  function OpsCanvasGroupResizeOverlay({
+    activeZonesById,
+    groups,
+    onGroupResizePointerDown,
+    onKeyboardResizeGroup,
+    readOnly,
+  }: OpsCanvasGroupResizeOverlayProps) {
+    const t = useT();
+    if (readOnly) return null;
+
+    const validGroups = groups.filter(
+      (group): group is OpsCanvasGroupGeometry =>
+        Boolean(
+          group && typeof group === "object" && typeof group.id === "string",
+        ),
+    );
+    if (validGroups.length === 0) return null;
+
+    const stepGroupSize = (
+      group: OpsCanvasGroupGeometry,
+      isZone: boolean,
+      deltaW: number,
+      deltaH: number,
+    ) => {
+      if (!onKeyboardResizeGroup) return;
+      const minW = isZone
+        ? OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH
+        : OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH;
+      const minH = isZone
+        ? OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT
+        : OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT;
+      const nextWidth = roundCoord(
+        clampFinite(
+          group.width + deltaW,
+          minW,
+          OPS_CANVAS_GROUP_MAX_SIZE,
+          group.width,
+        ),
+      );
+      const nextHeight = roundCoord(
+        clampFinite(
+          group.height + deltaH,
+          minH,
+          OPS_CANVAS_GROUP_MAX_SIZE,
+          group.height,
+        ),
+      );
+      if (nextWidth !== group.width || nextHeight !== group.height) {
+        onKeyboardResizeGroup(group.id, nextWidth, nextHeight);
+      }
+    };
+
+    const handleResizeKeyDown = (
+      group: OpsCanvasGroupGeometry,
+      isZone: boolean,
+      event: ReactKeyboardEvent<HTMLButtonElement>,
+    ) => {
+      if (
+        !onKeyboardResizeGroup ||
+        isImeComposition(event) ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey
+      ) {
+        return;
+      }
+      const step = event.shiftKey
+        ? KEYBOARD_RESIZE_LARGE_STEP
+        : KEYBOARD_RESIZE_STEP;
+      let deltaW = 0;
+      let deltaH = 0;
+      switch (event.key) {
+        case "ArrowRight":
+          deltaW = step;
+          break;
+        case "ArrowLeft":
+          deltaW = -step;
+          break;
+        case "ArrowDown":
+          deltaH = step;
+          break;
+        case "ArrowUp":
+          deltaH = -step;
+          break;
+        case "Enter":
+          deltaW = step;
+          deltaH = step;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      stepGroupSize(group, isZone, deltaW, deltaH);
+    };
+
+    return (
+      <div
+        className="pointer-events-none absolute left-0 top-0"
+        data-testid="ops-canvas-group-resize-overlay"
+        style={{ zIndex: 25 }}
+      >
+        {validGroups.map((group) => {
+          const isZone = Boolean(activeZonesById?.has(group.id));
+          const safeLabel = typeof group.label === "string" ? group.label : "";
+          const handleX =
+            group.x + group.width - OPS_CANVAS_RESIZE_HANDLE_INSET;
+          const handleY =
+            group.y + group.height - OPS_CANVAS_RESIZE_HANDLE_INSET;
+          return (
+            <button
+              aria-label={t(m.groupResizeAria, {
+                label: safeLabel || group.id,
+              })}
+              className="pointer-events-auto absolute left-0 top-0 inline-flex size-5 cursor-nwse-resize items-end justify-end p-1 text-app-muted/75 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-ops-group-resize={group.id}
+              data-testid={`ops-canvas-group-resize-${group.id}`}
+              data-voice-risk="confirm"
+              key={group.id}
+              onClick={(event) => {
+                event.stopPropagation();
+                // Assistive / keyboard click activation (detail === 0) nudges size
+                // without interfering with pointer drag sessions or modifier shortcuts.
+                if (
+                  event.detail === 0 &&
+                  !event.ctrlKey &&
+                  !event.altKey &&
+                  !event.metaKey
+                ) {
+                  stepGroupSize(
+                    group,
+                    isZone,
+                    KEYBOARD_RESIZE_STEP,
+                    KEYBOARD_RESIZE_STEP,
+                  );
+                }
+              }}
+              onKeyDown={(event) => handleResizeKeyDown(group, isZone, event)}
+              onPointerDown={(event) => {
+                event.stopPropagation();
+                onGroupResizePointerDown(group.id, isZone, event);
+              }}
+              style={{
+                borderBottomRightRadius: "var(--radius-xl)",
+                transform: `translate3d(${handleX}px, ${handleY}px, 0)`,
+              }}
+              type="button"
+            >
+              <span
+                aria-hidden="true"
+                className="block size-2.5 rounded-br-sm border-b-2 border-r-2 border-current"
+              />
+            </button>
+          );
+        })}
+      </div>
+    );
+  },
+);
