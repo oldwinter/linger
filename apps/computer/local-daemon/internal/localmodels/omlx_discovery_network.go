@@ -20,7 +20,9 @@ import (
 const (
 	maxOMLXUserSettingsBytes = 256 << 10
 
+	windowsErrorAccessDenied      syscall.Errno = 5
 	windowsErrorConnectionRefused syscall.Errno = 1225
+	windowsWSAEACCES              syscall.Errno = 10013
 )
 
 type omlxLocalhostFamilyDetector func() (hasIPv4, hasIPv6 bool)
@@ -186,8 +188,12 @@ func dialOMLXDiscoveryLoopbackWithHooks(
 					ip:      ip4.String(),
 				})
 			} else if ip4 := ip.To4(); ip4 != nil {
+				candNet := "tcp4"
+				if network == "tcp6" {
+					candNet = "tcp6"
+				}
 				candidates = append(candidates, omlxLoopbackDialCandidate{
-					network: network,
+					network: candNet,
 					addr:    net.JoinHostPort(ip4.String(), portStr),
 					ip:      ip4.String(),
 				})
@@ -350,12 +356,50 @@ type omlxRefusalBranchEvidence struct {
 }
 
 type omlxRefusedFamilies struct {
-	sawIPv4 bool
-	sawIPv6 bool
+	refusedIPv4 bool
+	refusedIPv6 bool
+	deniedIPv6  bool
 }
 
-func canonicalOMLXProbeURL(parsed *url.URL) string {
-	return parsed.Scheme + "://" + strings.ToLower(parsed.Host) + parsed.Path
+func canonicalOMLXProbeURL(parsed *url.URL) (string, bool) {
+	if parsed == nil {
+		return "", false
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return "", false
+	}
+	host := parsed.Hostname()
+	if strings.HasPrefix(parsed.Host, "[") && !strings.Contains(host, ":") {
+		return "", false
+	}
+	var canonicalHost string
+	if strings.EqualFold(host, "localhost") {
+		canonicalHost = "localhost"
+	} else {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return "", false
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			canonicalHost = ip4.String()
+		} else {
+			canonicalHost = ip.String()
+		}
+	}
+	return parsed.Scheme + "://" + net.JoinHostPort(canonicalHost, strconv.Itoa(port)) + parsed.Path, true
+}
+
+func canonicalOMLXLoopbackURL(rawURL string) string {
+	parsed, ok := parseLoopbackHTTPURL(rawURL, true)
+	if !ok {
+		return ""
+	}
+	canonical, ok := canonicalOMLXProbeURL(parsed)
+	if !ok {
+		return ""
+	}
+	return canonical
 }
 
 func parseOMLXDialTarget(targetEndpoint string) (omlxDialTarget, bool) {
@@ -370,6 +414,10 @@ func parseOMLXDialTarget(targetEndpoint string) (omlxDialTarget, bool) {
 	if err != nil || port < 1 || port > 65535 {
 		return omlxDialTarget{}, false
 	}
+	canonicalEndpoint, ok := canonicalOMLXProbeURL(parsed)
+	if !ok {
+		return omlxDialTarget{}, false
+	}
 	host := parsed.Hostname()
 	var ip net.IP
 	isIPv4 := false
@@ -378,22 +426,14 @@ func parseOMLXDialTarget(targetEndpoint string) (omlxDialTarget, bool) {
 		if ip == nil || !ip.IsLoopback() {
 			return omlxDialTarget{}, false
 		}
-		if strings.Contains(host, ":") {
-			if ip.To4() != nil {
-				return omlxDialTarget{}, false
-			}
-		} else {
-			ip4 := ip.To4()
-			if ip4 == nil {
-				return omlxDialTarget{}, false
-			}
+		if ip4 := ip.To4(); ip4 != nil {
 			ip = ip4
 			isIPv4 = true
 		}
 	}
 	return omlxDialTarget{
 		hasTarget: true,
-		endpoint:  canonicalOMLXProbeURL(parsed),
+		endpoint:  canonicalEndpoint,
 		ip:        ip,
 		isIPv4:    isIPv4,
 		port:      port,
@@ -430,19 +470,26 @@ func isOMLXProbeConnRefusedAtEndpointWithFamilies(err error, targetEndpoint, goo
 	if !needV4 && !needV6 {
 		needV4, needV6 = true, true
 	}
+	allowDeniedIPv6 := target.hasTarget && target.ip == nil && needV4 && needV6
 	var families omlxRefusedFamilies
-	if !walkOMLXConnRefusedBranch(err, goos, target, omlxRefusalBranchEvidence{}, &families, 0) {
+	if !walkOMLXConnRefusedBranch(err, goos, target, allowDeniedIPv6, omlxRefusalBranchEvidence{}, &families, 0) {
 		return false
 	}
 	if target.hasTarget && target.ip == nil {
-		if (needV4 && !families.sawIPv4) || (needV6 && !families.sawIPv6) {
+		if families.refusedIPv6 && families.deniedIPv6 {
+			return false
+		}
+		if needV4 && !families.refusedIPv4 {
+			return false
+		}
+		if needV6 && !families.refusedIPv6 && !(needV4 && families.refusedIPv4 && families.deniedIPv6) {
 			return false
 		}
 	}
 	return true
 }
 
-func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev omlxRefusalBranchEvidence, families *omlxRefusedFamilies, depth int) bool {
+func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, allowDeniedIPv6 bool, ev omlxRefusalBranchEvidence, families *omlxRefusedFamilies, depth int) bool {
 	if cur == nil || depth > 64 {
 		return false
 	}
@@ -459,11 +506,15 @@ func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev
 			if !ok {
 				return false
 			}
-			if target.hasTarget && canonicalOMLXProbeURL(parsedURL) != target.endpoint {
+			canonicalNodeURL, ok := canonicalOMLXProbeURL(parsedURL)
+			if !ok {
+				return false
+			}
+			if target.hasTarget && canonicalNodeURL != target.endpoint {
 				return false
 			}
 		}
-		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, families, depth+1)
+		return walkOMLXConnRefusedBranch(node.Err, goos, target, allowDeniedIPv6, ev, families, depth+1)
 	case *net.OpError:
 		if node == nil || ev.sawTCPDial || ev.sawConnectSyscall || node.Op != "dial" || node.Err == nil {
 			return false
@@ -474,30 +525,36 @@ func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev
 		}
 		ev.sawTCPDial = true
 		ev.dialIsIPv4 = isIPv4
-		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, families, depth+1)
+		return walkOMLXConnRefusedBranch(node.Err, goos, target, allowDeniedIPv6, ev, families, depth+1)
 	case *os.SyscallError:
 		if node == nil || !ev.sawTCPDial || ev.sawConnectSyscall || !isOMLXDialSyscallName(node.Syscall) || node.Err == nil {
 			return false
 		}
 		ev.sawConnectSyscall = true
-		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, families, depth+1)
+		return walkOMLXConnRefusedBranch(node.Err, goos, target, allowDeniedIPv6, ev, families, depth+1)
 	case *os.PathError, *os.LinkError, *net.DNSError, *net.AddrError, net.InvalidAddrError, *net.ParseError:
 		return false
 	case syscall.Errno:
 		if !ev.sawTCPDial || !ev.sawConnectSyscall {
 			return false
 		}
-		if !isOMLXRefusedErrno(node, goos) {
-			return false
-		}
-		if families != nil {
-			if ev.dialIsIPv4 {
-				families.sawIPv4 = true
-			} else {
-				families.sawIPv6 = true
+		if isOMLXRefusedErrno(node, goos) {
+			if families != nil {
+				if ev.dialIsIPv4 {
+					families.refusedIPv4 = true
+				} else {
+					families.refusedIPv6 = true
+				}
 			}
+			return true
 		}
-		return true
+		if allowDeniedIPv6 && !ev.dialIsIPv4 && isOMLXAccessDeniedErrno(node, goos) {
+			if families != nil {
+				families.deniedIPv6 = true
+			}
+			return true
+		}
+		return false
 	}
 	if ev.sawConnectSyscall {
 		return false
@@ -510,7 +567,7 @@ func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev
 				continue
 			}
 			nonNilChildren++
-			if !walkOMLXConnRefusedBranch(child, goos, target, ev, families, depth+1) {
+			if !walkOMLXConnRefusedBranch(child, goos, target, allowDeniedIPv6, ev, families, depth+1) {
 				return false
 			}
 		}
@@ -521,7 +578,7 @@ func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev
 	}
 	if su, ok := cur.(interface{ Unwrap() error }); ok {
 		if next := su.Unwrap(); next != nil {
-			return walkOMLXConnRefusedBranch(next, goos, target, ev, families, depth+1)
+			return walkOMLXConnRefusedBranch(next, goos, target, allowDeniedIPv6, ev, families, depth+1)
 		}
 	}
 	return false
@@ -617,6 +674,13 @@ func isOMLXRefusedErrno(errno syscall.Errno, goos string) bool {
 		return true
 	}
 	return goos == "windows" && errno == windowsErrorConnectionRefused
+}
+
+func isOMLXAccessDeniedErrno(errno syscall.Errno, goos string) bool {
+	if errno == syscall.EACCES || errno == syscall.EPERM || errno == windowsWSAEACCES {
+		return true
+	}
+	return goos == "windows" && errno == windowsErrorAccessDenied
 }
 
 func isOMLXDialSyscallName(name string) bool {
