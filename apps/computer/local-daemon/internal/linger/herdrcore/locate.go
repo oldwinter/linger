@@ -278,10 +278,11 @@ func joinStatePathForOS(goos string, parts ...string) string {
 	if goos != "windows" {
 		return path.Join(parts...)
 	}
-	if len(parts) > 0 && strings.HasPrefix(parts[0], "/") {
+	if len(parts) > 0 && strings.HasPrefix(parts[0], "/") && !strings.HasPrefix(parts[0], "//") {
 		return path.Join(parts...)
 	}
 	var cleaned []string
+	uncPrefix := len(parts) > 0 && (strings.HasPrefix(parts[0], `\\`) || strings.HasPrefix(parts[0], "//"))
 	rootedBackslash := len(parts) > 0 && strings.HasPrefix(parts[0], `\`)
 	for index, part := range parts {
 		normalized := strings.ReplaceAll(part, "/", `\`)
@@ -294,6 +295,12 @@ func joinStatePathForOS(goos string, parts ...string) string {
 		}
 	}
 	joined := strings.Join(cleaned, `\`)
+	if uncPrefix {
+		if joined == "" || !strings.HasPrefix(joined, `\\`) {
+			return `\\` + strings.TrimLeft(joined, `\`)
+		}
+		return joined
+	}
 	if rootedBackslash && !strings.HasPrefix(joined, `\`) {
 		return `\` + joined
 	}
@@ -475,6 +482,22 @@ func splitPathList(goos, pathEnv string) []string {
 	return strings.Split(pathEnv, ":")
 }
 
+func isWindowsUNCPath(candidate string) bool {
+	if !strings.HasPrefix(candidate, `\\`) && !strings.HasPrefix(candidate, "//") {
+		return false
+	}
+	rest := candidate[2:]
+	if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+		return false
+	}
+	sep := strings.IndexAny(rest, `\/`)
+	if sep <= 0 {
+		return false
+	}
+	share := rest[sep+1:]
+	return share != "" && share[0] != '\\' && share[0] != '/'
+}
+
 func isAbsForOS(goos, candidate string) bool {
 	if candidate == "" {
 		return false
@@ -486,8 +509,11 @@ func isAbsForOS(goos, candidate string) bool {
 		if len(candidate) >= 3 && ((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) && candidate[1] == ':' && (candidate[2] == '\\' || candidate[2] == '/') {
 			return true
 		}
-		if strings.HasPrefix(candidate, `\\`) && len(candidate) > 2 && candidate[2] != '\\' && candidate[2] != '/' {
+		if isWindowsUNCPath(candidate) {
 			return true
+		}
+		if strings.HasPrefix(candidate, `\\`) || strings.HasPrefix(candidate, "//") {
+			return false
 		}
 		return runtime.GOOS != "windows" && filepath.IsAbs(candidate)
 	}

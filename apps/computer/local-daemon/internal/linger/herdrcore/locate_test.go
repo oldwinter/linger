@@ -59,8 +59,8 @@ func TestFindExecutableWithWindowsPathEdgeCases(t *testing.T) {
 		}
 	}
 
-	// Separator-only and empty entries must never collapse to bare relative "hc.exe".
-	for _, badPath := range []string{"", ";", `\`, "/", "///", `\\`, `\\\`, `\;/;///;\\;relative\bin`} {
+	// Separator-only, empty, and incomplete UNC entries must never collapse to bare relative "hc.exe".
+	for _, badPath := range []string{"", ";", `\`, "/", "//", "///", `\\`, `\\\`, `\\server`, `\\server\`, "//server", "//server/", `\;/;//;///;\\;\\server;//server;relative\bin`} {
 		got := findExecutableWith("windows", badPath, recordingStat(map[string]os.FileMode{"hc.exe": 0o644}))
 		if got != "" {
 			t.Fatalf("findExecutableWith(windows, %q) = %q, want empty", badPath, got)
@@ -70,7 +70,7 @@ func TestFindExecutableWithWindowsPathEdgeCases(t *testing.T) {
 		}
 	}
 
-	// Drive roots (C:\ and C:/) and UNC shares resolve to absolute candidates.
+	// Drive roots (C:\ and C:/) and backslash/forward-slash UNC shares resolve to absolute candidates.
 	for _, tc := range []struct {
 		name    string
 		pathEnv string
@@ -78,27 +78,35 @@ func TestFindExecutableWithWindowsPathEdgeCases(t *testing.T) {
 	}{
 		{name: "drive-backslash-root", pathEnv: `C:\`, want: `C:\hc.exe`},
 		{name: "drive-slash-root", pathEnv: `C:/`, want: `C:\hc.exe`},
-		{name: "bad-entries-before-drive-root", pathEnv: `\;/;///;\\;;C:/`, want: `C:\hc.exe`},
-		{name: "unc-share-bin", pathEnv: `\\server\share\bin`, want: `\\server\share\bin\hc.exe`},
+		{name: "bad-entries-before-drive-root", pathEnv: `\;/;//;///;\\;;C:/`, want: `C:\hc.exe`},
+		{name: "unc-backslash-share-bin", pathEnv: `\\server\share\bin`, want: `\\server\share\bin\hc.exe`},
+		{name: "unc-slash-share-bin", pathEnv: "//server/share/bin", want: `\\server\share\bin\hc.exe`},
+		{name: "unc-slash-share-root", pathEnv: "//server/share", want: `\\server\share\hc.exe`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := findExecutableWith("windows", tc.pathEnv, recordingStat(map[string]os.FileMode{tc.want: 0o644}))
 			if got != tc.want {
 				t.Fatalf("findExecutableWith(windows, %q) = %q, want %q (probed=%v)", tc.pathEnv, got, tc.want, seen)
 			}
+			if len(seen) != 1 || seen[0] != tc.want {
+				t.Fatalf("findExecutableWith(windows, %q) probed %v, want [%q]", tc.pathEnv, seen, tc.want)
+			}
 		})
 	}
 
-	// joinStatePathForOS never strips separator-only prefixes to relative filenames
-	// and preserves POSIX-rooted paths for cross-OS test fixtures on Unix hosts.
+	// joinStatePathForOS never strips separator-only prefixes to relative filenames,
+	// normalizes forward-slash UNC roots, and preserves single-slash POSIX host fixtures.
 	for _, tc := range []struct {
 		parts []string
 		want  string
 	}{
 		{parts: []string{`\`, "hc.exe"}, want: `\hc.exe`},
-		{parts: []string{`\\`, "hc.exe"}, want: `\hc.exe`},
+		{parts: []string{`\\`, "hc.exe"}, want: `\\hc.exe`},
 		{parts: []string{"/", "hc.exe"}, want: "/hc.exe"},
-		{parts: []string{"///", "hc.exe"}, want: "/hc.exe"},
+		{parts: []string{"//", "hc.exe"}, want: `\\hc.exe`},
+		{parts: []string{"///", "hc.exe"}, want: `\\hc.exe`},
+		{parts: []string{"//server/share/bin", "hc.exe"}, want: `\\server\share\bin\hc.exe`},
+		{parts: []string{"//server/share", "hc.exe"}, want: `\\server\share\hc.exe`},
 		{parts: []string{"/tmp/winbin", "hc.exe"}, want: "/tmp/winbin/hc.exe"},
 		{parts: []string{`C:\`, "hc.exe"}, want: `C:\hc.exe`},
 		{parts: []string{`C:/`, "hc.exe"}, want: `C:\hc.exe`},
