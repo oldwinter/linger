@@ -5,19 +5,69 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 )
 
+func openTimeoutGooseProvider(
+	t *testing.T,
+	controlURL string,
+	tempDB *sql.DB,
+	runtimeParams map[string]string,
+) *goose.Provider {
+	t.Helper()
+	var dbName string
+	if err := tempDB.QueryRowContext(context.Background(), `SELECT current_database()`).Scan(&dbName); err != nil {
+		t.Fatalf("read current_database: %v", err)
+	}
+	cfg, err := pgx.ParseConfig(controlURL)
+	if err != nil {
+		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+	}
+	cfg.Database = dbName
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = make(map[string]string, len(runtimeParams))
+	}
+	maps.Copy(cfg.RuntimeParams, runtimeParams)
+	db := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { _ = db.Close() })
+
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS("."))
+	if err != nil {
+		t.Fatalf("goose.NewProvider (timeout): %v", err)
+	}
+	return provider
+}
+
+func countPendingSyncRows(t *testing.T, ctx context.Context, db *sql.DB, docID string) int {
+	t.Helper()
+	var count int
+	if err := db.QueryRowContext(ctx, `
+		SELECT count(*) FROM public.river_job
+		WHERE kind = 'document_text.sync'
+		  AND state = 'available'
+		  AND attempted_at IS NULL
+		  AND args->>'document_id' = $1
+	`, docID).Scan(&count); err != nil {
+		t.Fatalf("count pending rows for %s: %v", docID, err)
+	}
+	return count
+}
+
 // TestPerfHydrationSyncAndPresentationIndexesMigration01059TransitionalOrdering
-// verifies that 01059 drops any leftover river_job index CONCURRENTLY before
-// installing the transitional enqueue_document_text_sync body and checks strict
-// pg_index readiness rather than to_regclass presence.
+// verifies that 01059 installs the safe pre-drop guard before dropping any
+// leftover river_job index CONCURRENTLY, then installs the pg_locks- and
+// pg_index-guarded transitional enqueue_document_text_sync immediately before
+// Step 3's atomic SHARE ROW EXCLUSIVE block.
 func TestPerfHydrationSyncAndPresentationIndexesMigration01059TransitionalOrdering(t *testing.T) {
 	t.Parallel()
 
@@ -31,17 +81,35 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059TransitionalOrderi
 	}
 	upSQL := stripSQLComments(upPart)
 
+	fnMarker := "CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync"
+	preDropFnPos := strings.Index(upSQL, fnMarker)
 	dropPos := strings.Index(upSQL, "DROP INDEX CONCURRENTLY IF EXISTS public.river_job_document_text_sync_pending_idx;")
-	fnPos := strings.Index(upSQL, "CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync")
+	transRel := strings.Index(upSQL[dropPos:], fnMarker)
 	lockPos := strings.Index(upSQL, "LOCK TABLE public.river_job IN SHARE ROW EXCLUSIVE MODE;")
-	if dropPos < 0 || fnPos < 0 || lockPos < 0 {
-		t.Fatalf("expected drop (%d), transitional function (%d), and Step 3 lock (%d) in 01059 up SQL", dropPos, fnPos, lockPos)
+	if preDropFnPos < 0 || dropPos < 0 || transRel < 0 || lockPos < 0 {
+		t.Fatalf("missing expected markers in 01059 up SQL: preDrop=%d drop=%d transRel=%d lock=%d", preDropFnPos, dropPos, transRel, lockPos)
 	}
-	if !(dropPos < fnPos && fnPos < lockPos) {
-		t.Fatalf("expected ordering DROP INDEX CONCURRENTLY (%d) < transitional function (%d) < SHARE ROW EXCLUSIVE (%d)", dropPos, fnPos, lockPos)
+	transFnPos := dropPos + transRel
+	if !(preDropFnPos < dropPos && dropPos < transFnPos && transFnPos < lockPos) {
+		t.Fatalf("expected ordering pre-drop guard (%d) < DROP INDEX CONCURRENTLY (%d) < transitional (%d) < SHARE ROW EXCLUSIVE (%d)",
+			preDropFnPos, dropPos, transFnPos, lockPos)
 	}
 
-	transitionalSQL := upSQL[fnPos:lockPos]
+	preDropSQL := upSQL[preDropFnPos:dropPos]
+	for _, required := range []string{
+		"pg_catalog.pg_advisory_xact_lock(",
+		"WHERE NOT EXISTS",
+		"EXCEPTION WHEN unique_violation THEN",
+	} {
+		if !strings.Contains(preDropSQL, required) {
+			t.Errorf("pre-drop enqueue_document_text_sync missing %q", required)
+		}
+	}
+	if strings.Contains(preDropSQL, "ShareRowExclusiveLock") {
+		t.Error("pre-drop enqueue_document_text_sync must not bypass WHERE NOT EXISTS")
+	}
+
+	transitionalSQL := upSQL[transFnPos:lockPos]
 	if strings.Contains(transitionalSQL, "to_regclass('public.river_job_document_text_sync_pending_idx') IS NOT NULL") {
 		t.Error("transitional enqueue_document_text_sync must not trust to_regclass presence over an INVALID index")
 	}
@@ -49,6 +117,9 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059TransitionalOrderi
 		"FROM pg_catalog.pg_index i",
 		"AND i.indisvalid",
 		"AND i.indisunique",
+		"FROM pg_catalog.pg_locks l",
+		"l.mode = 'ShareRowExclusiveLock'",
+		"pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure)",
 		"pg_catalog.current_setting('transaction_isolation') IN ('serializable', 'repeatable read')",
 		"pg_catalog.pg_advisory_xact_lock(",
 	} {
@@ -59,14 +130,17 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059TransitionalOrderi
 }
 
 // TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveInterleavingEdges
-// verifies the two live PG17 upgrade interleaving edges:
-//  1. 16 synchronized SERIALIZABLE transactions that already hold ROW EXCLUSIVE
-//     on public.river_job (via either a prior unrelated INSERT or explicit
-//     LOCK TABLE) before Step 3 queues SHARE ROW EXCLUSIVE commit 16/16 with
-//     zero 40001/23505 errors and deduplicate to 1 pending row.
-//  2. Sequential enqueue_document_text_sync calls executed while DROP INDEX
-//     CONCURRENTLY waits behind an open reader over a leftover INVALID index
-//     still deduplicate to 1 pending row (never leaving 2 claimable duplicates).
+// verifies live PG17 upgrade interleaving and retry-after-timeout edges:
+//  1. 16 synchronized SERIALIZABLE transactions holding ROW EXCLUSIVE on
+//     public.river_job before Step 3 queues commit 16/16 with zero 40001/23505
+//     errors and deduplicate to 1 pending row.
+//  2. Sequential enqueue_document_text_sync calls during a stalled DROP INDEX
+//     CONCURRENTLY over a leftover INVALID index leave only 1 pending row.
+//  3. Step 3 aborting on lock_timeout leaves sequential SERIALIZABLE and
+//     REPEATABLE READ calls deduplicating to 1 pending row (never 2).
+//  4. Step 4 timing out after Step 3 followed by a retry stalled on DROP INDEX
+//     CONCURRENTLY behind an open reader leaves sequential READ COMMITTED
+//     calls deduplicating to 1 pending row (never 2).
 func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveInterleavingEdges(t *testing.T) {
 	controlURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
 	if controlURL == "" {
@@ -150,9 +224,6 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveInterleavingEd
 				}
 				readyWG.Wait()
 
-				// Start 01059 Up while all 16 SERIALIZABLE transactions already hold
-				// ROW EXCLUSIVE on river_job; Step 2b installs the transitional
-				// function and Step 3 queues on SHARE ROW EXCLUSIVE.
 				migErrCh := make(chan error, 1)
 				go func() {
 					_, upErr := provider.UpTo(ctx, issue2333MigrationVersion)
@@ -178,18 +249,8 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveInterleavingEd
 				}
 				assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after "+tc.name+" reentrant SERIALIZABLE upgrade")
 
-				var pending int
-				if err := tempDB.QueryRowContext(ctx, `
-					SELECT count(*) FROM public.river_job
-					WHERE kind = 'document_text.sync'
-					  AND state = 'available'
-					  AND attempted_at IS NULL
-					  AND args->>'document_id' = $1
-				`, tc.docID).Scan(&pending); err != nil {
-					t.Fatalf("count %s rows: %v", tc.docID, err)
-				}
-				if pending != 1 {
-					t.Fatalf("%s pending rows for %s = %d, want 1", tc.name, tc.docID, pending)
+				if got := countPendingSyncRows(t, ctx, tempDB, tc.docID); got != 1 {
+					t.Fatalf("%s pending rows for %s = %d, want 1", tc.name, tc.docID, got)
 				}
 			})
 		}
@@ -238,30 +299,17 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveInterleavingEd
 
 		waitForMigrationActivity(t, ctx, tempDB, "DROP INDEX CONCURRENTLY IF EXISTS public.river_job_document_text_sync_pending_idx")
 
-		// Execute two sequential enqueues for the same document_id while
-		// DROP INDEX CONCURRENTLY is blocked on reader1. Both must succeed
-		// promptly (<150ms) and leave ONLY 1 pending row (never 2 duplicates).
 		for call := 1; call <= 2; call++ {
 			callCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 			_, execErr := tempDB.ExecContext(callCtx, `SELECT public.enqueue_document_text_sync('doc_seq_invalid')`)
 			cancel()
 			if execErr != nil {
-				t.Fatalf("sequential enqueue #%d blocked or failed during invalid-index concurrent drop: %v", call, execErr)
+				t.Fatalf("sequential enqueue #%d failed during invalid-index concurrent drop: %v", call, execErr)
 			}
 		}
 
-		var duringDropCount int
-		if err := tempDB.QueryRowContext(ctx, `
-			SELECT count(*) FROM public.river_job
-			WHERE kind = 'document_text.sync'
-			  AND state = 'available'
-			  AND attempted_at IS NULL
-			  AND args->>'document_id' = 'doc_seq_invalid'
-		`).Scan(&duringDropCount); err != nil {
-			t.Fatalf("count doc_seq_invalid during drop: %v", err)
-		}
-		if duringDropCount != 1 {
-			t.Fatalf("sequential enqueues during invalid-index concurrent drop created %d rows, want 1", duringDropCount)
+		if got := countPendingSyncRows(t, ctx, tempDB, "doc_seq_invalid"); got != 1 {
+			t.Fatalf("sequential enqueues during invalid-index concurrent drop created %d rows, want 1", got)
 		}
 
 		if err := reader1.Commit(); err != nil {
@@ -272,18 +320,198 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveInterleavingEd
 		}
 		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after sequential enqueues during invalid-index drop")
 
-		var afterUpCount int
-		if err := tempDB.QueryRowContext(ctx, `
-			SELECT count(*) FROM public.river_job
-			WHERE kind = 'document_text.sync'
-			  AND state = 'available'
-			  AND attempted_at IS NULL
-			  AND args->>'document_id' = 'doc_seq_invalid'
-		`).Scan(&afterUpCount); err != nil {
-			t.Fatalf("count doc_seq_invalid after up: %v", err)
+		if got := countPendingSyncRows(t, ctx, tempDB, "doc_seq_invalid"); got != 1 {
+			t.Fatalf("post-upgrade rows for doc_seq_invalid = %d, want 1", got)
 		}
-		if afterUpCount != 1 {
-			t.Fatalf("post-upgrade rows for doc_seq_invalid = %d, want 1", afterUpCount)
+	})
+
+	t.Run("step3_lock_timeout_preserves_sequential_serializable_and_rr_dedup", func(t *testing.T) {
+		tempDB, provider := createTempMigration01059DB(t, controlURL)
+
+		if _, err := provider.UpTo(ctx, issue2333BaseVersion); err != nil {
+			t.Fatalf("goose UpTo %d: %v", issue2333BaseVersion, err)
+		}
+
+		blockerTx, err := tempDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin blockerTx: %v", err)
+		}
+		defer func() { _ = blockerTx.Rollback() }()
+		if _, err := blockerTx.ExecContext(ctx, `LOCK TABLE public.river_job IN ROW EXCLUSIVE MODE`); err != nil {
+			t.Fatalf("lock river_job: %v", err)
+		}
+
+		// Force Step 3 to abort on lock_timeout (55P03) right after Step 2b
+		// installs the transitional function.
+		timeoutProvider := openTimeoutGooseProvider(t, controlURL, tempDB, map[string]string{
+			"lock_timeout": "50ms",
+		})
+		_, upErr := timeoutProvider.UpTo(ctx, issue2333MigrationVersion)
+		if upErr == nil {
+			t.Fatal("expected Step 3 to fail on lock_timeout, got nil")
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(upErr, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("expected SQLSTATE 55P03 lock_timeout on Step 3, got: %v", upErr)
+		}
+		if err := blockerTx.Commit(); err != nil {
+			t.Fatalf("commit blockerTx: %v", err)
+		}
+
+		// Verify precondition: transitional function is active and unique index does not exist.
+		var fnDef string
+		if err := tempDB.QueryRowContext(ctx, `SELECT pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure)`).Scan(&fnDef); err != nil {
+			t.Fatalf("read function def after lock_timeout: %v", err)
+		}
+		if !strings.Contains(fnDef, "ShareRowExclusiveLock") {
+			t.Fatalf("expected Step 2b transitional function after Step 3 lock_timeout, got:\n%s", fnDef)
+		}
+		var idxExists bool
+		if err := tempDB.QueryRowContext(ctx, `SELECT to_regclass('public.river_job_document_text_sync_pending_idx') IS NOT NULL`).Scan(&idxExists); err != nil {
+			t.Fatalf("check index existence: %v", err)
+		}
+		if idxExists {
+			t.Fatal("expected river_job_document_text_sync_pending_idx absent after Step 3 lock_timeout")
+		}
+
+		// Sequential SERIALIZABLE and REPEATABLE READ calls MUST deduplicate
+		// cleanly to 1 pending job (never 2 claimable jobs).
+		for _, tc := range []struct {
+			name  string
+			iso   sql.IsolationLevel
+			docID string
+		}{
+			{name: "serializable", iso: sql.LevelSerializable, docID: "doc_lock_timeout_ser"},
+			{name: "repeatable_read", iso: sql.LevelRepeatableRead, docID: "doc_lock_timeout_rr"},
+		} {
+			for call := 1; call <= 2; call++ {
+				tx, beginErr := tempDB.BeginTx(ctx, &sql.TxOptions{Isolation: tc.iso})
+				if beginErr != nil {
+					t.Fatalf("%s call #%d begin: %v", tc.name, call, beginErr)
+				}
+				if _, execErr := tx.ExecContext(ctx, `SELECT public.enqueue_document_text_sync($1)`, tc.docID); execErr != nil {
+					_ = tx.Rollback()
+					t.Fatalf("%s call #%d enqueue: %v", tc.name, call, execErr)
+				}
+				if commitErr := tx.Commit(); commitErr != nil {
+					t.Fatalf("%s call #%d commit: %v", tc.name, call, commitErr)
+				}
+			}
+			if got := countPendingSyncRows(t, ctx, tempDB, tc.docID); got != 1 {
+				t.Fatalf("after Step 3 lock_timeout, two sequential %s calls left %d rows, want 1", tc.name, got)
+			}
+		}
+
+		// Retrying 01059 Up without lock_timeout must complete cleanly.
+		if _, err := provider.UpTo(ctx, issue2333MigrationVersion); err != nil {
+			t.Fatalf("retry goose UpTo %d after lock_timeout failed: %v", issue2333MigrationVersion, err)
+		}
+		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after retry following Step 3 lock_timeout")
+	})
+
+	t.Run("step4_timeout_retry_stalled_drop_dedups_sequential_read_committed", func(t *testing.T) {
+		tempDB, provider := createTempMigration01059DB(t, controlURL)
+
+		if _, err := provider.UpTo(ctx, issue2333BaseVersion); err != nil {
+			t.Fatalf("goose UpTo %d: %v", issue2333BaseVersion, err)
+		}
+
+		// Hold ROW EXCLUSIVE + active XID on messages so Step 3 succeeds (valid
+		// unique index + final lock-free function committed) and Step 4 times
+		// out (57014) on messages_room_visible_created_idx before Goose records 1059.
+		msgTx, err := tempDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin msgTx: %v", err)
+		}
+		defer func() { _ = msgTx.Rollback() }()
+		if _, err := msgTx.ExecContext(ctx, `LOCK TABLE public.messages IN ROW EXCLUSIVE MODE`); err != nil {
+			t.Fatalf("lock messages: %v", err)
+		}
+		var xid int64
+		if err := msgTx.QueryRowContext(ctx, `SELECT pg_current_xact_id()::text::bigint`).Scan(&xid); err != nil {
+			t.Fatalf("assign xid on msgTx: %v", err)
+		}
+
+		timeoutProvider := openTimeoutGooseProvider(t, controlURL, tempDB, map[string]string{
+			"statement_timeout": "250ms",
+		})
+		_, upErr := timeoutProvider.UpTo(ctx, issue2333MigrationVersion)
+		if upErr == nil {
+			t.Fatal("expected Step 4 to time out on messages lock, got nil")
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(upErr, &pgErr) || pgErr.Code != "57014" {
+			t.Fatalf("expected SQLSTATE 57014 statement_timeout on Step 4, got: %v", upErr)
+		}
+		if err := msgTx.Commit(); err != nil {
+			t.Fatalf("commit msgTx: %v", err)
+		}
+
+		// Verify precondition: Step 3 left the final lock-free function AND
+		// valid unique index active, while 01059 is not yet recorded by Goose.
+		var fnDef string
+		if err := tempDB.QueryRowContext(ctx, `SELECT pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure)`).Scan(&fnDef); err != nil {
+			t.Fatalf("read function def after Step 4 timeout: %v", err)
+		}
+		if strings.Contains(fnDef, "WHERE NOT EXISTS") {
+			t.Fatalf("expected Step 3 final lock-free function before retry, got:\n%s", fnDef)
+		}
+		var validBeforeRetry bool
+		if err := tempDB.QueryRowContext(ctx, `
+			SELECT COALESCE((SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass('public.river_job_document_text_sync_pending_idx')), false)
+		`).Scan(&validBeforeRetry); err != nil {
+			t.Fatalf("check unique index before retry: %v", err)
+		}
+		if !validBeforeRetry {
+			t.Fatal("expected valid river_job_document_text_sync_pending_idx before retry")
+		}
+
+		// Hold Reader 1 open on public.river_job so Retry's DROP INDEX
+		// CONCURRENTLY stalls after marking the index unready.
+		reader1, err := tempDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin reader1: %v", err)
+		}
+		defer func() { _ = reader1.Rollback() }()
+		var initialCount int
+		if err := reader1.QueryRowContext(ctx, `SELECT count(*) FROM public.river_job`).Scan(&initialCount); err != nil {
+			t.Fatalf("reader1 count: %v", err)
+		}
+
+		retryErrCh := make(chan error, 1)
+		go func() {
+			_, retryErr := provider.UpTo(ctx, issue2333MigrationVersion)
+			retryErrCh <- retryErr
+		}()
+
+		waitForMigrationActivity(t, ctx, tempDB, "DROP INDEX CONCURRENTLY IF EXISTS public.river_job_document_text_sync_pending_idx")
+
+		// Two sequential READ COMMITTED calls while Retry's DROP INDEX
+		// CONCURRENTLY is stalled behind Reader 1 MUST both complete promptly
+		// (<150ms) and leave ONLY 1 pending job (never 2 claimable duplicates).
+		for call := 1; call <= 2; call++ {
+			callCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+			_, execErr := tempDB.ExecContext(callCtx, `SELECT public.enqueue_document_text_sync('doc_retry_drop_rc')`)
+			cancel()
+			if execErr != nil {
+				t.Fatalf("sequential READ COMMITTED call #%d failed during stalled retry drop: %v", call, execErr)
+			}
+		}
+
+		if got := countPendingSyncRows(t, ctx, tempDB, "doc_retry_drop_rc"); got != 1 {
+			t.Fatalf("sequential READ COMMITTED calls during stalled retry drop left %d rows, want 1", got)
+		}
+
+		if err := reader1.Commit(); err != nil {
+			t.Fatalf("commit reader1: %v", err)
+		}
+		if err := <-retryErrCh; err != nil {
+			t.Fatalf("retry goose UpTo %d after Step 4 timeout failed: %v", issue2333MigrationVersion, err)
+		}
+		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after retry following Step 4 timeout")
+
+		if got := countPendingSyncRows(t, ctx, tempDB, "doc_retry_drop_rc"); got != 1 {
+			t.Fatalf("post-retry rows for doc_retry_drop_rc = %d, want 1", got)
 		}
 	})
 }

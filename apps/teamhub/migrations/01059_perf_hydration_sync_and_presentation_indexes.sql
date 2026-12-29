@@ -6,23 +6,28 @@
 --    pre-existing VALID index sharing one of the 8 index names with a
 --    mismatched table, uniqueness, key/INCLUDE list, or WHERE predicate before
 --    dropping or creating anything.
--- 2. Drop any leftover INVALID remnant of river_job_document_text_sync_pending_idx
---    non-blockingly (DROP INDEX CONCURRENTLY IF EXISTS; never queues
---    AccessExclusiveLock behind open readers) BEFORE installing the transitional
---    enqueue_document_text_sync function, so 01058's WHERE NOT EXISTS stays
---    active throughout any reader hold on DROP INDEX CONCURRENTLY.
+-- 2. Install a pre-drop safe enqueue_document_text_sync (pg_advisory_xact_lock
+--    + WHERE NOT EXISTS + EXCEPTION WHEN unique_violation) BEFORE dropping any
+--    leftover INVALID or prior-retry river_job_document_text_sync_pending_idx
+--    non-blockingly via top-level DROP INDEX CONCURRENTLY IF EXISTS (never
+--    queues AccessExclusiveLock behind open readers, and guarantees sequential
+--    calls cannot create duplicate claimable jobs even if a previous run
+--    finished Step 3 and timed out in Step 4).
 -- 3. Immediately before Step 3, install a transitional enqueue_document_text_sync
---    that acquires ROW EXCLUSIVE on public.river_job first, checks strict
---    pg_index readiness (indisvalid AND indisunique), skips WHERE NOT EXISTS for
---    ready indexes or SERIALIZABLE/REPEATABLE READ transactions (eliminating
---    SIREAD 40001 conflicts for reentrant ROW EXCLUSIVE writers while Step 3
---    waits next in the lock queue), and serializes READ COMMITTED pre-index
---    writes via pg_advisory_xact_lock + WHERE NOT EXISTS. Then atomically inside
---    one DO $$ transaction lock public.river_job IN SHARE ROW EXCLUSIVE MODE
---    (compatible with SELECT readers), deduplicate unattempted pending rows
---    safely (re-checking kind, state, and attempted_at IS NULL on the outer
---    DELETE so claimed running jobs are never deleted), create the valid
---    partial unique index, and install the final lock-free unique_violation body.
+--    that acquires ROW EXCLUSIVE on public.river_job first and only bypasses
+--    WHERE NOT EXISTS when (a) pg_index confirms a valid unique index, (b)
+--    SysCache pg_get_functiondef confirms Step 3's final body is already
+--    committed, or (c) Step 3's ShareRowExclusiveLock is actively present in
+--    pg_locks for a SERIALIZABLE/REPEATABLE READ caller (so if Step 3 aborts
+--    on lock_timeout, sequential SERIALIZABLE/REPEATABLE READ calls fall back
+--    to advisory-locked WHERE NOT EXISTS immediately, while 16 reentrant
+--    SERIALIZABLE writers racing an active Step 3 still commit 16/16 with zero
+--    40001). Then atomically inside one DO $$ transaction lock public.river_job
+--    IN SHARE ROW EXCLUSIVE MODE (compatible with SELECT readers), deduplicate
+--    unattempted pending rows safely (re-checking kind, state, and
+--    attempted_at IS NULL on the outer DELETE so claimed running jobs are
+--    never deleted), create the valid partial unique index, and install the
+--    final lock-free unique_violation body.
 -- 4. Drop any leftover INVALID remnants and build the 7 large-table non-unique
 --    hydration/status indexes CONCURRENTLY (river_job is already upgraded, so
 --    a lock on messages never delays enqueue_document_text_sync).
@@ -128,16 +133,54 @@ BEGIN
 END $$;
 -- +goose StatementEnd
 
+-- Step 2a-pre: Install a safe pre-drop enqueue_document_text_sync BEFORE
+-- DROP INDEX CONCURRENTLY so even on a retry after a post-Step-3 timeout
+-- (where the final lock-free function was already active), concurrent callers
+-- during a stalled DROP INDEX CONCURRENTLY still deduplicate via advisory lock
+-- + WHERE NOT EXISTS and never create duplicate claimable jobs.
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_constraint text;
+BEGIN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('document_text.sync:' || target_document_id, 0)
+    );
+    BEGIN
+        INSERT INTO river_job(kind, queue, args, max_attempts)
+        SELECT 'document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6
+        WHERE NOT EXISTS (
+            SELECT 1 FROM river_job job
+            WHERE job.kind = 'document_text.sync'
+              AND job.state IN ('available', 'scheduled')
+              AND job.attempted_at IS NULL
+              AND job.args ->> 'document_id' = target_document_id);
+        IF FOUND THEN
+            PERFORM notify_river_queue('indexing');
+        END IF;
+    EXCEPTION WHEN unique_violation THEN
+        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+        IF v_constraint <> 'river_job_document_text_sync_pending_idx' THEN
+            RAISE;
+        END IF;
+    END;
+END $$;
+-- +goose StatementEnd
+
 -- Step 2a: Clean any leftover INVALID or prior-attempt river_job index
--- non-blockingly BEFORE installing the transitional function
+-- non-blockingly AFTER Step 2a-pre has protected enqueue_document_text_sync
 -- (ShareUpdateExclusiveLock only; never queues AccessExclusiveLock behind open
--- SELECT readers, and keeps 01058's WHERE NOT EXISTS active during any wait).
+-- SELECT readers).
 DROP INDEX CONCURRENTLY IF EXISTS public.river_job_document_text_sync_pending_idx;
 
 -- Step 2b: Immediately before Step 3, install the transitional
 -- enqueue_document_text_sync so concurrent callers across Step 3 never hit
 -- unhandled 23505, 42P10, or 40001 errors (including reentrant SERIALIZABLE or
--- REPEATABLE READ transactions that already hold ROW EXCLUSIVE on river_job).
+-- REPEATABLE READ transactions that already hold ROW EXCLUSIVE on river_job),
+-- while falling back immediately to advisory-locked WHERE NOT EXISTS if Step 3
+-- aborts on lock_timeout.
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
     LANGUAGE plpgsql
@@ -145,6 +188,9 @@ CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id 
 DECLARE
     v_constraint text;
     v_index_ready boolean;
+    v_final_installed boolean;
+    v_upgrade_active boolean;
+    v_fn_def text;
 BEGIN
     LOCK TABLE public.river_job IN ROW EXCLUSIVE MODE;
 
@@ -161,8 +207,32 @@ BEGIN
           AND i.indisunique
     ) INTO v_index_ready;
 
+    -- Read pg_proc via SysCache (CatalogSnapshot) so pre-existing REPEATABLE
+    -- READ and SERIALIZABLE snapshots waking up after Step 3 commits observe
+    -- that Step 3's final lock-free body and valid unique index are installed.
+    v_fn_def := pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure);
+    v_final_installed := pg_catalog.strpos(v_fn_def, 'ShareRowExclusiveLock') = 0
+        AND pg_catalog.strpos(v_fn_def, 'WHERE NOT EXISTS') = 0;
+
+    -- Allow pre-index SERIALIZABLE/REPEATABLE READ bypass ONLY while Step 3's
+    -- ShareRowExclusiveLock on public.river_job is actively held or queued.
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_locks l
+        WHERE l.locktype = 'relation'
+          AND l.database = (
+              SELECT d.oid
+              FROM pg_catalog.pg_database d
+              WHERE d.datname = pg_catalog.current_database()
+          )
+          AND l.relation = 'public.river_job'::regclass
+          AND l.mode = 'ShareRowExclusiveLock'
+    ) INTO v_upgrade_active;
+
     IF v_index_ready
-       OR pg_catalog.current_setting('transaction_isolation') IN ('serializable', 'repeatable read')
+       OR v_final_installed
+       OR (v_upgrade_active
+           AND pg_catalog.current_setting('transaction_isolation') IN ('serializable', 'repeatable read'))
     THEN
         BEGIN
             INSERT INTO river_job(kind, queue, args, max_attempts)
