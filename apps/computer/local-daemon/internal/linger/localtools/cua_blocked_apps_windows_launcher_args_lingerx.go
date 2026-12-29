@@ -12,9 +12,9 @@ import (
 
 var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\|%[a-z0-9_()]+%[\\/])[^\r\n"'&|;<>]+?\.(?:appref-ms|exe|lnk|url|com|scr|pif|bat|cmd|msi|vbs|vbe|ps1|hta|wsf|wsh|js|jse)\b`)
 
-// windowsForfilesHexEscapePattern matches printable ASCII 0x20-0x7E escapes
-// decoded by Windows forfiles.exe /c (including 0x22 quotes and 0x31 '1').
-var windowsForfilesHexEscapePattern = regexp.MustCompile(`(?i)0x(?:[2-6][0-9a-f]|7[0-9a-e])`)
+// windowsForfilesHexEscapePattern matches TAB (0x09) and printable ASCII
+// 0x20-0x7E escapes decoded by Windows forfiles.exe /c.
+var windowsForfilesHexEscapePattern = regexp.MustCompile(`(?i)0x(?:09|[2-6][0-9a-f]|7[0-9a-e])`)
 
 func decodeWindowsForfilesHexEscapes(raw string) string {
 	return windowsForfilesHexEscapePattern.ReplaceAllStringFunc(raw, func(m string) string {
@@ -46,35 +46,61 @@ func analyzeWindowsShellSegment(seg windowsShellSegment, dialect windowsShellDia
 	}
 	argv := seg.argv
 	quoted := seg.quoted
+	var elseArgv []string
+	var elseQuoted []bool
 	if dialect == winShellDialectCmd {
 		argv, quoted = stripWindowsCmdCommandPrefixes(argv, quoted)
+		argv, quoted, elseArgv, elseQuoted = splitWindowsCmdIfElseBranches(argv, quoted)
 	} else {
+		argv, quoted = stripPowerShellInvocationPrefixes(argv, quoted)
+		argv, quoted, _ = stripPowerShellAssignmentPrefix(argv, quoted)
 		argv, quoted = stripPowerShellInvocationPrefixes(argv, quoted)
 	}
 	if len(argv) == 0 {
 		return nil, true
 	}
 
+	var elseCands []*permission.Desktop
+	if len(elseArgv) > 0 {
+		elseSeg := windowsShellSegment{
+			argv:       elseArgv,
+			quoted:     elseQuoted,
+			rawText:    strings.Join(elseArgv, " "),
+			unsafeMeta: seg.unsafeMeta,
+		}
+		if ec, ok := analyzeWindowsShellSegment(elseSeg, dialect, depth+1); ok {
+			elseCands = ec
+		} else {
+			elseCands = extractWindowsCommandArgCandidatesPlain(elseSeg.rawText, true, 0)
+		}
+	}
+
 	if !seg.unsafeMeta {
 		if isSafeWindowsPrintSegment(seg, dialect) {
-			return windowsDesktopCandidatesFromResolvedPath(argv[0], true), true
+			return append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), elseCands...), true
 		}
 		if schtasksExes, ok := parseReadOnlyWindowsSchtasksQueryCommand(seg.rawText); ok {
 			var out []*permission.Desktop
 			for _, exe := range schtasksExes {
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
 			}
-			return out, true
+			return append(out, elseCands...), true
 		}
 		if serviceExes, ok := parseReadOnlyWindowsServiceQueryCommand(seg.rawText); ok {
 			var out []*permission.Desktop
 			for _, exe := range serviceExes {
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
 			}
-			return out, true
+			return append(out, elseCands...), true
+		}
+		if dialect == winShellDialectPowerShell && isWindowsPowerShellIEXCmdlet(argv[0]) {
+			if expr, ok := extractWindowsPowerShellIEXArg(argv[1:]); ok {
+				return append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), extractWindowsPowerShellCommandCandidates(expr, depth+1)...), true
+			}
+			return nil, false
 		}
 		if dialect == winShellDialectPowerShell && isWindowsPowerShellStartProcessCmdlet(argv[0]) {
-			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:]); ok {
+			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:], quotedAfter(quoted, 1)); ok {
 				if subCands, handled := analyzeWindowsUnwrappedTarget(targetExe, targetArgs, depth+1); handled {
 					return append(windowsDesktopCandidatesFromResolvedPath(argv[0], true), subCands...), true
 				}
@@ -82,15 +108,16 @@ func analyzeWindowsShellSegment(seg windowsShellSegment, dialect windowsShellDia
 			return nil, false
 		}
 		if subCands, handled := analyzeWindowsCommandInvocationQuoted(argv[0], argv[1:], quotedAfter(quoted, 1), depth+1); handled {
-			return subCands, true
+			return append(subCands, elseCands...), true
 		}
-		return extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0), true
+		return append(extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0), elseCands...), true
 	}
 
 	// Segment contains unsafe shell metacharacters: fail closed by taking the
 	// UNION of generic plain extraction with structured launcher/wrapper,
-	// Start-Process, and embedded PowerShell `{ ... }` scriptblock analysis.
-	out := extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0)
+	// Start-Process, iex, PowerShell `$(...)` / condition `(...)` / `{...}`
+	// blocks, and cmd else-branches.
+	out := append(extractWindowsCommandArgCandidatesPlain(seg.rawText, true, 0), elseCands...)
 	if dialect == winShellDialectPowerShell {
 		for _, block := range extractPowerShellEmbeddedScriptBlocks(seg.rawText) {
 			if blockCands, handled := resolveStructuredWindowsShellString(block, winShellDialectPowerShell, depth+1); handled {
@@ -99,8 +126,27 @@ func analyzeWindowsShellSegment(seg windowsShellSegment, dialect windowsShellDia
 				out = append(out, extractWindowsCommandArgCandidatesPlain(block, true, 0)...)
 			}
 		}
+		for _, subExpr := range extractPowerShellSubexpressions(seg.rawText) {
+			if subCands, handled := resolveStructuredWindowsShellString(subExpr, winShellDialectPowerShell, depth+1); handled {
+				out = append(out, subCands...)
+			} else {
+				out = append(out, extractWindowsCommandArgCandidatesPlain(subExpr, true, 0)...)
+			}
+		}
+		for _, condExpr := range extractPowerShellConditionParens(seg.rawText) {
+			if condCands, handled := resolveStructuredWindowsShellString(condExpr, winShellDialectPowerShell, depth+1); handled {
+				out = append(out, condCands...)
+			} else {
+				out = append(out, extractWindowsCommandArgCandidatesPlain(condExpr, true, 0)...)
+			}
+		}
+		if isWindowsPowerShellIEXCmdlet(argv[0]) {
+			if expr, ok := extractWindowsPowerShellIEXArg(argv[1:]); ok {
+				out = append(out, extractWindowsPowerShellCommandCandidates(expr, depth+1)...)
+			}
+		}
 		if isWindowsPowerShellStartProcessCmdlet(argv[0]) {
-			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:]); ok {
+			if targetExe, targetArgs, ok := unwrapWindowsPowerShellStartProcess(seg.rawText, argv[1:], quotedAfter(quoted, 1)); ok {
 				if subCands, handled := analyzeWindowsUnwrappedTarget(targetExe, targetArgs, depth+1); handled {
 					out = append(out, subCands...)
 				}
@@ -126,7 +172,9 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 			if _, ok := unwrapPowerShellScriptBlock(seg.rawText); ok {
 				return true
 			}
-			if len(extractPowerShellEmbeddedScriptBlocks(seg.rawText)) > 0 {
+			if len(extractPowerShellEmbeddedScriptBlocks(seg.rawText)) > 0 ||
+				len(extractPowerShellSubexpressions(seg.rawText)) > 0 ||
+				len(extractPowerShellConditionParens(seg.rawText)) > 0 {
 				return true
 			}
 		}
@@ -141,11 +189,13 @@ func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windo
 			argv, _ = stripWindowsCmdCommandPrefixes(argv, nil)
 		} else {
 			argv, _ = stripPowerShellInvocationPrefixes(argv, nil)
+			argv, _, _ = stripPowerShellAssignmentPrefix(argv, nil)
+			argv, _ = stripPowerShellInvocationPrefixes(argv, nil)
 		}
 		if len(argv) == 0 {
 			continue
 		}
-		if dialect == winShellDialectPowerShell && isWindowsPowerShellStartProcessCmdlet(argv[0]) {
+		if dialect == winShellDialectPowerShell && (isWindowsPowerShellStartProcessCmdlet(argv[0]) || isWindowsPowerShellIEXCmdlet(argv[0])) {
 			return true
 		}
 		if windowsStructuredLauncherKindForExe(argv[0]) != winStructuredLauncherNone ||
@@ -180,6 +230,10 @@ func resolveStructuredWindowsShellString(raw string, dialect windowsShellDialect
 }
 
 func resolveStructuredWindowsArgvSegments(rest []string, dialect windowsShellDialect, depth int) ([]*permission.Desktop, bool) {
+	return resolveStructuredWindowsArgvSegmentsQuoted(rest, nil, dialect, depth)
+}
+
+func resolveStructuredWindowsArgvSegmentsQuoted(rest []string, quoted []bool, dialect windowsShellDialect, depth int) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth || len(rest) == 0 {
 		return nil, false
 	}
@@ -193,25 +247,30 @@ func resolveStructuredWindowsArgvSegments(rest []string, dialect windowsShellDia
 		segs      []windowsShellSegment
 		curArgv   []string
 		curQuoted []bool
-		unsafe    bool
 	)
 	flush := func(pipedOut bool) {
 		if len(curArgv) > 0 {
 			cleanArgv, cleanQuoted, hasRedir, unsafeRedir := stripBenignWindowsRedirections(curArgv, curQuoted)
+			unsafeClean := unsafeRedir
+			for _, tok := range cleanArgv {
+				if strings.ContainsAny(tok, "&|()%!^`$\r\n{}") {
+					unsafeClean = true
+					break
+				}
+			}
 			segs = append(segs, windowsShellSegment{
 				argv:        cleanArgv,
 				quoted:      cleanQuoted,
 				rawText:     strings.Join(curArgv, " "),
 				pipedOut:    pipedOut,
 				hasRedirect: hasRedir,
-				unsafeMeta:  unsafe || unsafeRedir,
+				unsafeMeta:  unsafeClean,
 			})
 		}
 		curArgv = nil
 		curQuoted = nil
-		unsafe = false
 	}
-	for _, elem := range rest {
+	for i, elem := range rest {
 		trimmed := strings.TrimSpace(elem)
 		switch trimmed {
 		case "&&", "||", "&":
@@ -221,11 +280,8 @@ func resolveStructuredWindowsArgvSegments(rest []string, dialect windowsShellDia
 			flush(true)
 			continue
 		}
-		wasQuoted := len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"'
+		wasQuoted := (i < len(quoted) && quoted[i]) || (len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"')
 		unwrapped := unwrapMatchingQuotes(trimmed)
-		if strings.ContainsAny(unwrapped, "&|()%!^`$\r\n{}") {
-			unsafe = true
-		}
 		curArgv = append(curArgv, unwrapped)
 		curQuoted = append(curQuoted, wasQuoted)
 	}
@@ -253,58 +309,146 @@ func analyzeWindowsCommandInvocationQuoted(exe string, args []string, quoted []b
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
-	exeCands := windowsDesktopCandidatesFromResolvedPath(exe, true)
-	if kind := windowsStructuredLauncherKindForExe(exe); kind != winStructuredLauncherNone {
-		cands, ok := analyzeWindowsStructuredLauncherArgs(kind, args, depth)
-		if !ok {
+	var exeCands []*permission.Desktop
+	// Iteratively peel flat wrapper chains (cmd /c|/r, start, conhost, pcalua)
+	// in O(N) without exhausting recursion depth on 40x+ nested chains.
+	const maxFlatUnwrapSteps = 256
+	for step := 0; step < maxFlatUnwrapSteps; step++ {
+		exeCands = append(exeCands, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
+		if kind := windowsStructuredLauncherKindForExe(exe); kind != winStructuredLauncherNone {
+			cands, ok := analyzeWindowsStructuredLauncherArgs(kind, args, depth)
+			if !ok {
+				return nil, false
+			}
+			return append(exeCands, cands...), true
+		}
+		switch windowsWrapperKindForExe(exe) {
+		case winWrapperCmd:
+			rest, restQ, ok := extractWindowsCmdWrappedRestQuoted(args, quoted)
+			if !ok {
+				return nil, false
+			}
+			// Peel flat single-segment cmd /c chains iteratively when safe.
+			if len(rest) == 1 {
+				unwrapped := unwrapCmdOuterCommandQuotes(rest[0])
+				segs := splitWindowsShellCommandSegments(unwrapped, winShellDialectCmd)
+				if len(segs) == 1 && !segs[0].unsafeMeta && len(segs[0].argv) >= 2 {
+					innerArgv, innerQ := stripWindowsCmdCommandPrefixes(segs[0].argv, segs[0].quoted)
+					if len(innerArgv) >= 2 && isWindowsCmdLauncher(innerArgv[0]) {
+						exe = innerArgv[0]
+						args = innerArgv[1:]
+						quoted = quotedAfter(innerQ, 1)
+						continue
+					}
+				}
+			} else if len(rest) >= 2 && isWindowsCmdLauncher(rest[0]) {
+				exe = rest[0]
+				args = rest[1:]
+				quoted = quotedAfter(restQ, 1)
+				continue
+			}
+			if segCands, handled := resolveStructuredWindowsArgvSegmentsQuoted(rest, restQ, winShellDialectCmd, depth); handled {
+				return append(exeCands, segCands...), true
+			}
 			return nil, false
-		}
-		return append(exeCands, cands...), true
-	}
-	switch windowsWrapperKindForExe(exe) {
-	case winWrapperCmd:
-		if rest, ok := extractWindowsCmdWrappedRest(args); ok {
-			if segCands, handled := resolveStructuredWindowsArgvSegments(rest, winShellDialectCmd, depth); handled {
-				return append(exeCands, segCands...), true
+		case winWrapperPowerShell:
+			if rest, ok := extractWindowsPowerShellCommandRest(args); ok {
+				if segCands, handled := resolveStructuredWindowsArgvSegments(rest, winShellDialectPowerShell, depth); handled {
+					return append(exeCands, segCands...), true
+				}
 			}
-		}
-		return nil, false
-	case winWrapperPowerShell:
-		if rest, ok := extractWindowsPowerShellCommandRest(args); ok {
-			if segCands, handled := resolveStructuredWindowsArgvSegments(rest, winShellDialectPowerShell, depth); handled {
-				return append(exeCands, segCands...), true
+			return nil, false
+		case winWrapperStart:
+			targetExe, targetRest, targetQ, ok := unwrapWindowsStartTarget(args, quoted)
+			if !ok {
+				return nil, false
 			}
-		}
-		return nil, false
-	case winWrapperStart:
-		if targetExe, targetRest, ok := unwrapWindowsStartTarget(args, quoted); ok {
+			if strings.HasPrefix(strings.TrimSpace(unwrapMatchingQuotes(targetExe)), "-") {
+				return nil, false
+			}
+			if windowsWrapperKindForExe(targetExe) != winWrapperNone || windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone {
+				exe = targetExe
+				args = targetRest
+				quoted = targetQ
+				continue
+			}
+			if subCands, handled := analyzeWindowsUnwrappedTargetQuoted(targetExe, targetRest, targetQ, depth+1); handled {
+				return append(exeCands, subCands...), true
+			}
+			return nil, false
+		case winWrapperConhost:
+			targetExe, targetRest, ok := unwrapWindowsConhostTarget(args)
+			if !ok {
+				return nil, false
+			}
+			if strings.HasPrefix(strings.TrimSpace(unwrapMatchingQuotes(targetExe)), "-") {
+				return nil, false
+			}
+			if windowsWrapperKindForExe(targetExe) != winWrapperNone || windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone {
+				exe = targetExe
+				args = targetRest
+				quoted = nil
+				continue
+			}
 			if subCands, handled := analyzeWindowsUnwrappedTarget(targetExe, targetRest, depth+1); handled {
 				return append(exeCands, subCands...), true
 			}
-		}
-		return nil, false
-	case winWrapperConhost:
-		if targetExe, targetRest, ok := unwrapWindowsConhostTarget(args); ok {
-			if subCands, handled := analyzeWindowsUnwrappedTarget(targetExe, targetRest, depth+1); handled {
-				return append(exeCands, subCands...), true
+			return nil, false
+		case winWrapperWT:
+			if wtCands, handled := analyzeWindowsWTArgs(args, depth+1); handled {
+				return append(exeCands, wtCands...), true
 			}
-		}
-		return nil, false
-	case winWrapperWT:
-		if wtCands, handled := analyzeWindowsWTArgs(args, depth+1); handled {
-			return append(exeCands, wtCands...), true
-		}
-		return nil, false
-	case winWrapperPcalua:
-		if targetExe, targetArgs, ok := unwrapWindowsPcaluaTarget(args); ok {
+			return nil, false
+		case winWrapperPcalua:
+			targetExe, targetArgs, ok := unwrapWindowsPcaluaTarget(args)
+			if !ok {
+				return nil, false
+			}
+			if windowsWrapperKindForExe(targetExe) != winWrapperNone || windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone {
+				exe = targetExe
+				args = targetArgs
+				quoted = nil
+				continue
+			}
 			if subCands, handled := analyzeWindowsUnwrappedTarget(targetExe, targetArgs, depth+1); handled {
 				return append(exeCands, subCands...), true
 			}
+			return nil, false
+		case winWrapperWSL:
+			targetExe, targetRest, posixCmd, ok := unwrapWindowsWSLTarget(args)
+			if !ok {
+				return nil, false
+			}
+			if posixCmd != "" {
+				if subCands, handled := analyzePosixShellCommandString(posixCmd, depth+1); handled {
+					return append(exeCands, subCands...), true
+				}
+				return nil, false
+			}
+			if subCands, handled := analyzeWindowsUnwrappedTarget(targetExe, targetRest, depth+1); handled {
+				return append(exeCands, subCands...), true
+			}
+			return nil, false
+		case winWrapperPosixShell:
+			posixCmd, directExe, directRest, ok := unwrapWindowsPosixShellTarget(args)
+			if !ok {
+				return nil, false
+			}
+			if posixCmd != "" {
+				if subCands, handled := analyzePosixShellCommandString(posixCmd, depth+1); handled {
+					return append(exeCands, subCands...), true
+				}
+				return nil, false
+			}
+			if subCands, handled := analyzeWindowsUnwrappedTarget(directExe, directRest, depth+1); handled {
+				return append(exeCands, subCands...), true
+			}
+			return nil, false
+		default:
+			return nil, false
 		}
-		return nil, false
-	default:
-		return nil, false
 	}
+	return nil, false
 }
 
 // resolveStructuredWindowsLaunchPayloadCandidates inspects EVERY recognized
@@ -319,7 +463,7 @@ func resolveStructuredWindowsLaunchPayloadCandidates(items []string, launchRefs 
 	var (
 		out                []*permission.Desktop
 		seenStructured     [6]bool
-		seenWrapper        [7]bool
+		seenWrapper        [winWrapperCount]bool
 		recognizedCount    int
 		allHandled         = true
 		hasUnknownIndirect bool
@@ -364,197 +508,8 @@ func resolveStructuredWindowsLaunchPayloadCandidates(items []string, launchRefs 
 	return out, true
 }
 
-func stepWindowsFallbackWrapperPrefix(argv []string, quoted []bool, i int) (int, bool) {
-	tok := unwrapMatchingQuotes(strings.TrimSpace(argv[i]))
-	cleaned := strings.TrimLeft(tok, "@(")
-	if foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(cleaned); valid && foundCK && inlineCmd != "" {
-		cleaned = strings.TrimLeft(inlineCmd, "@(")
-	}
-	low := strings.ToLower(cleaned)
-	if low == "" || low == "call" || low == "&" || low == "." || low == "{" {
-		return i + 1, true
-	}
-	wk := windowsWrapperKindForExe(cleaned)
-	if wk == winWrapperNone && (low == "new-tab" || low == "nt" || low == "split-pane" || low == "sp") {
-		wk = winWrapperWT
-	}
-	isSudo := windowsStructuredLauncherKindForExe(cleaned) == winStructuredLauncherSudo
-	if wk == winWrapperNone && !isSudo && !isWindowsIndirectLauncher(cleaned) {
-		return i, false
-	}
-	nextIdx := i + 1
-	for nextIdx < len(argv) {
-		uArg := unwrapMatchingQuotes(strings.TrimSpace(argv[nextIdx]))
-		lowArg := strings.ToLower(uArg)
-		if uArg == "" || uArg == "--" {
-			nextIdx++
-			if uArg == "--" {
-				break
-			}
-			continue
-		}
-		switch wk {
-		case winWrapperCmd:
-			foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(uArg)
-			if valid {
-				if foundCK && inlineCmd != "" {
-					// Leave `/ctar` at nextIdx for the outer loop to inspect.
-					return nextIdx, true
-				}
-				nextIdx++
-				continue
-			}
-			return nextIdx, true
-		case winWrapperPowerShell:
-			if isPowerShellCommandFlag(lowArg) {
-				nextIdx++
-				continue
-			}
-			if ok, takesVal := isWindowsPowerShellBenignStartupFlag(lowArg); ok {
-				nextIdx++
-				if takesVal && nextIdx < len(argv) {
-					nextIdx++
-				}
-				continue
-			}
-			return nextIdx, true
-		case winWrapperStart:
-			isQ := nextIdx < len(quoted) && quoted[nextIdx]
-			if isQ && nextIdx+1 < len(argv) {
-				nextIdx++
-				continue
-			}
-			if known, takesVal := isWindowsStartSwitch(lowArg); known {
-				nextIdx++
-				if takesVal && nextIdx < len(argv) {
-					nextIdx++
-				}
-				continue
-			}
-			return nextIdx, true
-		case winWrapperConhost:
-			if lowArg == "0xffffffff" || lowArg == "-forcev1" || lowArg == "--headless" {
-				nextIdx++
-				continue
-			}
-			if lowArg == "--width" || lowArg == "--height" {
-				nextIdx += 2
-				continue
-			}
-			return nextIdx, true
-		case winWrapperWT:
-			if lowArg == "new-tab" || lowArg == "nt" || lowArg == "split-pane" || lowArg == "sp" {
-				nextIdx++
-				continue
-			}
-			if known, takesVal := isWindowsWTKnownFlag(uArg); known {
-				nextIdx++
-				if takesVal && nextIdx < len(argv) {
-					nextIdx++
-				}
-				continue
-			}
-			return nextIdx, true
-		case winWrapperPcalua:
-			if lowArg == "-m" || lowArg == "/m" || lowArg == "-a" || lowArg == "/a" || lowArg == "-c" || lowArg == "/c" {
-				nextIdx++
-				continue
-			}
-			return nextIdx, true
-		}
-		if isSudo {
-			if lowArg == "run" {
-				nextIdx++
-				continue
-			}
-			if strings.HasPrefix(lowArg, "--") {
-				flagName := lowArg[2:]
-				nextIdx++
-				if !strings.ContainsRune(flagName, '=') && isWindowsSudoLongValueFlag(flagName) && nextIdx < len(argv) {
-					nextIdx++
-				}
-				continue
-			}
-			if len(uArg) >= 2 && uArg[0] == '-' {
-				nextIdx++
-				if consumesNextWindowsSudoShortFlagArg(uArg[1:]) && nextIdx < len(argv) {
-					nextIdx++
-				}
-				continue
-			}
-			return nextIdx, true
-		}
-		if strings.HasPrefix(lowArg, "-") || strings.HasPrefix(lowArg, "/") {
-			nextIdx++
-			continue
-		}
-		break
-	}
-	return nextIdx, true
-}
-
-// extractWindowsScopedLauncherFallbackCandidates provides defense-in-depth when
-// any shell string falls back to extractWindowsCommandArgCandidatesPlain (for
-// example after exceeding maxWindowsCommandInspectDepth or passing through an
-// unrecognized wrapper). It steps strictly across per-wrapper flag tables and
-// never activates after arbitrary non-wrapper commands such as echo or findstr.
 func extractWindowsScopedLauncherFallbackCandidates(raw string) []*permission.Desktop {
-	// Split with PowerShell dialect in fail-closed Plain fallback so semicolon-
-	// separated segments (such as deep wt/powershell fallbacks) are inspected too.
-	segs := splitWindowsShellCommandSegments(raw, winShellDialectPowerShell)
-	var out []*permission.Desktop
-	for _, seg := range segs {
-		if len(seg.argv) < 2 {
-			continue
-		}
-		if isSafeWindowsPrintSegment(seg, winShellDialectCmd) || isSafeWindowsPrintSegment(seg, winShellDialectPowerShell) {
-			continue
-		}
-		argv, quoted := stripWindowsCmdCommandPrefixes(seg.argv, seg.quoted)
-		for i := 0; i < len(argv); {
-			tok := unwrapMatchingQuotes(strings.TrimSpace(argv[i]))
-			if tok == "--" {
-				break
-			}
-			cleaned := strings.TrimLeft(tok, "@(")
-			if foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(cleaned); valid && foundCK && inlineCmd != "" {
-				cleaned = strings.TrimLeft(inlineCmd, "@(")
-			}
-			kind := windowsStructuredLauncherKindForExe(cleaned)
-			if kind != winStructuredLauncherNone && kind != winStructuredLauncherSudo {
-				var extracted []string
-				if kind == winStructuredLauncherTar {
-					extracted = extractWindowsTarCommandArgs(argv[i+1:])
-				} else {
-					extracted = extractWindowsOpenSSHCommandArgs(kind, argv[i+1:])
-				}
-				for _, cmdStr := range extracted {
-					unwrapped := unwrapMatchingQuotes(strings.TrimSpace(cmdStr))
-					if unwrapped == "" {
-						continue
-					}
-					out = append(out, windowsDesktopCandidatesFromResolvedPath(unwrapped, true)...)
-					for _, subTok := range tokenizeWindowsShellString(unwrapped) {
-						subTok = strings.TrimSpace(subTok)
-						if subTok == "" || isWindowsShellFlagToken(subTok) || permission.IsGenericWebURI(subTok) {
-							continue
-						}
-						out = append(out, windowsDesktopCandidatesFromResolvedPath(subTok, true)...)
-						if unesc := stripUnmatchedWindowsBraces(stripWindowsShellEscapes(subTok)); unesc != "" && unesc != subTok {
-							out = append(out, windowsDesktopCandidatesFromResolvedPath(unesc, true)...)
-						}
-					}
-				}
-				break
-			}
-			nextIdx, stepped := stepWindowsFallbackWrapperPrefix(argv, quoted, i)
-			if !stepped || nextIdx <= i {
-				break
-			}
-			i = nextIdx
-		}
-	}
-	return out
+	return extractWindowsTailSliceFallbackFromString(raw)
 }
 
 func extractWindowsPowerShellCommandCandidates(raw string, depth int) []*permission.Desktop {
@@ -744,10 +699,15 @@ func windowsDesktopCandidatesFromLaunchPayload(step map[string]any, launchRefs [
 	if handled {
 		return out
 	}
+	// Pillar 3: NEVER shatter argItems element-by-element without also running
+	// the full ordered tail-slice fallback scanner whenever an indirect launcher
+	// falls back (unknown flag, unsafeMeta, depth overflow, or custom wrapper).
+	if isIndirect && len(argItems) > 1 {
+		out = append(out, extractWindowsTailSliceFallbackCandidates(argItems, nil, 0)...)
+	}
 	isPosixShell := false
 	for _, ref := range launchRefs {
-		base := normalizeWindowsLauncherBase(ref)
-		if base == "bash" || base == "wsl" {
+		if isWindowsPosixShellWrapper(ref) || isWindowsWSLWrapper(ref) {
 			isPosixShell = true
 			break
 		}
@@ -768,7 +728,11 @@ func windowsDesktopCandidatesFromLaunchPayload(step map[string]any, launchRefs [
 			continue
 		}
 		if isPosixShell {
-			out = append(out, extractWindowsPowerShellCommandCandidates(item, 0)...)
+			if posixCands, ok := analyzePosixShellCommandString(item, 0); ok {
+				out = append(out, posixCands...)
+			} else {
+				out = append(out, extractWindowsPowerShellCommandCandidates(item, 0)...)
+			}
 		} else {
 			out = append(out, extractWindowsCommandArgCandidates(item, isIndirect, 0)...)
 		}

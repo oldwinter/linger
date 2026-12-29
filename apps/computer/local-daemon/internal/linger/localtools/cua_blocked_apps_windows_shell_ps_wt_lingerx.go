@@ -7,30 +7,27 @@ import (
 )
 
 func matchPowerShellCommandFlag(tok string) (matched bool, inlineCmd string, hasColon bool) {
-	s := strings.TrimSpace(tok)
+	s := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
 	if len(s) < 2 || (s[0] != '-' && s[0] != '/') {
 		return false, "", false
 	}
 	flagPart, valPart, colon := strings.Cut(s[1:], ":")
-	if !isUnambiguousOptionPrefix(strings.ToLower(flagPart), "command", 1) {
+	if !isUnambiguousOptionPrefix(asciiLowerString(flagPart), "command", 1) {
 		return false, "", false
 	}
 	return true, strings.TrimSpace(valPart), colon
 }
 
-func isPowerShellCommandFlag(low string) bool {
-	matched, _, _ := matchPowerShellCommandFlag(low)
-	return matched
-}
-
-func isWindowsPowerShellBenignStartupFlag(low string) (matched bool, takesVal bool) {
+func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bool) {
+	low := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(raw)))
 	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
 		return false, false
 	}
 	body, _, hasColon := strings.Cut(low[1:], ":")
 	switch {
 	case isUnambiguousOptionPrefix(body, "noprofile", 3),
-		isUnambiguousOptionPrefix(body, "noninteractive", 4),
+		isUnambiguousOptionPrefix(body, "noninteractive", 3),
+		isUnambiguousOptionPrefix(body, "interactive", 3),
 		isUnambiguousOptionPrefix(body, "nologo", 3),
 		body == "sta", body == "mta",
 		isUnambiguousOptionPrefix(body, "noexit", 3),
@@ -39,9 +36,13 @@ func isWindowsPowerShellBenignStartupFlag(low string) (matched bool, takesVal bo
 	case body == "ep",
 		isUnambiguousOptionPrefix(body, "executionpolicy", 2),
 		isUnambiguousOptionPrefix(body, "windowstyle", 1),
+		isUnambiguousOptionPrefix(body, "version", 1),
 		body == "if", isUnambiguousOptionPrefix(body, "inputformat", 2),
 		body == "of", isUnambiguousOptionPrefix(body, "outputformat", 2),
-		body == "wd", isUnambiguousOptionPrefix(body, "workingdirectory", 2):
+		body == "wd", isUnambiguousOptionPrefix(body, "workingdirectory", 2),
+		isUnambiguousOptionPrefix(body, "configurationname", 4),
+		isUnambiguousOptionPrefix(body, "settingsfile", 4),
+		isUnambiguousOptionPrefix(body, "custompipename", 4):
 		return true, !hasColon
 	default:
 		return false, false
@@ -54,7 +55,7 @@ func isWindowsPowerShellBenignStartupFlag(low string) (matched bool, takesVal bo
 func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
 		raw := strings.TrimSpace(args[0])
-		if len(raw) >= 2 && (raw[0] == '-' || raw[0] == '/') {
+		if len(raw) >= 2 && (raw[0] == '-' || raw[0] == '/' || raw[0] == '"') {
 			pos := 0
 			for pos < len(raw) {
 				for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
@@ -63,15 +64,15 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 				if pos >= len(raw) {
 					return nil, false
 				}
-				if raw[pos] != '-' && raw[pos] != '/' {
-					return []string{strings.TrimSpace(raw[pos:])}, true
-				}
 				end := pos
 				for end < len(raw) && raw[end] != ' ' && raw[end] != '\t' {
 					end++
 				}
-				tok := raw[pos:end]
-				low := strings.ToLower(tok)
+				tok := stripWindowsPairedInlineQuotes(raw[pos:end])
+				low := asciiLowerString(tok)
+				if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
+					return []string{strings.TrimSpace(raw[pos:])}, true
+				}
 				if _, ok := extractPowerShellEncodedCommandInline(tok); ok || isPowerShellEncodedCommandFlag(low) ||
 					isUnambiguousOptionPrefix(strings.TrimLeft(low, "-/"), "file", 1) {
 					return nil, false
@@ -109,8 +110,8 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 	}
 	idx := 0
 	for idx < len(args) {
-		tok := strings.TrimSpace(args[idx])
-		low := strings.ToLower(tok)
+		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[idx]))
+		low := asciiLowerString(tok)
 		if low == "" {
 			idx++
 			continue
@@ -274,12 +275,23 @@ const (
 	winPSStartFlagBenignBool
 )
 
+func isPowerShellActionPreference(raw string) bool {
+	switch asciiLowerString(unwrapMatchingQuotes(strings.TrimSpace(raw))) {
+	case "silentlycontinue", "stop", "continue", "inquire", "ignore", "suspend", "break",
+		"0", "1", "2", "3", "4", "5", "6":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyWindowsPSStartProcessFlag(rawTok string) (windowsPSStartProcessFlagKind, string, bool) {
-	if !strings.HasPrefix(rawTok, "-") || len(rawTok) < 2 {
+	cleaned := stripWindowsPairedInlineQuotes(strings.TrimSpace(rawTok))
+	if !strings.HasPrefix(cleaned, "-") || len(cleaned) < 2 {
 		return winPSStartFlagUnknown, "", false
 	}
-	rawFlagName, inlineVal, hasColon := strings.Cut(rawTok[1:], ":")
-	flagName := strings.ToLower(rawFlagName)
+	rawFlagName, inlineVal, hasColon := strings.Cut(cleaned[1:], ":")
+	flagName := asciiLowerString(rawFlagName)
 	switch {
 	case isUnambiguousOptionPrefix(flagName, "filepath", 2), flagName == "file", flagName == "path":
 		return winPSStartFlagFilePath, inlineVal, hasColon
@@ -288,20 +300,34 @@ func classifyWindowsPSStartProcessFlag(rawTok string) (windowsPSStartProcessFlag
 	case isUnambiguousOptionPrefix(flagName, "workingdirectory", 2),
 		isUnambiguousOptionPrefix(flagName, "windowstyle", 2),
 		flagName == "w",
-		isUnambiguousOptionPrefix(flagName, "verb", 1),
+		flagName == "verb",
 		isUnambiguousOptionPrefix(flagName, "credential", 2),
 		isUnambiguousOptionPrefix(flagName, "environment", 1),
 		isUnambiguousOptionPrefix(flagName, "redirectstandardinput", 17),
 		isUnambiguousOptionPrefix(flagName, "redirectstandardoutput", 17),
-		isUnambiguousOptionPrefix(flagName, "redirectstandarderror", 17):
+		isUnambiguousOptionPrefix(flagName, "redirectstandarderror", 17),
+		// PowerShell CommonParameters (value-taking) and standard aliases.
+		flagName == "ea", isUnambiguousOptionPrefix(flagName, "erroraction", 6),
+		flagName == "ev", isUnambiguousOptionPrefix(flagName, "errorvariable", 6),
+		flagName == "wa", isUnambiguousOptionPrefix(flagName, "warningaction", 8),
+		flagName == "wv", isUnambiguousOptionPrefix(flagName, "warningvariable", 8),
+		flagName == "infa", isUnambiguousOptionPrefix(flagName, "informationaction", 12),
+		flagName == "iv", isUnambiguousOptionPrefix(flagName, "informationvariable", 12),
+		isUnambiguousOptionPrefix(flagName, "progressaction", 2),
+		flagName == "ov", isUnambiguousOptionPrefix(flagName, "outvariable", 4),
+		flagName == "ob", isUnambiguousOptionPrefix(flagName, "outbuffer", 4),
+		flagName == "pv", isUnambiguousOptionPrefix(flagName, "pipelinevariable", 2):
 		return winPSStartFlagBenignValue, inlineVal, hasColon
-	case isUnambiguousOptionPrefix(flagName, "wait", 2),
+	case isUnambiguousOptionPrefix(flagName, "wait", 3),
 		isUnambiguousOptionPrefix(flagName, "nonewwindow", 2),
 		isUnambiguousOptionPrefix(flagName, "passthru", 2),
 		isUnambiguousOptionPrefix(flagName, "usenewenvironment", 1),
 		isUnambiguousOptionPrefix(flagName, "loaduserprofile", 1),
 		isUnambiguousOptionPrefix(flagName, "whatif", 2),
-		isUnambiguousOptionPrefix(flagName, "confirm", 2):
+		isUnambiguousOptionPrefix(flagName, "confirm", 2),
+		// PowerShell CommonParameters (boolean switches).
+		flagName == "vb", isUnambiguousOptionPrefix(flagName, "verbose", 5),
+		flagName == "db", isUnambiguousOptionPrefix(flagName, "debug", 2):
 		return winPSStartFlagBenignBool, inlineVal, hasColon
 	default:
 		return winPSStartFlagUnknown, "", false
@@ -425,16 +451,18 @@ func extractRawPowerShellArgListSlice(rawSegment string) (string, bool) {
 	return "", false
 }
 
-func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string) (exe string, argItems []string, ok bool) {
+func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string, quoted []bool) (exe string, argItems []string, ok bool) {
 	var positionals []string
 	for i := 0; i < len(args); i++ {
 		tok := strings.TrimSpace(args[i])
 		if tok == "" {
 			continue
 		}
-		low := strings.ToLower(tok)
-		if strings.HasPrefix(low, "-") {
-			kind, inlineVal, hasColon := classifyWindowsPSStartProcessFlag(tok)
+		wasQuoted := i < len(quoted) && quoted[i]
+		cleanedTok := stripWindowsPairedInlineQuotes(tok)
+		low := asciiLowerString(cleanedTok)
+		if !wasQuoted && strings.HasPrefix(low, "-") {
+			kind, inlineVal, hasColon := classifyWindowsPSStartProcessFlag(cleanedTok)
 			switch kind {
 			case winPSStartFlagFilePath:
 				if hasColon {
@@ -458,7 +486,7 @@ func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string) (exe 
 						parenDepth := strings.Count(args[i], "(") - strings.Count(args[i], ")")
 						for i+1 < len(args) {
 							nextTok := strings.TrimSpace(args[i+1])
-							nextLow := strings.ToLower(nextTok)
+							nextLow := asciiLowerString(nextTok)
 							if parenDepth <= 0 {
 								if fKind, _, _ := classifyWindowsPSStartProcessFlag(nextLow); fKind != winPSStartFlagUnknown {
 									break
@@ -475,7 +503,7 @@ func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string) (exe 
 					i++
 					argItems = appendPowerShellArgListItems(argItems, args[i])
 					for strings.HasSuffix(strings.TrimSpace(args[i]), ",") && i+1 < len(args) {
-						nextLow := strings.ToLower(strings.TrimSpace(args[i+1]))
+						nextLow := asciiLowerString(strings.TrimSpace(args[i+1]))
 						if fKind, _, _ := classifyWindowsPSStartProcessFlag(nextLow); fKind != winPSStartFlagUnknown {
 							break
 						}
@@ -490,13 +518,22 @@ func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string) (exe 
 					if i+1 >= len(args) {
 						return "", nil, false
 					}
-					// Bare `-w` is accepted only for known WindowStyle values; fail closed otherwise.
+					// Bare `-w` and `-wa` only consume valid enum values; fail closed otherwise
+					// so `Start-Process -W 1Password whoami` and `-Wa 1Password` never bypass.
 					if low == "-w" && !isPowerShellWindowStyleValue(args[i+1]) {
 						return "", nil, false
 					}
+					if low == "-wa" && !isPowerShellActionPreference(args[i+1]) {
+						return "", nil, false
+					}
 					i++
-				} else if strings.HasPrefix(low, "-w:") && !isPowerShellWindowStyleValue(inlineVal) {
-					return "", nil, false
+				} else {
+					if strings.HasPrefix(low, "-w:") && !isPowerShellWindowStyleValue(inlineVal) {
+						return "", nil, false
+					}
+					if strings.HasPrefix(low, "-wa:") && !isPowerShellActionPreference(inlineVal) {
+						return "", nil, false
+					}
 				}
 			case winPSStartFlagBenignBool:
 				continue
@@ -515,7 +552,9 @@ func unwrapWindowsPowerShellStartProcess(rawSegment string, args []string) (exe 
 	if exe == "" || strings.HasPrefix(strings.TrimSpace(exe), "-") {
 		return "", nil, false
 	}
-	argItems = append(argItems, positionals...)
+	for _, posArg := range positionals {
+		argItems = appendPowerShellArgListItems(argItems, posArg)
+	}
 	return exe, argItems, true
 }
 
@@ -633,6 +672,20 @@ func splitWindowsWTSubcommands(args []string) [][]string {
 		return subcmds
 	}
 
+	appendWTFragment := func(frag string) {
+		u := unwrapMatchingQuotes(strings.TrimSpace(frag))
+		if u == "" {
+			return
+		}
+		if strings.ContainsAny(u, " \t") && !isWindowsAbsoluteOrEnvPathPrefix(u) {
+			segs := splitWindowsShellCommandSegments(u, winShellDialectCmd)
+			if len(segs) == 1 && len(segs[0].argv) > 0 {
+				curSub = append(curSub, segs[0].argv...)
+				return
+			}
+		}
+		curSub = append(curSub, u)
+	}
 	for _, elem := range args {
 		if strings.TrimSpace(elem) == ";" {
 			flushSub()
@@ -644,6 +697,7 @@ func splitWindowsWTSubcommands(args []string) [][]string {
 		}
 		var cur strings.Builder
 		hasTok := false
+		sawUnescapedSemi := false
 		for i := 0; i < len(elem); i++ {
 			ch := elem[i]
 			if ch == '\\' && i+1 < len(elem) && elem[i+1] == ';' {
@@ -653,8 +707,9 @@ func splitWindowsWTSubcommands(args []string) [][]string {
 				continue
 			}
 			if ch == ';' {
+				sawUnescapedSemi = true
 				if hasTok {
-					curSub = append(curSub, unwrapMatchingQuotes(cur.String()))
+					appendWTFragment(cur.String())
 					cur.Reset()
 					hasTok = false
 				}
@@ -665,7 +720,11 @@ func splitWindowsWTSubcommands(args []string) [][]string {
 			hasTok = true
 		}
 		if hasTok {
-			curSub = append(curSub, unwrapMatchingQuotes(cur.String()))
+			if sawUnescapedSemi {
+				appendWTFragment(cur.String())
+			} else {
+				curSub = append(curSub, unwrapMatchingQuotes(cur.String()))
+			}
 		}
 	}
 	flushSub()
@@ -682,7 +741,8 @@ func isWindowsWTControlOnlySubcommand(low string) bool {
 	}
 }
 
-func isWindowsWTKnownFlag(tok string) (known bool, takesVal bool) {
+func isWindowsWTKnownFlag(rawTok string) (known bool, takesVal bool) {
+	tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(rawTok))
 	if !strings.HasPrefix(tok, "-") || len(tok) < 2 {
 		return false, false
 	}
@@ -691,21 +751,28 @@ func isWindowsWTKnownFlag(tok string) (known bool, takesVal bool) {
 		k, _ := isWindowsWTKnownFlag(flagName)
 		return k, false
 	}
-	// Case-sensitive short flags (so uppercase `-D` is never treated as `-d`).
-	switch tok {
-	case "-d", "-p", "-w", "-s", "-t":
-		return true, true
-	case "-M", "-F", "-f", "-H", "-V", "-D", "-r", "-v", "-h", "-?":
+	if !strings.HasPrefix(tok, "--") {
+		// CLI11 case-sensitive short flags, attached values (`-d<dir>`, `-w<id>`,
+		// `-p<profile>`, `-s<size>`, `-t<idx>`), and bundled flags (`-MF`, `-MFd<dir>`).
+		for j := 1; j < len(tok); j++ {
+			ch := tok[j]
+			if strings.IndexByte("dpwst", ch) >= 0 {
+				return true, j == len(tok)-1
+			}
+			if strings.IndexByte("MFfHVDrvh?", ch) < 0 {
+				return false, false
+			}
+		}
 		return true, false
 	}
-	switch strings.ToLower(tok) {
+	switch asciiLowerString(tok) {
 	case "--startingdirectory", "--profile", "--window", "--title",
 		"--tabcolor", "--colorscheme", "--size", "--pos", "--target":
 		return true, true
 	case "--maximized", "--fullscreen", "--focus", "--horizontal", "--vertical",
 		"--duplicate", "--suppressapplicationtitle", "--useapplicationtitle",
 		"--appendcommandline", "--tabswitcher", "--reloadenvironment",
-		"--version", "--help":
+		"--inheritenvironment", "--version", "--help":
 		return true, false
 	default:
 		return false, false
@@ -716,18 +783,24 @@ func analyzeWindowsWTSubcommand(subArgs []string, depth int) ([]*permission.Desk
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
-	// Expand single space-containing tokens such as `"new-tab 1Password"` when
-	// not an absolute path with spaces.
-	if len(subArgs) == 1 && strings.ContainsAny(subArgs[0], " \t") && !isWindowsAbsoluteOrEnvPathPrefix(unwrapMatchingQuotes(strings.TrimSpace(subArgs[0]))) {
+	// Expand space-containing leading wt tokens (e.g. `"new-tab 1Password"`)
+	// when not an absolute path with spaces.
+	if len(subArgs) >= 1 && strings.ContainsAny(subArgs[0], " \t") && !isWindowsAbsoluteOrEnvPathPrefix(unwrapMatchingQuotes(strings.TrimSpace(subArgs[0]))) {
 		segs := splitWindowsShellCommandSegments(subArgs[0], winShellDialectCmd)
-		if len(segs) == 1 && len(segs[0].argv) > 0 {
-			subArgs = segs[0].argv
+		if len(segs) == 1 && len(segs[0].argv) > 1 {
+			firstHead := asciiLowerString(stripWindowsPairedInlineQuotes(segs[0].argv[0]))
+			if len(subArgs) == 1 || firstHead == "new-tab" || firstHead == "nt" || firstHead == "split-pane" || firstHead == "sp" || strings.HasPrefix(firstHead, "-") {
+				expanded := make([]string, 0, len(segs[0].argv)+len(subArgs)-1)
+				expanded = append(expanded, segs[0].argv...)
+				expanded = append(expanded, subArgs[1:]...)
+				subArgs = expanded
+			}
 		}
 	}
 	i := 0
 	sawSubcmd := false
 	for i < len(subArgs) {
-		tok := strings.TrimSpace(subArgs[i])
+		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(subArgs[i]))
 		if tok == "" {
 			i++
 			continue
@@ -736,7 +809,7 @@ func analyzeWindowsWTSubcommand(subArgs []string, depth int) ([]*permission.Desk
 			i++
 			break
 		}
-		low := strings.ToLower(tok)
+		low := asciiLowerString(tok)
 		if !sawSubcmd && (low == "new-tab" || low == "nt" || low == "split-pane" || low == "sp") {
 			sawSubcmd = true
 			i++
@@ -764,7 +837,7 @@ func analyzeWindowsWTSubcommand(subArgs []string, depth int) ([]*permission.Desk
 	if i >= len(subArgs) {
 		return nil, true
 	}
-	return analyzeWindowsUnwrappedTarget(subArgs[i], subArgs[i+1:], depth+1)
+	return analyzeWindowsUnwrappedTargetQuoted(subArgs[i], subArgs[i+1:], nil, depth+1)
 }
 
 func analyzeWindowsWTArgs(args []string, depth int) ([]*permission.Desktop, bool) {
@@ -787,13 +860,17 @@ func analyzeWindowsWTArgs(args []string, depth int) ([]*permission.Desktop, bool
 }
 
 func analyzeWindowsUnwrappedTarget(targetExe string, targetRest []string, depth int) ([]*permission.Desktop, bool) {
+	return analyzeWindowsUnwrappedTargetQuoted(targetExe, targetRest, nil, depth)
+}
+
+func analyzeWindowsUnwrappedTargetQuoted(targetExe string, targetRest []string, restQuoted []bool, depth int) ([]*permission.Desktop, bool) {
 	if depth > maxWindowsCommandInspectDepth {
 		return nil, false
 	}
 	if strings.HasPrefix(strings.TrimSpace(unwrapMatchingQuotes(targetExe)), "-") {
 		return nil, false
 	}
-	if subCands, handled := analyzeWindowsCommandInvocation(targetExe, targetRest, depth); handled {
+	if subCands, handled := analyzeWindowsCommandInvocationQuoted(targetExe, targetRest, restQuoted, depth); handled {
 		return subCands, true
 	}
 	out := windowsDesktopCandidatesFromString(targetExe, true)

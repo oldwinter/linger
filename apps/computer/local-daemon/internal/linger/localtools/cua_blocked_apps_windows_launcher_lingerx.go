@@ -36,6 +36,9 @@ var windowsIndirectLauncherTokens = map[string]bool{
 	"windowsterminal":          true,
 	"start":                    true,
 	"bash":                     true,
+	"sh":                       true,
+	"git-bash":                 true,
+	"gitbash":                  true,
 	"wsl":                      true,
 	"forfiles":                 true,
 	"pcalua":                   true,
@@ -166,7 +169,7 @@ func isWindowsAbsoluteOrEnvPathPrefix(s string) bool {
 func extractWindowsLeadingExeToken(trimmed string) string {
 	unescapedFull := stripWindowsShellEscapes(trimmed)
 	if isWindowsAbsoluteOrEnvPathPrefix(unescapedFull) {
-		low := strings.ToLower(unescapedFull)
+		low := asciiLowerString(unescapedFull)
 		// Handle paths with spaces followed by arguments, e.g.
 		// `C:\Program Files\PowerShell\7\pwsh.exe -NoProfile -c ...`.
 		for _, suffix := range windowsExecOrShortcutSuffixes {
@@ -177,13 +180,17 @@ func extractWindowsLeadingExeToken(trimmed string) string {
 				}
 			}
 		}
-		// Handle bare executable paths with spaces and no trailing args, e.g.
-		// `C:\Program Files\PowerShell\7\pwsh` or `C:\Program Files\...\wt.exe`.
-		if !strings.Contains(unescapedFull, " -") && !strings.Contains(unescapedFull, " /") {
-			directBase := permission.NormalizeWindowsAppPathBase(unescapedFull)
-			if directBase != "" && !strings.ContainsAny(directBase, " \t") {
-				return unescapedFull
+		// Handle extensionless executable paths with spaces, with or without
+		// trailing flags (e.g. `C:\Program Files\PowerShell\7\pwsh -NoProfile`).
+		prefix := unescapedFull
+		for _, sep := range []string{" -", " /", "\t-", "\t/"} {
+			if cut := strings.Index(prefix, sep); cut > 0 {
+				prefix = strings.TrimSpace(prefix[:cut])
 			}
+		}
+		directBase := permission.NormalizeWindowsAppPathBase(prefix)
+		if directBase != "" && !strings.ContainsAny(directBase, " \t") {
+			return prefix
 		}
 	}
 	firstTok := trimmed
@@ -405,8 +412,33 @@ func isReadOnlyWindowsSchtasksQueryArgs(args []string) bool {
 	return sawQuery
 }
 
+func resolveCanonicalWindowsLauncherSpec(raw string) *canonicalWindowsAppSpec {
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.ContainsAny(trimmed, `/\:`) ||
+		permission.ExtractWindowsShellAppsFolderAUMID(trimmed) != "" ||
+		(!strings.ContainsAny(trimmed, " \t") && strings.ContainsRune(trimmed, '!')) {
+		if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
+			return spec
+		}
+	}
+	lead := extractWindowsLeadingExeToken(trimmed)
+	if lead == "" {
+		return nil
+	}
+	if spec := resolveCanonicalWindowsAppSpec(lead); spec != nil {
+		return spec
+	}
+	return resolveCanonicalWindowsAppSpec(stripWindowsShellEscapes(lead))
+}
+
 func isWindowsCmdLauncher(raw string) bool {
 	if isWindowsComSpecToken(raw) {
+		return true
+	}
+	if spec := resolveCanonicalWindowsLauncherSpec(raw); spec != nil && spec.canonicalName == "Command Prompt" {
 		return true
 	}
 	base := normalizeWindowsLauncherBase(raw)
@@ -535,7 +567,7 @@ func isWindowsIndirectLauncher(raw string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if isWindowsIndirectLauncherDisplayAlias(trimmed) {
+	if isWindowsIndirectLauncherDisplayAlias(trimmed) || isWindowsTerminalAUMIDOrAlias(trimmed) {
 		return true
 	}
 	firstTok := extractWindowsLeadingExeToken(trimmed)
@@ -543,12 +575,10 @@ func isWindowsIndirectLauncher(raw string) bool {
 	if isWindowsComSpecToken(unescaped) {
 		return true
 	}
-	for _, candidate := range []string{firstTok, unescaped} {
-		if spec := resolveCanonicalWindowsAppSpec(candidate); spec != nil {
-			switch spec.canonicalName {
-			case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
-				return true
-			}
+	if spec := resolveCanonicalWindowsLauncherSpec(trimmed); spec != nil {
+		switch spec.canonicalName {
+		case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
+			return true
 		}
 	}
 	base := normalizeWindowsLauncherBase(raw)
@@ -694,7 +724,7 @@ func extractStringSliceFieldValues(raw any) []string {
 
 func isPowerShellEncodedCommandFlag(tok string) bool {
 	const encodedCommandName = "encodedcommand"
-	low := strings.ToLower(strings.TrimSpace(tok))
+	low := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(tok)))
 	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
 		return false
 	}
@@ -706,7 +736,7 @@ func isPowerShellEncodedCommandFlag(tok string) bool {
 }
 
 func extractPowerShellEncodedCommandInline(tok string) (string, bool) {
-	trimmed := strings.TrimSpace(tok)
+	trimmed := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
 	if len(trimmed) < 4 || (trimmed[0] != '-' && trimmed[0] != '/') {
 		return "", false
 	}
