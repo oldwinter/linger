@@ -21,9 +21,9 @@ import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type { OpsCanvasLens } from "./ops-canvas-types";
 
 const SURFACE_BAR =
-  "pointer-events-auto flex items-center gap-0.5 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-sm";
+  "pointer-events-auto flex items-center gap-0.5 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-sm xl:gap-1";
 const PILL_BASE =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:px-3 xl:py-1.5";
 const PILL_IDLE = `${PILL_BASE} text-app-ink hover:bg-app-hover`;
 const PILL_ACTIVE = `${PILL_BASE} bg-primary text-primary-foreground`;
 
@@ -82,7 +82,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
   return (
     <>
       <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-wrap items-center justify-between gap-1.5 px-3 py-2.5 sm:px-4 sm:py-3">
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 items-center gap-1.5 xl:gap-2">
           <nav
             aria-label={t(m.switchViewAria)}
             className={SURFACE_BAR}
@@ -126,7 +126,13 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
             ))}
           </div>
 
-          <div className="pointer-events-auto hidden items-center rounded-2xl border border-border bg-app-surface/95 px-3 py-1.5 shadow-sm lg:flex">
+          <div
+            className="pointer-events-auto hidden items-center rounded-2xl border border-border px-3 py-1.5 shadow-sm xl:flex"
+            style={{
+              backgroundColor:
+                "color-mix(in oklab, var(--app-surface) 90%, transparent)",
+            }}
+          >
             <h1 className="text-xs font-semibold text-app-ink">
               {t(simple ? m.everydayTitle : m.engineeringTitle)}
             </h1>
@@ -174,7 +180,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
             type="button"
           >
             <Icon icon={LayoutGridIcon} size={14} />
-            <span className="hidden lg:inline">{t(m.autoArrange)}</span>
+            <span className="hidden xl:inline">{t(m.autoArrange)}</span>
           </button>
 
           {!readOnly ? (
@@ -188,7 +194,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
               type="button"
             >
               <Icon icon={FolderAddIcon} size={14} />
-              <span className="hidden lg:inline">{t(m.newGroup)}</span>
+              <span className="hidden xl:inline">{t(m.newGroup)}</span>
             </button>
           ) : null}
 
@@ -203,7 +209,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
               type="button"
             >
               <Icon icon={Layers01Icon} size={14} />
-              <span className="hidden lg:inline">{t(m.newZone)}</span>
+              <span className="hidden xl:inline">{t(m.newZone)}</span>
             </button>
           ) : null}
 
@@ -219,7 +225,7 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
               type="button"
             >
               <Icon icon={Download04Icon} size={14} />
-              <span className="hidden lg:inline">
+              <span className="hidden 2xl:inline">
                 {isExporting ? t(m.exportingCanvas) : t(m.exportCanvas)}
               </span>
             </button>
@@ -241,7 +247,13 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
       </div>
 
       <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex items-center justify-between gap-2 px-3 sm:px-4">
-        <div className="pointer-events-auto hidden rounded-full border border-border bg-app-surface/95 px-3 py-1.5 text-2xs text-app-muted shadow-sm lg:block">
+        <div
+          className="pointer-events-auto hidden rounded-full border border-border px-3 py-1.5 text-2xs text-app-muted shadow-sm lg:block"
+          style={{
+            backgroundColor:
+              "color-mix(in oklab, var(--app-surface) 90%, transparent)",
+          }}
+        >
           {t(m.keyboardHint)}
         </div>
 

@@ -562,6 +562,9 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     );
     expect(visiblePill.className).not.toContain(["backdrop", "blur"].join("-"));
     expect(visiblePill.style.transform).toContain("translate3d(");
+    // [R13-04] motion-reduce:transition-none must never be overridden by inline transitionProperty
+    expect(visiblePill.className).toContain("motion-reduce:transition-none");
+    expect(visiblePill.style.transitionProperty).toBe("");
 
     // Offscreen handoff wire (9000, 9500) is viewport-culled
     expect(
@@ -570,6 +573,8 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
 
     // Hovering room:r1 spotlights room:r1 (active) & agent:a1 (connected) and dims task:t1 & room:r2
     const room1 = screen.getByTestId("ops-canvas-node-room:r1");
+    expect(room1.className).toContain("motion-reduce:transition-none");
+    expect(room1.style.transitionProperty).toBe("");
     const agent1 = screen.getByTestId("ops-canvas-node-agent:a1");
     const task1 = screen.getByTestId("ops-canvas-node-task:t1");
 

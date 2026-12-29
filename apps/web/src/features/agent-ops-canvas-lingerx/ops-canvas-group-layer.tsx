@@ -697,7 +697,7 @@ export const OpsCanvasGroupResizeOverlay = memo(
               aria-label={t(m.groupResizeAria, {
                 label: safeLabel || group.id,
               })}
-              className="pointer-events-auto absolute left-0 top-0 inline-flex size-5 cursor-nwse-resize items-end justify-end rounded-lg p-1 text-app-muted/75 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="pointer-events-auto absolute left-0 top-0 inline-flex size-5 cursor-nwse-resize items-end justify-end p-1 text-app-muted/75 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-ops-group-resize={group.id}
               data-testid={`ops-canvas-group-resize-${group.id}`}
               data-voice-risk="confirm"
@@ -726,6 +726,7 @@ export const OpsCanvasGroupResizeOverlay = memo(
                 onGroupResizePointerDown(group.id, isZone, event);
               }}
               style={{
+                borderBottomRightRadius: "var(--radius-xl)",
                 transform: `translate3d(${handleX}px, ${handleY}px, 0)`,
               }}
               type="button"

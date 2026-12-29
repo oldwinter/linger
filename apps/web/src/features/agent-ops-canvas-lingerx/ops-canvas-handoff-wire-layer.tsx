@@ -252,7 +252,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                       ? "pointer-events-none"
                       : "pointer-events-auto opacity-100",
                   visualStateCompactSurface(visualState),
-                  isSelected ? "ring-2 ring-border/60" : undefined,
+                  isSelected ? "ring-2" : undefined,
                 )}
                 data-ops-wire-id={wire.wireId}
                 data-ops-wire-spotlight={
@@ -279,6 +279,12 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                   ...(isDimmed && !isActionableApproval
                     ? { opacity: 0.25 }
                     : {}),
+                  ...(isSelected
+                    ? {
+                        "--tw-ring-color":
+                          "color-mix(in oklab, var(--app-ink) 25%, transparent)",
+                      }
+                    : {}),
                   zIndex: pillZIndex,
                 }}
                 type="button"
@@ -297,13 +303,19 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
               : visualState === "blocked" || visualState === "failed"
                 ? "border-(--app-status-danger-border) bg-app-surface"
                 : isSelected
-                  ? "border-app-ink/60 bg-app-surface ring-2 ring-border/60"
+                  ? "border-app-ink/60 bg-app-surface ring-2"
                   : "border-border bg-app-surface";
+
+          const isSelectedDefaultPill =
+            isSelected &&
+            visualState !== "awaiting_approval" &&
+            visualState !== "blocked" &&
+            visualState !== "failed";
 
           return (
             <div
               className={cn(
-                "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm duration-150 hover:shadow-md motion-reduce:transition-none",
+                "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm transition-opacity duration-150 hover:shadow-md motion-reduce:transition-none",
                 isActionableApproval
                   ? isDimmed
                     ? "pointer-events-auto opacity-90"
@@ -327,7 +339,12 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
               style={{
                 ...pillTransformStyle,
                 ...(isDimmed && !isActionableApproval ? { opacity: 0.2 } : {}),
-                transitionProperty: "opacity, box-shadow",
+                ...(isSelectedDefaultPill
+                  ? {
+                      "--tw-ring-color":
+                        "color-mix(in oklab, var(--app-ink) 20%, transparent)",
+                    }
+                  : {}),
                 zIndex: pillZIndex,
               }}
             >

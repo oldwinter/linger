@@ -16,6 +16,7 @@ import {
   useCallback,
   useLayoutEffect,
   useRef,
+  type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
@@ -310,16 +311,35 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
   }, [compact]);
 
   const borderClass = isWireHoverTarget
-    ? "border-app-info ring-2 ring-app-focus/30"
+    ? "border-app-info ring-2"
     : projected.hasConflict || node.status === "error"
       ? "border-(--app-status-danger-border)"
       : isNeedsYou
         ? "border-(--app-status-warning-border)"
         : selected || spotlightState === "active"
-          ? "border-app-ink/60 ring-2 ring-border/60"
+          ? "border-app-ink/60 ring-2"
           : spotlightState === "connected"
-            ? "border-app-info shadow-md"
+            ? "shadow-md"
             : "border-border";
+
+  const borderTokenStyle: CSSProperties = isWireHoverTarget
+    ? ({
+        "--tw-ring-color":
+          "color-mix(in oklab, var(--app-info) 30%, transparent)",
+      } as CSSProperties)
+    : projected.hasConflict || node.status === "error" || isNeedsYou
+      ? {}
+      : selected || spotlightState === "active"
+        ? ({
+            "--tw-ring-color":
+              "color-mix(in oklab, var(--app-ink) 20%, transparent)",
+          } as CSSProperties)
+        : spotlightState === "connected"
+          ? {
+              borderColor:
+                "color-mix(in oklab, var(--app-info) 70%, transparent)",
+            }
+          : {};
 
   const cardZIndex = isExpandedRoom
     ? undefined
@@ -336,7 +356,7 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
     return (
       <article
         className={cn(
-          "absolute flex cursor-grab select-none rounded-2xl border bg-app-surface text-app-ink shadow-sm duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
+          "absolute flex cursor-grab select-none rounded-2xl border bg-app-surface text-app-ink shadow-sm transition-opacity duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
           borderClass,
           isExpandedRoom ? "z-20" : undefined,
           spotlightOpacityClass,
@@ -357,10 +377,10 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
         onPointerLeave={() => onHoverChange?.(node.id, false)}
         ref={setCardRef}
         style={{
+          ...borderTokenStyle,
           contain: "layout style",
           height: `${OPS_CANVAS_COMPACT_HEIGHT}px`,
           transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
-          transitionProperty: "opacity, box-shadow",
           width: `${OPS_CANVAS_COMPACT_WIDTH}px`,
           ...(cardZIndex !== undefined ? { zIndex: cardZIndex } : {}),
         }}
@@ -396,7 +416,7 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
   return (
     <article
       className={cn(
-        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
+        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm transition-opacity duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
         borderClass,
         isExpandedRoom ? "z-20" : undefined,
         spotlightOpacityClass,
@@ -421,10 +441,10 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
       onPointerLeave={() => onHoverChange?.(node.id, false)}
       ref={setCardRef}
       style={{
+        ...borderTokenStyle,
         contain: "layout style",
         minHeight: `${OPS_CANVAS_DETAIL_HEIGHT}px`,
         transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
-        transitionProperty: "opacity, box-shadow",
         width: `${OPS_CANVAS_DETAIL_WIDTH}px`,
         ...(cardZIndex !== undefined ? { zIndex: cardZIndex } : {}),
       }}
