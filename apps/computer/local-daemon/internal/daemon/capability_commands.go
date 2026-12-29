@@ -14,13 +14,17 @@ import (
 )
 
 const (
-	defaultCapabilityCommandLimit = 32
-	capabilityRejectSendTimeout   = 2 * time.Second
+	defaultCapabilityCommandLimit     = 32
+	defaultCapabilityRejectQueueLimit = 64
+	capabilityRejectSendTimeout       = 2 * time.Second
 
 	capabilityBusyCode       = "CAPABILITY_BUSY"
 	capabilityBusyMessage    = "Local Computer Daemon capability command concurrency limit reached; try again."
 	capabilityClosingCode    = "DAEMON_SHUTTING_DOWN"
 	capabilityClosingMessage = "Local Computer Daemon is shutting down."
+	capabilityPanicCode      = "CAPABILITY_INTERNAL_ERROR"
+	capabilityPanicMessage   = "Local Computer Daemon encountered an internal error while handling the capability command."
+	kitRefusalUnknownError   = "UNKNOWN_ERROR"
 )
 
 type capabilityRejectReason int
@@ -30,6 +34,7 @@ const (
 	capabilityRejectedBusy
 	capabilityRejectedClosing
 	capabilityRejectedCanceled
+	capabilityRejectedPanic
 )
 
 func (r capabilityRejectReason) String() string {
@@ -40,6 +45,8 @@ func (r capabilityRejectReason) String() string {
 		return "daemon_closing"
 	case capabilityRejectedCanceled:
 		return "connection_canceled"
+	case capabilityRejectedPanic:
+		return "handler_panic"
 	default:
 		return "admitted"
 	}
@@ -174,6 +181,102 @@ func (d *Daemon) currentTime() time.Time {
 	return time.Now()
 }
 
+// capabilityRejectWriter drains bounded capability rejection and panic frames
+// on a dedicated per-connection goroutine so a slow WebSocket write never
+// stalls the Gateway receive loop. Its channel is never closed; cancellation
+// via ctx signals exit so concurrent enqueue calls cannot panic.
+type capabilityRejectWriter struct {
+	stream transport.Stream
+	ctx    context.Context
+	cancel context.CancelFunc
+	ch     chan protocol.Event
+	done   chan struct{}
+}
+
+func newCapabilityRejectWriter(parentCtx context.Context, stream transport.Stream, capacity int) *capabilityRejectWriter {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if capacity <= 0 {
+		capacity = defaultCapabilityRejectQueueLimit
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	w := &capabilityRejectWriter{
+		stream: stream,
+		ctx:    ctx,
+		cancel: cancel,
+		ch:     make(chan protocol.Event, capacity),
+		done:   make(chan struct{}),
+	}
+	go w.run()
+	return w
+}
+
+func (w *capabilityRejectWriter) run() {
+	defer close(w.done)
+	for {
+		select {
+		case <-w.ctx.Done():
+			return
+		case event := <-w.ch:
+			if w.ctx.Err() != nil {
+				return
+			}
+			sendCtx, cancel := context.WithTimeout(w.ctx, capabilityRejectSendTimeout)
+			err := w.stream.Send(sendCtx, event)
+			cancel()
+			if err != nil && w.ctx.Err() == nil {
+				slog.Warn("capability_command.reject_not_sent",
+					"type", event.Type,
+					"command_id", event.CommandID,
+					"error", err,
+				)
+			}
+		}
+	}
+}
+
+func (w *capabilityRejectWriter) enqueue(event protocol.Event) bool {
+	if w == nil || w.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-w.ctx.Done():
+		return false
+	case w.ch <- event:
+		return true
+	default:
+		slog.Warn("capability_command.reject_queue_full",
+			"type", event.Type,
+			"command_id", event.CommandID,
+		)
+		return false
+	}
+}
+
+func (w *capabilityRejectWriter) close() {
+	if w == nil {
+		return
+	}
+	w.cancel()
+	<-w.done
+}
+
+func (d *Daemon) handleCapabilityPanic(
+	connectionCtx context.Context,
+	stream transport.Stream,
+	command protocol.Command,
+	recovered any,
+) {
+	slog.Error("capability_command.panic",
+		"type", command.Type,
+		"command_id", command.CommandID,
+		"panic", recovered,
+		"stack", string(debug.Stack()),
+	)
+	d.sendCapabilityRejected(connectionCtx, stream, command, capabilityRejectedPanic)
+}
+
 func (d *Daemon) dispatchCapabilityCommand(
 	connectionCtx context.Context,
 	stream transport.Stream,
@@ -194,16 +297,11 @@ func (d *Daemon) dispatchCapabilityCommand(
 		return
 	}
 	go func() {
+		defer d.capabilityCommands.release(id)
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				slog.Error("capability_command.panic",
-					"type", command.Type,
-					"command_id", command.CommandID,
-					"panic", recovered,
-					"stack", string(debug.Stack()),
-				)
+				d.handleCapabilityPanic(connectionCtx, stream, command, recovered)
 			}
-			d.capabilityCommands.release(id)
 		}()
 		if err := run(cmdCtx); err != nil {
 			slog.Warn(logEvent, "error", err)
@@ -304,6 +402,12 @@ func (d *Daemon) sendCapabilityRejected(
 	if !ok {
 		return
 	}
+	if writer := d.capabilityRejectWriter.Load(); writer != nil {
+		if writer.stream == stream {
+			writer.enqueue(event)
+		}
+		return
+	}
 	baseCtx := connectionCtx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -344,11 +448,13 @@ func (d *Daemon) buildCapabilityRejectedEvent(command protocol.Command, reason c
 		meta.ExpiresAt = now.Format(time.RFC3339Nano)
 	}
 
-	code, message, refusalCode, kitRefusalCode := capabilityBusyCode, capabilityBusyMessage, "JOB_RUNNING", kitRefusalInProgress
-	if reason == capabilityRejectedClosing {
-		code, message, refusalCode, kitRefusalCode = capabilityClosingCode, capabilityClosingMessage, "CANCELLED", kitRefusalDisabled
+	code, message, refusalCode, kitRefusalCode, retryable := capabilityBusyCode, capabilityBusyMessage, "JOB_RUNNING", kitRefusalInProgress, true
+	switch reason {
+	case capabilityRejectedClosing:
+		code, message, refusalCode, kitRefusalCode, retryable = capabilityClosingCode, capabilityClosingMessage, "CANCELLED", kitRefusalDisabled, true
+	case capabilityRejectedPanic:
+		code, message, refusalCode, kitRefusalCode, retryable = capabilityPanicCode, capabilityPanicMessage, "TOOL_FAILED", kitRefusalUnknownError, false
 	}
-	retryable := true
 	frame := capabilityRejectedFrame{
 		ProtocolVersion: meta.ProtocolVersion, CommandID: meta.CommandID, RunnerID: meta.RunnerID,
 		TenantID: meta.TenantID, OwnerActorID: meta.OwnerActorID, ConnectionEpoch: meta.ConnectionEpoch,

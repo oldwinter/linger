@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"runtime/debug"
 	"strings"
 	"time"
 
@@ -429,22 +428,15 @@ func (d *Daemon) startLocalTtsStreamCommand(ctx context.Context, stream transpor
 		d.ttsStreams[command.CommandID] = entry
 		d.ttsStreamsMu.Unlock()
 	}
-	d.ttsStreamsWG.Add(1)
 	d.admissionMu.Unlock()
 	go func() {
+		defer d.capabilityCommands.release(id)
+		defer d.unregisterTtsStream(command.CommandID, entry)
+		defer cancel()
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				slog.Error("capability_command.panic",
-					"type", command.Type,
-					"command_id", command.CommandID,
-					"panic", recovered,
-					"stack", string(debug.Stack()),
-				)
+				d.handleCapabilityPanic(ctx, stream, command, recovered)
 			}
-			cancel()
-			d.unregisterTtsStream(command.CommandID, entry)
-			d.capabilityCommands.release(id)
-			d.ttsStreamsWG.Done()
 		}()
 		if err := d.handleLocalTtsStreamCommand(ctx, streamCtx, stream, command); err != nil {
 			slog.Warn("local_tts.stream_outcome_not_sent", "command_id", command.CommandID, "error", err)

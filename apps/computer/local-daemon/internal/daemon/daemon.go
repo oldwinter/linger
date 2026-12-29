@@ -642,7 +642,6 @@ type Daemon struct {
 	lastTtsBase      *wire.LocalTtsSnapshot
 	ttsStreamsMu     sync.Mutex
 	ttsStreams       map[string]*ttsStreamEntry
-	ttsStreamsWG     sync.WaitGroup
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
 	welcomeBootstrapMu     sync.Mutex
@@ -682,6 +681,8 @@ type Daemon struct {
 	airlockReconcileCancel          context.CancelFunc
 	airlockReconcileWG              sync.WaitGroup
 	capabilityCommands              capabilityCommandTracker
+	capabilityRejectWriter          atomic.Pointer[capabilityRejectWriter]
+	capabilityRejectQueueLimit      int
 	heartbeat                       connectionHeartbeat
 	heartbeatNotify                 chan struct{}
 	draining                        bool
@@ -1167,6 +1168,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	defer func() {
+		// Drain off-loop capability commands before closing audio, media,
+		// external gateway, and runtime-setup dependencies they may still use.
+		d.capabilityCommands.closeAndCancel()
+		d.capabilityCommands.wait()
 		d.modeTransitionMu.Lock()
 		d.modeMu.Lock()
 		d.runCtx = nil
@@ -1805,7 +1810,6 @@ func (d *Daemon) WaitForOperations() {
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()
-	d.ttsStreamsWG.Wait()
 	d.herdrCoreStreamsWG.Wait()
 	d.airlockReconcileWG.Wait()
 	d.capabilityCommands.wait()

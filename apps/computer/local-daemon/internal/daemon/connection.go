@@ -43,6 +43,8 @@ func (d *Daemon) runConnectionWithCancel(daemonCtx, connCtx context.Context, dev
 	// releases a background delivery holding connectionMu on a socket write.
 	defer d.clearDiagnosticsStream(stream)
 	connectionCtx, cancelConnection := context.WithCancel(connCtx)
+	rejectWriter := newCapabilityRejectWriter(connectionCtx, stream, d.capabilityRejectQueueLimit)
+	d.capabilityRejectWriter.Store(rejectWriter)
 	defer d.cancelPreparedOperations("")
 	defer d.cancelRoomPrefixWarmup()
 	defer d.cancelProviderPrepares(providerPrepareAll, "connection_lost")
@@ -63,6 +65,8 @@ func (d *Daemon) runConnectionWithCancel(daemonCtx, connCtx context.Context, dev
 		cancelConnection()
 		dispatchErr := dispatch.shutdown()
 		d.dispatcher.CompareAndSwap(dispatch, nil)
+		rejectWriter.close()
+		d.capabilityRejectWriter.CompareAndSwap(rejectWriter, nil)
 		if dispatchErr != nil {
 			err = dispatchErr
 		}

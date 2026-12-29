@@ -399,9 +399,25 @@ func TestCapabilityCommandsPanicRecoveryReleasesSlotAndWaitGroup(t *testing.T) {
 	d := newCapabilityTestDaemon(t, provider, 1)
 	stream := newCapabilityEventStream()
 
-	// 1st call panics inside handler; slot and WaitGroup must still release cleanly.
+	// 1st call panics inside handler; it must emit a schema-valid failure frame
+	// and still release the slot and WaitGroup cleanly.
 	if err := d.handleConnectionCommand(t.Context(), t.Context(), stream, nil, newSystemTelemetryCommand("cmd-panic", 1), 0); err != nil {
 		t.Fatalf("panic command dispatch: %v", err)
+	}
+	select {
+	case ev := <-stream.sent:
+		if ev.Type != protocol.EventCapabilitySystemTelemetryFailed || ev.CommandID != "cmd-panic" {
+			t.Fatalf("unexpected panic event: %+v", ev)
+		}
+		var failed wire.CapabilitySystemTelemetryFailed
+		if err := json.Unmarshal(ev.Payload, &failed); err != nil {
+			t.Fatalf("unmarshal panic event: %v", err)
+		}
+		if failed.Error.Code != capabilityPanicCode || failed.Error.Retryable {
+			t.Fatalf("unexpected panic error payload: %+v", failed.Error)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovered panic did not emit structured failure frame")
 	}
 	d.WaitForOperations()
 	if got := d.ActiveCapabilityCommandCount(); got != 0 {
@@ -567,9 +583,34 @@ func TestCapabilityCommandsTtsStreamBoundedAndPanicSafe(t *testing.T) {
 	close(release)
 	d.WaitForOperations()
 
-	// Panic inside TTS stream handler must still release both ttsStreamsWG and capability slot.
+	// Drain the succeeded event from tts-1 before testing panic recovery.
+	select {
+	case ev := <-stream.sent:
+		if ev.Type != protocol.EventCapabilityLocalTtsStreamSucceeded || ev.CommandID != "tts-1" {
+			t.Fatalf("unexpected tts-1 completion event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive tts-1 completion event")
+	}
+
+	// Panic inside TTS stream handler must emit a failure frame and release the slot.
 	streamer.panicOn.Store(true)
 	d.startLocalTtsStreamCommand(t.Context(), stream, makeCmd("tts-panic"))
+	select {
+	case ev := <-stream.sent:
+		if ev.Type != protocol.EventCapabilityLocalTtsStreamFailed || ev.CommandID != "tts-panic" {
+			t.Fatalf("unexpected TTS panic event: %+v", ev)
+		}
+		var failed wire.CapabilityLocalTtsStreamFailed
+		if err := json.Unmarshal(ev.Payload, &failed); err != nil {
+			t.Fatalf("unmarshal TTS panic event: %v", err)
+		}
+		if failed.ErrorCode != capabilityPanicCode || failed.Retryable == nil || *failed.Retryable {
+			t.Fatalf("unexpected TTS panic payload: %+v", failed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TTS stream panic did not emit structured failure frame")
+	}
 	d.WaitForOperations()
 	if got := d.ActiveCapabilityCommandCount(); got != 0 {
 		t.Fatalf("ActiveCapabilityCommandCount after TTS panic = %d, want 0", got)
@@ -627,7 +668,7 @@ func TestCapabilityCommandsAll20RejectionWireFramesSchemaValid(t *testing.T) {
 		t.Fatalf("test covers %d capability specs, registry has %d", len(cases), len(capabilityRejectSpecs))
 	}
 
-	for _, reason := range []capabilityRejectReason{capabilityRejectedBusy, capabilityRejectedClosing} {
+	for _, reason := range []capabilityRejectReason{capabilityRejectedBusy, capabilityRejectedClosing, capabilityRejectedPanic} {
 		for _, tc := range cases {
 			t.Run(tc.cmdType+"/"+reason.String(), func(t *testing.T) {
 				inPayload, err := json.Marshal(map[string]any{
@@ -686,10 +727,17 @@ func TestCapabilityCommandsAll20RejectionWireFramesSchemaValid(t *testing.T) {
 				wantCode := capabilityBusyCode
 				wantRefusal := "JOB_RUNNING"
 				wantKitRefusal := kitRefusalInProgress
-				if reason == capabilityRejectedClosing {
+				wantRetryable := true
+				switch reason {
+				case capabilityRejectedClosing:
 					wantCode = capabilityClosingCode
 					wantRefusal = "CANCELLED"
 					wantKitRefusal = kitRefusalDisabled
+				case capabilityRejectedPanic:
+					wantCode = capabilityPanicCode
+					wantRefusal = "TOOL_FAILED"
+					wantKitRefusal = kitRefusalUnknownError
+					wantRetryable = false
 				}
 				switch spec := capabilityRejectSpecs[tc.cmdType]; spec.shape {
 				case rejectShapeError:
@@ -697,15 +745,15 @@ func TestCapabilityCommandsAll20RejectionWireFramesSchemaValid(t *testing.T) {
 					if got, _ := errObj["code"].(string); got != wantCode {
 						t.Fatalf("error.code = %q, want %q", got, wantCode)
 					}
-					if retryable, _ := errObj["retryable"].(bool); !retryable {
-						t.Fatalf("error.retryable = %v, want true", errObj["retryable"])
+					if retryable, _ := errObj["retryable"].(bool); retryable != wantRetryable {
+						t.Fatalf("error.retryable = %v, want %v", errObj["retryable"], wantRetryable)
 					}
 				case rejectShapeErrorCode:
 					if got, _ := raw["error_code"].(string); got != wantCode {
 						t.Fatalf("error_code = %q, want %q", got, wantCode)
 					}
-					if retryable, _ := raw["retryable"].(bool); !retryable {
-						t.Fatalf("retryable = %v, want true", raw["retryable"])
+					if retryable, _ := raw["retryable"].(bool); retryable != wantRetryable {
+						t.Fatalf("retryable = %v, want %v", raw["retryable"], wantRetryable)
 					}
 				case rejectShapeRefusal:
 					refObj, _ := raw["refusal"].(map[string]any)
