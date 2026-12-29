@@ -3754,8 +3754,19 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 // stability) does.
 func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline time.Time, ensureOrigin bool) (refusal *wire.LocalModelActionRefusal, answered bool) {
 	if action.Name == ActionLoad {
+		l.mu.Lock()
+		l.setJITModelOriginLocked(action.Model, ensureOrigin)
+		l.mu.Unlock()
+	}
+	if action.Name == ActionLoad {
 		if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-			return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin})
+			var replacement []string
+			if ensureOrigin {
+				l.mu.Lock()
+				replacement = l.jitIdleReplacementCandidatesLocked(action.Model)
+				l.mu.Unlock()
+			}
+			return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin, jitReplacement: replacement})
 		}
 		l.mu.Lock()
 		known := l.current != nil
@@ -3763,7 +3774,13 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		if !known && l.hasLoadableBackend() {
 			l.Refresh(ctx)
 			if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-				return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin})
+				var replacement []string
+				if ensureOrigin {
+					l.mu.Lock()
+					replacement = l.jitIdleReplacementCandidatesLocked(action.Model)
+					l.mu.Unlock()
+				}
+				return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin, jitReplacement: replacement})
 			}
 		}
 	}
@@ -4826,6 +4843,12 @@ func (l *Library) runBackendLoadActionWithOptions(
 		if opts.attemptCtx != nil {
 			parentCtx = opts.attemptCtx
 		}
+		if len(opts.jitReplacement) > 0 {
+			if err := l.unloadJITReplacementModels(parentCtx, opts.jitReplacement); err != nil {
+				answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: clip(redact.Text(err.Error()), 500)})
+				return
+			}
+		}
 		// Centralize unified-memory admission inside the load worker so the
 		// reservation stays task-bound until terminal publication or rollback,
 		// independent of caller context cancellation.
@@ -5220,6 +5243,16 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 
 func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadline time.Time, opts startLoadOptions) (*wire.LocalModelActionRefusal, bool) {
 	var startLogs []crashLogEntry
+	if action.Name == ActionLoad {
+		l.mu.Lock()
+		l.setJITModelOriginLocked(action.Model, opts.ensureOrigin)
+		l.mu.Unlock()
+	}
+	if opts.ensureOrigin && len(action.UnloadFirst) == 0 {
+		l.mu.Lock()
+		action.UnloadFirst = l.jitIdleReplacementCandidatesLocked(action.Model)
+		l.mu.Unlock()
+	}
 	// Manual/ensure admission reserves the model synchronously through
 	// settled completion (released by the supervising goroutine once the
 	// job settles), so no automatic load can overlap this load even before
@@ -7944,6 +7977,7 @@ func (l *Library) touchActivityLocked(id string) {
 		l.activity[id] = act
 	}
 	act.lastUsedAt = l.now()
+	l.noteJITModelOriginLocked(id, false)
 }
 
 // syncLoadedActivityLocked initializes lastUsedAt for models already loaded on
@@ -7957,6 +7991,7 @@ func (l *Library) syncLoadedActivityLocked(snapshot wire.LocalModelsSnapshot) {
 			continue
 		}
 		loaded[model.ID] = struct{}{}
+		l.noteJITModelOriginLocked(model.ID, false)
 		if model.Endpoint != nil {
 			l.observePiModelLocked(model.ID, model.PiModel, model.Endpoint.BaseURL)
 		} else {
@@ -7999,7 +8034,7 @@ func (l *Library) runIdleSweeper() {
 func (l *Library) sweepIdleModels() {
 	tool := l.currentTool()
 	hasLegacyTool := tool != nil && tool.installed()
-	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.IdleUnloadTTL() <= 0 {
+	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {
 		return
 	}
 	// Idle reclamation is a bulk suppression entry: fence stale reads
@@ -8037,7 +8072,7 @@ func (l *Library) sweepIdleModels() {
 			continue
 		}
 		act := l.activity[model.ID]
-		if act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() || now.Sub(act.lastUsedAt) < l.idleUnloadTTL {
+		if act == nil || act.activeLeases > 0 || act.lastUsedAt.IsZero() || !l.idlePolicyExpiredLocked(model.ID, now) {
 			continue
 		}
 		ensure := l.ensures[model.ID]
@@ -8080,7 +8115,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		return
 	}
 	idleFor := l.now().Sub(act.lastUsedAt)
-	if idleFor < l.idleUnloadTTL {
+	if !l.idlePolicyExpiredLocked(id, l.now()) {
 		l.mu.Unlock()
 		return
 	}

@@ -83,6 +83,7 @@ type ModelPreset struct {
 	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
 	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
 	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
+	IdleTTLSeconds       *int64   `json:"idle_ttl_seconds,omitempty"`
 	AdditionalAliases    []string `json:"additional_aliases,omitempty"`
 	UpdatedAt            string   `json:"updated_at,omitempty"`
 }
@@ -103,6 +104,7 @@ func (p ModelPreset) IsEmpty() bool {
 		p.SpeculativeDrafter == "" &&
 		p.LoRAAdapter == "" &&
 		p.MoEOffloadEnabled == nil &&
+		p.IdleTTLSeconds == nil &&
 		len(p.AdditionalAliases) == 0
 }
 
@@ -717,6 +719,17 @@ func ClampAndValidateModelPreset(
 		v := *in.MoEOffloadEnabled
 		out.MoEOffloadEnabled = &v
 	}
+	if in.IdleTTLSeconds != nil {
+		v := *in.IdleTTLSeconds
+		if v < 1 {
+			v = 1
+			clamped = append(clamped, "idle_ttl_seconds")
+		} else if v > 24*60*60 {
+			v = 24 * 60 * 60
+			clamped = append(clamped, "idle_ttl_seconds")
+		}
+		out.IdleTTLSeconds = &v
+	}
 
 	if len(in.AdditionalAliases) > 0 {
 		if caps.Engine != EngineOMLX || !caps.Managed {
@@ -772,6 +785,7 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 		SpeculativeDecoding:  in.SpeculativeDecoding,
 		SpeculativeDrafter:   in.SpeculativeDrafter,
 		LoRAAdapter:          in.LoRAAdapter,
+		IdleTTLSeconds:       cloneInt64Ptr(in.IdleTTLSeconds),
 		AdditionalAliases:    cloneStringSlice(in.AdditionalAliases),
 		UpdatedAt:            in.UpdatedAt,
 	}
@@ -808,6 +822,14 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 		out.MoEOffloadEnabled = &v
 	}
 	return out
+}
+
+func cloneInt64Ptr(in *int64) *int64 {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
 }
 
 func cloneModelPresetPtr(in *ModelPreset) *ModelPreset {

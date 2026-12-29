@@ -1,0 +1,99 @@
+package localmodels
+
+import (
+	"reflect"
+	"testing"
+	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+func TestE01IndependentIdleTTLByModelAndOrigin(t *testing.T) {
+	clock := time.Unix(1_000, 0)
+	lib := &Library{
+		now:                 func() time.Time { return clock },
+		idleUnloadTTL:       5 * time.Minute,
+		activity:            map[string]*modelActivity{},
+		activeLoadedPresets: map[string]*ModelPreset{},
+		current:             &wire.LocalModelsSnapshot{Available: true},
+	}
+	for _, id := range []string{"A", "B", "C", "D"} {
+		lib.current.Models = append(lib.current.Models, wire.LocalModel{ID: id, State: "loaded"})
+		lib.activity[id] = &modelActivity{lastUsedAt: clock}
+	}
+	ttlA := int64(30)
+	lib.activeLoadedPresets["A"] = &ModelPreset{IdleTTLSeconds: &ttlA}
+	lib.setJITModelOriginLocked("B", true)
+	lib.setJITModelOriginLocked("C", false)
+	lib.setJITModelOriginLocked("D", false)
+	lib.activity["D"].activeLeases = 1
+
+	clock = clock.Add(35 * time.Second)
+	for id, want := range map[string]bool{"A": true, "B": false, "C": false, "D": false} {
+		if got := lib.idlePolicyExpiredLocked(id, clock); got != want {
+			t.Fatalf("t=35 %s expired=%v, want %v", id, got, want)
+		}
+	}
+	clock = clock.Add(30 * time.Second)
+	for id, want := range map[string]bool{"A": true, "B": true, "C": false, "D": false} {
+		if got := lib.idlePolicyExpiredLocked(id, clock); got != want {
+			t.Fatalf("t=65 %s expired=%v, want %v", id, got, want)
+		}
+	}
+	lib.idleUnloadTTL = 15 * time.Minute
+	if got := lib.idleTTLForModelLocked("A"); got != 30*time.Second {
+		t.Fatalf("global reset changed explicit A TTL to %s", got)
+	}
+	if got := lib.idleTTLForModelLocked("B"); got != defaultJITIdleUnloadTTL {
+		t.Fatalf("global reset changed JIT B TTL to %s", got)
+	}
+	if got := lib.idleTTLForModelLocked("C"); got != 15*time.Minute {
+		t.Fatalf("global reset did not change manual C fallback to %s", got)
+	}
+	lib.activity["D"].activeLeases = 0
+	lib.activity["D"].lastUsedAt = clock
+	clock = clock.Add(15 * time.Minute)
+	if !lib.idlePolicyExpiredLocked("D", clock) {
+		t.Fatal("D did not expire at its manual fallback TTL after lease release")
+	}
+}
+
+func TestE02JITReplacementKeepsManualAndBusyModels(t *testing.T) {
+	now := time.Unix(2_000, 0)
+	lib := &Library{
+		now:       func() time.Time { return now },
+		activity:  map[string]*modelActivity{},
+		jobs:      map[string]*job{},
+		probes:    map[string]*activeProbe{},
+		unloading: map[string]int{},
+		current: &wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{
+			{ID: "ManualPinned", State: "loaded"},
+			{ID: "JITOlder", State: "loaded"},
+			{ID: "JITNewer", State: "loaded"},
+			{ID: "JITBusy", State: "loaded"},
+		}},
+	}
+	for _, id := range []string{"ManualPinned", "JITOlder", "JITNewer", "JITBusy"} {
+		lib.activity[id] = &modelActivity{lastUsedAt: now}
+	}
+	lib.activity["JITOlder"].lastUsedAt = now.Add(-2 * time.Minute)
+	lib.activity["JITNewer"].lastUsedAt = now.Add(-time.Minute)
+	lib.activity["JITBusy"].activeLeases = 1
+	lib.setJITModelOriginLocked("ManualPinned", false)
+	lib.setJITModelOriginLocked("JITOlder", true)
+	lib.setJITModelOriginLocked("JITNewer", true)
+	lib.setJITModelOriginLocked("JITBusy", true)
+
+	got := lib.jitIdleReplacementCandidatesLocked("JITNew")
+	if !reflect.DeepEqual(got, []string{"JITOlder"}) {
+		t.Fatalf("replacement candidates=%v, want [JITOlder]", got)
+	}
+	lib.setJITModelOriginLocked("JITOlder", false)
+	if got := lib.jitIdleReplacementCandidatesLocked("JITNew"); len(got) != 1 || got[0] != "JITNewer" {
+		t.Fatalf("manual model became an eviction candidate: %v", got)
+	}
+	lib.activity["JITNewer"].activeLeases = 1
+	if got := lib.jitIdleReplacementCandidatesLocked("JITNew"); len(got) != 0 {
+		t.Fatalf("busy JIT model became an eviction candidate: %v", got)
+	}
+}

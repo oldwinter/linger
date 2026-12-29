@@ -165,8 +165,12 @@ func applyOMLXIdleTTLAllLoaded(
 		return nil
 	}
 	var updatedModels []string
+	overrides, _ := library.(localModelIdleTTLOverrideProvider)
 	for _, m := range snap.Models {
 		if m.State != "loaded" || !omlx.HandlesModel(m) {
+			continue
+		}
+		if overrides != nil && overrides.HasIdleTTLOverride(m.ID) {
 			continue
 		}
 		if err := omlx.ConfigureModelIdleTTL(ctx, m.ID, targetTTL); err != nil {
@@ -1021,6 +1025,9 @@ func (d *Daemon) ResetLocalModelDefaults(ctx context.Context, modelID string) (l
 					if snap := sp.Snapshot(); snap != nil {
 						for _, m := range snap.Models {
 							if m.State == "loaded" && omlxBackend.HandlesModel(m) {
+								if overrides, ok := d.localModels.(localModelIdleTTLOverrideProvider); ok && overrides.HasIdleTTLOverride(m.ID) {
+									continue
+								}
 								if rbErr := omlxBackend.ConfigureModelIdleTTL(rbCtx, m.ID, prevIdleTTL); rbErr != nil {
 									compErrs = append(compErrs, fmt.Errorf("restore oMLX idle TTL for %s: %w", m.ID, rbErr))
 								}
