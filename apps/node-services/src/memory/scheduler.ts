@@ -932,16 +932,16 @@ export class MemoryScheduler {
     hooks?: MemoryTaskExecutionHooks,
   ): Promise<void> {
     const lane: SubjectLane = (subject, work) => this.#inLane(subject, work);
+    const invoke = (input: MemoryScheduledTask) =>
+      hooks !== undefined
+        ? this.#runTask(input, due.reason, lane, due.period, hooks)
+        : this.#runTask(input, due.reason, lane, due.period);
     if (!due.retrySubjects)
-      return this.#runTask(
+      return invoke(
         carried.length &&
           (due.input.task === "daily" || due.input.task === "weekly")
           ? { ...due.input, heldMemorySubjectKeys: carried }
           : due.input,
-        due.reason,
-        lane,
-        due.period,
-        hooks,
       );
     // Successful subjects are absent from this durable retry set.
     const limit = concurrencyLimit(due.input.concurrency);
@@ -951,15 +951,7 @@ export class MemoryScheduler {
         .map(async (subject) => {
           try {
             await lane(subject, () =>
-              limit(() =>
-                this.#runTask(
-                  { ...due.input, memorySubjectKey: subject },
-                  due.reason,
-                  lane,
-                  due.period,
-                  hooks,
-                ),
-              ),
+              limit(() => invoke({ ...due.input, memorySubjectKey: subject })),
             );
           } catch (error) {
             subjectFailures.push(describeSubjectFailure(subject, error));
