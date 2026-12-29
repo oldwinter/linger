@@ -32,8 +32,9 @@ func zm6MedianExplain(
 
 // TestPG17ZeroMigSixQueriesSkewRegressions verifies differential parity and
 // EXPLAIN (ANALYZE, BUFFERS) bounds on adversarial PG17 skew shapes: 1,000-room
-// search (before and after VACUUM), few-room short/wildcard/CJK/common search,
-// handover task-Room cardinalities (N=10, 62, 63, 1000), and 64,000-item hot Rooms.
+// search (before and after VACUUM), few-room short/wildcard/CJK/common/cursor
+// search including deleted and work Rooms, handover task-Room cardinalities
+// (N=1, 10, 62, 63, 1000) with multiple meta Contexts, and 64,000-item hot Rooms.
 func TestPG17ZeroMigSixQueriesSkewRegressions(t *testing.T) {
 	type skewBenchCase struct {
 		name              string
@@ -74,6 +75,7 @@ INSERT INTO room_member_states(room_id, actor_id, read_through_room_seq, left_at
 INSERT INTO agent_execution_contexts(context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind) VALUES
   ('ctx_meta_a1','t_a','ag_a1','mgmt_a1','meta','active','r_a1','ep_ag_a1_r1','direct'),
   ('ctx_meta_a4','t_a','ag_a1','mgmt_a1','meta','active','r_a4','ep_ag_a1_r4','collaboration'),
+  ('ctx_meta_extra_a4','t_a','ag_extra','mgmt_extra','meta','active','r_a4','ep_ag_extra_r4','collaboration'),
   ('ctx_meta_b1','t_b','ag_b1','mgmt_b1','meta','active','r_b1','ep_ag_b1_r1','direct');
 INSERT INTO voice_sessions(id, tenant_id, room_id, created_by_actor_id, status, provider_room_name, participant_identity, created_at, updated_at, closed_at, purpose, live_agent_actor_id, live_lease_until) VALUES
   ('vs_a1_direct','t_a','r_a1','h_a1','closed','pr_1','pi_1',timestamptz '2026-12-25T10:00:00Z',timestamptz '2026-12-25T10:00:00Z',timestamptz '2026-12-25T10:05:00Z','chat_live','ag_a1',timestamptz '2026-12-25T10:04:00Z'),
@@ -193,6 +195,22 @@ ANALYZE;
 				requireAutoGen: true, forbidOverBase: true,
 			})
 		}
+		for _, hc := range []struct {
+			name, key string
+			maxB      int64
+		}{
+			{"Q2 1k-tasks pre-VACUUM handover", "ctx_meta_a1", 100},
+			{"Q2 1k-tasks pre-VACUUM single-room", "ctx_meta_a4", 50},
+		} {
+			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.GetVoiceLiveHandoverForContext(ctx, hc.key) })
+			ty := []string{"text"}
+			preVacCases = append(preVacCases, skewBenchCase{
+				name: hc.name, baseTypes: ty, baseSQL: zm6BaseGetVoiceLiveHandoverForContextSQL, baseArgs: []any{hc.key},
+				liveTypes: ty, liveSQL: s, liveArgs: a,
+				maxCustomBuf: hc.maxB, maxGenericBuf: hc.maxB, maxAutoBuf: hc.maxB,
+				requireAutoGen: true, forbidOverBase: true,
+			})
+		}
 		runBenchSuite(t, conn, "skew1k_prevac", preVacCases)
 
 		for _, tbl := range []string{"messages", "voice_sessions"} {
@@ -266,13 +284,19 @@ ANALYZE;
 				requireAutoGen: true, forbidOverBase: sc.forbidOverBase,
 			})
 		}
-		{
-			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.GetVoiceLiveHandoverForContext(ctx, "ctx_meta_a1") })
+		for _, hc := range []struct {
+			name, key string
+			maxB      int64
+		}{
+			{"Q2 1k-tasks handover", "ctx_meta_a1", 100},
+			{"Q2 1k-tasks single-room", "ctx_meta_a4", 50},
+		} {
+			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.GetVoiceLiveHandoverForContext(ctx, hc.key) })
 			ty := []string{"text"}
 			cases = append(cases, skewBenchCase{
-				name: "Q2 1k-tasks handover", baseTypes: ty, baseSQL: zm6BaseGetVoiceLiveHandoverForContextSQL, baseArgs: []any{"ctx_meta_a1"},
+				name: hc.name, baseTypes: ty, baseSQL: zm6BaseGetVoiceLiveHandoverForContextSQL, baseArgs: []any{hc.key},
 				liveTypes: ty, liveSQL: s, liveArgs: a,
-				maxCustomBuf: 100, maxGenericBuf: 100, maxAutoBuf: 100,
+				maxCustomBuf: hc.maxB, maxGenericBuf: hc.maxB, maxAutoBuf: hc.maxB,
 				requireAutoGen: true, forbidOverBase: true,
 			})
 		}
@@ -282,7 +306,7 @@ ANALYZE;
 	t.Run("HandoverCardinality62And63Skew", func(t *testing.T) {
 		ctx := t.Context()
 		ty := []string{"text"}
-		for _, n := range []int{10, 62, 63} {
+		for _, n := range []int{1, 10, 62, 63} {
 			t.Run(fmt.Sprintf("N%d", n), func(t *testing.T) {
 				pool := zm6SetupIsolatedPool(t, fmt.Sprintf("zm6_handover_%d", n))
 				if _, err := pool.Exec(ctx, seedSkewRoomsSQL(n)); err != nil {
@@ -357,8 +381,16 @@ INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, 
   ('r_41', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_3'), ('r_46', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_4'),
   ('r_51', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_5'),
   ('r_del_p', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_del'),
+  ('r_56', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_56'),
+  ('r_61', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_61'),
   ('r_few_work', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_work'),
   ('r_few_dep', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_dep');
+UPDATE rooms
+SET deletion_started_at = timestamptz '2026-12-20T00:00:00Z',
+    deletion_started_by_actor_id = 'h_1',
+    deleted_at = timestamptz '2026-12-20T00:00:00Z',
+    deleted_by_actor_id = 'h_1'
+WHERE id IN ('r_56', 'r_61');
 INSERT INTO room_member_states(room_id, actor_id, read_through_room_seq, left_at, participation_epoch_id, left_room_seq) VALUES
   ('r_few_dep', 'h_21', 1, timestamptz '2026-12-22T00:00:00Z', 'ep_h21_dep', 1);
 INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id) VALUES
@@ -416,6 +448,14 @@ ANALYZE;
 			{"acct16_5rooms_cjk", p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, PageLimit: 8}, false},
 			{"acct16_5rooms_commonword", p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", PageLimit: 8}, true},
 			{"acct16_5rooms_notfound", p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", PageLimit: 8}, false},
+			{"acct16_5rooms_hi_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_4801", PageLimit: 8}, false},
+			{"acct16_5rooms_cjk_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, Cursor: "m_4801", PageLimit: 8}, false},
+			{"acct16_5rooms_percent_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "%", Cursor: "m_4801", PageLimit: 8}, false},
+			{"acct16_5rooms_commonword_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_4801", PageLimit: 8}, true},
+			{"acct16_5rooms_empty_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "", Cursor: "m_4801", PageLimit: 8}, true},
+			{"acct16_5rooms_hi_late_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_23900", PageLimit: 8}, false},
+			{"acct16_5rooms_notfound_cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_4801", PageLimit: 8}, false},
+			{"acct21_del_work_dep_hi", p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, false},
 			{"acct21_del_work_dep_guards", p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, true},
 			{"acct6_zero_rooms_wrong_tenant", p3{AccountID: "acct_6", TenantID: "t_2", Query: "commonword", PageLimit: 8}, false},
 		} {
@@ -445,6 +485,15 @@ ANALYZE;
 			{"Q3 acct_16 (5 rms) CJK", p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, PageLimit: 8}, 700, nil},
 			{"Q3 acct_16 (5 rms) commonword", p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 820, []string{"messages"}},
 			{"Q3 acct_16 (5 rms) notfound", p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", PageLimit: 8}, 30, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) hi+m_4801", p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_4801", PageLimit: 8}, 200, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) CJK+m_4801", p3{AccountID: "acct_16", TenantID: "t_1", Query: cjkQuery, Cursor: "m_4801", PageLimit: 8}, 200, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) %+m_4801", p3{AccountID: "acct_16", TenantID: "t_1", Query: "%", Cursor: "m_4801", PageLimit: 8}, 200, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) commonword+m_4801", p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_4801", PageLimit: 8}, 320, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) empty+m_4801", p3{AccountID: "acct_16", TenantID: "t_1", Query: "", Cursor: "m_4801", PageLimit: 8}, 320, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) hi+m_23900", p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_23900", PageLimit: 8}, 800, []string{"messages"}},
+			{"Q3 acct_16 (5 rms) notfound+m_4801", p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_4801", PageLimit: 8}, 200, []string{"messages"}},
+			{"Q3 acct_21 (del+work+dep) hi", p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, 60, []string{"messages"}},
+			{"Q3 acct_21 (del+work+dep) commonword", p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 60, []string{"messages"}},
 		} {
 			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.SearchVoiceLiveMessagesForAccount(ctx, fc.p) })
 			baseArgs := []any{fc.p.AccountID, fc.p.TenantID, fc.p.RoomID, fc.p.Query, fc.p.Cursor, fc.p.PageLimit}
