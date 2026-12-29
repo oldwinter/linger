@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
 const (
@@ -184,6 +185,7 @@ func (m *concurrencyManager) makeRelease(modelID string) func() {
 type preparedModel struct {
 	Model   ModelInfo
 	Release func()
+	Offload *meshOffloadSession
 }
 
 // prepareModel resolves requestedModelID unambiguously for chat/responses/messages
@@ -192,13 +194,13 @@ type preparedModel struct {
 // SSE keepalives, and verifies a fresh loopback endpoint + exact ServedModel
 // identity before use.
 func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onKeepalive func()) (*preparedModel, error) {
-	return s.prepareModelForEndpoint(ctx, requestedModelID, CapabilityChat, normalizeComparableBaseURL, onKeepalive)
+	return s.prepareModelWithMeshOffload(ctx, requestedModelID, CapabilityChat, normalizeComparableBaseURL, onKeepalive)
 }
 
 // prepareEmbeddingModel applies the identical fail-closed resolution, exposure,
 // concurrency, cold-load, lease, and endpoint-drift protection to /v1/embeddings.
 func (s *Service) prepareEmbeddingModel(ctx context.Context, requestedModelID string) (*preparedModel, error) {
-	return s.prepareModelForEndpoint(ctx, requestedModelID, CapabilityEmbedding, normalizeComparableEmbeddingsURL, nil)
+	return s.prepareModelWithMeshOffload(ctx, requestedModelID, CapabilityEmbedding, normalizeComparableEmbeddingsURL, nil)
 }
 
 func (s *Service) prepareModelForEndpoint(
@@ -471,7 +473,7 @@ func (s *Service) prepareModelForEndpoint(
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
-			if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 				return nil, &resolutionError{
 					Status:       503,
 					ErrType:      "overloaded_error",
@@ -555,7 +557,7 @@ func (s *Service) prepareModelForEndpoint(
 	if !leased {
 		releaseLease = nil
 		if leaseErr != nil {
-			if arbCode, _, isArb := localmodels.IsMemoryArbiterError(leaseErr); isArb {
+			if arbCode, _, isArb := multimodal.ArbiterErrorCode(leaseErr); isArb {
 				return nil, &resolutionError{
 					Status:       503,
 					ErrType:      "overloaded_error",

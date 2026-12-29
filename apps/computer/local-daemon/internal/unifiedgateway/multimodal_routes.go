@@ -120,7 +120,10 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		return
 	}
 
-	prepared, prepErr := s.prepareEmbeddingModel(r.Context(), req.Model)
+	upCtx, upCancel := context.WithCancel(r.Context())
+	defer upCancel()
+
+	prepared, prepErr := s.prepareEmbeddingModel(upCtx, req.Model)
 	if prepErr != nil {
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
@@ -164,6 +167,9 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 	if req.Dimensions != nil {
 		upstreamPayload["dimensions"] = *req.Dimensions
 	}
+	if s.tryHandleEmbeddingsMeshOffload(upCtx, r.Context(), cw, prepared, upstreamPayload, len(inputs), encodingFormat, req.Dimensions, started, boundary, reqBytes) {
+		return
+	}
 	upstreamReqBytes, err := json.Marshal(upstreamPayload)
 	if err != nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode upstream embeddings request.")
@@ -171,8 +177,6 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		return
 	}
 
-	upCtx, upCancel := context.WithCancel(r.Context())
-	defer upCancel()
 	resp, timedOut, doErr := forwardUpstreamEmbeddingsRequestWithTimeout(
 		upCtx, upCancel, s.httpClient, model, upstreamReqBytes, s.upstreamIdleTimeout,
 	)
@@ -198,6 +202,13 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusServiceUnavailable && s.canAttemptMeshOffload(upCtx) {
+			idleReader.Stop()
+			_ = resp.Body.Close()
+			if s.tryFailoverEmbeddingsLocal503(upCtx, r.Context(), cw, prepared, upstreamPayload, len(inputs), encodingFormat, req.Dimensions, started, boundary, reqBytes) {
+				return
+			}
+		}
 		msg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
 		clientCancelled := isClientCancelled(r.Context(), cw)
 		if readErr != nil && (idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(readErr))) {
