@@ -114,7 +114,7 @@ const {
   presence_penalty: rawPresencePenalty,
   repetition_penalty: rawRepetitionPenalty,
   sampling_defaults: rawSamplingDefaults,
-  max_tokens: maxTokens,
+  max_tokens: rawMaxTokens,
   disable_thinking: disableThinking,
   local_model: rawLocalModel,
 } = envelope;
@@ -148,6 +148,7 @@ if (!explicitBudgetField && strictestConfigKey) {
   configuredBudgetField = strictestConfigKey;
 }
 
+const maxTokens = positiveTruncInt(rawMaxTokens);
 const temperature = finiteInRange(rawTemperature, 0, 2);
 const topP = finiteInRange(rawTopP, 0, 1, { minExclusive: true });
 const topK = nonNegativeInt(rawTopK);
@@ -738,8 +739,7 @@ export default function registerStructuredOutputExtension(pi) {
   if (omlxCacheStoreOff || omlxCacheOff) {
     pi.on("before_provider_headers", (event, ctx) => {
       if (
-        event?.headers &&
-        typeof event.headers === "object" &&
+        isPlainRecord(event?.headers) &&
         hasStrictLoopbackTarget(event, ctx)
       ) {
         if (omlxCacheStoreOff) {
@@ -899,7 +899,7 @@ export default function registerStructuredOutputExtension(pi) {
   pi.on("before_provider_request", (event, ctx) => {
     startTracking?.(event, ctx);
     warmup = undefined;
-    if (!event?.payload || typeof event.payload !== "object") {
+    if (!isPlainRecord(event?.payload)) {
       return undefined;
     }
     const payloadModel =
@@ -999,25 +999,12 @@ export default function registerStructuredOutputExtension(pi) {
     // Emit only a single token-cap field (matching whichever key the provider
     // payload already uses) clamped to the minimum of all positive ceilings so
     // an existing lower max_tokens or max_completion_tokens is never raised.
-    if (
-      typeof maxTokens === "number" &&
-      Number.isFinite(maxTokens) &&
-      maxTokens > 0
-    ) {
-      const cap = Math.trunc(maxTokens);
-      const existingCompletion =
-        typeof nextPayload.max_completion_tokens === "number" &&
-        Number.isFinite(nextPayload.max_completion_tokens) &&
-        nextPayload.max_completion_tokens > 0
-          ? Math.trunc(nextPayload.max_completion_tokens)
-          : undefined;
-      const existingMax =
-        typeof nextPayload.max_tokens === "number" &&
-        Number.isFinite(nextPayload.max_tokens) &&
-        nextPayload.max_tokens > 0
-          ? Math.trunc(nextPayload.max_tokens)
-          : undefined;
-      let clamped = cap;
+    if (maxTokens !== undefined) {
+      const existingCompletion = positiveTruncInt(
+        nextPayload.max_completion_tokens,
+      );
+      const existingMax = positiveTruncInt(nextPayload.max_tokens);
+      let clamped = maxTokens;
       if (existingCompletion !== undefined && existingCompletion < clamped) {
         clamped = existingCompletion;
       }

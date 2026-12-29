@@ -800,3 +800,184 @@ it("keeps slash-containing local model IDs local and blocks sampling_defaults on
     }
   }
 });
+
+it("ignores sub-1 and invalid max_tokens in structured.json instead of truncating to 0", async () => {
+  let sessionId = 50;
+  for (const invalidCap of [0.5, 0.001, 0.999, 0, -0.5, -1, "256", null]) {
+    writeFileSync(
+      path.join(directory, "structured.json"),
+      JSON.stringify({ max_tokens: invalidCap }),
+    );
+    const emit = await loadHooks(sessionId++);
+
+    const bare = emit("before_provider_request", {
+      payload: { model: "gpt-4o" },
+    });
+    expect(bare, String(invalidCap)).toEqual({ model: "gpt-4o" });
+
+    const withExistingMax = emit("before_provider_request", {
+      payload: { model: "gpt-4o", max_tokens: 512 },
+    });
+    expect(withExistingMax, String(invalidCap)).toEqual({
+      model: "gpt-4o",
+      max_tokens: 512,
+    });
+  }
+});
+
+it("ignores sub-1 and non-finite payload max_tokens when clamping structured.json max_tokens", async () => {
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 256 }),
+  );
+  const emit = await loadHooks(60);
+
+  for (const badPayloadCap of [
+    0.4,
+    0.99,
+    Number.MIN_VALUE,
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    "64",
+  ]) {
+    const out = emit("before_provider_request", {
+      payload: { model: "gpt-4o", max_tokens: badPayloadCap },
+    });
+    expect(out, String(badPayloadCap)).toEqual({
+      model: "gpt-4o",
+      max_tokens: 256,
+    });
+  }
+});
+
+it("ignores sub-1 and non-finite payload max_completion_tokens when clamping structured.json max_tokens", async () => {
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 256 }),
+  );
+  const emit = await loadHooks(61);
+
+  for (const badCompletionCap of [
+    0.4,
+    0.99,
+    Number.MIN_VALUE,
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    "64",
+  ]) {
+    const out = emit("before_provider_request", {
+      payload: { model: "gpt-4o", max_completion_tokens: badCompletionCap },
+    });
+    expect(out, String(badCompletionCap)).toEqual({
+      model: "gpt-4o",
+      max_tokens: 256,
+    });
+    expect(out).not.toHaveProperty("max_completion_tokens");
+  }
+
+  // Valid max_completion_tokens still wins over invalid sub-1 max_tokens.
+  const mixed = emit("before_provider_request", {
+    payload: {
+      model: "gpt-4o",
+      max_tokens: 0.4,
+      max_completion_tokens: 128,
+    },
+  });
+  expect(mixed).toEqual({
+    model: "gpt-4o",
+    max_completion_tokens: 128,
+  });
+  expect(mixed).not.toHaveProperty("max_tokens");
+});
+
+it("truncates valid fractional >= 1 max_tokens and max_completion_tokens cleanly", async () => {
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 1.9 }),
+  );
+  const emitOne = await loadHooks(62);
+  expect(
+    emitOne("before_provider_request", { payload: { model: "gpt-4o" } }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_tokens: 1,
+  });
+
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 256.8 }),
+  );
+  const emit256 = await loadHooks(63);
+  expect(
+    emit256("before_provider_request", { payload: { model: "gpt-4o" } }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_tokens: 256,
+  });
+  expect(
+    emit256("before_provider_request", {
+      payload: { model: "gpt-4o", max_tokens: 1.9 },
+    }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_tokens: 1,
+  });
+  expect(
+    emit256("before_provider_request", {
+      payload: { model: "gpt-4o", max_completion_tokens: 1.9 },
+    }),
+  ).toEqual({
+    model: "gpt-4o",
+    max_completion_tokens: 1,
+  });
+});
+
+it("rejects array and non-record payloads without mutating or throwing", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      schema: { type: "object" },
+      max_tokens: 256,
+      temperature: 0.5,
+      reasoning_budget_tokens: 128,
+    }),
+  );
+  const emit = await loadHooks(64);
+
+  const emptyArray: unknown[] = [];
+  expect(
+    emit("before_provider_request", { payload: emptyArray }),
+  ).toBeUndefined();
+  expect(emptyArray).toEqual([]);
+  expect(Object.keys(emptyArray)).toEqual([]);
+
+  const populatedArray = [{ role: "user", content: "hi" }];
+  expect(
+    emit("before_provider_request", { payload: populatedArray }),
+  ).toBeUndefined();
+  expect(populatedArray).toEqual([{ role: "user", content: "hi" }]);
+  expect(Object.keys(populatedArray)).toEqual(["0"]);
+
+  for (const nonRecord of [null, undefined, "payload", 42, true]) {
+    expect(
+      emit("before_provider_request", { payload: nonRecord }),
+    ).toBeUndefined();
+  }
+
+  const headerArray: unknown[] = [];
+  emit(
+    "before_provider_headers",
+    { headers: headerArray, url: "http://127.0.0.1:8000/v1/chat/completions" },
+    { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+  );
+  expect(headerArray).toEqual([]);
+  expect(Object.keys(headerArray)).toEqual([]);
+});
