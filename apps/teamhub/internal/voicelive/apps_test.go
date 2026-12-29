@@ -177,3 +177,47 @@ func TestSlackSearchSinceIncludesTheDay(t *testing.T) {
 		}
 	}
 }
+
+func TestCalendarDraftToolSchemasDeclareBounds(t *testing.T) {
+	if MinCalendarYear != 1970 || MaxCalendarYear != 9999 || MaxCalendarAttendees != 50 {
+		t.Fatalf("unexpected calendar bounds: years=%d-%d attendees=%d", MinCalendarYear, MaxCalendarYear, MaxCalendarAttendees)
+	}
+	found := map[string]Tool{}
+	for _, tool := range AppTools {
+		if tool.Name == ToolDraftCalendarEvent || tool.Name == ToolReviseCalendarEvent {
+			found[tool.Name] = tool
+		}
+	}
+	for _, name := range []string{ToolDraftCalendarEvent, ToolReviseCalendarEvent} {
+		tool, ok := found[name]
+		if !ok {
+			t.Fatalf("%s missing from AppTools", name)
+		}
+		if !strings.Contains(tool.Description, "1970-9999") || !strings.Contains(tool.Description, "50 attendees") {
+			t.Fatalf("%s description missing bounds wording: %q", name, tool.Description)
+		}
+		props := tool.Parameters["properties"].(map[string]any)
+		attendees := props["attendees"].(map[string]any)
+		if attendees["type"] != "array" || attendees["maxItems"] != MaxCalendarAttendees {
+			t.Fatalf("%s attendees schema = %#v", name, attendees)
+		}
+		if desc, _ := attendees["description"].(string); !strings.Contains(desc, "50") {
+			t.Fatalf("%s attendees description missing cap: %q", name, desc)
+		}
+		for _, field := range []string{"start", "end"} {
+			prop := props[field].(map[string]any)
+			if desc, _ := prop["description"].(string); !strings.Contains(desc, "1970-9999") {
+				t.Fatalf("%s %s description missing year bounds: %q", name, field, desc)
+			}
+		}
+		cascadedDesc := CascadedDescription(tool)
+		if !strings.Contains(cascadedDesc, "1970-9999") || !strings.Contains(cascadedDesc, "50 attendees") {
+			t.Fatalf("%s CascadedDescription missing bounds wording: %q", name, cascadedDesc)
+		}
+		cascadedProps := CascadedParameters(tool)["properties"].(map[string]any)
+		cascadedAttendees := cascadedProps["attendees"].(map[string]any)
+		if cascadedAttendees["maxItems"] != MaxCalendarAttendees {
+			t.Fatalf("%s CascadedParameters dropped maxItems: %#v", name, cascadedAttendees)
+		}
+	}
+}

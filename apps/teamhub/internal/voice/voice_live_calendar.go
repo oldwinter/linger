@@ -75,13 +75,13 @@ const (
 	// minVoiceCalendarYear and maxVoiceCalendarYear bound draft timestamps to
 	// non-negative Unix-epoch 4-digit RFC 3339 years, rejecting year 0000
 	// (which bypasses time.Time.IsZero) and out-of-range timezone offsets.
-	minVoiceCalendarYear = 1970
-	maxVoiceCalendarYear = 9999
+	minVoiceCalendarYear = voicelive.MinCalendarYear
+	maxVoiceCalendarYear = voicelive.MaxCalendarYear
 
 	// maxVoiceCalendarAttendees caps invitees per voice calendar draft,
 	// matching the 50-attendee limit enforced by calendar CLI connectors so
 	// send_updates="all" cannot blast hundreds of external invitations.
-	maxVoiceCalendarAttendees = 50
+	maxVoiceCalendarAttendees = voicelive.MaxCalendarAttendees
 )
 
 func validVoiceCalendarTime(t time.Time) bool {

@@ -31,6 +31,11 @@ const (
 	ToolGetCalendarDraft     = "get_calendar_draft"
 	ToolDiscardCalendarDraft = "discard_calendar_draft"
 	ToolConfirmCalendarEvent = "confirm_calendar_event"
+
+	// Calendar draft bounds shared between Live tool schemas and runtime validation.
+	MinCalendarYear      = 1970
+	MaxCalendarYear      = 9999
+	MaxCalendarAttendees = 50
 )
 
 // ConnectorVersions are the toolkit versions the calls are pinned to: the
@@ -162,12 +167,12 @@ var AppTools = []Tool{
 	},
 	{
 		Name:        ToolDraftCalendarEvent,
-		Description: "Draft one Google Calendar event here before booking. RFC 3339 start, optional end or duration_minutes (default 60). Ask for approval. Never book via start_task.",
+		Description: "Draft one Google Calendar event here before booking. RFC 3339 start (years 1970-9999), optional end or duration_minutes (default 60), max 50 attendees. Ask for approval. Never book via start_task.",
 		Parameters:  calendarEventSchema(false),
 	},
 	{
 		Name:        ToolReviseCalendarEvent,
-		Description: "Change only supplied draft fields. RFC 3339 start keeps duration unless end or duration_minutes is given. Ask again.",
+		Description: "Change only supplied draft fields (years 1970-9999, max 50 attendees). RFC 3339 start keeps duration unless end or duration_minutes is given. Ask again.",
 		Parameters:  calendarEventSchema(true),
 	},
 	{
@@ -197,12 +202,17 @@ func calendarDraftRef() map[string]any {
 func calendarEventSchema(revise bool) map[string]any {
 	fields := map[string]any{
 		"title":            stringProperty("Event title"),
-		"start":            stringProperty("RFC 3339 timestamp with offset"),
-		"end":              stringProperty("RFC 3339 timestamp with offset"),
+		"start":            stringProperty("RFC 3339 timestamp with offset (years 1970-9999)"),
+		"end":              stringProperty("RFC 3339 timestamp with offset (years 1970-9999)"),
 		"duration_minutes": map[string]any{"type": "integer", "minimum": 1},
 		"location":         stringProperty("Event location"),
 		"notes":            stringProperty("Event description"),
-		"attendees":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Email addresses to invite"},
+		"attendees": map[string]any{
+			"type":        "array",
+			"maxItems":    MaxCalendarAttendees,
+			"items":       map[string]any{"type": "string"},
+			"description": "Email addresses to invite (at most 50)",
+		},
 	}
 	if revise {
 		for key, value := range calendarDraftRef() {
