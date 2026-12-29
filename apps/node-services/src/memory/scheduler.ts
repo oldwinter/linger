@@ -16,6 +16,7 @@ import {
 import { isComputerOffline } from "../runtime-model-call.js";
 import { redactSensitiveText } from "../sensitive-text.js";
 import { truncateUtf16 } from "../text-truncate.js";
+import type { BoundRecordingSummaryOptions } from "./types.js";
 
 export type MemoryScheduledTask =
   | {
@@ -28,6 +29,12 @@ export type MemoryScheduledTask =
       readonly resumeDownstream?: boolean;
       /** Publish the recording summary and leave follow-ups on its durable trigger. */
       readonly stageOnly?: boolean;
+      /** Bound effective summary options captured when Memory accepted Web regeneration. */
+      readonly summaryOptions?: BoundRecordingSummaryOptions;
+      /** True when an explicit forced/options-bound regeneration must bypass cached summary reuse. */
+      readonly forceRegenerate?: boolean;
+      /** True while the capture is held back waiting for Quick Notes to settle. */
+      readonly deferredForQuickNotes?: boolean;
     }
   | {
       readonly task: "daily";
@@ -65,9 +72,60 @@ export function isRebuildStep(
   return REBUILD_STEPS.includes(input.task);
 }
 
+/** Runtime callbacks for one targeted recording execution (never persisted or logged). */
+export interface MemoryTaskExecutionHooks {
+  readonly onRecordingSummaryStaged?: () => Promise<void>;
+  readonly onRecordingDeferredForQuickNotes?: () => void;
+}
+
+/** Non-sensitive summary option metadata safe for structured scheduler logs. */
+export interface LoggedRecordingSummaryOptions {
+  readonly templateId?: string;
+  readonly lengthMode?: "concise" | "standard" | "detailed";
+  readonly hasCustomPrompt: boolean;
+  readonly sectionCount: number;
+  readonly allowedVariableCount: number;
+}
+
+/** Sanitized task payload written to structured logs without private prompt text. */
+export type LoggedMemoryScheduledTask =
+  | (Omit<Extract<MemoryScheduledTask, { task: "wiki" }>, "summaryOptions"> & {
+      readonly summaryOptions?: LoggedRecordingSummaryOptions;
+    })
+  | Exclude<MemoryScheduledTask, { task: "wiki" }>;
+
+/**
+ * Strips private custom template names, section definitions, and prompt
+ * instructions before writing a scheduled task into structured logs.
+ */
+export function sanitizeScheduledTaskForLog(
+  input: MemoryScheduledTask,
+): LoggedMemoryScheduledTask {
+  if (input.task !== "wiki") return input;
+  const { summaryOptions, ...rest } = input;
+  if (!summaryOptions) return rest;
+  return {
+    ...rest,
+    summaryOptions: {
+      ...(summaryOptions.templateId
+        ? { templateId: summaryOptions.templateId }
+        : {}),
+      ...(summaryOptions.lengthMode
+        ? { lengthMode: summaryOptions.lengthMode }
+        : {}),
+      hasCustomPrompt: Boolean(
+        summaryOptions.templatePromptInstructions?.trim(),
+      ),
+      sectionCount: summaryOptions.templateSections?.length ?? 0,
+      allowedVariableCount:
+        summaryOptions.templateAllowedVariables?.length ?? 0,
+    },
+  };
+}
+
 /** One scheduled task attempt, written as the `memory_schedule_run` log. */
 interface MemorySchedulerRun {
-  readonly input: MemoryScheduledTask;
+  readonly input: LoggedMemoryScheduledTask;
   readonly period: string;
   readonly reason: MemorySchedulerReason;
   readonly startedAt: string;
@@ -157,6 +215,7 @@ export class MemoryScheduler {
     reason: MemorySchedulerReason,
     subjectLane: SubjectLane,
     period: string,
+    hooks?: MemoryTaskExecutionHooks,
   ) => Promise<void>;
   readonly #scheduled = new Set<string>();
   /** Unscoped calendar runs keep their order (Daily follows its Wiki); each
@@ -192,6 +251,7 @@ export class MemoryScheduler {
       reason: MemorySchedulerReason,
       subjectLane: SubjectLane,
       period: string,
+      hooks?: MemoryTaskExecutionHooks,
     ) => Promise<void>,
     periodic: readonly MemoryPeriodicWork[] = [],
     calendar?: MemoryCalendarStore,
@@ -758,10 +818,11 @@ export class MemoryScheduler {
     period: string,
     reason: "idle" | "recording",
     isReady?: () => Promise<boolean>,
+    hooks?: MemoryTaskExecutionHooks,
   ): Promise<void> {
     const run = async () => {
       if (isReady && !(await isReady())) return;
-      if (!(await this.#run({ input, period, reason })))
+      if (!(await this.#run({ input, period, reason }, hooks)))
         throw new Error("Targeted Wiki Session update failed");
     };
     return reason === "recording" && input.recordingId
@@ -769,7 +830,7 @@ export class MemoryScheduler {
       : this.enqueue(run, input.memorySubjectKey);
   }
 
-  async #run(due: DueTask): Promise<boolean> {
+  async #run(due: DueTask, hooks?: MemoryTaskExecutionHooks): Promise<boolean> {
     // Each subject depends only on its own share of the dependency: subjects
     // still failing there are held, every other subject proceeds.
     const held =
@@ -784,7 +845,7 @@ export class MemoryScheduler {
       due.attempts = (due.attempts ?? 0) + 1;
     const wikiRefreshes: MemoryWikiRefresh[] = [];
     const run: MemorySchedulerRun = {
-      input: due.input,
+      input: sanitizeScheduledTaskForLog(due.input),
       period: due.period,
       reason: due.reason,
       startedAt: new Date().toISOString(),
@@ -797,7 +858,7 @@ export class MemoryScheduler {
       await this.#persistCalendar();
       await memoryWikiRefreshLog.run(wikiRefreshes, () =>
         memorySubjectFailureLog.run(subjectFailures, () =>
-          this.#runSubjects(due, carried, subjectFailures),
+          this.#runSubjects(due, carried, subjectFailures, hooks),
         ),
       );
       if (subjectFailures.length)
@@ -850,7 +911,7 @@ export class MemoryScheduler {
       writeMemoryLog(
         "memory_calendar_dependency_exhausted",
         {
-          input: due.input,
+          input: sanitizeScheduledTaskForLog(due.input),
           period: due.period,
           depends_on: due.dependsOn,
           subjects: due.retrySubjects,
@@ -868,17 +929,19 @@ export class MemoryScheduler {
     due: DueTask,
     carried: string[],
     subjectFailures: MemorySubjectFailure[],
+    hooks?: MemoryTaskExecutionHooks,
   ): Promise<void> {
     const lane: SubjectLane = (subject, work) => this.#inLane(subject, work);
+    const invoke = (input: MemoryScheduledTask) =>
+      hooks !== undefined
+        ? this.#runTask(input, due.reason, lane, due.period, hooks)
+        : this.#runTask(input, due.reason, lane, due.period);
     if (!due.retrySubjects)
-      return this.#runTask(
+      return invoke(
         carried.length &&
           (due.input.task === "daily" || due.input.task === "weekly")
           ? { ...due.input, heldMemorySubjectKeys: carried }
           : due.input,
-        due.reason,
-        lane,
-        due.period,
       );
     // Successful subjects are absent from this durable retry set.
     const limit = concurrencyLimit(due.input.concurrency);
@@ -888,14 +951,7 @@ export class MemoryScheduler {
         .map(async (subject) => {
           try {
             await lane(subject, () =>
-              limit(() =>
-                this.#runTask(
-                  { ...due.input, memorySubjectKey: subject },
-                  due.reason,
-                  lane,
-                  due.period,
-                ),
-              ),
+              limit(() => invoke({ ...due.input, memorySubjectKey: subject })),
             );
           } catch (error) {
             subjectFailures.push(describeSubjectFailure(subject, error));
@@ -1010,7 +1066,7 @@ export class MemoryScheduler {
       writeMemoryLog(
         "memory_calendar_retries_exhausted",
         {
-          input: due.input,
+          input: sanitizeScheduledTaskForLog(due.input),
           period: due.period,
           attempts: due.attempts,
           subjects: due.retrySubjects,

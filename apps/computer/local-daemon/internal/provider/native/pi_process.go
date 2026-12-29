@@ -59,6 +59,7 @@ type piProcess struct {
 	stderrR *os.File
 	stderr  *errorTail
 
+	compactionRetryAt                 atomic.Int64
 	sessionID, sessionDir, contextDir string
 	agentDir                          string
 	lineageOpID                       string

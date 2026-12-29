@@ -500,6 +500,14 @@ export async function runCli(
         result = await execute();
       } catch (error) {
         if (!externalWrite || isConnectedAppRejection(error)) throw error;
+        // Local video distinguishes an uncertain submit from a completed
+        // job's download failure. Preserve that decision and its resume ID.
+        if (
+          toolName === "connector_video_gen" &&
+          input.provider === "local" &&
+          (error instanceof CliError || fileSystemError(error))
+        )
+          throw error;
         throw externalOutcomeUnknown(error, operationId!);
       }
       if (selected!.streaming) return 0;

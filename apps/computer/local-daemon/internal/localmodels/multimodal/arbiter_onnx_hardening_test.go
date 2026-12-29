@@ -161,6 +161,9 @@ func TestHardeningMemoryArbiterNonEvictableResidentBudgetEnforcement(t *testing.
 		arbiter.RegisterResidentProvider("evictable_audio", ResidentProvider{
 			Modality: ModalityAudio,
 			MemoryBytes: func() (string, uint64) {
+				if evictableEvicted.Load() > 0 {
+					return "", 0
+				}
 				return "lx-qwen3-asr", 3 * giB
 			},
 			Evict: func(context.Context) error {

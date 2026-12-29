@@ -301,11 +301,7 @@ func (s *Service) AuthorizedRoom(ctx context.Context, accountID, roomID string) 
 	return s.queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 }
 
-// TenantRoomActivity lists the Account's Rooms with a running Agent Run or
-// background Task, or with a failed latest Run, together with non-quiet
-// background Tasks currently running for visible Rooms; a running Room is not
-// also reported failed.
-func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
+func (s *Service) loadTenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	var (
 		workingIDs []string
 		failedRows []store.ListFailedRoomRunsForTenantAccountRow

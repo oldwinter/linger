@@ -99,7 +99,7 @@ func pinWindowsAncestors(absolute string) (func(), error) {
 	if err != nil {
 		return nil, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 	}
-	if hasWin32TrailingSpaceOrDotInPath(absolute) && !hasWin32TrailingSpaceOrDotInPath(cleanLocal) {
+	if (hasWin32TrailingSpaceOrDotInPath(absolute) && !hasWin32TrailingSpaceOrDotInPath(cleanLocal)) || (hasWindowsReservedDeviceNameInPath(absolute) && !hasWindowsReservedDeviceNameInPath(cleanLocal)) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	handles := make([]windows.Handle, 0, len(ancestors))
@@ -142,7 +142,7 @@ func pinWindowsAncestors(absolute string) (func(), error) {
 			closeAll()
 			return nil, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 		}
-		if hasWin32TrailingSpaceOrDotSegment(win32LocalBaseSegment(ancestor)) {
+		if base := win32LocalBaseSegment(ancestor); hasWin32TrailingSpaceOrDotSegment(base) || isWindowsReservedDeviceName(base) {
 			closeAll()
 			return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 		}
@@ -163,7 +163,7 @@ func openSkillDir(path string, _ int) (*skillDir, error) {
 	if err != nil {
 		return nil, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 	}
-	if hasWin32TrailingSpaceOrDotInPath(path) && !hasWin32TrailingSpaceOrDotInPath(cleanLocal) {
+	if (hasWin32TrailingSpaceOrDotInPath(path) && !hasWin32TrailingSpaceOrDotInPath(cleanLocal)) || (hasWindowsReservedDeviceNameInPath(path) && !hasWindowsReservedDeviceNameInPath(cleanLocal)) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	closeParents, err := pinWindowsAncestors(extPath)
@@ -201,7 +201,7 @@ func openSkillDir(path string, _ int) (*skillDir, error) {
 		_ = windows.CloseHandle(handle)
 		return nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
 	}
-	if hasWin32TrailingSpaceOrDotSegment(win32LocalBaseSegment(cleanLocal)) {
+	if base := win32LocalBaseSegment(cleanLocal); hasWin32TrailingSpaceOrDotSegment(base) || isWindowsReservedDeviceName(base) {
 		_ = windows.CloseHandle(handle)
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
@@ -229,7 +229,7 @@ func (d *skillDir) readDirBounded(maxEntries int) ([]os.DirEntry, error) {
 }
 
 func (d *skillDir) openChild(name string, _ int) (*os.File, *skillDir, fs.FileInfo, error) {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
 		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	ntName, err := windows.NewNTUnicodeString(name)
@@ -326,7 +326,7 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 }
 
 func (d *skillDir) statChildAttributes(name string) (uint32, bool) {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:`) || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
 		return 0, false
 	}
 	ntName, err := windows.NewNTUnicodeString(name)
@@ -393,7 +393,7 @@ func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {
 	if err != nil {
 		return nil, nil, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 	}
-	if hasWin32TrailingSpaceOrDotInPath(path) && !hasWin32TrailingSpaceOrDotInPath(cleanLocal) {
+	if (hasWin32TrailingSpaceOrDotInPath(path) && !hasWin32TrailingSpaceOrDotInPath(cleanLocal)) || (hasWindowsReservedDeviceNameInPath(path) && !hasWindowsReservedDeviceNameInPath(cleanLocal)) {
 		return nil, nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	base := win32LocalBaseSegment(cleanLocal)

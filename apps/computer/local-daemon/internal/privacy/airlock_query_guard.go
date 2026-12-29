@@ -1,11 +1,14 @@
 package privacy
 
 import (
+	"bytes"
+	"context"
 	"net/http"
 	"net/url"
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 func isKnownInferencePath(rawPath string) bool {
@@ -37,24 +40,37 @@ func isKnownInferenceRequest(r *http.Request) bool {
 	return r.URL != nil && isKnownInferencePath(r.URL.Path)
 }
 
-func (c *airlockCore) guardMethodAndQuery(r *http.Request) (*inspectedRequest, *airlockRejection) {
-	if r == nil {
-		return nil, nil
+func (c *airlockCore) evaluateReadOnlySlots(ctx context.Context, slots []textSlot) (PolicyDecision, bool, bool) {
+	orgLock := c.policy.orgLockSnapshot()
+	allFindings := make([]Finding, 0)
+	classifierUsed := false
+	classifierDegraded := false
+	for _, slot := range slots {
+		text := slot.get()
+		if text == "" {
+			continue
+		}
+		var findings []Finding
+		if slot.structuredOnly {
+			findings = c.detector.detectStructuredOnly(text)
+		} else {
+			res := c.detector.Detect(ctx, text)
+			if res.ClassifierUsed {
+				classifierUsed = true
+			}
+			if res.ClassifierDegraded {
+				classifierDegraded = true
+			}
+			findings = res.Findings
+		}
+		if orgLock != nil {
+			if orgFindings := detectOrgSlotFindings(orgLock, text); len(orgFindings) > 0 {
+				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(text))
+			}
+		}
+		allFindings = append(allFindings, findings...)
 	}
-	if r.Method != http.MethodPost && isKnownInferenceRequest(r) {
-		return c.buildGuardRejection(
-			r,
-			ProtocolUnknown,
-			http.StatusMethodNotAllowed,
-			"PRIVACY_AIRLOCK_METHOD_NOT_ALLOWED",
-			"Only POST requests are permitted on inference endpoints while Privacy Airlock is active.",
-			"inference_method_not_allowed",
-		)
-	}
-	if r.URL == nil || r.URL.RawQuery == "" {
-		return nil, nil
-	}
-	return c.inspectQueryString(r)
+	return c.policy.Evaluate(allFindings), classifierUsed, classifierDegraded
 }
 
 func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *airlockRejection) {
@@ -83,29 +99,18 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 		)
 	}
 
-	orgLock := c.policy.orgLockSnapshot()
-	allFindings := make([]Finding, 0)
-	classifierUsed := false
-	classifierDegraded := false
+	strictOpaque := false
+	strictMode := c.policy.Config().Mode == PolicyModeStrict
+	slots := make([]textSlot, 0, len(candidates))
 	for _, candidate := range candidates {
-		res := c.detector.Detect(r.Context(), candidate)
-		if res.ClassifierUsed {
-			classifierUsed = true
+		if strictMode && (stringHasStrictOpaqueDataURI(candidate) || exceedsStandaloneBase64InspectBudget(candidate)) {
+			strictOpaque = true
 		}
-		if res.ClassifierDegraded {
-			classifierDegraded = true
-		}
-		findings := res.Findings
-		if orgLock != nil {
-			if orgFindings := detectOrgSlotFindings(orgLock, candidate); len(orgFindings) > 0 {
-				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(candidate))
-			}
-		}
-		allFindings = append(allFindings, findings...)
+		text := candidate
+		slots = append(slots, textSlot{get: func() string { return text }})
 	}
-
-	decision := c.policy.Evaluate(allFindings)
-	if decision.Action == ActionAllow {
+	decision, classifierUsed, classifierDegraded := c.evaluateReadOnlySlots(r.Context(), slots)
+	if !strictOpaque && decision.Action == ActionAllow {
 		return nil, nil
 	}
 
@@ -149,8 +154,32 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 		seen[s] = struct{}{}
 		candidates = append(candidates, s)
 	}
-	addWithNestedDecode := func(s string) {
+	var addEncoded func(s string, depth int)
+	addEncoded = func(s string, depth int) {
+		if s == "" || depth > maxBase64DecodeDepth {
+			return
+		}
 		add(s)
+		if unescaped, changed := unescapeJSONUnicodeEscapes(s); changed {
+			addEncoded(unescaped, depth+1)
+		}
+		if containsDataSchemeASCII(s) {
+			for _, cand := range findInspectionDataURICandidates(s) {
+				if _, dec, ok := decodeDataURI(cand.raw); ok && isValidAuditableTextBytes(dec) {
+					addEncoded(string(dec), depth+1)
+				}
+			}
+		}
+		if looksLikeStandaloneBase64(s) {
+			if decoded, ok := decodeBoundedBase64(s); ok {
+				if isValidAuditableTextBytes(decoded) || (bytes.IndexByte(decoded, 0) < 0 && utf8.Valid(decoded)) {
+					addEncoded(string(decoded), depth+1)
+				}
+			}
+		}
+	}
+	addWithNestedDecode := func(s string) {
+		addEncoded(s, 0)
 		cur := s
 		for range 2 {
 			if !strings.Contains(cur, "%") {
@@ -160,7 +189,7 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 			if decErr != nil || next == cur {
 				break
 			}
-			add(next)
+			addEncoded(next, 0)
 			cur = next
 		}
 	}

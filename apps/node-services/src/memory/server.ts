@@ -93,8 +93,13 @@ export interface MemoryServerOptions {
     tenantId: string;
     ownerActorId: string;
     captureId: string;
+    optionsExplicit?: boolean;
     templateId?: string;
     lengthMode?: "concise" | "standard" | "detailed";
+    templateNameEn?: string;
+    templateSections?: NodeServicesInternal["schemas"]["MeetingSummaryTemplateSection"][];
+    templatePromptInstructions?: string;
+    templateAllowedVariables?: string[];
     force?: boolean;
   }) => Promise<
     NodeServicesInternal["schemas"]["MeetingSummaryRegenerateResult"]
@@ -207,7 +212,7 @@ export function createMemoryApp(options: MemoryServerOptions): Hono {
         );
       }
       const input = parseMeetingSummaryRegenerateRequest(
-        await readJsonBody(context),
+        await readJsonBody(context, 65_536),
       );
       if (!options.regenerateMeetingSummary) {
         return respondError(
@@ -225,8 +230,26 @@ export function createMemoryApp(options: MemoryServerOptions): Hono {
             tenantId: input.tenant_id,
             ownerActorId: input.owner_actor_id,
             captureId,
+            ...(input.options_explicit !== undefined
+              ? { optionsExplicit: input.options_explicit }
+              : {}),
             ...(input.template_id ? { templateId: input.template_id } : {}),
             ...(input.length_mode ? { lengthMode: input.length_mode } : {}),
+            ...(input.template_name_en
+              ? { templateNameEn: input.template_name_en }
+              : {}),
+            ...(input.template_sections
+              ? { templateSections: input.template_sections }
+              : {}),
+            ...(input.template_prompt_instructions !== undefined
+              ? {
+                  templatePromptInstructions:
+                    input.template_prompt_instructions,
+                }
+              : {}),
+            ...(input.template_allowed_variables
+              ? { templateAllowedVariables: input.template_allowed_variables }
+              : {}),
             ...(input.force !== undefined ? { force: input.force } : {}),
           }),
         );
@@ -632,8 +655,11 @@ function parseRebuildRequest(
   return input;
 }
 
-async function readJsonBody(context: Context): Promise<unknown> {
-  const body = await readBodyWithLimit(context.req.raw, 16_384);
+async function readJsonBody(
+  context: Context,
+  maxBytes = 16_384,
+): Promise<unknown> {
+  const body = await readBodyWithLimit(context.req.raw, maxBytes);
   if (!body) throw new RequestValidationError("Request body is too large");
   try {
     return JSON.parse(body.toString("utf8"));
@@ -878,31 +904,42 @@ function parseMeetingSummaryRegenerateRequest(
   value: unknown,
 ): MeetingSummaryRegenerateRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   const allowedKeys = new Set([
     "tenant_id",
     "owner_actor_id",
+    "options_explicit",
     "template_id",
     "length_mode",
+    "template_name_en",
+    "template_sections",
+    "template_prompt_instructions",
+    "template_allowed_variables",
     "force",
   ]);
   for (const key of Object.keys(input)) {
     if (!allowedKeys.has(key)) {
-      throw new TypeError("Request body is invalid");
+      throw new RequestValidationError("Request body is invalid");
     }
   }
   if (!isId(input.owner_actor_id) || !isId(input.tenant_id)) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
+  }
+  if (
+    input.options_explicit !== undefined &&
+    typeof input.options_explicit !== "boolean"
+  ) {
+    throw new RequestValidationError("Request body is invalid");
   }
   if (
     input.template_id !== undefined &&
     (typeof input.template_id !== "string" ||
       input.template_id.trim().length === 0 ||
-      input.template_id.length > 128)
+      [...input.template_id].length > 128)
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   if (
     input.length_mode !== undefined &&
@@ -910,12 +947,83 @@ function parseMeetingSummaryRegenerateRequest(
     input.length_mode !== "standard" &&
     input.length_mode !== "detailed"
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
+  }
+  if (
+    input.template_name_en !== undefined &&
+    (typeof input.template_name_en !== "string" ||
+      input.template_name_en.trim().length === 0 ||
+      [...input.template_name_en].length > 120)
+  ) {
+    throw new RequestValidationError("Request body is invalid");
+  }
+  if (input.template_sections !== undefined) {
+    if (
+      !Array.isArray(input.template_sections) ||
+      input.template_sections.length > 12 ||
+      !input.template_sections.every(validMeetingSummaryTemplateSection)
+    ) {
+      throw new RequestValidationError("Request body is invalid");
+    }
+  }
+  if (
+    input.template_prompt_instructions !== undefined &&
+    (typeof input.template_prompt_instructions !== "string" ||
+      [...input.template_prompt_instructions].length > 4000)
+  ) {
+    throw new RequestValidationError("Request body is invalid");
+  }
+  if (input.template_allowed_variables !== undefined) {
+    if (
+      !Array.isArray(input.template_allowed_variables) ||
+      input.template_allowed_variables.length > 16 ||
+      !input.template_allowed_variables.every(
+        (item) =>
+          typeof item === "string" &&
+          item.trim().length > 0 &&
+          [...item].length <= 64,
+      )
+    ) {
+      throw new RequestValidationError("Request body is invalid");
+    }
   }
   if (input.force !== undefined && typeof input.force !== "boolean") {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as MeetingSummaryRegenerateRequest;
+}
+
+function validMeetingSummaryTemplateSection(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const section = value as Record<string, unknown>;
+  const allowed = new Set(["key", "heading_en", "heading_zh_cn", "guidance"]);
+  for (const key of Object.keys(section)) {
+    if (!allowed.has(key)) return false;
+  }
+  if (
+    typeof section.key !== "string" ||
+    section.key.trim().length === 0 ||
+    [...section.key].length > 64 ||
+    typeof section.heading_en !== "string" ||
+    section.heading_en.trim().length === 0 ||
+    [...section.heading_en].length > 120
+  ) {
+    return false;
+  }
+  if (
+    section.heading_zh_cn !== undefined &&
+    (typeof section.heading_zh_cn !== "string" ||
+      [...section.heading_zh_cn].length > 120)
+  ) {
+    return false;
+  }
+  if (
+    section.guidance !== undefined &&
+    (typeof section.guidance !== "string" || [...section.guidance].length > 500)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function parsePocketNoteTrackingRefresh(

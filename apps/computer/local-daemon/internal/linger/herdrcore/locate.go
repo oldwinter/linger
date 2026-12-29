@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -58,8 +59,12 @@ func Locate(environment map[string]string) (Installation, bool) {
 }
 
 func locateForOS(goos string, environment map[string]string) (Installation, bool) {
+	return locateForOSWith(goos, environment, os.Stat)
+}
+
+func locateForOSWith(goos string, environment map[string]string, stat func(string) (os.FileInfo, error)) (Installation, bool) {
 	pathValue := lookupEnv(goos, environment, "PATH")
-	executable := findExecutable(goos, pathValue)
+	executable := findExecutableWith(goos, pathValue, stat)
 	if executable == "" {
 		return Installation{}, false
 	}
@@ -140,7 +145,7 @@ func socketPathForOS(goos string, environment map[string]string) string {
 		run = fmt.Sprintf("/run/user/%d", os.Getuid())
 	}
 	if isSafeStateAbsForOS(goos, run) {
-		socket := filepath.Join(run, "herdr-core", session+".sock")
+		socket := joinStatePathForOS(goos, run, "herdr-core", session+".sock")
 		if validateUnixSocket(socket) == nil {
 			return socket
 		}
@@ -149,10 +154,10 @@ func socketPathForOS(goos string, environment map[string]string) string {
 		return joinStatePathForOS(goos, cfg.StateDir, "herdr-core", session, session+".sock")
 	}
 	if state := strings.TrimSpace(lookupEnv(goos, environment, "XDG_STATE_HOME")); isSafeStateAbsForOS(goos, state) {
-		return filepath.Join(state, "herdr-core", session, session+".sock")
+		return joinStatePathForOS(goos, state, "herdr-core", session, session+".sock")
 	}
 	if home := strings.TrimSpace(lookupEnv(goos, environment, "HOME")); isSafeStateAbsForOS(goos, home) {
-		return filepath.Join(home, ".local", "state", "herdr-core", session, session+".sock")
+		return joinStatePathForOS(goos, home, ".local", "state", "herdr-core", session, session+".sock")
 	}
 	return ""
 }
@@ -271,19 +276,35 @@ func isSafeStateAbsForOS(goos, candidate string) bool {
 
 func joinStatePathForOS(goos string, parts ...string) string {
 	if goos != "windows" {
-		return filepath.Join(parts...)
+		return path.Join(parts...)
+	}
+	if len(parts) > 0 && strings.HasPrefix(parts[0], "/") && !strings.HasPrefix(parts[0], "//") {
+		return path.Join(parts...)
 	}
 	var cleaned []string
+	uncPrefix := len(parts) > 0 && (strings.HasPrefix(parts[0], `\\`) || strings.HasPrefix(parts[0], "//"))
+	rootedBackslash := len(parts) > 0 && strings.HasPrefix(parts[0], `\`)
 	for index, part := range parts {
-		trimmed := strings.TrimRight(part, `\/`)
+		normalized := strings.ReplaceAll(part, "/", `\`)
+		trimmed := strings.TrimRight(normalized, `\`)
 		if index > 0 {
-			trimmed = strings.TrimLeft(trimmed, `\/`)
+			trimmed = strings.TrimLeft(trimmed, `\`)
 		}
 		if trimmed != "" {
 			cleaned = append(cleaned, trimmed)
 		}
 	}
-	return strings.Join(cleaned, `\`)
+	joined := strings.Join(cleaned, `\`)
+	if uncPrefix {
+		if joined == "" || !strings.HasPrefix(joined, `\\`) {
+			return `\\` + strings.TrimLeft(joined, `\`)
+		}
+		return joined
+	}
+	if rootedBackslash && !strings.HasPrefix(joined, `\`) {
+		return `\` + joined
+	}
+	return joined
 }
 
 func dirStatePathForOS(goos, fullPath string) string {
@@ -326,10 +347,10 @@ func resolveStateSocketForOS(goos string, environment map[string]string, session
 		return joinStatePathForOS(goos, localAppData, "herdr-core", session, session+".sock")
 	}
 	if xdg := strings.TrimSpace(lookupEnv(goos, environment, "XDG_STATE_HOME")); isSafeStateAbsForOS(goos, xdg) {
-		return filepath.Join(xdg, "herdr-core", session, session+".sock")
+		return joinStatePathForOS(goos, xdg, "herdr-core", session, session+".sock")
 	}
 	if home := strings.TrimSpace(lookupEnv(goos, environment, "HOME")); isSafeStateAbsForOS(goos, home) {
-		return filepath.Join(home, ".local", "state", "herdr-core", session, session+".sock")
+		return joinStatePathForOS(goos, home, ".local", "state", "herdr-core", session, session+".sock")
 	}
 	return ""
 }
@@ -409,7 +430,7 @@ func herdrCoreEnvSlice(goos string, environment map[string]string) []string {
 	return out
 }
 
-func findExecutable(goos, pathEnv string) string {
+func findExecutableWith(goos, pathEnv string, stat func(string) (os.FileInfo, error)) string {
 	names := []string{"hc", "herdr-core"}
 	if goos == "windows" {
 		names = []string{"hc.exe", "herdr-core.exe", "hc", "herdr-core"}
@@ -419,8 +440,11 @@ func findExecutable(goos, pathEnv string) string {
 			continue
 		}
 		for _, name := range names {
-			candidate := filepath.Join(directory, name)
-			info, err := os.Stat(candidate)
+			candidate := joinStatePathForOS(goos, directory, name)
+			if !isAbsForOS(goos, candidate) {
+				continue
+			}
+			info, err := stat(candidate)
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
@@ -458,18 +482,40 @@ func splitPathList(goos, pathEnv string) []string {
 	return strings.Split(pathEnv, ":")
 }
 
-func isAbsForOS(goos, path string) bool {
-	if path == "" {
+func isWindowsUNCPath(candidate string) bool {
+	if !strings.HasPrefix(candidate, `\\`) && !strings.HasPrefix(candidate, "//") {
 		return false
 	}
-	if goos == "windows" {
-		if len(path) >= 3 && ((path[0] >= 'a' && path[0] <= 'z') || (path[0] >= 'A' && path[0] <= 'Z')) && path[1] == ':' && (path[2] == '\\' || path[2] == '/') {
-			return true
-		}
-		if strings.HasPrefix(path, `\\`) {
-			return true
-		}
-		return filepath.IsAbs(path)
+	rest := candidate[2:]
+	if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+		return false
 	}
-	return filepath.IsAbs(path)
+	sep := strings.IndexAny(rest, `\/`)
+	if sep <= 0 {
+		return false
+	}
+	share := rest[sep+1:]
+	return share != "" && share[0] != '\\' && share[0] != '/'
+}
+
+func isAbsForOS(goos, candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	if strings.Trim(candidate, `\/`) == "" {
+		return goos != "windows" && strings.HasPrefix(candidate, "/")
+	}
+	if goos == "windows" {
+		if len(candidate) >= 3 && ((candidate[0] >= 'a' && candidate[0] <= 'z') || (candidate[0] >= 'A' && candidate[0] <= 'Z')) && candidate[1] == ':' && (candidate[2] == '\\' || candidate[2] == '/') {
+			return true
+		}
+		if isWindowsUNCPath(candidate) {
+			return true
+		}
+		if strings.HasPrefix(candidate, `\\`) || strings.HasPrefix(candidate, "//") {
+			return false
+		}
+		return runtime.GOOS != "windows" && filepath.IsAbs(candidate)
+	}
+	return strings.HasPrefix(candidate, "/")
 }

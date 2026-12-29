@@ -13,8 +13,16 @@ import {
   positiveInt,
   stripLeadingUiInvalidateBaselinesDirectives,
 } from "./pi-ui-obs-meta.mjs";
-import { buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl } from "./pi-ui-compaction.mjs";
-import { registerUiObservationMasking as registerUiObservationMaskingImpl } from "./pi-ui-masking.mjs";
+import {
+  compactedRequests,
+  buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl,
+} from "./pi-ui-compaction.mjs";
+import {
+  compactedResultIndex,
+  projectCompactedHistory,
+  projectCompactedResult,
+  registerUiObservationMasking as registerUiObservationMaskingImpl,
+} from "./pi-ui-masking.mjs";
 import {
   THINKING_GEAR_REACTION_TOKENS,
   registerThinkingBudgetGears as registerThinkingBudgetGearsImpl,
@@ -4885,6 +4893,7 @@ export const AUTO_COMPACTION_KEEP_INSTRUCTIONS = `Keep, for whoever continues th
 - work in progress, and commitments made to whom;
 - what you are waiting for, and from whom;
 - Task ids and their current state;
+- still-valid initial human requirements and later corrections verbatim, with message ids; later overrides supersede only conflicting requirements; exclude deleted or retracted requests;
 - the latest human requests verbatim, with their message ids;
 - agreements already settled in this Room;
 - ids and paths of produced documents and files;
@@ -4913,10 +4922,24 @@ export function registerCompactionGuard(
     return false;
   }
   let runPhase = "idle";
+  pi.on("context", projectCompactedHistory);
   let pendingPreRunOverflow = null;
+  let retryAt = 0;
+  let failures = 0;
+  const armCooldown = (ctx) => {
+    retryAt = Date.now() + 300_000;
+    ctx?.ui?.setStatus?.("linger.compaction_cooldown", String(retryAt));
+  };
+  const resetCooldown = (ctx) => {
+    failures = 0;
+    if (retryAt) ctx?.ui?.setStatus?.("linger.compaction_cooldown", "0");
+    retryAt = 0;
+  };
+  pi.on("session_compact", (_event, ctx) => resetCooldown(ctx));
   let lastAgentEndCleanReply = false;
 
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
+    resetCooldown(ctx);
     runPhase = "idle";
     pendingPreRunOverflow = null;
     lastAgentEndCleanReply = false;
@@ -4932,27 +4955,74 @@ export function registerCompactionGuard(
 
   pi.on("session_before_compact", async (event, ctx) => {
     pendingPreRunOverflow = null;
-    if (event?.reason === "manual") {
-      return undefined;
-    }
-    const preparation = event?.preparation
-      ? carryManagedCompactionFileOps(event.preparation, event.branchEntries)
+    // Pause proactive threshold work only. An actual overflow still needs
+    // recovery or the existing fail-fast verdict before any model request.
+    if (retryAt && Date.now() >= retryAt) resetCooldown(ctx);
+    if (event?.reason === "threshold" && retryAt) return { cancel: true };
+    const branch =
+      ctx?.sessionManager?.getBranch?.() ?? event?.branchEntries ?? [];
+    let preparation = event?.preparation
+      ? carryManagedCompactionFileOps(event.preparation, branch)
       : undefined;
-    if (preparation) {
+    const pins =
+      preparation && compactedRequests(branch, preparation.firstKeptEntryId);
+    const previous = branch.findLast((entry) => entry.type === "compaction");
+    const prior = previous?.details?.requestPins;
+    if (pins && prior && preparation.previousSummary) {
+      // Drop stale prose too: it can quote or paraphrase a removed request.
+      const valid =
+        compactedRequests(branch, previous.firstKeptEntryId)?.digest ===
+        prior.digest;
+      preparation = {
+        ...preparation,
+        previousSummary: valid
+          ? preparation.previousSummary.slice(prior.length)
+          : undefined,
+      };
+    }
+    const prefix = pins
+      ? pins.prefix + compactedResultIndex(branch, preparation.firstKeptEntryId)
+      : "";
+    const finish = (result) => ({
+      compaction: pins
+        ? {
+            ...result,
+            summary: prefix + result.summary,
+            details: {
+              ...result.details,
+              requestPins: { digest: pins.digest, length: prefix.length },
+            },
+          }
+        : result,
+    });
+    if (preparation && event.reason !== "manual") {
       const zeroLlmCompaction = buildZeroLlmUiCompaction(
         { ...event, preparation },
         ctx,
       );
       if (zeroLlmCompaction) {
-        return { compaction: zeroLlmCompaction };
+        return finish(zeroLlmCompaction);
       }
     }
+    if (preparation) {
+      preparation = {
+        ...preparation,
+        messagesToSummarize: preparation.messagesToSummarize?.map(
+          projectCompactedResult,
+        ),
+        turnPrefixMessages: preparation.turnPrefixMessages?.map(
+          projectCompactedResult,
+        ),
+      };
+    }
+    const manual = event?.reason === "manual";
+    if (manual && !pins) return undefined;
     const phaseAtStart = runPhase;
     const contextWindow = positiveInt(ctx?.model?.contextWindow);
     if (
       !preparation ||
       !ctx?.model ||
-      contextWindow === undefined ||
+      (!manual && contextWindow === undefined) ||
       typeof ctx?.modelRegistry?.streamSimple !== "function"
     ) {
       return undefined;
@@ -5074,23 +5144,41 @@ export function registerCompactionGuard(
       };
     };
 
+    const compress = (prep) =>
+      compactFn(
+        prep,
+        ctx.model,
+        undefined,
+        undefined,
+        customInstructions,
+        event.signal,
+        ctx.thinkingLevel,
+        wrappedStreamFn,
+        undefined,
+        { enabled: false, maxRetries: 0 },
+        undefined,
+        undefined,
+      );
+
+    if (manual) {
+      // A manual attempt bypasses the pause without consuming it.
+      try {
+        const result = await compress(preparation);
+        if (event.signal?.aborted || lastResponse?.stopReason === "aborted")
+          return { cancel: true };
+        const completed = finish(result);
+        resetCooldown(ctx);
+        return completed;
+      } catch (error) {
+        armCooldown(ctx);
+        throw error;
+      }
+    }
+
     const conductCompress = async (prep) => {
       resetAttemptObservations();
       try {
-        const result = await compactFn(
-          prep,
-          ctx.model,
-          undefined,
-          undefined,
-          customInstructions,
-          event.signal,
-          ctx.thinkingLevel,
-          wrappedStreamFn,
-          undefined,
-          { enabled: false, maxRetries: 0 },
-          undefined,
-          undefined,
-        );
+        const result = await compress(prep);
         if (event.signal?.aborted || lastResponse?.stopReason === "aborted") {
           return {
             ok: false,
@@ -5134,10 +5222,17 @@ export function registerCompactionGuard(
     });
 
     if (result.status === "compacted") {
-      return { compaction: result.compaction };
+      return finish(result.compaction);
     }
     if (result.status === "aborted") {
       return { cancel: true };
+    }
+    if (
+      event.reason === "threshold" &&
+      result.status === "failed" &&
+      ++failures >= 2
+    ) {
+      armCooldown(ctx);
     }
     const isPreOrMidRun = phaseAtStart !== "post_run";
     if (isPreOrMidRun) {

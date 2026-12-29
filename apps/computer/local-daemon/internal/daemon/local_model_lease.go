@@ -24,9 +24,52 @@ type localModelWakeChecker interface {
 	CanWakeModel(piModel string) bool
 }
 
+type localModelExecutionChecker interface {
+	CheckModelExecutionAllowed(piModelOrID string) error
+}
+
 const maxLocalModelLeaseAttempts = 8
 
 var errLocalModelLeaseUnavailable = errors.New("local model is unloading, unavailable, or restarting; unable to acquire active use lease")
+
+func (d *Daemon) checkLocalModelArbiterExecution(model string) error {
+	if d == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(model)
+	if leaselm.IsRemoteKitModel(trimmed) || leaselm.IsByokRuntimeModel(trimmed) {
+		return nil
+	}
+	if d.localModels != nil {
+		if checker, ok := d.localModels.(localModelExecutionChecker); ok {
+			if err := checker.CheckModelExecutionAllowed(trimmed); err != nil {
+				return err
+			}
+		}
+	}
+	if d.localMedia != nil {
+		if arb := d.localMedia.Arbiter(); arb != nil {
+			pinned := false
+			if d.localModels != nil {
+				if pc, ok := d.localModels.(localModelPinnedChecker); ok && trimmed != "" {
+					pinned = pc.IsModelPinned(trimmed)
+				}
+			}
+			if err := arb.AllowModelExecution(trimmed, pinned); err != nil {
+				if code, retryable, ok := leaselm.IsMemoryArbiterError(err); ok {
+					return &leaselm.LocalModelLoadError{
+						Code:      code,
+						ModelID:   trimmed,
+						Retryable: retryable,
+						Cause:     err,
+					}
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func isDefaultPiModelSelector(model string) bool {
 	trimmed := strings.TrimSpace(model)
@@ -133,8 +176,17 @@ func (d *Daemon) canWakeDefaultLocalModel() bool {
 // returns ok=true for a known local model or local-targeting default selector
 // ("", "pi-default", "default") without holding a real active lease.
 func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtimeType, model string) (string, func(), bool) {
+	leasedModel, release, healthy, _ := d.acquireLocalModelUseForHealthyCheckWithArbiter(ctx, runtimeType, model)
+	return leasedModel, release, healthy
+}
+
+// acquireLocalModelUseForHealthyCheckWithArbiter behaves like
+// acquireLocalModelUseForHealthyCheck and additionally distinguishes a
+// MemoryArbiter denial (such as an active ExclusiveLease) from a standby model
+// so callers do not misclassify arbiter contention as local_model_standby.
+func (d *Daemon) acquireLocalModelUseForHealthyCheckWithArbiter(ctx context.Context, runtimeType, model string) (string, func(), bool, error) {
 	if d.localModels == nil || runtimeType != "pi" {
-		return "", func() {}, true
+		return "", func() {}, true, nil
 	}
 	guard, hasGuard := d.localModels.(localModelUnloadGuard)
 	if !hasGuard {
@@ -146,21 +198,40 @@ func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtim
 				pinned = resolved
 			}
 		}
+		if leaselm.IsLocalRuntimeModel(leaseTarget) || strings.HasPrefix(leaseTarget, "localmodels-omlx/") || (isDefaultPiModelSelector(model) && pinned != "") {
+			if arbErr := d.checkLocalModelArbiterExecution(leaseTarget); arbErr != nil {
+				return "", func() {}, false, arbErr
+			}
+		}
 		release := d.localModels.AcquireUse(leaseTarget)
-		return pinned, release, d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget)
+		transferred := false
+		defer func() {
+			if !transferred && release != nil {
+				release()
+			}
+		}()
+		healthy := d.isLocalModelLoadedHealthy(ctx, runtimeType, leaseTarget)
+		if !healthy {
+			return "", func() {}, false, nil
+		}
+		transferred = true
+		return pinned, release, true, nil
 	}
 
 	isDefault := isDefaultPiModelSelector(model)
 	targetModel, needsLease := d.resolveLocalModelLeaseTarget(model, guard)
 	if !needsLease {
-		return "", func() {}, true
-	}
-	if guard.HasPendingUnload() {
-		return "", func() {}, false
+		return "", func() {}, true, nil
 	}
 	leaseTarget := targetModel
 	if !isDefault {
 		leaseTarget = strings.TrimSpace(model)
+	}
+	if arbErr := d.checkLocalModelArbiterExecution(leaseTarget); arbErr != nil {
+		return "", func() {}, false, arbErr
+	}
+	if guard.HasPendingUnload() {
+		return "", func() {}, false, nil
 	}
 
 	leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
@@ -172,23 +243,40 @@ func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtim
 		}
 	}
 	if !acquired {
+		// Re-check arbiter after a failed AcquireUseChecked to distinguish a
+		// racing ExclusiveLease refusal from ordinary standby.
+		if arbErr := d.checkLocalModelArbiterExecution(leaseTarget); arbErr != nil {
+			return "", func() {}, false, arbErr
+		}
 		// Fail closed: never allow a local-targeting call to proceed unleased.
-		return "", func() {}, false
+		return "", func() {}, false, nil
 	}
+	transferred := false
+	defer func() {
+		if !transferred && release != nil {
+			release()
+		}
+	}()
 	checkTarget := leasedModel
 	if checkTarget == "" {
 		checkTarget = leaseTarget
 	}
+	if arbErr := d.checkLocalModelArbiterExecution(checkTarget); arbErr != nil {
+		return "", func() {}, false, arbErr
+	}
 	if !d.isLocalModelLoadedHealthy(ctx, runtimeType, checkTarget) ||
 		!guard.IsModelLoadedReady(checkTarget) ||
 		(isDefault && guard.HasPendingUnload()) {
-		release()
-		return "", func() {}, false
+		if arbErr := d.checkLocalModelArbiterExecution(checkTarget); arbErr != nil {
+			return "", func() {}, false, arbErr
+		}
+		return "", func() {}, false, nil
 	}
 	if leasedModel == "" && !isDefaultPiModelSelector(leaseTarget) {
 		leasedModel = leaseTarget
 	}
-	return leasedModel, release, true
+	transferred = true
+	return leasedModel, release, true, nil
 }
 
 // ensureAndAcquireLocalModelUse enforces the hard lease invariant before a Pi
@@ -215,10 +303,16 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 			}
 		}
 		release := d.localModels.AcquireUse(ensureTarget)
+		transferred := false
+		defer func() {
+			if !transferred && release != nil {
+				release()
+			}
+		}()
 		if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureTarget); err != nil {
-			release()
 			return "", func() {}, failureCode, err
 		}
+		transferred = true
 		return pinned, release, "", nil
 	}
 
@@ -231,137 +325,225 @@ func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType,
 			return "", func() {}, "", err
 		}
 
-		targetModel, needsLease := d.resolveLocalModelLeaseTarget(model, guard)
-		if targetModel != "" {
-			lastResolvedModelID = targetModel
-		}
-		if !needsLease {
-			if !requiredLease {
-				return "", func() {}, "", nil
-			}
-			// Irreversible lease invariant: once ANY attempt resolved this
-			// request to a local model (including "" or "pi-default"), NEVER
-			// downgrade to an unleased (noop, nil) return on retry after a
-			// health failure or unload cleared the default. Attempt recovery
-			// against lastResolvedModelID or fail closed.
-			if lastResolvedModelID == "" {
-				return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
-			}
-			targetModel = lastResolvedModelID
-		}
-		requiredLease = true
-		if guard.HasPendingUnload() {
-			if err := guard.WaitPendingUnloads(ctx); err != nil {
-				return "", func() {}, "", err
-			}
-			targetModel, needsLease = d.resolveLocalModelLeaseTarget(model, guard)
+		// Execute each retry round inside a closure with per-round defer
+		// cleanup so any panic inside EnsureLoaded or AcquireUseChecked never
+		// leaks an active use lease.
+		var (
+			roundDone        bool
+			roundLeasedModel string
+			roundRelease     func()
+			roundFailureCode string
+			roundErr         error
+		)
+		func() {
+			var (
+				release     func()
+				transferred bool
+			)
+			defer func() {
+				if !transferred && release != nil {
+					release()
+				}
+			}()
+
+			targetModel, needsLease := d.resolveLocalModelLeaseTarget(model, guard)
 			if targetModel != "" {
 				lastResolvedModelID = targetModel
 			}
 			if !needsLease {
+				if !requiredLease {
+					roundDone = true
+					roundRelease = func() {}
+					return
+				}
+				// Irreversible lease invariant: once ANY attempt resolved this
+				// request to a local model (including "" or "pi-default"), NEVER
+				// downgrade to an unleased (noop, nil) return on retry after a
+				// health failure or unload cleared the default. Attempt recovery
+				// against lastResolvedModelID or fail closed.
 				if lastResolvedModelID == "" {
-					return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
+					roundDone = true
+					roundRelease = func() {}
+					roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+					roundErr = errLocalModelLeaseUnavailable
+					return
 				}
 				targetModel = lastResolvedModelID
 			}
-		}
-
-		leaseTarget := targetModel
-		if !isDefault {
-			leaseTarget = strings.TrimSpace(model)
-		} else if leaseTarget == "" {
-			leaseTarget = lastResolvedModelID
-		}
-
-		leasedModel, release, acquired := guard.AcquireUseChecked(leaseTarget)
-		if acquired && leasedModel != "" {
-			lastResolvedModelID = leasedModel
-		}
-		if !acquired {
-			if isDefault && leaseTarget == "" {
-				if guard.HasPendingUnload() {
-					if err := guard.WaitPendingUnloads(ctx); err != nil {
-						return "", func() {}, "", err
-					}
-					continue
-				}
-				return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
-			}
-			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, leaseTarget); err != nil {
-				return "", func() {}, failureCode, err
-			}
+			requiredLease = true
 			if guard.HasPendingUnload() {
 				if err := guard.WaitPendingUnloads(ctx); err != nil {
-					return "", func() {}, "", err
+					roundDone = true
+					roundRelease = func() {}
+					roundErr = err
+					return
 				}
-				continue
-			}
-			leasedModel, release, acquired = guard.AcquireUseChecked(leaseTarget)
-			if !acquired {
-				if guard.HasPendingUnload() {
-					if err := guard.WaitPendingUnloads(ctx); err != nil {
-						return "", func() {}, "", err
+				targetModel, needsLease = d.resolveLocalModelLeaseTarget(model, guard)
+				if targetModel != "" {
+					lastResolvedModelID = targetModel
+				}
+				if !needsLease {
+					if lastResolvedModelID == "" {
+						roundDone = true
+						roundRelease = func() {}
+						roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+						roundErr = errLocalModelLeaseUnavailable
+						return
 					}
-					continue
+					targetModel = lastResolvedModelID
 				}
-				// Ensure returned nil yet the model is STILL not loaded/ready
-				// (for example an unload-only backend leaving state="idle").
-				// Allow at most one retry for a concurrent completed unload
-				// before failing closed.
-				postEnsureNotLoadedMisses++
-				if postEnsureNotLoadedMisses >= 2 {
-					return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
-				}
-				continue
 			}
-			checkTarget := leasedModel
-			if checkTarget == "" {
-				checkTarget = leaseTarget
-			}
-			if checkTarget == "" || !guard.IsModelLoadedReady(checkTarget) {
-				release()
-				postEnsureNotLoadedMisses++
-				if postEnsureNotLoadedMisses >= 2 {
-					return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
-				}
-				continue
-			}
-		} else {
-			ensureCheckTarget := leasedModel
-			if ensureCheckTarget == "" {
-				ensureCheckTarget = leaseTarget
-			}
-			if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureCheckTarget); err != nil {
-				release()
-				return "", func() {}, failureCode, err
-			}
-			// Positive readiness invariant: after health check / Refresh /
-			// Ensure, strictly require IsModelLoadedReady == true instead of
-			// only excluding standby. Missing rows, unavailable snapshots, or
-			// non-loaded rows MUST release the stale lease and retry or fail
-			// closed with activeLeases == 0.
-			if (isDefault && guard.HasPendingUnload()) ||
-				ensureCheckTarget == "" ||
-				!guard.IsModelLoadedReady(ensureCheckTarget) {
-				release()
-				if guard.HasPendingUnload() {
-					if err := guard.WaitPendingUnloads(ctx); err != nil {
-						return "", func() {}, "", err
-					}
-					continue
-				}
-				postEnsureNotLoadedMisses++
-				if postEnsureNotLoadedMisses >= 2 {
-					return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
-				}
-				continue
-			}
-		}
 
-		if leasedModel == "" && !isDefaultPiModelSelector(leaseTarget) {
-			leasedModel = leaseTarget
+			leaseTarget := targetModel
+			if !isDefault {
+				leaseTarget = strings.TrimSpace(model)
+			} else if leaseTarget == "" {
+				leaseTarget = lastResolvedModelID
+			}
+
+			leasedModel, acquiredRelease, acquired := guard.AcquireUseChecked(leaseTarget)
+			if acquired {
+				release = acquiredRelease
+				if leasedModel != "" {
+					lastResolvedModelID = leasedModel
+				}
+			}
+			if !acquired {
+				if isDefault && leaseTarget == "" {
+					if guard.HasPendingUnload() {
+						if err := guard.WaitPendingUnloads(ctx); err != nil {
+							roundDone = true
+							roundRelease = func() {}
+							roundErr = err
+							return
+						}
+						return
+					}
+					roundDone = true
+					roundRelease = func() {}
+					roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+					roundErr = errLocalModelLeaseUnavailable
+					return
+				}
+				if failureCode, err := d.ensureLocalModel(ctx, runtimeType, leaseTarget); err != nil {
+					roundDone = true
+					roundRelease = func() {}
+					roundFailureCode = failureCode
+					roundErr = err
+					return
+				}
+				if guard.HasPendingUnload() {
+					if err := guard.WaitPendingUnloads(ctx); err != nil {
+						roundDone = true
+						roundRelease = func() {}
+						roundErr = err
+						return
+					}
+					return
+				}
+				leasedModel, acquiredRelease, acquired = guard.AcquireUseChecked(leaseTarget)
+				if acquired {
+					release = acquiredRelease
+				}
+				if !acquired {
+					if arbErr := d.checkLocalModelArbiterExecution(leaseTarget); arbErr != nil {
+						roundDone = true
+						roundRelease = func() {}
+						roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+						roundErr = arbErr
+						return
+					}
+					if guard.HasPendingUnload() {
+						if err := guard.WaitPendingUnloads(ctx); err != nil {
+							roundDone = true
+							roundRelease = func() {}
+							roundErr = err
+							return
+						}
+						return
+					}
+					// Ensure returned nil yet the model is STILL not loaded/ready
+					// (for example an unload-only backend leaving state="idle").
+					// Allow at most one retry for a concurrent completed unload
+					// before failing closed.
+					postEnsureNotLoadedMisses++
+					if postEnsureNotLoadedMisses >= 2 {
+						roundDone = true
+						roundRelease = func() {}
+						roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+						roundErr = errLocalModelLeaseUnavailable
+						return
+					}
+					return
+				}
+				checkTarget := leasedModel
+				if checkTarget == "" {
+					checkTarget = leaseTarget
+				}
+				if checkTarget == "" || !guard.IsModelLoadedReady(checkTarget) {
+					postEnsureNotLoadedMisses++
+					if postEnsureNotLoadedMisses >= 2 {
+						roundDone = true
+						roundRelease = func() {}
+						roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+						roundErr = errLocalModelLeaseUnavailable
+						return
+					}
+					return
+				}
+			} else {
+				ensureCheckTarget := leasedModel
+				if ensureCheckTarget == "" {
+					ensureCheckTarget = leaseTarget
+				}
+				if failureCode, err := d.ensureLocalModel(ctx, runtimeType, ensureCheckTarget); err != nil {
+					roundDone = true
+					roundRelease = func() {}
+					roundFailureCode = failureCode
+					roundErr = err
+					return
+				}
+				// Positive readiness invariant: after health check / Refresh /
+				// Ensure, strictly require IsModelLoadedReady == true instead of
+				// only excluding standby. Missing rows, unavailable snapshots, or
+				// non-loaded rows MUST release the stale lease and retry or fail
+				// closed with activeLeases == 0.
+				if (isDefault && guard.HasPendingUnload()) ||
+					ensureCheckTarget == "" ||
+					!guard.IsModelLoadedReady(ensureCheckTarget) {
+					if guard.HasPendingUnload() {
+						if err := guard.WaitPendingUnloads(ctx); err != nil {
+							roundDone = true
+							roundRelease = func() {}
+							roundErr = err
+							return
+						}
+						return
+					}
+					postEnsureNotLoadedMisses++
+					if postEnsureNotLoadedMisses >= 2 {
+						roundDone = true
+						roundRelease = func() {}
+						roundFailureCode = d.localModelUnavailableFailureCode(ctx)
+						roundErr = errLocalModelLeaseUnavailable
+						return
+					}
+					return
+				}
+			}
+
+			if leasedModel == "" && !isDefaultPiModelSelector(leaseTarget) {
+				leasedModel = leaseTarget
+			}
+			transferred = true
+			roundDone = true
+			roundLeasedModel = leasedModel
+			roundRelease = release
+		}()
+
+		if roundDone {
+			return roundLeasedModel, roundRelease, roundFailureCode, roundErr
 		}
-		return leasedModel, release, "", nil
 	}
 
 	return "", func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable

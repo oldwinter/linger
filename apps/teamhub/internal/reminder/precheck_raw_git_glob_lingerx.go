@@ -5,6 +5,18 @@ import "strings"
 const (
 	maxRawGitInspectDepth = 2
 	maxRawBraceExpansions = 32
+	maxRawBraceSteps      = 64
+	maxRawProgramLen      = 7
+)
+
+var (
+	rawShellOrEvalTargets = []string{
+		"sh", "bash", "dash", "zsh", "ash", "ksh", "csh", "tcsh", "fish", "eval", "trap",
+	}
+	rawWrapperTargets = []string{
+		"env", "nohup", "nice", "timeout", "stdbuf", "setsid",
+		"xargs", "chrt", "ionice", "taskset", "watch", "busybox",
+	}
 )
 
 // hasGlobbedOrBracedRawGitCommand provides defense-in-depth inside
@@ -201,6 +213,37 @@ func extractBacktickSub(command string, start int) (string, int) {
 	return b.String(), len(command)
 }
 
+var (
+	rawStripAllQuoteSlashReplacer = strings.NewReplacer("'", "", "\"", "", "\\", "")
+	rawStripQuoteOnlyReplacer     = strings.NewReplacer("'", "", "\"", "")
+)
+
+type globAtomKind uint8
+
+const (
+	globAtomLiteral globAtomKind = iota
+	globAtomAny
+	globAtomStar
+	globAtomClass
+)
+
+type globAtom struct {
+	kind globAtomKind
+	lit  byte
+	mask [4]uint64
+}
+
+type parsedGlob struct {
+	atoms      []globAtom
+	minLen     int
+	hasStar    bool
+	impossible bool
+}
+
+type rawProgramMatcher struct {
+	patterns []parsedGlob
+}
+
 func inspectRawGitWords(words []rawShellWord, depth int) bool {
 	i := 0
 	for i < len(words) {
@@ -222,10 +265,14 @@ func inspectRawGitWords(words []rawShellWord, depth int) bool {
 			i++
 			continue
 		}
-		if rawTokenCouldMatchProgram(raw, "git") || rawTokenCouldMatchProgram(tok, "git") {
+		matcher, ok := compileRawProgramMatcher(raw, tok)
+		if !ok {
 			return true
 		}
-		if isRawShellOrEvalToken(raw, tok) {
+		if matcher.matches("git") {
+			return true
+		}
+		if matcher.matchesAny(rawShellOrEvalTargets) {
 			for j := i + 1; j < len(words); j++ {
 				if hasGlobbedOrBracedRawGitCommand(words[j].value, depth+1) {
 					return true
@@ -233,9 +280,10 @@ func inspectRawGitWords(words []rawShellWord, depth int) bool {
 			}
 			return false
 		}
-		if isRawWrapperOrKeywordToken(raw, tok) {
+		if isRawWrapperKeywordLiteral(tok) || matcher.matchesAny(rawWrapperTargets) {
 			for j := i + 1; j < len(words); j++ {
-				if rawTokenCouldMatchProgram(words[j].raw, "git") || rawTokenCouldMatchProgram(words[j].value, "git") {
+				argMatcher, argOK := compileRawProgramMatcher(words[j].raw, words[j].value)
+				if !argOK || argMatcher.matches("git") {
 					return true
 				}
 				if hasGlobbedOrBracedRawGitCommand(words[j].value, depth+1) {
@@ -249,29 +297,99 @@ func inspectRawGitWords(words []rawShellWord, depth int) bool {
 	return false
 }
 
-func isRawShellOrEvalToken(raw, tok string) bool {
-	for _, shell := range []string{"sh", "bash", "dash", "zsh", "ash", "ksh", "csh", "tcsh", "fish", "eval", "trap"} {
-		if rawTokenCouldMatchProgram(raw, shell) || rawTokenCouldMatchProgram(tok, shell) {
-			return true
-		}
-	}
-	return false
-}
-
-func isRawWrapperOrKeywordToken(raw, tok string) bool {
+func isRawWrapperKeywordLiteral(tok string) bool {
 	lower := strings.TrimSuffix(strings.ToLower(rawCommandBase(tok)), ".exe")
 	switch lower {
 	case "if", "then", "else", "elif", "do", "while", "until", "!",
 		"env", "command", "builtin", "exec", "nohup", "time", "nice",
 		"timeout", "stdbuf", "setsid", "xargs", "chrt", "ionice", "taskset", "watch", "busybox", "coproc":
 		return true
+	default:
+		return false
 	}
-	for _, wrapper := range []string{"env", "nohup", "nice", "timeout", "stdbuf", "setsid", "xargs", "chrt", "ionice", "taskset", "watch", "busybox"} {
-		if rawTokenCouldMatchProgram(raw, wrapper) || rawTokenCouldMatchProgram(tok, wrapper) {
+}
+
+func compileRawProgramMatcher(raw, tok string) (rawProgramMatcher, bool) {
+	tokens := make([]string, 0, 2)
+	if raw != "" {
+		tokens = append(tokens, raw)
+	}
+	if tok != "" && tok != raw {
+		tokens = append(tokens, tok)
+	}
+	if len(tokens) == 0 {
+		return rawProgramMatcher{}, true
+	}
+
+	seen := make(map[string]struct{}, 8)
+	patterns := make([]parsedGlob, 0, 4)
+	for _, token := range tokens {
+		alts, ok := expandBraceAlternatives(token, maxRawBraceExpansions)
+		if !ok {
+			return rawProgramMatcher{}, false
+		}
+		for _, alt := range alts {
+			c1, c2 := normalizeRawAltCandidates(alt)
+			for idx := range 2 {
+				cand := c1
+				if idx == 1 {
+					if c2 == c1 {
+						continue
+					}
+					cand = c2
+				}
+				base := trimExeSuffixFold(rawCommandBase(cand))
+				if base == "" {
+					continue
+				}
+				if _, exists := seen[base]; exists {
+					continue
+				}
+				seen[base] = struct{}{}
+				pg := parseGlobPattern(base, maxRawProgramLen)
+				if !pg.impossible {
+					patterns = append(patterns, pg)
+				}
+			}
+		}
+	}
+	return rawProgramMatcher{patterns: patterns}, true
+}
+
+func trimExeSuffixFold(s string) string {
+	if len(s) >= 4 && strings.EqualFold(s[len(s)-4:], ".exe") {
+		return s[:len(s)-4]
+	}
+	return s
+}
+
+func (m rawProgramMatcher) matches(target string) bool {
+	for i := range m.patterns {
+		if m.patterns[i].matchesFold(target) {
 			return true
 		}
 	}
 	return false
+}
+
+func (m rawProgramMatcher) matchesAny(targets []string) bool {
+	if len(m.patterns) == 0 {
+		return false
+	}
+	for _, target := range targets {
+		if m.matches(target) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeRawAltCandidates(alt string) (string, string) {
+	if !strings.ContainsAny(alt, `'"\`) {
+		return alt, alt
+	}
+	return rawStripAllQuoteSlashReplacer.Replace(alt),
+		rawStripQuoteOnlyReplacer.Replace(strings.ReplaceAll(alt, `\`, "/"))
 }
 
 func rawTokenCouldMatchProgram(token, target string) bool {
@@ -282,17 +400,26 @@ func rawTokenCouldMatchProgram(token, target string) bool {
 	if !ok {
 		return true
 	}
+	seen := make(map[string]struct{}, len(alts))
 	for _, alt := range alts {
-		candidates := []string{
-			strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(alt),
-			strings.NewReplacer("'", "", "\"", "").Replace(strings.ReplaceAll(alt, `\`, "/")),
-		}
-		for _, cand := range candidates {
-			base := strings.TrimSuffix(strings.ToLower(rawCommandBase(cand)), ".exe")
+		c1, c2 := normalizeRawAltCandidates(alt)
+		for idx := range 2 {
+			cand := c1
+			if idx == 1 {
+				if c2 == c1 {
+					continue
+				}
+				cand = c2
+			}
+			base := trimExeSuffixFold(rawCommandBase(cand))
 			if base == "" {
 				continue
 			}
-			if shellGlobCouldMatch(base, target) {
+			if _, exists := seen[base]; exists {
+				continue
+			}
+			seen[base] = struct{}{}
+			if shellGlobCouldMatchFold(base, target) {
 				return true
 			}
 		}
@@ -301,6 +428,11 @@ func rawTokenCouldMatchProgram(token, target string) bool {
 }
 
 func expandBraceAlternatives(s string, maxOut int) ([]string, bool) {
+	steps := maxRawBraceSteps
+	return expandBraceAlternativesBounded(s, maxOut, &steps)
+}
+
+func expandBraceAlternativesBounded(s string, maxOut int, steps *int) ([]string, bool) {
 	if maxOut <= 0 {
 		return nil, false
 	}
@@ -308,6 +440,10 @@ func expandBraceAlternatives(s string, maxOut int) ([]string, bool) {
 	if openIdx < 0 {
 		return []string{s}, true
 	}
+	if *steps <= 0 {
+		return nil, false
+	}
+	*steps--
 	depth := 0
 	closeIdx := -1
 	var parts []string
@@ -340,13 +476,13 @@ func expandBraceAlternatives(s string, maxOut int) ([]string, bool) {
 	if len(parts) == 1 {
 		inner := parts[0]
 		if strings.Contains(inner, "..") {
-			return expandBraceAlternatives(prefix+"*"+suffix, maxOut)
+			return expandBraceAlternativesBounded(prefix+"*"+suffix, maxOut, steps)
 		}
-		return expandBraceAlternatives(prefix+inner+suffix, maxOut)
+		return expandBraceAlternativesBounded(prefix+inner+suffix, maxOut, steps)
 	}
 	var out []string
 	for _, part := range parts {
-		sub, ok := expandBraceAlternatives(prefix+part+suffix, maxOut-len(out))
+		sub, ok := expandBraceAlternativesBounded(prefix+part+suffix, maxOut-len(out), steps)
 		if !ok {
 			return nil, false
 		}
@@ -358,80 +494,216 @@ func expandBraceAlternatives(s string, maxOut int) ([]string, bool) {
 	return out, true
 }
 
-// shellGlobCouldMatch evaluates whether a lowercased POSIX shell glob pattern
-// can match target using O(len(pattern)*len(target)) dynamic programming.
+// shellGlobCouldMatch evaluates whether a POSIX shell glob pattern matches
+// target using exact case-sensitive ASCII character classes in strictly linear
+// preprocessing + O(atoms*len(target)) DP.
 func shellGlobCouldMatch(pattern, target string) bool {
-	dp := make([]bool, len(target)+1)
-	dp[0] = true
+	return parseGlobPattern(pattern, len(target)).matches(target)
+}
+
+// shellGlobCouldMatchFold evaluates whether a POSIX shell glob pattern can
+// match target under ASCII case-insensitive filesystem folding without altering
+// [:lower:] or [:upper:] character class bitmaps.
+func shellGlobCouldMatchFold(pattern, target string) bool {
+	return parseGlobPattern(pattern, len(target)).matchesFold(target)
+}
+
+// parseGlobPattern compiles a POSIX shell glob pattern into linear atoms in
+// strict O(len(pattern)) time, precomputing matching bracket closes once so
+// pathological sequences of unclosed '[' or '[:' never trigger O(N^2) scans.
+// When maxTargetLen > 0 and the pattern requires more than maxTargetLen bytes
+// to match, parsing stops early and returns parsedGlob{impossible: true}.
+func parseGlobPattern(pattern string, maxTargetLen int) parsedGlob {
+	var bracketScan []int
+	bracketBase := -1
+	noCloseBracket := false
+	bracketChecked := false
+
+	atoms := make([]globAtom, 0, min(len(pattern), 16))
+	minLen := 0
+	hasStar := false
 
 	for i := 0; i < len(pattern); {
-		next := make([]bool, len(target)+1)
 		switch pattern[i] {
 		case '*':
-			for j := 0; j <= len(target); j++ {
-				if dp[j] || (j > 0 && next[j-1]) {
-					next[j] = true
-				}
+			hasStar = true
+			if len(atoms) == 0 || atoms[len(atoms)-1].kind != globAtomStar {
+				atoms = append(atoms, globAtom{kind: globAtomStar})
 			}
 			i++
 		case '?':
-			for j := 1; j <= len(target); j++ {
-				next[j] = dp[j-1]
+			minLen++
+			if maxTargetLen > 0 && minLen > maxTargetLen {
+				return parsedGlob{impossible: true}
 			}
+			atoms = append(atoms, globAtom{kind: globAtomAny})
 			i++
 		case '[':
-			endIdx, hasClose := findGlobBracketEnd(pattern, i+1)
-			if !hasClose {
-				for j := 1; j <= len(target); j++ {
-					next[j] = dp[j-1] && target[j-1] == '['
+			minLen++
+			if maxTargetLen > 0 && minLen > maxTargetLen {
+				return parsedGlob{impossible: true}
+			}
+			endIdx := -1
+			if !noCloseBracket {
+				k := i + 1
+				if k < len(pattern) && (pattern[k] == '!' || pattern[k] == '^') {
+					k++
 				}
+				if k < len(pattern) && pattern[k] == ']' {
+					k++
+				}
+				if k < len(pattern) {
+					if !bracketChecked {
+						bracketChecked = true
+						tail := pattern[i:]
+						if strings.IndexByte(tail, ']') < 0 {
+							noCloseBracket = true
+						} else if strings.Contains(tail, "[:") {
+							bracketBase = i
+							bracketScan = precomputeGlobBracketCloses(tail)
+						}
+					}
+					if !noCloseBracket {
+						if bracketScan != nil {
+							if relIdx := k - bracketBase; relIdx >= 0 && relIdx < len(bracketScan) {
+								if relEnd := bracketScan[relIdx]; relEnd >= 0 {
+									endIdx = bracketBase + relEnd
+								}
+							}
+						} else if rel := strings.IndexByte(pattern[k:], ']'); rel >= 0 {
+							endIdx = k + rel
+						} else {
+							noCloseBracket = true
+						}
+					}
+				}
+			}
+			if endIdx < 0 {
+				atoms = append(atoms, globAtom{kind: globAtomLiteral, lit: '['})
 				i++
 			} else {
-				classExpr := pattern[i+1 : endIdx]
-				for j := 1; j <= len(target); j++ {
-					next[j] = dp[j-1] && matchGlobBracketClass(classExpr, target[j-1])
-				}
+				atoms = append(atoms, globAtom{
+					kind: globAtomClass,
+					mask: buildGlobBracketMask(pattern[i+1 : endIdx]),
+				})
 				i = endIdx + 1
 			}
 		default:
-			ch := pattern[i]
-			for j := 1; j <= len(target); j++ {
-				next[j] = dp[j-1] && target[j-1] == ch
+			minLen++
+			if maxTargetLen > 0 && minLen > maxTargetLen {
+				return parsedGlob{impossible: true}
 			}
+			atoms = append(atoms, globAtom{kind: globAtomLiteral, lit: pattern[i]})
 			i++
 		}
-		dp = next
 	}
-	return dp[len(target)]
+	return parsedGlob{
+		atoms:   atoms,
+		minLen:  minLen,
+		hasStar: hasStar,
+	}
 }
 
-func findGlobBracketEnd(pattern string, start int) (int, bool) {
-	i := start
-	if i < len(pattern) && (pattern[i] == '!' || pattern[i] == '^') {
-		i++
+// precomputeGlobBracketCloses computes, in a single O(N) right-to-left pass,
+// the index of the closing ']' reachable from each index j while skipping
+// embedded [:...:] POSIX character classes, or -1 when unclosed.
+func precomputeGlobBracketCloses(pattern string) []int {
+	n := len(pattern)
+	scan := make([]int, n+1)
+	scan[n] = -1
+	colonClose := -1 // smallest k >= j+2 with pattern[k:k+2] == ":]", or -1
+	for j := n - 1; j >= 0; j-- {
+		if j+3 < n && pattern[j+2] == ':' && pattern[j+3] == ']' {
+			colonClose = j + 2
+		}
+		if pattern[j] == '[' && j+1 < n && pattern[j+1] == ':' && colonClose >= 0 {
+			scan[j] = scan[colonClose+2]
+		} else if pattern[j] == ']' {
+			scan[j] = j
+		} else {
+			scan[j] = scan[j+1]
+		}
 	}
-	if i < len(pattern) && pattern[i] == ']' {
-		i++
+	return scan
+}
+
+func (g parsedGlob) matches(target string) bool {
+	return g.matchTarget(target, false)
+}
+
+func (g parsedGlob) matchesFold(target string) bool {
+	return g.matchTarget(target, true)
+}
+
+func (g parsedGlob) matchTarget(target string, foldASCII bool) bool {
+	if g.impossible || g.minLen > len(target) || (!g.hasStar && g.minLen != len(target)) {
+		return false
 	}
-	for i < len(pattern) {
-		if pattern[i] == '[' && i+1 < len(pattern) && pattern[i+1] == ':' {
-			endClass := strings.Index(pattern[i+2:], ":]")
-			if endClass >= 0 {
-				i += 2 + endClass + 2
-				continue
+	n := len(target)
+	var dpBuf, nextBuf [32]bool
+	var dp, next []bool
+	if n+1 <= len(dpBuf) {
+		dp = dpBuf[:n+1]
+		next = nextBuf[:n+1]
+	} else {
+		dp = make([]bool, n+1)
+		next = make([]bool, n+1)
+	}
+	dp[0] = true
+
+	for _, atom := range g.atoms {
+		clear(next)
+		anyTrue := false
+		switch atom.kind {
+		case globAtomStar:
+			for j := 0; j <= n; j++ {
+				if dp[j] || (j > 0 && next[j-1]) {
+					next[j] = true
+					anyTrue = true
+				}
+			}
+		case globAtomAny:
+			for j := 1; j <= n; j++ {
+				if dp[j-1] {
+					next[j] = true
+					anyTrue = true
+				}
+			}
+		case globAtomLiteral:
+			for j := 1; j <= n; j++ {
+				matched := target[j-1] == atom.lit
+				if foldASCII {
+					matched = asciiLowerByte(target[j-1]) == asciiLowerByte(atom.lit)
+				}
+				if dp[j-1] && matched {
+					next[j] = true
+					anyTrue = true
+				}
+			}
+		case globAtomClass:
+			for j := 1; j <= n; j++ {
+				matched := globMaskContains(atom.mask, target[j-1])
+				if foldASCII {
+					matched = globMaskContainsFold(atom.mask, target[j-1])
+				}
+				if dp[j-1] && matched {
+					next[j] = true
+					anyTrue = true
+				}
 			}
 		}
-		if pattern[i] == ']' {
-			return i, true
+		if !anyTrue {
+			return false
 		}
-		i++
+		dp, next = next, dp
 	}
-	return -1, false
+	return dp[n]
 }
 
-func matchGlobBracketClass(classExpr string, ch byte) bool {
+func buildGlobBracketMask(classExpr string) [4]uint64 {
+	var mask [4]uint64
 	if classExpr == "" {
-		return false
+		return mask
 	}
 	negated := false
 	i := 0
@@ -439,57 +711,151 @@ func matchGlobBracketClass(classExpr string, ch byte) bool {
 		negated = true
 		i = 1
 	}
-	matched := false
+	noMoreClasses := false
+	nextClassEnd := -1
 	for i < len(classExpr) {
-		if classExpr[i] == '[' && i+1 < len(classExpr) && classExpr[i+1] == ':' {
-			endClass := strings.Index(classExpr[i+2:], ":]")
-			if endClass >= 0 {
-				className := classExpr[i+2 : i+2+endClass]
-				if matchPOSIXCharClass(className, ch) {
-					matched = true
+		if !noMoreClasses && classExpr[i] == '[' && i+1 < len(classExpr) && classExpr[i+1] == ':' {
+			if nextClassEnd < i+2 {
+				rel := strings.Index(classExpr[i+2:], ":]")
+				if rel < 0 {
+					noMoreClasses = true
+				} else {
+					nextClassEnd = i + 2 + rel
 				}
-				i += 2 + endClass + 2
+			}
+			if !noMoreClasses && nextClassEnd >= i+2 {
+				className := classExpr[i+2 : nextClassEnd]
+				if !addPOSIXCharClassBits(&mask, className) {
+					// Fail closed on unrecognized POSIX character classes even when negated.
+					return [4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
+				}
+				i = nextClassEnd + 2
 				continue
 			}
 		}
 		if i+2 < len(classExpr) && classExpr[i+1] == '-' {
 			lo, hi := classExpr[i], classExpr[i+2]
-			if lo <= hi && ch >= lo && ch <= hi {
-				matched = true
+			if lo <= hi {
+				setGlobBitRange(&mask, lo, hi)
 			}
 			i += 3
 			continue
 		}
-		if classExpr[i] == ch {
-			matched = true
-		}
+		setGlobBit(&mask, classExpr[i])
 		i++
 	}
 	if negated {
-		return !matched
+		for k := range mask {
+			mask[k] = ^mask[k]
+		}
 	}
-	return matched
+	return mask
 }
 
-func matchPOSIXCharClass(name string, ch byte) bool {
-	isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
-	isDigit := ch >= '0' && ch <= '9'
-	switch name {
-	case "alpha", "lower", "upper":
-		// Match letters case-insensitively to cover case-insensitive filesystems.
-		return isLetter
-	case "alnum":
-		return isLetter || isDigit
-	case "word":
-		return isLetter || isDigit || ch == '_'
-	case "digit":
-		return isDigit
-	case "xdigit":
-		return isDigit || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
-	case "ascii", "graph", "print":
-		return ch >= 0x21 && ch <= 0x7e
-	default:
-		// Fail closed on unrecognized POSIX character classes.
+func setGlobBit(mask *[4]uint64, ch byte) {
+	mask[ch>>6] |= uint64(1) << (ch & 63)
+}
+
+func globMaskContains(mask [4]uint64, ch byte) bool {
+	return mask[ch>>6]&(uint64(1)<<(ch&63)) != 0
+}
+
+func globMaskContainsFold(mask [4]uint64, ch byte) bool {
+	if globMaskContains(mask, ch) {
 		return true
+	}
+	if ch >= 'a' && ch <= 'z' {
+		return globMaskContains(mask, ch-('a'-'A'))
+	}
+	if ch >= 'A' && ch <= 'Z' {
+		return globMaskContains(mask, ch+('a'-'A'))
+	}
+	return false
+}
+
+func setGlobBitRange(mask *[4]uint64, lo, hi byte) {
+	if lo > hi {
+		return
+	}
+	for word := lo >> 6; word <= hi>>6; word++ {
+		start := uint(0)
+		if word == lo>>6 {
+			start = uint(lo & 63)
+		}
+		end := uint(63)
+		if word == hi>>6 {
+			end = uint(hi & 63)
+		}
+		width := end - start + 1
+		var bits uint64
+		if width == 64 {
+			bits = ^uint64(0)
+		} else {
+			bits = ((uint64(1) << width) - 1) << start
+		}
+		mask[word] |= bits
+	}
+}
+
+func addPOSIXCharClassBits(mask *[4]uint64, name string) bool {
+	switch name {
+	case "alpha":
+		setGlobBitRange(mask, 'a', 'z')
+		setGlobBitRange(mask, 'A', 'Z')
+		return true
+	case "lower":
+		setGlobBitRange(mask, 'a', 'z')
+		return true
+	case "upper":
+		setGlobBitRange(mask, 'A', 'Z')
+		return true
+	case "alnum":
+		setGlobBitRange(mask, 'a', 'z')
+		setGlobBitRange(mask, 'A', 'Z')
+		setGlobBitRange(mask, '0', '9')
+		return true
+	case "blank":
+		setGlobBit(mask, ' ')
+		setGlobBit(mask, '\t')
+		return true
+	case "cntrl":
+		setGlobBitRange(mask, 0x00, 0x1f)
+		setGlobBit(mask, 0x7f)
+		return true
+	case "word":
+		setGlobBitRange(mask, 'a', 'z')
+		setGlobBitRange(mask, 'A', 'Z')
+		setGlobBitRange(mask, '0', '9')
+		setGlobBit(mask, '_')
+		return true
+	case "digit":
+		setGlobBitRange(mask, '0', '9')
+		return true
+	case "xdigit":
+		setGlobBitRange(mask, '0', '9')
+		setGlobBitRange(mask, 'a', 'f')
+		setGlobBitRange(mask, 'A', 'F')
+		return true
+	case "graph":
+		setGlobBitRange(mask, 0x21, 0x7e)
+		return true
+	case "print":
+		setGlobBitRange(mask, 0x20, 0x7e)
+		return true
+	case "punct":
+		setGlobBitRange(mask, 0x21, 0x2f)
+		setGlobBitRange(mask, 0x3a, 0x40)
+		setGlobBitRange(mask, 0x5b, 0x60)
+		setGlobBitRange(mask, 0x7b, 0x7e)
+		return true
+	case "space":
+		setGlobBitRange(mask, 0x09, 0x0d)
+		setGlobBit(mask, ' ')
+		return true
+	case "ascii":
+		setGlobBitRange(mask, 0x00, 0x7f)
+		return true
+	default:
+		return false
 	}
 }

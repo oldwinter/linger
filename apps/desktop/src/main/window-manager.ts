@@ -78,6 +78,7 @@ import type { Module, ModuleContext } from "./modules.js";
 import { floatingWindow } from "./floating-window.js";
 import { PreviewViews } from "./preview-views.js";
 import {
+  applyShellTheme,
   currentShellColors,
   onShellThemeApplied,
   onShellThemeChange,
@@ -707,6 +708,11 @@ export class WindowManagerModule implements Module {
     ) {
       return;
     }
+    // The gateway and workspace remember different themes. Set the native
+    // appearance before creating the title bar or painting the new view.
+    if (!this.gatewayWebContents()) {
+      applyShellTheme(this.#ctx.config.get().gatewayConsole?.theme ?? "system");
+    }
     const createdNow = !this.#window;
     this.#ensureWindow();
     const window = this.#window;
@@ -798,6 +804,7 @@ export class WindowManagerModule implements Module {
     this.#gatewayModeActive = false;
     this.#gatewayModeExplicitlySet = true;
     if (this.#quitting || !this.#ctx) return;
+    if (wasGateway) applyShellTheme(this.#ctx.config.get().theme ?? "system");
 
     const window = this.#window;
     this.#gatewayLoaded = false;
@@ -3150,8 +3157,16 @@ export class WindowManagerModule implements Module {
     if (url.host === "shell") {
       if (url.pathname === "/titlebar")
         return html(this.#localize(titlebarHtml, titlebarMessages));
-      if (url.pathname === "/gateway.html" || url.pathname === "/gateway")
-        return html(this.#localize(gatewayHtml, gatewayMessages));
+      if (url.pathname === "/gateway.html" || url.pathname === "/gateway") {
+        // Paint the saved palette before the first status read. Electron's
+        // native dark appearance alone can't distinguish Dark from Black.
+        const page = this.#localize(gatewayHtml, gatewayMessages);
+        const theme = this.#ctx?.config.get().gatewayConsole?.theme;
+        if (theme === "light" || theme === "dark" || theme === "black") {
+          return html(page.replace("<html ", `<html data-theme="${theme}" `));
+        }
+        return html(page);
+      }
       if (url.pathname === COLD_START_RECOVERY_PATH) {
         if (request.method !== "GET")
           return new Response(null, { status: 405 });

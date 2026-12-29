@@ -172,14 +172,14 @@ func ParseMarkdown(relPath, content string) ParsedNote {
 	}
 	flushChunk(len(lines))
 
-	// Ensure even an empty note gets one searchable title chunk so it is discoverable.
+	// Keep an empty chunk for metadata queries without indexing the title as body text.
 	if len(note.Chunks) == 0 {
 		note.Chunks = append(note.Chunks, ParsedChunk{
 			HeadingPath:  "",
 			HeadingLevel: 0,
 			StartLine:    1,
 			EndLine:      max(1, len(lines)),
-			RawText:      note.Title,
+			RawText:      "",
 		})
 	}
 

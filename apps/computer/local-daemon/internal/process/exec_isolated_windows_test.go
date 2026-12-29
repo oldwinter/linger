@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -100,7 +101,10 @@ func TestRunIsolatedExecPreventsHandleInheritanceAndPreservesStdioAndExitCode(t 
 	if mode == "detached" {
 		readyFile := os.Getenv("LINGER_TEST_ISOLATED_READY")
 		stopFile := os.Getenv("LINGER_TEST_ISOLATED_STOP")
-		_ = os.WriteFile(readyFile, []byte("ok"), 0o600)
+		if err := writeDetachedReadyPID(readyFile, os.Getpid()); err != nil {
+			fmt.Fprintf(os.Stderr, "write detached ready file: %v\n", err)
+			os.Exit(2)
+		}
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(stopFile); err == nil {
@@ -157,7 +161,14 @@ func TestRunIsolatedExecPreventsHandleInheritanceAndPreservesStdioAndExitCode(t 
 		dir := t.TempDir()
 		readyFile := filepath.Join(dir, "ready")
 		stopFile := filepath.Join(dir, "stop")
-		defer func() { _ = os.WriteFile(stopFile, []byte("stop"), 0o600) }()
+		var childHandle windows.Handle
+		defer func() {
+			_ = os.WriteFile(stopFile, []byte("stop"), 0o600)
+			if childHandle != 0 {
+				waitAndTerminateHandle(childHandle)
+				_ = windows.CloseHandle(childHandle)
+			}
+		}()
 		t.Setenv("LINGER_TEST_ISOLATED_EXEC_HELPER", "detached")
 		t.Setenv("LINGER_TEST_ISOLATED_READY", readyFile)
 		t.Setenv("LINGER_TEST_ISOLATED_STOP", stopFile)
@@ -171,16 +182,26 @@ func TestRunIsolatedExecPreventsHandleInheritanceAndPreservesStdioAndExitCode(t 
 		if err != nil || code != 0 {
 			t.Fatalf("RunIsolatedExec(detached) = (%d, %v), want (0, nil)", code, err)
 		}
+		var childPID uint32
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			if _, statErr := os.Stat(readyFile); statErr == nil {
-				break
+			if raw, readErr := os.ReadFile(readyFile); readErr == nil {
+				parsed, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 32)
+				if parseErr == nil && parsed > 0 {
+					childPID = uint32(parsed)
+					break
+				}
 			}
 			if time.Now().After(deadline) {
 				t.Fatal("detached child did not start")
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		h, openErr := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, childPID)
+		if openErr != nil {
+			t.Fatalf("OpenProcess(detached child pid=%d): %v", childPID, openErr)
+		}
+		childHandle = h
 
 		// Close parent resources while detached child is still running.
 		_ = listener.Close()
@@ -266,4 +287,48 @@ func errorsIsExitCode(err error, target **exec.ExitError, want int) bool {
 	}
 	*target = exitErr
 	return exitErr.ExitCode() == want
+}
+
+func writeDetachedReadyPID(readyFile string, pid int) error {
+	f, err := os.CreateTemp(filepath.Dir(readyFile), "ready-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := fmt.Fprintf(f, "%d\n", pid); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if renameErr = os.Rename(tmpPath, readyFile); renameErr == nil {
+			cleanupTmp = false
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return renameErr
+}
+
+func waitAndTerminateHandle(h windows.Handle) {
+	const waitTimeoutMS = 5000
+	event, err := windows.WaitForSingleObject(h, waitTimeoutMS)
+	if err == nil && event == windows.WAIT_OBJECT_0 {
+		return
+	}
+	_ = windows.TerminateProcess(h, 1)
+	_, _ = windows.WaitForSingleObject(h, waitTimeoutMS)
 }

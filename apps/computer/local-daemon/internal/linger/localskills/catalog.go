@@ -558,6 +558,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		scannedEntries += count
 		for _, source := range directories {
+			inCurrentRoot := false
 			nativePath, evalErr := resolveCanonicalPath(source)
 			if evalErr == nil && nativePath != "" {
 				nativePath = filepath.Clean(nativePath)
@@ -568,7 +569,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				// ~/.codex/skills/report) to their owning root so an alias
 				// never preempts the real validated candidate with unsupported
 				// status and a zero digest (P2-2).
-				inCurrentRoot := canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
+				inCurrentRoot = canonicalRoots[rootIdx] != "" && isPathInside(canonicalRoots[rootIdx], nativePath)
 				if !inCurrentRoot {
 					ownedByOtherRoot := false
 					for otherIdx, otherRoot := range canonicalRoots {
@@ -614,9 +615,12 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				otherReady = append(otherReady, prioritizedCandidate{candidate: *item, path: source})
 				continue
 			}
-			// Defer unsupported candidates keyed by canonical path so a later
-			// owning-root or canonical-name candidate can replace them as ready.
-			if nativePath != "" {
+			// Defer unsupported candidates within the current root keyed by
+			// canonical path so a later canonical-name entry can replace an
+			// alias as ready. Escaping entries (outside all allowed roots) are
+			// emitted directly so distinct unsafe entries pointing to the same
+			// outside target are never silently collapsed.
+			if nativePath != "" && inCurrentRoot {
 				if prior, exists := deferredUnsupported[nativePath]; !exists {
 					deferredUnsupportedOrder = append(deferredUnsupportedOrder, nativePath)
 					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source, manifestTrusted: manifestTrusted}
@@ -702,7 +706,24 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		// is still inherited and still listed. Security/permission/link failures
 		// on the Skill directory or SKILL.md must never leak untrusted frontmatter.
 		skillDirPath := filepath.Dir(native.Path)
-		inspected, inspectErr := inspectSkill(skillDirPath, c.currentUID)
+		var unsafeRelativeErr *catalogError
+		for _, root := range canonicalRoots {
+			if root != "" && isPathInside(root, skillDirPath) {
+				if rel, relErr := filepath.Rel(root, skillDirPath); relErr == nil && (hasWin32TrailingSpaceOrDotInPath(rel) || hasWindowsReservedDeviceNameInPath(rel)) {
+					unsafeRelativeErr = &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
+					break
+				}
+			}
+		}
+		var (
+			inspected  *InspectedSkill
+			inspectErr error
+		)
+		if unsafeRelativeErr != nil {
+			inspectErr = unsafeRelativeErr
+		} else {
+			inspected, inspectErr = inspectSkill(skillDirPath, c.currentUID)
+		}
 		if inspectErr == nil {
 			candidate.PackageSHA256 = inspected.PackageSHA256
 			candidate.FileCount = len(inspected.Files)

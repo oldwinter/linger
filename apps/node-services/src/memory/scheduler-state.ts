@@ -101,10 +101,152 @@ export function postgresSessionTriggerStore(
         INSERT INTO memory_index.session_trigger_targets(target_key,target,attempts,next_attempt_at,started)
         VALUES(${key},${sql.json(toJson(pending.target))},${pending.attempts},${pending.nextAttemptAt}::timestamptz,${pending.started ?? false})
         ON CONFLICT(target_key) DO UPDATE SET target=EXCLUDED.target,attempts=EXCLUDED.attempts,
-          next_attempt_at=EXCLUDED.next_attempt_at,started=EXCLUDED.started,updated_at=now()`;
+          next_attempt_at=EXCLUDED.next_attempt_at,started=EXCLUDED.started,updated_at=GREATEST(clock_timestamp(),memory_index.session_trigger_targets.updated_at)
+        WHERE (memory_index.session_trigger_targets.target->>'runToken') IS NULL`;
     },
     async removePending(key) {
       await sql`DELETE FROM memory_index.session_trigger_targets WHERE target_key=${key}`;
+    },
+    async savePendingAccepted(key, input) {
+      return sql.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended('memory:session_trigger_target:' || ${key}, 0))`;
+        const [existingRow] = await tx<
+          {
+            target: PendingSessionTrigger["target"];
+            attempts: number;
+            next_attempt_at: Date;
+            started: boolean;
+            updated_at: Date;
+          }[]
+        >`
+          SELECT target, attempts, next_attempt_at, started, updated_at
+          FROM memory_index.session_trigger_targets
+          WHERE target_key = ${key}
+          FOR UPDATE
+        `;
+        const recordingId =
+          input.recordingId ??
+          input.pending?.target.recordingId ??
+          existingRow?.target.recordingId ??
+          null;
+        const [clockRow] = await tx<{ accepted_at: string }[]>`
+          WITH existing_trig AS (
+            SELECT
+              NULLIF(target->>'acceptedAt', '')::timestamptz AS target_accepted_at,
+              updated_at AS target_updated_at
+            FROM memory_index.session_trigger_targets
+            WHERE target_key = ${key}
+          ),
+          existing_manual AS (
+            SELECT MAX(manual_summary_requested_at) AS manual_requested_at
+            FROM memory_source.meeting_summary_inputs
+            WHERE ${recordingId}::text IS NOT NULL
+              AND capture_id = ${recordingId}::text
+          )
+          SELECT to_char(
+            GREATEST(
+              COALESCE(${input.clockIso ?? null}::timestamptz, clock_timestamp()),
+              COALESCE(
+                (SELECT target_accepted_at + interval '1 microsecond' FROM existing_trig),
+                '-infinity'::timestamptz
+              ),
+              COALESCE(
+                (SELECT target_updated_at + interval '1 microsecond' FROM existing_trig),
+                '-infinity'::timestamptz
+              ),
+              COALESCE(
+                (SELECT manual_requested_at + interval '1 microsecond' FROM existing_manual),
+                '-infinity'::timestamptz
+              )
+            ) AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+          ) AS accepted_at
+        `;
+        const acceptedAt = clockRow?.accepted_at;
+        if (!acceptedAt) {
+          throw new Error("Failed to allocate monotonic accepted_at timestamp");
+        }
+        if (input.patchExisting && existingRow) {
+          const patch = input.patchExisting;
+          const nextAttemptMs = patch.preserveSchedule
+            ? Math.max(
+                existingRow.next_attempt_at.getTime(),
+                Date.parse(patch.nextAttemptAt),
+              )
+            : Date.parse(patch.nextAttemptAt);
+          const nextTarget: PendingSessionTrigger["target"] = {
+            ...existingRow.target,
+            acceptedAt,
+            runToken: patch.runToken,
+            ...(patch.summaryOptions
+              ? { summaryOptions: patch.summaryOptions }
+              : {}),
+            ...(patch.forceRegenerate ? { forceRegenerate: true } : {}),
+            ...(patch.deferredForQuickNotes
+              ? { deferredForQuickNotes: true }
+              : {}),
+          };
+          const stored: PendingSessionTrigger = {
+            target: nextTarget,
+            attempts: 0,
+            nextAttemptAt: new Date(nextAttemptMs).toISOString(),
+          };
+          await tx`
+            UPDATE memory_index.session_trigger_targets
+            SET target = ${tx.json(toJson(stored.target))},
+                attempts = ${stored.attempts},
+                next_attempt_at = ${stored.nextAttemptAt}::timestamptz,
+                started = false,
+                updated_at = ${acceptedAt}::timestamptz
+            WHERE target_key = ${key}
+          `;
+          return { acceptedAt, pending: stored };
+        }
+        if (input.pending) {
+          const stored: PendingSessionTrigger = {
+            ...input.pending,
+            target: {
+              ...input.pending.target,
+              acceptedAt,
+            },
+          };
+          await tx`
+            INSERT INTO memory_index.session_trigger_targets(target_key,target,attempts,next_attempt_at,started,updated_at)
+            VALUES(${key},${tx.json(toJson(stored.target))},${stored.attempts},${stored.nextAttemptAt}::timestamptz,${stored.started ?? false},${acceptedAt}::timestamptz)
+            ON CONFLICT(target_key) DO UPDATE SET
+              target=EXCLUDED.target,
+              attempts=EXCLUDED.attempts,
+              next_attempt_at=EXCLUDED.next_attempt_at,
+              started=EXCLUDED.started,
+              updated_at=EXCLUDED.updated_at
+          `;
+          return { acceptedAt, pending: stored };
+        }
+        return { acceptedAt };
+      });
+    },
+    async savePendingIfRunToken(key, expectedRunToken, pending) {
+      const rows = await sql<{ target_key: string }[]>`
+        UPDATE memory_index.session_trigger_targets
+        SET target = ${sql.json(toJson(pending.target))},
+            attempts = ${pending.attempts},
+            next_attempt_at = ${pending.nextAttemptAt}::timestamptz,
+            started = ${pending.started ?? false},
+            updated_at = GREATEST(clock_timestamp(), updated_at)
+        WHERE target_key = ${key}
+          AND (target->>'runToken') IS NOT DISTINCT FROM ${expectedRunToken ?? null}::text
+        RETURNING target_key
+      `;
+      return rows.length > 0;
+    },
+    async removePendingIfRunToken(key, expectedRunToken) {
+      const rows = await sql<{ target_key: string }[]>`
+        DELETE FROM memory_index.session_trigger_targets
+        WHERE target_key = ${key}
+          AND (target->>'runToken') IS NOT DISTINCT FROM ${expectedRunToken ?? null}::text
+        RETURNING target_key
+      `;
+      return rows.length > 0;
     },
   };
 }

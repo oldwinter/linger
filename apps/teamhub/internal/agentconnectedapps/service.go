@@ -100,6 +100,7 @@ type Service struct {
 	logger                   *slog.Logger
 	statusCheckRetryDelay    time.Duration
 	searchConcurrency        int
+	discovery                discoveryBackoff
 	// pinnedTools keeps fetched tool versions for pinnedToolTTL; every call
 	// otherwise waits on the same Composio lookup before it runs.
 	pinnedTools sync.Map
@@ -1195,6 +1196,104 @@ func (s *Service) resolveExecutionAttribution(ctx context.Context, authorization
 	return resolved, nil
 }
 
+const (
+	discoveryTimeoutThreshold = 3
+	discoveryCooldown         = time.Minute
+	maxDiscoveryScopes        = 4096
+)
+
+// discoveryScope identifies the granted source used for one optional search.
+// Virtual connections can share IDs across tenants and Agents.
+type discoveryScope struct {
+	tenant, agent, account, app, connection, upstream string
+}
+
+type discoveryState struct {
+	timeouts int
+	inFlight int
+	retryAt  time.Time
+}
+
+// discoveryBackoff holds no grants, tool results or query text.
+type discoveryBackoff struct {
+	mu     sync.Mutex
+	states map[discoveryScope]*discoveryState
+	clock  func() time.Time
+}
+
+func (d *discoveryBackoff) now() time.Time {
+	if d.clock != nil {
+		return d.clock()
+	}
+	return time.Now()
+}
+
+// begin permits parallel healthy searches but only one probe after cooldown.
+func (d *discoveryBackoff) begin(key discoveryScope) *discoveryState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	state := d.states[key]
+	if state == nil {
+		if d.states == nil {
+			d.states = make(map[discoveryScope]*discoveryState)
+		}
+		if len(d.states) >= maxDiscoveryScopes {
+			// Reclaim an idle entry without evicting a live cooldown
+			// or a probe. At capacity a new source can still search.
+			now := d.now()
+			for k, entry := range d.states {
+				if entry.inFlight == 0 && !now.Before(entry.retryAt) {
+					delete(d.states, k)
+					break
+				}
+			}
+		}
+		state = &discoveryState{}
+		if len(d.states) < maxDiscoveryScopes {
+			d.states[key] = state
+		}
+	}
+	if !state.retryAt.IsZero() && (state.inFlight > 0 || d.now().Before(state.retryAt)) {
+		return nil
+	}
+	state.inFlight++
+	return state
+}
+
+func (d *discoveryBackoff) finish(key discoveryScope, state *discoveryState, err error) {
+	timedOut := discoveryTimedOut(err)
+	canceled := errors.Is(err, context.Canceled)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.states[key] != state {
+		return // A late result from before the trip cannot settle a new probe.
+	}
+	state.inFlight--
+	switch {
+	case timedOut:
+		state.timeouts++
+		if state.timeouts >= discoveryTimeoutThreshold {
+			d.states[key] = &discoveryState{timeouts: discoveryTimeoutThreshold, retryAt: d.now().Add(discoveryCooldown)}
+		}
+	case !canceled:
+		// Sibling cancellation carries no information about this provider.
+		state.timeouts = 0
+	}
+	if state.timeouts == 0 && state.inFlight == 0 {
+		delete(d.states, key)
+	}
+}
+
+func discoveryTimedOut(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status, ok := composio.ErrorStatus(err); ok {
+		return status == http.StatusRequestTimeout || status == http.StatusGatewayTimeout
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, directgoogle.ErrRPCTimeout) || isNetTimeoutError(err)
+}
+
 // searchTools searches once per app, not per toolkit: two apps can share a
 // toolkit (Outlook and Outlook Calendar) yet offer different tools.
 func (s *Service) searchTools(ctx context.Context, connections []externalsource.AgentToolConnection, query string, limit int) ([]AppTool, error) {
@@ -1212,10 +1311,19 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 	}
 
 	perAppTools := make([][]AppTool, len(apps))
-	if chosen := runOrderedConcurrent(ctx, len(apps), s.effectiveSearchConcurrency(), func(itemCtx context.Context, idx int) error {
+	if chosen := runOrderedConcurrent(ctx, len(apps), s.effectiveSearchConcurrency(), func(itemCtx context.Context, idx int) (err error) {
 		app := apps[idx]
 		appConns := byApp[app]
 		connection := appConns[0]
+		key := discoveryScope{
+			tenant: routeTenantID(itemCtx), agent: connection.AgentActorID, account: connection.AccountID,
+			app: app, connection: connection.ID, upstream: connection.UpstreamConnectionID,
+		}
+		attempt := s.discovery.begin(key)
+		if attempt == nil {
+			return nil
+		}
+		defer func() { s.discovery.finish(key, attempt, err) }()
 		toolkit := connection.ToolkitSlug
 		searchLimit := limit
 		if _, scoped := appToolScopes[app]; scoped {
@@ -1227,7 +1335,6 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 			return selErr
 		}
 		var found []composio.Tool
-		var err error
 		if selection != nil {
 			found, err = selection.SearchTools(itemCtx, query, searchLimit)
 		} else {

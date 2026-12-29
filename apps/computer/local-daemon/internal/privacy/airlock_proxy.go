@@ -342,7 +342,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 
 	// Fail closed when Airlock is active: reject compressed payloads and non-JSON
 	// Content-Type so uninspected content can never bypass detection.
-	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+	if hasNonEmptyContentEncoding(r.Header) {
 		return reject(
 			http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING",
@@ -713,27 +713,28 @@ func (c *airlockCore) rejectUnsupportedProtocol(r *http.Request) (*inspectedRequ
 // RoundTrip implements http.RoundTripper.
 func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.core.policy.Config().Mode == PolicyModeOff {
-		outReq := req.Clone(req.Context())
-		outReq.Header.Del(HeaderSessionID)
-		outReq.Header.Del(HeaderDecisionChoice)
-		return t.next.RoundTrip(outReq)
+		return t.next.RoundTrip(clonePassthroughRequest(req, false))
 	}
-	if inspected, rej := t.core.guardMethodAndQuery(req); rej != nil {
-		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
+	bodyGuard := newRoundTripBodyGuard(req)
+	defer bodyGuard.releaseIfOwned()
+
+	boundary := t.core.guardHTTPBoundary(nil, req)
+	if boundary.ctxErr != nil {
+		return nil, bodyGuard.abortPeek(boundary)
+	}
+	if boundary.rej != nil {
+		return t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej), nil
 	}
 	proto := t.core.resolveWireProtocol(req)
 	if proto == ProtocolUnknown {
 		if isSafeReadOnlyMethod(req.Method) {
-			outReq := req.Clone(req.Context())
-			outReq.Header.Del(HeaderSessionID)
-			outReq.Header.Del(HeaderDecisionChoice)
-			return t.next.RoundTrip(outReq)
+			return t.next.RoundTrip(bodyGuard.cloneForPassthrough(req, boundary.bodyConsumed))
 		}
 		inspected, rej := t.core.rejectUnsupportedProtocol(req)
 		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
 	}
 
-	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
+	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), bodyGuard.shallowRequestWithManagedBody(req), proto)
 	if err != nil {
 		return nil, err
 	}
@@ -747,15 +748,9 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
-	outReq := req.Clone(req.Context())
 	// Strip internal airlock headers and client Accept-Encoding so Go's Transport
 	// transparently decompresses upstream responses for placeholder re-hydration.
-	outReq.Header.Del(HeaderSessionID)
-	outReq.Header.Del(HeaderDecisionChoice)
-	outReq.Header.Del("Accept-Encoding")
-	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
-	outReq.ContentLength = int64(len(inspected.rewrittenBody))
-	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
+	outReq := cloneRewrittenRequest(req, inspected.rewrittenBody)
 
 	resp, err := t.next.RoundTrip(outReq)
 	if err != nil {
@@ -879,37 +874,36 @@ func buildSyntheticResponse(req *http.Request, status int, body []byte, headers 
 // ServeHTTP implements http.Handler.
 func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.core.policy.Config().Mode == PolicyModeOff {
-		outReq := r.Clone(r.Context())
-		outReq.Header.Del(HeaderSessionID)
-		outReq.Header.Del(HeaderDecisionChoice)
-		h.next.ServeHTTP(w, outReq)
+		h.next.ServeHTTP(w, clonePassthroughRequest(r, false))
 		return
 	}
-	if inspected, rej := h.core.guardMethodAndQuery(r); rej != nil {
-		h.core.writeRejection(w, inspected, rej)
+	boundary := h.core.guardHTTPBoundary(w, r)
+	if boundary.ctxErr != nil {
+		handleReadOnlyBodyTimeout(w, r, boundary.peekDone)
+		return
+	}
+	if boundary.rej != nil {
+		h.core.writeBoundaryRejection(w, r, boundary)
 		return
 	}
 	proto := h.core.resolveWireProtocol(r)
 	if proto == ProtocolUnknown {
 		if isSafeReadOnlyMethod(r.Method) {
-			outReq := r.Clone(r.Context())
-			outReq.Header.Del(HeaderSessionID)
-			outReq.Header.Del(HeaderDecisionChoice)
-			h.next.ServeHTTP(w, outReq)
+			h.next.ServeHTTP(w, clonePassthroughRequest(r, boundary.bodyConsumed))
 			return
 		}
 		inspected, rej := h.core.rejectUnsupportedProtocol(r)
-		h.core.writeRejection(w, inspected, rej)
+		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 
 	inspected, rej, err := h.core.inspectAndRewriteRequest(r.Context(), r, proto)
 	if err != nil {
-		http.Error(w, "invalid privacy airlock payload", http.StatusBadRequest)
+		writeBadPayloadRejection(w, r)
 		return
 	}
 	if rej != nil {
-		h.core.writeRejection(w, inspected, rej)
+		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 
@@ -924,13 +918,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outReq := r.Clone(r.Context())
-	outReq.Header.Del(HeaderSessionID)
-	outReq.Header.Del(HeaderDecisionChoice)
-	outReq.Header.Del("Accept-Encoding")
-	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
-	outReq.ContentLength = int64(len(inspected.rewrittenBody))
-	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
+	outReq := cloneRewrittenRequest(r, inspected.rewrittenBody)
 
 	needsRehydration := h.core.vault.HasSession(inspected.sessionID)
 	captureTokens := h.core.shouldCaptureOpaqueTokens(proto)

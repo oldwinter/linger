@@ -42,6 +42,59 @@ func hasWin32TrailingSpaceOrDotInPath(raw string) bool {
 	return false
 }
 
+// isWindowsReservedDeviceName reports whether a path segment matches a
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, COM1-COM9,
+// LPT1-LPT9), case-insensitively, bare or with extensions, ADS colons, or
+// trailing ASCII spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b",
+// "CON .txt").
+func isWindowsReservedDeviceName(segment string) bool {
+	trimmed := strings.TrimRight(segment, " .")
+	if trimmed == "" {
+		return false
+	}
+	stem, _, _ := strings.Cut(trimmed, ".")
+	stem, _, _ = strings.Cut(stem, ":")
+	stem = strings.TrimRight(stem, " ")
+	switch len(stem) {
+	case 3:
+		return strings.EqualFold(stem, "CON") ||
+			strings.EqualFold(stem, "PRN") ||
+			strings.EqualFold(stem, "AUX") ||
+			strings.EqualFold(stem, "NUL")
+	case 4:
+		d := stem[3]
+		if d < '1' || d > '9' {
+			return false
+		}
+		prefix := stem[:3]
+		return strings.EqualFold(prefix, "COM") || strings.EqualFold(prefix, "LPT")
+	default:
+		return false
+	}
+}
+
+// hasWindowsReservedDeviceNameInPath checks every raw segment in a path (split
+// on both '/' and '\' before path cleaning) for reserved Windows DOS device
+// names.
+func hasWindowsReservedDeviceNameInPath(raw string) bool {
+	rest := strings.ReplaceAll(raw, "/", `\`)
+	if strings.HasPrefix(rest, `\\?\`) {
+		rest = rest[4:]
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+			rest = rest[4:]
+		}
+	}
+	if hasWin32DrivePrefix(rest) {
+		rest = rest[2:]
+	}
+	for _, seg := range strings.Split(rest, `\`) {
+		if isWindowsReservedDeviceName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 // formatWin32ExtendedPath unconditionally converts any absolute Windows drive
 // or UNC path (regardless of length: < 248, == 248, or > 248) into a canonical
 // literal extended-length NT path (`\\?\C:\...` or `\\?\UNC\server\share...`).
@@ -268,14 +321,14 @@ func isConsistentWin32FinalPath(expectedLocalPath, finalPath string) bool {
 	if len(finalPath) < 3 || !hasWin32DrivePrefix(finalPath) || finalPath[2] != '\\' || strings.Contains(finalPath[2:], ":") {
 		return false
 	}
-	if hasWin32TrailingSpaceOrDotInPath(finalPath) {
+	if hasWin32TrailingSpaceOrDotInPath(finalPath) || hasWindowsReservedDeviceNameInPath(finalPath) {
 		return false
 	}
 	expectedBase := win32LocalBaseSegment(expectedLocalPath)
 	if expectedBase == "" {
 		return true
 	}
-	if hasWin32TrailingSpaceOrDotSegment(expectedBase) {
+	if hasWin32TrailingSpaceOrDotSegment(expectedBase) || isWindowsReservedDeviceName(expectedBase) {
 		return false
 	}
 	if strings.Contains(expectedBase, "~") {
@@ -288,13 +341,13 @@ func isConsistentWin32FinalPath(expectedLocalPath, finalPath string) bool {
 // to a pinned parent directory resolves directly beneath parentFinalPath with
 // the exact requested child segment name (case-insensitively on NTFS).
 func isConsistentWin32ChildFinalPath(parentFinalPath, childName, childFinalPath string) bool {
-	if parentFinalPath == "" || childName == "" || hasWin32TrailingSpaceOrDotSegment(childName) {
+	if parentFinalPath == "" || childName == "" || hasWin32TrailingSpaceOrDotSegment(childName) || isWindowsReservedDeviceName(childName) {
 		return false
 	}
 	if len(childFinalPath) < 3 || !hasWin32DrivePrefix(childFinalPath) || childFinalPath[2] != '\\' || strings.Contains(childFinalPath[2:], ":") {
 		return false
 	}
-	if hasWin32TrailingSpaceOrDotInPath(childFinalPath) {
+	if hasWin32TrailingSpaceOrDotInPath(childFinalPath) || hasWindowsReservedDeviceNameInPath(childFinalPath) {
 		return false
 	}
 	return strings.EqualFold(win32LocalParentDir(childFinalPath), parentFinalPath) &&

@@ -1,22 +1,71 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, type RmOptions, type Stats } from "node:fs";
-import {
-  chmod,
-  lstat,
-  open,
-  readdir,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import * as fsPromises from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 
 import { renameRetrying } from "@linger/local-installation/fs-retry";
 
 import { UpdateError } from "./update-download.js";
 import { isValidVersion } from "./update-manifest.js";
+
+export interface UnpatchedFsPromises {
+  readonly lstat: typeof fsPromises.lstat;
+  readonly open: typeof fsPromises.open;
+  readonly readdir: typeof fsPromises.readdir;
+  readonly readlink: typeof fsPromises.readlink;
+  readonly realpath: typeof fsPromises.realpath;
+}
+
+export interface ComputeBundleTreeManifestOptions {
+  /**
+   * When false, rejects any symbolic link (including internal relative links
+   * and Windows junctions/reparse points) inside the staged directory tree.
+   * Defaults to true for macOS `.app` bundle framework symlink compatibility.
+   */
+  readonly allowInternalSymlinks?: boolean;
+  readonly fs?: UnpatchedFsPromises;
+}
+
+const requireFromHere = createRequire(import.meta.url);
+let cachedUnpatchedFs: UnpatchedFsPromises | undefined;
+
+export function resolveUnpatchedFsPromises(options?: {
+  readonly isElectron?: boolean;
+  readonly loadOriginalFs?: () => { readonly promises?: UnpatchedFsPromises };
+  readonly fallback?: UnpatchedFsPromises;
+}): UnpatchedFsPromises {
+  const isElectron = options?.isElectron ?? Boolean(process.versions.electron);
+  const fallback = options?.fallback ?? fsPromises;
+  if (isElectron) {
+    try {
+      const loader =
+        options?.loadOriginalFs ??
+        (() =>
+          requireFromHere("original-fs") as {
+            readonly promises?: UnpatchedFsPromises;
+          });
+      const mod = loader();
+      if (mod?.promises) return mod.promises;
+    } catch {
+      // Fall back to node:fs/promises when original-fs is absent (e.g. unit test shims).
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Returns Electron's unpatched `original-fs` promises API when running inside
+ * Electron so `.asar` files are treated as real regular files instead of
+ * virtual directories of size 0; falls back cleanly to `node:fs/promises`
+ * under plain Node/Vitest.
+ */
+export function getUnpatchedFsPromises(): UnpatchedFsPromises {
+  if (!cachedUnpatchedFs) {
+    cachedUnpatchedFs = resolveUnpatchedFsPromises();
+  }
+  return cachedUnpatchedFs;
+}
 
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const MAX_SYMLINK_HOPS = 40;
@@ -79,8 +128,9 @@ function computeTreeDigest(entries: Record<string, string>): string {
 export async function sha256RegularFileNoFollow(
   filePath: string,
   expectedUid: number | undefined,
+  fsOps: UnpatchedFsPromises = getUnpatchedFsPromises(),
 ): Promise<{ readonly sha256: string; readonly size: number }> {
-  const handle = await open(filePath, readOnlyNoFollowFlags());
+  const handle = await fsOps.open(filePath, readOnlyNoFollowFlags());
   try {
     const fdInfo = await handle.stat();
     if (!fdInfo.isFile()) {
@@ -118,8 +168,9 @@ async function verifyDanglingSymlinkTargetInside(
   rawTarget: string,
   realAppRoot: string,
   isInside: (candidate: string, root: string) => boolean,
+  fsOps: UnpatchedFsPromises,
 ): Promise<void> {
-  let currentReal = await realpath(dir);
+  let currentReal = await fsOps.realpath(dir);
   if (!isInside(currentReal, realAppRoot)) {
     throw new UpdateError(
       "Staged app bundle contains a symlink escaping the app bundle",
@@ -145,13 +196,13 @@ async function verifyDanglingSymlinkTargetInside(
         "Staged app bundle contains a symlink escaping the app bundle",
       );
     }
-    const nextInfo = await lstat(nextPath).catch(() => undefined);
+    const nextInfo = await fsOps.lstat(nextPath).catch(() => undefined);
     if (nextInfo?.isSymbolicLink()) {
       hops += 1;
       if (hops > MAX_SYMLINK_HOPS) {
         throw new UpdateError("Staged app bundle contains a symlink loop");
       }
-      const nextTarget = await readlink(nextPath);
+      const nextTarget = await fsOps.readlink(nextPath);
       if (!nextTarget || path.isAbsolute(nextTarget)) {
         throw new UpdateError(
           "Staged app bundle contains a symlink escaping the app bundle",
@@ -172,9 +223,12 @@ async function verifyDanglingSymlinkTargetInside(
 export async function computeBundleTreeManifest(
   appDir: string,
   expectedUid: number | undefined,
+  options: ComputeBundleTreeManifestOptions = {},
 ): Promise<StagedBundleTreeManifest> {
+  const fsOps = options.fs ?? getUnpatchedFsPromises();
+  const allowInternalSymlinks = options.allowInternalSymlinks ?? true;
   const appRoot = path.resolve(appDir);
-  const realAppRoot = await realpath(appRoot);
+  const realAppRoot = await fsOps.realpath(appRoot);
   const entries = Object.create(null) as Record<string, string>;
   const regularFiles: {
     readonly relPosix: string;
@@ -185,11 +239,11 @@ export async function computeBundleTreeManifest(
     candidate === root || candidate.startsWith(`${root}${path.sep}`);
 
   const walk = async (dir: string, relPrefix: string): Promise<void> => {
-    const names = (await readdir(dir)).sort();
+    const names = (await fsOps.readdir(dir)).sort();
     for (const name of names) {
       const fullPath = path.join(dir, name);
       const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
-      const info = await lstat(fullPath);
+      const info = await fsOps.lstat(fullPath);
       if (process.platform !== "win32") {
         if (expectedUid !== undefined && info.uid !== expectedUid) {
           throw new UpdateError(
@@ -203,7 +257,12 @@ export async function computeBundleTreeManifest(
         }
       }
       if (info.isSymbolicLink()) {
-        const rawTarget = await readlink(fullPath);
+        if (!allowInternalSymlinks) {
+          throw new UpdateError(
+            "Staged app bundle contains a disallowed symbolic link",
+          );
+        }
+        const rawTarget = await fsOps.readlink(fullPath);
         if (!rawTarget || path.isAbsolute(rawTarget)) {
           throw new UpdateError(
             "Staged app bundle contains a symlink escaping the app bundle",
@@ -216,7 +275,7 @@ export async function computeBundleTreeManifest(
           );
         }
         try {
-          const resolvedReal = await realpath(fullPath);
+          const resolvedReal = await fsOps.realpath(fullPath);
           if (!isInside(resolvedReal, realAppRoot)) {
             throw new UpdateError(
               "Staged app bundle contains a symlink escaping the app bundle",
@@ -235,6 +294,7 @@ export async function computeBundleTreeManifest(
             rawTarget,
             realAppRoot,
             isInside,
+            fsOps,
           );
         }
         entries[relPosix] = `symlink:${rawTarget}`;
@@ -263,6 +323,7 @@ export async function computeBundleTreeManifest(
       const hashed = await sha256RegularFileNoFollow(
         item.fullPath,
         expectedUid,
+        fsOps,
       );
       entries[item.relPosix] = `file:${hashed.size}:${hashed.sha256}`;
     }
@@ -363,18 +424,20 @@ export async function writeStagedBundleMetadataAtomically(
     `${STAGED_METADATA_FILE}.${randomUUID()}.tmp`,
   );
   try {
-    await writeFile(tmp, JSON.stringify(metadata), { mode: 0o600 });
+    await fsPromises.writeFile(tmp, JSON.stringify(metadata), { mode: 0o600 });
     if (process.platform !== "win32") {
-      await chmod(tmp, 0o600);
+      await fsPromises.chmod(tmp, 0o600);
     }
     await renameRetrying(tmp, target);
   } catch (error) {
-    await rm(tmp, {
-      force: true,
-      ...(process.platform === "win32"
-        ? { maxRetries: 10, retryDelay: 200 }
-        : {}),
-    }).catch(() => undefined);
+    await fsPromises
+      .rm(tmp, {
+        force: true,
+        ...(process.platform === "win32"
+          ? { maxRetries: 10, retryDelay: 200 }
+          : {}),
+      })
+      .catch(() => undefined);
     throw error;
   }
 }
@@ -384,7 +447,7 @@ export async function readStagedBundleMetadata(
   expectedUid: number | undefined,
 ): Promise<StagedBundleMetadata> {
   const file = path.join(stagedDir, STAGED_METADATA_FILE);
-  const info = await lstat(file).catch(() => undefined);
+  const info = await fsPromises.lstat(file).catch(() => undefined);
   if (!info || info.isSymbolicLink() || !info.isFile()) {
     throw new UpdateError("Staged update metadata is missing or invalid");
   }
@@ -392,7 +455,7 @@ export async function readStagedBundleMetadata(
   if (info.size <= 0 || info.size > MAX_STAGED_METADATA_BYTES) {
     throw new UpdateError("Staged update metadata has invalid size");
   }
-  const handle = await open(file, readOnlyNoFollowFlags());
+  const handle = await fsPromises.open(file, readOnlyNoFollowFlags());
   let text: string;
   try {
     const fdInfo = await handle.stat();
@@ -465,7 +528,7 @@ export async function renameSwapEntry(
     readonly sleep?: (ms: number) => Promise<void>;
   },
 ): Promise<void> {
-  const move = options?.rename ?? rename;
+  const move = options?.rename ?? fsPromises.rename;
   const platform = options?.platform ?? process.platform;
   if (platform !== "win32") {
     await move(from, to);
@@ -510,7 +573,7 @@ export async function removeArchiveAfterExtract(
     readonly sleep?: (ms: number) => Promise<void>;
   },
 ): Promise<void> {
-  const remove = options?.remove ?? rm;
+  const remove = options?.remove ?? fsPromises.rm;
   const platform = options?.platform ?? process.platform;
   const maxAttempts = platform === "win32" ? (options?.maxAttempts ?? 10) : 1;
   const sleep =

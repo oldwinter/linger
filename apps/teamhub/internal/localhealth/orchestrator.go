@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/coalesce"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -153,12 +153,13 @@ type EventBroadcaster interface {
 // Orchestrator coordinates stateless Two-Phase Saga local health operations
 // between TeamHub stores and Local Computer Daemons with zero Postgres migrations.
 type Orchestrator struct {
-	daemon      DaemonControlClient
-	routes      SystemRouteStore
-	agents      AgentRegistryStore
-	broadcaster EventBroadcaster
-	now         func() time.Time
-	summaryTTL  time.Duration
+	daemon        DaemonControlClient
+	routes        SystemRouteStore
+	agents        AgentRegistryStore
+	broadcaster   EventBroadcaster
+	now           func() time.Time
+	summaryTTL    time.Duration
+	summaryFlight coalesce.Group[httpapi.TenantLocalHealthSummaryResponse]
 }
 
 // NewOrchestrator constructs a stateless local health orchestrator.
@@ -192,109 +193,6 @@ func (o *Orchestrator) WithSummaryTimeout(d time.Duration) *Orchestrator {
 		o.summaryTTL = d
 	}
 	return o
-}
-
-// GetTenantSummary concurrently gathers lightweight health summaries across the
-// viewer's Local Computers without letting offline or legacy Daemons fail the rollup.
-func (o *Orchestrator) GetTenantSummary(
-	ctx context.Context,
-	viewer ViewerContext,
-) (httpapi.TenantLocalHealthSummaryResponse, error) {
-	resp := httpapi.TenantLocalHealthSummaryResponse{
-		HighestSeverity: httpapi.LocalHealthSummarySeverityNone,
-		ActionableCount: 0,
-		RegressedCount:  0,
-		Computers:       []httpapi.LocalHealthComputerSummary{},
-	}
-	if o.agents == nil {
-		return resp, nil
-	}
-	computers, err := o.agents.ListOwnedComputers(ctx, viewer.TenantID, viewer.ActorID)
-	if err != nil {
-		return resp, err
-	}
-	if len(computers) == 0 {
-		return resp, nil
-	}
-
-	summaries := make([]httpapi.LocalHealthComputerSummary, len(computers))
-	sem := make(chan struct{}, maxSummaryConcurrency)
-	var wg sync.WaitGroup
-	now := o.now()
-
-	for i, comp := range computers {
-		isOwner := viewer.ActorID != "" && comp.OwnerActorID == viewer.ActorID
-		if !comp.Online || o.daemon == nil {
-			summaries[i] = placeholderComputerSummary(comp, false, true, isOwner, now)
-			continue
-		}
-		wg.Add(1)
-		go func(idx int, c ComputerInfo, owner bool) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			callCtx, cancel := context.WithTimeout(ctx, o.summaryTTL)
-			defer cancel()
-
-			raw, callErr := o.daemon.Dispatch(callCtx, c, "local_health_summary", map[string]any{
-				"computer_id": c.ComputerID,
-			})
-			if callErr != nil {
-				if isUnsupportedError(callErr) {
-					summaries[idx] = placeholderComputerSummary(c, true, false, owner, now)
-					return
-				}
-				summaries[idx] = placeholderComputerSummary(c, false, true, owner, now)
-				return
-			}
-			decoded, decErr := convertJSON[httpapi.LocalHealthComputerSummary](raw)
-			if decErr != nil {
-				summaries[idx] = placeholderComputerSummary(c, true, false, owner, now)
-				return
-			}
-			decoded.ComputerId = c.ComputerID
-			if decoded.ComputerName == "" {
-				decoded.ComputerName = c.DisplayName
-			}
-			decoded.Online = true
-			decoded.Supported = true
-			decoded.ViewerIsOwner = owner
-			if !owner {
-				redactSummaryForNonOwner(&decoded)
-			}
-			if decoded.EngineKind == "" {
-				decoded.EngineKind = httpapi.LocalHealthEngineKindNone
-			}
-			if decoded.Status == "" {
-				decoded.Status = httpapi.LocalHealthStatusCollecting
-			}
-			if decoded.MinSampleTurns < 1 {
-				decoded.MinSampleTurns = defaultMinSampleTurns
-			}
-			if decoded.UpdatedAtMs <= 0 {
-				decoded.UpdatedAtMs = now.UTC().UnixMilli()
-			}
-			summaries[idx] = decoded
-		}(i, comp, isOwner)
-	}
-	wg.Wait()
-
-	resp.Computers = summaries
-	for _, s := range summaries {
-		if s.Online && s.Supported && s.ViewerIsOwner {
-			resp.ActionableCount += s.ActionableFindingCount
-			if s.Status == httpapi.LocalHealthStatusRegressed || s.RollbackRecommended ||
-				(s.VerificationVerdict != nil && *s.VerificationVerdict == httpapi.LocalHealthVerificationVerdictRegressed) {
-				resp.RegressedCount++
-			}
-		}
-		sev := summarySeverityForComputer(s)
-		if severityRank(sev) > severityRank(resp.HighestSeverity) {
-			resp.HighestSeverity = sev
-		}
-	}
-	return resp, nil
 }
 
 // GetOverview returns the complete health overview for one Local Computer,

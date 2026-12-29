@@ -2,6 +2,7 @@ import path from "node:path";
 import { contextHostRoot, repositoryRoot } from "../paths.js";
 import { assertDateString, localDate } from "./date.js";
 import { sessionFileName } from "./session-source.js";
+import type { BoundRecordingSummaryOptions } from "./types.js";
 
 export interface CliOptions {
   date: string;
@@ -11,6 +12,9 @@ export interface CliOptions {
   recordingId?: string;
   weekStart?: string;
   concurrency: number;
+  summaryOptions?: BoundRecordingSummaryOptions;
+  forceRegenerate?: boolean;
+  deferredForQuickNotes?: boolean;
 }
 
 export function parseOptions(args: string[]): CliOptions {

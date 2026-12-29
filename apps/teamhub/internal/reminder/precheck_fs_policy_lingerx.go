@@ -159,7 +159,7 @@ func parseReadOnlyLSArgs(args []string) ([]string, bool) {
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
-				case 'a', 'A', 'l', '1', 'h', 't', 'r', 'S', 'd', 'F', 'R':
+				case 'a', 'A', 'l', '1', 'h', 't', 'r', 'S', 'd', 'F':
 				default:
 					return nil, false
 				}
@@ -324,6 +324,10 @@ func validateServerFallbackClauses(clauses []precheckClause, confinedWorkDir str
 
 	for _, clause := range clauses {
 		switch clause.program {
+		case "true", "false":
+			continue
+		case "gh", "teamhub":
+			return "", fmt.Errorf("%s is forbidden in server fallback precheck", clause.program)
 		case "git":
 			if resolvedRoot == "" {
 				return "", errors.New("git is forbidden without a confined workspace directory")
@@ -385,6 +389,8 @@ func validateServerFallbackClauses(clauses []precheckClause, confinedWorkDir str
 					return "", err
 				}
 			}
+		default:
+			return "", fmt.Errorf("%s is forbidden in server fallback precheck", clause.program)
 		}
 	}
 	return resolvedRoot, nil
@@ -441,7 +447,40 @@ func confineServerPrecheckPath(resolvedRoot, rawPath string) (string, error) {
 	if realRel != "." && isProtectedPrecheckPath(realRel) {
 		return "", errors.New("symlink target points to a protected workspace path")
 	}
+	if err := rejectHardLinkPrecheckFile(realPath); err != nil {
+		return "", err
+	}
 	return realPath, nil
+}
+
+func rejectHardLinkPrecheckFile(target string) error {
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("path metadata cannot be inspected safely")
+	}
+	if info.IsDir() {
+		if isPrecheckReparsePoint(target, info) {
+			return errors.New("directory reparse point is forbidden in confined workspace")
+		}
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(target, info) {
+		return errors.New("symlink target cannot be verified safely")
+	}
+	links, err := precheckFileLinkCount(target, info)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("file link count cannot be verified safely")
+	}
+	if links != 1 {
+		return errors.New("hard-link file access is forbidden in confined workspace")
+	}
+	return nil
 }
 
 func isWithinPrecheckRel(rel string) bool {

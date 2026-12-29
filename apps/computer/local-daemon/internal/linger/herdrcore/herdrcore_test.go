@@ -650,19 +650,14 @@ func (s *fakeCoreServer) recordedRequests() []recordedRPC {
 }
 
 func TestLocateUnixAndWindowsFallback(t *testing.T) {
-	bin := t.TempDir()
 	home := t.TempDir()
+	unixBin, unixHome, hcPath, statFn := prepareUnixLocateFixture(t, home)
 
-	if _, ok := locateForOS("darwin", map[string]string{"PATH": "/nonexistent", "HOME": home}); ok {
+	if _, ok := locateForOSWith("darwin", map[string]string{"PATH": "/nonexistent", "HOME": unixHome}, statFn); ok {
 		t.Fatal("found herdr-core when absent from PATH")
 	}
-
-	hcPath := filepath.Join(bin, "hc")
-	if err := os.WriteFile(hcPath, []byte("#!/bin/sh\necho hc 0.1.21\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	inst, ok := locateForOS("darwin", map[string]string{"PATH": "/nonexistent:" + bin, "HOME": home})
-	wantSock := filepath.Join(home, ".local", "state", "herdr-core", "default", "default.sock")
+	inst, ok := locateForOSWith("darwin", map[string]string{"PATH": "/nonexistent:" + unixBin, "HOME": unixHome}, statFn)
+	wantSock := joinStatePathForOS("darwin", unixHome, ".local", "state", "herdr-core", "default", "default.sock")
 	if !ok || inst.Executable != hcPath || inst.Socket != wantSock || inst.Session != DefaultSession || inst.Transport != TransportUnixSocket {
 		t.Fatalf("darwin locate=%+v ok=%v", inst, ok)
 	}
@@ -676,18 +671,19 @@ func TestLocateUnixAndWindowsFallback(t *testing.T) {
 	}
 
 	// Custom HC_SESSION, XDG_STATE_HOME, and HC_SOCKET precedence.
+	xdgState, overrideSock := filepath.Join(home, "xdg-state"), filepath.Join(home, "run", "custom.sock")
 	if got := SocketPath(map[string]string{"HOME": home, "HC_SESSION": "work"}); got != filepath.Join(home, ".local", "state", "herdr-core", "work", "work.sock") {
 		t.Fatalf("session socket=%q", got)
 	}
-	if got := SocketPath(map[string]string{"HOME": home, "XDG_STATE_HOME": "/xdg-state", "HC_SESSION": "ci"}); got != filepath.Join("/xdg-state", "herdr-core", "ci", "ci.sock") {
+	if got := SocketPath(map[string]string{"HOME": home, "XDG_STATE_HOME": xdgState, "HC_SESSION": "ci"}); got != filepath.Join(xdgState, "herdr-core", "ci", "ci.sock") {
 		t.Fatalf("xdg socket=%q", got)
 	}
-	if got := SocketPath(map[string]string{"HOME": home, "XDG_STATE_HOME": "/xdg-state", "HC_SOCKET": "/run/custom.sock"}); got != "/run/custom.sock" {
+	if got := SocketPath(map[string]string{"HOME": home, "XDG_STATE_HOME": xdgState, "HC_SOCKET": overrideSock}); got != overrideSock {
 		t.Fatalf("override socket=%q", got)
 	}
 
 	// Without HOME/XDG_STATE_HOME/HC_SOCKET on Unix, falls back to connect_stdio.
-	fallback, ok := locateForOS("linux", map[string]string{"PATH": bin})
+	fallback, ok := locateForOSWith("linux", map[string]string{"PATH": unixBin}, statFn)
 	if !ok || fallback.Transport != TransportConnectStdio || fallback.Socket != "" {
 		t.Fatalf("unix fallback=%+v ok=%v", fallback, ok)
 	}

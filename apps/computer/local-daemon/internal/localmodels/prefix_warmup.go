@@ -150,6 +150,10 @@ func (l *Library) beginIdleWarmupStep(stepParentCtx, waitCtx context.Context, mo
 			l.mu.Unlock()
 			return nil, nil, nil, context.Canceled
 		}
+		if !IsRemoteKitModel(modelID) && !l.allowSpeculativeWarmup() {
+			l.mu.Unlock()
+			return nil, nil, nil, context.Canceled
+		}
 		if err := stepParentCtx.Err(); err != nil {
 			l.mu.Unlock()
 			return nil, nil, nil, err
@@ -249,6 +253,9 @@ func (l *Library) reconcilePostTransitionPrefixWarmup(modelID string) {
 
 func (l *Library) canLaunchPrefixWarmupLocked(id string, fp prefixWarmupFingerprint, verifyLive bool) bool {
 	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 {
+		return false
+	}
+	if !IsRemoteKitModel(id) && !l.allowSpeculativeWarmup() {
 		return false
 	}
 	if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
@@ -848,6 +855,9 @@ func (l *Library) canExecutePrefixWarmup(
 	if l.prefixWarmups[target.ModelID] != active {
 		return false
 	}
+	if !IsRemoteKitModel(target.ModelID) && !l.allowSpeculativeWarmup() {
+		return false
+	}
 	if !l.canLaunchPrefixWarmupLocked(target.ModelID, fp, verifyLive) {
 		return false
 	}
@@ -896,6 +906,7 @@ func (l *Library) runPrefixWarmup(
 	var retryAttempt int
 	var retryDelay time.Duration
 	recordedWarmed := false
+	skippedContention := false
 	l.mu.Lock()
 	current := l.prefixWarmups[target.ModelID]
 	if current == active {
@@ -909,13 +920,24 @@ func (l *Library) runPrefixWarmup(
 					recordedWarmed = true
 				}
 			case err != nil:
-				retryAttempt, retryDelay = l.recordPrefixWarmupFailureLocked(target.ModelID, fp, expectedStopGen)
+				if !IsRemoteKitModel(target.ModelID) && (!l.allowSpeculativeWarmup() || func() bool { _, _, ok := IsMemoryArbiterError(err); return ok }()) {
+					skippedContention = true
+				} else {
+					retryAttempt, retryDelay = l.recordPrefixWarmupFailureLocked(target.ModelID, fp, expectedStopGen)
+				}
 			}
 		}
 	}
 	l.mu.Unlock()
 
 	if ctx.Err() != nil {
+		return
+	}
+	if skippedContention {
+		slog.Debug("local_models.prefix_warmup_skipped_arbiter_contention",
+			"model", target.ModelID,
+			"pi_model", target.PiModel,
+		)
 		return
 	}
 	if err != nil {

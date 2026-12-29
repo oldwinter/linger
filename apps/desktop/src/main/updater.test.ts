@@ -199,6 +199,7 @@ const setup = async (
       writeValidMacApp(app, readFileSync(archive));
     },
     verifyMacAppSignature: async () => {},
+    verifyWindowsAppSignature: async () => {},
     ...options,
   });
   const host = testHost([stubModule("Config"), runtime, updater], {
@@ -1791,6 +1792,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
     const computer = path.join(app, "resources", "computer");
     mkdirSync(computer, { recursive: true });
     writeFileSync(path.join(app, "LingerX.exe"), "MZ-new-linger");
+    writeFileSync(path.join(app, "resources", "app.asar"), "ASAR-new-linger");
     writeFileSync(
       path.join(computer, "linger-computer-daemon.exe"),
       HELPER_BODY,
@@ -2275,6 +2277,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
   it("stages a portable zip's top-level Linger folder as the app folder", async () => {
     const zip = new ZipFile();
     zip.addBuffer(Buffer.from("MZ-zip-linger"), "Linger/LingerX.exe");
+    zip.addBuffer(Buffer.from("ASAR-zip-linger"), "Linger/resources/app.asar");
     zip.addBuffer(
       HELPER_BODY,
       "Linger/resources/computer/linger-computer-daemon.exe",
@@ -2311,6 +2314,10 @@ describe("UpdaterModule with Windows archive self-update", () => {
         recursive: true,
       });
       writeFileSync(path.join(zipStage, "LingerX.exe"), "MZ-real-zip-linger");
+      writeFileSync(
+        path.join(zipStage, "resources", "app.asar"),
+        "ASAR-real-zip-linger",
+      );
       writeFileSync(
         path.join(
           zipStage,
@@ -2499,6 +2506,7 @@ describe("UpdaterModule deferred startup cleanup", () => {
         writeValidMacApp(app, readFileSync(archive));
       },
       verifyMacAppSignature: async () => {},
+      verifyWindowsAppSignature: async () => {},
       ...options,
     });
     const host = testHost([stubModule("Config"), runtime, updater], {
@@ -3573,6 +3581,10 @@ describe("UpdaterModule ready-state re-check", () => {
         writeFileSync(
           path.join(directory, "LingerX.exe"),
           readFileSync(archive),
+        );
+        writeFileSync(
+          path.join(directory, "resources", "app.asar"),
+          "ASAR-new",
         );
         writeFileSync(
           path.join(compDir, "linger-computer-daemon.exe"),
@@ -5507,10 +5519,12 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       downloadDirectory: path.join(root, "updates"),
       logDirectory: path.join(root, "logs"),
       fetch: feed.fetch,
+      verifyWindowsAppSignature: async () => {},
       extract: async (_archive, app) => {
         const comp = path.join(app, "resources", "computer");
         mkdirSync(comp, { recursive: true });
         writeFileSync(path.join(app, "LingerX.exe"), "MZ-app");
+        writeFileSync(path.join(app, "resources", "app.asar"), "ASAR-app");
         writeFileSync(
           path.join(comp, "linger-computer-daemon.exe"),
           "MZ-original-helper",
@@ -6563,10 +6577,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       fetch: async (url, init) => {
         if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
         expect(new Headers(init?.headers).get("range")).toBe("bytes=20-");
+        let step = 0;
         const stream = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            controller.enqueue(payload.subarray(20, 40));
-            await new Promise((resolve) => setTimeout(resolve, 10));
+          pull(controller) {
+            if (step === 0) {
+              step = 1;
+              controller.enqueue(payload.subarray(20, 40));
+              return;
+            }
             // Tamper byte 0 in-place after the resume prefix hash was seeded
             // while keeping the exact file size intact.
             const fd = openSync(partPath, "r+");
@@ -6706,6 +6724,10 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
         const comp = path.join(app, "resources", "computer");
         mkdirSync(comp, { recursive: true });
         writeFileSync(path.join(app, "LingerX.exe"), "MZ-original-app");
+        writeFileSync(
+          path.join(app, "resources", "app.asar"),
+          "ASAR-original-app",
+        );
         writeFileSync(
           path.join(comp, "linger-computer-daemon.exe"),
           "MZ-original-helper",
@@ -7897,6 +7919,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       fetch: feed.fetch,
       publicKey: feed.publicKey,
       verifyMacAppSignature: async () => {},
+      verifyWindowsAppSignature: async () => {},
       checkDelayMs: 60 * 60_000,
       downloadRetryDelayMs: 0,
       extract: async (archive, directory) => {
@@ -8119,6 +8142,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         recursive: true,
       });
       writeFileSync(path.join(directory, "LingerX.exe"), "new");
+      writeFileSync(path.join(directory, "resources", "app.asar"), "asar-new");
       writeFileSync(
         path.join(
           directory,
@@ -8418,6 +8442,10 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
           recursive: true,
         });
         writeFileSync(path.join(directory, "LingerX.exe"), "new");
+        writeFileSync(
+          path.join(directory, "resources", "app.asar"),
+          "asar-new",
+        );
         writeFileSync(
           path.join(
             directory,

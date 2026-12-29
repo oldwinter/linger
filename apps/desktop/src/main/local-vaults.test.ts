@@ -51,6 +51,42 @@ afterEach(() => {
 });
 
 describe("LocalVaultsBridge security and native interop", () => {
+  it("binds search mode to the enrolled tenant and owner", async () => {
+    const requestDaemon = vi.fn(async () => ({
+      status: 200,
+      body: {
+        hits: [],
+        degraded: true,
+        searchedScope: "none",
+        contentIndexState: "disabled",
+      },
+    }));
+    const bridge = new LocalVaultsBridge({
+      requestDaemon,
+      pickDirectory: async () => undefined,
+      openObsidianUri: async () => {},
+      showItemInFolder: vi.fn(),
+      resolveDaemonExecutable: () => "/nonexistent/daemon",
+      resolveTenantId: () => "tenant",
+      resolveOwnerActorId: () => "actor",
+    });
+    await expect(
+      bridge.search({ tenantId: "other", query: "report", mode: "filename" }),
+    ).rejects.toThrow();
+    expect(requestDaemon).not.toHaveBeenCalled();
+    const result = await bridge.search({
+      tenantId: "tenant",
+      query: "report",
+      mode: "content",
+    });
+    expect(requestDaemon).toHaveBeenCalledWith("POST", "/vaults/search", {
+      query: "report",
+      mode: "content",
+      caller: { tenant_id: "tenant", owner_actor_id: "actor" },
+    });
+    expect(result.contentIndexState).toBe("disabled");
+  });
+
   it("constructs safe obsidian://open URIs only from verified metadata", () => {
     expect(
       buildSafeObsidianOpenUri({

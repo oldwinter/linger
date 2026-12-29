@@ -33,3 +33,8 @@ skills/** text eol=lf
 # matching and TLC parsing behave identically on Windows checkouts with autocrlf.
 *.tla text eol=lf
 *.cfg text eol=lf
+
+# Python scripts (including embedded Linux drivers like local_linux.py) stay LF
+# so Windows checkouts with core.autocrlf=true do not inflate byte length past
+# Linux MAX_ARG_STRLEN or embed CR bytes into Linux scripts.
+*.py text eol=lf

@@ -367,7 +367,7 @@ func TestDocumentPreviewDedicatedListenerIsolatesOriginAndFailsClosedOnMain(t *t
 		c.ArtifactStorageRoot = artifactRoot
 		c.ArtifactMaxBytes = 1 << 20
 		c.PublicWebURL = "http://localhost:3000"
-		c.CORSAllowedOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
+		c.CORSAllowedOrigins = []string{"http://localhost:3000"}
 		c.DocumentPreviewHTTPAddress = previewAddr
 		c.DocumentPreviewPublicOrigin = previewOrigin
 	}))
@@ -416,12 +416,13 @@ func TestDocumentPreviewDedicatedListenerIsolatesOriginAndFailsClosedOnMain(t *t
 		if got := headers.Get("Content-Security-Policy"); got != "" {
 			t.Fatalf("%s isolated preview unexpectedly set CSP=%q", method, got)
 		}
-		if got := headers.Get("Permissions-Policy"); got != "" {
-			t.Fatalf("%s isolated preview unexpectedly set Permissions-Policy=%q", method, got)
+		if got := headers.Get("Permissions-Policy"); !strings.Contains(got, "camera=()") || !strings.Contains(got, "usb=()") {
+			t.Fatalf("%s isolated preview missing hardened Permissions-Policy=%q", method, got)
 		}
 		if headers.Get("Referrer-Policy") != "no-referrer" ||
 			headers.Get("X-Content-Type-Options") != "nosniff" ||
 			headers.Get("Cache-Control") != "private, no-store" ||
+			headers.Get("Cross-Origin-Opener-Policy") != "same-origin" ||
 			headers.Get("Cross-Origin-Resource-Policy") != "cross-origin" {
 			t.Fatalf("%s isolated preview missing safe guards: %v", method, headers)
 		}

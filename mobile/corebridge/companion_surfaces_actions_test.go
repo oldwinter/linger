@@ -1,6 +1,7 @@
 package corebridge
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -11,8 +12,28 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
+
+// waitInitialOutboxDrainsSettled waits until the initial SSE stream reaches
+// StateConnected and all initial-connect background outbox drains finish so
+// subsequent explicit flush assertions do not race with initial-connect drains.
+func waitInitialOutboxDrainsSettled(t *testing.T, rt *Runtime) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for rt.store.Snapshot().SSEState != realtime.StateConnected {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for initial SSE StateConnected (got %q)", rt.store.Snapshot().SSEState)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := rt.store.WaitBackgroundDrains(waitCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains: %v", err)
+	}
+}
 
 func startCompanionConnectedRuntime(t *testing.T) (*Runtime, *testutil.FakeServer, string) {
 	t.Helper()
@@ -327,6 +348,7 @@ func TestQuickTalkTranscribeConfinementAndSubmitOfflineFallback(t *testing.T) {
 	}
 
 	// 7. Unreachable host (503) falls back to QueueQuickAsk and appears in quicktalk.pending.
+	waitInitialOutboxDrainsSettled(t, rt)
 	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) {
 		st.FailQuickAskStatus = http.StatusServiceUnavailable
 	})
@@ -369,8 +391,14 @@ func TestQuickTalkTranscribeConfinementAndSubmitOfflineFallback(t *testing.T) {
 	if err := json.Unmarshal(raw, &flushed); err != nil {
 		t.Fatalf("decode flush: %v", err)
 	}
-	if flushed.Flushed != 1 || flushed.Remaining != 0 {
+	if flushed.Flushed != 1 || flushed.Remaining != 0 || len(flushed.Items) != 0 {
 		t.Fatalf("unexpected flush result: %+v", flushed)
+	}
+	recordedAsks := srv.SnapshotQuickAskRequests()
+	recordedKeys := srv.SnapshotQuickAskIdempotencyKeys()
+	if len(recordedAsks) != 2 || recordedAsks[1].Utterance != "Queue this while Mac sleeps" ||
+		len(recordedKeys) != 2 || recordedKeys[1] != pend.Items[0].IdempotencyKey {
+		t.Fatalf("unexpected flushed server delivery: asks=%+v keys=%v wantKey=%q", recordedAsks, recordedKeys, pend.Items[0].IdempotencyKey)
 	}
 
 	// 9. A runtime without a host cannot claim reliable offline delivery.

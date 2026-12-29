@@ -429,7 +429,44 @@ class LoopbackAudioServer(ThreadingHTTPServer):
         self._last_activity = time.monotonic()
         self._activity_lock = threading.Lock()
         self._active_requests = 0
+        self._work_requests_lock = threading.Lock()
+        self._active_work_requests = 0
+        self._unclassified_requests: set[int] = set()
         super().__init__(("127.0.0.1", 0), _AudioRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._work_requests_lock:
+            self._unclassified_requests.add(id(request))
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self._work_requests_lock:
+                self._unclassified_requests.discard(id(request))
+            raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        try:
+            super().finish_request(request, client_address)
+        finally:
+            with self._work_requests_lock:
+                self._unclassified_requests.discard(id(request))
+
+    def mark_request_classified(self, request: Any) -> None:
+        with self._work_requests_lock:
+            self._unclassified_requests.discard(id(request))
+
+    def begin_work_request(self, request: Any) -> None:
+        with self._work_requests_lock:
+            self._active_work_requests += 1
+            self._unclassified_requests.discard(id(request))
+
+    def end_work_request(self) -> None:
+        with self._work_requests_lock:
+            self._active_work_requests = max(0, self._active_work_requests - 1)
+
+    def active_work_requests(self) -> int:
+        with self._work_requests_lock:
+            return self._active_work_requests + len(self._unclassified_requests)
 
     def touch(self) -> None:
         with self._activity_lock:
@@ -577,6 +614,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
@@ -597,6 +635,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         srv: LoopbackAudioServer = self.server  # type: ignore[assignment]
+        srv.mark_request_classified(self.connection)
         if not self._valid_loopback_host():
             self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
             return
@@ -608,7 +647,16 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
             parsed = urllib.parse.urlparse(self.path)
             qs = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
             if parsed.path == "/health":
-                self._send_json(200, srv.backend.health())
+                active_before = srv.active_work_requests()
+                payload = dict(srv.backend.health())
+                active_after = srv.active_work_requests()
+                raw_backend_active = payload.get("active_requests", 0)
+                if isinstance(raw_backend_active, int) and not isinstance(raw_backend_active, bool) and raw_backend_active >= 0:
+                    backend_active = raw_backend_active
+                else:
+                    backend_active = 0
+                payload["active_requests"] = max(active_before, active_after, backend_active)
+                self._send_json(200, payload)
                 return
             if parsed.path == "/v1/tts/voices":
                 model = qs.get("model", "")
@@ -627,14 +675,15 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         srv: LoopbackAudioServer = self.server  # type: ignore[assignment]
-        if not self._valid_loopback_host():
-            self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
-            return
-        if not self._authorized():
-            self._send_json(401, {"error": "unauthorized", "code": "UNAUTHORIZED"})
-            return
+        srv.begin_work_request(self.connection)
         srv.begin_request()
         try:
+            if not self._valid_loopback_host():
+                self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
+                return
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized", "code": "UNAUTHORIZED"})
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
 
@@ -651,6 +700,9 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     model = str(obj.get("model") or model).strip()
                 if not model:
                     raise ValueError("model is required")
+                cancel_check = self._make_cancel_check()
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before model load")
                 load_fn = getattr(srv.backend, "load_model", None)
                 if load_fn is None:
                     raise ValueError("backend does not support explicit load")
@@ -761,6 +813,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     self.send_header("X-Fallback-Reason", str(synth["fallback_reason"]))
                 self.end_headers()
                 self.wfile.write(wav_bytes)
+                self.wfile.flush()
                 return
 
             self._send_json(404, {"error": "not found", "code": "NOT_FOUND"})
@@ -776,6 +829,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(500, {"error": str(exc), "code": "INTERNAL_ERROR"})
         finally:
+            srv.end_work_request()
             srv.end_request()
 
     def _handle_tts_stream(
@@ -785,6 +839,20 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> None:
         headers_sent = False
+        closed_iter = False
+
+        def _close_stream_iter() -> None:
+            nonlocal closed_iter
+            if closed_iter:
+                return
+            closed_iter = True
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
         try:
             for meta, pcm_chunk in stream_iter:
                 if cancel_check is not None and cancel_check():
@@ -812,9 +880,11 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"\r\n")
                     self.wfile.flush()
             if headers_sent:
+                _close_stream_iter()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
+                _close_stream_iter()
                 self._send_json(500, {"error": "TTS synthesis produced empty audio", "code": "EMPTY_AUDIO"})
         except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
@@ -826,12 +896,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 return
             raise
         finally:
-            close_fn = getattr(stream_iter, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            _close_stream_iter()
 
 
 def emit_ready_line(payload: Dict[str, Any]) -> None:
