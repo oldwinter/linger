@@ -166,13 +166,39 @@ type EngineStatus struct {
 	LastProbeErr       string            `json:"last_probe_err,omitempty"`
 }
 
+// ChatMessage represents one conversational turn for on-device chat formatting
+// and OpenAI-compatible loopback bridge requests.
+type ChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// ThinkingMode controls optional thinking-block prefill for reasoning-capable
+// on-device edge models (such as Qwen3).
+type ThinkingMode string
+
+const (
+	// ThinkingDefault emits the model family's standard assistant turn header.
+	ThinkingDefault ThinkingMode = ""
+	// ThinkingEnabled prefills an opening "<think>\n" block on supported families.
+	ThinkingEnabled ThinkingMode = "enabled"
+	// ThinkingDisabled prefills an empty "<think>\n\n</think>\n\n" block on supported
+	// families so low-latency mobile workflows skip chain-of-thought generation.
+	ThinkingDisabled ThinkingMode = "disabled"
+)
+
 // TextRequest requests compact local text generation from an Engine backend.
 type TextRequest struct {
-	Model        ModelID `json:"model"`
-	SystemPrompt string  `json:"system_prompt,omitempty"`
-	Prompt       string  `json:"prompt"`
-	MaxTokens    int     `json:"max_tokens,omitempty"`
-	Temperature  float32 `json:"temperature,omitempty"`
+	Model         ModelID       `json:"model"`
+	ModelFamily   string        `json:"model_family,omitempty"`
+	SystemPrompt  string        `json:"system_prompt,omitempty"`
+	Prompt        string        `json:"prompt"`
+	Messages      []ChatMessage `json:"messages,omitempty"`
+	Stop          []string      `json:"stop,omitempty"`
+	MaxTokens     int           `json:"max_tokens,omitempty"`
+	Temperature   float32       `json:"temperature,omitempty"`
+	DisableStream bool          `json:"disable_stream,omitempty"`
+	ThinkingMode  ThinkingMode  `json:"thinking_mode,omitempty"`
 }
 
 // TextResponse holds a local text generation result.
@@ -182,6 +208,20 @@ type TextResponse struct {
 	Model     string      `json:"model,omitempty"`
 	LatencyMs int64       `json:"latency_ms"`
 }
+
+// TextStreamDelta represents one incremental token delta emitted during
+// streaming local text generation.
+type TextStreamDelta struct {
+	Delta        string      `json:"delta"`
+	FinishReason string      `json:"finish_reason,omitempty"`
+	Model        string      `json:"model,omitempty"`
+	Backend      BackendKind `json:"backend,omitempty"`
+	Done         bool        `json:"done,omitempty"`
+}
+
+// TextStreamCallback receives incremental token deltas in generation order.
+// Returning a non-nil error aborts the stream immediately.
+type TextStreamCallback func(delta TextStreamDelta) error
 
 // StructuredPocketNote is the Scenario A output for offline voice/scratchpad structuring.
 type StructuredPocketNote struct {
