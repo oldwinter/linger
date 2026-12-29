@@ -1,5 +1,6 @@
 import {
   Component,
+  type ComponentType,
   lazy,
   type ReactNode,
   Suspense,
@@ -10,8 +11,14 @@ import {
 } from "react";
 
 import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "./desktop-update-panel-trigger";
+import type { DesktopUpdateRuntimeProps } from "./desktop-update-runtime";
 
 const LazyDesktopUpdateRuntime = lazy(() => import("./desktop-update-runtime"));
+
+export interface DesktopUpdateEntryProps {
+  /** Optional lazy runtime override (defaults to the lazy desktop-update chunk). */
+  readonly runtimeComponent?: ComponentType<DesktopUpdateRuntimeProps>;
+}
 
 export class DesktopUpdateErrorBoundary extends Component<
   { readonly children: ReactNode; readonly onError?: () => void },
@@ -46,7 +53,9 @@ export function hasDesktopUpdateBridge(): boolean {
  * left Space Rail. Returns null in browsers without fetching any updater UI or
  * CSS chunk.
  */
-export function DesktopUpdateEntry() {
+export function DesktopUpdateEntry({
+  runtimeComponent: RuntimeComponent = LazyDesktopUpdateRuntime,
+}: DesktopUpdateEntryProps = {}) {
   const hasBridge = hasDesktopUpdateBridge();
   const [runtimeFailed, setRuntimeFailed] = useState(false);
   const runtimeOpenerMountedRef = useRef(false);
@@ -79,8 +88,11 @@ export function DesktopUpdateEntry() {
     };
     window.addEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
     return () => {
+      // Only detach the window listener here: preserving the per-instance ref
+      // lets accepted events from sibling effects survive React StrictMode's
+      // simulated mount -> cleanup -> remount cycle, while a real unmount
+      // discards the component instance and its ref with zero global leakage.
       window.removeEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
-      pendingSheetOpenRef.current = false;
     };
   }, [hasBridge, runtimeFailed]);
 
@@ -96,6 +108,7 @@ export function DesktopUpdateEntry() {
   }, []);
 
   const handleRuntimeError = useCallback(() => {
+    pendingSheetOpenRef.current = false;
     setRuntimeFailed(true);
   }, []);
 
@@ -103,7 +116,7 @@ export function DesktopUpdateEntry() {
   return (
     <DesktopUpdateErrorBoundary onError={handleRuntimeError}>
       <Suspense fallback={null}>
-        <LazyDesktopUpdateRuntime
+        <RuntimeComponent
           onPanelOpenerMount={handlePanelOpenerMount}
           onPanelOpenerUnmount={handlePanelOpenerUnmount}
         />

@@ -343,6 +343,9 @@ export function DesktopUpdateRuntime({
   const [host] = useState(readDesktopHost);
   const api = host?.update;
   const [state, setState] = useState<DesktopUpdateState>();
+  const [initialStateHydration, setInitialStateHydration] = useState<
+    "pending" | "ready" | "failed"
+  >(() => (api ? "pending" : "ready"));
   const [deferredUpgrade, setDeferredUpgrade] =
     useState<DeferredBackgroundUpgradeState | null>(null);
   const [confirmForceSwitch, setConfirmForceSwitch] = useState(false);
@@ -605,7 +608,11 @@ export function DesktopUpdateRuntime({
     void api
       .getState()
       .then((next) => {
-        if (!active || receivedLiveState || !next || typeof next !== "object") {
+        if (!active || receivedLiveState) return;
+        if (!next || typeof next !== "object") {
+          if (stateRef.current === undefined) {
+            setInitialStateHydration("failed");
+          }
           return;
         }
         const previousKind = stateRef.current?.kind;
@@ -619,16 +626,23 @@ export function DesktopUpdateRuntime({
         }
         stateRef.current = next;
         setState(next);
+        setInitialStateHydration("ready");
         if (next.kind === "idle" && sheetCheckTrackingRef.current) {
           sheetCheckTrackingRef.current = false;
           setSheetCheckedAt(new Date().toISOString());
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!active || receivedLiveState) return;
+        if (stateRef.current === undefined) {
+          setInitialStateHydration("failed");
+        }
+      });
     refreshInfo();
     const off = api.onState((next) => {
       if (!active || !next || typeof next !== "object") return;
       receivedLiveState = true;
+      setInitialStateHydration("ready");
       const previous = stateRef.current;
       const previousKind = previous?.kind;
       const prevIdentity = updateStateTargetIdentity(previous);
@@ -823,7 +837,22 @@ export function DesktopUpdateRuntime({
     triggerMenuAction,
   ]);
 
-  const isCheckFailed = state?.kind === "failed" && state.phase === "check";
+  const isSheetStatePending =
+    state === undefined && initialStateHydration === "pending";
+  const sheetState: DesktopUpdateState | undefined =
+    state !== undefined
+      ? state
+      : initialStateHydration === "pending"
+        ? { kind: "checking" }
+        : initialStateHydration === "failed"
+          ? {
+              kind: "failed",
+              phase: "check",
+              error: "Unable to read update state",
+            }
+          : undefined;
+  const isCheckFailed =
+    sheetState?.kind === "failed" && sheetState.phase === "check";
 
   const orbKind = useMemo<DesktopUpdateOrbKind | null>(() => {
     if (state) {
@@ -1067,7 +1096,13 @@ export function DesktopUpdateRuntime({
     (changelogResult.matched || changelogResult.attempt === openCount);
 
   useEffect(() => {
-    if (!open || isCheckFailed || !api?.getChangelog || hasSettledChangelog) {
+    if (
+      !open ||
+      isCheckFailed ||
+      isSheetStatePending ||
+      !api?.getChangelog ||
+      hasSettledChangelog
+    ) {
       return;
     }
     let active = true;
@@ -1095,21 +1130,33 @@ export function DesktopUpdateRuntime({
     return () => {
       active = false;
     };
-  }, [api, cacheKey, hasSettledChangelog, isCheckFailed, open, openCount]);
+  }, [
+    api,
+    cacheKey,
+    hasSettledChangelog,
+    isCheckFailed,
+    isSheetStatePending,
+    open,
+    openCount,
+  ]);
 
   const changelogLoading = Boolean(
-    open && !isCheckFailed && api?.getChangelog && !hasSettledChangelog,
+    open &&
+    !isCheckFailed &&
+    (isSheetStatePending || (api?.getChangelog && !hasSettledChangelog)),
   );
   const changelog = changelogResult?.feed ?? null;
 
-  const sheetMode = resolveSheetTargetMode(state, rollbackNotice);
+  const sheetMode = resolveSheetTargetMode(sheetState, rollbackNotice);
   const sheetScope =
-    state && "scope" in state && typeof state.scope === "string"
-      ? state.scope
+    sheetState && "scope" in sheetState && typeof sheetState.scope === "string"
+      ? sheetState.scope
       : "";
   const sheetAction =
-    state && "action" in state && typeof state.action === "string"
-      ? state.action
+    sheetState &&
+    "action" in sheetState &&
+    typeof sheetState.action === "string"
+      ? sheetState.action
       : "";
   const sheetTargetKey = `${sheetScope}|${sheetMode}|${sheetAction}|${normalizeVersion(targetVersion)}|${normalizeVersion(rollbackNotice?.fromVersion)}|${normalizeVersion(rollbackNotice?.toVersion)}`;
 
@@ -1823,7 +1870,7 @@ export function DesktopUpdateRuntime({
             onOpenDownloadPage={handleOpenDownloadPage}
             onRetryDownload={handleRetryDownload}
             rollbackNotice={rollbackNotice}
-            state={state}
+            state={sheetState}
             targetVersion={targetVersion}
           />
         </Suspense>

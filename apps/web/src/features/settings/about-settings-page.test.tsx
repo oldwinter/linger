@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { lazy, StrictMode } from "react";
 import {
   createMemoryRouter,
   MemoryRouter,
@@ -2544,6 +2544,36 @@ describe("AboutSettingsPage", () => {
     };
     const check = vi.fn(async () => undefined);
 
+    // Deterministically suspend the lazy runtime chunk so this test exercises
+    // cold-start buffering regardless of module cache warmth or test order.
+    type RuntimeModule =
+      typeof import("@/features/desktop-update/desktop-update-runtime");
+    let resolveDeferredRuntime!: (mod: {
+      default: RuntimeModule["DesktopUpdateRuntime"];
+    }) => void;
+    const DeferredRuntime = lazy(
+      () =>
+        new Promise<{ default: RuntimeModule["DesktopUpdateRuntime"] }>(
+          (resolve) => {
+            resolveDeferredRuntime = resolve;
+          },
+        ),
+    );
+
+    // Hold the runtime's initial getState() call behind a deferred gate to
+    // prove replaying the buffered open never flashes a false "up to date" state.
+    let deferGetState = false;
+    const pendingGetStateResolvers: Array<(state: DesktopUpdateState) => void> =
+      [];
+    const getState = vi.fn(() => {
+      if (!deferGetState) {
+        return Promise.resolve(currentState);
+      }
+      return new Promise<DesktopUpdateState>((resolve) => {
+        pendingGetStateResolvers.push(resolve);
+      });
+    });
+
     (window as { lingerDesktop?: unknown }).lingerDesktop = {
       version: "0.3.12",
       platform: "darwin",
@@ -2554,7 +2584,7 @@ describe("AboutSettingsPage", () => {
         restartApp: vi.fn(async () => undefined),
       },
       update: {
-        getState: vi.fn(async () => currentState),
+        getState,
         getInfo: vi.fn(async () => ({
           shellVersion: "0.3.12",
           appVersion: "0.3.12",
@@ -2567,6 +2597,7 @@ describe("AboutSettingsPage", () => {
           };
         },
         check,
+        cancelDownload: vi.fn(async () => undefined),
         install: vi.fn(async () => undefined),
         setPreferences: vi.fn(async () => info),
       },
@@ -2582,7 +2613,7 @@ describe("AboutSettingsPage", () => {
           <TeamHubRuntimeProvider runtime={runtime}>
             <ExperimentalFeaturesProvider accountId="test">
               <MemoryRouter>
-                <DesktopUpdateEntry />
+                <DesktopUpdateEntry runtimeComponent={DeferredRuntime} />
                 <AboutSettingsPage />
               </MemoryRouter>
             </ExperimentalFeaturesProvider>
@@ -2597,9 +2628,35 @@ describe("AboutSettingsPage", () => {
     );
     expect(check).toHaveBeenCalledTimes(1);
 
-    // Fire downloading immediately without waiting for DesktopUpdateRuntime listeners.
+    // Fire downloading while DeferredRuntime is guaranteed suspended.
     act(() => {
       pushState({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    });
+    expect(
+      within(heroActions).getByRole("button", { name: "Cancel download" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByTestId("desktop-update-orb")).toBeNull();
+
+    // Release DeferredRuntime while its initial getState() is still pending.
+    deferGetState = true;
+    const runtimeMod =
+      await import("@/features/desktop-update/desktop-update-runtime");
+    await act(async () => {
+      resolveDeferredRuntime({ default: runtimeMod.DesktopUpdateRuntime });
+    });
+
+    const hydratingSheet = await screen.findByTestId(
+      "desktop-update-sheet-inner",
+    );
+    expect(hydratingSheet).toHaveAttribute("data-state", "checking");
+    expect(within(hydratingSheet).queryByText(/up to date/i)).toBeNull();
+
+    deferGetState = false;
+    await act(async () => {
+      for (const resolve of pendingGetStateResolvers.splice(0)) {
+        resolve(currentState);
+      }
     });
 
     const dialog = await screen.findByRole("dialog", {
@@ -2627,6 +2684,7 @@ describe("AboutSettingsPage", () => {
 
     // Unmounting and remounting must not leak any buffered open request.
     view.unmount();
+    getState.mockImplementation(async () => currentState);
     render(
       <StrictMode>
         <DesktopUpdateEntry />
