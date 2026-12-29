@@ -7,11 +7,12 @@ import {
   readdir,
   readlink,
   realpath,
-  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+
+import { renameRetrying } from "@linger/local-installation/fs-retry";
 
 import { UpdateError } from "./update-download.js";
 import { isValidVersion } from "./update-manifest.js";
@@ -365,9 +366,14 @@ export async function writeStagedBundleMetadataAtomically(
     if (process.platform !== "win32") {
       await chmod(tmp, 0o600);
     }
-    await rename(tmp, target);
+    await renameRetrying(tmp, target);
   } catch (error) {
-    await rm(tmp, { force: true }).catch(() => undefined);
+    await rm(tmp, {
+      force: true,
+      ...(process.platform === "win32"
+        ? { maxRetries: 10, retryDelay: 200 }
+        : {}),
+    }).catch(() => undefined);
     throw error;
   }
 }

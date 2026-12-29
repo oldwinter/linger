@@ -8057,15 +8057,14 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       logDirectory: first.logs,
       install: { kind: "app-bundle", appBundle: first.bundle },
     });
+    const ready = { kind: "ready", version: "0.17.0" } as const;
     await relaunched.host.start();
-    expect(relaunched.updater.state()).toEqual({
-      kind: "ready",
-      version: "0.17.0",
-    });
-
+    expect(relaunched.updater.state()).toEqual(ready);
     await relaunched.updater.check();
     expect(requested).toContain(`${RELEASES}/download/v0.17.0/${file}`);
+    expect(relaunched.updater.state()).toEqual(ready);
     await relaunched.updater.install();
+    expect(relaunched.restarts()).toBe(1);
     expect(readFileSync(path.join(first.bundle, "version"), "utf8")).toBe(
       rebuiltBody.toString(),
     );

@@ -3694,7 +3694,9 @@ export class UpdaterModule implements Module {
               trackCheckPath,
             );
           } finally {
-            await rm(file, { force: true });
+            await rm(file, this.#rmOptions()).catch((error) => {
+              ctx.log.warn("update.cleanup_failed", { error: String(error) });
+            });
           }
           staged = {
             mode: "app-bundle",
@@ -5395,6 +5397,28 @@ export class UpdaterModule implements Module {
     await this.#discardInvalidStage(stagedWrapper);
   }
 
+  async #renameSwapEntry(from: string, to: string): Promise<void> {
+    if (process.platform !== "win32") {
+      await rename(from, to);
+      return;
+    }
+    const maxAttempts = 10;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await rename(from, to);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if ((code !== "EBUSY" && code !== "EPERM") || attempt >= maxAttempts) {
+          throw error;
+        }
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, Math.min(20 * attempt, 200)),
+        );
+      }
+    }
+  }
+
   async #swapInDirectory(
     bundle: string,
     stagedApp: string,
@@ -5406,24 +5430,24 @@ export class UpdaterModule implements Module {
     let old = makeOldPath(backupDir);
     let untrackOld = this.#trackActivePath(old);
     try {
-      await rename(bundle, old);
+      await this.#renameSwapEntry(bundle, old);
     } catch (error) {
       untrackOld();
       if (!fallbackBackupDir || !isPermissionDenied(error)) throw error;
       old = makeOldPath(fallbackBackupDir);
       untrackOld = this.#trackActivePath(old);
       try {
-        await rename(bundle, old);
+        await this.#renameSwapEntry(bundle, old);
       } catch (fallbackError) {
         untrackOld();
         throw fallbackError;
       }
     }
     try {
-      await rename(stagedApp, bundle);
+      await this.#renameSwapEntry(stagedApp, bundle);
     } catch (error) {
       try {
-        await rename(old, bundle);
+        await this.#renameSwapEntry(old, bundle);
         untrackOld();
       } catch (restoreError) {
         this.#ctx?.log.error("update.swap_restore_failed", {
@@ -5526,13 +5550,19 @@ export class UpdaterModule implements Module {
     );
   }
 
+  #fsRetryPlatform(): NodeJS.Platform {
+    return process.platform === "win32"
+      ? "win32"
+      : (this.#options.platform as NodeJS.Platform);
+  }
+
   #writeStagedMetadata(
     staged: StagedUpdate,
     isCurrent: () => boolean = () => this.#staged === staged,
   ): Promise<void> {
     return writeStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#options.platform,
+      platform: this.#fsRetryPlatform(),
       staged,
       ...(staged.mode === "app-bundle"
         ? { targetBundle: this.#appBundle() }
@@ -5546,7 +5576,7 @@ export class UpdaterModule implements Module {
   #clearStagedMetadata(): Promise<void> {
     return clearStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#options.platform,
+      platform: this.#fsRetryPlatform(),
     });
   }
 
@@ -5731,7 +5761,7 @@ export class UpdaterModule implements Module {
     readonly maxRetries?: number;
     readonly retryDelay?: number;
   } {
-    return rmOptionsForPlatform(this.#options.platform, recursive);
+    return rmOptionsForPlatform(this.#fsRetryPlatform(), recursive);
   }
 
   async #isPreservablePartialDownload(
