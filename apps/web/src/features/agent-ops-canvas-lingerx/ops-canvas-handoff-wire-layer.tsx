@@ -243,7 +243,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                   target: targetTitle,
                 })}
                 className={cn(
-                  "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                  "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-reduce:transition-none",
                   isActionableApproval
                     ? isDimmed
                       ? "pointer-events-auto opacity-90"
@@ -353,7 +353,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                   source: sourceTitle,
                   target: targetTitle,
                 })}
-                className="inline-flex items-center gap-1.5 rounded-full py-0.5 text-2xs font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex items-center gap-1.5 rounded-full py-0.5 text-2xs font-medium text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 data-testid={`ops-canvas-handoff-pill-body-${wire.wireId}`}
                 data-voice-readonly=""
                 onClick={(event) => {

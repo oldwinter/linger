@@ -590,6 +590,37 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     fireEvent.pointerLeave(room1);
     expect(room1).toHaveAttribute("data-ops-node-spotlight", "normal");
     expect(task1).toHaveAttribute("data-ops-node-spotlight", "normal");
+
+    // [R14-02] Selected detail & compact handoff wire buttons retain a distinct
+    // non-colliding focus-visible outline (never overridden by inline --tw-ring-color).
+    const detailWireButton = screen.getByTestId(
+      "ops-canvas-handoff-pill-body-hw-visible",
+    );
+    fireEvent.click(detailWireButton);
+    expect(detailWireButton.className).toContain("focus-visible:outline-2");
+    expect(detailWireButton.className).toContain("focus-visible:outline-ring");
+    expect(detailWireButton.className).not.toContain(
+      "focus-visible:outline-none",
+    );
+    expect(detailWireButton.style.getPropertyValue("--tw-ring-color")).toBe("");
+
+    // Zoom out to compact mode (< 0.60) and verify compact selected pill button
+    // uses non-colliding focus-visible outline distinct from its selection ring.
+    const zoomOutBtn = screen.getByTestId("ops-canvas-zoom-out");
+    for (let i = 0; i < 4; i += 1) {
+      fireEvent.click(zoomOutBtn);
+    }
+    const compactSelectedPill = screen.getByTestId(
+      "ops-canvas-handoff-pill-hw-visible",
+    );
+    expect(compactSelectedPill.tagName).toBe("BUTTON");
+    expect(compactSelectedPill.className).toContain("focus-visible:outline-2");
+    expect(compactSelectedPill.className).toContain(
+      "focus-visible:outline-ring",
+    );
+    expect(compactSelectedPill.className).not.toContain(
+      "focus-visible:outline-none",
+    );
   });
 
   it("supports resizing Project Zones and ordinary Groups with clamping, PUT persistence, and pointercancel rollback", async () => {

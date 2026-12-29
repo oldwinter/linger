@@ -61,35 +61,34 @@ type opsCanvasService interface {
 
 const (
 	opsCanvasNotifyTimeout         = 5 * time.Second
-	opsCanvasTaskVisibilityTTL     = 25 * time.Minute // safely below opscanvas loader's 30m resolved window
 	opsCanvasMaxTrackedTenants     = 512
-	opsCanvasMaxTrackedTasks       = 200 // matches opscanvas loader's maxLoadedTasks cap
-	opsCanvasMaxTrackedArchived    = 512
 	opsCanvasPublishDirectStatus   = "direct_status"
 	opsCanvasPublishRetryReady     = "retry_ready"
 	opsCanvasPublishLayoutMutating = "layout"
 )
 
-type opsCanvasVisibleTaskState struct {
-	lastSeenAt  time.Time
-	wasResolved bool
-}
-
-type opsCanvasTenantTracker struct {
+type opsCanvasTenantQueueState struct {
 	lastAccess            time.Time
-	archivedWorkItems     map[string]struct{}
-	visibleTasks          map[string]opsCanvasVisibleTaskState
 	lastQueueTopologyHash string
 }
 
-// opsCanvasSettlementTracker holds per-App bounded topology/visibility state
-// strictly owned by opsCanvasTrackedService (and registered hook closures) so
-// destroyed *App instances are 100% GC-reclaimed with zero package-global maps.
+// opsCanvasSettlementTracker holds per-App bounded tenant-wide queue-rule hash
+// state strictly owned by opsCanvasTrackedService (and registered hook closures)
+// so destroyed *App instances are 100% GC-reclaimed with zero package-global maps.
+//
+// Read-only GetSnapshot calls NEVER mutate this tracker (preventing cross-audience
+// or stale-snapshot visibility drift). All Work Item / Task lifecycle transitions
+// conservatively emit `ops-canvas` because mutating `work_items.state`,
+// `archived_at`, or `updated_at` can add, remove, restore (e.g. >30m aged-out
+// resolved/failed reopen), or top-200-displace task nodes for any human audience
+// or replica. Pure agent-run and routine-run settlements emit `work-items` when
+// no handoff/queue-rule topology changed (including repeated failed RetryReadyRules
+// cycles whose active `queued`/`ready` queue-rule hash is unchanged).
 type opsCanvasSettlementTracker struct {
 	mu             sync.Mutex
 	dataRoot       string
 	now            func() time.Time
-	tenants        map[string]*opsCanvasTenantTracker
+	tenants        map[string]*opsCanvasTenantQueueState
 	notifyObserver func(ctx context.Context, tenantID, resource string)
 }
 
@@ -100,7 +99,7 @@ func newOpsCanvasSettlementTracker(dataRoot string, nowFn func() time.Time) *ops
 	return &opsCanvasSettlementTracker{
 		dataRoot: strings.TrimSpace(dataRoot),
 		now:      nowFn,
-		tenants:  make(map[string]*opsCanvasTenantTracker),
+		tenants:  make(map[string]*opsCanvasTenantQueueState),
 	}
 }
 
@@ -111,7 +110,7 @@ func (t *opsCanvasSettlementTracker) nowUTC() time.Time {
 	return t.now().UTC()
 }
 
-func (t *opsCanvasSettlementTracker) tenantLocked(tenantID string, now time.Time) *opsCanvasTenantTracker {
+func (t *opsCanvasSettlementTracker) tenantLocked(tenantID string, now time.Time) *opsCanvasTenantQueueState {
 	entry, ok := t.tenants[tenantID]
 	if ok {
 		entry.lastAccess = now
@@ -130,134 +129,11 @@ func (t *opsCanvasSettlementTracker) tenantLocked(tenantID string, now time.Time
 			delete(t.tenants, oldestID)
 		}
 	}
-	entry = &opsCanvasTenantTracker{
-		lastAccess:        now,
-		archivedWorkItems: make(map[string]struct{}),
-		visibleTasks:      make(map[string]opsCanvasVisibleTaskState),
+	entry = &opsCanvasTenantQueueState{
+		lastAccess: now,
 	}
 	t.tenants[tenantID] = entry
 	return entry
-}
-
-func (t *opsCanvasSettlementTracker) upsertVisibleTaskLocked(
-	tenant *opsCanvasTenantTracker,
-	workItemID string,
-	wasResolved bool,
-	now time.Time,
-) {
-	if _, exists := tenant.visibleTasks[workItemID]; !exists && len(tenant.visibleTasks) >= opsCanvasMaxTrackedTasks {
-		var oldestID string
-		var oldestAt time.Time
-		for id, st := range tenant.visibleTasks {
-			if oldestID == "" || st.lastSeenAt.Before(oldestAt) {
-				oldestID = id
-				oldestAt = st.lastSeenAt
-			}
-		}
-		if oldestID != "" {
-			delete(tenant.visibleTasks, oldestID)
-		}
-	}
-	tenant.visibleTasks[workItemID] = opsCanvasVisibleTaskState{
-		lastSeenAt:  now,
-		wasResolved: wasResolved,
-	}
-}
-
-// observeSnapshot seeds the tracker with the visible task nodes and active
-// queue rules returned by GetSnapshot so live visible tasks can emit status-only
-// updates without losing projection-boundary detection for aged-out or
-// beyond-top-200 tasks.
-func (t *opsCanvasSettlementTracker) observeSnapshot(tenantID string, snap opscanvas.Snapshot) {
-	if t == nil || strings.TrimSpace(tenantID) == "" {
-		return
-	}
-	now := t.nowUTC()
-	queueHash, hasQueueHash := readOpsCanvasQueueTopologyHash(t.dataRoot, tenantID)
-	if !hasQueueHash {
-		queueHash = hashOpsCanvasQueueRules(snap.QueueRules)
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	tenant := t.tenantLocked(tenantID, now)
-	for _, node := range snap.Nodes {
-		if node.Kind != opscanvas.NodeKindTask {
-			continue
-		}
-		taskID := strings.TrimSpace(node.TaskID)
-		if taskID == "" {
-			taskID = strings.TrimPrefix(node.ID, "task:")
-		}
-		if taskID == "" {
-			continue
-		}
-		delete(tenant.archivedWorkItems, taskID)
-		t.upsertVisibleTaskLocked(tenant, taskID, node.Status == opscanvas.NodeStatusDone, now)
-	}
-	if queueHash != "" {
-		tenant.lastQueueTopologyHash = queueHash
-	}
-}
-
-// classifyWorkItemVisibility determines whether settling workItemID may add,
-// remove, or restore a task node in the Ops Canvas projection (archive,
-// unarchive, reopen into "open", aged-out >25m resolved task, or unseen/beyond
-// top-200 task). Returns true conservatively whenever topology may have changed.
-func (t *opsCanvasSettlementTracker) classifyWorkItemVisibility(
-	tenantID, workItemID, state string,
-	archived bool,
-) bool {
-	if t == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(workItemID) == "" {
-		return true
-	}
-	now := t.nowUTC()
-	normalizedState := strings.ToLower(strings.TrimSpace(state))
-	isOpen := normalizedState == "open"
-	isResolved := normalizedState == "resolved"
-	viaSetArchived := opsCanvasCallerIncludes(".SetArchivedForHuman")
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	tenant := t.tenantLocked(tenantID, now)
-
-	if archived {
-		delete(tenant.visibleTasks, workItemID)
-		if len(tenant.archivedWorkItems) >= opsCanvasMaxTrackedArchived {
-			clear(tenant.archivedWorkItems)
-		}
-		tenant.archivedWorkItems[workItemID] = struct{}{}
-		return true
-	}
-
-	if _, wasArchived := tenant.archivedWorkItems[workItemID]; wasArchived {
-		delete(tenant.archivedWorkItems, workItemID)
-		t.upsertVisibleTaskLocked(tenant, workItemID, isResolved, now)
-		return true
-	}
-	if viaSetArchived {
-		t.upsertVisibleTaskLocked(tenant, workItemID, isResolved, now)
-		return true
-	}
-
-	// Any transition into "open" can reopen an aged-out (>30m) or beyond-top-200
-	// resolved task, restoring its node to the canvas projection.
-	if isOpen {
-		t.upsertVisibleTaskLocked(tenant, workItemID, false, now)
-		return true
-	}
-
-	prev, seen := tenant.visibleTasks[workItemID]
-	if !seen || prev.wasResolved || now.Sub(prev.lastSeenAt) >= opsCanvasTaskVisibilityTTL {
-		t.upsertVisibleTaskLocked(tenant, workItemID, isResolved, now)
-		return true
-	}
-
-	tenant.visibleTasks[workItemID] = opsCanvasVisibleTaskState{
-		lastSeenAt:  now,
-		wasResolved: isResolved,
-	}
-	return false
 }
 
 func (t *opsCanvasSettlementTracker) refreshQueueTopologyHash(tenantID string) {
@@ -287,8 +163,9 @@ func (t *opsCanvasSettlementTracker) clearQueueTopologyHash(tenantID string) {
 }
 
 // didQueueTopologyChangeOnRetry returns false ONLY when RetryReadyRules ran and
-// we can positively prove active queued/ready edges did not change (preventing
-// persistent wake delivery failures from repeatedly re-arming layout invalidations).
+// the tenant-wide active `queued`/`ready` queue-rule hash matches the previously
+// observed baseline (preventing persistent wake delivery failures from repeatedly
+// re-arming layout invalidations on unrelated agent/routine status traffic).
 func (t *opsCanvasSettlementTracker) didQueueTopologyChangeOnRetry(
 	tenantID string,
 	directStatusPublished bool,
@@ -354,18 +231,6 @@ func readOpsCanvasQueueTopologyHash(dataRoot, tenantID string) (string, bool) {
 	return hex.EncodeToString(h[:]), true
 }
 
-func hashOpsCanvasQueueRules(rules []opscanvas.QueueRule) string {
-	active := make([]string, 0, len(rules))
-	for _, r := range rules {
-		if r.Status == opscanvas.QueueRuleStatusQueued || r.Status == opscanvas.QueueRuleStatusReady {
-			active = append(active, r.RuleID+"\x00"+string(r.Status)+"\x00"+r.WaitForNodeID+"\x00"+r.QueuedNodeID)
-		}
-	}
-	sort.Strings(active)
-	h := sha256.Sum256([]byte(strings.Join(active, "\n")))
-	return hex.EncodeToString(h[:])
-}
-
 type opsCanvasTrackedService struct {
 	opsCanvasService
 	tracker *opsCanvasSettlementTracker
@@ -376,14 +241,6 @@ func newOpsCanvasTrackedService(base opsCanvasService, tracker *opsCanvasSettlem
 		opsCanvasService: base,
 		tracker:          tracker,
 	}
-}
-
-func (s *opsCanvasTrackedService) GetSnapshot(ctx context.Context, scope opscanvas.Scope) (opscanvas.Snapshot, error) {
-	snap, err := s.opsCanvasService.GetSnapshot(ctx, scope)
-	if err == nil && s.tracker != nil {
-		s.tracker.observeSnapshot(scope.TenantID, snap)
-	}
-	return snap, err
 }
 
 func (s *opsCanvasTrackedService) CreateQueueAfter(ctx context.Context, scope opscanvas.Scope, input opscanvas.CreateQueueAfterInput) (opscanvas.QueueAfterResult, error) {
@@ -575,25 +432,6 @@ func detachedOpsCanvasNotifyContext(ctx context.Context) (context.Context, conte
 	return context.WithTimeout(context.WithoutCancel(ctx), opsCanvasNotifyTimeout)
 }
 
-func opsCanvasCallerIncludes(symbolSubstring string) bool {
-	var pcs [16]uintptr
-	n := runtime.Callers(2, pcs[:])
-	if n == 0 {
-		return false
-	}
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		frame, more := frames.Next()
-		if strings.Contains(frame.Function, symbolSubstring) {
-			return true
-		}
-		if !more {
-			break
-		}
-	}
-	return false
-}
-
 // classifyOpsCanvasPublishCaller distinguishes:
 //   - direct no-trigger fallback publishes from opscanvas.Service settlement hooks,
 //   - RetryReadyRules publishes from queueAfterEngine (checked against queue topology delta),
@@ -627,8 +465,7 @@ func classifyOpsCanvasPublishCaller() string {
 			break
 		}
 	}
-	if strings.HasSuffix(immediate, "/opscanvas.(*Service).OnWorkItemSettled") ||
-		strings.HasSuffix(immediate, "/opscanvas.(*Service).OnAgentWorkSettled") ||
+	if strings.HasSuffix(immediate, "/opscanvas.(*Service).OnAgentWorkSettled") ||
 		strings.HasSuffix(immediate, "/opscanvas.(*Service).OnRoutineRunSettled") {
 		return opsCanvasPublishDirectStatus
 	}
@@ -779,8 +616,12 @@ func (a *App) onOpsCanvasWorkItemSettledWithTracker(
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	forceLayout := archived || tracker == nil || tracker.classifyWorkItemVisibility(tenantID, workItemID, state, archived)
-	return a.runOpsCanvasSettlement(ctx, tracker, tenantID, forceLayout, func(sCtx context.Context) error {
+	// Work Item lifecycle commits mutate `work_items.state`, `archived_at`,
+	// and/or `updated_at`, which directly govern canvas node presence (archive,
+	// unarchive to any state, >30m aged-out resolved/failed task reopen, and
+	// per-viewer top-200 `ORDER BY updated_at DESC` membership across replicas).
+	// Always classify conservatively as layout-critical `ops-canvas`.
+	return a.runOpsCanvasSettlement(ctx, tracker, tenantID, true, func(sCtx context.Context) error {
 		return a.opsCanvas.OnWorkItemSettled(sCtx, tenantID, workItemID, state, resolution, archived)
 	})
 }
@@ -797,8 +638,7 @@ func (a *App) onOpsCanvasTaskSettledWithTracker(
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	forceLayout := tracker == nil || tracker.classifyWorkItemVisibility(tenantID, taskID, workItemState, false)
-	return a.runOpsCanvasSettlement(ctx, tracker, tenantID, forceLayout, func(sCtx context.Context) error {
+	return a.runOpsCanvasSettlement(ctx, tracker, tenantID, true, func(sCtx context.Context) error {
 		return a.opsCanvas.OnWorkItemSettled(sCtx, tenantID, taskID, workItemState, resolution, false)
 	})
 }
