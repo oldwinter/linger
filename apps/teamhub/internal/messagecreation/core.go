@@ -140,7 +140,9 @@ type Card struct {
 
 // Persisted is a stored Message that Publish has not announced yet.
 type Persisted struct {
-	Message Message
+	// ContextMessageIDs contains the validated sources retained on the Message.
+	ContextMessageIDs []string
+	Message           Message
 	// Card is the projected card that message.created carries.
 	Card json.RawMessage
 	// AfterEvent runs right after message.created and returns the Room
@@ -256,9 +258,18 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 	if err != nil {
 		return Persisted{}, err
 	}
-	contexts, contextMessageIDs, err := resolveContexts(ctx, queries, draft.RoomID, draft.ContextMessageIDs)
+	contexts, contextMessageIDs, err := resolveContexts(ctx, queries, draft.TenantID, draft.RoomID, draft.ContextMessageIDs)
 	if err != nil {
 		return Persisted{}, err
+	}
+	if draft.ReplyToMessageID != "" {
+		visible, err := queries.VisibleReplyTarget(ctx, store.VisibleReplyTargetParams{TenantID: draft.TenantID, RoomID: draft.RoomID, MessageID: draft.ReplyToMessageID})
+		if err != nil {
+			return Persisted{}, err
+		}
+		if !visible {
+			draft.ReplyToMessageID = ""
+		}
 	}
 	storedAttachments, err := encodeAttachments(attachments)
 	if err != nil {
@@ -303,6 +314,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		mentionIDs = append(mentionIDs, target.ID)
 	}
 	return Persisted{
+		ContextMessageIDs: contextMessageIDs,
 		Message: Message{
 			ID: message.ID, RoomID: message.RoomID, Author: draft.Author, MessageKind: kind,
 			DeliveryMode: message.DeliveryMode,
@@ -544,17 +556,18 @@ func mentionsMatch(segments []Segment, mentions []store.Actor, allowExtraAgents 
 // resolveContexts checks the quoted Messages before the Message exists: each
 // a committed Message of the same Room, in the caller's order, within the
 // quoted text budget. It returns their payloads and IDs.
-func resolveContexts(ctx context.Context, queries *store.Queries, roomID string, contextMessageIDs []string) ([]contextMessage, []string, error) {
+func resolveContexts(ctx context.Context, queries *store.Queries, tenantID, roomID string, contextMessageIDs []string) ([]contextMessage, []string, error) {
 	if len(contextMessageIDs) == 0 {
 		return nil, []string{}, nil
 	}
 	rows, err := queries.ListMessageContextsForCreate(ctx, store.ListMessageContextsForCreateParams{
-		RoomID: roomID, ContextMessageIds: contextMessageIDs,
+		TenantID: tenantID, RoomID: roomID, ContextMessageIds: contextMessageIDs,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	// Unknown, other-Room and repeated IDs return fewer rows.
+	// Only a confirmed withdrawal may be dropped. Missing, out-of-scope,
+	// repeated and non-conversation IDs are still invalid.
 	if len(rows) != len(contextMessageIDs) {
 		return nil, nil, ErrInvalidContext
 	}
@@ -562,6 +575,9 @@ func resolveContexts(ctx context.Context, queries *store.Queries, roomID string,
 	ids := make([]string, 0, len(rows))
 	characters := 0
 	for _, row := range rows {
+		if row.Withdrawn {
+			continue
+		}
 		characters += utf8.RuneCountInString(row.Body)
 		if characters > maxContextCharacters {
 			return nil, nil, ErrInvalidContext

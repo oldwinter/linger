@@ -361,6 +361,63 @@ describe("ThreadPanel", () => {
     expect(mentionButton).toBeVisible();
   });
 
+  it("cleans an expired quote in the parent-keyed Thread draft and displays the notice", async () => {
+    const scope = {
+      accountId: "account-jenny",
+      roomId: "room-all",
+      tenantId: "tenant-northstar",
+      threadId: "message-2",
+    };
+    const typed = "Please follow up on Tuesday";
+    const text = "> 555-0199-E19 retracted-invoice-e19.pdf";
+    const id = "withdrawn-thread-message";
+    writeRoomComposerDraft(scope, {
+      ...readRoomComposerDraft(scope),
+      body: text + "\n\n" + typed,
+      inlineQuotes: [{ messageId: id, text }],
+    });
+    const parent = { ...scope, threadId: undefined };
+    writeRoomComposerDraft(parent, {
+      ...readRoomComposerDraft(parent),
+      body: "Parent draft",
+    });
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomMessages(runtime);
+    const reads: string[] = [];
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/messages/{messageId}",
+      ({ params }) => {
+        reads.push(params.roomId ?? "");
+        return teamHubErrorResponse(404, "MESSAGE_NOT_FOUND", "Gone");
+      },
+    );
+    render(
+      wrap(
+        runtime,
+        <ThreadPanel
+          accountId={scope.accountId}
+          rootMessage={{
+            ...message(scope.threadId, "Thread root"),
+            thread: { reply_count: 0, room_id: "room-thread-1" },
+          }}
+          tenantId={scope.tenantId}
+        />,
+      ),
+    );
+    expect(
+      await screen.findByText(/The quoted message was withdrawn/),
+    ).toBeVisible();
+    expect(reads).toContain("room-thread-1");
+    expect(readRoomComposerDraft(scope).body).toBe(typed);
+    expect(JSON.stringify(readRoomComposerDraft(scope))).not.toContain(
+      "555-0199-E19",
+    );
+    expect(readRoomComposerDraft(scope).inlineQuotes).toBeUndefined();
+    expect(readRoomComposerDraft(parent).body).toBe("Parent draft");
+    expect(screen.getByLabelText("Reply in Thread")).toHaveValue(typed);
+  });
+
   it("focuses the ready Thread composer with the caret after the draft for Reply to thread", async () => {
     writeRoomComposerDraft(
       {

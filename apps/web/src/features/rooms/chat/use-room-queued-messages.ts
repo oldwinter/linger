@@ -17,6 +17,8 @@ import {
   roomQueuedMessagesQueryOptions,
   roomRunStatusesQueryKey,
 } from "../room-queries";
+import { readRoomComposerDraft, type RoomDraftScope } from "../room-drafts";
+import { draftQuoteIds, markWithdrawn } from "./retracted-quote-lingerx/quotes";
 import { composerMessages } from "./composer.messages";
 
 const EMPTY_QUEUED_MESSAGES: readonly TeamHubRoomQueuedMessage[] = [];
@@ -32,6 +34,7 @@ export type QueuedMessagePendingAction = "steer" | "cancel";
  */
 export function useRoomQueuedMessages({
   client,
+  draftScope,
   enabled = true,
   roomId,
   runStatuses,
@@ -39,6 +42,7 @@ export function useRoomQueuedMessages({
 }: {
   client: Pick<TeamHubClient, "api">;
   enabled?: boolean;
+  draftScope?: RoomDraftScope;
   roomId: string;
   runStatuses: readonly TeamHubRunStatus[];
   tenantId: string;
@@ -196,6 +200,17 @@ export function useRoomQueuedMessages({
             { params: { path: { roomId: targetRoomId, messageId } } },
           ),
         );
+        // Do not append the withdrawn original straight back into the
+        // reply being cleaned by the withdrawal notification.
+        const quoting =
+          draftScope &&
+          draftQuoteIds(readRoomComposerDraft(draftScope)).includes(messageId);
+        if (result?.status === "canceled")
+          markWithdrawn(
+            queryClient,
+            { tenantId, roomId: targetRoomId },
+            messageId,
+          );
         if (activeRoomRef.current !== targetRoomId) {
           await refreshAfterMutation(false, targetRoomId);
           return "stale_room";
@@ -207,8 +222,12 @@ export function useRoomQueuedMessages({
           await refreshAfterMutation(false, targetRoomId);
           return "already_claimed";
         }
-        await refreshAfterMutation(false, targetRoomId);
-        return result?.status === "not_queued" ? "not_queued" : "canceled";
+        await refreshAfterMutation(result?.status === "canceled", targetRoomId);
+        return result?.status === "not_queued"
+          ? "not_queued"
+          : quoting
+            ? "canceled_quote"
+            : "canceled";
       } catch (cause) {
         if (activeRoomRef.current !== targetRoomId) {
           return "stale_room";
@@ -230,7 +249,7 @@ export function useRoomQueuedMessages({
         }
       }
     },
-    [client, refreshAfterMutation, roomId],
+    [client, draftScope, refreshAfterMutation, roomId, queryClient, tenantId],
   );
 
   const dismissError = useCallback(() => setActionError(null), []);
