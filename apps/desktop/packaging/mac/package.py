@@ -1370,33 +1370,133 @@ def _flush_filesystem_buffers():
         pass
 
 
+def _coerce_path_str(path):
+    """Converts a str/bytes/os.PathLike path to str, or returns None if invalid/empty."""
+    if path is None:
+        return None
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not isinstance(raw, str) or not raw:
+        return None
+    return raw
+
+
+def _is_device_target(path):
+    """Returns True if path (raw, normpath, abspath, realpath, or stat) targets a device node or /dev/*."""
+    raw = _coerce_path_str(path)
+    if not raw:
+        return False
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    candidates = [stripped, os.path.normpath(stripped)]
+    try:
+        candidates.append(os.path.abspath(stripped))
+    except OSError:
+        pass
+    try:
+        candidates.append(os.path.realpath(stripped))
+    except OSError:
+        pass
+    for candidate in candidates:
+        collapsed = (
+            "/" + candidate.lstrip("/") if candidate.startswith("/") else candidate
+        )
+        if _normalize_disk_device(collapsed) is not None:
+            return True
+        if (
+            collapsed == "/dev"
+            or collapsed.startswith("/dev/")
+            or collapsed == "/private/dev"
+            or collapsed.startswith("/private/dev/")
+        ):
+            return True
+    for stat_fn in (os.lstat, os.stat):
+        try:
+            mode = stat_fn(stripped).st_mode
+        except OSError:
+            continue
+        if stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
+            return True
+    return False
+
+
+def _stat_verified_mountpoint(mountpoint, *, expected_stat=None):
+    """Verifies mountpoint is a real non-symlink mounted directory matching expected_stat if given.
+
+    Returns `(real_mountpoint, lstat_result)` on success, or `(None, None)` fail-closed.
+    """
+    mp_path = _coerce_path_str(mountpoint)
+    if not mp_path:
+        return None, None
+    try:
+        mp_stat = os.lstat(mp_path)
+    except OSError:
+        return None, None
+    if stat.S_ISLNK(mp_stat.st_mode) or not stat.S_ISDIR(mp_stat.st_mode):
+        return None, None
+    if expected_stat is not None and (
+        mp_stat.st_dev != expected_stat.st_dev
+        or mp_stat.st_ino != expected_stat.st_ino
+    ):
+        return None, None
+    try:
+        if not os.path.ismount(mp_path):
+            return None, None
+    except OSError:
+        return None, None
+    return os.path.realpath(mp_path), mp_stat
+
+
+def _verify_mounted_dmg_mountpoint_with_status(
+    mountpoint,
+    *,
+    image_path=None,
+    timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    expected_stat=None,
+):
+    """Verifies mountpoint is a real non-symlink mounted directory (and bound to image_path if given).
+
+    Returns `(real_mp, mp_stat, ownership_status, verified_dev, detail)`.
+    """
+    real_mp, mp_stat = _stat_verified_mountpoint(
+        mountpoint, expected_stat=expected_stat
+    )
+    if not real_mp or mp_stat is None:
+        return None, None, None, None, ""
+    if image_path is not None:
+        status, verified_dev, detail, _, mount_points = _inspect_attached_dmg(
+            image_path, timeout=timeout
+        )
+        if status != _DMG_STATUS_ATTACHED or not verified_dev:
+            return None, None, status, verified_dev, detail
+        if real_mp not in mount_points:
+            return None, None, _DMG_STATUS_ATTACHED, verified_dev, ""
+        return real_mp, mp_stat, _DMG_STATUS_ATTACHED, verified_dev, ""
+    return real_mp, mp_stat, None, None, ""
+
+
 def _verify_mounted_dmg_mountpoint(
-    mountpoint, *, image_path=None, timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS
+    mountpoint,
+    *,
+    image_path=None,
+    timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    expected_stat=None,
 ):
     """Verifies mountpoint is a real non-symlink mounted directory (and belongs to image_path if given).
 
     Returns `(real_mountpoint, lstat_result)` on success, or `(None, None)` fail-closed.
     """
-    if not isinstance(mountpoint, str) or not mountpoint:
-        return None, None
-    try:
-        mp_stat = os.lstat(mountpoint)
-    except OSError:
-        return None, None
-    if stat.S_ISLNK(mp_stat.st_mode) or not stat.S_ISDIR(mp_stat.st_mode):
-        return None, None
-    try:
-        if not os.path.ismount(mountpoint):
-            return None, None
-    except OSError:
-        return None, None
-    real_mp = os.path.realpath(mountpoint)
-    if image_path is not None:
-        status, _, _, _, mount_points = _inspect_attached_dmg(
-            image_path, timeout=timeout
-        )
-        if status != _DMG_STATUS_ATTACHED or real_mp not in mount_points:
-            return None, None
+    real_mp, mp_stat, _, _, _ = _verify_mounted_dmg_mountpoint_with_status(
+        mountpoint,
+        image_path=image_path,
+        timeout=timeout,
+        expected_stat=expected_stat,
+    )
     return real_mp, mp_stat
 
 
@@ -1404,7 +1504,9 @@ def _run_mdutil_disable(real_mp, *, timeout=_MDUTIL_TIMEOUT_SECONDS):
     """Invokes `mdutil -i off` against an already-verified mountpoint path. Non-fatal."""
     if not real_mp or not shutil.which("mdutil"):
         return False
-    bounded_timeout = max(0.1, float(timeout))
+    bounded_timeout = float(timeout)
+    if bounded_timeout <= 0:
+        return False
     try:
         result = subprocess.run(
             ["mdutil", "-i", "off", real_mp],
@@ -1423,18 +1525,29 @@ def _disable_spotlight_for_mount(
     mountpoint,
     *,
     image_path=None,
+    expected_stat=None,
     info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
     mdutil_timeout=_MDUTIL_TIMEOUT_SECONDS,
     deadline=None,
     monotonic_fn=None,
+    fail_closed=False,
+    return_status=False,
 ):
     """Best-effort request for Spotlight (mds/mds_stores) to disengage a verified mounted DMG.
 
     Only invokes `mdutil -i off` when `mountpoint` is verified as a real non-symlink
     mounted directory (and bound to canonical `image_path` via `hdiutil info` when
-    `image_path` is provided), so it can never target the host root volume or another
-    disk image. Completely non-fatal.
+    `image_path` is provided), re-verifying mountpoint identity right before invoking
+    `mdutil`. When `fail_closed=True`, uncertain ownership (`unknown`, timeout, or
+    missing validated `/dev/diskN`) raises `_UnconfirmedDmgDetachError` instead of
+    silently returning.
     """
+    def _finish(ran_ok, status):
+        return (ran_ok, status) if return_status else ran_ok
+
+    if not shutil.which("mdutil"):
+        return _finish(False, None)
+
     monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
     effective_info_timeout = info_timeout
     if deadline is not None:
@@ -1442,20 +1555,54 @@ def _disable_spotlight_for_mount(
             info_timeout, deadline, monotonic
         )
         if effective_info_timeout is None:
-            return False
-    real_mp, _ = _verify_mounted_dmg_mountpoint(
-        mountpoint, image_path=image_path, timeout=effective_info_timeout
+            if fail_closed:
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out verifying Spotlight mount for DMG {image_path or mountpoint}: "
+                    "wall-clock budget expired"
+                )
+            return _finish(False, _DMG_STATUS_UNKNOWN if image_path is not None else None)
+
+    real_mp, mp_stat, status, verified_dev, detail = (
+        _verify_mounted_dmg_mountpoint_with_status(
+            mountpoint,
+            image_path=image_path,
+            timeout=effective_info_timeout,
+            expected_stat=expected_stat,
+        )
     )
-    if not real_mp:
-        return False
+    if image_path is not None:
+        if status == _DMG_STATUS_NOT_ATTACHED:
+            return _finish(False, _DMG_STATUS_NOT_ATTACHED)
+        if status is not None and (status != _DMG_STATUS_ATTACHED or not verified_dev):
+            if fail_closed:
+                raise _UnconfirmedDmgDetachError(
+                    f"Refusing hdiutil detach -force for {image_path} "
+                    f"(status={status}): {detail or 'missing validated /dev/diskN device'}"
+                )
+            return _finish(False, status)
+    if not real_mp or mp_stat is None:
+        return _finish(False, status)
+
+    # Re-verify mountpoint identity immediately before invoking `mdutil -i off`
+    # so an unmount or swap after `hdiutil info` / `dir_fd` close skips `mdutil`.
+    recheck_mp, _ = _stat_verified_mountpoint(mountpoint, expected_stat=mp_stat)
+    if not recheck_mp or recheck_mp != real_mp:
+        return _finish(False, status)
+
     effective_mdutil_timeout = mdutil_timeout
     if deadline is not None:
         effective_mdutil_timeout = _remaining_budget_timeout(
             mdutil_timeout, deadline, monotonic
         )
         if effective_mdutil_timeout is None:
-            return False
-    return _run_mdutil_disable(real_mp, timeout=effective_mdutil_timeout)
+            if fail_closed:
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out before running mdutil for DMG {image_path or mountpoint}: "
+                    "wall-clock budget expired"
+                )
+            return _finish(False, status)
+
+    return _finish(_run_mdutil_disable(real_mp, timeout=effective_mdutil_timeout), status)
 
 
 def _suppress_dmg_indexing(
@@ -1470,7 +1617,8 @@ def _suppress_dmg_indexing(
     Verifies `mountpoint` is a real non-symlink mounted directory belonging to
     `image_path` (when provided), creates `.metadata_never_index` and
     `.fseventsd/no_log` via `dir_fd` + `O_NOFOLLOW` so symlinks can never redirect
-    writes outside the mount, and requests best-effort `mdutil -i off`. Non-fatal.
+    writes outside the mount, and re-verifies mountpoint identity after closing
+    `dir_fd` before requesting best-effort `mdutil -i off`. Non-fatal.
     """
     real_mp, mp_stat = _verify_mounted_dmg_mountpoint(
         mountpoint, image_path=image_path, timeout=info_timeout
@@ -1479,6 +1627,7 @@ def _suppress_dmg_indexing(
         return False
 
     mnt_fd = None
+    verified_fd_stat = None
     try:
         mnt_fd = os.open(mountpoint, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
         fd_stat = os.fstat(mnt_fd)
@@ -1488,6 +1637,7 @@ def _suppress_dmg_indexing(
                 "mountpoint identity changed"
             )
             return False
+        verified_fd_stat = fd_stat
 
         try:
             marker_fd = os.open(
@@ -1543,7 +1693,16 @@ def _suppress_dmg_indexing(
             except OSError:
                 pass
 
-    _run_mdutil_disable(real_mp, timeout=mdutil_timeout)
+    # Re-verify mount identity (lstat, ismount, (st_dev, st_ino), and fresh
+    # hdiutil info binding) after closing `dir_fd` before running `mdutil -i off`.
+    _disable_spotlight_for_mount(
+        mountpoint,
+        image_path=image_path,
+        expected_stat=verified_fd_stat,
+        info_timeout=info_timeout,
+        mdutil_timeout=mdutil_timeout,
+        fail_closed=False,
+    )
     return True
 
 
@@ -1577,6 +1736,7 @@ def _run_bounded_diagnostic_command(
     cmd,
     *,
     timeout=_LSOF_TIMEOUT_SECONDS,
+    deadline=None,
     max_lines=_LSOF_MAX_LINES,
     max_chars=_LSOF_MAX_CHARS,
     max_bytes=_LSOF_MAX_BYTES,
@@ -1584,13 +1744,19 @@ def _run_bounded_diagnostic_command(
 ):
     """Runs a diagnostic command, reading stdout incrementally with strict memory and time caps.
 
+    Respects the shared absolute `deadline` (if provided) across spawn, read,
+    and child reaping so elapsed time never stretches past the caller's budget.
     Terminates and reaps the child cleanly in `finally` as soon as `max_lines`,
-    `max_chars`, `max_bytes`, or `timeout` is hit so huge output never buffers in
-    memory and zero zombie processes remain. Returns `(output_text, note_text)`.
+    `max_chars`, `max_bytes`, or `deadline` is hit. Returns `(output_text, note_text)`.
     """
     monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
     budget = max(0.0, float(timeout))
-    deadline = monotonic() + budget
+    local_deadline = monotonic() + budget
+    effective_deadline = (
+        min(float(deadline), local_deadline) if deadline is not None else local_deadline
+    )
+    if (effective_deadline - monotonic()) <= 0:
+        return "", "diagnostics skipped: detach time budget exhausted"
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1618,7 +1784,7 @@ def _run_bounded_diagnostic_command(
                 selector = selectors.DefaultSelector()
                 selector.register(fd, selectors.EVENT_READ)
                 while True:
-                    remaining = deadline - monotonic()
+                    remaining = effective_deadline - monotonic()
                     if remaining <= 0:
                         timed_out = True
                         break
@@ -1658,7 +1824,7 @@ def _run_bounded_diagnostic_command(
                         break
             else:
                 while True:
-                    if deadline - monotonic() <= 0:
+                    if effective_deadline - monotonic() <= 0:
                         timed_out = True
                         break
                     to_read = min(4096, max_bytes - total_bytes + 1)
@@ -1706,30 +1872,33 @@ def _run_bounded_diagnostic_command(
             except Exception:
                 pass
         if proc.poll() is None:
-            if not truncated and not timed_out:
-                wait_budget = max(0.05, min(1.0, deadline - monotonic()))
+            remaining = effective_deadline - monotonic()
+            if not truncated and not timed_out and remaining > 0:
                 try:
-                    proc.wait(timeout=wait_budget)
+                    proc.wait(timeout=min(0.2, remaining))
                 except (subprocess.TimeoutExpired, OSError):
                     pass
             if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
+                remaining = effective_deadline - monotonic()
+                if remaining > 0:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=min(0.2, remaining))
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                if proc.poll() is None:
                     try:
                         proc.kill()
                     except OSError:
                         pass
+                    kill_wait = max(0.0, min(0.2, effective_deadline - monotonic()))
                     try:
-                        proc.wait(timeout=1.0)
+                        proc.wait(timeout=kill_wait)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
-                except OSError:
-                    pass
         else:
             try:
                 proc.wait(timeout=0)
@@ -1746,7 +1915,7 @@ def _run_bounded_diagnostic_command(
     if output:
         return output, ""
     if timed_out:
-        return "", f"{' '.join(cmd)} timed out after {timeout}s"
+        return "", f"{' '.join(cmd)} timed out after {timeout:.1f}s"
     return "", ""
 
 
@@ -1756,32 +1925,43 @@ def _collect_dmg_busy_diagnostics(
     image_path=None,
     info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
     timeout=_LSOF_TIMEOUT_SECONDS,
+    deadline=None,
     monotonic_fn=None,
 ):
     """Collects a bounded, best-effort summary of processes holding a busy DMG open.
 
-    When `image_path` is provided, dynamically queries fresh `hdiutil info -plist`
-    to verify active mountpoints and discover ALL validated `/dev/disk*` device
-    entries belonging to that exact canonical image. Reads `lsof` incrementally
-    via bounded `Popen` (never buffering unbounded output). Never raises.
+    Shares the caller's absolute `deadline` (if provided) across `hdiutil info`
+    and incremental `Popen` `lsof` reads/reaping so diagnostics never push total
+    elapsed time past the detach budget. Never raises.
     """
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    if deadline is not None and (deadline - monotonic()) <= 0:
+        return "diagnostics skipped: detach time budget exhausted"
     if not shutil.which("lsof"):
         return ""
 
-    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
     commands = []
     if image_path is not None:
+        effective_info_timeout = float(info_timeout)
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return "diagnostics skipped: detach time budget exhausted"
+            effective_info_timeout = min(effective_info_timeout, remaining)
         status, _, _, dev_entries, mount_points = _inspect_attached_dmg(
-            image_path, timeout=info_timeout
+            image_path, timeout=effective_info_timeout
         )
+        if deadline is not None and (deadline - monotonic()) <= 0:
+            return "diagnostics skipped: detach time budget exhausted"
         if status != _DMG_STATUS_ATTACHED:
             return ""
 
         candidate_mps = []
-        if isinstance(mountpoint, str) and mountpoint:
-            real_hint = os.path.realpath(mountpoint)
+        mp_hint = _coerce_path_str(mountpoint)
+        if mp_hint:
+            real_hint = os.path.realpath(mp_hint)
             if real_hint in mount_points:
-                candidate_mps.append(mountpoint)
+                candidate_mps.append(mp_hint)
         for mp in mount_points:
             if all(os.path.realpath(existing) != mp for existing in candidate_mps):
                 candidate_mps.append(mp)
@@ -1802,15 +1982,23 @@ def _collect_dmg_busy_diagnostics(
     if not commands:
         return ""
 
-    diag_deadline = monotonic() + max(0.0, float(timeout))
+    local_lsof_deadline = monotonic() + max(0.0, float(timeout))
+    diag_deadline = (
+        min(float(deadline), local_lsof_deadline)
+        if deadline is not None
+        else local_lsof_deadline
+    )
     notes = []
     for cmd in commands:
         cmd_timeout = diag_deadline - monotonic()
         if cmd_timeout <= 0:
+            if not notes:
+                notes.append("diagnostics skipped: detach time budget exhausted")
             break
         output, note = _run_bounded_diagnostic_command(
             cmd,
             timeout=cmd_timeout,
+            deadline=diag_deadline,
             monotonic_fn=monotonic,
         )
         if output:
@@ -2131,12 +2319,23 @@ def _detach_dmg_mount(
     deadline = monotonic() + budget_seconds
 
     if not image_path:
-        if device is not None or _normalize_disk_device(mountpoint) is not None:
+        if device is not None:
             raise ValueError(
                 "detaching a disk device requires image_path so device identity "
                 "can be verified via hdiutil info"
             )
-        target = os.path.realpath(mountpoint)
+        if _is_device_target(mountpoint):
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing unverified device detach for {mountpoint!r}: "
+                "detaching a disk device requires image_path so device identity "
+                "can be verified via hdiutil info"
+            )
+        mountpoint_str = _coerce_path_str(mountpoint)
+        if not mountpoint_str:
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing detach for invalid mountpoint {mountpoint!r}"
+            )
+        target = os.path.realpath(mountpoint_str)
         last_error = ""
         for attempt in range(1, total_attempts + 1):
             cmd_timeout = _remaining_budget_timeout(detach_timeout, deadline, monotonic)
@@ -2177,21 +2376,31 @@ def _detach_dmg_mount(
                     )
 
         # Preserve single-shot legacy mountpoint-only `-force` without blind retries
-        # because there is no canonical `image_path` ownership binding.
+        # because there is no canonical `image_path` ownership binding, and re-check
+        # that neither raw nor canonicalized target resolves to a `/dev/*` device.
+        force_target = os.path.realpath(mountpoint_str)
+        if _is_device_target(mountpoint_str) or _is_device_target(force_target):
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing unverified hdiutil detach -force for device target "
+                f"{mountpoint!r} (resolved={force_target!r}): detaching a disk "
+                "device requires image_path"
+            )
         cmd_timeout = _remaining_budget_timeout(detach_timeout, deadline, monotonic)
         if cmd_timeout is None:
             raise _UnconfirmedDmgDetachError(
-                f"Timed out detaching DMG {target} after {budget_seconds:.1f}s "
+                f"Timed out detaching DMG {force_target} after {budget_seconds:.1f}s "
                 f"budget before -force: {last_error or 'wall-clock budget expired'}"
             )
         force_exit = "error"
         force_error = ""
         try:
-            force_result = _run_hdiutil_detach(target, force=True, timeout=cmd_timeout)
+            force_result = _run_hdiutil_detach(
+                force_target, force=True, timeout=cmd_timeout
+            )
         except subprocess.TimeoutExpired as error:
             force_exit = "timeout"
             force_error = _format_timeout_diagnostic(
-                error, f"hdiutil detach -force {target}", cmd_timeout
+                error, f"hdiutil detach -force {force_target}", cmd_timeout
             )
         except (OSError, subprocess.SubprocessError) as error:
             force_error = str(error)
@@ -2201,24 +2410,20 @@ def _detach_dmg_mount(
             force_exit = force_result.returncode
             force_error = _format_detach_diagnostic(force_result)
         _warn(
-            f"hdiutil detach -force for {target} failed "
+            f"hdiutil detach -force for {force_target} failed "
             f"(exit {force_exit}): {force_error}"
         )
-        diag_lsof_timeout = _remaining_budget_timeout(
-            _LSOF_TIMEOUT_SECONDS, deadline, monotonic
+        holders = _collect_dmg_busy_diagnostics(
+            mountpoint_str,
+            timeout=_LSOF_TIMEOUT_SECONDS,
+            deadline=deadline,
+            monotonic_fn=monotonic,
         )
-        holders = ""
-        if diag_lsof_timeout is not None:
-            holders = _collect_dmg_busy_diagnostics(
-                mountpoint,
-                timeout=diag_lsof_timeout,
-                monotonic_fn=monotonic,
-            )
         if holders:
-            _warn(f"open-file holders for {target}:\n{holders}")
+            _warn(f"open-file holders for {force_target}:\n{holders}")
         holder_suffix = f"; open-file holders:\n{holders}" if holders else ""
         raise _UnconfirmedDmgDetachError(
-            f"Failed to detach DMG {target} "
+            f"Failed to detach DMG {force_target} "
             f"(exit={force_exit}): {force_error or last_error}{holder_suffix}"
         )
 
@@ -2318,20 +2523,29 @@ def _detach_dmg_mount(
     # Perform the one-time Spotlight nudge and kernel buffer flush BEFORE the
     # pre-`-force` ownership verification loop so there is zero TOCTOU window
     # between `_query_attached_dmg(image_path)` and `hdiutil detach -force`.
+    # Propagate uncertain ownership (unknown/timeout/missing-device) fail-closed,
+    # and short-circuit immediately if `not_attached` is already confirmed.
     if _remaining_budget_timeout(_MDUTIL_TIMEOUT_SECONDS, deadline, monotonic) is None:
         raise _UnconfirmedDmgDetachError(
             f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
             f"budget before -force (last_device={last_verified_dev or device!r}): "
             f"{last_error or 'wall-clock budget expired'}"
         )
-    _disable_spotlight_for_mount(
+    _, spotlight_status = _disable_spotlight_for_mount(
         mountpoint,
         image_path=image_path,
         info_timeout=info_timeout,
         mdutil_timeout=_MDUTIL_TIMEOUT_SECONDS,
         deadline=deadline,
         monotonic_fn=monotonic,
+        fail_closed=True,
+        return_status=True,
     )
+    if spotlight_status == _DMG_STATUS_NOT_ATTACHED:
+        _warn(
+            f"hdiutil info confirms {image_path} is detached before Spotlight nudge"
+        )
+        return
     if (deadline - monotonic()) > 0:
         _flush_filesystem_buffers()
 
@@ -2465,19 +2679,14 @@ def _detach_dmg_mount(
                 )
 
     reported_dev = last_remaining_dev or last_verified_dev
-    diag_info_timeout = _remaining_budget_timeout(info_timeout, deadline, monotonic)
-    diag_lsof_timeout = _remaining_budget_timeout(
-        _LSOF_TIMEOUT_SECONDS, deadline, monotonic
+    holders = _collect_dmg_busy_diagnostics(
+        mountpoint,
+        image_path=image_path,
+        info_timeout=info_timeout,
+        timeout=_LSOF_TIMEOUT_SECONDS,
+        deadline=deadline,
+        monotonic_fn=monotonic,
     )
-    holders = ""
-    if diag_info_timeout is not None and diag_lsof_timeout is not None:
-        holders = _collect_dmg_busy_diagnostics(
-            mountpoint,
-            image_path=image_path,
-            info_timeout=diag_info_timeout,
-            timeout=diag_lsof_timeout,
-            monotonic_fn=monotonic,
-        )
     if holders:
         _warn(f"open-file holders for {image_path} ({reported_dev}):\n{holders}")
     holder_suffix = f"; open-file holders:\n{holders}" if holders else ""
@@ -2985,19 +3194,20 @@ def main():
                 )
             except OSError as error:
                 rw_left = True
-                print(
-                    f"warning: keeping {workdir} after cleanup check error: {error}",
-                    file=sys.stderr,
-                    flush=True,
+                _warn(
+                    f"warning: keeping {workdir} after cleanup check error: {error}"
                 )
             if rw_left:
-                print(
-                    f"warning: keeping {workdir} because rw-layout.dmg detach was not confirmed",
-                    file=sys.stderr,
-                    flush=True,
+                _warn(
+                    f"warning: keeping {workdir} because rw-layout.dmg detach was not confirmed"
                 )
             else:
-                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    shutil.rmtree(workdir, ignore_errors=True)
+                except OSError as error:
+                    _warn(
+                        f"warning: failed to remove temporary workdir {workdir}: {error}"
+                    )
 
 
 if __name__ == "__main__":
