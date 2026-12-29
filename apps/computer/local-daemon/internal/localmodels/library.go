@@ -131,6 +131,10 @@ type Options struct {
 	WithPiSettingsSync func(func())
 	// BeforeModelTeardown runs outside Library locks before an unload or restart.
 	BeforeModelTeardown func()
+	// MemoryArbiter optionally gates all local model loads, active execution
+	// leases, and speculative prefix warm-ups against unified-memory budgets
+	// and exclusive multimodal leases. Nil disables arbitration.
+	MemoryArbiter MemoryArbiterGuard
 	// Now overrides the clock; nil uses time.Now.
 	Now func() time.Time
 }
@@ -265,6 +269,7 @@ type Library struct {
 	// and when an unload is confirmed so a slow pre-unload Refresh never
 	// overwrites confirmed idle state back to loaded.
 	unloading            map[string]int
+	unloadingArb         map[string][]func()
 	unloadEpoch          map[string]uint64
 	unloadConfirmedEpoch map[string]uint64
 	loadCommitEpoch      map[string]uint64
@@ -370,6 +375,8 @@ type Library struct {
 	// Both guarded by mu.
 	crashFailureKinds map[string]crashFailureKind
 	carriedRows       map[string]bool
+	// memoryArbiterGuard holds the optional centralized MemoryArbiterGuard.
+	memoryArbiterGuard atomic.Pointer[memoryArbiterHolder]
 }
 
 type cachedHealthEndpoint struct {
@@ -464,6 +471,9 @@ func New(options Options) *Library {
 		crashFailureKinds:       make(map[string]crashFailureKind),
 		carriedRows:             make(map[string]bool),
 		lastKnownProducerClaims: make(map[string][]rawModelOwnershipClaim),
+	}
+	if options.MemoryArbiter != nil {
+		library.SetMemoryArbiter(options.MemoryArbiter)
 	}
 	// Managed oMLX runtime restarts (tuning, rollback, reset-to-defaults)
 	// fence and drain crash auto-restart through this Library for the
@@ -2575,7 +2585,7 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 				slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
 				return false
 			}
-			releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+			releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, []string{modelID}, false)
 			if reserveErr != nil {
 				l.mu.Unlock()
 				slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
@@ -2930,6 +2940,9 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	failedCachedHealthURL := ""
 	if known && snapshotTrusted && cached != nil && !unloading && cached.State == "loaded" {
 		if l.cachedLoadedHealthy(ctx, *cached) {
+			if err := l.CheckModelExecutionAllowed(cached.ID); err != nil {
+				return err
+			}
 			if l.touchActivityIfNotUnloading(cached.ID) {
 				return nil
 			}
@@ -2950,6 +2963,9 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 				touchActivity:   true,
 				scheduleRefresh: needBgRefresh,
 			}) {
+				if err := l.CheckModelExecutionAllowed(rec.ID); err != nil {
+					return err
+				}
 				return nil
 			}
 			if state, direct := l.directLoadStateFromDisk(ctx, rec); direct && (!cachedLoadedUnhealthy || state == "idle" || notDownloaded(state)) {
@@ -2975,8 +2991,13 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 	l.mu.Lock()
 	unloading = l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID)
 	l.mu.Unlock()
-	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
-		return nil
+	if !unloading && row.State == "loaded" {
+		if err := l.CheckModelExecutionAllowed(row.ID); err != nil {
+			return err
+		}
+		if l.touchActivityIfNotUnloading(row.ID) {
+			return nil
+		}
 	}
 	if !hasLegacyTool && l.loadBackendFor(row) == nil {
 		return &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID}
@@ -4148,7 +4169,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 				}
 			}
 			var reserveErr error
-			releaseUnload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, force)
+			releaseUnload, reserveErr = l.tryReserveUnloadContextLocked(ctx, []string{action.Model}, force)
 			if reserveErr != nil {
 				l.mu.Unlock()
 				answer.give(&wire.LocalModelActionRefusal{
@@ -4800,6 +4821,37 @@ func (l *Library) runBackendLoadActionWithOptions(
 		if opts.attemptCtx != nil {
 			parentCtx = opts.attemptCtx
 		}
+		// Centralize unified-memory admission inside the load worker so the
+		// reservation stays task-bound until terminal publication or rollback,
+		// independent of caller context cancellation.
+		admitCtx, admitCancel := context.WithTimeout(parentCtx, l.actionTimeout)
+		arbGrant, arbRefusal, _ := l.admitModelLoadForAction(admitCtx, modelID, nil)
+		admitCancel()
+		if arbRefusal != nil {
+			if opts.usePresetGen {
+				nextGen, ok := l.invalidatePresetGenerationIfWithNext(modelID, opts.presetGen)
+				if opts.reloadCapture != nil {
+					opts.reloadCapture.recordInvalidation(nextGen, !ok)
+				}
+			}
+			answer.give(arbRefusal)
+			return
+		}
+		defer func() {
+			if arbGrant != nil {
+				arbGrant.Release()
+			}
+		}()
+		if opts.fenceLocked != nil {
+			l.mu.Lock()
+			allowed := opts.fenceLocked()
+			l.mu.Unlock()
+			if !allowed {
+				refusal := crashRestartFencedRefusal
+				answer.give(&refusal)
+				return
+			}
+		}
 		presetGen := opts.presetGen
 		if !opts.usePresetGen {
 			presetGen = l.BeginPresetReload(modelID)
@@ -4965,7 +5017,7 @@ func (l *Library) backendForModelUnload(modelID string) (IdleUnloadableBackend, 
 	l.mu.Unlock()
 	backend := l.idleUnloadBackendFor(targetRow)
 	if backend == nil {
-		return nil, ""
+		return l.auxiliaryBackendForModelUnload(modelID)
 	}
 	engine := normalizeModelTelemetryEngine(targetRow.Engine)
 	if engine == "" {
@@ -5048,7 +5100,7 @@ func (l *Library) runBackendUnloadAction(
 			})
 			return
 		}
-		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)
+		releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, []string{modelID}, action.Force || action.ForceTerminate)
 		if reserveErr != nil {
 			l.mu.Unlock()
 			answer.give(&wire.LocalModelActionRefusal{
@@ -5277,6 +5329,10 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 							answer.give(fenced)
 							return
 						}
+						if arbRefusal, _ := l.checkArbiterExecutionBeforeAction(action.Model); arbRefusal != nil {
+							answer.give(arbRefusal)
+							return
+						}
 						answer.give(nil)
 						return
 					}
@@ -5299,13 +5355,19 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 				}
 				l.mu.Unlock()
 				if row != nil {
-					if !unloading && copied.State == "loaded" && l.cachedLoadedHealthy(launchCtx, copied) && l.touchActivityIfNotUnloading(copied.ID) {
-						if fenced := checkFenced(); fenced != nil {
-							answer.give(fenced)
+					if !unloading && copied.State == "loaded" && l.cachedLoadedHealthy(launchCtx, copied) {
+						if arbRefusal, _ := l.checkArbiterExecutionBeforeAction(copied.ID); arbRefusal != nil {
+							answer.give(arbRefusal)
 							return
 						}
-						answer.give(nil)
-						return
+						if l.touchActivityIfNotUnloading(copied.ID) {
+							if fenced := checkFenced(); fenced != nil {
+								answer.give(fenced)
+								return
+							}
+							answer.give(nil)
+							return
+						}
 					}
 					if copied.State == "loading" {
 						if fenced := checkFenced(); fenced != nil {
@@ -5331,6 +5393,24 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			})
 			return
 		}
+		// Centralize unified-memory admission before unloading peers, resetting,
+		// or starting any child tool process; ownership transfers to
+		// superviseJobWithMode until terminal state publication.
+		arbGrant, arbRefusal, _ := l.admitModelLoadForAction(opCtx, action.Model, action.UnloadFirst)
+		if arbRefusal != nil {
+			if fenced := checkFenced(); fenced != nil {
+				answer.give(fenced)
+				return
+			}
+			answer.give(arbRefusal)
+			return
+		}
+		arbGrantTransferred := false
+		defer func() {
+			if !arbGrantTransferred && arbGrant != nil {
+				arbGrant.Release()
+			}
+		}()
 		var releaseUnloadFirst func()
 		unloadFirstTransferred := false
 		defer func() {
@@ -5491,9 +5571,11 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 			fenceLocked:        opts.fenceLocked,
 			autoHandle:         opts.autoHandle,
 			reservation:        reservation,
+			arbiterGrant:       arbGrant,
 			validatedPreset:    validatedPreset,
 			hasValidatedPreset: true,
 		})
+		arbGrantTransferred = reservationTransferred
 	}()
 	return answer.await(ctx, deadline)
 }
@@ -5521,6 +5603,7 @@ type jobLaunchOptions struct {
 	fenceLocked        func() bool
 	autoHandle         *crashAutoRestartJobHandle
 	reservation        *loadReservation
+	arbiterGrant       MemoryAdmissionGrant
 	validatedPreset    *ModelPreset
 	hasValidatedPreset bool
 }
@@ -5736,6 +5819,9 @@ func (l *Library) launchJobWithOptions(
 		if !unloadFirstTransferred && releaseUnloadFirst != nil {
 			releaseUnloadFirst()
 		}
+		if !superviseSpawned && opts.arbiterGrant != nil {
+			opts.arbiterGrant.Release()
+		}
 		if !superviseSpawned && opts.autoHandle != nil {
 			opts.autoHandle.closeDone()
 		}
@@ -5786,6 +5872,7 @@ func (l *Library) launchJobWithOptions(
 			ensureOrigin:       opts.ensureOrigin,
 			handle:             opts.autoHandle,
 			reservation:        opts.reservation,
+			arbiterGrant:       opts.arbiterGrant,
 			validatedPreset:    validatedPreset,
 			hasValidatedPreset: hasValidatedPreset,
 		})
@@ -5859,6 +5946,7 @@ type jobSuperviseOptions struct {
 	ensureOrigin       bool
 	handle             *crashAutoRestartJobHandle
 	reservation        *loadReservation
+	arbiterGrant       MemoryAdmissionGrant
 	validatedPreset    *ModelPreset
 	hasValidatedPreset bool
 }
@@ -5881,15 +5969,18 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 		ownedJob = nil
 	}
-	// Defer #1 (runs LAST): clear ONLY the owned job, release the load
-	// reservation, and report any recovered panic refusal AFTER child drain,
-	// reap, and final Refresh have completed.
+	// Defer #1 (runs LAST): clear ONLY the owned job, release the task-bound
+	// arbiter reservation and load reservation, and report any recovered panic
+	// refusal AFTER child drain, reap, and final Refresh have completed.
 	defer func() {
 		if ownedJob != nil {
 			l.mu.Lock()
 			clearOwnedJobLocked()
 			l.downloadTracker.clear(action.Model)
 			l.mu.Unlock()
+		}
+		if opts.arbiterGrant != nil {
+			opts.arbiterGrant.Release()
 		}
 		if opts.handle != nil {
 			opts.handle.closeDone()
@@ -6870,6 +6961,9 @@ func (l *Library) isAdoptedJobLocked(model *wire.LocalModel) bool {
 type LocalModelLoadError struct {
 	Code    string
 	ModelID string
+	// Retryable reports whether the failure is transient (such as unified
+	// memory arbitration contention) and safe for callers to retry shortly.
+	Retryable bool
 	// Cause preserves the underlying error (such as airgap.ErrBlocked) for errors.Is/As.
 	Cause error
 }
@@ -6877,6 +6971,9 @@ type LocalModelLoadError struct {
 func (e *LocalModelLoadError) Error() string {
 	if e.Code == airgap.ErrorCodeCloudModelBlocked {
 		return "Air-Gapped Mode is active: remote Kit endpoints are blocked. Switch to a local loopback model to continue."
+	}
+	if IsMemoryArbiterRefusalCode(e.Code) {
+		return MemoryArbiterSafeMessage(e.Code)
 	}
 	if e.Code == CodeModelNotDownloaded {
 		return fmt.Sprintf("local model %s is not downloaded on this Computer", e.ModelID)
@@ -6992,6 +7089,9 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	failedCachedHealthURL := ""
 	if known && snapshotTrusted && !unloading && cached.State == "loaded" {
 		if verified || l.cachedLoadedHealthy(ctx, *cached) {
+			if err := l.CheckModelExecutionAllowed(cached.ID); err != nil {
+				return err
+			}
 			if l.touchActivityIfNotUnloading(cached.ID) {
 				return nil
 			}
@@ -7022,6 +7122,9 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 				touchActivity:   true,
 				scheduleRefresh: needBgRefresh,
 			}) {
+				if err := l.CheckModelExecutionAllowed(rec.ID); err != nil {
+					return err
+				}
 				return nil
 			}
 			if state, direct := l.directLoadStateFromDisk(ctx, rec); direct && (!cachedLoadedUnhealthy || state == "idle" || notDownloaded(state)) {
@@ -7064,8 +7167,13 @@ func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
 	l.mu.Lock()
 	unloading = l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID)
 	l.mu.Unlock()
-	if !unloading && row.State == "loaded" && l.touchActivityIfNotUnloading(row.ID) {
-		return nil
+	if !unloading && row.State == "loaded" {
+		if err := l.CheckModelExecutionAllowed(row.ID); err != nil {
+			return err
+		}
+		if l.touchActivityIfNotUnloading(row.ID) {
+			return nil
+		}
 	}
 	if !hasLegacyTool && l.loadBackendFor(row) == nil {
 		return nil
@@ -7148,6 +7256,9 @@ func (l *Library) ensureByIDWithMode(ctx context.Context, id, state string, wait
 		state = "loading"
 	}
 	if state == "loaded" {
+		if err := l.CheckModelExecutionAllowed(id); err != nil {
+			return err
+		}
 		l.touchActivity(id)
 		return nil
 	}
@@ -7157,8 +7268,9 @@ func (l *Library) ensureByIDWithMode(ctx context.Context, id, state string, wait
 		l.touchActivity(id)
 	}
 	// Only an outcome of the load itself is shared with queued callers; a
-	// caller whose budget ran out left the load running.
-	if ctx.Err() == nil && loadCodeOf(err) != CodeLoadTimeout {
+	// caller whose budget ran out left the load running, and transient memory
+	// arbiter contention must not poison subsequent callers after lease release.
+	if ctx.Err() == nil && loadCodeOf(err) != CodeLoadTimeout && !IsMemoryArbiterRefusalCode(loadCodeOf(err)) {
 		ensure.finishedAt, ensure.err = time.Now(), err
 	}
 	ms := time.Since(waitedFrom).Milliseconds()
@@ -7207,7 +7319,11 @@ func (l *Library) loadWithMode(ctx context.Context, id, state string, skipPreloa
 			if l.ctx.Err() != nil {
 				return errLibraryClosed
 			}
-			return &LocalModelLoadError{Code: refusal.Code, ModelID: id}
+			return &LocalModelLoadError{
+				Code:      refusal.Code,
+				ModelID:   id,
+				Retryable: IsMemoryArbiterRefusalCode(refusal.Code),
+			}
 		}
 		startedJob = true
 	case "loading":

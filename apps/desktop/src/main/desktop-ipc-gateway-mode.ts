@@ -51,7 +51,7 @@ export interface GatewayModeIpcOptions {
   readonly updateConsoleSettings: (
     patch: GatewayConsoleSettingsPatch,
   ) => Promise<GatewayConsoleSettings>;
-  readonly copyClipboard: (text: string) => boolean;
+  readonly copyClipboard: (text: string) => boolean | Promise<boolean>;
   readonly saveDiagnostics: () => Promise<void>;
 }
 
@@ -176,8 +176,8 @@ export function registerGatewayModeIpcHandlers(
   handleGatewayOnly(GATEWAY_MODE_IPC.consoleClearNetworkActivity, () =>
     unifiedGateway ? unifiedGateway.clearNetworkActivity() : undefined,
   );
-  handleGatewayOnly(GATEWAY_MODE_IPC.consoleCopyClipboard, (text) =>
-    options.copyClipboard(clipboardTextSchema.parse(text)),
+  handleGatewayOnly(GATEWAY_MODE_IPC.consoleCopyClipboard, async (text) =>
+    Boolean(await options.copyClipboard(clipboardTextSchema.parse(text))),
   );
   handleGatewayOnly(GATEWAY_MODE_IPC.consoleSaveDiagnostics, () =>
     options.saveDiagnostics(),

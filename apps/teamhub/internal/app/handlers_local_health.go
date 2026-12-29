@@ -26,16 +26,23 @@ const (
 	localHealthMutationTimeout  = 35 * time.Second
 )
 
-func (a *App) localHealth() *localhealth.Orchestrator {
-	if a.localHealthOrchestrator != nil {
-		return a.localHealthOrchestrator
-	}
+func (a *App) newLocalHealthOrchestrator() *localhealth.Orchestrator {
 	return localhealth.NewOrchestrator(
 		a.localHealthDaemonClient(),
 		appLocalHealthRouteStore{app: a},
 		appLocalHealthAgentStore{app: a},
 		appLocalHealthBroadcaster{app: a},
 	)
+}
+
+func (a *App) localHealth() *localhealth.Orchestrator {
+	if a.localHealthOrchestrator != nil {
+		return a.localHealthOrchestrator
+	}
+	a.localHealthDefaultOnce.Do(func() {
+		a.localHealthDefault = a.newLocalHealthOrchestrator()
+	})
+	return a.localHealthDefault
 }
 
 func (a *App) localHealthDaemonClient() localhealth.DaemonControlClient {

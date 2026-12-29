@@ -269,9 +269,31 @@ func windowsBridgePipeSDDL() (string, error) {
 	return privatefs.PipeSecurityDescriptor()
 }
 
-func removeWindowsBridgeToken(filePath string) error {
+func removeWindowsBridgeToken(filePath string, expectedInfo os.FileInfo, expectedToken string) error {
 	if err := privatefs.CheckPath(filePath, "file", true); err != nil {
 		return nil
+	}
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, info) {
+		return nil
+	}
+	if expectedToken != "" {
+		raw, readErr := os.ReadFile(filePath)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return nil
+			}
+			return readErr
+		}
+		if strings.TrimSpace(string(raw)) != expectedToken {
+			return nil
+		}
 	}
 	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

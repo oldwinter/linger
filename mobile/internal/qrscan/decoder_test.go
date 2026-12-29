@@ -87,3 +87,48 @@ func TestPureDecoderRejectsInvalidAndBlankFrames(t *testing.T) {
 		t.Fatalf("empty bytes: got %v, want ErrEmptyFrame", err)
 	}
 }
+
+func TestPureDecoderPreservesRawWhitespaceAndCRLF(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "trailing_crlf",
+			raw:  "lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok\r\n",
+		},
+		{
+			name: "leading_and_trailing_spaces",
+			raw:  "  lingerx://pair?v=1&host=192.168.1.5&port=48210&tls=0&code=pair_ok  ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			img, err := qrscan.EncodeQRImage(tc.raw, 360)
+			if err != nil {
+				t.Fatalf("EncodeQRImage: %v", err)
+			}
+			w, h, luma := imageToGrayLuma(img, false)
+			gotGray, err := qrscan.DecodeGray(w, h, luma)
+			if err != nil {
+				t.Fatalf("DecodeGray: %v", err)
+			}
+			if gotGray != tc.raw {
+				t.Fatalf("DecodeGray = %q, want raw %q", gotGray, tc.raw)
+			}
+
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, img); err != nil {
+				t.Fatalf("png.Encode: %v", err)
+			}
+			gotPNG, err := qrscan.DecodeBytes(buf.Bytes())
+			if err != nil {
+				t.Fatalf("DecodeBytes: %v", err)
+			}
+			if gotPNG != tc.raw {
+				t.Fatalf("DecodeBytes = %q, want raw %q", gotPNG, tc.raw)
+			}
+		})
+	}
+}

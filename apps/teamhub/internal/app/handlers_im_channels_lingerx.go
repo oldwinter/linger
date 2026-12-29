@@ -1,7 +1,11 @@
 package app
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
@@ -9,9 +13,108 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+const imChannelConfigRequestMaxBytes = 1 << 20
+
+// decodeValidUTF8JSON enforces the same 1 MiB body cap and strict JSON decoding
+// as decodeJSON while rejecting raw invalid UTF-8 bytes and unpaired UTF-16
+// JSON surrogates before encoding/json silently rewrites them to U+FFFD
+// (preserving valid surrogate pairs, explicit U+FFFD, and escaped backslashes).
+func decodeValidUTF8JSON(c *gin.Context, target any) error {
+	if c.Request == nil || c.Request.Body == nil {
+		return io.EOF
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, imChannelConfigRequestMaxBytes))
+	if err != nil {
+		return err
+	}
+	if !utf8.Valid(data) {
+		return errors.New("request body must be valid UTF-8")
+	}
+	if hasLoneJSONSurrogate(data) {
+		return errors.New("request body must not contain unpaired UTF-16 surrogates")
+	}
+	return decodeStrictJSON(bytes.NewReader(data), target, "request body must contain one JSON object")
+}
+
+func hasLoneJSONSurrogate(data []byte) bool {
+	if !bytes.Contains(data, []byte(`\u`)) {
+		return false
+	}
+	inString := false
+	for i := 0; i < len(data); {
+		b := data[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+			i++
+			continue
+		}
+		if b == '"' {
+			inString = false
+			i++
+			continue
+		}
+		if b != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(data) {
+			return false
+		}
+		if data[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		code, ok := parseHex4(data, i+2)
+		if !ok {
+			i += 2
+			continue
+		}
+		switch {
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return true
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 <= len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
+				if low, lowOK := parseHex4(data, i+8); lowOK && low >= 0xDC00 && low <= 0xDFFF {
+					i += 12
+					continue
+				}
+			}
+			return true
+		default:
+			i += 6
+		}
+	}
+	return false
+}
+
+func parseHex4(data []byte, offset int) (uint16, bool) {
+	if offset+4 > len(data) {
+		return 0, false
+	}
+	var out uint16
+	for j := range 4 {
+		c := data[offset+j]
+		var nibble uint16
+		switch {
+		case c >= '0' && c <= '9':
+			nibble = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			nibble = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			nibble = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		out = (out << 4) | nibble
+	}
+	return out, true
+}
+
 func (a *App) testIMChannel(c *gin.Context) {
 	var request httpapi.IMChannelTestRequest
-	if err := decodeJSON(c, &request); err != nil {
+	if err := decodeValidUTF8JSON(c, &request); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "IM channel test request is invalid")
 		return
 	}
@@ -54,7 +157,7 @@ func (a *App) testIMChannel(c *gin.Context) {
 
 func (a *App) configureIMChannel(c *gin.Context) {
 	var request httpapi.IMChannelConfigureRequest
-	if err := decodeJSON(c, &request); err != nil {
+	if err := decodeValidUTF8JSON(c, &request); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "IM channel configuration request is invalid")
 		return
 	}
@@ -103,7 +206,7 @@ func (a *App) refreshIMChannelPairingCode(c *gin.Context) {
 
 func (a *App) claimInternalIMChannelPairing(c *gin.Context) {
 	var request teamhubinternal.InternalIMChannelClaimRequest
-	if err := decodeJSON(c, &request); err != nil {
+	if err := decodeValidUTF8JSON(c, &request); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "IM channel claim request is invalid")
 		return
 	}

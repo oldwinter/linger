@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -723,4 +725,288 @@ func TestRelayPairingURIStrictCrossParserParitySecurityMatrix(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSharedCrossPlatformPairURIParityCorpus(t *testing.T) {
+	t.Parallel()
+
+	type corpusCase struct {
+		ID                      string `json:"id"`
+		Kind                    string `json:"kind"`
+		URI                     string `json:"uri"`
+		ExpectValid             bool   `json:"expect_valid"`
+		ExpectedHostName        string `json:"expected_host_name"`
+		ExpectedIdentitySummary string `json:"expected_identity_summary"`
+		ExpectedPrimaryTarget   string `json:"expected_primary_target"`
+	}
+	type corpusFile struct {
+		Version int          `json:"version"`
+		Cases   []corpusCase `json:"cases"`
+	}
+
+	corpusPath := filepath.Join("..", "..", "testdata", "pair_uri_parity_corpus.json")
+	rawBytes, err := os.ReadFile(corpusPath)
+	if err != nil {
+		t.Fatalf("read shared corpus %s: %v", corpusPath, err)
+	}
+	var corpus corpusFile
+	if err := json.Unmarshal(rawBytes, &corpus); err != nil {
+		t.Fatalf("unmarshal shared corpus: %v", err)
+	}
+	if len(corpus.Cases) < 90 {
+		t.Fatalf("expected comprehensive shared corpus (>= 90 cases), got %d", len(corpus.Cases))
+	}
+
+	groupHostID := func(hostID string) string {
+		upper := strings.ToUpper(hostID)
+		if len(upper) < 16 {
+			return upper
+		}
+		return upper[0:4] + "-" + upper[4:8] + "-" + upper[8:12] + "-" + upper[12:16]
+	}
+
+	for _, tc := range corpus.Cases {
+		t.Run(tc.ID, func(t *testing.T) {
+			switch tc.Kind {
+			case "relay":
+				parsed, err := ParseRelayPairingURI(tc.URI)
+				if tc.ExpectValid {
+					if err != nil {
+						t.Fatalf("ParseRelayPairingURI unexpectedly rejected %s: %v", tc.ID, err)
+					}
+					if parsed.Name != tc.ExpectedHostName {
+						t.Fatalf("Name = %q, want %q", parsed.Name, tc.ExpectedHostName)
+					}
+					if gotID := groupHostID(parsed.HostID()); gotID != tc.ExpectedIdentitySummary {
+						t.Fatalf("identity = %q, want %q", gotID, tc.ExpectedIdentitySummary)
+					}
+					var gotTarget string
+					if relays := parsed.RelayURLs(); len(relays) > 0 {
+						gotTarget = relays[0]
+					} else if len(parsed.LAN) > 0 {
+						gotTarget = parsed.LAN[0]
+					} else if len(parsed.VPN) > 0 {
+						gotTarget = parsed.VPN[0]
+					}
+					if gotTarget != tc.ExpectedPrimaryTarget {
+						t.Fatalf("primaryTarget = %q, want %q", gotTarget, tc.ExpectedPrimaryTarget)
+					}
+				} else {
+					if err == nil {
+						t.Fatalf("ParseRelayPairingURI unexpectedly accepted %s: %+v", tc.ID, parsed)
+					}
+					if _, compErr := ParsePairingURI(tc.URI); compErr == nil {
+						t.Fatalf("ParsePairingURI unexpectedly accepted rejected relay case %s", tc.ID)
+					}
+				}
+
+			case "companion":
+				parsed, err := ParsePairingURI(tc.URI)
+				if tc.ExpectValid {
+					if err != nil {
+						t.Fatalf("ParsePairingURI unexpectedly rejected %s: %v", tc.ID, err)
+					}
+					if parsed.Name != tc.ExpectedHostName {
+						t.Fatalf("Name = %q, want %q", parsed.Name, tc.ExpectedHostName)
+					}
+					var gotID string
+					if parsed.TLSFingerprint != "" {
+						short, fpErr := ShortFingerprint(parsed.TLSFingerprint)
+						if fpErr != nil {
+							t.Fatalf("ShortFingerprint: %v", fpErr)
+						}
+						gotID = short
+					} else if parsed.HostKey != "" {
+						pub, kErr := relaytransport.ParseKey(parsed.HostKey)
+						if kErr != nil {
+							t.Fatalf("ParseKey: %v", kErr)
+						}
+						gotID = groupHostID(relaytransport.HostIDOf(pub))
+					}
+					if gotID != tc.ExpectedIdentitySummary {
+						t.Fatalf("identity = %q, want %q", gotID, tc.ExpectedIdentitySummary)
+					}
+					if gotTarget := parsed.PrimaryURL(); gotTarget != tc.ExpectedPrimaryTarget {
+						t.Fatalf("PrimaryURL = %q, want %q", gotTarget, tc.ExpectedPrimaryTarget)
+					}
+				} else {
+					if err == nil {
+						t.Fatalf("ParsePairingURI unexpectedly accepted %s: %+v", tc.ID, parsed)
+					}
+					if _, relErr := ParseRelayPairingURI(tc.URI); relErr == nil {
+						t.Fatalf("ParseRelayPairingURI unexpectedly accepted rejected companion case %s", tc.ID)
+					}
+				}
+
+			default:
+				t.Fatalf("unknown corpus case kind %q", tc.Kind)
+			}
+		})
+	}
+}
+
+func TestFormatAndParseLargeFourRelayPairingURIRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	hostKey := makeKey(0xA0)
+	pinA := relaytransport.ComputeSPKIPin([]byte("r2-four-relay-pin-primary"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("r2-four-relay-pin-backup"))
+
+	relays := make([]RelayEndpoint, 4)
+	for i := range relays {
+		relays[i] = RelayEndpoint{
+			ID:              "relay_region_" + string(rune('1'+i)),
+			URL:             "wss://relay-east-" + string(rune('1'+i)) + ".linger.example.com:443/ws",
+			Label:           "Linger Edge Relay Region " + string(rune('1'+i)) + " Primary Cluster",
+			SPKIPins:        []string{pinA, pinB},
+			StaticPublicKey: makeKey(byte(0x30 + i*17)),
+		}
+	}
+
+	payload := RelayPairingPayload{
+		Version:   1,
+		Name:      "Four Relay Studio",
+		HostKey:   hostKey,
+		Invite:    "inv_four_relays_roundtrip",
+		ExpiresAt: "2030-01-01T00:00:00Z",
+		Relay:     relays[0].URL,
+		Relays:    relays,
+		LAN:       []string{"ws://192.168.1.55:48220", "ws://100.88.12.3:48220"},
+		VPN:       []string{"ws://10.66.0.5:48220", "wss://vpn-gateway-alpha.corporate.example.net:48220/ws"},
+	}
+
+	uri, err := FormatRelayPairingURI(payload)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI(4 relays): %v", err)
+	}
+	dParam := strings.TrimPrefix(uri, "lingerx://pair?d=")
+	if len(dParam) <= 2048 {
+		t.Fatalf("expected 4-relay d parameter > 2048 bytes to exercise cap, got %d bytes", len(dParam))
+	}
+	if len(uri) > MaxPairingURILength {
+		t.Fatalf("formatted URI length = %d, exceeds MaxPairingURILength (%d)", len(uri), MaxPairingURILength)
+	}
+
+	parsed, err := ParseRelayPairingURI(uri)
+	if err != nil {
+		t.Fatalf("ParseRelayPairingURI(4 relays, len=%d, d=%d): %v", len(uri), len(dParam), err)
+	}
+	if parsed.Name != payload.Name || len(parsed.Relays) != 4 || len(parsed.RelayURLs()) != 4 {
+		t.Fatalf("round-trip mismatch: name=%q relays=%d urls=%v", parsed.Name, len(parsed.Relays), parsed.RelayURLs())
+	}
+	if pins := parsed.RelaySPKIPins(); len(pins) != 4 {
+		t.Fatalf("RelaySPKIPins count = %d, want 4", len(pins))
+	}
+	if keys := parsed.RelayStaticPublicKeys(); len(keys) != 4 {
+		t.Fatalf("RelayStaticPublicKeys count = %d, want 4", len(keys))
+	}
+
+	// Oversized payloads that would exceed MaxPairingURILength must fail closed
+	// in FormatRelayPairingURI so Format never emits a URI that Parse rejects.
+	tooManyRelays := make([]RelayEndpoint, 16)
+	for i := range tooManyRelays {
+		tooManyRelays[i] = RelayEndpoint{
+			ID:              "relay_oversized_" + string(rune('a'+i)),
+			URL:             "wss://relay-oversized-" + string(rune('a'+i)) + ".linger.example.com:443/ws",
+			Label:           "Oversized Cluster Region Entry",
+			SPKIPins:        []string{pinA, pinB},
+			StaticPublicKey: makeKey(byte(0x10 + i*7)),
+		}
+	}
+	if oversizedURI, err := FormatRelayPairingURI(RelayPairingPayload{
+		Version: 1,
+		Name:    "Oversized Host",
+		HostKey: hostKey,
+		Invite:  "inv_too_large",
+		Relays:  tooManyRelays,
+	}); err == nil {
+		t.Fatalf("expected FormatRelayPairingURI to reject oversized URI (got len=%d)", len(oversizedURI))
+	}
+}
+
+func TestFormatRelayPairingURIRejectsUnparseableInviteAndVersion(t *testing.T) {
+	t.Parallel()
+
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(0x40 + i)
+	}
+	hostKey := relaytransport.EncodeKey(keyBytes)
+
+	basePayload := func() RelayPairingPayload {
+		return RelayPairingPayload{
+			Version: 1,
+			Name:    "Studio Mac",
+			HostKey: hostKey,
+			Invite:  "inv_valid_01",
+			Relay:   "wss://relay.example.com/ws",
+		}
+	}
+
+	// Version 0 defaults to CompanionProtocolVersion (1) and round-trips cleanly.
+	pZero := basePayload()
+	pZero.Version = 0
+	uriZero, err := FormatRelayPairingURI(pZero)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI(Version=0) unexpected error: %v", err)
+	}
+	parsedZero, err := ParseRelayPairingURI(uriZero)
+	if err != nil || parsedZero.Version != CompanionProtocolVersion {
+		t.Fatalf("ParseRelayPairingURI(Version=0) = %+v, err=%v", parsedZero, err)
+	}
+
+	// Invite at exact 256-byte cap succeeds and round-trips cleanly.
+	pMaxInvite := basePayload()
+	pMaxInvite.Invite = strings.Repeat("a", 256)
+	uriMaxInvite, err := FormatRelayPairingURI(pMaxInvite)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI(256B invite) unexpected error: %v", err)
+	}
+	parsedMaxInvite, err := ParseRelayPairingURI(uriMaxInvite)
+	if err != nil || parsedMaxInvite.Invite != pMaxInvite.Invite {
+		t.Fatalf("ParseRelayPairingURI(256B invite) mismatch: len=%d err=%v", len(parsedMaxInvite.Invite), err)
+	}
+
+	// Unsupported versions and >256-byte invite must fail closed before emitting a URI.
+	rejectCases := []struct {
+		name   string
+		mutate func(*RelayPairingPayload)
+	}{
+		{
+			name: "version_2_rejected",
+			mutate: func(p *RelayPairingPayload) {
+				p.Version = 2
+			},
+		},
+		{
+			name: "version_negative_rejected",
+			mutate: func(p *RelayPairingPayload) {
+				p.Version = -1
+			},
+		},
+		{
+			name: "invite_257_bytes_rejected",
+			mutate: func(p *RelayPairingPayload) {
+				p.Invite = strings.Repeat("a", 257)
+			},
+		},
+	}
+	for _, tc := range rejectCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := basePayload()
+			tc.mutate(&p)
+			if uri, err := FormatRelayPairingURI(p); err == nil {
+				t.Fatalf("FormatRelayPairingURI(%s) unexpectedly succeeded with %q", tc.name, uri)
+			}
+		})
+	}
 }

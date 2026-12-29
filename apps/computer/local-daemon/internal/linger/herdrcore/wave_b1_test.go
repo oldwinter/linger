@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,18 +64,18 @@ socket = %q
 	if err := os.WriteFile(oversizedPath, oversized, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := ReadConfigTOML("darwin", map[string]string{"HOME": home, "HC_CONFIG": oversizedPath}); got.Session != "" {
+	if got := ReadConfigTOML(runtime.GOOS, map[string]string{"HOME": home, "HC_CONFIG": oversizedPath}); got.Session != "" {
 		t.Fatalf("oversized config.toml must return empty ConfigTOML, got %+v", got)
 	}
 	malformedPath := filepath.Join(home, "malformed.toml")
 	if err := os.WriteFile(malformedPath, []byte("session = \"good\"\n[broken\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := ReadConfigTOML("darwin", map[string]string{"HOME": home, "HC_CONFIG": malformedPath}); got.Session != "" {
+	if got := ReadConfigTOML(runtime.GOOS, map[string]string{"HOME": home, "HC_CONFIG": malformedPath}); got.Session != "" {
 		t.Fatalf("malformed config.toml must return empty ConfigTOML, got %+v", got)
 	}
 	// Directory (non-regular) at HC_CONFIG must be rejected cleanly via fstat.
-	if got := ReadConfigTOML("darwin", map[string]string{"HOME": home, "HC_CONFIG": cfgDir}); got.Session != "" {
+	if got := ReadConfigTOML(runtime.GOOS, map[string]string{"HOME": home, "HC_CONFIG": cfgDir}); got.Session != "" {
 		t.Fatalf("non-regular HC_CONFIG must return empty ConfigTOML, got %+v", got)
 	}
 }

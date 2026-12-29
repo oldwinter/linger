@@ -209,6 +209,11 @@ export function useRoomChatConversationState({
     selectedContextMessages: interactions.selectedContextMessages,
   });
   const conversation = useRoomConversation({
+    onQuoteExpired: (id, body) => {
+      interactions.removeContext(id);
+      if (body !== undefined)
+        interactions.composerRef.current?.replaceBody(body);
+    },
     client,
     composition,
     currentActorId,

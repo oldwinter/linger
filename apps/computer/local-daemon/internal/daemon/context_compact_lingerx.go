@@ -11,9 +11,10 @@ import (
 // locally so an HTTP client cannot select a directory or edit personal Pi.
 func (d *Daemon) piCompactionThreshold(payload json.RawMessage) (map[string]any, error) {
 	var req struct {
-		Model   string `json:"model"`
-		Window  int    `json:"context_window"`
-		Percent *int   `json:"threshold_percent"`
+		ContextKey string `json:"context_key"`
+		Model      string `json:"model"`
+		Window     int    `json:"context_window"`
+		Percent    *int   `json:"threshold_percent"`
 	}
 	if json.Unmarshal(payload, &req) != nil || req.Window < 4 || req.Window > 1<<30 || req.Model == "" {
 		return nil, errors.New("invalid Pi threshold request")
@@ -57,5 +58,9 @@ func (d *Daemon) piCompactionThreshold(payload json.RawMessage) (map[string]any,
 	if req.Percent != nil && pct != *req.Percent {
 		return map[string]any{"status": "unavailable"}, nil
 	}
-	return map[string]any{"status": status, "threshold_percent": pct, "compaction_threshold_tokens": tokens}, nil
+	result := map[string]any{"status": status, "threshold_percent": pct, "compaction_threshold_tokens": tokens}
+	if remaining := native.PiCompactionCooldownMillis(req.ContextKey); remaining > 0 {
+		result["cooldown_ms"] = remaining
+	}
+	return result, nil
 }

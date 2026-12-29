@@ -1,4 +1,5 @@
 import path from "node:path";
+import { sanitizeSuggestedCommand } from "./command-errors.js";
 import { readConnectorFile, saveConnectorBytes } from "./connector-files.js";
 import { displayText } from "./display-text.js";
 import { savedFiles, type GenerationProvider } from "./connector-media.js";
@@ -232,10 +233,7 @@ async function formatLocalJobResult(
   const status = requiredString(data.status, "local media status");
   const artifactPath =
     typeof data.artifact_path === "string" ? data.artifact_path : undefined;
-  const maxBytes =
-    input.type === "video" || data.modality === "video"
-      ? MAX_LOCAL_VIDEO_ARTIFACT_BYTES
-      : MAX_LOCAL_IMAGE_ARTIFACT_BYTES;
+  const video = input.type === "video" || data.modality === "video";
 
   let files: Json[] | undefined;
   if (status === "completed" && typeof input.output === "string") {
@@ -244,12 +242,21 @@ async function formatLocalJobResult(
         "incomplete_response",
         `The completed local ${input.type === "video" ? "video" : "image"} job did not return an artifact path.`,
       );
-    files = await saveLocalArtifact(
-      artifactPath,
-      input.output,
-      maxBytes,
-      runtime,
-    );
+    try {
+      files = await saveLocalArtifact(
+        artifactPath,
+        input.output,
+        video ? MAX_LOCAL_VIDEO_ARTIFACT_BYTES : MAX_LOCAL_IMAGE_ARTIFACT_BYTES,
+        runtime,
+      );
+    } catch (error) {
+      if (!video || !isVideoTransportError(error)) throw error;
+      throw resumableVideoError(
+        input,
+        requestId,
+        `Video job ${requestId} completed, but the artifact download failed. Check this job again to download it without resubmitting.`,
+      );
+    }
   }
 
   const needsFollowUp =
@@ -305,20 +312,111 @@ async function formatLocalJobResult(
   });
 }
 
+function isVideoTransportError(error: unknown): boolean {
+  if (!(error instanceof CliError)) return false;
+  const status = error.details.http_status;
+  return (
+    error.code === "connection_failed" ||
+    status === 408 ||
+    (typeof status === "number" && status >= 500 && status < 600)
+  );
+}
+
+// A failed status read can be repeated by ID. A lost submit response cannot
+// be replayed safely, even when the transport reports a connection failure.
+async function requestLocalVideo(
+  runtime: ConnectorRuntime,
+  input: Json,
+  endpoint: string,
+  body: string | Blob,
+  jobId?: string,
+): Promise<Json> {
+  let response: Response;
+  try {
+    if (!jobId) runtime.writeAttempts++;
+    response = await runtime.context.client.request(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+  } catch (error) {
+    if (!(error instanceof CliError)) throw error;
+    if (
+      !isVideoTransportError(error) &&
+      !(
+        error.code === "dependency_unavailable" &&
+        error.details.http_status === undefined
+      )
+    )
+      throw error;
+    // TeamHub rejects a fenced submit or a missing engine before a job
+    // can start. Older relays also use dependency_unavailable for timeouts.
+    if (
+      !jobId &&
+      error.details.http_status === 503 &&
+      (error.code === "service_upgrading" ||
+        error.code === "provider_unavailable")
+    )
+      throw error;
+    throw videoResponseLost(input, jobId);
+  }
+  try {
+    const data = await readJsonBody(response);
+    requiredString(data.request_id, "local media request ID");
+    return data;
+  } catch {
+    throw videoResponseLost(input, jobId);
+  }
+}
+
+function videoResponseLost(input: Json, jobId?: string): CliError {
+  if (!jobId) {
+    return new CliError(
+      "outcome_unknown",
+      "Local video submission outcome is unknown. Received no job ID. Do not resubmit. Check the Local Computer for an existing job.",
+      { dispatched: true, retryable: false },
+    );
+  }
+  return resumableVideoError(
+    input,
+    jobId,
+    `The local status check for video job ${jobId} timed out or was interrupted. Completion is pending confirmation. Check this job again without resubmitting.`,
+  );
+}
+
+function resumableVideoError(
+  input: Json,
+  jobId: string,
+  message: string,
+): CliError {
+  const next =
+    sanitizeSuggestedCommand(localResumeCommand(input, jobId)) ??
+    sanitizeSuggestedCommand(
+      localResumeCommand({ ...input, output: undefined }, jobId),
+    );
+  return new CliError("connection_failed", message, {
+    request_id: jobId,
+    next_command: next,
+    retryable: true,
+  });
+}
+
 async function checkLocalJob(
   input: Json,
   runtime: ConnectorRuntime,
 ): Promise<Json> {
   const jobId = (input.jobIds as string[])[0]!;
-  const response = await runtime.context.client.request(
-    `/api/agent/v1/computer/local-media/jobs/${encodeURIComponent(jobId)}`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    },
-  );
-  const data = await readJsonBody(response);
+  const endpoint = `/api/agent/v1/computer/local-media/jobs/${encodeURIComponent(jobId)}`;
+  const data =
+    input.type === "video"
+      ? await requestLocalVideo(runtime, input, endpoint, "{}", jobId)
+      : await readJsonBody(
+          await runtime.context.client.request(endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          }),
+        );
   return formatLocalJobResult(data, input, runtime);
 }
 
@@ -510,15 +608,14 @@ async function generateLocalVideo(
     disallow_soft_yield: parameters.disallow_soft_yield,
   });
 
-  const response = await runtime.context.client.request(
+  const data = await requestLocalVideo(
+    runtime,
+    input,
     "/api/agent/v1/computer/local-media/videos/generations",
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    },
+    // The HTTP client only retries repeatable bodies on an upgrade fence.
+    // Keep even a fenced generation POST single-shot.
+    new Blob([JSON.stringify(body)], { type: "application/json" }),
   );
-  const data = await readJsonBody(response);
   return formatLocalJobResult(data, { ...input, model }, runtime);
 }
 

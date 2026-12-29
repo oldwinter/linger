@@ -3,9 +3,11 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  atomicPrivate,
   composeProject,
   instanceRoot,
   loadInstance,
+  privateDirectory,
 } from "@linger/local-installation/instance";
 import { describe, expect, it, vi } from "vitest";
 
@@ -80,10 +82,9 @@ async function setupLocalRestartTestEnv(withInstance: boolean) {
   );
   const writeInstanceFile = async () => {
     const instRoot = instanceRoot({ name: "desktop", home });
-    await mkdir(path.join(instRoot, "native", "processes"), {
-      recursive: true,
-    });
-    await writeFile(
+    await privateDirectory(instRoot);
+    await privateDirectory(path.join(instRoot, "native", "processes"));
+    await atomicPrivate(
       path.join(instRoot, "instance.json"),
       JSON.stringify({
         schemaVersion: 1,
@@ -107,7 +108,6 @@ async function setupLocalRestartTestEnv(withInstance: boolean) {
           },
         },
       }),
-      { encoding: "utf8", mode: 0o600 },
     );
   };
   if (withInstance) {
@@ -1452,8 +1452,9 @@ describe("ResourceManagerBridge", () => {
     try {
       const instRoot = instanceRoot({ name: "desktop", home });
       const processesDir = path.join(instRoot, "native", "processes");
-      await mkdir(processesDir, { recursive: true, mode: 0o700 });
-      await writeFile(
+      await privateDirectory(instRoot);
+      await privateDirectory(processesDir);
+      await atomicPrivate(
         path.join(instRoot, "instance.json"),
         JSON.stringify({
           schemaVersion: 1,
@@ -1467,14 +1468,12 @@ describe("ResourceManagerBridge", () => {
           computerConfig: path.join(instRoot, "computer", "config.json"),
           computerExecutable: "linger-computer",
         }),
-        { mode: 0o600 },
       );
-      await writeFile(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+      await atomicPrivate(path.join(instRoot, "native.env"), "");
       // Write a corrupt teamhub.json process record so inspectNativeProcesses throws.
-      await writeFile(
+      await atomicPrivate(
         path.join(processesDir, "teamhub.json"),
         "{not valid json",
-        { mode: 0o600 },
       );
 
       const bridge = new ResourceManagerBridge({
@@ -1506,9 +1505,7 @@ describe("ResourceManagerBridge", () => {
 
       // Also verify a 0-byte truncated process record (e.g. power-loss empty
       // teamhub.json) is reported as status="unknown", NEVER as "stopped"!
-      await writeFile(path.join(processesDir, "teamhub.json"), "", {
-        mode: 0o600,
-      });
+      await atomicPrivate(path.join(processesDir, "teamhub.json"), "");
       const zeroByteSnap = await bridge.getSnapshot();
       const zeroByteTeamhub = zeroByteSnap.coreServices.find(
         (s) => s.id === "teamhub",

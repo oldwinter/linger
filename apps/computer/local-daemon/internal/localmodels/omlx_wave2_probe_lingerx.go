@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -213,10 +214,19 @@ func ParseOMLXCacheProbe(body []byte, fallbackModelID string, now time.Time) (OM
 	coldTokens := firstPositiveInt(doc.ColdSSDTokens, doc.SSDTokens, doc.ColdTokens)
 	missTokens := firstPositiveInt(doc.MissTokens, doc.UncachedToks)
 
+	hotBlockWeight := float64(hotBlocks)
+	coldBlockWeight := float64(coldBlocks)
+	missBlockWeight := float64(missBlocks)
+	hotTokenWeight := float64(hotTokens)
+	coldTokenWeight := float64(coldTokens)
+	missTokenWeight := float64(missTokens)
+
 	if len(doc.Blocks) > 0 {
 		var (
-			aggHotBlocks, aggColdBlocks, aggMissBlocks int64
-			aggHotTokens, aggColdTokens, aggMissTokens int64
+			aggHotBlocks, aggColdBlocks, aggMissBlocks                int64
+			aggHotTokens, aggColdTokens, aggMissTokens                int64
+			aggHotBlockWeight, aggColdBlockWeight, aggMissBlockWeight float64
+			aggHotTokenWeight, aggColdTokenWeight, aggMissTokenWeight float64
 		)
 		for _, blk := range doc.Blocks {
 			state := strings.ToLower(strings.TrimSpace(blk.State))
@@ -227,45 +237,60 @@ func ParseOMLXCacheProbe(body []byte, fallbackModelID string, now time.Time) (OM
 				state = strings.ToLower(strings.TrimSpace(blk.Status))
 			}
 			toks := max(blk.Tokens, 0)
+			tokWeight := float64(toks)
 			switch state {
 			case "hot", "ram", "hot_ram", "memory", "hit_ram":
-				aggHotBlocks++
-				aggHotTokens += toks
+				aggHotBlocks = saturatingAddInt64(aggHotBlocks, 1)
+				aggHotTokens = saturatingAddInt64(aggHotTokens, toks)
+				aggHotBlockWeight++
+				aggHotTokenWeight += tokWeight
 			case "ssd", "cold", "cold_ssd", "disk", "paged_ssd", "hit_ssd":
-				aggColdBlocks++
-				aggColdTokens += toks
+				aggColdBlocks = saturatingAddInt64(aggColdBlocks, 1)
+				aggColdTokens = saturatingAddInt64(aggColdTokens, toks)
+				aggColdBlockWeight++
+				aggColdTokenWeight += tokWeight
 			default:
-				aggMissBlocks++
-				aggMissTokens += toks
+				aggMissBlocks = saturatingAddInt64(aggMissBlocks, 1)
+				aggMissTokens = saturatingAddInt64(aggMissTokens, toks)
+				aggMissBlockWeight++
+				aggMissTokenWeight += tokWeight
 			}
 		}
 		if hotBlocks == 0 {
 			hotBlocks = aggHotBlocks
+			hotBlockWeight = aggHotBlockWeight
 		}
 		if coldBlocks == 0 {
 			coldBlocks = aggColdBlocks
+			coldBlockWeight = aggColdBlockWeight
 		}
 		if missBlocks == 0 {
 			missBlocks = aggMissBlocks
+			missBlockWeight = aggMissBlockWeight
 		}
 		if hotTokens == 0 {
 			hotTokens = aggHotTokens
+			hotTokenWeight = aggHotTokenWeight
 		}
 		if coldTokens == 0 {
 			coldTokens = aggColdTokens
+			coldTokenWeight = aggColdTokenWeight
 		}
 		if missTokens == 0 {
 			missTokens = aggMissTokens
+			missTokenWeight = aggMissTokenWeight
 		}
 	}
 
-	totalBlocks := doc.TotalBlocks
-	if totalBlocks <= 0 {
-		totalBlocks = hotBlocks + coldBlocks + missBlocks
+	explicitTotalBlocks := firstPositiveInt(doc.TotalBlocks)
+	totalBlocks := explicitTotalBlocks
+	if totalBlocks == 0 {
+		totalBlocks = saturatingAddInt64(hotBlocks, coldBlocks, missBlocks)
 	}
-	totalTokens := firstPositiveInt(doc.TotalTokens, doc.PromptTokens)
-	if totalTokens <= 0 {
-		totalTokens = hotTokens + coldTokens + missTokens
+	explicitTotalTokens := firstPositiveInt(doc.TotalTokens, doc.PromptTokens)
+	totalTokens := explicitTotalTokens
+	if totalTokens == 0 {
+		totalTokens = saturatingAddInt64(hotTokens, coldTokens, missTokens)
 	}
 
 	computeRatio := func(explicit ...*float64) (float64, bool) {
@@ -283,30 +308,42 @@ func ParseOMLXCacheProbe(body []byte, fallbackModelID string, now time.Time) (OM
 	hitRatio, hasHitRatio := computeRatio(doc.CacheHitRatio, doc.HitRatio)
 
 	switch {
-	case totalTokens > 0 && (hotTokens > 0 || coldTokens > 0 || missTokens > 0):
-		denom := float64(totalTokens)
-		if !hasHotRatio {
-			hotRatio = clampRatio01(float64(hotTokens) / denom)
+	case hotTokenWeight > 0 || coldTokenWeight > 0 || missTokenWeight > 0:
+		tokenSum := hotTokenWeight + coldTokenWeight + missTokenWeight
+		denom := max(float64(explicitTotalTokens), tokenSum)
+		if denom > 0 && !math.IsNaN(denom) && !math.IsInf(denom, 0) {
+			if !hasHotRatio {
+				hotRatio = clampRatio01(hotTokenWeight / denom)
+			}
+			if !hasColdRatio {
+				coldRatio = clampRatio01(coldTokenWeight / denom)
+			}
+			if !hasMissRatio {
+				missRatio = clampRatio01(missTokenWeight / denom)
+			}
+			if !hasHitRatio && !hasHotRatio && !hasColdRatio {
+				hitRatio = clampRatio01((hotTokenWeight + coldTokenWeight) / denom)
+			}
 		}
-		if !hasColdRatio {
-			coldRatio = clampRatio01(float64(coldTokens) / denom)
-		}
-		if !hasMissRatio {
-			missRatio = clampRatio01(float64(missTokens) / denom)
-		}
-	case totalBlocks > 0:
-		denom := float64(totalBlocks)
-		if !hasHotRatio {
-			hotRatio = clampRatio01(float64(hotBlocks) / denom)
-		}
-		if !hasColdRatio {
-			coldRatio = clampRatio01(float64(coldBlocks) / denom)
-		}
-		if !hasMissRatio {
-			missRatio = clampRatio01(float64(missBlocks) / denom)
+	case hotBlockWeight > 0 || coldBlockWeight > 0 || missBlockWeight > 0:
+		blockSum := hotBlockWeight + coldBlockWeight + missBlockWeight
+		denom := max(float64(explicitTotalBlocks), blockSum)
+		if denom > 0 && !math.IsNaN(denom) && !math.IsInf(denom, 0) {
+			if !hasHotRatio {
+				hotRatio = clampRatio01(hotBlockWeight / denom)
+			}
+			if !hasColdRatio {
+				coldRatio = clampRatio01(coldBlockWeight / denom)
+			}
+			if !hasMissRatio {
+				missRatio = clampRatio01(missBlockWeight / denom)
+			}
+			if !hasHitRatio && !hasHotRatio && !hasColdRatio {
+				hitRatio = clampRatio01((hotBlockWeight + coldBlockWeight) / denom)
+			}
 		}
 	}
-	if !hasHitRatio {
+	if !hasHitRatio && (hasHotRatio || hasColdRatio) {
 		hitRatio = clampRatio01(hotRatio + coldRatio)
 	}
 
@@ -646,6 +683,22 @@ func parseOMLXLoRAAdapterObject(item map[string]any) (active bool, valid bool) {
 		}
 	}
 	return adapterActiveByName && explicitEnabled, true
+}
+
+// saturatingAddInt64 sums non-negative int64 counters, clamping negative values
+// to zero and saturating at math.MaxInt64 without signed overflow.
+func saturatingAddInt64(vals ...int64) int64 {
+	var total int64
+	for _, v := range vals {
+		if v <= 0 {
+			continue
+		}
+		if total > math.MaxInt64-v {
+			return math.MaxInt64
+		}
+		total += v
+	}
+	return total
 }
 
 // DetectOMLXSettingsSpeculativeConflicts inspects an upstream oMLX model

@@ -24,6 +24,13 @@ const (
 	ToolSendSlack       = "send_slack"
 	ToolListCalendar    = "list_calendar"
 	ToolFindFreeTime    = "find_free_time"
+
+	// Calendar drafts stay in the call until the user confirms the latest revision.
+	ToolDraftCalendarEvent   = "draft_calendar_event"
+	ToolReviseCalendarEvent  = "revise_calendar_event"
+	ToolGetCalendarDraft     = "get_calendar_draft"
+	ToolDiscardCalendarDraft = "discard_calendar_draft"
+	ToolConfirmCalendarEvent = "confirm_calendar_event"
 )
 
 // ConnectorVersions are the toolkit versions the calls are pinned to: the
@@ -145,7 +152,7 @@ var AppTools = []Tool{
 	},
 	{
 		Name:        ToolFindFreeTime,
-		Description: "Find when the user is free on their Google Calendar between from and to, in slots of at least minutes (default 30). It only reads and never books; booking is start_task. " + accountChoice,
+		Description: "Find when the user is free on their Google Calendar between from and to, in slots of at least minutes (default 30). It only reads and never books; use draft_calendar_event to book. " + accountChoice,
 		Parameters: objectSchema([]string{"from", "to"}, map[string]any{
 			"from":    stringProperty("Start, local YYYY-MM-DD or RFC 3339"),
 			"to":      stringProperty("End, local YYYY-MM-DD (exclusive) or RFC 3339"),
@@ -153,6 +160,65 @@ var AppTools = []Tool{
 			"account": stringProperty("Optional calendar account"),
 		}),
 	},
+	{
+		Name:        ToolDraftCalendarEvent,
+		Description: "Draft one Google Calendar event here before booking. RFC 3339 start, optional end or duration_minutes (default 60). Ask for approval. Never book via start_task.",
+		Parameters:  calendarEventSchema(false),
+	},
+	{
+		Name:        ToolReviseCalendarEvent,
+		Description: "Change only supplied draft fields. RFC 3339 start keeps duration unless end or duration_minutes is given. Ask again.",
+		Parameters:  calendarEventSchema(true),
+	},
+	{
+		Name:        ToolGetCalendarDraft,
+		Description: "Read this call's current calendar draft.",
+		Parameters:  objectSchema(nil, map[string]any{}),
+	},
+	{
+		Name:        ToolDiscardCalendarDraft,
+		Description: "Cancel this draft without booking.",
+		Parameters:  objectSchema([]string{"draft_id", "revision"}, calendarDraftRef()),
+	},
+	{
+		Name:        ToolConfirmCalendarEvent,
+		Description: "Book only after explicit approval of the latest draft in a later user turn. Never retry an unknown outcome.",
+		Parameters:  calendarConfirmationSchema(),
+	},
+}
+
+func calendarDraftRef() map[string]any {
+	return map[string]any{
+		"draft_id": stringProperty("Current calendar draft ID"),
+		"revision": map[string]any{"type": "integer", "minimum": 1},
+	}
+}
+
+func calendarEventSchema(revise bool) map[string]any {
+	fields := map[string]any{
+		"title":            stringProperty("Event title"),
+		"start":            stringProperty("RFC 3339 timestamp with offset"),
+		"end":              stringProperty("RFC 3339 timestamp with offset"),
+		"duration_minutes": map[string]any{"type": "integer", "minimum": 1},
+		"location":         stringProperty("Event location"),
+		"notes":            stringProperty("Event description"),
+		"attendees":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Email addresses to invite"},
+	}
+	if revise {
+		for key, value := range calendarDraftRef() {
+			fields[key] = value
+		}
+		return objectSchema([]string{"draft_id", "revision"}, fields)
+	}
+	fields["account"] = stringProperty("Optional calendar account")
+	return objectSchema([]string{"title", "start"}, fields)
+}
+
+func calendarConfirmationSchema() map[string]any {
+	fields := calendarDraftRef()
+	fields["confirmation_token"] = stringProperty("Token from the latest revision")
+	fields["confirmed"] = map[string]any{"type": "boolean", "description": "The user explicitly approved this revision"}
+	return objectSchema([]string{"draft_id", "revision", "confirmation_token", "confirmed"}, fields)
 }
 
 const slackPerson = "A person is found among the user's colleagues in this app and then on Slack by their email: person_not_found or person_ambiguous (ask which one, using candidates), slack_user_not_found (ask for their Slack email). "

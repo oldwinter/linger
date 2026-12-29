@@ -31,6 +31,58 @@ const DEFAULT_PER_SERVICE_SAVED_BYTES = Math.round(
 const SPA_RENDERER_SAVED_BYTES = 180 * 1024 * 1024;
 const BASELINE_PROBE_TIMEOUT_MS = 1_500;
 
+function sanitizeControllerErrorText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("[object Object]")) return "";
+  return trimmed;
+}
+
+function extractControllerErrorText(value: unknown, seen: Set<object>): string {
+  if (value == null) return "";
+  if (typeof value === "string") return sanitizeControllerErrorText(value);
+  if (typeof value !== "object" || Array.isArray(value)) return "";
+  if (seen.has(value)) return "";
+  seen.add(value);
+  try {
+    if ("message" in value) {
+      const msg =
+        typeof value.message === "string"
+          ? sanitizeControllerErrorText(value.message)
+          : extractControllerErrorText(value.message, seen);
+      if (msg) return msg;
+    }
+    if ("error" in value) {
+      const nestedErr = extractControllerErrorText(value.error, seen);
+      if (nestedErr) return nestedErr;
+    }
+    if ("detail" in value) {
+      const detail = extractControllerErrorText(value.detail, seen);
+      if (detail) return detail;
+    }
+    if ("reason" in value) {
+      const reason = extractControllerErrorText(value.reason, seen);
+      if (reason) return reason;
+    }
+    if ("code" in value) {
+      const code = sanitizeControllerErrorText(value.code);
+      if (code) return code;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+export function formatControllerError(
+  err: unknown,
+  fallback = "Unknown error",
+): string {
+  const extracted = extractControllerErrorText(err, new Set());
+  if (extracted) return extracted;
+  return sanitizeControllerErrorText(fallback) || "Unknown error";
+}
+
 function isIpv4Loopback(addr: string): boolean {
   const parts = addr.split(".");
   if (parts.length !== 4) return false;
@@ -359,7 +411,7 @@ export class GatewayModeController implements Module {
       try {
         await targets.coreModules?.setGatewayModeSuspended(true);
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
+        const msg = formatControllerError(error);
         coldBootErrors.push(`Core modules suspend failed: ${msg}`);
         ctx.log.warn("gateway_mode.standalone_cold_boot_modules_failed", {
           error: msg,
@@ -385,7 +437,7 @@ export class GatewayModeController implements Module {
             );
           }
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
+          const msg = formatControllerError(error);
           coldBootErrors.push(`Standalone daemon failed: ${msg}`);
           ctx.log.warn("gateway_mode.standalone_cold_boot_daemon_failed", {
             error: msg,
@@ -423,7 +475,7 @@ export class GatewayModeController implements Module {
           await targets.localServer?.suspendRecovery("gateway_mode");
       } catch (error) {
         servicesVerifiedStopped = false;
-        const msg = error instanceof Error ? error.message : String(error);
+        const msg = formatControllerError(error);
         coldBootErrors.push(`Recovery hold failed: ${msg}`);
         ctx.log.warn("gateway_mode.cold_boot_recovery_hold_failed", {
           error: msg,
@@ -433,7 +485,7 @@ export class GatewayModeController implements Module {
       try {
         await targets.coreModules?.setGatewayModeSuspended(true);
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
+        const msg = formatControllerError(error);
         coldBootErrors.push(`Core modules suspend failed: ${msg}`);
         ctx.log.warn("gateway_mode.cold_boot_modules_suspend_failed", {
           error: msg,
@@ -444,7 +496,7 @@ export class GatewayModeController implements Module {
           await targets.localServer.reconcileGatewayModeStrayServices();
         } catch (error) {
           servicesVerifiedStopped = false;
-          const msg = error instanceof Error ? error.message : String(error);
+          const msg = formatControllerError(error);
           coldBootErrors.push(`Service reconciliation failed: ${msg}`);
           ctx.log.warn("gateway_mode.cold_boot_reconcile_failed", {
             error: msg,
@@ -470,7 +522,7 @@ export class GatewayModeController implements Module {
             });
           }
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
+          const msg = formatControllerError(error);
           coldBootErrors.push(`Daemon mode failed: ${msg}`);
           ctx.log.warn("gateway_mode.cold_boot_daemon_mode_failed", {
             error: msg,
@@ -837,7 +889,7 @@ export class GatewayModeController implements Module {
       }
       return mode === "full" || mode === "gateway_only" ? { mode } : {};
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatControllerError(error);
       this.#ctx?.log.warn("gateway_mode.daemon_mode_readback_failed", {
         error: message,
       });
@@ -1228,7 +1280,7 @@ export class GatewayModeController implements Module {
       });
       return { ok: true, state: this.#state };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatControllerError(error);
       ctx.log.error("gateway_mode.enter_failed", { error: message });
 
       // Strict reverse-order compensation for every attempted step so LingerX
@@ -1264,7 +1316,7 @@ export class GatewayModeController implements Module {
             }
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to restore Local Computer Daemon to full mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to restore Local Computer Daemon to full mode: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1293,7 +1345,7 @@ export class GatewayModeController implements Module {
             }
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to resume local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to resume local backend services: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1302,7 +1354,7 @@ export class GatewayModeController implements Module {
             await targets.coreModules.setGatewayModeSuspended(false);
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to restore desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to restore desktop core modules: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1311,7 +1363,7 @@ export class GatewayModeController implements Module {
             ctx.config.update({ appMode: "full" });
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to revert appMode config to full: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to revert appMode config to full: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1328,7 +1380,7 @@ export class GatewayModeController implements Module {
           }
         } catch (rollbackErr) {
           compensationErrors.push(
-            `Failed to align appMode config with gateway_only daemon: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            `Failed to align appMode config with gateway_only daemon: ${formatControllerError(rollbackErr)}`,
           );
         }
       }
@@ -1561,7 +1613,7 @@ export class GatewayModeController implements Module {
       });
       return { ok: true, state: this.#state };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatControllerError(error);
       ctx.log.error("gateway_mode.exit_failed", { error: message });
 
       // Strict reverse-order compensation back to Gateway Mode unless the
@@ -1602,7 +1654,7 @@ export class GatewayModeController implements Module {
             }
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to restore Local Computer Daemon to gateway_only mode: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1627,7 +1679,7 @@ export class GatewayModeController implements Module {
             );
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to open full workspace window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to open full workspace window: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1637,7 +1689,7 @@ export class GatewayModeController implements Module {
           }
         } catch (rollbackErr) {
           compensationErrors.push(
-            `Failed to align appMode config with full daemon: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            `Failed to align appMode config with full daemon: ${formatControllerError(rollbackErr)}`,
           );
         }
       } else {
@@ -1646,7 +1698,7 @@ export class GatewayModeController implements Module {
             await targets.coreModules.setGatewayModeSuspended(true);
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to re-suspend desktop core modules: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1657,7 +1709,7 @@ export class GatewayModeController implements Module {
                 await targets.localServer.suspendRecovery("gateway_mode");
             } catch (rollbackErr) {
               compensationErrors.push(
-                `Failed to re-acquire recovery hold: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+                `Failed to re-acquire recovery hold: ${formatControllerError(rollbackErr)}`,
               );
             }
           }
@@ -1668,7 +1720,7 @@ export class GatewayModeController implements Module {
             servicesReStopped = true;
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to re-stop local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to re-stop local backend services: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1677,7 +1729,7 @@ export class GatewayModeController implements Module {
             ctx.config.update({ appMode: "gateway" });
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to revert appMode config to gateway: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to revert appMode config to gateway: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -1823,7 +1875,7 @@ export class GatewayModeController implements Module {
       });
       return { ok: true, state: this.#state };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatControllerError(error);
       ctx.log.error("gateway_mode.degraded_exit_retry_failed", {
         error: message,
       });
@@ -1951,7 +2003,7 @@ export class GatewayModeController implements Module {
       });
       return { ok: true, state: this.#state };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatControllerError(error);
       ctx.log.error("gateway_mode.standalone_enter_failed", { error: message });
       if (modulesSuspended && targets.coreModules) {
         await targets.coreModules
@@ -2143,7 +2195,7 @@ export class GatewayModeController implements Module {
             });
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to revert standalone config flags: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to revert standalone config flags: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -2152,7 +2204,7 @@ export class GatewayModeController implements Module {
             targets.windows.showGatewayConsole();
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to restore Gateway Console window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to restore Gateway Console window: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -2162,7 +2214,7 @@ export class GatewayModeController implements Module {
           } catch (rollbackErr) {
             modulesRollbackFailed = true;
             compensationErrors.push(
-              `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to re-suspend desktop core modules: ${formatControllerError(rollbackErr)}`,
             );
           }
         }
@@ -2200,7 +2252,7 @@ export class GatewayModeController implements Module {
               } catch (rollbackErr) {
                 daemonRollbackFailed = true;
                 compensationErrors.push(
-                  `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+                  `Failed to restore Local Computer Daemon to gateway_only mode: ${formatControllerError(rollbackErr)}`,
                 );
               }
             }
@@ -2540,7 +2592,7 @@ export class GatewayModeController implements Module {
       });
       return { ok: true, state: this.#state };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatControllerError(error);
       ctx.log.error("gateway_mode.standalone_upgrade_complete_failed", {
         error: message,
       });
@@ -2586,11 +2638,11 @@ export class GatewayModeController implements Module {
       if (status.running) return undefined;
       const started = await gw.start();
       if (!started.ok) {
-        return started.message || started.code;
+        return formatControllerError(started);
       }
       return undefined;
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return formatControllerError(error);
     }
   }
 

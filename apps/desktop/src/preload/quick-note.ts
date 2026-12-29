@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 
+import placementLabels from "../i18n/locales/quick-panel-display.json" with { type: "json" };
 import {
   QUICK_NOTE_IPC,
   type LingerQuickNoteApi,
@@ -11,6 +12,7 @@ import {
   type QuickPanelAskStartInput,
   type QuickPanelContext,
   type QuickPanelDispatchResult,
+  type QuickPanelDisplayState,
   type QuickPanelMode,
   type QuickPanelPromoteResult,
 } from "../shared/quick-note.js";
@@ -25,6 +27,7 @@ const surface =
 const shadowInset = process.platform === "win32" ? 16 : 0;
 
 const api: LingerQuickNoteApi = {
+  placementLabels,
   platform: process.platform as LingerQuickNoteApi["platform"],
   surface,
   shadowInset,
@@ -75,6 +78,18 @@ const api: LingerQuickNoteApi = {
   openRoom: (roomId: string) =>
     ipcRenderer.send(QUICK_NOTE_IPC.openRoom, roomId),
   startPointChat: () => ipcRenderer.send(QUICK_NOTE_IPC.startPointChat),
+  getPlacement: () =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.getPlacement,
+    ) as Promise<QuickPanelDisplayState>,
+  setPlacement: (choice) =>
+    ipcRenderer.invoke(QUICK_NOTE_IPC.setPlacement, choice) as Promise<void>,
+  onPlacementChanged: (callback) => {
+    const listener = (_event: unknown, state: QuickPanelDisplayState): void =>
+      callback(state);
+    ipcRenderer.on(QUICK_NOTE_IPC.placementChanged, listener);
+    return () => ipcRenderer.off(QUICK_NOTE_IPC.placementChanged, listener);
+  },
   resize: (height: number) => ipcRenderer.send(QUICK_NOTE_IPC.resize, height),
   onModeChanged: (callback) => {
     const listener = (_event: unknown, mode: QuickPanelMode): void =>

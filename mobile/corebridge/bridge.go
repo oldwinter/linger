@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -791,14 +792,17 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		if len(p.URL) > deeplink.MaxURILength {
+			return nil, "INVALID_DEEP_LINK", fmt.Errorf("%w (oversized: URI exceeds max length)", deeplink.ErrInvalidURI)
+		}
 		link, err := deeplink.Parse(p.URL)
 		if err != nil {
 			return nil, "INVALID_DEEP_LINK", err
 		}
 		if link.Kind == deeplink.KindPair {
-			r.store.SetPendingPairURI(link.RawURI)
+			r.store.SetPendingPairURI(p.URL)
 		} else {
-			r.store.SetPendingDeepLink(link.RawURI)
+			r.store.SetPendingDeepLink(p.URL)
 		}
 		r.coalescer.MarkDirty("core")
 		return map[string]any{"kind": link.Kind, "raw_uri": link.RawURI}, "", nil
@@ -2501,8 +2505,15 @@ func decodeBoundedBase64(encoded string, maxBytes int) ([]byte, string, error) {
 }
 
 func containsControlChar(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' || r == '\uFEFF' {
+			return true
+		}
+		if r == '\u200E' || r == '\u200F' || r == '\u061C' ||
+			(r >= '\u202A' && r <= '\u202E') || (r >= '\u2066' && r <= '\u2069') {
 			return true
 		}
 	}
@@ -2510,26 +2521,26 @@ func containsControlChar(s string) bool {
 }
 
 func classifyQRPayload(raw string) QRDecodeResultDTO {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return QRDecodeResultDTO{Found: false}
-	}
-	if len(trimmed) > maxQRDecodedTextBytes {
+	if len(raw) > maxQRDecodedTextBytes {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload exceeds maximum length",
 		}
 	}
-	if containsControlChar(trimmed) {
+	if containsControlChar(raw) {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload contains invalid control characters",
 		}
 	}
-	if discovery.IsRelayPairingURI(trimmed) {
-		rp, err := discovery.ParseRelayPairingURI(trimmed)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return QRDecodeResultDTO{Found: false}
+	}
+	if discovery.IsRelayPairingURI(raw) {
+		rp, err := discovery.ParseRelayPairingURI(raw)
 		if err == nil {
 			return QRDecodeResultDTO{
 				Found:                 true,
@@ -2550,7 +2561,7 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			Error:        err.Error(),
 		}
 	}
-	if cp, err := discovery.ParsePairingURI(trimmed); err == nil {
+	if cp, err := discovery.ParsePairingURI(raw); err == nil {
 		return QRDecodeResultDTO{
 			Found:        true,
 			Text:         trimmed,
@@ -2560,10 +2571,10 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			HostName:     cp.Name,
 		}
 	} else {
-		if link, dErr := deeplink.Parse(trimmed); dErr == nil && link.Kind != deeplink.KindPair {
+		if link, dErr := deeplink.Parse(raw); dErr == nil && link.Kind != deeplink.KindPair {
 			return QRDecodeResultDTO{
 				Found:        true,
-				Text:         trimmed,
+				Text:         link.RawURI,
 				IsPairingURI: false,
 				Kind:         string(link.Kind),
 			}

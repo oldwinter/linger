@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { formatCommandError, renderCommandError } from "./command-errors.js";
+import {
+  formatCommandError,
+  renderCommandError,
+  sanitizeSuggestedCommand,
+} from "./command-errors.js";
 import { CliError } from "./errors.js";
 
 const rejected = new CliError(
@@ -371,4 +375,241 @@ it("suggests wait approval using shared request_id validation for confirmation a
       `timeout:${badId}`,
     ).toBeUndefined();
   }
+});
+
+it("accepts safe single-quoted Windows paths and existing valid suggested commands", () => {
+  const validCommands = [
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-123\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\vitest-1\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\PROGRA~1\\App\\out.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\LINGER~1\\SNOWFA~1.MP4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Alice Smith\\My Videos\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '\\\\fileserver\\share\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '\\\\fileserver\\share\\RUNNER~1\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Caf\u00e9\\vid\u00e9o.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output='C:\\Users\\Alice\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '-output.mp4'",
+    'teamhub meetings speakers set cap_01 speaker_0 --display-name="-Director" --dry-run --json',
+    'teamhub meetings speakers set cap_01 speaker_0 --display-name "O\'Brien" --dry-run --json',
+    'teamhub capabilities search "local image" --json',
+    "teamhub doctor --json",
+  ];
+  for (const command of validCommands) {
+    expect(sanitizeSuggestedCommand(command), command).toBe(command);
+  }
+
+  // Exact 500-character Windows command boundary is accepted.
+  const prefix =
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\";
+  const suffix = "\\snow.mp4'";
+  const exact500 = `${prefix}${"a".repeat(500 - prefix.length - suffix.length)}${suffix}`;
+  expect(exact500.length).toBe(500);
+  expect(sanitizeSuggestedCommand(exact500)).toBe(exact500);
+});
+
+it("rejects unsafe backslashes, trailing backslash escapes, unbalanced quotes, metacharacters, and overlong Windows commands", () => {
+  const prefix =
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\";
+  const suffix = "\\snow.mp4'";
+  const over500 = `${prefix}${"a".repeat(501 - prefix.length - suffix.length)}${suffix}`;
+  expect(over500.length).toBe(501);
+
+  const rejectedCommands = [
+    // Unquoted backslashes
+    "teamhub video-gen --output C:\\Users\\a\\snow.mp4",
+    "teamhub models status \\nwhoami",
+    // Double-quoted backslashes and quote breakouts
+    'teamhub video-gen --output "C:\\Users\\a\\snow.mp4"',
+    'teamhub video-gen --output "C:\\dir\\" --flag"',
+    'teamhub video-gen --output "foo\\" ; id"',
+    // Trailing backslash before closing single quote (fish / backslash-lexer escape hazard)
+    "teamhub video-gen --output 'C:\\out\\'",
+    "teamhub video-gen --output 'C:\\'",
+    "teamhub video-gen --output 'C:\\out\\' --account ' --flag '",
+    // Unbalanced quotes, quote splicing, and double quote inside single quotes
+    "teamhub video-gen --output 'C:\\Users\\a\\snow.mp4",
+    'teamhub capabilities search "local image',
+    "teamhub video-gen --output 'C:\\Users\\a'\\''b\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\a''b\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\a'\"b\"",
+    "teamhub video-gen --output 'C:\\Users\\a\"b\\snow.mp4'",
+    "teamhub docs list foo'bar",
+    'teamhub docs list foo"bar',
+    // Unquoted and double-quoted tildes, tilde expansion, and non-8.3 tildes
+    "teamhub foo ~/bar",
+    "teamhub foo ~root",
+    "teamhub video-gen --output C:\\Users\\RUNNER~1\\snow.mp4",
+    'teamhub video-gen --output "C:\\Users\\RUNNER~1\\snow.mp4"',
+    "teamhub video-gen --output '~/secret.mp4'",
+    "teamhub video-gen --output '~root/secret.mp4'",
+    "teamhub video-gen --output 'foo ~bar'",
+    "teamhub video-gen --output 'foo~'",
+    "teamhub video-gen --output 'foo~bar'",
+    "teamhub video-gen --output 'foo~1'",
+    "teamhub video-gen --output '%~dp0'",
+    "teamhub video-gen --output 'C:\\Users\\~1\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\~root\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~0\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~1~2\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~123\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~1\\foo~bar\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~1\\'",
+    // Over-500-char Windows command
+    over500,
+    // Trailing control character
+    "teamhub video-gen --output 'C:\\Users\\a\\snow.mp4'\n",
+  ];
+  for (const command of rejectedCommands) {
+    expect(sanitizeSuggestedCommand(command), command).toBeUndefined();
+  }
+
+  // Every shell metacharacter and control/Bidi character is forbidden even inside single-quoted Windows paths.
+  const forbiddenChars = [
+    "&",
+    "|",
+    ";",
+    "<",
+    ">",
+    "$",
+    "`",
+    "%",
+    "!",
+    "^",
+    "(",
+    ")",
+    "{",
+    "}",
+    "*",
+    "?",
+    "[",
+    "]",
+    "#",
+    "~",
+    "\n",
+    "\r",
+    "\t",
+    "\0",
+    "\u202e",
+    "\u2028",
+    "\u2029",
+  ];
+  for (const ch of forbiddenChars) {
+    const candidate = `teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\a${ch}b\\snow.mp4'`;
+    expect(
+      sanitizeSuggestedCommand(candidate),
+      `char ${JSON.stringify(ch)}`,
+    ).toBeUndefined();
+  }
+});
+
+it("preserves valid optional flags in meetings speakers set 409 suggestions when display_name is unsanitizable", () => {
+  const conflict = new CliError(
+    "version_conflict",
+    "stale speaker version",
+    { http_status: 409 },
+    "remote",
+  );
+  const formatted = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: "contact_1",
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(formatted.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --wiki-contact-id contact_1 --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+  );
+
+  // An unsafe optional ID drops only that flag rather than wiping all valid flags.
+  const partialBad = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: "bad;id",
+      contact_document_id: "doc_1",
+      self: true,
+    },
+  });
+  expect(partialBad.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --dry-run --json',
+  );
+
+  // Leading-hyphen wiki_contact_id (even after trimming) is omitted because the CLI rejects leading hyphens on --wiki-contact-id.
+  const leadingDashWiki = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: " -contact_1 ",
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(leadingDashWiki.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+  );
+
+  // OpenAPI allows wiki_contact_id up to 256 characters; 121-char and 256-char IDs are preserved while 257-char IDs are omitted.
+  const wiki121 = "w".repeat(121);
+  const withWiki121 = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: wiki121,
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(withWiki121.suggested_command).toBe(
+    `teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --wiki-contact-id ${wiki121} --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json`,
+  );
+  expect(withWiki121.suggested_command?.length).toBe(282);
+
+  const wiki256 = "w".repeat(256);
+  const withWiki256 = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: wiki256,
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(withWiki256.suggested_command).toBe(
+    `teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --wiki-contact-id ${wiki256} --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json`,
+  );
+  expect(withWiki256.suggested_command?.length).toBe(417);
+
+  const wiki257 = "w".repeat(257);
+  const withWiki257 = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: wiki257,
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(withWiki257.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+  );
 });

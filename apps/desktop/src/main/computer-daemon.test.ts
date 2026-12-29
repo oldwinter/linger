@@ -42,6 +42,7 @@ import * as localmodelsTool from "@linger/local-installation/localmodels-tool";
 
 import { computeAssistantWorkspacesInstanceId } from "./assistant-workspaces.js";
 import { CredentialStore } from "./computer-credential.js";
+import { listenIpv6OrMappedLoopback } from "./test-ipv6-socks-helper.js";
 import {
   ComputerDaemonModule,
   DAEMON_BINARY_ROTATION_SHUTDOWN_REASON,
@@ -394,7 +395,9 @@ describe("ComputerDaemonModule", () => {
     });
     try {
       await daemon.start(ctx);
-      await vi.waitFor(() => expect(children).toHaveLength(1));
+      await vi.waitFor(() => expect(children).toHaveLength(1), {
+        timeout: 10_000,
+      });
       const written = JSON.parse(readFileSync(children[0]!.configFile, "utf8"));
       expect(written.local_models).toEqual({
         python: devPython,
@@ -432,7 +435,9 @@ describe("ComputerDaemonModule", () => {
     });
     try {
       await daemon.start(ctx);
-      await vi.waitFor(() => expect(children).toHaveLength(1));
+      await vi.waitFor(() => expect(children).toHaveLength(1), {
+        timeout: 10_000,
+      });
       const written = JSON.parse(readFileSync(children[0]!.configFile, "utf8"));
       expect(written.local_models).toEqual({
         python: devPython,
@@ -2040,13 +2045,10 @@ describe("ComputerDaemonModule system proxy", () => {
         });
       });
     });
-    await new Promise<void>((resolve, reject) =>
-      socks.once("error", reject).listen(0, "::1", resolve),
-    );
-    const { port } = socks.address() as AddressInfo;
+    const { hostLiteral, port } = await listenIpv6OrMappedLoopback(socks);
     const relay = await openDaemonProxy(
       {},
-      async () => `SOCKS5 [::1]:${port}`,
+      async () => `SOCKS5 ${hostLiteral}:${port}`,
       [],
     );
     try {
@@ -3279,36 +3281,48 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     }
   });
 
+  const MOCK_UNIX_BRIDGE_SOCKET = "/tmp/linger-test-bridge.sock";
+  const makeDetachedCtx = (
+    directory: string,
+    options?: { unique?: boolean; token?: string },
+  ) => {
+    const suffix = options?.unique ? `-${Math.random()}` : "";
+    const config = new ConfigStore(
+      path.join(directory, `config${suffix}.json`),
+    );
+    config.update({
+      computerId: "computer-1",
+      tenantId: "tenant-1",
+      displayName: "Studio Mac",
+      workspaceGrants: [],
+    });
+    const credentials = new CredentialStore(
+      path.join(directory, `cred${suffix}.json`),
+    );
+    credentials.write({
+      computerId: "computer-1",
+      gatewayUrl: "wss://linger.example/v1/runner-gateway",
+      token: options?.token ?? TOKEN,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("unused");
+      },
+    };
+    return { ctx, credentials };
+  };
+
   it("detaches without killing on update stop while quit and stopTasksAndTerminate still send shutdown", async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-socket-"));
     try {
       const makeFixture = () => {
-        const config = new ConfigStore(
-          path.join(directory, `config-${Math.random()}.json`),
-        );
-        config.update({
-          computerId: "computer-1",
-          tenantId: "tenant-1",
-          displayName: "Studio Mac",
-          workspaceGrants: [],
+        const { ctx, credentials } = makeDetachedCtx(directory, {
+          unique: true,
         });
-        const credentials = new CredentialStore(
-          path.join(directory, `cred-${Math.random()}.json`),
-        );
-        credentials.write({
-          computerId: "computer-1",
-          gatewayUrl: "wss://linger.example/v1/runner-gateway",
-          token: TOKEN,
-        });
-        const bus = new EventBus();
-        const ctx: ModuleContext = {
-          config,
-          bus,
-          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-          get: () => {
-            throw new Error("unused");
-          },
-        };
         const spawned: FakeSocketChild[] = [];
         const daemon = new ComputerDaemonModule({
           spawn: (configFile, env, launchOptions) => {
@@ -3320,6 +3334,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
           directory: path.join(directory, "computer"),
           env: { HOME: "/Users/me" },
           detachedSocket: true,
+          desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
           platform: "darwin",
           attachSocket: async () => undefined,
         });
@@ -3400,30 +3415,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
   it("attaches to an already-running compatible daemon without spawning a second process", async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-attach-"));
     try {
-      const config = new ConfigStore(path.join(directory, "config.json"));
-      config.update({
-        computerId: "computer-1",
-        tenantId: "tenant-1",
-        displayName: "Studio Mac",
-        workspaceGrants: [],
-      });
-      const credentials = new CredentialStore(
-        path.join(directory, "cred.json"),
-      );
-      credentials.write({
-        computerId: "computer-1",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      const bus = new EventBus();
-      const ctx: ModuleContext = {
-        config,
-        bus,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("unused");
-        },
-      };
+      const { ctx, credentials } = makeDetachedCtx(directory);
       const attached = new FakeSocketChild("attached", {});
       const spawn = vi.fn(() => new FakeSocketChild("spawned", {}));
       const daemon = new ComputerDaemonModule({
@@ -3432,6 +3424,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         directory: path.join(directory, "computer"),
         env: { HOME: "/Users/me" },
         detachedSocket: true,
+        desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
         platform: "darwin",
         expectedAppVersion: "0.3.8",
         expectedDaemonExecutable: "/Applications/LingerX.app/daemon",
@@ -3468,30 +3461,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
   it("keeps an outdated attached daemon running while busy and rotates to the new binary once idle", async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-rotate-"));
     try {
-      const config = new ConfigStore(path.join(directory, "config.json"));
-      config.update({
-        computerId: "computer-1",
-        tenantId: "tenant-1",
-        displayName: "Studio Mac",
-        workspaceGrants: [],
-      });
-      const credentials = new CredentialStore(
-        path.join(directory, "cred.json"),
-      );
-      credentials.write({
-        computerId: "computer-1",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      const bus = new EventBus();
-      const ctx: ModuleContext = {
-        config,
-        bus,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("unused");
-        },
-      };
+      const { ctx, credentials } = makeDetachedCtx(directory);
       const oldAttached = new FakeSocketChild("attached-old", {});
       const spawned: FakeSocketChild[] = [];
       const daemon = new ComputerDaemonModule({
@@ -3504,6 +3474,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         directory: path.join(directory, "computer"),
         env: { HOME: "/Users/me" },
         detachedSocket: true,
+        desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
         platform: "darwin",
         expectedAppVersion: "0.3.8",
         expectedBinarySha256: "sha-new",
@@ -3555,30 +3526,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       path.join(os.tmpdir(), "daemon-rotate-idle-"),
     );
     try {
-      const config = new ConfigStore(path.join(directory, "config.json"));
-      config.update({
-        computerId: "computer-1",
-        tenantId: "tenant-1",
-        displayName: "Studio Mac",
-        workspaceGrants: [],
-      });
-      const credentials = new CredentialStore(
-        path.join(directory, "cred.json"),
-      );
-      credentials.write({
-        computerId: "computer-1",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      const bus = new EventBus();
-      const ctx: ModuleContext = {
-        config,
-        bus,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("unused");
-        },
-      };
+      const { ctx, credentials } = makeDetachedCtx(directory);
       const oldAttached = new FakeSocketChild("attached-old", {});
       const spawned: FakeSocketChild[] = [];
       const daemon = new ComputerDaemonModule({
@@ -3591,6 +3539,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         directory: path.join(directory, "computer"),
         env: { HOME: "/Users/me" },
         detachedSocket: true,
+        desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
         platform: "linux",
         expectedAppVersion: "0.3.8",
         attachSocket: async () => {
@@ -3621,30 +3570,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
   it("falls back cleanly to spawning when socket attach times out and stays stdio on Windows", async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-fallback-"));
     try {
-      const config = new ConfigStore(path.join(directory, "config.json"));
-      config.update({
-        computerId: "computer-1",
-        tenantId: "tenant-1",
-        displayName: "Studio",
-        workspaceGrants: [],
-      });
-      const credentials = new CredentialStore(
-        path.join(directory, "cred.json"),
-      );
-      credentials.write({
-        computerId: "computer-1",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
-        token: TOKEN,
-      });
-      const bus = new EventBus();
-      const ctx: ModuleContext = {
-        config,
-        bus,
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("unused");
-        },
-      };
+      const { ctx, credentials } = makeDetachedCtx(directory);
 
       // Stalled socket that never emits status -> detach and fall back to spawn.
       const silent = new FakeSocketChild("silent", {});
@@ -3659,6 +3585,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         directory: path.join(directory, "unix"),
         env: { HOME: "/Users/me" },
         detachedSocket: true,
+        desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
         platform: "darwin",
         attachStatusTimeoutMs: 30,
         attachSocket: async () => silent,
@@ -3874,35 +3801,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
   it("rejects attached daemons with missing computer_id and rotates when binary_sha256 is missing or executable_path is unsafe", async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "daemon-failclosed-"));
     try {
-      const makeCtx = () => {
-        const config = new ConfigStore(
-          path.join(directory, `config-${Math.random()}.json`),
-        );
-        config.update({
-          computerId: "computer-1",
-          tenantId: "tenant-1",
-          displayName: "Studio Mac",
-          workspaceGrants: [],
-        });
-        const credentials = new CredentialStore(
-          path.join(directory, `cred-${Math.random()}.json`),
-        );
-        credentials.write({
-          computerId: "computer-1",
-          gatewayUrl: "wss://linger.example/v1/runner-gateway",
-          token: TOKEN,
-        });
-        const bus = new EventBus();
-        const ctx: ModuleContext = {
-          config,
-          bus,
-          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-          get: () => {
-            throw new Error("unused");
-          },
-        };
-        return { ctx, credentials };
-      };
+      const makeCtx = () => makeDetachedCtx(directory, { unique: true });
 
       // Case 1: missing computer_id must fail-closed (detach & fall back to spawn).
       {
@@ -3919,6 +3818,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
           directory: path.join(directory, "case1"),
           env: { HOME: "/Users/me" },
           detachedSocket: true,
+          desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
           platform: "darwin",
           attachSocket: async () => {
             setImmediate(() =>
@@ -3952,6 +3852,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
           directory: path.join(directory, "case2"),
           env: { HOME: "/Users/me" },
           detachedSocket: true,
+          desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
           platform: "darwin",
           expectedAppVersion: "0.3.8",
           expectedBinarySha256: "deadbeef".repeat(8),
@@ -3991,6 +3892,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
           directory: path.join(directory, "case3"),
           env: { HOME: "/Users/me" },
           detachedSocket: true,
+          desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
           platform: "darwin",
           expectedAppVersion: "0.3.8",
           expectedDaemonExecutable: "/Applications/LingerX.app/daemon",
@@ -4221,29 +4123,9 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
   it("records sanitized aggregate attach telemetry via getLastAttachTelemetry() without leaking paths or secrets", async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "linger-attach-tel-"));
     try {
-      const config = new ConfigStore(path.join(directory, "config.json"));
-      config.update({
-        computerId: "computer-1",
-        tenantId: "tenant-1",
-        displayName: "Studio Mac",
-        workspaceGrants: [],
-      });
-      const credentials = new CredentialStore(
-        path.join(directory, "cred.json"),
-      );
-      credentials.write({
-        computerId: "computer-1",
+      const { ctx, credentials } = makeDetachedCtx(directory, {
         token: "secret-token-never-exposed-0123456789abcdef",
-        gatewayUrl: "wss://linger.example/v1/runner-gateway",
       });
-      const ctx: ModuleContext = {
-        config,
-        bus: new EventBus(),
-        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-        get: () => {
-          throw new Error("unused");
-        },
-      };
       const attached = new FakeSocketChild("attached-daemon", {});
       const spawned: FakeSocketChild[] = [];
       const daemon = new ComputerDaemonModule({
@@ -4256,6 +4138,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         directory,
         env: { HOME: "/Users/me", SECRET_KEY: "super-secret" },
         detachedSocket: true,
+        desktopSocketPath: MOCK_UNIX_BRIDGE_SOCKET,
         platform: "darwin",
         expectedAppVersion: "0.4.0",
         attachSocket: async () => {

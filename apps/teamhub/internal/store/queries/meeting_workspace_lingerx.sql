@@ -383,12 +383,21 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND template_id = sqlc.arg(template_id)::text;
 
 -- name: ResetSummaryConfigsForTemplate :exec
-UPDATE public.meeting_summary_configs
-SET template_id = NULL,
-    updated_at = clock_timestamp()
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND template_id = sqlc.arg(template_id)::text;
+WITH targets AS (
+    SELECT tenant_id, owner_actor_id, capture_session_id
+    FROM public.meeting_summary_configs
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND template_id = sqlc.arg(template_id)::text
+    ORDER BY capture_session_id ASC
+    FOR UPDATE
+)
+UPDATE public.meeting_summary_configs cfg
+SET template_id = NULL
+FROM targets
+WHERE cfg.tenant_id = targets.tenant_id
+  AND cfg.owner_actor_id = targets.owner_actor_id
+  AND cfg.capture_session_id = targets.capture_session_id;
 
 -- name: ListMeetingSeriesTemplateDefaults :many
 SELECT *
@@ -440,7 +449,39 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND capture_session_id = sqlc.arg(capture_session_id)::text;
 
--- name: UpsertMeetingSummaryConfig :one
+-- name: LockMeetingSummaryConfig :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended(
+        'meeting_summary_config:' || sqlc.arg(tenant_id)::text || ':' || sqlc.arg(owner_actor_id)::text || ':' || sqlc.arg(capture_session_id)::text,
+        0
+    )
+);
+
+-- name: LockMeetingSummaryTemplateForShare :exec
+SELECT 1
+FROM public.meeting_summary_templates
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND id = sqlc.arg(template_id)::text
+FOR SHARE;
+
+-- name: ConfirmWebMeetingSummaryConfig :one
+WITH resolved AS (
+    SELECT
+        CASE
+            WHEN sqlc.narg(template_id)::text IS NULL THEN NULL::text
+            WHEN sqlc.arg(template_is_builtin)::boolean THEN sqlc.narg(template_id)::text
+            WHEN EXISTS (
+                SELECT 1
+                FROM public.meeting_summary_templates tpl
+                WHERE tpl.tenant_id = sqlc.arg(tenant_id)::text
+                  AND tpl.owner_actor_id = sqlc.arg(owner_actor_id)::text
+                  AND tpl.id = sqlc.narg(template_id)::text
+            ) THEN sqlc.narg(template_id)::text
+            ELSE NULL::text
+        END AS template_id,
+        COALESCE(sqlc.narg(accepted_at)::timestamptz, clock_timestamp()) AS insert_at
+)
 INSERT INTO public.meeting_summary_configs (
     tenant_id,
     owner_actor_id,
@@ -451,56 +492,77 @@ INSERT INTO public.meeting_summary_configs (
     manual_requested_at,
     last_summary_memo_fused,
     updated_at
+)
+SELECT
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(capture_session_id)::text,
+    resolved.template_id,
+    sqlc.narg(length_mode)::text,
+    sqlc.narg(calendar_series_id)::text,
+    resolved.insert_at,
+    sqlc.arg(last_summary_memo_fused)::boolean,
+    resolved.insert_at
+FROM resolved
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET template_id = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+          OR sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.template_id
+        ELSE public.meeting_summary_configs.template_id
+    END,
+    length_mode = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+          OR sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.length_mode
+        ELSE public.meeting_summary_configs.length_mode
+    END,
+    calendar_series_id = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+          OR sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.calendar_series_id
+        ELSE public.meeting_summary_configs.calendar_series_id
+    END,
+    manual_requested_at = GREATEST(
+        COALESCE(public.meeting_summary_configs.manual_requested_at, '-infinity'::timestamptz),
+        COALESCE(
+            sqlc.narg(accepted_at)::timestamptz,
+            GREATEST(clock_timestamp(), public.meeting_summary_configs.updated_at + interval '1 microsecond')
+        )
+    ),
+    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
+    updated_at = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+        THEN GREATEST(clock_timestamp(), public.meeting_summary_configs.updated_at + interval '1 microsecond')
+        WHEN sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN sqlc.narg(accepted_at)::timestamptz
+        ELSE public.meeting_summary_configs.updated_at
+    END
+RETURNING *;
+
+-- name: ConfirmAgentMeetingSummaryConfig :one
+INSERT INTO public.meeting_summary_configs (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    manual_requested_at,
+    last_summary_memo_fused,
+    updated_at
 ) VALUES (
     sqlc.arg(tenant_id)::text,
     sqlc.arg(owner_actor_id)::text,
     sqlc.arg(capture_session_id)::text,
-    sqlc.narg(template_id)::text,
-    sqlc.narg(length_mode)::text,
-    sqlc.narg(calendar_series_id)::text,
-    sqlc.narg(manual_requested_at)::timestamptz,
+    COALESCE(sqlc.narg(accepted_at)::timestamptz, clock_timestamp()),
     sqlc.arg(last_summary_memo_fused)::boolean,
-    clock_timestamp()
+    'epoch'::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET template_id = EXCLUDED.template_id,
-    length_mode = EXCLUDED.length_mode,
-    calendar_series_id = EXCLUDED.calendar_series_id,
-    manual_requested_at = COALESCE(EXCLUDED.manual_requested_at, public.meeting_summary_configs.manual_requested_at),
-    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
-    updated_at = clock_timestamp()
+SET manual_requested_at = GREATEST(
+        COALESCE(public.meeting_summary_configs.manual_requested_at, '-infinity'::timestamptz),
+        COALESCE(sqlc.narg(accepted_at)::timestamptz, clock_timestamp())
+    ),
+    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused
 RETURNING *;
-
--- name: RestoreMeetingSummaryConfig :exec
-UPDATE public.meeting_summary_configs
-SET template_id = sqlc.narg(template_id)::text,
-    length_mode = sqlc.narg(length_mode)::text,
-    calendar_series_id = sqlc.narg(calendar_series_id)::text,
-    manual_requested_at = sqlc.narg(manual_requested_at)::timestamptz,
-    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR sqlc.arg(last_summary_memo_fused)::boolean,
-    updated_at = sqlc.arg(updated_at)::timestamptz
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND capture_session_id = sqlc.arg(capture_session_id)::text;
-
--- name: ClearUncommittedMeetingSummaryConfig :exec
-UPDATE public.meeting_summary_configs
-SET template_id = NULL,
-    length_mode = NULL,
-    calendar_series_id = NULL,
-    manual_requested_at = NULL,
-    updated_at = clock_timestamp()
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND capture_session_id = sqlc.arg(capture_session_id)::text
-  AND last_summary_memo_fused = true;
-
--- name: DeleteUntaintedMeetingSummaryConfig :exec
-DELETE FROM public.meeting_summary_configs
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND capture_session_id = sqlc.arg(capture_session_id)::text
-  AND last_summary_memo_fused = false;
 
 -- name: MarkMeetingSummaryMemoFused :exec
 INSERT INTO public.meeting_summary_configs (
@@ -514,11 +576,10 @@ INSERT INTO public.meeting_summary_configs (
     sqlc.arg(owner_actor_id)::text,
     sqlc.arg(capture_session_id)::text,
     sqlc.arg(last_summary_memo_fused)::boolean,
-    clock_timestamp()
+    'epoch'::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
-    updated_at = clock_timestamp();
+SET last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused;
 
 -- name: SettleCaptureQuickNotesWithMemoFlag :one
 UPDATE public.capture_sessions

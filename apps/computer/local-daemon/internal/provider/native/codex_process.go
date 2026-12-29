@@ -198,6 +198,11 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 	proc.res.bindLive(key, profile, codexRuntimeHomePath(spec.RuntimeHome, home), proc.pid, "codex", proc.alive)
 	proc.transport.noticeHook = proc.dispatchNotice
 	proc.transport.serverCallHook = proc.answerServerCall
+	proc.transport.setDeadHook(func() {
+		if op := proc.currentOp(); op != nil {
+			op.closeRunTools()
+		}
+	})
 	var closeStdoutOnce sync.Once
 	closeStdout := func() { closeStdoutOnce.Do(func() { close(proc.stdoutDone) }) }
 	go func() {

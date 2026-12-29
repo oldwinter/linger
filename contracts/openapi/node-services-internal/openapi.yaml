@@ -1571,7 +1571,7 @@ paths:
       operationId: regenerateMeetingSummary
       summary: Queue regeneration for one authorized Human owner's unavailable meeting summary.
       x-deadline-ms: 10000
-      x-max-request-body-bytes: 16384
+      x-max-request-body-bytes: 65536
       parameters:
         - name: capture_session_id
           in: path
@@ -2987,16 +2987,61 @@ components:
           $ref: "#/components/schemas/AgentId"
         owner_actor_id:
           $ref: "#/components/schemas/AgentId"
+        options_explicit:
+          type: boolean
+          description: True when Web requests supply explicit resolved effective summary options (including empty-body reset to series/workspace defaults); false or omitted for Agent requests so Memory reads confirmed owner config.
         template_id:
           type: string
           minLength: 1
           maxLength: 128
         length_mode:
           $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        template_name_en:
+          type: string
+          minLength: 1
+          maxLength: 120
+        template_sections:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryTemplateSection"
+        template_prompt_instructions:
+          type: string
+          maxLength: 4000
+        template_allowed_variables:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
         force:
           type: boolean
     MeetingSummaryRegenerateResult:
-      $ref: ../components/memory-browser.yaml#/components/schemas/MeetingSummaryRegenerateResult
+      type: object
+      additionalProperties: false
+      required:
+        - capture_id
+        - summary_status
+      properties:
+        capture_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        summary_status:
+          $ref: ../components/memory-browser.yaml#/components/schemas/MeetingSummaryStatus
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        length_mode:
+          $ref: ../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode
+        memo_fused:
+          type: boolean
+        accepted_at:
+          type: string
+          format: date-time
+          description: Monotonic PostgreSQL server timestamp assigned when Memory accepted this regeneration request.
     MemoryEntry:
       type: object
       additionalProperties: false

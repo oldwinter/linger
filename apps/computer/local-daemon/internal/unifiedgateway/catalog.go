@@ -166,6 +166,13 @@ type ModelCatalog interface {
 	AcquireLease(piModel string) (release func(), ok bool)
 }
 
+// ModelLeaseAcquirer is an optional extension of ModelCatalog that returns a
+// typed refusal error (such as a MemoryArbiter refusal) when acquiring an
+// active use lease is denied.
+type ModelLeaseAcquirer interface {
+	AcquireLeaseWithError(piModel string) (release func(), err error)
+}
+
 // ModelLifecycleController is an optional interface implemented by catalogs
 // that support explicit owner-initiated load/unload actions over control.sock
 // (used by the standalone Gateway Console with zero TeamHub dependency).

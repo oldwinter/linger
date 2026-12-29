@@ -331,6 +331,9 @@ func (a *App) closeVoiceSession(c *gin.Context) {
 	if a.writeVoiceMediaError(c, "close VoiceSession", err) {
 		return
 	}
+	if session.Purpose == voicemedia.PurposeChatLive {
+		a.voice.ClearLiveCalendarDraft(session.ID)
+	}
 	c.JSON(http.StatusOK, voice.VoiceSessionModel(session))
 }
 

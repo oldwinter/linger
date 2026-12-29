@@ -195,7 +195,11 @@ func (l *Library) reloadRefusalError(id string, refusal *wire.LocalModelActionRe
 	if refusal != nil && strings.TrimSpace(refusal.Code) != "" {
 		code = strings.TrimSpace(refusal.Code)
 	}
-	return &LocalModelLoadError{Code: code, ModelID: id}
+	return &LocalModelLoadError{
+		Code:      code,
+		ModelID:   id,
+		Retryable: IsMemoryArbiterRefusalCode(code),
+	}
 }
 
 func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, since uint64, explicitPreset *ModelPreset, useExplicitPreset bool) (PresetReloadResult, error) {
@@ -329,6 +333,29 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			}
 		}
 
+		// Centralize unified-memory admission before resetting or launching the
+		// reload child; ownership transfers to superviseReloadJob until terminal
+		// publication or panic rollback.
+		arbGrant, _, arbErr := l.admitModelLoadForAction(attemptCtx, id, nil)
+		if arbErr != nil {
+			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+				finish(l.reloadRefusalError(id, fenced))
+				return
+			}
+			if cancelErr := checkAttemptCancelled(); cancelErr != nil {
+				finish(cancelErr)
+				return
+			}
+			finish(arbErr)
+			return
+		}
+		arbGrantTransferred := false
+		defer func() {
+			if !arbGrantTransferred && arbGrant != nil {
+				arbGrant.Release()
+			}
+		}()
+
 		refreshOnRefusal := false
 		const forceBypassLeases = false
 		var (
@@ -442,6 +469,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 		}
 		reservationTransferred = true
 		reloadTransitionTransferred = true
+		arbGrantTransferred = true
 		readKitEvents(l, follow, parseEvent, func(events <-chan libraryEvent, ended <-chan jobTailResult) {
 			defer func() {
 				if r := recover(); r != nil {
@@ -449,7 +477,7 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 					finish(&LocalModelLoadError{Code: CodeLoadFailed, ModelID: action.Model})
 				}
 			}()
-			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, releaseReload, presetGen, validatedPreset)
+			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, arbGrant, releaseReload, presetGen, validatedPreset)
 		})
 	}()
 
@@ -533,6 +561,7 @@ func (l *Library) superviseReloadJob(
 	refreshOnRefusal bool,
 	finish func(error),
 	reservation *loadReservation,
+	arbiterGrant MemoryAdmissionGrant,
 	releaseReload func(),
 	presetGen uint64,
 	validatedPreset *ModelPreset,
@@ -542,6 +571,13 @@ func (l *Library) superviseReloadJob(
 			fn := releaseReload
 			releaseReload = nil
 			fn()
+		}
+	}
+	releaseArbiterGrant := func() {
+		if arbiterGrant != nil {
+			g := arbiterGrant
+			arbiterGrant = nil
+			g.Release()
 		}
 	}
 	releaseReservation := func() {
@@ -567,9 +603,10 @@ func (l *Library) superviseReloadJob(
 		}
 		jobPtr = nil
 	}
-	// Defer #1 (runs LAST): release owned job, reload lease barrier, load
-	// reservation, and notify finish ONLY AFTER Defer #2 has drained child
-	// events, reaped the child, and committed final post-reap Refresh.
+	// Defer #1 (runs LAST): release owned job, reload lease barrier, task-bound
+	// arbiter grant, load reservation, and notify finish ONLY AFTER Defer #2
+	// has drained child events, reaped the child, and committed final post-reap
+	// Refresh.
 	defer func() {
 		if jobPtr != nil {
 			l.mu.Lock()
@@ -577,6 +614,7 @@ func (l *Library) superviseReloadJob(
 			l.mu.Unlock()
 		}
 		clearReloadTransition()
+		releaseArbiterGrant()
 		releaseReservation()
 		if finalErr != nil {
 			finish(finalErr)
@@ -754,6 +792,7 @@ func (l *Library) superviseReloadJob(
 			_, _ = l.commitAfterModelTransition(l.ctx, action.Model, "local_models.reload_refresh_panic")
 		}
 		clearReloadTransition()
+		releaseArbiterGrant()
 		releaseReservation()
 		if refreshOnRefusal {
 			invokeHookSafely("local_models.reload_runtime_changed_panic", action.Model, l.runtimeChanged)
@@ -803,6 +842,7 @@ func (l *Library) superviseReloadJob(
 		}
 	}
 	clearReloadTransition()
+	releaseArbiterGrant()
 	releaseReservation()
 	// Explicit reload success resets the crash breaker only after the
 	// settled refresh confirms "loaded" (the helper re-checks under mu).

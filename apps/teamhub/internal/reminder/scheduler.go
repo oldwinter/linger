@@ -41,9 +41,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	var precheckOutput string
 	var precheckCmd string
 	var quotaDecision QuotaGuardDecision
-	peek, err := store.New(s.pool).GetDueRoomReminderOccurrence(ctx, store.GetDueRoomReminderOccurrenceParams{
-		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
-	})
+	peek, err := peekOccurrence(ctx, store.New(s.pool), reminderID, dueAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ScheduleResult{}, false, nil
 	}
@@ -56,7 +54,14 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	peekOwnerAccountID := resolveRoutineOwnerAccountID(ctx, store.New(s.pool), peek)
 	peekZonePaused, _ := s.isRoutinePausedByZone(ctx, peek.TenantID, peekOwnerAccountID, peek.RoomID, peekZoneAgentID)
-	if !peekZonePaused && !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
+	var preflightBlock string
+	if peek.PrecheckCommand.Valid || s.getQuotaGuard() != nil {
+		preflightBlock, err = executionBlock(ctx, store.New(s.pool), peek)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
+	}
+	if preflightBlock == "" && !peekZonePaused && !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
 		if !(peek.CadenceKind.String == "once_wait" && peek.WaitEventSource.String == QuotaWaitEventSource) {
 			if quotaGuard := s.getQuotaGuard(); quotaGuard != nil {
 				guardCtx, cancel := context.WithTimeout(ctx, DefaultQuotaGuardTimeout)
@@ -102,14 +107,33 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	record, err := queries.LockDueRoomReminderOccurrence(ctx, store.LockDueRoomReminderOccurrenceParams{
-		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if err := lockExecutionRoom(ctx, queries, peek.RoomID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ScheduleResult{}, false, nil
+		}
+		return ScheduleResult{}, false, err
+	}
+	record, err := queries.LockRoomReminder(ctx, store.LockRoomReminderParams{ID: reminderID, RoomID: peek.RoomID, TenantID: peek.TenantID})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !occurrenceMatches(record, dueAt)) {
 		return ScheduleResult{}, false, nil
 	}
 	if err != nil {
 		return ScheduleResult{}, false, err
+	}
+	// A grant can disappear during a precheck. Hold the Room and Routine
+	// locks through the final decision, dispatch and schedule commit.
+	reason, err := executionBlock(ctx, queries, record)
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	if reason == "" && record.Revision == peek.Revision {
+		reason = preflightBlock
+	}
+	if reason != "" {
+		if err := suspendOccurrenceTx(ctx, queries, record, s.currentTime(), reason); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{ReminderID: record.ID, RoomID: record.RoomID, ScheduledFor: dueAt, FireStatus: RunStatusSkippedInactive}, false, tx.Commit(ctx)
 	}
 	status, err := templateAgentStatus(ctx, queries, record)
 	if err != nil {
@@ -344,17 +368,36 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			RoomID: record.RoomID, FireStatus: outStatus,
 		}, false, tx.Commit(ctx)
 	}
-	advance, recordOutcome, err := advanceSchedule(nil)
-	if err != nil {
-		return ScheduleResult{}, false, err
-	}
-	nextRunAtTime := advance.NextRunAt
 	// Fail loud before waking the Agent when a structured bound source is known
 	// to be disconnected, expired, or disabled so stale context is never reused.
 	sourceIssue, checkErr := checkBoundSourceHealthTx(ctx, queries, record)
 	if checkErr != nil {
 		return ScheduleResult{}, false, checkErr
 	}
+	if goal, ok := parseTrackingGoal(record.TrackingPurpose.String); ok && record.TrackingItemID.Valid && sourceIssue == nil {
+		// The read ran outside the lock. Discard stale evidence after any edit.
+		if peek.Revision != record.Revision {
+			return ScheduleResult{}, false, ErrConflict
+		}
+		if !record.PrecheckCommand.Valid {
+			return ScheduleResult{}, false, ErrPrecheckInvalid
+		}
+		if precheckRan && precheckPassed && !precheckRejected && record.PrecheckCommand.String == precheckCmd {
+			if err := completeTrackingGoalTx(ctx, queries, record, goal, now); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			s.notifyRoutineRunSettled(ctx, record.TenantID, record.ID, RunStatusSucceeded)
+			return ScheduleResult{ReminderID: record.ID, RoomID: record.RoomID, ScheduledFor: dueAt, FireStatus: "fired"}, false, nil
+		}
+	}
+	advance, recordOutcome, err := advanceSchedule(nil)
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	nextRunAtTime := advance.NextRunAt
 	if sourceIssue != nil {
 		alertMsgID, err := recordMissingSourceTx(ctx, queries, &record, sourceIssue, triggerKind, now)
 		if err != nil {
@@ -369,7 +412,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		}, false, nil
 	}
 	if record.PrecheckCommand.Valid && strings.TrimSpace(record.PrecheckCommand.String) != "" {
-		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed {
+		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed || precheckRejected {
 			detail := formatFireDetail(precheckDetail)
 			if detail == "" {
 				detail = "precheck did not pass"

@@ -514,7 +514,7 @@ func (b *desktopBridge) LingerPermissions(ctx context.Context, op, permission st
 	id := rand.Text()
 	reply := make(chan desktopLine, 1)
 	b.mu.Lock()
-	if b.closed || b.active == nil || !b.permissions {
+	if b.closed || b.quiescing || b.active == nil || !b.permissions {
 		b.mu.Unlock()
 		return nil, localtools.ErrLingerBridgeUnavailable
 	}

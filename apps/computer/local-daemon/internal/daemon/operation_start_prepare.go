@@ -93,7 +93,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 	}
 	var gatewayMs, localModelMs, compactWaitMs, providerJoinMs, startMs int64
 	var failureCode, publicDetail string
-	var modelLoadFailed bool
+	var modelLoadFailed, retryableFailure bool
 	if err == nil {
 		// Off the admission lock: a gateway that must be mounted again
 		// probes the endpoint first.
@@ -114,6 +114,12 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		var releaseLocalModel func()
 		pinnedLocalModel, releaseLocalModel, failureCode, err = d.ensureAndAcquireLocalModelUse(ctx, spec.Provider, spec.Model)
 		modelLoadFailed = err != nil && failureCode != ""
+		if err != nil {
+			if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+				retryableFailure = retryable
+				publicDetail = localmodels.MemoryArbiterSafeMessage(arbCode)
+			}
+		}
 		localModelMs = time.Since(localModelStartedAt).Milliseconds()
 		if err == nil {
 			d.activeMu.Lock()
@@ -298,6 +304,10 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		}
 	}
 	logTiming("failed")
+	if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		retryableFailure = retryable
+		publicDetail = localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
 	if publicDetail == "" {
 		publicDetail = err.Error()
 	}
@@ -306,7 +316,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 	d.emitPreflightMCPDiagnosis(ctx, proxies, prepared, mcpProxiesFailed, err, emit)
 	err = errors.Join(err, proxies.Close())
 	d.finishOperation(ctx, command, spec, provider.Result{
-		Status: "failed", Error: err.Error(), FailureCode: failureCode, PublicDetail: publicDetail, ModelLoadFailed: modelLoadFailed,
+		Status: "failed", Error: err.Error(), FailureCode: failureCode, PublicDetail: publicDetail, ModelLoadFailed: modelLoadFailed, Retryable: retryableFailure,
 		CleanupUnconfirmed: errors.Is(err, provider.ErrPreparationCleanupUnconfirmed) || errors.Is(err, mcpproxy.ErrCleanupUnconfirmed),
 	})
 }

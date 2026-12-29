@@ -105,7 +105,7 @@ func (s *Service) CreateMessageWithTxGuard(
 			return idempotency.Result{}, err
 		}
 	}
-	if replay, found, err := idempotency.Replay(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash); err != nil {
+	if replay, found, err := replayRoomMessage(ctx, tx, queries, idempotency.AccountKey(accountID, operation, key), hashInput, requestHash, tenantID, roomID); err != nil {
 		return idempotency.Result{}, err
 	} else if found {
 		return replay, tx.Commit(ctx)
@@ -336,6 +336,18 @@ func (s *Service) CreateMessageWithTxGuard(
 	}
 	if err := maybeAutoTitleSideChat(ctx, queries, room, actor, content.rawMessage); err != nil {
 		return idempotency.Result{}, err
+	}
+	// The original request may already have lost a withdrawn quote before
+	// publication. Bind the one admissible cleaned retry to this same receipt.
+	if key != "" && len(message.ContextMessageIDs) < len(content.contextMessageIDs) {
+		cleaned := hashInput
+		cleaned.ContextMessageIds = nil
+		if len(message.ContextMessageIDs) > 0 {
+			cleaned.ContextMessageIds = &message.ContextMessageIDs
+		}
+		if err := idempotency.Save(ctx, tx, idempotency.AccountKey(accountID, cleanedQuoteOperation(roomID), key), idempotency.HashRequest(cleaned), idempotency.Record{ResourceID: message.Message.ID, Status: http.StatusCreated, Body: []byte("{}")}); err != nil {
+			return idempotency.Result{}, err
+		}
 	}
 	if err := idempotency.Save(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash, idempotency.Record{ResourceID: message.Message.ID, Status: http.StatusCreated, Body: published.Payload}); err != nil {
 		return idempotency.Result{}, err

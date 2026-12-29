@@ -39,6 +39,7 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  inlineQuotes?: { messageId: string; text: string }[];
   blockQuote?: RoomBlockQuote;
   contextMessages?: TeamHubMessage[];
   voiceMaterials?: VoiceDocumentSelection[];
@@ -162,12 +163,18 @@ export function writeRoomComposerDraft(
     ) {
       storeDraft(key, null);
     } else {
-      const { contextMessages: _discarded, ...rest } = draft;
+      const {
+        contextMessages: _discarded,
+        inlineQuotes: saved,
+        ...rest
+      } = draft;
+      const inlineQuotes = draftPrefixes(draft.body, saved ?? []);
       void _discarded;
       storeDraft(
         key,
         JSON.stringify({
           ...rest,
+          ...(inlineQuotes.length ? { inlineQuotes } : {}),
           ...(contextMessages?.length ? { contextMessages } : {}),
           format: composerDraftFormat,
         }),
@@ -353,6 +360,7 @@ export function hasStoredLocalQueue(
 export function resolveQueuedSubmissionRoute(
   composition: {
     readonly deliveryMode?: string;
+    readonly hasQuote?: boolean;
     readonly documentContexts?: readonly unknown[];
     readonly files: readonly unknown[];
     readonly voiceLiveTurn?: unknown;
@@ -361,6 +369,7 @@ export function resolveQueuedSubmissionRoute(
 ): "local_queue" | "block_mixed" | "direct_send" {
   if (composition.deliveryMode === "steer") return "direct_send";
   const textOnly =
+    !composition.hasQuote &&
     !composition.files.length &&
     !composition.documentContexts?.length &&
     !composition.voiceLiveTurn;
@@ -502,7 +511,7 @@ export function isRoomComposerDraftKey(key: string) {
   return key.startsWith(roomComposerDraftPrefix);
 }
 
-function roomComposerDraftKey(scope: RoomDraftScope) {
+export function roomComposerDraftKey(scope: RoomDraftScope) {
   return roomScopeKey(roomComposerDraftPrefix, scope);
 }
 
@@ -520,6 +529,28 @@ function resolveLocalStorage() {
   return typeof window === "undefined" ? undefined : window.localStorage;
 }
 
+// Only persist provenance for prefixes still present verbatim. Editing
+// or removing the prefix must not leave a copy of it in local storage.
+function draftPrefixes(body: string, candidates: readonly unknown[]) {
+  const quotes: NonNullable<RoomComposerDraft["inlineQuotes"]> = [];
+  for (const item of candidates) {
+    if (
+      !isRecord(item) ||
+      typeof item.messageId !== "string" ||
+      !item.messageId ||
+      typeof item.text !== "string" ||
+      !item.text
+    )
+      break;
+    if (body !== item.text && !body.startsWith(item.text + "\n")) break;
+    quotes.push({ messageId: item.messageId, text: item.text });
+    body = body.slice(
+      item.text.length + (body.startsWith(item.text + "\n\n") ? 2 : 1),
+    );
+  }
+  return quotes;
+}
+
 function parseComposerDraft(stored: string): RoomComposerDraft {
   try {
     const candidate: unknown = JSON.parse(stored);
@@ -527,7 +558,15 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
       return emptyComposerDraft();
     }
     const mentionTokens = parseMentionTokens(candidate.mentionTokens);
+    // Older drafts held one inlineQuote rather than a list.
+    const inlineQuotes = draftPrefixes(
+      typeof candidate.body === "string" ? candidate.body : "",
+      Array.isArray(candidate.inlineQuotes)
+        ? candidate.inlineQuotes
+        : [candidate.inlineQuote],
+    );
     return {
+      ...(inlineQuotes.length ? { inlineQuotes } : {}),
       ...(isBlockQuote(candidate.blockQuote)
         ? { blockQuote: candidate.blockQuote }
         : {}),

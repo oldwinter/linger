@@ -306,6 +306,8 @@ export interface PointChatWindowIpcHost {
     kind: "local_copy" | "local_note";
   }): Promise<PointChatLocalActionResult>;
   cancelRun(): Promise<void>;
+  recaptureRegion(): Promise<void>;
+  discardRecapture(): void;
   repoint(): Promise<void>;
   openInMain(): Promise<{ readonly ok: boolean; readonly error?: string }>;
   openSettings(): void;
@@ -532,6 +534,14 @@ export function registerPointChatWindowIpc(
     return host.cancelRun();
   });
 
+  ipcMain.handle(POINT_CHAT_IPC.cardRecaptureRegion, (event) => {
+    requireCard(event);
+    return host.recaptureRegion();
+  });
+  ipcMain.handle(POINT_CHAT_IPC.cardDiscardRecapture, (event) => {
+    requireCard(event);
+    return host.discardRecapture();
+  });
   ipcMain.handle(POINT_CHAT_IPC.cardRepoint, (event) => {
     requireCard(event);
     return host.repoint();
@@ -644,6 +654,8 @@ export function registerPointChatWindowIpc(
     ipcMain.removeHandler(POINT_CHAT_IPC.cardSubmit);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardRunLocalAction);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardCancelRun);
+    ipcMain.removeHandler(POINT_CHAT_IPC.cardRecaptureRegion);
+    ipcMain.removeHandler(POINT_CHAT_IPC.cardDiscardRecapture);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardRepoint);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenInMain);
     ipcMain.removeHandler(POINT_CHAT_IPC.cardOpenPermission);

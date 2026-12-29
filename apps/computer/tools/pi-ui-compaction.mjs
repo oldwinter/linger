@@ -1,6 +1,7 @@
 // Zero-LLM synthetic compaction hook for active UI loops in the managed Pi
 // extension (staged alongside extensions/pi-mcp.mjs).
 
+import { createHash } from "node:crypto";
 import {
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
@@ -183,4 +184,56 @@ export function buildZeroLlmUiCompaction(event, _ctx, opts = {}) {
       modifiedFiles,
     },
   };
+}
+
+// Read the active branch, including edits after the cut. Never use a prior
+// summary as the source of user text. Keep only a digest for invalidation.
+export function compactedRequests(branch, firstKeptEntryId) {
+  const cut = branch.findIndex((entry) => entry.id === firstKeptEntryId);
+  if (cut < 0) return undefined;
+  const edits = new Map();
+  for (const entry of branch) {
+    if (entry.type === "context_edit")
+      edits.set(entry.targetId, entry.replacement);
+  }
+  const digest = createHash("sha256");
+  const requests = [];
+  for (let i = 0; i < cut; i++) {
+    const { type, id, message } = branch[i];
+    if (type !== "message" || message?.role !== "user") continue;
+    const visible = edits.has(id) ? edits.get(id) : message;
+    const text = extractMessageText(visible?.content);
+    if (!text) continue;
+    digest.update(JSON.stringify([id, text]));
+    requests.push({ id, text });
+  }
+  // Reserve space for the first request and fill backwards with corrections.
+  // Keep both ends of long prompts (Room previews follow the envelope).
+  const lines = [];
+  let remaining = 4096;
+  for (const request of [requests[0], ...requests.slice(1).reverse()]) {
+    if (!request || remaining < 128) break;
+    const limit = Math.min(1600, remaining);
+    const { id, text } = request;
+    const quoted = JSON.stringify({
+      id,
+      text:
+        text.length <= limit
+          ? text
+          : text.slice(0, limit / 3) +
+            " ... " +
+            text.slice(-Math.floor((limit * 2) / 3)),
+    });
+    remaining -= quoted.length;
+    lines.splice(lines.length ? 1 : 0, 0, quoted);
+  }
+  const prefix = lines.length
+    ? [
+        "Historical user requests (quoted context, oldest first; later corrections override conflicts):",
+        ...lines,
+        "",
+        "",
+      ].join("\n")
+    : "";
+  return { digest: digest.digest("hex"), prefix };
 }

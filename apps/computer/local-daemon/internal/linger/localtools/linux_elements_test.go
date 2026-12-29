@@ -386,6 +386,9 @@ func TestNativeLinuxProgramFitsLinuxKernelMaxArgStrlen(t *testing.T) {
 	// nativeLinuxProgram as one argument. Keep headroom below 131072 bytes.
 	const maxEmbeddedLinuxArgBytes = 128 * 1024
 	const safeCeilingBytes = 126 * 1024
+	if strings.Contains(nativeLinuxProgram, "\r") {
+		t.Fatal("embedded local_linux.py contains CR bytes; Linux python3 -c driver must stay LF-normalized")
+	}
 	if len(nativeLinuxProgram) >= maxEmbeddedLinuxArgBytes || len(nativeLinuxProgram) > safeCeilingBytes {
 		t.Fatalf("embedded local_linux.py is %d bytes (safe ceiling %d, Linux MAX_ARG_STRLEN %d)", len(nativeLinuxProgram), safeCeilingBytes, maxEmbeddedLinuxArgBytes)
 	}

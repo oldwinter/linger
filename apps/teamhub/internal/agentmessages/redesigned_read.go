@@ -221,8 +221,10 @@ func expandReadMessages(ctx context.Context, queries *store.Queries, reader Read
 	}
 	for _, message := range messages {
 		item := ReadMessage{Message: message, ContextMessages: []Message{}, ThreadID: threads[message.MessageID]}
+		item.ContextMessageIDs = []string{}
 		for _, id := range message.ContextMessageIDs {
-			if context, ok := contexts[id]; ok {
+			if context, ok := contexts[id]; ok && context.InboxID == message.InboxID {
+				item.ContextMessageIDs = append(item.ContextMessageIDs, id)
 				item.ContextMessages = append(item.ContextMessages, context)
 			}
 		}

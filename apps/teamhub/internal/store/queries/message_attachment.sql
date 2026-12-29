@@ -1,71 +1,83 @@
 -- name: ListMessageAttachments :many
 -- Only attachments shown by a file or Document card segment; HTML fragment
--- attachments stay hidden.
-SELECT (item.value->>'id')::text AS id,message.id AS message_id,message.tenant_id,
-       (item.value->>'document_id')::text AS document_id,
-       (item.value->>'document_version_id')::text AS document_version_id,
+-- attachments stay hidden. Materializing attachment rows first lets the
+-- planner prune empty-attachment messages via messages_with_attachments_id_idx
+-- and join documents/document_versions by primary key instead of repeated scans.
+WITH attachment_items AS MATERIALIZED (
+    SELECT message.id AS message_id,
+           message.tenant_id,
+           item.ordinality,
+           item.value AS item_value,
+           (item.value->>'document_id')::text AS document_id,
+           (item.value->>'document_version_id')::text AS document_version_id
+    FROM messages message
+    CROSS JOIN LATERAL jsonb_array_elements(message.attachments) WITH ORDINALITY item(value,ordinality)
+    WHERE message.id=ANY(sqlc.arg(message_ids)::text[])
+      AND message.attachments<>'[]'::jsonb
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(message.segments) segment(value)
+          WHERE segment.value->>'document_id'=item.value->>'document_id'
+            AND (
+              (segment.value->>'type'='file'
+                AND segment.value->>'document_version_id'=item.value->>'document_version_id')
+              OR (segment.value->>'type'='document'
+                AND segment.value->>'presentation'='card')
+            )
+      )
+)
+SELECT (ai.item_value->>'id')::text AS id,ai.message_id,ai.tenant_id,
+       ai.document_id,
+       ai.document_version_id,
        source.room_id AS source_room_id,
        COALESCE(
            version.filename,
-           CASE WHEN jsonb_typeof(item.value->'filename') = 'string' THEN NULLIF(item.value->>'filename','') END,
+           CASE WHEN jsonb_typeof(ai.item_value->'filename') = 'string' THEN NULLIF(ai.item_value->>'filename','') END,
            document.title
        )::text AS filename,
        COALESCE(
            version.media_type,
-           CASE WHEN jsonb_typeof(item.value->'media_type') = 'string' THEN NULLIF(item.value->>'media_type','') END,
+           CASE WHEN jsonb_typeof(ai.item_value->'media_type') = 'string' THEN NULLIF(ai.item_value->>'media_type','') END,
            'application/octet-stream'
        )::text AS media_type,
        COALESCE(
            version.size_bytes,
            CASE
-               WHEN jsonb_typeof(item.value->'size_bytes') = 'number'
-                AND (item.value->>'size_bytes') ~ '^[0-9]+$'
-                AND (item.value->>'size_bytes')::numeric <= 9223372036854775807
-               THEN (item.value->>'size_bytes')::bigint
+               WHEN jsonb_typeof(ai.item_value->'size_bytes') = 'number'
+                AND (ai.item_value->>'size_bytes') ~ '^[0-9]+$'
+                AND (ai.item_value->>'size_bytes')::numeric <= 9223372036854775807
+               THEN (ai.item_value->>'size_bytes')::bigint
                ELSE 0::bigint
            END
        )::bigint AS size_bytes,
        COALESCE(
            version.sha256,
            CASE
-               WHEN jsonb_typeof(item.value->'sha256') = 'string'
-                AND (item.value->>'sha256') ~ '^[a-f0-9]{64}$'
-               THEN (item.value->>'sha256')::text
+               WHEN jsonb_typeof(ai.item_value->'sha256') = 'string'
+                AND (ai.item_value->>'sha256') ~ '^[a-f0-9]{64}$'
+               THEN (ai.item_value->>'sha256')::text
                ELSE repeat('0', 64)
            END
        )::text AS sha256,
        (document.status='active' AND document.purged_at IS NULL AND version.id IS NOT NULL)::boolean AS available
-FROM messages message
-CROSS JOIN LATERAL jsonb_array_elements(message.attachments) WITH ORDINALITY item(value,ordinality)
+FROM attachment_items ai
 JOIN documents document
-  ON document.id=item.value->>'document_id' AND document.tenant_id=message.tenant_id
+  ON document.id=ai.document_id AND document.tenant_id=ai.tenant_id
 LEFT JOIN document_versions version
-  ON version.id=item.value->>'document_version_id'
- AND version.tenant_id=message.tenant_id
- AND version.document_id=item.value->>'document_id'
+  ON version.id=ai.document_version_id
+ AND version.tenant_id=ai.tenant_id
+ AND version.document_id=ai.document_id
 LEFT JOIN LATERAL (
     SELECT binding.room_id
     FROM document_context_bindings binding
-    WHERE binding.document_id=document.id
-      AND binding.tenant_id=message.tenant_id
+    WHERE binding.tenant_id=ai.tenant_id
+      AND binding.document_id=document.id
       AND binding.status='active' AND binding.binding_kind='room'
     ORDER BY binding.created_at,binding.id
     LIMIT 1
 ) source ON true
-WHERE message.id=ANY(sqlc.arg(message_ids)::text[])
-  AND (version.id IS NOT NULL OR document.purged_at IS NOT NULL)
-  AND EXISTS (
-      SELECT 1
-      FROM jsonb_array_elements(message.segments) segment(value)
-      WHERE segment.value->>'document_id'=item.value->>'document_id'
-        AND (
-          (segment.value->>'type'='file'
-            AND segment.value->>'document_version_id'=item.value->>'document_version_id')
-          OR (segment.value->>'type'='document'
-            AND segment.value->>'presentation'='card')
-        )
-  )
-ORDER BY array_position(sqlc.arg(message_ids)::text[],message.id),item.ordinality;
+WHERE version.id IS NOT NULL OR document.purged_at IS NOT NULL
+ORDER BY array_position(sqlc.arg(message_ids)::text[],ai.message_id),ai.ordinality;
 
 -- name: GetMessageAttachmentDocumentVersions :many
 SELECT version.id,version.document_id,binding.room_id AS source_room_id,

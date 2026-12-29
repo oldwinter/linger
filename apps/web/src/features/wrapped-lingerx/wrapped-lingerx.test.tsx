@@ -7,6 +7,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { Suspense, useState } from "react";
 import {
   MemoryRouter,
@@ -660,6 +662,26 @@ describe("WrappedLingerxPage & entry components", () => {
     const strip = await screen.findByTestId("wrapped-sample-strip");
     expect(strip).toBeVisible();
     expect(within(strip).getByTestId("wrapped-sample-pill")).toBeVisible();
+  });
+
+  it("keeps the zh-CN style and period options on one line in the privacy popover", async () => {
+    await setLanguage("zh-CN");
+    const style = document.createElement("style");
+    style.textContent = readFileSync(
+      resolve(import.meta.dirname, "../../app/wrapped-lingerx.css"),
+      "utf8",
+    );
+    document.head.append(style);
+    renderWrappedPage({ summaryResponse: makeRichLiveSummary() });
+    fireEvent.click(await screen.findByTestId("wrapped-privacy-btn"));
+
+    const popover = screen.getByTestId("wrapped-privacy-popover");
+    const options = within(popover).getAllByRole("button");
+    expect(options).toHaveLength(4);
+    for (const option of options) {
+      expect(option).toHaveStyle({ whiteSpace: "nowrap" });
+      expect(option.parentElement).toHaveStyle({ flexShrink: "0" });
+    }
   });
 
   it("keeps the intro title as one accessible label and exposes period state", async () => {

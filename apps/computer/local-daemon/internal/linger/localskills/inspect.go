@@ -91,7 +91,7 @@ func skillRoots(home, runtimeType, piAgentDir string) []string {
 }
 
 func immediateDirectoriesBounded(root string, maxEntries int) ([]string, int, bool, error) {
-	dirRoot, err := os.OpenRoot(root)
+	dirRoot, err := openSkillRoot(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return []string{}, 0, false, nil
 	}
@@ -271,6 +271,9 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 }
 
 func inspectSkillDir(dir *skillDir, currentUID int) (*InspectedSkill, error) {
+	if base := filepath.Base(dir.path); hasWin32TrailingSpaceOrDotSegment(base) || isWindowsReservedDeviceName(base) {
+		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
+	}
 	files := make([]SkillFile, 0)
 	total := int64(0)
 	scannedEntries := 0
@@ -454,7 +457,7 @@ func openOwnedAndPrivateSkillDir(root, source string, currentUID int) (*skillDir
 	if err != nil {
 		return nil, err
 	}
-	if hasWin32TrailingSpaceOrDotInPath(relative) {
+	if hasWin32TrailingSpaceOrDotInPath(relative) || hasWindowsReservedDeviceNameInPath(relative) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	dir, err := openSkillDir(root, currentUID)
@@ -538,7 +541,7 @@ func validateRelativePath(relativePath string) error {
 		}
 	}
 	for _, segment := range segments {
-		if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, unicode.IsControl) >= 0 || hasWin32TrailingSpaceOrDotSegment(segment) {
+		if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, unicode.IsControl) >= 0 || hasWin32TrailingSpaceOrDotSegment(segment) || isWindowsReservedDeviceName(segment) {
 			unsafe = true
 		}
 	}
@@ -616,7 +619,7 @@ func isSupportedPackagePath(relativePath string) bool {
 }
 
 func validPackageName(value string) bool {
-	return len([]rune(value)) <= 64 && packageNamePattern.MatchString(value) && !strings.Contains(value, "--")
+	return len([]rune(value)) <= 64 && packageNamePattern.MatchString(value) && !strings.Contains(value, "--") && !isWindowsReservedDeviceName(value)
 }
 
 func safeCandidateName(value string) string {

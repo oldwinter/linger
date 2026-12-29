@@ -13,6 +13,7 @@ import type {
   LocalVaultAccessMode,
   LocalVaultReindexItem,
   LocalVaultSearchHit,
+  LocalVaultSearchMode,
   LocalVaultSearchResult,
   LocalVaultStatus,
 } from "./types";
@@ -130,6 +131,7 @@ export async function listMountedLocalVaults(params: {
 }
 
 export async function searchMountedLocalVaults(params: {
+  readonly mode?: LocalVaultSearchMode;
   readonly client: TeamHubApi;
   readonly tenantId: string;
   readonly computerId?: string;
@@ -141,7 +143,9 @@ export async function searchMountedLocalVaults(params: {
   const desktop = desktopLocalVaults();
   if (desktop) {
     const res = await desktop.search({
+      tenantId: params.tenantId,
       query: params.query,
+      ...(params.mode ? { mode: params.mode } : {}),
       ...(params.vaultId ? { vaultId: params.vaultId } : {}),
       ...(params.tags && params.tags.length > 0 ? { tags: params.tags } : {}),
       ...(params.limit ? { limit: params.limit } : {}),
@@ -166,6 +170,7 @@ export async function searchMountedLocalVaults(params: {
         },
         body: {
           query: params.query,
+          ...(params.mode ? { mode: params.mode } : {}),
           ...(params.vaultId ? { vault: params.vaultId } : {}),
           ...(params.tags && params.tags.length > 0
             ? { tags: [...params.tags] }

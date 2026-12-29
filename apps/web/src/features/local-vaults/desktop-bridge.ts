@@ -3,6 +3,7 @@ import type {
   LocalVaultAccessMode,
   LocalVaultCliStatus,
   LocalVaultReindexItem,
+  LocalVaultSearchMode,
   LocalVaultSearchResult,
   LocalVaultStatus,
 } from "./types";
@@ -42,6 +43,8 @@ export interface DesktopLocalVaultsBridge {
     readonly full?: boolean;
   }): Promise<readonly LocalVaultReindexItem[]>;
   search(request: {
+    readonly tenantId?: string;
+    readonly mode?: LocalVaultSearchMode;
     readonly query: string;
     readonly vaultId?: string;
     readonly tags?: readonly string[];

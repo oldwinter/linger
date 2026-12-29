@@ -1074,3 +1074,66 @@ describe("Room compaction controls", () => {
     await composed.release();
   });
 });
+
+it("pauses failed threshold work for five minutes across replies and permits manual recovery", async () => {
+  let now = 1;
+  const timers = { set: vi.fn(), clear: vi.fn() };
+  const { context } = makeTestFeatureContext({
+    runtime: { type: "local", placement: { runtimeType: "codex" } },
+    compactionState: {
+      succeededRuns: 1,
+      thresholdPercent: 75,
+      thresholdWindow: 10000,
+      noticePending: false,
+    },
+  });
+  const composed = composeContextFeatures({
+    context,
+    features: [createContextRestartFeature({ timers, now: () => now })],
+  });
+  const trigger = { kind: "timer", name: "context-restart.threshold" } as const;
+  function reply() {
+    composed.onRunTerminal({
+      runId: "short",
+      terminal: { type: "succeeded" },
+      contextTokens: 9610,
+    });
+    return composed.decideMaintenance(trigger);
+  }
+  function fail() {
+    const action = reply()!;
+    expect(action.reason).toBe("threshold");
+    composed.onMaintenance({
+      phase: "finished",
+      action,
+      trigger,
+      outcome: { status: "failed", error: new Error("failed") },
+    });
+  }
+  fail();
+  now += 300000;
+  fail();
+  expect([reply(), reply(), reply()].filter(Boolean)).toHaveLength(0);
+  const manual = { kind: "manual" } as const;
+  const interrupted = composed.decideMaintenance(manual)!;
+  expect(interrupted.reason).toBe("manual");
+  expect(reply()).toBeNull();
+  composed.onMaintenance({
+    phase: "finished",
+    action: interrupted,
+    trigger: manual,
+    outcome: { status: "skipped", reason: "input_arrived" },
+  });
+  now += 299999;
+  expect(reply()).toBeNull();
+  const action = composed.decideMaintenance(manual)!;
+  expect(action.reason).toBe("manual");
+  composed.onMaintenance({
+    phase: "finished",
+    action,
+    trigger: manual,
+    outcome: { status: "completed" },
+  });
+  expect(reply()?.reason).toBe("threshold");
+  await composed.release();
+});
