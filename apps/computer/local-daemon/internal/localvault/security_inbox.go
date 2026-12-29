@@ -65,6 +65,9 @@ func resolveCanonicalVaultRoot(rootReal string) (string, error) {
 	if err != nil {
 		return "", newVaultError(ErrCodeInvalidPath, describeSafeFSError(err, "Cannot resolve vault root"), http.StatusInternalServerError)
 	}
+	if finalPath, finalErr := resolveFinalMountRootPath(cleaned); finalErr == nil && finalPath != "" {
+		resolved = finalPath
+	}
 	return filepath.Clean(resolved), nil
 }
 
@@ -164,11 +167,11 @@ func verifyInboxPathPrefixesAndResolveLockKeyForOS(canonicalRoot, normSub, final
 		if err != nil {
 			return "", newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot inspect inbox path"), http.StatusForbidden)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isMountEntryLinkOrReparse(cur, info) {
 			if isDirSeg {
-				return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to traverse symlink directory inside inbox.", http.StatusForbidden)
+				return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to traverse symlink or reparse directory inside inbox.", http.StatusForbidden)
 			}
-			return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			return "", newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, reparse point, or non-regular file.", http.StatusForbidden)
 		}
 		if isDirSeg {
 			if !info.IsDir() {
@@ -271,9 +274,9 @@ func openRealDirStepByStep(base *os.Root, relDir string) (*os.Root, error) {
 			closeCur()
 			return nil, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(err, "Cannot inspect directory inside inbox"), http.StatusForbidden)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isFileInfoLinkOrReparse(info) {
 			closeCur()
-			return nil, newVaultError(ErrCodeSymlinkEscape, "Refusing to traverse symlink directory inside inbox.", http.StatusForbidden)
+			return nil, newVaultError(ErrCodeSymlinkEscape, "Refusing to traverse symlink or reparse directory inside inbox.", http.StatusForbidden)
 		}
 		if !info.IsDir() {
 			closeCur()
@@ -399,8 +402,8 @@ func safeAppendInboxUnlocked(
 			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lerr, "Cannot inspect target file"), http.StatusForbidden)
 		}
 		if exists {
-			if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.Mode().IsRegular() {
-				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			if isFileInfoLinkOrReparse(existingInfo) || !existingInfo.Mode().IsRegular() {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, reparse point, or non-regular file.", http.StatusForbidden)
 			}
 			if mode == "create_only" {
 				return "", 0, false, newVaultError(ErrCodeFileAlreadyExists, fmt.Sprintf("Inbox note already exists: %s", finalRelPath), http.StatusConflict)
@@ -443,15 +446,15 @@ func safeAppendInboxUnlocked(
 			if errors.Is(rerr, os.ErrNotExist) {
 				continue
 			}
-			if linfo, lchk := targetDirRoot.Lstat(targetBase); lchk == nil && (linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular()) {
-				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			if linfo, lchk := targetDirRoot.Lstat(targetBase); lchk == nil && (isFileInfoLinkOrReparse(linfo) || !linfo.Mode().IsRegular()) {
+				return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, reparse point, or non-regular file.", http.StatusForbidden)
 			}
 			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(rerr, "Failed to read existing inbox note"), http.StatusInternalServerError)
 		}
 		rinfo, serr := rf.Stat()
-		if serr != nil || !rinfo.Mode().IsRegular() {
+		if serr != nil || !rinfo.Mode().IsRegular() || !singleLinkFile(rf) {
 			_ = rf.Close()
-			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, hardlink, or non-regular file.", http.StatusForbidden)
 		}
 		if rinfo.Size() > MaxNoteFileBytes {
 			_ = rf.Close()
@@ -491,11 +494,11 @@ func safeAppendInboxUnlocked(
 			}
 			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, describeSafeFSError(lchk, "Cannot inspect target file"), http.StatusForbidden)
 		}
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+		if isFileInfoLinkOrReparse(linfo) || !linfo.Mode().IsRegular() {
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, reparse point, or non-regular file.", http.StatusForbidden)
 		}
 
-		wf, werr := targetDirRoot.OpenFile(targetBase, os.O_WRONLY|os.O_APPEND, 0o644)
+		wf, werr := targetDirRoot.OpenFile(targetBase, os.O_RDWR|os.O_APPEND, 0o644)
 		if werr != nil {
 			if errors.Is(werr, os.ErrNotExist) {
 				continue
@@ -503,9 +506,9 @@ func safeAppendInboxUnlocked(
 			return "", 0, false, newVaultError(ErrCodeInvalidPath, describeSafeFSError(werr, "Failed to open inbox note for append"), http.StatusInternalServerError)
 		}
 		winfo, wserr := wf.Stat()
-		if wserr != nil || !winfo.Mode().IsRegular() {
+		if wserr != nil || !winfo.Mode().IsRegular() || !singleLinkFile(wf) {
 			_ = wf.Close()
-			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink or non-regular file.", http.StatusForbidden)
+			return "", 0, false, newVaultError(ErrCodeSymlinkEscape, "Refusing to write to a symlink, hardlink, or non-regular file.", http.StatusForbidden)
 		}
 		if winfo.Size()+int64(len(chunk)) > MaxNoteFileBytes {
 			_ = wf.Close()

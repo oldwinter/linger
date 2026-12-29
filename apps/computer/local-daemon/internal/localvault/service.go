@@ -865,9 +865,9 @@ func (s *Service) statusFor(ctx context.Context, snap mountedVaultSnapshot, incl
 	rec := snap.record
 	notes, chunks, links, tags, idxBytes, indexedAt, lastErr := snap.store.Stats(ctx)
 	status := "ready"
-	if _, serr := os.Stat(rec.RootPath); serr != nil {
+	if linfo, serr := os.Lstat(rec.RootPath); serr != nil || isMountEntryLinkOrReparse(rec.RootPath, linfo) || !linfo.IsDir() {
 		status = "missing"
-		if includeRootPath {
+		if includeRootPath && serr != nil {
 			lastErr = serr.Error()
 		} else {
 			lastErr = "Mounted vault directory is missing or inaccessible on this Computer."

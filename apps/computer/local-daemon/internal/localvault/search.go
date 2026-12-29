@@ -37,17 +37,31 @@ func excluded(rel string, patterns []string) bool {
 }
 
 // A mount stores the canonical path. Reject replacement of the root itself
-// or an ancestor with a symlink before traversing the directory handle.
+// or an ancestor with a symlink or junction before traversing the directory handle.
 func (s *VaultStore) openVaultRoot(dir string) (*os.Root, error) {
+	cleanDir := filepath.Clean(dir)
 	if s.mountedRoot == "" {
-		return os.OpenRoot(dir)
+		current, err := os.Lstat(cleanDir)
+		if err != nil || isMountEntryLinkOrReparse(cleanDir, current) || !current.IsDir() {
+			return nil, errors.New("vault directory is missing")
+		}
+		return os.OpenRoot(cleanDir)
 	}
-	canonical, err := filepath.EvalSymlinks(dir)
-	if err != nil || canonical != s.mountedRoot {
+	linfo, lerr := os.Lstat(cleanDir)
+	if lerr != nil || isMountEntryLinkOrReparse(cleanDir, linfo) || !linfo.IsDir() {
+		return nil, errors.New("vault root changed")
+	}
+	canonical, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil || !sameHostPath(canonical, s.mountedRoot) {
+		return nil, errors.New("vault root changed")
+	}
+	if finalPath, finalErr := resolveFinalMountRootPath(cleanDir); finalErr != nil {
+		return nil, errors.New("vault root changed")
+	} else if finalPath != "" && !sameHostPath(finalPath, s.mountedRoot) {
 		return nil, errors.New("vault root changed")
 	}
 	current, err := os.Lstat(canonical)
-	if err != nil || !current.IsDir() {
+	if err != nil || isMountEntryLinkOrReparse(canonical, current) || !current.IsDir() {
 		return nil, errors.New("vault directory is missing")
 	}
 	root, err := os.OpenRoot(canonical)
@@ -62,8 +76,41 @@ func (s *VaultStore) openVaultRoot(dir string) (*os.Root, error) {
 	return root, nil
 }
 
+func (s *VaultStore) openLiveRoot(rootPath string) (*os.Root, error) {
+	dir := rootPath
+	if dir == "" {
+		dir = s.mountedRoot
+	}
+	if dir == "" {
+		return nil, nil
+	}
+	return s.openVaultRoot(dir)
+}
+
+func (s *VaultStore) verifyLiveNoteTarget(root *os.Root, rel string) error {
+	if root == nil || s.searchable(root, rel) {
+		return nil
+	}
+	if _, lerr := root.Lstat(rel); errors.Is(lerr, os.ErrNotExist) {
+		return newVaultError(ErrCodeFileNotFound, "Vault note not found.", http.StatusNotFound)
+	}
+	return newVaultError(ErrCodeSymlinkEscape, "Vault note is not an accessible single-link regular file.", http.StatusForbidden)
+}
+
+func (s *VaultStore) liveNoteReadable(relPath string) bool {
+	liveRoot, err := s.openLiveRoot("")
+	if err != nil {
+		return false
+	}
+	if liveRoot == nil {
+		return true
+	}
+	defer liveRoot.Close()
+	return s.searchable(liveRoot, relPath)
+}
+
 // Check indexed rows against the live mount too. A file or parent may
-// have been replaced by a link since the last successful index update.
+// have been replaced by a link or hardlink since the last successful index update.
 func (s *VaultStore) searchable(root *os.Root, rel string) bool {
 	if !validIndexPath(rel) || !IsMarkdownFile(rel) || excluded(rel, s.exclude) {
 		return false
@@ -72,11 +119,17 @@ func (s *VaultStore) searchable(root *os.Root, rel string) bool {
 	for _, segment := range strings.Split(rel, "/") {
 		prefix = path.Join(prefix, segment)
 		info, err := root.Lstat(prefix)
-		if err != nil || info.Mode()&fs.ModeSymlink != 0 {
+		if err != nil || isFileInfoLinkOrReparse(info) {
 			return false
 		}
 		if prefix == rel {
-			return info.Mode().IsRegular() && info.Size() <= MaxNoteFileBytes
+			if !info.Mode().IsRegular() || info.Size() > MaxNoteFileBytes {
+				return false
+			}
+			return verifySingleLinkHandleInRoot(root, rel) == nil
+		}
+		if !info.IsDir() {
+			return false
 		}
 	}
 	return false
@@ -244,7 +297,10 @@ func (s *VaultStore) filenameHits(ctx context.Context, root *os.Root, record Vau
 		if rel == "." {
 			return nil
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if isRootDirEntryReparse(root, rel, d) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if d.IsDir() {
