@@ -284,20 +284,27 @@ type AudioVoiceConfig struct {
 
 // AudioProviderConfig configures an AudioProvider instance.
 type AudioProviderConfig struct {
-	Manager            *Manager
-	StateDirectory     string
-	BaseDirectory      string
-	ToolsDirectory     string
-	PythonPath         string
-	PythonResolver     func() string
-	Arbiter            *MemoryArbiter
-	OnSpeechChanged    func()
-	OnTtsChanged       func()
-	HTTPClient         *http.Client
-	IdleTimeoutSeconds int64
-	HostGOOS           string
-	HostGOARCH         string
-	Now                func() time.Time
+	Manager        *Manager
+	StateDirectory string
+	// ModelSourceDirectory optionally specifies the active model-source state
+	// directory (kept separate from StateDirectory, which stores local audio
+	// selection and multimodal assets) when RemoteAudioSelector is nil.
+	ModelSourceDirectory string
+	// RemoteAudioSelector optionally returns the authoritative active remote Kit
+	// audio selector from localmodels.Library (empty when local audio is active).
+	RemoteAudioSelector func() string
+	BaseDirectory       string
+	ToolsDirectory      string
+	PythonPath          string
+	PythonResolver      func() string
+	Arbiter             *MemoryArbiter
+	OnSpeechChanged     func()
+	OnTtsChanged        func()
+	HTTPClient          *http.Client
+	IdleTimeoutSeconds  int64
+	HostGOOS            string
+	HostGOARCH          string
+	Now                 func() time.Time
 	// WorkerStarter overrides subprocess launch in deterministic unit tests.
 	WorkerStarter func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error)
 }
@@ -590,6 +597,7 @@ func (g *audioStartGate) acquire(ctx context.Context) (func(), error) {
 type AudioProvider struct {
 	manager                 *Manager
 	stateDir                string
+	modelSourceDir          string
 	arbiter                 *MemoryArbiter
 	unregisterArbiter       func()
 	unregisterSherpaArbiter func()
@@ -600,9 +608,10 @@ type AudioProvider struct {
 	now                     func() time.Time
 	workerStarter           func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error)
 
-	cbMu            sync.RWMutex
-	onSpeechChanged func()
-	onTtsChanged    func()
+	cbMu                sync.RWMutex
+	onSpeechChanged     func()
+	onTtsChanged        func()
+	remoteAudioSelector func() string
 
 	// Lock hierarchy:
 	//   engineStartGate lookup takes and releases mu before gate.acquire(ctx).
@@ -692,22 +701,28 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	modelSourceDir := strings.TrimSpace(opts.ModelSourceDirectory)
+	if modelSourceDir != "" {
+		modelSourceDir = filepath.Clean(modelSourceDir)
+	}
 
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	p := &AudioProvider{
-		manager:         mgr,
-		stateDir:        filepath.Clean(stateDir),
-		arbiter:         opts.Arbiter,
-		httpClient:      client,
-		idleSeconds:     idleSecs,
-		hostGOOS:        goos,
-		hostGOARCH:      goarch,
-		now:             nowFn,
-		workerStarter:   opts.WorkerStarter,
-		onSpeechChanged: opts.OnSpeechChanged,
-		onTtsChanged:    opts.OnTtsChanged,
-		closeCtx:        closeCtx,
-		closeCancel:     closeCancel,
+		manager:             mgr,
+		stateDir:            filepath.Clean(stateDir),
+		modelSourceDir:      modelSourceDir,
+		arbiter:             opts.Arbiter,
+		httpClient:          client,
+		idleSeconds:         idleSecs,
+		hostGOOS:            goos,
+		hostGOARCH:          goarch,
+		now:                 nowFn,
+		workerStarter:       opts.WorkerStarter,
+		onSpeechChanged:     opts.OnSpeechChanged,
+		onTtsChanged:        opts.OnTtsChanged,
+		remoteAudioSelector: opts.RemoteAudioSelector,
+		closeCtx:            closeCtx,
+		closeCancel:         closeCancel,
 		engineStartGates: map[string]*audioStartGate{
 			EngineSherpaONNX: newAudioStartGate(),
 			EngineMLXAudio:   newAudioStartGate(),
@@ -755,6 +770,29 @@ func (p *AudioProvider) SetChangeCallbacks(onSpeech, onTts func()) {
 	p.onSpeechChanged = onSpeech
 	p.onTtsChanged = onTts
 	p.cbMu.Unlock()
+}
+
+// SetRemoteAudioSelector binds an authoritative callback reporting the active
+// remote Kit audio selector (empty when local audio is active).
+func (p *AudioProvider) SetRemoteAudioSelector(fn func() string) {
+	if p == nil {
+		return
+	}
+	p.cbMu.Lock()
+	p.remoteAudioSelector = fn
+	p.cbMu.Unlock()
+}
+
+// HasRemoteAudioSelector reports whether an authoritative remote-audio
+// selector callback is configured.
+func (p *AudioProvider) HasRemoteAudioSelector() bool {
+	if p == nil {
+		return false
+	}
+	p.cbMu.RLock()
+	ok := p.remoteAudioSelector != nil
+	p.cbMu.RUnlock()
+	return ok
 }
 
 func (p *AudioProvider) notifySpeechChanged() {
@@ -1316,10 +1354,19 @@ func (p *AudioProvider) ActiveTtsModelID() string {
 }
 
 func (p *AudioProvider) isRemoteAudioActive() bool {
-	if p == nil || strings.TrimSpace(p.stateDir) == "" {
+	if p == nil {
 		return false
 	}
-	if source := localmodels.ReadOverlay(p.stateDir); source != nil && source.RemoteAudio {
+	p.cbMu.RLock()
+	selectorFn := p.remoteAudioSelector
+	p.cbMu.RUnlock()
+	if selectorFn != nil {
+		return strings.TrimSpace(selectorFn()) != ""
+	}
+	if strings.TrimSpace(p.modelSourceDir) == "" {
+		return false
+	}
+	if source := localmodels.ReadOverlay(p.modelSourceDir); source != nil && source.RemoteAudio {
 		return strings.TrimSpace(localmodels.NormalizeLocalPiModel(source.RuntimeModel)) != ""
 	}
 	return false

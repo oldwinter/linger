@@ -15,7 +15,7 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory string, lib LocalModelLibrary, sharedArbiter *multimodal.MemoryArbiter) *multimodal.AudioProvider {
+func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory, localModelsStateDir string, lib LocalModelLibrary, sharedArbiter *multimodal.MemoryArbiter) *multimodal.AudioProvider {
 	if explicit != nil {
 		return explicit
 	}
@@ -55,15 +55,25 @@ func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirect
 		})
 	}
 	var pyResolver func() string
+	var remoteAudioFn func() string
 	if lib != nil {
 		if pp, ok := lib.(localModelPythonProvider); ok {
 			pyResolver = pp.ManagedPythonPath
 		}
+		if reader, ok := lib.(remoteAudioSelectorReader); ok {
+			remoteAudioFn = reader.RemoteAudioSelector
+		}
+	}
+	modelSourceDir := strings.TrimSpace(localModelsStateDir)
+	if modelSourceDir == "" {
+		modelSourceDir = trimmed
 	}
 	provider, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
-		StateDirectory: trimmed,
-		PythonResolver: pyResolver,
-		Arbiter:        arbiter,
+		StateDirectory:       trimmed,
+		ModelSourceDirectory: modelSourceDir,
+		RemoteAudioSelector:  remoteAudioFn,
+		PythonResolver:       pyResolver,
+		Arbiter:              arbiter,
 	})
 	if err != nil {
 		slog.Warn("local_speech.audio_provider_init_failed", "error", err)
@@ -103,17 +113,15 @@ func (d *Daemon) remoteAudioSelector() string {
 			return strings.TrimSpace(reader.RemoteAudioSelector())
 		}
 	}
-	for _, dir := range []string{d.localModelsStateDir, d.stateDirectory} {
-		trimmed := strings.TrimSpace(dir)
-		if trimmed == "" {
-			continue
-		}
-		if source := localmodels.ReadOverlay(trimmed); source != nil {
-			if source.RemoteAudio {
-				return strings.TrimSpace(localmodels.NormalizeLocalPiModel(source.RuntimeModel))
-			}
-			return ""
-		}
+	activeDir := strings.TrimSpace(d.localModelsStateDir)
+	if activeDir == "" {
+		activeDir = strings.TrimSpace(d.stateDirectory)
+	}
+	if activeDir == "" {
+		return ""
+	}
+	if source := localmodels.ReadOverlay(activeDir); source != nil && source.RemoteAudio {
+		return strings.TrimSpace(localmodels.NormalizeLocalPiModel(source.RuntimeModel))
 	}
 	return ""
 }

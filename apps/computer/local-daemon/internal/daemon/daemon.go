@@ -848,7 +848,7 @@ func New(options Options) (*Daemon, error) {
 			}
 		}
 	}
-	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
+	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModelsStateDir, options.LocalModels, sharedArbiter)
 	if localMedia != nil && audioProvider != nil {
 		localMedia.SetAudioMemoryProbe(audioProvider.ResidentMemory)
 	}
@@ -991,6 +991,9 @@ func New(options Options) (*Daemon, error) {
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}
 		if d.audioProvider != nil {
+			if !d.audioProvider.HasRemoteAudioSelector() {
+				d.audioProvider.SetRemoteAudioSelector(d.remoteAudioSelector)
+			}
 			d.audioProvider.SetChangeCallbacks(d.republishMergedLocalSpeech, d.republishMergedLocalTts)
 			d.localAiControl.SetOnHardwareAccelChange(func(enabled bool) {
 				d.audioProvider.ReloadHardwareAccel(enabled)

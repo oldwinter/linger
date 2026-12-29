@@ -2336,137 +2336,189 @@ func TestR3_P1_4_SherpaUnloadRetainsResidentAccountingUntilUnloadFinishes(t *tes
 }
 
 func TestR3_P2_1_ONNXAttachArbiterRebindRacesCloseRetainsRegistrationUntilReap(t *testing.T) {
-	syncDir := t.TempDir()
-	startedFile := filepath.Join(syncDir, "started")
-	releaseFile := filepath.Join(syncDir, "release")
-	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, startedFile, releaseFile)
-	// Keep the in-flight request thread non-daemon so SIGTERM from Close holds
-	// process exit deterministically on releaseFile until the pre-reap assertions run.
-	serverScriptPath := filepath.Join(modDir, "localmodels_multimodal", "workers", "onnx_server.py")
-	rawScript, err := os.ReadFile(serverScriptPath)
-	if err != nil {
-		t.Fatalf("read controllable onnx_server.py: %v", err)
-	}
-	nonDaemonScript := strings.Replace(string(rawScript), "srv.daemon_threads = True", "srv.daemon_threads = False", 1)
-	if err := os.WriteFile(serverScriptPath, []byte(nonDaemonScript), 0o600); err != nil {
-		t.Fatalf("write non-daemon onnx_server.py: %v", err)
-	}
-	if _, err := SetHardwareAccel(stateDir, true); err != nil {
-		t.Fatalf("SetHardwareAccel(true): %v", err)
-	}
-
-	oldArb := NewMemoryArbiter(ArbiterConfig{
-		HostTotalMemoryBytes: 24 * giB,
-		SafeBudgetBytes:      giBFloat(15.5),
-		PinnedBytes:          0,
-	})
-	t.Cleanup(oldArb.Close)
-	newArb := NewMemoryArbiter(ArbiterConfig{
-		HostTotalMemoryBytes: 24 * giB,
-		SafeBudgetBytes:      giBFloat(15.5),
-		PinnedBytes:          0,
-	})
-	t.Cleanup(newArb.Close)
-
-	adapter, err := NewONNXAdapter(ONNXConfig{
-		StateDirectory:      stateDir,
-		BaseDirectory:       baseDir,
-		ToolsDirectory:      toolsDir,
-		PythonPath:          "python3",
-		ModuleDirectory:     modDir,
-		Arbiter:             oldArb,
-		IdleTTL:             time.Minute,
-		GracefulStopTimeout: 10 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("NewONNXAdapter: %v", err)
-	}
-
-	// Start a live ONNX worker so it holds 512 MiB of resident memory.
-	pngBytes := makeTestPNGBytes(t)
-	ocrDone := make(chan error, 1)
-	go func() {
-		_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
-		ocrDone <- ocrErr
-	}()
-	waitForFile(t, startedFile, 10*time.Second)
-
-	// Stall oldArb.mu BEFORE invoking AttachArbiter(newArb) so oldUnregister() blocks on oldArb.mu.
-	oldArb.mu.Lock()
-	rebindDone := make(chan struct{})
-	go func() {
-		defer close(rebindDone)
-		adapter.AttachArbiter(newArb)
-	}()
-
-	// Wait until AttachArbiter has registered newArb and is now stalled on oldArb.mu.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if newArb.HasResidentProviderForModality(ModalityONNX) {
-			break
+	runCase := func(t *testing.T, hardTerminate bool, preUnlockDelay time.Duration) {
+		syncDir := t.TempDir()
+		startedFile := filepath.Join(syncDir, "started")
+		releaseFile := filepath.Join(syncDir, "release")
+		stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, startedFile, releaseFile)
+		serverScriptPath := filepath.Join(modDir, "localmodels_multimodal", "workers", "onnx_server.py")
+		rawScript, err := os.ReadFile(filepath.Clean(serverScriptPath))
+		if err != nil {
+			t.Fatalf("read controllable onnx_server.py: %v", err)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !newArb.HasResidentProviderForModality(ModalityONNX) {
+		patchedScript := string(rawScript)
+		if hardTerminate {
+			// Simulate Windows TerminateJobObject immediate termination on SIGTERM.
+			patchedScript = strings.Replace(patchedScript, "signal.signal(signal.SIGTERM, stop)", "signal.signal(signal.SIGTERM, signal.SIG_DFL)", 1)
+		} else {
+			patchedScript = strings.Replace(patchedScript, "srv.daemon_threads = True", "srv.daemon_threads = False", 1)
+		}
+		if err := os.WriteFile(serverScriptPath, []byte(patchedScript), 0o600); err != nil {
+			t.Fatalf("write controllable onnx_server.py: %v", err)
+		}
+		if _, err := SetHardwareAccel(stateDir, true); err != nil {
+			t.Fatalf("SetHardwareAccel(true): %v", err)
+		}
+
+		oldArb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          0,
+		})
+		t.Cleanup(oldArb.Close)
+		newArb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          0,
+		})
+		t.Cleanup(newArb.Close)
+
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:      stateDir,
+			BaseDirectory:       baseDir,
+			ToolsDirectory:      toolsDir,
+			PythonPath:          "python3",
+			ModuleDirectory:     modDir,
+			Arbiter:             oldArb,
+			IdleTTL:             time.Minute,
+			GracefulStopTimeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+
+		// Explicit OS-independent Go reaper fence guarantees a deterministic
+		// pre-reap assertion window even when SIGTERM hard-kills the worker
+		// immediately (as TerminateJobObject does on Windows).
+		reapEntered := make(chan struct{})
+		allowReapFinish := make(chan struct{})
+		var reapEnteredOnce sync.Once
+		var releaseReapOnce sync.Once
+		releaseReap := func() {
+			releaseReapOnce.Do(func() {
+				close(allowReapFinish)
+			})
+		}
+		t.Cleanup(releaseReap)
+		adapter.testBeforeReapComplete = func() {
+			reapEnteredOnce.Do(func() {
+				close(reapEntered)
+			})
+			<-allowReapFinish
+		}
+
+		// Start a live ONNX worker so it holds 512 MiB of resident memory.
+		pngBytes := makeTestPNGBytes(t)
+		ocrDone := make(chan struct{})
+		go func() {
+			defer close(ocrDone)
+			_, _ = adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+		}()
+		waitForFile(t, startedFile, 10*time.Second)
+
+		// Stall oldArb.mu BEFORE invoking AttachArbiter(newArb) so oldUnregister() blocks on oldArb.mu.
+		oldArb.mu.Lock()
+		rebindDone := make(chan struct{})
+		go func() {
+			defer close(rebindDone)
+			adapter.AttachArbiter(newArb)
+		}()
+
+		// Wait until AttachArbiter has registered newArb and is now stalled on oldArb.mu.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if newArb.HasResidentProviderForModality(ModalityONNX) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !newArb.HasResidentProviderForModality(ModalityONNX) {
+			oldArb.mu.Unlock()
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			releaseReap()
+			t.Fatal("AttachArbiter did not register replacement arbiter before unregistering old arbiter")
+		}
+
+		// Invoke Close concurrently while AttachArbiter is stalled on oldArb.mu and worker is still alive.
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- adapter.Close(context.Background())
+		}()
+
+		// Wait until Close sets adapter.closed (and under hard termination, until
+		// the child process actually exits into the pre-reap barrier).
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if adapter.isClosed() {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if hardTerminate {
+			select {
+			case <-reapEntered:
+			case <-time.After(5 * time.Second):
+				oldArb.mu.Unlock()
+				releaseReap()
+				t.Fatal("hard-terminated worker did not reach Go reaper barrier")
+			}
+		}
+		if preUnlockDelay > 0 {
+			time.Sleep(preUnlockDelay)
+		}
+
+		// Release oldArb.mu so AttachArbiter finishes oldUnregister() while worker is still unreaped.
 		oldArb.mu.Unlock()
-		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
-		t.Fatal("AttachArbiter did not register replacement arbiter before unregistering old arbiter")
-	}
-
-	// Invoke Close concurrently while AttachArbiter is stalled on oldArb.mu and worker is still alive.
-	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- adapter.Close(context.Background())
-	}()
-
-	// Wait briefly until Close sets adapter.closed while worker is still unreaped (blocked on releaseFile).
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if adapter.isClosed() {
-			break
+		select {
+		case <-rebindDone:
+		case <-time.After(5 * time.Second):
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			releaseReap()
+			t.Fatal("AttachArbiter deadlocked after oldArb.mu unlocked")
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Release oldArb.mu so AttachArbiter finishes oldUnregister() while worker is still unreaped.
-	oldArb.mu.Unlock()
-	select {
-	case <-rebindDone:
-	case <-time.After(5 * time.Second):
-		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
-		t.Fatal("AttachArbiter deadlocked after oldArb.mu unlocked")
-	}
 
-	// Before worker is reaped, newArb MUST still retain registration and non-zero resident bytes!
-	if !newArb.HasResidentProviderForModality(ModalityONNX) {
-		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
-		t.Fatal("both arbiter registrations were lost before ONNX worker finished being reaped")
-	}
-	if st := newArb.Status(); st.ONNXResidentBytes == 0 {
-		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
-		t.Fatal("newArb ONNXResidentBytes dropped to 0 before worker was reaped")
-	}
-
-	// Allow worker to exit and reap cleanly.
-	_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
-	select {
-	case closeErr := <-closeDone:
-		if closeErr != nil {
-			t.Fatalf("Close returned error: %v", closeErr)
+		// Before worker finishes reaping, newArb MUST still retain registration and non-zero resident bytes!
+		if !newArb.HasResidentProviderForModality(ModalityONNX) {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			releaseReap()
+			t.Fatal("both arbiter registrations were lost before ONNX worker finished being reaped")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close deadlocked waiting for worker reap")
-	}
-	<-ocrDone
+		if st := newArb.Status(); st.ONNXResidentBytes == 0 {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+			releaseReap()
+			t.Fatal("newArb ONNXResidentBytes dropped to 0 before worker was reaped")
+		}
 
-	if adapter.Arbiter() != nil {
-		t.Fatalf("adapter.Arbiter() after Close = %v, want nil", adapter.Arbiter())
+		// Allow worker and reaper barrier to finish cleanly.
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		releaseReap()
+		select {
+		case closeErr := <-closeDone:
+			if closeErr != nil {
+				t.Fatalf("Close returned error: %v", closeErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Close deadlocked waiting for worker reap")
+		}
+		<-ocrDone
+
+		if adapter.Arbiter() != nil {
+			t.Fatalf("adapter.Arbiter() after Close = %v, want nil", adapter.Arbiter())
+		}
+		if oldArb.HasResidentProviderForModality(ModalityONNX) || newArb.HasResidentProviderForModality(ModalityONNX) {
+			t.Fatal("arbiter registration leaked after ONNX workers finished reaping")
+		}
+		if oldArb.Status().ONNXResidentBytes != 0 || newArb.Status().ONNXResidentBytes != 0 {
+			t.Fatalf("resident bytes leaked after Close: old=%d new=%d", oldArb.Status().ONNXResidentBytes, newArb.Status().ONNXResidentBytes)
+		}
 	}
-	if oldArb.HasResidentProviderForModality(ModalityONNX) || newArb.HasResidentProviderForModality(ModalityONNX) {
-		t.Fatal("arbiter registration leaked after ONNX workers finished reaping")
-	}
-	if oldArb.Status().ONNXResidentBytes != 0 || newArb.Status().ONNXResidentBytes != 0 {
-		t.Fatalf("resident bytes leaked after Close: old=%d new=%d", oldArb.Status().ONNXResidentBytes, newArb.Status().ONNXResidentBytes)
-	}
+
+	t.Run("CooperativeShutdown", func(t *testing.T) {
+		runCase(t, false, 0)
+	})
+	t.Run("HardTerminationWindowsSimulation", func(t *testing.T) {
+		runCase(t, true, 500*time.Millisecond)
+	})
 }
 
 func TestR3_P2_2_FailedBeforeReadyONNXWorkersDoNotLeakResidentBytes(t *testing.T) {
@@ -9990,5 +10042,297 @@ func TestR9_P3_TTSInterruptedHTTP503BodyReadPropagatesContextCanceled(t *testing
 	})
 	t.Run("SynthesizeStream", func(t *testing.T) {
 		runCase(t, true)
+	})
+}
+
+func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArbiter(t *testing.T) {
+	writeSlowTermONNXServer := func(t *testing.T, modDir string) {
+		t.Helper()
+		serverScriptPath := filepath.Join(modDir, "localmodels_multimodal", "workers", "onnx_server.py")
+		rawScript, err := os.ReadFile(filepath.Clean(serverScriptPath))
+		if err != nil {
+			t.Fatalf("read onnx_server.py: %v", err)
+		}
+		// Ignore SIGTERM during startup so GracefulStopTimeout expires and forces SIGKILL reap.
+		patched := "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(2.0)\n" + string(rawScript)
+		if err := os.WriteFile(serverScriptPath, []byte(patched), 0o600); err != nil {
+			t.Fatalf("write slow-term onnx_server.py: %v", err)
+		}
+	}
+
+	assertZeroOpenExits := func(t *testing.T, adapter *ONNXAdapter, arb *MemoryArbiter) {
+		t.Helper()
+		adapter.mu.Lock()
+		openExits := 0
+		checkMap := func(m map[*onnxWorkerInstance]struct{}) {
+			for inst := range m {
+				if inst != nil && inst.exited != nil {
+					select {
+					case <-inst.exited:
+					default:
+						openExits++
+					}
+				}
+			}
+		}
+		checkMap(adapter.starting)
+		checkMap(adapter.draining)
+		checkMap(adapter.stopping)
+		activeLeft := adapter.activeInst != nil
+		adapter.mu.Unlock()
+
+		if openExits != 0 || activeLeft {
+			t.Fatalf("Close returned nil before worker reap completed: openExits=%d activeLeft=%v", openExits, activeLeft)
+		}
+		if !adapter.workersReaped.Load() {
+			t.Fatal("expected adapter.workersReaped == true after nil Close")
+		}
+		if arb.HasResidentProviderForModality(ModalityONNX) {
+			t.Fatal("expected ONNX resident provider detached after nil Close")
+		}
+		if got := arb.Status().ONNXResidentBytes; got != 0 {
+			t.Fatalf("ONNXResidentBytes after nil Close = %d, want 0", got)
+		}
+	}
+
+	t.Run("DeterministicPreStartingBarrier_10x", func(t *testing.T) {
+		for iter := 0; iter < 10; iter++ {
+			stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, "", "")
+			writeSlowTermONNXServer(t, modDir)
+
+			arb := NewMemoryArbiter(ArbiterConfig{
+				HostTotalMemoryBytes: 24 * giB,
+				SafeBudgetBytes:      giBFloat(15.5),
+			})
+
+			adapter, err := NewONNXAdapter(ONNXConfig{
+				StateDirectory:      stateDir,
+				BaseDirectory:       baseDir,
+				ToolsDirectory:      toolsDir,
+				PythonPath:          "python3",
+				ModuleDirectory:     modDir,
+				Arbiter:             arb,
+				IdleTTL:             time.Minute,
+				GracefulStopTimeout: time.Millisecond,
+			})
+			if err != nil {
+				arb.Close()
+				t.Fatalf("NewONNXAdapter: %v", err)
+			}
+
+			atPrePublish := make(chan struct{})
+			releasePrePublish := make(chan struct{})
+			var hitOnce sync.Once
+			adapter.testBeforePublishStarting = func() {
+				hitOnce.Do(func() {
+					close(atPrePublish)
+				})
+				<-releasePrePublish
+			}
+
+			png := makeTestPNGBytes(t)
+			ocrDone := make(chan struct{})
+			go func() {
+				defer close(ocrDone)
+				_, _ = adapter.OCR(context.Background(), OCRRequest{ImageBytes: png})
+			}()
+
+			select {
+			case <-atPrePublish:
+			case <-time.After(10 * time.Second):
+				close(releasePrePublish)
+				arb.Close()
+				t.Fatalf("iter %d: startup did not reach pre-starting barrier", iter)
+			}
+
+			// Start Close while startup has incremented stopWg and spawned the child,
+			// BEFORE a.starting contains inst (so Close's initial stoppingExits is empty).
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- adapter.Close(context.Background())
+			}()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if adapter.isClosed() {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(releasePrePublish)
+
+			select {
+			case closeErr := <-closeDone:
+				if closeErr != nil {
+					arb.Close()
+					t.Fatalf("iter %d: Close returned error: %v", iter, closeErr)
+				}
+			case <-time.After(10 * time.Second):
+				arb.Close()
+				t.Fatalf("iter %d: Close timed out waiting for startup worker reap", iter)
+			}
+
+			assertZeroOpenExits(t, adapter, arb)
+			<-ocrDone
+			arb.Close()
+		}
+	})
+
+	t.Run("CallerCanceledCloseRetainsArbiterUntilBackgroundReap", func(t *testing.T) {
+		stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, "", "")
+		writeSlowTermONNXServer(t, modDir)
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+		})
+		t.Cleanup(arb.Close)
+
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:      stateDir,
+			BaseDirectory:       baseDir,
+			ToolsDirectory:      toolsDir,
+			PythonPath:          "python3",
+			ModuleDirectory:     modDir,
+			Arbiter:             arb,
+			IdleTTL:             time.Minute,
+			GracefulStopTimeout: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+
+		atPrePublish := make(chan struct{})
+		releasePrePublish := make(chan struct{})
+		reapEntered := make(chan struct{})
+		allowReapFinish := make(chan struct{})
+		var preOnce sync.Once
+		var reapOnce sync.Once
+		var releaseReapOnce sync.Once
+		releaseReap := func() {
+			releaseReapOnce.Do(func() {
+				close(allowReapFinish)
+			})
+		}
+		t.Cleanup(releaseReap)
+
+		adapter.testBeforePublishStarting = func() {
+			preOnce.Do(func() { close(atPrePublish) })
+			<-releasePrePublish
+		}
+		adapter.testBeforeReapComplete = func() {
+			reapOnce.Do(func() { close(reapEntered) })
+			<-allowReapFinish
+		}
+
+		png := makeTestPNGBytes(t)
+		ocrDone := make(chan struct{})
+		go func() {
+			defer close(ocrDone)
+			_, _ = adapter.OCR(context.Background(), OCRRequest{ImageBytes: png})
+		}()
+
+		<-atPrePublish
+
+		// Caller context expires quickly while startup is still in the pre-starting
+		// window and the child reaper is held at allowReapFinish.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer shortCancel()
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- adapter.Close(shortCtx)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if adapter.isClosed() {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releasePrePublish)
+
+		closeErr := <-closeDone
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			releaseReap()
+			t.Fatalf("Close(shortCtx) err = %v, want context.DeadlineExceeded", closeErr)
+		}
+
+		select {
+		case <-reapEntered:
+		case <-time.After(5 * time.Second):
+			releaseReap()
+			t.Fatal("worker did not reach reaper barrier after SIGKILL")
+		}
+
+		// Background completion fence MUST remain independent of caller cancellation:
+		// while reaper has not completed, workersReaped must be false and arbiter must stay registered.
+		if adapter.workersReaped.Load() {
+			releaseReap()
+			t.Fatal("workersReaped became true before late startup worker finished reaping")
+		}
+		if !arb.HasResidentProviderForModality(ModalityONNX) {
+			releaseReap()
+			t.Fatal("ONNX resident provider detached before late startup worker finished reaping")
+		}
+
+		releaseReap()
+		if err := adapter.Close(context.Background()); err != nil {
+			t.Fatalf("second Close(context.Background()) after reap failed: %v", err)
+		}
+		assertZeroOpenExits(t, adapter, arb)
+		<-ocrDone
+	})
+
+	t.Run("OCR_100ms_10x", func(t *testing.T) {
+		buf := make([]byte, 256<<10)
+		for iter := 0; iter < 10; iter++ {
+			stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, "", "")
+			writeSlowTermONNXServer(t, modDir)
+
+			arb := NewMemoryArbiter(ArbiterConfig{
+				HostTotalMemoryBytes: 24 * giB,
+				SafeBudgetBytes:      giBFloat(15.5),
+			})
+
+			adapter, err := NewONNXAdapter(ONNXConfig{
+				StateDirectory:      stateDir,
+				BaseDirectory:       baseDir,
+				ToolsDirectory:      toolsDir,
+				PythonPath:          "python3",
+				ModuleDirectory:     modDir,
+				Arbiter:             arb,
+				IdleTTL:             time.Minute,
+				GracefulStopTimeout: 100 * time.Millisecond,
+			})
+			if err != nil {
+				arb.Close()
+				t.Fatalf("NewONNXAdapter: %v", err)
+			}
+
+			png := makeTestPNGBytes(t)
+			ocrDone := make(chan struct{})
+			go func() {
+				defer close(ocrDone)
+				_, _ = adapter.OCR(context.Background(), OCRRequest{ImageBytes: png})
+			}()
+
+			waitDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(waitDeadline) {
+				n := runtime.Stack(buf, true)
+				if strings.Contains(string(buf[:n]), "internal/process.Start") {
+					break
+				}
+				runtime.Gosched()
+			}
+
+			if err := adapter.Close(context.Background()); err != nil {
+				arb.Close()
+				t.Fatalf("iter %d: Close returned error: %v", iter, err)
+			}
+			assertZeroOpenExits(t, adapter, arb)
+			<-ocrDone
+			arb.Close()
+		}
 	})
 }

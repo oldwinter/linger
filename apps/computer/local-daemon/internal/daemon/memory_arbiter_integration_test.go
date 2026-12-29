@@ -1807,3 +1807,444 @@ func TestR12_P3_RemoteKitRoomPrefixWarmupExemptFromLocalArbiterContention(t *tes
 		t.Fatal("prepareRoomPrefixWarmupTarget(remote Kit) failed after releasing exclusive lease")
 	}
 }
+
+func TestR13_P2_2_StaleDaemonDirectoryRemoteOverlayDoesNotVetoLocalAudioOrCatalogs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		remoteChatModel = "qwen3-4b:Q4_K_M"
+		remoteAsrModel  = "qwen3-asr-0.6b"
+		remoteTtsModel  = "kokoro-v1.0-int8"
+	)
+	token := strings.Repeat("s", 43)
+	wav := makeR12TinyWav()
+	wavB64 := base64.StdEncoding.EncodeToString(wav)
+
+	var asrPosts atomic.Int32
+	var ttsBatchPosts atomic.Int32
+	var ttsStreamPosts atomic.Int32
+
+	kitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/runtimes", "/v1/runtimes/" + remoteChatModel:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"schema":"localmodels.runtimes/v1",
+				"audio":true,
+				"models":[{
+					"schema":"localmodels.model-runtime/v1",
+					"model_id":%q,
+					"instance_id":"1234567890abcdef1234567890abcdef",
+					"state":"loaded",
+					"resources":{"effective_context_window":32768,"degraded":false,"effective_concurrency":2},
+					"inference":{"protocol":"openai-chat","reasoning_efforts":["low","medium","high"],"vision":false,"json_schema":"supported_streaming"},
+					"optimizations":{"prefix_warmup":false,"room_warmup":true,"conversation_cache":true,"prefill_progress":false},
+					"revision":"f5cd3f8f801762a4"
+				}]
+			}`, remoteChatModel)
+		case "/v1/audio/transcriptions/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"schema":"localmodels.speech-status/v1",
+				"tool_version":"0.2.10",
+				"observed_at":"2026-12-29T00:00:00Z",
+				"config":{"model_id":%q,"use_gpu":true,"keep_loaded_seconds":900,"language":"auto"},
+				"runtime":{"running":true,"state":"loaded","active_model":%q,"engine":"sherpa-onnx","requested_device":"gpu","effective_device":"metal","keep_loaded_seconds":900},
+				"models":[{"id":%q,"name":"Remote Qwen3 ASR","engine":"sherpa-onnx","languages":["en","zh"],"language_count":2,"quality_rating":"fast-cjk","license":"Apache-2.0","disk_size_bytes":1024,"ram_estimate_bytes":1024,"gpu_supported":true,"state":"loaded","active":true}]
+			}`, remoteAsrModel, remoteAsrModel, remoteAsrModel)
+		case "/v1/audio/speech/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"schema":"localmodels.tts-status/v1",
+				"tool_version":"0.2.10",
+				"observed_at":"2026-12-29T00:00:00Z",
+				"config":{"model_id":%q,"voice":"zf_001","speed":1.0,"response_format":"wav","use_gpu":true,"keep_loaded_seconds":600,"language":"auto"},
+				"runtime":{"running":true,"state":"loaded","active_model":%q,"default_voice":"zf_001","engine":"sherpa-onnx","requested_device":"gpu","effective_device":"metal","keep_loaded_seconds":600},
+				"models":[{"id":%q,"name":"Remote Kokoro TTS","engine":"sherpa-onnx","languages":["en","zh"],"language_count":2,"license":"Apache-2.0","disk_size_bytes":1024,"ram_estimate_bytes":1024,"gpu_supported":true,"streaming":true,"sample_rate":22050,"default_voice":"zf_001","voice_count":1,"state":"loaded","active":true}]
+			}`, remoteTtsModel, remoteTtsModel, remoteTtsModel)
+		case "/v1/audio/voices":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"schema":"localmodels.tts-voices/v1","ok":true,"voices":[{"id":"zf_001","name":"ZF 001","languages":["zh","en"]}]}`)
+		case "/v1/audio/transcriptions":
+			asrPosts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"text":"remote kit transcript","model":%q,"segments":[]}`, remoteAsrModel)
+		case "/v1/audio/speech":
+			var reqBody struct {
+				Stream bool   `json:"stream"`
+				Input  string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			w.Header().Set("X-Audio-Sample-Rate", "22050")
+			w.Header().Set("X-TTS-Voice", "zf_001")
+			if reqBody.Stream {
+				ttsStreamPosts.Add(1)
+				w.Header().Set("Content-Type", "audio/pcm")
+				_, _ = w.Write([]byte{1, 2, 3, 4})
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			} else {
+				ttsBatchPosts.Add(1)
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = w.Write(wav)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer kitSrv.Close()
+
+	daemonStateDir := t.TempDir()
+	lmStateDir := t.TempDir()
+	baseDir := t.TempDir()
+	toolsDir := t.TempDir()
+	seedTestMLXAudioFixturesAndSavedSelection(t, daemonStateDir, baseDir, toolsDir)
+
+	// Persist a stale RemoteAudio=true overlay in daemonStateDir (from a prior state directory layout).
+	staleLib := localmodels.New(localmodels.Options{StateDirectory: daemonStateDir, IdleUnloadTTL: -1})
+	staleSource := localmodels.NewModelSource(localmodels.ModelSourceOptions{
+		StateDirectory: daemonStateDir,
+		Library:        staleLib,
+	})
+	hosted := wire.ByokConfigInput{
+		Protocol: "openai-chat",
+		BaseURL:  kitSrv.URL,
+		APIKey:   token,
+		Path:     "/v1",
+		Endpoint: "/chat/completions",
+		ModelID:  remoteChatModel,
+	}
+	if _, err := staleSource.Apply(context.Background(), localmodels.ModelSourceApply{
+		Mode:        "local",
+		SelfHosted:  &hosted,
+		RemoteAudio: true,
+	}); err != nil {
+		t.Fatalf("staleSource.Apply(RemoteAudio=true): %v", err)
+	}
+	staleSource.Close()
+	staleLib.Close()
+	if staleOverlay := localmodels.ReadOverlay(daemonStateDir); staleOverlay == nil || !staleOverlay.RemoteAudio {
+		t.Fatalf("expected stale RemoteAudio=true overlay in daemonStateDir, got %+v", staleOverlay)
+	}
+
+	// Constrained 2 GiB safe budget with 1 GiB pinned so local MLX ASR/TTS
+	// admission deterministically refuses with MEMORY_ARBITER_INSUFFICIENT_HEADROOM.
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      2 << 30,
+		PinnedBytes:          1 << 30,
+	})
+	t.Cleanup(arb.Close)
+
+	audioProv, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
+		StateDirectory: daemonStateDir,
+		BaseDirectory:  baseDir,
+		ToolsDirectory: toolsDir,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		Arbiter:        arb,
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = audioProv.Close(context.Background()) })
+
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory: lmStateDir,
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+	source := localmodels.NewModelSource(localmodels.ModelSourceOptions{
+		StateDirectory: lmStateDir,
+		Library:        lib,
+	})
+	t.Cleanup(source.Close)
+
+	if _, err := source.Apply(context.Background(), localmodels.ModelSourceApply{
+		Mode:        "local",
+		SelfHosted:  &hosted,
+		RemoteAudio: false,
+	}); err != nil {
+		t.Fatalf("source.Apply(RemoteAudio=false): %v", err)
+	}
+	if got := lib.RemoteAudioSelector(); got != "" {
+		t.Fatalf("expected empty active RemoteAudioSelector, got %q", got)
+	}
+
+	var d *Daemon
+	speech := localmodels.NewSpeech(localmodels.SpeechOptions{
+		Library:      lib,
+		JobDirectory: filepath.Join(daemonStateDir, "local-speech", "jobs"),
+		Publish:      func(snap wire.LocalSpeechSnapshot) { d.PublishLocalSpeech(snap) },
+	})
+	t.Cleanup(speech.Close)
+	tts := localmodels.NewTts(localmodels.TtsOptions{
+		Library:      lib,
+		JobDirectory: filepath.Join(daemonStateDir, "local-tts", "jobs"),
+		Publish:      func(snap wire.LocalTtsSnapshot) { d.PublishLocalTts(snap) },
+	})
+	t.Cleanup(tts.Close)
+
+	d, err = newTestDaemon(t, Options{
+		ComputerID:          "comp-r13-p2-2",
+		StateDirectory:      daemonStateDir,
+		LocalModelsStateDir: lmStateDir,
+		ControlPlane:        fakeControlPlane{stream: &fakeStream{}},
+		IdentityStore:       fakeStore{},
+		OperationResolver:   prepareOperationResolver{workingDirectory: t.TempDir()},
+		Owners:              []ComputerOwner{{TenantID: "ten_1", OwnerActorID: "act_1"}},
+		LocalModels:         lib,
+		LocalSpeech:         speech,
+		LocalTts:            tts,
+		AudioProvider:       audioProv,
+		ModelSource:         source,
+	})
+	if err != nil {
+		t.Fatalf("newTestDaemon: %v", err)
+	}
+	d.localSpeechForwardCompat.Store(true)
+	d.remoteAudioMetadata.Store(true)
+
+	expiresAt := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339Nano)
+	asrPayload, err := json.Marshal(wire.CapabilityLocalAsrTranscribeExecute{
+		Type:            wire.TypeExecute,
+		Kind:            wire.KindLocalAsrTranscribe,
+		ProtocolVersion: protocol.Version,
+		CommandID:       "cmd_r13_asr",
+		RunnerID:        "comp-r13-p2-2",
+		TenantID:        "ten_1",
+		OwnerActorID:    "act_1",
+		ConnectionEpoch: 1,
+		ExpiresAt:       expiresAt,
+		ModelID:         "",
+		AudioWavBase64:  wavB64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttsPayload, err := json.Marshal(wire.CapabilityLocalTtsSynthesizeExecute{
+		Type:            wire.TypeExecute,
+		Kind:            wire.KindLocalTtsSynthesize,
+		ProtocolVersion: protocol.Version,
+		CommandID:       "cmd_r13_tts",
+		RunnerID:        "comp-r13-p2-2",
+		TenantID:        "ten_1",
+		OwnerActorID:    "act_1",
+		ConnectionEpoch: 1,
+		ExpiresAt:       expiresAt,
+		ModelID:         "",
+		Input:           "hello local audio",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttsStreamPayload, err := json.Marshal(wire.CapabilityLocalTtsStreamExecute{
+		Type:            wire.TypeExecute,
+		Kind:            wire.KindLocalTtsStream,
+		ProtocolVersion: protocol.Version,
+		CommandID:       "cmd_r13_tts_stream",
+		RunnerID:        "comp-r13-p2-2",
+		TenantID:        "ten_1",
+		OwnerActorID:    "act_1",
+		ConnectionEpoch: 1,
+		ExpiresAt:       expiresAt,
+		ModelID:         "",
+		Input:           "hello local stream",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertLocalAudioActive := func(phase string) {
+		t.Helper()
+		if !audioProv.ShouldHandleSpeechTranscribe("") {
+			t.Fatalf("%s: ShouldHandleSpeechTranscribe(\"\") = false, want true", phase)
+		}
+		if !audioProv.ShouldHandleTtsSynthesize("") {
+			t.Fatalf("%s: ShouldHandleTtsSynthesize(\"\") = false, want true", phase)
+		}
+		mergedSpeech := audioProv.MergeSpeechSnapshot(context.Background(), wire.LocalSpeechSnapshot{})
+		if len(mergedSpeech.Models) != 2 || mergedSpeech.Config == nil || mergedSpeech.Config.ModelID != multimodal.ModelIDQwen3ASR8Bit {
+			t.Fatalf("%s: MergeSpeechSnapshot rows=%d config=%+v, want 2 rows with active %s",
+				phase, len(mergedSpeech.Models), mergedSpeech.Config, multimodal.ModelIDQwen3ASR8Bit)
+		}
+		mergedTts := audioProv.MergeTtsSnapshot(context.Background(), wire.LocalTtsSnapshot{})
+		if len(mergedTts.Models) != 2 || mergedTts.Config == nil || mergedTts.Config.ModelID != multimodal.ModelIDQwen3TTSCustomVoice {
+			t.Fatalf("%s: MergeTtsSnapshot rows=%d config=%+v, want 2 rows with active %s",
+				phase, len(mergedTts.Models), mergedTts.Config, multimodal.ModelIDQwen3TTSCustomVoice)
+		}
+
+		pubStream := &captureEventStream{}
+		d.localSpeechStream = pubStream
+		d.localTtsStream = pubStream
+		speech.Refresh(context.Background())
+		tts.Refresh(context.Background())
+		var gotSpeechRows, gotTtsRows int
+		for _, ev := range pubStream.events {
+			switch ev.Type {
+			case protocol.EventLocalSpeech:
+				var f wire.RunnerLocalSpeech
+				if uErr := json.Unmarshal(ev.Payload, &f); uErr != nil {
+					t.Fatal(uErr)
+				}
+				gotSpeechRows = len(f.LocalSpeech.Models)
+			case protocol.EventLocalTts:
+				var f wire.RunnerLocalTts
+				if uErr := json.Unmarshal(ev.Payload, &f); uErr != nil {
+					t.Fatal(uErr)
+				}
+				gotTtsRows = len(f.LocalTts.Models)
+			}
+		}
+		if gotSpeechRows != 2 || gotTtsRows != 2 {
+			t.Fatalf("%s: published catalog rows speech=%d tts=%d, want 2 and 2", phase, gotSpeechRows, gotTtsRows)
+		}
+
+		asrOut := &captureEventStream{}
+		d.localSpeechStream = asrOut
+		if hErr := d.handleLocalAsrTranscribeCommand(context.Background(), asrOut, protocol.Command{
+			Type: protocol.CommandCapabilityLocalAsrTranscribe, ProtocolVersion: protocol.Version,
+			CommandID: "cmd_r13_asr", RunnerID: "comp-r13-p2-2", ConnectionEpoch: 1, Payload: asrPayload,
+		}); hErr != nil {
+			t.Fatalf("%s: handleLocalAsrTranscribeCommand: %v", phase, hErr)
+		}
+		if len(asrOut.events) != 1 || asrOut.events[0].Type != protocol.EventCapabilityLocalAsrTranscribeFailed {
+			t.Fatalf("%s: unexpected ASR events: %+v", phase, asrOut.events)
+		}
+		var asrFail wire.CapabilityLocalAsrTranscribeFailed
+		if uErr := json.Unmarshal(asrOut.events[0].Payload, &asrFail); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if asrFail.ErrorCode != localmodels.CodeMemoryArbiterInsufficientHeadroom {
+			t.Fatalf("%s: omitted-ID ASR ErrorCode = %q, want %q", phase, asrFail.ErrorCode, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+		}
+
+		ttsOut := &captureEventStream{}
+		d.localTtsStream = ttsOut
+		if hErr := d.handleLocalTtsSynthesizeCommand(context.Background(), ttsOut, protocol.Command{
+			Type: protocol.CommandCapabilityLocalTtsSynthesize, ProtocolVersion: protocol.Version,
+			CommandID: "cmd_r13_tts", RunnerID: "comp-r13-p2-2", ConnectionEpoch: 1, Payload: ttsPayload,
+		}); hErr != nil {
+			t.Fatalf("%s: handleLocalTtsSynthesizeCommand: %v", phase, hErr)
+		}
+		if len(ttsOut.events) != 1 || ttsOut.events[0].Type != protocol.EventCapabilityLocalTtsSynthesizeFailed {
+			t.Fatalf("%s: unexpected batch TTS events: %+v", phase, ttsOut.events)
+		}
+		var ttsFail wire.CapabilityLocalTtsSynthesizeFailed
+		if uErr := json.Unmarshal(ttsOut.events[0].Payload, &ttsFail); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if ttsFail.ErrorCode != localmodels.CodeMemoryArbiterInsufficientHeadroom {
+			t.Fatalf("%s: omitted-ID batch TTS ErrorCode = %q, want %q", phase, ttsFail.ErrorCode, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+		}
+
+		streamOut := &captureEventStream{}
+		d.localTtsStream = streamOut
+		if hErr := d.handleLocalTtsStreamCommand(context.Background(), context.Background(), streamOut, protocol.Command{
+			Type: protocol.CommandCapabilityLocalTtsStream, ProtocolVersion: protocol.Version,
+			CommandID: "cmd_r13_tts_stream", RunnerID: "comp-r13-p2-2", ConnectionEpoch: 1, Payload: ttsStreamPayload,
+		}); hErr != nil {
+			t.Fatalf("%s: handleLocalTtsStreamCommand: %v", phase, hErr)
+		}
+		if len(streamOut.events) != 1 || streamOut.events[0].Type != protocol.EventCapabilityLocalTtsStreamFailed {
+			t.Fatalf("%s: unexpected streaming TTS events: %+v", phase, streamOut.events)
+		}
+		var streamFail wire.CapabilityLocalTtsStreamFailed
+		if uErr := json.Unmarshal(streamOut.events[0].Payload, &streamFail); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if streamFail.ErrorCode != localmodels.CodeMemoryArbiterInsufficientHeadroom {
+			t.Fatalf("%s: omitted-ID streaming TTS ErrorCode = %q, want %q", phase, streamFail.ErrorCode, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+		}
+	}
+
+	// Case A: Stale daemonStateDir overlay MUST NOT veto active local ASR/TTS or hide catalogs.
+	assertLocalAudioActive("stale-overlay-with-local-active")
+	if asrPosts.Load() != 0 || ttsBatchPosts.Load() != 0 || ttsStreamPosts.Load() != 0 {
+		t.Fatalf("unexpected remote Kit POSTs while local audio active: asr=%d batch=%d stream=%d",
+			asrPosts.Load(), ttsBatchPosts.Load(), ttsStreamPosts.Load())
+	}
+
+	// Case B: Genuine active remote Kit audio on lmStateDir MUST take priority and bypass local MLX arbiter.
+	hostedReuse := hosted
+	hostedReuse.APIKey = ""
+	hostedReuse.ReuseSavedKey = new(true)
+	if _, err := source.Apply(context.Background(), localmodels.ModelSourceApply{
+		Mode:        "local",
+		SelfHosted:  &hostedReuse,
+		RemoteAudio: true,
+	}); err != nil {
+		t.Fatalf("source.Apply(RemoteAudio=true): %v", err)
+	}
+	if lib.RemoteAudioSelector() == "" {
+		t.Fatal("expected non-empty RemoteAudioSelector when remote Kit audio is genuinely active")
+	}
+	if audioProv.ShouldHandleSpeechTranscribe("") || audioProv.ShouldHandleTtsSynthesize("") {
+		t.Fatal("expected AudioProvider ShouldHandle* == false when remote Kit audio is genuinely active")
+	}
+	if got := len(audioProv.MergeSpeechSnapshot(context.Background(), wire.LocalSpeechSnapshot{}).Models); got != 0 {
+		t.Fatalf("MergeSpeechSnapshot leaked %d local rows while remote audio active", got)
+	}
+	if got := len(audioProv.MergeTtsSnapshot(context.Background(), wire.LocalTtsSnapshot{}).Models); got != 0 {
+		t.Fatalf("MergeTtsSnapshot leaked %d local rows while remote audio active", got)
+	}
+
+	remoteAsrOut := &captureEventStream{}
+	d.localSpeechStream = remoteAsrOut
+	if err := d.handleLocalAsrTranscribeCommand(context.Background(), remoteAsrOut, protocol.Command{
+		Type: protocol.CommandCapabilityLocalAsrTranscribe, ProtocolVersion: protocol.Version,
+		CommandID: "cmd_r13_asr", RunnerID: "comp-r13-p2-2", ConnectionEpoch: 1, Payload: asrPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(remoteAsrOut.events) != 1 || remoteAsrOut.events[0].Type != protocol.EventCapabilityLocalAsrTranscribeSucceeded || asrPosts.Load() != 1 {
+		t.Fatalf("genuine remote Kit ASR failed: events=%+v posts=%d", remoteAsrOut.events, asrPosts.Load())
+	}
+
+	remoteTtsOut := &captureEventStream{}
+	d.localTtsStream = remoteTtsOut
+	if err := d.handleLocalTtsSynthesizeCommand(context.Background(), remoteTtsOut, protocol.Command{
+		Type: protocol.CommandCapabilityLocalTtsSynthesize, ProtocolVersion: protocol.Version,
+		CommandID: "cmd_r13_tts", RunnerID: "comp-r13-p2-2", ConnectionEpoch: 1, Payload: ttsPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(remoteTtsOut.events) != 1 || remoteTtsOut.events[0].Type != protocol.EventCapabilityLocalTtsSynthesizeSucceeded || ttsBatchPosts.Load() != 1 {
+		t.Fatalf("genuine remote Kit batch TTS failed: events=%+v posts=%d", remoteTtsOut.events, ttsBatchPosts.Load())
+	}
+
+	remoteStreamOut := &captureEventStream{}
+	d.localTtsStream = remoteStreamOut
+	if err := d.handleLocalTtsStreamCommand(context.Background(), context.Background(), remoteStreamOut, protocol.Command{
+		Type: protocol.CommandCapabilityLocalTtsStream, ProtocolVersion: protocol.Version,
+		CommandID: "cmd_r13_tts_stream", RunnerID: "comp-r13-p2-2", ConnectionEpoch: 1, Payload: ttsStreamPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(remoteStreamOut.events) < 2 ||
+		remoteStreamOut.events[0].Type != protocol.EventCapabilityLocalTtsStreamChunk ||
+		remoteStreamOut.events[len(remoteStreamOut.events)-1].Type != protocol.EventCapabilityLocalTtsStreamSucceeded ||
+		ttsStreamPosts.Load() != 1 {
+		t.Fatalf("genuine remote Kit streaming TTS failed: events=%+v posts=%d", remoteStreamOut.events, ttsStreamPosts.Load())
+	}
+
+	// Switching active lmStateDir back to RemoteAudio=false (with stale daemonStateDir overlay still on disk)
+	// immediately restores local AudioProvider routing, catalogs, and arbiter admission.
+	if _, err := source.Apply(context.Background(), localmodels.ModelSourceApply{
+		Mode:        "local",
+		SelfHosted:  &hostedReuse,
+		RemoteAudio: false,
+	}); err != nil {
+		t.Fatalf("source.Apply(RemoteAudio=false restore): %v", err)
+	}
+	assertLocalAudioActive("restored-local-with-stale-overlay-still-present")
+	if asrPosts.Load() != 1 || ttsBatchPosts.Load() != 1 || ttsStreamPosts.Load() != 1 {
+		t.Fatalf("remote Kit received unexpected POSTs after restoring local audio: asr=%d batch=%d stream=%d",
+			asrPosts.Load(), ttsBatchPosts.Load(), ttsStreamPosts.Load())
+	}
+}

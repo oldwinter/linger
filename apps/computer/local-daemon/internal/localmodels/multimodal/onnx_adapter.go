@@ -330,6 +330,10 @@ type ONNXAdapter struct {
 	proxyServer   *http.Server
 	proxyURL      string
 	proxyToken    string
+
+	// Optional deterministic test synchronization hooks (nil in production).
+	testBeforePublishStarting func()
+	testBeforeReapComplete    func()
 }
 
 // NewONNXAdapter constructs an ONNXAdapter rooted under cfg.StateDirectory.
@@ -1419,17 +1423,13 @@ func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 
 	if stopInst != nil {
 		defer a.stopWg.Done()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		defer cancel()
-		_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+		_ = a.stopProcess(context.Background(), stopInst.cmd, stopInst.exited)
 		a.finishStoppingWorker(stopInst)
 		return
 	}
 	if legacyCmd != nil {
 		defer a.stopWg.Done()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		defer cancel()
-		_ = a.stopProcess(stopCtx, legacyCmd, legacyExited)
+		_ = a.stopProcess(context.Background(), legacyCmd, legacyExited)
 	}
 }
 
@@ -1698,19 +1698,74 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	for _, ref := range toStop {
 		go func(r processRef) {
 			defer a.stopWg.Done()
-			stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-			defer cancel()
-			if err := a.stopProcessWithSignal(stopCtx, r.cmd, r.exited, false); err != nil {
+			if err := a.stopProcessWithSignal(context.Background(), r.cmd, r.exited, false); err != nil {
 				stopErrCh <- err
 			}
 			a.finishStoppingWorker(r.inst)
 		}(ref)
 	}
 
+	killRemaining := func() {
+		for _, ref := range allRefs {
+			if ref.cmd != nil {
+				_ = process.Signal(ref.cmd, syscall.SIGKILL)
+			}
+		}
+		var lateCmds []*exec.Cmd
+		a.mu.Lock()
+		for inst := range a.starting {
+			if inst != nil && inst.cmd != nil {
+				lateCmds = append(lateCmds, inst.cmd)
+			}
+		}
+		for inst := range a.draining {
+			if inst != nil && inst.cmd != nil {
+				lateCmds = append(lateCmds, inst.cmd)
+			}
+		}
+		for inst := range a.stopping {
+			if inst != nil && inst.cmd != nil {
+				lateCmds = append(lateCmds, inst.cmd)
+			}
+		}
+		a.mu.Unlock()
+		for _, c := range lateCmds {
+			_ = process.Signal(c, syscall.SIGKILL)
+		}
+	}
+
 	go func() {
 		a.stopWg.Wait()
 		for _, ch := range stoppingExits {
 			<-ch
+		}
+		for {
+			var pending []chan struct{}
+			collectOpen := func(m map[*onnxWorkerInstance]struct{}) {
+				for inst := range m {
+					if inst == nil || inst.exited == nil {
+						delete(m, inst)
+						continue
+					}
+					select {
+					case <-inst.exited:
+						delete(m, inst)
+					default:
+						pending = append(pending, inst.exited)
+					}
+				}
+			}
+			a.mu.Lock()
+			collectOpen(a.starting)
+			collectOpen(a.draining)
+			collectOpen(a.stopping)
+			a.mu.Unlock()
+			if len(pending) == 0 {
+				break
+			}
+			for _, ch := range pending {
+				<-ch
+			}
 		}
 		a.workersReaped.Store(true)
 		a.detachArbiter()
@@ -1735,11 +1790,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	}
 
 	if err := ctx.Err(); err != nil {
-		for _, ref := range allRefs {
-			if ref.cmd != nil {
-				_ = process.Signal(ref.cmd, syscall.SIGKILL)
-			}
-		}
+		killRemaining()
 		if !hasErr(err) {
 			errs = append(errs, err)
 		}
@@ -1753,11 +1804,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	case <-ctx.Done():
-		for _, ref := range allRefs {
-			if ref.cmd != nil {
-				_ = process.Signal(ref.cmd, syscall.SIGKILL)
-			}
-		}
+		killRemaining()
 		if err := ctx.Err(); err != nil && !hasErr(err) {
 			errs = append(errs, err)
 		}
@@ -2692,15 +2739,11 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 			stopInst, legacyCmd, legacyExited := a.detachActiveServerLocked(true)
 			a.mu.Unlock()
 			if stopInst != nil {
-				stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-				_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
-				cancel()
+				_ = a.stopProcess(context.Background(), stopInst.cmd, stopInst.exited)
 				a.finishStoppingWorker(stopInst)
 				a.stopWg.Done()
 			} else if legacyCmd != nil {
-				stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-				_ = a.stopProcess(stopCtx, legacyCmd, legacyExited)
-				cancel()
+				_ = a.stopProcess(context.Background(), legacyCmd, legacyExited)
 				a.stopWg.Done()
 			}
 		} else {
@@ -2752,9 +2795,7 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 			}
 			a.mu.Unlock()
 			if stopInst != nil {
-				stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-				_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
-				cancel()
+				_ = a.stopProcess(context.Background(), stopInst.cmd, stopInst.exited)
 				a.finishStoppingWorker(stopInst)
 				a.stopWg.Done()
 			} else {
@@ -2855,9 +2896,7 @@ func (a *ONNXAdapter) releaseCallWithReconcile(inst *onnxWorkerInstance, modelID
 	if toStop != nil {
 		go func() {
 			defer a.stopWg.Done()
-			stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-			_ = a.stopProcess(stopCtx, toStop.cmd, toStop.exited)
-			cancel()
+			_ = a.stopProcess(context.Background(), toStop.cmd, toStop.exited)
 			a.finishStoppingWorker(toStop)
 		}()
 		return
@@ -2902,17 +2941,13 @@ func (a *ONNXAdapter) reclaimIfIdle(expectedCmd *exec.Cmd) {
 
 	if stopInst != nil {
 		defer a.stopWg.Done()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		defer cancel()
-		_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+		_ = a.stopProcess(context.Background(), stopInst.cmd, stopInst.exited)
 		a.finishStoppingWorker(stopInst)
 		return
 	}
 	if legacyCmd != nil {
 		defer a.stopWg.Done()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		defer cancel()
-		_ = a.stopProcess(stopCtx, legacyCmd, legacyExited)
+		_ = a.stopProcess(context.Background(), legacyCmd, legacyExited)
 	}
 }
 
@@ -3078,12 +3113,40 @@ func (a *ONNXAdapter) startServerLocked(
 	a.stopWg.Add(1)
 	a.mu.Unlock()
 
+	var inst *onnxWorkerInstance
 	startupTracked := true
-	releaseStartupTrack := func() {
+	handoffStartupTrackLocked := func() {
 		if startupTracked {
 			startupTracked = false
 			a.stopWg.Done()
 		}
+	}
+	releaseStartupTrack := func() {
+		if !startupTracked {
+			return
+		}
+		startupTracked = false
+		if inst != nil && inst.exited != nil {
+			select {
+			case <-inst.exited:
+				a.finishStoppingWorker(inst)
+				a.stopWg.Done()
+			default:
+				a.mu.Lock()
+				a.markStoppingLocked(inst)
+				a.mu.Unlock()
+				if inst.cmd != nil {
+					_ = process.Signal(inst.cmd, syscall.SIGKILL)
+				}
+				go func(w *onnxWorkerInstance) {
+					<-w.exited
+					a.finishStoppingWorker(w)
+					a.stopWg.Done()
+				}(inst)
+			}
+			return
+		}
+		a.stopWg.Done()
 	}
 	defer releaseStartupTrack()
 
@@ -3102,7 +3165,7 @@ func (a *ONNXAdapter) startServerLocked(
 		pending[trimmed] = 1
 		loadGen[trimmed] = 1
 	}
-	inst := &onnxWorkerInstance{
+	inst = &onnxWorkerInstance{
 		cmd:                cmd,
 		exited:             exited,
 		drained:            drained,
@@ -3165,6 +3228,9 @@ func (a *ONNXAdapter) startServerLocked(
 				readErrCh <- errors.New("onnx_server exited before emitting ready event")
 			}
 		}
+		if fn := a.testBeforeReapComplete; fn != nil {
+			fn()
+		}
 		a.mu.Lock()
 		inst.reaped = true
 		if a.activeInst == inst || a.cmd == cmd {
@@ -3175,6 +3241,10 @@ func (a *ONNXAdapter) startServerLocked(
 		delete(a.stopping, inst)
 		a.mu.Unlock()
 	}()
+
+	if fn := a.testBeforePublishStarting; fn != nil {
+		fn()
+	}
 
 	// Register the live starting worker before blocking on the ready handshake
 	// so concurrent Close, Evict, and MemoryArbiter accounting immediately see
@@ -3191,9 +3261,7 @@ func (a *ONNXAdapter) startServerLocked(
 		closedNow := a.closed.Load()
 		a.markStoppingLocked(inst)
 		a.mu.Unlock()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
+		_ = a.stopProcess(context.Background(), cmd, exited)
 		a.finishStoppingWorker(inst)
 		if closedNow {
 			return nil, errors.New("onnx adapter closed during startup")
@@ -3221,9 +3289,7 @@ func (a *ONNXAdapter) startServerLocked(
 	case ready = <-readyCh:
 	case readErr := <-readErrCh:
 		moveStartingToStopping()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
+		_ = a.stopProcess(context.Background(), cmd, exited)
 		a.finishStoppingWorker(inst)
 		if closeCtx.Err() != nil {
 			return nil, errors.New("onnx adapter closed during startup")
@@ -3237,16 +3303,12 @@ func (a *ONNXAdapter) startServerLocked(
 		return nil, fmt.Errorf("%w: exited during startup: %s", ErrONNXServerFailed, sanitizeCLIDiagnostic(stderrBuf.String()))
 	case <-closeCtx.Done():
 		moveStartingToStopping()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
+		_ = a.stopProcess(context.Background(), cmd, exited)
 		a.finishStoppingWorker(inst)
 		return nil, errors.New("onnx adapter closed during startup")
 	case <-startCtx.Done():
 		moveStartingToStopping()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
+		_ = a.stopProcess(context.Background(), cmd, exited)
 		a.finishStoppingWorker(inst)
 		if closeCtx.Err() != nil {
 			return nil, errors.New("onnx adapter closed during startup")
@@ -3261,9 +3323,7 @@ func (a *ONNXAdapter) startServerLocked(
 	validURL := validatedLoopbackHTTPURL(rawURL)
 	if validURL == "" {
 		moveStartingToStopping()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
+		_ = a.stopProcess(context.Background(), cmd, exited)
 		a.finishStoppingWorker(inst)
 		return nil, fmt.Errorf("%w: server reported non-loopback address", ErrONNXServerFailed)
 	}
@@ -3273,9 +3333,7 @@ func (a *ONNXAdapter) startServerLocked(
 	if preArb != nil {
 		if preArb != admittedArb || preEpoch != admittedBindEpoch {
 			moveStartingToStopping()
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-			_ = a.stopProcess(stopCtx, cmd, exited)
-			stopCancel()
+			_ = a.stopProcess(context.Background(), cmd, exited)
 			a.finishStoppingWorker(inst)
 			return nil, errONNXArbiterRebound
 		}
@@ -3289,9 +3347,7 @@ func (a *ONNXAdapter) startServerLocked(
 		closedNow := a.closed.Load()
 		a.markStoppingLocked(inst)
 		a.mu.Unlock()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		stopCancel()
+		_ = a.stopProcess(context.Background(), cmd, exited)
 		a.finishStoppingWorker(inst)
 		if rebound {
 			return nil, errONNXArbiterRebound
@@ -3325,7 +3381,7 @@ func (a *ONNXAdapter) startServerLocked(
 	a.stopIdleTimerLocked()
 	// Hand off from startup tracking to activeInst atomically under a.mu while
 	// !a.closed so a subsequent Close cannot miss inst or observe stopWg == 0 early.
-	releaseStartupTrack()
+	handoffStartupTrackLocked()
 	a.mu.Unlock()
 	return inst, nil
 }
@@ -3341,6 +3397,9 @@ func (a *ONNXAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited cha
 }
 
 func (a *ONNXAdapter) stopProcessWithSignal(ctx context.Context, cmd *exec.Cmd, exited chan struct{}, sendTerm bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cmd == nil {
 		return nil
 	}
@@ -3362,11 +3421,20 @@ func (a *ONNXAdapter) stopProcessWithSignal(ctx context.Context, cmd *exec.Cmd, 
 	if deadline, ok := ctx.Deadline(); ok {
 		if rem := time.Until(deadline); rem > 0 {
 			if half := rem / 2; half < grace {
-				grace = max(half, 100*time.Millisecond)
+				grace = half
 			}
+		} else {
+			grace = 0
 		}
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, grace)
+	var waitCtx context.Context
+	var cancel context.CancelFunc
+	if grace > 0 {
+		waitCtx, cancel = context.WithTimeout(ctx, grace)
+	} else {
+		waitCtx, cancel = context.WithCancel(ctx)
+		cancel()
+	}
 	defer cancel()
 	select {
 	case <-exited:
