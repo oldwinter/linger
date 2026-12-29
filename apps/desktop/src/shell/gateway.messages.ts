@@ -342,6 +342,8 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   docsClose: "Close",
   toastCopied: "Copied to clipboard.",
   toastCopyFailed: "Could not write to clipboard.",
+  toastKeyRotated: "API key rotated.",
+  errUnknownAction: "Request failed.",
   portValidationError: "Port must be an integer between 1024 and 65535.",
   gatewayAutoStartBanner:
     "Entered Gateway Mode, but Unified Gateway could not auto-start: {error}",

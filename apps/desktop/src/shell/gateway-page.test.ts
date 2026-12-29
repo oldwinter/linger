@@ -16,7 +16,8 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
-import { localizePage } from "../i18n/page.js";
+import { LANGUAGES } from "../i18n/language.js";
+import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import { ConfigStore } from "../main/config.js";
 import { registerResourceManagerIpcHandlers } from "../main/desktop-ipc-resource-manager.js";
 import { GatewayModeController } from "../main/gateway-mode-controller.js";
@@ -213,6 +214,7 @@ async function mountGatewayConsoleScript(options: {
   airgapGetState?: () => Promise<unknown>;
   airgapSetEnabled?: (enabled: boolean, source?: string) => Promise<unknown>;
   settingsGet?: () => Promise<unknown>;
+  clipboardWriteText?: ((text: string) => Promise<boolean>) | null;
 }) {
   const lang = options.language ?? "en";
   const localizedHtml = localizePage(
@@ -514,7 +516,9 @@ async function mountGatewayConsoleScript(options: {
             processes: [],
           })),
       ),
-      exportDiagnostics: vi.fn(async () => ({ ok: true })),
+      exportDiagnostics: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true,
+      })),
     },
     airgap: {
       getState: vi.fn(
@@ -547,9 +551,13 @@ async function mountGatewayConsoleScript(options: {
       update: vi.fn(),
       saveDiagnostics: vi.fn(),
     },
-    clipboard: {
-      writeText: vi.fn(async () => true),
-    },
+    ...(options.clipboardWriteText === null
+      ? {}
+      : {
+          clipboard: {
+            writeText: vi.fn(options.clipboardWriteText ?? (async () => true)),
+          },
+        }),
     ...(options.powerAwakeState
       ? (() => {
           let navListener:
@@ -3809,5 +3817,515 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       expect(modal.classList.contains("hidden")).toBe(true);
       expect(mounted.document.activeElement?.isConnected).toBe(true);
     }
+  });
+
+  describe("Chaos QA R12 P1 #3139 regressions (API key rotation clipboard & IPC error formatting)", () => {
+    it("writes the rotated API key to the clipboard before showing toastCopied and never double-toasts", async () => {
+      const toastHistory: Array<{ text: string; danger: boolean }> = [];
+      const mounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        unifiedGatewayOverrides: {
+          rotateKey: async () => ({
+            ok: true,
+            data: {
+              apiKey: "sk-lx-rotated-demo-9999",
+              maskedKey: "sk-lx-****9999",
+            },
+          }),
+        },
+      });
+      const toast = mounted.byId.get("toast")!;
+      let prevText = toast.textContent;
+      Object.defineProperty(toast, "textContent", {
+        get: () => prevText,
+        set: (val: string) => {
+          prevText = val;
+          toastHistory.push({
+            text: val,
+            danger: toast.classList.contains("danger"),
+          });
+        },
+      });
+
+      await mounted.byId.get("btn-reset-key")!.dispatch("click");
+      await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+
+      expect(mounted.api.clipboard?.writeText).toHaveBeenCalledTimes(1);
+      expect(mounted.api.clipboard?.writeText).toHaveBeenCalledWith(
+        "sk-lx-rotated-demo-9999",
+      );
+      expect(mounted.byId.get("api-key-display")!.textContent).toBe(
+        "sk-lx-rotated-demo-9999",
+      );
+      expect(toast.textContent).toBe("Copied to clipboard.");
+      expect(toast.classList.contains("hidden")).toBe(false);
+      expect(toast.classList.contains("danger")).toBe(false);
+      expect(toastHistory).toHaveLength(1);
+    });
+
+    it.each([
+      {
+        label: "clipboard write rejects",
+        clipboardWriteText: async () => {
+          throw new Error("Clipboard locked");
+        },
+        rotateResult: {
+          ok: true,
+          data: { apiKey: "sk-lx-rotated-demo-9999" },
+        },
+        expectedCalls: 1,
+        expectedDisplay: "sk-lx-rotated-demo-9999",
+      },
+      {
+        label: "clipboard write returns false",
+        clipboardWriteText: async () => false,
+        rotateResult: {
+          ok: true,
+          data: { apiKey: "sk-lx-rotated-demo-9999" },
+        },
+        expectedCalls: 1,
+        expectedDisplay: "sk-lx-rotated-demo-9999",
+      },
+      {
+        label: "clipboard bridge is unavailable",
+        clipboardWriteText: null,
+        rotateResult: {
+          ok: true,
+          data: { apiKey: "sk-lx-rotated-demo-9999" },
+        },
+        expectedCalls: 0,
+        expectedDisplay: "sk-lx-rotated-demo-9999",
+      },
+      {
+        label: "rotateKey succeeds without returning an apiKey string",
+        clipboardWriteText: async () => true,
+        rotateResult: {
+          ok: true,
+          data: {},
+        },
+        expectedCalls: 0,
+        expectedDisplay: "sk-lx-****1234",
+      },
+    ])(
+      "shows honest rotated toast (never toastCopied) when $label",
+      async ({
+        clipboardWriteText,
+        rotateResult,
+        expectedCalls,
+        expectedDisplay,
+      }) => {
+        for (const language of ["en", "zh-CN"] as const) {
+          const mounted = await mountGatewayConsoleScript({
+            language,
+            waitForBootstrap: true,
+            clipboardWriteText,
+            unifiedGatewayOverrides: {
+              rotateKey: async () => rotateResult,
+            },
+          });
+          const toast = mounted.byId.get("toast")!;
+          let toastWrites = 0;
+          let currentText = toast.textContent;
+          Object.defineProperty(toast, "textContent", {
+            get: () => currentText,
+            set: (val: string) => {
+              currentText = val;
+              toastWrites += 1;
+            },
+          });
+
+          await mounted.byId.get("btn-reset-key")!.dispatch("click");
+          await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+
+          if (mounted.api.clipboard?.writeText) {
+            expect(mounted.api.clipboard.writeText).toHaveBeenCalledTimes(
+              expectedCalls,
+            );
+          }
+          expect(mounted.byId.get("api-key-display")!.textContent).toBe(
+            expectedDisplay,
+          );
+          expect(toastWrites).toBe(1);
+          expect(toast.textContent).not.toBe("Copied to clipboard.");
+          expect(toast.textContent).not.toBe(zhCN.gatewayConsole.toastCopied);
+          expect(toast.textContent).toBe(
+            language === "zh-CN"
+              ? (zhCN.gatewayConsole as Record<string, string>).toastKeyRotated
+              : "API key rotated.",
+          );
+          expect(toast.classList.contains("danger")).toBe(false);
+        }
+      },
+    );
+
+    it("formats structured IPC errors, empty/whitespace responses, cyclic objects, and primitives across gateway actions without ever rendering [object Object]", async () => {
+      const cyclicError: Record<string, unknown> = { ok: false };
+      cyclicError.error = cyclicError;
+      const cyclicMessage: Record<string, unknown> = { ok: false };
+      cyclicMessage.message = cyclicMessage;
+      const nullProto = Object.create(null) as Record<string, unknown>;
+      nullProto.ok = false;
+
+      const cases: Array<{
+        name: string;
+        payload: unknown;
+        mode: "return" | "throw";
+        expectedEn: string;
+      }> = [
+        {
+          name: "bare { ok: false }",
+          payload: { ok: false },
+          mode: "return",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "code-only { ok: false, code }",
+          payload: { ok: false, code: "DAEMON_UNREACHABLE" },
+          mode: "return",
+          expectedEn: "DAEMON_UNREACHABLE",
+        },
+        {
+          name: "string error field",
+          payload: { ok: false, error: "Port busy" },
+          mode: "return",
+          expectedEn: "Port busy",
+        },
+        {
+          name: "nested error.message object",
+          payload: { ok: false, error: { message: "Nested" } },
+          mode: "return",
+          expectedEn: "Nested",
+        },
+        {
+          name: "detail field",
+          payload: { ok: false, detail: "Socket closed" },
+          mode: "return",
+          expectedEn: "Socket closed",
+        },
+        {
+          name: "reason field",
+          payload: { ok: false, reason: "Airgap active" },
+          mode: "return",
+          expectedEn: "Airgap active",
+        },
+        {
+          name: "whitespace-only message falls back cleanly",
+          payload: { ok: false, message: "   " },
+          mode: "return",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "whitespace message with code uses code",
+          payload: { ok: false, message: "   ", code: "PORT_IN_USE" },
+          mode: "return",
+          expectedEn: "PORT_IN_USE",
+        },
+        {
+          name: "literal [object Object] message string is sanitized",
+          payload: { ok: false, message: "[object Object]" },
+          mode: "return",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "cyclic error object",
+          payload: cyclicError,
+          mode: "return",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "cyclic message object",
+          payload: cyclicMessage,
+          mode: "throw",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "null-prototype object",
+          payload: nullProto,
+          mode: "throw",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "Error instance",
+          payload: new Error("boom"),
+          mode: "throw",
+          expectedEn: "boom",
+        },
+        {
+          name: "thrown array",
+          payload: ["unexpected"],
+          mode: "throw",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "thrown function",
+          payload: () => "noop",
+          mode: "throw",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "null response",
+          payload: null,
+          mode: "return",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "undefined rejection",
+          payload: undefined,
+          mode: "throw",
+          expectedEn: "Request failed.",
+        },
+      ];
+
+      let currentCase = cases[0]!;
+      const respond = async () => {
+        if (currentCase.mode === "throw") {
+          return Promise.reject(currentCase.payload);
+        }
+        return currentCase.payload;
+      };
+
+      const mounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        exitGateway: respond,
+        networkSnapshot: async () => [],
+        unifiedGatewayOverrides: {
+          stop: respond,
+          updateConfig: respond,
+          getSecret: respond,
+          rotateKey: respond,
+        },
+      });
+      const toast = mounted.byId.get("toast")!;
+
+      for (const tc of cases) {
+        currentCase = tc;
+        await mounted.byId.get("btn-gw-toggle")!.dispatch("click");
+        expect(toast.textContent, `stop: ${tc.name}`).toBe(tc.expectedEn);
+        expect(toast.textContent).not.toContain("[object Object]");
+        expect(toast.classList.contains("danger")).toBe(true);
+      }
+
+      // Exercise remaining gateway action sites with bare { ok: false } & whitespace message
+      currentCase = {
+        name: "bare { ok: false }",
+        payload: { ok: false },
+        mode: "return",
+        expectedEn: "Request failed.",
+      };
+      mounted.byId.get("input-port")!.value = "18790";
+      for (const trigger of [
+        () => mounted.byId.get("switch-lan")!.dispatch("click"),
+        () => mounted.byId.get("btn-save-port")!.dispatch("click"),
+        () => mounted.byId.get("btn-reveal-key")!.dispatch("click"),
+        () => mounted.byId.get("btn-copy-key")!.dispatch("click"),
+        async () => {
+          await mounted.byId.get("btn-reset-key")!.dispatch("click");
+          await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+        },
+        () => mounted.byId.get("switch-loopback-unauth")!.dispatch("click"),
+        () => mounted.byId.get("switch-autoload")!.dispatch("click"),
+        async () => {
+          await mounted.byId.get("btn-open-docs")!.dispatch("click");
+          await mounted.byId.get("btn-docs-reveal-key")!.dispatch("click");
+          await mounted.byId.get("btn-close-docs")!.dispatch("click");
+        },
+      ]) {
+        toast.textContent = "";
+        await trigger();
+        expect(toast.textContent).toBe("Request failed.");
+        expect(toast.textContent).not.toContain("[object Object]");
+        expect(toast.classList.contains("danger")).toBe(true);
+      }
+
+      // Return to Full LingerX exit() throwing plain { ok: false } object uses exitFailedFallback
+      currentCase = {
+        name: "thrown non-Error object on exit()",
+        payload: { ok: false },
+        mode: "throw",
+        expectedEn: "Could not restore Full LingerX.",
+      };
+      await mounted.byId.get("btn-return-full")!.dispatch("click");
+      expect(toast.textContent).toBe("Could not restore Full LingerX.");
+      expect(toast.textContent).not.toContain("[object Object]");
+
+      // Standalone upgrade, model exposure, model load/remove, catalog download/cancel,
+      // exportDiagnostics, and networkSnapshot rejection with bare { ok: false }
+      const findButton = (
+        root: FakeElement,
+        predicate: (el: FakeElement) => boolean,
+      ): FakeElement | undefined => {
+        if (predicate(root)) return root;
+        for (const child of root.children) {
+          const hit = findButton(child, predicate);
+          if (hit) return hit;
+        }
+        return undefined;
+      };
+
+      const bareFailure: unknown = { ok: false };
+      const extraMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        gatewayModeState: {
+          appMode: "gateway",
+          installKind: "standalone",
+          phase: "gateway",
+          lastError: bareFailure,
+        },
+        upgradeStandaloneToFull: async () => ({ ok: false }),
+        networkSnapshot: () => Promise.reject(bareFailure),
+        catalogSnapshot: async () => ({
+          available: true,
+          airgapBlocked: false,
+          models: [
+            {
+              id: "cat-dl-demo",
+              name: "Catalog Demo",
+              installed: false,
+              state: "available",
+              fits: true,
+              recommended: true,
+              error: { ok: false },
+            },
+            {
+              id: "cat-active-demo",
+              name: "Downloading Demo",
+              installed: false,
+              state: "downloading",
+              downloadPercent: 40,
+              fits: true,
+              recommended: false,
+            },
+          ],
+        }),
+        downloadModel: async () => ({ ok: false }),
+        cancelModelDownload: async () => ({ ok: false }),
+        removeModel: async () => ({ ok: false }),
+        unifiedGatewayOverrides: {
+          listModels: async () => [
+            {
+              id: "installed-demo:q4",
+              name: "Installed Demo",
+              kind: "chat",
+              capabilities: ["chat"],
+              state: "idle",
+              exposed: true,
+            },
+          ],
+          updateConfig: async () => ({ ok: false, message: "   " }),
+        },
+      });
+      extraMounted.api.unifiedGateway.loadModel.mockResolvedValue({
+        ok: false,
+      });
+      extraMounted.api.resources.exportDiagnostics.mockResolvedValue({
+        ok: false,
+        message: "   ",
+      });
+
+      expect(extraMounted.byId.get("global-banner")!.textContent).not.toContain(
+        "[object Object]",
+      );
+      expect(
+        collectText(extraMounted.byId.get("network-tbody")!),
+      ).not.toContain("[object Object]");
+      expect(
+        collectText(extraMounted.byId.get("catalog-models-list")!),
+      ).not.toContain("[object Object]");
+
+      const extraToast = extraMounted.byId.get("toast")!;
+      const exposeSwitch = findButton(
+        extraMounted.byId.get("gw-models-list")!,
+        (el) => el.role === "switch",
+      )!;
+      await exposeSwitch.dispatch("click");
+      expect(extraToast.textContent).toBe("Request failed.");
+
+      const loadBtn = findButton(
+        extraMounted.byId.get("local-models-card")!,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Load",
+      )!;
+      await loadBtn.dispatch("click");
+      expect(extraToast.textContent).toBe("Request failed.");
+
+      const rmBtn = findButton(
+        extraMounted.byId.get("local-models-card")!,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Remove",
+      )!;
+      await rmBtn.dispatch("click");
+      await extraMounted.byId
+        .get("btn-confirm-remove-model")!
+        .dispatch("click");
+      expect(extraToast.textContent).toBe("Request failed.");
+
+      const installBtn = findButton(
+        extraMounted.byId.get("catalog-models-list")!,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Install",
+      )!;
+      await installBtn.dispatch("click");
+      expect(extraToast.textContent).toBe("Request failed.");
+
+      const cancelDlBtn = findButton(
+        extraMounted.byId.get("catalog-models-list")!,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Cancel",
+      )!;
+      await cancelDlBtn.dispatch("click");
+      expect(extraToast.textContent).toBe("Request failed.");
+
+      await extraMounted.byId.get("btn-return-full")!.dispatch("click");
+      await extraMounted.byId
+        .get("btn-confirm-upgrade-full")!
+        .dispatch("click");
+      expect(extraToast.textContent).toBe("Could not open full LingerX setup.");
+
+      await extraMounted.byId.get("btn-export-resources")!.dispatch("click");
+      expect(extraToast.textContent).toBe(
+        "Could not export resource snapshot.",
+      );
+
+      // zh-CN localized generic fallback on { ok: false }
+      const zhMounted = await mountGatewayConsoleScript({
+        language: "zh-CN",
+        waitForBootstrap: true,
+        unifiedGatewayOverrides: {
+          stop: async () => ({ ok: false }),
+        },
+      });
+      await zhMounted.byId.get("btn-gw-toggle")!.dispatch("click");
+      expect(zhMounted.byId.get("toast")!.textContent).toBe(
+        zhCN.gatewayConsole.errUnknownAction,
+      );
+      expect(zhMounted.byId.get("toast")!.textContent).not.toContain(
+        "[object Object]",
+      );
+    });
+
+    it("maintains locale key parity across all gateway locales for new toast and error fallback keys", () => {
+      const msgKeys = gatewayMessages as Record<string, unknown>;
+      const zhKeys = zhCN.gatewayConsole as Record<string, string>;
+      for (const requiredKey of [
+        "toastCopied",
+        "toastCopyFailed",
+        "toastKeyRotated",
+        "errUnknownAction",
+      ]) {
+        expect(msgKeys[requiredKey], `en key ${requiredKey}`).toBeDefined();
+        expect(typeof zhKeys[requiredKey], `zh-CN key ${requiredKey}`).toBe(
+          "string",
+        );
+        expect(zhKeys[requiredKey]?.trim().length).toBeGreaterThan(0);
+      }
+      for (const lang of LANGUAGES) {
+        const resolved = resolvePageMessages(gatewayMessages, lang);
+        for (const key of Object.keys(gatewayMessages)) {
+          const entry = resolved.messages[key];
+          expect(entry?.[0], `${lang}:${key} resolved language`).toBe(lang);
+          const text = entry?.[1];
+          expect(typeof text, `${lang}:${key} resolved text`).toBe("string");
+          if (typeof text === "string") {
+            expect(text.trim().length).toBeGreaterThan(0);
+          }
+        }
+      }
+    });
   });
 });

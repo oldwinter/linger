@@ -2278,10 +2278,43 @@
 
         const $ = (id) => document.getElementById(id);
 
-        function formatErrorMessage(err) {
-          if (err instanceof Error && err.message) return err.message;
-          const text = String(err ?? "").trim();
-          return text || "Request failed";
+        function sanitizeErrorText(val) {
+          if (typeof val !== "string") return "";
+          const trimmed = val.trim();
+          if (!trimmed || trimmed === "[object Object]") return "";
+          return trimmed;
+        }
+
+        function extractErrorText(val, seen) {
+          if (val == null) return "";
+          if (typeof val === "string") return sanitizeErrorText(val);
+          if (typeof val !== "object" || Array.isArray(val)) return "";
+          if (seen.has(val)) return "";
+          seen.add(val);
+          try {
+            const msg =
+              typeof val.message === "string"
+                ? sanitizeErrorText(val.message)
+                : extractErrorText(val.message, seen);
+            if (msg) return msg;
+            const nestedErr = extractErrorText(val.error, seen);
+            if (nestedErr) return nestedErr;
+            const detail = extractErrorText(val.detail, seen);
+            if (detail) return detail;
+            const reason = extractErrorText(val.reason, seen);
+            if (reason) return reason;
+            const code = sanitizeErrorText(val.code);
+            if (code) return code;
+          } catch {
+            return "";
+          }
+          return "";
+        }
+
+        function formatErrorMessage(err, fallback) {
+          const extracted = extractErrorText(err, new Set());
+          if (extracted) return extracted;
+          return sanitizeErrorText(fallback) || t("errUnknownAction");
         }
 
         async function runLockedAction(lockKey, task, options = {}) {
@@ -2342,14 +2375,22 @@
           }
         }
 
-        async function copyText(text) {
+        async function writeClipboardText(text) {
+          if (typeof api.clipboard?.writeText !== "function") return false;
           try {
-            const ok = await api.clipboard.writeText(String(text));
-            if (ok) showToast(t("toastCopied"));
-            else showToast(t("toastCopyFailed"), true);
+            return Boolean(await api.clipboard.writeText(String(text)));
           } catch {
-            showToast(t("toastCopyFailed"), true);
+            return false;
           }
+        }
+
+        async function copyText(text) {
+          if (await writeClipboardText(text)) {
+            showToast(t("toastCopied"));
+            return true;
+          }
+          showToast(t("toastCopyFailed"), true);
+          return false;
         }
 
         function applyTheme(theme) {
@@ -2869,12 +2910,12 @@
           if (gm?.lastError) {
             banner.className = "banner danger";
             banner.textContent = t("gatewayErrorBanner", {
-              error: gm.lastError,
+              error: formatErrorMessage(gm.lastError),
             });
           } else if (gm?.gatewayAutoStartError && !state.gwStatus?.running) {
             banner.className = "banner";
             banner.textContent = t("gatewayAutoStartBanner", {
-              error: gm.gatewayAutoStartError,
+              error: formatErrorMessage(gm.gatewayAutoStartError),
             });
           } else {
             banner.classList.add("hidden");
@@ -3077,7 +3118,7 @@
           const m = state.metrics;
           const errBanner = $("gw-error-banner");
           if (s?.lastError) {
-            errBanner.textContent = s.lastError;
+            errBanner.textContent = formatErrorMessage(s.lastError);
             errBanner.classList.remove("hidden");
           } else {
             errBanner.classList.add("hidden");
@@ -3246,7 +3287,7 @@
                     }
                     await refreshGatewayData();
                   } else {
-                    showToast(res?.message || formatErrorMessage(res), true);
+                    showToast(formatErrorMessage(res), true);
                   }
                 },
                 {
@@ -3441,7 +3482,10 @@
           if (!catalog || (!catalog.available && catalogModels.length === 0)) {
             const empty = document.createElement("div");
             empty.className = "empty-state";
-            empty.textContent = catalog?.reason || t("catalogUnavailable");
+            empty.textContent = formatErrorMessage(
+              catalog?.reason,
+              t("catalogUnavailable"),
+            );
             list.appendChild(empty);
             return;
           }
@@ -3510,10 +3554,7 @@
               const errEl = document.createElement("div");
               errEl.className = "subtext";
               errEl.style.color = "var(--danger)";
-              errEl.textContent =
-                typeof item.error === "string"
-                  ? item.error
-                  : formatErrorMessage(item.error);
+              errEl.textContent = formatErrorMessage(item.error);
               meta.appendChild(errEl);
             }
 
@@ -3628,7 +3669,7 @@
               );
               syncCatalogPolling();
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3653,7 +3694,7 @@
               showToast(t("catalogDownloadCancelled", { model: modelId }));
               syncCatalogPolling();
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3687,7 +3728,7 @@
               }
               showToast(t("catalogModelRemoved", { model: modelId }));
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3720,7 +3761,7 @@
                 state.gwStatus = res.data.status;
               }
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -4235,8 +4276,7 @@
             state.networkLoaded = true;
           } catch (err) {
             state.networkEvents = [];
-            state.networkError =
-              err instanceof Error ? err.message : String(err);
+            state.networkError = formatErrorMessage(err);
             state.networkLoaded = true;
           }
           renderNetworkSection();
@@ -4608,7 +4648,7 @@
               if (res?.data && typeof res.data === "object") {
                 state.gwStatus = res.data;
               }
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -4637,7 +4677,7 @@
                   state.gwStatus = res.data;
                 }
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4670,7 +4710,7 @@
                 }
                 showToast(t("actionSave"));
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4693,7 +4733,7 @@
               if (res?.ok && res.data?.apiKey) {
                 state.revealedKey = res.data.apiKey;
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4715,7 +4755,7 @@
               if (res?.ok && res.data?.apiKey) {
                 await copyText(res.data.apiKey);
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4739,13 +4779,20 @@
             async () => {
               closeResetKeyModal({ restoreFocus: false });
               const res = await api.unifiedGateway.rotateKey();
-              if (res?.ok && res.data?.apiKey) {
-                state.revealedKey = res.data.apiKey;
+              if (res?.ok) {
+                const nextKey =
+                  typeof res.data?.apiKey === "string" && res.data.apiKey.trim()
+                    ? res.data.apiKey
+                    : null;
+                state.revealedKey = nextKey;
                 state.docsRevealedKey = null;
+                const copied = nextKey
+                  ? await writeClipboardText(nextKey)
+                  : false;
                 await refreshGatewayData();
-                showToast(t("toastCopied"));
+                showToast(t(copied ? "toastCopied" : "toastKeyRotated"));
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4777,7 +4824,7 @@
                   state.gwStatus = res.data;
                 }
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4801,7 +4848,7 @@
                   state.gwStatus = res.data;
                 }
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4866,7 +4913,7 @@
               if (res?.ok && res.data?.apiKey) {
                 state.docsRevealedKey = res.data.apiKey;
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4928,7 +4975,10 @@
               }
               const res = await api.gatewayMode.upgradeStandaloneToFull();
               if (!res || !res.ok) {
-                showToast(res?.message || t("upgradeErrorFallback"), true);
+                showToast(
+                  formatErrorMessage(res, t("upgradeErrorFallback")),
+                  true,
+                );
               }
             },
             {
@@ -5005,11 +5055,10 @@
               state.gatewayMode = res.state;
             } else {
               if (res && res.state) state.gatewayMode = res.state;
-              showToast(res?.message || t("exitFailedFallback"), true);
+              showToast(formatErrorMessage(res, t("exitFailedFallback")), true);
             }
           } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            showToast(message || t("exitFailedFallback"), true);
+            showToast(formatErrorMessage(err, t("exitFailedFallback")), true);
           } finally {
             if (!exitedOk) {
               state.exiting = false;
@@ -5050,7 +5099,10 @@
               const res = await api.resources.exportDiagnostics();
               if (res?.ok) showToast(t("settingsDiagnosticsSaved"));
               else if (res?.code !== "CANCELLED")
-                showToast(res?.message || t("resourcesExportFailed"), true);
+                showToast(
+                  formatErrorMessage(res, t("resourcesExportFailed")),
+                  true,
+                );
             },
             {
               controls: [$("btn-export-resources")],
