@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, type RmOptions, type Stats } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -69,6 +69,70 @@ export function getUnpatchedFsPromises(): UnpatchedFsPromises {
 
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const MAX_SYMLINK_HOPS = 40;
+export const STAGED_PREFIX = ".LingerX-update-";
+
+export function sha256DigestsEqual(
+  actualHex: string,
+  expectedHex: string,
+): boolean {
+  if (!SHA256_HEX_RE.test(actualHex) || !SHA256_HEX_RE.test(expectedHex)) {
+    return false;
+  }
+  return timingSafeEqual(
+    Buffer.from(actualHex, "hex"),
+    Buffer.from(expectedHex, "hex"),
+  );
+}
+
+export async function realpathNative(
+  target: string,
+  fsOps: UnpatchedFsPromises = getUnpatchedFsPromises(),
+): Promise<string> {
+  const fn =
+    (fsOps.realpath as { native?: typeof fsPromises.realpath }).native ??
+    fsOps.realpath;
+  return fn(target);
+}
+
+export function normalizeCanonicalPath(
+  target: string,
+  platform: string = process.platform,
+): string {
+  let normalized = path.resolve(target);
+  if (platform === "win32") {
+    if (normalized.startsWith("\\\\?\\UNC\\")) {
+      normalized = `\\\\${normalized.slice(8)}`;
+    } else if (normalized.startsWith("\\\\?\\")) {
+      normalized = normalized.slice(4);
+    }
+    return normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+export async function assertCanonicalChildPath(
+  targetPath: string,
+  expectedParentReal: string,
+  fsOps: UnpatchedFsPromises,
+  errorMessage: string,
+  platform: string = process.platform,
+): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  let actualReal: string;
+  try {
+    actualReal = await realpathNative(resolved, fsOps);
+  } catch {
+    throw new UpdateError(errorMessage);
+  }
+  const expectedReal = path.join(expectedParentReal, path.basename(resolved));
+  if (
+    normalizeCanonicalPath(actualReal, platform) !==
+    normalizeCanonicalPath(expectedReal, platform)
+  ) {
+    throw new UpdateError(errorMessage);
+  }
+  return actualReal;
+}
 
 const STAGED_METADATA_FILE = ".lingerx-staged.json";
 const MAX_STAGED_METADATA_BYTES = 32 * 1024 * 1024;
@@ -130,11 +194,52 @@ export async function sha256RegularFileNoFollow(
   expectedUid: number | undefined,
   fsOps: UnpatchedFsPromises = getUnpatchedFsPromises(),
 ): Promise<{ readonly sha256: string; readonly size: number }> {
-  const handle = await fsOps.open(filePath, readOnlyNoFollowFlags());
+  const resolvedPath = path.resolve(filePath);
+  const preStat = await fsOps.lstat(resolvedPath);
+  if (preStat.isSymbolicLink() || !preStat.isFile()) {
+    throw new UpdateError("Staged app bundle entry is not a regular file");
+  }
+  if (preStat.nlink !== 1) {
+    throw new UpdateError("Staged app bundle entry must not be hard-linked");
+  }
+  if (process.platform !== "win32") {
+    if (expectedUid !== undefined && preStat.uid !== expectedUid) {
+      throw new UpdateError(
+        "Staged app bundle contains an entry owned by another user",
+      );
+    }
+    if ((preStat.mode & 0o6000) !== 0) {
+      throw new UpdateError(
+        "Staged app bundle contains an entry with unsafe permissions",
+      );
+    }
+  } else {
+    const parentReal = await realpathNative(path.dirname(resolvedPath), fsOps);
+    await assertCanonicalChildPath(
+      resolvedPath,
+      parentReal,
+      fsOps,
+      "Staged app bundle entry is a symbolic link or reparse point",
+      "win32",
+    );
+  }
+  const handle = await fsOps.open(resolvedPath, readOnlyNoFollowFlags());
   try {
     const fdInfo = await handle.stat();
     if (!fdInfo.isFile()) {
       throw new UpdateError("Staged app bundle entry is not a regular file");
+    }
+    if (fdInfo.nlink !== 1) {
+      throw new UpdateError("Staged app bundle entry must not be hard-linked");
+    }
+    if (
+      fdInfo.dev !== preStat.dev ||
+      fdInfo.ino !== preStat.ino ||
+      fdInfo.size !== preStat.size
+    ) {
+      throw new UpdateError(
+        "Staged app bundle entry changed during verification",
+      );
     }
     if (process.platform !== "win32") {
       if (expectedUid !== undefined && fdInfo.uid !== expectedUid) {
@@ -156,6 +261,24 @@ export async function sha256RegularFileNoFollow(
       if (bytesRead === 0) break;
       size += bytesRead;
       hash.update(buffer.subarray(0, bytesRead));
+    }
+    if (size !== fdInfo.size) {
+      throw new UpdateError(
+        "Staged app bundle entry changed during verification",
+      );
+    }
+    const postStat = await fsOps.lstat(resolvedPath);
+    if (
+      postStat.isSymbolicLink() ||
+      !postStat.isFile() ||
+      postStat.nlink !== 1 ||
+      postStat.dev !== fdInfo.dev ||
+      postStat.ino !== fdInfo.ino ||
+      postStat.size !== size
+    ) {
+      throw new UpdateError(
+        "Staged app bundle entry changed during verification",
+      );
     }
     return { sha256: hash.digest("hex"), size };
   } finally {
@@ -302,6 +425,11 @@ export async function computeBundleTreeManifest(
         entries[relPosix] = "dir";
         await walk(fullPath, relPosix);
       } else if (info.isFile()) {
+        if (!allowInternalSymlinks && info.nlink !== 1) {
+          throw new UpdateError(
+            "Staged app bundle entry must not be hard-linked",
+          );
+        }
         regularFiles.push({ relPosix, fullPath });
       } else {
         throw new UpdateError(
@@ -448,7 +576,7 @@ export async function readStagedBundleMetadata(
 ): Promise<StagedBundleMetadata> {
   const file = path.join(stagedDir, STAGED_METADATA_FILE);
   const info = await fsPromises.lstat(file).catch(() => undefined);
-  if (!info || info.isSymbolicLink() || !info.isFile()) {
+  if (!info || info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
     throw new UpdateError("Staged update metadata is missing or invalid");
   }
   verifyPosixOwnerAndMode(info, expectedUid, 0o077, "Staged update metadata");
@@ -461,6 +589,9 @@ export async function readStagedBundleMetadata(
     const fdInfo = await handle.stat();
     if (
       !fdInfo.isFile() ||
+      fdInfo.nlink !== 1 ||
+      fdInfo.dev !== info.dev ||
+      fdInfo.ino !== info.ino ||
       fdInfo.size <= 0 ||
       fdInfo.size > MAX_STAGED_METADATA_BYTES
     ) {

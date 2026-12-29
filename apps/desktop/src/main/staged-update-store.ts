@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -8,11 +8,19 @@ import { renameRetrying } from "@linger/local-installation/fs-retry";
 import type { Logger } from "./log.js";
 import { UpdateError } from "./update-download.js";
 import {
-  computeBundleTreeManifest,
+  STAGED_PREFIX,
   getUnpatchedFsPromises,
+  sha256DigestsEqual,
   sha256RegularFileNoFollow,
   type UnpatchedFsPromises,
 } from "./updater-staged-bundle.js";
+import {
+  STAGED_WINDOWS_ARCHIVE_FILE,
+  stagedWindowsArchivePath,
+  verifyStagedWindowsApp,
+  verifyStagedWindowsArchiveTree,
+  type VerifiedStagedWindowsApp,
+} from "./windows-staged-archive-integrity.js";
 import {
   MAX_MANIFEST_BYTES,
   UPDATE_PUBLIC_KEY,
@@ -26,20 +34,22 @@ import {
   type UpdatePackage,
 } from "./update-manifest.js";
 
+export {
+  STAGED_PREFIX,
+  STAGED_WINDOWS_ARCHIVE_FILE,
+  sha256DigestsEqual,
+  stagedWindowsArchivePath,
+  verifyStagedWindowsApp,
+  verifyStagedWindowsArchiveTree,
+  type VerifiedStagedWindowsApp,
+};
+
 export const STAGED_METADATA_FILE = "staged-update.json";
-export const STAGED_PREFIX = ".LingerX-update-";
 export const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
 
 export interface SignedStagedManifest {
   readonly manifestBase64: string;
   readonly signature: string;
-}
-
-export interface VerifiedStagedWindowsApp {
-  readonly helperSha256: string;
-  readonly exeSha256: string;
-  readonly appAsarSha256: string;
-  readonly appUnpackedSha256?: string;
 }
 
 export interface StagedCompatMetadata {
@@ -63,6 +73,7 @@ export type StagedUpdate =
   | ({
       readonly mode: "windows-archive";
       readonly path: string;
+      readonly archivePath: string;
       readonly installDir: string;
       readonly version: string;
       readonly pkg: UpdatePackage;
@@ -85,6 +96,7 @@ export interface PersistedStagedUpdate {
   readonly mode: StagedUpdate["mode"];
   readonly version: string;
   readonly path: string;
+  readonly archivePath?: string;
   readonly targetBundle?: string;
   readonly installDir?: string;
   readonly helperSha256?: string;
@@ -112,19 +124,6 @@ const FORBIDDEN_OBJECT_KEYS = new Set([
   "constructor",
   "prototype",
 ]);
-
-export function sha256DigestsEqual(
-  actualHex: string,
-  expectedHex: string,
-): boolean {
-  if (!SHA256_HEX_RE.test(actualHex) || !SHA256_HEX_RE.test(expectedHex)) {
-    return false;
-  }
-  return timingSafeEqual(
-    Buffer.from(actualHex, "hex"),
-    Buffer.from(expectedHex, "hex"),
-  );
-}
 
 function hasForbiddenKeys(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
@@ -350,118 +349,6 @@ export async function verifyPackageStream(
     throw new UpdateError("Update package does not match its checksum");
 }
 
-export async function verifyStagedWindowsApp(
-  appDir: string,
-  options?: { readonly fs?: UnpatchedFsPromises },
-): Promise<VerifiedStagedWindowsApp> {
-  const fsOps = options?.fs ?? getUnpatchedFsPromises();
-  const resourcesDir = path.join(appDir, "resources");
-  const computerDir = path.join(resourcesDir, "computer");
-  const exePath = path.join(appDir, "LingerX.exe");
-  const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
-  const appAsarPath = path.join(resourcesDir, "app.asar");
-  const appUnpackedDir = path.join(resourcesDir, "app.asar.unpacked");
-  const appSubDir = path.join(resourcesDir, "app");
-  const [
-    appStat,
-    resStat,
-    compStat,
-    exeStat,
-    helperStat,
-    asarStat,
-    unpackedStat,
-    appSubDirStat,
-  ] = await Promise.all([
-    fsOps.lstat(appDir).catch(() => undefined),
-    fsOps.lstat(resourcesDir).catch(() => undefined),
-    fsOps.lstat(computerDir).catch(() => undefined),
-    fsOps.lstat(exePath).catch(() => undefined),
-    fsOps.lstat(helperPath).catch(() => undefined),
-    fsOps.lstat(appAsarPath).catch(() => undefined),
-    fsOps.lstat(appUnpackedDir).catch(() => undefined),
-    fsOps.lstat(appSubDir).catch(() => undefined),
-  ]);
-  if (!appStat?.isDirectory() || appStat.isSymbolicLink())
-    throw new UpdateError("Update package has no LingerX folder");
-  if (
-    !resStat?.isDirectory() ||
-    resStat.isSymbolicLink() ||
-    !compStat?.isDirectory() ||
-    compStat.isSymbolicLink()
-  )
-    throw new UpdateError("Update package has an invalid helper directory");
-  if (!exeStat?.isFile() || exeStat.isSymbolicLink() || exeStat.size <= 0)
-    throw new UpdateError("Update package has no LingerX.exe");
-  if (
-    !helperStat?.isFile() ||
-    helperStat.isSymbolicLink() ||
-    helperStat.size <= 0
-  )
-    throw new UpdateError("Update package has no update helper");
-
-  let appAsarSha256: string;
-  let appUnpackedSha256: string | undefined;
-  if (asarStat !== undefined) {
-    if (!asarStat.isFile() || asarStat.isSymbolicLink() || asarStat.size <= 0) {
-      throw new UpdateError("Update package has an invalid resources/app.asar");
-    }
-    const hashedAsar = await sha256RegularFileNoFollow(
-      appAsarPath,
-      undefined,
-      fsOps,
-    );
-    appAsarSha256 = hashedAsar.sha256;
-    if (unpackedStat !== undefined) {
-      if (!unpackedStat.isDirectory() || unpackedStat.isSymbolicLink()) {
-        throw new UpdateError(
-          "Update package has an invalid resources/app.asar.unpacked directory",
-        );
-      }
-      const unpackedTree = await computeBundleTreeManifest(
-        appUnpackedDir,
-        undefined,
-        { allowInternalSymlinks: false, fs: fsOps },
-      );
-      appUnpackedSha256 = unpackedTree.treeDigest;
-    }
-  } else if (appSubDirStat !== undefined) {
-    if (!appSubDirStat.isDirectory() || appSubDirStat.isSymbolicLink()) {
-      throw new UpdateError(
-        "Update package has an invalid resources/app directory",
-      );
-    }
-    if (unpackedStat !== undefined) {
-      throw new UpdateError(
-        "Update package has unexpected resources/app.asar.unpacked without resources/app.asar",
-      );
-    }
-    const appEntries = await fsOps.readdir(appSubDir).catch(() => undefined);
-    if (!Array.isArray(appEntries) || appEntries.length === 0) {
-      throw new UpdateError(
-        "Update package has an empty resources/app directory",
-      );
-    }
-    const appTree = await computeBundleTreeManifest(appSubDir, undefined, {
-      allowInternalSymlinks: false,
-      fs: fsOps,
-    });
-    appAsarSha256 = appTree.treeDigest;
-  } else {
-    throw new UpdateError("Update package has no resources/app.asar");
-  }
-
-  const [hashedHelper, hashedExe] = await Promise.all([
-    sha256RegularFileNoFollow(helperPath, undefined, fsOps),
-    sha256RegularFileNoFollow(exePath, undefined, fsOps),
-  ]);
-  return {
-    helperSha256: hashedHelper.sha256,
-    exeSha256: hashedExe.sha256,
-    appAsarSha256,
-    ...(appUnpackedSha256 !== undefined ? { appUnpackedSha256 } : {}),
-  };
-}
-
 export async function clearStagedMetadata(options: {
   readonly downloadDirectory: string;
   readonly platform: string;
@@ -501,6 +388,7 @@ export async function writeStagedMetadata(options: {
       : {}),
     ...(staged.mode === "windows-archive"
       ? {
+          archivePath: staged.archivePath,
           installDir: staged.installDir,
           helperSha256: staged.helperSha256,
           exeSha256: staged.exeSha256,
@@ -707,6 +595,22 @@ export function parsePersistedStagedUpdate(options: {
     );
     if (wrapperParent !== installParent) return undefined;
     if (
+      typeof record.archivePath !== "string" ||
+      !path.isAbsolute(record.archivePath)
+    ) {
+      return undefined;
+    }
+    const resolvedArchivePath = path.resolve(record.archivePath);
+    if (
+      normalizeCleanupPath(platform, resolvedArchivePath) !==
+      normalizeCleanupPath(
+        platform,
+        stagedWindowsArchivePath(resolvedStagedPath),
+      )
+    ) {
+      return undefined;
+    }
+    if (
       !isSha256Hex(record.helperSha256) ||
       !isSha256Hex(record.exeSha256) ||
       !isSha256Hex(record.appAsarSha256)
@@ -737,6 +641,7 @@ export function parsePersistedStagedUpdate(options: {
     return {
       mode: "windows-archive",
       path: resolvedStagedPath,
+      archivePath: resolvedArchivePath,
       installDir: install.installDir,
       version,
       pkg,
@@ -854,13 +759,16 @@ export async function verifyRestoredStagedUpdate(
     ) {
       return false;
     }
-    const wrapperStat = await fsOps
-      .lstat(path.dirname(staged.path))
-      .catch(() => undefined);
-    if (!wrapperStat?.isDirectory() || wrapperStat.isSymbolicLink())
-      return false;
     try {
-      const verified = await verifyStagedWindowsApp(staged.path, { fs: fsOps });
+      const verified = await verifyStagedWindowsArchiveTree({
+        stagedAppDir: staged.path,
+        archivePath: staged.archivePath,
+        installDir: staged.installDir,
+        version: staged.version,
+        pkg: staged.pkg,
+        platform,
+        fs: fsOps,
+      });
       if (
         !sha256DigestsEqual(verified.helperSha256, staged.helperSha256) ||
         !sha256DigestsEqual(verified.exeSha256, staged.exeSha256) ||
@@ -907,6 +815,7 @@ export async function verifyRestoredStagedUpdate(
   if (
     !fileStat?.isFile() ||
     fileStat.isSymbolicLink() ||
+    fileStat.nlink !== 1 ||
     fileStat.size !== staged.pkg.size
   ) {
     return false;
@@ -958,6 +867,7 @@ export async function restorePersistedStagedUpdate(options: {
   if (
     !metaStat.isFile() ||
     metaStat.isSymbolicLink() ||
+    metaStat.nlink !== 1 ||
     metaStat.size > STAGED_METADATA_MAX_BYTES
   ) {
     return discard("invalid_metadata_file");
