@@ -319,7 +319,7 @@ func isUnsafeGitPathOperand(arg string) bool {
 var gitPrecheckConfig = []string{
 	"core.fsmonitor=false", "diff.external=", "core.pager=cat", "pager.grep=false",
 	"log.showSignature=false", "gpg.program=false", "gpg.ssh.program=false", "gpg.x509.program=false",
-	"core.sshCommand=false", "core.askPass=false", "core.gitProxy=false", "core.editor=true",
+	"core.sshCommand=false", "core.askPass=false", "core.editor=true",
 	"core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
 	"credential.helper=", "submodule.recurse=false",
 	"blame.ignoreRevsFile=", "mailmap.file=", "mailmap.blob=", "log.mailmap=false",
@@ -363,12 +363,20 @@ func hardenGitPrecheckArgs(args []string) []string {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "log":
-		hasFollow, _, followValid := gitLogFollowPathspec(inv)
+		hasFollow, _, _, followValid := gitLogFollowPathspec(inv)
 		if !parsed || (len(inv.lineRangeSpecs) == 0 && !(hasFollow && followValid) && !gitLogIsPureMetadata(inv)) {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "diff":
 		if !parsed || !isGitDiffColonBlobPair(inv) {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	case "rev-list":
+		if !parsed || !gitRevListIsPureMetadata(inv) {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	case "shortlog":
+		if !parsed || !gitShortlogIsPureMetadata(inv) {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	}

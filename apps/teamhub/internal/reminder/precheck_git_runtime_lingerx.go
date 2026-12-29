@@ -59,11 +59,11 @@ func verifyConfinedGitRuntimePolicy(
 	case "cat-file", "show", "diff", "ls-tree":
 		return verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir)
 	case "log":
-		if hasFollow, followPath, followOK := gitLogFollowPathspec(inv); hasFollow {
+		if hasFollow, leadRevs, followPath, followOK := gitLogFollowPathspec(inv); hasFollow {
 			if !followOK {
 				return false, false, false
 			}
-			return verifyConfinedGitFollowTarget(runCtx, parentCtx, execPath, args, inv, followPath, env, workDir, resolvedRoot)
+			return verifyConfinedGitFollowTarget(runCtx, parentCtx, execPath, args, inv, leadRevs, followPath, env, workDir, resolvedRoot)
 		}
 	}
 	return true, false, false
@@ -74,6 +74,7 @@ func verifyConfinedGitFollowTarget(
 	execPath string,
 	args []string,
 	inv parsedReadOnlyGitInvocation,
+	leadRevs []string,
 	followPath string,
 	env []string,
 	workDir, resolvedRoot string,
@@ -105,6 +106,37 @@ func verifyConfinedGitFollowTarget(
 	if err != nil {
 		return false, false, false
 	}
+
+	// Verify every leading revision/range argument unambiguously resolves as a
+	// commit (and, without `--`, is not also an on-disk pathspec).
+	for _, rev := range leadRevs {
+		if !inv.hasDoubleDash {
+			candidate := filepath.Join(resolvedEff, filepath.FromSlash(rev))
+			if _, lerr := os.Lstat(candidate); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+				return false, false, false
+			}
+		}
+		validRev, to, canc := verifyGitCommitRevOrRange(runCtx, parentCtx, execPath, topLevel, env, rev)
+		if to || canc {
+			return false, to, canc
+		}
+		if !validRev {
+			return false, false, false
+		}
+	}
+
+	// Without `--`, reject a bare commit revision/range passed with no pathspec
+	// (for example `git log --follow HEAD` or `git log --follow HEAD~1..HEAD`).
+	if !inv.hasDoubleDash {
+		isRev, to, canc := verifyGitCommitRevOrRange(runCtx, parentCtx, execPath, topLevel, env, followPath)
+		if to || canc {
+			return false, to, canc
+		}
+		if isRev {
+			return false, false, false
+		}
+	}
+
 	absTarget := filepath.Clean(filepath.Join(resolvedEff, filepath.FromSlash(followPath)))
 	repoRel, err := filepath.Rel(topLevel, absTarget)
 	if err != nil || !isWithinPrecheckRel(repoRel) || repoRel == "." {
@@ -121,48 +153,267 @@ func verifyConfinedGitFollowTarget(
 			return false, false, false
 		}
 		isRegularOnDisk = info.Mode().IsRegular()
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return false, false, false
 	}
 
-	startRevs := []string{"HEAD"}
-	if inv.hasDoubleDash && len(inv.preDoubleDashArgs) > 0 {
-		startRevs = nil
-		for _, rev := range inv.preDoubleDashArgs {
-			if strings.Contains(rev, "..") {
-				_, right, _ := strings.Cut(rev, "..")
-				right = strings.TrimPrefix(right, ".")
-				if right != "" {
-					startRevs = append(startRevs, right)
-				}
-				continue
-			}
-			startRevs = append(startRevs, rev)
-		}
-		if len(startRevs) == 0 {
-			startRevs = []string{"HEAD"}
-		}
+	historyOK, validRecords, histTimedOut, histCanceled := inspectConfinedGitFollowHistory(
+		runCtx, parentCtx, execPath, inv, leadRevs, repoRelSlash, env, topLevel,
+	)
+	if histTimedOut || histCanceled {
+		return false, histTimedOut, histCanceled
 	}
+	if !historyOK {
+		return false, false, false
+	}
+	return isRegularOnDisk || validRecords > 0, false, false
+}
 
-	prefix := slices.Clone(args[:inv.subcommandIdx])
-	foundBlobInRev := false
-	for _, rev := range startRevs {
-		probeArgs := append(slices.Clone(prefix), "cat-file", "-t", rev+":"+repoRelSlash)
-		cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
-		cmd.Dir, cmd.Env = workDir, env
-		out := &limitedPrecheckBuffer{limit: 256}
-		code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
-		if to || canc {
-			return false, to, canc
-		}
-		if execErr != nil || code != 0 || out.Truncated() {
-			continue
-		}
-		objType := strings.TrimSpace(string(out.Bytes()))
-		if objType != "blob" {
+func verifyGitCommitRevOrRange(
+	runCtx, parentCtx context.Context,
+	execPath, topLevel string,
+	env []string,
+	rev string,
+) (valid, timedOut, canceled bool) {
+	trimmed := strings.TrimSpace(rev)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsRune(trimmed, ':') {
+		return false, false, false
+	}
+	if strings.HasPrefix(trimmed, "^") {
+		inner := trimmed[1:]
+		if inner == "" || strings.HasPrefix(inner, "^") || strings.Contains(inner, "..") {
 			return false, false, false
 		}
-		foundBlobInRev = true
+		return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, inner)
 	}
-	return isRegularOnDisk || foundBlobInRev, false, false
+	sep := ""
+	if strings.Contains(trimmed, "...") {
+		sep = "..."
+	} else if strings.Contains(trimmed, "..") {
+		sep = ".."
+	}
+	if sep != "" {
+		left, right, _ := strings.Cut(trimmed, sep)
+		if (left == "" && right == "") || strings.HasPrefix(right, ".") ||
+			strings.HasPrefix(left, "^") || strings.HasPrefix(right, "^") ||
+			strings.Contains(left, "..") || strings.Contains(right, "..") {
+			return false, false, false
+		}
+		if left != "" {
+			ok, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, left)
+			if !ok || to || canc {
+				return false, to, canc
+			}
+		}
+		if right != "" {
+			ok, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, right)
+			if !ok || to || canc {
+				return false, to, canc
+			}
+		}
+		return true, false, false
+	}
+	return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, trimmed)
+}
+
+func verifyGitSingleCommitRev(
+	runCtx, parentCtx context.Context,
+	execPath, topLevel string,
+	env []string,
+	rev string,
+) (valid, timedOut, canceled bool) {
+	if rev == "" || strings.HasPrefix(rev, "-") || strings.ContainsRune(rev, ':') || strings.ContainsRune(rev, '\x00') {
+		return false, false, false
+	}
+	probeArgs := []string{"rev-parse", "--verify", "--end-of-options", rev + "^{commit}"}
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+	cmd.Dir, cmd.Env = topLevel, env
+	out := &limitedPrecheckBuffer{limit: 256}
+	code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+	if to || canc {
+		return false, to, canc
+	}
+	return execErr == nil && code == 0 && !out.Truncated() && strings.TrimSpace(string(out.Bytes())) != "", false, false
+}
+
+func collectGitFollowProbeFlags(subArgs []string) []string {
+	var flags []string
+	addedAll := false
+	skipNext := false
+	for _, arg := range subArgs {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if isGitLogNonPathValueFlag(arg) || isGitSeparatePathValueFlag(arg) || arg == "-L" {
+			if arg == "--glob" && !addedAll {
+				flags = append(flags, "--all")
+				addedAll = true
+			}
+			skipNext = true
+			continue
+		}
+		name, _, _ := strings.Cut(arg, "=")
+		switch name {
+		case "--all", "--branches", "--tags", "--remotes", "--glob":
+			if !addedAll {
+				flags = append(flags, "--all")
+				addedAll = true
+			}
+		case "--find-renames", "--find-copies", "--find-copies-harder", "--break-rewrites":
+			flags = append(flags, arg)
+		default:
+			if strings.HasPrefix(arg, "-M") || strings.HasPrefix(arg, "-C") || strings.HasPrefix(arg, "-B") {
+				flags = append(flags, arg)
+			}
+		}
+	}
+	return flags
+}
+
+func inspectConfinedGitFollowHistory(
+	runCtx, parentCtx context.Context,
+	execPath string,
+	inv parsedReadOnlyGitInvocation,
+	leadRevs []string,
+	repoRelSlash string,
+	env []string,
+	topLevel string,
+) (safe bool, validRecords int, timedOut, canceled bool) {
+	probeArgs := []string{"log", "--follow", "-m", "--format=", "--raw", "--no-abbrev", "-z"}
+	probeArgs = append(probeArgs, collectGitFollowProbeFlags(inv.subArgs)...)
+	probeArgs = append(probeArgs, leadRevs...)
+	probeArgs = append(probeArgs, "--", repoRelSlash)
+
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+	cmd.Dir, cmd.Env = topLevel, env
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		return false, 0, false, false
+	}
+	var closeReadOnce sync.Once
+	closeRead := func() {
+		closeReadOnce.Do(func() {
+			_ = r.Close()
+		})
+	}
+	defer closeRead()
+
+	cmd.Stdin = nil
+	cmd.Stdout = w
+	devNull, nullErr := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if nullErr == nil {
+		defer func() { _ = devNull.Close() }()
+		cmd.Stderr = devNull
+	} else {
+		cmd.Stderr = nil
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = w.Close()
+		return false, 0, false, false
+	}
+	_ = w.Close()
+
+	lowerChildPrefix := strings.ToLower(repoRelSlash) + "/"
+	scanSafe := true
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		br := bufio.NewReaderSize(r, 8192)
+		var totalBytes int64
+		for {
+			hdr, eof, ok := readBoundedNulToken(br, &totalBytes)
+			if !ok {
+				scanSafe = false
+				closeRead()
+				return
+			}
+			if eof {
+				return
+			}
+			trimmedHdr := strings.TrimLeft(hdr, "\r\n")
+			if trimmedHdr == "" {
+				continue
+			}
+			if trimmedHdr[0] != ':' || (len(trimmedHdr) > 1 && trimmedHdr[1] == ':') {
+				scanSafe = false
+				closeRead()
+				return
+			}
+			fields := strings.Fields(trimmedHdr[1:])
+			if len(fields) != 5 {
+				scanSafe = false
+				closeRead()
+				return
+			}
+			oldMode, newMode, status := fields[0], fields[1], fields[4]
+			if !isRegularGitFollowMode(oldMode) || !isRegularGitFollowMode(newMode) || status == "" {
+				scanSafe = false
+				closeRead()
+				return
+			}
+			pathCount := 1
+			if status[0] == 'R' || status[0] == 'C' {
+				pathCount = 2
+			}
+			for range pathCount {
+				p, pathEOF, pathOK := readBoundedNulToken(br, &totalBytes)
+				if !pathOK || pathEOF || p == "" {
+					scanSafe = false
+					closeRead()
+					return
+				}
+				if isProtectedPrecheckPath(p) || strings.HasPrefix(strings.ToLower(p), lowerChildPrefix) {
+					scanSafe = false
+					closeRead()
+					return
+				}
+			}
+			validRecords++
+			if validRecords > maxGitTrackedFilesCheck {
+				scanSafe = false
+				closeRead()
+				return
+			}
+		}
+	}()
+
+	type waitOutcome struct {
+		err error
+	}
+	waitDone := make(chan waitOutcome, 1)
+	go func() {
+		waitDone <- waitOutcome{err: cmd.Wait()}
+	}()
+
+	select {
+	case res := <-waitDone:
+		<-scanDone
+		return res.err == nil && scanSafe, validRecords, false, false
+	case <-runCtx.Done():
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			timedOut = true
+		} else if parentCtx != nil && errors.Is(parentCtx.Err(), context.Canceled) {
+			canceled = true
+		}
+		killProcessGroup(cmd.Process)
+		closeRead()
+		<-waitDone
+		<-scanDone
+		return false, 0, timedOut, canceled
+	}
+}
+
+func isRegularGitFollowMode(mode string) bool {
+	return mode == "000000" || mode == "100644" || mode == "100755"
 }
 
 func verifyConfinedGitWorkingTree(

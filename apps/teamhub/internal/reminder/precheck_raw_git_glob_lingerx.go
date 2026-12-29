@@ -338,7 +338,7 @@ func compileRawProgramMatcher(raw, tok string) (rawProgramMatcher, bool) {
 					}
 					cand = c2
 				}
-				base := strings.TrimSuffix(strings.ToLower(rawCommandBase(cand)), ".exe")
+				base := trimExeSuffixFold(rawCommandBase(cand))
 				if base == "" {
 					continue
 				}
@@ -356,9 +356,16 @@ func compileRawProgramMatcher(raw, tok string) (rawProgramMatcher, bool) {
 	return rawProgramMatcher{patterns: patterns}, true
 }
 
+func trimExeSuffixFold(s string) string {
+	if len(s) >= 4 && strings.EqualFold(s[len(s)-4:], ".exe") {
+		return s[:len(s)-4]
+	}
+	return s
+}
+
 func (m rawProgramMatcher) matches(target string) bool {
 	for i := range m.patterns {
-		if m.patterns[i].matches(target) {
+		if m.patterns[i].matchesFold(target) {
 			return true
 		}
 	}
@@ -404,7 +411,7 @@ func rawTokenCouldMatchProgram(token, target string) bool {
 				}
 				cand = c2
 			}
-			base := strings.TrimSuffix(strings.ToLower(rawCommandBase(cand)), ".exe")
+			base := trimExeSuffixFold(rawCommandBase(cand))
 			if base == "" {
 				continue
 			}
@@ -412,7 +419,7 @@ func rawTokenCouldMatchProgram(token, target string) bool {
 				continue
 			}
 			seen[base] = struct{}{}
-			if shellGlobCouldMatch(base, target) {
+			if shellGlobCouldMatchFold(base, target) {
 				return true
 			}
 		}
@@ -487,10 +494,18 @@ func expandBraceAlternativesBounded(s string, maxOut int, steps *int) ([]string,
 	return out, true
 }
 
-// shellGlobCouldMatch evaluates whether a lowercased POSIX shell glob pattern
-// can match target in strictly linear preprocessing + O(atoms*len(target)) DP.
+// shellGlobCouldMatch evaluates whether a POSIX shell glob pattern matches
+// target using exact case-sensitive ASCII character classes in strictly linear
+// preprocessing + O(atoms*len(target)) DP.
 func shellGlobCouldMatch(pattern, target string) bool {
 	return parseGlobPattern(pattern, len(target)).matches(target)
+}
+
+// shellGlobCouldMatchFold evaluates whether a POSIX shell glob pattern can
+// match target under ASCII case-insensitive filesystem folding without altering
+// [:lower:] or [:upper:] character class bitmaps.
+func shellGlobCouldMatchFold(pattern, target string) bool {
+	return parseGlobPattern(pattern, len(target)).matchesFold(target)
 }
 
 // parseGlobPattern compiles a POSIX shell glob pattern into linear atoms in
@@ -591,6 +606,14 @@ func precomputeGlobBracketCloses(pattern string) []int {
 }
 
 func (g parsedGlob) matches(target string) bool {
+	return g.matchTarget(target, false)
+}
+
+func (g parsedGlob) matchesFold(target string) bool {
+	return g.matchTarget(target, true)
+}
+
+func (g parsedGlob) matchTarget(target string, foldASCII bool) bool {
 	if g.impossible || g.minLen > len(target) || (!g.hasStar && g.minLen != len(target)) {
 		return false
 	}
@@ -626,14 +649,22 @@ func (g parsedGlob) matches(target string) bool {
 			}
 		case globAtomLiteral:
 			for j := 1; j <= n; j++ {
-				if dp[j-1] && target[j-1] == atom.lit {
+				matched := target[j-1] == atom.lit
+				if foldASCII {
+					matched = asciiLowerByte(target[j-1]) == asciiLowerByte(atom.lit)
+				}
+				if dp[j-1] && matched {
 					next[j] = true
 					anyTrue = true
 				}
 			}
 		case globAtomClass:
 			for j := 1; j <= n; j++ {
-				if dp[j-1] && globMaskContains(atom.mask, target[j-1]) {
+				matched := globMaskContains(atom.mask, target[j-1])
+				if foldASCII {
+					matched = globMaskContainsFold(atom.mask, target[j-1])
+				}
+				if dp[j-1] && matched {
 					next[j] = true
 					anyTrue = true
 				}
@@ -707,6 +738,19 @@ func globMaskContains(mask [4]uint64, ch byte) bool {
 	return mask[ch>>6]&(uint64(1)<<(ch&63)) != 0
 }
 
+func globMaskContainsFold(mask [4]uint64, ch byte) bool {
+	if globMaskContains(mask, ch) {
+		return true
+	}
+	if ch >= 'a' && ch <= 'z' {
+		return globMaskContains(mask, ch-('a'-'A'))
+	}
+	if ch >= 'A' && ch <= 'Z' {
+		return globMaskContains(mask, ch+('a'-'A'))
+	}
+	return false
+}
+
 func setGlobBitRange(mask *[4]uint64, lo, hi byte) {
 	if lo > hi {
 		return
@@ -733,9 +777,14 @@ func setGlobBitRange(mask *[4]uint64, lo, hi byte) {
 
 func addPOSIXCharClassBits(mask *[4]uint64, name string) bool {
 	switch name {
-	case "alpha", "lower", "upper":
-		// Match letters case-insensitively to cover case-insensitive filesystems.
+	case "alpha":
 		setGlobBitRange(mask, 'a', 'z')
+		setGlobBitRange(mask, 'A', 'Z')
+		return true
+	case "lower":
+		setGlobBitRange(mask, 'a', 'z')
+		return true
+	case "upper":
 		setGlobBitRange(mask, 'A', 'Z')
 		return true
 	case "alnum":

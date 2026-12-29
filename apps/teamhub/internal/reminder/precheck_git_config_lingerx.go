@@ -209,11 +209,13 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 	}
 	// Single-valued keys overridden safely on every invocation by -c and
 	// GIT_CONFIG_* (core.hooksPath=/dev/null, core.fsmonitor=false,
-	// core.sshCommand=false, core.askPass=false, core.gitProxy=false,
-	// core.editor=true) are intentionally not rejected here so real Husky and
-	// developer repositories remain usable.
+	// core.sshCommand=false, core.askPass=false, core.editor=true) are
+	// intentionally not rejected here so real Husky and developer repositories
+	// remain usable. Multi-valued keys like core.gitProxy (first-match-wins)
+	// remain blocked fail-closed.
 	switch lowerName {
 	case "include.path",
+		"core.gitproxy",
 		"blame.ignorerevsfile",
 		"mailmap.file",
 		"mailmap.blob",
@@ -249,6 +251,176 @@ func gitShowIsPureMetadataNoPatch(inv parsedReadOnlyGitInvocation) bool {
 		return false
 	}
 	return gitHistoryFlagsArePureMetadata(inv.subArgs, true)
+}
+
+func gitRevListIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
+	if inv.subcommand != "rev-list" {
+		return false
+	}
+	skipNext := false
+	for _, arg := range inv.subArgs {
+		if skipNext {
+			if arg == "--" {
+				return false
+			}
+			skipNext = false
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		pure, consumesNext := classifyPureMetadataGitRevListFlag(arg)
+		if !pure {
+			return false
+		}
+		if consumesNext {
+			skipNext = true
+		}
+	}
+	return !skipNext
+}
+
+func classifyPureMetadataGitRevListFlag(arg string) (pure, consumesNext bool) {
+	if !strings.HasPrefix(arg, "--") {
+		if arg == "-n" {
+			return true, true
+		}
+		if strings.HasPrefix(arg, "-n") && len(arg) > 2 && isAllASCIIDigits(arg[2:]) {
+			return true, false
+		}
+		if len(arg) > 1 && isAllASCIIDigits(arg[1:]) {
+			return true, false
+		}
+		switch arg {
+		case "-i", "-F", "-E", "-P":
+			return true, false
+		default:
+			return false, false
+		}
+	}
+
+	name, _, hasEq := strings.Cut(arg, "=")
+	switch name {
+	case "--count", "--reverse", "--all",
+		"--first-parent", "--merges", "--no-merges",
+		"--ancestry-path", "--left-right", "--left-only", "--right-only",
+		"--cherry-pick", "--cherry-mark", "--cherry",
+		"--boundary", "--parents", "--children",
+		"--timestamp", "--header",
+		"--oneline", "--abbrev-commit", "--no-abbrev-commit",
+		"--regexp-ignore-case", "--fixed-strings", "--basic-regexp",
+		"--extended-regexp", "--perl-regexp",
+		"--invert-grep", "--all-match",
+		"--do-walk", "--topo-order", "--date-order", "--author-date-order",
+		"--quiet", "--no-min-parents", "--no-max-parents":
+		return !hasEq, false
+	case "--format":
+		return hasEq, false
+	case "--pretty", "--branches", "--tags", "--remotes",
+		"--no-walk", "--abbrev", "--min-parents", "--max-parents":
+		return true, false
+	case "--max-count", "--skip",
+		"--since", "--until", "--after", "--before", "--since-as-filter",
+		"--max-age", "--min-age",
+		"--author", "--committer", "--grep", "--grep-reflog",
+		"--date", "--encoding", "--glob":
+		return true, !hasEq
+	default:
+		return false, false
+	}
+}
+
+func gitShortlogIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
+	if inv.subcommand != "shortlog" {
+		return false
+	}
+	skipNext := false
+	for _, arg := range inv.subArgs {
+		if skipNext {
+			if arg == "--" {
+				return false
+			}
+			skipNext = false
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		pure, consumesNext := classifyPureMetadataGitShortlogFlag(arg)
+		if !pure {
+			return false
+		}
+		if consumesNext {
+			skipNext = true
+		}
+	}
+	return !skipNext
+}
+
+func classifyPureMetadataGitShortlogFlag(arg string) (pure, consumesNext bool) {
+	if !strings.HasPrefix(arg, "--") {
+		if len(arg) < 2 {
+			return false, false
+		}
+		if isAllASCIIDigits(arg[1:]) {
+			return true, false
+		}
+		for i := 1; i < len(arg); i++ {
+			switch arg[i] {
+			case 's', 'n', 'e', 'c':
+				continue
+			case 'w':
+				return isValidGitShortlogWidthSpec(arg[i+1:]), false
+			default:
+				return false, false
+			}
+		}
+		return true, false
+	}
+
+	name, _, hasEq := strings.Cut(arg, "=")
+	switch name {
+	case "--summary", "--no-summary",
+		"--numbered", "--no-numbered",
+		"--email", "--no-email",
+		"--committer", "--no-committer",
+		"--no-group",
+		"--no-merges", "--merges", "--first-parent",
+		"--all", "--reverse",
+		"--topo-order", "--date-order", "--author-date-order",
+		"--regexp-ignore-case", "--fixed-strings", "--invert-grep", "--all-match":
+		return !hasEq, false
+	case "--format":
+		return hasEq, false
+	case "--branches", "--tags", "--remotes":
+		return true, false
+	case "--group", "--max-count", "--skip",
+		"--since", "--until", "--after", "--before", "--since-as-filter",
+		"--max-age", "--min-age",
+		"--author", "--grep", "--date", "--encoding":
+		return true, !hasEq
+	default:
+		return false, false
+	}
+}
+
+func isValidGitShortlogWidthSpec(spec string) bool {
+	if spec == "" {
+		return true
+	}
+	for i := 0; i < len(spec); i++ {
+		ch := spec[i]
+		if (ch < '0' || ch > '9') && ch != ',' {
+			return false
+		}
+	}
+	return true
 }
 
 func gitHistoryFlagsArePureMetadata(subArgs []string, requireExplicitNoPatch bool) bool {
@@ -328,9 +500,9 @@ func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPat
 	}
 }
 
-func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, pathspec string, valid bool) {
+func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, leadRevs []string, pathspec string, valid bool) {
 	if inv.subcommand != "log" {
-		return false, "", false
+		return false, nil, "", false
 	}
 	skipNext := false
 	for _, arg := range inv.subArgs {
@@ -355,23 +527,27 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, path
 		}
 	}
 	if !hasFollow {
-		return false, "", false
+		return false, nil, "", false
 	}
 	if inv.hasDoubleDash {
 		if len(inv.postDoubleDashArgs) != 1 {
-			return true, "", false
+			return true, nil, "", false
 		}
+		leadRevs = inv.preDoubleDashArgs
 		pathspec = inv.postDoubleDashArgs[0]
 	} else {
-		if len(inv.preDoubleDashArgs) != 1 {
-			return true, "", false
+		if len(inv.preDoubleDashArgs) == 0 {
+			return true, nil, "", false
 		}
-		pathspec = inv.preDoubleDashArgs[0]
+		leadRevs = inv.preDoubleDashArgs[:len(inv.preDoubleDashArgs)-1]
+		pathspec = inv.preDoubleDashArgs[len(inv.preDoubleDashArgs)-1]
 	}
 	trimmed := strings.TrimSpace(pathspec)
-	if trimmed == "" || trimmed == "." || trimmed == "./" || strings.HasSuffix(trimmed, "/") ||
-		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') {
-		return true, "", false
+	if trimmed == "" || trimmed == "." || trimmed == "./" ||
+		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
+		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') ||
+		!validateGitPathOperandLexical(trimmed) {
+		return true, nil, "", false
 	}
-	return true, trimmed, true
+	return true, leadRevs, trimmed, true
 }

@@ -383,13 +383,14 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 		return errors.New("git ls-tree requires an explicit tree-ish operand")
 	}
 	if inv.subcommand == "log" {
-		if hasFollow, followPath, followOK := gitLogFollowPathspec(inv); hasFollow {
+		if hasFollow, _, followPath, followOK := gitLogFollowPathspec(inv); hasFollow {
 			if !followOK {
 				return errors.New("git log --follow requires a single literal non-protected file pathspec")
 			}
 			followAbs := filepath.Join(effectiveDir, filepath.FromSlash(followPath))
-			if info, statErr := os.Lstat(followAbs); statErr == nil && info.IsDir() {
-				return errors.New("git log --follow pathspec must not be a directory")
+			if info, statErr := os.Lstat(followAbs); statErr == nil &&
+				(info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(followAbs, info)) {
+				return errors.New("git log --follow pathspec must not be a directory or symlink")
 			}
 		}
 	}
