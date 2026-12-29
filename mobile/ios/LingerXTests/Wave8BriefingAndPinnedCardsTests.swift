@@ -352,26 +352,30 @@ final class Wave8BriefingAndPinnedCardsTests: XCTestCase {
 
     @MainActor
     func testBriefingUnmatchedLiveRecapOpensRoomsListAndDismissesBriefing() async {
-        let store = LingerAppStore(
-            bridge: BriefingPinnedMockBridge(),
-            launchConfig: LaunchConfiguration(demoMode: false),
-            modeStorage: InMemoryKeyValueStorage(),
-            hadPriorCoreDataDirectory: false,
-            lockStorage: InMemoryKeyValueStorage(),
-            draftsSecretStore: InMemorySecretStore()
-        )
-        store.core.demoMode = false
-        store.activeTab = .more
-        store.route = .main(.more)
-        store.moreNavigationPath = [.briefing]
-        store.chatNavigationPath = [.chat("room_stale", bot: nil)]
+        for initialHomeTab in [HomeTab.feed, HomeTab.bots] {
+            let store = LingerAppStore(
+                bridge: BriefingPinnedMockBridge(),
+                launchConfig: LaunchConfiguration(demoMode: false),
+                modeStorage: InMemoryKeyValueStorage(),
+                hadPriorCoreDataDirectory: false,
+                lockStorage: InMemoryKeyValueStorage(),
+                draftsSecretStore: InMemorySecretStore()
+            )
+            store.core.demoMode = false
+            store.homeTab = initialHomeTab
+            store.activeTab = .more
+            store.route = .main(.more)
+            store.moreNavigationPath = [.briefing]
+            store.chatNavigationPath = [.chat("room_stale", bot: nil)]
 
-        store.openRoomsListFromCompanionSurface()
+            store.openRoomsListFromCompanionSurface()
 
-        XCTAssertEqual(store.activeTab, .rooms)
-        XCTAssertEqual(store.route, .main(.rooms))
-        XCTAssertTrue(store.moreNavigationPath.isEmpty)
-        XCTAssertTrue(store.chatNavigationPath.isEmpty)
-        XCTAssertNotEqual(store.activeOpenRoomId, Wave3DemoFixtures.weeklyRoomId)
+            XCTAssertEqual(store.activeTab, .rooms)
+            XCTAssertEqual(store.route, .main(.rooms))
+            XCTAssertEqual(store.homeTab, .sessions)
+            XCTAssertTrue(store.moreNavigationPath.isEmpty)
+            XCTAssertTrue(store.chatNavigationPath.isEmpty)
+            XCTAssertNotEqual(store.activeOpenRoomId, Wave3DemoFixtures.weeklyRoomId)
+        }
     }
 }

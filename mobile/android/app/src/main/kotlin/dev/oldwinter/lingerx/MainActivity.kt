@@ -105,13 +105,17 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.AppShortcutsPolicy
+import dev.oldwinter.lingerx.core.BannerToastContent
 import dev.oldwinter.lingerx.core.BriefingPlaybackService
 import dev.oldwinter.lingerx.core.LaunchIntentGuard
 import dev.oldwinter.lingerx.core.NotificationActionBridge
 import dev.oldwinter.lingerx.core.NotificationActionPolicy
 import dev.oldwinter.lingerx.core.PredictiveBackPolicy
 import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
-import dev.oldwinter.lingerx.core.resolveOfflineWorkspaceBannerState
+import dev.oldwinter.lingerx.core.WorkspaceRecoverySlot
+import dev.oldwinter.lingerx.core.resolveBannerToastContent
+import dev.oldwinter.lingerx.core.resolveWorkspaceRecoverySlot
+import dev.oldwinter.lingerx.core.shouldShowOfflineHostSwitcher
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -763,18 +767,21 @@ class MainActivity : FragmentActivity() {
                         label = "toast_bottom_padding",
                     )
 
-                    val showSessionExpiredBanner = !state.core.demoMode &&
-                        state.core.activeHost != null &&
-                        state.core.phase == "expired" &&
-                        state.route !is AppRoute.Connect &&
-                        state.route !is AppRoute.Voice
-                    val offlineBannerState = resolveOfflineWorkspaceBannerState(
+                    val reconnectInFlight by viewModel.reconnectInFlight.collectAsState()
+                    val recovery = resolveWorkspaceRecoverySlot(
                         state = state,
-                        sessionExpiredBannerVisible = showSessionExpiredBanner,
+                        reconnectInFlight = reconnectInFlight,
                     )
-                    var lastOfflineBanner by remember(state.identityKey()) { mutableStateOf(offlineBannerState) }
-                    if (offlineBannerState != null) {
-                        lastOfflineBanner = offlineBannerState
+                    val showSessionExpiredBanner = recovery.slot is WorkspaceRecoverySlot.SessionExpired
+                    var lastOfflineBanner by remember(state.identityKey()) {
+                        mutableStateOf((recovery.slot as? WorkspaceRecoverySlot.Offline)?.banner)
+                    }
+                    when (val slot = recovery.slot) {
+                        is WorkspaceRecoverySlot.Offline -> lastOfflineBanner = slot.banner
+                        is WorkspaceRecoverySlot.SessionExpired -> lastOfflineBanner = null
+                        is WorkspaceRecoverySlot.None -> if (!recovery.allowOfflineExitAnimation) {
+                            lastOfflineBanner = null
+                        }
                     }
                     var showOfflineHostSwitcher by remember(
                         state.identityKey(),
@@ -783,6 +790,20 @@ class MainActivity : FragmentActivity() {
                         state.core.suspended,
                         state.route is AppRoute.Connect,
                     ) { mutableStateOf(false) }
+                    LaunchedEffect(
+                        state.pendingPairConfirmation != null,
+                        state.core.biometricLocked,
+                        state.restricted,
+                        showSessionExpiredBanner,
+                    ) {
+                        if (state.pendingPairConfirmation != null ||
+                            state.core.biometricLocked ||
+                            state.restricted ||
+                            showSessionExpiredBanner
+                        ) {
+                            showOfflineHostSwitcher = false
+                        }
+                    }
                     val reduceMotion = TownTheme.powerState.reduceMotion
 
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -833,41 +854,50 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
 
-                            if (showSessionExpiredBanner) {
-                                SessionExpiredRecoveryBanner(
-                                    applyStatusBarPadding = !showMinimizedVoice,
-                                    onRePair = { viewModel.openConnect(returnTo = state.route) },
-                                    onReconnect = { viewModel.reconnectActiveHost() },
-                                )
-                            }
-
-                            AnimatedVisibility(
-                                visible = offlineBannerState != null,
-                                enter = if (reduceMotion) {
-                                    EnterTransition.None
-                                } else {
-                                    expandVertically(
-                                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                                        expandFrom = Alignment.Top,
-                                    ) + fadeIn(tween(160))
-                                },
-                                exit = if (reduceMotion) {
-                                    ExitTransition.None
-                                } else {
-                                    shrinkVertically(
-                                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                                        shrinkTowards = Alignment.Top,
-                                    ) + fadeOut(tween(140))
-                                },
-                            ) {
-                                val shownBanner = lastOfflineBanner
-                                if (shownBanner != null) {
-                                    OfflineWorkspaceBanner(
-                                        state = shownBanner,
-                                        applyStatusBarPadding = !showMinimizedVoice && !showSessionExpiredBanner,
+                            when (recovery.slot) {
+                                is WorkspaceRecoverySlot.SessionExpired -> {
+                                    SessionExpiredRecoveryBanner(
+                                        applyStatusBarPadding = !showMinimizedVoice,
+                                        onRePair = { viewModel.openConnect(returnTo = state.route) },
                                         onReconnect = { viewModel.reconnectActiveHost() },
-                                        onSwitchHost = { showOfflineHostSwitcher = true },
                                     )
+                                }
+                                is WorkspaceRecoverySlot.Offline,
+                                is WorkspaceRecoverySlot.None,
+                                -> {
+                                    val composeOfflineSlot = recovery.slot is WorkspaceRecoverySlot.Offline ||
+                                        (recovery.allowOfflineExitAnimation && lastOfflineBanner != null)
+                                    if (composeOfflineSlot) {
+                                        AnimatedVisibility(
+                                            visible = recovery.slot is WorkspaceRecoverySlot.Offline,
+                                            enter = if (reduceMotion) {
+                                                EnterTransition.None
+                                            } else {
+                                                expandVertically(
+                                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                                    expandFrom = Alignment.Top,
+                                                ) + fadeIn(tween(160))
+                                            },
+                                            exit = if (reduceMotion) {
+                                                ExitTransition.None
+                                            } else {
+                                                shrinkVertically(
+                                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                                    shrinkTowards = Alignment.Top,
+                                                ) + fadeOut(tween(140))
+                                            },
+                                        ) {
+                                            val shownBanner = lastOfflineBanner
+                                            if (shownBanner != null) {
+                                                OfflineWorkspaceBanner(
+                                                    state = shownBanner,
+                                                    applyStatusBarPadding = !showMinimizedVoice,
+                                                    onReconnect = { viewModel.reconnectActiveHost() },
+                                                    onSwitchHost = { showOfflineHostSwitcher = true },
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -876,7 +906,7 @@ class MainActivity : FragmentActivity() {
                                     .weight(1f)
                                     .fillMaxWidth()
                                     .then(
-                                        if (showMinimizedVoice || showSessionExpiredBanner || offlineBannerState != null) {
+                                        if (showMinimizedVoice || recovery.hasActiveBanner) {
                                             Modifier.consumeWindowInsets(WindowInsets.statusBars)
                                         } else {
                                             Modifier
@@ -890,6 +920,7 @@ class MainActivity : FragmentActivity() {
                                         isDark = isDark,
                                         cameraGranted = cameraGranted,
                                         biometricAvailable = biometricAvailable,
+                                        suppressLocalReconnectHint = recovery.hasActiveBanner,
                                         onRequestCameraPermission = {
                                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                         },
@@ -938,7 +969,14 @@ class MainActivity : FragmentActivity() {
                             onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
                         )
 
-                        if (showOfflineHostSwitcher && !state.core.biometricLocked && !state.restricted) {
+                        if (shouldShowOfflineHostSwitcher(
+                                requested = showOfflineHostSwitcher,
+                                biometricLocked = state.core.biometricLocked,
+                                restricted = state.restricted,
+                                hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+                                sessionExpiredBannerVisible = showSessionExpiredBanner,
+                            )
+                        ) {
                             DeviceChooser(state = state, vm = viewModel) {
                                 showOfflineHostSwitcher = false
                             }
@@ -1588,13 +1626,25 @@ internal fun rememberActiveToast(
     }
     val banner = state.bannerError
     if (!banner.isNullOrBlank() && state.route !is AppRoute.Connect) {
-        return ActiveToastPayload(
-            message = banner,
-            isError = true,
-            actionLabel = null,
-            onAction = null,
-            onDismiss = { viewModel.clearBannerError() },
+        val safeContent = resolveBannerToastContent(
+            rawBannerError = banner,
+            isFromCoreTransientError = banner == state.lastCoreTransientError,
         )
+        val safeMessage = when (safeContent) {
+            is BannerToastContent.LocalizedDetail ->
+                offlineBannerDetailStringRes(safeContent.kind)?.let { stringResource(it) }
+            is BannerToastContent.SafeText -> safeContent.text
+            null -> null
+        }
+        if (!safeMessage.isNullOrBlank()) {
+            return ActiveToastPayload(
+                message = safeMessage,
+                isError = true,
+                actionLabel = null,
+                onAction = null,
+                onDismiss = { viewModel.clearBannerError() },
+            )
+        }
     }
     return null
 }
@@ -1657,6 +1707,7 @@ private fun LingerRootRouter(
     isDark: Boolean,
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
+    suppressLocalReconnectHint: Boolean = false,
     onRequestCameraPermission: () -> Unit,
 ) {
     val holder = androidx.compose.runtime.key(state.identityKey()) { rememberSaveableStateHolder() }
@@ -1674,7 +1725,15 @@ private fun LingerRootRouter(
         LocalReviewEdits provides viewModel.reviewEdits.session(state),
     ) {
         androidx.compose.runtime.key(state.identityKey()) {
-            WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
+            WorkspaceRouter(
+                state = state,
+                viewModel = viewModel,
+                isDark = isDark,
+                cameraGranted = cameraGranted,
+                biometricAvailable = biometricAvailable,
+                suppressLocalReconnectHint = suppressLocalReconnectHint,
+                onRequestCameraPermission = onRequestCameraPermission,
+            )
         }
     }
 }
@@ -1690,6 +1749,7 @@ private fun WorkspaceRouter(
     isDark: Boolean,
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
+    suppressLocalReconnectHint: Boolean = false,
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
@@ -1711,6 +1771,7 @@ private fun WorkspaceRouter(
             cameraGranted = cameraGranted,
             biometricAvailable = biometricAvailable,
             activeMainTab = activeMainTab,
+            suppressLocalReconnectHint = suppressLocalReconnectHint,
             onRequestCameraPermission = onRequestCameraPermission,
         )
         return
@@ -2087,6 +2148,7 @@ private fun WorkspaceRouter(
                             state = state,
                             viewModel = viewModel,
                             biometricAvailable = biometricAvailable,
+                            suppressLocalReconnectHint = suppressLocalReconnectHint,
                         )
                     }
 
@@ -2116,6 +2178,7 @@ private fun FoldableWorkspaceRouter(
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
     activeMainTab: RootTab,
+    suppressLocalReconnectHint: Boolean = false,
     onRequestCameraPermission: () -> Unit,
 ) {
     val route = state.route
@@ -2375,6 +2438,7 @@ private fun FoldableWorkspaceRouter(
                                     state = state,
                                     viewModel = viewModel,
                                     biometricAvailable = biometricAvailable,
+                                    suppressLocalReconnectHint = suppressLocalReconnectHint,
                                 )
                             }
                             is AppRoute.RoomChat -> RenderRoomChatDestination(
@@ -2456,10 +2520,18 @@ private fun RenderMainTabContent(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
     biometricAvailable: Boolean,
+    suppressLocalReconnectHint: Boolean = false,
 ) {
     when (tab) {
         RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY ->
-            LocalTabStates.current.SaveableStateProvider("bot:${tab.name}") { BotHome(tab, state, viewModel) }
+            LocalTabStates.current.SaveableStateProvider("bot:${tab.name}") {
+                BotHome(
+                    tab = tab,
+                    state = state,
+                    vm = viewModel,
+                    suppressLocalReconnectHint = suppressLocalReconnectHint,
+                )
+            }
         RootTab.PREFERENCES -> RenderMoreDestination(state, viewModel, biometricAvailable, null, true)
         RootTab.ROOMS -> RenderRoomsDestination(state = state, viewModel = viewModel, selectedRoomId = null)
         RootTab.LIVE -> RenderLiveDestination(state = state, viewModel = viewModel)

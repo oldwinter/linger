@@ -286,6 +286,14 @@ public actor MockCoreBridge: CoreBridgeClient {
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.biometricLock = enabled }
         case "prefs.setComposerReturnSends":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
+        case "prefs.update":
+            if let obj = payload?.objectValue {
+                if let theme = obj["theme"]?.stringValue { prefs.theme = theme }
+                if let language = obj["language"]?.stringValue { prefs.language = language }
+                if let bio = obj["biometric_lock"]?.boolValue { prefs.biometricLock = bio }
+                if let haptics = obj["haptics_disabled"]?.boolValue { prefs.hapticsDisabled = haptics }
+                if let ret = obj["composer_return_sends"]?.boolValue { prefs.composerReturnSends = ret }
+            }
         case "lifecycle.setBiometricLocked":
             if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
         case "lifecycle.setSuspended":

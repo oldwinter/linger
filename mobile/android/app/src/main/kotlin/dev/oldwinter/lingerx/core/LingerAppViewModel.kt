@@ -585,6 +585,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val startupHost = java.util.concurrent.atomic.AtomicReference<HostProfileDto?>()
     private val startupReconnectHost = java.util.concurrent.atomic.AtomicReference<HostProfileDto?>()
     private val startupReconnectInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val manualReconnectGate = ManualReconnectGate()
+    val reconnectInFlight: StateFlow<Boolean> = manualReconnectGate.inFlight
     private val lastSyncedGoPrivacyEpoch = java.util.concurrent.atomic.AtomicLong(-1L)
     private val hostRequest = java.util.concurrent.atomic.AtomicLong()
     private val hosts = HostConnection(
@@ -4043,12 +4045,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun reconnectActiveHost() {
         val st = _uiState.value
         val host = st.reconnectTarget() ?: return
+        if (!manualReconnectGate.tryAcquire()) return
         startupHost.set(null)
         startupReconnectHost.set(null)
         startupReconnectInFlight.set(false)
         val ticket = hostRequest.incrementAndGet()
         refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true, bannerError = null) }
             try {
                 voiceClient.change {
@@ -4064,9 +4067,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     refreshScopes(listOf("core", "rooms", "live", "work", "library", "helpers", "settings"))
                 }
             } finally {
+                manualReconnectGate.release()
                 if (isActive) _uiState.update { it.copy(isRefreshing = false) }
             }
         }
+        job.invokeOnCompletion { manualReconnectGate.release() }
+        refreshJob = job
     }
 
     fun refreshAll() {

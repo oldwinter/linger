@@ -272,6 +272,12 @@
     <string name="offline_workspace_banner_switch_host_action">Switch Host</string>
     <string name="offline_workspace_banner_a11y_offline">Connection offline. Unsent drafts stay saved on this device.</string>
     <string name="offline_workspace_banner_a11y_reconnecting">Reconnecting to your computer.</string>
+    <string name="offline_workspace_banner_detail_timeout">Connection timed out.</string>
+    <string name="offline_workspace_banner_detail_dns_unreachable">Could not reach your computer.</string>
+    <string name="offline_workspace_banner_detail_tls_error">Secure connection verification failed.</string>
+    <string name="offline_workspace_banner_detail_auth_required">Authentication check needed on your computer.</string>
+    <string name="offline_workspace_banner_detail_connection_refused">Computer refused the connection.</string>
+    <string name="offline_workspace_banner_detail_network_offline">No internet connection on this device.</string>
 
     <!-- Local Model Health Checkup: card, statuses & gates -->
     <string name="local_health_card_title">Local Model Checkup</string>

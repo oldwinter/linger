@@ -268,7 +268,10 @@ extension LingerAppStore {
             moreNavigationPath.removeLast()
         }
         chatNavigationPath.removeAll()
-        selectTab(.rooms)
+        selectHome(.sessions)
+        if activeTab != .rooms || route != .main(.rooms) {
+            selectTab(.rooms)
+        }
     }
 
     public func isCurrentlyOnWorldRadioScreen() -> Bool {

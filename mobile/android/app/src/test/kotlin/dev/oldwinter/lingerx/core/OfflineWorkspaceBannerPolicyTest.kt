@@ -11,7 +11,7 @@ class OfflineWorkspaceBannerPolicyTest {
 
     private fun resolve(
         demoMode: Boolean = false,
-        hasActiveHost: Boolean = true,
+        activeHostId: String? = "host_studio",
         activeHostName: String? = "Studio Mac",
         online: Boolean = true,
         phase: String = "disconnected",
@@ -19,6 +19,8 @@ class OfflineWorkspaceBannerPolicyTest {
         restricted: Boolean = false,
         awaitingRelayApproval: Boolean = false,
         relayPendingCode: String = "",
+        hasPendingPairConfirmation: Boolean = false,
+        isReconnectInFlight: Boolean = false,
         isRefreshing: Boolean = false,
         busy: Boolean = false,
         canReconnect: Boolean = true,
@@ -27,7 +29,7 @@ class OfflineWorkspaceBannerPolicyTest {
         rawErrorHint: String? = null,
     ): OfflineWorkspaceBannerState? = resolveOfflineWorkspaceBannerState(
         demoMode = demoMode,
-        hasActiveHost = hasActiveHost,
+        activeHostId = activeHostId,
         activeHostName = activeHostName,
         online = online,
         phase = phase,
@@ -35,6 +37,8 @@ class OfflineWorkspaceBannerPolicyTest {
         restricted = restricted,
         awaitingRelayApproval = awaitingRelayApproval,
         relayPendingCode = relayPendingCode,
+        hasPendingPairConfirmation = hasPendingPairConfirmation,
+        isReconnectInFlight = isReconnectInFlight,
         isRefreshing = isRefreshing,
         busy = busy,
         canReconnect = canReconnect,
@@ -52,76 +56,215 @@ class OfflineWorkspaceBannerPolicyTest {
     fun `shows offline banner when connected phase loses network online signal`() {
         val state = resolve(online = false, phase = "connected")
         assertNotNull(state)
-        assertEquals("Studio Mac", state!!.hostName)
+        assertEquals("Studio Mac", state!!.hostLabel)
         assertEquals(OfflineWorkspaceBannerMode.OFFLINE, state.mode)
         assertFalse(state.reconnectLoading)
         assertTrue(state.reconnectEnabled)
+        assertEquals(OfflineBannerDetailKind.NONE, state.detailKind)
     }
 
     @Test
-    fun `shows reconnecting mode for reconnecting and connecting phases with distinct loading states`() {
-        val reconnecting = resolve(online = true, phase = "reconnecting")
-        assertNotNull(reconnecting)
-        assertEquals(OfflineWorkspaceBannerMode.RECONNECTING, reconnecting!!.mode)
-        assertFalse(reconnecting.reconnectLoading)
-        assertTrue(reconnecting.reconnectEnabled)
+    fun `distinguishes idle reconnecting backoff from active in-flight reconnect attempts`() {
+        val idleReconnecting = resolve(online = true, phase = "reconnecting", isReconnectInFlight = false)
+        assertNotNull(idleReconnecting)
+        assertEquals(OfflineWorkspaceBannerMode.RECONNECTING, idleReconnecting!!.mode)
+        assertFalse(idleReconnecting.reconnectLoading)
+        assertTrue(idleReconnecting.reconnectEnabled)
 
-        val reconnectingOffline = resolve(online = false, phase = "reconnecting")
-        assertNotNull(reconnectingOffline)
-        assertEquals(OfflineWorkspaceBannerMode.RECONNECTING, reconnectingOffline!!.mode)
+        val activeManualReconnect = resolve(online = true, phase = "reconnecting", isReconnectInFlight = true)
+        assertNotNull(activeManualReconnect)
+        assertEquals(OfflineWorkspaceBannerMode.RECONNECTING, activeManualReconnect!!.mode)
+        assertTrue(activeManualReconnect.reconnectLoading)
+        assertFalse(activeManualReconnect.reconnectEnabled)
 
         val connecting = resolve(online = true, phase = "connecting")
         assertNotNull(connecting)
         assertEquals(OfflineWorkspaceBannerMode.RECONNECTING, connecting!!.mode)
         assertTrue(connecting.reconnectLoading)
         assertFalse(connecting.reconnectEnabled)
+
+        val busyState = resolve(online = false, phase = "disconnected", busy = true)
+        assertNotNull(busyState)
+        assertTrue(busyState!!.reconnectLoading)
+        assertFalse(busyState.reconnectEnabled)
+
+        val noTarget = resolve(online = false, phase = "disconnected", canReconnect = false)
+        assertNotNull(noTarget)
+        assertFalse(noTarget!!.reconnectEnabled)
+        assertFalse(noTarget.reconnectLoading)
     }
 
     @Test
-    fun `shows offline mode for disconnected and offline phases and transitions smoothly while reconnecting`() {
-        val disconnected = resolve(
-            online = false,
-            phase = "disconnected",
-            rawErrorHint = "api 503 HOST_UNREACHABLE: Desktop did not respond in time.",
-        )
-        assertNotNull(disconnected)
-        assertEquals(OfflineWorkspaceBannerMode.OFFLINE, disconnected!!.mode)
-        assertFalse(disconnected.reconnectLoading)
-        assertTrue(disconnected.reconnectEnabled)
-        assertEquals("Desktop did not respond in time.", disconnected.errorHint)
+    fun `manual reconnect gate blocks concurrent duplicate taps until released`() {
+        val gate = ManualReconnectGate()
+        assertFalse(gate.inFlight.value)
+        assertTrue(gate.tryAcquire())
+        assertTrue(gate.inFlight.value)
+        assertFalse(gate.tryAcquire())
+        assertTrue(gate.inFlight.value)
 
-        val explicitOffline = resolve(online = true, phase = "offline")
-        assertNotNull(explicitOffline)
-        assertEquals(OfflineWorkspaceBannerMode.OFFLINE, explicitOffline!!.mode)
-
-        // Manual reconnect tap sets isRefreshing=true -> transitions to RECONNECTING, disables button, clears stale hint
-        val retrying = resolve(
-            online = false,
-            phase = "disconnected",
-            isRefreshing = true,
-            rawErrorHint = "Desktop did not respond in time.",
-        )
-        assertNotNull(retrying)
-        assertEquals(OfflineWorkspaceBannerMode.RECONNECTING, retrying!!.mode)
-        assertTrue(retrying.reconnectLoading)
-        assertFalse(retrying.reconnectEnabled)
-        assertNull(retrying.errorHint)
+        gate.release()
+        assertFalse(gate.inFlight.value)
+        assertTrue(gate.tryAcquire())
+        gate.release()
+        assertFalse(gate.inFlight.value)
     }
 
     @Test
-    fun `strictly mutually exclusive with SessionExpiredRecoveryBanner and expired or revoked phases`() {
+    fun `hides banner when activeHostId is blank or pendingPairConfirmation is active`() {
+        assertNull(resolve(activeHostId = null, online = false, phase = "disconnected"))
+        assertNull(resolve(activeHostId = "", online = false, phase = "disconnected"))
+        assertNull(resolve(activeHostId = "   ", online = false, phase = "disconnected"))
+        assertNull(resolve(hasPendingPairConfirmation = true, online = false, phase = "disconnected"))
+
+        assertFalse(
+            shouldShowOfflineHostSwitcher(
+                requested = true,
+                biometricLocked = false,
+                restricted = false,
+                hasPendingPairConfirmation = true,
+                sessionExpiredBannerVisible = false,
+            ),
+        )
+        assertFalse(
+            shouldShowOfflineHostSwitcher(
+                requested = true,
+                biometricLocked = false,
+                restricted = false,
+                hasPendingPairConfirmation = false,
+                sessionExpiredBannerVisible = true,
+            ),
+        )
+        assertTrue(
+            shouldShowOfflineHostSwitcher(
+                requested = true,
+                biometricLocked = false,
+                restricted = false,
+                hasPendingPairConfirmation = false,
+                sessionExpiredBannerVisible = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `exclusive recovery slot prevents offline exit overlap on expired, connect, revoked, or pair gate`() {
+        val reconnecting = resolveWorkspaceRecoverySlot(
+            demoMode = false,
+            activeHostId = "host_studio",
+            activeHostName = "Studio Mac",
+            online = false,
+            phase = "reconnecting",
+            biometricLocked = false,
+            restricted = false,
+            awaitingRelayApproval = false,
+            relayPendingCode = "",
+            hasPendingPairConfirmation = false,
+            isReconnectInFlight = false,
+            isRefreshing = false,
+            busy = false,
+            canReconnect = true,
+            route = AppRoute.Main(RootTab.ROOMS),
+        )
+        assertTrue(reconnecting.slot is WorkspaceRecoverySlot.Offline)
+        assertTrue(reconnecting.hasActiveBanner)
+
+        // Transition reconnecting -> expired: exclusive SessionExpired slot with zero offline exit overlap
+        val expired = resolveWorkspaceRecoverySlot(
+            demoMode = false,
+            activeHostId = "host_studio",
+            activeHostName = "Studio Mac",
+            online = false,
+            phase = "expired",
+            biometricLocked = false,
+            restricted = false,
+            awaitingRelayApproval = false,
+            relayPendingCode = "",
+            hasPendingPairConfirmation = false,
+            isReconnectInFlight = false,
+            isRefreshing = false,
+            busy = false,
+            canReconnect = true,
+            route = AppRoute.Main(RootTab.ROOMS),
+        )
+        assertEquals(WorkspaceRecoverySlot.SessionExpired, expired.slot)
+        assertFalse(expired.allowOfflineExitAnimation)
+        assertTrue(expired.hasActiveBanner)
+
+        // Transition reconnecting -> Connect route: immediate None with allowOfflineExitAnimation=false
+        val onConnect = resolveWorkspaceRecoverySlot(
+            demoMode = false,
+            activeHostId = "host_studio",
+            activeHostName = "Studio Mac",
+            online = false,
+            phase = "reconnecting",
+            biometricLocked = false,
+            restricted = false,
+            awaitingRelayApproval = false,
+            relayPendingCode = "",
+            hasPendingPairConfirmation = false,
+            isReconnectInFlight = false,
+            isRefreshing = false,
+            busy = false,
+            canReconnect = true,
+            route = AppRoute.Connect,
+        )
+        assertEquals(WorkspaceRecoverySlot.None, onConnect.slot)
+        assertFalse(onConnect.allowOfflineExitAnimation)
+        assertFalse(onConnect.hasActiveBanner)
+
+        // Transition reconnecting -> pendingPairConfirmation or revoked: immediate None, no exit overlap
+        val pairing = resolveWorkspaceRecoverySlot(
+            demoMode = false,
+            activeHostId = "host_studio",
+            activeHostName = "Studio Mac",
+            online = false,
+            phase = "reconnecting",
+            biometricLocked = false,
+            restricted = false,
+            awaitingRelayApproval = false,
+            relayPendingCode = "",
+            hasPendingPairConfirmation = true,
+            isReconnectInFlight = false,
+            isRefreshing = false,
+            busy = false,
+            canReconnect = true,
+            route = AppRoute.Main(RootTab.ROOMS),
+        )
+        assertEquals(WorkspaceRecoverySlot.None, pairing.slot)
+        assertFalse(pairing.allowOfflineExitAnimation)
+
+        // Recovery reconnecting -> online & connected on workspace route allows smooth exit animation
+        val recovered = resolveWorkspaceRecoverySlot(
+            demoMode = false,
+            activeHostId = "host_studio",
+            activeHostName = "Studio Mac",
+            online = true,
+            phase = "connected",
+            biometricLocked = false,
+            restricted = false,
+            awaitingRelayApproval = false,
+            relayPendingCode = "",
+            hasPendingPairConfirmation = false,
+            isReconnectInFlight = false,
+            isRefreshing = false,
+            busy = false,
+            canReconnect = true,
+            route = AppRoute.Main(RootTab.ROOMS),
+        )
+        assertEquals(WorkspaceRecoverySlot.None, recovered.slot)
+        assertTrue(recovered.allowOfflineExitAnimation)
+        assertFalse(recovered.hasActiveBanner)
+    }
+
+    @Test
+    fun `strictly mutually exclusive with expired, revoked, demo, locked, restricted, and relay approval`() {
         assertNull(resolve(online = false, phase = "expired", sessionExpiredBannerVisible = true))
         assertNull(resolve(online = false, phase = "expired", sessionExpiredBannerVisible = false))
         assertNull(resolve(online = false, phase = "EXPIRED", sessionExpiredBannerVisible = false))
         assertNull(resolve(online = false, phase = "revoked", sessionExpiredBannerVisible = false))
         assertNull(resolve(online = true, phase = "REVOKED", sessionExpiredBannerVisible = false))
         assertNull(resolve(online = false, phase = "disconnected", sessionExpiredBannerVisible = true))
-    }
-
-    @Test
-    fun `hidden in demo mode, when unpaired, locked, restricted, or awaiting relay approval`() {
         assertNull(resolve(demoMode = true, online = false, phase = "disconnected"))
-        assertNull(resolve(hasActiveHost = false, activeHostName = null, online = false, phase = "disconnected"))
         assertNull(resolve(biometricLocked = true, online = false, phase = "disconnected"))
         assertNull(resolve(restricted = true, online = false, phase = "disconnected"))
         assertNull(resolve(awaitingRelayApproval = true, online = false, phase = "connecting"))
@@ -152,23 +295,68 @@ class OfflineWorkspaceBannerPolicyTest {
     }
 
     @Test
-    fun `disables reconnect action when busy or reconnect target unavailable`() {
-        val busyState = resolve(online = false, phase = "disconnected", busy = true)
-        assertNotNull(busyState)
-        assertFalse(busyState!!.reconnectEnabled)
-        assertFalse(busyState.reconnectLoading)
+    fun `strict allowlist error classification and host label sanitization block all raw leaks`() {
+        // Codex R1 repro payloads MUST collapse strictly to NONE (zero raw passthrough)
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("/relay?code=123456&sig=DEMO"))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("""{"password":"synthetic"}"""))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("ftp://example.test/path"))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("token=secret timeout"))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("Arbitrary unknown error text"))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail("   "))
+        assertEquals(OfflineBannerDetailKind.NONE, classifyOfflineBannerDetail(null))
 
-        val noTarget = resolve(online = false, phase = "disconnected", canReconnect = false)
-        assertNotNull(noTarget)
-        assertFalse(noTarget!!.reconnectEnabled)
+        // Allowed structured transport categories map cleanly to static enum values
+        assertEquals(OfflineBannerDetailKind.TIMEOUT, classifyOfflineBannerDetail("corebridge: i/o timeout"))
+        assertEquals(OfflineBannerDetailKind.DNS_UNREACHABLE, classifyOfflineBannerDetail("api 503 HOST_UNREACHABLE: no such host"))
+        assertEquals(OfflineBannerDetailKind.TLS_ERROR, classifyOfflineBannerDetail("x509: certificate signed by unknown authority"))
+        assertEquals(OfflineBannerDetailKind.AUTH_REQUIRED, classifyOfflineBannerDetail("api 401 UNAUTHORIZED"))
+        assertEquals(OfflineBannerDetailKind.CONNECTION_REFUSED, classifyOfflineBannerDetail("dial tcp: connection refused"))
+        assertEquals(OfflineBannerDetailKind.NETWORK_OFFLINE, classifyOfflineBannerDetail("network unavailable"))
+
+        // Host label sanitization rejects URL/IP/path/JSON fallbacks and preserves clean display names
+        assertEquals("Studio Mac", sanitizeOfflineHostLabel("  Studio Mac  "))
+        assertNull(sanitizeOfflineHostLabel("https://host.example/x"))
+        assertNull(sanitizeOfflineHostLabel("ws://10.0.0.1:48220"))
+        assertNull(sanitizeOfflineHostLabel("http://192.168.1.42:48210"))
+        assertNull(sanitizeOfflineHostLabel("ftp://example.test/path"))
+        assertNull(sanitizeOfflineHostLabel("10.0.0.1:48220"))
+        assertNull(sanitizeOfflineHostLabel("studio.local:48210"))
+        assertNull(sanitizeOfflineHostLabel("/relay?code=123456&sig=DEMO"))
+        assertNull(sanitizeOfflineHostLabel("""{"password":"synthetic"}"""))
+        assertNull(sanitizeOfflineHostLabel("user@host"))
+        assertNull(sanitizeOfflineHostLabel("line1\nline2"))
+        assertNull(sanitizeOfflineHostLabel("a".repeat(65)))
     }
 
     @Test
-    fun `uiState overload integrates reconnectTarget, restricted state, and transient error precedence`() {
-        val host = HostProfileDto(
+    fun `banner toast sanitization suppresses raw transientError payloads and preserves safe app strings`() {
+        // Core transientError origin strictly uses allowlist only
+        assertNull(resolveBannerToastContent("/relay?code=123456&sig=DEMO", isFromCoreTransientError = true))
+        assertNull(resolveBannerToastContent("""{"password":"synthetic"}""", isFromCoreTransientError = true))
+        assertNull(resolveBannerToastContent("ftp://example.test/path", isFromCoreTransientError = true))
+        assertNull(resolveBannerToastContent("Unknown arbitrary server string", isFromCoreTransientError = true))
+        assertEquals(
+            BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.TIMEOUT),
+            resolveBannerToastContent("Get https://10.0.0.1:48210/v0/ping: i/o timeout", isFromCoreTransientError = true),
+        )
+
+        // Non-transientError app strings reject leaks while keeping friendly localized app copy
+        assertNull(resolveBannerToastContent("/relay?code=123456&sig=DEMO", isFromCoreTransientError = false))
+        assertNull(resolveBannerToastContent("""{"password":"synthetic"}""", isFromCoreTransientError = false))
+        assertNull(resolveBannerToastContent("ftp://example.test/path", isFromCoreTransientError = false))
+        assertEquals(
+            BannerToastContent.SafeText("Couldn't sync that change. Try again."),
+            resolveBannerToastContent("Couldn't sync that change. Try again.", isFromCoreTransientError = false),
+        )
+    }
+
+    @Test
+    fun `uiState overload suppresses URL host names, raw transient errors, blank IDs, and pending pair gate`() {
+        val urlHost = HostProfileDto(
             id = "host_studio",
-            name = "Studio Mac",
-            primaryUrl = "https://studio.local:48210",
+            name = "https://host.example/x",
+            primaryUrl = "https://host.example/x",
             accountId = "acc_1",
             tenantId = "ten_1",
         )
@@ -177,63 +365,48 @@ class OfflineWorkspaceBannerPolicyTest {
             nativeCoreActive = true,
             core = CoreScopeDto(
                 demoMode = false,
-                activeHost = host,
+                activeHost = urlHost,
                 phase = "disconnected",
                 online = false,
                 tenantId = "ten_1",
-                transientError = "corebridge: Temporary relay timeout.",
+                transientError = "/relay?code=123456&sig=DEMO",
             ),
             settingsScope = SettingsScopeDto(
-                hosts = listOf(host),
-                activeHost = host,
+                hosts = listOf(urlHost),
+                activeHost = urlHost,
             ),
-            bannerError = null,
         )
 
-        val resolved = resolveOfflineWorkspaceBannerState(
-            state = uiState,
-            sessionExpiredBannerVisible = false,
+        val resolved = resolveWorkspaceRecoverySlot(state = uiState, reconnectInFlight = false)
+        val offlineSlot = resolved.slot as? WorkspaceRecoverySlot.Offline
+        assertNotNull(offlineSlot)
+        assertNull(offlineSlot!!.banner.hostLabel)
+        assertEquals(OfflineBannerDetailKind.NONE, offlineSlot.banner.detailKind)
+        assertTrue(offlineSlot.banner.reconnectEnabled)
+
+        // Active manual reconnect disables Reconnect button & shows loading
+        val retrying = resolveWorkspaceRecoverySlot(state = uiState, reconnectInFlight = true)
+        val retryingSlot = retrying.slot as? WorkspaceRecoverySlot.Offline
+        assertNotNull(retryingSlot)
+        assertTrue(retryingSlot!!.banner.reconnectLoading)
+        assertFalse(retryingSlot.banner.reconnectEnabled)
+
+        // Blank host ID hides banner
+        val blankIdState = uiState.copy(core = uiState.core.copy(activeHost = urlHost.copy(id = "   ")))
+        assertEquals(WorkspaceRecoverySlot.None, resolveWorkspaceRecoverySlot(blankIdState).slot)
+
+        // Pending pair confirmation hides banner
+        val pairState = uiState.copy(
+            pendingPairConfirmation = PendingPairConfirmation(
+                rawUri = "lingerx://pair?v=1",
+                isRelayUri = true,
+                hostName = "Studio Mac",
+                targetAddress = "https://studio.local:48210",
+                mode = PairConfirmationMode.RELAY,
+                identityKind = PairIdentityKind.RELAY_HOST_KEY,
+                identitySummary = "ABCD-1234",
+            ),
         )
-        assertNotNull(resolved)
-        assertEquals("Studio Mac", resolved!!.hostName)
-        assertEquals(OfflineWorkspaceBannerMode.OFFLINE, resolved.mode)
-        assertTrue(resolved.reconnectEnabled)
-        assertEquals("Temporary relay timeout.", resolved.errorHint)
-
-        // Quarantine / workspaceBlocked makes state.restricted == true -> banner hidden
-        val blocked = uiState.copy(workspaceBlocked = true)
-        assertNull(resolveOfflineWorkspaceBannerState(blocked, sessionExpiredBannerVisible = false))
-    }
-
-    @Test
-    fun `sanitizeOfflineBannerErrorHint keeps calm errors and fails closed on secrets, tokens, URLs, IPs, and paths`() {
-        assertEquals(
-            "Host is temporarily unreachable.",
-            sanitizeOfflineBannerErrorHint("api 503 UNAVAILABLE: Host is temporarily unreachable."),
-        )
-        assertNull(sanitizeOfflineBannerErrorHint("   "))
-        assertNull(sanitizeOfflineBannerErrorHint(null))
-
-        // Secrets & tokens MUST fail closed to null
-        assertNull(sanitizeOfflineBannerErrorHint("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"))
-        assertNull(sanitizeOfflineBannerErrorHint("Request failed with token=super_secret_123"))
-        assertNull(sanitizeOfflineBannerErrorHint("Auth error password=hunter2"))
-        assertNull(sanitizeOfflineBannerErrorHint("Provider key sk-live1234567890 rejected"))
-        assertNull(sanitizeOfflineBannerErrorHint("-----BEGIN PRIVATE KEY-----"))
-
-        // Raw URLs, IPv4 addresses, and local file paths MUST fail closed to null
-        assertNull(sanitizeOfflineBannerErrorHint("Get https://192.168.1.42:48210/v0/events: i/o timeout"))
-        assertNull(sanitizeOfflineBannerErrorHint("wss://relay.internal.example/ws disconnected"))
-        assertNull(sanitizeOfflineBannerErrorHint("Cannot open lingerx://pair?code=123456"))
-        assertNull(sanitizeOfflineBannerErrorHint("dial tcp 10.0.0.15:48210: connection refused"))
-        assertNull(sanitizeOfflineBannerErrorHint("failed reading /Users/alice/.linger/state.db"))
-        assertNull(sanitizeOfflineBannerErrorHint("failed reading /data/user/0/dev.oldwinter.lingerx/files/cache"))
-
-        // Long clean hint is truncated to <= 120 chars with ellipsis
-        val longClean = "Desktop host did not reply before the connection deadline because the local network changed while waking from sleep mode right now."
-        val truncated = sanitizeOfflineBannerErrorHint(longClean)
-        assertNotNull(truncated)
-        assertTrue(truncated!!.length <= 120)
-        assertTrue(truncated.endsWith("…"))
+        assertEquals(WorkspaceRecoverySlot.None, resolveWorkspaceRecoverySlot(pairState).slot)
     }
 }

@@ -2185,6 +2185,12 @@
 "offline_workspace_banner_a11y_reconnecting" = "正在重新连接电脑。";
 "offline_workspace_banner_body_offline" = "已离线 — 未发送草稿安全保留在本机。";
 "offline_workspace_banner_body_reconnecting" = "正在重新连接电脑，未发送草稿安全保留在本机。";
+"offline_workspace_banner_detail_auth_required" = "需要在电脑端重新验证身份。";
+"offline_workspace_banner_detail_connection_refused" = "电脑拒绝了连接请求。";
+"offline_workspace_banner_detail_dns_unreachable" = "暂时无法连接到电脑。";
+"offline_workspace_banner_detail_network_offline" = "当前设备无网络连接。";
+"offline_workspace_banner_detail_timeout" = "连接超时。";
+"offline_workspace_banner_detail_tls_error" = "安全连接校验失败。";
 "offline_workspace_banner_switch_host_action" = "切换电脑";
 "offline_workspace_banner_title_offline" = "%1$@ · 已离线";
 "offline_workspace_banner_title_offline_generic" = "电脑已离线";

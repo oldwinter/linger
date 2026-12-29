@@ -97,6 +97,59 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
         }
     }
 
+    func testAPNsCategoryRegistrarSpyHonorsPreConfigureGuardSetLanguageAndSnapshotUpdates() async {
+        var recordedOpenTitles: [String] = []
+        let apns = APNsNotificationManager { categories in
+            let titles = Set(
+                categories.compactMap { category in
+                    category.actions.first { $0.identifier == APNsNotificationManager.openActionIdentifier }?.title
+                }
+            )
+            if let title = titles.first, titles.count == 1 {
+                recordedOpenTitles.append(title)
+            }
+        }
+        let mock = MockCoreBridge()
+        let store = LingerAppStore(
+            bridge: mock,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore(),
+            apnsManager: apns
+        )
+
+        // Calling setLanguage BEFORE configure MUST NOT touch UNUserNotificationCenter or invoke registrar
+        await store.setLanguage(.en)
+        XCTAssertTrue(recordedOpenTitles.isEmpty)
+        XCTAssertNil(apns.lastRegisteredLanguageCode)
+
+        // Configure registers localized categories for initial language (1 call)
+        apns.configure(
+            onTokenReady: { _ in },
+            onRouteTap: { _ in },
+            isQuietNow: { false },
+            language: .en
+        )
+        XCTAssertEqual(recordedOpenTitles, ["Open"])
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "en")
+
+        // Switching language via setLanguage re-registers with zh-Hans title (2 calls)
+        await store.setLanguage(.zhHans)
+        XCTAssertEqual(recordedOpenTitles, ["Open", "\u{6253}\u{5F00}"])
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "zh-Hans")
+
+        // Core snapshot updating language preference via prefs.update re-registers (3 calls)
+        await store.updatePreferencesBatch(["language": .string("en")])
+        XCTAssertEqual(recordedOpenTitles, ["Open", "\u{6253}\u{5F00}", "Open"])
+        XCTAssertEqual(apns.lastRegisteredLanguageCode, "en")
+
+        // Redundant snapshot with unchanged language MUST NOT re-register unnecessarily
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(recordedOpenTitles.count, 3)
+    }
+
     func testHostBridgeRouterWiredPushHandlersReplaceWave1Stubs() {
         let router = HostBridgeRouter(secretStore: InMemorySecretStore())
         let token = "apns:" + String(repeating: "fe", count: 32)

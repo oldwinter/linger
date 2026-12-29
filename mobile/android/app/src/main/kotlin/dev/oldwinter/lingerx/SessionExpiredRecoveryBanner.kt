@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
+import dev.oldwinter.lingerx.core.OfflineBannerDetailKind
 import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerMode
 import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerState
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -170,6 +172,17 @@ internal fun SessionExpiredRecoveryBanner(
     TownHairline(color = colors.danger.copy(alpha = 0.25f))
 }
 
+@StringRes
+internal fun offlineBannerDetailStringRes(kind: OfflineBannerDetailKind): Int? = when (kind) {
+    OfflineBannerDetailKind.NONE -> null
+    OfflineBannerDetailKind.TIMEOUT -> R.string.offline_workspace_banner_detail_timeout
+    OfflineBannerDetailKind.DNS_UNREACHABLE -> R.string.offline_workspace_banner_detail_dns_unreachable
+    OfflineBannerDetailKind.TLS_ERROR -> R.string.offline_workspace_banner_detail_tls_error
+    OfflineBannerDetailKind.AUTH_REQUIRED -> R.string.offline_workspace_banner_detail_auth_required
+    OfflineBannerDetailKind.CONNECTION_REFUSED -> R.string.offline_workspace_banner_detail_connection_refused
+    OfflineBannerDetailKind.NETWORK_OFFLINE -> R.string.offline_workspace_banner_detail_network_offline
+}
+
 @Composable
 internal fun OfflineWorkspaceBanner(
     state: OfflineWorkspaceBannerState,
@@ -183,13 +196,14 @@ internal fun OfflineWorkspaceBanner(
     val accent = if (isReconnecting) colors.warnText else colors.danger
     val bg = if (isReconnecting) colors.warnSoft else colors.dangerSoft
 
+    val hostLabel = state.hostLabel
     val titleText = when {
-        isReconnecting && state.hostName.isNotEmpty() ->
-            stringResource(R.string.offline_workspace_banner_title_reconnecting, state.hostName)
+        isReconnecting && !hostLabel.isNullOrEmpty() ->
+            stringResource(R.string.offline_workspace_banner_title_reconnecting, hostLabel)
         isReconnecting ->
             stringResource(R.string.offline_workspace_banner_title_reconnecting_generic)
-        state.hostName.isNotEmpty() ->
-            stringResource(R.string.offline_workspace_banner_title_offline, state.hostName)
+        !hostLabel.isNullOrEmpty() ->
+            stringResource(R.string.offline_workspace_banner_title_offline, hostLabel)
         else ->
             stringResource(R.string.offline_workspace_banner_title_offline_generic)
     }
@@ -200,6 +214,7 @@ internal fun OfflineWorkspaceBanner(
             R.string.offline_workspace_banner_body_offline
         },
     )
+    val detailText = offlineBannerDetailStringRes(state.detailKind)?.let { stringResource(it) }
     val statusA11y = stringResource(
         if (isReconnecting) {
             R.string.offline_workspace_banner_a11y_reconnecting
@@ -227,7 +242,7 @@ internal fun OfflineWorkspaceBanner(
                             append(titleText)
                             append(". ")
                             append(statusA11y)
-                            state.errorHint?.let {
+                            detailText?.let {
                                 append(" ")
                                 append(it)
                             }
@@ -271,9 +286,9 @@ internal fun OfflineWorkspaceBanner(
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    state.errorHint?.let { hint ->
+                    detailText?.let { detail ->
                         Text(
-                            text = hint,
+                            text = detail,
                             style = TownTheme.typography.badge,
                             color = colors.inkMuted,
                             maxLines = 2,

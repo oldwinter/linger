@@ -383,7 +383,8 @@ public final class LingerAppStore {
         lockAuthenticator: any BiometricAuthenticating = LocalAuthenticationAuthenticator(),
         lockStorage: any KeyValueStorage = UserDefaultsKeyValueStorage(suiteName: "dev.oldwinter.lingerx.ios.applock_v1"),
         draftsSecretStore: any SecretStore = KeychainSecretStore(service: "dev.oldwinter.lingerx.ios.drafts"),
-        bonjourBrowser: BonjourHostBrowser = BonjourHostBrowser()
+        bonjourBrowser: BonjourHostBrowser = BonjourHostBrowser(),
+        apnsManager: APNsNotificationManager? = nil
     ) {
         self.bridge = bridge
         self.launchConfig = launchConfig
@@ -509,7 +510,7 @@ public final class LingerAppStore {
             bridge: bridge,
             toastHandler: { _ in }
         )
-        self.apnsManager = APNsNotificationManager()
+        self.apnsManager = apnsManager ?? APNsNotificationManager()
         self.edgeBridgeController = EdgeBridgeHostController()
         self.widgetSnapshotStore = AppGroupWidgetSnapshotStore()
         self.shareHandoffStore = ShareHandoffStore()
@@ -1190,6 +1191,7 @@ public final class LingerAppStore {
                    launchConfig.initialLanguage == nil || languagePreference == prefLang
                 {
                     languagePreference = prefLang
+                    apnsManager.refreshLocalizedCategoriesIfNeeded(language: prefLang)
                 }
 
                 let sanitizedErr = CoreErrorSanitizer.sanitize(decodedCore.transientError)
@@ -2066,7 +2068,7 @@ public final class LingerAppStore {
     public func setLanguage(_ next: AppLanguagePreference) async {
         languagePreference = next
         core.prefs.language = next.rawValue
-        apnsManager.registerNotificationCategories(language: next)
+        apnsManager.refreshLocalizedCategoriesIfNeeded(language: next)
         _ = await bridge.dispatch(
             type: "prefs.setLanguage",
             payload: .object(["language": .string(next.rawValue)])

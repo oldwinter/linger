@@ -78,11 +78,21 @@ internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel)
 }
 
 @Composable
-internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel) {
+internal fun BotHome(
+    tab: RootTab,
+    state: LingerUiState,
+    vm: LingerAppViewModel,
+    suppressLocalReconnectHint: Boolean = false,
+) {
     val index = LocalBotWorkspace.current
     val selected = state.profile?.takeIf { it.first == tab }?.second
     var create by rememberSaveable { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
+    LaunchedEffect(state.pendingPairConfirmation != null) {
+        if (state.pendingPairConfirmation != null) {
+            devices = false
+        }
+    }
     val pages = rememberSaveableStateHolder()
     val bot = index.byId[selected]
     val ops = LocalBotOperations.current
@@ -102,9 +112,20 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     } else {
         TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush)) {
             pages.SaveableStateProvider("list") {
-                BotListContent(tab, state, vm, online, offline, ops, { devices = true }, {
-                    if (vm.canStartSession(state)) create = true
-                }, !create && !devices)
+                BotListContent(
+                    tab = tab,
+                    state = state,
+                    vm = vm,
+                    online = online,
+                    offline = offline,
+                    suppressLocalReconnectHint = suppressLocalReconnectHint,
+                    ops = ops,
+                    devices = { devices = true },
+                    create = {
+                        if (vm.canStartSession(state)) create = true
+                    },
+                    canPrompt = !create && !devices,
+                )
             }
         }
     }
@@ -112,13 +133,14 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
         create = false
         vm.createRoom(name, description, origin = state)
     }
-    if (devices) DeviceChooser(state, vm) { devices = false }
+    if (devices && state.pendingPairConfirmation == null) DeviceChooser(state, vm) { devices = false }
     if (online && bot == null && tab == RootTab.BOTS) AgentSheets(opsUi, ops, vm::openDirectRoomWithAgent)
 }
 
 @Composable
 private fun BotListContent(
-    tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String, ops: OpsController,
+    tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String,
+    suppressLocalReconnectHint: Boolean, ops: OpsController,
     devices: () -> Unit, create: () -> Unit, canPrompt: Boolean,
 ) {
     Column(Modifier.fillMaxSize().statusBarsPadding()
@@ -158,7 +180,7 @@ private fun BotListContent(
                 else -> Unit
             }
         }
-        if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        if (!online && !suppressLocalReconnectHint) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             14, requestOrange, lines = 3)
         when (tab) {
             RootTab.FEED -> BotFeed(state, vm, canPrompt, { vm.showBotProfile(tab, it.id) }, create, devices)
