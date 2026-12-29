@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -10,13 +9,21 @@ import {
 
 import type { Logger } from "./log.js";
 import { UpdateVerificationError } from "./update-download.js";
+import {
+  assertCanonicalChildPath,
+  getUnpatchedFsPromises,
+  realpathNative,
+  type UnpatchedFsPromises,
+} from "./updater-staged-bundle.js";
 
 const runFile = promisify(execFile);
 
 const BASE_ARGS = ["-NoProfile", "-NonInteractive", "-Command"] as const;
 const ISOLATE_PS_MODULE_PATH =
   "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules'); ";
-const AUTHENTICODE_SCRIPT = `${ISOLATE_PS_MODULE_PATH}$sig = Get-AuthenticodeSignature -LiteralPath $env:LINGER_APP_SIGNATURE_EXE; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; Issuer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Issuer } else { '' }; Thumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' } } | ConvertTo-Json -Compress`;
+const UTF8_OUTPUT_PREAMBLE =
+  "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false); ";
+export const AUTHENTICODE_SCRIPT = `${ISOLATE_PS_MODULE_PATH}${UTF8_OUTPUT_PREAMBLE}$sig = Get-AuthenticodeSignature -LiteralPath $env:LINGER_APP_SIGNATURE_EXE; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; Issuer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Issuer } else { '' }; Thumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' } } | ConvertTo-Json -Compress`;
 const AUTHENTICODE_TIMEOUT_MS = 30_000;
 
 export const MAX_SIGNATURE_OUTPUT_BYTES = 1024 * 1024;
@@ -44,6 +51,7 @@ export interface VerifyWindowsAppSignatureOptions {
    * `Issuer`.
    */
   readonly allowedThumbprints?: readonly string[];
+  readonly fs?: UnpatchedFsPromises;
   readonly log?: Logger;
 }
 
@@ -104,6 +112,7 @@ export const defaultWindowsAuthenticodeRunner: WindowsAuthenticodeRunner =
           },
           timeout: AUTHENTICODE_TIMEOUT_MS,
           maxBuffer: MAX_SIGNATURE_OUTPUT_BYTES,
+          encoding: "utf8",
           shell: false,
           windowsHide: true,
         },
@@ -119,37 +128,172 @@ export const defaultWindowsAuthenticodeRunner: WindowsAuthenticodeRunner =
 
 async function resolveWindowsSignatureTargets(
   stagedTarget: string,
+  fsOps: UnpatchedFsPromises,
 ): Promise<readonly { readonly label: string; readonly path: string }[]> {
-  const info = await lstat(stagedTarget).catch(() => undefined);
+  const resolvedTarget = path.resolve(stagedTarget);
+  const info = await fsOps.lstat(resolvedTarget).catch(() => undefined);
   if (!info || info.isSymbolicLink()) {
     throw new UpdateVerificationError(
       "Staged Windows update target is missing or invalid",
     );
   }
   if (info.isFile()) {
+    if (info.nlink !== 1) {
+      throw new UpdateVerificationError(
+        "Staged Windows setup installer must not be hard-linked",
+      );
+    }
+    if (process.platform === "win32") {
+      try {
+        const parentReal = await realpathNative(
+          path.dirname(resolvedTarget),
+          fsOps,
+        );
+        await assertCanonicalChildPath(
+          resolvedTarget,
+          parentReal,
+          fsOps,
+          "Staged Windows update target is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows update target is missing or invalid",
+        );
+      }
+    }
     return [{ label: "setup installer", path: stagedTarget }];
   }
   if (info.isDirectory()) {
+    let stagedReal = resolvedTarget;
+    if (process.platform === "win32") {
+      try {
+        const parentReal = await realpathNative(
+          path.dirname(resolvedTarget),
+          fsOps,
+        );
+        stagedReal = await assertCanonicalChildPath(
+          resolvedTarget,
+          parentReal,
+          fsOps,
+          "Staged Windows update target is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows update target is missing or invalid",
+        );
+      }
+    }
+    const resourcesDir = path.join(stagedTarget, "resources");
+    const computerDir = path.join(resourcesDir, "computer");
+    const resourcesInfo = await fsOps
+      .lstat(resourcesDir)
+      .catch(() => undefined);
+    if (
+      !resourcesInfo ||
+      resourcesInfo.isSymbolicLink() ||
+      !resourcesInfo.isDirectory()
+    ) {
+      throw new UpdateVerificationError(
+        "Staged Windows resources directory is missing or invalid",
+      );
+    }
+    let resourcesReal = path.resolve(resourcesDir);
+    if (process.platform === "win32") {
+      try {
+        resourcesReal = await assertCanonicalChildPath(
+          resourcesDir,
+          stagedReal,
+          fsOps,
+          "Staged Windows resources directory is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows resources directory is missing or invalid",
+        );
+      }
+    }
+    const computerInfo = await fsOps.lstat(computerDir).catch(() => undefined);
+    if (
+      !computerInfo ||
+      computerInfo.isSymbolicLink() ||
+      !computerInfo.isDirectory()
+    ) {
+      throw new UpdateVerificationError(
+        "Staged Windows helper directory is missing or invalid",
+      );
+    }
+    let computerReal = path.resolve(computerDir);
+    if (process.platform === "win32") {
+      try {
+        computerReal = await assertCanonicalChildPath(
+          computerDir,
+          resourcesReal,
+          fsOps,
+          "Staged Windows helper directory is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows helper directory is missing or invalid",
+        );
+      }
+    }
     const exePath = path.join(stagedTarget, "LingerX.exe");
-    const helperPath = path.join(
-      stagedTarget,
-      "resources",
-      "computer",
-      "linger-computer-daemon.exe",
-    );
+    const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
     const [exeInfo, helperInfo] = await Promise.all([
-      lstat(exePath).catch(() => undefined),
-      lstat(helperPath).catch(() => undefined),
+      fsOps.lstat(exePath).catch(() => undefined),
+      fsOps.lstat(helperPath).catch(() => undefined),
     ]);
     if (!exeInfo || exeInfo.isSymbolicLink() || !exeInfo.isFile()) {
       throw new UpdateVerificationError(
         "Staged Windows app executable is missing or invalid",
       );
     }
+    if (exeInfo.nlink !== 1) {
+      throw new UpdateVerificationError(
+        "Staged Windows app executable must not be hard-linked",
+      );
+    }
     if (!helperInfo || helperInfo.isSymbolicLink() || !helperInfo.isFile()) {
       throw new UpdateVerificationError(
         "Staged Windows update helper is missing or invalid",
       );
+    }
+    if (helperInfo.nlink !== 1) {
+      throw new UpdateVerificationError(
+        "Staged Windows update helper must not be hard-linked",
+      );
+    }
+    if (process.platform === "win32") {
+      try {
+        await assertCanonicalChildPath(
+          exePath,
+          stagedReal,
+          fsOps,
+          "Staged Windows app executable is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows app executable is missing or invalid",
+        );
+      }
+      try {
+        await assertCanonicalChildPath(
+          helperPath,
+          computerReal,
+          fsOps,
+          "Staged Windows update helper is missing or invalid",
+          "win32",
+        );
+      } catch {
+        throw new UpdateVerificationError(
+          "Staged Windows update helper is missing or invalid",
+        );
+      }
     }
     return [
       { label: "LingerX.exe", path: exePath },
@@ -227,7 +371,8 @@ export async function verifyWindowsAppBundleSignature(
   runProbe: WindowsAuthenticodeRunner = defaultWindowsAuthenticodeRunner,
   options: VerifyWindowsAppSignatureOptions = {},
 ): Promise<void> {
-  const targets = await resolveWindowsSignatureTargets(stagedTarget);
+  const fsOps = options.fs ?? getUnpatchedFsPromises();
+  const targets = await resolveWindowsSignatureTargets(stagedTarget, fsOps);
   const allowedThumbprints = new Set(
     (options.allowedThumbprints ?? [])
       .map((item) => normalizeThumbprint(item))

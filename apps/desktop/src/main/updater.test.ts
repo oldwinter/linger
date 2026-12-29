@@ -35,7 +35,12 @@ import type { ComputerDaemonModule } from "./computer-daemon.js";
 import { ConfigStore, type DesktopConfig } from "./config.js";
 import { EventBus, ModuleHost } from "./modules.js";
 import { createProxiedFetch } from "./system-proxy.js";
-import { stubModule, tempDirectory, testHost } from "./test-support.js";
+import {
+  buildTestZip,
+  stubModule,
+  tempDirectory,
+  testHost,
+} from "./test-support.js";
 import { updateFetch } from "./update-fetch.js";
 import {
   type SpawnSetup,
@@ -92,12 +97,14 @@ const release = (
   version: string,
   {
     body = PACKAGE,
+    manifestBody = PACKAGE,
     target = "darwin-arm64",
     file = `LingerX-${version}-macos-arm64.app.tar.gz`,
     feed = RELEASES,
     channel = "stable",
   }: {
     body?: Buffer;
+    manifestBody?: Buffer;
     target?: string;
     file?: string;
     feed?: string;
@@ -112,8 +119,8 @@ const release = (
       packages: {
         [target]: {
           file,
-          sha256: createHash("sha256").update(PACKAGE).digest("hex"),
-          size: PACKAGE.length,
+          sha256: createHash("sha256").update(manifestBody).digest("hex"),
+          size: manifestBody.length,
         },
       },
     }),
@@ -1730,8 +1737,15 @@ describe("UpdaterModule with Windows archive self-update", () => {
   const SETUP = "Linger-0.17.0-windows-x64-setup.exe";
   const ARCHIVE = "Linger-0.17.0-windows-x64-portable.zip";
   const SETUP_BODY = Buffer.from("windows setup exe");
-  const ARCHIVE_BODY = Buffer.from("windows portable zip");
   const HELPER_BODY = Buffer.from("MZ-fake-daemon-helper");
+  const ARCHIVE_BODY = buildTestZip([
+    { name: "Linger/LingerX.exe", data: "MZ-new-linger" },
+    { name: "Linger/resources/app.asar", data: "ASAR-new-linger" },
+    {
+      name: "Linger/resources/computer/linger-computer-daemon.exe",
+      data: HELPER_BODY,
+    },
+  ]);
 
   const windowsRelease = (
     version: string,
@@ -2298,7 +2312,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
     await updater.check();
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     const staged = path.join(programs, ".LingerX-update-0.17.0");
-    expect(readdirSync(staged)).toEqual(["Linger"]);
+    expect(readdirSync(staged).sort()).toEqual(["Linger", "archive.zip"]);
     expect(
       readFileSync(path.join(staged, "Linger", "LingerX.exe"), "utf8"),
     ).toBe("MZ-zip-linger");
@@ -3564,7 +3578,26 @@ describe("UpdaterModule ready-state re-check", () => {
   it("replaces and cleans up older Windows archive and colliding setup.exe stages", async () => {
     // 1. windows-archive mode beside installDir.
     const archFeed = createMutableFeed("win32-x64-archive");
-    archFeed.publish("0.2.0", { file: "Linger-0.2.0-windows-x64.zip" });
+    const archZip020 = buildTestZip([
+      { name: "Linger/LingerX.exe", data: "MZ-0.2.0" },
+      { name: "Linger/resources/app.asar", data: "ASAR-new" },
+      {
+        name: "Linger/resources/computer/linger-computer-daemon.exe",
+        data: "helper",
+      },
+    ]);
+    const archZip022 = buildTestZip([
+      { name: "Linger/LingerX.exe", data: "MZ-0.2.2" },
+      { name: "Linger/resources/app.asar", data: "ASAR-new" },
+      {
+        name: "Linger/resources/computer/linger-computer-daemon.exe",
+        data: "helper",
+      },
+    ]);
+    archFeed.publish("0.2.0", {
+      file: "Linger-0.2.0-windows-x64.zip",
+      body: archZip020,
+    });
     const winRoot = tempDirectory();
     const installDir = path.join(winRoot, "Linger");
     mkdirSync(installDir, { recursive: true });
@@ -3576,11 +3609,12 @@ describe("UpdaterModule ready-state re-check", () => {
       install: { kind: "windows-setup", installDir },
       downloadDirectory: winDownloads,
       extract: async (archive, directory) => {
+        const is022 = readFileSync(archive).equals(archZip022);
         const compDir = path.join(directory, "resources", "computer");
         mkdirSync(compDir, { recursive: true });
         writeFileSync(
           path.join(directory, "LingerX.exe"),
-          readFileSync(archive),
+          is022 ? "MZ-0.2.2" : "MZ-0.2.0",
         );
         writeFileSync(
           path.join(directory, "resources", "app.asar"),
@@ -3599,7 +3633,10 @@ describe("UpdaterModule ready-state re-check", () => {
     });
     expect(existsSync(path.join(winRoot, ".LingerX-update-0.2.0"))).toBe(true);
 
-    archFeed.publish("0.2.2", { file: "Linger-0.2.2-windows-x64.zip" });
+    archFeed.publish("0.2.2", {
+      file: "Linger-0.2.2-windows-x64.zip",
+      body: archZip022,
+    });
     await archRun.updater.check();
     expect(archRun.updater.state()).toEqual({
       kind: "ready",
@@ -5502,9 +5539,19 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
   );
 
   it("rejects Windows archive install if the staged update helper binary changed after extraction and ignores install() after stop()", async () => {
+    const winZip = buildTestZip([
+      { name: "Linger/LingerX.exe", data: "MZ-app" },
+      { name: "Linger/resources/app.asar", data: "ASAR-app" },
+      {
+        name: "Linger/resources/computer/linger-computer-daemon.exe",
+        data: "MZ-original-helper",
+      },
+    ]);
     const feed = release("0.17.5", {
       target: "win32-x64-archive",
       file: "Linger-0.17.5-windows-x64-portable.zip",
+      body: winZip,
+      manifestBody: winZip,
     });
     const root = tempDirectory();
     const programs = path.join(root, "Programs");
@@ -6702,9 +6749,19 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     }
 
     // Tampering staged LingerX.exe after extraction is caught before launching the Windows helper.
+    const winZip = buildTestZip([
+      { name: "Linger/LingerX.exe", data: "MZ-original-app" },
+      { name: "Linger/resources/app.asar", data: "ASAR-original-app" },
+      {
+        name: "Linger/resources/computer/linger-computer-daemon.exe",
+        data: "MZ-original-helper",
+      },
+    ]);
     const winFeed = release("0.17.6", {
       target: "win32-x64-archive",
       file: "Linger-0.17.6-windows-x64-portable.zip",
+      body: winZip,
+      manifestBody: winZip,
     });
     const root = tempDirectory();
     const programs = path.join(root, "Programs");
@@ -8105,6 +8162,14 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
 
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const archiveFile = "LingerX-0.17.0-windows-x64.zip";
+    const winZip = buildTestZip([
+      { name: "Linger/LingerX.exe", data: "new" },
+      { name: "Linger/resources/app.asar", data: "asar-new" },
+      {
+        name: "Linger/resources/computer/linger-computer-daemon.exe",
+        data: "helper",
+      },
+    ]);
     const manifest = Buffer.from(
       JSON.stringify({
         schema: 2,
@@ -8112,8 +8177,8 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         packages: {
           "win32-x64-archive": {
             file: archiveFile,
-            sha256: createHash("sha256").update(PACKAGE).digest("hex"),
-            size: PACKAGE.length,
+            sha256: createHash("sha256").update(winZip).digest("hex"),
+            size: winZip.length,
           },
         },
       }),
@@ -8134,7 +8199,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         if (url.pathname.endsWith("/manifest.json.sig")) {
           return new Response(new Uint8Array(sig));
         }
-        return new Response(new Uint8Array(PACKAGE));
+        return new Response(new Uint8Array(winZip));
       }) as unknown as typeof globalThis.fetch,
     };
     const extractWin = async (_archive: string, directory: string) => {
@@ -8390,6 +8455,14 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
 
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const archiveFile = "LingerX-0.17.0-windows-x64.zip";
+    const winZip = buildTestZip([
+      { name: "Linger/LingerX.exe", data: "new" },
+      { name: "Linger/resources/app.asar", data: "asar-new" },
+      {
+        name: "Linger/resources/computer/linger-computer-daemon.exe",
+        data: "helper",
+      },
+    ]);
     const manifest = Buffer.from(
       JSON.stringify({
         schema: 2,
@@ -8397,8 +8470,8 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         packages: {
           "win32-x64-archive": {
             file: archiveFile,
-            sha256: createHash("sha256").update(PACKAGE).digest("hex"),
-            size: PACKAGE.length,
+            sha256: createHash("sha256").update(winZip).digest("hex"),
+            size: winZip.length,
           },
         },
       }),
@@ -8417,7 +8490,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         if (url.pathname.endsWith("/manifest.json.sig")) {
           return new Response(new Uint8Array(sig));
         }
-        return new Response(new Uint8Array(PACKAGE));
+        return new Response(new Uint8Array(winZip));
       }) as unknown as typeof globalThis.fetch,
     };
 

@@ -1,5 +1,4 @@
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -17,17 +16,21 @@ import {
   STAGED_METADATA_FILE,
   parsePersistedStagedUpdate,
   restorePersistedStagedUpdate,
+  stagedWindowsArchivePath,
   verifyRestoredStagedUpdate,
   verifyStagedWindowsApp,
-  type SignedStagedManifest,
   type VerifiedStagedWindowsApp,
 } from "./staged-update-store.js";
-import { stubModule, tempDirectory, testHost } from "./test-support.js";
 import {
-  UpdaterModule,
-  type SpawnSetup,
-  type UpdaterOptions,
-} from "./updater.js";
+  buildTestZip,
+  buildTestZipFromDirectory,
+  makeTestSpawnRecorder,
+  signTestManifestPayload,
+  stubModule,
+  tempDirectory,
+  testHost,
+} from "./test-support.js";
+import { UpdaterModule, type UpdaterOptions } from "./updater.js";
 
 const RELEASES = "https://github.com/oldwinter/linger/releases";
 const ARCHIVE_FILE = "LingerX-0.18.0-windows-x64-portable.zip";
@@ -46,20 +49,6 @@ function writeMeta(downloadDir: string, payload: unknown): void {
   );
 }
 
-function signPayload<T>(payload: T) {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const bytes = Buffer.from(JSON.stringify(payload));
-  const signature = sign(null, bytes, privateKey).toString("base64");
-  const publicKeyPem = publicKey
-    .export({ type: "spki", format: "pem" })
-    .toString();
-  const signedManifest: SignedStagedManifest = {
-    manifestBase64: bytes.toString("base64"),
-    signature,
-  };
-  return { payload, bytes, signature, publicKeyPem, signedManifest };
-}
-
 function makeSignedV2Manifest(options: {
   readonly version: string;
   readonly packages: Record<
@@ -68,7 +57,7 @@ function makeSignedV2Manifest(options: {
   >;
   readonly requiresCleanRestart?: boolean;
 }) {
-  return signPayload({
+  return signTestManifestPayload({
     schema: 2,
     version: options.version,
     packages: options.packages,
@@ -105,7 +94,7 @@ function makeSignedV3AppManifest(options: {
     inputHash: zeroHash,
     targets: { "win32-x64": art },
   };
-  return signPayload({
+  return signTestManifestPayload({
     schema: 3 as const,
     channel: "stable" as const,
     releaseId: `rel-${options.version}`,
@@ -199,7 +188,9 @@ function createWindowsArchiveFixture(options?: {
       );
     }
   }
-  const archiveBody = Buffer.from("zip-archive-payload");
+  const archivePath = stagedWindowsArchivePath(stagedAppDir);
+  const archiveBody = buildTestZipFromDirectory(stagedAppDir, "Linger");
+  writeFileSync(archivePath, archiveBody);
   const pkg = {
     file: ARCHIVE_FILE,
     sha256: sha256Hex(archiveBody),
@@ -215,6 +206,7 @@ function createWindowsArchiveFixture(options?: {
     installDir,
     downloadDirectory,
     stagedAppDir,
+    archivePath,
     version,
     pkg,
     signed,
@@ -230,6 +222,7 @@ function archiveRecordFor(
     mode: "windows-archive",
     version: fixture.version,
     path: fixture.stagedAppDir,
+    archivePath: fixture.archivePath,
     installDir: fixture.installDir,
     helperSha256: verified.helperSha256,
     exeSha256: verified.exeSha256,
@@ -254,17 +247,6 @@ function restoreArchive(
     publicKey,
     install: { kind: "windows-setup", installDir: fixture.installDir },
   });
-}
-
-function makeSpawnRecorder() {
-  const calls: Array<{ file: string; args: readonly string[] }> = [];
-  const spawn: SpawnSetup = (file, args) => {
-    calls.push({ file, args });
-    const child = Object.assign(new EventEmitter(), { unref: () => {} });
-    queueMicrotask(() => child.emit("spawn"));
-    return child;
-  };
-  return { calls, spawn };
 }
 
 function makeWinUpdater(
@@ -380,7 +362,7 @@ describe("Issue #3111: Windows staged updater integrity hardening", () => {
     it("refuses startup restore and never self-trusts disk helper when staged-update.json has corrupt digests", async () => {
       const fixture = createWindowsArchiveFixture();
       const verified = await verifyStagedWindowsApp(fixture.stagedAppDir);
-      const { calls, spawn } = makeSpawnRecorder();
+      const { calls, spawn } = makeTestSpawnRecorder();
 
       writeFileSync(
         path.join(
@@ -449,7 +431,14 @@ describe("Issue #3111: Windows staged updater integrity hardening", () => {
     });
 
     it("rejects resources/app.asar tampering during both install() and applyWaitingOnQuit()", async () => {
-      const archiveBody = Buffer.from("zip-bytes");
+      const archiveBody = buildTestZip([
+        { name: "Linger/LingerX.exe", data: "MZ-legit" },
+        { name: "Linger/resources/app.asar", data: "ASAR-legit" },
+        {
+          name: "Linger/resources/computer/linger-computer-daemon.exe",
+          data: "MZ-helper-legit",
+        },
+      ]);
       const pkg = {
         file: ARCHIVE_FILE,
         sha256: sha256Hex(archiveBody),
@@ -463,7 +452,7 @@ describe("Issue #3111: Windows staged updater integrity hardening", () => {
       const programs = path.join(root, "Programs");
       const installDir = path.join(programs, "LingerX");
       mkdirSync(installDir, { recursive: true });
-      const { calls, spawn } = makeSpawnRecorder();
+      const { calls, spawn } = makeTestSpawnRecorder();
 
       const makeRun = async () => {
         let running = 0;
