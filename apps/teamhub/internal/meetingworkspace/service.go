@@ -1828,35 +1828,23 @@ func (s *Service) buildTranscriptWorkspace(
 		r := resolveSegmentSpeaker(seg, bindingsByID, selfProfile, hasExplicitSelf)
 		resolved = append(resolved, r)
 	}
+	explicitBindings := make([]SpeakerBinding, 0, len(bindingRows))
 	for _, b := range bindingRows {
-		if _, seen := speakerCounts[b.SpeakerID]; !seen {
-			speakerOrder = append(speakerOrder, b.SpeakerID)
+		sb := SpeakerBinding{
+			SpeakerID:         b.SpeakerID,
+			FallbackLabel:     fallbackSpeakerLabel(b.SpeakerID),
+			DisplayName:       b.DisplayName,
+			WikiContactID:     b.WikiContactID.String,
+			ContactDocumentID: b.ContactDocumentID.String,
+			IsSelf:            b.IsSelf,
 		}
-	}
-
-	speakers := make([]SpeakerBinding, 0, len(speakerOrder))
-	for _, spkID := range speakerOrder {
-		var sb SpeakerBinding
-		if bound, ok := bindingsByID[spkID]; ok {
-			sb = SpeakerBinding{
-				SpeakerID:         spkID,
-				FallbackLabel:     fallbackSpeakerLabel(spkID),
-				DisplayName:       bound.DisplayName,
-				WikiContactID:     bound.WikiContactID.String,
-				ContactDocumentID: bound.ContactDocumentID.String,
-				IsSelf:            bound.IsSelf,
-				SegmentCount:      speakerCounts[spkID],
-			}
-			if bound.UpdatedAt.Valid {
-				ts := bound.UpdatedAt.Time.UTC()
-				sb.UpdatedAt = &ts
-			}
-		} else {
-			sb = ResolveFallbackSpeaker(spkID, hasExplicitSelf, selfProfile)
-			sb.SegmentCount = speakerCounts[spkID]
+		if b.UpdatedAt.Valid {
+			ts := b.UpdatedAt.Time.UTC()
+			sb.UpdatedAt = &ts
 		}
-		speakers = append(speakers, sb)
+		explicitBindings = append(explicitBindings, sb)
 	}
+	speakers := ResolveEffectiveSpeakers(speakerOrder, speakerCounts, explicitBindings, selfProfile)
 
 	baseOffsetMS := capture.RequestedTranscriptStartOffsetMs
 	if capture.TranscriptStartOffsetMs.Valid {
@@ -1904,6 +1892,67 @@ func resolveSegmentSpeaker(
 	}
 	res.SpeakerName = fallbackSpeakerLabel(seg.SpeakerID)
 	return res
+}
+
+// ResolveEffectiveSpeakers computes the exact ordered effective speaker list
+// over (segmentSpeakerOrder ∪ explicitBindings) using the same rules as
+// buildTranscriptWorkspace: any explicit binding with IsSelf=true suppresses
+// default SelfSpeakerProfile inheritance for unbound speakers, and zero-segment
+// speakers only appear while an explicit binding exists for them.
+func ResolveEffectiveSpeakers(
+	segmentSpeakerOrder []string,
+	segmentCounts map[string]int,
+	explicitBindings []SpeakerBinding,
+	selfProfile *SelfSpeakerProfile,
+) []SpeakerBinding {
+	bindingsByID := make(map[string]SpeakerBinding, len(explicitBindings))
+	hasExplicitSelf := false
+	for _, b := range explicitBindings {
+		bindingsByID[b.SpeakerID] = b
+		if b.IsSelf {
+			hasExplicitSelf = true
+		}
+	}
+
+	seen := make(map[string]struct{}, len(segmentSpeakerOrder)+len(explicitBindings))
+	speakerOrder := make([]string, 0, len(segmentSpeakerOrder)+len(explicitBindings))
+	for _, spkID := range segmentSpeakerOrder {
+		if spkID == "" {
+			continue
+		}
+		if _, ok := seen[spkID]; ok {
+			continue
+		}
+		seen[spkID] = struct{}{}
+		speakerOrder = append(speakerOrder, spkID)
+	}
+	for _, b := range explicitBindings {
+		if b.SpeakerID == "" {
+			continue
+		}
+		if _, ok := seen[b.SpeakerID]; ok {
+			continue
+		}
+		seen[b.SpeakerID] = struct{}{}
+		speakerOrder = append(speakerOrder, b.SpeakerID)
+	}
+
+	speakers := make([]SpeakerBinding, 0, len(speakerOrder))
+	for _, spkID := range speakerOrder {
+		var sb SpeakerBinding
+		if bound, ok := bindingsByID[spkID]; ok {
+			sb = bound
+			if sb.FallbackLabel == "" {
+				sb.FallbackLabel = fallbackSpeakerLabel(spkID)
+			}
+			sb.SegmentCount = segmentCounts[spkID]
+		} else {
+			sb = ResolveFallbackSpeaker(spkID, hasExplicitSelf, selfProfile)
+			sb.SegmentCount = segmentCounts[spkID]
+		}
+		speakers = append(speakers, sb)
+	}
+	return speakers
 }
 
 // ResolveFallbackSpeaker computes the effective speaker binding for an unbound

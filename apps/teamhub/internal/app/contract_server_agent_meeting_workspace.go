@@ -481,48 +481,7 @@ func (a *App) deleteAgentMeetingSpeaker(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Meeting speaker binding was not found")
 			return
 		}
-		beforeName := sanitizeAgentMeetingPreviewText(existing.DisplayName, 120)
-		hasOtherExplicitSelf := findOtherExplicitSelfSpeaker(ws.Speakers, req.SpeakerId) != nil
-		afterResolved := meetingworkspace.ResolveFallbackSpeaker(req.SpeakerId, hasOtherExplicitSelf, ws.SelfSpeakerProfile)
-		afterName := sanitizeAgentMeetingPreviewText(afterResolved.DisplayName, 120)
-		stateAfter := "fallback"
-		summary := fmt.Sprintf("Remove custom speaker binding %s (%s) on meeting %s", req.SpeakerId, beforeName, req.CaptureId)
-		if afterResolved.IsSelf {
-			stateAfter = "self_profile_default"
-			summary = fmt.Sprintf("Remove custom speaker binding %s (%s) on meeting %s; owner self_speaker_profile (%s) will re-apply", req.SpeakerId, beforeName, req.CaptureId, afterName)
-		}
-		changes := []teamhubagentapi.AgentDryRunDiffChange{
-			dryRunDiffChange("speaker_id", req.SpeakerId, req.SpeakerId),
-			dryRunDiffChange("display_name", beforeName, afterName),
-			dryRunDiffChange("is_self", strconv.FormatBool(existing.IsSelf), strconv.FormatBool(afterResolved.IsSelf)),
-		}
-		if existing.WikiContactID != "" || afterResolved.WikiContactID != "" {
-			changes = append(changes, dryRunDiffChange(
-				"wiki_contact_id",
-				sanitizeAgentMeetingPreviewText(existing.WikiContactID, 120),
-				sanitizeAgentMeetingPreviewText(afterResolved.WikiContactID, 120),
-			))
-		}
-		if existing.ContactDocumentID != "" {
-			changes = append(changes, dryRunDiffChange(
-				"contact_document_id",
-				sanitizeAgentMeetingPreviewText(existing.ContactDocumentID, 120),
-				"",
-			))
-		}
-		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
-			Action:               "meetings_speaker_delete",
-			AffectedCount:        1,
-			ExpectedStateVersion: liveVersion,
-			RiskFlags:            []teamhubagentapi.AgentDryRunRiskFlag{teamhubagentapi.AgentDryRunRiskFlagMetadataChange},
-			ResourceType:         "meeting_speaker",
-			TargetID:             req.CaptureId,
-			TargetName:           beforeName,
-			StateBefore:          "bound",
-			StateAfter:           stateAfter,
-			Summary:              summary,
-			Changes:              changes,
-		})
+		a.writeAgentDryRunPlan(c, auth, buildAgentSpeakerDeleteDryRunSpec(ws, req.CaptureId, req.SpeakerId, existing, liveVersion))
 		return
 	}
 

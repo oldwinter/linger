@@ -187,20 +187,28 @@ function formatTranscriptClockMs(offsetMs: number): string {
 
 function renderOriginalSegmentsPlain(
   segments: readonly MeetingWorkspaceJson[],
+  baseOffsetMs: number,
 ): string {
   if (segments.length === 0) {
     return "(no original transcript segments)";
   }
+  const safeBase = Number.isFinite(baseOffsetMs) ? baseOffsetMs : 0;
   return segments
     .map((seg) => {
-      const start =
-        typeof seg.start_offset_ms === "number"
-          ? formatTranscriptClockMs(seg.start_offset_ms)
-          : "00:00:00";
-      const end =
-        typeof seg.end_offset_ms === "number"
-          ? formatTranscriptClockMs(seg.end_offset_ms)
-          : "00:00:00";
+      const rawStart =
+        typeof seg.start_offset_ms === "number" &&
+        Number.isFinite(seg.start_offset_ms)
+          ? seg.start_offset_ms
+          : 0;
+      const rawEnd =
+        typeof seg.end_offset_ms === "number" &&
+        Number.isFinite(seg.end_offset_ms)
+          ? seg.end_offset_ms
+          : 0;
+      const relStart = Math.max(0, rawStart - safeBase);
+      const relEnd = Math.max(relStart, rawEnd - safeBase);
+      const start = formatTranscriptClockMs(relStart);
+      const end = formatTranscriptClockMs(relEnd);
       const spk =
         typeof seg.speaker_id === "string" && seg.speaker_id.trim() !== ""
           ? ` ${cleanLine(seg.speaker_id)}:`
@@ -257,9 +265,15 @@ export function renderMeetingTranscript(result: MeetingWorkspaceJson): string {
     if (origMd.trim() !== "") {
       lines.push(displayText(origMd));
     } else if (Array.isArray(result.original_segments)) {
+      const baseOffsetMs =
+        typeof result.base_offset_ms === "number" &&
+        Number.isFinite(result.base_offset_ms)
+          ? result.base_offset_ms
+          : 0;
       lines.push(
         renderOriginalSegmentsPlain(
           result.original_segments as MeetingWorkspaceJson[],
+          baseOffsetMs,
         ),
       );
     } else {

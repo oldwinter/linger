@@ -469,6 +469,42 @@ func EncodeTranscriptRevisionSegments(segments []StoredSegment) ([]byte, error) 
 	return encoded, nil
 }
 
+// IsResetToOriginalNoOp reports whether reset_to_original is a true no-op.
+// When revisionVersion == 0, no persisted revision row exists so reads already
+// serve live original segments directly. When a persisted clean revision row
+// exists (revisionVersion > 0 && !hasEdits), reset_to_original is a no-op ONLY
+// when the persisted segments still deeply equal the live original segments
+// (otherwise appended speech or ASR recovery requires refreshing the snapshot).
+func IsResetToOriginalNoOp(revisionVersion int, hasEdits bool, current, original []StoredSegment) bool {
+	if revisionVersion == 0 {
+		return true
+	}
+	if hasEdits {
+		return false
+	}
+	return storedSegmentsEqual(current, original)
+}
+
+func storedSegmentsEqual(a, b []StoredSegment) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].StartOffsetMS != b[i].StartOffsetMS ||
+			a[i].EndOffsetMS != b[i].EndOffsetMS ||
+			a[i].SpeakerID != b[i].SpeakerID ||
+			a[i].Text != b[i].Text ||
+			a[i].Edited != b[i].Edited ||
+			a[i].SplitFromID != b[i].SplitFromID ||
+			!slices.Equal(a[i].SourceSegmentIDs, b[i].SourceSegmentIDs) ||
+			!slices.Equal(a[i].MergedFromIDs, b[i].MergedFromIDs) {
+			return false
+		}
+	}
+	return true
+}
+
 func transcriptHeading(generatedAt time.Time) string {
 	if generatedAt.IsZero() {
 		return "# Recording Transcript\n\n"

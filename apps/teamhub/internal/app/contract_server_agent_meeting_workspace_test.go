@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -99,26 +100,37 @@ func (f *fakeAgentMeetingWorkspaceService) hashPayload(v any) string {
 }
 
 func (f *fakeAgentMeetingWorkspaceService) buildWorkspaceLocked(c *fakeMeetingCapture) meetingworkspace.TranscriptWorkspace {
-	segs := make([]meetingworkspace.ResolvedSegment, 0, len(c.segments))
+	segOrder := make([]string, 0)
 	counts := map[string]int{}
+	for _, seg := range c.segments {
+		if seg.SpeakerID != "" {
+			if _, seen := counts[seg.SpeakerID]; !seen {
+				segOrder = append(segOrder, seg.SpeakerID)
+			}
+			counts[seg.SpeakerID]++
+		}
+	}
+	explicit := make([]meetingworkspace.SpeakerBinding, 0, len(c.speakers))
+	for _, b := range c.speakers {
+		explicit = append(explicit, b)
+	}
+	speakers := meetingworkspace.ResolveEffectiveSpeakers(segOrder, counts, explicit, c.selfProfile)
+	spkByID := make(map[string]meetingworkspace.SpeakerBinding, len(speakers))
+	for _, s := range speakers {
+		spkByID[s.SpeakerID] = s
+	}
+	segs := make([]meetingworkspace.ResolvedSegment, 0, len(c.segments))
 	for _, seg := range c.segments {
 		rs := meetingworkspace.ResolvedSegment{StoredSegment: seg}
 		if seg.SpeakerID != "" {
-			counts[seg.SpeakerID]++
-			if b, ok := c.speakers[seg.SpeakerID]; ok {
-				rs.SpeakerName = b.DisplayName
-				rs.SpeakerIsSelf = b.IsSelf
-				rs.WikiContactID = b.WikiContactID
-				rs.ContactDocumentID = b.ContactDocumentID
+			if resolved, ok := spkByID[seg.SpeakerID]; ok {
+				rs.SpeakerName = resolved.DisplayName
+				rs.SpeakerIsSelf = resolved.IsSelf
+				rs.WikiContactID = resolved.WikiContactID
+				rs.ContactDocumentID = resolved.ContactDocumentID
 			}
 		}
 		segs = append(segs, rs)
-	}
-	speakers := make([]meetingworkspace.SpeakerBinding, 0, len(c.speakers))
-	for _, b := range c.speakers {
-		cp := b
-		cp.SegmentCount = counts[b.SpeakerID]
-		speakers = append(speakers, cp)
 	}
 	return meetingworkspace.TranscriptWorkspace{
 		CaptureSessionID:   c.captureID,
@@ -225,7 +237,7 @@ func (f *fakeAgentMeetingWorkspaceService) ApplyTranscriptEditAgent(_ context.Co
 	if input.ExpectedStateVersion != "" && input.ExpectedStateVersion != liveToken {
 		return meetingworkspace.TranscriptWorkspace{}, meetingworkspace.ErrTranscriptConflict
 	}
-	if !(input.Edit.Operation == "reset_to_original" && (c.revVersion == 0 || !c.hasEdits)) {
+	if !(input.Edit.Operation == "reset_to_original" && meetingworkspace.IsResetToOriginalNoOp(c.revVersion, c.hasEdits, c.segments, c.original)) {
 		nextSegs, hasEdits, err := meetingworkspace.ApplyTranscriptEdit(c.segments, c.original, input.Edit)
 		if err != nil {
 			return meetingworkspace.TranscriptWorkspace{}, err
@@ -1115,12 +1127,13 @@ func TestAgentMeetingWorkspaceRound1HardeningRegressions(t *testing.T) {
 		t.Fatalf("HTML-escaped >4MiB live = %d, want 400; body=%s", htmlLive.Code, htmlLive.Body.String())
 	}
 
-	// P2-6: speakers set --self dry-run previews clearing previous self speaker (affected_count=2)
-	// and updating self_speaker_profile.
+	// P2-6 & R2-P2-4: speakers set --self dry-run previews clearing previous self speaker +
+	// setting target + updating self_speaker_profile (affected_count=3 + multi_item).
 	selfTransfer := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
 		`{"capture_id":"cap_1","speaker_id":"speaker_1","display_name":"New Self","is_self":true,"dry_run":true}`, nil)
 	if selfTransfer.Code != http.StatusOK ||
-		!strings.Contains(selfTransfer.Body.String(), `"affected_count":2`) ||
+		!strings.Contains(selfTransfer.Body.String(), `"affected_count":3`) ||
+		!strings.Contains(selfTransfer.Body.String(), `"multi_item"`) ||
 		!strings.Contains(selfTransfer.Body.String(), `"cleared_self_speaker"`) ||
 		!strings.Contains(selfTransfer.Body.String(), `"self_speaker_profile"`) {
 		t.Fatalf("self transfer dry-run = %d %s", selfTransfer.Code, selfTransfer.Body.String())
@@ -1189,5 +1202,234 @@ func TestAgentMeetingWorkspaceRound1HardeningRegressions(t *testing.T) {
 		if !foundSpkField {
 			t.Fatalf("%s missing explicit speaker_id change in frozen_diff: %s", ep.path, w.Body.String())
 		}
+	}
+}
+
+func TestAgentMeetingWorkspaceRound2ResidualP2Regressions(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 29, 6, 30, 0, 0, time.UTC)
+
+	// R2-P2-1: Stale clean revision (revVersion=1, hasEdits=false) where live original
+	// ASR gained a newly appended segment MUST refresh in both dry-run and live write.
+	capStaleClean := sampleMeetingCapture()
+	capStaleClean.captureID = "cap_stale"
+	capStaleClean.memo.CaptureSessionID = "cap_stale"
+	capStaleClean.revVersion = 1
+	capStaleClean.revUpdatedAt = &ts
+	capStaleClean.hasEdits = false
+	capStaleClean.segments = capStaleClean.original[:1]
+	capStaleClean.original = append([]meetingworkspace.StoredSegment(nil), capStaleClean.original...)
+
+	// R2-P2-2: v0 captures with 2001 original segments and with >4 MiB HTML-escaped '<'
+	// MUST succeed as true no-ops on reset_to_original in both dry-run and live write.
+	cap2001 := sampleMeetingCapture()
+	cap2001.captureID = "cap_2001"
+	cap2001.memo.CaptureSessionID = "cap_2001"
+	segs2001 := make([]meetingworkspace.StoredSegment, meetingworkspace.MaxTranscriptSegments+1)
+	for i := range segs2001 {
+		segs2001[i] = meetingworkspace.StoredSegment{
+			ID: "s_" + strconv.Itoa(i), SourceSegmentIDs: []string{"s_" + strconv.Itoa(i)},
+			StartOffsetMS: int64(i * 100), EndOffsetMS: int64((i + 1) * 100),
+			SpeakerID: "speaker_0", Text: "ok",
+		}
+	}
+	cap2001.segments = segs2001
+	cap2001.original = append([]meetingworkspace.StoredSegment(nil), segs2001...)
+
+	capHTMLv0 := sampleMeetingCapture()
+	capHTMLv0.captureID = "cap_html_v0"
+	capHTMLv0.memo.CaptureSessionID = "cap_html_v0"
+	htmlChunk := strings.Repeat("<", 20_000)
+	segsHTML := make([]meetingworkspace.StoredSegment, 35)
+	for i := range segsHTML {
+		segsHTML[i] = meetingworkspace.StoredSegment{
+			ID: "h_" + strconv.Itoa(i), SourceSegmentIDs: []string{"h_" + strconv.Itoa(i)},
+			StartOffsetMS: int64(i * 1000), EndOffsetMS: int64((i + 1) * 1000),
+			SpeakerID: "speaker_0", Text: htmlChunk,
+		}
+	}
+	capHTMLv0.segments = segsHTML
+	capHTMLv0.original = append([]meetingworkspace.StoredSegment(nil), segsHTML...)
+
+	// R2-P2-3 & R2-P2-4: Capture with unbound speaker_a inheriting SelfSpeakerProfile,
+	// unbound speaker_b, and a bound zero-segment speaker_ghost matching SelfSpeakerProfile.
+	capSpk := sampleMeetingCapture()
+	capSpk.captureID = "cap_spk"
+	capSpk.memo.CaptureSessionID = "cap_spk"
+	capSpk.segments = []meetingworkspace.StoredSegment{
+		{ID: "sa_1", SourceSegmentIDs: []string{"sa_1"}, StartOffsetMS: 0, EndOffsetMS: 1000, SpeakerID: "speaker_a", Text: "From A"},
+		{ID: "sb_1", SourceSegmentIDs: []string{"sb_1"}, StartOffsetMS: 1000, EndOffsetMS: 2000, SpeakerID: "speaker_b", Text: "From B"},
+	}
+	capSpk.original = append([]meetingworkspace.StoredSegment(nil), capSpk.segments...)
+	capSpk.speakers = map[string]meetingworkspace.SpeakerBinding{}
+	capSpk.selfProfile = &meetingworkspace.SelfSpeakerProfile{
+		DisplayName:      "Owner Default",
+		DefaultSpeakerID: "speaker_a",
+		WikiContactID:    "contact_alice",
+	}
+
+	capGhost := sampleMeetingCapture()
+	capGhost.captureID = "cap_ghost"
+	capGhost.memo.CaptureSessionID = "cap_ghost"
+	capGhost.segments = []meetingworkspace.StoredSegment{
+		{ID: "sg_1", SourceSegmentIDs: []string{"sg_1"}, StartOffsetMS: 0, EndOffsetMS: 1000, SpeakerID: "speaker_a", Text: "Only A"},
+	}
+	capGhost.original = append([]meetingworkspace.StoredSegment(nil), capGhost.segments...)
+	capGhost.speakers = map[string]meetingworkspace.SpeakerBinding{
+		"speaker_ghost": {
+			SpeakerID:     "speaker_ghost",
+			FallbackLabel: "Speaker",
+			DisplayName:   "Ghost Binding",
+			IsSelf:        false,
+			UpdatedAt:     &ts,
+		},
+	}
+	capGhost.selfProfile = &meetingworkspace.SelfSpeakerProfile{
+		DisplayName:      "Owner Ghost",
+		DefaultSpeakerID: "speaker_ghost",
+	}
+
+	svc := newFakeAgentMeetingWorkspaceService(capStaleClean, cap2001, capHTMLv0, capSpk, capGhost)
+	_, handler, _ := newMeetingWorkspaceTestApp(t, svc, func(_ context.Context, _, _ string) (agentauth.Authorization, error) {
+		return makeMeetingWorkspaceAuth("anotherme", "", "", false), nil
+	}, nil)
+
+	// 1. R2-P2-1: Stale clean revision dry-run (affected_count=1, v1->v2) & live refresh (v2, 2 segments).
+	staleDry := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok",
+		`{"capture_id":"cap_stale","operation":"reset_to_original","dry_run":true}`, nil)
+	if staleDry.Code != http.StatusOK ||
+		!strings.Contains(staleDry.Body.String(), `"affected_count":1`) ||
+		!strings.Contains(staleDry.Body.String(), `"state_after":"v2"`) {
+		t.Fatalf("R2-P2-1 stale clean dry-run = %d %s", staleDry.Code, staleDry.Body.String())
+	}
+	staleLive := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok",
+		`{"capture_id":"cap_stale","operation":"reset_to_original"}`, nil)
+	if staleLive.Code != http.StatusOK || svc.editCalls != 1 {
+		t.Fatalf("R2-P2-1 stale clean live = %d calls=%d %s", staleLive.Code, svc.editCalls, staleLive.Body.String())
+	}
+	var staleResp teamhubagentapi.AgentMeetingTranscriptWorkspace
+	if err := json.Unmarshal(staleLive.Body.Bytes(), &staleResp); err != nil {
+		t.Fatal(err)
+	}
+	if staleResp.RevisionVersion != 2 || len(staleResp.Segments) != 2 {
+		t.Fatalf("R2-P2-1 refreshed transcript = (v%d, segs=%d), want (v2, 2)", staleResp.RevisionVersion, len(staleResp.Segments))
+	}
+
+	// 2. R2-P2-2: v0 reset_to_original with 2001 segments and with >4 MiB HTML-escaped '<'
+	//    succeeds with 200 / affected_count=0 in dry-run and 200 unchanged in live.
+	for _, capID := range []string{"cap_2001", "cap_html_v0"} {
+		dryW := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok",
+			`{"capture_id":"`+capID+`","operation":"reset_to_original","dry_run":true}`, nil)
+		if dryW.Code != http.StatusOK || !strings.Contains(dryW.Body.String(), `"affected_count":0`) {
+			t.Fatalf("R2-P2-2 %s dry-run = %d %s", capID, dryW.Code, dryW.Body.String())
+		}
+		callsBefore := svc.editCalls
+		liveW := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/transcript/edits", "th_agent_tok",
+			`{"capture_id":"`+capID+`","operation":"reset_to_original"}`, nil)
+		if liveW.Code != http.StatusOK || svc.editCalls != callsBefore || !strings.Contains(liveW.Body.String(), `"revision_version":0`) {
+			t.Fatalf("R2-P2-2 %s live = %d calls=%d->%d %s", capID, liveW.Code, callsBefore, svc.editCalls, liveW.Body.String())
+		}
+	}
+
+	// 3. R2-P2-3(a) & R2-P2-4: Unbound speaker_a inherits default SelfSpeakerProfile;
+	//    setting speaker_b --self --no-save-self-profile previews speaker_a losing self & contact
+	//    with affected_count=1 and NO multi_item.
+	setNoSaveDry := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"cap_spk","speaker_id":"speaker_b","display_name":"Guest Self","is_self":true,"save_as_self_profile":false,"dry_run":true}`, nil)
+	if setNoSaveDry.Code != http.StatusOK {
+		t.Fatalf("R2-P2-3(a) dry-run = %d %s", setNoSaveDry.Code, setNoSaveDry.Body.String())
+	}
+	var planNoSave teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(setNoSaveDry.Body.Bytes(), &planNoSave); err != nil {
+		t.Fatal(err)
+	}
+	if planNoSave.AffectedCount != 1 {
+		t.Fatalf("R2-P2-4 --no-save-self-profile affected_count = %d, want 1", planNoSave.AffectedCount)
+	}
+	for _, rf := range planNoSave.RiskFlags {
+		if rf == teamhubagentapi.AgentDryRunRiskFlagMultiItem {
+			t.Fatalf("R2-P2-4 unexpected multi_item flag for affected_count=1: %v", planNoSave.RiskFlags)
+		}
+	}
+	foundALostSelf := false
+	for _, ch := range planNoSave.FrozenDiff.Changes {
+		if ch.Field == "effective_speaker:speaker_a" &&
+			ch.Before != nil && strings.Contains(*ch.Before, "is_self=true") && strings.Contains(*ch.Before, "contact_alice") &&
+			ch.After != nil && strings.Contains(*ch.After, "is_self=false") && !strings.Contains(*ch.After, "contact_alice") {
+			foundALostSelf = true
+		}
+	}
+	if !foundALostSelf {
+		t.Fatalf("R2-P2-3(a) preview missed speaker_a losing inherited self/contact: %s", setNoSaveDry.Body.String())
+	}
+
+	// 4. R2-P2-4: First --self with default save_self_profile=true yields affected_count=2 + multi_item.
+	firstSelfSaveDry := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"cap_spk","speaker_id":"speaker_b","display_name":"Owner B","is_self":true,"dry_run":true}`, nil)
+	if firstSelfSaveDry.Code != http.StatusOK {
+		t.Fatalf("R2-P2-4 first --self dry-run = %d %s", firstSelfSaveDry.Code, firstSelfSaveDry.Body.String())
+	}
+	var planFirstSelf teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(firstSelfSaveDry.Body.Bytes(), &planFirstSelf); err != nil {
+		t.Fatal(err)
+	}
+	hasMultiItem := false
+	for _, rf := range planFirstSelf.RiskFlags {
+		if rf == teamhubagentapi.AgentDryRunRiskFlagMultiItem {
+			hasMultiItem = true
+		}
+	}
+	if planFirstSelf.AffectedCount != 2 || !hasMultiItem {
+		t.Fatalf("R2-P2-4 first --self save_self_profile=true = (count=%d, flags=%v), want (2, multi_item)", planFirstSelf.AffectedCount, planFirstSelf.RiskFlags)
+	}
+
+	// 5. R2-P2-3(b): Commit speaker_b --self --no-save-self-profile, then dry-run deleting speaker_b ->
+	//    previews speaker_a regaining inherited Owner Default self & contact_alice!
+	liveSetB := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/set", "th_agent_tok",
+		`{"capture_id":"cap_spk","speaker_id":"speaker_b","display_name":"Guest Self","is_self":true,"save_as_self_profile":false}`, nil)
+	if liveSetB.Code != http.StatusOK {
+		t.Fatalf("live set speaker_b = %d %s", liveSetB.Code, liveSetB.Body.String())
+	}
+	delBDry := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/delete", "th_agent_tok",
+		`{"capture_id":"cap_spk","speaker_id":"speaker_b","dry_run":true}`, nil)
+	if delBDry.Code != http.StatusOK {
+		t.Fatalf("R2-P2-3(b) delete speaker_b dry-run = %d %s", delBDry.Code, delBDry.Body.String())
+	}
+	var planDelB teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(delBDry.Body.Bytes(), &planDelB); err != nil {
+		t.Fatal(err)
+	}
+	foundARegainedSelf := false
+	for _, ch := range planDelB.FrozenDiff.Changes {
+		if ch.Field == "effective_speaker:speaker_a" &&
+			ch.Before != nil && strings.Contains(*ch.Before, "is_self=false") &&
+			ch.After != nil && strings.Contains(*ch.After, "is_self=true") && strings.Contains(*ch.After, "contact_alice") {
+			foundARegainedSelf = true
+		}
+	}
+	if !foundARegainedSelf {
+		t.Fatalf("R2-P2-3(b) delete preview missed speaker_a regaining inherited self/contact: %s", delBDry.Body.String())
+	}
+
+	// 6. R2-P2-3(c): Deleting a bound zero-segment speaker_ghost (even matching SelfSpeakerProfile)
+	//    previews disappearance (state_after="removed", presence bound->removed) instead of phantom fallback.
+	delGhostDry := doAgentMeetingRequest(handler, http.MethodPost, "/api/agent/v1/meetings/speakers/delete", "th_agent_tok",
+		`{"capture_id":"cap_ghost","speaker_id":"speaker_ghost","dry_run":true}`, nil)
+	if delGhostDry.Code != http.StatusOK {
+		t.Fatalf("R2-P2-3(c) delete ghost dry-run = %d %s", delGhostDry.Code, delGhostDry.Body.String())
+	}
+	var planDelGhost teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(delGhostDry.Body.Bytes(), &planDelGhost); err != nil {
+		t.Fatal(err)
+	}
+	hasPresenceRemoved := false
+	for _, ch := range planDelGhost.FrozenDiff.Changes {
+		if ch.Field == "presence" && ch.Before != nil && *ch.Before == "bound" && ch.After != nil && *ch.After == "removed" {
+			hasPresenceRemoved = true
+		}
+	}
+	if planDelGhost.FrozenDiff.StateAfter == nil || *planDelGhost.FrozenDiff.StateAfter != "removed" || !hasPresenceRemoved {
+		t.Fatalf("R2-P2-3(c) zero-segment speaker delete preview = %s", delGhostDry.Body.String())
 	}
 }

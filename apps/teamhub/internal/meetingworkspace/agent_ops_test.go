@@ -452,6 +452,51 @@ func TestPutMemoAgentAndResetNoOpConsistency(t *testing.T) {
 	if err != nil || wsReset.RevisionVersion != 2 || wsReset.HasEdits || tx.revUpdateCalls != 1 {
 		t.Fatalf("edited reset_to_original = (v%d, hasEdits=%v, %v), updates=%d", wsReset.RevisionVersion, wsReset.HasEdits, err, tx.revUpdateCalls)
 	}
+	// R2-P2-1: Persisted clean revision (revVersion>0, hasEdits=false) that lags behind
+	// live original ASR (e.g., appended speech or ASR recovery) MUST refresh via CAS, not no-op.
+	tx.origSpeakerIDs = []string{"speaker_0", "speaker_1"}
+	tx.revVersion = 2
+	tx.revHasEdits = false
+	tx.revSegments = []StoredSegment{{
+		ID: "orig_0", SourceSegmentIDs: []string{"orig_0"}, StartOffsetMS: 0, EndOffsetMS: 1000, SpeakerID: "speaker_0", Text: "Line 0", Edited: false,
+	}}
+	wsRefreshed, err := svc.ApplyTranscriptEditAgent(context.Background(), ApplyTranscriptEditAgentInput{
+		OwnerAccountID: "acct_1",
+		TenantID:       "tenant_1",
+		OwnerActorID:   "actor_1",
+		CaptureID:      "cap_1",
+		Edit:           TranscriptEditInput{Operation: "reset_to_original"},
+	})
+	if err != nil || wsRefreshed.RevisionVersion != 3 || len(wsRefreshed.Segments) != 2 || tx.revUpdateCalls != 2 {
+		t.Fatalf("stale clean revision reset = (v%d, segs=%d, %v), updates=%d", wsRefreshed.RevisionVersion, len(wsRefreshed.Segments), err, tx.revUpdateCalls)
+	}
+
+	// R2-P2-2: True no-op reset_to_original at v0 with 2001 original segments succeeds without mutating DB.
+	txMany := &fakeMeetingWorkspaceTx{
+		origSpeakerIDs:    make([]string, MaxTranscriptSegments+1),
+		autoSummarize:     true,
+		defaultTemplateID: "auto",
+		defaultLengthMode: "standard",
+		now:               now,
+	}
+	for i := range txMany.origSpeakerIDs {
+		txMany.origSpeakerIDs[i] = "speaker_0"
+	}
+	svcMany := &Service{
+		beginTx: func(_ context.Context, fn func(pgx.Tx) error) error {
+			return fn(txMany)
+		},
+	}
+	wsMany, err := svcMany.ApplyTranscriptEditAgent(context.Background(), ApplyTranscriptEditAgentInput{
+		OwnerAccountID: "acct_1",
+		TenantID:       "tenant_1",
+		OwnerActorID:   "actor_1",
+		CaptureID:      "cap_1",
+		Edit:           TranscriptEditInput{Operation: "reset_to_original"},
+	})
+	if err != nil || wsMany.RevisionVersion != 0 || txMany.revInsertCalls != 0 || txMany.revUpdateCalls != 0 {
+		t.Fatalf("v0 2001-seg reset no-op = (v%d, %v), inserts=%d updates=%d", wsMany.RevisionVersion, err, txMany.revInsertCalls, txMany.revUpdateCalls)
+	}
 }
 
 func TestUpsertSpeakerAgentLockOrderPreferencesAndSegmentCount(t *testing.T) {

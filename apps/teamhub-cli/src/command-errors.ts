@@ -388,10 +388,20 @@ function buildVersionConflictDryRunSuggestion(
     ) {
       return undefined;
     }
+    const formatOption = (
+      flag: string,
+      value: string,
+      quote: boolean,
+    ): string[] => {
+      if (value.startsWith("-")) {
+        return [quote ? `${flag}="${value}"` : `${flag}=${value}`];
+      }
+      return [flag, quote ? `"${value}"` : value];
+    };
     const rawName =
       typeof input?.display_name === "string" ? input.display_name.trim() : "";
-    const quotedName =
-      rawName && SAFE_DISPLAY_NAME_RE.test(rawName) ? `"${rawName}"` : '"NAME"';
+    const safeName =
+      rawName && SAFE_DISPLAY_NAME_RE.test(rawName) ? rawName : "NAME";
     const parts = [
       "teamhub",
       "meetings",
@@ -399,14 +409,15 @@ function buildVersionConflictDryRunSuggestion(
       "set",
       captureId,
       speakerId,
-      "--display-name",
-      quotedName,
+      ...formatOption("--display-name", safeName, true),
     ];
     if (
       typeof input?.wiki_contact_id === "string" &&
       SAFE_WIKI_CONTACT_RE.test(input.wiki_contact_id)
     ) {
-      parts.push("--wiki-contact-id", input.wiki_contact_id);
+      parts.push(
+        ...formatOption("--wiki-contact-id", input.wiki_contact_id, false),
+      );
     }
     if (
       typeof input?.contact_document_id === "string" &&
@@ -421,7 +432,12 @@ function buildVersionConflictDryRunSuggestion(
       }
     }
     parts.push("--dry-run", "--json");
-    return sanitizeSuggestedCommand(parts.join(" "));
+    return (
+      sanitizeSuggestedCommand(parts.join(" ")) ??
+      sanitizeSuggestedCommand(
+        `teamhub meetings speakers set ${captureId} ${speakerId} --display-name "NAME" --dry-run --json`,
+      )
+    );
   }
   if (command === "meetings speakers delete") {
     const captureId =

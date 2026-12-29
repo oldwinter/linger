@@ -669,7 +669,8 @@ func (s *Service) ApplyTranscriptEditAgent(
 			}
 		}
 
-		if input.Edit.Operation == "reset_to_original" && (currentVersion == 0 || !currentHasEdits) {
+		if input.Edit.Operation == "reset_to_original" &&
+			IsResetToOriginalNoOp(currentVersion, currentHasEdits, currentSegments, original) {
 			workspace, err = s.buildTranscriptWorkspace(ctx, q, capture, input.TenantID, input.OwnerActorID)
 			if err != nil {
 				return err

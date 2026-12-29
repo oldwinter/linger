@@ -838,4 +838,165 @@ describe("Anarlog Meeting Workspace CLI commands (P0-5a)", () => {
       "[00:00:01 - 00:00:04] speaker_0: Raw ASR fallback segment",
     );
   });
+
+  it("R2-P2-5 & R2-P2-6: normalizes original_segments timestamps by base_offset_ms and emits valid leading-hyphen & bounded 409 suggestions", async () => {
+    const fixture = createFixture(async (input) => {
+      const urlText = requestUrlText(input);
+      if (urlText.includes("/api/agent/v1/meetings/transcript?")) {
+        return Response.json({
+          capture_id: "cap_01",
+          revision_version: 1,
+          updated_at: "2026-12-29T06:00:00Z",
+          base_offset_ms: 3_600_000,
+          has_edits: true,
+          state_version: "mtrans1:1:1766988000000000000",
+          segments: [],
+          speakers: [],
+          rendered_markdown: "[00:00:01 - 00:00:04] Alice: Revised",
+          original_segments: [
+            {
+              id: "seg_1",
+              start_offset_ms: 3_601_000,
+              end_offset_ms: 3_604_000,
+              speaker_id: "speaker_0",
+              text: "Offset-aligned original",
+            },
+            {
+              id: "seg_2",
+              start_offset_ms: 3_590_000,
+              end_offset_ms: 3_580_000,
+              speaker_id: "speaker_0",
+              text: "Clamped before base",
+            },
+            {
+              id: "seg_3",
+              start_offset_ms: 3_605_000,
+              end_offset_ms: 3_602_000,
+              speaker_id: "speaker_0",
+              text: "Clamped inverted end",
+            },
+          ],
+        });
+      }
+      if (urlText.endsWith("/api/agent/v1/meetings/speakers/set")) {
+        return Response.json(
+          {
+            error: {
+              code: "version_conflict",
+              message: "Speaker binding changed",
+              request_id: "req_r2_p2_6",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // R2-P2-5: base_offset_ms=3600000 shifts 3601000..3604000 -> 00:00:01 - 00:00:04 and clamps negative/inverted ranges.
+    const plainRes = await fixture.run([
+      "meetings",
+      "transcript",
+      "get",
+      "cap_01",
+      "--include-original",
+    ]);
+    expect(plainRes.code, plainRes.stderr).toBe(0);
+    expect(plainRes.stdout).toContain(
+      "[00:00:01 - 00:00:04] speaker_0: Offset-aligned original",
+    );
+    expect(plainRes.stdout).toContain(
+      "[00:00:00 - 00:00:00] speaker_0: Clamped before base",
+    );
+    expect(plainRes.stdout).toContain(
+      "[00:00:05 - 00:00:05] speaker_0: Clamped inverted end",
+    );
+
+    // R2-P2-6(a): 409 on --display-name=-Director emits --display-name="-Director"
+    // and re-running the shell-tokenized suggested command parses cleanly (never exit 2).
+    const dashConflict = await fixture.run([
+      "meetings",
+      "speakers",
+      "set",
+      "cap_01",
+      "speaker_0",
+      "--display-name=-Director",
+      "--expected-version",
+      "mspk1:speaker_0:0123456789abcdef",
+      "--json",
+    ]);
+    expect(dashConflict.code).toBe(3);
+    const parsedDashErr = JSON.parse(dashConflict.stderr) as {
+      error: { code: string; suggested_command?: string };
+    };
+    const suggestedDash = parsedDashErr.error.suggested_command ?? "";
+    expect(suggestedDash).toBe(
+      'teamhub meetings speakers set cap_01 speaker_0 --display-name="-Director" --dry-run --json',
+    );
+
+    // Shell-tokenize suggested command (strip leading `teamhub` and POSIX quotes) and run through CLI!
+    const shellTokens: string[] = [];
+    for (const match of suggestedDash.matchAll(
+      /"([^"]*)"|([^\s"]+"[^"]*"[^\s"]*)|(\S+)/gu,
+    )) {
+      const raw = match[1] ?? match[2] ?? match[3] ?? "";
+      shellTokens.push(raw.replace(/"/gu, ""));
+    }
+    expect(shellTokens[0]).toBe("teamhub");
+    const dryFixture = createFixture(async () =>
+      Response.json({
+        dry_run: true,
+        action: "meetings_speaker_set",
+        tier: "B",
+        requires_confirmation: false,
+        affected_count: 1,
+        expected_state_version: "mspk1:speaker_0:abcdef0123456789",
+        risk_flags: ["metadata_change"],
+        frozen_diff: {
+          resource_type: "meeting_speaker",
+          target_id: "cap_01",
+          target_name: "-Director",
+          state_before: "unbound",
+          state_after: "bound",
+          summary: "Bind speaker",
+          changes: [],
+        },
+      }),
+    );
+    const rerunRes = await dryFixture.run(shellTokens.slice(1));
+    expect(rerunRes.code, rerunRes.stderr).toBe(0);
+
+    // R2-P2-6(b): Oversized (>500 char) speakers set 409 falls back to a bounded safe dry-run suggestion.
+    const cap64 = "c".repeat(64);
+    const spk64 = "s".repeat(64);
+    const name120 = "N".repeat(120);
+    const wiki120 = "w".repeat(120);
+    const doc64 = "d".repeat(64);
+    const longConflict = await fixture.run([
+      "meetings",
+      "speakers",
+      "set",
+      cap64,
+      spk64,
+      "--display-name",
+      name120,
+      "--wiki-contact-id",
+      wiki120,
+      "--contact-document-id",
+      doc64,
+      "--self",
+      "--no-save-self-profile",
+      "--json",
+    ]);
+    expect(longConflict.code).toBe(3);
+    const parsedLongErr = JSON.parse(longConflict.stderr) as {
+      error: { code: string; suggested_command?: string };
+    };
+    expect(parsedLongErr.error.suggested_command).toBe(
+      `teamhub meetings speakers set ${cap64} ${spk64} --display-name "NAME" --dry-run --json`,
+    );
+    expect(
+      (parsedLongErr.error.suggested_command ?? "").length,
+    ).toBeLessThanOrEqual(500);
+  });
 });
