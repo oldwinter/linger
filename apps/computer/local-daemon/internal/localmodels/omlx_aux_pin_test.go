@@ -1406,6 +1406,10 @@ func TestOMLXAuxPinRetryTargetsExactCatalogServedIDDespiteWireAliasCollision(t *
 			})
 
 			ctx := context.Background()
+			arb := newFakeArbiterGuard()
+			arb.setExclusive(true)
+			lib.SetMemoryArbiter(arb)
+
 			var chatWireID string
 			for step := 1; step <= 3; step++ {
 				snap := lib.Refresh(ctx)
@@ -1422,11 +1426,39 @@ func TestOMLXAuxPinRetryTargetsExactCatalogServedIDDespiteWireAliasCollision(t *
 				if got := backend.IsModelPinned(chatWireID); got != tc.chatPinned {
 					t.Fatalf("Refresh %d IsModelPinned(chatWire=%q) = %v, want %v", step, chatWireID, got, tc.chatPinned)
 				}
+				wantAuxPinned := step >= 2
+				embs := backend.EmbeddingModels()
+				if len(embs) != 1 || embs[0].ServedModel != tc.auxServedID {
+					t.Fatalf("Refresh %d EmbeddingModels() = %+v, want 1 embedding for %q", step, embs, tc.auxServedID)
+				}
+				if got := backend.IsModelPinned(embs[0].ID); got != wantAuxPinned {
+					t.Fatalf("Refresh %d IsModelPinned(emb.ID=%q) = %v, want %v", step, embs[0].ID, got, wantAuxPinned)
+				}
+				if got := backend.IsModelPinned("omlx-embed:" + tc.auxServedID); got != wantAuxPinned {
+					t.Fatalf("Refresh %d IsModelPinned(omlx-embed:%s) = %v, want %v", step, tc.auxServedID, got, wantAuxPinned)
+				}
 				if tc.auxServedID != chatWireID {
-					wantAuxPinned := step >= 2
 					if got := backend.IsModelPinned(tc.auxServedID); got != wantAuxPinned {
 						t.Fatalf("Refresh %d IsModelPinned(auxServed=%q) = %v, want %v", step, tc.auxServedID, got, wantAuxPinned)
 					}
+				}
+				auxFootprints := lib.LoadedAuxiliaryModels()
+				if len(auxFootprints) != 1 || auxFootprints[0].MemoryBytes != 500_000_000 {
+					t.Fatalf("Refresh %d LoadedAuxiliaryModels() = %+v, want 1 loaded 500MB auxiliary footprint", step, auxFootprints)
+				}
+				wantFootprintPinned := wantAuxPinned || (tc.chatPinned && tc.auxServedID == chatWireID)
+				if auxFootprints[0].Pinned != wantFootprintPinned {
+					t.Fatalf("Refresh %d LoadedAuxiliaryModels()[0].Pinned = %v, want %v", step, auxFootprints[0].Pinned, wantFootprintPinned)
+				}
+				rel, leaseErr := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:" + tc.auxServedID)
+				if wantFootprintPinned {
+					if leaseErr != nil {
+						t.Fatalf("Refresh %d AcquireAuxiliaryUseCheckedWithError(omlx-embed:%s) err = %v, want nil for pinned embedding", step, tc.auxServedID, leaseErr)
+					}
+					rel()
+				} else if leaseErr == nil {
+					rel()
+					t.Fatalf("Refresh %d AcquireAuxiliaryUseCheckedWithError(omlx-embed:%s) succeeded while unpinned under active exclusive lease", step, tc.auxServedID)
 				}
 				wantCanUnload := !tc.chatPinned
 				if got := lib.CanUnloadIdle(chatWireID); got != wantCanUnload {
@@ -2299,4 +2331,225 @@ func TestOMLXUnloadHTTP202ChatModelIgnoresCollidingAuxiliaryCatalogRows(t *testi
 			})
 		})
 	}
+}
+
+func TestOMLXAuxPinArbiterVisibilityAndPinnedExecutionAcrossChatCollisionAndWireAliases(t *testing.T) {
+	t.Parallel()
+
+	newLoopbackLibrary := func(t *testing.T, catalogFn func() string) (*OMLXBackend, *Library) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPut:
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				_, _ = io.WriteString(w, catalogFn())
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			APIKey:           "sk-aux-pin-arbiter-visibility",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+		return backend, lib
+	}
+
+	t.Run("colliding_aux_served_id_matches_chat_wire_id_keeps_aux_pin_visible_and_grants_exclusive_lease", func(t *testing.T) {
+		t.Parallel()
+
+		orders := []struct {
+			name    string
+			catalog string
+		}{
+			{
+				name: "chat_then_embedding",
+				catalog: `{"models":[` +
+					`{"id":"team/alpha","model_type":"llm","loaded":false,"is_pinned":false,"max_model_len":32768,"estimated_size":5800000000},` +
+					`{"id":"team--alpha","model_type":"embedding","loaded":true,"is_pinned":true,"actual_size":500000000}` +
+					`]}`,
+			},
+			{
+				name: "embedding_then_chat",
+				catalog: `{"models":[` +
+					`{"id":"team--alpha","model_type":"embedding","loaded":true,"is_pinned":true,"actual_size":500000000},` +
+					`{"id":"team/alpha","model_type":"llm","loaded":false,"is_pinned":false,"max_model_len":32768,"estimated_size":5800000000}` +
+					`]}`,
+			},
+		}
+
+		for _, ord := range orders {
+			t.Run(ord.name, func(t *testing.T) {
+				t.Parallel()
+
+				_, lib := newLoopbackLibrary(t, func() string { return ord.catalog })
+				lib.Refresh(context.Background())
+
+				if lib.IsModelPinned("team/alpha") || lib.IsModelPinned("team--alpha") {
+					t.Fatalf("expected unpinned chat team/alpha (wire team--alpha) to keep chat precedence (false), got served=%v wire=%v",
+						lib.IsModelPinned("team/alpha"), lib.IsModelPinned("team--alpha"))
+				}
+
+				aux := lib.LoadedAuxiliaryModels()
+				if len(aux) != 1 || aux[0].MemoryBytes != 500_000_000 || !aux[0].Pinned {
+					t.Fatalf("LoadedAuxiliaryModels() = %+v, want 1 loaded 500MB pinned auxiliary model", aux)
+				}
+
+				arb := newFakeArbiterGuard()
+				arb.setExclusive(true)
+				lib.SetMemoryArbiter(arb)
+
+				if err := lib.CheckModelExecutionAllowed("team--alpha"); err == nil {
+					t.Fatal("expected unpinned chat wire ID team--alpha execution check to be denied during active exclusive lease")
+				}
+				if err := lib.CheckModelExecutionAllowed("omlx-embed:team--alpha"); err != nil {
+					t.Fatalf("CheckModelExecutionAllowed(omlx-embed:team--alpha) = %v, want nil for pinned embedding", err)
+				}
+
+				rel, err := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:team--alpha")
+				if err != nil {
+					t.Fatalf("AcquireAuxiliaryUseCheckedWithError(omlx-embed:team--alpha) = %v, want nil for pinned embedding", err)
+				}
+				rel()
+			})
+		}
+	})
+
+	t.Run("unambiguous_auxiliary_wire_aliases_resolve_pin_and_pass_execution_check", func(t *testing.T) {
+		t.Parallel()
+
+		var pinned atomic.Bool
+		pinned.Store(true)
+		_, lib := newLoopbackLibrary(t, func() string {
+			p := pinned.Load()
+			return fmt.Sprintf(`{"models":[`+
+				`{"id":"team/alpha","model_type":"llm","loaded":false,"is_pinned":false,"max_model_len":32768,"estimated_size":5800000000},`+
+				`{"id":"team/embed","model_type":"embedding","loaded":true,"is_pinned":%t,"actual_size":500000000},`+
+				`{"id":"team/rerank","model_type":"reranker","loaded":true,"is_pinned":%t,"actual_size":350000000}`+
+				`]}`, p, p)
+		})
+
+		lib.Refresh(context.Background())
+
+		if !lib.IsModelPinned("team/embed") || !lib.IsModelPinned("team--embed") {
+			t.Fatalf("IsModelPinned(team/embed, team--embed) = (%v, %v), want (true, true)",
+				lib.IsModelPinned("team/embed"), lib.IsModelPinned("team--embed"))
+		}
+		if !lib.IsModelPinned("team/rerank") || !lib.IsModelPinned("team--rerank") {
+			t.Fatalf("IsModelPinned(team/rerank, team--rerank) = (%v, %v), want (true, true)",
+				lib.IsModelPinned("team/rerank"), lib.IsModelPinned("team--rerank"))
+		}
+		aux := lib.LoadedAuxiliaryModels()
+		if len(aux) != 1 || aux[0].ID != "team--embed" || aux[0].MemoryBytes != 500_000_000 || !aux[0].Pinned {
+			t.Fatalf("LoadedAuxiliaryModels() = %+v, want [{ID:team--embed MemoryBytes:500000000 Pinned:true}]", aux)
+		}
+
+		arb := newFakeArbiterGuard()
+		arb.setExclusive(true)
+		lib.SetMemoryArbiter(arb)
+
+		for _, allowedID := range []string{"team/embed", "team--embed", "omlx-embed:team--embed", "team/rerank", "team--rerank"} {
+			if err := lib.CheckModelExecutionAllowed(allowedID); err != nil {
+				t.Fatalf("CheckModelExecutionAllowed(%q) = %v, want nil for pinned auxiliary model", allowedID, err)
+			}
+		}
+		rel, err := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:team--embed")
+		if err != nil {
+			t.Fatalf("AcquireAuxiliaryUseCheckedWithError(omlx-embed:team--embed) = %v, want nil", err)
+		}
+		rel()
+
+		// Manual unpin observed in catalog must drop both exact and wire-alias pin visibility immediately.
+		pinned.Store(false)
+		lib.Refresh(context.Background())
+		for _, unpinnedID := range []string{"team/embed", "team--embed", "team/rerank", "team--rerank"} {
+			if lib.IsModelPinned(unpinnedID) {
+				t.Fatalf("IsModelPinned(%q) = true after manual unpin, want false", unpinnedID)
+			}
+			if err := lib.CheckModelExecutionAllowed(unpinnedID); err == nil {
+				t.Fatalf("CheckModelExecutionAllowed(%q) = nil after manual unpin, want exclusive lease refusal", unpinnedID)
+			}
+		}
+	})
+
+	t.Run("plain_id_control_and_ambiguous_aux_wire_alias_fail_closed", func(t *testing.T) {
+		t.Parallel()
+
+		const catalog = `{"models":[` +
+			`{"id":"team/alpha","model_type":"llm","loaded":false,"is_pinned":false,"max_model_len":32768,"estimated_size":5800000000},` +
+			`{"id":"solo","model_type":"embedding","loaded":true,"is_pinned":true,"actual_size":500000000},` +
+			`{"id":"team/a--b","model_type":"embedding","loaded":true,"is_pinned":true,"actual_size":400000000},` +
+			`{"id":"team--a/b","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":3_000_000_000}` +
+			`]}`
+		// Replace Go underscore literal in JSON payload with valid JSON integer.
+		cleanCatalog := strings.ReplaceAll(catalog, "3_000_000_000", "3000000000")
+
+		_, lib := newLoopbackLibrary(t, func() string { return cleanCatalog })
+		lib.Refresh(context.Background())
+
+		arb := newFakeArbiterGuard()
+		arb.setExclusive(true)
+		lib.SetMemoryArbiter(arb)
+
+		if !lib.IsModelPinned("solo") {
+			t.Fatal("IsModelPinned(solo) = false, want true")
+		}
+		if err := lib.CheckModelExecutionAllowed("solo"); err != nil {
+			t.Fatalf("CheckModelExecutionAllowed(solo) = %v, want nil", err)
+		}
+		relSolo, err := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:solo")
+		if err != nil {
+			t.Fatalf("AcquireAuxiliaryUseCheckedWithError(omlx-embed:solo) = %v, want nil", err)
+		}
+		relSolo()
+
+		// Exact served IDs stay accurate, while ambiguous shared wire alias team--a--b fails closed.
+		if !lib.IsModelPinned("team/a--b") {
+			t.Fatal("IsModelPinned(team/a--b) = false, want true")
+		}
+		if lib.IsModelPinned("team--a/b") {
+			t.Fatal("IsModelPinned(team--a/b) = true, want false")
+		}
+		if lib.IsModelPinned("team--a--b") {
+			t.Fatal("IsModelPinned(team--a--b) = true for ambiguous two-aux wire alias, want false")
+		}
+		if err := lib.CheckModelExecutionAllowed("team--a--b"); err == nil {
+			t.Fatal("CheckModelExecutionAllowed(team--a--b) = nil for ambiguous wire alias, want refusal")
+		}
+
+		aux := lib.LoadedAuxiliaryModels()
+		if len(aux) != 3 {
+			t.Fatalf("LoadedAuxiliaryModels() len = %d (%+v), want 3 distinct loaded embeddings", len(aux), aux)
+		}
+		pinnedCount := 0
+		unpinnedCount := 0
+		for _, item := range aux {
+			if item.Pinned {
+				pinnedCount++
+			} else {
+				unpinnedCount++
+			}
+		}
+		if pinnedCount != 2 || unpinnedCount != 1 {
+			t.Fatalf("LoadedAuxiliaryModels() pinned=%d unpinned=%d (%+v), want pinned=2 unpinned=1", pinnedCount, unpinnedCount, aux)
+		}
+	})
 }

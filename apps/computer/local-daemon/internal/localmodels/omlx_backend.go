@@ -3,6 +3,8 @@ package localmodels
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -820,7 +822,11 @@ type OMLXBackend struct {
 	exited                chan struct{}
 	running               bool
 	servedModels          map[string]string
+	chatWireModels        map[string]string
 	auxServedModels       map[string]bool
+	currentAuxServedIDs   map[string]bool
+	auxPinAliases         map[string]string
+	auxUniqueWireModels   map[string]string
 	configModelTypes      map[string]string
 	pinnedModels          map[string]bool
 	auxPinStates          map[string]*omlxAuxPinState
@@ -1120,7 +1126,11 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		now:                   nowFunc,
 		hostBrandFn:           hostBrandFn,
 		servedModels:          make(map[string]string),
+		chatWireModels:        make(map[string]string),
 		auxServedModels:       make(map[string]bool),
+		currentAuxServedIDs:   make(map[string]bool),
+		auxPinAliases:         make(map[string]string),
+		auxUniqueWireModels:   make(map[string]string),
 		shutdownCh:            make(chan struct{}),
 		genChangedCh:          make(chan struct{}),
 		genCtx:                genCtx,
@@ -2025,10 +2035,25 @@ func (b *OMLXBackend) resolveModelTarget(modelID string) (string, bool) {
 	if trimmed == "" || b == nil {
 		return trimmed, false
 	}
+	if auxTarget, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
+		auxTarget = strings.TrimSpace(auxTarget)
+		if auxTarget == "" {
+			return "", false
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if auxServed := b.resolveAuxServedLocked(auxTarget); auxServed != "" {
+			return auxServed, false
+		}
+		return auxTarget, false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if served := b.servedModels[trimmed]; served != "" {
 		return served, true
+	}
+	if auxServed := b.auxPinAliases[trimmed]; auxServed != "" {
+		return auxServed, false
 	}
 	wireID := normalizeOMLXWireModelID(trimmed)
 	if wireID != "" {
@@ -2044,8 +2069,51 @@ func (b *OMLXBackend) resolveModelTarget(modelID string) (string, bool) {
 	return trimmed, false
 }
 
+func (b *OMLXBackend) resolveAuxServedLocked(target string) string {
+	if auxServed := b.auxPinAliases[target]; auxServed != "" {
+		return auxServed
+	}
+	if b.currentAuxServedIDs[target] {
+		return target
+	}
+	if auxServed := b.auxUniqueWireModels[target]; auxServed != "" {
+		return auxServed
+	}
+	if b.auxServedModels[target] {
+		return target
+	}
+	return ""
+}
+
+func (b *OMLXBackend) isAuxModelPinnedLocked(target string) bool {
+	if auxServed := b.resolveAuxServedLocked(target); auxServed != "" {
+		return b.pinnedModels[auxServed]
+	}
+	return false
+}
+
+func (b *OMLXBackend) isModelPinnedLocked(trimmed string) bool {
+	if served := b.chatWireModels[trimmed]; served != "" {
+		return b.pinnedModels[served]
+	}
+	if auxServed := b.auxPinAliases[trimmed]; auxServed != "" {
+		return b.pinnedModels[auxServed]
+	}
+	if b.pinnedModels[trimmed] {
+		return true
+	}
+	if !b.currentAuxServedIDs[trimmed] {
+		if served := b.servedModels[trimmed]; served != "" {
+			return b.pinnedModels[served]
+		}
+	}
+	return false
+}
+
 // IsModelPinned reports whether the last oMLX snapshot observed modelID (chat
-// wire ID or exact served ID) with pinned / is_pinned enabled.
+// wire ID, exact served ID, unambiguous auxiliary wire alias, or auxiliary
+// selector) with pinned / is_pinned enabled, preserving chat precedence when a
+// chat wire ID collides with an auxiliary model ID.
 func (b *OMLXBackend) IsModelPinned(modelID string) bool {
 	if b == nil {
 		return false
@@ -2054,11 +2122,18 @@ func (b *OMLXBackend) IsModelPinned(modelID string) bool {
 	if trimmed == "" {
 		return false
 	}
-	b.mu.Lock()
-	if served := b.servedModels[trimmed]; served != "" {
-		trimmed = served
+	if auxTarget, hasAuxPrefix := strings.CutPrefix(trimmed, "omlx-embed:"); hasAuxPrefix {
+		auxTarget = strings.TrimSpace(auxTarget)
+		if auxTarget == "" {
+			return false
+		}
+		b.mu.Lock()
+		pinned := b.isAuxModelPinnedLocked(auxTarget)
+		b.mu.Unlock()
+		return pinned
 	}
-	pinned := b.pinnedModels[trimmed]
+	b.mu.Lock()
+	pinned := b.isModelPinnedLocked(trimmed)
 	b.mu.Unlock()
 	return pinned
 }
@@ -7613,8 +7688,11 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	models := make([]wire.LocalModel, 0, len(entries))
 	specs := make([]DirectPiModelSpec, 0, len(entries))
 	seenIDs := make(map[string]struct{}, len(entries))
+	exactCatalogIDs := make(map[string]bool, len(entries))
 	seenServedByWireID := make(map[string]string, len(entries))
 	ambiguousWireIDs := make(map[string]struct{})
+	seenAuxServedByWireID := make(map[string]string, len(entries))
+	ambiguousAuxWireIDs := make(map[string]struct{})
 	servedByWireID := make(map[string]string, len(entries))
 	auxServedByID := make(map[string]bool, len(entries))
 	configTypes := make(map[string]string, len(entries))
@@ -7640,6 +7718,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		if servedID == "" {
 			continue
 		}
+		exactCatalogIDs[servedID] = true
 		wireID := normalizeOMLXWireModelID(servedID)
 		if wireID != "" {
 			if prevServed, exists := seenServedByWireID[wireID]; exists && prevServed != servedID {
@@ -7661,6 +7740,13 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, servedID)
 		if role != "llm" && role != "vlm" {
 			auxServedByID[servedID] = true
+			if wireID != "" {
+				if prevAux, exists := seenAuxServedByWireID[wireID]; exists && prevAux != servedID {
+					ambiguousAuxWireIDs[wireID] = struct{}{}
+				} else if !exists {
+					seenAuxServedByWireID[wireID] = servedID
+				}
+			}
 			if (role == "embedding" || role == "reranker") && entry.Pinned {
 				observedPinnedAuxIDs = append(observedPinnedAuxIDs, servedID)
 			}
@@ -7977,6 +8063,61 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		slices.Sort(nextAmbiguousIDs)
 	}
 
+	auxUniqueWireModels := make(map[string]string, len(seenAuxServedByWireID))
+	for wireID, auxServed := range seenAuxServedByWireID {
+		if _, amb := ambiguousAuxWireIDs[wireID]; amb {
+			continue
+		}
+		if auxServedByID[wireID] && wireID != auxServed {
+			continue
+		}
+		auxUniqueWireModels[wireID] = auxServed
+	}
+
+	auxPinAliases := make(map[string]string, len(auxServedByID)+len(embeddingModels))
+	for wireID, servedID := range seenServedByWireID {
+		if _, amb := ambiguousWireIDs[wireID]; amb {
+			continue
+		}
+		if servedByWireID[wireID] != "" || !auxServedByID[servedID] {
+			continue
+		}
+		if exactCatalogIDs[wireID] && wireID != servedID {
+			continue
+		}
+		auxPinAliases[wireID] = servedID
+	}
+
+	if len(embeddingModels) > 0 {
+		embBaseWireCounts := make(map[string]int, len(embeddingModels))
+		for i := range embeddingModels {
+			embBaseWireCounts[embeddingModels[i].ID]++
+		}
+		reservedIDs := make(map[string]struct{}, len(exactCatalogIDs)+len(seenServedByWireID)+len(embeddingModels))
+		for exactID := range exactCatalogIDs {
+			reservedIDs[exactID] = struct{}{}
+		}
+		for wireID := range seenServedByWireID {
+			reservedIDs[wireID] = struct{}{}
+		}
+		claimedEmbIDs := make(map[string]struct{}, len(embeddingModels))
+		for i := range embeddingModels {
+			em := &embeddingModels[i]
+			baseID := em.ID
+			_, chatCollision := servedByWireID[baseID]
+			_, wireAmbiguous := ambiguousWireIDs[baseID]
+			exactOtherCollision := exactCatalogIDs[baseID] && baseID != em.ServedModel
+			_, dupEmbID := claimedEmbIDs[baseID]
+			if chatCollision || wireAmbiguous || exactOtherCollision || dupEmbID {
+				aliasID := disambiguateOMLXAuxWireID(em.ServedModel, baseID, embBaseWireCounts[baseID] > 1, reservedIDs)
+				em.ID = aliasID
+				auxPinAliases[aliasID] = em.ServedModel
+			}
+			reservedIDs[em.ID] = struct{}{}
+			claimedEmbIDs[em.ID] = struct{}{}
+		}
+	}
+
 	var contentChanged bool
 	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
@@ -7998,6 +8139,10 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			b.servedModels[wireID] = servedID
 			delete(b.auxServedModels, servedID)
 		}
+		b.chatWireModels = servedByWireID
+		b.currentAuxServedIDs = auxServedByID
+		b.auxPinAliases = auxPinAliases
+		b.auxUniqueWireModels = auxUniqueWireModels
 		b.configModelTypes = configTypes
 		b.pinnedModels = pinnedByID
 		b.embeddingModels = embeddingModels
@@ -8217,6 +8362,47 @@ func normalizeOMLXWireModelID(servedID string) string {
 		return ""
 	}
 	return cleaned
+}
+
+const maxOMLXDisambiguatedAuxIDBytes = 148
+
+func disambiguateOMLXAuxWireID(servedID, baseWireID string, forceHash bool, reserved map[string]struct{}) string {
+	const prefix = "omlx-aux--"
+	stem := strings.TrimSpace(baseWireID)
+	if stem == "" {
+		stem = "model"
+	}
+	if !forceHash {
+		plain := prefix + stem
+		if len(plain) <= maxOMLXDisambiguatedAuxIDBytes && ValidModelID(plain) {
+			if _, exists := reserved[plain]; !exists {
+				return plain
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(servedID))
+	hashSuffix := "--" + hex.EncodeToString(sum[:4])
+	maxStem := maxOMLXDisambiguatedAuxIDBytes - len(prefix) - len(hashSuffix)
+	clippedStem := strings.TrimRight(clip(stem, maxStem), "._:-")
+	if clippedStem == "" {
+		clippedStem = "model"
+	}
+	cand := prefix + clippedStem + hashSuffix
+	if _, exists := reserved[cand]; !exists && ValidModelID(cand) {
+		return cand
+	}
+	for seq := 2; ; seq++ {
+		seqSuffix := fmt.Sprintf("%s-%d", hashSuffix, seq)
+		seqStemMax := maxOMLXDisambiguatedAuxIDBytes - len(prefix) - len(seqSuffix)
+		seqStem := strings.TrimRight(clip(stem, max(seqStemMax, 1)), "._:-")
+		if seqStem == "" {
+			seqStem = "m"
+		}
+		next := prefix + seqStem + seqSuffix
+		if _, exists := reserved[next]; !exists && ValidModelID(next) {
+			return next
+		}
+	}
 }
 
 func isLoopbackHost(host string) bool {
