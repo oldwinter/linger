@@ -605,6 +605,17 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		{"git_show_head_tilde_dotdot_dd", "git show HEAD~1.. --"},
 		{"git_shortlog_main_dotdot_dd", "git shortlog main.. --"},
 		{"git_rev_parse_head_tilde_dotdot_dd", "git rev-parse HEAD~1.. --"},
+		{"git_rev_parse_default_dd_range_dd", "git rev-parse --default -- HEAD~1.. --"},
+		{"git_rev_parse_default_head_range_dd", "git rev-parse --default HEAD HEAD~1.. --"},
+		{"git_rev_parse_prefix_dd_range_dd", "git rev-parse --prefix -- HEAD~1.. --"},
+		{"git_rev_parse_prefix_sub_range_dd", "git rev-parse --prefix src HEAD~1.. --"},
+		{"git_rev_parse_git_path_dd_range_dd", "git rev-parse --git-path -- HEAD~1.. --"},
+		{"git_rev_parse_abbrev_ref_range_dd", "git rev-parse --abbrev-ref HEAD~1.. --"},
+		{"git_log_decorate_refs_dd_range_dd", "git log --decorate-refs -- HEAD~1.. --"},
+		{"git_log_decorate_refs_exclude_dd_range_dd", "git log --decorate-refs-exclude -- HEAD~1.. --"},
+		{"git_log_max_age_range_dd", "git log --max-age 0 HEAD~1.. --"},
+		{"git_diff_ignore_matching_lines_range_dd", "git diff --ignore-matching-lines foo main.. --"},
+		{"git_blame_ignore_rev_range_dd", "git blame --ignore-rev HEAD HEAD~1.. -- README.md"},
 		{"git_log_range_dd_safe_path", "git log HEAD~1.. -- README.md"},
 		{"git_log_opts_and_range_dd", "git log -n 5 --oneline HEAD~1.. --"},
 		{"git_C_src_log_range_dd", "git -C src log HEAD~1.. --"},
@@ -627,6 +638,22 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		{"git_log_after_dd_head_dotdotdot", "git log -- HEAD~1..."},
 		{"git_log_range_then_dd_trailing_dot_file", "git log HEAD~1.. -- benign_hl."},
 		{"git_log_range_then_dd_sub_dotdot", "git log HEAD~1.. -- sub.."},
+		{"git_rev_parse_default_dd_no_second_dd", "git rev-parse --default -- HEAD~1.."},
+		{"git_rev_parse_default_dd_range_dd_trailing_dot", "git rev-parse --default -- HEAD~1.. -- benign_hl."},
+		{"git_rev_parse_default_dd_range_dd_head_dotdot", "git rev-parse --default -- HEAD~1.. -- HEAD~1.."},
+		{"git_rev_parse_benign_dotdot_default_dd_smuggle", "git rev-parse benign_hl.. --default --"},
+		{"git_rev_parse_default_dd_banned_flag", "git rev-parse --default -- --resolve-git-dir ../secret.txt"},
+		{"git_rev_parse_default_dd_git_path_escape", "git rev-parse --default -- --git-path ../secret.txt"},
+		{"git_rev_parse_default_flag_smuggle", "git rev-parse --default -L1,5:.env HEAD~1.. --"},
+		{"git_rev_parse_default_missing_value", "git rev-parse --default"},
+		{"git_rev_parse_prefix_dd_no_second_dd", "git rev-parse --prefix -- HEAD~1.."},
+		{"git_rev_parse_abbrev_ref_dd_range", "git rev-parse --abbrev-ref -- HEAD~1.."},
+		{"git_log_decorate_refs_dd_no_second_dd", "git log --decorate-refs -- HEAD~1.."},
+		{"git_log_decorate_refs_dd_range_dd_trailing_dot", "git log --decorate-refs -- HEAD~1.. -- benign_hl."},
+		{"git_log_benign_dotdot_max_age_dd_smuggle", "git log benign_hl.. --max-age --"},
+		{"git_log_benign_dotdot_diff_merges_dd_smuggle", "git log benign_hl.. --diff-merges --"},
+		{"git_diff_benign_dotdot_ignore_lines_dd_smuggle", "git diff benign_hl.. --ignore-matching-lines --"},
+		{"git_blame_benign_dotdot_ignore_rev_dd_smuggle", "git blame benign_hl.. --ignore-rev --"},
 		{"git_status_dd_benign_hl_dot", "git status -- benign_hl."},
 		{"git_status_dd_sub_dotdot", "git status -- sub.."},
 		{"git_status_bare_sub_dotdot", "git status sub.."},
@@ -645,7 +672,9 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		{"git_log_dotenv_lhs_dd", "git log .env.. --"},
 		{"git_log_dotgit_lhs_dd", "git log .git.. --"},
 		{"git_diff_skip_to_dd_smuggle", "git diff --skip-to -- main.."},
+		{"git_diff_skip_to_dd_then_dd", "git diff --skip-to -- main.. --"},
 		{"git_log_grep_dd_smuggle", "git log --grep -- main.."},
+		{"git_log_grep_dd_then_dd", "git log --grep -- HEAD~1.. --"},
 		{"git_ls_files_sub_dotdot_dd", "git ls-files sub.. --"},
 	}
 
@@ -657,36 +686,94 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		})
 	}
 
-	// End-to-end execution proof with real git under Windows confinement mode.
+	// Direct index assertions for findGitDoubleDashIndex to prove the shared
+	// flag-value-skipping helper locates the real `--` separator consistently.
+	for _, tc := range []struct {
+		name    string
+		subcmd  string
+		subArgs []string
+		wantIdx int
+	}{
+		{"rev_parse_default_dd_range_dd", "rev-parse", []string{"--default", "--", "HEAD~1..", "--"}, 3},
+		{"rev_parse_default_dd_no_second_dd", "rev-parse", []string{"--default", "--", "HEAD~1.."}, -1},
+		{"rev_parse_prefix_dd_range_dd", "rev-parse", []string{"--prefix", "--", "HEAD~1..", "--"}, 3},
+		{"rev_parse_git_path_dd_range_dd", "rev-parse", []string{"--git-path", "--", "HEAD~1..", "--"}, 3},
+		{"rev_parse_abbrev_ref_dd_range", "rev-parse", []string{"--abbrev-ref", "--", "HEAD~1.."}, 1},
+		{"log_decorate_refs_dd_range_dd", "log", []string{"--decorate-refs", "--", "HEAD~1..", "--"}, 3},
+		{"log_grep_dd_rejected", "log", []string{"--grep", "--", "HEAD~1..", "--"}, -1},
+		{"diff_skip_to_dd_rejected", "diff", []string{"--skip-to", "--", "main..", "--"}, -1},
+		{"log_max_age_dd_rejected", "log", []string{"benign_hl..", "--max-age", "--"}, -1},
+		{"diff_ignore_lines_dd_rejected", "diff", []string{"benign_hl..", "--ignore-matching-lines", "--"}, -1},
+		{"blame_ignore_rev_dd_rejected", "blame", []string{"benign_hl..", "--ignore-rev", "--"}, -1},
+	} {
+		t.Run("double_dash_index/"+tc.name, func(t *testing.T) {
+			if got := findGitDoubleDashIndex(tc.subcmd, tc.subArgs); got != tc.wantIdx {
+				t.Fatalf("findGitDoubleDashIndex(%q, %v) = %d, want %d", tc.subcmd, tc.subArgs, got, tc.wantIdx)
+			}
+		})
+	}
+
+	// End-to-end execution proof with real git under Windows confinement mode,
+	// with fixture commits isolated from host commit.gpgSign=true settings.
 	if _, err := exec.LookPath("git"); err == nil {
-		runGit := func(args ...string) {
-			t.Helper()
-			cmd := exec.Command("git", args...)
-			cmd.Dir = grant
-			cmd.Env = append(os.Environ(),
+		isolatedGitEnv := func(base []string) []string {
+			env := make([]string, 0, len(base)+6)
+			for _, entry := range base {
+				if strings.HasPrefix(entry, "GIT_CONFIG_") {
+					continue
+				}
+				env = append(env, entry)
+			}
+			return append(env,
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL="+os.DevNull,
 				"GIT_AUTHOR_NAME=Tester",
 				"GIT_AUTHOR_EMAIL=tester@example.test",
 				"GIT_COMMITTER_NAME=Tester",
 				"GIT_COMMITTER_EMAIL=tester@example.test",
 			)
+		}
+		runGitWithBaseEnv := func(dir string, baseEnv []string, args ...string) {
+			t.Helper()
+			fullArgs := append([]string{"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
+			cmd := exec.Command("git", fullArgs...)
+			cmd.Dir = dir
+			cmd.Env = isolatedGitEnv(baseEnv)
 			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v failed: %v (%s)", args, err, out)
+				t.Fatalf("git %v failed: %v (%s)", fullArgs, err, out)
 			}
 		}
-		runGit("init", "-q")
-		runGit("add", "README.md")
-		runGit("commit", "-q", "-m", "first")
+
+		// Explicitly prove fixture commits remain isolated even when the host
+		// environment configures commit.gpgSign=true with a nonexistent signer.
+		gpgConfigDir := t.TempDir()
+		hostGPGConfig := filepath.Join(gpgConfigDir, "gitconfig")
+		if err := os.WriteFile(hostGPGConfig, []byte("[commit]\n\tgpgSign = true\n[tag]\n\tgpgSign = true\n[gpg]\n\tprogram = /nonexistent/gpg-signer-3130\n"), 0o600); err != nil {
+			t.Fatalf("write host gpg gitconfig: %v", err)
+		}
+		poisonedEnv := append(os.Environ(),
+			"GIT_CONFIG_GLOBAL="+hostGPGConfig,
+			"GIT_CONFIG_PARAMETERS='commit.gpgsign=true' 'tag.gpgsign=true'",
+		)
+
+		runGitWithBaseEnv(grant, poisonedEnv, "init", "-q")
+		runGitWithBaseEnv(grant, poisonedEnv, "add", "README.md")
+		runGitWithBaseEnv(grant, poisonedEnv, "commit", "-q", "-m", "first")
 		if err := os.WriteFile(filepath.Join(grant, "README.md"), []byte("# repo v2\n"), 0o644); err != nil {
 			t.Fatalf("update README.md: %v", err)
 		}
-		runGit("add", "README.md")
-		runGit("commit", "-q", "-m", "second")
+		runGitWithBaseEnv(grant, poisonedEnv, "add", "README.md")
+		runGitWithBaseEnv(grant, poisonedEnv, "commit", "-q", "-m", "second")
 
 		for _, cmd := range []string{
 			"git log --oneline HEAD~1.. --",
 			"git log --oneline HEAD~1... --",
+			"git log --decorate-refs -- HEAD~1.. --",
 			"git diff HEAD~1.. --",
 			"git rev-list HEAD~1.. --",
+			"git rev-parse --default -- HEAD~1.. --",
+			"git rev-parse --default HEAD HEAD~1.. --",
+			"git rev-parse --prefix -- HEAD~1.. --",
 		} {
 			res, err := Run(context.Background(), Request{
 				Command:   cmd,

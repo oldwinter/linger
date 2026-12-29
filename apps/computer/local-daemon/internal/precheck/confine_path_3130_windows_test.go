@@ -296,6 +296,10 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 		{"git_status_dd_benign_hl_dot", "git status -- benign_hl."},
 		{"git_status_dd_sub_dotdot", "git status -- sub.."},
 		{"git_log_slash_in_rev_range_dd", "git log HEAD~1../evil --"},
+		{"git_rev_parse_default_dd_no_second_dd", "git rev-parse --default -- HEAD~1.."},
+		{"git_rev_parse_default_dd_range_dd_benign_dot", "git rev-parse --default -- HEAD~1.. -- benign_hl."},
+		{"git_rev_parse_benign_dotdot_default_dd_smuggle", "git rev-parse benign_hl.. --default --"},
+		{"git_rev_parse_abbrev_ref_dd_range", "git rev-parse --abbrev-ref -- HEAD~1.."},
 	}
 
 	for _, tc := range rejectedCommands {
@@ -434,6 +438,9 @@ func TestIssue3130Win11Confinement(t *testing.T) {
 		{"git_log_head_dotdotdot_dd", "git log HEAD~1... --"},
 		{"git_diff_main_dotdot_dd", "git diff main.. --"},
 		{"git_rev_list_head_dotdot_dd", "git rev-list HEAD~1.. --"},
+		{"git_rev_parse_default_dd_range_dd", "git rev-parse --default -- HEAD~1.. --"},
+		{"git_rev_parse_default_head_range_dd", "git rev-parse --default HEAD HEAD~1.. --"},
+		{"git_rev_parse_prefix_dd_range_dd", "git rev-parse --prefix -- HEAD~1.. --"},
 	} {
 		t.Run("git_rev_range_allow/"+tc.name, func(t *testing.T) {
 			t.Parallel()

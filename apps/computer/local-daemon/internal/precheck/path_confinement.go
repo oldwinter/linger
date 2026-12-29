@@ -259,7 +259,7 @@ func isGitDiffMandatoryNonPathValueFlag(flag string) bool {
 		"--inter-hunk-context", "--output-indicator-new", "--output-indicator-old",
 		"--output-indicator-context", "--stat-width", "--stat-name-width",
 		"--stat-graph-width", "--stat-count", "--color-moved-ws", "--find-object",
-		"--max-depth":
+		"--max-depth", "--ignore-matching-lines":
 		return true
 	default:
 		return false
@@ -290,17 +290,20 @@ func isGitNonPathEqualsValueFlag(subcommand, name string) bool {
 		case "--format", "--pretty", "--tformat",
 			"--grep", "--grep-reflog", "--author", "--committer",
 			"--since", "--until", "--after", "--before", "--since-as-filter",
+			"--max-age", "--min-age",
 			"--date", "--encoding", "--max-count", "--skip",
 			"--min-parents", "--max-parents",
 			"--decorate-refs", "--decorate-refs-exclude", "--decorate",
-			"--branches", "--tags", "--remotes", "--glob", "--exclude":
+			"--branches", "--tags", "--remotes", "--glob", "--exclude",
+			"--exclude-hidden", "--diff-merges":
 			return true
 		}
 		return isGitDiffEqualsNonPathValueFlag(name)
 	case "shortlog":
 		switch name {
-		case "--format", "--grep", "--author",
-			"--since", "--until", "--after", "--before",
+		case "--format", "--grep", "--grep-reflog", "--author",
+			"--since", "--until", "--after", "--before", "--since-as-filter",
+			"--max-age", "--min-age",
 			"--date", "--encoding", "--max-count", "--skip",
 			"--group", "--branches", "--tags", "--remotes", "--glob", "--exclude":
 			return true
@@ -310,8 +313,17 @@ func isGitNonPathEqualsValueFlag(subcommand, name string) bool {
 		return isGitDiffEqualsNonPathValueFlag(name)
 	case "blame":
 		switch name {
-		case "--since", "--until", "--after", "--before",
-			"--date", "--encoding", "--abbrev":
+		case "--since", "--until", "--after", "--before", "--since-as-filter",
+			"--date", "--encoding", "--abbrev", "--ignore-rev",
+			"--diff-algorithm", "--reverse":
+			return true
+		}
+		return false
+	case "rev-parse":
+		switch name {
+		case "--abbrev-ref", "--short", "--branches", "--tags", "--remotes",
+			"--glob", "--exclude", "--exclude-hidden", "--disambiguate",
+			"--since", "--after", "--until", "--before", "--path-format":
 			return true
 		}
 		return false
@@ -348,20 +360,23 @@ func isGitNonPathEqualsValueFlag(subcommand, name string) bool {
 }
 
 // isGitSeparateNonPathValueFlag reports whether flag unconditionally requires a
-// separate following non-path value token for subcommand. Optional-argument
-// flags (such as --pretty on log/show, --merged/--contains on branch/tag, or
-// boolean shortlog -n / --committer) MUST NEVER be listed here because git
-// would parse the following token as a revision or pathspec.
+// separate following non-path value token for subcommand (and rejects a
+// flag-like token including "--"). Optional-argument flags (such as --pretty on
+// log/show, --abbrev-ref/--short/--branches/--tags/--remotes on rev-parse,
+// --merged/--contains on branch/tag, -M/-C/--abbrev on blame, or boolean
+// shortlog -n / --committer) MUST NEVER be listed here because git would parse
+// the following token as a revision or pathspec.
 func isGitSeparateNonPathValueFlag(subcommand, flag string) bool {
 	switch subcommand {
 	case "log", "show":
 		switch flag {
-		case "-n", "-S", "-G", "-I",
+		case "-n", "-S", "-G", "-I", "-l",
 			"--max-count", "--skip", "--grep", "--grep-reflog",
 			"--author", "--committer",
 			"--since", "--until", "--after", "--before", "--since-as-filter",
+			"--max-age", "--min-age",
 			"--date", "--encoding",
-			"--decorate-refs", "--decorate-refs-exclude":
+			"--glob", "--exclude", "--exclude-hidden", "--diff-merges":
 			return true
 		}
 		return isGitDiffMandatoryNonPathValueFlag(flag)
@@ -373,26 +388,29 @@ func isGitSeparateNonPathValueFlag(subcommand, flag string) bool {
 		return isGitDiffMandatoryNonPathValueFlag(flag)
 	case "rev-list":
 		switch flag {
-		case "-n", "-S", "-G", "-I",
+		case "-n", "-S", "-G", "-I", "-l",
 			"--max-count", "--skip", "--grep", "--grep-reflog",
 			"--author", "--committer",
 			"--since", "--until", "--after", "--before", "--since-as-filter",
-			"--date", "--encoding":
+			"--max-age", "--min-age",
+			"--date", "--encoding",
+			"--glob", "--exclude", "--exclude-hidden", "--diff-merges":
 			return true
 		}
-		return false
+		return isGitDiffMandatoryNonPathValueFlag(flag)
 	case "shortlog":
 		switch flag {
-		case "--max-count", "--skip", "--grep", "--author",
-			"--since", "--until", "--after", "--before",
+		case "--max-count", "--skip", "--grep", "--grep-reflog", "--author",
+			"--since", "--until", "--after", "--before", "--since-as-filter",
+			"--max-age", "--min-age",
 			"--date", "--encoding", "--group":
 			return true
 		}
 		return false
 	case "blame":
 		switch flag {
-		case "-L", "--since", "--until", "--after", "--before",
-			"--date", "--encoding":
+		case "-L", "--since", "--until", "--after", "--before", "--since-as-filter",
+			"--date", "--encoding", "--ignore-rev", "--diff-algorithm", "--reverse":
 			return true
 		}
 		return false
@@ -645,29 +663,120 @@ func isGitRevisionRangeSubcommand(subcommand string) bool {
 	}
 }
 
-func findGitDoubleDashIndex(subcommand string, subArgs []string) int {
-	expectPathNext := false
-	expectLineRangeNext := false
-	expectExcludePatternNext := false
-	expectNonPathValueNext := false
-	isLineLogSubcmd := subcommand == "log" || subcommand == "show"
+type gitNextArgKind uint8
 
+const (
+	gitNextArgNone gitNextArgKind = iota
+	gitNextArgPath
+	// gitNextArgAllowDoubleDashPath covers rev-parse separate path flags
+	// (`--prefix`, `--git-path`) whose real git parser unconditionally consumes
+	// argv[i+1] even when literal "--", while still rejecting other "-*" tokens
+	// and confining the value through ConfinePath.
+	gitNextArgAllowDoubleDashPath
+	gitNextArgLineRange
+	gitNextArgExcludePattern
+	gitNextArgNonPathValue
+	// gitNextArgAllowDoubleDashValue covers git separate value flags whose real
+	// parser unconditionally consumes argv[i+1] even when literal "--"
+	// (`rev-parse --default`, `log`/`show` `--decorate-refs`,
+	// `--decorate-refs-exclude`), while still rejecting other "-*" flag tokens.
+	gitNextArgAllowDoubleDashValue
+)
+
+type gitFlagAction struct {
+	nextKind      gitNextArgKind
+	inlineExclude string
+	hasExclude    bool
+	inlineRange   string
+	hasRange      bool
+}
+
+func isGitSeparateAllowDoubleDashPathFlag(subcommand, flag string) bool {
+	return subcommand == "rev-parse" && (flag == "--prefix" || flag == "--git-path")
+}
+
+func isGitSeparatePathValueFlag(subcommand, flag string) bool {
+	switch subcommand {
+	case "diff", "log", "show", "rev-list":
+		return flag == "--skip-to" || flag == "--rotate-to"
+	default:
+		return false
+	}
+}
+
+func isGitSeparateAllowDoubleDashValueFlag(subcommand, flag string) bool {
+	switch subcommand {
+	case "rev-parse":
+		return flag == "--default"
+	case "log", "show":
+		return flag == "--decorate-refs" || flag == "--decorate-refs-exclude"
+	default:
+		return false
+	}
+}
+
+// classifyGitSeparateValueFlag is the single authoritative classifier shared by
+// findGitDoubleDashIndex and validatePrecheckGit so both scans agree on every
+// flag that consumes a separate following token before `--`.
+func classifyGitSeparateValueFlag(subcommand, arg string) gitFlagAction {
+	if _, _, hasEq := strings.Cut(arg, "="); hasEq {
+		return gitFlagAction{}
+	}
+	if subcommand == "ls-files" {
+		if arg == "--exclude" {
+			return gitFlagAction{nextKind: gitNextArgExcludePattern}
+		}
+		if pattern, expectNext, ok := extractGitLSFilesExcludeShortArg(arg); ok {
+			if expectNext {
+				return gitFlagAction{nextKind: gitNextArgExcludePattern}
+			}
+			return gitFlagAction{inlineExclude: pattern, hasExclude: true}
+		}
+	}
+	if isGitSeparateAllowDoubleDashPathFlag(subcommand, arg) {
+		return gitFlagAction{nextKind: gitNextArgAllowDoubleDashPath}
+	}
+	if isGitSeparatePathValueFlag(subcommand, arg) {
+		return gitFlagAction{nextKind: gitNextArgPath}
+	}
+	if subcommand == "log" || subcommand == "show" {
+		if spec, expectNext, ok := extractGitLineRangeShortArg(arg); ok {
+			if expectNext {
+				return gitFlagAction{nextKind: gitNextArgLineRange}
+			}
+			return gitFlagAction{inlineRange: spec, hasRange: true}
+		}
+	}
+	if isGitSeparateAllowDoubleDashValueFlag(subcommand, arg) {
+		return gitFlagAction{nextKind: gitNextArgAllowDoubleDashValue}
+	}
+	if isGitSeparateNonPathValueFlag(subcommand, arg) {
+		return gitFlagAction{nextKind: gitNextArgNonPathValue}
+	}
+	return gitFlagAction{}
+}
+
+func validateGitNextValueToken(kind gitNextArgKind, arg string) error {
+	switch kind {
+	case gitNextArgPath, gitNextArgNonPathValue:
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			return fmt.Errorf("git flag requires a non-flag argument, got %q", arg)
+		}
+	case gitNextArgAllowDoubleDashPath, gitNextArgAllowDoubleDashValue:
+		if arg == "" || (strings.HasPrefix(arg, "-") && arg != "--") {
+			return fmt.Errorf("git flag requires a non-flag argument, got %q", arg)
+		}
+	}
+	return nil
+}
+
+func findGitDoubleDashIndex(subcommand string, subArgs []string) int {
+	pending := gitNextArgNone
 	for i, arg := range subArgs {
-		if expectPathNext {
-			expectPathNext = false
-			continue
-		}
-		if expectLineRangeNext {
-			expectLineRangeNext = false
-			continue
-		}
-		if expectExcludePatternNext {
-			expectExcludePatternNext = false
-			continue
-		}
-		if expectNonPathValueNext {
-			expectNonPathValueNext = false
-			if arg == "" || strings.HasPrefix(arg, "-") {
+		if pending != gitNextArgNone {
+			kind := pending
+			pending = gitNextArgNone
+			if err := validateGitNextValueToken(kind, arg); err != nil {
 				return -1
 			}
 			continue
@@ -678,37 +787,7 @@ func findGitDoubleDashIndex(subcommand string, subArgs []string) int {
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if _, _, hasEq := strings.Cut(arg, "="); hasEq {
-			continue
-		}
-		if subcommand == "ls-files" && arg == "--exclude" {
-			expectExcludePatternNext = true
-			continue
-		}
-		if subcommand == "ls-files" {
-			if _, expectNext, ok := extractGitLSFilesExcludeShortArg(arg); ok {
-				if expectNext {
-					expectExcludePatternNext = true
-				}
-				continue
-			}
-		}
-		if isGitSeparatePathValueFlag(arg) {
-			expectPathNext = true
-			continue
-		}
-		if isLineLogSubcmd {
-			if _, expectNext, ok := extractGitLineRangeShortArg(arg); ok {
-				if expectNext {
-					expectLineRangeNext = true
-				}
-				continue
-			}
-		}
-		if isGitSeparateNonPathValueFlag(subcommand, arg) {
-			expectNonPathValueNext = true
-			continue
-		}
+		pending = classifyGitSeparateValueFlag(subcommand, arg).nextKind
 	}
 	return -1
 }

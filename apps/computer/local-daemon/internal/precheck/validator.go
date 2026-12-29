@@ -378,39 +378,29 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	// paths, sticky short-flag paths, -L line-range file specs, and all
 	// positional arguments (including relative symlink paths before `--`).
 	afterDoubleDash := false
-	expectPathNext := false
-	expectLineRangeNext := false
-	expectExcludePatternNext := false
-	expectNonPathValueNext := false
-	isLineLogSubcmd := inv.Subcommand == "log" || inv.Subcommand == "show"
+	pending := gitNextArgNone
 	doubleDashIdx := findGitDoubleDashIndex(inv.Subcommand, inv.SubArgs)
 
 	for i, arg := range inv.SubArgs {
-		if expectPathNext {
-			expectPathNext = false
-			if err := confineRelative(arg); err != nil {
-				return fmt.Errorf("git flag path %q rejected: %w", arg, err)
-			}
-			continue
-		}
-		if expectLineRangeNext {
-			expectLineRangeNext = false
-			if err := confineGitLineRangeSpec(arg, resolvedRoot, effectiveDir); err != nil {
+		if pending != gitNextArgNone {
+			kind := pending
+			pending = gitNextArgNone
+			if err := validateGitNextValueToken(kind, arg); err != nil {
 				return err
 			}
-			continue
-		}
-		if expectExcludePatternNext {
-			expectExcludePatternNext = false
-			if err := validateGitExcludePattern(arg); err != nil {
-				return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
-			}
-			continue
-		}
-		if expectNonPathValueNext {
-			expectNonPathValueNext = false
-			if arg == "" || strings.HasPrefix(arg, "-") {
-				return fmt.Errorf("git flag requires a non-flag argument, got %q", arg)
+			switch kind {
+			case gitNextArgPath, gitNextArgAllowDoubleDashPath:
+				if err := confineRelative(arg); err != nil {
+					return fmt.Errorf("git flag path %q rejected: %w", arg, err)
+				}
+			case gitNextArgLineRange:
+				if err := confineGitLineRangeSpec(arg, resolvedRoot, effectiveDir); err != nil {
+					return err
+				}
+			case gitNextArgExcludePattern:
+				if err := validateGitExcludePattern(arg); err != nil {
+					return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
+				}
 			}
 			continue
 		}
@@ -442,36 +432,21 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				}
 				continue
 			}
-			if inv.Subcommand == "ls-files" && arg == "--exclude" {
-				expectExcludePatternNext = true
+			action := classifyGitSeparateValueFlag(inv.Subcommand, arg)
+			if action.nextKind != gitNextArgNone {
+				pending = action.nextKind
 				continue
 			}
-			if inv.Subcommand == "ls-files" {
-				if pattern, expectNext, ok := extractGitLSFilesExcludeShortArg(arg); ok {
-					if expectNext {
-						expectExcludePatternNext = true
-					} else if err := validateGitExcludePattern(pattern); err != nil {
-						return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
-					}
-					continue
+			if action.hasExclude {
+				if err := validateGitExcludePattern(action.inlineExclude); err != nil {
+					return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
 				}
-			}
-			if isGitSeparatePathValueFlag(arg) {
-				expectPathNext = true
 				continue
 			}
-			if isLineLogSubcmd {
-				if spec, expectNext, ok := extractGitLineRangeShortArg(arg); ok {
-					if expectNext {
-						expectLineRangeNext = true
-					} else if err := confineGitLineRangeSpec(spec, resolvedRoot, effectiveDir); err != nil {
-						return err
-					}
-					continue
+			if action.hasRange {
+				if err := confineGitLineRangeSpec(action.inlineRange, resolvedRoot, effectiveDir); err != nil {
+					return err
 				}
-			}
-			if isGitSeparateNonPathValueFlag(inv.Subcommand, arg) {
-				expectNonPathValueNext = true
 				continue
 			}
 			if (inv.Subcommand == "log" || inv.Subcommand == "show" || inv.Subcommand == "rev-list" || inv.Subcommand == "shortlog") &&
@@ -513,7 +488,7 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			return err
 		}
 	}
-	if expectPathNext || expectLineRangeNext || expectExcludePatternNext || expectNonPathValueNext {
+	if pending != gitNextArgNone {
 		return errors.New("git flag requires an argument")
 	}
 	return nil
@@ -522,15 +497,6 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 func isGitPathValueFlag(name string) bool {
 	switch name {
 	case "--relative", "--skip-to", "--rotate-to", "--prefix", "--git-path":
-		return true
-	default:
-		return false
-	}
-}
-
-func isGitSeparatePathValueFlag(flag string) bool {
-	switch flag {
-	case "--skip-to", "--rotate-to", "--prefix", "--git-path":
 		return true
 	default:
 		return false
