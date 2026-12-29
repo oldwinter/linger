@@ -399,6 +399,9 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 				break
 			}
 		}
+		if closeDelim == 0 && len(nextTok) < len(rawNextTok) {
+			return wsEnd + len(nextTok)
+		}
 		j = wsEnd
 	}
 	return j
@@ -439,8 +442,14 @@ func nextUnwrappedTokenIsBase64Continuation(s string, pos, limit int, prev byte)
 	if tok == "" || !isBase64OrPercentToken(tok) {
 		return false
 	}
-	if isOrdinaryProseWord(tok) || isKnownUppercaseProseOrAcronym(tok) {
+	if isOrdinaryProseWord(tok) {
 		return false
+	}
+	if isAllUpperASCIIWord(tok) {
+		dec, ok := decodeDataURIBase64Chunk(tok)
+		if !ok || !isValidAuditableTextBytes(dec) {
+			return false
+		}
 	}
 	return true
 }
@@ -456,7 +465,6 @@ func shouldStopUnwrappedBase64Continuation(
 	if *prefixNonText || j-payloadStart > 4096 {
 		return false
 	}
-	knownAcronym := isKnownUppercaseProseOrAcronym(nextTok)
 	allUpper := isAllUpperASCIIWord(nextTok)
 	pureWord := isPureASCIIWord(nextTok)
 	hasPad := strings.ContainsRune(nextTok, '=')
@@ -465,8 +473,6 @@ func shouldStopUnwrappedBase64Continuation(
 
 	stopCandidate := false
 	switch {
-	case !hasLineBreak && knownAcronym:
-		stopCandidate = true
 	case !hasLineBreak && allUpper:
 		if !nextAuditable || len(nextTok)%4 != 0 {
 			stopCandidate = true
@@ -477,7 +483,7 @@ func shouldStopUnwrappedBase64Continuation(
 			!nextUnwrappedTokenIsBase64Continuation(s, tokEnd, limit, prev) {
 			stopCandidate = true
 		}
-	case hasLineBreak && (knownAcronym || allUpper) && !nextAuditable:
+	case hasLineBreak && allUpper && !nextAuditable:
 		if !nextUnwrappedTokenIsBase64Continuation(s, tokEnd, limit, prev) {
 			stopCandidate = true
 		}

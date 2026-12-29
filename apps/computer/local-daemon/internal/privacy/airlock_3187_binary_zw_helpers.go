@@ -77,31 +77,6 @@ func isOrdinaryProseWord(tok string) bool {
 	return true
 }
 
-// isKnownUppercaseProseOrAcronym reports whether tok is a common uppercase
-// English prose word or technical acronym that frequently follows an inline
-// data: URI in normal prompts (e.g. "data:text/plain;base64,... JSON is ...").
-func isKnownUppercaseProseOrAcronym(tok string) bool {
-	switch tok {
-	case "JSON", "YAML", "YML", "HTTP", "HTTPS", "HTML", "XHTML", "REST", "GRPC", "GRAPHQL",
-		"TODO", "FIXME", "NOTE", "WARN", "INFO", "DEBUG", "ERROR",
-		"API", "SDK", "CLI", "GUI", "UI", "UX", "URL", "URI", "URN",
-		"SQL", "CSV", "TSV", "XML", "TOML", "INI", "ENV",
-		"UTF8", "UTF16", "UTF32", "ASCII", "BASE64", "HEX", "UUID", "JWT",
-		"TLS", "SSL", "SSH", "TCP", "UDP", "DNS", "IP",
-		"TEXT", "CODE", "TEST", "DATA", "FILE", "PATH", "BODY", "HEAD",
-		"POST", "GET", "PUT", "PATCH", "DELETE",
-		"TRUE", "FALSE", "NULL", "NONE",
-		"THIS", "THAT", "WITH", "FROM", "INTO",
-		"AND", "FOR", "THE", "NOT", "YES", "NO", "OK", "OR", "IN", "ON", "TO", "OF", "IS", "AS", "BY", "AT", "IF",
-		"ALL", "ANY", "END", "EOF", "SSE", "PDF", "PNG", "JPG", "JPEG", "GIF", "SVG", "WEBP", "ZIP", "GZIP", "TAR",
-		"MCP", "LLM", "AI", "OS", "CPU", "GPU", "RAM", "SSD",
-		"MD5", "SHA1", "SHA256", "SHA512", "HTTP1", "HTTP2", "HTTP3", "TLS12", "TLS13":
-		return true
-	default:
-		return false
-	}
-}
-
 // isAllUpperASCIIWord reports whether tok consists strictly of 2..16 uppercase
 // ASCII letters ([A-Z]).
 func isAllUpperASCIIWord(tok string) bool {
