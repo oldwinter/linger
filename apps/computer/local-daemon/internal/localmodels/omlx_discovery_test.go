@@ -1202,10 +1202,52 @@ func (b *trackingProbeReadCloser) Close() error {
 	return nil
 }
 
+type cancelOn101Body struct {
+	io.ReadCloser
+	cancel    context.CancelFunc
+	readCalls atomic.Int32
+}
+
+func (b *cancelOn101Body) Read(p []byte) (int, error) {
+	b.readCalls.Add(1)
+	b.cancel()
+	return b.ReadCloser.Read(p)
+}
+
+func (b *cancelOn101Body) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
+type cancelAfter101RoundTripper struct {
+	base           *http.Transport
+	cancel         context.CancelFunc
+	headersHandled chan struct{}
+	body           atomic.Pointer[cancelOn101Body]
+}
+
+func (rt *cancelAfter101RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusSwitchingProtocols && resp.Body != nil {
+		wrapped := &cancelOn101Body{ReadCloser: resp.Body, cancel: rt.cancel}
+		rt.body.Store(wrapped)
+		resp.Body = wrapped
+		select {
+		case <-rt.headersHandled:
+		default:
+			close(rt.headersHandled)
+		}
+	}
+	return resp, nil
+}
+
 func TestDiscoverOrCreateOMLXBackendProtocolSwitchDoesNotBlock(t *testing.T) {
-	runUpgradeCase := func(t *testing.T, cancelAfterHeaders time.Duration) {
+	runUpgradeCase := func(t *testing.T, cancelAfterHeaders bool) {
 		t.Helper()
-		headersFlushed := make(chan struct{})
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
@@ -1216,11 +1258,6 @@ func TestDiscoverOrCreateOMLXBackendProtocolSwitchDoesNotBlock(t *testing.T) {
 			w.WriteHeader(http.StatusSwitchingProtocols)
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
-			}
-			select {
-			case <-headersFlushed:
-			default:
-				close(headersFlushed)
 			}
 			<-release
 		}))
@@ -1253,35 +1290,54 @@ func TestDiscoverOrCreateOMLXBackendProtocolSwitchDoesNotBlock(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		if cancelAfterHeaders > 0 {
-			go func() {
-				select {
-				case <-headersFlushed:
-					timer := time.NewTimer(cancelAfterHeaders)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						cancel()
-					case <-release:
-					}
-				case <-release:
-				}
-			}()
+
+		var rt http.RoundTripper
+		var cancelRT *cancelAfter101RoundTripper
+		if cancelAfterHeaders {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = nil
+			tr.DisableKeepAlives = true
+			tr.DialContext = dialOMLXDiscoveryLoopback(900*time.Millisecond, nil)
+			defer tr.CloseIdleConnections()
+			cancelRT = &cancelAfter101RoundTripper{
+				base:           tr,
+				cancel:         cancel,
+				headersHandled: make(chan struct{}),
+			}
+			rt = cancelRT
 		}
 
 		var releasedByWatchdog atomic.Bool
-		watchdog := time.AfterFunc(2*time.Second, func() {
+		watchdog := time.AfterFunc(5*time.Second, func() {
 			releasedByWatchdog.Store(true)
 			closeRelease()
 		})
 		defer watchdog.Stop()
 
-		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(nil, 150*time.Millisecond, nil))
+		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(rt, 900*time.Millisecond, nil))
 		watchdog.Stop()
 		if releasedByWatchdog.Load() {
 			t.Fatal("HTTP 101 upgrade blocked probe past budget until server handler exited")
 		}
 		closeRelease()
+
+		if cancelRT != nil {
+			select {
+			case <-cancelRT.headersHandled:
+			default:
+				t.Fatal("expected client transport to observe HTTP 101 response headers")
+			}
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("ctx.Err() = %v, want context.Canceled after closing 101 body", ctx.Err())
+			}
+			if wrapped := cancelRT.body.Load(); wrapped == nil || wrapped.readCalls.Load() != 0 {
+				var reads int32
+				if wrapped != nil {
+					reads = wrapped.readCalls.Load()
+				}
+				t.Fatalf("101 response body Read() calls = %d, want 0", reads)
+			}
+		}
 
 		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
 			t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
@@ -1297,10 +1353,77 @@ func TestDiscoverOrCreateOMLXBackendProtocolSwitchDoesNotBlock(t *testing.T) {
 	}
 
 	t.Run("uncancelled_101_upgrade", func(t *testing.T) {
-		runUpgradeCase(t, 0)
+		runUpgradeCase(t, false)
 	})
-	t.Run("cancelled_20ms_after_101_headers", func(t *testing.T) {
-		runUpgradeCase(t, 20*time.Millisecond)
+	t.Run("cancelled_after_101_headers", func(t *testing.T) {
+		runUpgradeCase(t, true)
+	})
+	t.Run("cancelled_before_101_headers", func(t *testing.T) {
+		requestArrived := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			select {
+			case <-requestArrived:
+			default:
+				close(requestArrived)
+			}
+			<-release
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", "test")
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		}))
+		defer func() {
+			closeRelease()
+			srv.Close()
+		}()
+
+		parsed, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.Atoi(parsed.Port())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		settingsJSON, err := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"auth":   map[string]any{"api_key": "sk-user-external"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fx.settingsPath, settingsJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.settingsRaw = settingsJSON
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-requestArrived:
+				cancel()
+			case <-release:
+			}
+		}()
+
+		res, err := DiscoverOrCreateOMLXBackend(ctx, fx.options(nil, 2*time.Second, nil))
+		closeRelease()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled (res=%+v)", err, res)
+		}
+		if errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("pre-header canceled error %v must not match ErrOMLXAttachEndpointUnavailable", err)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("expected zero backend on pre-header cancel, got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
 	})
 	t.Run("non_200_and_html_media_type_close_once_without_reading_body", func(t *testing.T) {
 		largePayload := strings.Repeat("x", 10000)
@@ -2762,17 +2885,34 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 					})
 				})
 			}
+
+			// Single-family refusal on dual-stack localhost must fail closed because
+			// the sibling loopback family could still host a live oMLX listener.
+			v4Only := &net.OpError{
+				Op:   "dial",
+				Net:  "tcp4",
+				Addr: targetV4Addr,
+				Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+			}
+			v6Only := &net.OpError{
+				Op:   "dial",
+				Net:  "tcp6",
+				Addr: targetV6Addr,
+				Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+			}
+			if isOMLXProbeConnRefusedAtEndpointWithFamilies(v4Only, "http://localhost:18451/health", "darwin", true, true) {
+				t.Fatal("single-family IPv4 refusal must not classify as confirmed refusal on dual-stack localhost")
+			}
+			if isOMLXProbeConnRefusedAtEndpointWithFamilies(v6Only, "http://localhost:18451/health", "darwin", true, true) {
+				t.Fatal("single-family IPv6 refusal must not classify as confirmed refusal on dual-stack localhost")
+			}
+			if !isOMLXProbeConnRefusedAtEndpointWithFamilies(errors.Join(v4Only, v6Only), "http://localhost:18451/health", "darwin", true, true) {
+				t.Fatal("dual-stack IPv4+IPv6 refusal must classify as confirmed refusal on dual-stack localhost")
+			}
 		})
 
 		t.Run("real_closed_loopback_tcp_port_authorizes_managed_in_one_call", func(t *testing.T) {
-			ln, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			closedPort := ln.Addr().(*net.TCPAddr).Port
-			if err := ln.Close(); err != nil {
-				t.Fatal(err)
-			}
+			closedPort := pickClosedDualStackLoopbackPort(t)
 
 			for _, hostSetting := range []string{"127.0.0.1", "localhost"} {
 				t.Run("host_"+hostSetting, func(t *testing.T) {
@@ -3022,5 +3162,320 @@ func TestDiscoverOrCreateOMLXBackendMarkupRefusalAndBudgetInvariants(t *testing.
 				fx.assertZeroStateDirSideEffects(t)
 			}
 		})
+	})
+}
+
+func listenSingleFamilyLoopbackHTTPServer(t *testing.T, network, host string, handler http.Handler) (*httptest.Server, int) {
+	t.Helper()
+	otherNetwork := "tcp4"
+	otherHost := "127.0.0.1"
+	if network == "tcp4" {
+		otherNetwork = "tcp6"
+		otherHost = "::1"
+	}
+	var chosen net.Listener
+	var port int
+	for attempt := 0; attempt < 32; attempt++ {
+		lnPrimary, err := net.Listen(network, net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Fatalf("listen %s %s:0: %v", network, host, err)
+		}
+		candidatePort := lnPrimary.Addr().(*net.TCPAddr).Port
+		lnOther, otherErr := net.Listen(otherNetwork, net.JoinHostPort(otherHost, strconv.Itoa(candidatePort)))
+		if otherErr == nil {
+			_ = lnOther.Close()
+			chosen = lnPrimary
+			port = candidatePort
+			break
+		}
+		_ = lnPrimary.Close()
+	}
+	if chosen == nil {
+		t.Fatalf("failed to allocate port with closed sibling loopback family for %s %s", network, host)
+	}
+	srv := &httptest.Server{
+		Listener: chosen,
+		Config:   &http.Server{Handler: handler},
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv, port
+}
+
+func pickClosedDualStackLoopbackPort(t *testing.T) int {
+	t.Helper()
+	hasV4, hasV6 := detectOMLXLocalhostFamilies()
+	for attempt := 0; attempt < 32; attempt++ {
+		if hasV4 {
+			ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen tcp4 127.0.0.1:0: %v", err)
+			}
+			port := ln4.Addr().(*net.TCPAddr).Port
+			if hasV6 {
+				ln6, err6 := net.Listen("tcp6", net.JoinHostPort("::1", strconv.Itoa(port)))
+				if err6 != nil {
+					_ = ln4.Close()
+					continue
+				}
+				_ = ln6.Close()
+			}
+			_ = ln4.Close()
+			return port
+		}
+		ln6, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Fatalf("listen tcp6 [::1]:0: %v", err)
+		}
+		port := ln6.Addr().(*net.TCPAddr).Port
+		_ = ln6.Close()
+		return port
+	}
+	t.Fatal("failed to allocate dual-stack closed loopback port")
+	return 0
+}
+
+func TestDiscoverOrCreateOMLXBackendIPv6AndLocalhostRealListener(t *testing.T) {
+	var statusCode atomic.Int32
+	var healthHits atomic.Int32
+	statusCode.Store(http.StatusOK)
+
+	_, ipv6Port := listenSingleFamilyLoopbackHTTPServer(t, "tcp6", "::1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		healthHits.Add(1)
+		code := int(statusCode.Load())
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		if code == http.StatusOK {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"error":"busy"}`))
+	}))
+	wantIPv6BaseURL := fmt.Sprintf("http://[::1]:%d", ipv6Port)
+
+	writeHostPortSettings := func(t *testing.T, fx *omlxDiscoveryFixture, host string, port int) {
+		t.Helper()
+		settingsRaw, err := json.Marshal(map[string]any{
+			"server": map[string]any{"host": host, "port": port},
+			"auth":   map[string]any{"api_key": "sk-user-external"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fx.settingsPath, settingsRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.settingsRaw = settingsRaw
+	}
+
+	t.Run("::1_200", func(t *testing.T) {
+		statusCode.Store(http.StatusOK)
+		healthHits.Store(0)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "::1", ipv6Port)
+
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 300*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if err != nil {
+			t.Fatalf("::1_200 unexpected error: %v", err)
+		}
+		if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != wantIPv6BaseURL {
+			t.Fatalf("::1_200 result = %+v, want attached %q", res, wantIPv6BaseURL)
+		}
+		if got := healthHits.Load(); got != 1 {
+			t.Fatalf("::1_200 health hits = %d, want 1", got)
+		}
+		if !res.Backend.Healthy(context.Background()) {
+			t.Fatal("::1_200 attached backend Healthy() returned false")
+		}
+		fx.assertZeroManagedSubdirSideEffects(t)
+	})
+
+	t.Run("::1_503", func(t *testing.T) {
+		statusCode.Store(http.StatusServiceUnavailable)
+		healthHits.Store(0)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "::1", ipv6Port)
+
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 180*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("::1_503 err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+		}
+		var probeErr *OMLXAttachProbeError
+		if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeBusyStatus || probeErr.HTTPStatus != http.StatusServiceUnavailable || probeErr.Attempts != 2 {
+			t.Fatalf("::1_503 unexpected OMLXAttachProbeError: %+v", probeErr)
+		}
+		if got := healthHits.Load(); got != 2 {
+			t.Fatalf("::1_503 health hits = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("::1_503 expected zero backend (0 managed launches), got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("localhost_200", func(t *testing.T) {
+		statusCode.Store(http.StatusOK)
+		healthHits.Store(0)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "localhost", ipv6Port)
+
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 300*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if err != nil {
+			t.Fatalf("localhost_200 unexpected error: %v", err)
+		}
+		if res.Mode != OMLXDiscoveryAttached || res.Backend == nil || res.BaseURL != wantIPv6BaseURL {
+			t.Fatalf("localhost_200 result = %+v, want attached %q", res, wantIPv6BaseURL)
+		}
+		if got := healthHits.Load(); got != 1 {
+			t.Fatalf("localhost_200 health hits = %d, want 1", got)
+		}
+		if !res.Backend.Healthy(context.Background()) {
+			t.Fatal("localhost_200 attached backend Healthy() returned false")
+		}
+		fx.assertZeroManagedSubdirSideEffects(t)
+
+		// Direct probeOMLXHealthLoopback via http://localhost:<port> must also reach the IPv6 listener.
+		directOutcome := probeOMLXHealthLoopback(context.Background(), fmt.Sprintf("http://localhost:%d", ipv6Port), 300*time.Millisecond, nil)
+		if directOutcome.status != OMLXProbeHealthy {
+			t.Fatalf("probeOMLXHealthLoopback(localhost) = %+v, want healthy", directOutcome)
+		}
+	})
+
+	t.Run("localhost_503", func(t *testing.T) {
+		statusCode.Store(http.StatusServiceUnavailable)
+		healthHits.Store(0)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "localhost", ipv6Port)
+
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 180*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+			t.Fatalf("localhost_503 err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+		}
+		var probeErr *OMLXAttachProbeError
+		if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeBusyStatus || probeErr.HTTPStatus != http.StatusServiceUnavailable || probeErr.Attempts != 2 {
+			t.Fatalf("localhost_503 unexpected OMLXAttachProbeError: %+v", probeErr)
+		}
+		if got := healthHits.Load(); got != 2 {
+			t.Fatalf("localhost_503 health hits = %d, want 2", got)
+		}
+		if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+			t.Fatalf("localhost_503 expected zero backend (0 managed launches), got %+v", res)
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("bracketed_ipv6_host_200_and_503", func(t *testing.T) {
+		statusCode.Store(http.StatusOK)
+		healthHits.Store(0)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "[::1]", ipv6Port)
+
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 300*time.Millisecond, nil))
+		if err != nil || res.Mode != OMLXDiscoveryAttached || res.BaseURL != wantIPv6BaseURL {
+			t.Fatalf("bracketed [::1] 200 res=%+v err=%v, want attached %q", res, err, wantIPv6BaseURL)
+		}
+
+		statusCode.Store(http.StatusServiceUnavailable)
+		healthHits.Store(0)
+		fxBusy := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fxBusy, "[::1]", ipv6Port)
+		resBusy, errBusy := DiscoverOrCreateOMLXBackend(context.Background(), fxBusy.options(nil, 180*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if !errors.Is(errBusy, ErrOMLXAttachEndpointUnavailable) || resBusy.Backend != nil || healthHits.Load() != 2 {
+			t.Fatalf("bracketed [::1] 503 res=%+v err=%v hits=%d", resBusy, errBusy, healthHits.Load())
+		}
+		fxBusy.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("explicit_localhost_url_reaches_ipv6_only_listener", func(t *testing.T) {
+		statusCode.Store(http.StatusOK)
+		healthHits.Store(0)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		explicitURL := fmt.Sprintf("http://localhost:%d", ipv6Port)
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 300*time.Millisecond, map[string]string{
+			OMLXBaseURLEnvKey: explicitURL,
+		}))
+		if err != nil {
+			t.Fatalf("explicit localhost error: %v", err)
+		}
+		if res.Mode != OMLXDiscoveryExplicit || res.Backend == nil || res.BaseURL != explicitURL {
+			t.Fatalf("explicit localhost result = %+v, want explicit %q", res, explicitURL)
+		}
+		if got := healthHits.Load(); got != 0 {
+			t.Fatalf("explicit discovery must not probe before Healthy(), got %d hits", got)
+		}
+		if !res.Backend.Healthy(context.Background()) {
+			t.Fatal("explicit localhost backend Healthy() failed to reach IPv6-only listener")
+		}
+		fx.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("single_family_ipv4_listener_via_localhost_200_and_503", func(t *testing.T) {
+		var v4Status atomic.Int32
+		var v4Hits atomic.Int32
+		v4Status.Store(http.StatusOK)
+		_, ipv4Port := listenSingleFamilyLoopbackHTTPServer(t, "tcp4", "127.0.0.1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				http.NotFound(w, r)
+				return
+			}
+			v4Hits.Add(1)
+			code := int(v4Status.Load())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		wantIPv4BaseURL := fmt.Sprintf("http://127.0.0.1:%d", ipv4Port)
+
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "localhost", ipv4Port)
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 300*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if err != nil || res.Mode != OMLXDiscoveryAttached || res.BaseURL != wantIPv4BaseURL || v4Hits.Load() != 1 {
+			t.Fatalf("localhost->ipv4 200 res=%+v err=%v hits=%d, want attached %q", res, err, v4Hits.Load(), wantIPv4BaseURL)
+		}
+		fx.assertZeroManagedSubdirSideEffects(t)
+
+		v4Status.Store(http.StatusServiceUnavailable)
+		v4Hits.Store(0)
+		fxBusy := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fxBusy, "localhost", ipv4Port)
+		resBusy, errBusy := DiscoverOrCreateOMLXBackend(context.Background(), fxBusy.options(nil, 180*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if !errors.Is(errBusy, ErrOMLXAttachEndpointUnavailable) || resBusy.Backend != nil || v4Hits.Load() != 2 {
+			t.Fatalf("localhost->ipv4 503 res=%+v err=%v hits=%d, want ErrOMLXAttachEndpointUnavailable in 2 hits", resBusy, errBusy, v4Hits.Load())
+		}
+		fxBusy.assertZeroStateDirSideEffects(t)
+	})
+
+	t.Run("dual_stack_closed_port_localhost_authorizes_managed_fallback", func(t *testing.T) {
+		closedPort := pickClosedDualStackLoopbackPort(t)
+		fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+		writeHostPortSettings(t, &fx, "localhost", closedPort)
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 300*time.Millisecond, map[string]string{
+			OMLXAutoStartEnvKey: "true",
+		}))
+		if err != nil {
+			t.Fatalf("dual-stack closed port localhost error: %v", err)
+		}
+		if res.Mode != OMLXDiscoveryManaged || res.Backend == nil {
+			t.Fatalf("dual-stack closed port localhost result = %+v, want managed fallback", res)
+		}
+		fx.assertSettingsUntouched(t)
 	})
 }
