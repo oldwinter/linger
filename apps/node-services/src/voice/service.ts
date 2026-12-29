@@ -19,7 +19,10 @@ import {
   modelPackagesRoot,
 } from "../model-packages.js";
 import { mirrorHome } from "../paths.js";
-import { readLocalArenaOmlxDescriptor } from "../local-arena/omlx-runtime.js";
+import {
+  inspectLocalArenaOmlxDescriptor,
+  resolveArenaOmlxDescriptorPath,
+} from "../local-arena/omlx-runtime.js";
 import {
   assertLoopbackUrl,
   DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
@@ -50,7 +53,6 @@ import {
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 import {
   createSingleFlightProbe,
-  hasAsciiControlChars,
   isRedirectResponse,
   readResponseTextBounded,
   resolveCompanionLocalTtsEnv,
@@ -105,18 +107,8 @@ export function resolveCompanionLocalLlmEnv(
   env: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const result: Record<string, string> = {};
-  let descriptorFile = "";
-  for (const key of [
-    "LINGER_OMLX_DESCRIPTOR_FILE",
-    "MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE",
-    "OMLX_RUNTIME_DESCRIPTOR_FILE",
-  ] as const) {
-    const candidate = env[key]?.trim();
-    if (candidate && !hasAsciiControlChars(candidate)) {
-      descriptorFile = candidate;
-      break;
-    }
-  }
+  const descriptorFile =
+    resolveArenaOmlxDescriptorPath({ environment: env }) ?? "";
   if (descriptorFile) {
     result.LINGER_OMLX_DESCRIPTOR_FILE = descriptorFile;
   }
@@ -138,23 +130,24 @@ export function resolveCompanionLocalLlmEnv(
   }
 
   if (descriptorFile) {
-    const descriptor = readLocalArenaOmlxDescriptor(
+    const descriptorState = inspectLocalArenaOmlxDescriptor(
       descriptorFile,
       assertLoopbackUrl,
     );
-    if (descriptor?.baseUrl) {
+    if (descriptorState.kind === "omlx") {
       try {
-        assertLoopbackUrl(descriptor.baseUrl);
+        assertLoopbackUrl(descriptorState.descriptor.baseUrl);
         result.VOICE_LOCAL_LLM_URL = normalizeLoopbackChatCompletionsUrl(
-          descriptor.baseUrl,
+          descriptorState.descriptor.baseUrl,
         ).toString();
         return result;
       } catch {
         // Ignore invalid descriptor URL and fall back to default loopback oMLX.
       }
     }
-    // Forward default loopback URL even when the daemon has not written
-    // omlx-runtime.json yet so HttpLoopbackLlmClient picks it up on demand.
+    // Forward default loopback URL when the daemon has not written an oMLX
+    // descriptor yet or while a retrieval-only fallback owns omlx-runtime.json,
+    // so HttpLoopbackLlmClient stays wired without hitting the retrieval proxy.
     result.VOICE_LOCAL_LLM_URL = DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
   }
 

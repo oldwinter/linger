@@ -713,13 +713,15 @@ export function startOmlxAvailabilitySync(
       component: "omlx-availability-sync",
     });
 
-  const configuredRawUrl =
+  const explicitRawUrl =
     options.loopbackLlmUrl?.trim() ||
     env.LOCAL_AI_LAB_LLM_URL?.trim() ||
     env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
-    env.OMLX_BASE_URL?.trim() ||
-    DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+    env.OMLX_BASE_URL?.trim();
+  const configuredRawUrl =
+    explicitRawUrl || DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
   const configuredUrl = normalizeLoopbackChatCompletionsUrl(configuredRawUrl);
+  const hasExplicitUrlOverride = Boolean(explicitRawUrl);
 
   const descriptorCache = new ArenaOmlxDescriptorCache({
     assertLoopback: assertLoopbackUrl,
@@ -744,12 +746,33 @@ export function startOmlxAvailabilitySync(
         const target = resolveLoopbackOmlxTarget({
           configuredUrl,
           defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+          hasExplicitUrlOverride,
           descriptorFile: options.descriptorFile,
           environment: env,
           cache: descriptorCache,
           assertLoopback: assertLoopbackUrl,
           normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
         });
+        if (target.nonChatDescriptorProvider) {
+          if (stopped || stopController.signal.aborted) {
+            return options.runtimeBridge.getAvailability();
+          }
+          const current = options.runtimeBridge.getAvailability();
+          const changed =
+            !hasSyncedOnce ||
+            current.localModelAvailable !== false ||
+            current.activeLocalModelId !== null;
+          hasSyncedOnce = true;
+          if (!changed) {
+            return current;
+          }
+          // Retrieval fallback proxies hold their own resident weights; clear
+          // chat availability without zeroing activeLocalModelBytes.
+          return options.runtimeBridge.updateAvailability({
+            localModelAvailable: false,
+            activeLocalModelId: null,
+          });
+        }
         const baseRootUrl = normalizeLoopbackRootUrl(target.endpointUrl);
         const probed = await probeLoopbackOmlxAvailability({
           baseRootUrl,

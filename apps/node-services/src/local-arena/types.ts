@@ -208,6 +208,19 @@ export class ArenaPayloadTooLargeError extends Error {
   }
 }
 
+export class LocalChatRuntimeUnavailableError extends Error {
+  readonly code = "local_chat_runtime_unavailable";
+  readonly descriptorProvider: string;
+
+  constructor(descriptorProvider: string) {
+    super(
+      `Local chat model runtime is unavailable while runtime descriptor provider is "${descriptorProvider}"`,
+    );
+    this.name = "LocalChatRuntimeUnavailableError";
+    this.descriptorProvider = descriptorProvider;
+  }
+}
+
 /** Reads an HTTP request body as UTF-8 text while enforcing a hard byte limit. */
 export async function readBoundedArenaText(
   request: Request,
@@ -443,6 +456,7 @@ export function createLoopbackLlmCaller(
     nowMs,
   });
   const modelResolver = new LoopbackServedModelResolver(nowMs);
+  let lastDescriptorGeneration = descriptorCache.generation;
   const timeoutMs =
     options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
       ? Math.min(10 * 60 * 1000, Math.max(50, Math.trunc(options.timeoutMs)))
@@ -491,6 +505,16 @@ export function createLoopbackLlmCaller(
         assertLoopback: assertLoopbackUrl,
         normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
       });
+      if (descriptorCache.generation !== lastDescriptorGeneration) {
+        lastDescriptorGeneration = descriptorCache.generation;
+        modelResolver.clear();
+      }
+      if (runtime.nonChatDescriptorProvider) {
+        modelResolver.clear();
+        throw new LocalChatRuntimeUnavailableError(
+          runtime.nonChatDescriptorProvider,
+        );
+      }
 
       const resolvedModelId = await modelResolver.resolveModelId({
         requestedModelId: request.modelId,

@@ -299,4 +299,265 @@ describe("omlx-availability-sync", () => {
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(probeCount).toBe(countAfterStop);
   });
+
+  it("separates provider=onnx-runtime retrieval descriptors from oMLX probes, preserves retrieval memory bytes, honors explicit chat URLs, and recovers across oMLX <-> onnx-runtime transitions", async () => {
+    const dir = await makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const onnxKeyFile = path.join(dir, "onnx-retrieval-api-key");
+    const omlxKey1 = "omlx-secret-phase-1";
+    const omlxKey2 = "omlx-secret-phase-3";
+    const onnxKey = "onnx-retrieval-canary-do-not-inherit";
+    await fs.writeFile(onnxKeyFile, `${onnxKey}\n`, { mode: 0o600 });
+
+    let nowMs = 1_000;
+    const seenUrls: string[] = [];
+    const seenAuths: Array<string | null> = [];
+    let currentExpectedKey = omlxKey1;
+    let currentServedModel = "mlx-community/Qwen3-14B-4bit";
+    let currentModelBytes = 10 * 1024 ** 3;
+
+    const toUrl = (input: URL | RequestInfo): string =>
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = toUrl(input);
+      const headers = new Headers(init?.headers);
+      const auth = headers.get("authorization");
+      seenUrls.push(url);
+      seenAuths.push(auth);
+
+      if (url.startsWith("http://127.0.0.1:41234")) {
+        return new Response("ONNX proxy has no oMLX status endpoints", {
+          status: 404,
+        });
+      }
+      if (url.startsWith("http://127.0.0.1:11434")) {
+        if (url.endsWith("/v1/models/status")) {
+          return Response.json({
+            model_memory_used: 4 * 1024 ** 3,
+            models: [
+              {
+                id: "standalone-qwen3-4b",
+                model_type: "llm",
+                loaded: true,
+                memory_bytes: 4 * 1024 ** 3,
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }
+      if (auth !== `Bearer ${currentExpectedKey}`) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      if (url.endsWith("/v1/models/status")) {
+        return Response.json({
+          model_memory_used: currentModelBytes,
+          models: [
+            {
+              id: currentServedModel,
+              model_type: "llm",
+              loaded: true,
+              memory_bytes: currentModelBytes,
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const logger = createJsonLogger({
+      service: "node-services-test",
+      level: "off",
+    });
+    const runtimeBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+
+    // 1. Direct provider: "onnx-runtime" (and uppercase/whitespace variant) -> 0 oMLX probes and preserves resident retrieval bytes.
+    runtimeBridge.updateAvailability({
+      localModelAvailable: true,
+      activeLocalModelId: "stale-chat-model",
+      activeLocalModelBytes: 640 * 1024 ** 2,
+    });
+    await fs.writeFile(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        provider: "onnx-runtime",
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: onnxKeyFile,
+        embedding_model: "qwen3-embedding-0.6b-onnx",
+      }),
+      { mode: 0o600 },
+    );
+
+    const syncer = startOmlxAvailabilitySync({
+      runtimeBridge,
+      descriptorFile: descriptorPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+      logger,
+    });
+
+    try {
+      const onnxSnap1 = await syncer.syncNow();
+      expect(seenUrls).toHaveLength(0);
+      expect(onnxSnap1.localModelAvailable).toBe(false);
+      expect(onnxSnap1.effectiveLocalAvailable).toBe(false);
+      expect(onnxSnap1.activeLocalModelId).toBeNull();
+      expect(onnxSnap1.activeLocalModelBytes).toBe(640 * 1024 ** 2);
+
+      // Uppercase/whitespace provider variant after cache expiry -> still 0 probes.
+      nowMs += 10_000;
+      await fs.writeFile(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "  ONNX-RUNTIME \n",
+          base_url: "http://127.0.0.1:41234",
+          api_key_file: onnxKeyFile,
+          rerank_model: "qwen3-reranker-0.6b-onnx",
+        }),
+        { mode: 0o600 },
+      );
+      const onnxSnap2 = await syncer.syncNow();
+      expect(seenUrls).toHaveLength(0);
+      expect(onnxSnap2.localModelAvailable).toBe(false);
+      expect(onnxSnap2.activeLocalModelId).toBeNull();
+      expect(onnxSnap2.activeLocalModelBytes).toBe(640 * 1024 ** 2);
+
+      // 2. Transition onnx-runtime -> explicit provider: "omlx" after cache expiry.
+      nowMs += 10_000;
+      await fs.writeFile(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "  oMLX ",
+          base_url: "http://127.0.0.1:8123",
+          api_key: omlxKey1,
+          chat_model: currentServedModel,
+        }),
+        { mode: 0o600 },
+      );
+      const omlxSnap1 = await syncer.syncNow();
+      expect(omlxSnap1.localModelAvailable).toBe(true);
+      expect(omlxSnap1.activeLocalModelId).toBe("mlx-community/Qwen3-14B-4bit");
+      expect(omlxSnap1.activeLocalModelBytes).toBe(10 * 1024 ** 3);
+      expect(seenUrls).toEqual(["http://127.0.0.1:8123/v1/models/status"]);
+
+      // 3. Transition oMLX -> onnx-runtime after cache expiry clears stale chat ID without zeroing memory bytes or probing ONNX.
+      seenUrls.length = 0;
+      seenAuths.length = 0;
+      nowMs += 10_000;
+      await fs.writeFile(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "onnx-runtime",
+          base_url: "http://127.0.0.1:41234",
+          api_key_file: onnxKeyFile,
+          embedding_model: "qwen3-embedding-0.6b-onnx",
+        }),
+        { mode: 0o600 },
+      );
+      const onnxSnap3 = await syncer.syncNow();
+      expect(seenUrls).toHaveLength(0);
+      expect(onnxSnap3.localModelAvailable).toBe(false);
+      expect(onnxSnap3.activeLocalModelId).toBeNull();
+      expect(onnxSnap3.activeLocalModelBytes).toBe(10 * 1024 ** 3);
+
+      // External retrieval memory updates remain intact across subsequent onnx-runtime syncs.
+      runtimeBridge.updateAvailability({
+        activeLocalModelBytes: 768 * 1024 ** 2,
+      });
+      nowMs += 10_000;
+      const onnxSnap4 = await syncer.syncNow();
+      expect(seenUrls).toHaveLength(0);
+      expect(onnxSnap4.activeLocalModelId).toBeNull();
+      expect(onnxSnap4.activeLocalModelBytes).toBe(768 * 1024 ** 2);
+
+      // Empty or malformed descriptor JSON degrades cleanly without inheriting ONNX keyfile.
+      for (const badRaw of ["", "{broken-json"]) {
+        nowMs += 10_000;
+        await fs.writeFile(descriptorPath, badRaw, { mode: 0o600 });
+        const badSnap = await syncer.syncNow();
+        expect(badSnap.localModelAvailable).toBe(false);
+        expect(badSnap.activeLocalModelId).toBeNull();
+        expect(seenAuths).not.toContain(`Bearer ${onnxKey}`);
+      }
+      seenUrls.length = 0;
+      seenAuths.length = 0;
+
+      // 4. Transition onnx-runtime -> legacy oMLX (omitted provider) recovers cleanly.
+      nowMs += 10_000;
+      currentExpectedKey = omlxKey2;
+      currentServedModel = "mlx-community/Qwen3-8B-4bit";
+      currentModelBytes = 6 * 1024 ** 3;
+      await fs.writeFile(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          base_url: "http://127.0.0.1:8456",
+          api_key: omlxKey2,
+          chat_model: currentServedModel,
+        }),
+        { mode: 0o600 },
+      );
+      const omlxSnap2 = await syncer.syncNow();
+      expect(omlxSnap2.localModelAvailable).toBe(true);
+      expect(omlxSnap2.activeLocalModelId).toBe("mlx-community/Qwen3-8B-4bit");
+      expect(omlxSnap2.activeLocalModelBytes).toBe(6 * 1024 ** 3);
+      expect(seenUrls).toEqual(["http://127.0.0.1:8456/v1/models/status"]);
+      expect(seenAuths).not.toContain(`Bearer ${onnxKey}`);
+    } finally {
+      await syncer.stop();
+    }
+
+    // 5. Explicit user-configured chat URL override alongside onnx-runtime descriptor works without inheriting ONNX keyfile.
+    seenUrls.length = 0;
+    seenAuths.length = 0;
+    await fs.writeFile(
+      descriptorPath,
+      JSON.stringify({
+        version: 1,
+        provider: "onnx-runtime",
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: onnxKeyFile,
+        embedding_model: "qwen3-embedding-0.6b-onnx",
+      }),
+      { mode: 0o600 },
+    );
+    const explicitBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    const explicitSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: explicitBridge,
+      loopbackLlmUrl: "http://127.0.0.1:11434",
+      descriptorFile: descriptorPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+      logger,
+    });
+    try {
+      const explicitSnap = await explicitSyncer.syncNow();
+      expect(explicitSnap.localModelAvailable).toBe(true);
+      expect(explicitSnap.activeLocalModelId).toBe("standalone-qwen3-4b");
+      expect(explicitSnap.activeLocalModelBytes).toBe(4 * 1024 ** 3);
+      expect(seenUrls).toEqual(["http://127.0.0.1:11434/v1/models/status"]);
+      expect(seenAuths).toEqual([null]);
+    } finally {
+      await explicitSyncer.stop();
+    }
+  });
 });

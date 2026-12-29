@@ -20,11 +20,26 @@ export interface LocalArenaOmlxDescriptor {
   readonly decisionModel?: string;
 }
 
+export type LocalArenaOmlxDescriptorState =
+  | {
+      readonly kind: "omlx";
+      readonly descriptor: LocalArenaOmlxDescriptor;
+    }
+  | {
+      readonly kind: "non_chat_provider";
+      readonly provider: string;
+      readonly baseUrl?: string;
+    }
+  | {
+      readonly kind: "absent";
+    };
+
 export interface ResolvedLoopbackOmlxTarget {
   readonly endpointUrl: URL;
   readonly apiKey?: string;
   readonly chatModel?: string;
   readonly decisionModel?: string;
+  readonly nonChatDescriptorProvider?: string;
 }
 
 function hasControlChars(value: string): boolean {
@@ -163,11 +178,41 @@ function resolveEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
+function classifyDescriptorProvider(
+  rawProvider: unknown,
+):
+  | { readonly kind: "omlx" }
+  | { readonly kind: "non_chat_provider"; readonly provider: string }
+  | { readonly kind: "invalid" } {
+  if (rawProvider === undefined || rawProvider === null) {
+    return { kind: "omlx" };
+  }
+  if (typeof rawProvider !== "string") {
+    return { kind: "invalid" };
+  }
+  const trimmed = rawProvider.trim();
+  if (trimmed.length === 0) {
+    return { kind: "omlx" };
+  }
+  if (hasControlChars(trimmed)) {
+    return { kind: "invalid" };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (
+    normalized === "omlx" ||
+    normalized.startsWith("omlx-") ||
+    normalized.startsWith("localmodels-lib-omlx")
+  ) {
+    return { kind: "omlx" };
+  }
+  return { kind: "non_chat_provider", provider: normalized };
+}
+
 function parseDescriptorContent(
   raw: string,
   assertLoopback: (rawUrl: string) => URL,
 ): {
-  readonly descriptor?: LocalArenaOmlxDescriptor;
+  readonly state: LocalArenaOmlxDescriptorState;
   readonly apiKeyFile?: string;
   readonly apiKeyFileMtimeMs: number;
   readonly apiKeyFileSize: number;
@@ -176,20 +221,70 @@ function parseDescriptorContent(
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+    return {
+      state: { kind: "absent" },
+      apiKeyFileMtimeMs: -1,
+      apiKeyFileSize: -1,
+    };
   }
   if (!isRecord(parsed) || parsed.version !== 1) {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+    return {
+      state: { kind: "absent" },
+      apiKeyFileMtimeMs: -1,
+      apiKeyFileSize: -1,
+    };
   }
+
+  // Classify provider before touching api_key or api_key_file so non-chat
+  // retrieval fallback credentials are never read or inherited by chat callers.
+  const providerClassification = classifyDescriptorProvider(parsed.provider);
+  if (providerClassification.kind === "invalid") {
+    return {
+      state: { kind: "absent" },
+      apiKeyFileMtimeMs: -1,
+      apiKeyFileSize: -1,
+    };
+  }
+  if (providerClassification.kind === "non_chat_provider") {
+    let nonChatBaseUrl: string | undefined;
+    const rawNonChatBase = normalizeOptionalString(parsed.base_url);
+    if (rawNonChatBase) {
+      try {
+        nonChatBaseUrl = assertLoopback(rawNonChatBase)
+          .toString()
+          .replace(/\/+$/u, "");
+      } catch {
+        nonChatBaseUrl = undefined;
+      }
+    }
+    return {
+      state: {
+        kind: "non_chat_provider",
+        provider: providerClassification.provider,
+        ...(nonChatBaseUrl ? { baseUrl: nonChatBaseUrl } : {}),
+      },
+      apiKeyFileMtimeMs: -1,
+      apiKeyFileSize: -1,
+    };
+  }
+
   const rawBaseUrl = normalizeOptionalString(parsed.base_url);
   if (!rawBaseUrl) {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+    return {
+      state: { kind: "absent" },
+      apiKeyFileMtimeMs: -1,
+      apiKeyFileSize: -1,
+    };
   }
   let validatedBase: URL;
   try {
     validatedBase = assertLoopback(rawBaseUrl);
   } catch {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+    return {
+      state: { kind: "absent" },
+      apiKeyFileMtimeMs: -1,
+      apiKeyFileSize: -1,
+    };
   }
 
   let apiKey = normalizeOptionalString(parsed.api_key);
@@ -207,12 +302,15 @@ function parseDescriptorContent(
   const decisionModel = normalizeOptionalString(parsed.decision_model);
 
   return {
-    descriptor: {
-      version: 1,
-      baseUrl: validatedBase.toString().replace(/\/+$/u, ""),
-      ...(apiKey ? { apiKey } : {}),
-      ...(chatModel ? { chatModel } : {}),
-      ...(decisionModel ? { decisionModel } : {}),
+    state: {
+      kind: "omlx",
+      descriptor: {
+        version: 1,
+        baseUrl: validatedBase.toString().replace(/\/+$/u, ""),
+        ...(apiKey ? { apiKey } : {}),
+        ...(chatModel ? { chatModel } : {}),
+        ...(decisionModel ? { decisionModel } : {}),
+      },
     },
     apiKeyFile,
     apiKeyFileMtimeMs,
@@ -221,15 +319,16 @@ function parseDescriptorContent(
 }
 
 /**
- * Reads and validates a single snapshot of the daemon-managed `omlx-runtime.json`
- * v1 descriptor, rejecting symlinks, oversized files, and non-loopback URLs.
+ * Inspects a single snapshot of `omlx-runtime.json`, distinguishing oMLX chat
+ * descriptors from explicit non-chat retrieval fallback descriptors without
+ * reading non-chat API keyfiles.
  */
-export function readLocalArenaOmlxDescriptor(
+export function inspectLocalArenaOmlxDescriptor(
   descriptorPath: string | undefined,
   assertLoopback: (rawUrl: string) => URL,
-): LocalArenaOmlxDescriptor | undefined {
+): LocalArenaOmlxDescriptorState {
   const trimmed = descriptorPath?.trim() ?? "";
-  if (!trimmed || hasControlChars(trimmed)) return undefined;
+  if (!trimmed || hasControlChars(trimmed)) return { kind: "absent" };
   try {
     const stat = lstatSync(trimmed);
     if (
@@ -238,13 +337,26 @@ export function readLocalArenaOmlxDescriptor(
       stat.size <= 0 ||
       stat.size > MAX_OMLX_DESCRIPTOR_BYTES
     ) {
-      return undefined;
+      return { kind: "absent" };
     }
     const raw = readFileSync(trimmed, "utf8");
-    return parseDescriptorContent(raw, assertLoopback).descriptor;
+    return parseDescriptorContent(raw, assertLoopback).state;
   } catch {
-    return undefined;
+    return { kind: "absent" };
   }
+}
+
+/**
+ * Reads and validates a single snapshot of the daemon-managed `omlx-runtime.json`
+ * v1 descriptor, rejecting symlinks, oversized files, non-loopback URLs, and
+ * non-chat retrieval fallback descriptors.
+ */
+export function readLocalArenaOmlxDescriptor(
+  descriptorPath: string | undefined,
+  assertLoopback: (rawUrl: string) => URL,
+): LocalArenaOmlxDescriptor | undefined {
+  const state = inspectLocalArenaOmlxDescriptor(descriptorPath, assertLoopback);
+  return state.kind === "omlx" ? state.descriptor : undefined;
 }
 
 /**
@@ -257,12 +369,14 @@ export class ArenaOmlxDescriptorCache {
   readonly #refreshIntervalMs: number;
   #lastPath = "";
   #lastCheckAt = -1;
+  #lastIno = -1;
   #lastMtimeMs = -1;
   #lastSize = -1;
   #lastApiKeyFile: string | undefined;
   #lastApiKeyFileMtimeMs = -1;
   #lastApiKeyFileSize = -1;
-  #descriptor: LocalArenaOmlxDescriptor | undefined;
+  #state: LocalArenaOmlxDescriptorState = { kind: "absent" };
+  #generation = 0;
 
   constructor(options: {
     readonly assertLoopback: (rawUrl: string) => URL;
@@ -275,13 +389,18 @@ export class ArenaOmlxDescriptorCache {
       options.refreshIntervalMs ?? DEFAULT_OMLX_DESCRIPTOR_REFRESH_MS;
   }
 
-  read(
-    descriptorPath: string | undefined,
-  ): LocalArenaOmlxDescriptor | undefined {
+  get generation(): number {
+    return this.#generation;
+  }
+
+  readState(descriptorPath: string | undefined): LocalArenaOmlxDescriptorState {
     const trimmed = descriptorPath?.trim() ?? "";
     if (!trimmed) {
+      if (this.#lastPath !== "" || this.#state.kind !== "absent") {
+        this.#generation += 1;
+      }
       this.#clear();
-      return undefined;
+      return { kind: "absent" };
     }
     const now = this.#nowMs();
     if (
@@ -289,11 +408,12 @@ export class ArenaOmlxDescriptorCache {
       this.#lastCheckAt >= 0 &&
       now - this.#lastCheckAt < this.#refreshIntervalMs
     ) {
-      return this.#descriptor;
+      return this.#state;
     }
     if (trimmed !== this.#lastPath) {
       this.#clear();
       this.#lastPath = trimmed;
+      this.#generation += 1;
     }
     this.#lastCheckAt = now;
 
@@ -301,10 +421,11 @@ export class ArenaOmlxDescriptorCache {
     try {
       stat = lstatSync(trimmed);
     } catch {
-      this.#descriptor = undefined;
-      this.#lastMtimeMs = -1;
-      this.#lastSize = -1;
-      return undefined;
+      if (this.#state.kind !== "absent") {
+        this.#generation += 1;
+      }
+      this.#resetCachedDescriptor();
+      return { kind: "absent" };
     }
     if (
       stat.isSymbolicLink() ||
@@ -312,14 +433,19 @@ export class ArenaOmlxDescriptorCache {
       stat.size <= 0 ||
       stat.size > MAX_OMLX_DESCRIPTOR_BYTES
     ) {
-      this.#descriptor = undefined;
-      this.#lastMtimeMs = -1;
-      this.#lastSize = -1;
-      return undefined;
+      if (this.#state.kind !== "absent") {
+        this.#generation += 1;
+      }
+      this.#resetCachedDescriptor();
+      return { kind: "absent" };
     }
 
-    if (stat.mtimeMs === this.#lastMtimeMs && stat.size === this.#lastSize) {
-      if (this.#lastApiKeyFile && this.#descriptor) {
+    if (
+      stat.ino === this.#lastIno &&
+      stat.mtimeMs === this.#lastMtimeMs &&
+      stat.size === this.#lastSize
+    ) {
+      if (this.#lastApiKeyFile && this.#state.kind === "omlx") {
         let keyMtimeMs = -1;
         let keySize = -1;
         try {
@@ -341,46 +467,62 @@ export class ArenaOmlxDescriptorCache {
           keyMtimeMs === this.#lastApiKeyFileMtimeMs &&
           keySize === this.#lastApiKeyFileSize
         ) {
-          return this.#descriptor;
+          return this.#state;
         }
       } else {
-        return this.#descriptor;
+        return this.#state;
       }
     }
 
     try {
       const raw = readFileSync(trimmed, "utf8");
       const parsed = parseDescriptorContent(raw, this.#assertLoopback);
-      this.#descriptor = parsed.descriptor;
+      this.#state = parsed.state;
+      this.#lastIno = stat.ino;
       this.#lastMtimeMs = stat.mtimeMs;
       this.#lastSize = stat.size;
       this.#lastApiKeyFile = parsed.apiKeyFile;
       this.#lastApiKeyFileMtimeMs = parsed.apiKeyFileMtimeMs;
       this.#lastApiKeyFileSize = parsed.apiKeyFileSize;
-      return this.#descriptor;
+      this.#generation += 1;
+      return this.#state;
     } catch {
-      this.#descriptor = undefined;
-      this.#lastMtimeMs = -1;
-      this.#lastSize = -1;
-      return undefined;
+      if (this.#state.kind !== "absent") {
+        this.#generation += 1;
+      }
+      this.#resetCachedDescriptor();
+      return { kind: "absent" };
     }
   }
 
-  #clear(): void {
-    this.#lastPath = "";
-    this.#lastCheckAt = -1;
+  read(
+    descriptorPath: string | undefined,
+  ): LocalArenaOmlxDescriptor | undefined {
+    const state = this.readState(descriptorPath);
+    return state.kind === "omlx" ? state.descriptor : undefined;
+  }
+
+  #resetCachedDescriptor(): void {
+    this.#state = { kind: "absent" };
+    this.#lastIno = -1;
     this.#lastMtimeMs = -1;
     this.#lastSize = -1;
     this.#lastApiKeyFile = undefined;
     this.#lastApiKeyFileMtimeMs = -1;
     this.#lastApiKeyFileSize = -1;
-    this.#descriptor = undefined;
+  }
+
+  #clear(): void {
+    this.#lastPath = "";
+    this.#lastCheckAt = -1;
+    this.#resetCachedDescriptor();
   }
 }
 
 export function resolveLoopbackOmlxTarget(options: {
   readonly configuredUrl: URL;
   readonly defaultUrl: string;
+  readonly hasExplicitUrlOverride?: boolean;
   readonly explicitApiKey?: string;
   readonly descriptorFile?: string;
   readonly environment?: NodeJS.ProcessEnv;
@@ -393,14 +535,53 @@ export function resolveLoopbackOmlxTarget(options: {
     descriptorFile: options.descriptorFile,
     environment: env,
   });
-  const descriptor = options.cache.read(descriptorPath);
+  const descriptorState = options.cache.readState(descriptorPath);
+  const hasEnvUrlOverride = Boolean(
+    env.LOCAL_AI_LAB_LLM_URL?.trim() ||
+    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
+    env.OMLX_BASE_URL?.trim(),
+  );
+  const isDefaultTarget =
+    !options.hasExplicitUrlOverride &&
+    !hasEnvUrlOverride &&
+    options.configuredUrl.toString() === options.defaultUrl;
 
+  if (descriptorState.kind === "non_chat_provider") {
+    let matchesNonChatOrigin = false;
+    if (descriptorState.baseUrl) {
+      try {
+        const nonChatUrl = options.assertLoopback(descriptorState.baseUrl);
+        matchesNonChatOrigin = sameLoopbackOrigin(
+          options.configuredUrl,
+          nonChatUrl,
+        );
+      } catch {
+        matchesNonChatOrigin = false;
+      }
+    }
+    if (isDefaultTarget || matchesNonChatOrigin) {
+      return {
+        endpointUrl: options.configuredUrl,
+        nonChatDescriptorProvider: descriptorState.provider,
+      };
+    }
+    const explicitKey = normalizeOptionalString(options.explicitApiKey);
+    const envKey = resolveEnvApiKey(env);
+    const apiKey = explicitKey ?? envKey;
+    return {
+      endpointUrl: options.configuredUrl,
+      ...(apiKey ? { apiKey } : {}),
+    };
+  }
+
+  const descriptor =
+    descriptorState.kind === "omlx" ? descriptorState.descriptor : undefined;
   let endpointUrl = options.configuredUrl;
   let descriptorOriginUrl: URL | undefined;
   if (descriptor?.baseUrl) {
     try {
       descriptorOriginUrl = options.assertLoopback(descriptor.baseUrl);
-      if (options.configuredUrl.toString() === options.defaultUrl) {
+      if (isDefaultTarget) {
         endpointUrl = options.normalizeChatUrl(descriptor.baseUrl);
       }
     } catch {
@@ -485,6 +666,10 @@ export class LoopbackServedModelResolver {
 
   invalidate(endpointUrl: URL): void {
     this.#cache.delete(buildLoopbackModelsListUrl(endpointUrl).toString());
+  }
+
+  clear(): void {
+    this.#cache.clear();
   }
 
   async resolveModelId(options: {
