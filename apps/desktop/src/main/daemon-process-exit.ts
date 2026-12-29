@@ -12,20 +12,28 @@ import {
 import path from "node:path";
 
 import {
-  canonicalPathForComparison,
   defaultEffectiveUid,
   isSafeKillableChildPid,
 } from "./computer-daemon-bridge.js";
+import {
+  darwinCommandMatches,
+  darwinOwnerStartTimeMatches,
+  darwinUtcStartTimesEqualExact,
+  isStrictPositiveIntString,
+  linuxExecutableMatches,
+  normalizeProcessStartTime,
+  parseStrictPositiveInt,
+  windowsExecutableMatches,
+  windowsFileTimesEqualExact,
+  windowsOwnerStartTimeMatchesLive,
+} from "./daemon-process-match.js";
+export { normalizeProcessStartTime } from "./daemon-process-match.js";
 
 const OWNER_LOCK_DIR_NAME = "daemon.lock";
 const OWNER_FILE_NAME = "owner.json";
 const MAX_OWNER_FILE_BYTES = 64 * 1024;
 const DARWIN_PS_TIMEOUT_MS = 500;
 const WINDOWS_INSPECT_TIMEOUT_MS = 1_500;
-const WINDOWS_EPOCH_OFFSET_MS = 11_644_473_600_000n;
-const WINDOWS_TICKS_PER_MS = 10_000n;
-const WINDOWS_ISO_CAPTURE_TOLERANCE_TICKS = 10_000_000n;
-const STRICT_POSITIVE_INT_PATTERN = /^[1-9]\d*$/;
 const DARWIN_PS_LINE_PATTERN =
   /^(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
 
@@ -139,10 +147,6 @@ export function signalProcess(
   }
 }
 
-export function normalizeProcessStartTime(raw: string): string {
-  return raw.trim().replace(/\s+/g, " ");
-}
-
 export function parseLinuxProcStat(
   raw: string,
 ): { readonly state: string; readonly startTime: string } | undefined {
@@ -181,24 +185,6 @@ export function parseDarwinPsLine(
   };
 }
 
-function parseStrictPositiveInt(
-  value: unknown,
-  minValue: number,
-): number | undefined {
-  if (typeof value === "number") {
-    return Number.isSafeInteger(value) && value >= minValue ? value : undefined;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!STRICT_POSITIVE_INT_PATTERN.test(trimmed)) return undefined;
-    const parsed = Number(trimmed);
-    return Number.isSafeInteger(parsed) && parsed >= minValue
-      ? parsed
-      : undefined;
-  }
-  return undefined;
-}
-
 export function parseWindowsProcessInspectOutput(
   raw: string,
   expectedPid: number,
@@ -225,7 +211,7 @@ export function parseWindowsProcessInspectOutput(
   // require an exact positive decimal string rather than a lossy JS number.
   const rawFileTime =
     typeof parsed.fileTime === "string" ? parsed.fileTime.trim() : "";
-  if (!STRICT_POSITIVE_INT_PATTERN.test(rawFileTime)) {
+  if (!isStrictPositiveIntString(rawFileTime)) {
     return undefined;
   }
   const exe =
@@ -237,73 +223,6 @@ export function parseWindowsProcessInspectOutput(
     startTime: `windows:${rawFileTime}`,
     ...(exe ? { executablePath: exe } : {}),
   };
-}
-
-function parseWindowsFileTime(raw: string): bigint | undefined {
-  const match = /^windows:([1-9]\d*)$/.exec(raw.trim());
-  if (!match?.[1]) return undefined;
-  try {
-    return BigInt(match[1]);
-  } catch {
-    return undefined;
-  }
-}
-
-function windowsFileTimesEqualExact(a: string, b: string): boolean {
-  const ftA = parseWindowsFileTime(a);
-  const ftB = parseWindowsFileTime(b);
-  return ftA !== undefined && ftB !== undefined && ftA === ftB;
-}
-
-function windowsOwnerStartTimeMatchesLive(
-  ownerStartTime: string,
-  liveStartTime: string,
-): boolean {
-  const trimmedOwner = ownerStartTime.trim();
-  if (trimmedOwner.startsWith("windows:")) {
-    return windowsFileTimesEqualExact(trimmedOwner, liveStartTime);
-  }
-  if (STRICT_POSITIVE_INT_PATTERN.test(trimmedOwner)) {
-    return windowsFileTimesEqualExact(`windows:${trimmedOwner}`, liveStartTime);
-  }
-  // Reconcile legacy coarse ISO timestamps from owner.json ONLY at initial
-  // capture (within < 1000ms); post-capture checks always require exact BigInt
-  // FILETIME equality with 0-tick tolerance.
-  const liveFt = parseWindowsFileTime(liveStartTime);
-  const ownerMs = Date.parse(trimmedOwner);
-  if (liveFt === undefined || !Number.isFinite(ownerMs)) return false;
-  const ownerFt =
-    (BigInt(Math.trunc(ownerMs)) + WINDOWS_EPOCH_OFFSET_MS) *
-    WINDOWS_TICKS_PER_MS;
-  const diff = liveFt >= ownerFt ? liveFt - ownerFt : ownerFt - liveFt;
-  return diff < WINDOWS_ISO_CAPTURE_TOLERANCE_TICKS;
-}
-
-function windowsExecutableMatches(
-  liveExe: string | undefined,
-  expectedExe: string | undefined,
-): boolean {
-  if (!liveExe || !expectedExe) return false;
-  return (
-    canonicalPathForComparison(liveExe, "win32") ===
-    canonicalPathForComparison(expectedExe, "win32")
-  );
-}
-
-function darwinOwnerStartTimeMatches(
-  ownerStartTime: string,
-  utcPsStartTime: string,
-): boolean {
-  const normalizedOwner = normalizeProcessStartTime(ownerStartTime);
-  const normalizedPs = normalizeProcessStartTime(utcPsStartTime);
-  if (normalizedOwner === normalizedPs) return true;
-  const psUtcMs = Date.parse(`${normalizedPs} UTC`);
-  const ownerLocalMs = Date.parse(normalizedOwner);
-  return (
-    Number.isFinite(psUtcMs) &&
-    Number.isFinite(ownerLocalMs) &&
-    Math.abs(psUtcMs - ownerLocalMs) <= 1_000
-  );
 }
 
 export function readDaemonOwnerFile(
@@ -509,50 +428,6 @@ function inspectWindowsProcess(
   }
 }
 
-function linuxExecutableMatches(
-  proc: LinuxProcessSnapshot,
-  executablePath: string | undefined,
-): boolean {
-  if (!executablePath) return false;
-  const expected = canonicalPathForComparison(executablePath, "linux");
-  if (
-    proc.exePath &&
-    canonicalPathForComparison(proc.exePath, "linux") === expected
-  ) {
-    return true;
-  }
-  for (const arg of proc.argv) {
-    if (
-      path.isAbsolute(arg) &&
-      canonicalPathForComparison(arg, "linux") === expected
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function darwinCommandMatches(
-  command: string,
-  executablePath: string | undefined,
-): boolean {
-  if (!executablePath || !command) return false;
-  const expected = canonicalPathForComparison(executablePath, "darwin");
-  const normalizedCommand = command.toLowerCase();
-  if (
-    normalizedCommand.includes(expected) ||
-    normalizedCommand.includes(executablePath.toLowerCase())
-  ) {
-    return true;
-  }
-  const firstToken = command.split(/\s+/)[0];
-  return Boolean(
-    firstToken &&
-    path.isAbsolute(firstToken) &&
-    canonicalPathForComparison(firstToken, "darwin") === expected,
-  );
-}
-
 /**
  * Captures an OS-verified process identity for a live attached daemon PID.
  *
@@ -613,7 +488,10 @@ export function captureAttachedProcessIdentity(
       return undefined;
     }
     if (ownerMatches) {
-      if (owner.startTime === proc.startTime) {
+      const exeConflict =
+        Boolean(options?.executablePath) &&
+        !linuxExecutableMatches(proc, options?.executablePath);
+      if (owner.startTime === proc.startTime && !exeConflict) {
         return {
           pid,
           platform,
@@ -631,7 +509,7 @@ export function captureAttachedProcessIdentity(
           expectedUid,
         };
       }
-      // Conflicting owner.json start time for the same PID proves PID reuse.
+      // Conflicting owner.json start time or executable proves PID reuse.
       return undefined;
     }
     if (linuxExecutableMatches(proc, options?.executablePath)) {
@@ -681,7 +559,13 @@ export function captureAttachedProcessIdentity(
       return undefined;
     }
     if (ownerMatches) {
-      if (darwinOwnerStartTimeMatches(owner.startTime, proc.startTime)) {
+      const exeConflict =
+        Boolean(options?.executablePath) &&
+        !darwinCommandMatches(proc.command, options?.executablePath);
+      if (
+        darwinOwnerStartTimeMatches(owner.startTime, proc.startTime) &&
+        !exeConflict
+      ) {
         return {
           pid,
           platform,
@@ -699,7 +583,7 @@ export function captureAttachedProcessIdentity(
           expectedUid,
         };
       }
-      // Conflicting owner.json start time for the same PID proves PID reuse.
+      // Conflicting owner.json start time or executable proves PID reuse.
       return undefined;
     }
     if (darwinCommandMatches(proc.command, options?.executablePath)) {
@@ -811,6 +695,12 @@ export function probeAttachedProcessExit(
       return true;
     if (identity.startTime && proc.startTime !== identity.startTime)
       return true;
+    if (
+      identity.executablePath &&
+      !linuxExecutableMatches(proc, identity.executablePath)
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -823,9 +713,15 @@ export function probeAttachedProcessExit(
       return true;
     if (identity.startTime) {
       const sameStart = identity.osVerified
-        ? proc.startTime === normalizeProcessStartTime(identity.startTime)
+        ? darwinUtcStartTimesEqualExact(identity.startTime, proc.startTime)
         : darwinOwnerStartTimeMatches(identity.startTime, proc.startTime);
       if (!sameStart) return true;
+    }
+    if (
+      identity.executablePath &&
+      !darwinCommandMatches(proc.command, identity.executablePath)
+    ) {
+      return true;
     }
     return false;
   }
@@ -892,7 +788,6 @@ export function canSafelySignalAttachedProcess(
       return "exited";
     }
     if (
-      identity.verification === "proc_stat" &&
       identity.executablePath &&
       !linuxExecutableMatches(proc, identity.executablePath)
     ) {
@@ -908,12 +803,11 @@ export function canSafelySignalAttachedProcess(
       proc.state === "Z" ||
       (identity.expectedUid !== undefined &&
         proc.uid !== identity.expectedUid) ||
-      proc.startTime !== normalizeProcessStartTime(identity.startTime)
+      !darwinUtcStartTimesEqualExact(identity.startTime, proc.startTime)
     ) {
       return "exited";
     }
     if (
-      identity.verification === "ps_lstart" &&
       identity.executablePath &&
       !darwinCommandMatches(proc.command, identity.executablePath)
     ) {

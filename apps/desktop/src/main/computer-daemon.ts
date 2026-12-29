@@ -1045,6 +1045,7 @@ interface UnconfirmedManagedExitBarrier {
   processExited: boolean;
   readonly pid?: number;
   readonly attachedProcessIdentity?: AttachedDaemonProcessIdentity;
+  readonly executablePath?: string;
   readonly ownerSnapshot?: DaemonOwnerRecord;
   readonly socketPath?: string;
   readonly tokenPath?: string;
@@ -5307,6 +5308,7 @@ export class ComputerDaemonModule implements Module {
       readonly attachedProcessIdentity?: AttachedDaemonProcessIdentity;
       readonly bridgeClosed?: boolean;
       readonly stateDirectory?: string;
+      readonly attachedExecutablePath?: string;
       readonly preShutdownOwner?: DaemonOwnerRecord;
       readonly requireLeaseReleaseOnSocketExit?: boolean;
     },
@@ -5320,7 +5322,16 @@ export class ComputerDaemonModule implements Module {
     const requireLeaseReleaseOnSocketExit =
       options?.requireLeaseReleaseOnSocketExit === true;
     const stateDirectory = options?.stateDirectory;
+    const attachedExecutablePath = options?.attachedExecutablePath;
     const preShutdownOwner = options?.preShutdownOwner;
+    const leaseProbeOptions = {
+      platform: this.#platform(),
+      ...(attachedExecutablePath
+        ? { executablePath: attachedExecutablePath }
+        : {}),
+    };
+    const leasePollIntervalMs =
+      this.#platform() === "darwin" ? 75 : PID_EXIT_POLL_INTERVAL_MS;
     const hasProcessExitHook = typeof child.onProcessExit === "function";
     const attachedIdentity = !hasProcessExitHook
       ? options?.attachedProcessIdentity
@@ -5431,7 +5442,13 @@ export class ComputerDaemonModule implements Module {
           return;
         }
         if (bridgeExitedCleanly && requireLeaseReleaseOnSocketExit) {
-          if (!isDaemonInstanceLeaseHeld(stateDirectory, preShutdownOwner)) {
+          if (
+            !isDaemonInstanceLeaseHeld(
+              stateDirectory,
+              preShutdownOwner,
+              leaseProbeOptions,
+            )
+          ) {
             finish(true);
             return;
           }
@@ -5550,17 +5567,25 @@ export class ComputerDaemonModule implements Module {
             child.mode === "socket" &&
             requireLeaseReleaseOnSocketExit &&
             stateDirectory &&
-            isDaemonInstanceLeaseHeld(stateDirectory, preShutdownOwner)
+            isDaemonInstanceLeaseHeld(
+              stateDirectory,
+              preShutdownOwner,
+              leaseProbeOptions,
+            )
           ) {
             bridgeExitedCleanly = true;
             if (!pollInterval) {
               pollInterval = setInterval(() => {
                 if (
-                  !isDaemonInstanceLeaseHeld(stateDirectory, preShutdownOwner)
+                  !isDaemonInstanceLeaseHeld(
+                    stateDirectory,
+                    preShutdownOwner,
+                    leaseProbeOptions,
+                  )
                 ) {
                   finish(true);
                 }
-              }, PID_EXIT_POLL_INTERVAL_MS);
+              }, leasePollIntervalMs);
               pollInterval.unref?.();
             }
             return;
@@ -5619,7 +5644,16 @@ export class ComputerDaemonModule implements Module {
         return true;
       }
       if (
-        isDaemonInstanceLeaseHeld(barrier.stateDirectory, barrier.ownerSnapshot)
+        isDaemonInstanceLeaseHeld(
+          barrier.stateDirectory,
+          barrier.ownerSnapshot,
+          {
+            platform: this.#platform(),
+            ...(barrier.executablePath
+              ? { executablePath: barrier.executablePath }
+              : {}),
+          },
+        )
       ) {
         return true;
       }
@@ -5718,6 +5752,7 @@ export class ComputerDaemonModule implements Module {
     const childKind = this.#childKind;
     const activeAttachedPid = this.#attachedPid;
     const activeAttachedIdentity = this.#attachedProcessIdentity;
+    const activeAttachedExecutablePath = this.#attachedExecutablePath;
     if (!child) {
       this.#closeActiveProxy();
       if (this.#activeTermination) {
@@ -5786,6 +5821,9 @@ export class ComputerDaemonModule implements Module {
           : child.mode === "socket" && !hasProcessExitHook
             ? {
                 stateDirectory,
+                ...(activeAttachedExecutablePath
+                  ? { attachedExecutablePath: activeAttachedExecutablePath }
+                  : {}),
                 ...(preShutdownOwner ? { preShutdownOwner } : {}),
                 requireLeaseReleaseOnSocketExit: true,
               }
@@ -5833,6 +5871,9 @@ export class ComputerDaemonModule implements Module {
           ...(barrierPid !== undefined ? { pid: barrierPid } : {}),
           ...(activeAttachedIdentity
             ? { attachedProcessIdentity: activeAttachedIdentity }
+            : {}),
+          ...(activeAttachedExecutablePath
+            ? { executablePath: activeAttachedExecutablePath }
             : {}),
           ...(preShutdownOwner ? { ownerSnapshot: preShutdownOwner } : {}),
           ...(socketPath ? { socketPath } : {}),

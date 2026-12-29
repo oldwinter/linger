@@ -33,6 +33,7 @@ function buildLockingSocketDaemonScript(options: {
   readonly omitStatusPid?: boolean;
 }): string {
   return `#!${process.execPath}
+import { execFileSync } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -86,15 +87,25 @@ try {
   process.exit(1);
 }
 
-const readLinuxStartTime = () => {
-  try {
-    const raw = readFileSync("/proc/self/stat", "utf8");
-    const closeIdx = raw.lastIndexOf(")");
-    const fields = raw.slice(closeIdx + 1).trim().split(/\\s+/);
-    return fields[19] || "start-1";
-  } catch {
-    return "start-1";
+const readSelfStartTime = () => {
+  if (process.platform === "linux") {
+    try {
+      const raw = readFileSync("/proc/self/stat", "utf8");
+      const closeIdx = raw.lastIndexOf(")");
+      const fields = raw.slice(closeIdx + 1).trim().split(/\\s+/);
+      if (fields[19]) return fields[19];
+    } catch {}
+  } else if (process.platform === "darwin") {
+    try {
+      const lstart = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], {
+        env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+        encoding: "utf8",
+      }).trim();
+      const ms = Date.parse(lstart + " UTC");
+      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    } catch {}
   }
+  return new Date().toISOString();
 };
 
 mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
@@ -103,7 +114,7 @@ writeFileSync(
   JSON.stringify({
     pid: process.pid,
     processGroupId: process.pid,
-    startTime: readLinuxStartTime(),
+    startTime: readSelfStartTime(),
     nonce: randomBytes(8).toString("hex"),
   }),
   { mode: 0o600 },
@@ -635,6 +646,7 @@ describe.skipIf(process.platform === "win32")(
       });
 
       const realKill = process.kill.bind(process);
+      let epermSignalAttempts = 0;
       const killSpy = vi
         .spyOn(process, "kill")
         .mockImplementation((pid: number, signal?: string | number) => {
@@ -642,6 +654,7 @@ describe.skipIf(process.platform === "win32")(
             pid === oldPid &&
             (signal === "SIGTERM" || signal === "SIGKILL")
           ) {
+            epermSignalAttempts += 1;
             const err = new Error("kill EPERM") as NodeJS.ErrnoException;
             err.code = "EPERM";
             throw err;
@@ -668,6 +681,7 @@ describe.skipIf(process.platform === "win32")(
           ),
         ).toEqual([]);
       }
+      expect(epermSignalAttempts).toBeGreaterThan(0);
       expect(
         f.logEvents.some((entry) => entry.event === "deferred_upgrade.failed"),
       ).toBe(true);

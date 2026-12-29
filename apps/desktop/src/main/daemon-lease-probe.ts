@@ -1,16 +1,55 @@
+import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import path from "node:path";
 
 import { isWindowsNamedPipePath } from "./computer-daemon-bridge.js";
 import {
-  isProcessExited,
+  captureAttachedProcessIdentity,
   readDaemonOwnerFile,
   type DaemonOwnerRecord,
+  type ProcessInspectExecFileSync,
 } from "./daemon-process-exit.js";
 
 const INSTANCE_LEASE_LOCK_NAME = "daemon-instance.lock";
+const LEGACY_LOCK_NAME = "daemon.lock";
 const BRIDGE_REACHABILITY_TIMEOUT_MS = 150;
+const DARWIN_FLOCK_PROBE_TIMEOUT_MS = 500;
+const DARWIN_FLOCK_PERL_SCRIPT =
+  "use Fcntl ':flock'; " +
+  "(open(my $fh, '+<', $ARGV[0]) || open($fh, '<', $ARGV[0])) or exit 2; " +
+  "if (flock($fh, LOCK_EX | LOCK_NB)) { flock($fh, LOCK_UN); close($fh); exit 0; } " +
+  "close($fh); exit 1;";
+
+export type InstanceLeaseLockState = "held" | "free" | "absent" | "unknown";
+
+export type LeaseFlockProbeExecFileSync = (
+  file: string,
+  args: readonly string[],
+  options: {
+    readonly encoding: "utf8";
+    readonly timeout: number;
+    readonly stdio: ["ignore", "ignore", "ignore"];
+    readonly windowsHide: true;
+  },
+) => string;
+
+export interface ProbeInstanceLeaseOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly executablePath?: string;
+  readonly flockExecFile?: LeaseFlockProbeExecFileSync;
+  readonly processExecFile?: ProcessInspectExecFileSync;
+}
+
+const defaultFlockExecFileSync: LeaseFlockProbeExecFileSync = (
+  file,
+  args,
+  options,
+) =>
+  execFileSync(file, args, {
+    ...options,
+    windowsHide: true,
+  });
 
 function linuxDevMajorMinorInode(filePath: string): string | undefined {
   try {
@@ -25,10 +64,25 @@ function linuxDevMajorMinorInode(filePath: string): string | undefined {
   }
 }
 
-export function isLinuxFlockHeld(lockPath: string): boolean {
-  if (process.platform !== "linux") return false;
+function isRegularNonSymlinkFile(
+  filePath: string,
+): "file" | "absent" | "other" {
+  try {
+    const info = lstatSync(filePath);
+    if (info.isSymbolicLink()) return "other";
+    return info.isFile() ? "file" : "other";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "ENOENT" ? "absent" : "other";
+  }
+}
+
+function probeLinuxFlockFile(lockPath: string): InstanceLeaseLockState {
+  const kind = isRegularNonSymlinkFile(lockPath);
+  if (kind === "absent") return "absent";
+  if (kind !== "file") return "unknown";
   const target = linuxDevMajorMinorInode(lockPath);
-  if (!target) return false;
+  if (!target) return "unknown";
   try {
     const raw = readFileSync("/proc/locks", "utf8");
     for (const line of raw.split("\n")) {
@@ -40,49 +94,161 @@ export function isLinuxFlockHeld(lockPath: string): boolean {
         fields[3] === "WRITE" &&
         fields[5] === target
       ) {
-        return true;
+        return "held";
       }
     }
-    return false;
+    return "free";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
+function probePosixPerlFlockFile(
+  lockPath: string,
+  execFileFn?: LeaseFlockProbeExecFileSync,
+): InstanceLeaseLockState {
+  const kind = isRegularNonSymlinkFile(lockPath);
+  if (kind === "absent") return "absent";
+  if (kind !== "file") return "unknown";
+  const runExec = execFileFn ?? defaultFlockExecFileSync;
+  for (const perlBinary of ["/usr/bin/perl", "perl"]) {
+    try {
+      runExec(perlBinary, ["-e", DARWIN_FLOCK_PERL_SCRIPT, lockPath], {
+        encoding: "utf8",
+        timeout: DARWIN_FLOCK_PROBE_TIMEOUT_MS,
+        stdio: ["ignore", "ignore", "ignore"],
+        windowsHide: true,
+      });
+      return "free";
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException & {
+        readonly status?: number | null;
+      };
+      if (perlBinary === "/usr/bin/perl" && err.code === "ENOENT") {
+        continue;
+      }
+      if (err.status === 1) return "held";
+      return "unknown";
+    }
+  }
+  return "unknown";
+}
+
+export function isLinuxFlockHeld(lockPath: string): boolean {
+  if (process.platform !== "linux") return false;
+  return probeLinuxFlockFile(lockPath) === "held";
+}
+
 /**
- * Checks without spawning subprocesses or perturbing any lock whether a
- * previous daemon still holds the instance lease for `stateDirectory`.
+ * Probes the authoritative OS `flock` lock state of the daemon instance lease
+ * file(s) in `stateDirectory`:
+ * - On Linux, reads `/proc/locks` directly (zero subprocesses, zero lock touches)
+ *   and falls back to non-blocking `perl` `flock` only if `/proc/locks` is unreadable.
+ * - On macOS (`darwin`), probes non-blocking `flock(LOCK_EX | LOCK_NB)` via
+ *   system `/usr/bin/perl` and immediately unlocks + closes if free.
+ */
+export function probeInstanceLeaseLock(
+  stateDirectory: string,
+  options?: Pick<ProbeInstanceLeaseOptions, "platform" | "flockExecFile">,
+): InstanceLeaseLockState {
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32") return "unknown";
+
+  const resolvedDir = path.resolve(stateDirectory);
+  const candidates: string[] = [
+    path.join(resolvedDir, INSTANCE_LEASE_LOCK_NAME),
+  ];
+  const legacyPath = path.join(resolvedDir, LEGACY_LOCK_NAME);
+  if (isRegularNonSymlinkFile(legacyPath) === "file") {
+    candidates.push(legacyPath);
+  }
+
+  let sawFree = false;
+  let sawUnknown = false;
+  for (const candidate of candidates) {
+    let state: InstanceLeaseLockState;
+    if (
+      platform === "linux" &&
+      process.platform === "linux" &&
+      !options?.flockExecFile
+    ) {
+      state = probeLinuxFlockFile(candidate);
+      if (
+        state === "unknown" &&
+        isRegularNonSymlinkFile(candidate) === "file"
+      ) {
+        state = probePosixPerlFlockFile(candidate);
+      }
+    } else if (
+      platform === "darwin" &&
+      (process.platform === "darwin" || options?.flockExecFile !== undefined)
+    ) {
+      state = probePosixPerlFlockFile(candidate, options?.flockExecFile);
+    } else if (options?.flockExecFile !== undefined) {
+      state = probePosixPerlFlockFile(candidate, options.flockExecFile);
+    } else {
+      state =
+        isRegularNonSymlinkFile(candidate) === "absent" ? "absent" : "unknown";
+    }
+
+    if (state === "held") return "held";
+    if (state === "free") sawFree = true;
+    if (state === "unknown") sawUnknown = true;
+  }
+
+  if (sawFree && !sawUnknown) return "free";
+  if (sawUnknown) return "unknown";
+  return "absent";
+}
+
+/**
+ * Checks whether a previous daemon still holds the instance lease for
+ * `stateDirectory`.
  *
- * Returns true if either:
- * 1. `daemon.lock/owner.json` still records a live owner process (matching
- *    `expectedOwner` when supplied, or any live owner record), or
- * 2. On Linux, `/proc/locks` reports an active exclusive `FLOCK` on
- *    `daemon-instance.lock`.
+ * Authoritative precedence:
+ * 1. If the OS lease lock file (`daemon-instance.lock`) exists and its OS
+ *    `flock` state can be probed (`"held"` or `"free"`), that OS lock state is
+ *    authoritative: returning `true` even when `owner.json` is missing and
+ *    returning `false` immediately once unlocked even if a stale `owner.json`
+ *    remains on disk pointing at an unrelated live process.
+ * 2. Only when the lock file is absent or unprobeable (e.g. Windows or synthetic
+ *    mock daemons without `daemon-instance.lock`), consult `owner.json` AND
+ *    require positive live OS process-identity verification via
+ *    `captureAttachedProcessIdentity` so stale `owner.json` files never block
+ *    recovery.
  */
 export function isDaemonInstanceLeaseHeld(
   stateDirectory: string | undefined,
   expectedOwner?: Pick<DaemonOwnerRecord, "pid" | "nonce">,
+  options?: ProbeInstanceLeaseOptions,
 ): boolean {
   if (!stateDirectory) return false;
+  const platform = options?.platform ?? process.platform;
+  const lockState = probeInstanceLeaseLock(stateDirectory, {
+    platform,
+    ...(options?.flockExecFile ? { flockExecFile: options.flockExecFile } : {}),
+  });
+  if (lockState === "held") return true;
+  if (lockState === "free") return false;
+
   const currentOwner = readDaemonOwnerFile(stateDirectory);
-  if (currentOwner) {
-    if (expectedOwner) {
-      if (
-        currentOwner.pid === expectedOwner.pid &&
-        currentOwner.nonce === expectedOwner.nonce &&
-        !isProcessExited(currentOwner.pid)
-      ) {
-        return true;
-      }
-    } else if (!isProcessExited(currentOwner.pid)) {
-      return true;
-    }
+  if (!currentOwner) return false;
+  if (
+    expectedOwner &&
+    (currentOwner.pid !== expectedOwner.pid ||
+      currentOwner.nonce !== expectedOwner.nonce)
+  ) {
+    return false;
   }
-  const lockPath = path.join(
-    path.resolve(stateDirectory),
-    INSTANCE_LEASE_LOCK_NAME,
-  );
-  return isLinuxFlockHeld(lockPath);
+  const verified = captureAttachedProcessIdentity(currentOwner.pid, {
+    stateDirectory,
+    platform,
+    ...(options?.executablePath
+      ? { executablePath: options.executablePath }
+      : {}),
+    ...(options?.processExecFile ? { execFile: options.processExecFile } : {}),
+  });
+  return Boolean(verified && verified.osVerified);
 }
 
 /**

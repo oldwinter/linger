@@ -11,7 +11,11 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { isDaemonInstanceLeaseHeld } from "./daemon-lease-probe.js";
+import {
+  isDaemonInstanceLeaseHeld,
+  probeInstanceLeaseLock,
+  type LeaseFlockProbeExecFileSync,
+} from "./daemon-lease-probe.js";
 import {
   canSafelySignalAttachedProcess,
   captureAttachedProcessIdentity,
@@ -472,6 +476,204 @@ time.sleep(30)
     }
   });
 
+  it("enforces strict Darwin executable verification and 0-second UTC timestamp reconciliation (R3-P1-1)", () => {
+    const originalTz = process.env.TZ;
+    cleanups.push(() => {
+      if (originalTz === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTz;
+    });
+    process.env.TZ = "Asia/Shanghai";
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-r3-p1-1-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const lockDir = path.join(dir, "daemon.lock");
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    const livePid = spawnUnrelatedChild();
+
+    const writeOwner = (startTime: string): void => {
+      writeFileSync(
+        path.join(lockDir, "owner.json"),
+        JSON.stringify({
+          pid: livePid,
+          processGroupId: livePid,
+          startTime,
+          nonce: "r3-p1-1-nonce",
+        }),
+      );
+    };
+
+    // Live process started at 2026-12-29T09:49:49Z (= 17:49:49+08:00).
+    let psCommand = "/bin/sleep 60";
+    const psUtcLstart = "Tue Dec 29 09:49:49 2026";
+    const fakeDarwinPs: ProcessInspectExecFileSync = () =>
+      `  501 S    ${psUtcLstart} ${psCommand}\n`;
+
+    // (a) Unrelated /bin/sleep MUST be rejected when expectedExecutablePath is /tmp/linger-computer-daemon,
+    // even when owner.json timestamp matches to the exact second!
+    writeOwner("2026-12-29T09:49:49Z");
+    expect(
+      captureAttachedProcessIdentity(livePid, {
+        platform: "darwin",
+        stateDirectory: dir,
+        executablePath: "/tmp/linger-computer-daemon",
+        expectedUid: 501,
+        execFile: fakeDarwinPs,
+      }),
+    ).toBeUndefined();
+
+    // Even a previously captured owner_file identity MUST NOT signal /bin/sleep.
+    expect(
+      canSafelySignalAttachedProcess(
+        {
+          pid: livePid,
+          platform: "darwin",
+          verification: "owner_file",
+          osVerified: true,
+          startTime: psUtcLstart,
+          executablePath: "/tmp/linger-computer-daemon",
+          expectedUid: 501,
+        },
+        { execFile: fakeDarwinPs },
+      ),
+    ).toBe("exited");
+
+    // Now simulate the actual daemon binary at the exact same timestamp.
+    psCommand = "/tmp/linger-computer-daemon --config /tmp/c.json";
+
+    // (b) 1-second earlier timestamps (17:49:48+08:00, 09:49:48Z, or local ANSIC 17:49:48) MUST be rejected!
+    for (const staleOneSecondOff of [
+      "2026-12-29T09:49:48Z",
+      "2026-12-29T17:49:48+08:00",
+      "Tue Dec 29 17:49:48 2026",
+    ]) {
+      writeOwner(staleOneSecondOff);
+      expect(
+        captureAttachedProcessIdentity(livePid, {
+          platform: "darwin",
+          stateDirectory: dir,
+          executablePath: "/tmp/linger-computer-daemon",
+          expectedUid: 501,
+          execFile: fakeDarwinPs,
+        }),
+      ).toBeUndefined();
+    }
+
+    // (c) Stale 09:49:49+08:00 (8 hours earlier) AND stale local ANSIC "Tue Dec 29 09:49:49 2026"
+    // (equal to raw UTC text, 8 hours earlier in +08:00) AND ambiguous bare ISO MUST all be rejected!
+    for (const staleWrongTz of [
+      "2026-12-29T09:49:49+08:00",
+      "Tue Dec 29 09:49:49 2026",
+      "2026-12-29T09:49:49",
+    ]) {
+      writeOwner(staleWrongTz);
+      expect(
+        captureAttachedProcessIdentity(livePid, {
+          platform: "darwin",
+          stateDirectory: dir,
+          executablePath: "/tmp/linger-computer-daemon",
+          expectedUid: 501,
+          execFile: fakeDarwinPs,
+        }),
+      ).toBeUndefined();
+    }
+
+    // (d) Exact RFC3339 UTC, RFC3339 +08:00, and Go local ANSIC (17:49:49 in +08:00) + matching exe -> accepted!
+    for (const validTs of [
+      "2026-12-29T09:49:49Z",
+      "2026-12-29T17:49:49+08:00",
+      "Tue Dec 29 17:49:49 2026",
+    ]) {
+      writeOwner(validTs);
+      const captured = captureAttachedProcessIdentity(livePid, {
+        platform: "darwin",
+        stateDirectory: dir,
+        executablePath: "/tmp/linger-computer-daemon",
+        expectedUid: 501,
+        execFile: fakeDarwinPs,
+      });
+      expect(captured).toBeDefined();
+      expect(captured!.osVerified).toBe(true);
+      expect(
+        canSafelySignalAttachedProcess(captured!, { execFile: fakeDarwinPs }),
+      ).toBe("signal");
+    }
+  });
+
+  it("treats macOS flock state as authoritative over missing or stale 1970 owner.json (R3-P2-1, R3-P2-2)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-lease-r3-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const lockPath = path.join(dir, "daemon-instance.lock");
+    writeFileSync(lockPath, "");
+    const sleepPid = spawnUnrelatedChild();
+
+    // (a) Missing owner.json + active macOS flock (perl exit 1) -> lease IS held!
+    const lockedPerl: LeaseFlockProbeExecFileSync = (_file, _args, opts) => {
+      expect(opts.windowsHide).toBe(true);
+      const err = new Error("flock held") as NodeJS.ErrnoException & {
+        status?: number;
+      };
+      err.status = 1;
+      throw err;
+    };
+    expect(
+      probeInstanceLeaseLock(dir, {
+        platform: "darwin",
+        flockExecFile: lockedPerl,
+      }),
+    ).toBe("held");
+    expect(
+      isDaemonInstanceLeaseHeld(dir, undefined, {
+        platform: "darwin",
+        flockExecFile: lockedPerl,
+      }),
+    ).toBe(true);
+
+    // (b) Stale 1970 owner.json pointing at unrelated live process + unlocked macOS flock (perl exit 0)
+    // -> OS lock state is authoritative: lease is NOT held!
+    const ownerDir = path.join(dir, "daemon.lock");
+    mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(ownerDir, "owner.json"),
+      JSON.stringify({
+        pid: sleepPid,
+        processGroupId: sleepPid,
+        startTime: "1970-01-01T00:00:00Z",
+        nonce: "stale-1970-nonce",
+      }),
+    );
+    const unlockedPerl: LeaseFlockProbeExecFileSync = () => "";
+    expect(
+      probeInstanceLeaseLock(dir, {
+        platform: "darwin",
+        flockExecFile: unlockedPerl,
+      }),
+    ).toBe("free");
+    expect(
+      isDaemonInstanceLeaseHeld(
+        dir,
+        { pid: sleepPid, nonce: "stale-1970-nonce" },
+        { platform: "darwin", flockExecFile: unlockedPerl },
+      ),
+    ).toBe(false);
+
+    // (c) Even with NO daemon-instance.lock on disk, stale 1970 owner.json pointing at live /bin/sleep
+    // MUST NOT report lease held!
+    rmSync(lockPath, { force: true });
+    const fakeSleepPs: ProcessInspectExecFileSync = () =>
+      "  501 S    Tue Dec 29 09:49:49 2026 /bin/sleep 60\n";
+    expect(
+      isDaemonInstanceLeaseHeld(
+        dir,
+        { pid: sleepPid, nonce: "stale-1970-nonce" },
+        {
+          platform: "darwin",
+          executablePath: "/tmp/linger-computer-daemon",
+          processExecFile: fakeSleepPs,
+        },
+      ),
+    ).toBe(false);
+  });
+
   it.skipIf(process.platform !== "linux")(
     "captures Linux process identity by owner.json/executable, rejects unrelated PIDs, and detects PID reuse via changed startTime",
     async () => {
@@ -533,6 +735,15 @@ time.sleep(30)
       });
       expect(byOwner?.verification).toBe("owner_file");
       expect(byOwner?.osVerified).toBe(true);
+
+      // Mismatched executablePath MUST reject even when owner.json startTime matches (R3-P1-1).
+      expect(
+        captureAttachedProcessIdentity(childPid, {
+          platform: "linux",
+          stateDirectory: dir,
+          executablePath: "/tmp/linger-computer-daemon",
+        }),
+      ).toBeUndefined();
 
       // Simulated PID reuse (different startTime): must treat original as exited and never signal.
       const reused = {
