@@ -840,10 +840,7 @@ func (p *ExternalGatewayProxy) serveHTTP(
 		return
 	}
 
-	reqCtx := networkactivity.Device.WithScope(r.Context(), lease.activity, nil)
-	reqCtx = context.WithValue(reqCtx, extgwCtxKeyLease, lease)
-	reqCtx = context.WithValue(reqCtx, extgwCtxKeyProtocolFamily, family)
-	reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)
+	reqCtx := withExternalGatewayRequestContext(r.Context(), lease, family, strippedPath)
 	if lease.originVerified {
 		reqCtx = privacy.WithRequestOrigin(reqCtx, privacy.RequestOrigin{
 			RoomID:   lease.activity.Room,

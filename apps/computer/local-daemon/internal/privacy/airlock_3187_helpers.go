@@ -6,7 +6,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 )
 
@@ -18,7 +17,6 @@ const (
 	maxPercentDecodeLayers        = 3
 	maxCompactPrefixTailHits      = 16
 	maxCompactPrefixTailBytes     = 512
-	maxNormalizedNumberExponent   = 64
 	maxNormalizedNumberDigitCount = 64
 )
 
@@ -172,49 +170,7 @@ func isAllASCIIHex(s string) bool {
 }
 
 func appendBoundedPercentDecodedSlots(raw string, structuredOnly bool, strictTracker opaqueTokenChecker, slots *[]textSlot) {
-	if strings.IndexByte(raw, '%') < 0 {
-		return
-	}
-	seen := map[string]struct{}{raw: {}}
-	emitDecoded := func(s string) {
-		if s == "" {
-			return
-		}
-		if _, dup := seen[s]; dup {
-			return
-		}
-		seen[s] = struct{}{}
-		appendReadOnlyTextSlot(s, structuredOnly, slots)
-		appendCompactTokenSubScans(s, strictTracker, slots)
-		appendStringEncodedInspectionSlots(s, strictTracker, slots)
-	}
-	if pathDec, err := url.PathUnescape(raw); err == nil && pathDec != raw {
-		emitDecoded(pathDec)
-	}
-	cur := raw
-	for range maxPercentDecodeLayers {
-		if strings.IndexByte(cur, '%') < 0 {
-			return
-		}
-		next, err := url.QueryUnescape(cur)
-		if err != nil {
-			next, err = url.PathUnescape(cur)
-		}
-		if err != nil || next == cur {
-			return
-		}
-		emitDecoded(next)
-		cur = next
-	}
-	if strictTracker != nil && strings.IndexByte(cur, '%') >= 0 {
-		if next, err := url.QueryUnescape(cur); err == nil && next != cur {
-			strictTracker(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-			return
-		}
-		if next, err := url.PathUnescape(cur); err == nil && next != cur {
-			strictTracker(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		}
-	}
+	appendBoundedPercentDecodedSlotsLenient(raw, structuredOnly, strictTracker, slots)
 }
 
 func appendProtocolHeaderValueSlotsWithTracker(trimmed string, strictTracker opaqueTokenChecker, slots *[]textSlot) {
@@ -266,63 +222,11 @@ func appendProtocolHeaderValueSlotsWithTracker(trimmed string, strictTracker opa
 	}
 }
 
-// normalizeJSONNumberForInspection converts exact integer JSON numbers in
-// scientific notation (e.g. 4.532015112830366e+15), trailing-zero decimals
-// (e.g. 13812345678.0), or negative form (e.g. -13812345678) into canonical
-// unsigned decimal digits without float64 precision loss or large-exponent OOM.
+// normalizeJSONNumberForInspection converts integer, zero-padded scientific,
+// and fractional (10..24 integer digits) JSON numbers into canonical unsigned
+// decimal digits without float64 precision loss, OOM, or mantissa regex CPU spikes.
 func normalizeJSONNumberForInspection(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", false
-	}
-	if s[0] == '-' || s[0] == '+' {
-		s = s[1:]
-	}
-	if s == "" {
-		return "", false
-	}
-	mantissa := s
-	exp := 0
-	if eIdx := strings.IndexAny(s, "eE"); eIdx >= 0 {
-		mantissa = s[:eIdx]
-		parsedExp, err := strconv.Atoi(s[eIdx+1:])
-		if err != nil || parsedExp < -maxNormalizedNumberExponent || parsedExp > maxNormalizedNumberExponent {
-			return "", false
-		}
-		exp = parsedExp
-	}
-	intPart, fracPart, hasDot := strings.Cut(mantissa, ".")
-	if intPart == "" || !allASCIIBase10(intPart) {
-		return "", false
-	}
-	if hasDot && (fracPart == "" || !allASCIIBase10(fracPart)) {
-		return "", false
-	}
-	digits := intPart + fracPart
-	point := len(intPart) + exp
-	if point <= 0 || point > maxNormalizedNumberDigitCount {
-		return "", false
-	}
-	var intDigits string
-	if point < len(digits) {
-		for i := point; i < len(digits); i++ {
-			if digits[i] != '0' {
-				return "", false
-			}
-		}
-		intDigits = digits[:point]
-	} else {
-		zeros := point - len(digits)
-		if zeros > maxNormalizedNumberDigitCount {
-			return "", false
-		}
-		intDigits = digits + strings.Repeat("0", zeros)
-	}
-	intDigits = strings.TrimLeft(intDigits, "0")
-	if len(intDigits) < 8 || intDigits == raw {
-		return "", false
-	}
-	return intDigits, true
+	return normalizeJSONNumber3236(raw)
 }
 
 func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, prev byte) int {
@@ -394,9 +298,12 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 		}
 		if closeDelim == 0 && accB64Len > 0 && accB64Len%4 == 0 {
 			if isOrdinaryProseWord(nextTok) {
-				break
-			}
-			if shouldStopUnwrappedBase64Continuation(
+				nextUnesc := unescapePercentIfNeeded(nextTok)
+				if nextUnesc == "" || len(nextTok) != len(rawNextTok) ||
+					!isValidUnwrappedBase64RunContinuation(s, tokEnd, limit, prev, nextUnesc, true) {
+					break
+				}
+			} else if shouldStopUnwrappedBase64Continuation(
 				s, payloadStart, lineStart, j, wsEnd, tokEnd, limit, prev,
 				lineContiguous, rawNextTok, nextTok, hasLineBreak, &prefixNonText,
 			) {
@@ -520,6 +427,7 @@ func isStructuralMIMEWrappedContinuation(
 	prev byte,
 	lineContiguous bool,
 	nextTok, nextUnesc string,
+	nextDec []byte,
 	nextDecOK bool,
 ) bool {
 	if !lineContiguous || !nextDecOK || !isCompactBase64Token(nextUnesc) {
@@ -553,6 +461,10 @@ func isStructuralMIMEWrappedContinuation(
 		return len(nextUnesc) <= prevLineLen
 	}
 
+	if isShortLineBinaryContinuation(nextUnesc, nextDec) {
+		return true
+	}
+
 	return prevLineLen >= 32 &&
 		len(nextUnesc) == prevLineLen &&
 		term == mimeTermLineBreak &&
@@ -576,50 +488,6 @@ func decodeDataURIBase64Chunk(raw string) ([]byte, bool) {
 		return nil, false
 	}
 	return decodeBoundedBase64(unescaped)
-}
-
-func peekNextUnwrappedBase64Token(s string, pos, limit int, prev byte) (string, bool) {
-	wsEnd := pos
-	newlines := 0
-	for wsEnd < limit && isASCIIWhitespace(s[wsEnd]) {
-		if s[wsEnd] == '\n' {
-			newlines++
-		}
-		wsEnd++
-	}
-	if wsEnd == pos || newlines >= 2 || wsEnd >= limit {
-		return "", false
-	}
-	tokEnd := wsEnd
-	for tokEnd < limit && !isASCIIWhitespace(s[tokEnd]) {
-		if prev == '=' && (s[tokEnd] == ']' || s[tokEnd] == ')' || s[tokEnd] == '>' || s[tokEnd] == '}' || s[tokEnd] == '"' || s[tokEnd] == '\'') {
-			break
-		}
-		tokEnd++
-	}
-	tok := strings.TrimRight(s[wsEnd:tokEnd], `'"<>)]}.!?;,:`)
-	if tok == "" || !isBase64OrPercentToken(tok) || isOrdinaryProseWord(tok) {
-		return "", false
-	}
-	return tok, true
-}
-
-func isValidUnwrappedBase64PairContinuation(
-	s string,
-	tokEnd, limit int,
-	prev byte,
-	nextUnesc string,
-) bool {
-	afterTok, ok := peekNextUnwrappedBase64Token(s, tokEnd, limit, prev)
-	if !ok {
-		return false
-	}
-	afterUnesc := unescapePercentIfNeeded(afterTok)
-	if afterUnesc == "" || (len(nextUnesc)+len(afterUnesc))%4 != 0 {
-		return false
-	}
-	pairDec, decOK := decodeBoundedBase64(nextUnesc + afterUnesc)
-	return decOK && isValidAuditableTextBytes(pairDec)
 }
 
 func shouldStopUnwrappedBase64Continuation(
@@ -647,12 +515,12 @@ func shouldStopUnwrappedBase64Continuation(
 		return false
 	}
 	if len(nextTok) == len(rawNextTok) &&
-		isValidUnwrappedBase64PairContinuation(s, tokEnd, limit, prev, nextUnesc) {
+		isValidUnwrappedBase64RunContinuation(s, tokEnd, limit, prev, nextUnesc, false) {
 		return false
 	}
 	if hasLineBreak && isStructuralMIMEWrappedContinuation(
 		s, lineStart, j, wsEnd, limit, prev, lineContiguous,
-		nextTok, nextUnesc, nextDecOK,
+		nextTok, nextUnesc, nextDec, nextDecOK,
 	) {
 		return false
 	}
@@ -713,42 +581,6 @@ func hasStrictMalformedQueryDataURI(raw string) bool {
 	return false
 }
 
-func hasKnownSecretTokenPrefix(tail string) bool {
-	for _, prefix := range []string{
-		"sk-", "pk-", "rk-",
-		"sk_live_", "rk_live_",
-		"AKIA", "ASIA", "LTAI", "AKID", "AIza",
-		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-		"glpat-",
-		"xoxb-", "xoxp-", "xoxo-", "xoxr-", "xoxa-", "xoxs-", "xoxe-", "xapp-",
-		"eyJ",
-	} {
-		if strings.HasPrefix(tail, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 func appendCompactSecretPrefixTailScans(raw string, segStarts, segEnds []int, emitStructured func(string)) {
-	hits := 0
-	nSegs := len(segStarts)
-	for i := 0; i < nSegs && hits < maxCompactPrefixTailHits; i++ {
-		tail := raw[segStarts[i]:]
-		if !hasKnownSecretTokenPrefix(tail) {
-			continue
-		}
-		hits++
-		maxEnd := min(len(raw), segStarts[i]+maxCompactPrefixTailBytes)
-		emitStructured(raw[segStarts[i]:maxEnd])
-		for trim := 1; trim <= 3 && nSegs-1-trim >= i; trim++ {
-			endPos := segEnds[nSegs-1-trim]
-			if endPos > maxEnd {
-				continue
-			}
-			if endPos-segStarts[i] >= 16 {
-				emitStructured(raw[segStarts[i]:endPos])
-			}
-		}
-	}
+	appendCompactSecretPrefixTailScans3236(raw, segStarts, segEnds, emitStructured)
 }

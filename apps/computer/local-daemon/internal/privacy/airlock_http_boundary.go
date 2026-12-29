@@ -207,6 +207,11 @@ func (t *AirlockRoundTripper) PrepareServerRequest(
 		t.core.writeRequestRejection(w, cleanReq, inspected, rej)
 		return nil, true
 	}
+	if inspected, rej := t.core.inspectPreProxyBoundaryHeaders(checkReq, auditReq); rej != nil {
+		w.Header().Set("Connection", "close")
+		t.core.writeRequestRejection(w, cleanReq, inspected, rej)
+		return nil, true
+	}
 	outReq, handled := t.PrepareServerReadOnlyRequest(w, cleanReq, target)
 	if handled {
 		return nil, true
@@ -502,25 +507,17 @@ func (c *airlockCore) inspectRequestPath(r *http.Request) (*inspectedRequest, *a
 	}
 
 	variants := make([]string, 0, 4)
+	pathDepthExceeded := false
 	addPathVariant := func(s string) {
 		if s == "" || slices.Contains(variants, s) {
 			return
 		}
 		variants = append(variants, s)
-		cur := s
-		for range 2 {
-			if !strings.Contains(cur, "%") {
-				break
-			}
-			next, err := url.PathUnescape(cur)
-			if err != nil || next == cur {
-				break
-			}
+		appendNestedPathPercentDecodes(s, func(next string) {
 			if !slices.Contains(variants, next) {
 				variants = append(variants, next)
 			}
-			cur = next
-		}
+		}, &pathDepthExceeded)
 	}
 	addPathVariant(pathStr)
 	if rawPath != "" {
@@ -540,8 +537,8 @@ func (c *airlockCore) inspectRequestPath(r *http.Request) (*inspectedRequest, *a
 
 	seen := make(map[string]struct{}, 8)
 	var slots []textSlot
-	strictOpaque := false
 	strictMode := c.policy.Config().Mode == PolicyModeStrict
+	strictOpaque := strictMode && pathDepthExceeded
 	var strictTracker opaqueTokenChecker
 	if strictMode {
 		strictTracker = newStrictOpaqueTracker(&strictOpaque)
@@ -698,20 +695,28 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 	if strictMode {
 		strictTracker = newStrictOpaqueTracker(&strictOpaque)
 	}
+	expectedAuth := expectedProxyAuthHeaderFromContext(r.Context())
+	hasAuthorizationHeader := len(r.Header.Values("Authorization")) > 0
 
 	for _, name := range keys {
 		lowerName := strings.ToLower(name)
+		vals := r.Header[name]
 		protocolHeader := isStructuredOnlyProtocolHeader(lowerName)
 		isContentType := lowerName == "content-type"
-		if isContentType && strictMode && len(r.Header[name]) > 1 && isSafeReadOnlyMethod(r.Method) {
+		isAuth := isAuthRequestHeader(lowerName)
+		isHopOrExpect := isHopByHopOrExpectHeader(lowerName)
+		if isContentType && strictMode && len(vals) > 1 && isSafeReadOnlyMethod(r.Method) {
 			strictOpaque = true
 		}
-		if !protocolHeader && !isContentType {
+		if isAuth && len(vals) > 1 && strictMode {
+			strictOpaque = true
+		}
+		if !protocolHeader && !isContentType && !isAuth && !isHopOrExpect && lowerName != "proxy-authorization" {
 			totalBytes += int64(len(name))
 			appendReadOnlyTextSlot(name, true, &slots)
 			appendCompactTokenSubScans(name, strictTracker, &slots)
 		}
-		for _, val := range r.Header[name] {
+		for idx, val := range vals {
 			trimmed := strings.TrimSpace(val)
 			if trimmed == "" {
 				continue
@@ -724,6 +729,28 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 					"Request headers exceed the Privacy Airlock inspection limit.",
 					"headers_too_large",
 				)
+			}
+			if lowerName == "proxy-authorization" && strictMode {
+				strictOpaque = true
+			}
+			if isHopOrExpect {
+				if isBenignHopByHopOrExpectHeaderValue(lowerName, trimmed) {
+					continue
+				}
+				if lowerName == "expect" && strictMode {
+					strictOpaque = true
+				}
+			}
+			if isAuth {
+				unusedForProxy := expectedAuth != "" && lowerName != expectedAuth
+				unusedAPIKeyWithAuth := lowerName == "api-key" && hasAuthorizationHeader
+				if unusedForProxy && strictMode {
+					strictOpaque = true
+				}
+				if len(vals) == 1 && idx == 0 && !(unusedForProxy && strictMode) && !unusedAPIKeyWithAuth &&
+					isBenignSingleAuthHeaderValue(lowerName, trimmed) {
+					continue
+				}
 			}
 			if isContentType {
 				if isAllowedRequestJSONContentType(trimmed) {
@@ -777,10 +804,8 @@ func appendProtocolHeaderValueSlots(trimmed string, slots *[]textSlot) {
 
 func isSkippedAirlockRequestHeader(lowerName string) bool {
 	switch lowerName {
-	case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key",
-		"x-linger-privacy-session", "x-linger-privacy-decision",
-		"host", "content-length", "content-encoding",
-		"connection", "keep-alive", "transfer-encoding", "te", "expect":
+	case "x-linger-privacy-session", "x-linger-privacy-decision",
+		"host", "content-length", "content-encoding", "transfer-encoding":
 		return true
 	default:
 		return false

@@ -287,6 +287,7 @@ func isJSONSchemaPrimitiveType(t string) bool {
 func isMultimodalBlockType(lowerType string) bool {
 	switch normalizeFieldKey(lowerType) {
 	case "document", "image", "inputimage", "imageurl", "imagefile", "imagegenerationcall",
+		"computerscreenshot", "computercalloutput",
 		"file", "inputfile", "audio", "inputaudio", "video", "inputvideo":
 		return true
 	default:
@@ -448,6 +449,9 @@ func checkMultimodalBlockByType(m map[string]any, lowerType string) (string, boo
 	normType := normalizeFieldKey(lowerType)
 	if !isMultimodalBlockType(lowerType) {
 		return "", false
+	}
+	if field, opaque := checkComputerCallOutputOpaque(m, lowerType); opaque {
+		return field, true
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
