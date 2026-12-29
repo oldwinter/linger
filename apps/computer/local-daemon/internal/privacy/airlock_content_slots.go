@@ -33,10 +33,9 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 			})
 			if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
 				appendReadOnlyTextSlot(unescaped, false, &slots)
+				appendStringEncodedInspectionSlots(unescaped, &slots)
 			}
-			if isDataURI(raw) {
-				appendDecodedInspectionSlot(raw, false, &slots)
-			}
+			appendStringEncodedInspectionSlots(raw, &slots)
 		}
 	}
 	addJSONEncodedStringKey := func(m map[string]any, key string) {
@@ -60,13 +59,13 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 				walkContent(m, nestedKey)
 			}
 		}
-		collectFunctionCallSlots(m, "function_call", &slots)
-		collectFunctionCallSlots(m, "function", &slots)
-		collectToolCallsSlots(m, &slots)
+		collectFunctionCallSlots(m, "function_call", trusted, &slots)
+		collectFunctionCallSlots(m, "function", trusted, &slots)
+		collectToolCallsSlots(m, trusted, &slots)
 		if inputVal, hasInput := m["input"]; hasInput {
 			switch inputVal.(type) {
 			case map[string]any:
-				collectPromptAllStrings(inputVal, 0, &slots, nil)
+				collectDeepPromptStrings(inputVal, 0, trusted, &slots)
 			case string:
 				addJSONEncodedStringKey(m, "input")
 			default:
@@ -77,12 +76,12 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 			if _, ok := metaVal.(string); ok {
 				addJSONEncodedStringKey(m, "metadata")
 			} else {
-				collectPromptAllStrings(metaVal, 0, &slots, nil)
+				collectDeepPromptStrings(metaVal, 0, trusted, &slots)
 			}
 		}
 		collectContentMultimodalSlots(m, walkContent, trusted, &slots)
 		collectContentMetadataSlots(m, &slots)
-		collectExtraContentObjectSlots(m, &slots)
+		collectExtraContentObjectSlots(m, trusted, &slots)
 	}
 
 	walkContentSlice = func(items []any) {
@@ -96,10 +95,9 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 				})
 				if unescaped, changed := unescapeJSONUnicodeEscapes(typed); changed {
 					appendReadOnlyTextSlot(unescaped, false, &slots)
+					appendStringEncodedInspectionSlots(unescaped, &slots)
 				}
-				if isDataURI(typed) {
-					appendDecodedInspectionSlot(typed, false, &slots)
-				}
+				appendStringEncodedInspectionSlots(typed, &slots)
 			case map[string]any:
 				walkContentObject(typed)
 			case []any:
@@ -126,7 +124,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		if _, ok := metaVal.(string); ok {
 			addJSONEncodedStringKey(doc, "metadata")
 		} else {
-			collectPromptAllStrings(metaVal, 0, &slots, nil)
+			collectDeepPromptStrings(metaVal, 0, trusted, &slots)
 		}
 	}
 
@@ -145,8 +143,8 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		walkContent(doc, "system")
 		walkContent(doc, "messages")
 	}
-	collectTopLevelMCPToolSlots(doc, &slots)
-	collectExtraTopLevelSlots(doc, handledTopLevel, &slots)
+	collectTopLevelProtocolSlots(doc, handledTopLevel, trusted, &slots)
+	recordStrictOpaqueDataURIs(slots, trusted)
 	return slots
 }
 
@@ -167,10 +165,9 @@ func collectTextFieldSlots(
 		})
 		if unescaped, changed := unescapeJSONUnicodeEscapes(typed); changed {
 			appendReadOnlyTextSlot(unescaped, false, slots)
+			appendStringEncodedInspectionSlots(unescaped, slots)
 		}
-		if isDataURI(typed) {
-			appendDecodedInspectionSlot(typed, false, slots)
-		}
+		appendStringEncodedInspectionSlots(typed, slots)
 	case map[string]any:
 		collectMutableStringOrNested(typed, "value", slots)
 		if _, hasAnn := typed["annotations"]; hasAnn {
@@ -211,10 +208,9 @@ func collectMutableStringOrNested(parent map[string]any, key string, slots *[]te
 			*slots = append(*slots, textSlot{
 				get: func() string { return u },
 			})
+			appendStringEncodedInspectionSlots(u, slots)
 		}
-		if isDataURI(raw) {
-			appendDecodedInspectionSlot(raw, false, slots)
-		}
+		appendStringEncodedInspectionSlots(raw, slots)
 		return
 	}
 	collectPromptAllStrings(val, 0, slots, nil)
@@ -232,7 +228,7 @@ func collectJSONStringOrNested(parent map[string]any, key string, slots *[]textS
 	collectPromptAllStrings(val, 0, slots, nil)
 }
 
-func collectFunctionCallSlots(parent map[string]any, key string, slots *[]textSlot) {
+func collectFunctionCallSlots(parent map[string]any, key string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	val, exists := parent[key]
 	if !exists || val == nil {
 		return
@@ -253,12 +249,12 @@ func collectFunctionCallSlots(parent map[string]any, key string, slots *[]textSl
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		appendReadOnlyTextSlot(k, false, slots)
-		collectStringOrNestedSlots(fc, k, false, slots)
+		currentKey := k
+		collectDeepMapEntry(fc, &currentKey, 0, trusted, slots)
 	}
 }
 
-func collectToolCallsSlots(parent map[string]any, slots *[]textSlot) {
+func collectToolCallsSlots(parent map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	val, exists := parent["tool_calls"]
 	if !exists || val == nil {
 		return
@@ -274,7 +270,7 @@ func collectToolCallsSlots(parent map[string]any, slots *[]textSlot) {
 			collectSliceStringOrNestedSlots(tcs, i, false, slots)
 			continue
 		}
-		collectFunctionCallSlots(tc, "function", slots)
+		collectFunctionCallSlots(tc, "function", trusted, slots)
 		collectJSONStringOrNested(tc, "arguments", slots)
 		collectMutableStringOrNested(tc, "name", slots)
 		collectProviderIDFieldSlots(tc, "id", slots)
@@ -294,8 +290,8 @@ func collectToolCallsSlots(parent map[string]any, slots *[]textSlot) {
 		}
 		slices.Sort(extraKeys)
 		for _, k := range extraKeys {
-			appendReadOnlyTextSlot(k, false, slots)
-			collectStringOrNestedSlots(tc, k, false, slots)
+			currentKey := k
+			collectDeepMapEntry(tc, &currentKey, 0, trusted, slots)
 		}
 	}
 }
