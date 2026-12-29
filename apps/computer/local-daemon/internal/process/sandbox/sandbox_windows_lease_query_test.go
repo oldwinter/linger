@@ -555,7 +555,6 @@ func TestWindowsPendingJournalOpEnqueuePopulatesPathAliasesAndFileID(t *testing.
 	clear(windowsPendingJournalOps)
 	wakePendingRetryWorkerLocked()
 	windowsSealMu.Unlock()
-	mustWaitForWindowsRetryWorkerIdle(t)
 	t.Cleanup(func() {
 		windowsSealMu.Lock()
 		clear(windowsPendingJournalOps)
@@ -566,6 +565,7 @@ func TestWindowsPendingJournalOpEnqueuePopulatesPathAliasesAndFileID(t *testing.
 		windowsPendingRetrySchedule = prevSchedule
 		windowsSealMu.Unlock()
 	})
+	mustWaitForWindowsRetryWorkerIdle(t)
 
 	// 1. RemoveOwner via handleStaleAliasUnlock populates canonicalPath,
 	// aliases, and NTFS File-ID on the queued op.
