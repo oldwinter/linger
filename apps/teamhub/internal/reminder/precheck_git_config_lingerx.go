@@ -239,6 +239,7 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 			(strings.HasSuffix(lowerName, ".ignore") ||
 				strings.HasSuffix(lowerName, ".update"))) ||
 		(strings.HasPrefix(lowerName, "credential.") && strings.HasSuffix(lowerName, ".helper")) ||
+		(strings.HasPrefix(lowerName, "gpg.") && strings.HasSuffix(lowerName, ".program")) ||
 		(strings.HasPrefix(lowerName, "remote.") && (strings.HasSuffix(lowerName, ".uploadpack") || strings.HasSuffix(lowerName, ".receivepack"))) {
 		return true
 	}
@@ -264,7 +265,10 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 		"commit.template",
 		"diff.external",
 		"fsck.skiplist",
+		"core.notesref",
+		"notes.displayref",
 		"gpg.program",
+		"gpg.openpgp.program",
 		"gpg.ssh.program",
 		"gpg.x509.program",
 		"credential.helper",
@@ -643,4 +647,75 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 		return true, nil, "", false
 	}
 	return true, leadRevs, trimmed, true
+}
+
+func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspec string, valid bool) {
+	if inv.subcommand != "blame" {
+		return nil, "", false
+	}
+	if inv.hasDoubleDash {
+		if len(inv.postDoubleDashArgs) != 1 {
+			return nil, "", false
+		}
+		leadRevs = inv.preDoubleDashArgs
+		pathspec = inv.postDoubleDashArgs[0]
+	} else {
+		if len(inv.preDoubleDashArgs) == 0 {
+			return nil, "", false
+		}
+		leadRevs = inv.preDoubleDashArgs[:len(inv.preDoubleDashArgs)-1]
+		pathspec = inv.preDoubleDashArgs[len(inv.preDoubleDashArgs)-1]
+	}
+	trimmed := strings.TrimSpace(pathspec)
+	if trimmed == "" || trimmed == "." || trimmed == "./" ||
+		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
+		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') ||
+		!validateGitPathOperandLexical(trimmed) {
+		return nil, "", false
+	}
+	return leadRevs, trimmed, true
+}
+
+func isBannedGitShowOrBlameLongFlag(subcommand, flagName string) bool {
+	if flagName == "--all" {
+		return true
+	}
+	for _, spec := range []struct {
+		full   string
+		minLen int
+	}{
+		{"--branches", 5},
+		{"--tags", 4},
+		{"--remotes", 5},
+		{"--glob", 4},
+		{"--reflog", 5},
+		{"--walk-reflogs", 4},
+		{"--alternate-refs", 5},
+		{"--default", 5},
+		{"--bisect", 5},
+		{"--bisect-vars", 5},
+		{"--bisect-all", 5},
+		{"--stdin", 5},
+	} {
+		if isGitLongFlagPrefix(spec.full, flagName, spec.minLen) {
+			return true
+		}
+	}
+	if subcommand == "blame" {
+		for _, spec := range []struct {
+			full   string
+			minLen int
+		}{
+			{"--find-copies", 8},
+			{"--find-copies-harder", 14},
+			{"--find-renames", 8},
+			{"--break-rewrites", 7},
+			{"--reverse", 5},
+		} {
+			if isGitLongFlagPrefix(spec.full, flagName, spec.minLen) {
+				return true
+			}
+		}
+	}
+	return false
 }
