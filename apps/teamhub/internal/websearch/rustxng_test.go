@@ -37,7 +37,9 @@ func TestRustXNGSingleflightCacheAndSWR(t *testing.T) {
 	var hits atomic.Int32
 	firstStarted := make(chan struct{}, 1)
 	releaseFirst := make(chan struct{})
-	refreshDone := make(chan struct{}, 1)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := hits.Add(1)
 		if n == 1 {
@@ -46,14 +48,9 @@ func TestRustXNGSingleflightCacheAndSWR(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(makeRustXNGPayload(8, "", []string{"bing", "keenable"}))
-		if n == 2 {
-			select {
-			case refreshDone <- struct{}{}:
-			default:
-			}
-		}
 	}))
 	defer srv.Close()
+	defer release()
 
 	client := newRustXNGClient(srv.URL, srv.Client(), nil)
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
@@ -64,13 +61,29 @@ func TestRustXNGSingleflightCacheAndSWR(t *testing.T) {
 		return now
 	}
 
+	const totalCallers = 20
+	var joined atomic.Int32
+	allJoined := make(chan struct{})
+	client.afterSingleflightJoin = func() {
+		if joined.Add(1) == totalCallers {
+			close(allJoined)
+		}
+	}
+	refreshDone := make(chan struct{}, 1)
+	client.afterRefresh = func() {
+		select {
+		case refreshDone <- struct{}{}:
+		default:
+		}
+	}
+
 	req := Request{Command: CommandSearch, Query: "PostgreSQL MVCC internals", Limit: 10}
 
 	// Launch leader first and wait until it enters the upstream handler, then
-	// launch 19 peers and release the barrier so singleflight deterministically
-	// coalesces all 20 callers into 1 upstream request.
+	// launch 19 peers and wait until all 20 callers have joined singleflight
+	// before releasing the upstream barrier.
 	var wg sync.WaitGroup
-	errs := make(chan error, 20)
+	errs := make(chan error, totalCallers)
 	runOne := func() {
 		defer wg.Done()
 		out, passed, err := client.Search(context.Background(), req)
@@ -78,18 +91,28 @@ func TestRustXNGSingleflightCacheAndSWR(t *testing.T) {
 			errs <- err
 			return
 		}
-		if !passed || len(out.Results) != 8 || out.Backend != RustXNG {
-			errs <- fmt.Errorf("unexpected result: passed=%v len=%d backend=%s", passed, len(out.Results), out.Backend)
+		if !passed || len(out.Results) != 8 || len(out.EnginesUsed) == 0 || out.Backend != RustXNG {
+			errs <- fmt.Errorf("unexpected result: passed=%v len=%d engines=%d backend=%s", passed, len(out.Results), len(out.EnginesUsed), out.Backend)
+			return
 		}
+		// Mutating caller-owned slices must neither race with coalesced peers nor corrupt the cache.
+		out.Results[0].Title = "mutated-by-caller"
+		out.EnginesUsed[0] = "mutated-engine"
 	}
 	wg.Add(1)
 	go runOne()
 	<-firstStarted
-	for i := 0; i < 19; i++ {
+	for i := 0; i < totalCallers-1; i++ {
 		wg.Add(1)
 		go runOne()
 	}
-	close(releaseFirst)
+	select {
+	case <-allJoined:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatalf("timed out waiting for all %d callers to join singleflight (joined=%d)", totalCallers, joined.Load())
+	}
+	release()
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -100,8 +123,12 @@ func TestRustXNGSingleflightCacheAndSWR(t *testing.T) {
 	}
 
 	// Fresh cache hit within softTTL makes 0 upstream calls.
-	if _, passed, err := client.Search(context.Background(), req); err != nil || !passed {
-		t.Fatalf("fresh cache hit failed: passed=%v err=%v", passed, err)
+	freshOut, passed, err := client.Search(context.Background(), req)
+	if err != nil || !passed || len(freshOut.Results) != 8 || len(freshOut.EnginesUsed) == 0 {
+		t.Fatalf("fresh cache hit failed: passed=%v len=%d engines=%d err=%v", passed, len(freshOut.Results), len(freshOut.EnginesUsed), err)
+	}
+	if freshOut.Results[0].Title == "mutated-by-caller" || freshOut.EnginesUsed[0] == "mutated-engine" {
+		t.Fatalf("fresh cache was mutated by coalesced caller: title=%q engine=%q", freshOut.Results[0].Title, freshOut.EnginesUsed[0])
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("upstream hits after fresh cache = %d, want 1", got)
@@ -122,11 +149,22 @@ func TestRustXNGSingleflightCacheAndSWR(t *testing.T) {
 	if got := hits.Load(); got != 2 {
 		t.Fatalf("upstream hits after SWR refresh = %d, want 2", got)
 	}
+
+	// After detached SWR refresh finishes putCache, subsequent reads stay on fresh cache.
+	if _, passed, err := client.Search(context.Background(), req); err != nil || !passed {
+		t.Fatalf("post-SWR fresh cache hit failed: passed=%v err=%v", passed, err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("upstream hits after post-SWR fresh cache = %d, want 2", got)
+	}
 }
 
 func TestRustXNGCallerCancelDoesNotPoisonPeers(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() { releaseOnce.Do(func() { close(release) }) }
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
 		<-release
@@ -134,11 +172,20 @@ func TestRustXNGCallerCancelDoesNotPoisonPeers(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(makeRustXNGPayload(6, "", []string{"bing"}))
 	}))
 	defer srv.Close()
+	defer releaseUpstream()
 
 	client := newRustXNGClient(srv.URL, srv.Client(), nil)
+	var joined atomic.Int32
+	peerJoined := make(chan struct{})
+	client.afterSingleflightJoin = func() {
+		if joined.Add(1) == 2 {
+			close(peerJoined)
+		}
+	}
 	req := Request{Command: CommandSearch, Query: "detached singleflight context", Limit: 10}
 
 	ctxCancel, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	leaderDone := make(chan error, 1)
 	go func() {
 		_, _, err := client.Search(ctxCancel, req)
@@ -159,11 +206,19 @@ func TestRustXNGCallerCancelDoesNotPoisonPeers(t *testing.T) {
 		}{passed: passed, err: err}
 	}()
 
+	select {
+	case <-peerJoined:
+	case <-time.After(2 * time.Second):
+		cancel()
+		releaseUpstream()
+		t.Fatalf("timed out waiting for peer to join singleflight")
+	}
+
 	cancel()
 	if err := <-leaderDone; err == nil {
 		t.Fatalf("expected canceled leader to return context error")
 	}
-	close(release)
+	releaseUpstream()
 
 	peer := <-peerDone
 	if peer.err != nil || !peer.passed {
@@ -469,5 +524,290 @@ func TestRustXNGClientEnforcesSiteDomainFilter(t *testing.T) {
 	}
 	if len(out.Results) != 2 {
 		t.Fatalf("len(results) = %d, want 2 (only exact + subdomain); got %+v", len(out.Results), out.Results)
+	}
+}
+
+func TestRustXNGSingleflightLatePeerRechecksFreshCache(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(makeRustXNGPayload(8, "", []string{"bing", "keenable"}))
+	}))
+	defer srv.Close()
+
+	client := newRustXNGClient(srv.URL, srv.Client(), nil)
+	fixedNow := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	client.now = func() time.Time { return fixedNow }
+
+	peerPaused := make(chan struct{})
+	releasePeer := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockPeer := func() { releaseOnce.Do(func() { close(releasePeer) }) }
+	defer unblockPeer()
+	var sfEntries atomic.Int32
+	client.beforeSingleflight = func() {
+		if sfEntries.Add(1) == 1 {
+			close(peerPaused)
+			<-releasePeer
+		}
+	}
+
+	req := Request{Command: CommandSearch, Query: "late peer cacheMiss toctou", Limit: 10}
+	type searchResult struct {
+		out    Outcome
+		passed bool
+		err    error
+	}
+	peerDone := make(chan searchResult, 1)
+	go func() {
+		out, passed, err := client.Search(context.Background(), req)
+		peerDone <- searchResult{out: out, passed: passed, err: err}
+	}()
+
+	select {
+	case <-peerPaused:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for peer to pause before singleflight")
+	}
+
+	// Leader observes cacheMiss, populates fresh cache, and exits sf.DoChan
+	// before the paused peer resumes into sf.DoChan.
+	leaderOut, leaderPassed, leaderErr := client.Search(context.Background(), req)
+	if leaderErr != nil || !leaderPassed || len(leaderOut.Results) != 8 || leaderOut.Backend != RustXNG {
+		t.Fatalf("leader search failed: passed=%v len=%d backend=%s err=%v", leaderPassed, len(leaderOut.Results), leaderOut.Backend, leaderErr)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("hits after leader = %d, want 1", got)
+	}
+
+	origTitle := leaderOut.Results[0].Title
+	origEngine := leaderOut.EnginesUsed[0]
+	leaderOut.Results[0].Title = "mutated-leader-title"
+	leaderOut.EnginesUsed[0] = "mutated-leader-engine"
+
+	unblockPeer()
+	var peerRes searchResult
+	select {
+	case peerRes = <-peerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for late peer")
+	}
+	if peerRes.err != nil || !peerRes.passed || len(peerRes.out.Results) != 8 || peerRes.out.Backend != RustXNG {
+		t.Fatalf("late peer failed: passed=%v len=%d backend=%s err=%v", peerRes.passed, len(peerRes.out.Results), peerRes.out.Backend, peerRes.err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits after late peer = %d, want 1 (fresh cache re-check)", got)
+	}
+	if peerRes.out.Results[0].Title != origTitle {
+		t.Fatalf("late peer saw mutated title %q, want %q", peerRes.out.Results[0].Title, origTitle)
+	}
+	if peerRes.out.EnginesUsed[0] != origEngine {
+		t.Fatalf("late peer saw mutated engine %q, want %q", peerRes.out.EnginesUsed[0], origEngine)
+	}
+
+	// Mutating the late peer's outcome must not corrupt the cached entry.
+	peerRes.out.Results[0].Title = "mutated-peer-title"
+	peerRes.out.EnginesUsed[0] = "mutated-peer-engine"
+	cachedOut, cachedPassed, cachedErr := client.Search(context.Background(), req)
+	if cachedErr != nil || !cachedPassed || len(cachedOut.Results) != 8 {
+		t.Fatalf("cached search failed: passed=%v len=%d err=%v", cachedPassed, len(cachedOut.Results), cachedErr)
+	}
+	if cachedOut.Results[0].Title != origTitle || cachedOut.EnginesUsed[0] != origEngine {
+		t.Fatalf("cache was mutated by late peer: title=%q engine=%q, want title=%q engine=%q",
+			cachedOut.Results[0].Title, cachedOut.EnginesUsed[0], origTitle, origEngine)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits after cached verification = %d, want 1", got)
+	}
+}
+
+func TestRustXNGStaleRefreshDuplicateTOCTOU(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(makeRustXNGPayload(8, "", []string{"bing", "keenable"}))
+	}))
+	defer srv.Close()
+
+	client := newRustXNGClient(srv.URL, srv.Client(), nil)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	client.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	firstPaused := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondPaused := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var releaseFirstOnce, releaseSecondOnce sync.Once
+	unblockFirst := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+	unblockSecond := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	defer unblockFirst()
+	defer unblockSecond()
+	refreshExited := make(chan struct{}, 2)
+	var refreshEntries atomic.Int32
+
+	client.beforeRefreshSingleflight = func() {
+		switch refreshEntries.Add(1) {
+		case 1:
+			close(firstPaused)
+			<-releaseFirst
+		case 2:
+			close(secondPaused)
+			<-releaseSecond
+		}
+	}
+	client.afterRefresh = func() {
+		refreshExited <- struct{}{}
+	}
+
+	req := Request{Command: CommandSearch, Query: "duplicate stale swr toctou", Limit: 10}
+	if _, passed, err := client.Search(context.Background(), req); err != nil || !passed {
+		t.Fatalf("prime search failed: passed=%v err=%v", passed, err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("hits after prime = %d, want 1", got)
+	}
+
+	// Advance into SWR stale window (softTTL=3m, hardTTL=15m).
+	nowMu.Lock()
+	now = now.Add(4 * time.Minute)
+	nowMu.Unlock()
+
+	if _, passed, err := client.Search(context.Background(), req); err != nil || !passed {
+		t.Fatalf("first stale hit failed: passed=%v err=%v", passed, err)
+	}
+	select {
+	case <-firstPaused:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for first refresh goroutine")
+	}
+
+	if _, passed, err := client.Search(context.Background(), req); err != nil || !passed {
+		t.Fatalf("second stale hit failed: passed=%v err=%v", passed, err)
+	}
+	select {
+	case <-secondPaused:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for second refresh goroutine")
+	}
+
+	// Let first refresh complete putCache and exit sf.Do before releasing second.
+	unblockFirst()
+	select {
+	case <-refreshExited:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for first refresh exit")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("hits after first SWR refresh = %d, want 2", got)
+	}
+
+	unblockSecond()
+	select {
+	case <-refreshExited:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for second refresh exit")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("upstream hits after duplicate SWR refresh = %d, want 2", got)
+	}
+}
+
+func TestRustXNGSingleflightLatePeerRetriesAfterLeaderFailure(t *testing.T) {
+	cases := []struct {
+		name      string
+		firstResp func(w http.ResponseWriter)
+	}{
+		{
+			name: "upstream_error",
+			firstResp: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusBadGateway)
+			},
+		},
+		{
+			name: "quality_gate_miss",
+			firstResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(makeRustXNGPayload(2, "", []string{"bing"}))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if hits.Add(1) == 1 {
+					tc.firstResp(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(makeRustXNGPayload(8, "", []string{"bing", "keenable"}))
+			}))
+			defer srv.Close()
+
+			client := newRustXNGClient(srv.URL, srv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+			fixedNow := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+			client.now = func() time.Time { return fixedNow }
+
+			peerPaused := make(chan struct{})
+			releasePeer := make(chan struct{})
+			var releaseOnce sync.Once
+			unblockPeer := func() { releaseOnce.Do(func() { close(releasePeer) }) }
+			defer unblockPeer()
+			var sfEntries atomic.Int32
+			client.beforeSingleflight = func() {
+				if sfEntries.Add(1) == 1 {
+					close(peerPaused)
+					<-releasePeer
+				}
+			}
+
+			req := Request{Command: CommandSearch, Query: "late peer retry " + tc.name, Limit: 10}
+			type searchResult struct {
+				out    Outcome
+				passed bool
+				err    error
+			}
+			peerDone := make(chan searchResult, 1)
+			go func() {
+				out, passed, err := client.Search(context.Background(), req)
+				peerDone <- searchResult{out: out, passed: passed, err: err}
+			}()
+
+			select {
+			case <-peerPaused:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for peer to pause")
+			}
+
+			_, leaderPassed, leaderErr := client.Search(context.Background(), req)
+			if leaderErr != nil || leaderPassed {
+				t.Fatalf("leader expected passed=false err=nil, got passed=%v err=%v", leaderPassed, leaderErr)
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("hits after failed leader = %d, want 1", got)
+			}
+
+			unblockPeer()
+			var peerRes searchResult
+			select {
+			case peerRes = <-peerDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for late peer retry")
+			}
+			if peerRes.err != nil || !peerRes.passed || len(peerRes.out.Results) != 8 {
+				t.Fatalf("late peer retry failed: passed=%v len=%d err=%v", peerRes.passed, len(peerRes.out.Results), peerRes.err)
+			}
+			if got := hits.Load(); got != 2 {
+				t.Fatalf("upstream hits after failed leader + late peer retry = %d, want 2", got)
+			}
+		})
 	}
 }

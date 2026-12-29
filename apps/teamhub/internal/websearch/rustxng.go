@@ -145,6 +145,12 @@ type rustXNGClient struct {
 
 	cacheMu sync.RWMutex
 	cache   map[string]rustXNGCacheEntry
+
+	// Optional test-only hooks; nil in production.
+	beforeSingleflight        func()
+	afterSingleflightJoin     func()
+	beforeRefreshSingleflight func()
+	afterRefresh              func()
 }
 
 func newRustXNGClient(baseURL string, customClient *http.Client, logger *slog.Logger) *rustXNGClient {
@@ -218,11 +224,20 @@ func (c *rustXNGClient) Search(ctx context.Context, req Request) (Outcome, bool,
 		return cached, true, nil
 	}
 
+	if c.beforeSingleflight != nil {
+		c.beforeSingleflight()
+	}
 	ch := c.sf.DoChan(key, func() (any, error) {
+		if cached, state := c.getCache(key, c.now()); state == cacheFresh {
+			return rustXNGExecResult{outcome: cached, passed: true}, nil
+		}
 		execCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rustXNGCallTimeout)
 		defer cancel()
 		return c.execute(execCtx, key, req)
 	})
+	if c.afterSingleflightJoin != nil {
+		c.afterSingleflightJoin()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -232,6 +247,9 @@ func (c *rustXNGClient) Search(ctx context.Context, req Request) (Outcome, bool,
 			return Outcome{}, false, res.Err
 		}
 		execRes := res.Val.(rustXNGExecResult)
+		if res.Shared && execRes.passed {
+			return cloneOutcome(execRes.outcome), true, nil
+		}
 		return execRes.outcome, execRes.passed, nil
 	}
 }
@@ -250,7 +268,18 @@ type rustXNGExecResult struct {
 }
 
 func (c *rustXNGClient) refreshDetached(key string, req Request) {
+	if c.afterRefresh != nil {
+		defer c.afterRefresh()
+	}
+	if c.beforeRefreshSingleflight != nil {
+		c.beforeRefreshSingleflight()
+	}
 	_, _, _ = c.sf.Do(key, func() (any, error) {
+		if cached, state := c.getCache(key, c.now()); state == cacheFresh {
+			// Return rustXNGExecResult so any Search caller sharing this
+			// singleflight group receives the expected result type.
+			return rustXNGExecResult{outcome: cached, passed: true}, nil
+		}
 		execCtx, cancel := context.WithTimeout(context.Background(), rustXNGCallTimeout)
 		defer cancel()
 		return c.execute(execCtx, key, req)
