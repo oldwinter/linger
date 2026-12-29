@@ -267,7 +267,49 @@ public actor MockCoreBridge: CoreBridgeClient {
         rev += 1
     }
 
+    /// Dispatches an action using a raw JSON wire string so duplicate case-folded keys
+    /// preserve exact RFC 8259 wire order matching Go `corebridge` (`encoding/json.Unmarshal`).
+    public func dispatchRawJSON(
+        type: String,
+        rawJSONPayload: String?,
+        id: String? = nil
+    ) async -> ActionResponseDTO {
+        let trimmed = rawJSONPayload?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let orderedPayload: OrderedJSONValue?
+        if trimmed.isEmpty {
+            orderedPayload = nil
+        } else {
+            guard let parsed = Self.parseOrderedJSON(Data(trimmed.utf8)) else {
+                dispatches += 1
+                rev += 1
+                dispatchedHistory.append((type, nil))
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid JSON payload")
+            }
+            orderedPayload = parsed
+        }
+        return await dispatchInternal(
+            type: type,
+            payload: orderedPayload?.toJSONValue(),
+            orderedPayload: orderedPayload,
+            id: id
+        )
+    }
+
     public func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
+        await dispatchInternal(
+            type: type,
+            payload: payload,
+            orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
+            id: id
+        )
+    }
+
+    private func dispatchInternal(
+        type: String,
+        payload: JSONValue?,
+        orderedPayload: OrderedJSONValue?,
+        id: String?
+    ) async -> ActionResponseDTO {
         dispatches += 1
         rev += 1
         dispatchedHistory.append((type, payload))
@@ -278,8 +320,8 @@ public actor MockCoreBridge: CoreBridgeClient {
 
         switch type {
         case "prefs.setTheme":
-            guard let decoded = Self.decodeMockPayload(
-                payload,
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
                 as: MockSetThemePayload.self,
                 schema: Self.setThemePayloadSchema,
                 emptyDefault: MockSetThemePayload(theme: nil)
@@ -288,8 +330,8 @@ public actor MockCoreBridge: CoreBridgeClient {
             }
             prefs.theme = Self.normalizeThemePreference(decoded.theme ?? "")
         case "prefs.setLanguage":
-            guard let decoded = Self.decodeMockPayload(
-                payload,
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
                 as: MockSetLanguagePayload.self,
                 schema: Self.setLanguagePayloadSchema,
                 emptyDefault: MockSetLanguagePayload(language: nil)
@@ -305,13 +347,13 @@ public actor MockCoreBridge: CoreBridgeClient {
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
         case "prefs.update":
             // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:179,1380`):
-            // canonicalize JSON keys case-insensitively with exact-key precedence matching Go
-            // `encoding/json`, decode against a strict Decodable mirror of Go `config.AppPreferences`
-            // (including nested `edge_ai`, `updates`, `world_radio`, and nullable array elements) so
-            // wrong JSON types reject with INVALID_PAYLOAD without mutating prefs, absent/null theme
-            // and language normalize to "system", and existing `prefs.activeHostId` is preserved.
-            guard let decoded = Self.decodeMockPayload(
-                payload,
+            // apply JSON object members in exact wire order matching Go `encoding/json.Unmarshal`
+            // (case-insensitive struct tags, later non-null key overwrites earlier key, JSON `null`
+            // is a no-op on already-populated fields, nested structs merge in wire order, any
+            // wrong-typed occurrence fails with INVALID_PAYLOAD without mutating prefs), normalize
+            // absent/all-null theme and language to "system", and preserve existing `prefs.activeHostId`.
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
                 as: MockAppPreferencesUpdatePayload.self,
                 schema: Self.appPreferencesUpdateSchema,
                 emptyDefault: MockAppPreferencesUpdatePayload()
@@ -1133,83 +1175,276 @@ public actor MockCoreBridge: CoreBridgeClient {
         ]
     )
 
-    /// Mirrors Go `encoding/json` case-insensitive struct-tag matching with exact-key precedence.
-    /// Returns the primary canonicalized object plus any secondary folded variants so conflicting
-    /// duplicate-case keys (e.g. `{"theme": "dark", "THEME": true}`) still fail type validation.
-    private static func canonicalizeObjectForGoParity(
-        _ obj: [String: JSONValue],
-        schema: MockJSONObjectSchema
-    ) -> (primary: [String: JSONValue], secondaryChecks: [[String: JSONValue]]) {
-        var grouped: [String: [(key: String, value: JSONValue)]] = [:]
-        for (k, v) in obj {
-            let folded = k.lowercased()
-            if schema.canonicalKeys.contains(folded) {
-                grouped[folded, default: []].append((k, v))
-            }
+    private enum OrderedJSONValue: Sendable {
+        case object([(key: String, value: OrderedJSONValue)])
+        case array([OrderedJSONValue])
+        case leaf(JSONValue)
+
+        var isNull: Bool {
+            if case .leaf(.null) = self { return true }
+            return false
         }
 
-        var primary: [String: JSONValue] = [:]
-        var secondaryChecks: [[String: JSONValue]] = []
-
-        func transformValue(_ value: JSONValue, for canonical: String) -> (JSONValue, [JSONValue]) {
-            if let nestedSchema = schema.nestedObjects[canonical], case .object(let childObj) = value {
-                let res = canonicalizeObjectForGoParity(childObj, schema: nestedSchema)
-                return (.object(res.primary), res.secondaryChecks.map { .object($0) })
-            }
-            if let elemSchema = schema.nestedObjectArrays[canonical], case .array(let elems) = value {
-                var outElems: [JSONValue] = []
-                var extraArrays: [JSONValue] = []
-                for elem in elems {
-                    if case .object(let elemObj) = elem {
-                        let res = canonicalizeObjectForGoParity(elemObj, schema: elemSchema)
-                        outElems.append(.object(res.primary))
-                        for sec in res.secondaryChecks {
-                            extraArrays.append(.array([.object(sec)]))
-                        }
-                    } else {
-                        outElems.append(elem)
-                    }
+        func toJSONValue() -> JSONValue {
+            switch self {
+            case .leaf(let v):
+                return v
+            case .array(let elems):
+                return .array(elems.map { $0.toJSONValue() })
+            case .object(let members):
+                var dict: [String: JSONValue] = [:]
+                dict.reserveCapacity(members.count)
+                for (k, v) in members {
+                    dict[k] = v.toJSONValue()
                 }
-                return (.array(outElems), extraArrays)
+                return .object(dict)
             }
-            return (value, [])
         }
 
-        for (canonical, rawEntries) in grouped {
-            let sorted = rawEntries.sorted { lhs, rhs in
-                if lhs.key == canonical && rhs.key != canonical { return true }
-                if rhs.key == canonical && lhs.key != canonical { return false }
-                return lhs.key < rhs.key
-            }
-            let (winVal, winExtras) = transformValue(sorted[0].value, for: canonical)
-            primary[canonical] = winVal
-            for extra in winExtras {
-                secondaryChecks.append([canonical: extra])
-            }
-            for alt in sorted.dropFirst() {
-                let (altVal, altExtras) = transformValue(alt.value, for: canonical)
-                secondaryChecks.append([canonical: altVal])
-                for extra in altExtras {
-                    secondaryChecks.append([canonical: extra])
+        static func fromJSONValue(_ value: JSONValue) -> OrderedJSONValue {
+            switch value {
+            case .object(let dict):
+                let ordered = dict.keys.sorted().map { k in
+                    (key: k, value: fromJSONValue(dict[k]!))
                 }
+                return .object(ordered)
+            case .array(let elems):
+                return .array(elems.map(fromJSONValue))
+            default:
+                return .leaf(value)
             }
         }
-        return (primary, secondaryChecks)
     }
 
-    private static func decodeMockPayload<T: Decodable>(
-        _ payload: JSONValue?,
+    private struct OrderedJSONScanner {
+        let bytes: [UInt8]
+        var index: Int = 0
+
+        mutating func skipWhitespace() {
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D:
+                    index += 1
+                default:
+                    return
+                }
+            }
+        }
+
+        mutating func parseValue() -> OrderedJSONValue? {
+            skipWhitespace()
+            guard index < bytes.count else { return nil }
+            switch bytes[index] {
+            case 0x7B: // '{'
+                return parseObject()
+            case 0x5B: // '['
+                return parseArray()
+            case 0x22: // '"'
+                guard let str = parseString() else { return nil }
+                return .leaf(.string(str))
+            default:
+                return parsePrimitive()
+            }
+        }
+
+        mutating func parseObject() -> OrderedJSONValue? {
+            index += 1 // '{'
+            skipWhitespace()
+            var members: [(key: String, value: OrderedJSONValue)] = []
+            if index < bytes.count && bytes[index] == 0x7D { // '}'
+                index += 1
+                return .object(members)
+            }
+            while index < bytes.count {
+                skipWhitespace()
+                guard index < bytes.count && bytes[index] == 0x22,
+                      let key = parseString()
+                else { return nil }
+                skipWhitespace()
+                guard index < bytes.count && bytes[index] == 0x3A else { return nil } // ':'
+                index += 1
+                guard let val = parseValue() else { return nil }
+                members.append((key: key, value: val))
+                skipWhitespace()
+                guard index < bytes.count else { return nil }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x7D { // '}'
+                    index += 1
+                    return .object(members)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        mutating func parseArray() -> OrderedJSONValue? {
+            index += 1 // '['
+            skipWhitespace()
+            var elems: [OrderedJSONValue] = []
+            if index < bytes.count && bytes[index] == 0x5D { // ']'
+                index += 1
+                return .array(elems)
+            }
+            while index < bytes.count {
+                guard let val = parseValue() else { return nil }
+                elems.append(val)
+                skipWhitespace()
+                guard index < bytes.count else { return nil }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x5D { // ']'
+                    index += 1
+                    return .array(elems)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        mutating func parseString() -> String? {
+            let start = index
+            index += 1 // opening '"'
+            var escaped = false
+            while index < bytes.count {
+                let b = bytes[index]
+                index += 1
+                if escaped {
+                    escaped = false
+                    continue
+                }
+                if b == 0x5C { // '\\'
+                    escaped = true
+                    continue
+                }
+                if b == 0x22 { // closing '"'
+                    return try? CoreBridgeCodec.decoder.decode(String.self, from: Data(bytes[start..<index]))
+                }
+            }
+            return nil
+        }
+
+        mutating func parsePrimitive() -> OrderedJSONValue? {
+            let start = index
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D, 0x2C, 0x5D, 0x7D:
+                    break
+                default:
+                    index += 1
+                    continue
+                }
+                break
+            }
+            guard index > start,
+                  let leaf = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: Data(bytes[start..<index]))
+            else { return nil }
+            return .leaf(leaf)
+        }
+    }
+
+    private static func parseOrderedJSON(_ data: Data) -> OrderedJSONValue? {
+        var scanner = OrderedJSONScanner(bytes: [UInt8](data))
+        guard let root = scanner.parseValue() else { return nil }
+        scanner.skipWhitespace()
+        guard scanner.index == scanner.bytes.count else { return nil }
+        return root
+    }
+
+    /// Walks JSON object members in exact wire order matching Go `encoding/json.Unmarshal`:
+    /// - Matches struct keys case-insensitively (`rawKey.lowercased()`).
+    /// - Treats JSON `null` as a no-op on already-populated fields (only leaving a field
+    ///   absent/zero-value if every occurrence is `null` or omitted).
+    /// - Overwrites scalar/array fields in wire order (later non-null key wins) and merges
+    ///   nested struct objects recursively in wire order.
+    /// - Records every non-null occurrence in `typeCheckProbes` so any wrong-typed occurrence
+    ///   (earlier or later) rejects with `INVALID_PAYLOAD` without mutating preferences.
+    private static func canonicalizeOrderedObjectForGoParity(
+        _ members: [(key: String, value: OrderedJSONValue)],
+        schema: MockJSONObjectSchema
+    ) -> (primary: [String: JSONValue], typeCheckProbes: [[String: JSONValue]]) {
+        var primary: [String: JSONValue] = [:]
+        var typeCheckProbes: [[String: JSONValue]] = []
+
+        for (rawKey, rawVal) in members {
+            let canonical = rawKey.lowercased()
+            guard schema.canonicalKeys.contains(canonical) else { continue }
+            if rawVal.isNull {
+                // Go `encoding/json.Unmarshal` treats JSON `null` on scalar/struct/slice fields
+                // as a no-op when merging duplicate keys (only leaving zero value when never set).
+                continue
+            }
+
+            if let nestedSchema = schema.nestedObjects[canonical] {
+                if case .object(let childMembers) = rawVal {
+                    let childRes = canonicalizeOrderedObjectForGoParity(childMembers, schema: nestedSchema)
+                    for probe in childRes.typeCheckProbes {
+                        typeCheckProbes.append([canonical: .object(probe)])
+                    }
+                    if case .object(let existing) = primary[canonical] {
+                        var merged = existing
+                        for (k, v) in childRes.primary {
+                            merged[k] = v
+                        }
+                        primary[canonical] = .object(merged)
+                    } else {
+                        primary[canonical] = .object(childRes.primary)
+                    }
+                } else {
+                    let jv = rawVal.toJSONValue()
+                    typeCheckProbes.append([canonical: jv])
+                    primary[canonical] = jv
+                }
+            } else if let elemSchema = schema.nestedObjectArrays[canonical] {
+                if case .array(let elems) = rawVal {
+                    var outElems: [JSONValue] = []
+                    outElems.reserveCapacity(elems.count)
+                    for elem in elems {
+                        if case .object(let elemMembers) = elem {
+                            let elemRes = canonicalizeOrderedObjectForGoParity(elemMembers, schema: elemSchema)
+                            for probe in elemRes.typeCheckProbes {
+                                typeCheckProbes.append([canonical: .array([.object(probe)])])
+                            }
+                            outElems.append(.object(elemRes.primary))
+                        } else {
+                            outElems.append(elem.toJSONValue())
+                        }
+                    }
+                    let arrVal: JSONValue = .array(outElems)
+                    typeCheckProbes.append([canonical: arrVal])
+                    primary[canonical] = arrVal
+                } else {
+                    let jv = rawVal.toJSONValue()
+                    typeCheckProbes.append([canonical: jv])
+                    primary[canonical] = jv
+                }
+            } else {
+                let jv = rawVal.toJSONValue()
+                typeCheckProbes.append([canonical: jv])
+                primary[canonical] = jv
+            }
+        }
+
+        return (primary, typeCheckProbes)
+    }
+
+    private static func decodeOrderedMockPayload<T: Decodable>(
+        _ payload: OrderedJSONValue?,
         as type: T.Type,
         schema: MockJSONObjectSchema,
         emptyDefault: T
     ) -> T? {
         switch payload {
-        case nil, .null:
+        case nil, .leaf(.null):
             return emptyDefault
-        case .object(let obj):
-            let (primary, secondaryChecks) = canonicalizeObjectForGoParity(obj, schema: schema)
-            for secondary in secondaryChecks {
-                guard (try? JSONValue.object(secondary).decode(type)) != nil else {
+        case .object(let members):
+            let (primary, probes) = canonicalizeOrderedObjectForGoParity(members, schema: schema)
+            for probe in probes {
+                guard (try? JSONValue.object(probe).decode(type)) != nil else {
                     return nil
                 }
             }

@@ -237,47 +237,129 @@ final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
         await store.refreshAllScopes(scopes: ["core"])
         XCTAssertEqual(store.core.prefs, prefsBeforeInvalid)
 
-        // Go encoding/json parity: null elements inside favorites & string-list arrays succeed,
-        // and case-folded keys with exact-key precedence apply cleanly.
-        let nullArrayAndCaseResp = await mock.dispatch(
+        // Go encoding/json wire-order & null-as-noop parity (deterministic raw JSON strings,
+        // zero reliance on unordered Swift Dictionary serialization):
+        let wireLightWins = await mock.dispatchRawJSON(
             type: "prefs.update",
-            payload: .object([
-                "theme": .string("dark"),
-                "THEME": .string("light"),
-                "Language": .string("zh-Hans"),
-                "world_radio": .object([
-                    "favorites": .array([.null, .object(["languages": .array([.string("en"), .null]), "tags": .array([.null])])]),
-                    "custom_stations": .array([.null]),
-                    "explored_countries": .array([.string("US"), .null]),
-                    "skip_known_languages": .array([.null]),
-                    "whitelist_languages": .array([.null]),
-                ]),
-            ])
+            rawJSONPayload: #"{"theme":"dark","THEME":"light","Language":"zh-Hans"}"#
         )
-        XCTAssertTrue(nullArrayAndCaseResp.ok)
+        XCTAssertTrue(wireLightWins.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "light")
+        XCTAssertEqual(store.core.prefs.language, "zh-Hans")
+        XCTAssertEqual(store.core.prefs.activeHostId, initialActiveHostId)
+
+        let wireDarkWins = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"THEME":"light","theme":"dark","language":"zh-Hans"}"#
+        )
+        XCTAssertTrue(wireDarkWins.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "dark")
+
+        // JSON null is a no-op on already-populated fields regardless of wire position
+        for rawNullColliding in [
+            #"{"theme":null,"THEME":"dark"}"#,
+            #"{"THEME":"dark","theme":null}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.update", rawJSONPayload: rawNullColliding)
+            XCTAssertTrue(resp.ok)
+            await store.refreshAllScopes(scopes: ["core"])
+            XCTAssertEqual(store.core.prefs.theme, "dark")
+        }
+
+        let bothNullResp = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"theme":null,"THEME":null}"#
+        )
+        XCTAssertTrue(bothNullResp.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "system")
+
+        // Any colliding occurrence with wrong type MUST fail with INVALID_PAYLOAD without mutation
+        _ = await mock.dispatchRawJSON(type: "prefs.update", rawJSONPayload: #"{"theme":"dark","language":"zh-Hans"}"#)
+        await store.refreshAllScopes(scopes: ["core"])
+        let prefsBeforeCollidingErr = store.core.prefs
+        for badRaw in [
+            #"{"theme":"dark","THEME":true}"#,
+            #"{"THEME":true,"theme":"dark"}"#,
+            #"{"edge_ai":{"ENABLED":1}}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.update", rawJSONPayload: badRaw)
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs, prefsBeforeCollidingErr)
+
+        // Nested struct wire-order merge + null nested struct no-op + nullable array elements
+        let nestedAndNullArraysResp = await mock.dispatchRawJSON(
+            type: "prefs.update",
+            rawJSONPayload: #"{"theme":"dark","Language":"zh-Hans","edge_ai":{"enabled":true},"EDGE_AI":null,"world_radio":{"favorites":[null,{"languages":["en",null],"tags":[null]}],"custom_stations":[null],"explored_countries":["US",null],"skip_known_languages":[null],"whitelist_languages":[null]}}"#
+        )
+        XCTAssertTrue(nestedAndNullArraysResp.ok)
         await store.refreshAllScopes(scopes: ["core"])
         XCTAssertEqual(store.core.prefs.theme, "dark")
         XCTAssertEqual(store.core.prefs.language, "zh-Hans")
         XCTAssertEqual(store.core.prefs.activeHostId, initialActiveHostId)
 
         // Go parity (`bridge.go:1804-1825`): prefs.setTheme / prefs.setLanguage accept JSON null
-        // -> "system" (including case-folded keys), while wrong types fail without mutation.
-        let setDarkResp = await mock.dispatch(type: "prefs.setTheme", payload: .object(["THEME": .string("dark")]))
-        XCTAssertTrue(setDarkResp.ok)
-        let badSetTheme = await mock.dispatch(type: "prefs.setTheme", payload: .object(["THEME": .bool(true)]))
-        XCTAssertFalse(badSetTheme.ok)
-        XCTAssertEqual(badSetTheme.code, "INVALID_PAYLOAD")
-        let badSetLang = await mock.dispatch(type: "prefs.setLanguage", payload: .object(["LANGUAGE": .integer(123)]))
-        XCTAssertFalse(badSetLang.ok)
-        XCTAssertEqual(badSetLang.code, "INVALID_PAYLOAD")
+        // -> "system", follow wire-order + null-as-noop on colliding keys, and reject wrong types.
+        let setThemeWireLight = await mock.dispatchRawJSON(
+            type: "prefs.setTheme",
+            rawJSONPayload: #"{"theme":"dark","THEME":"light"}"#
+        )
+        XCTAssertTrue(setThemeWireLight.ok)
+        await store.refreshAllScopes(scopes: ["core"])
+        XCTAssertEqual(store.core.prefs.theme, "light")
+
+        for rawThemeNull in [
+            #"{"theme":null,"THEME":"dark"}"#,
+            #"{"THEME":"dark","theme":null}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.setTheme", rawJSONPayload: rawThemeNull)
+            XCTAssertTrue(resp.ok)
+            await store.refreshAllScopes(scopes: ["core"])
+            XCTAssertEqual(store.core.prefs.theme, "dark")
+        }
+
+        let setLangWireZh = await mock.dispatchRawJSON(
+            type: "prefs.setLanguage",
+            rawJSONPayload: #"{"language":"en","LANGUAGE":"zh-Hans"}"#
+        )
+        XCTAssertTrue(setLangWireZh.ok)
+        let setLangNullNoop = await mock.dispatchRawJSON(
+            type: "prefs.setLanguage",
+            rawJSONPayload: #"{"LANGUAGE":"zh-Hans","language":null}"#
+        )
+        XCTAssertTrue(setLangNullNoop.ok)
+
+        for badSetThemeRaw in [
+            #"{"THEME":true}"#,
+            #"{"theme":"light","THEME":true}"#,
+            #"{"THEME":true,"theme":"light"}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.setTheme", rawJSONPayload: badSetThemeRaw)
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
+        for badSetLangRaw in [
+            #"{"LANGUAGE":123}"#,
+            #"{"language":"en","LANGUAGE":123}"#,
+            #"{"LANGUAGE":123,"language":"en"}"#,
+        ] {
+            let resp = await mock.dispatchRawJSON(type: "prefs.setLanguage", rawJSONPayload: badSetLangRaw)
+            XCTAssertFalse(resp.ok)
+            XCTAssertEqual(resp.code, "INVALID_PAYLOAD")
+        }
         await store.refreshAllScopes(scopes: ["core"])
         XCTAssertEqual(store.core.prefs.theme, "dark")
         XCTAssertEqual(store.core.prefs.language, "zh-Hans")
 
-        let nullThemeResp = await mock.dispatch(type: "prefs.setTheme", payload: .object(["THEME": .null]))
+        let nullThemeResp = await mock.dispatchRawJSON(type: "prefs.setTheme", rawJSONPayload: #"{"theme":null,"THEME":null}"#)
         XCTAssertTrue(nullThemeResp.ok)
         let countBeforeNullLang = recordedOpenTitles.count
-        let nullLangResp = await mock.dispatch(type: "prefs.setLanguage", payload: .object(["LANGUAGE": .null]))
+        let nullLangResp = await mock.dispatchRawJSON(type: "prefs.setLanguage", rawJSONPayload: #"{"language":null,"LANGUAGE":null}"#)
         XCTAssertTrue(nullLangResp.ok)
         await store.refreshAllScopes(scopes: ["core"])
         XCTAssertEqual(store.core.prefs.theme, "system")
