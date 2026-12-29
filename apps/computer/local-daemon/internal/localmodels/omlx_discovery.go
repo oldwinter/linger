@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -963,7 +966,7 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := client.Do(req)
 	if err != nil {
-		return classifyOMLXProbeTransportError(ctx, probeCtx, attemptDeadline, time.Now(), err), true
+		return classifyOMLXProbeTransportError(ctx, probeCtx, attemptDeadline, time.Now(), validatedEndpoint, err), true
 	}
 	if resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
@@ -980,7 +983,7 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	case resp.StatusCode != http.StatusOK:
 		return omlxProbeOutcome{status: OMLXProbeUnexpectedResponse, httpStatus: resp.StatusCode}, true
 	}
-	if isOMLXHTMLMediaType(resp.Header.Get("Content-Type")) {
+	if isOMLXHTMLResponseHeaders(resp.Header) {
 		return omlxProbeOutcome{status: OMLXProbeUnexpectedHTML, httpStatus: http.StatusOK}, true
 	}
 	if attemptErr := omlxAttemptDeadlineErr(probeCtx, attemptDeadline, headerNow); attemptErr != nil {
@@ -1007,15 +1010,18 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	return omlxProbeOutcome{status: OMLXProbeHealthy, httpStatus: http.StatusOK}, true
 }
 
-func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, attemptDeadline, now time.Time, err error) omlxProbeOutcome {
+func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, attemptDeadline, now time.Time, validatedEndpoint string, err error) omlxProbeOutcome {
 	if parentErr := omlxParentContextErr(parentCtx, now); parentErr != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
 	}
-	if isOMLXProbeConnRefused(err) {
-		return omlxProbeOutcome{status: OMLXProbeConnRefused, err: err}
+	if attemptErr := omlxAttemptDeadlineErr(probeCtx, attemptDeadline, now); attemptErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeTimeout, err: attemptErr}
 	}
 	if isOMLXProbeTimeout(probeCtx, attemptDeadline, now, err) {
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
+	}
+	if isOMLXProbeConnRefusedAtEndpoint(err, validatedEndpoint) {
+		return omlxProbeOutcome{status: OMLXProbeConnRefused, err: err}
 	}
 	if isOMLXProbeConnResetOrEOF(err) {
 		return omlxProbeOutcome{status: OMLXProbeConnReset, err: err}
@@ -1027,6 +1033,9 @@ func classifyOMLXProbeReadError(parentCtx, probeCtx context.Context, attemptDead
 	if parentErr := omlxParentContextErr(parentCtx, now); parentErr != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
 	}
+	if attemptErr := omlxAttemptDeadlineErr(probeCtx, attemptDeadline, now); attemptErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeTimeout, err: attemptErr}
+	}
 	if isOMLXProbeTimeout(probeCtx, attemptDeadline, now, err) {
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
 	}
@@ -1036,11 +1045,47 @@ func classifyOMLXProbeReadError(parentCtx, probeCtx context.Context, attemptDead
 	return omlxProbeOutcome{status: OMLXProbeUnexpectedResponse, err: err}
 }
 
-func isOMLXProbeConnRefused(err error) bool {
-	return isOMLXProbeConnRefusedForOS(err, runtime.GOOS)
+type omlxDialTarget struct {
+	hasTarget bool
+	endpoint  string
+	ip        net.IP
+	port      int
+}
+
+type omlxRefusalBranchEvidence struct {
+	sawTCPDial        bool
+	sawConnectSyscall bool
+}
+
+func parseOMLXDialTarget(targetEndpoint string) (omlxDialTarget, bool) {
+	if strings.TrimSpace(targetEndpoint) == "" {
+		return omlxDialTarget{}, true
+	}
+	parsed, ok := parseLoopbackHTTPURL(targetEndpoint, true)
+	if !ok {
+		return omlxDialTarget{}, false
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return omlxDialTarget{}, false
+	}
+	return omlxDialTarget{
+		hasTarget: true,
+		endpoint:  parsed.Scheme + "://" + parsed.Host + parsed.Path,
+		ip:        net.ParseIP(parsed.Hostname()),
+		port:      port,
+	}, true
 }
 
 func isOMLXProbeConnRefusedForOS(err error, goos string) bool {
+	return isOMLXProbeConnRefusedAtEndpointForOS(err, "", goos)
+}
+
+func isOMLXProbeConnRefusedAtEndpoint(err error, targetEndpoint string) bool {
+	return isOMLXProbeConnRefusedAtEndpointForOS(err, targetEndpoint, runtime.GOOS)
+}
+
+func isOMLXProbeConnRefusedAtEndpointForOS(err error, targetEndpoint, goos string) bool {
 	if err == nil {
 		return false
 	}
@@ -1051,30 +1096,60 @@ func isOMLXProbeConnRefusedForOS(err error, goos string) bool {
 		errors.Is(err, windowsWSAETIMEDOUT) {
 		return false
 	}
-	hasLeaf := false
-	allRefused := walkOMLXConnRefusedTree(err, goos, 0, &hasLeaf)
-	return hasLeaf && allRefused
+	target, ok := parseOMLXDialTarget(targetEndpoint)
+	if !ok {
+		return false
+	}
+	return walkOMLXConnRefusedBranch(err, goos, target, omlxRefusalBranchEvidence{}, 0)
 }
 
-func walkOMLXConnRefusedTree(cur error, goos string, depth int, hasLeaf *bool) bool {
-	if cur == nil {
-		return true
-	}
-	if depth > 64 {
+func walkOMLXConnRefusedBranch(cur error, goos string, target omlxDialTarget, ev omlxRefusalBranchEvidence, depth int) bool {
+	if cur == nil || depth > 64 {
 		return false
 	}
 	if tc, ok := any(cur).(interface{ Timeout() bool }); ok && tc.Timeout() {
 		return false
 	}
 	switch node := any(cur).(type) {
+	case *url.Error:
+		if node == nil || ev.sawTCPDial || ev.sawConnectSyscall || node.Err == nil {
+			return false
+		}
+		if node.URL != "" {
+			normalized := validatedLoopbackURL(node.URL)
+			if normalized == "" {
+				return false
+			}
+			if target.hasTarget && normalized != target.endpoint {
+				return false
+			}
+		}
+		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, depth+1)
 	case *net.OpError:
-		if node == nil || node.Op != "dial" {
+		if node == nil || ev.sawConnectSyscall || node.Op != "dial" || !isOMLXTCPNetwork(node.Net) || node.Err == nil {
 			return false
 		}
+		if node.Addr != nil && !matchesOMLXLoopbackTCPAddr(node.Addr, target) {
+			return false
+		}
+		ev.sawTCPDial = true
+		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, depth+1)
 	case *os.SyscallError:
-		if node == nil || !isOMLXDialSyscallName(node.Syscall) {
+		if node == nil || !ev.sawTCPDial || ev.sawConnectSyscall || !isOMLXDialSyscallName(node.Syscall) || node.Err == nil {
 			return false
 		}
+		ev.sawConnectSyscall = true
+		return walkOMLXConnRefusedBranch(node.Err, goos, target, ev, depth+1)
+	case *os.PathError, *os.LinkError, *net.DNSError, *net.AddrError, net.InvalidAddrError, *net.ParseError:
+		return false
+	case syscall.Errno:
+		if !ev.sawTCPDial || !ev.sawConnectSyscall {
+			return false
+		}
+		return isOMLXRefusedErrno(node, goos)
+	}
+	if ev.sawConnectSyscall {
+		return false
 	}
 	if mu, ok := cur.(interface{ Unwrap() []error }); ok {
 		children := mu.Unwrap()
@@ -1084,24 +1159,77 @@ func walkOMLXConnRefusedTree(cur error, goos string, depth int, hasLeaf *bool) b
 				continue
 			}
 			nonNilChildren++
-			if !walkOMLXConnRefusedTree(child, goos, depth+1, hasLeaf) {
+			if !walkOMLXConnRefusedBranch(child, goos, target, ev, depth+1) {
 				return false
 			}
 		}
-		if nonNilChildren > 0 {
-			return true
-		}
+		return nonNilChildren > 0
+	}
+	if ev.sawTCPDial || ev.sawConnectSyscall {
+		return false
 	}
 	if su, ok := cur.(interface{ Unwrap() error }); ok {
 		if next := su.Unwrap(); next != nil {
-			return walkOMLXConnRefusedTree(next, goos, depth+1, hasLeaf)
+			return walkOMLXConnRefusedBranch(next, goos, target, ev, depth+1)
 		}
 	}
-	*hasLeaf = true
-	if errors.Is(cur, syscall.ECONNREFUSED) || errors.Is(cur, wsaeConnRefused) {
+	return false
+}
+
+func isOMLXTCPNetwork(network string) bool {
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchesOMLXLoopbackTCPAddr(addr net.Addr, target omlxDialTarget) bool {
+	if addr == nil || !isOMLXTCPNetwork(addr.Network()) {
+		return false
+	}
+	var ip net.IP
+	var port int
+	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
+		if tcpAddr == nil {
+			return false
+		}
+		ip = tcpAddr.IP
+		port = tcpAddr.Port
+	} else {
+		host, portStr, err := net.SplitHostPort(addr.String())
+		if err != nil {
+			return false
+		}
+		if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+			host = host[:zoneIdx]
+		}
+		ip = net.ParseIP(host)
+		port, err = strconv.Atoi(portStr)
+		if err != nil {
+			return false
+		}
+	}
+	if ip == nil || !ip.IsLoopback() || port <= 0 || port > 65535 {
+		return false
+	}
+	if target.hasTarget {
+		if port != target.port {
+			return false
+		}
+		if target.ip != nil && !ip.Equal(target.ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func isOMLXRefusedErrno(errno syscall.Errno, goos string) bool {
+	if errno == syscall.ECONNREFUSED || errno == wsaeConnRefused {
 		return true
 	}
-	return goos == "windows" && errors.Is(cur, windowsErrorConnectionRefused)
+	return goos == "windows" && errno == windowsErrorConnectionRefused
 }
 
 func isOMLXDialSyscallName(name string) bool {
@@ -1177,309 +1305,103 @@ func isOMLXProbeConnResetOrEOFForOS(err error, goos string) bool {
 	return goos == "windows" && errors.Is(err, windowsErrorNetnameDeleted)
 }
 
+func isOMLXHTMLResponseHeaders(hdr http.Header) bool {
+	for _, v := range hdr.Values("Content-Type") {
+		if isOMLXHTMLMediaType(v) {
+			return true
+		}
+	}
+	return false
+}
+
 func isOMLXHTMLMediaType(contentType string) bool {
-	rawCT := strings.TrimSpace(contentType)
+	rawCT := strings.TrimFunc(contentType, isOMLXMarkupTrimRune)
 	if rawCT == "" {
 		return false
 	}
-	mediaType, _, err := mime.ParseMediaType(rawCT)
-	if err != nil {
-		if semi := strings.IndexByte(rawCT, ';'); semi >= 0 {
-			mediaType = strings.TrimSpace(rawCT[:semi])
-		} else {
-			mediaType = rawCT
+	if mediaType, _, err := mime.ParseMediaType(rawCT); err == nil {
+		return isOMLXMarkupMediaTypeName(mediaType)
+	}
+	for _, part := range strings.Split(rawCT, ",") {
+		candidate := part
+		if semi := strings.IndexByte(candidate, ';'); semi >= 0 {
+			candidate = candidate[:semi]
+		}
+		if isOMLXMarkupMediaTypeName(candidate) {
+			return true
 		}
 	}
-	return strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml")
+	return false
 }
 
-var omlxHTMLTagNames = []string{
-	"html",
-	"head",
-	"body",
-	"title",
-	"meta",
-	"link",
-	"base",
-	"style",
-	"script",
-	"noscript",
-	"template",
-	"main",
-	"header",
-	"footer",
-	"nav",
-	"section",
-	"article",
-	"aside",
-	"div",
-	"span",
-	"p",
-	"pre",
-	"blockquote",
-	"h1",
-	"h2",
-	"h3",
-	"h4",
-	"h5",
-	"h6",
-	"hgroup",
-	"ul",
-	"ol",
-	"li",
-	"dl",
-	"table",
-	"form",
-	"fieldset",
-	"dialog",
-	"details",
-	"a",
-	"b",
-	"i",
-	"strong",
-	"em",
-	"code",
-	"br",
-	"hr",
-	"img",
-	"svg",
-	"math",
-	"canvas",
-	"object",
-	"embed",
-	"video",
-	"audio",
-	"figure",
-	"iframe",
-	"frameset",
-	"frame",
-	"noframes",
-	"center",
-	"font",
+func isOMLXMarkupMediaTypeName(mediaType string) bool {
+	mt := strings.ToLower(strings.TrimFunc(mediaType, isOMLXMarkupTrimRune))
+	switch mt {
+	case "text/html", "application/xhtml+xml", "text/xml", "application/xml":
+		return true
+	default:
+		return strings.Contains(mt, "/") && strings.HasSuffix(mt, "+xml")
+	}
+}
+
+func isOMLXMarkupTrimRune(r rune) bool {
+	return r <= 0x20 || r == 0x7f || r == '\ufeff' || unicode.IsSpace(r)
 }
 
 func isOMLXHTMLBodySample(sample []byte) bool {
 	truncated := len(sample) >= maxOMLXAttachProbeBodyBytes
-	sawMarkupPreamble := false
-	trimmed := sample
-	for {
-		next := bytes.TrimLeft(trimmed, " \t\r\n\f")
-		if afterBOM, ok := bytes.CutPrefix(next, []byte("\xef\xbb\xbf")); ok {
-			next = afterBOM
-		}
-		switch {
-		case bytes.HasPrefix(next, []byte("<!-->")):
-			sawMarkupPreamble = true
-			next = next[5:]
-		case bytes.HasPrefix(next, []byte("<!--->")):
-			sawMarkupPreamble = true
-			next = next[6:]
-		case bytes.HasPrefix(next, []byte("<!--")):
-			advance, closed := findOMLXHTMLCommentEnd(next[4:])
-			if !closed {
-				return true
-			}
-			sawMarkupPreamble = true
-			next = next[4+advance:]
-		case bytes.HasPrefix(next, []byte("<?")):
-			end := bytes.Index(next[2:], []byte("?>"))
-			if end < 0 {
-				return true
-			}
-			sawMarkupPreamble = true
-			next = next[2+end+2:]
-		}
-		if len(next) == len(trimmed) {
-			break
-		}
-		trimmed = next
-	}
+	trimmed := stripOMLXMarkupPreamble(sample)
 	if len(trimmed) == 0 {
-		return truncated || sawMarkupPreamble
+		return truncated
 	}
-	if hasCaseInsensitiveHTMLDoctypePrefix(trimmed) ||
-		hasCaseInsensitiveHTMLTag(trimmed) ||
-		hasCaseInsensitiveNamespacedXHTMLTag(trimmed) {
+	if trimmed[0] == '<' {
 		return true
 	}
-	if truncated || sawMarkupPreamble {
-		const utf8BOM = "\xef\xbb\xbf"
-		if len(trimmed) < len(utf8BOM) && bytes.Equal(trimmed, []byte(utf8BOM[:len(trimmed)])) {
-			return true
-		}
-		if len(trimmed) == 1 && trimmed[0] == '<' {
-			return true
-		}
-	}
-	if len(trimmed) >= 2 && trimmed[0] == '<' && hasPartialOMLXHTMLMarker(trimmed) {
-		return true
-	}
-	return false
+	return truncated && isPartialOMLXPreambleAtCap(trimmed)
 }
 
-func findOMLXHTMLCommentEnd(afterOpen []byte) (int, bool) {
-	stdIdx := bytes.Index(afterOpen, []byte("-->"))
-	bangIdx := bytes.Index(afterOpen, []byte("--!>"))
-	switch {
-	case stdIdx < 0 && bangIdx < 0:
-		return 0, false
-	case stdIdx >= 0 && (bangIdx < 0 || stdIdx <= bangIdx):
-		return stdIdx + 3, true
-	default:
-		return bangIdx + 4, true
-	}
-}
-
-func hasCaseInsensitiveHTMLDoctypePrefix(buf []byte) bool {
-	const doctypePrefix = "<!doctype"
-	if len(buf) < len(doctypePrefix) || !strings.EqualFold(string(buf[:len(doctypePrefix)]), doctypePrefix) {
-		return false
-	}
-	rest := buf[len(doctypePrefix):]
-	if len(rest) > 0 && rest[0] == '>' {
-		return true
-	}
-	ws := 0
-	for ws < len(rest) && isOMLXHTMLWhitespace(rest[ws]) {
-		ws++
-	}
-	if ws == 0 {
-		return false
-	}
-	rest = rest[ws:]
-	for _, rootToken := range []string{"html", "xhtml"} {
-		if len(rest) < len(rootToken) || !strings.EqualFold(string(rest[:len(rootToken)]), rootToken) {
+func stripOMLXMarkupPreamble(sample []byte) []byte {
+	cur := sample
+	for len(cur) > 0 {
+		if cur[0] <= 0x20 || cur[0] == 0x7f {
+			cur = cur[1:]
 			continue
 		}
-		if len(rest) == len(rootToken) {
+		switch {
+		case bytes.HasPrefix(cur, []byte("\xef\xbb\xbf")):
+			cur = cur[3:]
+			continue
+		case bytes.HasPrefix(cur, []byte("\xfe\xff")), bytes.HasPrefix(cur, []byte("\xff\xfe")):
+			cur = cur[2:]
+			continue
+		}
+		r, size := utf8.DecodeRune(cur)
+		if r != utf8.RuneError && size > 1 && unicode.IsSpace(r) {
+			cur = cur[size:]
+			continue
+		}
+		break
+	}
+	return cur
+}
+
+func isPartialOMLXPreambleAtCap(buf []byte) bool {
+	switch len(buf) {
+	case 1:
+		switch buf[0] {
+		case 0xc2, 0xe1, 0xe2, 0xe3, 0xef, 0xfe, 0xff:
 			return true
 		}
-		next := rest[len(rootToken)]
-		if next == '>' || next == '[' || isOMLXHTMLWhitespace(next) {
+	case 2:
+		switch {
+		case buf[0] == 0xef && buf[1] == 0xbb,
+			buf[0] == 0xe1 && buf[1] == 0x9a,
+			buf[0] == 0xe2 && (buf[1] == 0x80 || buf[1] == 0x81),
+			buf[0] == 0xe3 && buf[1] == 0x80:
 			return true
 		}
 	}
 	return false
-}
-
-func hasCaseInsensitiveHTMLTag(buf []byte) bool {
-	if len(buf) < 2 || buf[0] != '<' {
-		return false
-	}
-	for _, tag := range omlxHTMLTagNames {
-		if hasCaseInsensitiveHTMLTagPrefix(buf, "<"+tag) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasCaseInsensitiveNamespacedXHTMLTag(buf []byte) bool {
-	if len(buf) < 7 || buf[0] != '<' || !isASCIIXMLNameStart(buf[1]) {
-		return false
-	}
-	i := 2
-	for i < len(buf) && isASCIIXMLNameChar(buf[i]) {
-		i++
-	}
-	if i >= len(buf) || buf[i] != ':' {
-		return false
-	}
-	rest := buf[i+1:]
-	const htmlToken = "html"
-	if len(rest) < len(htmlToken) || !strings.EqualFold(string(rest[:len(htmlToken)]), htmlToken) {
-		return false
-	}
-	if len(rest) == len(htmlToken) {
-		return true
-	}
-	switch rest[len(htmlToken)] {
-	case ' ', '\t', '\r', '\n', '\f', '>', '/':
-		return true
-	default:
-		return false
-	}
-}
-
-func hasPartialOMLXHTMLMarker(buf []byte) bool {
-	if len(buf) < 2 || buf[0] != '<' {
-		return false
-	}
-	const commentOpen = "<!--"
-	if len(buf) < len(commentOpen) && bytes.Equal(buf, []byte(commentOpen[:len(buf)])) {
-		return true
-	}
-	const doctypePrefix = "<!doctype"
-	if len(buf) <= len(doctypePrefix) && strings.EqualFold(string(buf), doctypePrefix[:len(buf)]) {
-		return true
-	}
-	if len(buf) > len(doctypePrefix) && strings.EqualFold(string(buf[:len(doctypePrefix)]), doctypePrefix) {
-		rest := buf[len(doctypePrefix):]
-		ws := 0
-		for ws < len(rest) && isOMLXHTMLWhitespace(rest[ws]) {
-			ws++
-		}
-		if ws > 0 {
-			afterWS := rest[ws:]
-			for _, rootToken := range []string{"html", "xhtml"} {
-				if len(afterWS) < len(rootToken) && strings.EqualFold(string(afterWS), rootToken[:len(afterWS)]) {
-					return true
-				}
-			}
-		}
-	}
-	for _, tag := range omlxHTMLTagNames {
-		tagPrefix := "<" + tag
-		if len(buf) < len(tagPrefix) && strings.EqualFold(string(buf), tagPrefix[:len(buf)]) {
-			return true
-		}
-	}
-	if isASCIIXMLNameStart(buf[1]) {
-		i := 2
-		for i < len(buf) && isASCIIXMLNameChar(buf[i]) {
-			i++
-		}
-		if i < len(buf) && buf[i] == ':' {
-			afterColon := buf[i+1:]
-			const htmlToken = "html"
-			if len(afterColon) < len(htmlToken) && strings.EqualFold(string(afterColon), htmlToken[:len(afterColon)]) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isASCIIXMLNameStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-}
-
-func isASCIIXMLNameChar(b byte) bool {
-	return isASCIIXMLNameStart(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
-}
-
-func isOMLXHTMLWhitespace(b byte) bool {
-	switch b {
-	case ' ', '\t', '\r', '\n', '\f':
-		return true
-	default:
-		return false
-	}
-}
-
-func hasCaseInsensitiveHTMLTagPrefix(buf []byte, prefix string) bool {
-	if len(buf) < len(prefix) || !strings.EqualFold(string(buf[:len(prefix)]), prefix) {
-		return false
-	}
-	if len(buf) == len(prefix) {
-		return true
-	}
-	switch buf[len(prefix)] {
-	case ' ', '\t', '\r', '\n', '\f', '>', '/':
-		return true
-	default:
-		return false
-	}
 }
 
 func sleepOMLXProbeBackoff(ctx context.Context, d time.Duration) error {
