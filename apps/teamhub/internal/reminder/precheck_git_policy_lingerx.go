@@ -414,9 +414,13 @@ func extractEnvValue(vars []string, key string) string {
 
 func hasUnsafeRawGitInvocation(command string) bool {
 	// Only reached after policy parsing failed. Keep Git out of the legacy
-	// shell fallback even in chains, subshells and split quoted words.
+	// shell fallback even in chains, subshells, split quoted words, globs,
+	// and brace expansions.
 	unquoted := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(command)
-	return strings.Contains(strings.ToLower(unquoted), "git")
+	if strings.Contains(strings.ToLower(unquoted), "git") {
+		return true
+	}
+	return hasGlobbedOrBracedRawGitCommand(command, 0)
 }
 
 func runValidatedPrecheckClauses(
