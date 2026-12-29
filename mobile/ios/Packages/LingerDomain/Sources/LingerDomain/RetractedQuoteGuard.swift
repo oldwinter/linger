@@ -141,15 +141,34 @@ public enum RetractedQuoteGuard {
     private static let maxQuoteLines = 4
 
     public static func normalizeQuoteNewlines(_ text: String) -> String {
-        guard text.contains("\r") else { return text }
-        return text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        guard text.utf8.contains(0x0D) else { return text }
+        let lf: UnicodeScalar = "\n"
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        let scalars = text.unicodeScalars
+        var idx = scalars.startIndex
+        while idx < scalars.endIndex {
+            let scalar = scalars[idx]
+            if scalar.value == 0x0D {
+                out.append(lf)
+                let next = scalars.index(after: idx)
+                if next < scalars.endIndex && scalars[next].value == 0x0A {
+                    idx = scalars.index(after: next)
+                } else {
+                    idx = next
+                }
+            } else {
+                out.append(scalar)
+                idx = scalars.index(after: idx)
+            }
+        }
+        return String(out)
     }
 
     static func extractLeadingBlockquote(_ text: String) -> (block: String, rest: String, ok: Bool) {
         guard !text.isEmpty else { return ("", text, false) }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let norm = normalizeQuoteNewlines(text)
+        let lines = norm.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var count = 0
         while count < lines.count {
             let trimmedLeft = lines[count].drop(while: { $0 == " " || $0 == "\t" })
@@ -188,36 +207,101 @@ public enum RetractedQuoteGuard {
         return ("", lines)
     }
 
-    private static func linesOverlap(_ lhs: [String], _ rhs: [String]) -> Bool {
-        for x in lhs {
-            for y in rhs {
-                if x == y { return true }
-                if y.count >= 3 && x.contains(y) { return true }
-                if x.count >= 3 && y.contains(x) { return true }
+    private static func quoteCompact(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        for scalar in text.lowercased().unicodeScalars where CharacterSet.alphanumerics.contains(scalar) {
+            out.append(scalar)
+        }
+        return String(out)
+    }
+
+    private static func quoteWordTokens(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var cur = String.UnicodeScalarView()
+        for scalar in text.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                cur.append(scalar)
+            } else if !cur.isEmpty {
+                tokens.append(String(cur))
+                cur = String.UnicodeScalarView()
             }
         }
-        return false
+        if !cur.isEmpty {
+            tokens.append(String(cur))
+        }
+        return tokens
+    }
+
+    private static func boundedLevenshtein(_ a: [UnicodeScalar], _ b: [UnicodeScalar], maxDist: Int) -> Int {
+        guard maxDist >= 0 else { return 1 }
+        let n = a.count
+        let m = b.count
+        if abs(n - m) > maxDist { return maxDist + 1 }
+        if n == 0 { return m }
+        if m == 0 { return n }
+        var prev = Array(0 ... m)
+        var curr = Array(repeating: 0, count: m + 1)
+        for i in 1 ... n {
+            curr[0] = i
+            var rowMin = curr[0]
+            for j in 1 ... m {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                var v = prev[j] + 1
+                let ins = curr[j - 1] + 1
+                if ins < v { v = ins }
+                let sub = prev[j - 1] + cost
+                if sub < v { v = sub }
+                curr[j] = v
+                if v < rowMin { rowMin = v }
+            }
+            if rowMin > maxDist { return maxDist + 1 }
+            swap(&prev, &curr)
+        }
+        return prev[m]
     }
 
     private static func blockquoteMatchesProvenance(_ block: String, quote: InlineQuoteProvenance) -> Bool {
-        let (blockAuthor, blockContent) = splitQuoteSignature(block)
-        guard !blockAuthor.isEmpty || !blockContent.isEmpty else { return false }
-        var provAuthors: [String] = []
-        var provContent: [String] = []
-        func addProv(_ raw: String) {
-            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            let (author, content) = splitQuoteSignature(raw)
-            if !author.isEmpty { provAuthors.append(author) }
-            provContent.append(contentsOf: content)
+        let anchor = quote.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? quote.text
+            : quote.sourceText
+        guard !anchor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let (provAuthor, provContent) = splitQuoteSignature(anchor)
+        let (candAuthor, candContent) = splitQuoteSignature(block)
+        guard !provContent.isEmpty, !candContent.isEmpty else { return false }
+        if !provAuthor.isEmpty && !candAuthor.isEmpty && candAuthor != provAuthor {
+            return false
         }
-        addProv(quote.sourceText)
-        addProv(quote.text)
-        guard !provAuthors.isEmpty || !provContent.isEmpty else { return false }
-        if !blockContent.isEmpty && !provContent.isEmpty {
-            return linesOverlap(blockContent, provContent)
+        let provBody = provContent.joined(separator: "\n")
+        let candBody = candContent.joined(separator: "\n")
+
+        let provCompact = quoteCompact(provBody)
+        let candCompact = quoteCompact(candBody)
+        if !provCompact.isEmpty && candCompact == provCompact {
+            return true
         }
-        if !blockAuthor.isEmpty && !provAuthors.isEmpty {
-            return linesOverlap([blockAuthor], provAuthors)
+
+        let provTokens = quoteWordTokens(provBody)
+        let candTokens = quoteWordTokens(candBody)
+        if !provTokens.isEmpty && !candTokens.isEmpty {
+            let candSet = Set(candTokens)
+            let matched = provTokens.filter { candSet.contains($0) }.count
+            let needed = (provTokens.count * 3 + 4) / 5
+            if matched >= needed { return true }
+        }
+
+        if !provCompact.isEmpty && !candCompact.isEmpty {
+            let provScalars = Array(provCompact.unicodeScalars)
+            let candScalars = Array(candCompact.unicodeScalars)
+            let pLen = provScalars.count
+            let cLen = candScalars.count
+            let maxDist = max(1, pLen / 4)
+            let maxExtra = max(2, pLen / 3)
+            if abs(cLen - pLen) <= maxDist
+                && cLen <= pLen + maxExtra
+                && boundedLevenshtein(provScalars, candScalars, maxDist: maxDist) <= maxDist
+            {
+                return true
+            }
         }
         return false
     }

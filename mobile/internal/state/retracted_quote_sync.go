@@ -10,6 +10,79 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
+func (s *AppStore) registerInFlightSend(ctx context.Context, roomID string, refIDs []string) (uint64, context.Context, *inFlightSend, bool) {
+	refSet := make(map[string]bool, len(refIDs))
+	for _, raw := range refIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			refSet[id] = true
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(refSet) > 0 {
+		tombstones := s.retractedSetForRoomLocked(roomID)
+		for id := range refSet {
+			if tombstones[id] {
+				return 0, ctx, nil, true
+			}
+		}
+	}
+	sendCtx, cancel := context.WithCancel(ctx)
+	s.nextInFlightSendID++
+	id := s.nextInFlightSendID
+	entry := &inFlightSend{
+		roomID:    roomID,
+		refMsgIDs: refSet,
+		cancel:    cancel,
+	}
+	if s.inFlightSends == nil {
+		s.inFlightSends = map[uint64]*inFlightSend{}
+	}
+	s.inFlightSends[id] = entry
+	return id, sendCtx, entry, false
+}
+
+func (s *AppStore) unregisterInFlightSend(id uint64, entry *inFlightSend) {
+	if id == 0 && entry == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.inFlightSends, id)
+	s.mu.Unlock()
+	if entry != nil && entry.cancel != nil {
+		entry.cancel()
+	}
+}
+
+func (s *AppStore) cancelInFlightSendsLocked(roomID string, withdrawn map[string]bool) {
+	if len(s.inFlightSends) == 0 || len(withdrawn) == 0 {
+		return
+	}
+	for _, entry := range s.inFlightSends {
+		if entry == nil || entry.roomID != roomID || len(entry.refMsgIDs) == 0 {
+			continue
+		}
+		for refID := range entry.refMsgIDs {
+			if withdrawn[refID] {
+				entry.retracted.Store(true)
+				if entry.cancel != nil {
+					entry.cancel()
+				}
+				break
+			}
+		}
+	}
+}
+
+func (s *AppStore) cancelAllInFlightSendsLocked() {
+	for id, entry := range s.inFlightSends {
+		if entry != nil && entry.cancel != nil {
+			entry.cancel()
+		}
+		delete(s.inFlightSends, id)
+	}
+}
+
 func (s *AppStore) hasAnyRetractedRef(roomID string, refIDs []string) bool {
 	if len(refIDs) == 0 {
 		return false

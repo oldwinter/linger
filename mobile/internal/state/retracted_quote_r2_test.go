@@ -522,6 +522,11 @@ func TestR2_P1_4_InFlightOnlineSendRaceCancelsAndNeverCachesQuote(t *testing.T) 
 		postCanceled := make(chan struct{})
 		var enterOnce, cancelOnce sync.Once
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.MessagePage{Items: nil, SnapshotRoomSeq: 1})
+				return
+			}
 			_, _ = io.ReadAll(r.Body)
 			enterOnce.Do(func() { close(postEntered) })
 			<-r.Context().Done()
@@ -576,6 +581,111 @@ func TestR2_P1_4_InFlightOnlineSendRaceCancelsAndNeverCachesQuote(t *testing.T) 
 		cached, err := cs.ListMessages(ctx, "room_a", 50)
 		if err != nil || len(cached) != 0 {
 			t.Fatalf("expected 0 cached SQLite messages for canceled quote send, got %+v err=%v", cached, err)
+		}
+	})
+
+	t.Run("retract-after-201-flushed-reconciles-via-catchup", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cs, err := cache.Open(ctx, filepath.Join(t.TempDir(), "p1_4_201_catchup.sqlite"))
+		if err != nil {
+			t.Fatalf("cache.Open: %v", err)
+		}
+		postFlushed := make(chan struct{})
+		var flushOnce sync.Once
+		var catchupGets atomic.Int32
+		seq5 := int64(5)
+		baseTime := time.Date(2026, 12, 30, 2, 0, 0, 0, time.UTC)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				flushOnce.Do(func() { close(postFlushed) })
+				<-r.Context().Done()
+				return
+			}
+			if r.Method == http.MethodGet {
+				catchupGets.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.MessagePage{
+					Items: []api.Message{
+						{
+							ID:         "msg_server_accepted",
+							RoomID:     "room_a",
+							RoomSeq:    &seq5,
+							Author:     api.ActorRef{ID: "act_me", DisplayName: "Me"},
+							RawMessage: "Server accepted clean message",
+							CreatedAt:  baseTime,
+						},
+					},
+					SnapshotRoomSeq: 5,
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		store, _ := newTestStore(nil)
+		defer store.Close()
+		client, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, AllowPlainHTTP: true})
+		if err != nil {
+			t.Fatalf("api.NewClient: %v", err)
+		}
+		store.mu.Lock()
+		store.client = client
+		store.cacheStore = cs
+		store.tenantID = "ten_1"
+		store.online = true
+		store.mu.Unlock()
+
+		quote := InlineQuote{MessageID: "msg_secret", Text: "> Alice:\n> SECRET_201"}
+		replyID := "msg_secret"
+		errCh := make(chan error, 1)
+		go func() {
+			_, sendErr := store.SendMessageWithOptions(ctx, "room_a", quote.Text+"\n\nKeep", &replyID, nil, SendMessageOptions{
+				InlineQuotes: []InlineQuote{quote},
+			})
+			errCh <- sendErr
+		}()
+
+		select {
+		case <-postFlushed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for POST 201 flush")
+		}
+
+		// Retract while response body is still open -> cancels sendCtx -> CreateMessage returns err != nil.
+		store.RetractRoomMessage(ctx, "room_a", "msg_secret")
+		sendErr := <-errCh
+		if !errors.Is(sendErr, ErrQuotedMessageWithdrawn) {
+			t.Fatalf("expected ErrQuotedMessageWithdrawn, got %v", sendErr)
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			msgs, _ := store.RoomMessages("room_a")
+			if catchupGets.Load() >= 1 && len(msgs) == 1 && msgs[0].ID == "msg_server_accepted" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if got := catchupGets.Load(); got < 1 {
+			t.Fatalf("expected unconditional catchup GET after canceled POST retraction, got %d", got)
+		}
+		msgs, _ := store.RoomMessages("room_a")
+		if len(msgs) != 1 || msgs[0].ID != "msg_server_accepted" {
+			t.Fatalf("expected RAM reconciled with server-accepted message, got %+v", msgs)
+		}
+		cached, err := cs.ListMessages(ctx, "room_a", 50)
+		if err != nil || len(cached) != 1 || cached[0].ID != "msg_server_accepted" {
+			t.Fatalf("expected SQLite reconciled with server-accepted message, got %+v err=%v", cached, err)
 		}
 	})
 }
@@ -661,6 +771,42 @@ func TestR2_P1_7_QuoteHardeningCRLFEditedBlockquoteReplyOnlyAndNegativeControl(t
 	cleanedEdit, keptEdit, strippedEdit := CleanQuotePrefixes(editedDraft, active, map[string]bool{"msg_secret": true})
 	if !strippedEdit || cleanedEdit != "Keep edited" || len(keptEdit) != 0 {
 		t.Fatalf("edited quote strip failed: stripped=%v cleaned=%q kept=%+v", strippedEdit, cleanedEdit, keptEdit)
+	}
+
+	// 2b. Repro A (whitespace edit leak): "> Alice:\n> S E C R E T\n\nKeep" MUST retain provenance and strip cleanly.
+	spacedDraft := "> Alice:\n> S E C R E T\n\nKeep"
+	spacedActive := FilterActiveInlineQuotes(spacedDraft, []InlineQuote{q})
+	if len(spacedActive) != 1 || spacedActive[0].MessageID != "msg_secret" {
+		t.Fatalf("expected whitespace-edited quote to retain provenance, got %+v", spacedActive)
+	}
+	cleanedSpaced, keptSpaced, strippedSpaced := CleanQuotePrefixes(spacedDraft, []InlineQuote{q}, map[string]bool{"msg_secret": true})
+	if !strippedSpaced || cleanedSpaced != "Keep" || len(keptSpaced) != 0 {
+		t.Fatalf("Repro A whitespace-edited quote failed: stripped=%v cleaned=%q kept=%+v", strippedSpaced, cleanedSpaced, keptSpaced)
+	}
+
+	// 2c. Repro B (unrelated substring over-strip): "> Alice:\n> Secretariat budget\n\nKeep" MUST drop provenance and stay intact.
+	unrelatedDraft := "> Alice:\n> Secretariat budget\n\nKeep"
+	if unrelatedActive := FilterActiveInlineQuotes(unrelatedDraft, []InlineQuote{q}); len(unrelatedActive) != 0 {
+		t.Fatalf("expected unrelated Secretariat budget to drop provenance, got %+v", unrelatedActive)
+	}
+	cleanedUnrelated, keptUnrelated, strippedUnrelated := CleanQuotePrefixes(unrelatedDraft, []InlineQuote{q}, map[string]bool{"msg_secret": true})
+	if strippedUnrelated || cleanedUnrelated != unrelatedDraft || len(keptUnrelated) != 0 {
+		t.Fatalf("Repro B unrelated quote must NOT be stripped: stripped=%v cleaned=%q kept=%+v", strippedUnrelated, cleanedUnrelated, keptUnrelated)
+	}
+
+	// 2d. Whole-token containment ("SECRET note") and single-edit typo ("SECRE") strip; different author ("Bob") does not.
+	cleanedToken, _, strippedToken := CleanQuotePrefixes("> Alice:\n> SECRET note\n\nKeep", []InlineQuote{q}, map[string]bool{"msg_secret": true})
+	if !strippedToken || cleanedToken != "Keep" {
+		t.Fatalf("whole-token edited quote failed: stripped=%v cleaned=%q", strippedToken, cleanedToken)
+	}
+	cleanedTypo, _, strippedTypo := CleanQuotePrefixes("> Alice:\n> SECRE\n\nKeep", []InlineQuote{q}, map[string]bool{"msg_secret": true})
+	if !strippedTypo || cleanedTypo != "Keep" {
+		t.Fatalf("single-edit typo quote failed: stripped=%v cleaned=%q", strippedTypo, cleanedTypo)
+	}
+	otherAuthor := "> Bob:\n> SECRET\n\nKeep"
+	cleanedOther, _, strippedOther := CleanQuotePrefixes(otherAuthor, []InlineQuote{q}, map[string]bool{"msg_secret": true})
+	if strippedOther || cleanedOther != otherAuthor {
+		t.Fatalf("different-author quote must not match Alice provenance: stripped=%v cleaned=%q", strippedOther, cleanedOther)
 	}
 
 	// 3. Same-author second quote must NOT be stripped when user already deleted first quote.

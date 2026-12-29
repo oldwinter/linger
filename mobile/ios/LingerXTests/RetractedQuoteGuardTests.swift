@@ -108,7 +108,9 @@ final class RetractedQuoteGuardTests: XCTestCase {
             sourceText: "> Alice:\n> SECRET"
         )
 
-        // 1. CRLF conversion strips cleanly.
+        // 1. Scalar-level CRLF / CR normalization and CRLF prefix stripping.
+        XCTAssertEqual(RetractedQuoteGuard.normalizeQuoteNewlines("a\r\nb\rc\r\r\nd\n"), "a\nb\nc\n\nd\n")
+        XCTAssertEqual(RetractedQuoteGuard.normalizeQuoteNewlines("plain\nline"), "plain\nline")
         let crlf = RetractedQuoteGuard.cleanQuotePrefixes(
             body: "> Alice:\r\n> SECRET\r\n\r\nKeep CRLF",
             quotes: [quote],
@@ -131,6 +133,58 @@ final class RetractedQuoteGuardTests: XCTestCase {
         )
         XCTAssertTrue(cleanedEdited.stripped)
         XCTAssertEqual(cleanedEdited.body, "Keep edited")
+
+        // 2b. Repro A (whitespace edit): "> Alice:\n> S E C R E T\n\nKeep" retains provenance and strips cleanly.
+        let spacedDraft = "> Alice:\n> S E C R E T\n\nKeep"
+        let spacedActive = RetractedQuoteGuard.filterActiveInlineQuotes(body: spacedDraft, quotes: [quote])
+        XCTAssertEqual(spacedActive.count, 1)
+        XCTAssertEqual(spacedActive.first?.messageId, "msg_secret")
+        let cleanedSpaced = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: spacedDraft,
+            quotes: [quote],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertTrue(cleanedSpaced.stripped)
+        XCTAssertEqual(cleanedSpaced.body, "Keep")
+        XCTAssertTrue(cleanedSpaced.keptQuotes.isEmpty)
+
+        // 2c. Repro B (unrelated substring): "> Alice:\n> Secretariat budget\n\nKeep" drops provenance and stays intact.
+        let unrelatedDraft = "> Alice:\n> Secretariat budget\n\nKeep"
+        XCTAssertTrue(RetractedQuoteGuard.filterActiveInlineQuotes(body: unrelatedDraft, quotes: [quote]).isEmpty)
+        let cleanedUnrelated = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: unrelatedDraft,
+            quotes: [quote],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertFalse(cleanedUnrelated.stripped)
+        XCTAssertEqual(cleanedUnrelated.body, unrelatedDraft)
+        XCTAssertTrue(cleanedUnrelated.keptQuotes.isEmpty)
+
+        // 2d. Whole-token containment ("SECRET note") and single-edit typo ("SECRE") strip; different author stays intact.
+        let tokenMatch = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: "> Alice:\n> SECRET note\n\nKeep",
+            quotes: [quote],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertTrue(tokenMatch.stripped)
+        XCTAssertEqual(tokenMatch.body, "Keep")
+
+        let typoMatch = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: "> Alice:\n> SECRE\n\nKeep",
+            quotes: [quote],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertTrue(typoMatch.stripped)
+        XCTAssertEqual(typoMatch.body, "Keep")
+
+        let otherAuthor = "> Bob:\n> SECRET\n\nKeep"
+        let mismatchAuthor = RetractedQuoteGuard.cleanQuotePrefixes(
+            body: otherAuthor,
+            quotes: [quote],
+            withdrawnIds: ["msg_secret"]
+        )
+        XCTAssertFalse(mismatchAuthor.stripped)
+        XCTAssertEqual(mismatchAuthor.body, otherAuthor)
 
         // 3. Same-author second quote is not falsely stripped when first quote was manually deleted.
         let q1 = InlineQuoteProvenance(messageId: "msg_1", text: "> Alice:\n> First alpha")

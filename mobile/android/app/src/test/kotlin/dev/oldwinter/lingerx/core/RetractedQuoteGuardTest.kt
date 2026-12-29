@@ -299,6 +299,58 @@ class RetractedQuoteGuardTest {
         assertTrue(cleanedEdited.stripped)
         assertEquals("Keep edited", cleanedEdited.body)
 
+        // 2b. Repro A (whitespace edit): "> Alice:\n> S E C R E T\n\nKeep" retains provenance and strips cleanly.
+        val spacedDraft = "> Alice:\n> S E C R E T\n\nKeep"
+        val spacedActive = RetractedQuoteGuard.filterActiveInlineQuotes(spacedDraft, listOf(quote))
+        assertEquals(1, spacedActive.size)
+        assertEquals("msg_secret", spacedActive.first().messageId)
+        val cleanedSpaced = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = spacedDraft,
+            quotes = listOf(quote),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertTrue(cleanedSpaced.stripped)
+        assertEquals("Keep", cleanedSpaced.body)
+        assertTrue(cleanedSpaced.keptQuotes.isEmpty())
+
+        // 2c. Repro B (unrelated substring): "> Alice:\n> Secretariat budget\n\nKeep" drops provenance and stays intact.
+        val unrelatedDraft = "> Alice:\n> Secretariat budget\n\nKeep"
+        assertTrue(RetractedQuoteGuard.filterActiveInlineQuotes(unrelatedDraft, listOf(quote)).isEmpty())
+        val cleanedUnrelated = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = unrelatedDraft,
+            quotes = listOf(quote),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertFalse(cleanedUnrelated.stripped)
+        assertEquals(unrelatedDraft, cleanedUnrelated.body)
+        assertTrue(cleanedUnrelated.keptQuotes.isEmpty())
+
+        // 2d. Whole-token containment ("SECRET note") and single-edit typo ("SECRE") strip; different author stays intact.
+        val tokenMatch = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = "> Alice:\n> SECRET note\n\nKeep",
+            quotes = listOf(quote),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertTrue(tokenMatch.stripped)
+        assertEquals("Keep", tokenMatch.body)
+
+        val typoMatch = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = "> Alice:\n> SECRE\n\nKeep",
+            quotes = listOf(quote),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertTrue(typoMatch.stripped)
+        assertEquals("Keep", typoMatch.body)
+
+        val otherAuthor = "> Bob:\n> SECRET\n\nKeep"
+        val mismatchAuthor = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = otherAuthor,
+            quotes = listOf(quote),
+            withdrawnIds = setOf("msg_secret"),
+        )
+        assertFalse(mismatchAuthor.stripped)
+        assertEquals(otherAuthor, mismatchAuthor.body)
+
         // 3. Same-author second quote is not falsely stripped when first quote was manually deleted.
         val q1 = InlineQuoteProvenance(messageId = "msg_1", text = "> Alice:\n> First alpha")
         val q2 = InlineQuoteProvenance(messageId = "msg_2", text = "> Alice:\n> Second beta")

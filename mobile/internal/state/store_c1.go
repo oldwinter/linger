@@ -501,6 +501,7 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 		return api.Message{}, errors.New(i18n.T("state.err.not_connected"))
 	}
 
+	callerCtx := ctx
 	ctx, release := session.Bind(ctx)
 	defer release()
 
@@ -560,13 +561,18 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 	retractedDuringPost := (sendEntry != nil && sendEntry.retracted.Load()) || s.hasAnyRetractedRef(roomID, refIDs)
 	if retractedDuringPost {
 		s.ClearDraftIfSeq(roomID, expectedDraftSeq)
-		if err == nil {
-			s.mu.Lock()
-			if s.sameWorkspaceSessionLocked(session) {
-				s.queueRoomBodyLocked(ctx, session.connGen, roomID, 0)
+		s.mu.Lock()
+		if s.sameWorkspaceSessionLocked(session) {
+			catchupCtx := s.connSessionCtx
+			if catchupCtx == nil || catchupCtx.Err() != nil {
+				catchupCtx = s.workspaceCtx
 			}
-			s.mu.Unlock()
+			if catchupCtx == nil || catchupCtx.Err() != nil {
+				catchupCtx = callerCtx
+			}
+			s.queueRoomBodyLocked(catchupCtx, session.connGen, roomID, 0)
 		}
+		s.mu.Unlock()
 		s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_quote_cleared"))
 		return api.Message{}, ErrQuotedMessageWithdrawn
 	}
@@ -639,6 +645,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 	if session.Client == nil || session.Cache == nil || !session.Online {
 		return 0, nil
 	}
+	callerCtx := ctx
 	ctx, release := session.Bind(ctx)
 	defer release()
 	matchTenant := func(item cache.OutboxItem) bool {
@@ -819,12 +826,19 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		postRefs := collectAllPayloadRefIDs(pl.ContextMessageIDs, pl.InlineQuotes)
 		msg, sendErr := session.Client.CreateMessage(sendCtx, roomID, pl.CreateMessageRequest, item.IdempotencyKey)
 		if sendEntry != nil && sendEntry.retracted.Load() || s.hasAnyRetractedRef(roomID, postRefs) {
-			if sendErr == nil {
-				s.mu.Lock()
-				if s.workspaceGen == session.Generation {
-					s.queueRoomBodyLocked(dCtx, session.connGen, roomID, 0)
+			s.mu.Lock()
+			if s.workspaceGen == session.Generation {
+				catchupCtx := s.connSessionCtx
+				if catchupCtx == nil || catchupCtx.Err() != nil {
+					catchupCtx = s.workspaceCtx
 				}
-				s.mu.Unlock()
+				if catchupCtx == nil || catchupCtx.Err() != nil {
+					catchupCtx = callerCtx
+				}
+				s.queueRoomBodyLocked(catchupCtx, s.connGen, roomID, 0)
+			}
+			s.mu.Unlock()
+			if sendErr == nil {
 				return nil
 			}
 			s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))

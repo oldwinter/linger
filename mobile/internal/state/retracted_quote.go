@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
@@ -137,50 +138,149 @@ func splitQuoteSignature(block string) (authorLine string, contentLines []string
 	return "", lines
 }
 
-func linesOverlap(a, b []string) bool {
-	for _, x := range a {
-		for _, y := range b {
-			if x == y {
-				return true
-			}
-			if len(y) >= 3 && strings.Contains(x, y) {
-				return true
-			}
-			if len(x) >= 3 && strings.Contains(y, x) {
-				return true
-			}
+func quoteCompact(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
 		}
 	}
-	return false
+	return b.String()
+}
+
+func quoteWordTokens(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+func boundedLevenshtein(a, b []rune, maxDist int) int {
+	if maxDist < 0 {
+		return 1
+	}
+	n, m := len(a), len(b)
+	diff := n - m
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > maxDist {
+		return maxDist + 1
+	}
+	if n == 0 {
+		return m
+	}
+	if m == 0 {
+		return n
+	}
+	prev := make([]int, m+1)
+	curr := make([]int, m+1)
+	for j := 0; j <= m; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= n; i++ {
+		curr[0] = i
+		rowMin := curr[0]
+		for j := 1; j <= m; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			v := prev[j] + 1
+			if ins := curr[j-1] + 1; ins < v {
+				v = ins
+			}
+			if sub := prev[j-1] + cost; sub < v {
+				v = sub
+			}
+			curr[j] = v
+			if v < rowMin {
+				rowMin = v
+			}
+		}
+		if rowMin > maxDist {
+			return maxDist + 1
+		}
+		prev, curr = curr, prev
+	}
+	return prev[m]
 }
 
 func blockquoteMatchesProvenance(block string, q InlineQuote) bool {
-	blockAuthor, blockContent := splitQuoteSignature(block)
-	if blockAuthor == "" && len(blockContent) == 0 {
+	anchor := q.SourceText
+	if strings.TrimSpace(anchor) == "" {
+		anchor = q.Text
+	}
+	if strings.TrimSpace(anchor) == "" {
 		return false
 	}
-	var provAuthors []string
-	var provContent []string
-	addProv := func(raw string) {
-		if strings.TrimSpace(raw) == "" {
-			return
-		}
-		a, c := splitQuoteSignature(raw)
-		if a != "" {
-			provAuthors = append(provAuthors, a)
-		}
-		provContent = append(provContent, c...)
-	}
-	addProv(q.SourceText)
-	addProv(q.Text)
-	if len(provAuthors) == 0 && len(provContent) == 0 {
+	provAuthor, provContent := splitQuoteSignature(anchor)
+	candAuthor, candContent := splitQuoteSignature(block)
+	if len(provContent) == 0 || len(candContent) == 0 {
 		return false
 	}
-	if len(blockContent) > 0 && len(provContent) > 0 {
-		return linesOverlap(blockContent, provContent)
+	if provAuthor != "" && candAuthor != "" && candAuthor != provAuthor {
+		return false
 	}
-	if blockAuthor != "" && len(provAuthors) > 0 {
-		return linesOverlap([]string{blockAuthor}, provAuthors)
+	provBody := strings.Join(provContent, "\n")
+	candBody := strings.Join(candContent, "\n")
+
+	provCompact := quoteCompact(provBody)
+	candCompact := quoteCompact(candBody)
+	if provCompact != "" && candCompact == provCompact {
+		return true
+	}
+
+	provTokens := quoteWordTokens(provBody)
+	candTokens := quoteWordTokens(candBody)
+	if len(provTokens) > 0 && len(candTokens) > 0 {
+		candSet := make(map[string]bool, len(candTokens))
+		for _, tok := range candTokens {
+			candSet[tok] = true
+		}
+		matched := 0
+		for _, tok := range provTokens {
+			if candSet[tok] {
+				matched++
+			}
+		}
+		needed := (len(provTokens)*3 + 4) / 5
+		if matched >= needed {
+			return true
+		}
+	}
+
+	if provCompact != "" && candCompact != "" {
+		provRunes := []rune(provCompact)
+		candRunes := []rune(candCompact)
+		pLen := len(provRunes)
+		cLen := len(candRunes)
+		maxDist := pLen / 4
+		if maxDist < 1 {
+			maxDist = 1
+		}
+		maxExtra := pLen / 3
+		if maxExtra < 2 {
+			maxExtra = 2
+		}
+		diff := cLen - pLen
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= maxDist && cLen <= pLen+maxExtra && boundedLevenshtein(provRunes, candRunes, maxDist) <= maxDist {
+			return true
+		}
 	}
 	return false
 }
@@ -854,77 +954,4 @@ func (s *AppStore) retractedSetForRoom(roomID string) map[string]bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.retractedSetForRoomLocked(roomID)
-}
-
-func (s *AppStore) registerInFlightSend(ctx context.Context, roomID string, refIDs []string) (uint64, context.Context, *inFlightSend, bool) {
-	refSet := make(map[string]bool, len(refIDs))
-	for _, raw := range refIDs {
-		if id := strings.TrimSpace(raw); id != "" {
-			refSet[id] = true
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(refSet) > 0 {
-		tombstones := s.retractedSetForRoomLocked(roomID)
-		for id := range refSet {
-			if tombstones[id] {
-				return 0, ctx, nil, true
-			}
-		}
-	}
-	sendCtx, cancel := context.WithCancel(ctx)
-	s.nextInFlightSendID++
-	id := s.nextInFlightSendID
-	entry := &inFlightSend{
-		roomID:    roomID,
-		refMsgIDs: refSet,
-		cancel:    cancel,
-	}
-	if s.inFlightSends == nil {
-		s.inFlightSends = map[uint64]*inFlightSend{}
-	}
-	s.inFlightSends[id] = entry
-	return id, sendCtx, entry, false
-}
-
-func (s *AppStore) unregisterInFlightSend(id uint64, entry *inFlightSend) {
-	if id == 0 && entry == nil {
-		return
-	}
-	s.mu.Lock()
-	delete(s.inFlightSends, id)
-	s.mu.Unlock()
-	if entry != nil && entry.cancel != nil {
-		entry.cancel()
-	}
-}
-
-func (s *AppStore) cancelInFlightSendsLocked(roomID string, withdrawn map[string]bool) {
-	if len(s.inFlightSends) == 0 || len(withdrawn) == 0 {
-		return
-	}
-	for _, entry := range s.inFlightSends {
-		if entry == nil || entry.roomID != roomID || len(entry.refMsgIDs) == 0 {
-			continue
-		}
-		for refID := range entry.refMsgIDs {
-			if withdrawn[refID] {
-				entry.retracted.Store(true)
-				if entry.cancel != nil {
-					entry.cancel()
-				}
-				break
-			}
-		}
-	}
-}
-
-func (s *AppStore) cancelAllInFlightSendsLocked() {
-	for id, entry := range s.inFlightSends {
-		if entry != nil && entry.cancel != nil {
-			entry.cancel()
-		}
-		delete(s.inFlightSends, id)
-	}
 }

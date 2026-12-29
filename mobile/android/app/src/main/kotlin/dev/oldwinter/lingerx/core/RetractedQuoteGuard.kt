@@ -184,36 +184,124 @@ object RetractedQuoteGuard {
         return "" to lines
     }
 
-    private fun linesOverlap(a: List<String>, b: List<String>): Boolean {
-        for (x in a) {
-            for (y in b) {
-                if (x == y) return true
-                if (y.length >= 3 && x.contains(y)) return true
-                if (x.length >= 3 && y.contains(x)) return true
+    private fun quoteCompact(text: String): String {
+        val sb = StringBuilder(text.length)
+        val lower = text.lowercase()
+        var idx = 0
+        while (idx < lower.length) {
+            val cp = lower.codePointAt(idx)
+            if (Character.isLetterOrDigit(cp)) {
+                sb.appendCodePoint(cp)
             }
+            idx += Character.charCount(cp)
         }
-        return false
+        return sb.toString()
+    }
+
+    private fun quoteWordTokens(text: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val cur = StringBuilder()
+        val lower = text.lowercase()
+        var idx = 0
+        while (idx < lower.length) {
+            val cp = lower.codePointAt(idx)
+            if (Character.isLetterOrDigit(cp)) {
+                cur.appendCodePoint(cp)
+            } else if (cur.isNotEmpty()) {
+                tokens.add(cur.toString())
+                cur.setLength(0)
+            }
+            idx += Character.charCount(cp)
+        }
+        if (cur.isNotEmpty()) {
+            tokens.add(cur.toString())
+        }
+        return tokens
+    }
+
+    private fun toCodePoints(text: String): IntArray {
+        val count = text.codePointCount(0, text.length)
+        val out = IntArray(count)
+        var i = 0
+        var idx = 0
+        while (idx < text.length) {
+            val cp = text.codePointAt(idx)
+            out[i++] = cp
+            idx += Character.charCount(cp)
+        }
+        return out
+    }
+
+    private fun boundedLevenshtein(a: IntArray, b: IntArray, maxDist: Int): Int {
+        if (maxDist < 0) return 1
+        val n = a.size
+        val m = b.size
+        if (kotlin.math.abs(n - m) > maxDist) return maxDist + 1
+        if (n == 0) return m
+        if (m == 0) return n
+        var prev = IntArray(m + 1) { it }
+        var curr = IntArray(m + 1)
+        for (i in 1..n) {
+            curr[0] = i
+            var rowMin = curr[0]
+            for (j in 1..m) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                var v = prev[j] + 1
+                val ins = curr[j - 1] + 1
+                if (ins < v) v = ins
+                val sub = prev[j - 1] + cost
+                if (sub < v) v = sub
+                curr[j] = v
+                if (v < rowMin) rowMin = v
+            }
+            if (rowMin > maxDist) return maxDist + 1
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[m]
     }
 
     private fun blockquoteMatchesProvenance(block: String, q: InlineQuoteProvenance): Boolean {
-        val (blockAuthor, blockContent) = splitQuoteSignature(block)
-        if (blockAuthor.isEmpty() && blockContent.isEmpty()) return false
-        val provAuthors = mutableListOf<String>()
-        val provContent = mutableListOf<String>()
-        fun addProv(raw: String) {
-            if (raw.isBlank()) return
-            val (author, content) = splitQuoteSignature(raw)
-            if (author.isNotEmpty()) provAuthors.add(author)
-            provContent.addAll(content)
+        val anchor = q.sourceText.ifBlank { q.text }
+        if (anchor.isBlank()) return false
+        val (provAuthor, provContent) = splitQuoteSignature(anchor)
+        val (candAuthor, candContent) = splitQuoteSignature(block)
+        if (provContent.isEmpty() || candContent.isEmpty()) return false
+        if (provAuthor.isNotEmpty() && candAuthor.isNotEmpty() && candAuthor != provAuthor) {
+            return false
         }
-        addProv(q.sourceText)
-        addProv(q.text)
-        if (provAuthors.isEmpty() && provContent.isEmpty()) return false
-        if (blockContent.isNotEmpty() && provContent.isNotEmpty()) {
-            return linesOverlap(blockContent, provContent)
+        val provBody = provContent.joinToString("\n")
+        val candBody = candContent.joinToString("\n")
+
+        val provCompact = quoteCompact(provBody)
+        val candCompact = quoteCompact(candBody)
+        if (provCompact.isNotEmpty() && candCompact == provCompact) {
+            return true
         }
-        if (blockAuthor.isNotEmpty() && provAuthors.isNotEmpty()) {
-            return linesOverlap(listOf(blockAuthor), provAuthors)
+
+        val provTokens = quoteWordTokens(provBody)
+        val candTokens = quoteWordTokens(candBody)
+        if (provTokens.isNotEmpty() && candTokens.isNotEmpty()) {
+            val candSet = candTokens.toHashSet()
+            val matched = provTokens.count { it in candSet }
+            val needed = (provTokens.size * 3 + 4) / 5
+            if (matched >= needed) return true
+        }
+
+        if (provCompact.isNotEmpty() && candCompact.isNotEmpty()) {
+            val provCps = toCodePoints(provCompact)
+            val candCps = toCodePoints(candCompact)
+            val pLen = provCps.size
+            val cLen = candCps.size
+            val maxDist = maxOf(1, pLen / 4)
+            val maxExtra = maxOf(2, pLen / 3)
+            if (kotlin.math.abs(cLen - pLen) <= maxDist &&
+                cLen <= pLen + maxExtra &&
+                boundedLevenshtein(provCps, candCps, maxDist) <= maxDist
+            ) {
+                return true
+            }
         }
         return false
     }
