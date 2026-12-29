@@ -177,7 +177,12 @@ type AppStore struct {
 
 	platformFields
 
-	mu                          sync.RWMutex
+	mu sync.RWMutex
+	// cacheWriteMu serializes SQLite cache writes (RLock) against retraction
+	// scrubs (exclusive Lock) so concurrent UpsertRooms/UpsertMessages never
+	// block each other while stale writers can never resurrect withdrawn data.
+	// Lock ordering invariant: ALWAYS acquire cacheWriteMu BEFORE s.mu.
+	cacheWriteMu                sync.RWMutex
 	sessionTheme                *config.ThemePreference
 	sessionLang                 *config.LanguagePreference
 	connGen                     uint64
@@ -190,6 +195,7 @@ type AppStore struct {
 	workspaceCtx                context.Context
 	workspaceCancel             context.CancelFunc
 	workspaceDrafts             map[string]map[string]string
+	workspaceDraftMeta          map[string]map[string]RoomDraftMeta
 	connectCancel               context.CancelFunc
 	connSessionCtx              context.Context
 	connSessionCancel           context.CancelFunc
@@ -225,6 +231,9 @@ type AppStore struct {
 	testBeforeBindWorkspace     func()
 	testAfterBindWorkspace      func()
 	testBeforeSupersededErrLock func()
+	testBeforeCacheUpsert       func(roomID string)
+	testBeforeOnlineMessagePost func(roomID string)
+	roomCatchupRetryBaseDelay   time.Duration
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
 	rttMs                       int
@@ -300,7 +309,18 @@ type AppStore struct {
 	roomHasMore          map[string]bool
 	roomNextCursor       map[string]string
 	roomDrafts           map[string]string
+	roomDraftMeta        map[string]RoomDraftMeta
 	roomDraftSeq         map[string]uint64
+	roomPins             map[string][]api.Message
+	retractedMessages    map[string]map[string]bool
+	retractedRoomOrder   map[string][]string
+	retractedOrder       []retractedTombstoneEntry
+	retractedTotal       int
+	inferredRetractedSeq map[string]map[string]int64
+	pendingCacheScrubs   map[string]map[string]bool
+	nextInFlightSendID   uint64
+	inFlightSends        map[uint64]*inFlightSend
+	onMessageRetracted   func(RetractedMessageEvent)
 	nextCancelAttemptSeq uint64
 	cancelAttemptSeq     map[string]uint64
 	nextRunMutationSeq   uint64
@@ -418,7 +438,14 @@ func NewAppStore(opts Options) *AppStore {
 		roomHasMore:           map[string]bool{},
 		roomNextCursor:        map[string]string{},
 		roomDrafts:            map[string]string{},
+		roomDraftMeta:         map[string]RoomDraftMeta{},
 		roomDraftSeq:          map[string]uint64{},
+		roomPins:              map[string][]api.Message{},
+		retractedMessages:     map[string]map[string]bool{},
+		retractedRoomOrder:    map[string][]string{},
+		inferredRetractedSeq:  map[string]map[string]int64{},
+		pendingCacheScrubs:    map[string]map[string]bool{},
+		inFlightSends:         map[uint64]*inFlightSend{},
 		runPresEvents:         map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:        map[string]bool{},
 		hostProbes:            map[string]HostProbeResult{},
@@ -2191,11 +2218,16 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			targets := routineRooms{}
 			if inv.Resource == "room" && inv.ID != "" {
 				s.catchUpCurrentRoom(ctx, gen, inv)
+				s.verifyRoomQuoteTargetsAsync(ctx, gen, inv.ID)
 				if s.matchesRoutineTenant(inv.TenantID) {
 					targets[inv.ID] = true
 				}
 			} else if inv.Resource == "room-run-status" {
 				s.refreshRoomRunStatusesAsync(ctx, gen, inv.ID)
+				if inv.ID != "" {
+					s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{Resource: "room", ID: inv.ID, TenantID: inv.TenantID})
+					s.verifyRoomQuoteTargetsAsync(ctx, gen, inv.ID)
+				}
 			}
 			s.scheduleRefresh(ctx, gen, targets)
 		},
@@ -2372,12 +2404,14 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	stats, _ := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
+	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
 
 	s.mu.Lock()
 	if s.cacheStore != cs || s.workspaceGen != session.Generation || s.biometricLocked || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
+	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
 	if len(rooms) > 0 && len(s.rooms) == 0 {
 		s.rooms = rooms
 	}

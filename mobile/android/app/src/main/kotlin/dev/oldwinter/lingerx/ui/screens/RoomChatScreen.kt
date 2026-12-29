@@ -93,11 +93,13 @@ import dev.oldwinter.lingerx.core.MailCanvasController
 import dev.oldwinter.lingerx.core.MailCanvasDetector
 import dev.oldwinter.lingerx.core.MessageAttachmentDto
 import dev.oldwinter.lingerx.core.ActionResponseDto
+import dev.oldwinter.lingerx.core.ComposerReplyQuoteTarget
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
 import dev.oldwinter.lingerx.core.PendingDirectReplyConfirmation
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RetractedQuoteNoticeState
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
@@ -109,9 +111,11 @@ import dev.oldwinter.lingerx.core.parseJurySlashTopic
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.ChatStatus
+import dev.oldwinter.lingerx.ui.components.ComposerReplyQuoteBanner
 import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.DesktopMinimalComposer
+import dev.oldwinter.lingerx.ui.components.RetractedQuoteNoticeBanner
 import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
 import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
 import dev.oldwinter.lingerx.ui.components.InlineSkillSuggestionStrip
@@ -263,6 +267,11 @@ fun RoomChatScreen(
     pendingDirectReply: PendingDirectReplyConfirmation? = null,
     onConfirmDirectReply: (String) -> Unit = {},
     onDiscardDirectReply: (String) -> Unit = {},
+    replyTarget: ComposerReplyQuoteTarget? = null,
+    retractedNotice: RetractedQuoteNoticeState? = null,
+    onQuoteReplyMessage: ((MessageDto) -> Unit)? = null,
+    onClearReplyTarget: () -> Unit = {},
+    onDismissRetractedNotice: () -> Unit = {},
 ) {
     val modes = LocalModes.current
     val layoutPolicy = modes?.session?.policy ?: dev.oldwinter.lingerx.core.InterfaceLayoutPolicy.ENGINEERING
@@ -368,6 +377,26 @@ fun RoomChatScreen(
     LaunchedEffect(isNearBottom) {
         if (isNearBottom) {
             unseenBelowCount = 0
+        }
+    }
+
+    LaunchedEffect(detail.roomId, detail.messages, detail.retractedMessageIds) {
+        val visibleIds = detail.messages.mapTo(hashSetOf()) { it.id }
+        val retractedIds = detail.retractedMessageIds.toSet()
+        actionTargetMessage?.let { target ->
+            if (target.id in retractedIds || target.id !in visibleIds) {
+                actionTargetMessage = null
+            }
+        }
+        forwardTargetMessage?.let { target ->
+            if (target.id in retractedIds || target.id !in visibleIds) {
+                forwardTargetMessage = null
+            }
+        }
+        saveToHelperMessage?.let { target ->
+            if (target.id in retractedIds || target.id !in visibleIds) {
+                saveToHelperMessage = null
+            }
         }
     }
 
@@ -955,6 +984,18 @@ fun RoomChatScreen(
                         StatusAction(stringResource(R.string.mode_context_warn)) { showContextSheet = true }
                     }
                 }
+                retractedNotice?.let { activeNotice ->
+                    RetractedQuoteNoticeBanner(
+                        notice = activeNotice,
+                        onDismiss = onDismissRetractedNotice,
+                    )
+                }
+                replyTarget?.let { activeReply ->
+                    ComposerReplyQuoteBanner(
+                        target = activeReply,
+                        onClear = onClearReplyTarget,
+                    )
+                }
                 DesktopMinimalComposer(
                     onStop = onStopRun,
                     stopControl = stopControl,
@@ -1175,6 +1216,13 @@ fun RoomChatScreen(
                     actionTargetMessage = null
                     it.loadHelpers(refresh = false)
                     saveToHelperMessage = target
+                }
+            },
+            onQuoteReply = onQuoteReplyMessage?.let { quoteAction ->
+                {
+                    actionTargetMessage = null
+                    quoteAction(target)
+                    runCatching { composerFocusRequester.requestFocus() }
                 }
             },
             onForward = {
