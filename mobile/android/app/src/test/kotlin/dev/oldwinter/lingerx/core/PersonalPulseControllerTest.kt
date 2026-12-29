@@ -522,9 +522,9 @@ class PersonalPulseControllerTest {
         assertEquals(listOf(false), briefRefreshFlags)
         assertTrue(controller.state.value.edition!!.generating)
 
-        // Calling manual refresh=true while generating=true must coalesce (no duplicate refresh=true dispatch).
+        // Calling manual refresh=true while generating=true (and not actively polling) sends a non-forcing refresh=false status check.
         controller.loadBrief(refresh = true)
-        assertEquals(listOf(false), briefRefreshFlags)
+        assertEquals(listOf(false, false), briefRefreshFlags)
         testScope.cancel()
     }
 
@@ -560,7 +560,7 @@ class PersonalPulseControllerTest {
                     "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
                     "pulse.moment.feedback" -> {
                         if (rejectFeedbackWorkspaceChanged) {
-                            ActionResponseDto(ok = false, code = "WORKSPACE_CHANGED", message = "workspace changed")
+                            ActionResponseDto(ok = false, code = "STALE_SCOPE", message = "workspace changed")
                         } else {
                             okResp(PersonalPulseFeedbackResultDto())
                         }
@@ -594,7 +594,7 @@ class PersonalPulseControllerTest {
         assertEquals(listOf("new_only"), controller.state.value.edition?.moments?.map { it.key })
         assertEquals(callsBeforeStale, dispatched.count { it.first == "pulse.moment.feedback" })
 
-        // Server rejecting an in-flight feedback with WORKSPACE_CHANGED must SKIP rollback.
+        // Server rejecting an in-flight feedback with normalized STALE_SCOPE (Android CoreBridge) MUST skip rollback.
         rejectFeedbackWorkspaceChanged = true
         controller.submitFeedback(momNewOnly, PersonalPulseFeedbackKind.SNOOZE_8H)
         assertEquals(emptyList<String>(), controller.state.value.edition?.moments?.map { it.key })
@@ -723,24 +723,171 @@ class PersonalPulseControllerTest {
         ioQueue.drainAll()
         val mom1 = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
 
-        // Start stay_silent POST (queued first), then run a refresh=false poll returning stale mom_1 (queued second).
+        // Start stay_silent POST (queued first), then start an in-flight refresh=false poll (seq started BEFORE commit).
         controller.submitFeedback(mom1, PersonalPulseFeedbackKind.LESS_LIKE_THIS)
         controller.loadBrief(refresh = false)
-        // Complete the poll FIRST while stay_silent POST is STILL in flight: pendingHiddenMomentKeys MUST keep mom_1 hidden!
+        // Complete the poll FIRST while stay_silent POST is STILL in flight: pendingHiddenMomentKeys keeps mom_1 hidden!
         assertTrue(ioQueue.runLast())
         assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
         assertNull(controller.state.value.undoBanner)
 
-        // Now complete the stay_silent POST -> commits mute notice and moves mom_1 to committedHiddenKeys.
-        ioQueue.drainAll()
-        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        // Start a second in-flight poll BEFORE stay_silent commits, then commit stay_silent FIRST, then finish the stale poll:
+        // sequence-bound committedHiddenAfterSeq MUST still keep mom_1 hidden!
+        controller.loadBrief(refresh = false)
+        assertTrue(ioQueue.runNext()) // stay_silent commits (committedHiddenAfterSeq["mom_1"] = seq of in-flight poll)
         assertEquals(R.string.pulse_muted_notice_30d, controller.state.value.undoBanner?.messageRes)
         assertFalse(controller.state.value.undoBanner!!.canUndo)
-
-        // Another stale refresh=false poll after commit STILL cannot resurrect mom_1 beside the mute notice!
-        controller.loadBrief(refresh = false)
-        ioQueue.drainAll()
+        ioQueue.drainAll() // pre-commit poll completes AFTER commit
         assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+
+        // P2-3: A reload started AFTER commit (requestSeq > committedSeq) is authoritative:
+        // if an 8h snooze has expired on the server and returns mom_1, it MUST reappear cleanly!
+        controller.loadBrief(refresh = true)
+        ioQueue.drainAll()
+        assertTrue(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+    }
+
+    @Test
+    fun `R5 P2-2 failed feedback after silent poll restores card from latestServerEdition`() {
+        val ioQueue = ManualQueueDispatcher()
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> okResp(
+                    PersonalPulseBriefDto(
+                        edition = sampleEdition(),
+                        curation = sampleCuration(),
+                        curationLoaded = true,
+                    ),
+                )
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                "pulse.moment.feedback" -> ActionResponseDto(ok = false, code = "INTERNAL", message = "HTTP 500")
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val mom1 = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+
+        // Start feedback POST (queued first), then a silent/background refresh=false arrives FIRST and updates latestServerEdition.
+        controller.submitFeedback(mom1, PersonalPulseFeedbackKind.SNOOZE_8H)
+        controller.loadBrief(refresh = false)
+        assertTrue(ioQueue.runLast()) // poll completes while feedback POST is still pending -> mom_1 stays hidden
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+
+        // Feedback POST now fails with 500 -> mom_1 MUST be cleanly restored from latestServerEdition!
+        ioQueue.drainAll()
+        assertTrue(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        assertEquals(R.string.pulse_err_feedback, controller.state.value.errorRes)
+    }
+
+    @Test
+    fun `R5 P2-4 category switch while manual refresh is in flight preserves manual refresh ownership`() {
+        val ioQueue = ManualQueueDispatcher()
+        val refreshFlags = mutableListOf<Pair<String, Boolean>>()
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val cat = payload?.jsonObject?.get("category")?.jsonPrimitive?.content ?: "all"
+                    val ref = payload?.jsonObject?.get("refresh")?.jsonPrimitive?.boolean ?: false
+                    refreshFlags.add(cat to ref)
+                    okResp(
+                        PersonalPulseBriefDto(
+                            edition = sampleEdition(),
+                            curation = sampleCuration(),
+                            curationLoaded = true,
+                        ),
+                    )
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // 1. Start manual refresh=true (queued first).
+        controller.loadBrief(refresh = true)
+        assertTrue(controller.state.value.isRefreshing)
+
+        // 2. Switch category while manual refresh=true is still pending -> category loads cleanly WITHOUT clearing isRefreshing!
+        controller.selectCategory(PersonalPulseCategoryFilter.REFLECTIONS)
+        assertTrue(ioQueue.runLast()) // reflections refresh=false finishes
+        assertTrue(controller.state.value.isRefreshing)
+
+        // 3. Tap manual refresh again while first manual refresh=true is STILL pending -> coalesced (0 second refresh=true)!
+        controller.loadBrief(refresh = true)
+        ioQueue.drainAll()
+
+        val forcedRefreshes = refreshFlags.count { it.second }
+        assertEquals(1, forcedRefreshes)
+        assertFalse(controller.state.value.isRefreshing)
+    }
+
+    @Test
+    fun `R5 P2-5 exhausted bounded generating polls re-enable non-forcing refresh=false status retry`() {
+        val briefRefreshFlags = mutableListOf<Boolean>()
+        var remainingGenerating = 7 // initial load + 6 bounded polls stay generating; 8th call finishes!
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val ref = payload?.jsonObject?.get("refresh")?.jsonPrimitive?.boolean ?: false
+                    briefRefreshFlags.add(ref)
+                    val stillGen = remainingGenerating > 0
+                    if (remainingGenerating > 0) remainingGenerating--
+                    okResp(
+                        PersonalPulseBriefDto(
+                            edition = sampleEdition(generating = stillGen),
+                            curation = sampleCuration(),
+                            curationLoaded = true,
+                        ),
+                    )
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val testScope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+        val controller = PersonalPulseController(
+            scope = testScope,
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ImmediateDispatcher,
+            mainDispatcher = ImmediateDispatcher,
+            generatingPollIntervalMs = 0L,
+            maxGeneratingPolls = 6,
+        )
+
+        controller.setScreenVisible(true)
+        controller.loadBrief(refresh = true)
+        // Initial refresh=true + 6 bounded refresh=false polls exhausted while still generating.
+        assertEquals(7, briefRefreshFlags.size)
+        assertEquals(1, briefRefreshFlags.count { it })
+        assertTrue(controller.state.value.edition!!.generating)
+        assertFalse(controller.state.value.generatingPollingActive)
+        assertTrue(controller.state.value.generatingPollExhausted)
+
+        // Now tapping Refresh MUST dispatch a non-forcing refresh=false status retry (NOT blocked and NOT refresh=true)
+        // and immediately surface the finished brief!
+        controller.loadBrief(refresh = true)
+        assertEquals(8, briefRefreshFlags.size)
+        assertEquals(1, briefRefreshFlags.count { it })
+        assertFalse(briefRefreshFlags.last())
+        assertFalse(controller.state.value.edition!!.generating)
+        assertFalse(controller.state.value.generatingPollExhausted)
+        testScope.cancel()
     }
 
     @Test

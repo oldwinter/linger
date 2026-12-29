@@ -19,6 +19,7 @@ private actor PulseTestBridge: CoreBridgeClient {
     var calls: [RecordedCall] = []
     var failFeedbackKeys: Set<String> = []
     var rejectWorkspaceChangedTypes: Set<String> = []
+    var rejectWorkspaceChangedCode: String = "WORKSPACE_CHANGED"
     var holdNextDispatchesCount: Int = 0
     var holdActionTypes: Set<String>? = nil
     private var heldContinuations: [CheckedContinuation<Void, Never>] = []
@@ -69,6 +70,7 @@ private actor PulseTestBridge: CoreBridgeClient {
     func setOptions(
         failFeedbackKeys: Set<String>? = nil,
         rejectWorkspaceChangedTypes: Set<String>? = nil,
+        rejectWorkspaceChangedCode: String? = nil,
         holdNextDispatchesCount: Int? = nil,
         holdActionTypes: Set<String>? = nil,
         curationLoadFails: Bool? = nil,
@@ -79,6 +81,7 @@ private actor PulseTestBridge: CoreBridgeClient {
     ) {
         if let failFeedbackKeys { self.failFeedbackKeys = failFeedbackKeys }
         if let rejectWorkspaceChangedTypes { self.rejectWorkspaceChangedTypes = rejectWorkspaceChangedTypes }
+        if let rejectWorkspaceChangedCode { self.rejectWorkspaceChangedCode = rejectWorkspaceChangedCode }
         if let holdNextDispatchesCount {
             self.holdNextDispatchesCount = holdNextDispatchesCount
             self.holdActionTypes = holdActionTypes
@@ -148,7 +151,7 @@ private actor PulseTestBridge: CoreBridgeClient {
             return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
         }
         if rejectWorkspaceChangedTypes.contains(type) {
-            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+            return ActionResponseDTO(ok: false, code: rejectWorkspaceChangedCode)
         }
         return respond(type: type, payload: payload)
     }
@@ -565,8 +568,11 @@ final class PersonalPulseTests: XCTestCase {
         let feedbackCountAfter = callsAfterStale.filter { $0.type == "pulse.moment.feedback" }.count
         XCTAssertEqual(feedbackCountAfter, feedbackCountBefore)
 
-        // 4. Server rejecting an active feedback with WORKSPACE_CHANGED MUST skip rollback.
-        await spy.setOptions(rejectWorkspaceChangedTypes: ["pulse.moment.feedback"])
+        // 4. Server rejecting an active feedback with WORKSPACE_CHANGED or STALE_SCOPE MUST skip rollback.
+        await spy.setOptions(
+            rejectWorkspaceChangedTypes: ["pulse.moment.feedback"],
+            rejectWorkspaceChangedCode: "STALE_SCOPE"
+        )
         await ctrl.submitFeedback(item: momNewOnly, action: .snooze8h, workspace: leaseB)
         XCTAssertEqual(ctrl.edition?.moments.map(\.key), [])
         XCTAssertNil(ctrl.errorMessage)
@@ -654,7 +660,8 @@ final class PersonalPulseTests: XCTestCase {
         let momA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
 
         // P2-2: Hold stay_silent POST in flight while a refresh=false poll returns stale mom_a ->
-        // pendingHiddenMomentKeys keeps mom_a hidden during poll, and committedHiddenKeys keeps it hidden after commit!
+        // pendingHiddenMomentKeys keeps mom_a hidden during poll, and sequence-bound committedHiddenAfterSeq
+        // keeps it hidden for any poll started BEFORE commit!
         await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.moment.feedback"])
         let muteTask = Task { await ctrl.submitFeedback(item: momA, action: .lessLikeThis, workspace: lease) }
         while await spy.heldCount() < 1 {
@@ -664,7 +671,14 @@ final class PersonalPulseTests: XCTestCase {
         XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
         XCTAssertNil(ctrl.undoBanner)
 
-        await spy.releaseAllHeld()
+        // Start a second pre-commit poll (held) BEFORE stay_silent commits, commit stay_silent FIRST,
+        // then let the pre-commit poll arrive AFTER commit -> MUST still stay hidden!
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.brief.get"])
+        let preCommitPoll = Task { await ctrl.loadBrief(refresh: false, workspace: lease) }
+        while await spy.heldCount() < 2 {
+            await Task.yield()
+        }
+        await spy.releaseNextHeld() // stay_silent commits first
         await muteTask.value
         XCTAssertEqual(ctrl.undoBanner?.messageKey, "pulse_muted_notice_30d")
         XCTAssertEqual(ctrl.undoBanner?.canUndo, false)
@@ -672,11 +686,16 @@ final class PersonalPulseTests: XCTestCase {
         let muteCopy = TownL10n.string("pulse_muted_notice_30d", language: .en)
         XCTAssertFalse(muteCopy.lowercased().contains("preferences"))
 
-        // Another stale refresh=false poll after commit STILL cannot resurrect mom_a beside the mute notice!
-        await ctrl.loadBrief(refresh: false, workspace: lease)
+        await spy.releaseAllHeld() // pre-commit poll completes AFTER commit
+        await preCommitPoll.value
         XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
 
-        // P2-3: Two back-to-back manual refresh=true calls before the first finishes dispatch strictly 1 refresh=true!
+        // P2-3: A reload started AFTER commit (requestSeq > committedSeq) is authoritative:
+        // if an 8h snooze has expired on the server and returns mom_a, it MUST reappear cleanly!
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+        XCTAssertTrue(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? false)
+
+        // P2-3 (R4): Two back-to-back manual refresh=true calls before the first finishes dispatch strictly 1 refresh=true!
         let callsBeforeRefresh = await spy.recordedCalls()
         let prevManualRefreshCount = callsBeforeRefresh.filter {
             $0.type == "pulse.brief.get" && ($0.payload?.objectValue?["refresh"]?.boolValue == true)
@@ -698,5 +717,124 @@ final class PersonalPulseTests: XCTestCase {
             $0.type == "pulse.brief.get" && ($0.payload?.objectValue?["refresh"]?.boolValue == true)
         }.count
         XCTAssertEqual(newManualRefreshCount, prevManualRefreshCount + 1)
+    }
+
+    @MainActor
+    func testR5P2FailedFeedbackAfterSilentPollRestoresCardFromLatestServerEdition() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r5_p2_2", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        let momA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
+
+        // Start a feedback POST that will fail with an ordinary error, and hold it while
+        // a background refresh=false poll completes and updates latestServerEdition.
+        await spy.setOptions(
+            failFeedbackKeys: ["mom_a"],
+            holdNextDispatchesCount: 1,
+            holdActionTypes: ["pulse.moment.feedback"]
+        )
+        let failTask = Task { await ctrl.submitFeedback(item: momA, action: .snooze8h, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
+
+        // Release failing feedback POST -> mom_a MUST be cleanly restored from latestServerEdition!
+        await spy.releaseAllHeld()
+        await failTask.value
+        XCTAssertTrue(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? false)
+        XCTAssertNotNil(ctrl.errorMessage)
+    }
+
+    @MainActor
+    func testR5P2CategorySwitchPreservesManualRefreshOwnership() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r5_p2_4", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        // 1. Start manual refresh=true (held in flight).
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.brief.get"])
+        let manualRefresh = Task { await ctrl.loadBrief(refresh: true, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+        XCTAssertTrue(ctrl.isRefreshing)
+
+        // 2. Switch category while manual refresh=true is still pending -> completes WITHOUT clearing isRefreshing!
+        await ctrl.selectCategory(.reflections, workspace: lease)
+        XCTAssertEqual(ctrl.category, .reflections)
+        XCTAssertTrue(ctrl.isRefreshing)
+
+        // 3. Second manual refresh tap while first is still pending -> coalesced (strictly 1 refresh=true total)!
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+        await spy.releaseAllHeld()
+        await manualRefresh.value
+
+        XCTAssertFalse(ctrl.isRefreshing)
+        let recorded = await spy.recordedCalls()
+        let forcedCount = recorded.filter {
+            $0.type == "pulse.brief.get" && ($0.payload?.objectValue?["refresh"]?.boolValue == true)
+        }.count
+        XCTAssertEqual(forcedCount, 1)
+    }
+
+    @MainActor
+    func testR5P2ExhaustedGeneratingPollsReEnableNonForcingRefreshStatusRetry() async throws {
+        let spy = PulseTestBridge()
+        await spy.setOptions(generatingRemaining: 7) // initial load + 6 bounded polls stay generating; 8th finishes!
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r5_p2_5", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en },
+            generatingPollIntervalNs: 1_000_000,
+            maxGeneratingPolls: 6
+        )
+
+        ctrl.setScreenVisible(true)
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+
+        // Wait for the 6 bounded refresh=false polls to exhaust while server is still generating.
+        for _ in 0..<200 where ctrl.generatingPollingActive || !ctrl.generatingPollExhausted {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(ctrl.edition?.generating, true)
+        XCTAssertFalse(ctrl.generatingPollingActive)
+        XCTAssertTrue(ctrl.generatingPollExhausted)
+
+        let callsAfterExhaust = await spy.recordedCalls()
+        let briefCallsAfterExhaust = callsAfterExhaust.filter { $0.type == "pulse.brief.get" }
+        XCTAssertEqual(briefCallsAfterExhaust.count, 7)
+
+        // Tapping Refresh after exhaustion MUST dispatch a non-forcing refresh=false status retry
+        // and immediately display the finished brief!
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+        XCTAssertEqual(ctrl.edition?.generating, false)
+        XCTAssertFalse(ctrl.generatingPollExhausted)
+
+        let callsAfterRetry = await spy.recordedCalls()
+        let briefCallsAfterRetry = callsAfterRetry.filter { $0.type == "pulse.brief.get" }
+        let refreshFlags = briefCallsAfterRetry.map { $0.payload?.objectValue?["refresh"]?.boolValue ?? false }
+        XCTAssertEqual(refreshFlags.count, 8)
+        XCTAssertEqual(refreshFlags.filter { $0 }.count, 1)
+        XCTAssertEqual(refreshFlags.last, false)
     }
 }

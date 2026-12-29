@@ -90,7 +90,7 @@ public struct PersonalPulseView: View {
                 .padding(.top, 12)
             }
             .refreshable {
-                guard !ctrl.isRefreshing && ctrl.edition?.generating != true else { return }
+                guard !ctrl.isRefreshing && !ctrl.generatingPollingActive else { return }
                 let ws = store.currentWorkspace
                 await ctrl.loadBrief(refresh: true, workspace: ws)
             }
@@ -160,7 +160,7 @@ public struct PersonalPulseView: View {
 
     private var headerBar: some View {
         let slotKey = PersonalPulseValidation.slotTitleKey(for: ctrl.edition?.editionSlot)
-        let refreshBusy = ctrl.isRefreshing || ctrl.edition?.generating == true
+        let refreshBusy = ctrl.isRefreshing || ctrl.generatingPollingActive
         return HStack(spacing: 4) {
             TownCompactIconButton(
                 icon: .townBack,

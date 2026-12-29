@@ -114,7 +114,7 @@ fun PersonalPulseScreen(
     PullToRefreshThresholdHaptic(pullState)
 
     val mutationsDisabled = !isOnline && !isDemoMode
-    val refreshBusy = state.isRefreshing || state.edition?.generating == true
+    val refreshBusy = state.isRefreshing || state.generatingPollingActive
     val renderedHostEpoch = state.hostEpoch
 
     DisposableEffect(controller) {

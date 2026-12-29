@@ -19,6 +19,8 @@ public final class PersonalPulseController {
 
     public var loading: Bool = false
     public var isRefreshing: Bool = false
+    public var generatingPollingActive: Bool = false
+    public var generatingPollExhausted: Bool = false
     public var loaded: Bool = false
     public var demo: Bool = false
     public var offline: Bool = false
@@ -53,16 +55,24 @@ public final class PersonalPulseController {
     private var boundScopeKey: WorkIdentityScopeKey?
     private var hostEpoch: UInt64 = 0
     private var briefGen: UInt64 = 0
-    private var editionGen: UInt64 = 0
+    private var briefRequestSeq: UInt64 = 0
+    private var activeManualRefreshToken: UUID?
     private var prefsGen: UInt64 = 0
     private var ideaGen: UInt64 = 0
     private var screenVisible: Bool = false
     private var inFlightMomentKeys: Set<String> = []
     private var pendingHiddenMomentKeys: Set<String> = []
-    private var committedHiddenKeys: Set<String> = []
+    private var committedHiddenAfterSeq: [String: UInt64] = [:]
+    private var latestServerEdition: PersonalMomentsEditionResponseDTO?
+    private var latestServerEditionSeq: UInt64 = 0
     private var markSeenTask: Task<Void, Never>?
     private var generatingPollTask: Task<Void, Never>?
     private var generatingPollToken: UUID?
+
+    private func isStaleWorkspaceCode(_ code: String?) -> Bool {
+        let upper = code?.uppercased() ?? ""
+        return upper == "WORKSPACE_CHANGED" || upper == "STALE_SCOPE"
+    }
 
     public init(
         bridge: any CoreBridgeClient,
@@ -96,15 +106,20 @@ public final class PersonalPulseController {
     public func reset() {
         hostEpoch &+= 1
         briefGen &+= 1
-        editionGen &+= 1
+        briefRequestSeq &+= 1
+        activeManualRefreshToken = nil
         prefsGen &+= 1
         ideaGen &+= 1
         cancelBackgroundTasks()
         inFlightMomentKeys.removeAll()
         pendingHiddenMomentKeys.removeAll()
-        committedHiddenKeys.removeAll()
+        committedHiddenAfterSeq.removeAll()
+        latestServerEdition = nil
+        latestServerEditionSeq = 0
         loading = false
         isRefreshing = false
+        generatingPollingActive = false
+        generatingPollExhausted = false
         loaded = false
         demo = false
         offline = false
@@ -128,10 +143,11 @@ public final class PersonalPulseController {
     }
 
     public func setScreenVisible(_ visible: Bool) {
+        let changed = (screenVisible != visible)
         screenVisible = visible
         if !visible {
             cancelGeneratingPoll()
-        } else if edition?.generating == true {
+        } else if (changed || !generatingPollExhausted), edition?.generating == true {
             startGeneratingPollIfNeeded(epoch: hostEpoch, workspace: workspaceProvider())
         }
     }
@@ -139,6 +155,7 @@ public final class PersonalPulseController {
     public func selectCategory(_ next: PersonalPulseCategoryFilter, workspace: WorkspaceLease? = nil) async {
         if category == next && loaded { return }
         cancelGeneratingPoll()
+        generatingPollExhausted = false
         category = next
         errorMessage = nil
         await loadBrief(category: next, refresh: false, workspace: workspace)
@@ -168,7 +185,7 @@ public final class PersonalPulseController {
             return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
         }
         let resp = await bridge.dispatch(type: type, payload: payload, workspace: lease)
-        if resp.code == "WORKSPACE_CHANGED" {
+        if isStaleWorkspaceCode(resp.code) {
             if workspaceProvider() === lease {
                 onWorkspaceChanged()
             }
@@ -185,28 +202,43 @@ public final class PersonalPulseController {
         let activeCategory = targetCategory ?? category
         if isOffline() && !isDemoMode() {
             cancelGeneratingPoll()
+            activeManualRefreshToken = nil
             loading = false
             isRefreshing = false
+            generatingPollingActive = false
+            generatingPollExhausted = false
             loaded = true
             offline = true
             errorMessage = nil
             return
         }
 
-        // P2-3 & P2-6: Coalesce rapid manual refresh=true calls synchronously before any suspension,
-        // and never re-queue async generation while synthesis is already running.
+        // P2-4 & P2-5: Keep manual refresh ownership independent of category loads,
+        // coalesce rapid manual taps synchronously before any suspension, block only
+        // while bounded generating polling is actively running, and downgrade retries
+        // while edition.generating == true to non-forcing refresh=false status checks.
+        let wireRefresh: Bool
+        let manualToken: UUID?
         if refresh {
-            if isRefreshing || edition?.generating == true {
+            if isRefreshing || generatingPollingActive {
                 return
             }
+            let token = UUID()
+            activeManualRefreshToken = token
+            manualToken = token
             isRefreshing = true
+            generatingPollExhausted = false
+            wireRefresh = edition?.generating != true
         } else {
-            isRefreshing = false
+            manualToken = nil
+            wireRefresh = false
         }
 
         let epoch = hostEpoch
         briefGen &+= 1
         let gen = briefGen
+        briefRequestSeq &+= 1
+        let requestSeq = briefRequestSeq
 
         loading = true
         offline = false
@@ -214,11 +246,22 @@ public final class PersonalPulseController {
         errorMessage = nil
 
         let capturedLease = workspace ?? workspaceProvider()
-        let payload = buildBriefPayload(category: activeCategory, refresh: refresh)
+        let payload = buildBriefPayload(category: activeCategory, refresh: wireRefresh)
         let resp = await dispatch(type: "pulse.brief.get", payload: payload, workspace: capturedLease)
+        if let manualToken, hostEpoch == epoch, activeManualRefreshToken == manualToken {
+            activeManualRefreshToken = nil
+            isRefreshing = false
+        }
         guard hostEpoch == epoch, briefGen == gen else { return }
 
-        applyBriefResponse(resp, epoch: epoch, workspace: capturedLease, silent: false, isManualRefresh: refresh)
+        applyBriefResponse(
+            resp,
+            epoch: epoch,
+            requestSeq: requestSeq,
+            workspace: capturedLease,
+            silent: false,
+            allowStartGeneratingPoll: true
+        )
     }
 
     public func reloadPreferences(workspace: WorkspaceLease? = nil) async {
@@ -248,7 +291,7 @@ public final class PersonalPulseController {
             prefsErrorMessage = nil
             return
         }
-        if resp.code == "WORKSPACE_CHANGED" { return }
+        if isStaleWorkspaceCode(resp.code) { return }
         curationLoadErrorMessage = PersonalPulseValidation.safeErrorMessage(
             code: resp.code,
             fallbackKey: "pulse_prefs_load_failed",
@@ -270,31 +313,28 @@ public final class PersonalPulseController {
     private func applyBriefResponse(
         _ resp: ActionResponseDTO,
         epoch: UInt64,
+        requestSeq: UInt64,
         workspace: WorkspaceLease?,
         silent: Bool,
-        isManualRefresh: Bool = false
+        allowStartGeneratingPoll: Bool = true
     ) {
         if resp.ok, let decoded = try? resp.data?.decode(PersonalPulseBriefDTO.self) {
-            editionGen &+= 1
-            let prevRefDay = edition?.referenceDay ?? ""
-            if isManualRefresh,
-               !prevRefDay.isEmpty,
-               !decoded.edition.referenceDay.isEmpty,
-               decoded.edition.referenceDay != prevRefDay
-            {
-                committedHiddenKeys.removeAll()
-            }
-            let hiddenKeys = pendingHiddenMomentKeys.union(committedHiddenKeys)
-            let reconciledEdition = reconcileHiddenMoments(decoded.edition, hiddenKeys: hiddenKeys)
+            guard requestSeq >= latestServerEditionSeq else { return }
+            // P2-3: Prune sequence-bound committed hides from earlier brief requests;
+            // requests initiated AFTER a hide committed are authoritative (expired 8h snoozes reappear).
+            committedHiddenAfterSeq = committedHiddenAfterSeq.filter { $0.value >= requestSeq }
+            latestServerEdition = decoded.edition
+            latestServerEditionSeq = requestSeq
+            let reconciledEdition = projectVisibleEdition(decoded.edition, seq: requestSeq)
 
             loading = false
-            if !silent {
-                isRefreshing = false
-            }
             loaded = true
             demo = decoded.demo
             offline = false
             edition = reconciledEdition
+            if !reconciledEdition.generating {
+                generatingPollExhausted = false
+            }
             let incomingCurationLoaded = decoded.curation != nil && (decoded.curationLoaded || decoded.demo)
             if incomingCurationLoaded, let cur = decoded.curation {
                 curation = cur
@@ -313,23 +353,23 @@ public final class PersonalPulseController {
                 }
             }
             if reconciledEdition.generating {
-                startGeneratingPollIfNeeded(epoch: epoch, workspace: workspace)
+                if allowStartGeneratingPoll {
+                    startGeneratingPollIfNeeded(epoch: epoch, workspace: workspace)
+                }
             } else {
                 cancelGeneratingPoll()
             }
             return
         }
 
-        if silent || resp.code == "WORKSPACE_CHANGED" {
+        if silent || isStaleWorkspaceCode(resp.code) {
             if !silent {
                 loading = false
-                isRefreshing = false
             }
             return
         }
 
         loading = false
-        isRefreshing = false
         loaded = true
         let code = resp.code?.uppercased() ?? ""
         let isOfflineErr = code == "NOT_CONNECTED" || code == "HOST_OFFLINE" || isOffline()
@@ -343,42 +383,55 @@ public final class PersonalPulseController {
         }
     }
 
-    private func reconcileHiddenMoments(
-        _ incoming: PersonalMomentsEditionResponseDTO,
-        hiddenKeys: Set<String>
+    private func projectVisibleEdition(
+        _ raw: PersonalMomentsEditionResponseDTO,
+        seq: UInt64
     ) -> PersonalMomentsEditionResponseDTO {
-        guard !hiddenKeys.isEmpty else { return incoming }
-        let filteredCurated = incoming.moments.filter { !hiddenKeys.contains($0.key) }
-        let filteredOverflow = incoming.overflowMoments.filter { !hiddenKeys.contains($0.key) }
-        let removed = (incoming.moments.count - filteredCurated.count)
-            + (incoming.overflowMoments.count - filteredOverflow.count)
-        guard removed > 0 else { return incoming }
+        var hiddenKeys = pendingHiddenMomentKeys
+        for (key, committedSeq) in committedHiddenAfterSeq where seq <= committedSeq {
+            hiddenKeys.insert(key)
+        }
+        guard !hiddenKeys.isEmpty else { return raw }
+        let filteredCurated = raw.moments.filter { !hiddenKeys.contains($0.key) }
+        let filteredOverflow = raw.overflowMoments.filter { !hiddenKeys.contains($0.key) }
+        let removed = (raw.moments.count - filteredCurated.count)
+            + (raw.overflowMoments.count - filteredOverflow.count)
+        guard removed > 0 else { return raw }
         return copyEdition(
-            incoming,
+            raw,
             moments: filteredCurated,
             overflowMoments: filteredOverflow,
-            hiddenCount: incoming.hiddenCount + removed
+            hiddenCount: raw.hiddenCount + removed
         )
     }
 
     private func startGeneratingPollIfNeeded(epoch: UInt64, workspace: WorkspaceLease?) {
         guard screenVisible, maxGeneratingPolls > 0 else { return }
         guard !(isOffline() && !isDemoMode()) else { return }
-        guard generatingPollTask == nil else { return }
+        guard !generatingPollingActive, generatingPollTask == nil else { return }
         let pollCategory = category
         let capturedLease = workspace ?? workspaceProvider()
+        let maxPolls = maxGeneratingPolls
         let pollToken = UUID()
         generatingPollToken = pollToken
+        generatingPollingActive = true
+        generatingPollExhausted = false
 
         generatingPollTask = Task { [weak self] in
+            var attempts = 0
             defer {
                 if let self, self.generatingPollToken == pollToken {
                     self.generatingPollTask = nil
                     self.generatingPollToken = nil
+                    self.generatingPollingActive = false
+                    self.generatingPollExhausted = (
+                        self.hostEpoch == epoch
+                            && self.edition?.generating == true
+                            && attempts >= maxPolls
+                    )
                 }
             }
-            var attempts = 0
-            while !Task.isCancelled && attempts < (self?.maxGeneratingPolls ?? 0) {
+            while !Task.isCancelled && attempts < maxPolls {
                 guard let self else { return }
                 if self.generatingPollIntervalNs > 0 {
                     try? await Task.sleep(nanoseconds: self.generatingPollIntervalNs)
@@ -392,6 +445,8 @@ public final class PersonalPulseController {
                 if let lease = capturedLease, !lease.isCurrent { return }
                 attempts += 1
 
+                self.briefRequestSeq &+= 1
+                let requestSeq = self.briefRequestSeq
                 let payload = self.buildBriefPayload(category: pollCategory, refresh: false)
                 let resp = await self.dispatch(type: "pulse.brief.get", payload: payload, workspace: capturedLease)
                 guard !Task.isCancelled,
@@ -399,7 +454,14 @@ public final class PersonalPulseController {
                       self.screenVisible,
                       self.category == pollCategory else { return }
                 guard resp.ok, let decoded = try? resp.data?.decode(PersonalPulseBriefDTO.self) else { return }
-                self.applyBriefResponse(resp, epoch: epoch, workspace: capturedLease, silent: true)
+                self.applyBriefResponse(
+                    resp,
+                    epoch: epoch,
+                    requestSeq: requestSeq,
+                    workspace: capturedLease,
+                    silent: true,
+                    allowStartGeneratingPoll: false
+                )
                 if !decoded.edition.generating {
                     return
                 }
@@ -411,6 +473,7 @@ public final class PersonalPulseController {
         generatingPollTask?.cancel()
         generatingPollTask = nil
         generatingPollToken = nil
+        generatingPollingActive = false
     }
 
     private func cancelBackgroundTasks() {
@@ -438,29 +501,20 @@ public final class PersonalPulseController {
         guard !key.isEmpty, !inFlightMomentKeys.contains(key), !pendingFeedbackKeys.contains(key) else { return }
         guard let currentEdition = edition else { return }
         let targetList = fromOverflow ? currentEdition.overflowMoments : currentEdition.moments
-        guard let originalIndex = targetList.firstIndex(where: { $0.key == key }) else { return }
+        guard targetList.contains(where: { $0.key == key }) else { return }
 
         let epoch = hostEpoch
-        let startEditionGen = editionGen
         let removesFromStream = action == .snooze8h || action == .lessLikeThis
 
         inFlightMomentKeys.insert(key)
         pendingFeedbackKeys.insert(key)
         if removesFromStream {
             pendingHiddenMomentKeys.insert(key)
+            if let raw = latestServerEdition {
+                edition = projectVisibleEdition(raw, seq: latestServerEditionSeq)
+            }
         }
         errorMessage = nil
-
-        // Optimistically remove the card while keeping the Undo / mute banner hidden
-        // until the server commits so Undo can never race ahead of the feedback POST.
-        if removesFromStream {
-            edition = copyEdition(
-                currentEdition,
-                moments: currentEdition.moments.filter { $0.key != key },
-                overflowMoments: currentEdition.overflowMoments.filter { $0.key != key },
-                hiddenCount: currentEdition.hiddenCount + 1
-            )
-        }
 
         var obj: [String: JSONValue] = [
             "moment_key": .string(key),
@@ -487,7 +541,12 @@ public final class PersonalPulseController {
 
         if resp.ok, let decoded = try? resp.data?.decode(PersonalPulseFeedbackResultDTO.self) {
             if removesFromStream {
-                committedHiddenKeys.insert(key)
+                // P2-3: Sequence-bind committed hides to the highest brief request already initiated.
+                let prevSeq = committedHiddenAfterSeq[key] ?? 0
+                committedHiddenAfterSeq[key] = max(prevSeq, briefRequestSeq)
+                if let raw = latestServerEdition {
+                    edition = projectVisibleEdition(raw, seq: latestServerEditionSeq)
+                }
             }
             let savedPocketConfirmed = decoded.result.savedToPocketNote
             if action == .gotIt {
@@ -522,20 +581,15 @@ public final class PersonalPulseController {
             return
         }
 
-        // P1-1: Never roll back into a new workspace when rejected with WORKSPACE_CHANGED or stale lease.
-        if resp.code == "WORKSPACE_CHANGED" || !lease.isCurrent {
+        // P2-1: Never roll back into a new workspace when rejected with WORKSPACE_CHANGED / STALE_SCOPE or stale lease.
+        if isStaleWorkspaceCode(resp.code) || !lease.isCurrent {
             return
         }
 
-        // Per-item rollback: only restore THIS failed moment if still on the same
-        // edition generation & matching filter — never revive unrelated muted cards.
-        if removesFromStream,
-           editionGen == startEditionGen,
-           !committedHiddenKeys.contains(key),
-           PersonalPulseValidation.matchesCategory(item, filter: category),
-           let current = edition
-        {
-            edition = reinsertMoment(current, item: item, fromOverflow: fromOverflow, preferredIndex: originalIndex)
+        // P2-2: Re-project from latestServerEdition so an ordinary failure cleanly
+        // restores this card even when a background silent poll arrived mid-flight.
+        if removesFromStream, let raw = latestServerEdition {
+            edition = projectVisibleEdition(raw, seq: latestServerEditionSeq)
         }
         if undoBanner?.moment.key == key {
             undoBanner = nil
@@ -586,7 +640,8 @@ public final class PersonalPulseController {
         guard epochMatches else { return }
 
         if resp.ok {
-            committedHiddenKeys.remove(key)
+            pendingHiddenMomentKeys.remove(key)
+            committedHiddenAfterSeq.removeValue(forKey: key)
             let restored = PersonalMomentItemDTO(
                 key: banner.moment.key,
                 category: banner.moment.category,
@@ -609,8 +664,15 @@ public final class PersonalPulseController {
                 recommendedAction: banner.moment.recommendedAction,
                 topicSignature: banner.moment.topicSignature
             )
-            if PersonalPulseValidation.matchesCategory(restored, filter: category), let current = edition {
-                edition = reinsertMoment(current, item: restored, fromOverflow: banner.fromOverflow, preferredIndex: 0)
+            if let curRaw = latestServerEdition {
+                let updatedRaw: PersonalMomentsEditionResponseDTO
+                if PersonalPulseValidation.matchesCategory(restored, filter: category) {
+                    updatedRaw = upsertRestoredMoment(curRaw, item: restored, fromOverflow: banner.fromOverflow)
+                } else {
+                    updatedRaw = curRaw
+                }
+                latestServerEdition = updatedRaw
+                edition = projectVisibleEdition(updatedRaw, seq: latestServerEditionSeq)
             }
             if undoBanner?.token == bannerToken {
                 undoBanner = nil
@@ -619,7 +681,7 @@ public final class PersonalPulseController {
             return
         }
 
-        if resp.code == "WORKSPACE_CHANGED" || !lease.isCurrent { return }
+        if isStaleWorkspaceCode(resp.code) || !lease.isCurrent { return }
         let msg = PersonalPulseValidation.safeErrorMessage(
             code: resp.code,
             fallbackKey: "pulse_err_feedback",
@@ -727,7 +789,7 @@ public final class PersonalPulseController {
             return true
         }
 
-        if resp.code == "WORKSPACE_CHANGED" { return false }
+        if isStaleWorkspaceCode(resp.code) { return false }
         prefsErrorMessage = PersonalPulseValidation.safeErrorMessage(
             code: resp.code,
             fallbackKey: "pulse_err_prefs",
@@ -779,6 +841,17 @@ public final class PersonalPulseController {
         savingIdea = false
 
         if resp.ok, (try? resp.data?.decode(PersonalPulseIdeaResultDTO.self)) != nil {
+            if let raw = latestServerEdition {
+                let nextRawMetrics = PersonalMomentsMetricsDTO(
+                    activeGoals: raw.metrics.activeGoals,
+                    lockedContracts: raw.metrics.lockedContracts,
+                    verifiedCheckpoints: raw.metrics.verifiedCheckpoints,
+                    freshIdeas: raw.metrics.freshIdeas + 1,
+                    completedWorkItems: raw.metrics.completedWorkItems,
+                    activeProactiveRules: raw.metrics.activeProactiveRules
+                )
+                latestServerEdition = copyEdition(raw, metrics: nextRawMetrics)
+            }
             if let current = edition {
                 let nextMetrics = PersonalMomentsMetricsDTO(
                     activeGoals: current.metrics.activeGoals,
@@ -795,7 +868,7 @@ public final class PersonalPulseController {
             return true
         }
 
-        if resp.code == "WORKSPACE_CHANGED" { return false }
+        if isStaleWorkspaceCode(resp.code) { return false }
         ideaErrorMessage = PersonalPulseValidation.safeErrorMessage(
             code: resp.code,
             fallbackKey: "pulse_err_idea",
@@ -806,27 +879,32 @@ public final class PersonalPulseController {
 
     // MARK: - Helpers
 
-    private func reinsertMoment(
+    private func upsertRestoredMoment(
         _ current: PersonalMomentsEditionResponseDTO,
         item: PersonalMomentItemDTO,
-        fromOverflow: Bool,
-        preferredIndex: Int
+        fromOverflow: Bool
     ) -> PersonalMomentsEditionResponseDTO {
         if fromOverflow {
-            guard !current.overflowMoments.contains(where: { $0.key == item.key }) else { return current }
+            if let existingIdx = current.overflowMoments.firstIndex(where: { $0.key == item.key }) {
+                var replaced = current.overflowMoments
+                replaced[existingIdx] = item
+                return copyEdition(current, overflowMoments: replaced)
+            }
             var next = current.overflowMoments
-            let idx = min(max(0, preferredIndex), next.count)
-            next.insert(item, at: idx)
+            next.insert(item, at: 0)
             return copyEdition(
                 current,
                 overflowMoments: next,
                 hiddenCount: max(0, current.hiddenCount - 1)
             )
         }
-        guard !current.moments.contains(where: { $0.key == item.key }) else { return current }
+        if let existingIdx = current.moments.firstIndex(where: { $0.key == item.key }) {
+            var replaced = current.moments
+            replaced[existingIdx] = item
+            return copyEdition(current, moments: replaced)
+        }
         var next = current.moments
-        let idx = min(max(0, preferredIndex), next.count)
-        next.insert(item, at: idx)
+        next.insert(item, at: 0)
         return copyEdition(
             current,
             moments: next,
@@ -854,7 +932,7 @@ public final class PersonalPulseController {
             dreamingRules: current.dreamingRules,
             lastSeenAt: current.lastSeenAt,
             hiddenCount: hiddenCount ?? current.hiddenCount,
-            newCount: current.newCount,
+            newCount: moments != nil ? nextMoments.filter(\.isNew).count : current.newCount,
             cluesCount: current.cluesCount,
             locale: current.locale,
             synthesisMode: current.synthesisMode,

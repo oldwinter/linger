@@ -285,6 +285,8 @@ data class PersonalPulseUiState(
     val hostEpoch: Long = 0L,
     val loading: Boolean = false,
     val isRefreshing: Boolean = false,
+    val generatingPollingActive: Boolean = false,
+    val generatingPollExhausted: Boolean = false,
     val loaded: Boolean = false,
     val demo: Boolean = false,
     val offline: Boolean = false,
