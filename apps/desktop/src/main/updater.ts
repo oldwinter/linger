@@ -12,7 +12,6 @@ import {
   open,
   opendir,
   readdir,
-  rename,
   rm,
   rmdir,
   stat,
@@ -58,9 +57,12 @@ import {
   MAX_SYMLINK_HOPS,
   SHA256_HEX_RE,
   computeBundleTreeManifest,
+  fsRetryPlatform,
   manifestsMatch,
   readOnlyNoFollowFlags,
   readStagedBundleMetadata,
+  removeArchiveAfterExtract,
+  renameSwapEntry,
   sha256RegularFileNoFollow,
   verifyPosixOwnerAndMode,
   writeStagedBundleMetadataAtomically,
@@ -3694,9 +3696,7 @@ export class UpdaterModule implements Module {
               trackCheckPath,
             );
           } finally {
-            await rm(file, this.#rmOptions()).catch((error) => {
-              ctx.log.warn("update.cleanup_failed", { error: String(error) });
-            });
+            await removeArchiveAfterExtract(file, this.#rmOptions());
           }
           staged = {
             mode: "app-bundle",
@@ -5397,28 +5397,6 @@ export class UpdaterModule implements Module {
     await this.#discardInvalidStage(stagedWrapper);
   }
 
-  async #renameSwapEntry(from: string, to: string): Promise<void> {
-    if (process.platform !== "win32") {
-      await rename(from, to);
-      return;
-    }
-    const maxAttempts = 10;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await rename(from, to);
-        return;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if ((code !== "EBUSY" && code !== "EPERM") || attempt >= maxAttempts) {
-          throw error;
-        }
-        await new Promise<void>((resolve) =>
-          setTimeout(resolve, Math.min(20 * attempt, 200)),
-        );
-      }
-    }
-  }
-
   async #swapInDirectory(
     bundle: string,
     stagedApp: string,
@@ -5430,24 +5408,24 @@ export class UpdaterModule implements Module {
     let old = makeOldPath(backupDir);
     let untrackOld = this.#trackActivePath(old);
     try {
-      await this.#renameSwapEntry(bundle, old);
+      await renameSwapEntry(bundle, old);
     } catch (error) {
       untrackOld();
       if (!fallbackBackupDir || !isPermissionDenied(error)) throw error;
       old = makeOldPath(fallbackBackupDir);
       untrackOld = this.#trackActivePath(old);
       try {
-        await this.#renameSwapEntry(bundle, old);
+        await renameSwapEntry(bundle, old);
       } catch (fallbackError) {
         untrackOld();
         throw fallbackError;
       }
     }
     try {
-      await this.#renameSwapEntry(stagedApp, bundle);
+      await renameSwapEntry(stagedApp, bundle);
     } catch (error) {
       try {
-        await this.#renameSwapEntry(old, bundle);
+        await renameSwapEntry(old, bundle);
         untrackOld();
       } catch (restoreError) {
         this.#ctx?.log.error("update.swap_restore_failed", {
@@ -5550,19 +5528,13 @@ export class UpdaterModule implements Module {
     );
   }
 
-  #fsRetryPlatform(): NodeJS.Platform {
-    return process.platform === "win32"
-      ? "win32"
-      : (this.#options.platform as NodeJS.Platform);
-  }
-
   #writeStagedMetadata(
     staged: StagedUpdate,
     isCurrent: () => boolean = () => this.#staged === staged,
   ): Promise<void> {
     return writeStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#fsRetryPlatform(),
+      platform: fsRetryPlatform(this.#options.platform),
       staged,
       ...(staged.mode === "app-bundle"
         ? { targetBundle: this.#appBundle() }
@@ -5576,7 +5548,7 @@ export class UpdaterModule implements Module {
   #clearStagedMetadata(): Promise<void> {
     return clearStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#fsRetryPlatform(),
+      platform: fsRetryPlatform(this.#options.platform),
     });
   }
 
@@ -5755,13 +5727,11 @@ export class UpdaterModule implements Module {
     }
   }
 
-  #rmOptions(recursive = false): {
-    readonly force: true;
-    readonly recursive?: true;
-    readonly maxRetries?: number;
-    readonly retryDelay?: number;
-  } {
-    return rmOptionsForPlatform(this.#fsRetryPlatform(), recursive);
+  #rmOptions(recursive = false): ReturnType<typeof rmOptionsForPlatform> {
+    return rmOptionsForPlatform(
+      fsRetryPlatform(this.#options.platform),
+      recursive,
+    );
   }
 
   async #isPreservablePartialDownload(

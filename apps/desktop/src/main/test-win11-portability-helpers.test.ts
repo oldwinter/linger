@@ -1,8 +1,8 @@
 import type { SpawnSyncReturns, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { createServer, type Server } from "node:net";
+import type { Server } from "node:net";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   isIpv6RestrictedError,
@@ -15,6 +15,10 @@ import {
   isWindowsAppsAliasPath,
   resolveRunnablePython3,
 } from "./test-python-helper.js";
+import {
+  removeArchiveAfterExtract,
+  renameSwapEntry,
+} from "./updater-staged-bundle.js";
 
 function errnoError(
   message: string,
@@ -41,16 +45,52 @@ function makeSpawnResult(
   };
 }
 
-describe("test-ipv6-socks-helper", () => {
-  const serversToClose: Server[] = [];
-
-  afterEach(async () => {
-    for (const server of serversToClose.splice(0)) {
-      if (!server.listening) continue;
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+function createFakeLoopbackServer(opts?: {
+  readonly ipv6ListenError?: NodeJS.ErrnoException;
+}) {
+  const hosts: string[] = [];
+  let closeCalls = 0;
+  let boundAddress = { address: "::1", family: "IPv6", port: 4321 };
+  const fake = Object.assign(new EventEmitter(), {
+    listening: false,
+    listen(_port: number, host: string, cb?: () => void) {
+      if (fake.listening) {
+        throw errnoError(
+          "Server is already listening",
+          "ERR_SERVER_ALREADY_LISTEN",
+        );
+      }
+      hosts.push(host);
+      if (host === "::1" && opts?.ipv6ListenError) {
+        const err = opts.ipv6ListenError;
+        queueMicrotask(() => fake.emit("error", err));
+        return fake;
+      }
+      fake.listening = true;
+      boundAddress =
+        host === "::1"
+          ? { address: "::1", family: "IPv6", port: 4321 }
+          : { address: "127.0.0.1", family: "IPv4", port: 5432 };
+      if (cb) queueMicrotask(cb);
+      return fake;
+    },
+    close(cb?: () => void) {
+      closeCalls += 1;
+      fake.listening = false;
+      cb?.();
+      return fake;
+    },
+    address: () => boundAddress,
   });
+  return {
+    server: fake as unknown as Server,
+    hosts,
+    isListening: () => fake.listening,
+    closeCalls: () => closeCalls,
+  };
+}
 
+describe("test-ipv6-socks-helper", () => {
   it("matches only allowlisted IPv6 restriction codes and Win32 -4092 errno", () => {
     for (const code of [
       "EACCES",
@@ -71,106 +111,72 @@ describe("test-ipv6-socks-helper", () => {
   });
 
   it("closes ::1 server and falls back to [::ffff:127.0.0.1] on restricted probe error", async () => {
-    const server = createServer();
-    serversToClose.push(server);
-
-    const bound = await listenIpv6OrMappedLoopback(server, {
+    const fake = createFakeLoopbackServer();
+    const bound = await listenIpv6OrMappedLoopback(fake.server, {
       probe: async () => {
         throw errnoError("connect EACCES ::1", "EACCES", -4092);
       },
     });
-
-    expect(bound.hostLiteral).toBe("[::ffff:127.0.0.1]");
-    expect(bound.port).toBeGreaterThan(0);
-    expect(server.listening).toBe(true);
-    expect(server.address()).toMatchObject({
-      address: "127.0.0.1",
-      port: bound.port,
-    });
+    expect(fake.hosts).toEqual(["::1", "127.0.0.1"]);
+    expect(fake.closeCalls()).toBe(1);
+    expect(fake.isListening()).toBe(true);
+    expect(bound).toEqual({ hostLiteral: "[::ffff:127.0.0.1]", port: 5432 });
   });
 
   it("falls back to [::ffff:127.0.0.1] when ::1 listen fails with EAFNOSUPPORT", async () => {
-    const hosts: string[] = [];
-    const fake = Object.assign(new EventEmitter(), {
-      listening: false,
-      listen(_port: number, host: string, cb?: () => void) {
-        hosts.push(host);
-        if (host === "::1") {
-          queueMicrotask(() =>
-            fake.emit(
-              "error",
-              errnoError("listen EAFNOSUPPORT", "EAFNOSUPPORT"),
-            ),
-          );
-        } else {
-          fake.listening = true;
-          if (cb) queueMicrotask(cb);
-        }
-        return fake;
-      },
-      close(cb?: () => void) {
-        fake.listening = false;
-        cb?.();
-        return fake;
-      },
-      address: () => ({ address: "127.0.0.1", family: "IPv4", port: 4321 }),
+    const fake = createFakeLoopbackServer({
+      ipv6ListenError: errnoError("listen EAFNOSUPPORT", "EAFNOSUPPORT"),
     });
-
-    const bound = await listenIpv6OrMappedLoopback(fake as unknown as Server);
-    expect(hosts).toEqual(["::1", "127.0.0.1"]);
-    expect(bound).toEqual({ hostLiteral: "[::ffff:127.0.0.1]", port: 4321 });
+    const probe = vi.fn(async () => {
+      throw errnoError("should not probe", "ECONNRESET");
+    });
+    const bound = await listenIpv6OrMappedLoopback(fake.server, { probe });
+    expect(fake.hosts).toEqual(["::1", "127.0.0.1"]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(bound).toEqual({ hostLiteral: "[::ffff:127.0.0.1]", port: 5432 });
   });
 
-  it("closes ::1 server and rethrows non-restricted errors without leaking a listener", async () => {
-    const server = createServer();
-    serversToClose.push(server);
-
+  it("closes ::1 server and rethrows non-restricted probe errors without leaking a listener", async () => {
+    const fake = createFakeLoopbackServer();
     await expect(
-      listenIpv6OrMappedLoopback(server, {
+      listenIpv6OrMappedLoopback(fake.server, {
         probe: async () => {
           throw errnoError("read ECONNRESET", "ECONNRESET");
         },
       }),
     ).rejects.toMatchObject({ code: "ECONNRESET" });
-    expect(server.listening).toBe(false);
+    expect(fake.hosts).toEqual(["::1"]);
+    expect(fake.closeCalls()).toBe(1);
+    expect(fake.isListening()).toBe(false);
 
-    // Reusing the same server must not hit ERR_SERVER_ALREADY_LISTEN.
+    // Reusing the same server must never hit ERR_SERVER_ALREADY_LISTEN.
     await expect(
-      listenIpv6OrMappedLoopback(server, {
+      listenIpv6OrMappedLoopback(fake.server, {
         probe: async () => {
           throw errnoError("too many open files", "EMFILE");
         },
       }),
     ).rejects.toMatchObject({ code: "EMFILE" });
-    expect(server.listening).toBe(false);
+    expect(fake.hosts).toEqual(["::1", "::1"]);
+    expect(fake.closeCalls()).toBe(2);
+    expect(fake.isListening()).toBe(false);
 
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
-      });
+    // Subsequent bind succeeds cleanly after probe throws.
+    const ok = await listenIpv6OrMappedLoopback(fake.server, {
+      probe: async () => {},
     });
-    expect(server.listening).toBe(true);
+    expect(ok).toEqual({ hostLiteral: "[::1]", port: 4321 });
   });
 
   it("rethrows non-restricted listen errors without falling back to 127.0.0.1", async () => {
-    const hosts: string[] = [];
-    const fake = Object.assign(new EventEmitter(), {
-      listening: false,
-      listen(_port: number, host: string) {
-        hosts.push(host);
-        queueMicrotask(() =>
-          fake.emit("error", errnoError("listen EMFILE", "EMFILE")),
-        );
-        return fake;
-      },
+    const fake = createFakeLoopbackServer({
+      ipv6ListenError: errnoError("listen EMFILE", "EMFILE"),
     });
-
-    await expect(
-      listenIpv6OrMappedLoopback(fake as unknown as Server),
-    ).rejects.toMatchObject({ code: "EMFILE" });
-    expect(hosts).toEqual(["::1"]);
+    await expect(listenIpv6OrMappedLoopback(fake.server)).rejects.toMatchObject(
+      { code: "EMFILE" },
+    );
+    expect(fake.hosts).toEqual(["::1"]);
+    expect(fake.isListening()).toBe(false);
   });
 });
 
@@ -209,7 +215,6 @@ describe("test-python-helper", () => {
       fileExists: (p) => existing.has(p),
       spawn: mockSpawn,
     });
-
     expect(resolved).toEqual({ command: py312, prefixArgs: [] });
     expect(spawned).toEqual([py312]);
   });
@@ -241,7 +246,6 @@ describe("test-python-helper", () => {
       fileExists: (p) => outputs.has(p),
       spawn: mockSpawn,
     });
-
     expect(resolved).toEqual({ command: "/real/python3", prefixArgs: [] });
     expect(
       (mockSpawn as unknown as ReturnType<typeof vi.fn>).mock.calls.map(
@@ -283,5 +287,74 @@ describe("test-python-helper", () => {
     );
     expect(DEFAULT_PYTHON_PROBE_TIMEOUT_MS).toBe(5_000);
     expect(DEFAULT_PYTHON_RUN_TIMEOUT_MS).toBe(30_000);
+  });
+});
+
+describe("updater-staged-bundle Windows retry helpers", () => {
+  it("rethrows permanent EIO on archive removal while retrying transient Windows locks", async () => {
+    const eioRemove = vi.fn(async () => {
+      throw errnoError("EIO: i/o error", "EIO");
+    });
+    await expect(
+      removeArchiveAfterExtract(
+        "/tmp/pkg.tar.gz",
+        { force: true },
+        { platform: "win32", remove: eioRemove, sleep: async () => {} },
+      ),
+    ).rejects.toMatchObject({ code: "EIO" });
+    expect(eioRemove).toHaveBeenCalledTimes(1);
+
+    const enoentRemove = vi.fn(async () => {
+      throw errnoError("ENOENT", "ENOENT");
+    });
+    await expect(
+      removeArchiveAfterExtract(
+        "/tmp/missing.tar.gz",
+        { force: true },
+        { platform: "win32", remove: enoentRemove, sleep: async () => {} },
+      ),
+    ).resolves.toBeUndefined();
+
+    let calls = 0;
+    const transientRemove = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw errnoError("EBUSY", "EBUSY");
+      if (calls === 2) throw errnoError("EPERM", "EPERM");
+    });
+    await expect(
+      removeArchiveAfterExtract(
+        "/tmp/pkg.tar.gz",
+        { force: true, maxRetries: 10, retryDelay: 200 },
+        { platform: "win32", remove: transientRemove, sleep: async () => {} },
+      ),
+    ).resolves.toBeUndefined();
+    expect(transientRemove).toHaveBeenCalledTimes(3);
+  });
+
+  it("retries transient EBUSY/EPERM on Windows swap rename while failing immediately on EACCES", async () => {
+    let calls = 0;
+    const flakyRename = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw errnoError("EBUSY", "EBUSY");
+      if (calls === 2) throw errnoError("EPERM", "EPERM");
+    });
+    await renameSwapEntry("a", "b", {
+      platform: "win32",
+      rename: flakyRename,
+      sleep: async () => {},
+    });
+    expect(flakyRename).toHaveBeenCalledTimes(3);
+
+    const deniedRename = vi.fn(async () => {
+      throw errnoError("EACCES", "EACCES");
+    });
+    await expect(
+      renameSwapEntry("a", "b", {
+        platform: "win32",
+        rename: deniedRename,
+        sleep: async () => {},
+      }),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    expect(deniedRename).toHaveBeenCalledTimes(1);
   });
 });
