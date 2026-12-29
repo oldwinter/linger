@@ -1,11 +1,8 @@
 package privacy
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -45,7 +42,6 @@ const (
 	maxLocalFallbackURLBytes     = 2048
 	maxLocalFallbackModelIDBytes = 256
 	maxLocalFallbackAPIKeyBytes  = 4096
-	maxLocalFallbackDrainBytes   = 4096
 	localFallbackAnthropicVer    = "2023-06-01"
 )
 
@@ -53,8 +49,10 @@ const (
 // eligible to serve a Privacy Airlock DecisionFallbackLocal request without
 // outbound cloud egress.
 type LocalFallbackTarget struct {
-	// BaseURL must point to a strict loopback address (127.0.0.1, ::1, or
-	// localhost), such as "http://127.0.0.1:18302/v1".
+	// BaseURL must target "localhost" (case-insensitive, optional trailing
+	// dot, verified at dial time to resolve solely to unzoned loopback IPs) or
+	// an unzoned IPv4/IPv6 loopback IP literal (127.0.0.0/8, ::1, or
+	// IPv4-mapped ::ffff:127.0.0.0/104), such as "http://127.0.0.1:18302/v1".
 	BaseURL string
 	// ModelID is the served model identifier expected by the local runtime.
 	// When non-empty, the outbound JSON "model" field is rewritten to ModelID.
@@ -109,6 +107,101 @@ type closeIdler interface {
 	CloseIdleConnections()
 }
 
+// LocalFallbackMetrics returns secret-free counters for local fallback routing.
+func (t *AirlockRoundTripper) LocalFallbackMetrics() LocalFallbackMetricsSnapshot {
+	if t == nil || t.core == nil {
+		return LocalFallbackMetricsSnapshot{}
+	}
+	return t.core.fallbackMetrics.snapshot()
+}
+
+// CloseIdleConnections closes idle connections on both the cloud and loopback
+// local-fallback transports.
+func (t *AirlockRoundTripper) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if idler, ok := t.next.(closeIdler); ok {
+		idler.CloseIdleConnections()
+	}
+	if t.core != nil {
+		t.core.closeIdleLocalConnections()
+	}
+}
+
+// LocalFallbackMetrics returns secret-free counters for local fallback routing.
+func (h *AirlockHandler) LocalFallbackMetrics() LocalFallbackMetricsSnapshot {
+	if h == nil || h.core == nil {
+		return LocalFallbackMetricsSnapshot{}
+	}
+	return h.core.fallbackMetrics.snapshot()
+}
+
+// CloseIdleConnections closes any idle connections held by the loopback
+// local-fallback transport.
+func (h *AirlockHandler) CloseIdleConnections() {
+	if h != nil && h.core != nil {
+		h.core.closeIdleLocalConnections()
+	}
+}
+
+func resolveLocalFallbackTransport(cfg AirlockConfig) http.RoundTripper {
+	if cfg.LocalFallbackTransport != nil {
+		return cfg.LocalFallbackTransport
+	}
+	if cfg.LocalFallbackResolver != nil {
+		return defaultLocalFallbackLoopbackTransport()
+	}
+	return nil
+}
+
+func enforceLocalFallbackChoicePolicy(decision PolicyDecision, resolved ResolvedDecision) ResolvedDecision {
+	if resolved.FallbackLocal && len(decision.AllowedChoices) > 0 && !slices.Contains(decision.AllowedChoices, DecisionFallbackLocal) {
+		return ResolvedDecision{
+			Action:  ActionBlock,
+			Aborted: true,
+			Reason:  "fallback_local_disallowed_by_policy",
+		}
+	}
+	return resolved
+}
+
+func (c *airlockCore) prepareLocalFallbackInspection(
+	doc map[string]any,
+	proto WireProtocol,
+	trustedTokens opaqueTokenChecker,
+	postStrictSanitizers []func(),
+	out *inspectedRequest,
+	reject func(status int, code, msg, reason string) (*inspectedRequest, *airlockRejection, error),
+) (*inspectedRequest, *airlockRejection, bool) {
+	if out.action != ActionBlock || !out.resolved.FallbackLocal || c.localFallbackResolver == nil {
+		return nil, nil, false
+	}
+	if c.policy.Config().Mode == PolicyModeStrict {
+		if field, opaque := findOpaqueMultimodalField(doc, proto, trustedTokens); opaque {
+			rejOut, rej, _ := reject(
+				http.StatusForbidden,
+				"PRIVACY_AIRLOCK_OPAQUE_MULTIMODAL",
+				"Opaque multimodal payloads cannot be statically audited while Privacy Airlock is in Strict mode.",
+				"opaque_multimodal:"+field,
+			)
+			return rejOut, rej, true
+		}
+	}
+	if field, remote := findRemoteMultimodalFetchURL(doc); remote {
+		rejOut, rej, _ := reject(
+			http.StatusForbidden,
+			CodeAirlockRemoteMediaBlocked,
+			"Remote multimodal URLs cannot be fetched while routing through Privacy Airlock local fallback.",
+			"remote_multimodal_url:"+field,
+		)
+		return rejOut, rej, true
+	}
+	sanitizeNonStrictDataURIs(doc, postStrictSanitizers)
+	out.fallbackDoc = doc
+	return out, nil, true
+}
+
 var defaultLocalFallbackLoopbackTransport = sync.OnceValue(newLocalFallbackLoopbackTransport)
 
 func newLocalFallbackLoopbackTransport() *http.Transport {
@@ -157,13 +250,13 @@ func newStrictLoopbackFallbackDialContext(
 		if parsedIP, parseErr := netip.ParseAddr(strings.TrimSpace(host)); parseErr == nil {
 			unmapped := parsedIP.Unmap()
 			if !parsedIP.IsValid() || parsedIP.Zone() != "" || !unmapped.IsLoopback() {
-				return nil, fmt.Errorf("local fallback IP %q is not loopback", host)
+				return nil, fmt.Errorf("local fallback IP %q is not an unzoned loopback address (127.0.0.0/8 or ::1)", host)
 			}
 			return dial(ctx, network, net.JoinHostPort(unmapped.String(), port))
 		}
 		normHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 		if normHost != "localhost" {
-			return nil, fmt.Errorf("local fallback host %q is not strict loopback", host)
+			return nil, fmt.Errorf("local fallback host %q must be localhost or an unzoned loopback IP (127.0.0.0/8 or ::1)", host)
 		}
 		ipAddrs, err := lookup(ctx, "localhost")
 		if err != nil {
@@ -181,7 +274,7 @@ func newStrictLoopbackFallbackDialContext(
 			}
 			unmapped := addrIP.Unmap()
 			if !unmapped.IsLoopback() {
-				return nil, fmt.Errorf("localhost resolved to non-loopback address %s", unmapped.String())
+				return nil, fmt.Errorf("localhost resolved to non-loopback address %s (expected 127.0.0.0/8 or ::1)", unmapped.String())
 			}
 			if unmapped.Is4() {
 				v4 = append(v4, unmapped.String())
@@ -202,6 +295,9 @@ func newStrictLoopbackFallbackDialContext(
 	}
 }
 
+// isStrictLoopbackFallbackHost reports whether hostname is "localhost"
+// (case-insensitive, optional trailing dot) or an unzoned IPv4/IPv6 loopback
+// IP literal (127.0.0.0/8, ::1, or IPv4-mapped ::ffff:127.0.0.0/104).
 func isStrictLoopbackFallbackHost(hostname string) bool {
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(hostname)), ".")
 	if h == "" || strings.Contains(h, "%") {
@@ -521,412 +617,4 @@ func sanitizeHeaderToken(raw string) string {
 		return ""
 	}
 	return trimmed
-}
-
-func drainAndCloseResponseBody(body io.ReadCloser) {
-	if body == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxLocalFallbackDrainBytes))
-	_ = body.Close()
-}
-
-func (c *airlockCore) buildLocalFallbackFailedResponse(
-	req *http.Request,
-	inspected *inspectedRequest,
-	reason string,
-) *http.Response {
-	c.fallbackMetrics.failedClosed.Add(1)
-	inspected.resolved.Reason = reason
-	c.emitAudit(inspected, 0, 0)
-
-	payload := map[string]any{
-		"error": map[string]any{
-			"code":    CodeAirlockFallbackLocalUnavailable,
-			"message": "Privacy Airlock blocked cloud egress and the local loopback model runtime is unavailable; failing closed.",
-			"details": map[string]any{
-				"session_id":    inspected.sessionID,
-				"reason":        reason,
-				"entity_counts": inspected.decision.CategoryCounts,
-			},
-		},
-	}
-	raw, _ := json.Marshal(payload)
-	headers := map[string]string{
-		"Content-Type":         "application/json",
-		HeaderAirlockAction:    string(ActionBlock),
-		HeaderAirlockFallback:  AirlockFallbackValueFailedClosed,
-		HeaderSessionID:        inspected.sessionID,
-		"X-Linger-Privacy-Msg": reason,
-	}
-	return buildSyntheticResponse(req, http.StatusServiceUnavailable, raw, headers)
-}
-
-func (c *airlockCore) roundTripLocalFallback(
-	req *http.Request,
-	inspected *inspectedRequest,
-) (*http.Response, error) {
-	c.fallbackMetrics.attempted.Add(1)
-	ctx := req.Context()
-	if err := ctx.Err(); err != nil {
-		c.fallbackMetrics.failedClosed.Add(1)
-		inspected.resolved.Reason = "local_fallback_canceled"
-		c.emitAudit(inspected, 0, 0)
-		return nil, err
-	}
-
-	target, ok, resolveErr := c.localFallbackResolver(ctx, inspected.protocol)
-	var releaseOnce sync.Once
-	releaseTarget := func() {
-		releaseOnce.Do(func() {
-			if target.Release != nil {
-				target.Release()
-			}
-		})
-	}
-	handedLeaseToBody := false
-	defer func() {
-		if !handedLeaseToBody {
-			releaseTarget()
-		}
-	}()
-
-	if err := ctx.Err(); err != nil {
-		c.fallbackMetrics.failedClosed.Add(1)
-		inspected.resolved.Reason = "local_fallback_canceled"
-		c.emitAudit(inspected, 0, 0)
-		return nil, err
-	}
-	if resolveErr != nil || !ok {
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_unavailable"), nil
-	}
-
-	endpointURL, localHost, failReason, valid := validateAndBuildLocalFallbackURL(target, inspected.protocol, inspected.endpoint)
-	if !valid {
-		return c.buildLocalFallbackFailedResponse(req, inspected, failReason), nil
-	}
-	if inspected.fallbackDoc == nil {
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_missing_payload"), nil
-	}
-
-	if trimmedModel := strings.TrimSpace(target.ModelID); trimmedModel != "" {
-		inspected.fallbackDoc["model"] = trimmedModel
-	}
-	localBody, encErr := encodeCanonicalJSON(inspected.fallbackDoc)
-	if encErr != nil {
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_encode_failed"), nil
-	}
-
-	parsedTarget, parseErr := url.Parse(endpointURL)
-	if parseErr != nil {
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_invalid_url"), nil
-	}
-	localReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(localBody))
-	if reqErr != nil {
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_invalid_url"), nil
-	}
-	localReq.Host = parsedTarget.Host
-	localReq.ContentLength = int64(len(localBody))
-	localReq.Header = buildSafeLocalFallbackHeaders(req.Header, inspected.protocol, target.APIKey, len(localBody))
-
-	resp, rtErr := c.localFallbackTransport.RoundTrip(localReq)
-	if rtErr != nil {
-		if err := ctx.Err(); err != nil {
-			c.fallbackMetrics.failedClosed.Add(1)
-			inspected.resolved.Reason = "local_fallback_canceled"
-			c.emitAudit(inspected, 0, 0)
-			return nil, err
-		}
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_unreachable"), nil
-	}
-
-	// Never follow or expose redirects from a local endpoint; fail closed immediately.
-	if (resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest) ||
-		strings.TrimSpace(resp.Header.Get("Location")) != "" {
-		drainAndCloseResponseBody(resp.Body)
-		return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_redirect_blocked"), nil
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		statusCode := resp.StatusCode
-		drainAndCloseResponseBody(resp.Body)
-		return c.buildLocalFallbackFailedResponse(req, inspected, fmt.Sprintf("local_fallback_upstream_http_%d", statusCode)), nil
-	}
-
-	inspected.targetHost = localHost
-	inspected.domainClass = DomainClassLoopback
-	inspected.bytesSent = int64(len(localBody))
-
-	sanitizeLocalFallbackResponseHeaders(resp.Header)
-	resp.Header.Set(HeaderAirlockAction, string(DecisionFallbackLocal))
-	resp.Header.Set(HeaderAirlockFallback, AirlockFallbackValueLocal)
-	resp.Header.Set(HeaderSessionID, inspected.sessionID)
-	resp.Header.Set(HeaderAirlockMaskedCount, "0")
-	if safeModel := sanitizeHeaderToken(target.ModelID); safeModel != "" {
-		resp.Header.Set(HeaderAirlockFallbackModel, safeModel)
-	} else {
-		resp.Header.Del(HeaderAirlockFallbackModel)
-	}
-
-	rawBody := resp.Body
-	if rawBody == nil {
-		rawBody = http.NoBody
-	}
-	guardedBody := newAirlockCancelClosingBody(ctx, rawBody, releaseTarget)
-	handedLeaseToBody = true
-
-	needsRehydration := c.vault != nil && c.vault.HasSession(inspected.sessionID)
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-
-	if strings.Contains(ct, "text/event-stream") {
-		c.fallbackMetrics.succeeded.Add(1)
-		c.logLocalFallbackRouted(inspected, target)
-		resp.Header.Del("Content-Length")
-		resp.ContentLength = -1
-		if needsRehydration {
-			countedBody := &countingReadCloser{src: guardedBody}
-			var auditOnce sync.Once
-			emitOnce := func(rehydrated int) {
-				auditOnce.Do(func() {
-					c.emitAudit(inspected, rehydrated, countedBody.Count())
-				})
-			}
-			sseReader := NewRehydratingSSEReader(
-				countedBody,
-				c.vault,
-				inspected.sessionID,
-				inspected.protocol,
-				emitOnce,
-			)
-			resp.Body = &callbackOnCloseReadCloser{
-				ReadCloser: sseReader,
-				onClose:    func() { emitOnce(0) },
-			}
-			return resp, nil
-		}
-		resp.Body = newAuditCountingReadCloser(guardedBody, func(bytesRead int64) {
-			c.emitAudit(inspected, 0, bytesRead)
-		})
-		return resp, nil
-	}
-
-	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
-		rawResp, readErr := io.ReadAll(io.LimitReader(guardedBody, c.maxPayloadBytes+1))
-		if readErr != nil {
-			_ = guardedBody.Close()
-			if err := ctx.Err(); err != nil {
-				c.fallbackMetrics.failedClosed.Add(1)
-				inspected.resolved.Reason = "local_fallback_canceled"
-				c.emitAudit(inspected, 0, 0)
-				return nil, err
-			}
-			return c.buildLocalFallbackFailedResponse(req, inspected, "local_fallback_read_failed"), nil
-		}
-		if int64(len(rawResp)) > c.maxPayloadBytes {
-			c.fallbackMetrics.succeeded.Add(1)
-			c.logLocalFallbackRouted(inspected, target)
-			streamed := newAuditCountingReadCloser(
-				&multiReadCloser{
-					Reader: io.MultiReader(bytes.NewReader(rawResp), guardedBody),
-					closer: guardedBody,
-				},
-				func(bytesRead int64) {
-					c.emitAudit(inspected, 0, bytesRead)
-				},
-			)
-			resp.Body = streamed
-			return resp, nil
-		}
-		_ = guardedBody.Close()
-		rehydrated := rawResp
-		rehydratedCount := 0
-		if needsRehydration {
-			rehydrated, rehydratedCount = c.rehydrateJSONBody(inspected.sessionID, inspected.protocol, rawResp)
-		}
-		c.fallbackMetrics.succeeded.Add(1)
-		c.logLocalFallbackRouted(inspected, target)
-		resp.Body = io.NopCloser(bytes.NewReader(rehydrated))
-		resp.ContentLength = int64(len(rehydrated))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(rehydrated)))
-		c.emitAudit(inspected, rehydratedCount, int64(len(rawResp)))
-		return resp, nil
-	}
-
-	c.fallbackMetrics.succeeded.Add(1)
-	c.logLocalFallbackRouted(inspected, target)
-	resp.Body = newAuditCountingReadCloser(guardedBody, func(bytesRead int64) {
-		c.emitAudit(inspected, 0, bytesRead)
-	})
-	return resp, nil
-}
-
-func (c *airlockCore) logLocalFallbackRouted(inspected *inspectedRequest, target LocalFallbackTarget) {
-	c.logger.Info(
-		"privacy.airlock_local_fallback_routed",
-		"session_id", inspected.sessionID,
-		"protocol", string(inspected.protocol),
-		"endpoint", inspected.endpoint,
-		"local_host", inspected.targetHost,
-		"local_engine", strings.TrimSpace(target.Engine),
-		"local_model", sanitizeHeaderToken(target.ModelID),
-	)
-}
-
-func (c *airlockCore) serveLocalFallbackHTTP(
-	w http.ResponseWriter,
-	r *http.Request,
-	inspected *inspectedRequest,
-) {
-	resp, err := c.roundTripLocalFallback(r, inspected)
-	if err != nil || resp == nil {
-		w.Header().Set("Connection", "close")
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set(HeaderAirlockAction, string(ActionBlock))
-		w.Header().Set(HeaderAirlockFallback, AirlockFallbackValueFailedClosed)
-		w.Header().Set(HeaderSessionID, inspected.sessionID)
-		w.WriteHeader(http.StatusRequestTimeout)
-		_, _ = io.WriteString(w, `{"error":{"code":"PRIVACY_AIRLOCK_FALLBACK_LOCAL_CANCELED","message":"Local fallback request was canceled before completion."}}`)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	flusher, canFlush := w.(http.Flusher)
-	isStream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
-	if isStream && canFlush {
-		flusher.Flush()
-	}
-
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return
-			}
-			if isStream && canFlush {
-				flusher.Flush()
-			}
-		}
-		if readErr != nil {
-			return
-		}
-	}
-}
-
-func (c *airlockCore) closeIdleLocalConnections() {
-	if c == nil || c.localFallbackTransport == nil {
-		return
-	}
-	if idler, ok := c.localFallbackTransport.(closeIdler); ok {
-		idler.CloseIdleConnections()
-	}
-}
-
-type airlockCancelClosingBody struct {
-	ctx       context.Context
-	body      io.ReadCloser
-	onClose   func()
-	closeOnce sync.Once
-	closeErr  error
-	stopWatch func() bool
-}
-
-func newAirlockCancelClosingBody(ctx context.Context, body io.ReadCloser, onClose func()) *airlockCancelClosingBody {
-	b := &airlockCancelClosingBody{
-		ctx:     ctx,
-		body:    body,
-		onClose: onClose,
-	}
-	b.stopWatch = context.AfterFunc(ctx, func() {
-		_ = b.closeUnderlying()
-	})
-	return b
-}
-
-func (b *airlockCancelClosingBody) closeUnderlying() error {
-	b.closeOnce.Do(func() {
-		if b.body != nil {
-			b.closeErr = b.body.Close()
-		}
-		if b.onClose != nil {
-			b.onClose()
-		}
-	})
-	return b.closeErr
-}
-
-func (b *airlockCancelClosingBody) Read(p []byte) (int, error) {
-	if err := b.ctx.Err(); err != nil {
-		_ = b.closeUnderlying()
-		return 0, err
-	}
-	n, err := b.body.Read(p)
-	if err != nil && b.ctx.Err() != nil {
-		_ = b.closeUnderlying()
-		return n, b.ctx.Err()
-	}
-	return n, err
-}
-
-func (b *airlockCancelClosingBody) Close() error {
-	if b.stopWatch != nil {
-		b.stopWatch()
-	}
-	return b.closeUnderlying()
-}
-
-type callbackOnCloseReadCloser struct {
-	io.ReadCloser
-	once    sync.Once
-	onClose func()
-}
-
-func (c *callbackOnCloseReadCloser) Close() error {
-	err := c.ReadCloser.Close()
-	c.once.Do(func() {
-		if c.onClose != nil {
-			c.onClose()
-		}
-	})
-	return err
-}
-
-type auditCountingReadCloser struct {
-	src     io.ReadCloser
-	bytes   atomic.Int64
-	once    sync.Once
-	onAudit func(bytesRead int64)
-}
-
-func newAuditCountingReadCloser(src io.ReadCloser, onAudit func(bytesRead int64)) *auditCountingReadCloser {
-	return &auditCountingReadCloser{
-		src:     src,
-		onAudit: onAudit,
-	}
-}
-
-func (r *auditCountingReadCloser) emitOnce() {
-	r.once.Do(func() {
-		if r.onAudit != nil {
-			r.onAudit(r.bytes.Load())
-		}
-	})
-}
-
-func (r *auditCountingReadCloser) Read(p []byte) (int, error) {
-	n, err := r.src.Read(p)
-	if n > 0 {
-		r.bytes.Add(int64(n))
-	}
-	if err != nil {
-		r.emitOnce()
-	}
-	return n, err
-}
-
-func (r *auditCountingReadCloser) Close() error {
-	err := r.src.Close()
-	r.emitOnce()
-	return err
 }

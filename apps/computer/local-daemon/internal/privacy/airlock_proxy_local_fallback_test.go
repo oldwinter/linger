@@ -954,3 +954,353 @@ func mustMarshalJSONString(s string) string {
 	raw, _ := json.Marshal(s)
 	return string(raw)
 }
+
+func TestAirlockLocalFallbackHungErrorBodyReleasesLeasePromptly(t *testing.T) {
+	t.Parallel()
+
+	pemKey := testBlockedPEMKey()
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("cloud upstream must never be called on local fallback 500")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloudSrv.Close()
+
+	for _, isStream := range []bool{false, true} {
+		name := "non_streaming_json"
+		if isStream {
+			name = "streaming_sse"
+		}
+		t.Run(name, func(t *testing.T) {
+			releaseHungServer := make(chan struct{})
+			var releaseServerOnce sync.Once
+			unblockHungServer := func() {
+				releaseServerOnce.Do(func() { close(releaseHungServer) })
+			}
+
+			localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if isStream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"error":"hung`)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-releaseHungServer
+			}))
+			defer func() {
+				unblockHungServer()
+				localSrv.Close()
+			}()
+
+			payload, _ := json.Marshal(map[string]any{
+				"model":  "gpt-5",
+				"stream": isStream,
+				"messages": []map[string]any{
+					{"role": "user", "content": pemKey},
+				},
+			})
+
+			runCase := func(mode string) {
+				var activeLeases atomic.Int32
+				leaseReleased := make(chan struct{})
+				var releaseOnce sync.Once
+
+				cfg := AirlockConfig{
+					Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+					Policy:   NewPolicyEngine(DefaultPolicyConfig()),
+					Vault:    NewVault(VaultConfig{}),
+					Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+					DecisionResolver: func(context.Context, string, PolicyDecision) DecisionChoice {
+						return DecisionFallbackLocal
+					},
+					LocalFallbackResolver: func(context.Context, WireProtocol) (LocalFallbackTarget, bool, error) {
+						activeLeases.Add(1)
+						return LocalFallbackTarget{
+							BaseURL: localSrv.URL,
+							ModelID: "qwen-hung-500",
+							Release: func() {
+								activeLeases.Add(-1)
+								releaseOnce.Do(func() { close(leaseReleased) })
+							},
+						}, true, nil
+					},
+				}
+
+				type callResult struct {
+					status int
+					body   string
+					err    error
+				}
+				done := make(chan callResult, 1)
+
+				if mode == "round_tripper" {
+					rt := NewAirlockRoundTripper(cloudSrv.Client().Transport, cfg)
+					defer rt.CloseIdleConnections()
+					go func() {
+						req, _ := http.NewRequest(http.MethodPost, cloudSrv.URL+"/v1/chat/completions", bytes.NewReader(payload))
+						req.Header.Set("Content-Type", "application/json")
+						resp, err := (&http.Client{Transport: rt}).Do(req)
+						if err != nil {
+							done <- callResult{err: err}
+							return
+						}
+						raw, _ := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						done <- callResult{status: resp.StatusCode, body: string(raw)}
+					}()
+				} else {
+					handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						t.Error("cloud handler must never be called")
+						w.WriteHeader(http.StatusOK)
+					}), cfg)
+					defer handler.CloseIdleConnections()
+					go func() {
+						req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
+						req.Header.Set("Content-Type", "application/json")
+						rec := httptest.NewRecorder()
+						handler.ServeHTTP(rec, req)
+						done <- callResult{status: rec.Code, body: rec.Body.String()}
+					}()
+				}
+
+				select {
+				case <-leaseReleased:
+				case <-time.After(400 * time.Millisecond):
+					t.Fatalf("%s(%s): lease still held (active=%d) after 400ms on hung HTTP 500 response body", name, mode, activeLeases.Load())
+				}
+
+				select {
+				case res := <-done:
+					if res.err != nil {
+						t.Fatalf("%s(%s): unexpected error: %v", name, mode, res.err)
+					}
+					if res.status != http.StatusServiceUnavailable || !strings.Contains(res.body, "local_fallback_upstream_http_500") {
+						t.Fatalf("%s(%s): status=%d body=%s, want 503 local_fallback_upstream_http_500", name, mode, res.status, res.body)
+					}
+				case <-time.After(400 * time.Millisecond):
+					t.Fatalf("%s(%s): fallback response blocked on hung HTTP 500 body", name, mode)
+				}
+
+				if got := activeLeases.Load(); got != 0 {
+					t.Fatalf("%s(%s): activeLeases = %d, want 0", name, mode, got)
+				}
+			}
+
+			runCase("round_tripper")
+			runCase("handler")
+		})
+	}
+}
+
+type singleShotUnexpectedEOFBody struct {
+	chunk string
+	sent  bool
+}
+
+func (b *singleShotUnexpectedEOFBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		n := copy(p, b.chunk)
+		return n, io.ErrUnexpectedEOF
+	}
+	return 0, io.EOF
+}
+
+func (b *singleShotUnexpectedEOFBody) Close() error { return nil }
+
+func TestAirlockLocalFallbackInterruptedSSEStreamAbortsDownstream(t *testing.T) {
+	t.Parallel()
+
+	pemKey := testBlockedPEMKey()
+	ssePayload, _ := json.Marshal(map[string]any{
+		"model":  "gpt-5",
+		"stream": true,
+		"messages": []map[string]any{
+			{"role": "user", "content": pemKey},
+		},
+	})
+
+	// Upstream local server flushes HTTP 200 SSE headers and one event, then
+	// aborts mid-stream without sending a clean chunked EOF terminator.
+	abortedLocalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial {{EMAIL_1}}\"}}]}\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		panic(http.ErrAbortHandler)
+	}))
+	defer abortedLocalSrv.Close()
+
+	for _, withVaultSession := range []bool{false, true} {
+		modeName := "no_rehydration"
+		if withVaultSession {
+			modeName = "with_rehydration"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			vault := NewVault(VaultConfig{})
+			const sessID = "sess-sse-abort"
+			if withVaultSession {
+				_ = vault.GetOrCreatePlaceholder(sessID, CategoryEmail, "alice@linger.internal")
+			}
+
+			var activeLeases atomic.Int32
+			newCfg := func(customTransport http.RoundTripper) AirlockConfig {
+				return AirlockConfig{
+					Detector:               NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+					Policy:                 NewPolicyEngine(DefaultPolicyConfig()),
+					Vault:                  vault,
+					Logger:                 slog.New(slog.NewJSONHandler(io.Discard, nil)),
+					SessionIDFunc:          func(*http.Request) string { return sessID },
+					LocalFallbackTransport: customTransport,
+					DecisionResolver: func(context.Context, string, PolicyDecision) DecisionChoice {
+						return DecisionFallbackLocal
+					},
+					LocalFallbackResolver: func(context.Context, WireProtocol) (LocalFallbackTarget, bool, error) {
+						activeLeases.Add(1)
+						return LocalFallbackTarget{
+							BaseURL: abortedLocalSrv.URL,
+							ModelID: "qwen-abort-sse",
+							Release: func() { activeLeases.Add(-1) },
+						}, true, nil
+					},
+				}
+			}
+
+			// 1. Real HTTP/1.1 server wrapping AirlockHandler: client MUST observe an
+			// interrupted-stream error (io.ErrUnexpectedEOF / non-nil), NOT a clean EOF.
+			handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("cloud handler must never be called")
+				w.WriteHeader(http.StatusOK)
+			}), newCfg(nil))
+			defer handler.CloseIdleConnections()
+
+			proxySrv := httptest.NewServer(handler)
+			defer proxySrv.Close()
+
+			req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", bytes.NewReader(ssePayload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := proxySrv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("proxySrv.Client().Do: %v", err)
+			}
+			partial, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil {
+				t.Fatalf("HTTP/1.1 downstream client received clean nil EOF on aborted SSE stream (partial=%q); want non-nil interrupted stream error", string(partial))
+			}
+			if !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				t.Fatalf("HTTP/1.1 downstream client readErr = %v, want io.ErrUnexpectedEOF", readErr)
+			}
+			if withVaultSession && !strings.Contains(string(partial), "alice@linger.internal") {
+				t.Fatalf("flushed first chunk was not rehydrated before abort: %q", string(partial))
+			}
+
+			// 2. Direct ResponseRecorder call: ServeHTTP MUST abort via http.ErrAbortHandler
+			// rather than returning normally with a truncated 200 body.
+			rec := httptest.NewRecorder()
+			recReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(ssePayload))
+			recReq.Header.Set("Content-Type", "application/json")
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				handler.ServeHTTP(rec, recReq)
+			}()
+			if recoveredErr, ok := recovered.(error); !ok || !errors.Is(recoveredErr, http.ErrAbortHandler) {
+				t.Fatalf("ResponseRecorder ServeHTTP recovered = %v, want http.ErrAbortHandler", recovered)
+			}
+
+			// 3. RoundTripper sticky error when upstream Read returns (n > 0, io.ErrUnexpectedEOF)
+			// followed by (0, io.EOF) on subsequent Read.
+			stickyTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "text/event-stream")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     hdr,
+					Body: &singleShotUnexpectedEOFBody{
+						chunk: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk {{EMAIL_1}}\"}}]}\n\n",
+					},
+					Request: r,
+				}, nil
+			})
+			rt := NewAirlockRoundTripper(http.DefaultTransport, newCfg(stickyTransport))
+			rtReq, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", bytes.NewReader(ssePayload))
+			rtReq.Header.Set("Content-Type", "application/json")
+			rtResp, rtErr := rt.RoundTrip(rtReq)
+			if rtErr != nil {
+				t.Fatalf("rt.RoundTrip: %v", rtErr)
+			}
+			_, stickyReadErr := io.ReadAll(rtResp.Body)
+			_ = rtResp.Body.Close()
+			if !errors.Is(stickyReadErr, io.ErrUnexpectedEOF) {
+				t.Fatalf("RoundTripper sticky SSE readErr = %v, want io.ErrUnexpectedEOF", stickyReadErr)
+			}
+
+			if got := activeLeases.Load(); got != 0 {
+				t.Fatalf("activeLeases after aborted SSE streams = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestAirlockLocalFallbackLoopbackHostContractConsistency(t *testing.T) {
+	t.Parallel()
+
+	allowedHosts := []string{
+		"127.0.0.1",
+		"127.0.0.2",
+		"127.255.255.254",
+		"::1",
+		"::ffff:127.0.0.1",
+		"localhost",
+		"LOCALHOST.",
+	}
+	for _, host := range allowedHosts {
+		if !isStrictLoopbackFallbackHost(host) {
+			t.Fatalf("isStrictLoopbackFallbackHost(%q) = false, want true", host)
+		}
+		targetURL := "http://" + host + ":18302/v1"
+		if strings.Contains(host, ":") {
+			targetURL = "http://[" + host + "]:18302/v1"
+		}
+		if _, _, reason, ok := validateAndBuildLocalFallbackURL(
+			LocalFallbackTarget{BaseURL: targetURL, ModelID: "m"},
+			ProtocolOpenAIChat,
+			"/v1/chat/completions",
+		); !ok {
+			t.Fatalf("validateAndBuildLocalFallbackURL(%q) rejected with reason=%q, want ok", targetURL, reason)
+		}
+	}
+
+	dialFn := newStrictLoopbackFallbackDialContext(
+		func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.2")}}, nil
+		},
+		func(_ context.Context, _, addr string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	)
+	for _, validAddr := range []string{"127.0.0.2:18302", "[::1]:18302", "localhost:18302"} {
+		conn, err := dialFn(context.Background(), "tcp", validAddr)
+		if err != nil {
+			t.Fatalf("dialFn(%q) unexpected error: %v", validAddr, err)
+		}
+		_ = conn.Close()
+	}
+
+	if _, err := dialFn(context.Background(), "tcp", "10.0.0.1:18302"); err == nil || !strings.Contains(err.Error(), "127.0.0.0/8 or ::1") {
+		t.Fatalf("dialFn non-loopback IP err = %v, want contract message mentioning 127.0.0.0/8 or ::1", err)
+	}
+	if _, err := dialFn(context.Background(), "tcp", "example.internal:18302"); err == nil || !strings.Contains(err.Error(), "127.0.0.0/8 or ::1") {
+		t.Fatalf("dialFn non-loopback host err = %v, want contract message mentioning 127.0.0.0/8 or ::1", err)
+	}
+}
