@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/unifiedgateway"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
@@ -404,6 +405,18 @@ func mapLocalMediaOCRError(status int, rawBody []byte) error {
 			Code:    "memory_budget_exceeded",
 			Message: "Local OCR request exceeds available memory budget.",
 			Status:  http.StatusConflict,
+		}
+	case "memory_arbiter_exclusive_lease_active":
+		return &unifiedgateway.GatewayError{
+			Code:    "memory_arbiter_exclusive_lease_active",
+			Message: localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive),
+			Status:  http.StatusServiceUnavailable,
+		}
+	case "memory_arbiter_insufficient_headroom":
+		return &unifiedgateway.GatewayError{
+			Code:    "memory_arbiter_insufficient_headroom",
+			Message: localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterInsufficientHeadroom),
+			Status:  http.StatusServiceUnavailable,
 		}
 	default:
 		switch status {

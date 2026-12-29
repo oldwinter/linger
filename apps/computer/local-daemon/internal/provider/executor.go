@@ -365,6 +365,10 @@ type Result struct {
 	// the Runtime started. The cause is this Computer's resources, not a
 	// provider refusing the model, so the model is not rejected.
 	ModelLoadFailed bool
+	// Retryable reports that a failed operation encountered transient local
+	// resource contention (such as MemoryArbiter admission refusal) and is
+	// safe to retry shortly.
+	Retryable bool
 	// ModelRejected says the Runtime explicitly rejected the requested model
 	// ID itself, so the Daemon can evict stale catalog entries.
 	ModelRejected bool

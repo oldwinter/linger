@@ -161,11 +161,20 @@ func (d *Daemon) effectiveRoomWarmupTimeout() time.Duration {
 	return defaultRoomWarmupTimeout
 }
 
+func isNonLocalWarmupTarget(model string) bool {
+	trimmed := strings.TrimSpace(model)
+	return localmodels.IsRemoteKitModel(trimmed) || localmodels.IsByokRuntimeModel(trimmed)
+}
+
 // hasActiveRoomWarmupBlocker checks whether draining, active Operations, a
-// locally stopped Agent, active session compactions, or active model
-// invocations should block Layer-2 Room warm-up. Callers must not hold
-// d.roomWarmupMu so d.roomWarmupMu stays strictly a leaf lock.
+// locally stopped Agent, active session compactions, active model invocations,
+// or local memory arbiter contention should block Layer-2 Room warm-up. Callers
+// must not hold d.roomWarmupMu so d.roomWarmupMu stays strictly a leaf lock.
 func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
+	return d.hasActiveRoomWarmupBlockerForModel(agentID, "")
+}
+
+func (d *Daemon) hasActiveRoomWarmupBlockerForModel(agentID, model string) bool {
 	d.admissionMu.Lock()
 	draining := d.draining
 	d.admissionMu.Unlock()
@@ -188,7 +197,24 @@ func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
 	d.modelInvokeMu.Lock()
 	activeInvokes := len(d.modelInvokes)
 	d.modelInvokeMu.Unlock()
-	return activeInvokes > 0
+	if activeInvokes > 0 {
+		return true
+	}
+	return d.hasArbiterWarmupContentionForModel(model)
+}
+
+func (d *Daemon) hasArbiterWarmupContention() bool {
+	return d.hasArbiterWarmupContentionForModel("")
+}
+
+func (d *Daemon) hasArbiterWarmupContentionForModel(model string) bool {
+	if d == nil || d.localMedia == nil || isNonLocalWarmupTarget(model) {
+		return false
+	}
+	if arb := d.localMedia.Arbiter(); arb != nil {
+		return !arb.AllowSpeculativeWarmup()
+	}
+	return false
 }
 
 func (d *Daemon) roomWarmupBlockedLocked() bool {
@@ -455,7 +481,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 	if strings.TrimSpace(effectivePrompt) == "" {
 		return roomPrefixWarmupTarget{}, false
 	}
-	if d.hasActiveRoomWarmupBlocker(agentID) {
+	if d.hasActiveRoomWarmupBlockerForModel(agentID, model) {
 		return roomPrefixWarmupTarget{}, false
 	}
 
@@ -559,7 +585,17 @@ func (d *Daemon) runRoomPrefixWarmup(
 	case <-timer.C:
 	}
 
-	if d.hasActiveRoomWarmupBlocker(target.agentID) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
+	if d.hasArbiterWarmupContentionForModel(target.req.Model) {
+		slog.Debug("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "arbiter_contention",
+		)
+		return
+	}
+	if d.hasActiveRoomWarmupBlockerForModel(target.agentID, target.req.Model) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
 		return
 	}
 
@@ -590,7 +626,17 @@ func (d *Daemon) runRoomPrefixWarmup(
 		)
 		return
 	}
-	if d.hasActiveRoomWarmupBlocker(target.agentID) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
+	if d.hasArbiterWarmupContentionForModel(target.req.Model) {
+		slog.Debug("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "arbiter_contention",
+		)
+		return
+	}
+	if d.hasActiveRoomWarmupBlockerForModel(target.agentID, target.req.Model) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
 		return
 	}
 
