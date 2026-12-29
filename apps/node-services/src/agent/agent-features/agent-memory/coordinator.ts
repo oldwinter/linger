@@ -21,6 +21,7 @@ import {
   type LocalRuntimeType,
 } from "../../runner-gateway/local-computer-management.js";
 import {
+  clearInitialRuntimeDiagnosticsPending,
   isInitialRuntimeDiagnosticsPending,
   ModelCallError,
   schemaProblem,
@@ -1050,6 +1051,7 @@ export class AgentMemoryCoordinator {
         inputs.set(context.ref.agent_id, positions);
       }
       const now = this.#now();
+      this.#diagnosticsDeferred.prune(inputs, now);
       await Promise.all(
         [...inputs].map(([id, positions]) => {
           const signature = positions.sort().join("\n");
@@ -1102,14 +1104,16 @@ export class AgentMemoryCoordinator {
     readyRuntimeTypes?: readonly LocalRuntimeType[],
   ): void {
     if (this.#stop.signal.aborted) return;
+    const now = this.#now();
     for (const deferred of this.#diagnosticsDeferred.drainReady(
       computerId,
       readyRuntimeTypes,
+      now,
     )) {
       const nextTrigger =
         deferred.mode === "dream"
           ? this.#dreamEligible.has(deferred.agentId)
-            ? this.#dream.evaluateDue(deferred.agentId, this.#now()).reason
+            ? this.#dream.evaluateDue(deferred.agentId, now).reason
             : undefined
           : deferred.trigger;
       if (deferred.mode === "dream" && nextTrigger === undefined) continue;
@@ -1218,6 +1222,7 @@ export class AgentMemoryCoordinator {
             mode,
             signature,
             trigger,
+            recordedAtMs: this.#now(),
           });
         } else {
           this.#diagnosticsDeferred.delete(agentId);
@@ -2468,6 +2473,11 @@ export class AgentMemoryCoordinator {
       }
     }
 
+    const previousBloatAttemptAt = this.#dream.recordAttempt(
+      agentId,
+      reason,
+      now,
+    );
     const beforeMetrics = inspectMemoryMetrics(
       document.memory,
       this.#dream.config,
@@ -2523,6 +2533,7 @@ export class AgentMemoryCoordinator {
           document.revision,
           summary,
           document.memory,
+          { llmInvoked: false },
         );
         logger.log("info", "agent_memory.dream_completed", {
           agentId,
@@ -2650,6 +2661,13 @@ export class AgentMemoryCoordinator {
         }));
         output = sanitizeDreamOnce(output);
       } catch (error) {
+        if (isInitialRuntimeDiagnosticsPending(error)) {
+          if (shrinkSteps === 0) {
+            this.#dream.restoreBloatAttemptAt(agentId, previousBloatAttemptAt);
+            throw error;
+          }
+          throw clearInitialRuntimeDiagnosticsPending(error);
+        }
         if (
           error instanceof ModelCallError &&
           error.kind === "invalid_request" &&
@@ -2797,6 +2815,7 @@ export class AgentMemoryCoordinator {
         document.revision,
         summary,
         document.memory,
+        { llmInvoked: true },
       );
       this.observeMemory(agentId, document.memory);
       logger.log("info", "agent_memory.dream_completed", {

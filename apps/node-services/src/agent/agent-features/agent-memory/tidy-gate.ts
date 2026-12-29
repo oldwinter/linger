@@ -70,6 +70,8 @@ export class MemoryTidyGate {
   }
 }
 
+export const MAX_DIAGNOSTICS_DEFERRAL_AGE_MS = 10 * 60_000;
+
 export interface DeferredDiagnosticsPass<
   TMode extends string,
   TTrigger extends string,
@@ -81,6 +83,7 @@ export interface DeferredDiagnosticsPass<
   readonly mode: TMode;
   readonly signature: string | undefined;
   readonly trigger: TTrigger | undefined;
+  readonly recordedAtMs: number;
 }
 
 /**
@@ -107,12 +110,30 @@ export class InitialDiagnosticsDeferrals<
     this.#entries.delete(agentId);
   }
 
+  prune(
+    activeAgents: { has(agentId: string): boolean },
+    nowMs: number,
+    maxAgeMs = MAX_DIAGNOSTICS_DEFERRAL_AGE_MS,
+  ): void {
+    for (const [agentId, entry] of this.#entries) {
+      if (!activeAgents.has(agentId) || nowMs - entry.recordedAtMs > maxAgeMs) {
+        this.#entries.delete(agentId);
+      }
+    }
+  }
+
   drainReady(
     computerId: string,
     readyRuntimeTypes?: readonly TRuntime[],
+    nowMs?: number,
+    maxAgeMs = MAX_DIAGNOSTICS_DEFERRAL_AGE_MS,
   ): DeferredDiagnosticsPass<TMode, TTrigger, TRuntime>[] {
     const matched: DeferredDiagnosticsPass<TMode, TTrigger, TRuntime>[] = [];
     for (const [agentId, entry] of [...this.#entries]) {
+      if (nowMs !== undefined && nowMs - entry.recordedAtMs > maxAgeMs) {
+        this.#entries.delete(agentId);
+        continue;
+      }
       if (entry.computerId !== undefined && entry.computerId !== computerId) {
         continue;
       }
