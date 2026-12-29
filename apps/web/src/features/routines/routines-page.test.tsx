@@ -19,6 +19,7 @@ import {
   roomRoutinesQueryKey,
   tenantRoutinesQueryKey,
 } from "@/features/rooms/room-queries";
+import { submitWhenReady } from "@/features/rooms/task-sidebar/routine-preflight-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -265,10 +266,25 @@ function renderRoutinesPage({
           display_name: "Another Me",
         },
         agent_management_id: "mgmt-1",
+        created_by: { id: "actor-human", tenant_id: TENANT_ID },
+        runtime: { placement: { type: "local", computer_id: "ops-mac" } },
         status: "active",
       },
     ],
     page: { has_more: false },
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+    items: [
+      {
+        computer_id: "ops-mac",
+        display_name: "Ops Mac",
+        status: "online",
+        upgrade_required: false,
+      },
+    ],
+  }));
+  runtime.server.on("GET", "/v0/external-connections", () => ({
+    connections: [{ id: "github", provider: "github", status: "active" }],
   }));
   runtime.server.on("GET", "/v0/rooms/{roomId}/members", ({ params }) => ({
     items:
@@ -885,7 +901,9 @@ describe("RoutinesPage", () => {
     fireEvent.change(within(editDialog).getByLabelText("Name (optional)"), {
       target: { value: "Executive Morning Briefing" },
     });
-    fireEvent.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(editDialog).getByRole("button", { name: "Save" }),
+    );
 
     await waitFor(() => expect(patchCalls).toHaveLength(1));
     expect((patchCalls[0]!.body as { name?: string }).name).toBe(
@@ -919,7 +937,7 @@ describe("RoutinesPage", () => {
     fireEvent.change(within(createDialog).getByLabelText("Instruction"), {
       target: { value: "Review open PRs every morning" },
     });
-    fireEvent.click(
+    await submitWhenReady(
       within(createDialog).getByRole("button", { name: "Create" }),
     );
 
@@ -1468,7 +1486,9 @@ describe("RoutinesPage", () => {
       { target: { value: "45" } },
     );
 
-    fireEvent.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(editDialog).getByRole("button", { name: "Save" }),
+    );
     await waitFor(() => expect(patchCalls).toHaveLength(1));
     expect(patchCalls[0]!.body).toMatchObject({
       missed_run_grace_minutes: 45,
