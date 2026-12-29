@@ -473,3 +473,188 @@ func TestRelayPairingURIBatchSecurityConflictsNullElementsAndEmptyRelaysRoundTri
 		}
 	})
 }
+
+func TestRelayPairingURIStrictCrossParserParitySecurityMatrix(t *testing.T) {
+	t.Parallel()
+
+	const (
+		victimHostKey   = "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8"
+		victimShortFP   = "00E9-8867-7EEC-F94C"
+		attackerHostKey = "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8"
+		relayStaticKey  = "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk8"
+		relaySPKIPin    = "vZdg_LBQNmSAkfqkxmtfHJQo4O-Cab6OrHdRBEUHPOw"
+	)
+
+	encodeRaw := func(rawJSON string) string {
+		return "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString([]byte(rawJSON))
+	}
+
+	shortFingerprint := func(p RelayPairingPayload) string {
+		hostID := strings.ToUpper(p.HostID())
+		if len(hostID) < 16 {
+			return hostID
+		}
+		return hostID[0:4] + "-" + hostID[4:8] + "-" + hostID[8:12] + "-" + hostID[12:16]
+	}
+
+	t.Run("rejects parser-differential, mixed-case, duplicate, hk, unknown, and trailing JSON vectors", func(t *testing.T) {
+		rejectedJSON := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "poc_hk_uppercase_host_key_and_relay_smuggling",
+				raw: `{"v":1,"name":"Office Mac","hk":"` + victimHostKey + `","HOST_KEY":"` + attackerHostKey +
+					`","invite":"inv_demo_3","vpn":["wss://10.8.0.5:48210"],"Relay":"wss://attacker-relay.example/ws"}`,
+			},
+			// Uppercase / mixed-case root keys.
+			{"root_HOST_KEY", `{"v":1,"name":"Mac","HOST_KEY":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"root_Relay", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","Relay":"wss://r.example/ws"}`},
+			{"root_RELAYS", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","RELAYS":[{"url":"wss://r.example/ws"}]}`},
+			{"root_LAN", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","LAN":["ws://192.168.1.55:48220"]}`},
+			{"root_VPN", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","VPN":["ws://10.66.0.5:48220"]}`},
+			{"root_Name", `{"v":1,"Name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"root_Invite", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","Invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"root_V", `{"V":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"root_Expires_At", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","Expires_At":"2030-01-01T00:00:00Z","relay":"wss://r.example/ws"}`},
+			// Uppercase / mixed-case nested relays object keys.
+			{"relay_URL", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"URL":"wss://r.example/ws"}]}`},
+			{"relay_Static_Public_Key", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"url":"wss://r.example/ws","Static_Public_Key":"` + relayStaticKey + `"}]}`},
+			{"relay_SPKI_PINS", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"url":"wss://r.example/ws","SPKI_PINS":["` + relaySPKIPin + `"]}]}`},
+			{"relay_Spki_Pins", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"url":"wss://r.example/ws","Spki_Pins":["` + relaySPKIPin + `"]}]}`},
+			{"relay_ID", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"ID":"r1","url":"wss://r.example/ws"}]}`},
+			{"relay_Label", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"Label":"Primary","url":"wss://r.example/ws"}]}`},
+			// Exact duplicate keys and Unicode-escaped duplicates.
+			{"dup_host_key", `{"v":1,"host_key":"` + victimHostKey + `","host_key":"` + attackerHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"dup_relay", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://victim.example/ws","relay":"wss://attacker.example/ws"}`},
+			{"dup_vpn", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","vpn":["ws://10.8.0.5:48220"],"vpn":["ws://10.8.0.6:48220"]}`},
+			{"dup_nested_url", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"url":"wss://victim.example/ws","url":"wss://attacker.example/ws"}]}`},
+			{"unicode_dup_relay", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://victim.example/ws","\u0072elay":"wss://attacker.example/ws"}`},
+			{"unicode_upper_Relay", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","\u0052elay":"wss://attacker.example/ws"}`},
+			{"unicode_dup_nested_url", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"url":"wss://victim.example/ws","\u0075rl":"wss://attacker.example/ws"}]}`},
+			{"case_folded_dup_vpn", `{"v":1,"host_key":"` + victimHostKey + `","invite":"inv_1","vpn":["ws://10.8.0.5:48220"],"VPN":["ws://10.8.0.6:48220"]}`},
+			// Legacy hk alias alone and alongside host_key.
+			{"hk_only", `{"v":1,"name":"Mac","hk":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"hk_alongside_host_key", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","hk":"` + attackerHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			// Unknown root and nested relay keys.
+			{"unknown_root_key", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws","attacker_field":1}`},
+			{"unknown_nested_relay_key", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"url":"wss://r.example/ws","extra":"x"}]}`},
+			// Trailing JSON garbage and non-integer version.
+			{"trailing_empty_object", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"} {}`},
+			{"trailing_garbage_token", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"} trailing`},
+			{"float_version", `{"v":1.0,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+		}
+
+		for _, tc := range rejectedJSON {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := ParseRelayPairingURI(encodeRaw(tc.raw)); err == nil {
+					t.Fatalf("ParseRelayPairingURI unexpectedly accepted %s: %s", tc.name, tc.raw)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects duplicate, uppercase, extra, and fragment query parameters", func(t *testing.T) {
+		validA := base64.RawURLEncoding.EncodeToString([]byte(
+			`{"v":1,"name":"Victim","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://victim.example/ws"}`,
+		))
+		validB := base64.RawURLEncoding.EncodeToString([]byte(
+			`{"v":1,"name":"Attacker","host_key":"` + attackerHostKey + `","invite":"inv_2","relay":"wss://attacker.example/ws"}`,
+		))
+		rejectedURIs := []struct {
+			name string
+			uri  string
+		}{
+			{"duplicate_d", "lingerx://pair?d=" + validA + "&d=" + validB},
+			{"case_colliding_d_and_D", "lingerx://pair?d=" + validA + "&D=" + validB},
+			{"uppercase_D_only", "lingerx://pair?D=" + validA},
+			{"extra_query_param", "lingerx://pair?d=" + validA + "&extra=1"},
+			{"trailing_fragment", "lingerx://pair?d=" + validA + "#fragment"},
+			{"semicolon_query", "lingerx://pair?d=" + validA + ";d=" + validB},
+		}
+		for _, tc := range rejectedURIs {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := ParseRelayPairingURI(tc.uri); err == nil {
+					t.Fatalf("ParseRelayPairingURI unexpectedly accepted %s: %s", tc.name, tc.uri)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts canonical lowercase payloads with identical fingerprint and endpoints", func(t *testing.T) {
+		const (
+			lan1        = "ws://192.168.1.55:48220"
+			vpn1        = "ws://10.66.0.5:48220"
+			relay1      = "wss://relay.linger.example/ws"
+			relayOrigin = "wss://relay.linger.example"
+		)
+		cases := []struct {
+			name     string
+			raw      string
+			wantRel  []string
+			wantLAN  []string
+			wantVPN  []string
+			wantPins bool
+			wantSKey bool
+		}{
+			{
+				name:    "lan_only",
+				raw:     `{"v":1,"name":"LAN Mac","host_key":"` + victimHostKey + `","invite":"inv_lan","lan":["` + lan1 + `"]}`,
+				wantLAN: []string{lan1},
+			},
+			{
+				name:    "vpn_only",
+				raw:     `{"v":1,"name":"VPN Mac","host_key":"` + victimHostKey + `","invite":"inv_vpn","vpn":["` + vpn1 + `"]}`,
+				wantVPN: []string{vpn1},
+			},
+			{
+				name:    "relay_only",
+				raw:     `{"v":1,"name":"Relay Mac","host_key":"` + victimHostKey + `","invite":"inv_rel","relay":"` + relay1 + `"}`,
+				wantRel: []string{relay1},
+			},
+			{
+				name: "relays_object_with_pins_and_static_key",
+				raw: `{"v":1,"name":"Pinned Mac","host_key":"` + victimHostKey + `","invite":"inv_pin","relays":[{"id":"r1","label":"Primary","url":"` +
+					relay1 + `","spki_pins":["` + relaySPKIPin + `"],"static_public_key":"` + relayStaticKey + `"}]}`,
+				wantRel:  []string{relay1},
+				wantPins: true,
+				wantSKey: true,
+			},
+			{
+				name: "hybrid_lan_vpn_relays",
+				raw: `{"v":1,"name":"Hybrid Mac","host_key":"` + victimHostKey + `","invite":"inv_hyb","relays":[{"id":"r1","label":"Primary","url":"` +
+					relay1 + `"}],"lan":["` + lan1 + `"],"vpn":["` + vpn1 + `"]}`,
+				wantRel: []string{relay1},
+				wantLAN: []string{lan1},
+				wantVPN: []string{vpn1},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := ParseRelayPairingURI(encodeRaw(tc.raw))
+				if err != nil {
+					t.Fatalf("ParseRelayPairingURI(%s): %v", tc.name, err)
+				}
+				if gotFP := shortFingerprint(parsed); gotFP != victimShortFP {
+					t.Fatalf("fingerprint = %q, want %q", gotFP, victimShortFP)
+				}
+				if !slices.Equal(parsed.RelayURLs(), tc.wantRel) {
+					t.Fatalf("RelayURLs = %v, want %v", parsed.RelayURLs(), tc.wantRel)
+				}
+				if !slices.Equal(parsed.LANEndpoints(), tc.wantLAN) {
+					t.Fatalf("LANEndpoints = %v, want %v", parsed.LANEndpoints(), tc.wantLAN)
+				}
+				if !slices.Equal(parsed.VPNEndpoints(), tc.wantVPN) {
+					t.Fatalf("VPNEndpoints = %v, want %v", parsed.VPNEndpoints(), tc.wantVPN)
+				}
+				if tc.wantPins && !slices.Equal(parsed.RelaySPKIPins()[relayOrigin], []string{relaySPKIPin}) {
+					t.Fatalf("RelaySPKIPins = %v, want [%s]", parsed.RelaySPKIPins(), relaySPKIPin)
+				}
+				if tc.wantSKey && parsed.RelayStaticPublicKeys()[relayOrigin] != relayStaticKey {
+					t.Fatalf("RelayStaticPublicKeys = %v, want %s", parsed.RelayStaticPublicKeys(), relayStaticKey)
+				}
+			})
+		}
+	})
+}

@@ -937,14 +937,22 @@ class DeepLinkSecurityControllerTest {
         assertNotNull(tsNamed)
         assertEquals(PairConfirmationMode.TAILSCALE, tsNamed!!.mode)
 
-        val legacyHttpWithHk = PairUriPreviewParser.parse(
+        val legacyHttpWithHostKey = PairUriPreviewParser.parse(
+            "linger://pair?v=1&host=192.168.1.20&port=48210&tls=0&code=abc123&host_key=$sampleHostKey",
+        )
+        assertNotNull(legacyHttpWithHostKey)
+        assertFalse(legacyHttpWithHostKey!!.tlsEnabled)
+        assertEquals(PairConfirmationMode.LAN, legacyHttpWithHostKey.mode)
+        assertEquals(PairIdentityKind.RELAY_HOST_KEY, legacyHttpWithHostKey.identityKind)
+        assertEquals(sampleHostKeyShort, legacyHttpWithHostKey.identitySummary)
+
+        // Legacy hk alias is not accepted by Go ParsePairingURI and must not fabricate a host key identity.
+        val legacyHttpWithUnsupportedHk = PairUriPreviewParser.parse(
             "linger://pair?v=1&host=192.168.1.20&port=48210&tls=0&code=abc123&hk=$sampleHostKey",
         )
-        assertNotNull(legacyHttpWithHk)
-        assertFalse(legacyHttpWithHk!!.tlsEnabled)
-        assertEquals(PairConfirmationMode.LAN, legacyHttpWithHk.mode)
-        assertEquals(PairIdentityKind.RELAY_HOST_KEY, legacyHttpWithHk.identityKind)
-        assertEquals(sampleHostKeyShort, legacyHttpWithHk.identitySummary)
+        assertNotNull(legacyHttpWithUnsupportedHk)
+        assertEquals(PairIdentityKind.NONE, legacyHttpWithUnsupportedHk!!.identityKind)
+        assertEquals("", legacyHttpWithUnsupportedHk.identitySummary)
 
         val plainHttpNoKey = PairUriPreviewParser.parse(
             "lingerx://pair?v=1&host=10.0.0.5&port=48210&tls=0&code=abc123",
@@ -1271,5 +1279,127 @@ class DeepLinkSecurityControllerTest {
         assertNotNull(vpnFieldNull)
         assertEquals(PairConfirmationMode.LAN, vpnFieldNull!!.mode)
         assertEquals(listOf(validLan), vpnFieldNull.allDisplayedEndpoints())
+    }
+
+    @Test
+    fun `relay pair parser enforces strict lowercase unique JSON keys and cross-parser parity`() {
+        val victimHostKey = "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8"
+        val victimShortFp = "00E9-8867-7EEC-F94C"
+        val attackerHostKey = "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8"
+        val relayStaticKey = "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk8"
+        val relaySpkiPin = "vZdg_LBQNmSAkfqkxmtfHJQo4O-Cab6OrHdRBEUHPOw"
+
+        val rejectedJsonPayloads = listOf(
+            // Exact cross-parser smuggling vector (hk + HOST_KEY + Relay).
+            """{"v":1,"name":"Office Mac","hk":"$victimHostKey","HOST_KEY":"$attackerHostKey","invite":"inv_demo_3","vpn":["wss://10.8.0.5:48210"],"Relay":"wss://attacker-relay.example/ws"}""",
+            // Uppercase / mixed-case root keys.
+            """{"v":1,"name":"Mac","HOST_KEY":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","Relay":"wss://r.example/ws"}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","RELAYS":[{"url":"wss://r.example/ws"}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","LAN":["ws://192.168.1.55:48220"]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","VPN":["ws://10.66.0.5:48220"]}""",
+            """{"v":1,"Name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","Invite":"inv_1","relay":"wss://r.example/ws"}""",
+            """{"V":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","Expires_At":"2030-01-01T00:00:00Z","relay":"wss://r.example/ws"}""",
+            // Uppercase / mixed-case nested relays object keys.
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"URL":"wss://r.example/ws"}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"url":"wss://r.example/ws","Static_Public_Key":"$relayStaticKey"}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"url":"wss://r.example/ws","SPKI_PINS":["$relaySpkiPin"]}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"url":"wss://r.example/ws","Spki_Pins":["$relaySpkiPin"]}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"ID":"r1","url":"wss://r.example/ws"}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"Label":"Primary","url":"wss://r.example/ws"}]}""",
+            // Exact duplicate keys and Unicode-escaped duplicates.
+            """{"v":1,"host_key":"$victimHostKey","host_key":"$attackerHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","relay":"wss://victim.example/ws","relay":"wss://attacker.example/ws"}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","vpn":["ws://10.8.0.5:48220"],"vpn":["ws://10.8.0.6:48220"]}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","relays":[{"url":"wss://victim.example/ws","url":"wss://attacker.example/ws"}]}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","relay":"wss://victim.example/ws","\u0072elay":"wss://attacker.example/ws"}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","\u0052elay":"wss://attacker.example/ws"}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","relays":[{"url":"wss://victim.example/ws","\u0075rl":"wss://attacker.example/ws"}]}""",
+            """{"v":1,"host_key":"$victimHostKey","invite":"inv_1","vpn":["ws://10.8.0.5:48220"],"VPN":["ws://10.8.0.6:48220"]}""",
+            // Legacy hk alias alone and alongside host_key.
+            """{"v":1,"name":"Mac","hk":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","hk":"$attackerHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+            // Unknown root and nested relay keys.
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws","attacker_field":1}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"url":"wss://r.example/ws","extra":"x"}]}""",
+            // Trailing JSON garbage and non-integer version.
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"} {}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"} trailing""",
+            """{"v":1.0,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://r.example/ws"}""",
+        )
+
+        for (raw in rejectedJsonPayloads) {
+            val uri = encodeRelayPairPayload(raw)
+            assertNull("Expected strict parser to reject: $raw", PairUriPreviewParser.parse(uri))
+            assertFalse("Expected isAcceptableDeepLink to reject: $raw", PairUriPreviewParser.isAcceptableDeepLink(uri))
+        }
+
+        // Duplicate, case-colliding, uppercase, extra, semicolon, and fragment query params fail closed.
+        val validA = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            """{"v":1,"name":"Victim","host_key":"$victimHostKey","invite":"inv_1","relay":"wss://victim.example/ws"}"""
+                .toByteArray(StandardCharsets.UTF_8),
+        )
+        val validB = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            """{"v":1,"name":"Attacker","host_key":"$attackerHostKey","invite":"inv_2","relay":"wss://attacker.example/ws"}"""
+                .toByteArray(StandardCharsets.UTF_8),
+        )
+        val rejectedUris = listOf(
+            "lingerx://pair?d=$validA&d=$validB",
+            "lingerx://pair?d=$validA&D=$validB",
+            "lingerx://pair?D=$validA",
+            "lingerx://pair?d=$validA&extra=1",
+            "lingerx://pair?d=$validA#fragment",
+            "lingerx://pair?d=$validA;d=$validB",
+        )
+        for (badUri in rejectedUris) {
+            assertNull("Expected query parity check to reject: $badUri", PairUriPreviewParser.parse(badUri))
+            assertFalse("Expected isAcceptableDeepLink to reject: $badUri", PairUriPreviewParser.isAcceptableDeepLink(badUri))
+        }
+
+        // Canonical lowercase payloads produce identical fingerprint and endpoints as Go.
+        val lan1 = "ws://192.168.1.55:48220"
+        val vpn1 = "ws://10.66.0.5:48220"
+        val relay1 = "wss://relay.linger.example/ws"
+
+        val lanOnly = PairUriPreviewParser.parse(
+            encodeRelayPairPayload("""{"v":1,"name":"LAN Mac","host_key":"$victimHostKey","invite":"inv_lan","lan":["$lan1"]}"""),
+        )
+        assertNotNull(lanOnly)
+        assertEquals(victimShortFp, lanOnly!!.identitySummary)
+        assertEquals(listOf(lan1), lanOnly.allDisplayedEndpoints())
+
+        val vpnOnly = PairUriPreviewParser.parse(
+            encodeRelayPairPayload("""{"v":1,"name":"VPN Mac","host_key":"$victimHostKey","invite":"inv_vpn","vpn":["$vpn1"]}"""),
+        )
+        assertNotNull(vpnOnly)
+        assertEquals(victimShortFp, vpnOnly!!.identitySummary)
+        assertEquals(listOf(vpn1), vpnOnly.allDisplayedEndpoints())
+
+        val relayOnly = PairUriPreviewParser.parse(
+            encodeRelayPairPayload("""{"v":1,"name":"Relay Mac","host_key":"$victimHostKey","invite":"inv_rel","relay":"$relay1"}"""),
+        )
+        assertNotNull(relayOnly)
+        assertEquals(victimShortFp, relayOnly!!.identitySummary)
+        assertEquals(listOf(relay1), relayOnly.allDisplayedEndpoints())
+
+        val pinnedRelay = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Pinned Mac","host_key":"$victimHostKey","invite":"inv_pin","relays":[{"id":"r1","label":"Primary","url":"$relay1","spki_pins":["$relaySpkiPin"],"static_public_key":"$relayStaticKey"}]}""",
+            ),
+        )
+        assertNotNull(pinnedRelay)
+        assertEquals(victimShortFp, pinnedRelay!!.identitySummary)
+        assertEquals(listOf(relay1), pinnedRelay.allDisplayedEndpoints())
+
+        val hybrid = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Hybrid Mac","host_key":"$victimHostKey","invite":"inv_hyb","relays":[{"id":"r1","label":"Primary","url":"$relay1"}],"lan":["$lan1"],"vpn":["$vpn1"]}""",
+            ),
+        )
+        assertNotNull(hybrid)
+        assertEquals(victimShortFp, hybrid!!.identitySummary)
+        assertEquals(listOf(relay1, lan1, vpn1), hybrid.allDisplayedEndpoints())
     }
 }
