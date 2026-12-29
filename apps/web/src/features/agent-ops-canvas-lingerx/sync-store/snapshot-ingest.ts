@@ -31,11 +31,19 @@ import {
 import {
   type CachedSnapshotTokenProvenance,
   type ParsedOpsCanvasETag,
+  type PutPayloadMaterialization,
+  type UncertainDispatchedMemberOp,
   isValidStrongOpsCanvasToken,
   opsCanvasSnapshotQueryKey,
 } from "./types";
 
 export abstract class SyncStoreSnapshotIngest extends SyncStoreDeltaMutations {
+  protected abstract advanceMaterializedBaselinesFromAuthoritativeReplay(
+    replayLayout: OpsCanvasSnapshotResponse["layout"] | undefined,
+    mat: PutPayloadMaterialization,
+    dispatchedMembers?: readonly UncertainDispatchedMemberOp[],
+    payloadGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>,
+  ): void;
   protected resolveEchoedViewportPrecision(
     incoming: OpsCanvasViewport | null | undefined,
   ): OpsCanvasViewport | null {
@@ -375,6 +383,25 @@ export abstract class SyncStoreSnapshotIngest extends SyncStoreDeltaMutations {
       (this.resyncBlockedByFailure &&
         tokens.fetchEpoch >= this.resyncFailureRequiredFetchEpoch);
 
+    // R33 [P2-4, P2-5]: Consume bounded single-shot uncertain-PUT confirmation
+    // context on the very next eligible current-epoch authoritative GET (never
+    // persisting across multiple GETs or advancing without real confirmation).
+    if (!this.putInFlight && this.pendingUncertainPutContext !== null) {
+      const pendingCtx = this.pendingUncertainPutContext;
+      this.pendingUncertainPutContext = null;
+      if (
+        tokens.writeEpoch === pendingCtx.writeEpoch &&
+        tokens.fetchEpoch >= pendingCtx.minConfirmationFetchEpoch
+      ) {
+        this.advanceMaterializedBaselinesFromAuthoritativeReplay(
+          withPreciseVp.layout,
+          pendingCtx.materialization,
+          pendingCtx.dispatchedMembers,
+          pendingCtx.payloadGroupById,
+        );
+      }
+    }
+
     this.reconcileWithRemoteSnapshot(withPreciseVp, {
       allowClearResyncFailure: canClearResyncFailure,
       authoritativeFullSnapshot: true,
@@ -665,7 +692,7 @@ export abstract class SyncStoreSnapshotIngest extends SyncStoreDeltaMutations {
       // Refresh confirmed server baselines strictly from authoritative snapshot.layout
       this.confirmedServerNodes = new Map(Object.entries(remoteNodes));
       this.confirmedServerGroups = remoteGroupById;
-      if (remoteVp) this.confirmedViewport = remoteVp;
+      this.confirmedViewport = remoteVp;
       if (remoteLens) this.confirmedLens = remoteLens;
       if (normalized.layout) {
         this.lastConfirmedLayout =

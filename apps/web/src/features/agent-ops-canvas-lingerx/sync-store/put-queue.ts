@@ -23,6 +23,7 @@ import { SyncStorePutPrepare } from "./put-queue-prepare";
 import {
   type CachedSnapshotTokenProvenance,
   MAX_TOTAL_LAYOUT_CONFLICT_ATTEMPTS,
+  type UncertainDispatchedMemberOp,
   extractSyncError,
   isOpsCanvasLayoutConflictError,
   isTerminalLayoutRejectionError,
@@ -52,6 +53,7 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
       sentEditGen,
       sentGroupMemberAdditions,
       sentGroupMemberRemovals,
+      sentSerializedViewport,
       sentUnroundedViewport,
       writeEpochAtPutStart,
     } = dispatch;
@@ -245,13 +247,15 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
         payloadGroupById,
         payloadLens: normalizeLens(prepared.payload.viewMode),
         payloadNodes: prepared.payload.nodes ?? {},
-        payloadViewport: sentUnroundedViewport,
+        payloadViewportSerialized: sentSerializedViewport,
+        payloadViewportUnrounded: sentUnroundedViewport,
         representedNodeIds,
         sentCreatedGroupIds,
         sentDeletedGroupIds,
         sentGroupMemberAdditions,
         sentGroupMemberRemovals,
       });
+      this.pendingUncertainPutContext = null;
       // R22/R25 [P2-7 & F5]: Unconditionally clear redundant `pendingPut`
       // whenever zero unconfirmed local deltas survive after ACK settlement
       // (whether aborted on override OR retired by authoritative GET while in
@@ -288,9 +292,25 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
       this.settlingPut = true;
       this.putInFlight = false;
       this.inFlightOpId = 0;
+      this.pendingUncertainPutContext = null;
       // R23 [F1]: Evaluate overridden queued deletions BEFORE clearing
       // in-flight trackers on ALL failure paths (409, 4xx, 5xx, lost response)!
       this.abortOverriddenQueuedDeletes(flushedOpId);
+      const uncertainDispatchedMembers: UncertainDispatchedMemberOp[] = [];
+      for (const [
+        groupId,
+        trackerMap,
+      ] of this.inFlightGroupMemberTrackers.entries()) {
+        for (const [nodeId, tracker] of trackerMap.entries()) {
+          if (!tracker.remoteOverridden) {
+            uncertainDispatchedMembers.push({
+              action: tracker.action,
+              groupId,
+              nodeId,
+            });
+          }
+        }
+      }
       this.clearInFlightTrackers();
       // R19 [P3-2]: Bind each in-flight PUT strictly to its originating
       // `sentEditGen`. A 409 on an OLD edit generation NEVER charges an attempt
@@ -369,11 +389,34 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
           break;
         }
       }
-      this.reconcileSurvivingQueuedDeltasAfterPutClear(
-        acceptedAuthEpochAtPutStart,
-        writeEpochAtPutStart,
-        putMaterialization,
-      );
+      const replayedAfterFailure =
+        this.reconcileSurvivingQueuedDeltasAfterPutClear(
+          acceptedAuthEpochAtPutStart,
+          writeEpochAtPutStart,
+          putMaterialization,
+          uncertainDispatchedMembers,
+          payloadGroupById,
+        );
+      // R33 [P2-4, P2-5]: When an uncertain 504/network failure had no
+      // post-dispatch authoritative snapshot ready to replay immediately (e.g.
+      // busy SSE deferred GET or pending force-rebase GET), persist bounded
+      // single-shot confirmation evidence strictly until the next eligible
+      // current-epoch authoritative GET!
+      if (
+        !replayedAfterFailure &&
+        this.hasUnconfirmedLayoutDeltas() &&
+        !this.detachedProvenanceInvalidatedByExternalWrite
+      ) {
+        this.pendingUncertainPutContext = {
+          dispatchedMembers: uncertainDispatchedMembers,
+          materialization: putMaterialization,
+          minConfirmationFetchEpoch: acceptedAuthEpochAtPutStart + 1,
+          payloadGroupById,
+          writeEpoch: this.writeEpoch,
+        };
+      } else {
+        this.pendingUncertainPutContext = null;
+      }
       if (
         !this.hasUnconfirmedLayoutDeltas() &&
         !this.pendingPutFromConflictRebase

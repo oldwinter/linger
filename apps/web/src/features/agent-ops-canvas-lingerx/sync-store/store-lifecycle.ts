@@ -175,6 +175,7 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
         }
       }
       this.unreportedConflictError = null;
+      this.pendingUncertainPutContext = null;
       this.activePutRequiresPostWriteRefresh = false;
       this.resetWriteDrainProgress();
       this.lastObservedRawSnapshot = null;
@@ -194,6 +195,7 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
     nextConcurrencyToken?: string | null,
   ): number {
     this.writeEpoch += 1;
+    this.pendingUncertainPutContext = null;
     // R17 [P2-02]: Any write-epoch advance immediately invalidates any prior
     // write-drain unchanged-GET streak.
     this.resetWriteDrainProgress();
@@ -275,6 +277,7 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
   invalidateTokenProvenance(): void {
     this.cachedTokenProvenance = null;
     this.lastAcceptedConcurrencyToken = null;
+    this.pendingUncertainPutContext = null;
     this.detachedProvenanceInvalidatedByExternalWrite = true;
     this.lastAcceptedAuthoritativeEntry = null;
     if (this.lastConfirmedSnapshotEntry) {

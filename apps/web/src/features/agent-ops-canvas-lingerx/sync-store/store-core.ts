@@ -31,6 +31,7 @@ import {
   type OpsCanvasErrorHandler,
   type OptimisticLifecycleHiddenZone,
   type PendingLayoutPutContext,
+  type PendingUncertainPutContext,
   type SizePairDelta,
   type SuspendedFallbackPromotion,
   isMatchingSnapshotKey,
@@ -224,6 +225,12 @@ export abstract class SyncStoreCore {
   protected inFlightViewportTracker: InFlightFieldTracker<OpsCanvasViewport> | null =
     null;
   protected inFlightLensTracker: InFlightFieldTracker<OpsCanvasLens> | null =
+    null;
+  // R33 [P2-4, P2-5]: Bounded single-shot confirmation context retained strictly
+  // across an uncertain 504/network failure until the next eligible current-epoch
+  // authoritative GET (or cleared on dispatch, terminal rejection, writeEpoch
+  // advance, external invalidation, or eviction).
+  protected pendingUncertainPutContext: PendingUncertainPutContext | null =
     null;
 
   // F03, F07-F10, R4-12 & R7-05: Unified per-member desired-state serializer +

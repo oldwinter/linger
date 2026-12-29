@@ -37,8 +37,13 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
       ? clampViewportLive(cachedLayout.viewport)
       : undefined;
 
+    const viewportClearedToAbsent = Boolean(
+      this.inFlightViewportTracker?.remoteClearedToAbsent && !cachedVp,
+    );
     let nextViewport: OpsCanvasViewport | undefined;
-    if (
+    if (viewportClearedToAbsent) {
+      nextViewport = undefined;
+    } else if (
       this.inFlightViewportTracker &&
       !this.inFlightViewportTracker.remoteOverridden
     ) {
@@ -144,6 +149,18 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
           // it before HTTP ACK — retire cleanly without resurrecting it!
           continue;
         }
+        const clearedPosTracker = this.inFlightGroupPosTrackers.get(id);
+        const clearedSizeTracker = this.inFlightGroupSizeTrackers.get(id);
+        const clearedLabelTracker = this.inFlightGroupLabelTrackers.get(id);
+        if (
+          clearedPosTracker?.x?.remoteClearedToAbsent ||
+          clearedPosTracker?.y?.remoteClearedToAbsent ||
+          clearedSizeTracker?.width?.remoteClearedToAbsent ||
+          clearedSizeTracker?.height?.remoteClearedToAbsent ||
+          clearedLabelTracker?.remoteClearedToAbsent
+        ) {
+          continue;
+        }
         if (baseG && !sentCreatedGroupIds.has(id) && cachedLayout !== null) {
           continue;
         }
@@ -211,7 +228,9 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
       groups: nextGroups,
       nodes: nextNodes,
       viewMode: nextLens,
-      viewport: nextViewport ?? serverLayout.viewport,
+      viewport: viewportClearedToAbsent
+        ? undefined
+        : (nextViewport ?? serverLayout.viewport),
     };
   }
 
@@ -222,7 +241,8 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
       readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
       readonly payloadLens: OpsCanvasLens;
       readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
-      readonly payloadViewport: OpsCanvasViewport;
+      readonly payloadViewportSerialized: OpsCanvasViewport;
+      readonly payloadViewportUnrounded: OpsCanvasViewport;
       readonly representedNodeIds: ReadonlySet<string>;
       readonly sentCreatedGroupIds: ReadonlySet<string>;
       readonly sentDeletedGroupIds: ReadonlySet<string>;
@@ -312,7 +332,7 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
 
     this.confirmedServerNodes = new Map(Object.entries(confirmedNodes));
     this.confirmedServerGroups = confirmedGroupsById;
-    if (confirmedVp) this.confirmedViewport = confirmedVp;
+    this.confirmedViewport = confirmedVp;
     if (confirmedLens) this.confirmedLens = confirmedLens;
 
     for (const [id, delta] of this.nodePos.entries()) {
@@ -613,24 +633,38 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
       if (this.viewportDelta.opId <= flushedOpId) {
         this.viewportDelta = null;
       } else {
-        const canMatchPayloadViewport =
+        // R33 [P2-6]: Compare `absent`-baseline viewport materialization
+        // strictly against the actual serialized wire viewport, reserving
+        // unrounded directional echo matching for an established `present` baseline.
+        const isAbsentMaterialization =
+          this.viewportDelta.base.kind === "absent";
+        const canMatchPresentRoundedEcho =
           !this.inFlightViewportTracker &&
-          (this.viewportDelta.base.kind === "absent" ||
-            sameViewport(
-              this.viewportDelta.base.value,
-              ackMeta.payloadViewport,
-            ));
+          this.viewportDelta.base.kind === "present" &&
+          sameViewport(
+            this.viewportDelta.base.value,
+            ackMeta.payloadViewportUnrounded,
+          );
+        const sentViewportCandidate = this.inFlightViewportTracker
+          ? undefined
+          : isAbsentMaterialization
+            ? ackMeta.payloadViewportSerialized
+            : canMatchPresentRoundedEcho
+              ? ackMeta.payloadViewportUnrounded
+              : undefined;
         this.viewportDelta =
           reconcileSurvivingScalarOnAck(
             this.viewportDelta,
             confirmedVp ?? undefined,
             this.inFlightViewportTracker ?? undefined,
-            canMatchPayloadViewport ? ackMeta.payloadViewport : undefined,
+            sentViewportCandidate,
             false,
             sameViewport,
-            (sent, remote) =>
-              sameViewport(sent, remote) ||
-              isExactSerializedViewportEcho(sent, remote),
+            isAbsentMaterialization && !this.inFlightViewportTracker
+              ? sameViewport
+              : (sent, remote) =>
+                  sameViewport(sent, remote) ||
+                  isExactSerializedViewportEcho(sent, remote),
           ) ?? null;
       }
     }

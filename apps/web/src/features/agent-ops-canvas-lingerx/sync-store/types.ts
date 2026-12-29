@@ -411,6 +411,12 @@ export interface InspectorZoneMemberParams {
   readonly onInvalidate?: () => void;
 }
 
+export interface UncertainDispatchedMemberOp {
+  readonly action: "add" | "remove";
+  readonly groupId: string;
+  readonly nodeId: string;
+}
+
 export interface PutPayloadMaterialization {
   readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
   readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
@@ -422,7 +428,16 @@ export interface PutPayloadMaterialization {
   readonly trackedNodeXIds: ReadonlySet<string>;
   readonly trackedNodeYIds: ReadonlySet<string>;
   readonly untrackedLensSent: OpsCanvasLens | null;
-  readonly untrackedViewportSent: OpsCanvasViewport | null;
+  readonly untrackedViewportSerialized: OpsCanvasViewport | null;
+  readonly untrackedViewportUnrounded: OpsCanvasViewport | null;
+}
+
+export interface PendingUncertainPutContext {
+  readonly dispatchedMembers: readonly UncertainDispatchedMemberOp[];
+  readonly materialization: PutPayloadMaterialization;
+  readonly minConfirmationFetchEpoch: number;
+  readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
+  readonly writeEpoch: number;
 }
 
 export interface PreparedPutDispatch {
@@ -441,6 +456,7 @@ export interface PreparedPutDispatch {
   readonly sentEditGen: number;
   readonly sentGroupMemberAdditions: Map<string, Set<string>>;
   readonly sentGroupMemberRemovals: Map<string, Set<string>>;
+  readonly sentSerializedViewport: OpsCanvasViewport;
   readonly sentUnroundedViewport: OpsCanvasViewport;
   readonly writeEpochAtPutStart: number;
 }

@@ -600,6 +600,9 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       if (t.width) trackedGroupWIds.add(id);
       if (t.height) trackedGroupHIds.add(id);
     }
+    const sentSerializedViewport = prepared.payload.viewport
+      ? clampViewportLive(prepared.payload.viewport)
+      : sentUnroundedViewport;
     const putMaterialization = {
       payloadGroupById,
       payloadNodes: prepared.payload.nodes ?? {},
@@ -615,7 +618,10 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       untrackedLensSent: this.inFlightLensTracker
         ? null
         : normalizeLens(prepared.payload.viewMode),
-      untrackedViewportSent: this.inFlightViewportTracker
+      untrackedViewportSerialized: this.inFlightViewportTracker
+        ? null
+        : sentSerializedViewport,
+      untrackedViewportUnrounded: this.inFlightViewportTracker
         ? null
         : sentUnroundedViewport,
     };
@@ -651,6 +657,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
     const acceptedAuthEpochAtPutStart =
       this.lastAcceptedAuthoritativeFetchEpoch;
     const writeEpochAtPutStart = this.writeEpoch;
+    this.pendingUncertainPutContext = null;
     this.putInFlight = true;
     this.inFlightOpId = flushedOpId;
     this.pendingPut = false;
@@ -675,6 +682,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       sentEditGen,
       sentGroupMemberAdditions,
       sentGroupMemberRemovals,
+      sentSerializedViewport,
       sentUnroundedViewport,
       writeEpochAtPutStart,
     };

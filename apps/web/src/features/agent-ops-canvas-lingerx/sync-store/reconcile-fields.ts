@@ -31,7 +31,15 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
       ) {
         tracker.remoteOverridden = true;
         tracker.remoteClearedToAbsent = true;
-        if (deltaAxis && deltaAxis.opId <= this.inFlightOpId) {
+        // R33 [P2-2]: Immediately retire both in-flight and pre-clear present-
+        // baseline successors when authoritative absence conclusively overrides
+        // the field so any fresh post-clear drag recorded before PUT settlement
+        // cleanly initializes from current confirmed `absent`.
+        if (
+          deltaAxis &&
+          (deltaAxis.opId <= this.inFlightOpId ||
+            deltaAxis.base.kind === "present")
+        ) {
           this.conflictDetectedInEditGen = true;
           return undefined;
         }
@@ -293,6 +301,33 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
         if (shouldPruneAbsentGroup(groupId)) {
           this.conflictDetectedInEditGen = true;
           this.groupPos.delete(groupId);
+          continue;
+        }
+        // R33 [P2-3]: When a live zone has no persisted group entry on
+        // authoritative idle reconciliation, evaluate each axis against
+        // `undefined` so pre-clear `present` baselines retire with conflict
+        // while genuinely `absent`-baseline first edits stay preserved.
+        if (isAuthoritativeFullSnapshot && !this.groupCreated.has(groupId)) {
+          const inFlight = this.putInFlight
+            ? this.inFlightGroupPosTrackers.get(groupId)
+            : undefined;
+          if (!inFlight?.x) {
+            delta.x = this.reconcileScalarAxisIdle(
+              delta.x,
+              undefined,
+              undefined,
+            );
+          }
+          if (!inFlight?.y) {
+            delta.y = this.reconcileScalarAxisIdle(
+              delta.y,
+              undefined,
+              undefined,
+            );
+          }
+          if (!delta.x && !delta.y) {
+            this.groupPos.delete(groupId);
+          }
         }
         continue;
       }
@@ -347,6 +382,32 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
         if (shouldPruneAbsentGroup(groupId)) {
           this.conflictDetectedInEditGen = true;
           this.groupSize.delete(groupId);
+          continue;
+        }
+        // R33 [P2-3]: Evaluate cleared live-zone persisted frames against
+        // `undefined` so pre-clear `present` baselines retire with conflict
+        // while genuinely `absent`-baseline first edits stay preserved.
+        if (isAuthoritativeFullSnapshot && !this.groupCreated.has(groupId)) {
+          const inFlight = this.putInFlight
+            ? this.inFlightGroupSizeTrackers.get(groupId)
+            : undefined;
+          if (!inFlight?.width) {
+            delta.width = this.reconcileScalarAxisIdle(
+              delta.width,
+              undefined,
+              undefined,
+            );
+          }
+          if (!inFlight?.height) {
+            delta.height = this.reconcileScalarAxisIdle(
+              delta.height,
+              undefined,
+              undefined,
+            );
+          }
+          if (!delta.width && !delta.height) {
+            this.groupSize.delete(groupId);
+          }
         }
         continue;
       }
@@ -388,9 +449,12 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
             tracker.remoteOverridden = true;
             tracker.remoteClearedToAbsent = true;
             const delta = this.groupLabel.get(groupId);
-            if (delta && delta.opId <= this.inFlightOpId) {
-              // R20 [P2-07]: Record conflict when a visibility/authoritative GET
-              // shows remote group deletion overriding an in-flight rename!
+            if (
+              delta &&
+              (delta.opId <= this.inFlightOpId || delta.base.kind === "present")
+            ) {
+              // R20/R33 [P2-07, P2-2]: Record conflict when an authoritative GET
+              // shows remote group deletion overriding an in-flight or pre-clear rename!
               this.conflictDetectedInEditGen = true;
               this.groupLabel.delete(groupId);
             }
@@ -421,6 +485,19 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
         if (shouldPruneAbsentGroup(groupId)) {
+          this.conflictDetectedInEditGen = true;
+          this.groupLabel.delete(groupId);
+          continue;
+        }
+        // R33 [P2-3]: Evaluate cleared live-zone persisted frames against
+        // `undefined` so pre-clear `present` label baselines retire with conflict.
+        if (
+          isAuthoritativeFullSnapshot &&
+          !this.groupCreated.has(groupId) &&
+          !(this.putInFlight && this.inFlightGroupLabelTrackers.has(groupId)) &&
+          delta.base.kind === "present" &&
+          (!this.putInFlight || delta.opId <= this.inFlightOpId)
+        ) {
           this.conflictDetectedInEditGen = true;
           this.groupLabel.delete(groupId);
         }
@@ -478,9 +555,21 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           continue;
         }
         const remoteSet = new Set(safeStringArray(remote.nodeIds));
+        const createTracker = this.inFlightGroupCreateTrackers.get(groupId);
+        const createdSentMembers = createTracker
+          ? new Set(safeStringArray(createTracker.sentGroup.nodeIds))
+          : null;
         for (const [nodeId, tracker] of trackerMap.entries()) {
           const remoteHas = remoteSet.has(nodeId);
           const sentHas = tracker.action === "add";
+          // R33 [P2-1]: Once a newly created group is observed present on the
+          // server with a dispatched member already missing, mark that member
+          // tracker overridden even if the initial echo GET was skipped.
+          const divergedFromCreatedGroup =
+            createdSentMembers !== null &&
+            sentHas &&
+            createdSentMembers.has(nodeId) &&
+            !remoteHas;
           if (!tracker.remoteOverridden && remoteHas === sentHas) {
             tracker.echoSeen = true;
             const pending = pendingMap?.get(nodeId);
@@ -490,6 +579,7 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           } else if (
             tracker.remoteOverridden ||
             tracker.echoSeen ||
+            divergedFromCreatedGroup ||
             remoteHas !== tracker.basePresent
           ) {
             tracker.remoteOverridden = true;
@@ -667,6 +757,23 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
             this.viewportDelta = null;
           }
         }
+      }
+    } else if (
+      isAuthoritativeFullSnapshot &&
+      this.putInFlight &&
+      this.inFlightViewportTracker &&
+      (this.inFlightViewportTracker.echoSeen ||
+        this.inFlightViewportTracker.base.kind === "present")
+    ) {
+      this.inFlightViewportTracker.remoteOverridden = true;
+      this.inFlightViewportTracker.remoteClearedToAbsent = true;
+      if (
+        this.viewportDelta &&
+        (this.viewportDelta.opId <= this.inFlightOpId ||
+          this.viewportDelta.base.kind === "present")
+      ) {
+        this.conflictDetectedInEditGen = true;
+        this.viewportDelta = null;
       }
     }
 

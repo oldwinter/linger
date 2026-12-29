@@ -1,17 +1,18 @@
-import { normalizeLens } from "../ops-canvas-model";
+import { normalizeLens, safeStringArray } from "../ops-canvas-model";
 import type {
   OpsCanvasGroupGeometry,
-  OpsCanvasLens,
-  OpsCanvasNodeGeometry,
   OpsCanvasSnapshotResponse,
-  OpsCanvasViewport,
 } from "../ops-canvas-types";
 import {
   clampViewportLive,
   isExactSerializedViewportEcho,
 } from "../ops-canvas-viewport";
 
-import { normalizeOpsCanvasSnapshot, sameViewport } from "./layout-math";
+import {
+  normalizeOpsCanvasSnapshot,
+  samePersistedGroupGeometry,
+  sameViewport,
+} from "./layout-math";
 import {
   readQuerySnapshotTokenProvenance,
   recordQuerySnapshotTokenProvenance,
@@ -19,7 +20,9 @@ import {
 import { SyncStoreSnapshotIngest } from "./snapshot-ingest";
 import {
   type PendingLayoutPutContext,
+  type PutPayloadMaterialization,
   UNCHANGED_WRITE_DRAIN_FORWARD_PROGRESS_STREAK,
+  type UncertainDispatchedMemberOp,
   opsCanvasSnapshotQueryKey,
   parseOpsCanvasETag,
 } from "./types";
@@ -518,6 +521,7 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
     this.groupCreated.clear();
     this.groupDeleted.clear();
     this.viewportDelta = null;
+    this.pendingUncertainPutContext = null;
     this.lensDelta = null;
     this.pendingPut = false;
     this.pendingPutFromConflictRebase = false;
@@ -648,38 +652,40 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
 
   protected advanceMaterializedBaselinesFromAuthoritativeReplay(
     replayLayout: OpsCanvasSnapshotResponse["layout"] | undefined,
-    mat: {
-      readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
-      readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
-      readonly trackedGroupHIds: ReadonlySet<string>;
-      readonly trackedGroupLabelIds: ReadonlySet<string>;
-      readonly trackedGroupWIds: ReadonlySet<string>;
-      readonly trackedGroupXIds: ReadonlySet<string>;
-      readonly trackedGroupYIds: ReadonlySet<string>;
-      readonly trackedNodeXIds: ReadonlySet<string>;
-      readonly trackedNodeYIds: ReadonlySet<string>;
-      readonly untrackedLensSent: OpsCanvasLens | null;
-      readonly untrackedViewportSent: OpsCanvasViewport | null;
-    },
+    mat: PutPayloadMaterialization,
+    dispatchedMembers?: readonly UncertainDispatchedMemberOp[],
+    payloadGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>,
   ): void {
     if (!replayLayout) return;
     const replayVp = replayLayout.viewport
       ? clampViewportLive(replayLayout.viewport)
       : null;
-    if (
-      this.viewportDelta &&
-      replayVp &&
-      mat.untrackedViewportSent &&
-      (this.viewportDelta.base.kind === "absent" ||
+    // R33 [P2-6]: For `absent`-baseline untracked viewport materialization,
+    // require exact match against the serialized wire viewport so a remote
+    // precision edit matching only the unrounded fallback never advances an
+    // absent baseline; reserve directional rounding echo for established
+    // `present`-baseline untracked PUTs (`[R32 F8]`).
+    if (this.viewportDelta && replayVp) {
+      const isAbsentMatch =
+        this.viewportDelta.base.kind === "absent" &&
+        mat.untrackedViewportSerialized !== null &&
+        sameViewport(mat.untrackedViewportSerialized, replayVp);
+      const isPresentRoundedEcho =
+        this.viewportDelta.base.kind === "present" &&
+        mat.untrackedViewportUnrounded !== null &&
         sameViewport(
           this.viewportDelta.base.value,
-          mat.untrackedViewportSent,
-        )) &&
-      (sameViewport(mat.untrackedViewportSent, replayVp) ||
-        isExactSerializedViewportEcho(mat.untrackedViewportSent, replayVp))
-    ) {
-      this.viewportDelta.base = { kind: "present", value: replayVp };
-      this.confirmedViewport = replayVp;
+          mat.untrackedViewportUnrounded,
+        ) &&
+        (sameViewport(mat.untrackedViewportUnrounded, replayVp) ||
+          isExactSerializedViewportEcho(
+            mat.untrackedViewportUnrounded,
+            replayVp,
+          ));
+      if (isAbsentMatch || isPresentRoundedEcho) {
+        this.viewportDelta.base = { kind: "present", value: replayVp };
+        this.confirmedViewport = replayVp;
+      }
     }
 
     const replayLens = replayLayout.viewMode
@@ -777,31 +783,45 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
         delta.base = { kind: "present", value: replayG.label };
       }
     }
+    // R33 [P2-4]: When an uncertain PUT had a non-overridden dispatched member
+    // edit whose group matches the dispatched group geometry in the confirming
+    // authoritative GET (no competing group mutation), advance a queued reverse
+    // member delta's baseline so it survives cleanly instead of false-conflicting.
+    if (dispatchedMembers && dispatchedMembers.length > 0 && payloadGroupById) {
+      const replayMemberSets = new Map<string, ReadonlySet<string>>();
+      for (const op of dispatchedMembers) {
+        const replayG = replayGroupsById.get(op.groupId);
+        const payloadG = payloadGroupById.get(op.groupId);
+        if (!replayG || !payloadG) continue;
+        if (!samePersistedGroupGeometry(replayG, payloadG)) continue;
+        const pending = this.groupMembers.get(op.groupId)?.get(op.nodeId);
+        if (!pending) continue;
+        let memberSet = replayMemberSets.get(op.groupId);
+        if (!memberSet) {
+          memberSet = new Set(safeStringArray(replayG.nodeIds));
+          replayMemberSets.set(op.groupId, memberSet);
+        }
+        const replayHas = memberSet.has(op.nodeId);
+        if (replayHas === (op.action === "add")) {
+          pending.basePresent = replayHas;
+        }
+      }
+    }
   }
 
   protected reconcileSurvivingQueuedDeltasAfterPutClear(
     acceptedAuthEpochAtPutStart: number,
     writeEpochAtPutStart: number,
-    putMaterialization?: {
-      readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
-      readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
-      readonly trackedGroupHIds: ReadonlySet<string>;
-      readonly trackedGroupLabelIds: ReadonlySet<string>;
-      readonly trackedGroupWIds: ReadonlySet<string>;
-      readonly trackedGroupXIds: ReadonlySet<string>;
-      readonly trackedGroupYIds: ReadonlySet<string>;
-      readonly trackedNodeXIds: ReadonlySet<string>;
-      readonly trackedNodeYIds: ReadonlySet<string>;
-      readonly untrackedLensSent: OpsCanvasLens | null;
-      readonly untrackedViewportSent: OpsCanvasViewport | null;
-    },
-  ): void {
+    putMaterialization?: PutPayloadMaterialization,
+    dispatchedMembers?: readonly UncertainDispatchedMemberOp[],
+    payloadGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>,
+  ): boolean {
     if (
       !this.hasUnconfirmedLayoutDeltas() ||
       this.detachedProvenanceInvalidatedByExternalWrite ||
       this.hasPendingForceRebase()
     ) {
-      return;
+      return false;
     }
     const authEntry = this.lastAcceptedAuthoritativeEntry;
     if (
@@ -813,6 +833,8 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
         this.advanceMaterializedBaselinesFromAuthoritativeReplay(
           authEntry.snapshot.layout,
           putMaterialization,
+          dispatchedMembers,
+          payloadGroupById,
         );
       }
       this.lastObservedRawSnapshot = null;
@@ -822,7 +844,7 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
         observeZones: false,
         snapshotProvenance: authEntry.provenance,
       });
-      return;
+      return true;
     }
     // R29/R32 [P2-1, F7, F8]: Reconcile surviving queued fields against a newer
     // committed layout from an intervening public ACK using layout-only
@@ -838,6 +860,8 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
           this.advanceMaterializedBaselinesFromAuthoritativeReplay(
             this.lastConfirmedLayout,
             putMaterialization,
+            dispatchedMembers,
+            payloadGroupById,
           );
         }
         const committedLayoutSnap: OpsCanvasSnapshotResponse = {
@@ -852,7 +876,9 @@ export abstract class SyncStoreResyncController extends SyncStoreSnapshotIngest 
           skipTopologyAbsencePruning: true,
           snapshotProvenance: this.cachedTokenProvenance,
         });
+        return true;
       }
     }
+    return false;
   }
 }
