@@ -368,7 +368,16 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			"unsupported_content_encoding",
 		)
 	}
-	if !isJSONContentType(r.Header.Get("Content-Type")) {
+	ctValues := r.Header.Values("Content-Type")
+	if len(ctValues) > 1 {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_HEADER_BLOCKED",
+			"Duplicate Content-Type headers are not permitted while Privacy Airlock is active.",
+			"duplicate_content_type",
+		)
+	}
+	if len(ctValues) != 1 || !isJSONContentType(ctValues[0]) || hasDisallowedJSONContentTypeParams(ctValues[0]) {
 		return reject(
 			http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_MEDIA_TYPE",
@@ -388,6 +397,14 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	_ = r.Body.Close()
 	if err != nil {
 		return nil, nil, err
+	}
+	if hasRequestTrailers(r) || hasInboundTrailers(r.Context()) {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
 	}
 	if int64(len(rawBody)) > c.maxPayloadBytes {
 		return reject(
@@ -784,7 +801,12 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return nil, bodyGuard.abortPeek(boundary)
 	}
 	if boundary.rej != nil {
-		return t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej), nil
+		resp := t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej)
+		if boundary.closeConn {
+			resp.Header.Set("Connection", "close")
+			resp.Close = true
+		}
+		return resp, nil
 	}
 	proto := t.core.resolveWireProtocol(req)
 	if proto == ProtocolUnknown {
@@ -799,8 +821,21 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
+	if rej == nil && (hasRequestTrailers(req) || hasInboundTrailers(req.Context())) {
+		inspected, rej = t.core.buildGuardRejection(
+			req, proto, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
+	}
 	if rej != nil {
-		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
+		resp := t.core.syntheticRejectionResponse(req, inspected, rej)
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
+			resp.Header.Set("Connection", "close")
+			resp.Close = true
+		}
+		return resp, nil
 	}
 
 	if inspected.action == ActionBlock {
@@ -983,6 +1018,9 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rej != nil {
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
+			w.Header().Set("Connection", "close")
+		}
 		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}

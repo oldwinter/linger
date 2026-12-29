@@ -136,10 +136,10 @@ func TestAppToolsAreReadsOrConfirmedWrites(t *testing.T) {
 			t.Fatalf("%s has no description", tool.Name)
 		}
 	}
-	// Only the sends ask to be confirmed; they are the writes that leave.
+	// Only external sends and calendar creation require confirmation.
 	for _, tool := range AppTools {
 		_, confirmable := tool.Parameters["properties"].(map[string]any)["confirmed"]
-		if confirmable != (tool.Name == ToolSendEmailCanvas || tool.Name == ToolSendSlack) {
+		if confirmable != (tool.Name == ToolSendEmailCanvas || tool.Name == ToolSendSlack || tool.Name == ToolConfirmCalendarEvent) {
 			t.Fatalf("%s confirmed=%v", tool.Name, confirmable)
 		}
 	}

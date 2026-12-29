@@ -96,6 +96,9 @@ var bannedGitLongFlags = []string{
 	"--filters",
 	"--show-signature",
 	"--recurse-submodules",
+	"--submodule",
+	"--ignore-submodules",
+	"--with-tree",
 	"--untracked",
 	"--no-exclude-standard",
 	"--batch",
@@ -322,14 +325,19 @@ var gitPrecheckConfig = []string{
 	"core.sshCommand=false", "core.askPass=false", "core.editor=true",
 	"core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
 	"credential.helper=", "submodule.recurse=false",
+	"diff.submodule=short", "status.submoduleSummary=false", "diff.ignoreSubmodules=all",
 	"blame.ignoreRevsFile=", "mailmap.file=", "mailmap.blob=", "log.mailmap=false",
 	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
 	"core.quotePath=false",
 }
 
+type gitPrecheckHardenOptions struct {
+	confirmedBlobOperandsOnly bool
+}
+
 func hardenGitPrecheckBaseArgs(args []string) []string {
-	hardened := make([]string, 0, 2+2*len(gitPrecheckConfig)+len(args))
-	hardened = append(hardened, "--no-pager", "--no-optional-locks")
+	hardened := make([]string, 0, 3+2*len(gitPrecheckConfig)+len(args))
+	hardened = append(hardened, "--no-pager", "--no-optional-locks", "--no-replace-objects")
 	for _, setting := range gitPrecheckConfig {
 		hardened = append(hardened, "-c", setting)
 	}
@@ -337,8 +345,12 @@ func hardenGitPrecheckBaseArgs(args []string) []string {
 }
 
 func hardenGitPrecheckArgs(args []string) []string {
-	hardened := make([]string, 0, 2+2*len(gitPrecheckConfig)+len(args)+2)
-	hardened = append(hardened, "--no-pager", "--no-optional-locks")
+	return hardenGitPrecheckArgsWithOptions(args, gitPrecheckHardenOptions{})
+}
+
+func hardenGitPrecheckArgsWithOptions(args []string, opts gitPrecheckHardenOptions) []string {
+	hardened := make([]string, 0, 3+2*len(gitPrecheckConfig)+len(args)+3)
+	hardened = append(hardened, "--no-pager", "--no-optional-locks", "--no-replace-objects")
 	for _, setting := range gitPrecheckConfig {
 		hardened = append(hardened, "-c", setting)
 	}
@@ -348,8 +360,12 @@ func hardenGitPrecheckArgs(args []string) []string {
 	switch subcmd {
 	case "diff", "log", "show":
 		// Repository attributes still select local drivers even when the
-		// global attributes file and diff.external are disabled.
-		hardened = append(hardened, "--no-ext-diff", "--no-textconv")
+		// global attributes file and diff.external are disabled, and
+		// .gitmodules `ignore = none` overrides diff.ignoreSubmodules=all
+		// unless --ignore-submodules=all is passed on the command line.
+		hardened = append(hardened, "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
+	case "status":
+		hardened = append(hardened, "--ignore-submodules=all")
 	case "blame", "grep":
 		hardened = append(hardened, "--no-textconv")
 	}
@@ -359,7 +375,7 @@ func hardenGitPrecheckArgs(args []string) []string {
 	case "grep", "status", "ls-files":
 		hardened = append(hardened, gitProtectedExcludePathspecs()...)
 	case "show":
-		if !parsed || (len(inv.lineRangeSpecs) == 0 && !isGitShowColonBlobOnly(inv) && !gitShowIsPureMetadataNoPatch(inv)) {
+		if !parsed || (len(inv.lineRangeSpecs) == 0 && !opts.confirmedBlobOperandsOnly && !gitShowIsPureMetadataNoPatch(inv)) {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "log":
@@ -368,7 +384,7 @@ func hardenGitPrecheckArgs(args []string) []string {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "diff":
-		if !parsed || !isGitDiffColonBlobPair(inv) {
+		if !parsed || !opts.confirmedBlobOperandsOnly {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "rev-list":
@@ -392,6 +408,7 @@ func applyHardenedGitPrecheckEnv(kept map[string]string) {
 	kept["GIT_CONFIG_SYSTEM"] = os.DevNull
 	kept["GIT_ATTR_NOSYSTEM"] = "1"
 	kept["GIT_NO_LAZY_FETCH"] = "1"
+	kept["GIT_NO_REPLACE_OBJECTS"] = "1"
 	kept["GIT_ALLOW_PROTOCOL"] = ""
 	kept["GIT_CONFIG_COUNT"] = strconv.Itoa(len(gitPrecheckConfig))
 	for i, setting := range gitPrecheckConfig {
@@ -545,11 +562,11 @@ func runValidatedPrecheckClauses(
 				}
 				return PrecheckResult{ExitCode: -1, RejectedByPolicy: true, Detail: "precheck git filter policy check failed"}, nil
 			}
-			runtimeOK, runtimeTimedOut, runtimeCanceled := verifyConfinedGitRuntimePolicy(runCtx, ctx, execPath, args, clauseEnv, workDir, resolvedConfinedDir)
-			if runtimeCanceled {
+			runtimeRes := verifyConfinedGitRuntimePolicy(runCtx, ctx, execPath, args, clauseEnv, workDir, resolvedConfinedDir)
+			if runtimeRes.canceled {
 				return PrecheckResult{Passed: false, ExitCode: -1, Detail: "precheck canceled"}, ctx.Err()
 			}
-			if runtimeTimedOut {
+			if runtimeRes.timedOut {
 				prefix := "precheck timed out after " + timeout.String()
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					prefix = "precheck timed out"
@@ -560,13 +577,15 @@ func runValidatedPrecheckClauses(
 					Detail:   formatPrecheckDetail(prefix, out.Bytes(), out.Truncated()),
 				}, nil
 			}
-			if !runtimeOK {
+			if !runtimeRes.allowed {
 				return PrecheckResult{ExitCode: -1, RejectedByPolicy: true, Detail: "precheck git confinement policy check failed"}, nil
 			}
 			if idx := gitSubcommandIndex(args); idx >= 0 && args[idx] == "ls-tree" {
 				isGitLsTree = true
 			}
-			args = hardenGitPrecheckArgs(args)
+			args = hardenGitPrecheckArgsWithOptions(args, gitPrecheckHardenOptions{
+				confirmedBlobOperandsOnly: runtimeRes.confirmedBlobOperandsOnly,
+			})
 		}
 		cmd := buildDirectPrecheckCommand(execPath, args)
 		cmd.Env = clauseEnv

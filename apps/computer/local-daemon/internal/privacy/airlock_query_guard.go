@@ -1,14 +1,12 @@
 package privacy
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"net/url"
 	"path"
 	"sort"
 	"strings"
-	"unicode/utf8"
 )
 
 func isKnownInferencePath(rawPath string) bool {
@@ -87,7 +85,7 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 		)
 	}
 
-	candidates, ok := collectQueryInspectionCandidates(rawQuery)
+	candidates, depthExceeded, ok := collectQueryInspectionCandidates(rawQuery)
 	if !ok {
 		return c.buildGuardRejection(
 			r,
@@ -99,15 +97,23 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 		)
 	}
 
-	strictOpaque := false
 	strictMode := c.policy.Config().Mode == PolicyModeStrict
+	strictOpaque := strictMode && depthExceeded
+	var strictTracker opaqueTokenChecker
+	if strictMode {
+		strictTracker = newStrictOpaqueTracker(&strictOpaque)
+	}
 	slots := make([]textSlot, 0, len(candidates))
 	for _, candidate := range candidates {
-		if strictMode && (stringHasStrictOpaqueDataURI(candidate) || exceedsStandaloneBase64InspectBudget(candidate)) {
+		if strictMode && (stringHasStrictOpaqueDataURI(candidate) ||
+			hasStrictMalformedQueryDataURI(candidate) ||
+			exceedsStandaloneBase64InspectBudget(candidate)) {
 			strictOpaque = true
 		}
 		text := candidate
 		slots = append(slots, textSlot{get: func() string { return text }})
+		appendCompactTokenSubScans(candidate, strictTracker, &slots)
+		appendStringEncodedInspectionSlots(candidate, strictTracker, &slots)
 	}
 	decision, classifierUsed, classifierDegraded := c.evaluateReadOnlySlots(r.Context(), slots)
 	if !strictOpaque && decision.Action == ActionAllow {
@@ -128,22 +134,23 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 	return inspected, rej
 }
 
-func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
+func collectQueryInspectionCandidates(rawQuery string) ([]string, bool, bool) {
 	values, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	pathUnescaped, err := url.PathUnescape(rawQuery)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	queryUnescaped, err := url.QueryUnescape(rawQuery)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 
 	seen := make(map[string]struct{}, 4+len(values)*2)
 	candidates := make([]string, 0, 4+len(values)*2)
+	depthExceeded := false
 	add := func(s string) {
 		if s == "" {
 			return
@@ -156,7 +163,11 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 	}
 	var addEncoded func(s string, depth int)
 	addEncoded = func(s string, depth int) {
-		if s == "" || depth > maxBase64DecodeDepth {
+		if s == "" {
+			return
+		}
+		if depth > maxBase64DecodeDepth {
+			depthExceeded = true
 			return
 		}
 		add(s)
@@ -172,8 +183,12 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 		}
 		if looksLikeStandaloneBase64(s) {
 			if decoded, ok := decodeBoundedBase64(s); ok {
-				if isValidAuditableTextBytes(decoded) || (bytes.IndexByte(decoded, 0) < 0 && utf8.Valid(decoded)) {
+				if isValidAuditableTextBytes(decoded) {
 					addEncoded(string(decoded), depth+1)
+				} else {
+					for _, run := range extractPrintableTextRuns(decoded) {
+						addEncoded(run, depth+1)
+					}
 				}
 			}
 		}
@@ -183,14 +198,29 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 		cur := s
 		for range 2 {
 			if !strings.Contains(cur, "%") {
-				break
+				return
 			}
 			next, decErr := url.QueryUnescape(cur)
+			if decErr != nil {
+				next, decErr = url.PathUnescape(cur)
+			}
 			if decErr != nil || next == cur {
-				break
+				return
 			}
 			addEncoded(next, 0)
 			cur = next
+		}
+		// Layer 1 occurred in url.ParseQuery/QueryUnescape/PathUnescape and 2
+		// iterations above cover layers 2 and 3. If decoding still mutates cur
+		// on a 4th layer, fail closed in Strict mode.
+		if strings.Contains(cur, "%") {
+			if next, decErr := url.QueryUnescape(cur); decErr == nil && next != cur {
+				depthExceeded = true
+				return
+			}
+			if next, decErr := url.PathUnescape(cur); decErr == nil && next != cur {
+				depthExceeded = true
+			}
 		}
 	}
 
@@ -209,7 +239,7 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 			addWithNestedDecode(v)
 		}
 	}
-	return candidates, true
+	return candidates, depthExceeded, true
 }
 
 func (c *airlockCore) buildGuardRejection(

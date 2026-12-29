@@ -590,6 +590,16 @@ JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_
 LEFT JOIN message_cards card ON card.message_id=m.id
 WHERE m.id=$1 AND m.room_id=$2
   AND m.message_kind NOT IN ('agent_runtime','task_terminal_notice')
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (
+            SELECT 1 FROM agent_runtime_inputs remaining
+            WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+              AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+        )
+  )
   AND EXISTS (
       SELECT 1 FROM actors caller
       JOIN active_room_members membership

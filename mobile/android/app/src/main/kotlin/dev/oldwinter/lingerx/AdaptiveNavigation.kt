@@ -19,7 +19,7 @@ internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): Ro
         else -> RootTab.LIBRARY
     }
     is AppRoute.SettingsDetail -> route.returnTab
-    is AppRoute.OnDeviceSettings, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
+    is AppRoute.OnDeviceSettings, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.PersonalPulse, is AppRoute.Workspace -> RootTab.MORE
     is AppRoute.Search -> route.returnTab
     is AppRoute.Connect, is AppRoute.Voice -> fallbackTab
 }

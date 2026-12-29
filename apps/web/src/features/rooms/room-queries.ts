@@ -389,6 +389,7 @@ export async function readRoomMessage(
   const message = normalizeTeamHubMessage(
     await teamHubData(
       client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
+        cache: "no-store",
         params: { path: { roomId, messageId } },
       }),
     ),

@@ -143,6 +143,7 @@ fun MoreScreen(
     onOpenWorldRadio: () -> Unit = {},
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
+    onOpenPersonalPulse: () -> Unit = {},
     onOpenHelpers: (() -> Unit)? = null,
     onOpenOnDeviceSettings: (() -> Unit)? = null,
     onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
@@ -279,6 +280,13 @@ fun MoreScreen(
                         }
                         SectionEyebrow(stringResource(R.string.graphite_common))
                         Column {
+                            WorkspaceRow(
+                                R.drawable.ic_graphite_sun,
+                                stringResource(R.string.pulse_more_entry_title),
+                                onOpenPersonalPulse,
+                                caption = stringResource(R.string.pulse_more_entry_subtitle),
+                            )
+                            TownHairline(startInset = 37.dp)
                             if (onOpenHelpers != null) {
                                 WorkspaceRow(R.drawable.ic_town_sparkles, stringResource(R.string.helpers_title), onOpenHelpers) {
                                     HelperFaces(core, library)

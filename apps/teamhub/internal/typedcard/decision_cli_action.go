@@ -19,7 +19,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -713,4 +715,91 @@ func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (st
 		return id, status, &exp, expired, view, nil
 	}
 	return id, status, nil, expired, view, nil
+}
+
+// LookupCliActionConfirmationReplay checks whether an existing room-agent or
+// shared domain idempotency record already exists for (roomID,
+// agentManagementID, idempotencyKey, sharedKey) without creating a decision
+// card or mutating idempotency state.
+//
+// Lock ordering matches CreateDecision (room-membership -> room-agent
+// idempotency key -> shared domain idempotency key) so concurrent retries
+// serialize cleanly with in-flight card creation.
+func (s *Service) LookupCliActionConfirmationReplay(
+	ctx context.Context,
+	roomID, agentManagementID, idempotencyKey string,
+	requestHash []byte,
+	principal *agentcredential.Principal,
+	sharedKey *idempotency.Key,
+) (CreateResult, bool, error) {
+	if s == nil || strings.TrimSpace(idempotencyKey) == "" {
+		return CreateResult{}, false, nil
+	}
+	if s.pool == nil && s.txBeginner == nil {
+		return CreateResult{}, false, errors.New("typed card service is unavailable")
+	}
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	defer tx.Rollback(ctx)
+
+	operation := "createAgentMessage:" + roomID
+	authority, replay, found, err := lockCreateReplayByRoomAgent(ctx, tx, roomID, agentManagementID, operation, idempotencyKey, requestHash)
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	if err := (DecisionCommand{Principal: principal}).revalidatePrincipal(ctx, tx, authority, agentManagementID, found); err != nil {
+		return CreateResult{}, false, err
+	}
+	if found {
+		var (
+			status  string
+			expired bool
+		)
+		if replay.DecisionID, status, replay.ExpiresAt, expired, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
+			return CreateResult{}, false, err
+		}
+		if status != "pending" || expired {
+			return CreateResult{}, false, ErrConflict
+		}
+		return replay, true, nil
+	}
+	if sharedKey != nil && sharedKey.Key != "" {
+		if err := idempotency.Lock(ctx, tx, *sharedKey); err != nil {
+			return CreateResult{}, false, err
+		}
+		sharedReplay, sharedFound, sharedErr := idempotency.Lookup(ctx, tx, *sharedKey, requestHash)
+		if errors.Is(sharedErr, idempotency.ErrConflict) {
+			return CreateResult{}, false, ErrIdempotencyConflict
+		}
+		if sharedErr != nil {
+			return CreateResult{}, false, sharedErr
+		}
+		if sharedFound {
+			var (
+				status       string
+				expired      bool
+				decision     string
+				expiresAt    *time.Time
+				decisionView json.RawMessage
+			)
+			if decision, status, expiresAt, expired, decisionView, err = decisionMetaOfMessage(ctx, tx, sharedReplay.ResourceID); err != nil {
+				return CreateResult{}, false, err
+			}
+			if status != "pending" || expired {
+				return CreateResult{}, false, ErrConflict
+			}
+			return CreateResult{
+				Status:       sharedReplay.Status,
+				Body:         sharedReplay.Body,
+				Replay:       true,
+				MessageID:    sharedReplay.ResourceID,
+				DecisionID:   decision,
+				ExpiresAt:    expiresAt,
+				DecisionView: decisionView,
+			}, true, nil
+		}
+	}
+	return CreateResult{}, false, nil
 }

@@ -3,9 +3,11 @@
 package native
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
@@ -170,8 +172,11 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		h.recordAtSnapshot("ExecStandardToPostCheck", "", "", nil, "", preCall)
 		h.callPhase = "client_entering"
 		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preCall)
+		h.activeSnapGrantHeader = arr.reqGrantHeader
 		h.callPhase = "client_dispatching"
-		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", preCall)
+		acqSnap := preCall
+		acqSnap.snapGrant = h.snapGrantForHeader(arr.reqGrantHeader, preCall.liveGrant, preCall.grantState, arr.observedAt)
+		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", acqSnap)
 		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
 	case res := <-done:
@@ -240,6 +245,7 @@ func (h *formalTraceHarness) recordAdmit(stepAction, callDigest string, preCall 
 
 func (h *formalTraceHarness) settleIdleFromResult(res runToolResult, stepAction, callDigest, actionName string) {
 	h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
+	h.activeSnapGrantHeader = ""
 	h.lastResultAction = stepAction
 	if stepAction == "write" {
 		h.lastWriteDigest = callDigest
@@ -303,8 +309,11 @@ func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, exp
 		h.recordAtSnapshot("ReviewResolveAllow", "", "", nil, "", preResolve)
 		h.callPhase = "client_entering"
 		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preResolve)
+		h.activeSnapGrantHeader = arr.reqGrantHeader
 		h.callPhase = "client_dispatching"
-		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", preResolve)
+		acqSnap := preResolve
+		acqSnap.snapGrant = h.snapGrantForHeader(arr.reqGrantHeader, preResolve.liveGrant, preResolve.grantState, arr.observedAt)
+		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", acqSnap)
 		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
 	case res := <-done:
@@ -355,6 +364,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		if arr.reqDigestLabel != callDigest || arr.reqDigestHex != h.canonicalHexByDigest[callDigest] {
 			h.t.Fatalf("write HTTP digest mismatch: got label=%q hex=%q, want label=%q", arr.reqDigestLabel, arr.reqDigestHex, callDigest)
 		}
+		h.lastWriteGrantGen = arr.reqGrantGen
 		h.callPhase = "write_inflight"
 	} else {
 		if arr.kind != "status" || arr.reqReceipt != expectedReq.Receipt || arr.reqDigestHex != "" {
@@ -381,10 +391,12 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 			h.settleIdleFromResult(res, "status", "none", "StatusHttpDenied")
 		case obs.statusCode == http.StatusConflict && res.state == runcommunication.Conflict:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
+			h.activeSnapGrantHeader = ""
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "conflict", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "conflict")
 		case isHTTPUncertainStatus(obs.statusCode, obs.respState) && res.state == runcommunication.Unknown:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
+			h.activeSnapGrantHeader = ""
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "unknown", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "unknown")
 		default:
@@ -415,12 +427,17 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		} else if committed {
 			h.inflightWriteDigest = "none"
 		}
+		h.activeSnapGrantHeader = ""
 		preReceipt := h.captureSnapshot()
 		preReceipt.receipts = int(h.httpReceipts.Load()) - 1
 		h.callPhase = "write_receipt_check"
 		h.recordAtSnapshot("WriteHttpUncertain", "", "", &committed, "", preReceipt)
+		h.activeSnapGrantHeader = recArr.reqGrantHeader
+		h.lastReceiptGrantGen = recArr.reqGrantGen
 		h.callPhase = "receipt_dispatching"
-		h.recordAtSnapshot("ReceiptAcquireGrant", "", "", nil, "", preReceipt)
+		recAcqSnap := preReceipt
+		recAcqSnap.snapGrant = h.snapGrantForHeader(recArr.reqGrantHeader, preReceipt.liveGrant, preReceipt.grantState, recArr.observedAt)
+		h.recordAtSnapshot("ReceiptAcquireGrant", "", "", nil, "", recAcqSnap)
 		h.callPhase = "receipt_inflight"
 		h.record("ReceiptSendHttp", "", "", nil, "")
 
@@ -467,6 +484,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 				h.inflightWriteDigest = "none"
 			}
 			h.callPhase = "write_receipt_check"
+			h.activeSnapGrantHeader = ""
 			h.record("WriteHttpUncertain", "", "", &committed, "")
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptSkipInvalidCtxOrGrant")
 		default:
@@ -743,6 +761,109 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 			h := newFormalTraceHarness(t, "standard", 0, 0)
 			h.runCall(callPlan{tool: "teamhub_run_status", arguments: `{"receipt":"invalid"}`})
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
+		{"31_w2_gate_close_inflight_cancels_call_ctx", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			c := wCall("d1", permission.Allow, "503", false, "match")
+			c.inFlight = (*formalTraceHarness).gateClose
+			h.runCall(c)
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
+		{"32_w3_cli_decline_inflight_cancels_call_ctx", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "standard", 0, 0)
+			c := wCall("d1", permission.Allow, "503", false, "match")
+			c.inFlight = (*formalTraceHarness).cliDecline
+			h.runCall(c)
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
+		{"33_valid_to_valid_half_ttl_renewal", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			// Half-TTL valid-to-valid renewal advances live grant from gen-1 to gen-2.
+			h.renewSuccess()
+			c := wCall("d1", permission.Allow, "503", true, "match")
+			// Second valid-to-valid renewal while write (carrying gen-2) is in flight advances live grant to gen-3.
+			c.inFlight = (*formalTraceHarness).renewSuccess
+			res := h.runCall(c)
+			if res.state != runcommunication.Confirmed {
+				t.Fatalf("valid-to-valid renewal receipt = %q, want confirmed", res.state)
+			}
+			if h.lastWriteGrantGen != 2 || h.lastReceiptGrantGen != 3 {
+				t.Fatalf("observed grant generations write=%d receipt=%d, want write=2 receipt=3", h.lastWriteGrantGen, h.lastReceiptGrantGen)
+			}
+			return h.steps
+		}},
+		{"34_transport_dead_then_deadhook_close", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			hookEntered := make(chan struct{})
+			releaseHook := make(chan struct{})
+			hookDone := make(chan struct{})
+			tr := &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+			tr.setDeadHook(func() {
+				close(hookEntered)
+				<-releaseHook
+				if current := h.proc.currentOp(); current != nil {
+					current.closeRunTools()
+				}
+				close(hookDone)
+			})
+			h.proc.transport = tr
+			c := wCall("d1", permission.Allow, "503", false, "match")
+			c.inFlight = func(h *formalTraceHarness) {
+				// Register a real derived child callCtx via beginRunToolCall so
+				// captureSnapshot observes childCtx.Err() directly rather than inferring flags.
+				childCtx, releaseChild, ok := h.op.beginRunToolCall(h.probeCall())
+				if !ok {
+					t.Fatal("expected beginRunToolCall for active child context observer")
+				}
+				h.observedChildCtx = childCtx
+				defer func() {
+					h.observedChildCtx = nil
+					releaseChild()
+				}()
+
+				failDone := make(chan struct{})
+				hookReleased := false
+				defer func() {
+					if !hookReleased {
+						close(releaseHook)
+					}
+					recvWithin(t, failDone, "codexTransport.fail cleanup")
+				}()
+				go func() {
+					tr.fail(errCodexChildGone)
+					close(failDone)
+				}()
+
+				// Phase 1: codexTransport.fail closed t.dead and entered the installed deadHook,
+				// paused strictly before closeRunTools() runs.
+				recvWithin(t, hookEntered, "installed deadHook entry")
+				if h.op.liveRunCall(h.probeCall()) {
+					t.Fatal("expected liveRunCall=false immediately after close(t.dead)")
+				}
+				if childCtx.Err() != nil {
+					t.Fatalf("expected active child callCtx still live before deadHook runs closeRunTools, got %v", childCtx.Err())
+				}
+				h.record("GateClose", "", "", nil, "")
+
+				// Phase 2: release the installed deadHook so it invokes op.closeRunTools(),
+				// cancelling the real derived child callCtx while leaving parent streamCtx live.
+				hookReleased = true
+				close(releaseHook)
+				recvWithin(t, hookDone, "installed deadHook completion")
+				recvWithin(t, failDone, "codexTransport.fail return")
+				if !errors.Is(childCtx.Err(), context.Canceled) {
+					t.Fatalf("expected installed deadHook closeRunTools to cancel child callCtx, got %v", childCtx.Err())
+				}
+				if h.op.streamCtx.Err() != nil {
+					t.Fatalf("parent streamCtx must remain live, got %v", h.op.streamCtx.Err())
+				}
+				h.record("GateClose", "", "", nil, "")
+			}
+			h.runCall(c)
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
 			return h.steps
 		}},
 	}

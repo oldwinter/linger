@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -64,6 +62,12 @@ type CliConfirmationSpec struct {
 	// into the idempotency request hash without altering the frozen execution
 	// digest or sanitized Sponsor-facing card view.
 	RequestFingerprint string
+	// ExcludeExpectedStateVersionFromIdempotencyHash omits ExpectedStateVersion
+	// (live server state) from the idempotency request hash while keeping it
+	// inside the frozen card ActionDigest for Sponsor-approval TOCTOU checks.
+	// Callers setting this must bind any caller-supplied expected_state_version
+	// in RequestFingerprint.
+	ExcludeExpectedStateVersionFromIdempotencyHash bool
 }
 
 // CliPendingConfirmationResponse is the unified HTTP 200 receipt returned when
@@ -761,48 +765,8 @@ func (a *App) createAndWriteCliConfirmation(
 	spec CliConfirmationSpec,
 ) bool {
 	ctx := c.Request.Context()
-	// Hard pre-card security gates: external non-Owner, read_only_sweep, and
-	// alter_ego Task contexts must fail closed with HTTP 403 and NEVER open a card.
-	if auth.ExternalAttribution.ExternalNonOwner {
-		a.writeCliFacadeAuthError(c, spec.ActionCode, agentauth.ErrExternalNonOwnerForbidden)
-		return false
-	}
-	if auth.IsReadOnlySweep() {
-		a.writeCliFacadeAuthError(c, spec.ActionCode, agentauth.ErrReadOnlySweepForbidden)
-		return false
-	}
-	if auth.ParticipantTaskID != "" {
-		a.writeCliFacadeAuthError(c, spec.ActionCode, agentauth.ErrTaskContextForbidden)
-		return false
-	}
-	if auth.Principal == nil || strings.TrimSpace(auth.SponsorActorID) == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Confirmation requires a Human Sponsor")
-		return false
-	}
-	if spec.HostOwnerRequired {
-		if strings.TrimSpace(auth.SponsorAccountID) == "" {
-			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Confirmation requires the deployment host owner")
-			return false
-		}
-		hostOwnerAccountID, err := a.resolveDeploymentHostOwnerAccountID(ctx)
-		if errors.Is(err, pgx.ErrNoRows) {
-			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Confirmation requires the deployment host owner")
-			return false
-		}
-		if err != nil {
-			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Confirmation is temporarily unavailable")
-			return false
-		}
-		if strings.TrimSpace(hostOwnerAccountID) == "" ||
-			subtle.ConstantTimeCompare([]byte(auth.SponsorAccountID), []byte(hostOwnerAccountID)) != 1 {
-			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Confirmation requires the deployment host owner")
-			return false
-		}
-	}
-
-	roomID, err := a.resolveCliConfirmationRoom(ctx, auth)
-	if err != nil || strings.TrimSpace(roomID) == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Run this command from a chat its sponsor can see to request confirmation")
+	roomID, ok := a.authorizeCliConfirmationAccess(c, auth, spec)
+	if !ok {
 		return false
 	}
 
@@ -825,14 +789,7 @@ func (a *App) createAndWriteCliConfirmation(
 
 	sanitizedRationale := SanitizeAgentRationale(spec.AgentRationale)
 	sanitizedTarget := SanitizeAgentRationale(spec.TargetSummary)
-	sanitizedSummary := SanitizeAgentRationale(spec.ActionSummary)
-	if sanitizedSummary == "" {
-		if sanitizedTarget != "" {
-			sanitizedSummary = sanitizedTarget
-		} else {
-			sanitizedSummary = req.ActionCode
-		}
-	}
+	sanitizedSummary := sanitizedCliConfirmationSummary(spec)
 	var sanitizedDiff []typedcard.CliActionDiffItem
 	if len(spec.FrozenDiff) > 0 {
 		sanitizedDiff = make([]typedcard.CliActionDiffItem, 0, len(spec.FrozenDiff))
@@ -878,11 +835,11 @@ func (a *App) createAndWriteCliConfirmation(
 	if key == "" {
 		key = "cli-action-confirmation-" + idgen.New("request")
 	}
-	hashInput := roomID + "\x00" + digest
-	if spec.RequestFingerprint != "" {
-		hashInput += "\x00" + spec.RequestFingerprint
+	hash, err := computeCliConfirmationRequestHash(roomID, auth, spec, digest)
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Confirmation request parameters are invalid")
+		return false
 	}
-	hash := sha256.Sum256([]byte(hashInput))
 	cardCtx := messagecreation.WithRunClaim(ctx, "")
 	card, err := a.createCliConfirmationDecision(cardCtx, roomID, auth.AgentID, key, hash[:], typedcard.DecisionCommand{
 		Principal:            auth.Principal,
@@ -903,37 +860,19 @@ func (a *App) createAndWriteCliConfirmation(
 		return false
 	}
 
-	expiresAt := ""
-	if card.ExpiresAt != nil && !card.ExpiresAt.IsZero() {
-		expiresAt = card.ExpiresAt.UTC().Format(time.RFC3339)
-	}
-	a.log().InfoContext(ctx, "cli_action_confirmation.issued",
-		"request_id", requestIDOrNew(c),
-		"decision_id", card.DecisionID,
-		"room_id", roomID,
-		"message_id", card.MessageID,
-		"tenant_id", auth.TenantID,
-		"agent_actor_id", auth.AgentActorID,
-		"sponsor_actor_id", auth.SponsorActorID,
-		"action_code", req.ActionCode,
-		"domain", req.Domain,
-		"risk_level", view.RiskLevel,
-		"action_digest", digest,
-		"computer_id", req.ComputerID,
-		"host_owner_required", req.HostOwnerRequired,
-		"replay", card.Replay,
+	a.writeCliConfirmationReceipt(
+		c,
+		auth,
+		roomID,
+		req.ActionCode,
+		req.Domain,
+		view.RiskLevel,
+		digest,
+		req.ComputerID,
+		req.HostOwnerRequired,
+		sanitizedSummary,
+		card,
 	)
-
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, CliPendingConfirmationResponse{
-		Status:            "pending_confirmation",
-		ApprovalRequestID: card.DecisionID,
-		RoomID:            roomID,
-		MessageID:         card.MessageID,
-		ExpiresAt:         expiresAt,
-		ActionCode:        req.ActionCode,
-		ActionSummary:     sanitizedSummary,
-	})
 	return true
 }
 

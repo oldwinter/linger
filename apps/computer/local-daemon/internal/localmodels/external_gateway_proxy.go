@@ -382,6 +382,8 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 
 			stripExternalGatewayClientHeaders(pr.Out.Header)
+			pr.Out.Header.Del("Trailer")
+			pr.Out.Trailer = nil
 
 			if lease, ok := pr.In.Context().Value(extgwCtxKeyLease).(*externalGatewayLeaseRecord); ok && lease != nil {
 				pr.Out.Header.Set(ExternalGatewayHeaderSession, lease.magpieSessionID)
@@ -669,6 +671,11 @@ func (p *ExternalGatewayProxy) serveHTTP(
 		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Cross-origin requests are not allowed.")
 		return
 	}
+	if len(r.Header.Values("Upgrade")) > 0 {
+		w.Header().Set("Connection", "close")
+		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Protocol upgrade requests are not allowed.")
+		return
+	}
 	if isBrowserFetchRequest(r) {
 		writeExternalGatewayJSONError(w, r, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Browser fetch requests are not allowed.")
 		return
@@ -858,8 +865,10 @@ func (p *ExternalGatewayProxy) serveHTTP(
 	cleanReq.RequestURI = ""
 	if airlockRT, active, unavailable := rt.resolveAirlockRoundTripper(); active {
 		if unavailable {
-			if (cleanReq.Method == http.MethodGet || cleanReq.Method == http.MethodHead || cleanReq.Method == http.MethodOptions) &&
-				(cleanReq.ContentLength != 0 || len(cleanReq.TransferEncoding) > 0) {
+			if len(r.Header.Values("Trailer")) > 0 || len(r.Trailer) > 0 ||
+				((cleanReq.Method == http.MethodGet || cleanReq.Method == http.MethodHead || cleanReq.Method == http.MethodOptions) &&
+					(cleanReq.ContentLength != 0 || len(cleanReq.TransferEncoding) > 0)) {
+				w.Header().Set("Connection", "close")
 				closeProxyConnIfUnread(w, cleanReq)
 				if r.Context().Err() != nil {
 					http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
@@ -878,7 +887,7 @@ func (p *ExternalGatewayProxy) serveHTTP(
 			targetHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(p.UpstreamPort()))
 			targetBase := &url.URL{Scheme: "http", Host: targetHost}
 			var handled bool
-			cleanReq, handled = airlockRT.PrepareServerReadOnlyRequest(w, cleanReq, targetBase)
+			cleanReq, handled = airlockRT.PrepareServerRequest(w, r, cleanReq, targetBase)
 			if handled {
 				return
 			}

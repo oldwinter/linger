@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { lazy, StrictMode } from "react";
 import {
   createMemoryRouter,
   MemoryRouter,
@@ -368,21 +369,20 @@ describe("AboutSettingsPage", () => {
       within(channelGroup).getByRole("radio", { name: "Stable" }),
     ).toHaveAttribute("aria-checked", "true");
     fireEvent.click(within(channelGroup).getByRole("radio", { name: "Daily" }));
-    await waitFor(() =>
-      expect(setPreferences).toHaveBeenCalledWith({ channel: "daily" }),
-    );
-    expect(screen.getByText(/One version a day at 04:00 CST/i)).toBeVisible();
+    expect(
+      await screen.findByText(/One version a day at 04:00 CST/i),
+    ).toBeVisible();
+    expect(setPreferences).toHaveBeenCalledWith({ channel: "daily" });
 
     // Toggle automatic background download off.
     const autoDownloadSwitch = screen.getByRole("switch", {
       name: "Download updates automatically",
     });
     fireEvent.click(autoDownloadSwitch);
-    await waitFor(() =>
-      expect(setPreferences).toHaveBeenCalledWith({
-        autoDownloadUpdates: false,
-      }),
-    );
+    await waitFor(() => expect(autoDownloadSwitch).not.toBeChecked());
+    expect(setPreferences).toHaveBeenCalledWith({
+      autoDownloadUpdates: false,
+    });
 
     // Emit a manual-download available update and verify Download button triggers download().
     act(() => {
@@ -892,7 +892,9 @@ describe("AboutSettingsPage", () => {
 
       expect(await screen.findByText("v0.10.4")).toBeVisible();
       expect(
-        screen.getByText("You are up to date on the Every version channel."),
+        await screen.findByText(
+          "You are up to date on the Every version channel.",
+        ),
       ).toBeVisible();
 
       const heroActions = screen.getByTestId("about-hero-actions");
@@ -1133,6 +1135,7 @@ describe("AboutSettingsPage", () => {
         name: "Try again",
       });
       expect(inlineRetry).toBeVisible();
+      await waitFor(() => expect(inlineRetry).toBeEnabled());
 
       // 4. New version found: automatically triggers modal open AND renders prominent upgrade card.
       fireEvent.click(inlineRetry);
@@ -1697,6 +1700,58 @@ describe("AboutSettingsPage", () => {
     expect(screen.queryByText("Update preferences saved.")).toBeNull();
   });
 
+  it("keeps technical diagnostics open and renders Last manifest URL once delayed getInfo hydrates", async () => {
+    let resolveInfo!: (info: DesktopAboutInfo) => void;
+    const malformedInfo = {
+      ...sampleAboutInfo(),
+      updateDiagnostics: {
+        ...sampleAboutInfo().updateDiagnostics,
+        lastManifestUrl: { url: "https://example.test/manifest.json" },
+      },
+    } as unknown as DesktopAboutInfo;
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(
+          () =>
+            new Promise<DesktopAboutInfo>((resolve) => {
+              resolveInfo = resolve;
+            }),
+        ),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => malformedInfo),
+      },
+    };
+
+    renderAboutPage();
+    expect(await screen.findByText("v0.3.12")).toBeVisible();
+
+    // User expands technical diagnostics before async getInfo() resolves.
+    const summary = screen.getByText("Technical & update diagnostics");
+    const details = summary.closest("details");
+    expect(details).not.toBeNull();
+    fireEvent.click(summary);
+    expect(details?.open).toBe(true);
+    expect(screen.queryByText("Last manifest URL")).toBeNull();
+
+    await act(async () => {
+      resolveInfo(malformedInfo);
+    });
+
+    expect(details?.open).toBe(true);
+    expect(await screen.findByText("Last manifest URL")).toBeVisible();
+  });
+
   it("surfaces localized actionFailed on raw IPC rejection without onState failure and avoids double alerts when onState already reported failure (P2-7)", async () => {
     const info = sampleAboutInfo();
     let pushState: ((next: DesktopUpdateState) => void) | undefined;
@@ -1740,7 +1795,7 @@ describe("AboutSettingsPage", () => {
 
     renderAboutPage();
     const heroActions = await screen.findByTestId("about-hero-actions");
-    const restartToUpdateBtn = within(heroActions).getByRole("button", {
+    const restartToUpdateBtn = await within(heroActions).findByRole("button", {
       name: "Restart to update",
     });
     expect(restartToUpdateBtn).toHaveAttribute("data-voice-risk", "never");
@@ -1757,6 +1812,9 @@ describe("AboutSettingsPage", () => {
     rejectWithState = true;
     fireEvent.click(restartToUpdateBtn);
     await waitFor(() => expect(install).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByRole("button", { name: "Try again" }),
+    ).toBeEnabled();
     expect(screen.queryByTestId("about-update-action-error")).toBeNull();
     expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
@@ -2362,7 +2420,9 @@ describe("AboutSettingsPage", () => {
   it("opens Update Sheet on downloading without a duplicate check() and releases AboutSettingsPage check lock when Cancel Download runs from the sheet", async () => {
     const info = sampleAboutInfo();
     const listeners = new Set<(next: DesktopUpdateState) => void>();
+    let currentState: DesktopUpdateState = { kind: "idle" };
     const pushState = (next: DesktopUpdateState) => {
+      currentState = next;
       for (const cb of [...listeners]) cb(next);
     };
     let checkCalls = 0;
@@ -2391,7 +2451,7 @@ describe("AboutSettingsPage", () => {
         restartApp: vi.fn(async () => undefined),
       },
       update: {
-        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        getState: vi.fn(async () => currentState),
         getInfo: vi.fn(async () => ({
           shellVersion: "0.3.12",
           appVersion: "0.3.12",
@@ -2432,7 +2492,7 @@ describe("AboutSettingsPage", () => {
       name: "Check for updates",
     });
 
-    // 1. Start a hung manual check in AboutSettingsPage -> state enters downloading -> sheet opens.
+    // 1. Start a hung manual check in AboutSettingsPage -> state enters downloading -> sheet opens even before lazy runtime finishes mounting.
     fireEvent.click(checkBtn);
     expect(check).toHaveBeenCalledTimes(1);
 
@@ -2472,6 +2532,166 @@ describe("AboutSettingsPage", () => {
       resolveCheck1();
       resolveCheck2();
     });
+  });
+
+  it("buffers a cold-start open-sheet request under StrictMode until DesktopUpdateRuntime mounts and stays closed after dismissing", async () => {
+    const info = sampleAboutInfo();
+    const listeners = new Set<(next: DesktopUpdateState) => void>();
+    let currentState: DesktopUpdateState = { kind: "idle" };
+    const pushState = (next: DesktopUpdateState) => {
+      currentState = next;
+      for (const cb of [...listeners]) cb(next);
+    };
+    const check = vi.fn(async () => undefined);
+
+    // Deterministically suspend the lazy runtime chunk so this test exercises
+    // cold-start buffering regardless of module cache warmth or test order.
+    type RuntimeModule =
+      typeof import("@/features/desktop-update/desktop-update-runtime");
+    let resolveDeferredRuntime!: (mod: {
+      default: RuntimeModule["DesktopUpdateRuntime"];
+    }) => void;
+    const DeferredRuntime = lazy(
+      () =>
+        new Promise<{ default: RuntimeModule["DesktopUpdateRuntime"] }>(
+          (resolve) => {
+            resolveDeferredRuntime = resolve;
+          },
+        ),
+    );
+
+    // Hold the runtime's initial getState() call behind a deferred gate to
+    // prove replaying the buffered open never flashes a false "up to date" state.
+    let deferGetState = false;
+    const pendingGetStateResolvers: Array<(state: DesktopUpdateState) => void> =
+      [];
+    const getState = vi.fn(() => {
+      if (!deferGetState) {
+        return Promise.resolve(currentState);
+      }
+      return new Promise<DesktopUpdateState>((resolve) => {
+        pendingGetStateResolvers.push(resolve);
+      });
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState,
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+          };
+        },
+        check,
+        cancelDownload: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ExperimentalFeaturesProvider accountId="test">
+              <MemoryRouter>
+                <DesktopUpdateEntry runtimeComponent={DeferredRuntime} />
+                <AboutSettingsPage />
+              </MemoryRouter>
+            </ExperimentalFeaturesProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    fireEvent.click(
+      within(heroActions).getByRole("button", { name: "Check for updates" }),
+    );
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // Fire downloading while DeferredRuntime is guaranteed suspended.
+    act(() => {
+      pushState({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    });
+    expect(
+      within(heroActions).getByRole("button", { name: "Cancel download" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByTestId("desktop-update-orb")).toBeNull();
+
+    // Release DeferredRuntime while its initial getState() is still pending.
+    deferGetState = true;
+    const runtimeMod =
+      await import("@/features/desktop-update/desktop-update-runtime");
+    await act(async () => {
+      resolveDeferredRuntime({ default: runtimeMod.DesktopUpdateRuntime });
+    });
+
+    const hydratingSheet = await screen.findByTestId(
+      "desktop-update-sheet-inner",
+    );
+    expect(hydratingSheet).toHaveAttribute("data-state", "checking");
+    expect(within(hydratingSheet).queryByText(/up to date/i)).toBeNull();
+
+    deferGetState = false;
+    await act(async () => {
+      for (const resolve of pendingGetStateResolvers.splice(0)) {
+        resolve(currentState);
+      }
+    });
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(check).toHaveBeenCalledTimes(1);
+
+    // Closing the sheet must NOT reopen it on subsequent renders or state updates.
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    act(() => {
+      pushState({
+        kind: "downloading",
+        version: "0.4.0",
+        scope: "shell",
+        progress: {
+          bytesDownloaded: 1024,
+          bytesTotal: 4096,
+        },
+      });
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Unmounting and remounting must not leak any buffered open request.
+    view.unmount();
+    getState.mockImplementation(async () => currentState);
+    render(
+      <StrictMode>
+        <DesktopUpdateEntry />
+      </StrictMode>,
+    );
+    await screen.findByTestId("desktop-update-orb");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("prevents a late rejection from a superseded download cancel from clearing a newer cross-component cancel marker", async () => {
@@ -2567,6 +2787,8 @@ describe("AboutSettingsPage", () => {
     await screen.findByTestId("about-hero-actions");
 
     // 1. Open sheet and start Download A (download 1 hangs -> holds sheetActionInFlightRef).
+    // Even if LazyDesktopUpdateRuntime is still loading, DesktopUpdateEntry buffers mode="sheet"
+    // and finding dialog1 proves DesktopUpdateRuntime has mounted, subscribed, and hydrated getState().
     act(() => {
       window.dispatchEvent(
         new CustomEvent(DESKTOP_UPDATE_PANEL_OPEN_EVENT, {
