@@ -1,7 +1,6 @@
 import { localDateWindow, localTimeZone } from "./date.js";
 // Memory reconciles authorized raw Sessions; TeamHub owns item mutations.
 import { createHash } from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "@linger/service-kit";
 import { createTeamHubTrackingItemClient } from "@linger/wire-contracts/teamhub-internal/client";
@@ -12,6 +11,7 @@ import {
   sanitizeToolCallLeakText,
 } from "../structured-output-sanitize.js";
 import { loadAnotherMeSubjects } from "./collector.js";
+import { readSafeTextFile } from "./fs-utils.js";
 import { requestMemoryStructuredOutput } from "./llm.js";
 import { promptRoot } from "./paths.js";
 import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
@@ -244,9 +244,9 @@ export async function updateTrackingItems(
   );
   const creates = new Map<string, TrackingItemCreate>();
   const updates = new Map<string, S["TrackingItemUpdate"]>();
-  const system = await fs.readFile(
+  const system = await readSafeTextFile(
     path.join(promptRoot, "tracking", "tracking-items.md"),
-    "utf8",
+    { rootDir: promptRoot },
   );
   for (const part of sessionParts(input.sessions)) {
     const refs = new Map(part.map((s, i) => [`S${i + 1}`, s.path]));
@@ -612,9 +612,9 @@ export async function refreshPocketNoteTrackingItems(
     const fromNoteIds = new Set(fromNote.map((item) => item.id));
     const result = (await request({
       owner: input.owner,
-      system: await fs.readFile(
+      system: await readSafeTextFile(
         path.join(promptRoot, "tracking", "tracking-items.md"),
-        "utf8",
+        { rootDir: promptRoot },
       ),
       user: JSON.stringify({
         human: input.humanName,

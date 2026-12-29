@@ -609,7 +609,7 @@ export function EvolutionGenesisStrip({
                         y="50"
                       />
                       <circle
-                        className="fill-transparent stroke-transparent transition-all group-hover:fill-(--app-ink)/10 group-focus-visible:stroke-(--app-focus)"
+                        className="fill-transparent stroke-transparent transition-[fill,stroke] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none group-hover:fill-(--app-ink)/10 group-focus-visible:stroke-(--app-focus)"
                         cx={tick.x}
                         cy="64"
                         r="11.5"

@@ -11,6 +11,7 @@ import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../types.js";
 import {
   assertSafeSelfHostedUrl,
+  cancelSelfHostedResponseBody,
   fetchSelfHosted,
   selfHostedPath,
   SelfHostedUrlError,
@@ -183,25 +184,31 @@ export async function mattermostRequest<T>(
         started = true;
       },
     );
-    const responseConfirmedNotSent =
-      response.status >= 400 &&
-      response.status < 500 &&
-      response.status !== 408;
-    if (responseConfirmedNotSent)
-      await disarmAfterConfirmedNotSent(
-        options.disarmPhysicalSend,
-        options.path,
-        guarded.signal,
-      );
     let raw: Uint8Array;
     try {
-      raw =
-        (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
-        new Uint8Array();
-    } catch (error) {
+      const responseConfirmedNotSent =
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408;
       if (responseConfirmedNotSent)
-        throw apiError(options.path, response.status, undefined, false);
-      throw error;
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
+          options.path,
+          guarded.signal,
+        );
+      try {
+        raw =
+          (await readBoundedBytes(
+            response,
+            MATTERMOST_MAX_API_RESPONSE_BYTES,
+          )) ?? new Uint8Array();
+      } catch (error) {
+        if (responseConfirmedNotSent)
+          throw apiError(options.path, response.status, undefined, false);
+        throw error;
+      }
+    } finally {
+      cancelSelfHostedResponseBody(response);
     }
     let payload: unknown;
     try {
@@ -412,12 +419,22 @@ export async function mattermostDownloadFile(
       options.fetchImpl,
       options.lookupImpl,
     );
-    if (!response.ok)
-      throw apiError(path, response.status, undefined, response.status >= 500);
-    const bytes = await readBoundedBytes(
-      response,
-      options.maxBytes ?? 20 * 1024 * 1024,
-    );
+    let bytes: Uint8Array | undefined;
+    try {
+      if (!response.ok)
+        throw apiError(
+          path,
+          response.status,
+          undefined,
+          response.status >= 500,
+        );
+      bytes = await readBoundedBytes(
+        response,
+        options.maxBytes ?? 20 * 1024 * 1024,
+      );
+    } finally {
+      cancelSelfHostedResponseBody(response);
+    }
     if (!bytes)
       throw new MattermostPermanentError(
         "MEDIA_TOO_LARGE",
@@ -516,30 +533,36 @@ export async function mattermostUploadFile(
         started = true;
       },
     );
-    const responseConfirmedNotSent =
-      response.status >= 400 &&
-      response.status < 500 &&
-      response.status !== 408;
-    if (responseConfirmedNotSent)
-      await disarmAfterConfirmedNotSent(
-        options.disarmPhysicalSend,
-        `${MATTERMOST_API_PREFIX}/files`,
-        guarded.signal,
-      );
     let raw: Uint8Array;
     try {
-      raw =
-        (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
-        new Uint8Array();
-    } catch (error) {
+      const responseConfirmedNotSent =
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408;
       if (responseConfirmedNotSent)
-        throw apiError(
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
           `${MATTERMOST_API_PREFIX}/files`,
-          response.status,
-          undefined,
-          false,
+          guarded.signal,
         );
-      throw error;
+      try {
+        raw =
+          (await readBoundedBytes(
+            response,
+            MATTERMOST_MAX_API_RESPONSE_BYTES,
+          )) ?? new Uint8Array();
+      } catch (error) {
+        if (responseConfirmedNotSent)
+          throw apiError(
+            `${MATTERMOST_API_PREFIX}/files`,
+            response.status,
+            undefined,
+            false,
+          );
+        throw error;
+      }
+    } finally {
+      cancelSelfHostedResponseBody(response);
     }
     let payload: unknown;
     try {
@@ -645,7 +668,10 @@ export async function mattermostUploadFile(
 export async function testMattermostConnection(
   credentials: Record<string, unknown>,
   config: Record<string, unknown> | undefined,
-  deps: { readonly fetchImpl?: typeof fetch },
+  deps: {
+    readonly fetchImpl?: typeof fetch;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<ChannelConnectivityTestResult> {
   const serverUrl =
     typeof credentials.server_url === "string"
@@ -668,6 +694,7 @@ export async function testMattermostConnection(
       accessToken,
       allowPrivateNetwork,
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.signal ? { abortSignal: deps.signal } : {}),
     });
     return {
       ok: true,
@@ -698,8 +725,9 @@ export async function testMattermostConnection(
         message: error.message,
       };
     if (
-      error instanceof MattermostPreSendBlockedError ||
-      error instanceof AirgapBlockedError
+      error instanceof AirgapBlockedError ||
+      (error instanceof MattermostPreSendBlockedError &&
+        isNodeAirgapBlockingOutbound())
     )
       return {
         ok: false,

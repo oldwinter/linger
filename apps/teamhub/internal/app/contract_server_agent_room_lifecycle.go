@@ -614,8 +614,8 @@ func projectAgentRoomDetail(room httpapi.Room) teamhubagentapi.AgentRoomDetail {
 		val := string(*room.SideChatKind)
 		out.SideChatKind = &val
 	}
-	if room.Channel != nil && string(*room.Channel) != "" {
-		val := string(*room.Channel)
+	if room.Channel != nil && *room.Channel != "" {
+		val := *room.Channel
 		out.Channel = &val
 	}
 	if room.Participation != nil && string(*room.Participation) != "" {

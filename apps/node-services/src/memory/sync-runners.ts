@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import { sha256Hex } from "@linger/service-kit/node";
 import type { GenerateMeetingSummary } from "../meeting-summary.js";
 import { readIndexedWiki } from "./wiki-index.js";
@@ -10,11 +9,12 @@ import { assertDateString, localTimeZone } from "./date.js";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   collectionJsonOptions,
-  ensureDir,
   ensureSafeMemoryDirectory,
   markMemoryChanged,
   readRecoverableJsonFile,
+  readSafeTextFile,
   writeAtomicJsonFile,
+  writeAtomicTextFile,
 } from "./fs-utils.js";
 import { runValidatedMemoryModelUpdate } from "./llm.js";
 import {
@@ -320,8 +320,9 @@ export async function stageSessionRawForWiki(
     }
   }
   const content = `---\ntype: Session Evidence\ntitle: ${JSON.stringify(title)}\ndate: ${collection.date}\nsource_kind: ${collection.recording ? "meeting" : "room"}\nsession_identity:\n  represented_human_actor_id: ${JSON.stringify(subject.representedHumanActorId)}\n  represented_human_display_name: ${JSON.stringify(subject.representedHumanDisplayName)}\n  attribution_basis: ${collection.recording ? "unknown_transcript_speakers" : "message_author_actor_id"}\n  attachment_attribution_basis: unknown_transcript_speakers\nsources:\n  - resource: ${sessionSourceUri(collection)}\n---\n\n# ${title.replace(/[\r\n]/gu, " ")}\n\n## Authoritative Raw Evidence\n\n${transcript.trimEnd()}\n`;
-  await ensureDir(path.dirname(targetPath));
-  await fs.writeFile(targetPath, content);
+  await writeAtomicTextFile(targetPath, content, {
+    rootDir: options.memoryRoot,
+  });
   await markMemoryChanged(options.memoryRoot, subjectKey);
   await storeSessionSource(options.memoryRoot, collection);
   await filesystemMemoryTaskState.markWikiPending(
@@ -442,7 +443,7 @@ export async function writeWeeklyReport(
   ): Promise<MemoryUpdateOutput> => {
     const catalog = weeklySourceCatalog(collection);
     const report = parseReportOutput<WeeklyReportOutput>(
-      await fs.readFile(outputPath, "utf8"),
+      await readSafeTextFile(outputPath, { rootDir: options.memoryRoot }),
       weeklyReportSchema(catalog.map(({ sourceRef }) => sourceRef)),
       "Weekly",
     );
@@ -779,7 +780,7 @@ async function readExistingSessionFile(
   try {
     return {
       path: logicalMemoryPath(memoryRoot, input.memorySubjectKey, filePath),
-      content: await fs.readFile(filePath, "utf8"),
+      content: await readSafeTextFile(filePath, { rootDir: memoryRoot }),
     };
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return undefined;
@@ -843,6 +844,8 @@ export async function loadWeeklyMemoryFiles(
     });
   };
 
+  const read = (filePath: string) =>
+    readSafeTextFile(filePath, { rootDir: memoryRoot });
   const dailyRoot = memoryFilePath(
     memoryRoot,
     memorySubjectKey,
@@ -852,12 +855,11 @@ export async function loadWeeklyMemoryFiles(
   for (const date of weekDates) {
     const filePath = path.join(dailyRoot, `${date}.md`);
     try {
-      await append(filePath, await fs.readFile(filePath, "utf8"));
+      await append(filePath, await read(filePath));
     } catch (error) {
       if (!isNodeError(error, "ENOENT")) throw error;
     }
   }
-
   const previousDynamicPath = memoryFilePath(
     memoryRoot,
     memorySubjectKey,
@@ -866,10 +868,7 @@ export async function loadWeeklyMemoryFiles(
     `${previousWeekStart}.md`,
   );
   try {
-    await append(
-      previousDynamicPath,
-      await fs.readFile(previousDynamicPath, "utf8"),
-    );
+    await append(previousDynamicPath, await read(previousDynamicPath));
   } catch (error) {
     if (!isNodeError(error, "ENOENT")) throw error;
   }

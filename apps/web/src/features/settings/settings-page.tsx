@@ -107,6 +107,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "labs",
   "point-chat",
   "mcp",
+  "plugins",
   "tools",
 ]);
 

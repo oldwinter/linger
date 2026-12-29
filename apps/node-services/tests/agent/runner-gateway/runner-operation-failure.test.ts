@@ -515,3 +515,160 @@ it("preserves account_email and executable_override metadata on Antigravity rate
     executable_override_source: "env",
   });
 });
+
+it("logs whitelist-only pre-admission failureDetail in metadata mode while omitting free-form details", async () => {
+  vi.stubEnv("AGENT_LOG_LEVEL", "error");
+  setAgentLogOptions({ format: "json", content: "metadata" });
+  const output = vi.spyOn(console, "error").mockImplementation(() => {});
+
+  const runCase = async (
+    detail: string,
+    runRef: string,
+    preAdmission: boolean,
+    envelopeCode = "RUNTIME_EXECUTION_FAILED",
+  ) => {
+    const operation = new RunnerOperationState({
+      target: {
+        tenantId: fixture.tenant_id,
+        runnerId: fixture.runner_id,
+        agentId: fixture.agent_id,
+        executionContextKey: fixture.execution_context_key,
+        runtimeInstanceId: fixture.runtime_instance_id,
+        contextViewRef: fixture.context_view_ref,
+        workspaceGrantId: fixture.workspace_grant_id,
+        request: {
+          kind: "run.start",
+          runtime: { type: "pi" },
+          session: {
+            provider: "pi",
+            sessionId: "s-1",
+            lingerMaterialized: true,
+          },
+          session_options: { thread_name: "Test" },
+          input: { type: "text", text: "hello" },
+          run_context: { execution_run_ref: runRef, source_inbox_ids: [] },
+          run_resources: { mcp_servers: [] },
+        },
+      },
+      connectionEpoch: fixture.connection_epoch,
+      runnerRevision: fixture.runner_revision,
+      createId: () => randomUUID(),
+      runtimeAssignment: {
+        registrationId: fixture.registration_id,
+        assignmentRevision: fixture.assignment_revision,
+      },
+      send: async () => {},
+      cancelTimeoutMs: 1000,
+    });
+    const outcome = operation.handle().result.catch((error) => error);
+    const { error: _failure, stage: _stage, ...identity } = fixture;
+    if (!preAdmission) {
+      const accepted = parseDaemonToAgentEnvelope({
+        ...identity,
+        runtime_type: "pi",
+        operation_id: operation.start.operation_id,
+        execution_lease_id: operation.start.execution_lease_id,
+        type: "operation.accepted",
+        command_id: operation.start.command_id,
+        seq: 1,
+        runner_pid: 123,
+      });
+      if (accepted.type !== "operation.accepted")
+        throw new Error("Unexpected envelope");
+      await operation.receive(accepted);
+    }
+    const failed = parseDaemonToAgentEnvelope({
+      ...fixture,
+      runtime_type: "pi",
+      operation_id: operation.start.operation_id,
+      execution_lease_id: operation.start.execution_lease_id,
+      seq: preAdmission ? 1 : 2,
+      error: {
+        code: envelopeCode,
+        message: "TeamHub CLI configuration path is invalid: access is denied",
+        retryable: false,
+        failure: {
+          code: "execution_failed",
+          runtime_type: "pi",
+          runtime_version: "1.5.2",
+          detail,
+        },
+      },
+    });
+    if (failed.type !== "operation.failed")
+      throw new Error("Unexpected envelope");
+    await operation.receive(failed);
+    await outcome;
+  };
+
+  const preAdmissionDetail =
+    "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=permission_denied";
+  await runCase(preAdmissionDetail, "run-pre-admit", true);
+  await runCase(preAdmissionDetail, "run-post-admit-canonical", false);
+  await runCase("reason=timeout", "run-pre-admit-single-field", true);
+  await runCase(
+    "stage=unknown_stage; code=UNKNOWN_CODE; reason=bogus_reason",
+    "run-pre-admit-unknown-tokens",
+    true,
+  );
+  await runCase("Provider stderr: private user message", "run-freeform", false);
+  const contextDetail =
+    "stage=context_view; code=CONTEXT_VIEW_FAILED; reason=context_conflict";
+  await runCase(contextDetail, "run-context", true, "CONTEXT_VIEW_FAILED");
+  await runCase(contextDetail, "run-conflicting-code", true);
+  await runCase(
+    "stage=context_view; code=RUNTIME_EXECUTION_FAILED; reason=permission_denied",
+    "run-invalid-context-code",
+    true,
+  );
+  await runCase(
+    "stage=operation_resolve; code=CONTEXT_VIEW_FAILED; reason=permission_denied",
+    "run-invalid-resolve-code",
+    true,
+    "CONTEXT_VIEW_FAILED",
+  );
+
+  const entries = output.mock.calls
+    .map(([line]) => JSON.parse(String(line)))
+    .filter((row) => row.event === "runner.operation.failed");
+
+  expect(entries).toHaveLength(9);
+  expect(entries[0]).toMatchObject({
+    runId: "run-pre-admit",
+    failureCode: "execution_failed",
+    failureDetail: preAdmissionDetail,
+  });
+  expect(entries[0]).not.toHaveProperty("errorMessage");
+  expect(entries[1]).toMatchObject({
+    runId: "run-post-admit-canonical",
+    failureCode: "execution_failed",
+  });
+  expect(entries[1]).not.toHaveProperty("failureDetail");
+  expect(entries[2]).toMatchObject({
+    runId: "run-pre-admit-single-field",
+    failureCode: "execution_failed",
+  });
+  expect(entries[2]).not.toHaveProperty("failureDetail");
+  expect(entries[3]).toMatchObject({
+    runId: "run-pre-admit-unknown-tokens",
+    failureCode: "execution_failed",
+  });
+  expect(entries[3]).not.toHaveProperty("failureDetail");
+  expect(entries[4]).toMatchObject({
+    runId: "run-freeform",
+    failureCode: "execution_failed",
+  });
+  expect(entries[4]).not.toHaveProperty("failureDetail");
+  expect(entries[5]).toMatchObject({
+    runId: "run-context",
+    failureDetail: contextDetail,
+  });
+  expect(entries.slice(6).map((row) => row.runId)).toEqual([
+    "run-conflicting-code",
+    "run-invalid-context-code",
+    "run-invalid-resolve-code",
+  ]);
+  for (const entry of entries.slice(6)) {
+    expect(entry).not.toHaveProperty("failureDetail");
+  }
+});

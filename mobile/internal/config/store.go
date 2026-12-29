@@ -456,14 +456,26 @@ func (m *MemorySecretsBackend) Delete(key string) error {
 	return nil
 }
 
+// storedHostProfile wraps HostProfile in linger.hosts.v1 with its internal
+// HMAC workspace proof so atomic host rotations commit profile metadata and
+// rebound proofs together in one PreferencesBackend write without exposing
+// WorkspaceProof on HostProfile DTOs.
+type storedHostProfile struct {
+	HostProfile
+	WorkspaceProof         []byte `json:"workspace_proof,omitempty"`
+	WorkspaceProofMigrated bool   `json:"workspace_proof_migrated,omitempty"`
+}
+
 // Store manages saved HostProfiles, AppPreferences, and host secrets.
 type Store struct {
-	mu       sync.RWMutex
-	prefs    PreferencesBackend
-	secrets  SecretsBackend
-	hosts    []HostProfile
-	app      AppPreferences
-	roomOrgs map[string]RoomSidebarOrganization
+	mu                     sync.RWMutex
+	prefs                  PreferencesBackend
+	secrets                SecretsBackend
+	hosts                  []HostProfile
+	workspaceProofs        map[string][]byte
+	workspaceProofMigrated map[string]bool
+	app                    AppPreferences
+	roomOrgs               map[string]RoomSidebarOrganization
 }
 
 // NewStore creates a Store backed by prefs and secrets and loads existing data.
@@ -475,13 +487,50 @@ func NewStore(prefs PreferencesBackend, secrets SecretsBackend) *Store {
 		secrets = defaultSecretsBackend()
 	}
 	s := &Store{
-		prefs:    prefs,
-		secrets:  secrets,
-		app:      AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
-		roomOrgs: map[string]RoomSidebarOrganization{},
+		prefs:                  prefs,
+		secrets:                secrets,
+		workspaceProofs:        map[string][]byte{},
+		workspaceProofMigrated: map[string]bool{},
+		app:                    AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
+		roomOrgs:               map[string]RoomSidebarOrganization{},
 	}
 	s.Load()
 	return s
+}
+
+func cloneWorkspaceProofs(in map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(in))
+	for k, v := range in {
+		if len(v) > 0 {
+			out[k] = append([]byte(nil), v...)
+		}
+	}
+	return out
+}
+
+func cloneWorkspaceProofMigrated(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func (s *Store) persistHostsLocked(hosts []HostProfile, proofs map[string][]byte, migrated map[string]bool) error {
+	records := make([]storedHostProfile, len(hosts))
+	for i, h := range hosts {
+		rec := storedHostProfile{HostProfile: h}
+		if proof := proofs[h.ID]; len(proof) > 0 {
+			rec.WorkspaceProof = append([]byte(nil), proof...)
+			rec.WorkspaceProofMigrated = true
+		} else if migrated[h.ID] {
+			rec.WorkspaceProofMigrated = true
+		}
+		records[i] = rec
+	}
+	return s.prefs.Set(prefsHostsKey, records)
 }
 
 // Load reloads hosts and preferences from the underlying backend.
@@ -489,11 +538,29 @@ func (s *Store) Load() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var hosts []HostProfile
-	if s.prefs.Get(prefsHostsKey, &hosts) {
+	var stored []storedHostProfile
+	if s.prefs.Get(prefsHostsKey, &stored) {
+		hosts := make([]HostProfile, len(stored))
+		proofs := make(map[string][]byte, len(stored))
+		migrated := make(map[string]bool, len(stored))
+		for i := range stored {
+			h := stored[i].HostProfile
+			normalizeLoadedHostRelayMaps(&h)
+			hosts[i] = h
+			if len(stored[i].WorkspaceProof) > 0 {
+				proofs[h.ID] = append([]byte(nil), stored[i].WorkspaceProof...)
+				migrated[h.ID] = true
+			} else if stored[i].WorkspaceProofMigrated {
+				migrated[h.ID] = true
+			}
+		}
 		s.hosts = hosts
+		s.workspaceProofs = proofs
+		s.workspaceProofMigrated = migrated
 	} else {
 		s.hosts = nil
+		s.workspaceProofs = map[string][]byte{}
+		s.workspaceProofMigrated = map[string]bool{}
 	}
 
 	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
@@ -534,6 +601,19 @@ func (s *Store) Load() {
 	s.roomOrgs = orgs
 }
 
+func normalizeLoadedHostRelayMaps(h *HostProfile) {
+	if len(h.RelaySPKIPins) > 0 {
+		if normalized, err := relaytransport.NormalizeRelaySPKIPinsMap(h.RelaySPKIPins); err == nil && len(normalized) > 0 {
+			h.RelaySPKIPins = normalized
+		}
+	}
+	if len(h.RelayStaticPublicKeys) > 0 {
+		if normalized, err := relaytransport.NormalizeRelayStaticPublicKeysMap(h.RelayStaticPublicKeys); err == nil && len(normalized) > 0 {
+			h.RelayStaticPublicKeys = normalized
+		}
+	}
+}
+
 func cloneHostProfile(h HostProfile) HostProfile {
 	if len(h.RelayURLs) > 0 {
 		h.RelayURLs = append([]string(nil), h.RelayURLs...)
@@ -544,14 +624,14 @@ func cloneHostProfile(h HostProfile) HostProfile {
 	if len(h.VPNNoiseURLs) > 0 {
 		h.VPNNoiseURLs = append([]string(nil), h.VPNNoiseURLs...)
 	}
-	if len(h.RelaySPKIPins) > 0 {
+	if h.RelaySPKIPins != nil {
 		pins := make(map[string][]string, len(h.RelaySPKIPins))
 		for k, v := range h.RelaySPKIPins {
 			pins[k] = append([]string(nil), v...)
 		}
 		h.RelaySPKIPins = pins
 	}
-	if len(h.RelayStaticPublicKeys) > 0 {
+	if h.RelayStaticPublicKeys != nil {
 		keys := make(map[string]string, len(h.RelayStaticPublicKeys))
 		for k, v := range h.RelayStaticPublicKeys {
 			keys[k] = v
@@ -638,18 +718,21 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	if profile.Name == "" {
 		profile.Name = profile.ID
 	}
-	if profile.AddedAt.IsZero() {
-		profile.AddedAt = time.Now().UTC()
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	hosts := slices.Clone(s.hosts)
+	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
 	updated := false
 	for i := range hosts {
 		if s.hosts[i].ID == profile.ID {
 			if profile.AddedAt.IsZero() {
 				profile.AddedAt = s.hosts[i].AddedAt
+			}
+			if workspaceBindingChanged(s.hosts[i], profile) {
+				delete(nextProofs, profile.ID)
+				nextMigrated[profile.ID] = true
 			}
 			hosts[i] = cloneHostProfile(profile)
 			updated = true
@@ -657,12 +740,17 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 		}
 	}
 	if !updated {
+		if profile.AddedAt.IsZero() {
+			profile.AddedAt = time.Now().UTC()
+		}
 		hosts = append(hosts, cloneHostProfile(profile))
 	}
-	if err := s.prefs.Set(prefsHostsKey, hosts); err != nil {
+	if err := s.persistHostsLocked(hosts, nextProofs, nextMigrated); err != nil {
 		return err
 	}
 	s.hosts = hosts
+	s.workspaceProofs = nextProofs
+	s.workspaceProofMigrated = nextMigrated
 	return nil
 }
 
@@ -673,8 +761,12 @@ func (s *Store) UpdateHostRTT(id string, rttMs int) (bool, error) {
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].LastRTTMs = rttMs
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.LastRTTMs = rttMs
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -689,9 +781,13 @@ func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].Name = name
-			s.hosts[i].TailscaleURL = tailscaleURL
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.Name = name
+			candidate.TailscaleURL = tailscaleURL
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -708,20 +804,18 @@ func (s *Store) UpdateActiveHostIdentity(id, accountID, tenantID string) (curren
 		return false, nil
 	}
 	for i := range s.hosts {
-		h := &s.hosts[i]
-		if h.ID != id {
+		if s.hosts[i].ID != id {
 			continue
 		}
 		if accountID == "" {
-			accountID = h.AccountID
+			accountID = s.hosts[i].AccountID
 		}
-		if h.AccountID == accountID && h.TenantID == tenantID {
+		if s.hosts[i].AccountID == accountID && s.hosts[i].TenantID == tenantID {
 			return true, nil
 		}
-		oldAccount, oldTenant := h.AccountID, h.TenantID
-		h.AccountID, h.TenantID = accountID, tenantID
-		if err := s.prefs.Set(prefsHostsKey, s.hosts); err != nil {
-			h.AccountID, h.TenantID = oldAccount, oldTenant
+		candidate := cloneHostProfile(s.hosts[i])
+		candidate.AccountID, candidate.TenantID = accountID, tenantID
+		if err := s.commitHostMutationLocked(i, candidate); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -736,9 +830,10 @@ func (s *Store) RecordHostConnection(id string, rttMs int) error {
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].LastConnectedAt = time.Now().UTC()
-			s.hosts[i].LastRTTMs = rttMs
-			return s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.LastConnectedAt = time.Now().UTC()
+			candidate.LastRTTMs = rttMs
+			return s.commitHostMutationLocked(i, candidate)
 		}
 	}
 	return nil
@@ -773,6 +868,8 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		if update.RelayURL != nil {
 			h.setManualRelayURL(*update.RelayURL)
 		}
+		nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+		nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
 		if update.HostPublicKey != nil {
 			if publicKey != "" {
 				if err := s.ensureNoisePrivateKey(id); err != nil {
@@ -782,9 +879,11 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 			if h.HostPublicKey != publicKey {
 				// A different computer cannot inherit the old pairing proof.
 				// Leave the original workspace and its pending messages intact.
-				if err := s.ForgetWorkspaceProof(id); err != nil {
+				if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
 					return false, err
 				}
+				delete(nextProofs, id)
+				nextMigrated[id] = true
 				h.AddedAt = time.Now().UTC()
 				h.PhoneID, h.AccountID, h.AccountEmail, h.TenantID = "", "", "", ""
 			}
@@ -795,10 +894,12 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		}
 		hosts := slices.Clone(s.hosts)
 		hosts[i] = h
-		if err := s.prefs.Set(prefsHostsKey, hosts); err != nil {
+		if err := s.persistHostsLocked(hosts, nextProofs, nextMigrated); err != nil {
 			return false, err
 		}
 		s.hosts = hosts
+		s.workspaceProofs = nextProofs
+		s.workspaceProofMigrated = nextMigrated
 		return true, nil
 	}
 	return false, nil
@@ -854,6 +955,147 @@ func (h *HostProfile) SetAdvertisedRelays(urls []string) {
 	}
 }
 
+// HostRelayWelcomeUpdate groups all host metadata fields updated atomically
+// from a Noise_XK Welcome payload in a single persisted write.
+type HostRelayWelcomeUpdate struct {
+	LANNoiseURLs          []string
+	RelayURLs             []string
+	VPNNoiseURLs          []string
+	PhoneID               string
+	RelayHostID           string
+	RelaySPKIPins         map[string][]string
+	RelayStaticPublicKeys map[string]string
+	RebindWorkspaceProof  bool
+	WorkspaceKey          CredentialBinding
+}
+
+func (s *Store) commitHostMutationLocked(idx int, candidate HostProfile) error {
+	return s.commitHostAndProofMutationLocked(idx, candidate, s.workspaceProofs, s.workspaceProofMigrated)
+}
+
+func (s *Store) commitHostAndProofMutationLocked(
+	idx int,
+	candidate HostProfile,
+	nextProofs map[string][]byte,
+	nextMigrated map[string]bool,
+) error {
+	staged := make([]HostProfile, len(s.hosts))
+	copy(staged, s.hosts)
+	staged[idx] = candidate
+	if err := s.persistHostsLocked(staged, nextProofs, nextMigrated); err != nil {
+		return err
+	}
+	s.hosts[idx] = candidate
+	s.workspaceProofs = nextProofs
+	s.workspaceProofMigrated = nextMigrated
+	return nil
+}
+
+func mergeHostRelaySPKIPins(h *HostProfile, normalized map[string][]string) {
+	if len(normalized) == 0 {
+		return
+	}
+	if h.RelaySPKIPins == nil {
+		h.RelaySPKIPins = map[string][]string{}
+	}
+	for key, pins := range normalized {
+		for existingKey := range h.RelaySPKIPins {
+			if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
+				delete(h.RelaySPKIPins, existingKey)
+			}
+		}
+		h.RelaySPKIPins[key] = append([]string(nil), pins...)
+	}
+}
+
+func mergeHostRelayStaticPublicKeys(h *HostProfile, normalized map[string]string) {
+	if len(normalized) == 0 {
+		return
+	}
+	if h.RelayStaticPublicKeys == nil {
+		h.RelayStaticPublicKeys = map[string]string{}
+	}
+	for key, staticKey := range normalized {
+		for existingKey := range h.RelayStaticPublicKeys {
+			if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
+				delete(h.RelayStaticPublicKeys, existingKey)
+			}
+		}
+		h.RelayStaticPublicKeys[key] = staticKey
+	}
+}
+
+// ApplyHostRelayWelcomeUpdate applies all Welcome-advertised host updates
+// (SPKI pins, Noise static public keys, discovery URLs, PhoneID, and VPN Noise
+// URLs) onto a cloned profile and persists them in a single PreferencesBackend
+// write. In-memory state is swapped only after persistence succeeds.
+func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUpdate) (bool, error) {
+	var (
+		normalizedPins map[string][]string
+		normalizedKeys map[string]string
+		err            error
+	)
+	if len(update.RelaySPKIPins) > 0 {
+		normalizedPins, err = relaytransport.NormalizeRelaySPKIPinsMap(update.RelaySPKIPins)
+		if err != nil {
+			return false, err
+		}
+	}
+	if len(update.RelayStaticPublicKeys) > 0 {
+		normalizedKeys, err = relaytransport.NormalizeRelayStaticPublicKeysMap(update.RelayStaticPublicKeys)
+		if err != nil {
+			return false, err
+		}
+	}
+	var normalizedVPN []string
+	if update.VPNNoiseURLs != nil {
+		normalizedVPN = normalizeURLSlice(update.VPNNoiseURLs)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			prevPhoneID := s.hosts[i].PhoneID
+			candidate := cloneHostProfile(s.hosts[i])
+			mergeHostRelaySPKIPins(&candidate, normalizedPins)
+			mergeHostRelayStaticPublicKeys(&candidate, normalizedKeys)
+			if len(update.LANNoiseURLs) > 0 {
+				candidate.LANNoiseURLs = normalizeURLSlice(update.LANNoiseURLs)
+			}
+			candidate.SetAdvertisedRelays(update.RelayURLs)
+			if strings.TrimSpace(update.PhoneID) != "" {
+				candidate.PhoneID = strings.TrimSpace(update.PhoneID)
+			}
+			if strings.TrimSpace(update.RelayHostID) != "" {
+				candidate.RelayHostID = strings.TrimSpace(update.RelayHostID)
+			}
+			if update.VPNNoiseURLs != nil {
+				candidate.VPNNoiseURLs = normalizedVPN
+			}
+			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+			nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+			if candidate.PhoneID != prevPhoneID {
+				nextMigrated[id] = true
+				if update.RebindWorkspaceProof {
+					if proof := update.WorkspaceKey.proof(candidate); len(proof) > 0 {
+						nextProofs[id] = proof
+					} else {
+						delete(nextProofs, id)
+					}
+				} else {
+					delete(nextProofs, id)
+				}
+			}
+			if err := s.commitHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // UpdateHostRelayDiscovery updates dynamically advertised LAN Noise URLs, Relay
 // URLs, PhoneID, and RelayHostID received from a Noise_XK welcome payload.
 func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []string, phoneID, relayHostID string) (bool, error) {
@@ -861,17 +1103,28 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
+			prevPhoneID := s.hosts[i].PhoneID
+			candidate := cloneHostProfile(s.hosts[i])
 			if len(lanNoiseURLs) > 0 {
-				s.hosts[i].LANNoiseURLs = normalizeURLSlice(lanNoiseURLs)
+				candidate.LANNoiseURLs = normalizeURLSlice(lanNoiseURLs)
 			}
-			s.hosts[i].SetAdvertisedRelays(relayURLs)
+			candidate.SetAdvertisedRelays(relayURLs)
 			if strings.TrimSpace(phoneID) != "" {
-				s.hosts[i].PhoneID = strings.TrimSpace(phoneID)
+				candidate.PhoneID = strings.TrimSpace(phoneID)
 			}
 			if strings.TrimSpace(relayHostID) != "" {
-				s.hosts[i].RelayHostID = strings.TrimSpace(relayHostID)
+				candidate.RelayHostID = strings.TrimSpace(relayHostID)
 			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+			nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+			if candidate.PhoneID != prevPhoneID {
+				delete(nextProofs, id)
+				nextMigrated[id] = true
+			}
+			if err := s.commitHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -893,8 +1146,12 @@ func (s *Store) UpdateHostVPNNoiseURLs(id string, vpnNoiseURLs []string) (bool, 
 			if slices.Equal(s.hosts[i].VPNNoiseURLs, normalized) {
 				return false, nil
 			}
-			s.hosts[i].VPNNoiseURLs = normalized
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.VPNNoiseURLs = normalized
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -906,20 +1163,23 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 	if len(relayPins) == 0 {
 		return false, nil
 	}
+	normalized, err := relaytransport.NormalizeRelaySPKIPinsMap(relayPins)
+	if err != nil {
+		return false, err
+	}
+	if len(normalized) == 0 {
+		return false, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			if s.hosts[i].RelaySPKIPins == nil {
-				s.hosts[i].RelaySPKIPins = map[string][]string{}
+			candidate := cloneHostProfile(s.hosts[i])
+			mergeHostRelaySPKIPins(&candidate, normalized)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
 			}
-			for key, pins := range relayPins {
-				if key == "" || len(pins) == 0 {
-					continue
-				}
-				s.hosts[i].RelaySPKIPins[key] = append([]string(nil), pins...)
-			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			return true, nil
 		}
 	}
 	return false, nil
@@ -932,21 +1192,23 @@ func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]
 	if len(relayKeys) == 0 {
 		return false, nil
 	}
+	normalized, err := relaytransport.NormalizeRelayStaticPublicKeysMap(relayKeys)
+	if err != nil {
+		return false, err
+	}
+	if len(normalized) == 0 {
+		return false, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			if s.hosts[i].RelayStaticPublicKeys == nil {
-				s.hosts[i].RelayStaticPublicKeys = map[string]string{}
+			candidate := cloneHostProfile(s.hosts[i])
+			mergeHostRelayStaticPublicKeys(&candidate, normalized)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
 			}
-			for key, staticKey := range relayKeys {
-				trimmed := strings.TrimSpace(staticKey)
-				if key == "" || trimmed == "" {
-					continue
-				}
-				s.hosts[i].RelayStaticPublicKeys[key] = trimmed
-			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			return true, nil
 		}
 	}
 	return false, nil
@@ -963,16 +1225,20 @@ func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, w
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
+			candidate := cloneHostProfile(s.hosts[i])
 			r := replies
 			d := decisions
-			s.hosts[i].PushEnabled = enabled
-			s.hosts[i].PushReplies = &r
-			s.hosts[i].PushDecisions = &d
-			s.hosts[i].PushWhenActive = whenActive
+			candidate.PushEnabled = enabled
+			candidate.PushReplies = &r
+			candidate.PushDecisions = &d
+			candidate.PushWhenActive = whenActive
 			if normalizedURL != "" {
-				s.hosts[i].PushServiceURL = normalizedURL
+				candidate.PushServiceURL = normalizedURL
 			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -1006,18 +1272,30 @@ func (s *Store) RemoveHost(id string) error {
 			filtered = append(filtered, h)
 		}
 	}
-	// Persist deselection first. A crash between writes can leave a saved,
-	// disconnected host, but must never select a different account.
+	// Delete any legacy workspace proof BEFORE deselecting or removing the host
+	// record so a storage failure leaves the host intact for clean retry rather
+	// than stranding an orphaned legacy proof on disk.
+	if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
+		return err
+	}
+	// Persist deselection before removing the host list entry. A crash between
+	// writes can leave a saved, disconnected host, but must never select a
+	// different account.
 	if s.app.ActiveHostID == id {
 		if err := s.setActiveHostLocked(""); err != nil {
 			return err
 		}
 	}
-	if err := s.prefs.Set(prefsHostsKey, filtered); err != nil {
+	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+	delete(nextProofs, id)
+	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+	delete(nextMigrated, id)
+	if err := s.persistHostsLocked(filtered, nextProofs, nextMigrated); err != nil {
 		return err
 	}
 	s.hosts = filtered
-	_ = s.prefs.Delete(workspaceProofKey(id))
+	s.workspaceProofs = nextProofs
+	s.workspaceProofMigrated = nextMigrated
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
 	orgChanged := false
 	for key := range s.roomOrgs {

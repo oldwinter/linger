@@ -396,12 +396,17 @@ func registerJSONEncodedStringSlots(
 			collectPromptAllStrings(segVal, depth+1, &subSlots, propagateCanonical)
 			for _, sub := range subSlots {
 				s := sub
-				*slots = append(*slots, textSlot{
-					get: s.get,
-					set: func(nv string) {
+				var setFn func(string)
+				if s.set != nil {
+					setFn = func(nv string) {
 						s.set(nv)
 						reencodeAll()
-					},
+					}
+				}
+				*slots = append(*slots, textSlot{
+					get:            s.get,
+					set:            setFn,
+					structuredOnly: s.structuredOnly,
 				})
 			}
 		}
@@ -429,12 +434,14 @@ func registerRawOrUnescapedSlot(getRaw func() string, setRaw func(string), slots
 			get: func() string { return unescaped },
 			set: func(nv string) { setRaw(nv) },
 		})
+		appendStringEncodedInspectionSlots(unescaped, slots)
 		return
 	}
 	*slots = append(*slots, textSlot{
 		get: getRaw,
 		set: setRaw,
 	})
+	appendStringEncodedInspectionSlots(raw, slots)
 }
 
 func registerPromptStringValue(
@@ -456,10 +463,30 @@ func registerPromptStringValue(
 		get: getVal,
 		set: setVal,
 	})
+	if unescaped, changed := unescapeJSONUnicodeEscapes(val); changed {
+		appendReadOnlyTextSlot(unescaped, false, slots)
+		appendStringEncodedInspectionSlots(unescaped, slots)
+	}
+	appendStringEncodedInspectionSlots(val, slots)
+}
+
+func appendScalarInspectionSlots(raw string, depth int, slots *[]textSlot) {
+	if raw == "" {
+		return
+	}
+	appendReadOnlyTextSlot(raw, false, slots)
+	appendStringEncodedInspectionSlots(raw, slots)
+	if depth < maxNestedJSONStringDepth && looksLikeJSONContainerOrString(raw) {
+		harvestEmbeddedStringSecrets(raw, depth+1, func(s string) {
+			appendReadOnlyTextSlot(s, false, slots)
+		})
+	}
 }
 
 func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize func()) {
 	switch typed := v.(type) {
+	case string:
+		appendScalarInspectionSlots(typed, depth, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -553,81 +580,9 @@ func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot) {
 	}
 }
 
-func collectExtraTopLevelSlots(doc map[string]any, handled map[string]struct{}, slots *[]textSlot) {
-	keys := make([]string, 0, len(doc))
-	for k := range doc {
-		if _, done := handled[k]; done {
-			continue
-		}
-		if isKnownOpaqueTopLevelKey(k) {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, origKey := range keys {
-		currentKey := origKey
-		val := doc[origKey]
-		if _, ok := val.(string); ok {
-			registerPromptStringValue(
-				func() string {
-					s, _ := doc[currentKey].(string)
-					return s
-				},
-				func(nv string) {
-					doc[currentKey] = nv
-				},
-				0,
-				slots,
-				nil,
-			)
-		} else {
-			collectPromptAllStrings(val, 0, slots, nil)
-		}
-		if !isKnownTopLevelUserTextKey(origKey) && !isKnownNumericOrBoolTopLevelKey(origKey) {
-			registerMapKeyRenameSlot(doc, &currentKey, 0, slots, nil)
-		}
-	}
-}
-
 func isKnownTopLevelUserTextKey(key string) bool {
 	switch key {
 	case "user", "stop", "stop_sequences", "extra_body", "prediction", "developer", "prompt":
-		return true
-	default:
-		return false
-	}
-}
-
-func isKnownOpaqueTopLevelKey(key string) bool {
-	switch key {
-	case "model",
-		"previous_response_id",
-		"prompt_cache_key",
-		"conversation",
-		"conversation_id",
-		"safety_identifier",
-		"tools",
-		"functions",
-		"tool_choice",
-		"response_format",
-		"container",
-		"thinking",
-		"reasoning",
-		"reasoning_effort",
-		"audio",
-		"text",
-		"include",
-		"service_tier",
-		"truncation",
-		"modalities",
-		"verbosity",
-		"prompt_cache_retention",
-		"output_config",
-		"context_management",
-		"web_search_options",
-		"betas",
-		"anthropic_version":
 		return true
 	default:
 		return false
@@ -661,6 +616,11 @@ func isKnownNumericOrBoolTopLevelKey(key string) bool {
 	}
 }
 
+// isKnownContentObjectMetadataKey lists protocol keys whose values are
+// explicitly inspected by walkContentObject, collectContentMultimodalSlots, or
+// collectContentMetadataSlots so collectExtraContentObjectSlots does not
+// double-scan or rename schema key names. Every key listed here must have its
+// value scanned by one of those collectors.
 func isKnownContentObjectMetadataKey(key string) bool {
 	switch key {
 	case "text",
@@ -681,6 +641,7 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"function",
 		"tool_calls",
 		"audio",
+		"input_audio",
 		"input",
 		"metadata",
 		"role",
@@ -702,6 +663,7 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"image_url",
 		"file",
 		"file_data",
+		"file_url",
 		"url",
 		"cache_control",
 		"citations",
@@ -712,6 +674,16 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"detail",
 		"media_type",
 		"mime_type",
+		"mimeType",
+		"mediaType",
+		"content_type",
+		"contentType",
+		"inlineData",
+		"inline_data",
+		"fileData",
+		"b64_json",
+		"thoughtSignature",
+		"thought_signature",
 		"output_index",
 		"content_index",
 		"finish_reason",
@@ -724,10 +696,10 @@ func isKnownContentObjectMetadataKey(key string) bool {
 	}
 }
 
-func collectExtraContentObjectSlots(m map[string]any, slots *[]textSlot) {
+func collectExtraContentObjectSlots(m map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	keys := make([]string, 0, len(m))
 	for k := range m {
-		if isKnownContentObjectMetadataKey(k) {
+		if isKnownContentObjectMetadataKey(k) || isMediaTypeFieldKey(k) || isThoughtSignatureFieldKey(k) {
 			continue
 		}
 		keys = append(keys, k)
@@ -753,7 +725,7 @@ func collectExtraContentObjectSlots(m map[string]any, slots *[]textSlot) {
 				nil,
 			)
 		} else {
-			collectPromptAllStrings(val, 0, slots, nil)
+			collectDeepPromptStrings(val, 0, trusted, slots)
 		}
 		registerMapKeyRenameSlot(m, &currentKey, 0, slots, nil)
 	}

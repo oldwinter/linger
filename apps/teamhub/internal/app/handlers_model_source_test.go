@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -42,6 +43,14 @@ func TestValidModelSourceSwitchMatchesRuntimeAndInputsToMode(t *testing.T) {
 		request httpapi.ModelSourceSwitchRequest
 		valid   bool
 	}{
+		{"remove connection", httpapi.ModelSourceSwitchRequest{Mode: "byok", ForgetSelfHosted: new(true)}, true},
+		{"removal with switch", httpapi.ModelSourceSwitchRequest{Mode: "byok", Byok: byok, ForgetSelfHosted: new(true)}, false},
+		{"independent Kit", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeLocal, Runtime: &pi, SelfHosted: with(func(b *httpapi.ByokInput) { b.ModelId = "qwen3-4b:Q4_K_M" }), KitAudio: new(true)}, true},
+		{"compatible endpoint", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &pi, SelfHosted: byok}, true},
+		{"mixed endpoints", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, SelfHosted: byok, Byok: byok}, false},
+		{"hosted on subscription", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeSubscription, Runtime: &claude, SelfHosted: byok}, false},
+		{"hosted with native runtime", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &claude, SelfHosted: byok}, false},
+		{"audio on ordinary endpoint", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, SelfHosted: byok, KitAudio: new(true)}, false},
 		{"byok", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &claude, Byok: byok}, true},
 		{"byok on pi", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Runtime: &pi, Byok: byok}, true},
 		{"byok without runtime", httpapi.ModelSourceSwitchRequest{Mode: httpapi.ModelSourceModeByok, Byok: byok}, true},
@@ -707,5 +716,83 @@ func TestSubscriptionRuntimeReadyOnComputer(t *testing.T) {
 	}
 	if ready, known := subscriptionRuntimeReadyOnComputer(nil, nil, "claude"); known || ready {
 		t.Fatalf("empty inventory = (%v, %v), want (false, false)", ready, known)
+	}
+}
+
+func TestModelSourceRejectsCloudSelectorForPrivateServer(t *testing.T) {
+	req := httpapi.ModelSourceSwitchRequest{Mode: "byok", SelfHosted: &httpapi.ByokInput{ModelId: "org/private"}}
+	status := nodeservicesinternal.ModelSourceStatus{Mode: "byok", Runtime: "pi", RuntimeModel: "localmodels-byok/org/private", SelfHosted: &nodeservicesinternal.SelfHostedStatus{Active: true, Endpoint: nodeservicesinternal.ByokSummary{ModelId: new("org/private")}}}
+	if matchesHostedSelection(req, status) {
+		t.Fatal("accepted cloud provider with the same model ID")
+	}
+	status.RuntimeModel = "localmodels-byok-studio/org/private"
+	if !matchesHostedSelection(req, status) {
+		t.Fatal("refused private model")
+	}
+	status.RuntimeModel = "localmodels-byok-studio/other"
+	if matchesHostedSelection(req, status) {
+		t.Fatal("accepted a different model")
+	}
+}
+
+func TestValidModelSourceSwitchQualifiedSelectorLengthBoundaries(t *testing.T) {
+	t.Parallel()
+	pi := httpapi.ModelSourceRuntimePi
+	mkInput := func(modelID string) *httpapi.ByokInput {
+		return &httpapi.ByokInput{
+			BaseUrl:  "http://192.168.1.20:8000",
+			Path:     "/v1",
+			Endpoint: "/chat/completions",
+			Protocol: httpapi.ByokProtocolOpenaiChat,
+			ModelId:  modelID,
+		}
+	}
+
+	// Self-hosted standard ("localmodels-byok-<24hex>/", 42 chars): 78 passes (120), 79 fails (121).
+	if !validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeByok,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("a", 78)),
+	}) {
+		t.Fatal("expected 78-char self-hosted model_id (120-char qualified selector) to be valid")
+	}
+	if validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeByok,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("a", 79)),
+	}) {
+		t.Fatal("expected 79-char self-hosted model_id (121-char qualified selector) to be rejected before Computer apply")
+	}
+
+	// Self-hosted remote Kit ("localmodels-lib-remote.<24hex>/", 48 chars): 72 passes (120), 73 fails (121).
+	if !validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeLocal,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("k", 72)),
+	}) {
+		t.Fatal("expected 72-char remote Kit model_id (120-char qualified selector) to be valid")
+	}
+	if validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:       httpapi.ModelSourceModeLocal,
+		Runtime:    &pi,
+		SelfHosted: mkInput(strings.Repeat("k", 73)),
+	}) {
+		t.Fatal("expected 73-char remote Kit model_id (121-char qualified selector) to be rejected before Computer apply")
+	}
+
+	// Ordinary BYOK ("localmodels-byok/", 17 chars): 103 passes (120), 104 fails (121).
+	if !validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:    httpapi.ModelSourceModeByok,
+		Runtime: &pi,
+		Byok:    mkInput(strings.Repeat("b", 103)),
+	}) {
+		t.Fatal("expected 103-char BYOK model_id (120-char qualified selector) to be valid")
+	}
+	if validModelSourceSwitch(httpapi.ModelSourceSwitchRequest{
+		Mode:    httpapi.ModelSourceModeByok,
+		Runtime: &pi,
+		Byok:    mkInput(strings.Repeat("b", 104)),
+	}) {
+		t.Fatal("expected 104-char BYOK model_id (121-char qualified selector) to be rejected before Computer apply")
 	}
 }

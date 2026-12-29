@@ -433,7 +433,7 @@ function EngineControlBar({
             {engine.installed && engine.can_uninstall ? (
               <TargetButton
                 target={target}
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
@@ -732,7 +732,7 @@ function ModelControlRow({
             {model.installed && model.can_remove ? (
               <TargetButton
                 target={target}
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>

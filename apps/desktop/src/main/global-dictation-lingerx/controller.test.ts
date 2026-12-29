@@ -2366,4 +2366,65 @@ describe("GlobalDictationController", () => {
 
     await hSync.host.stop("quit");
   });
+
+  it("disposes platformProbe cleanly on controller dispose() and zeroizeAndDispose()", async () => {
+    let resolveAsyncDispose!: () => void;
+    const probeDispose = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAsyncDispose = resolve;
+        }),
+    );
+    const clipboard = {
+      availableFormats: () => ["text/plain"],
+      readText: () => "",
+      writeText: () => undefined,
+    };
+    const controller = new GlobalDictationController({
+      platform: "win32",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: async () => ({
+          text: "",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+      },
+      platformProbe: {
+        platform: "win32",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+        }),
+        dispose: probeDispose,
+      },
+      textInjector: {
+        injectText: async () => ({ ok: true, method: "paste_restore" }),
+      },
+      clipboard,
+      audioCapture: {
+        start: async () => ({
+          stop: async () => Buffer.alloc(0),
+          cancel: () => undefined,
+        }),
+      },
+    });
+
+    let disposeSettled = false;
+    const disposePromise = controller.dispose().then(() => {
+      disposeSettled = true;
+    });
+    await Promise.resolve();
+    expect(probeDispose).toHaveBeenCalledTimes(1);
+    expect(disposeSettled).toBe(false);
+
+    resolveAsyncDispose();
+    await disposePromise;
+    expect(disposeSettled).toBe(true);
+  });
 });

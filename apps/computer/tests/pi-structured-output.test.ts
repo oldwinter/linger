@@ -9,7 +9,10 @@ const source = path.resolve(
   "../local-daemon/internal/provider/native/pi_structured_output.mjs",
 );
 
-type Hook = (event: Record<string, unknown>) => unknown;
+type Hook = (
+  event: Record<string, unknown>,
+  ctx?: Record<string, unknown>,
+) => unknown;
 
 let directory = "";
 
@@ -34,8 +37,11 @@ async function loadHooks(session = 1) {
   extension.default({
     on: (name, hook) => hooks.set(name, hook),
   });
-  return (name: string, event: Record<string, unknown> = {}) =>
-    hooks.get(name)?.(event);
+  return (
+    name: string,
+    event: Record<string, unknown> = {},
+    ctx?: Record<string, unknown>,
+  ) => hooks.get(name)?.(event, ctx);
 }
 
 const recovery = { reason: "overflow", willRetry: true };
@@ -118,4 +124,679 @@ it("leaves the output limit alone without a warm-up", async () => {
   ).toMatchObject({ max_completion_tokens: 8192 });
   emit("message_end", { message: lengthStop });
   expect(emit("session_before_compact", recovery)).toBeUndefined();
+});
+
+it("maintains reasoning_budget* parity, clamps against tighter existing budgets, and strips budgets when disable_thinking is true", async () => {
+  // 1. disable_thinking=true removes conflicting budget, effort, and thinking keys.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      disable_thinking: true,
+      reasoning_budget_tokens: 1024,
+      temperature: 0.7,
+      top_p: 0.8,
+      top_k: 20,
+      min_p: 0,
+      presence_penalty: 0.5,
+      repetition_penalty: 1.0,
+    }),
+  );
+  const localOmlxCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      id: "Qwen3.6-35B-A3B",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    },
+  };
+  const disabledEmit = await loadHooks(10);
+  const disabledPayload = disabledEmit(
+    "before_provider_request",
+    {
+      payload: {
+        model: "Qwen3.6-35B-A3B",
+        reasoning_effort: "high",
+        reasoning_budget: 256,
+        thinking_budget_tokens: 512,
+        thinking_token_budget: 768,
+        reasoning_token_budget: 384,
+        thinking: { type: "enabled", budget_tokens: 1024 },
+        reasoning: { effort: "high", enabled: true },
+      },
+    },
+    localOmlxCtx,
+  ) as Record<string, unknown>;
+  expect(disabledPayload).toMatchObject({
+    enable_thinking: false,
+    chat_template_kwargs: { enable_thinking: false },
+    temperature: 0.7,
+    top_p: 0.8,
+    top_k: 20,
+    min_p: 0,
+    presence_penalty: 0.5,
+    repetition_penalty: 1.0,
+  });
+  expect(disabledPayload).not.toHaveProperty("reasoning_effort");
+  expect(disabledPayload).not.toHaveProperty("reasoning_budget");
+  expect(disabledPayload).not.toHaveProperty("reasoning_budget_tokens");
+  expect(disabledPayload).not.toHaveProperty("thinking_budget");
+  expect(disabledPayload).not.toHaveProperty("thinking_budget_tokens");
+  expect(disabledPayload).not.toHaveProperty("thinking_token_budget");
+  expect(disabledPayload).not.toHaveProperty("reasoning_token_budget");
+  expect(disabledPayload).not.toHaveProperty("thinking");
+  expect(disabledPayload).not.toHaveProperty("reasoning");
+  expect(disabledPayload).not.toHaveProperty("response_format");
+
+  // 2. Clamps to an existing tighter gear budget (96) on a single key without
+  // raising it or emitting duplicate aliases, and skips injection when the
+  // incoming payload already disabled thinking.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ reasoning_budget_tokens: 1024 }),
+  );
+  const budgetEmit = await loadHooks(11);
+  const clamped = budgetEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B", reasoning_budget: 96 },
+  }) as Record<string, unknown>;
+  expect(clamped.reasoning_budget).toBe(96);
+  expect(clamped).not.toHaveProperty("reasoning_budget_tokens");
+
+  const payloadDisabled = budgetEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B", reasoning_effort: "none" },
+  }) as Record<string, unknown>;
+  expect(payloadDisabled).not.toHaveProperty("reasoning_budget_tokens");
+  expect(payloadDisabled).not.toHaveProperty("reasoning_budget");
+
+  // 3. Explicit reasoning_budget_field routes the clamped budget to that key
+  // and strips conflicting aliases.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      reasoning_budget: 512,
+      reasoning_budget_field: "thinking_budget_tokens",
+    }),
+  );
+  const routedEmit = await loadHooks(12);
+  const routed = routedEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B", reasoning_budget_tokens: 2048 },
+  }) as Record<string, unknown>;
+  expect(routed.thinking_budget_tokens).toBe(512);
+  expect(routed).not.toHaveProperty("reasoning_budget_tokens");
+  expect(routed).not.toHaveProperty("reasoning_budget");
+
+  // 4. Non-positive / invalid budgets and out-of-range sampling params are ignored,
+  // and options-only envelopes with top_p do not emit bogus response_format.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      reasoning_budget_tokens: -10,
+      temperature: 3.5,
+      top_p: 0.95,
+      top_k: -1,
+      min_p: 1.5,
+      presence_penalty: 5,
+      repetition_penalty: 0,
+    }),
+  );
+  const sanitizedEmit = await loadHooks(13);
+  const sanitized = sanitizedEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B" },
+  }) as Record<string, unknown>;
+  expect(sanitized.top_p).toBe(0.95);
+  expect(sanitized).not.toHaveProperty("reasoning_budget_tokens");
+  expect(sanitized).not.toHaveProperty("temperature");
+  expect(sanitized).not.toHaveProperty("top_k");
+  expect(sanitized).not.toHaveProperty("min_p");
+  expect(sanitized).not.toHaveProperty("presence_penalty");
+  expect(sanitized).not.toHaveProperty("repetition_penalty");
+  expect(sanitized).not.toHaveProperty("response_format");
+
+  // 5. Fixed-temperature models omit all custom sampling params, and classic
+  // Claude models never emit temperature + top_p together or local-only params.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      temperature: 0.6,
+      top_p: 0.9,
+      top_k: 20,
+      min_p: 0.05,
+      presence_penalty: 0.5,
+      repetition_penalty: 1.05,
+    }),
+  );
+  const samplingEmit = await loadHooks(14);
+  const gpt5 = samplingEmit("before_provider_request", {
+    payload: { model: "gpt-5-mini", temperature: 0.7 },
+  }) as Record<string, unknown>;
+  for (const key of [
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+  ]) {
+    expect(gpt5).not.toHaveProperty(key);
+  }
+  const classicClaude = samplingEmit("before_provider_request", {
+    payload: { model: "claude-3-5-sonnet-20241022" },
+  }) as Record<string, unknown>;
+  expect(classicClaude.temperature).toBe(0.6);
+  expect(classicClaude).not.toHaveProperty("top_p");
+  expect(classicClaude).not.toHaveProperty("top_k");
+  expect(classicClaude).not.toHaveProperty("min_p");
+  expect(classicClaude).not.toHaveProperty("presence_penalty");
+  expect(classicClaude).not.toHaveProperty("repetition_penalty");
+});
+
+it("enforces Pi wire thinking controls, strictest mixed budget alias, local-only sampler guard, Anthropic mutual exclusion, and fractional top_k rejection", async () => {
+  // 1. Mixed config aliases deterministically clamp to strictest positive budget (32, not 512).
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      reasoning_budget_tokens: 512,
+      reasoning_budget: 32,
+    }),
+  );
+  const mixedConfigEmit = await loadHooks(20);
+  const mixedOut = mixedConfigEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B" },
+  }) as Record<string, unknown>;
+  expect(mixedOut.reasoning_budget).toBe(32);
+  expect(mixedOut).not.toHaveProperty("reasoning_budget_tokens");
+
+  // Mixed payload aliases + explicit reasoning_budget_field clamp to strictest across all aliases.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      reasoning_budget_tokens: 512,
+      thinking_token_budget: 128,
+      reasoning_budget_field: "thinking_token_budget",
+    }),
+  );
+  const mixedPayloadEmit = await loadHooks(21);
+  const mixedPayloadOut = mixedPayloadEmit("before_provider_request", {
+    payload: {
+      model: "Qwen3.6-35B-A3B",
+      reasoning_budget: 256,
+      thinking_token_budget: 48,
+    },
+  }) as Record<string, unknown>;
+  expect(mixedPayloadOut.thinking_token_budget).toBe(48);
+  expect(mixedPayloadOut).not.toHaveProperty("reasoning_budget");
+  expect(mixedPayloadOut).not.toHaveProperty("reasoning_budget_tokens");
+
+  // 2. All Pi wire thinking-disable sentinels skip budget injection.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ reasoning_budget_tokens: 128 }),
+  );
+  const sentinelEmit = await loadHooks(22);
+  for (const payload of [
+    { model: "Qwen3.6-35B-A3B", thinking: "none" },
+    { model: "Qwen3.6-35B-A3B", thinking: "disabled" },
+    { model: "Qwen3.6-35B-A3B", thinking: "off" },
+    { model: "Qwen3.6-35B-A3B", thinking: false },
+    { model: "Qwen3.6-35B-A3B", reasoning: { effort: "none" } },
+    { model: "Qwen3.6-35B-A3B", reasoning: { effort: "off" } },
+    { model: "Qwen3.6-35B-A3B", reasoning: { enabled: false } },
+    {
+      model: "Qwen3.6-35B-A3B",
+      chat_template_kwargs: { enable_thinking: false },
+    },
+    { model: "Qwen3.6-35B-A3B", thinking_token_budget: 0 },
+  ]) {
+    const out = sentinelEmit("before_provider_request", {
+      payload,
+    }) as Record<string, unknown>;
+    expect(out, JSON.stringify(payload)).not.toHaveProperty(
+      "reasoning_budget_tokens",
+    );
+  }
+
+  // 3. Local-only samplers NEVER leak onto cloud gpt-4o or BYOK models, while
+  // local providers and explicitly flagged local models receive them.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      temperature: 0.6,
+      top_p: 0.9,
+      top_k: 20,
+      min_p: 0.05,
+      presence_penalty: 0.5,
+      repetition_penalty: 1.05,
+    }),
+  );
+  const guardEmit = await loadHooks(23);
+  const bareGpt4o = guardEmit("before_provider_request", {
+    payload: { model: "gpt-4o" },
+  }) as Record<string, unknown>;
+  expect(bareGpt4o.temperature).toBe(0.6);
+  expect(bareGpt4o.top_p).toBe(0.9);
+  for (const localOnly of [
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+  ]) {
+    expect(bareGpt4o).not.toHaveProperty(localOnly);
+  }
+
+  const byokQwen = guardEmit(
+    "before_provider_request",
+    { payload: { model: "Qwen3.6-35B-A3B" } },
+    { model: { provider: "localmodels-byok", id: "Qwen3.6-35B-A3B" } },
+  ) as Record<string, unknown>;
+  for (const localOnly of [
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+  ]) {
+    expect(byokQwen).not.toHaveProperty(localOnly);
+  }
+
+  const localOmlx = guardEmit(
+    "before_provider_request",
+    { payload: { model: "Qwen3.6-35B-A3B" } },
+    {
+      model: {
+        provider: "localmodels-lib-omlx-qwen36",
+        id: "Qwen3.6-35B-A3B",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+    },
+  ) as Record<string, unknown>;
+  expect(localOmlx).toMatchObject({
+    temperature: 0.6,
+    top_p: 0.9,
+    top_k: 20,
+    min_p: 0.05,
+    presence_penalty: 0.5,
+    repetition_penalty: 1.05,
+  });
+
+  // 4. Anthropic/Claude mutual exclusion: never pair temperature with an
+  // already-present top_p, and never pair top_p with an already-present temperature.
+  const claudeExistingTopP = guardEmit("before_provider_request", {
+    payload: { model: "claude-3-5-sonnet-20241022", top_p: 0.85 },
+  }) as Record<string, unknown>;
+  expect(claudeExistingTopP.top_p).toBe(0.85);
+  expect(claudeExistingTopP).not.toHaveProperty("temperature");
+
+  const anthropicApiExistingTopP = guardEmit(
+    "before_provider_request",
+    { payload: { model: "custom-alias", top_p: 0.8 } },
+    {
+      model: {
+        api: "anthropic-messages",
+        provider: "anthropic",
+        id: "custom-alias",
+      },
+    },
+  ) as Record<string, unknown>;
+  expect(anthropicApiExistingTopP.top_p).toBe(0.8);
+  expect(anthropicApiExistingTopP).not.toHaveProperty("temperature");
+
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ top_p: 0.9 }),
+  );
+  const topPOnlyEmit = await loadHooks(24);
+  const claudeExistingTemp = topPOnlyEmit("before_provider_request", {
+    payload: { model: "claude-3-5-sonnet-20241022", temperature: 0.4 },
+  }) as Record<string, unknown>;
+  expect(claudeExistingTemp.temperature).toBe(0.4);
+  expect(claudeExistingTemp).not.toHaveProperty("top_p");
+
+  const claudeNeitherPresent = topPOnlyEmit("before_provider_request", {
+    payload: { model: "claude-3-5-sonnet-20241022" },
+  }) as Record<string, unknown>;
+  expect(claudeNeitherPresent.top_p).toBe(0.9);
+  expect(claudeNeitherPresent).not.toHaveProperty("temperature");
+
+  // 5. Invalid/out-of-range/fractional sampling values (top_p=3.1, top_k=-0.5,
+  // top_k=-1, top_k=1.5) are strictly rejected rather than truncated to 0.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      local_model: true,
+      top_p: 3.1,
+      top_k: -0.5,
+      min_p: -0.1,
+      presence_penalty: -2.5,
+      repetition_penalty: -1,
+    }),
+  );
+  const invalidFracEmit = await loadHooks(25);
+  const invalidFracOut = invalidFracEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B" },
+  }) as Record<string, unknown>;
+  for (const key of [
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+  ]) {
+    expect(Object.hasOwn(invalidFracOut, key), key).toBe(false);
+  }
+
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ local_model: true, top_k: 1.5 }),
+  );
+  const invalidPosFracEmit = await loadHooks(26);
+  const invalidPosFracOut = invalidPosFracEmit("before_provider_request", {
+    payload: { model: "Qwen3.6-35B-A3B" },
+  }) as Record<string, unknown>;
+  expect(Object.hasOwn(invalidPosFracOut, "top_k")).toBe(false);
+});
+
+it("preserves saved Pi sampling overrides below explicit call options, keeps localmodels-byok-* model names local, and clamps nested reasoning budgets without conflicting keys", async () => {
+  // 1. P2-2: Precedence is explicit call options > saved payload settings > sampling_defaults.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      local_model: true,
+      top_p: 0.55,
+      sampling_defaults: {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0,
+        presence_penalty: 0.5,
+        repetition_penalty: 1,
+      },
+    }),
+  );
+  const precedenceEmit = await loadHooks(30);
+  const localOmlxCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      id: "Qwen3.6-35B-A3B",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    },
+  };
+  const merged = precedenceEmit(
+    "before_provider_request",
+    {
+      payload: {
+        model: "Qwen3.6-35B-A3B",
+        temperature: 0.17,
+        top_p: 0.83,
+        top_k: 0,
+        min_p: 0.1,
+      },
+    },
+    localOmlxCtx,
+  ) as Record<string, unknown>;
+  expect(merged).toMatchObject({
+    temperature: 0.17, // saved > default (0.7)
+    top_p: 0.55, // explicit > saved (0.83) > default (0.8)
+    top_k: 0, // saved 0 > default (20)
+    min_p: 0.1, // saved > default (0)
+    presence_penalty: 0.5, // unset -> default
+    repetition_penalty: 1, // unset -> default
+  });
+
+  // 2. P3-2: Local model whose model-ID starts with "localmodels-byok-" stays
+  // local, while true BYOK provider/alias selectors still block local samplers.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      sampling_defaults: {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0,
+        presence_penalty: 0.5,
+        repetition_penalty: 1,
+      },
+    }),
+  );
+  const byokPrefixEmit = await loadHooks(31);
+  const localByokNameOut = byokPrefixEmit(
+    "before_provider_request",
+    { payload: { model: "localmodels-byok-Qwen3.6" } },
+    {
+      model: {
+        provider: "localmodels-lib-omlx-qwen36",
+        id: "localmodels-byok-Qwen3.6",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+    },
+  ) as Record<string, unknown>;
+  expect(localByokNameOut).toMatchObject({
+    temperature: 0.7,
+    top_p: 0.8,
+    top_k: 20,
+    min_p: 0,
+    presence_penalty: 0.5,
+    repetition_penalty: 1,
+  });
+
+  for (const byokCase of [
+    {
+      payload: { model: "Qwen3.6" },
+      ctx: { model: { provider: "localmodels-byok", id: "Qwen3.6" } },
+    },
+    {
+      payload: { model: "localmodels-byok" },
+      ctx: { model: { provider: "localmodels", id: "localmodels-byok" } },
+    },
+    {
+      payload: { model: "localmodels-byok" },
+      ctx: {
+        model: { provider: "localmodels-library", id: "localmodels-byok" },
+      },
+    },
+    {
+      payload: { model: "gpt-4o" },
+      ctx: { model: { provider: "localmodels-byok-openai", id: "gpt-4o" } },
+    },
+  ]) {
+    const out = byokPrefixEmit(
+      "before_provider_request",
+      { payload: byokCase.payload },
+      byokCase.ctx,
+    ) as Record<string, unknown>;
+    for (const localOnly of [
+      "top_k",
+      "min_p",
+      "presence_penalty",
+      "repetition_penalty",
+    ]) {
+      expect(out, JSON.stringify(byokCase)).not.toHaveProperty(localOnly);
+    }
+  }
+
+  // 3. P3-3: Nested reasoning/thinking budgets clamp consistently against
+  // top-level configured and payload budgets without emitting conflicting keys.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ reasoning_budget_tokens: 512 }),
+  );
+  const nestedBudgetEmit = await loadHooks(32);
+
+  // Nested tighter (32) + configured 512 -> preserves 32 only, no top-level 512.
+  const nestedCases = [
+    {
+      input: { reasoning: { max_tokens: 32 } },
+      expected: { reasoning: { max_tokens: 32 } },
+    },
+    {
+      input: { reasoning: { budget: 32 } },
+      expected: { reasoning: { budget: 32 } },
+    },
+    {
+      input: { thinking: { budget_tokens: 32 } },
+      expected: { thinking: { budget_tokens: 32 } },
+    },
+    {
+      input: { thinking: { type: "enabled", budget_tokens: 32 } },
+      expected: { thinking: { type: "enabled", budget_tokens: 32 } },
+    },
+    {
+      input: { reasoning: { max_tokens: 1024 } },
+      expected: { reasoning: { max_tokens: 512 } },
+    },
+    {
+      input: { thinking: { type: "enabled", budget_tokens: 1024 } },
+      expected: { thinking: { type: "enabled", budget_tokens: 512 } },
+    },
+    // Nested 32 + top-level 512 in payload -> clamps to single 32, strips top-level.
+    {
+      input: { thinking: { budget_tokens: 32 }, reasoning_budget_tokens: 512 },
+      expected: { thinking: { budget_tokens: 32 } },
+    },
+    // Top-level 32 + nested 512 in payload -> clamps to single 32, strips nested.
+    {
+      input: { thinking: { budget_tokens: 512 }, reasoning_budget_tokens: 32 },
+      expected: { reasoning_budget_tokens: 32 },
+    },
+    // Mixed nested (reasoning.budget=32 vs thinking.budget_tokens=64) -> keeps strictest 32 only.
+    {
+      input: { reasoning: { budget: 32 }, thinking: { budget_tokens: 64 } },
+      expected: { reasoning: { budget: 32 } },
+    },
+  ];
+  for (const tc of nestedCases) {
+    const snapshot = structuredClone(tc.input);
+    const out = nestedBudgetEmit("before_provider_request", {
+      payload: tc.input,
+    }) as Record<string, unknown>;
+    expect(out, JSON.stringify(tc.input)).toEqual(tc.expected);
+    // Input nested objects must never be mutated in place.
+    expect(tc.input).toEqual(snapshot);
+  }
+
+  // Non-positive nested budget disables thinking -> skips budget injection.
+  for (const disabledNested of [
+    { reasoning: { budget: 0 } },
+    { thinking: { max_tokens: 0 } },
+  ]) {
+    const out = nestedBudgetEmit("before_provider_request", {
+      payload: disabledNested,
+    }) as Record<string, unknown>;
+    expect(out).not.toHaveProperty("reasoning_budget_tokens");
+  }
+
+  // Explicit reasoning_budget_field + nested 32 -> routes 32 to explicit field and strips nested budget.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      reasoning_budget_tokens: 512,
+      reasoning_budget_field: "thinking_budget_tokens",
+    }),
+  );
+  const explicitNestedEmit = await loadHooks(33);
+  const routedNested = explicitNestedEmit("before_provider_request", {
+    payload: { reasoning: { max_tokens: 32 }, reasoning_budget_tokens: 256 },
+  }) as Record<string, unknown>;
+  expect(routedNested).toEqual({ thinking_budget_tokens: 32 });
+});
+
+it("keeps slash-containing local model IDs local and blocks sampling_defaults on cloud and BYOK targets", async () => {
+  // 1. A slash inside a local model ID under a local provider must not be
+  // re-parsed as a BYOK provider selector.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      local_model: true,
+      sampling_defaults: {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0,
+        presence_penalty: 0.5,
+        repetition_penalty: 1,
+      },
+    }),
+  );
+  const nestedLocalEmit = await loadHooks(40);
+  for (const modelId of [
+    "localmodels-byok-lab/Qwen3.6-35B-A3B",
+    "localmodels-byok/Qwen3.6-35B-A3B",
+  ]) {
+    const out = nestedLocalEmit(
+      "before_provider_request",
+      { payload: { model: modelId } },
+      {
+        model: {
+          provider: "localmodels-lib-omlx-qwen36",
+          id: modelId,
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:8000/v1",
+        },
+      },
+    ) as Record<string, unknown>;
+    expect(out, modelId).toMatchObject({
+      model: modelId,
+      temperature: 0.7,
+      top_p: 0.8,
+      top_k: 20,
+      min_p: 0,
+      presence_penalty: 0.5,
+      repetition_penalty: 1,
+    });
+  }
+
+  // 2. Even with local_model:true or local_model:false, sampling_defaults must
+  // never apply temperature, top_p, or local-only samplers to cloud or BYOK
+  // targets (including loopback-proxied BYOK/OpenAI or Anthropic models).
+  for (const [sessionId, localFlag] of [
+    [41, false],
+    [42, true],
+    [43, undefined],
+  ] as const) {
+    writeFileSync(
+      path.join(directory, "structured.json"),
+      JSON.stringify({
+        ...(localFlag === undefined ? {} : { local_model: localFlag }),
+        sampling_defaults: {
+          temperature: 0.7,
+          top_p: 0.9,
+          top_k: 40,
+          min_p: 0.05,
+          presence_penalty: 0.5,
+          repetition_penalty: 1.05,
+        },
+      }),
+    );
+    const emit = await loadHooks(sessionId);
+    for (const target of [
+      {
+        provider: "localmodels-byok",
+        id: "gpt-4o",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      {
+        provider: "localmodels-library",
+        id: "localmodels-byok-lab/Qwen3.6-35B-A3B",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      {
+        provider: "openai",
+        id: "gpt-4o",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      {
+        provider: "anthropic",
+        id: "claude-3-5-sonnet",
+        api: "anthropic-messages",
+      },
+    ]) {
+      const out = emit(
+        "before_provider_request",
+        { payload: { model: target.id } },
+        { model: target },
+      ) as Record<string, unknown>;
+      expect(out, JSON.stringify({ localFlag, target })).toEqual({
+        model: target.id,
+      });
+    }
+  }
 });

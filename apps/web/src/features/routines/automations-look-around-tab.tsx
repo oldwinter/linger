@@ -280,8 +280,8 @@ function AgentLookAroundFocusCard({
       className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-town-sm"
       data-testid={`automations-look-around-card-${agentId}`}
     >
-      <div className="flex flex-nowrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 grow basis-64 items-center gap-2.5">
           <ActorAvatar
             actorId={agent.actor.id}
             kind={agent.actor.kind}
@@ -314,7 +314,7 @@ function AgentLookAroundFocusCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
           {canEdit && config ? (
             <button
               aria-checked={config.enabled}

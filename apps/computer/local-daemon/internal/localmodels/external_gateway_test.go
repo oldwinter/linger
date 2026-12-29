@@ -730,7 +730,7 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 		Type:   "pi",
 		Status: "ready",
 		Models: gwModels,
-	}}, nil, PiCapabilities{}, snap)
+	}}, nil, nil, snap)
 	outModels := merged[0].Models
 	if len(outModels) != provider.MaxRuntimeModels {
 		t.Fatalf("merged catalog length = %d, want %d", len(outModels), provider.MaxRuntimeModels)
@@ -771,5 +771,91 @@ func TestExternalGatewayNamingAndAttributionValidation(t *testing.T) {
 	norm := NormalizeShortAgentID("Actor_4564741491b3c2ff3aa471e6d67c5b4c_extra_suffix_over_48_chars")
 	if !ValidShortAgentID(norm) || len(norm) > 48 || !strings.HasPrefix(norm, "actor-4564") {
 		t.Fatalf("unexpected NormalizeShortAgentID = %q", norm)
+	}
+}
+
+func TestSyncExternalGatewayPreservesHostedByokProviderAndCatalog(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	hostedCreds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       "http://192.168.1.42:8000",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-hosted-preserve",
+		ModelID:       "qwen3-32b",
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	if err := SaveByokCredentials(stateDir, hostedCreds); err != nil {
+		t.Fatalf("SaveByokCredentials: %v", err)
+	}
+	piBaseURL, piAPI, _ := DirectPiByokTarget(hostedCreds)
+	piDir, runtimeModel, err := WriteByokPiProfile(stateDir, hostedCreds, piBaseURL, piAPI)
+	if err != nil {
+		t.Fatalf("WriteByokPiProfile: %v", err)
+	}
+	hostedProvID := hostedCreds.providerID()
+	if runtimeModel != hostedProvID+"/qwen3-32b" {
+		t.Fatalf("runtimeModel = %q, want %q", runtimeModel, hostedProvID+"/qwen3-32b")
+	}
+
+	// Refreshing Magpie external gateway with setDefault=false must keep the
+	// saved localmodels-byok-<hash> provider in models.json so settings.json's
+	// default is never left dangling.
+	_, written, err := SyncExternalGatewayPiProfile(stateDir, "", []ExternalGatewayModel{{
+		ID:            "anthropic/claude-sonnet-4-5",
+		DisplayName:   "Claude Sonnet 4.5",
+		ContextWindow: 200000,
+	}}, "http://127.0.0.1:41234/v1", "", false, "")
+	if err != nil || written != 1 {
+		t.Fatalf("SyncExternalGatewayPiProfile: written=%d err=%v", written, err)
+	}
+
+	providers := readManagedPiModels(piDir)
+	if _, ok := providers[hostedProvID]; !ok {
+		t.Fatalf("SyncExternalGatewayPiProfile(setDefault=false) dropped hosted provider %q; got keys %v", hostedProvID, providers)
+	}
+	if _, ok := providers[ExternalGatewayProviderMagpie]; !ok {
+		t.Fatalf("expected %s in models.json", ExternalGatewayProviderMagpie)
+	}
+	settings := readManagedPiSettings(piDir)
+	if settings.DefaultProvider != hostedProvID || settings.DefaultModel != "qwen3-32b" {
+		t.Fatalf("settings.json default = %s/%s, want %s/qwen3-32b", settings.DefaultProvider, settings.DefaultModel, hostedProvID)
+	}
+	if !providerHasModel(providers, settings.DefaultProvider, settings.DefaultModel) {
+		t.Fatalf("settings.json default %s/%s is dangling", settings.DefaultProvider, settings.DefaultModel)
+	}
+
+	// Hosted localmodels-byok-<hash> must be classified as managed and returned
+	// by ManagedPiCatalogModels fallback discovery, while unsaved stale hashes
+	// are excluded.
+	if isPreservableUserPiProvider(hostedProvID) {
+		t.Fatalf("hosted provider %q must not classify as user provider", hostedProvID)
+	}
+	catalog := ManagedPiCatalogModels(stateDir, nil)
+	foundHosted := false
+	for _, m := range catalog {
+		if m.ID == hostedCreds.selector() {
+			foundHosted = true
+		}
+	}
+	if !foundHosted {
+		t.Fatalf("ManagedPiCatalogModels omitted saved hosted model %q; got %+v", hostedCreds.selector(), catalog)
+	}
+
+	// Inject a stale/unsaved hosted hash and confirm ManagedPiCatalogModels skips it.
+	staleID := byokPiProviderID + "-000000000000000000000000"
+	providers[staleID] = providers[hostedProvID]
+	if err := writePrivateJSON(filepath.Join(piDir, "models.json"), piModelsFile{Providers: providers}); err != nil {
+		t.Fatal(err)
+	}
+	managedPiModelsCache.invalidate(filepath.Join(piDir, "models.json"))
+	for _, m := range ManagedPiCatalogModels(stateDir, nil) {
+		if strings.HasPrefix(m.ID, staleID+"/") {
+			t.Fatalf("ManagedPiCatalogModels should exclude unsaved stale hosted provider %q", m.ID)
+		}
 	}
 }

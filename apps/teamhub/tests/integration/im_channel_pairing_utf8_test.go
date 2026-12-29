@@ -5,15 +5,21 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 type configurableIMNodeClient struct {
@@ -23,6 +29,64 @@ type configurableIMNodeClient struct {
 
 func (n *configurableIMNodeClient) TestChannel(context.Context, string, map[string]any, map[string]any) (imchannel.NodeTestResult, error) {
 	return n.testResult, nil
+}
+
+type recordingRealCollab struct {
+	service *collaboration.Service
+	mu      sync.Mutex
+	labels  []string
+}
+
+var (
+	_ imchannel.NodeClient    = (*configurableIMNodeClient)(nil)
+	_ imchannel.Collaboration = stubIMCollab{}
+	_ imchannel.Collaboration = (*recordingRealCollab)(nil)
+)
+
+func (r *recordingRealCollab) OpenAnotherMeChannel(
+	ctx context.Context,
+	accountID, tenantID string,
+	channel httpapi.RoomChannel,
+	label string,
+) (collaboration.DirectRoom, error) {
+	r.mu.Lock()
+	r.labels = append(r.labels, label)
+	r.mu.Unlock()
+	return r.service.OpenAnotherMeChannel(ctx, accountID, tenantID, channel, label)
+}
+
+func (r *recordingRealCollab) CreateMessage(
+	ctx context.Context,
+	accountID, roomID string,
+	request httpapi.MessageCreateRequest,
+	content collaboration.MessageContent,
+	key string,
+) (idempotency.Result, error) {
+	return r.service.CreateMessage(ctx, accountID, roomID, request, content, key)
+}
+
+func (r *recordingRealCollab) ListMessages(
+	ctx context.Context,
+	accountID, roomID string,
+	page collaboration.Page,
+	stages collaboration.MessageReadStages,
+) (httpapi.MessagePage, error) {
+	return r.service.ListMessages(ctx, accountID, roomID, page, stages)
+}
+
+func (r *recordingRealCollab) ListRoomEvents(
+	ctx context.Context,
+	accountID, roomID string,
+	after int64,
+	limit int32,
+) (collaboration.RoomEventPage, error) {
+	return r.service.ListRoomEvents(ctx, accountID, roomID, after, limit)
+}
+
+func (r *recordingRealCollab) snapshotLabels() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.labels...)
 }
 
 func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) {
@@ -51,6 +115,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 	}
 	node := &stubIMNodeClient{}
 	svc := imchannel.New(queries, stubIMCollab{}, nil, box, node, nil)
+	t.Cleanup(svc.Close)
 
 	// 1. Exercise real ConfigureProvider across all 4 provider config normalizers
 	// against freshly migrated PG17 and verify persisted JSONB display_label values.
@@ -369,6 +434,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					testResult:       tc.nodeResult,
 				}
 				customSvc := imchannel.New(queries, stubIMCollab{}, nil, box, customNode, nil)
+				t.Cleanup(customSvc.Close)
 				cfgInput := map[string]any{}
 				if tc.customLabel != "" {
 					cfgInput["display_label"] = tc.customLabel
@@ -437,6 +503,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				},
 			}
 			nulSvc := imchannel.New(queries, stubIMCollab{}, nil, box, nulNode, nil)
+			t.Cleanup(nulSvc.Close)
 			_, cfgErr := nulSvc.ConfigureProvider(
 				ctx, tenantID, accountID, humanActorID, "telegram",
 				map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
@@ -553,6 +620,194 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				if currentID != baselineBindingID || currentCard != mixed256 {
 					t.Fatalf("rejected %s mutated PG binding: id=%q (want %q), cardBytes=%d (want %d)",
 						tc.name, currentID, baselineBindingID, len(currentCard), len(mixed256))
+				}
+			})
+		}
+	})
+
+	// 5. Exercise real collaboration.Service.OpenAnotherMeChannel against PG17 to prove
+	// the 128-byte binding display_label cap and 120-byte Channel Room name fallback
+	// introduced by #2866 work seamlessly with #2988 UTF-8 truncation and fallback logic.
+	t.Run("binding_label_128b_and_channel_room_name_120b_fallback", func(t *testing.T) {
+		hanzi40 := strings.Repeat("\u4e2d", 40) // 120 bytes exact (Channel Room limit)
+		hanzi42 := strings.Repeat("\u4e2d", 42) // 126 bytes
+		hanzi43 := strings.Repeat("\u4e2d", 43) // 129 bytes -> truncated to 126 bytes
+		label128 := "ab" + hanzi42              // 128 bytes exact (binding label limit)
+
+		roomCases := []struct {
+			name             string
+			provider         string
+			credentials      map[string]any
+			config           map[string]any
+			nodeResult       imchannel.NodeTestResult
+			wantBindingLabel string
+			wantRoomName     string
+			checkRefresh     bool
+		}{
+			{
+				name:        "custom_120b_utf8_names_binding_and_channel_room",
+				provider:    "feishu",
+				credentials: map[string]any{"app_id": "cli_room_120", "app_secret": "sec_room_120"},
+				config:      map[string]any{"region": "feishu", "display_label": hanzi40},
+				nodeResult: imchannel.NodeTestResult{
+					OK:          true,
+					BotID:       "bot_room_120",
+					BotUsername: "feishu_room_120",
+				},
+				wantBindingLabel: hanzi40,
+				wantRoomName:     hanzi40,
+			},
+			{
+				name:        "custom_128b_utf8_persists_binding_and_falls_back_room_name",
+				provider:    "dingtalk",
+				credentials: map[string]any{"client_id": "dt_room_128", "client_secret": "dt_sec_128"},
+				config:      map[string]any{"display_label": "ab" + hanzi43}, // 131B -> 128B valid UTF-8
+				nodeResult: imchannel.NodeTestResult{
+					OK:          true,
+					BotID:       "bot_room_128",
+					BotUsername: "dt_room_128",
+				},
+				wantBindingLabel: label128,
+				wantRoomName:     "DingTalk",
+			},
+			{
+				name:        "fallback_node_label_129b_truncates_to_126b_binding_and_falls_back_room_name",
+				provider:    "telegram",
+				credentials: map[string]any{"bot_token": "990077:AAH_room_fallback_token_123456"},
+				config:      map[string]any{"display_label": "   "},
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "bot_room_126",
+					BotUsername:  "tg_room_126",
+					DisplayLabel: hanzi43,
+				},
+				wantBindingLabel: hanzi42,
+				wantRoomName:     "Telegram",
+			},
+			{
+				name:        "fallback_node_label_120b_names_room_and_refresh_forwards_label",
+				provider:    "slack",
+				credentials: map[string]any{"app_token": "xapp-1-room-120-token", "bot_token": "xoxb-room-120-token"},
+				config:      map[string]any{},
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "bot_room_slack_120",
+					BotUsername:  "slack_room_120",
+					DisplayLabel: hanzi40,
+				},
+				wantBindingLabel: hanzi40,
+				wantRoomName:     hanzi40,
+				checkRefresh:     true,
+			},
+		}
+
+		for _, tc := range roomCases {
+			t.Run(tc.name, func(t *testing.T) {
+				leafURL := newIntegrationDatabase(t)
+				leafPool, leafErr := pgxpool.New(ctx, leafURL)
+				if leafErr != nil {
+					t.Fatalf("connect leaf postgres: %v", leafErr)
+				}
+				t.Cleanup(leafPool.Close)
+
+				var leafHumanActorID, leafTenantID, leafAccountID string
+				if scanErr := leafPool.QueryRow(
+					ctx,
+					`SELECT id, tenant_id, account_id FROM actors WHERE kind = 'human' AND account_id IS NOT NULL ORDER BY id LIMIT 1`,
+				).Scan(&leafHumanActorID, &leafTenantID, &leafAccountID); scanErr != nil {
+					t.Fatalf("lookup seeded human actor: %v", scanErr)
+				}
+				tag, execErr := leafPool.Exec(
+					ctx,
+					`UPDATE agent_registrations
+					 SET agent_type = 'anotherme',
+					     receives_all_messages = true,
+					     represented_human_actor_id = $1
+					 WHERE actor_id = (
+					     SELECT actor_id FROM agent_registrations
+					     WHERE tenant_id = $2 AND status = 'active'
+					     ORDER BY actor_id LIMIT 1
+					 )`,
+					leafHumanActorID, leafTenantID,
+				)
+				if execErr != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("seed active Another Me registration: rows=%d err=%v", tag.RowsAffected(), execErr)
+				}
+
+				leafQueries := store.New(leafPool)
+				realCollab := &recordingRealCollab{
+					service: collaboration.New(leafPool, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))),
+				}
+				leafNode := &configurableIMNodeClient{
+					stubIMNodeClient: &stubIMNodeClient{},
+					testResult:       tc.nodeResult,
+				}
+				leafSvc := imchannel.New(leafQueries, realCollab, nil, box, leafNode, nil)
+				t.Cleanup(leafSvc.Close)
+
+				res, cfgErr := leafSvc.ConfigureProvider(
+					ctx, leafTenantID, leafAccountID, leafHumanActorID,
+					tc.provider, tc.credentials, tc.config,
+				)
+				if cfgErr != nil {
+					t.Fatalf("ConfigureProvider(%s): %v", tc.provider, cfgErr)
+				}
+
+				var persistedLabel, outboundRoomID string
+				if scanErr := leafPool.QueryRow(
+					ctx,
+					`SELECT COALESCE(config_json->>'display_label', ''), COALESCE(outbound_room_id, '')
+					 FROM im_channel_bindings WHERE id = $1`,
+					res.Binding.ID,
+				).Scan(&persistedLabel, &outboundRoomID); scanErr != nil {
+					t.Fatalf("query binding display_label and outbound_room_id: %v", scanErr)
+				}
+				if !utf8.ValidString(persistedLabel) || len(persistedLabel) > 128 || persistedLabel != tc.wantBindingLabel {
+					t.Fatalf("PG binding display_label = %q (len=%d valid=%v), want %q (len=%d)",
+						persistedLabel, len(persistedLabel), utf8.ValidString(persistedLabel), tc.wantBindingLabel, len(tc.wantBindingLabel))
+				}
+				if outboundRoomID == "" {
+					t.Fatalf("expected non-empty outbound_room_id for %s with active Another Me", tc.provider)
+				}
+
+				var roomName string
+				if scanErr := leafPool.QueryRow(
+					ctx,
+					`SELECT name FROM rooms WHERE id = $1`,
+					outboundRoomID,
+				).Scan(&roomName); scanErr != nil {
+					t.Fatalf("query channel room name (%s): %v", outboundRoomID, scanErr)
+				}
+				if !utf8.ValidString(roomName) || roomName != tc.wantRoomName {
+					t.Fatalf("PG channel room name = %q (len=%d), want %q (len=%d)",
+						roomName, len(roomName), tc.wantRoomName, len(tc.wantRoomName))
+				}
+
+				labels := realCollab.snapshotLabels()
+				if len(labels) != 1 || labels[0] != tc.wantBindingLabel {
+					t.Fatalf("OpenAnotherMeChannel labels = %q, want [%q]", labels, tc.wantBindingLabel)
+				}
+
+				if tc.checkRefresh {
+					refreshed, refErr := leafSvc.RefreshPairingCode(ctx, leafTenantID, leafAccountID, leafHumanActorID, tc.provider)
+					if refErr != nil {
+						t.Fatalf("RefreshPairingCode(%s): %v", tc.provider, refErr)
+					}
+					var refreshedRoomID string
+					if scanErr := leafPool.QueryRow(
+						ctx,
+						`SELECT COALESCE(outbound_room_id, '') FROM im_channel_bindings WHERE id = $1`,
+						refreshed.Binding.ID,
+					).Scan(&refreshedRoomID); scanErr != nil {
+						t.Fatalf("query refreshed outbound_room_id: %v", scanErr)
+					}
+					if refreshedRoomID != outboundRoomID {
+						t.Fatalf("refreshed outbound_room_id = %q, want %q", refreshedRoomID, outboundRoomID)
+					}
+					labelsAfterRefresh := realCollab.snapshotLabels()
+					if len(labelsAfterRefresh) != 2 || labelsAfterRefresh[1] != tc.wantBindingLabel {
+						t.Fatalf("OpenAnotherMeChannel labels after refresh = %q, want 2 calls with %q", labelsAfterRefresh, tc.wantBindingLabel)
+					}
 				}
 			})
 		}

@@ -29,11 +29,11 @@ func TestDSHForwardCompatGatesHelloDiagnosticsRegistrationsAndUsage(t *testing.T
 
 	// 1. Pre-welcome hello filtering must strip dsh from runtimes, diagnostics,
 	// registrations, and agent_runners so older Gateways never reject hello.
-	filteredRuntimes := filterGatewayRuntimes([]string{"codex", "dsh"}, false)
+	filteredRuntimes := filterGatewayRuntimes([]string{"codex", "dsh"}, false, false)
 	if slices.Contains(filteredRuntimes, "dsh") || !slices.Equal(filteredRuntimes, []string{"codex"}) {
 		t.Fatalf("filterGatewayRuntimes(allowDSH=false) = %v, want [codex]", filteredRuntimes)
 	}
-	if got := filterGatewayRuntimes([]string{"codex", "dsh"}, true); !slices.Equal(got, []string{"codex", "dsh"}) {
+	if got := filterGatewayRuntimes([]string{"codex", "dsh"}, true, false); !slices.Equal(got, []string{"codex", "dsh"}) {
 		t.Fatalf("filterGatewayRuntimes(allowDSH=true) = %v, want [codex dsh]", got)
 	}
 
@@ -80,7 +80,7 @@ func TestDSHForwardCompatGatesHelloDiagnosticsRegistrationsAndUsage(t *testing.T
 		{AgentID: "a-codex", Runtime: json.RawMessage(`{"type":"codex"}`)},
 		{AgentID: "a-dsh", Runtime: json.RawMessage(`{"type":"dsh"}`)},
 	}
-	filteredRunners := filterGatewayAgentRunners(runners, false)
+	filteredRunners := filterGatewayAgentRunners(runners, false, false)
 	if len(filteredRunners) != 1 || filteredRunners[0].AgentID != "a-codex" {
 		t.Fatalf("expected dsh agent_runner stripped when allowDSH=false, got %+v", filteredRunners)
 	}
@@ -161,7 +161,7 @@ func TestDSHForwardCompatOnlyDSHActiveOpsReplayAndModelSource(t *testing.T) {
 		{"operation_id":"op-codex","runtime_type":"codex","kind":"run.start"},
 		{"operation_id":"op-dsh","runtime_type":"dsh","kind":"run.start"}
 	]`)
-	filteredOps := filterGatewayActiveOperations(activeOps, false)
+	filteredOps := filterGatewayActiveOperations(activeOps, false, false)
 	var decodedOps []map[string]any
 	if err := json.Unmarshal(filteredOps, &decodedOps); err != nil {
 		t.Fatal(err)

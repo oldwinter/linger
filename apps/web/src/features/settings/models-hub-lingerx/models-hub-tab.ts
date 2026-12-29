@@ -6,6 +6,7 @@ const KNOWN_MODELS_TAB_PARAMS: ReadonlySet<string> = new Set([
   "gateway",
   // Legacy & inner `LocalModelsPage` `?tab=` values that stay on the `models` hub tab.
   "local",
+  "self_hosted",
   "subscription",
   "byok",
 ]);

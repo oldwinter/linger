@@ -1231,7 +1231,7 @@ func PruneUnusedKitDirs(toolsRoot string, opts PruneKitDirsOptions) (PruneKitDir
 		}
 		fullPath := filepath.Join(cleanRoot, name)
 		info, statErr := os.Lstat(fullPath)
-		if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUser(info) {
+		if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUserAtPath(fullPath, info) {
 			continue
 		}
 		candidates = append(candidates, kitEntry{sha: name, dir: fullPath, modTime: info.ModTime()})
@@ -1568,7 +1568,7 @@ func extractDeployDirs(modelJSONPath string) []string {
 	}
 	cleaned := filepath.Clean(trimmed)
 	info, err := os.Lstat(cleaned)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUser(info) {
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUserAtPath(cleaned, info) {
 		return nil
 	}
 	return []string{cleaned}
@@ -1600,7 +1600,7 @@ func removeSealedKitDir(resolvedRoot, dir, sha string) error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUser(info) {
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUserAtPath(dir, info) {
 		return errors.New("refusing to remove untrusted or symlinked kit directory")
 	}
 	resolvedDir, err := filepath.EvalSymlinks(dir)

@@ -348,7 +348,9 @@ describe("AboutSettingsPage", () => {
     renderAboutPage();
 
     expect(await screen.findByText("v0.3.12")).toBeVisible();
-    expect(screen.getByText("macOS · arm64 · Desktop app")).toBeVisible();
+    expect(
+      await screen.findByText("macOS · arm64 · Desktop app"),
+    ).toBeVisible();
 
     const exportDiagnostics = screen.getByRole("button", {
       name: "Save diagnostics",
@@ -1675,6 +1677,9 @@ describe("AboutSettingsPage", () => {
 
     renderAboutPage();
     expect(await screen.findByText("v0.3.12")).toBeVisible();
+    expect(
+      await screen.findByText("macOS · arm64 · Desktop app"),
+    ).toBeVisible();
 
     // Expanding technical details with object lastManifestUrl does not throw React #31.
     fireEvent.click(screen.getByText("Technical & update diagnostics"));

@@ -5,17 +5,50 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 type capturingClaimStore struct {
 	*fakeStore
 	lastClaimParams store.ClaimIMChannelPairingChallengeParams
 	claimCalls      int
+}
+
+var _ Store = (*capturingClaimStore)(nil)
+
+type capturingLabelCollab struct {
+	*fakeCollab
+	labelMu     sync.Mutex
+	openLabels  []string
+	openChannel httpapi.RoomChannel
+}
+
+var _ Collaboration = (*capturingLabelCollab)(nil)
+
+func (c *capturingLabelCollab) OpenAnotherMeChannel(
+	ctx context.Context,
+	accountID, tenantID string,
+	channel httpapi.RoomChannel,
+	label string,
+) (collaboration.DirectRoom, error) {
+	c.labelMu.Lock()
+	c.openChannel = channel
+	c.openLabels = append(c.openLabels, label)
+	c.labelMu.Unlock()
+	return c.fakeCollab.OpenAnotherMeChannel(ctx, accountID, tenantID, channel, label)
+}
+
+func (c *capturingLabelCollab) snapshotLabels() (httpapi.RoomChannel, []string) {
+	c.labelMu.Lock()
+	defer c.labelMu.Unlock()
+	return c.openChannel, append([]string(nil), c.openLabels...)
 }
 
 func (c *capturingClaimStore) ClaimIMChannelPairingChallenge(
@@ -522,13 +555,14 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				fs := newFakeStore()
+				collab := &capturingLabelCollab{fakeCollab: &fakeCollab{}}
 				fn := &fakeNode{testResult: NodeTestResult{
 					OK:           true,
 					BotID:        tc.botID,
 					BotUsername:  tc.botUsername,
 					DisplayLabel: tc.nodeLabel,
 				}}
-				svc := New(fs, &fakeCollab{}, &fakeDecisions{}, testSecretBox(t), fn, nil)
+				svc := New(fs, collab, &fakeDecisions{}, testSecretBox(t), fn, nil)
 				cfgInput := map[string]any{}
 				if tc.customLabel != "" {
 					cfgInput["display_label"] = tc.customLabel
@@ -541,6 +575,10 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 				)
 				if err != nil {
 					t.Fatalf("ConfigureProvider: %v", err)
+				}
+				gotChannel, gotLabels := collab.snapshotLabels()
+				if gotChannel != "telegram" || len(gotLabels) != 1 || gotLabels[0] != tc.wantDisplay {
+					t.Fatalf("OpenAnotherMeChannel received channel=%q labels=%q, want channel=telegram label=%q", gotChannel, gotLabels, tc.wantDisplay)
 				}
 				stored := fs.bindings[res.Binding.ID]
 				var cfg map[string]any
@@ -686,6 +724,50 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 			if inheritedCard, _ := inheritedCfg["card_template_id"].(string); inheritedCard != tc.id {
 				t.Fatalf("inherited card_template_id (%s) = %q (bytes=%d), want exact %q (bytes=%d)", tc.name, inheritedCard, len(inheritedCard), tc.id, len(tc.id))
 			}
+		}
+	})
+
+	t.Run("configure_and_refresh_forward_sanitized_display_label_to_open_another_me_channel", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			customLabel string
+			wantLabel   string
+		}{
+			{
+				name:        "exact_120_bytes_hanzi",
+				customLabel: strings.Repeat("\u4e2d", 40),
+				wantLabel:   strings.Repeat("\u4e2d", 40),
+			},
+			{
+				name:        "truncated_128_bytes_hanzi",
+				customLabel: "ab" + strings.Repeat("\u4e2d", 43),
+				wantLabel:   "ab" + strings.Repeat("\u4e2d", 42),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fs := newFakeStore()
+				collab := &capturingLabelCollab{fakeCollab: &fakeCollab{}}
+				fn := &fakeNode{testResult: NodeTestResult{OK: true, BotID: "bot_refresh", BotUsername: "refresh_bot"}}
+				svc := New(fs, collab, &fakeDecisions{}, testSecretBox(t), fn, nil)
+
+				if _, err := svc.ConfigureProvider(
+					context.Background(),
+					"ten_1", "acc_1", "act_1", "telegram",
+					map[string]any{"bot_token": "12345:AAH_refresh_label_token_123456"},
+					map[string]any{"display_label": tc.customLabel},
+				); err != nil {
+					t.Fatalf("ConfigureProvider: %v", err)
+				}
+				if _, err := svc.RefreshPairingCode(context.Background(), "ten_1", "acc_1", "act_1", "telegram"); err != nil {
+					t.Fatalf("RefreshPairingCode: %v", err)
+				}
+				gotChannel, gotLabels := collab.snapshotLabels()
+				if gotChannel != "telegram" || len(gotLabels) != 2 || gotLabels[0] != tc.wantLabel || gotLabels[1] != tc.wantLabel {
+					t.Fatalf("OpenAnotherMeChannel calls = (channel=%q, labels=%q), want 2 calls with %q", gotChannel, gotLabels, tc.wantLabel)
+				}
+			})
 		}
 	})
 }

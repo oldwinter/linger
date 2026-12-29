@@ -201,13 +201,6 @@ export async function resolveColdStartDaemonLaunch(
     };
   }
 
-  if (options.isLocalMode === false) {
-    return {
-      daemonPath: options.shellDaemonPath,
-      teamhubCliDirectory: options.shellTeamhubCliDirectory,
-      source: "shell",
-    };
-  }
   const platform = options.platform ?? process.platform;
   const exists = options.exists ?? existsSync;
   const daemonName =
@@ -235,6 +228,10 @@ export async function resolveColdStartDaemonLaunch(
     ...(shellToolsNodePath ? { toolsNodePath: shellToolsNodePath } : {}),
     source: "shell",
   };
+
+  // Setup can start the standalone gateway before a local instance exists.
+  // It needs the Shell runtime, but must ignore any local release pointer.
+  if (options.isLocalMode === false) return shellFallback;
 
   try {
     const pointer = await readJsonIfExists(

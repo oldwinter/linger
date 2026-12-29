@@ -121,6 +121,7 @@ import {
   getMagpieInstallSpec,
   MAGPIE_RELEASES_URL,
 } from "./magpie-install-gate.js";
+import type { LocalPluginImporterHost } from "./local-plugins.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
@@ -585,6 +586,7 @@ export class DesktopIpcModule implements Module {
   readonly #artifactFiles: ArtifactFilesHost | undefined;
   readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
+  readonly #localPluginImporter: LocalPluginImporterHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
   readonly #mobileCompanion: DesktopMobileCompanionHost | undefined;
@@ -622,6 +624,7 @@ export class DesktopIpcModule implements Module {
     artifactFiles?: ArtifactFilesHost;
     agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
+    localPluginImporter?: LocalPluginImporterHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
     mobileCompanion?: DesktopMobileCompanionHost;
@@ -667,6 +670,7 @@ export class DesktopIpcModule implements Module {
     this.#artifactFiles = options.artifactFiles;
     this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
+    this.#localPluginImporter = options.localPluginImporter;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
     this.#mobileCompanion = options.mobileCompanion;
@@ -2103,6 +2107,22 @@ export class DesktopIpcModule implements Module {
       this.#unsubscribe.push(
         ctx.bus.on("imessage.changed", (next) => {
           sendToWindow(IPC.imessageStatusEvent, next);
+        }),
+      );
+    }
+    const localPluginImporter = this.#localPluginImporter;
+    if (localPluginImporter) {
+      handleMainFrame(IPC.pluginImportZip, (expectedId) =>
+        localPluginImporter.importZip(() => {
+          if (
+            typeof expectedId !== "string" ||
+            !expectedId ||
+            ctx.config.get().computerId !== expectedId
+          ) {
+            throw new Error(
+              "The selected Computer changed. Select this Computer and try again.",
+            );
+          }
         }),
       );
     }

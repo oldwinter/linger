@@ -1904,3 +1904,1408 @@ it("strips spoofed or malformed baseline-invalidation directives before applying
     },
   ]);
 });
+
+interface PiThinkGearsExports {
+  THINKING_GEAR_REACTION_TOKENS: number;
+  registerThinkingBudgetGears: (
+    pi: unknown,
+    opts?: unknown,
+    deps?: unknown,
+  ) => boolean;
+}
+
+async function loadPiThinkGears(): Promise<PiThinkGearsExports> {
+  const url = new URL("../tools/pi-think-gears.mjs", import.meta.url).href;
+  return (await import(url)) as PiThinkGearsExports;
+}
+
+function makeGearTestHarness(
+  registerThinkingBudgetGears: PiMcpExports["registerThinkingBudgetGears"],
+  modelSelector: string,
+  field = "reasoning_budget",
+) {
+  const handlers = new Map<string, Handler[]>();
+  const pi = {
+    on(event: string, fn: Handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+  };
+  expect(
+    registerThinkingBudgetGears(pi, {
+      enabled: true,
+      budget: { model: modelSelector, field },
+    }),
+  ).toBe(true);
+  const emit = (event: string, payload: unknown, ctx?: unknown) => {
+    let last: unknown;
+    for (const fn of handlers.get(event) ?? []) {
+      last = fn(payload, ctx);
+    }
+    return last;
+  };
+  return { emit };
+}
+
+it("guards thinking gears against cross-alias budgets, thinking-disabled sentinels, structured output formats, and QuickJS state resets", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "Qwen3.6-35B-A3B",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 ok" },
+      { type: "text", text: JSON.stringify({ generation: 2, receipts: [] }) },
+    ],
+  };
+
+  const { emit } = makeGearTestHarness(
+    registerThinkingBudgetGears,
+    "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+    "reasoning_budget",
+  );
+  emit("tool_result", cleanUiResult);
+
+  // Cross-alias explicit budgets (top-level & nested), thinking-disabled
+  // sentinels, and structured output formats must skip injection cleanly.
+  const skippedPayloads: Array<Record<string, unknown>> = [
+    // Top-level explicit budget aliases
+    { reasoning_budget: 0, max_tokens: 4096 },
+    { reasoning_budget: 256, max_tokens: 4096 },
+    { reasoning_budget_tokens: 512, max_tokens: 4096 },
+    { thinking_budget: 256, max_tokens: 4096 },
+    { thinking_budget_tokens: 256, max_tokens: 4096 },
+    { thinking_token_budget: 256, max_tokens: 4096 },
+    { reasoning_token_budget: 256, max_tokens: 4096 },
+    // Nested explicit budget aliases
+    { thinking: { budget_tokens: 0 }, max_tokens: 4096 },
+    { thinking: { type: "enabled", budget_tokens: 256 }, max_tokens: 4096 },
+    { thinking: { max_tokens: 256 }, max_tokens: 4096 },
+    { thinking: { budget: 256 }, max_tokens: 4096 },
+    { reasoning: { max_tokens: 256 }, max_tokens: 4096 },
+    { reasoning: { budget_tokens: 256 }, max_tokens: 4096 },
+    { reasoning: { budget: 256 }, max_tokens: 4096 },
+    // Thinking-disabled sentinels
+    { thinking: false, max_tokens: 4096 },
+    { thinking: "none", max_tokens: 4096 },
+    { thinking: "off", max_tokens: 4096 },
+    { thinking: "disabled", max_tokens: 4096 },
+    { thinking: " OFF ", max_tokens: 4096 },
+    { thinking: { enabled: false }, max_tokens: 4096 },
+    { thinking: { type: "disabled" }, max_tokens: 4096 },
+    { thinking: { type: "DISABLED" }, max_tokens: 4096 },
+    { thinking: { effort: "none" }, max_tokens: 4096 },
+    { reasoning: false, max_tokens: 4096 },
+    { reasoning: "none", max_tokens: 4096 },
+    { reasoning: "off", max_tokens: 4096 },
+    { reasoning: "disabled", max_tokens: 4096 },
+    { reasoning: { enabled: false }, max_tokens: 4096 },
+    { reasoning: { type: "disabled" }, max_tokens: 4096 },
+    { reasoning: { effort: "none" }, max_tokens: 4096 },
+    { reasoning: { effort: "off" }, max_tokens: 4096 },
+    { reasoning: { effort: "disabled" }, max_tokens: 4096 },
+    { reasoning_effort: "none", max_tokens: 4096 },
+    { reasoning_effort: "off", max_tokens: 4096 },
+    { reasoning_effort: "disabled", max_tokens: 4096 },
+    { reasoning_effort: "OFF", max_tokens: 4096 },
+    { enable_thinking: false, max_tokens: 4096 },
+    { chat_template_kwargs: { enable_thinking: false }, max_tokens: 4096 },
+    { chat_template_kwargs: { thinking: false }, max_tokens: 4096 },
+    // Structured output formats (json_schema & json_object)
+    {
+      response_format: {
+        type: "json_schema",
+        json_schema: { name: "x", schema: { type: "object" } },
+      },
+      max_tokens: 4096,
+    },
+    { response_format: { type: "json_object" }, max_tokens: 4096 },
+    {
+      text: {
+        format: {
+          type: "json_schema",
+          name: "x",
+          schema: { type: "object" },
+        },
+      },
+      max_tokens: 4096,
+    },
+    { text: { format: { type: "json_object" } }, max_tokens: 4096 },
+  ];
+
+  for (const payload of skippedPayloads) {
+    expect(
+      emit("before_provider_request", { payload }, localCtx),
+      JSON.stringify(payload),
+    ).toBeUndefined();
+  }
+
+  // Eligible non-disabled, non-structured, and explicitly-undefined payloads still inject.
+  for (const eligiblePayload of [
+    { reasoning_effort: "medium", max_tokens: 4096 },
+    { thinking: { enabled: true }, max_tokens: 4096 },
+    { response_format: { type: "text" }, max_tokens: 4096 },
+    { text: { format: { type: "text" } }, max_tokens: 4096 },
+    { reasoning_budget: undefined, max_tokens: 4096 },
+  ]) {
+    const injected = emit(
+      "before_provider_request",
+      { payload: eligiblePayload },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(injected.reasoning_budget, JSON.stringify(eligiblePayload)).toBe(
+      THINKING_GEAR_REACTION_TOKENS,
+    );
+    emit("message_start", { message: { role: "assistant" } });
+    emit("message_end", {
+      message: { role: "assistant", stopReason: "stop" },
+    });
+  }
+
+  // QuickJS state_reset=true returns to planning gear until next clean ui_exec turn.
+  emit("tool_result", {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 reset" },
+      {
+        type: "text",
+        text: JSON.stringify({
+          generation: 3,
+          state_reset: true,
+          receipts: [],
+        }),
+      },
+    ],
+  });
+  expect(
+    emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ),
+  ).toBeUndefined();
+
+  emit("tool_result", cleanUiResult);
+  const resumed = emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(resumed.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+});
+
+it("inspects payloads getter-safely in a single read without mutating excluded payloads or frozen opts/deps", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiThinkGears();
+
+  const handlers = new Map<string, Handler[]>();
+  const pi = {
+    on(event: string, fn: Handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+  };
+  const modelKey = "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B";
+  const frozenBudget = Object.freeze({
+    model: modelKey,
+    field: "reasoning_budget",
+  });
+  const frozenFeatures = Object.freeze({ think_gears: true });
+  const frozenOpts = Object.freeze({
+    enabled: true,
+    reactionTokens: THINKING_GEAR_REACTION_TOKENS,
+    activeUiFeatures: frozenFeatures,
+    budget: frozenBudget,
+  });
+  const frozenDeps = Object.freeze({
+    budget: frozenBudget,
+    activeUiFeatures: frozenFeatures,
+    bindManagedOption: (
+      option: { model: string; field: string },
+      selector: string,
+    ) => {
+      return (model: { provider?: string; id?: string } | undefined) =>
+        model && `${model.provider ?? ""}/${model.id ?? ""}` === selector
+          ? option
+          : undefined;
+    },
+    extractRequestMaxTokens: (payload: Record<string, unknown>) =>
+      typeof payload.max_tokens === "number" ? payload.max_tokens : undefined,
+    extractStructuredFieldsFromText: (
+      text: string,
+      state: { statusCode?: number },
+    ) => {
+      const match = text.match(/\b(400|422)\b/u);
+      if (match) state.statusCode = Number(match[1]);
+    },
+  });
+
+  expect(registerThinkingBudgetGears(pi, frozenOpts, frozenDeps)).toBe(true);
+
+  const emit = (event: string, payload: unknown, ctx?: unknown) => {
+    let last: unknown;
+    for (const fn of handlers.get(event) ?? []) {
+      last = fn(payload, ctx);
+    }
+    return last;
+  };
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      id: "Qwen3.6-35B-A3B",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 ok" },
+      { type: "text", text: JSON.stringify({ generation: 1, receipts: [] }) },
+    ],
+  };
+
+  // On Turn 0 (planning), cloud, non-reasoning, and warmup payloads, inspected
+  // control and message getters are never touched at all.
+  const makeInstrumentedSkipped = () => {
+    const counts = {
+      budget: 0,
+      thinking: 0,
+      reasoning: 0,
+      messages: 0,
+    };
+    const payload: Record<string, unknown> = { max_tokens: 4096 };
+    Object.defineProperty(payload, "reasoning_budget", {
+      enumerable: true,
+      get() {
+        counts.budget += 1;
+        return undefined;
+      },
+    });
+    Object.defineProperty(payload, "thinking", {
+      enumerable: true,
+      get() {
+        counts.thinking += 1;
+        return undefined;
+      },
+    });
+    Object.defineProperty(payload, "reasoning", {
+      enumerable: true,
+      get() {
+        counts.reasoning += 1;
+        return undefined;
+      },
+    });
+    Object.defineProperty(payload, "messages", {
+      enumerable: true,
+      get() {
+        counts.messages += 1;
+        return [];
+      },
+    });
+    return { payload, counts };
+  };
+
+  // Turn 0 (needsPlanning=true) skips before payload inspection.
+  {
+    const { payload, counts } = makeInstrumentedSkipped();
+    expect(
+      emit("before_provider_request", { payload }, localCtx),
+    ).toBeUndefined();
+    expect(counts).toEqual({
+      budget: 0,
+      thinking: 0,
+      reasoning: 0,
+      messages: 0,
+    });
+  }
+
+  emit("tool_result", cleanUiResult);
+
+  // Cloud/non-reasoning/warmup payloads also skip before payload inspection.
+  for (const [ctx, maxTokens] of [
+    [{ model: { provider: "openai", id: "gpt-5", reasoning: true } }, 4096],
+    [{ model: { ...localCtx.model, reasoning: false } }, 4096],
+    [localCtx, 1],
+  ] as const) {
+    const { payload, counts } = makeInstrumentedSkipped();
+    payload.max_tokens = maxTokens;
+    expect(emit("before_provider_request", { payload }, ctx)).toBeUndefined();
+    expect(counts).toEqual({
+      budget: 0,
+      thinking: 0,
+      reasoning: 0,
+      messages: 0,
+    });
+  }
+
+  // Single-read getter safety for every guarded property: each getter is read
+  // at most once, unrelated `messages` getter is never read, and no clone or
+  // mutation occurs when returning undefined.
+  const singleReadCases: Array<{
+    key: string;
+    value: unknown;
+  }> = [
+    { key: "reasoning_budget", value: 256 },
+    { key: "thinking", value: { type: "disabled" } },
+    { key: "reasoning", value: { max_tokens: 128 } },
+    { key: "chat_template_kwargs", value: { enable_thinking: false } },
+    { key: "response_format", value: { type: "json_object" } },
+    { key: "text", value: { format: { type: "json_schema" } } },
+  ];
+
+  for (const { key, value } of singleReadCases) {
+    let inspectedReads = 0;
+    let messagesReads = 0;
+    const payload: Record<string, unknown> = { max_tokens: 4096 };
+    Object.defineProperty(payload, key, {
+      enumerable: true,
+      get() {
+        inspectedReads += 1;
+        return value;
+      },
+    });
+    Object.defineProperty(payload, "messages", {
+      enumerable: true,
+      get() {
+        messagesReads += 1;
+        return [];
+      },
+    });
+    Object.freeze(payload);
+    expect(
+      emit("before_provider_request", { payload }, localCtx),
+      `single-read ${key}`,
+    ).toBeUndefined();
+    expect(inspectedReads, `${key} getter reads`).toBe(1);
+    expect(messagesReads, `${key} unrelated messages getter reads`).toBe(0);
+  }
+
+  // Frozen eligible payload returns a fresh object with budget injected and
+  // leaves the original payload untouched.
+  const frozenPayload = Object.freeze({ max_tokens: 4096, temperature: 0.2 });
+  const injected = emit(
+    "before_provider_request",
+    { payload: frozenPayload },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(injected).toEqual({
+    max_tokens: 4096,
+    temperature: 0.2,
+    reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+  });
+  expect("reasoning_budget" in frozenPayload).toBe(false);
+
+  // Disabled model via HTTP 422 works cleanly with frozen opts/deps.
+  emit("after_provider_response", { status: 422, headers: {} });
+  expect(
+    emit("before_provider_request", { payload: frozenPayload }, localCtx),
+  ).toBeUndefined();
+});
+
+it("auto-disables per model on HTTP 400 and 422 while preserving warmup attribution and isolating mid-stream or stale failures", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const modelSelector = "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B";
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "Qwen3.6-35B-A3B",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 ok" },
+      { type: "text", text: JSON.stringify({ generation: 2, receipts: [] }) },
+    ],
+  };
+
+  // 1. HTTP 400 and 422 auto-disable via after_provider_response AND via
+  // message_end (including real Pi's pre-stream message_start(stopReason: "error")).
+  for (const status of [400, 422] as const) {
+    // 1a. via after_provider_response
+    {
+      const { emit } = makeGearTestHarness(
+        registerThinkingBudgetGears,
+        modelSelector,
+        "reasoning_budget_tokens",
+      );
+      emit("tool_result", cleanUiResult);
+      const first = emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ) as Record<string, unknown>;
+      expect(first.reasoning_budget_tokens).toBe(THINKING_GEAR_REACTION_TOKENS);
+      emit("after_provider_response", { status, headers: {} });
+      emit("message_end", {
+        message: { role: "assistant", stopReason: "error" },
+      });
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 4096 } },
+          localCtx,
+        ),
+        `after_provider_response ${status}`,
+      ).toBeUndefined();
+    }
+
+    // 1b. via message_end with and without Pi's error message_start
+    for (const emitErrorMessageStart of [false, true]) {
+      const { emit } = makeGearTestHarness(
+        registerThinkingBudgetGears,
+        modelSelector,
+        "reasoning_budget_tokens",
+      );
+      emit("tool_result", cleanUiResult);
+      const first = emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ) as Record<string, unknown>;
+      expect(first.reasoning_budget_tokens).toBe(THINKING_GEAR_REACTION_TOKENS);
+      const errorMessage = JSON.stringify({
+        detail: [
+          { type: "extra_forbidden", loc: ["body", "reasoning_budget_tokens"] },
+        ],
+        status,
+      });
+      if (emitErrorMessageStart) {
+        emit("message_start", {
+          message: { role: "assistant", stopReason: "error", errorMessage },
+        });
+      }
+      emit("message_end", {
+        message: { role: "assistant", stopReason: "error", errorMessage },
+      });
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 4096 } },
+          localCtx,
+        ),
+        `message_end ${status} (errorStart=${String(emitErrorMessageStart)})`,
+      ).toBeUndefined();
+    }
+  }
+
+  // 2. Interleaved 1-token warmup before injected A's 422 (with and without
+  // warmup returning 200 first, and via after_provider_response or message_end)
+  // MUST NOT erase A's attribution -> A is still auto-disabled.
+  for (const warmupPayload of [
+    { max_tokens: 1 },
+    { max_completion_tokens: 1 },
+  ]) {
+    for (const warmupReturns200First of [false, true]) {
+      for (const failurePath of [
+        "after_provider_response",
+        "message_end",
+      ] as const) {
+        const { emit } = makeGearTestHarness(
+          registerThinkingBudgetGears,
+          modelSelector,
+          "reasoning_budget",
+        );
+        emit("tool_result", cleanUiResult);
+        const reqA = emit(
+          "before_provider_request",
+          { payload: { max_tokens: 4096 } },
+          localCtx,
+        ) as Record<string, unknown>;
+        expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+
+        // Interleaved warmup is skipped without clearing pending attribution.
+        expect(
+          emit("before_provider_request", { payload: warmupPayload }, localCtx),
+        ).toBeUndefined();
+        if (warmupReturns200First) {
+          emit("after_provider_response", { status: 200, headers: {} });
+        }
+
+        if (failurePath === "after_provider_response") {
+          emit("after_provider_response", { status: 422, headers: {} });
+          if (!warmupReturns200First) {
+            emit("after_provider_response", { status: 200, headers: {} });
+          }
+          emit("message_end", {
+            message: { role: "assistant", stopReason: "error" },
+          });
+        } else {
+          const errorMessage = '{"status":422,"detail":"extra_forbidden"}';
+          emit("message_start", {
+            message: { role: "assistant", stopReason: "error", errorMessage },
+          });
+          emit("message_end", {
+            message: { role: "assistant", stopReason: "error", errorMessage },
+          });
+        }
+
+        expect(
+          emit(
+            "before_provider_request",
+            { payload: { max_tokens: 4096 } },
+            localCtx,
+          ),
+          `warmup=${JSON.stringify(warmupPayload)} first200=${String(warmupReturns200First)} path=${failurePath}`,
+        ).toBeUndefined();
+      }
+    }
+  }
+
+  // 3. HTTP 422 arriving AFTER A started streaming (message_start already fired)
+  // MUST NOT disable A, both with and without an initial status 200 event.
+  for (const emitInitial200 of [false, true]) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    if (emitInitial200) {
+      emit("after_provider_response", { status: 200, headers: {} });
+    }
+    emit("message_start", { message: { role: "assistant" } });
+    // Unrelated request B arrives mid-stream and fails with 422.
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+    emit("after_provider_response", { status: 422, headers: {} });
+    emit("message_end", {
+      message: { role: "assistant", stopReason: "stop" },
+    });
+    const nextTurn = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(nextTurn.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
+
+  // 4. Stale earlier injected turn followed by a non-injected real turn failing
+  // with HTTP 400 or 422 MUST NOT falsely disable the model.
+  const nonInjectedTurnCases: Array<{
+    name: string;
+    payload: Record<string, unknown>;
+    ctx: unknown;
+    preToolResult?: unknown;
+  }> = [
+    {
+      name: "thinking-disabled",
+      payload: { reasoning_effort: "none", max_tokens: 4096 },
+      ctx: localCtx,
+    },
+    {
+      name: "explicit-budget",
+      payload: { reasoning_budget: 512, max_tokens: 4096 },
+      ctx: localCtx,
+    },
+    {
+      name: "structured-json",
+      payload: { response_format: { type: "json_object" }, max_tokens: 4096 },
+      ctx: localCtx,
+    },
+    {
+      name: "non-reasoning-model",
+      payload: { max_tokens: 4096 },
+      ctx: { model: { ...localCtx.model, reasoning: false } },
+    },
+    {
+      name: "cloud-model",
+      payload: { max_tokens: 4096 },
+      ctx: { model: { provider: "openai", id: "gpt-5", reasoning: true } },
+    },
+    {
+      name: "planning-after-error",
+      payload: { max_tokens: 4096 },
+      ctx: localCtx,
+      preToolResult: {
+        toolName: "mcp__computer__ui_exec",
+        isError: true,
+        content: [{ type: "text", text: "error" }],
+      },
+    },
+  ];
+
+  for (const testCase of nonInjectedTurnCases) {
+    for (const status of [400, 422] as const) {
+      const { emit } = makeGearTestHarness(
+        registerThinkingBudgetGears,
+        modelSelector,
+        "reasoning_budget",
+      );
+      emit("tool_result", cleanUiResult);
+      const staleInjected = emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ) as Record<string, unknown>;
+      expect(staleInjected.reasoning_budget).toBe(
+        THINKING_GEAR_REACTION_TOKENS,
+      );
+
+      if (testCase.preToolResult) {
+        emit("tool_result", testCase.preToolResult);
+      }
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: testCase.payload },
+          testCase.ctx,
+        ),
+      ).toBeUndefined();
+      emit("after_provider_response", { status, headers: {} });
+      emit("message_end", {
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage: `{"status":${status}}`,
+        },
+      });
+
+      // Post-error recovery stays in planning gear; a fresh clean ui_exec
+      // resumes reaction gear (proving the non-injected error did not disable).
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 4096 } },
+          localCtx,
+        ),
+        `recovery planning after ${testCase.name} (${status})`,
+      ).toBeUndefined();
+      emit("tool_result", cleanUiResult);
+      const nextTurn = emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ) as Record<string, unknown>;
+      expect(
+        nextTurn?.reasoning_budget,
+        `stale after ${testCase.name} (${status})`,
+      ).toBe(THINKING_GEAR_REACTION_TOKENS);
+    }
+  }
+
+  // 5. agent_start resets reaction gear, streaming, and pending attribution.
+  {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const injected = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(injected.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    emit("agent_start", {});
+    emit("after_provider_response", { status: 422, headers: {} });
+    // Still in planning gear after agent_start until a fresh clean ui_exec arrives.
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+    emit("tool_result", cleanUiResult);
+    const afterFreshUi = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(afterFreshUi.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
+});
+
+it("isolates thinking-gear state across independent Pi sessions", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const modelSelector = "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B";
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "Qwen3.6-35B-A3B",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 ok" },
+      { type: "text", text: JSON.stringify({ generation: 1, receipts: [] }) },
+    ],
+  };
+
+  const sessionA = makeGearTestHarness(
+    registerThinkingBudgetGears,
+    modelSelector,
+    "reasoning_budget",
+  );
+  const sessionB = makeGearTestHarness(
+    registerThinkingBudgetGears,
+    modelSelector,
+    "reasoning_budget",
+  );
+
+  // Clean ui_exec in session A does not unlock reaction gear in session B.
+  sessionA.emit("tool_result", cleanUiResult);
+  const a1 = sessionA.emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(a1.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  expect(
+    sessionB.emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ),
+  ).toBeUndefined();
+
+  // Active stream in session A does not block session B once B has clean ui_exec.
+  sessionA.emit("message_start", { message: { role: "assistant" } });
+  sessionB.emit("tool_result", cleanUiResult);
+  const b1 = sessionB.emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(b1.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  sessionB.emit("message_start", { message: { role: "assistant" } });
+  sessionB.emit("message_end", {
+    message: { role: "assistant", stopReason: "stop" },
+  });
+  sessionA.emit("message_end", {
+    message: { role: "assistant", stopReason: "stop" },
+  });
+
+  // HTTP 422 auto-disabling session A does not disable session B.
+  const a2 = sessionA.emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(a2.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  sessionA.emit("after_provider_response", { status: 422, headers: {} });
+  expect(
+    sessionA.emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ),
+  ).toBeUndefined();
+
+  const b2 = sessionB.emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(b2.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+
+  // agent_start reset in session A does not reset session B.
+  sessionA.emit("agent_start", {});
+  sessionB.emit("message_start", { message: { role: "assistant" } });
+  sessionB.emit("message_end", {
+    message: { role: "assistant", stopReason: "stop" },
+  });
+  const b3 = sessionB.emit(
+    "before_provider_request",
+    { payload: { max_tokens: 4096 } },
+    localCtx,
+  ) as Record<string, unknown>;
+  expect(b3.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+});
+
+it("preserves single-read eligible payload copies, clears pending attribution on skipped non-records and failed copies, and disables on leading SDK 400/422 prefixes", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+  const directGears = await loadPiThinkGears();
+
+  const modelSelector = "localmodels-lib-x/x";
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-x",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "x",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "ui_exec",
+    isError: false,
+    content: [],
+  };
+
+  // 1. Single-read eligible copies: stateful getters on thinking, max_tokens,
+  // max_completion_tokens, and undefined reasoning_budget are each read ONCE
+  // across warmup check, eligibility check, and payload copy.
+  {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+
+    let thinkingReads = 0;
+    const thinkingPayload = {
+      get thinking() {
+        thinkingReads += 1;
+        return thinkingReads === 1 ? "on" : "off";
+      },
+    };
+    const thinkingInjected = emit(
+      "before_provider_request",
+      { payload: thinkingPayload },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(thinkingInjected).toEqual({
+      thinking: "on",
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    expect(thinkingReads).toBe(1);
+
+    let maxTokensReads = 0;
+    const maxTokensPayload = {
+      get max_tokens() {
+        maxTokensReads += 1;
+        return maxTokensReads === 1 ? 4096 : 1;
+      },
+    };
+    const maxTokensInjected = emit(
+      "before_provider_request",
+      { payload: maxTokensPayload },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(maxTokensInjected).toEqual({
+      max_tokens: 4096,
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    expect(maxTokensReads).toBe(1);
+
+    let maxCompletionReads = 0;
+    const maxCompletionPayload = {
+      get max_completion_tokens() {
+        maxCompletionReads += 1;
+        return maxCompletionReads === 1 ? 2048 : 1;
+      },
+    };
+    const maxCompletionInjected = emit(
+      "before_provider_request",
+      { payload: maxCompletionPayload },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(maxCompletionInjected).toEqual({
+      max_completion_tokens: 2048,
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    expect(maxCompletionReads).toBe(1);
+
+    let budgetGetterReads = 0;
+    const undefinedBudgetPayload = {
+      get reasoning_budget() {
+        budgetGetterReads += 1;
+        return budgetGetterReads === 1 ? undefined : 512;
+      },
+    };
+    const budgetInjected = emit(
+      "before_provider_request",
+      { payload: undefinedBudgetPayload },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(budgetInjected).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    expect(budgetGetterReads).toBe(1);
+  }
+
+  // Direct module fallback (without extractRequestMaxTokens dep) also reads
+  // max_tokens only once on eligible payloads.
+  {
+    const handlers = new Map<string, Handler[]>();
+    const pi = {
+      on(event: string, fn: Handler) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    };
+    expect(
+      directGears.registerThinkingBudgetGears(
+        pi,
+        {
+          enabled: true,
+          budget: { model: modelSelector, field: "reasoning_budget" },
+        },
+        {
+          bindManagedOption: (opt: { model: string; field: string }) => () =>
+            opt,
+        },
+      ),
+    ).toBe(true);
+    const emit = (event: string, payload: unknown, ctx?: unknown) =>
+      handlers.get(event)?.[0]?.(payload, ctx);
+    emit("tool_result", cleanUiResult);
+    let fallbackReads = 0;
+    const injected = emit(
+      "before_provider_request",
+      {
+        payload: {
+          get max_tokens() {
+            fallbackReads += 1;
+            return fallbackReads === 1 ? 4096 : 1;
+          },
+        },
+      },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(injected).toEqual({
+      max_tokens: 4096,
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    expect(fallbackReads).toBe(1);
+  }
+
+  // 2. Skipped non-record payloads ([], null, undefined) clear stale pending
+  // attribution so a subsequent 422 does not disable the next turn.
+  for (const nonRecord of [[], null, undefined]) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    expect(
+      emit("before_provider_request", { payload: nonRecord }, localCtx),
+    ).toBeUndefined();
+    emit("after_provider_response", { status: 422 });
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `non-record=${JSON.stringify(nonRecord)}`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+
+  // 3. Throwing getters during payload copy (or warmup inspection) leave the
+  // original payload unmutated and never leave pendingInjectedModelKey set.
+  for (const hadPriorInjectedTurn of [false, true]) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    if (hadPriorInjectedTurn) {
+      expect(
+        emit("before_provider_request", { payload: {} }, localCtx),
+      ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+    }
+    let messageReads = 0;
+    const throwingCopyPayload = {
+      get messages() {
+        if (messageReads++ === 0) throw new Error("once");
+        return [];
+      },
+    };
+    expect(() =>
+      emit(
+        "before_provider_request",
+        { payload: throwingCopyPayload },
+        localCtx,
+      ),
+    ).toThrow("once");
+    expect(JSON.stringify(throwingCopyPayload)).toBe('{"messages":[]}');
+    emit("after_provider_response", { status: 422 });
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `throwing copy (prior=${String(hadPriorInjectedTurn)})`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+
+  {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const throwingWarmupPayload = {
+      get max_tokens() {
+        throw new Error("bad max_tokens");
+      },
+    };
+    expect(() =>
+      emit(
+        "before_provider_request",
+        { payload: throwingWarmupPayload },
+        localCtx,
+      ),
+    ).toThrow("bad max_tokens");
+    emit("after_provider_response", { status: 422 });
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+  }
+
+  // 4. Leading SDK numeric 400/422 error prefixes in message_end disable the
+  // model, while unrelated numeric substrings never false-match.
+  for (const errorMessage of [
+    "422 Bad request",
+    '400 "unsupported"',
+    "422: {}",
+    "400 Bad Request",
+    "HTTP 422 Unprocessable Entity",
+    "status: 400",
+  ]) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage,
+      },
+    });
+    emit("agent_start", {});
+    emit("tool_result", cleanUiResult);
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `should disable on ${errorMessage}`,
+    ).toBeUndefined();
+  }
+
+  for (const errorMessage of [
+    "500 failed after 400ms",
+    "500 server error (400ms)",
+    "200 OK 422",
+    "400ms timeout",
+    "400,000 tokens exceeded",
+    '{"status":500,"message":"422 Bad request"}',
+  ]) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage,
+      },
+    });
+    // Immediate post-error turn stays in planning gear; fresh clean ui_exec
+    // resumes reaction gear because the model was not disabled.
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `post-error planning on ${errorMessage}`,
+    ).toBeUndefined();
+    emit("tool_result", cleanUiResult);
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `must not disable on ${errorMessage}`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+});
+
+it("prefers leading HTTP status codes over embedded JSON and enforces turn tool-batch and user-message planning boundaries", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const modelSelector = "localmodels-lib-x/x";
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-x",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "x",
+      reasoning: true,
+    },
+  };
+  const cleanUi = {
+    toolName: "ui_exec",
+    isError: false,
+    content: [],
+  };
+
+  // 1. Leading HTTP status precedence before embedded JSON fallback:
+  // non-400/422 leading statuses MUST NOT let embedded {"status":422} disable,
+  // while leading 400/422 MUST NOT let embedded {"status":500} prevent disable.
+  for (const [errorMessage, shouldDisable] of [
+    ['500 upstream: {"status":422}', false],
+    ['HTTP/1.1 502 Bad Gateway: {"status":422}', false],
+    ['status: 503 {"status":400}', false],
+    ['429 Too Many Requests: {"status":422}', false],
+    ['422 Bad request: {"status":500}', true],
+    ['400 Bad Request: {"status":503}', true],
+    ['HTTP 422 Unprocessable Entity: {"status":500}', true],
+    ['status code: 400 {"status":500}', true],
+    // Non-status numeric tokens like "500px" or "422ms" never count as HTTP
+    // status prefixes, so embedded JSON fallback still governs.
+    ['500px layout error: {"status":422}', true],
+    ["422ms timeout", false],
+    ['{"status":422}', true],
+  ] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const errMsg = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage,
+    };
+    emit("message_start", { message: errMsg });
+    emit("message_end", { message: errMsg });
+    // Post-error recovery turn stays in planning gear before a fresh clean ui_exec.
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `post-error planning: ${errorMessage}`,
+    ).toBeUndefined();
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    const after = emit("before_provider_request", { payload: {} }, localCtx);
+    if (shouldDisable) {
+      expect(after, `must disable: ${errorMessage}`).toBeUndefined();
+    } else {
+      expect(after, `must stay enabled: ${errorMessage}`).toEqual({
+        reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+      });
+    }
+  }
+
+  // 2. Blocked/rejected tool call that bypasses tool_result (only message_end
+  // and/or turn_end emit toolResult with isError: true) forces planning gear,
+  // and a subsequent clean ui_exec turn recovers reaction gear.
+  for (const mode of ["both", "message_end_only", "turn_end_only"] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const assistantMsg = { role: "assistant", stopReason: "toolUse" };
+    emit("message_start", { message: assistantMsg });
+    emit("message_end", { message: assistantMsg });
+    const bad = { ...cleanUi, role: "toolResult", isError: true };
+    if (mode !== "turn_end_only") {
+      emit("message_end", { message: bad });
+    }
+    if (mode !== "message_end_only") {
+      emit("turn_end", { message: assistantMsg, toolResults: [bad] });
+    }
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `blocked tool (${mode})`,
+    ).toBeUndefined();
+
+    // Recovery after blocked turn: planning turn -> clean ui_exec -> reaction gear.
+    emit("message_start", { message: assistantMsg });
+    emit("message_end", { message: assistantMsg });
+    emit("tool_result", cleanUi);
+    emit("message_end", { message: { ...cleanUi, role: "toolResult" } });
+    emit("turn_end", {
+      message: assistantMsg,
+      toolResults: [{ ...cleanUi, role: "toolResult" }],
+    });
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `recovery after blocked (${mode})`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+
+  // 3. Mixed tool batch [bad, ok] (plus [blocked, ok], [bash, ok], and no-turn_end
+  // sequential batch) keeps planning gear; recovery turn restores 96 tokens.
+  for (const variant of [
+    "bad_then_ok_with_turn_end",
+    "bad_then_ok_without_turn_end",
+    "blocked_then_ok",
+    "non_ui_then_ok",
+    "ok_then_bad",
+  ] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const assistantMsg = { role: "assistant", stopReason: "toolUse" };
+    emit("message_start", { message: assistantMsg });
+    emit("message_end", { message: assistantMsg });
+
+    const bad = { ...cleanUi, role: "toolResult", isError: true };
+    const ok = { ...cleanUi, role: "toolResult" };
+    const bashOk = {
+      role: "toolResult",
+      toolName: "bash",
+      isError: false,
+      content: [{ type: "text", text: "ok" }],
+    };
+
+    if (variant === "bad_then_ok_with_turn_end") {
+      for (const t of [bad, ok]) {
+        emit("tool_result", t);
+        emit("message_end", { message: t });
+      }
+      emit("turn_end", { message: assistantMsg, toolResults: [bad, ok] });
+    } else if (variant === "bad_then_ok_without_turn_end") {
+      emit("tool_result", bad);
+      // An interleaved 1-token warmup must not clear the turn's blocked latch.
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 1 } },
+          localCtx,
+        ),
+      ).toBeUndefined();
+      emit("tool_result", ok);
+    } else if (variant === "blocked_then_ok") {
+      emit("message_end", { message: bad });
+      emit("tool_result", ok);
+      emit("message_end", { message: ok });
+      emit("turn_end", { message: assistantMsg, toolResults: [bad, ok] });
+    } else if (variant === "non_ui_then_ok") {
+      for (const t of [bashOk, ok]) {
+        emit("tool_result", t);
+        emit("message_end", { message: t });
+      }
+      emit("turn_end", { message: assistantMsg, toolResults: [bashOk, ok] });
+    } else {
+      for (const t of [ok, bad]) {
+        emit("tool_result", t);
+        emit("message_end", { message: t });
+      }
+      emit("turn_end", { message: assistantMsg, toolResults: [ok, bad] });
+    }
+
+    // Next turn MUST stay in planning gear.
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `mixed batch (${variant})`,
+    ).toBeUndefined();
+
+    // Recovery turn (even without emitting message_start/turn_end) unlocks 96.
+    emit("tool_result", cleanUi);
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `recovery after mixed batch (${variant})`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+
+  // 4. Assistant stop with empty toolResults and queued/new user messages
+  // always reset to planning gear, then recover after the next clean ui_exec.
+  for (const mode of [
+    "turn_end_empty_and_user_start",
+    "turn_end_empty_only",
+    "queued_user_steer_after_clean_ui",
+    "user_message_end_only",
+  ] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const stopMsg = { role: "assistant", stopReason: "stop" };
+    emit("message_start", { message: stopMsg });
+    emit("message_end", { message: stopMsg });
+    if (mode === "turn_end_empty_and_user_start") {
+      emit("turn_end", { message: stopMsg, toolResults: [] });
+      emit("message_start", { message: { role: "user" } });
+    } else if (mode === "turn_end_empty_only") {
+      emit("turn_end", { message: stopMsg, toolResults: [] });
+    } else if (mode === "queued_user_steer_after_clean_ui") {
+      const ok = { ...cleanUi, role: "toolResult" };
+      emit("tool_result", ok);
+      emit("message_end", { message: ok });
+      emit("turn_end", { message: stopMsg, toolResults: [ok] });
+      emit("message_start", { message: { role: "user" } });
+      emit("message_end", { message: { role: "user" } });
+    } else {
+      emit("message_end", { message: { role: "user" } });
+    }
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `user/stop boundary (${mode})`,
+    ).toBeUndefined();
+
+    // Recovery after user/stop planning turn.
+    emit("tool_result", cleanUi);
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `recovery after user/stop (${mode})`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+});

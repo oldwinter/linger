@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
@@ -83,6 +85,8 @@ func runFixture(name string, args []string) int {
 		return claudeModelSessionFixture(args)
 	case "pi-model-session":
 		return piModelSessionFixture(args)
+	case "eof-grace":
+		return eofGraceFixture()
 	}
 	fmt.Fprintf(os.Stderr, "unknown fixture %q\n", name)
 	return 2
@@ -183,6 +187,41 @@ func claudeCatalogFixture(args []string) int {
 	// Wait for stdin to close, as the real CLI does.
 	_, _ = reader.ReadString(0)
 	return 0
+}
+
+func eofGraceFixture() int {
+	delay := 350 * time.Millisecond
+	if raw := strings.TrimSpace(os.Getenv("FIXTURE_EOF_DELAY_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 {
+			delay = time.Duration(ms) * time.Millisecond
+		}
+	}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		os.Exit(42)
+	}()
+	if readyFile := os.Getenv("FIXTURE_READY_FILE"); readyFile != "" {
+		tmp := readyFile + ".tmp"
+		if err := os.WriteFile(tmp, []byte("ready\n"), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "write ready file: %v\n", err)
+			return 1
+		}
+		if err := os.Rename(tmp, readyFile); err != nil {
+			fmt.Fprintf(os.Stderr, "rename ready file: %v\n", err)
+			return 1
+		}
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-sigCh:
+		return 42
+	case <-timer.C:
+		return 0
+	}
 }
 
 // errSymlinkPrivilege is Windows ERROR_PRIVILEGE_NOT_HELD: a normal user

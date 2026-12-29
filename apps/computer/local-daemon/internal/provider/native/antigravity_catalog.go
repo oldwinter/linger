@@ -125,10 +125,7 @@ type AntigravityProbe struct {
 
 // PrepareAntigravityProtocolProbe creates an empty isolated Gemini directory
 // and ACP log path for `agy acp` protocol handshakes without copying any user
-// credentials or settings. When tempBase is non-empty, it allocates a
-// lock-tracked private directory via localworkspace.PrivateTempRoot under
-// tempBase; when empty, it falls back to the hardened OS temporary directory.
-// Preparation failures wrap ErrAntigravityProbePrepare.
+// credentials or settings.
 func PrepareAntigravityProtocolProbe(tempBase string) ([]string, func(), error) {
 	args, _, _, _, release, err := prepareAntigravityProbeWithAppData(tempBase)
 	return args, release, err
@@ -341,7 +338,7 @@ func probeAntigravityLogin(ctx context.Context, inv Invocation, opts Antigravity
 	}
 	exchange := func(conn *acpConn) error {
 		result.Stage = "initialize"
-		if _, err := acpInitialize(ctx, conn); err != nil {
+		if _, err := acpInitializeNamed(ctx, conn, "Antigravity"); err != nil {
 			return err
 		}
 		openSession := func() (acpSession, bool, error) {
@@ -538,8 +535,6 @@ func hasAntigravityModelOptions(options []acpConfigOption) bool {
 	return len(antigravityCatalog(acpSession{ConfigOptions: options}, nil).Models) > 0
 }
 
-// antigravityContextWindowContext bounds best-effort context-window sweeping so
-// it leaves headroom before an enclosing probe deadline for process teardown.
 func antigravityContextWindowContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -589,10 +584,10 @@ func (o *antigravityUsageObserver) handle(frame acpFrame) {
 	var envelope struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
-			SessionUpdate     string            `json:"sessionUpdate"`
-			Size              json.RawMessage   `json:"size"`
-			ConfigOptions     []acpConfigOption `json:"configOptions"`
-			AvailableCommands json.RawMessage   `json:"availableCommands"`
+			SessionUpdate     string           `json:"sessionUpdate"`
+			Size              json.RawMessage  `json:"size"`
+			ConfigOptions     acpConfigOptions `json:"configOptions"`
+			AvailableCommands json.RawMessage  `json:"availableCommands"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(frame.Params, &envelope) != nil || envelope.SessionID == "" {
@@ -995,10 +990,6 @@ func (p *antigravityWindowProber) probeModelOnFreshSession(
 	return size, gotUsage, true
 }
 
-// sweepInitialSession probes models on the initial session and accepts an
-// explicit usage_update only while the session is clean; once any switch emits
-// no usage_update (deduplicated or delayed), remaining models are deferred so
-// a late frame from an earlier switch can never poison a later model.
 func (p *antigravityWindowProber) sweepInitialSession(
 	ctx context.Context,
 	sessionID string,
@@ -1092,9 +1083,6 @@ func (p *antigravityWindowProber) findAlternateAnchor(
 	return probedFromDefault, confirmedInvalid, true
 }
 
-// resolveDeferred verifies deferred models via explicit full-wait probes on
-// fresh sessions, using an alternate-size anchor when deduplication suppresses
-// an update from the default model.
 func (p *antigravityWindowProber) resolveDeferred(
 	ctx context.Context,
 	initialSize int,
@@ -1641,18 +1629,3 @@ func antigravityHasRemainingBudget(ctx context.Context, minRemaining time.Durati
 // antigravityLevels are the product reasoning efforts Antigravity also
 // names, in ascending order.
 var antigravityLevels = []string{"none", "low", "medium", "high", "xhigh", "max"}
-
-// invocationEnvironment reads back the environment an Invocation carries.
-func invocationEnvironment(inv Invocation) map[string]string {
-	env := map[string]string{}
-	entries := inv.Env
-	if entries == nil {
-		entries = os.Environ()
-	}
-	for _, entry := range entries {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
-	return env
-}

@@ -51,7 +51,7 @@ func (m *Manager) checkoutIdleLinux() *mcpClient {
 		entry.idle.Stop()
 	}
 	m.mu.Unlock()
-	if entry.client == nil || entry.client.closed() {
+	if !entry.client.reusable() {
 		if entry.client != nil {
 			_ = entry.client.close()
 		}
@@ -64,7 +64,7 @@ func (m *Manager) releaseIdleLinux(client *mcpClient) error {
 	if client == nil {
 		return nil
 	}
-	if client.closed() {
+	if !client.reusable() {
 		return client.close()
 	}
 	m.mu.Lock()
@@ -427,7 +427,7 @@ func (op *operation) closeLinux() error {
 		op.linuxUnconfirmed = false
 		return nil
 	}
-	if !hasUnknown && !op.linuxUnconfirmed && op.manager != nil && !op.linux.closed() {
+	if !hasUnknown && !op.linuxUnconfirmed && op.manager != nil && op.linux.reusable() {
 		resetCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, resetErr := linuxAction(resetCtx, op.linux, "reset")
 		cancel()

@@ -296,7 +296,8 @@ function KeySection({
       ) : null}
       {confirmRemoveOpen ? (
         <ModalDialog
-          closeOnBackdrop={!remove.isPending}
+          closeDisabled={remove.isPending}
+          closeOnBackdrop
           description={t(m.removeKeyConfirmDescription, {
             backend: backend.name ?? "",
           })}
@@ -323,9 +324,7 @@ function KeySection({
               </Button>
             </>
           }
-          onClose={() => {
-            if (!remove.isPending) setConfirmRemoveOpen(false);
-          }}
+          onClose={() => setConfirmRemoveOpen(false)}
           size="sm"
           title={t(m.removeKeyConfirmTitle, { backend: backend.name ?? "" })}
         >

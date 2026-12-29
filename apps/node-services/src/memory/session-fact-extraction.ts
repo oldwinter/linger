@@ -5,7 +5,6 @@
 // fields and the same post-processing. Unlike Hindsight, one call carries a
 // batch of windows. It runs beside, never inside, Wiki generation.
 import { createHash } from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "@linger/service-kit";
 import {
@@ -18,6 +17,7 @@ import {
   sanitizeStructuredOutput,
   sanitizeToolCallLeakText,
 } from "../structured-output-sanitize.js";
+import { readSafeTextFile } from "./fs-utils.js";
 import { runMemoryModelChain, type MemoryModelChainRunner } from "./llm.js";
 import { localIsoString, localTimeZone } from "./date.js";
 import { promptRoot } from "./paths.js";
@@ -138,9 +138,10 @@ const RESPONSE_SCHEMA = {
 
 let systemPrompt: Promise<string> | undefined;
 const loadSystemPrompt = () =>
-  (systemPrompt ??= fs
-    .readFile(path.join(promptRoot, "facts", "fact-extraction.md"), "utf8")
-    .then((content) => content.replace(/^<!--[\s\S]*?-->\n/u, "")));
+  (systemPrompt ??= readSafeTextFile(
+    path.join(promptRoot, "facts", "fact-extraction.md"),
+    { rootDir: promptRoot },
+  ).then((content) => content.replace(/^<!--[\s\S]*?-->\n/u, "")));
 
 /** Consecutive chunks grouped up to the Hindsight chunk size; never split. */
 export function factWindows(chunks: readonly SourceChunk[]): FactWindow[] {

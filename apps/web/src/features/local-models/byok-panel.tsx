@@ -1,6 +1,7 @@
 import {
   ArrowDown01Icon,
   RefreshIcon,
+  ServerStack01Icon,
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
@@ -19,6 +20,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { settingsCardClassName } from "@/features/settings/settings-ui";
@@ -36,9 +38,13 @@ import { cn } from "@/lib/cn";
 import { ByokCombobox } from "./byok-combobox";
 import {
   byokContextLabel,
-  formatByokFullUrl,
+  type ByokDraftState,
+  initialByokDraft,
+  isByokDraftDirty,
+  savedEndpoint,
   normalizeByokFullUrl,
   parseByokFullUrl,
+  parseHostedUrl,
 } from "./byok-endpoint";
 import { byokFailureCopy, byokProtocolLabels } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
@@ -60,6 +66,22 @@ import {
   sanitizeByokDisplayName,
 } from "./locmodel-ux-lingerx/byok-alias-helpers";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+
+const MAX_RUNTIME_MODEL_SELECTOR_BYTES = 120;
+const BYOK_SELECTOR_PREFIX_BYTES = "localmodels-byok/".length;
+const HOSTED_SELECTOR_PREFIX_BYTES = "localmodels-byok-".length + 24 + 1;
+const REMOTE_KIT_SELECTOR_PREFIX_BYTES =
+  "localmodels-lib-remote.".length + 24 + 1;
+const utf8Encoder = new TextEncoder();
+
+function maxRawModelIdBytes(hosted: boolean, kit: boolean | undefined): number {
+  const prefixBytes = hosted
+    ? kit
+      ? REMOTE_KIT_SELECTOR_PREFIX_BYTES
+      : HOSTED_SELECTOR_PREFIX_BYTES
+    : BYOK_SELECTOR_PREFIX_BYTES;
+  return MAX_RUNTIME_MODEL_SELECTOR_BYTES - prefixBytes;
+}
 
 const LazyExternalCheckupStrip = lazy(async () => ({
   default: (await import("./health-checkup/checkup-strip"))
@@ -139,49 +161,14 @@ function abortController(ref: { current: AbortController | null }) {
   ref.current = null;
 }
 
-export interface ByokDraftState {
-  aliasIntent?: "clear" | "set";
-  apiKey: string;
-  displayName?: string;
-  editing: boolean;
-  modelId: string;
-  urlValue: string;
-}
-
-export function initialByokDraft(status: ModelSourceStatus): ByokDraftState {
-  const saved = status.byok ?? { configured: false, key_saved: false };
-  const initialUrl = saved ? formatByokFullUrl(saved) : "";
-  const initialModelId = saved?.model_id ?? "";
-  const initialDisplayName = saved?.display_name ?? "";
-  const hasSavedConfig = Boolean(
-    saved?.configured && initialUrl && initialModelId,
-  );
-  return {
-    apiKey: "",
-    displayName: initialDisplayName,
-    editing: !hasSavedConfig,
-    modelId: initialModelId,
-    urlValue: initialUrl,
-  };
-}
-
-export function isByokDraftDirty(
-  draft: ByokDraftState,
-  status: ModelSourceStatus,
-): boolean {
-  if (!draft.editing) return false;
-  const baseline = initialByokDraft(status);
-  return (
-    draft.urlValue !== baseline.urlValue ||
-    draft.modelId !== baseline.modelId ||
-    draft.apiKey !== baseline.apiKey ||
-    Boolean(draft.aliasIntent) ||
-    sanitizeByokDisplayName(draft.displayName) !==
-      sanitizeByokDisplayName(baseline.displayName)
-  );
-}
+export {
+  type ByokDraftState,
+  initialByokDraft,
+  isByokDraftDirty,
+} from "./byok-endpoint";
 
 type ByokDraftAction =
+  | { type: "setAudio"; value: boolean }
   | { type: "normalizeUrl" }
   | { type: "setApiKey"; value: string }
   | { type: "setDisplayName"; value: string }
@@ -196,6 +183,8 @@ function byokDraftReducer(
   baselineDisplayName: string,
 ): ByokDraftState {
   switch (action.type) {
+    case "setAudio":
+      return { ...state, audio: action.value };
     case "setUrl":
       return { ...state, urlValue: action.value };
     case "normalizeUrl":
@@ -247,6 +236,7 @@ export function ByokPanel({
   computerId,
   disabled,
   draft,
+  hosted = false,
   onDraftChange,
   status,
   switcher,
@@ -256,6 +246,7 @@ export function ByokPanel({
   /** Folds an unconfigured manual form behind a secondary toggle when Magpie onboarding sits above it. */
   collapsibleManual?: boolean;
   computerId: string;
+  hosted?: boolean;
   disabled: boolean;
   /** Preserved form state across Local model ↔ BYOK tab switches on one Computer. */
   draft?: ByokDraftState;
@@ -268,8 +259,8 @@ export function ByokPanel({
   const { language, t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const saved = status.byok ?? { configured: false, key_saved: false };
-  const initialDraft = initialByokDraft(status);
+  const saved = savedEndpoint(status, hosted);
+  const initialDraft = initialByokDraft(status, hosted);
   const initialUrl = initialDraft.urlValue;
   const initialModelId = initialDraft.modelId;
   const initialDisplayName = initialDraft.displayName ?? "";
@@ -278,37 +269,42 @@ export function ByokPanel({
   const { apiKey, displayName = "", modelId, urlValue } = currentDraft;
 
   function dispatchDraft(action: ByokDraftAction) {
-    onDraftChange({
-      ...byokDraftReducer(currentDraft, action, initialDisplayName),
-      editing: true,
-    });
+    const next = byokDraftReducer(currentDraft, action, initialDisplayName);
+    if (hosted && (action.type === "setUrl" || action.type === "setApiKey")) {
+      next.audio = false;
+    }
+    onDraftChange({ ...next, editing: true });
   }
 
   const [apiKeyVisible, setApiKeyVisible] = useState(false);
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [manualExpanded, setManualExpanded] = useState(false);
   const ids = useId();
   const manualFormCollapsed =
+    !hosted &&
     collapsibleManual &&
     !hasSavedConfig &&
     !manualExpanded &&
-    !isByokDraftDirty(currentDraft, status);
+    !isByokDraftDirty(currentDraft, status, hosted);
 
-  const parsedUrl = parseByokFullUrl(urlValue, {
-    preserveEmptyEndpointForUrl:
-      saved.configured && !saved.endpoint ? initialUrl : undefined,
-    preserveProtocol: saved.configured ? saved.protocol : undefined,
-    preserveSaved:
-      saved.configured && saved.base_url
-        ? {
-            baseUrl: saved.base_url,
-            endpoint: saved.endpoint ?? "",
-            fullUrl: initialUrl,
-            path: saved.path ?? "",
-            protocol: saved.protocol,
-          }
-        : undefined,
-  });
+  const parsedUrl = hosted
+    ? parseHostedUrl(urlValue)
+    : parseByokFullUrl(urlValue, {
+        preserveEmptyEndpointForUrl:
+          saved.configured && !saved.endpoint ? initialUrl : undefined,
+        preserveProtocol: saved.configured ? saved.protocol : undefined,
+        preserveSaved:
+          saved.configured && saved.base_url
+            ? {
+                baseUrl: saved.base_url,
+                endpoint: saved.endpoint ?? "",
+                fullUrl: initialUrl,
+                path: saved.path ?? "",
+                protocol: saved.protocol,
+              }
+            : undefined,
+      });
   const urlInvalid = urlValue.trim() !== "" && !parsedUrl;
   // Never reuse a saved key when the owner points BYOK at a different host.
   const canReuseSavedKey =
@@ -339,8 +335,9 @@ export function ByokPanel({
   const sanitizedInitialDisplayName =
     sanitizeByokDisplayName(initialDisplayName);
   const aliasEdited =
-    Boolean(currentDraft.aliasIntent) ||
-    sanitizedDisplayName !== sanitizedInitialDisplayName;
+    !hosted &&
+    (Boolean(currentDraft.aliasIntent) ||
+      sanitizedDisplayName !== sanitizedInitialDisplayName);
   // Fail closed whenever the user has an explicit pending alias set or clear
   // intent (even alongside URL/key/model edits) and live capability is not true:
   // never silently strip the alias intent and save without it.
@@ -349,15 +346,16 @@ export function ByokPanel({
   // - undefined (omitted): preserve existing alias (or alias unsupported with no pending intent)
   // - "": explicit clear when user emptied an existing saved alias
   // - non-empty string: explicit set/rename
-  const wireDisplayName: string | undefined = aliasUnsupported
-    ? undefined
-    : aliasEdited
-      ? currentDraft.aliasIntent === "clear"
-        ? ""
-        : sanitizedDisplayName
-      : sanitizedDisplayName !== ""
-        ? sanitizedDisplayName
-        : undefined;
+  const wireDisplayName: string | undefined =
+    hosted || aliasUnsupported
+      ? undefined
+      : aliasEdited
+        ? currentDraft.aliasIntent === "clear"
+          ? ""
+          : sanitizedDisplayName
+        : sanitizedDisplayName !== ""
+          ? sanitizedDisplayName
+          : undefined;
   const input: ByokInput | null = address
     ? {
         ...address,
@@ -369,13 +367,10 @@ export function ByokPanel({
     : null;
   // The Computer decides whether the endpoint needs a key: one on this
   // computer or the local network may have none.
-  const complete = Boolean(input && trimmedModelId !== "");
-  const active = status.mode === "byok";
-  const dirty =
-    urlValue !== initialUrl ||
-    modelId !== initialModelId ||
-    apiKey !== "" ||
-    aliasEdited;
+  const active = hosted
+    ? Boolean(status.self_hosted?.active)
+    : status.mode === "byok" && !status.self_hosted?.active;
+  const dirty = isByokDraftDirty(currentDraft, status, hosted);
 
   const modelsAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
@@ -407,7 +402,7 @@ export function ByokPanel({
           client,
           tenantId,
           computerId,
-          body,
+          hosted ? { ...body, self_hosted: true } : body,
           controller.signal,
         );
       } catch (error) {
@@ -444,20 +439,43 @@ export function ByokPanel({
     },
   });
   const listed = models.data?.models ?? [];
-  const detectedBackend =
-    test.data?.detected_backend ?? models.data?.detected_backend;
+  const unchanged = hasSavedConfig && urlValue === initialUrl && apiKey === "";
+  const kit = hosted
+    ? (models.data?.kit ??
+      (unchanged && models.isIdle ? status.self_hosted?.kit : undefined))
+    : undefined;
+  const audio = kit && (models.data?.audio ?? status.self_hosted?.kit);
+  const maxModelIdBytes = maxRawModelIdBytes(hosted, kit);
+  const modelIdTooLong =
+    trimmedModelId !== "" &&
+    utf8Encoder.encode(trimmedModelId).length > maxModelIdBytes;
+  const complete = Boolean(
+    input &&
+    trimmedModelId !== "" &&
+    !modelIdTooLong &&
+    (!hosted ||
+      (kit !== undefined &&
+        (models.data
+          ? listed.some((item) => item.id === trimmedModelId)
+          : unchanged && modelId === initialModelId))),
+  );
+  const detectedBackend = hosted
+    ? undefined
+    : (test.data?.detected_backend ?? models.data?.detected_backend);
   const detectedBackendLabel = backendDisplayLabel(detectedBackend, t);
-  const loadedNativeModels = listed.filter((model) => model.state === "loaded");
+  const loadedNativeModels = hosted
+    ? []
+    : listed.filter((model) => model.state === "loaded");
   const matchedListedModel = trimmedModelId
     ? listed.find((model) => model.id === trimmedModelId)
     : undefined;
-  const inspectedModel: ByokModel | undefined = hasNativeMetadata(
-    test.data?.model_info,
-  )
-    ? test.data?.model_info
-    : hasNativeMetadata(matchedListedModel)
-      ? matchedListedModel
-      : undefined;
+  const inspectedModel: ByokModel | undefined = hosted
+    ? undefined
+    : hasNativeMetadata(test.data?.model_info)
+      ? test.data?.model_info
+      : hasNativeMetadata(matchedListedModel)
+        ? matchedListedModel
+        : undefined;
 
   const modelOptions = listed.map((model) => {
     const ctxText =
@@ -485,6 +503,9 @@ export function ByokPanel({
           model.parameter_size,
           ctxText,
           memText,
+          model.concurrency
+            ? t(m.hostedConcurrency, { count: model.concurrency })
+            : undefined,
         ]
           .filter(Boolean)
           .join(" · ") || undefined,
@@ -513,11 +534,22 @@ export function ByokPanel({
   }, [visible]);
 
   function submitByok() {
-    if (!input || !parsedUrl || aliasIntentBlocked) return;
+    if (!input || !parsedUrl || !complete || disabled || aliasIntentBlocked) {
+      return;
+    }
     abortController(modelsAbortRef);
     if (models.isPending) models.reset();
     abortController(testAbortRef);
     if (test.isPending) test.reset();
+    if (hosted) {
+      switcher.request({
+        self_hosted: input,
+        mode: kit ? "local" : "byok",
+        runtime: "pi",
+        ...(kit ? { kit_audio: Boolean(audio && currentDraft.audio) } : {}),
+      });
+      return;
+    }
     const directPi = status.direct_pi === true;
     const legacyRuntime =
       !directPi &&
@@ -543,6 +575,10 @@ export function ByokPanel({
   }
 
   function runTest() {
+    if (hosted) {
+      if (address) models.mutate(address);
+      return;
+    }
     if (!input) return;
     test.mutate({ byok: input });
   }
@@ -606,7 +642,7 @@ export function ByokPanel({
   // open, and Save appears once something changes.
   return (
     <>
-      {localExternalBackend ? (
+      {!hosted && localExternalBackend ? (
         <Suspense fallback={null}>
           <LazyExternalCheckupStrip
             className="mb-4 mt-0"
@@ -619,19 +655,23 @@ export function ByokPanel({
           />
         </Suspense>
       ) : null}
-      <form aria-label={t(m.modeByok)} onSubmit={save}>
+      <form aria-label={t(hosted ? m.modeHosted : m.modeByok)} onSubmit={save}>
         <div className={settingsCardClassName}>
           <ByokRow
             description={
-              [
-                parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined,
-                detectedBackendLabel,
-              ]
-                .filter(Boolean)
-                .join(" · ") || undefined
+              hosted
+                ? t(m.hostedHint)
+                : [
+                    parsedUrl
+                      ? byokProtocolLabels[parsedUrl.protocol]
+                      : undefined,
+                    detectedBackendLabel,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || undefined
             }
             htmlFor={`${ids}-url`}
-            label={t(m.byokUrl)}
+            label={t(hosted ? m.hostedUrl : m.byokUrl)}
           >
             <input
               aria-describedby={
@@ -652,13 +692,17 @@ export function ByokPanel({
                 dispatchDraft({ type: "setUrl", value: event.target.value });
                 resetAll();
               }}
-              placeholder="https://api.openai.com/v1/chat/completions"
+              placeholder={
+                hosted
+                  ? "https://models.example.com"
+                  : "https://api.openai.com/v1/chat/completions"
+              }
               spellCheck={false}
               value={urlValue}
             />
             {urlInvalid ? (
               <p className="mt-1.5 text-xs text-app-danger" id={urlHintId}>
-                {t(m.byokUrlInvalid)}
+                {t(hosted ? m.hostedUrlInvalid : m.byokUrlInvalid)}
               </p>
             ) : originChangedWithSavedKey ? (
               <p
@@ -712,7 +756,10 @@ export function ByokPanel({
 
           <ByokRow htmlFor={`${ids}-model`} label={t(m.model)}>
             <ByokCombobox
-              aria-describedby={models.isError ? modelHintId : undefined}
+              aria-describedby={
+                modelIdTooLong || models.isError ? modelHintId : undefined
+              }
+              aria-invalid={modelIdTooLong || undefined}
               disabled={disabled}
               id={`${ids}-model`}
               label={t(m.model)}
@@ -750,7 +797,14 @@ export function ByokPanel({
               }
               value={modelId}
             />
-            {models.isError ? (
+            {modelIdTooLong ? (
+              <p
+                className="mt-1.5 text-xs text-app-danger [overflow-wrap:anywhere]"
+                id={modelHintId}
+              >
+                {t(m.byokModelIdTooLong, { max: maxModelIdBytes })}
+              </p>
+            ) : models.isError ? (
               <p
                 className="mt-1.5 text-xs text-app-danger [overflow-wrap:anywhere]"
                 id={modelHintId}
@@ -760,50 +814,69 @@ export function ByokPanel({
             ) : null}
           </ByokRow>
 
-          <ByokRow
-            description={
-              aliasUnsupported
-                ? t(ux.byokAliasUpgradeRequired)
-                : t(ux.byokAliasDescription)
-            }
-            htmlFor={`${ids}-display-name`}
-            label={t(ux.byokAliasLabel)}
-          >
-            <input
-              autoComplete="off"
-              className="ui-field-control ui-field-quiet w-full text-sm"
-              data-byok-display-name-input=""
-              disabled={disabled || aliasUnsupported}
-              id={`${ids}-display-name`}
-              maxLength={MAX_BYOK_DISPLAY_NAME_LENGTH}
-              onBlur={() => dispatchDraft({ type: "trimDisplayName" })}
-              onChange={(event) => {
-                dispatchDraft({
-                  type: "setDisplayName",
-                  value: event.target.value,
-                });
-              }}
-              placeholder={
-                trimmedModelId
-                  ? t(ux.byokAliasPlaceholder, { model: trimmedModelId })
-                  : t(ux.byokAliasPlaceholderEmpty)
+          {hosted ? (
+            audio ? (
+              <ByokRow htmlFor={`${ids}-audio`} label={t(m.hostedAudio)}>
+                <input
+                  checked={Boolean(currentDraft.audio)}
+                  disabled={disabled}
+                  id={`${ids}-audio`}
+                  onChange={(event) =>
+                    dispatchDraft({
+                      type: "setAudio",
+                      value: event.target.checked,
+                    })
+                  }
+                  type="checkbox"
+                />
+              </ByokRow>
+            ) : null
+          ) : (
+            <ByokRow
+              description={
+                aliasUnsupported
+                  ? t(ux.byokAliasUpgradeRequired)
+                  : t(ux.byokAliasDescription)
               }
-              spellCheck={false}
-              value={displayName}
-            />
-            {aliasIntentBlocked ? (
-              <p
-                className="mt-1.5 text-xs text-app-warning"
-                data-byok-alias-upgrade-blocked=""
-                role="alert"
-              >
-                {t(ux.byokAliasUpgradeRequired)}
-              </p>
-            ) : null}
-          </ByokRow>
+              htmlFor={`${ids}-display-name`}
+              label={t(ux.byokAliasLabel)}
+            >
+              <input
+                autoComplete="off"
+                className="ui-field-control ui-field-quiet w-full text-sm"
+                data-byok-display-name-input=""
+                disabled={disabled || aliasUnsupported}
+                id={`${ids}-display-name`}
+                maxLength={MAX_BYOK_DISPLAY_NAME_LENGTH}
+                onBlur={() => dispatchDraft({ type: "trimDisplayName" })}
+                onChange={(event) => {
+                  dispatchDraft({
+                    type: "setDisplayName",
+                    value: event.target.value,
+                  });
+                }}
+                placeholder={
+                  trimmedModelId
+                    ? t(ux.byokAliasPlaceholder, { model: trimmedModelId })
+                    : t(ux.byokAliasPlaceholderEmpty)
+                }
+                spellCheck={false}
+                value={displayName}
+              />
+              {aliasIntentBlocked ? (
+                <p
+                  className="mt-1.5 text-xs text-app-warning"
+                  data-byok-alias-upgrade-blocked=""
+                  role="alert"
+                >
+                  {t(ux.byokAliasUpgradeRequired)}
+                </p>
+              ) : null}
+            </ByokRow>
+          )}
         </div>
 
-        {inspectedModel || loadedNativeModels.length > 0 ? (
+        {!hosted && (inspectedModel || loadedNativeModels.length > 0) ? (
           <div
             className="mt-3 space-y-2.5 rounded-2xl border border-border/70 bg-card px-4 py-3 text-xs tabular-nums"
             data-byok-native-spec=""
@@ -876,10 +949,76 @@ export function ByokPanel({
         ) : null}
 
         <div className="mt-3 flex min-h-7 items-center gap-2 px-1">
-          <div className="min-w-0 flex-1">{testResultNode}</div>
+          <div className="min-w-0 flex-1">
+            {kit !== undefined ? (
+              <div
+                className="flex items-center gap-1.5 text-xs text-muted-foreground"
+                role="status"
+              >
+                {kit ? <Icon icon={ServerStack01Icon} size={16} /> : null}
+                {[
+                  t(kit ? m.hostedKit : m.hostedStandard),
+                  models.data && !listed.length ? t(m.hostedEmpty) : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </div>
+            ) : (
+              testResultNode
+            )}
+          </div>
+          {hosted && hasSavedConfig && !dirty ? (
+            <Button
+              data-voice-risk="never"
+              disabled={disabled}
+              onClick={() => setConfirmRemoval(true)}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              {t(m.hostedRemove)}
+            </Button>
+          ) : null}
+          {confirmRemoval ? (
+            <ModalDialog
+              footer={
+                <>
+                  <Button
+                    onClick={() => setConfirmRemoval(false)}
+                    type="button"
+                  >
+                    {t(commonMessages.cancel)}
+                  </Button>
+                  <Button
+                    data-voice-risk="never"
+                    disabled={disabled}
+                    onClick={() => {
+                      setConfirmRemoval(false);
+                      resetAll();
+                      switcher.request({
+                        forget_self_hosted: true,
+                        mode: "byok",
+                      });
+                    }}
+                    tone="danger"
+                    type="button"
+                  >
+                    {t(m.hostedConfirmRemove)}
+                  </Button>
+                </>
+              }
+              onClose={() => setConfirmRemoval(false)}
+              size="md"
+              title={t(m.hostedRemove)}
+            >
+              <p className="px-5 py-4 text-sm text-muted-foreground">
+                {t(m.hostedRemoveHelp)}
+              </p>
+            </ModalDialog>
+          ) : null}
           <Button
-            disabled={disabled || !complete}
-            loading={test.isPending}
+            disabled={disabled || (hosted ? !address : !complete)}
+            loading={hosted ? models.isPending : test.isPending}
             onClick={runTest}
             size="compact"
             tone="subtle"
@@ -900,18 +1039,32 @@ export function ByokPanel({
             <Button
               data-voice-risk="never"
               disabled={disabled || !complete || aliasIntentBlocked}
-              loading={switcher.pending?.mode === "byok"}
+              loading={
+                hosted
+                  ? Boolean(switcher.pending?.self_hosted)
+                  : switcher.pending?.mode === "byok"
+              }
               size="compact"
               tone="primary"
               type="submit"
             >
-              {t(active ? commonMessages.save : m.saveAndSwitch)}
+              {t(
+                active
+                  ? commonMessages.save
+                  : hosted
+                    ? m.hostedSave
+                    : m.saveAndSwitch,
+              )}
             </Button>
           ) : !active ? (
             <Button
               data-voice-risk="never"
               disabled={disabled || !complete || aliasIntentBlocked}
-              loading={switcher.pending?.mode === "byok"}
+              loading={
+                hosted
+                  ? Boolean(switcher.pending?.self_hosted)
+                  : switcher.pending?.mode === "byok"
+              }
               onClick={submitByok}
               size="compact"
               tone="primary"

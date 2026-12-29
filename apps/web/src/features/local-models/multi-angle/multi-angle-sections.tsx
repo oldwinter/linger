@@ -699,7 +699,7 @@ function CrossPlatformEngineRow({
                 aria-label={t(a11y.uninstallEngineTarget, {
                   name: engineName,
                 })}
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
                 onClick={() => {

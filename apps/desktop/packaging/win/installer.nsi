@@ -362,6 +362,34 @@ Function StopEarlierLinger
   done:
 FunctionEnd
 
+; Writes a pure 7-bit ASCII, encoding-independent cmd.exe CLI wrapper to an
+; open file handle. `setlocal DisableDelayedExpansion` prevents !VAR!
+; expansion in both the resolved install path (%~dp0) and caller arguments
+; (%*) under cmd.exe /v:on or parent batch scripts with EnableDelayedExpansion.
+; Resolving the daemon relative to %~dp0 avoids embedding ANSI-encoded $INSTDIR
+; bytes (which break under UTF-8 chcp 65001 on CJK/non-ASCII install paths),
+; avoids %VAR% expansion on literal "%" characters, and avoids NSIS_MAX_STRLEN
+; path truncation. Sets the NSIS error flag if any FileWrite fails.
+; Usage:
+;   Push $0  ; open file handle
+;   Call WriteCliCmdWrapper
+Function WriteCliCmdWrapper
+  Exch $0
+  ClearErrors
+  FileWrite $0 "@echo off$\r$\n"
+  IfErrors write_error
+  FileWrite $0 "setlocal DisableDelayedExpansion$\r$\n"
+  IfErrors write_error
+  FileWrite $0 '"%~dp0..\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  IfErrors write_error
+  Pop $0
+  ClearErrors
+  Return
+  write_error:
+  Pop $0
+  SetErrors
+FunctionEnd
+
 Section "LingerX"
   AddSize ${PAYLOAD_UNPACKED_KB}
   SetOutPath "$INSTDIR"
@@ -417,14 +445,49 @@ Section "LingerX"
   WriteRegStr HKCU "Software\Classes\linger" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\linger\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
   WriteRegStr HKCU "Software\Classes\linger\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
-  ; Install lightweight CLI wrappers forwarding to linger-computer-daemon.exe multi-call CLI.
+  ; Install lightweight pure-ASCII CLI wrappers forwarding to linger-computer-daemon.exe
+  ; relative to %~dp0 with DisableDelayedExpansion so neither !VAR!/%VAR% expansion nor
+  ; ANSI-vs-UTF-8 console codepage mismatches can break or hijack invocation; remove any
+  ; partial wrapper if an I/O error occurs.
   CreateDirectory "$INSTDIR\bin"
+  StrCpy $1 0
+  ClearErrors
   FileOpen $0 "$INSTDIR\bin\linger.cmd" w
-  FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  IfErrors linger_cmd_failed
+  Push $0
+  Call WriteCliCmdWrapper
+  IfErrors 0 linger_cmd_ok
   FileClose $0
+  Delete "$INSTDIR\bin\linger.cmd"
+  Goto linger_cmd_failed
+  linger_cmd_ok:
+  FileClose $0
+  Goto lingerx_cmd_start
+  linger_cmd_failed:
+  DetailPrint "Failed to write CLI wrapper $INSTDIR\bin\linger.cmd."
+  StrCpy $1 1
+
+  lingerx_cmd_start:
+  ClearErrors
   FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
-  FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  IfErrors lingerx_cmd_failed
+  Push $0
+  Call WriteCliCmdWrapper
+  IfErrors 0 lingerx_cmd_ok
   FileClose $0
+  Delete "$INSTDIR\bin\lingerx.cmd"
+  Goto lingerx_cmd_failed
+  lingerx_cmd_ok:
+  FileClose $0
+  Goto cli_wrappers_done
+  lingerx_cmd_failed:
+  DetailPrint "Failed to write CLI wrapper $INSTDIR\bin\lingerx.cmd."
+  StrCpy $1 1
+
+  cli_wrappers_done:
+  ClearErrors
+  StrCmp $1 "0" +2
+  SetErrors
   ; Idempotently append $INSTDIR\bin to HKCU\Environment\Path as REG_EXPAND_SZ
   ; without expanding %VAR% tokens or truncating PATH values longer than 1024 bytes.
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\bin")'

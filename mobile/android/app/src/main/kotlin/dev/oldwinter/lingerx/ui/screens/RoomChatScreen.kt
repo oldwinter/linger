@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -316,6 +317,7 @@ fun RoomChatScreen(
     val juryController = remember(nativeCoreActive) { JuryRunnerController(coroutineScope, runCoreGateway(nativeCoreActive)) }
     val juryUi by juryController.state.collectAsState()
     val listState = rememberLazyListState()
+    val reduceMotion = rememberUpdatedState(TownTheme.powerState.reduceMotion)
     val composerFocusRequester = remember { FocusRequester() }
 
     val mailSentToast = stringResource(R.string.decisions_mail_sent_toast)
@@ -380,7 +382,7 @@ fun RoomChatScreen(
                 lastSeenMessageCount = detail.messages.size
                 lastMessageId = newestId
                 unseenBelowCount = 0
-                listState.animateScrollToItem(targetIdx)
+                listState.scrollToDestination(reduceMotion, targetIdx)
                 return@LaunchedEffect
             } else if (detail.messages.isNotEmpty()) {
                 consumedFocusId = "$focusRequest:$pendingFocus"
@@ -407,11 +409,11 @@ fun RoomChatScreen(
         if (forceScrollOnNextMessage) {
             forceScrollOnNextMessage = false
             unseenBelowCount = 0
-            listState.animateScrollToItem(detail.messages.lastIndex)
+            listState.scrollToDestination(reduceMotion, detail.messages.lastIndex)
         } else if (hasNewTail) {
             if (isNearBottom) {
                 unseenBelowCount = 0
-                listState.animateScrollToItem(detail.messages.lastIndex)
+                listState.scrollToDestination(reduceMotion, detail.messages.lastIndex)
             } else {
                 unseenBelowCount += delta.coerceAtLeast(1)
             }
@@ -500,7 +502,7 @@ fun RoomChatScreen(
         unseenBelowCount = 0
         if (detail.messages.isNotEmpty()) {
             coroutineScope.launch {
-                listState.animateScrollToItem(detail.messages.lastIndex)
+                listState.scrollToDestination(reduceMotion, detail.messages.lastIndex)
             }
         }
         if (onSendMessageWithUploads != null) {
@@ -815,7 +817,7 @@ fun RoomChatScreen(
                                     unseenBelowCount = 0
                                     coroutineScope.launch {
                                         if (detail.messages.isNotEmpty()) {
-                                            listState.animateScrollToItem(detail.messages.lastIndex)
+                                            listState.scrollToDestination(reduceMotion, detail.messages.lastIndex)
                                         }
                                     }
                                 },

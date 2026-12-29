@@ -78,11 +78,6 @@ public struct ConnectView: View {
         .onAppear {
             cameraPermission = CameraPermissionState.current()
             store.startBonjourDiscovery()
-            if !reduceMotion {
-                withAnimation(.linear(duration: 2.6).repeatForever(autoreverses: true)) {
-                    sweepPhase = true
-                }
-            }
         }
         .onDisappear {
             torchEnabled = false
@@ -96,6 +91,7 @@ public struct ConnectView: View {
         .task(id: scanNoticeToken) {
             guard scanNotice != .none else { return }
             try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled else { return }
             scanNotice = .none
         }
         .task(id: "\(discovered.isEmpty)-\(store.effectiveRelayPendingCode.isEmpty)") {
@@ -105,8 +101,9 @@ public struct ConnectView: View {
             }
             waitElapsedForIcebreaker = false
             try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
             if discovered.isEmpty && store.effectiveRelayPendingCode.isEmpty {
-                withAnimation(.easeInOut(duration: 0.24)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                     waitElapsedForIcebreaker = true
                 }
             }
@@ -400,6 +397,12 @@ public struct ConnectView: View {
                         .frame(height: 2)
                         .padding(.horizontal, 18)
                         .offset(y: sweepPhase ? size * 0.28 : -size * 0.28)
+                        .onAppear {
+                            withAnimation(.linear(duration: 2.6).repeatForever(autoreverses: true)) {
+                                sweepPhase = true
+                            }
+                        }
+                        .onDisappear { sweepPhase = false }
                 }
 
                 if showPlaceholder {

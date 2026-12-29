@@ -54,7 +54,7 @@ export function LibraryDocumentsHeader({
     <header className="workspace-files-heading">
       <h1>{t(m.title)}</h1>
       <div
-        className="flex max-w-full flex-wrap items-center justify-start gap-2 sm:ml-auto sm:justify-end"
+        className="flex max-w-full flex-wrap items-center justify-start gap-2 sm:ml-auto sm:justify-end max-sm:[&_.ui-button-large]:gap-1.5 max-sm:[&_.ui-button-large]:px-2"
         data-testid="library-documents-header-actions"
       >
         {storageHref ? (
@@ -78,7 +78,7 @@ export function LibraryDocumentsHeader({
             <Icon icon={Delete02Icon} size={15} />
             <span>{t(m.trashButton)}</span>
             {trashCount > 0 ? (
-              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium text-muted-foreground tabular-nums">
+              <span className="pointer-events-none absolute -top-2 end-0 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1 text-[11px] leading-none font-medium text-foreground tabular-nums ring-1 ring-background">
                 {trashCount}
               </span>
             ) : null}

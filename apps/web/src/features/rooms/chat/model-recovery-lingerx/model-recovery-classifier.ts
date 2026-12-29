@@ -156,6 +156,7 @@ const PROVIDER_SHORT_NAME_BY_SLUG: Readonly<Record<string, string>> = {
 const RUNTIME_PROVIDER_SHORT_NAME: Readonly<
   Record<TeamHubLocalRuntimeType, string>
 > = {
+  acp: "ACP",
   antigravity: "Antigravity",
   claude: "Claude",
   codex: "OpenAI",

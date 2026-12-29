@@ -815,12 +815,18 @@ func TestLibraryGalleryPostgresRestoreAndHiddenOnlyIsolation(t *testing.T) {
 	}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("bob restore revoked image err=%v want ErrNotFound", err)
 	}
-	// Bob restore-all returns 0 (does not leak existence of revoked hidden items) and cleans stale tombstones.
+	// Bob restore-all returns 0 (does not leak existence of revoked hidden items)
+	// and preserves tombstones for currently inaccessible items (matching CLI parity).
 	bobRevokedRestoreAll, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
 		AccountID: env.accountB, TenantID: env.tenantID,
 	})
 	if err != nil || bobRevokedRestoreAll.RestoredCount != 0 {
 		t.Fatalf("bob restore-all after revoke=%+v err=%v want 0", bobRevokedRestoreAll, err)
+	}
+	var bobRevokedTombstones int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM gallery_hidden_items WHERE account_id = $1 AND tenant_id = $2`,
+		env.accountB, env.tenantID).Scan(&bobRevokedTombstones); err != nil || bobRevokedTombstones != 2 {
+		t.Fatalf("bob revoked tombstones=%d err=%v want 2 preserved", bobRevokedTombstones, err)
 	}
 
 	// 5. Trashed document is excluded from hidden_only, hidden_count, and restore.
@@ -2248,5 +2254,396 @@ func TestLibraryGalleryConcurrencyLocksAndDMLDriftPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gallery_hidden_items WHERE account_id=$1 AND tenant_id=$2 AND document_version_id=$3)`,
 		env.accountA, env.tenantID, v2.DocumentVersionID).Scan(&v2HiddenAfterRollback); err != nil || v2HiddenAfterRollback {
 		t.Fatalf("v2 should remain visible after ClearAgentGallery rollback: hidden=%v err=%v", v2HiddenAfterRollback, err)
+	}
+}
+
+func TestLibraryGalleryWebRestoreAllPreservesTrashedAndInaccessibleTombstonesPostgres(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	env := seedGalleryFixture(t, pool)
+	ctx := t.Context()
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+	listTombstones := func(accountID, tenantID string) []string {
+		t.Helper()
+		rows, err := pool.Query(ctx, `
+			SELECT document_version_id
+			FROM gallery_hidden_items
+			WHERE account_id = $1 AND tenant_id = $2
+			ORDER BY document_version_id ASC`, accountID, tenantID)
+		if err != nil {
+			t.Fatalf("query tombstones(%s, %s): %v", accountID, tenantID, err)
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan tombstone: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("tombstone rows err: %v", err)
+		}
+		return ids
+	}
+	listGalleryIDs := func(accountID, tenantID string, hiddenOnly bool) []string {
+		t.Helper()
+		page, err := env.svc.ListGallery(ctx, ListGalleryInput{
+			AccountID:  accountID,
+			TenantID:   tenantID,
+			Origin:     GalleryOriginAll,
+			HiddenOnly: hiddenOnly,
+			Limit:      50,
+		})
+		if err != nil {
+			t.Fatalf("ListGallery(%s, %s, hiddenOnly=%v): %v", accountID, tenantID, hiddenOnly, err)
+		}
+		ids := make([]string, 0, len(page.Items))
+		for _, item := range page.Items {
+			ids = append(ids, item.DocumentVersionID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+
+	baseTime := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	pngBytes := encodeTestPNG(t, 240, 180)
+
+	// 1. Exact Chaos QA #2995 reproduction:
+	// HideGalleryItem(v) -> Trash(doc) -> RestoreAllGallery -> assert restoredCount=0 and
+	// tombstone preserved -> Restore(doc) -> ListGallery must NOT resurrect hidden image.
+	vTrashedOnly := env.putAndPostImage("msg_2995_trashed_only", env.roomPrivA, false, "trashed-only.png", "image/png", pngBytes, baseTime.Add(1*time.Minute), 1)
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID:         env.accountA,
+		TenantID:          env.tenantID,
+		DocumentVersionID: vTrashedOnly.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("hide vTrashedOnly: %v", err)
+	}
+	if err := env.svc.Trash(ctx, TrashDocumentInput{
+		AccountID:  env.accountA,
+		DocumentID: vTrashedOnly.DocumentID,
+	}); err != nil {
+		t.Fatalf("Trash(vTrashedOnly): %v", err)
+	}
+
+	raTrashedOnly, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || raTrashedOnly.RestoredCount != 0 {
+		t.Fatalf("RestoreAllGallery on trashed-only hidden item=%+v err=%v want restoredCount=0", raTrashedOnly, err)
+	}
+	if got := listTombstones(env.accountA, env.tenantID); !slices.Equal(got, []string{vTrashedOnly.DocumentVersionID}) {
+		t.Fatalf("tombstones after RestoreAllGallery on trashed doc=%v want [%s]", got, vTrashedOnly.DocumentVersionID)
+	}
+
+	if err := env.svc.Restore(ctx, RestoreDocumentInput{
+		AccountID:  env.accountA,
+		DocumentID: vTrashedOnly.DocumentID,
+	}); err != nil {
+		t.Fatalf("Restore(vTrashedOnly): %v", err)
+	}
+	if slices.Contains(listGalleryIDs(env.accountA, env.tenantID, false), vTrashedOnly.DocumentVersionID) {
+		t.Fatal("hidden image resurfaced in visible gallery after document restore from trash")
+	}
+	if got := listGalleryIDs(env.accountA, env.tenantID, true); !slices.Equal(got, []string{vTrashedOnly.DocumentVersionID}) {
+		t.Fatalf("hidden gallery after document restore=%v want [%s]", got, vTrashedOnly.DocumentVersionID)
+	}
+
+	// Restoring all now (after document is active again) cleanly deletes the tombstone and restores visibility.
+	raAfterDocRestore, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || raAfterDocRestore.RestoredCount != 1 {
+		t.Fatalf("RestoreAllGallery after document restore=%+v err=%v want 1", raAfterDocRestore, err)
+	}
+	if got := listTombstones(env.accountA, env.tenantID); len(got) != 0 {
+		t.Fatalf("tombstones after active RestoreAllGallery=%v want empty", got)
+	}
+	if !slices.Contains(listGalleryIDs(env.accountA, env.tenantID, false), vTrashedOnly.DocumentVersionID) {
+		t.Fatal("active image did not reappear in visible gallery after RestoreAllGallery")
+	}
+
+	// 2. Mixed active + trashed docs:
+	// RestoreAllGallery deletes ONLY the active doc's tombstone, preserves the trashed doc's tombstone,
+	// and restoring the trashed doc keeps its hidden image hidden.
+	vActive := env.putAndPostImage("msg_2995_active", env.roomPrivA, false, "active.png", "image/png", pngBytes, baseTime.Add(2*time.Minute), 2)
+	vMixedTrashed := env.putAndPostImage("msg_2995_mixed_trashed", env.roomPrivA, false, "mixed-trashed.png", "image/png", pngBytes, baseTime.Add(3*time.Minute), 3)
+	for _, verID := range []string{vActive.DocumentVersionID, vMixedTrashed.DocumentVersionID} {
+		if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+			AccountID:         env.accountA,
+			TenantID:          env.tenantID,
+			DocumentVersionID: verID,
+		}); err != nil {
+			t.Fatalf("hide %s: %v", verID, err)
+		}
+	}
+	if err := env.svc.Trash(ctx, TrashDocumentInput{
+		AccountID:  env.accountA,
+		DocumentID: vMixedTrashed.DocumentID,
+	}); err != nil {
+		t.Fatalf("Trash(vMixedTrashed): %v", err)
+	}
+
+	raMixed, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || raMixed.RestoredCount != 1 {
+		t.Fatalf("RestoreAllGallery on mixed active+trashed=%+v err=%v want 1", raMixed, err)
+	}
+	if got := listTombstones(env.accountA, env.tenantID); !slices.Equal(got, []string{vMixedTrashed.DocumentVersionID}) {
+		t.Fatalf("remaining tombstones after mixed RestoreAllGallery=%v want [%s]", got, vMixedTrashed.DocumentVersionID)
+	}
+	if !slices.Contains(listGalleryIDs(env.accountA, env.tenantID, false), vActive.DocumentVersionID) {
+		t.Fatal("vActive did not reappear in visible gallery after mixed RestoreAllGallery")
+	}
+	// Second RestoreAllGallery returns 0 and still preserves vMixedTrashed's tombstone.
+	raMixedRepeat, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || raMixedRepeat.RestoredCount != 0 {
+		t.Fatalf("repeat RestoreAllGallery=%+v err=%v want 0", raMixedRepeat, err)
+	}
+	if got := listTombstones(env.accountA, env.tenantID); !slices.Equal(got, []string{vMixedTrashed.DocumentVersionID}) {
+		t.Fatalf("tombstones after repeat RestoreAllGallery=%v want [%s]", got, vMixedTrashed.DocumentVersionID)
+	}
+	if err := env.svc.Restore(ctx, RestoreDocumentInput{
+		AccountID:  env.accountA,
+		DocumentID: vMixedTrashed.DocumentID,
+	}); err != nil {
+		t.Fatalf("Restore(vMixedTrashed): %v", err)
+	}
+	if slices.Contains(listGalleryIDs(env.accountA, env.tenantID, false), vMixedTrashed.DocumentVersionID) {
+		t.Fatal("vMixedTrashed resurfaced after document restore from trash")
+	}
+	// Clean up Alice's hidden tombstone before parity and multi-tenant checks.
+	if _, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA,
+		TenantID:  env.tenantID,
+	}); err != nil {
+		t.Fatalf("cleanup alice tombstones: %v", err)
+	}
+
+	// 3. Revoked direct-collaborator share AND revoked room membership:
+	// Bob accesses a shared doc via direct collaborator grant only (no room binding).
+	// When that share is revoked, RestoreAllGallery restores only Bob's still-accessible
+	// hidden item and preserves the revoked-share tombstone; re-granting keeps it hidden.
+	vBobActive := env.putAndPostImage("msg_2995_bob_active", env.roomPub, false, "bob-active.png", "image/png", pngBytes, baseTime.Add(4*time.Minute), 4)
+	vBobShare := env.putAndPostImage("msg_2995_bob_share", env.roomPub, false, "bob-share.png", "image/png", pngBytes, baseTime.Add(5*time.Minute), 5)
+	// Remove the automatic room binding on vBobShare and grant Bob direct-collaborator access instead.
+	mustExec(`DELETE FROM document_context_bindings WHERE tenant_id = $1 AND document_id = $2`, env.tenantID, vBobShare.DocumentID)
+	mustExec(`INSERT INTO document_direct_collaborators(
+		id, tenant_id, document_id, target_actor_id, role, status, grantor_actor_id, version, revoked_at
+	) VALUES('dc_2995_bob_share', $1, $2, $3, 'viewer', 'active', $4, 1, NULL)`,
+		env.tenantID, vBobShare.DocumentID, env.actorB, env.actorA)
+
+	for _, verID := range []string{vBobActive.DocumentVersionID, vBobShare.DocumentVersionID} {
+		if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+			AccountID:         env.accountB,
+			TenantID:          env.tenantID,
+			DocumentVersionID: verID,
+		}); err != nil {
+			t.Fatalf("bob hide %s: %v", verID, err)
+		}
+	}
+	// Revoke Bob's direct collaborator grant on vBobShare while Bob stays in roomPub.
+	mustExec(`UPDATE document_direct_collaborators SET status = 'revoked', revoked_at = now() WHERE id = 'dc_2995_bob_share'`)
+
+	bobRevokedShareRA, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || bobRevokedShareRA.RestoredCount != 1 {
+		t.Fatalf("bob RestoreAllGallery with 1 active + 1 revoked share=%+v err=%v want 1", bobRevokedShareRA, err)
+	}
+	if got := listTombstones(env.accountB, env.tenantID); !slices.Equal(got, []string{vBobShare.DocumentVersionID}) {
+		t.Fatalf("bob tombstones after revoked-share RestoreAllGallery=%v want [%s]", got, vBobShare.DocumentVersionID)
+	}
+	if !slices.Contains(listGalleryIDs(env.accountB, env.tenantID, false), vBobActive.DocumentVersionID) {
+		t.Fatal("vBobActive did not reappear for Bob after RestoreAllGallery")
+	}
+	// Re-grant direct collaborator access: vBobShare must remain hidden, not resurface.
+	mustExec(`UPDATE document_direct_collaborators SET status = 'active', revoked_at = NULL WHERE id = 'dc_2995_bob_share'`)
+	if slices.Contains(listGalleryIDs(env.accountB, env.tenantID, false), vBobShare.DocumentVersionID) {
+		t.Fatal("vBobShare resurfaced after direct collaborator re-grant")
+	}
+	if got := listGalleryIDs(env.accountB, env.tenantID, true); !slices.Equal(got, []string{vBobShare.DocumentVersionID}) {
+		t.Fatalf("bob hidden gallery after share re-grant=%v want [%s]", got, vBobShare.DocumentVersionID)
+	}
+
+	// Revoke Bob's room membership in roomPub while vBobShare is still hidden:
+	// RestoreAllGallery must return 0 and preserve vBobShare's tombstone; re-adding Bob keeps it hidden.
+	mustExec(`DELETE FROM room_members WHERE room_id = $1 AND actor_id = $2`, env.roomPub, env.actorB)
+	bobRevokedRoomRA, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || bobRevokedRoomRA.RestoredCount != 0 {
+		t.Fatalf("bob RestoreAllGallery after room removal=%+v err=%v want 0", bobRevokedRoomRA, err)
+	}
+	if got := listTombstones(env.accountB, env.tenantID); !slices.Equal(got, []string{vBobShare.DocumentVersionID}) {
+		t.Fatalf("bob tombstones after room removal RestoreAllGallery=%v want [%s]", got, vBobShare.DocumentVersionID)
+	}
+	mustExec(`INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+		VALUES($1, $2, $3, 'member', $4, 'epoch_2995_readd_bob')`,
+		env.roomPub, env.tenantID, env.actorB, env.actorA)
+	if slices.Contains(listGalleryIDs(env.accountB, env.tenantID, false), vBobShare.DocumentVersionID) {
+		t.Fatal("vBobShare resurfaced after Bob was re-added to room")
+	}
+
+	// 4. Multi-tenant and cross-account isolation:
+	// Restoring all for Alice in Tenant 1 MUST NOT delete Carol's tombstone in Tenant 2,
+	// a same-account cross-tenant tombstone in Tenant 2, or Bob's tombstone in Tenant 1.
+	tenant2 := "tenant_2995_t2"
+	accountC := "account_2995_c"
+	actorCT2 := "actor_2995_c_t2"
+	roomT2 := "room_2995_t2"
+	mustExec(`INSERT INTO accounts(id, email, password_hash) VALUES($1, 'carol-2995@example.test', 'hash_c_2995')`, accountC)
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle)
+		VALUES($1, $2, 'human', 'Carol T2', $3, NULL)`, actorCT2, tenant2, accountC)
+	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
+		VALUES($1, $2, 'Carol T2 Room', $3)`, roomT2, tenant2, actorCT2)
+	mustExec(`INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+		VALUES($1, $2, $3, 'member', $3, 'epoch_2995_t2_c')`, roomT2, tenant2, actorCT2)
+	envT2 := &gallerySeedEnv{
+		t:        t,
+		ctx:      ctx,
+		pool:     pool,
+		objects:  env.objects,
+		svc:      env.svc,
+		tenantID: tenant2,
+		accountA: accountC,
+		actorA:   actorCT2,
+		roomPub:  roomT2,
+	}
+	vCarolT2 := envT2.putAndPostImage("msg_2995_carol_t2", roomT2, false, "carol-t2.png", "image/png", pngBytes, baseTime.Add(6*time.Minute), 6)
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID:         accountC,
+		TenantID:          tenant2,
+		DocumentVersionID: vCarolT2.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("carol hide T2 image: %v", err)
+	}
+	// Also seed a same-account (accountA) tombstone under Tenant 2 to prove tenant_id scoping directly.
+	mustExec(`INSERT INTO gallery_hidden_items(account_id, tenant_id, document_version_id) VALUES($1, $2, $3)`,
+		env.accountA, tenant2, vCarolT2.DocumentVersionID)
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID:         env.accountA,
+		TenantID:          env.tenantID,
+		DocumentVersionID: vActive.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("alice hide T1 image: %v", err)
+	}
+
+	aliceT1RA, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountA,
+		TenantID:  env.tenantID,
+	})
+	if err != nil || aliceT1RA.RestoredCount != 1 {
+		t.Fatalf("alice T1 RestoreAllGallery=%+v err=%v want 1", aliceT1RA, err)
+	}
+	if got := listTombstones(accountC, tenant2); !slices.Equal(got, []string{vCarolT2.DocumentVersionID}) {
+		t.Fatalf("carol T2 tombstone leaked across tenant restore-all: got=%v want [%s]", got, vCarolT2.DocumentVersionID)
+	}
+	if got := listTombstones(env.accountA, tenant2); !slices.Equal(got, []string{vCarolT2.DocumentVersionID}) {
+		t.Fatalf("same-account cross-tenant tombstone leaked across tenant restore-all: got=%v want [%s]", got, vCarolT2.DocumentVersionID)
+	}
+	if got := listTombstones(env.accountB, env.tenantID); !slices.Equal(got, []string{vBobShare.DocumentVersionID}) {
+		t.Fatalf("bob T1 tombstone leaked across account restore-all: got=%v want [%s]", got, vBobShare.DocumentVersionID)
+	}
+
+	// 5. Direct UI-CLI parity assertion between Web RestoreAllGallery and CLI RestoreAllAgentGallery:
+	// On an identical mixed state (1 active accessible + 1 trashed + 1 revoked share),
+	// both endpoints must return identical RestoredCount, leave identical surviving tombstones,
+	// and expose identical visible gallery items.
+	vParityActive := env.putAndPostImage("msg_2995_parity_active", env.roomPub, false, "parity-active.png", "image/png", pngBytes, baseTime.Add(7*time.Minute), 7)
+	vParityTrashed := env.putAndPostImage("msg_2995_parity_trashed", env.roomPub, false, "parity-trashed.png", "image/png", pngBytes, baseTime.Add(8*time.Minute), 8)
+	vParityRevoked := env.putAndPostImage("msg_2995_parity_revoked", env.roomPub, false, "parity-revoked.png", "image/png", pngBytes, baseTime.Add(9*time.Minute), 9)
+	mustExec(`DELETE FROM document_context_bindings WHERE tenant_id = $1 AND document_id = $2`, env.tenantID, vParityRevoked.DocumentID)
+	mustExec(`INSERT INTO document_direct_collaborators(
+		id, tenant_id, document_id, target_actor_id, role, status, grantor_actor_id, version, revoked_at
+	) VALUES('dc_2995_parity_revoked', $1, $2, $3, 'viewer', 'active', $4, 1, NULL)`,
+		env.tenantID, vParityRevoked.DocumentID, env.actorB, env.actorA)
+
+	// Clear Bob's earlier vBobShare tombstone so Bob starts from a clean slate.
+	if _, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB,
+		TenantID:  env.tenantID,
+	}); err != nil {
+		t.Fatalf("clear bob prior tombstones: %v", err)
+	}
+
+	setupParityState := func() {
+		t.Helper()
+		mustExec(`DELETE FROM gallery_hidden_items WHERE account_id = $1 AND tenant_id = $2`, env.accountB, env.tenantID)
+		if err := env.svc.Restore(ctx, RestoreDocumentInput{
+			AccountID:  env.accountA,
+			DocumentID: vParityTrashed.DocumentID,
+		}); err != nil {
+			t.Fatalf("parity restore %s: %v", vParityTrashed.DocumentID, err)
+		}
+		mustExec(`UPDATE document_context_bindings SET status = 'active', access_epoch = access_epoch + 1, updated_at = clock_timestamp() WHERE tenant_id = $1 AND document_id = $2 AND status <> 'active'`, env.tenantID, vParityTrashed.DocumentID)
+		mustExec(`UPDATE document_direct_collaborators SET status = 'active', revoked_at = NULL WHERE id = 'dc_2995_parity_revoked'`)
+		for _, verID := range []string{vParityActive.DocumentVersionID, vParityTrashed.DocumentVersionID, vParityRevoked.DocumentVersionID} {
+			if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+				AccountID:         env.accountB,
+				TenantID:          env.tenantID,
+				DocumentVersionID: verID,
+			}); err != nil {
+				t.Fatalf("parity hide %s: %v", verID, err)
+			}
+		}
+		if err := env.svc.Trash(ctx, TrashDocumentInput{
+			AccountID:  env.accountA,
+			DocumentID: vParityTrashed.DocumentID,
+		}); err != nil {
+			t.Fatalf("parity trash %s: %v", vParityTrashed.DocumentID, err)
+		}
+		mustExec(`UPDATE document_direct_collaborators SET status = 'revoked', revoked_at = now() WHERE id = 'dc_2995_parity_revoked'`)
+	}
+
+	setupParityState()
+	agentRes, err := env.svc.RestoreAllAgentGallery(ctx, RestoreAllAgentGalleryInput{
+		AccountID:   env.accountB,
+		TenantID:    env.tenantID,
+		OperationID: "op_2995_parity_agent",
+	})
+	if err != nil {
+		t.Fatalf("RestoreAllAgentGallery parity: %v", err)
+	}
+	agentTombstones := listTombstones(env.accountB, env.tenantID)
+	agentVisible := listGalleryIDs(env.accountB, env.tenantID, false)
+
+	setupParityState()
+	webRes, err := env.svc.RestoreAllGallery(ctx, RestoreAllGalleryInput{
+		AccountID: env.accountB,
+		TenantID:  env.tenantID,
+	})
+	if err != nil {
+		t.Fatalf("RestoreAllGallery parity: %v", err)
+	}
+	webTombstones := listTombstones(env.accountB, env.tenantID)
+	webVisible := listGalleryIDs(env.accountB, env.tenantID, false)
+
+	wantSurviving := []string{vParityTrashed.DocumentVersionID, vParityRevoked.DocumentVersionID}
+	slices.Sort(wantSurviving)
+	if agentRes.RestoredCount != 1 || webRes.RestoredCount != agentRes.RestoredCount {
+		t.Fatalf("UI-CLI parity restoredCount mismatch: web=%d agent=%d want 1", webRes.RestoredCount, agentRes.RestoredCount)
+	}
+	if !slices.Equal(webTombstones, agentTombstones) || !slices.Equal(webTombstones, wantSurviving) {
+		t.Fatalf("UI-CLI parity tombstones mismatch: web=%v agent=%v want=%v", webTombstones, agentTombstones, wantSurviving)
+	}
+	if !slices.Equal(webVisible, agentVisible) {
+		t.Fatalf("UI-CLI parity visible items mismatch: web=%v agent=%v", webVisible, agentVisible)
 	}
 }

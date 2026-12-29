@@ -74,6 +74,7 @@ const LOCAL_RUNTIME_LABELS: Record<TeamHubLocalRuntimeType, string> = {
   opencode: "OpenCode",
   hermes: "Hermes",
   dsh: "DeepSeek Harness",
+  acp: "ACP",
 };
 
 /**

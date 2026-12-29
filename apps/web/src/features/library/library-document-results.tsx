@@ -7,11 +7,12 @@ import {
   Loading03Icon,
 } from "@hugeicons/core-free-icons";
 import { QueryClientContext } from "@tanstack/react-query";
-import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { type ReactNode, useContext, useRef } from "react";
 import { Link } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useCarouselEdges } from "@/components/ui/use-carousel-edges";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import {
   DocumentActionsMenu,
@@ -207,48 +208,6 @@ function DocumentSketch({
       </span>
     </span>
   );
-}
-
-/**
- * Which ends of a horizontal row are in view, and paging by most of a view.
- * `contents` changes whenever the row is rebuilt, so it is measured again.
- */
-function useCarouselEdges(contents: number) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [edges, setEdges] = useState({ atEnd: true, atStart: true });
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const update = () => {
-      const atEnd =
-        element.scrollLeft + element.clientWidth >= element.scrollWidth - 1;
-      const atStart = element.scrollLeft <= 1;
-      setEdges((edges) =>
-        edges.atEnd === atEnd && edges.atStart === atStart
-          ? edges
-          : { atEnd, atStart },
-      );
-    };
-    update();
-    element.addEventListener("scroll", update, { passive: true });
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => {
-      element.removeEventListener("scroll", update);
-      observer.disconnect();
-    };
-  }, [contents]);
-  return {
-    ...edges,
-    page(direction: -1 | 1) {
-      const element = ref.current;
-      element?.scrollBy({
-        behavior: "smooth",
-        left: direction * element.clientWidth * 0.8,
-      });
-    },
-    ref,
-  };
 }
 
 /**

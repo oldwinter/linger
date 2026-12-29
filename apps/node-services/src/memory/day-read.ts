@@ -4,8 +4,8 @@
 // the Daily schema and rendering); a rejected one is fixed in the next step.
 // A day too large for one task falls back to the separate Daily and
 // memory.md calls.
-import fs from "node:fs/promises";
 import path from "node:path";
+import { readSafeTextFile } from "./fs-utils.js";
 
 import {
   agentInstructions,
@@ -89,7 +89,9 @@ export async function runDayRead(
   );
   const daily = await dailyPrompt(options, collection);
   const task = dayReadTask(
-    await fs.readFile(path.join(promptRoot, "user-memory/update.md"), "utf8"),
+    await readSafeTextFile(path.join(promptRoot, "user-memory/update.md"), {
+      rootDir: promptRoot,
+    }),
     daily.instructions,
     userMemoryEditSchema(),
     daily.schema,

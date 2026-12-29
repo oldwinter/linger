@@ -1,6 +1,5 @@
 import {
   EXTERNAL_URL_RE,
-  decodeHtmlEntitiesBounded,
   decodeHtmlEntitiesForUriCheck,
   isBlockedUriValue,
   isSafeOfflineImageUrl,
@@ -8,15 +7,40 @@ import {
   stripUnsafeCssUrls,
 } from "./artifact-export-css-sanitize";
 import {
-  type CodeSpan,
-  type SpanCursor,
-  TAG_NAME_AT_RE,
-  codeSpanEndAt,
-  findInlineCodeSpans,
-  isAsciiWhitespace,
-  scanTagEnd,
+  CSS_URL_ATTRS,
+  FORBIDDEN_DOM_TAGS,
+  FORBIDDEN_META_HTTP_EQUIV,
+  type HtmlSanitizeOptions,
+  LINGER_PREVIEW_CLASS_RE,
+  UNSAFE_LINK_REL_RE,
+  URI_ATTRS,
+  isBooleanForbiddenAttr,
+  isResourceUriAttr,
+  isValuedForbiddenAttr,
+  localNameOf,
+  sanitizeMarkupLinear,
   stripUnclosedForbiddenTags,
+} from "./artifact-export-html-markup";
+import {
+  MarkdownBlockTracker,
+  collapseLeadingNewlinesLinear,
+  collapseTrailingNewlinesLinear,
+  isFenceClose,
+  matchFenceOpen,
+  trimOuterBlankLinesLinear,
+} from "./artifact-export-markdown-blocks";
+import {
+  type CodeSpan,
+  findInlineCodeSpans,
+  stripDangerousMarkdownLinks,
+  stripDangerousMarkdownLinksAcrossSegments,
 } from "./artifact-export-markdown-spans";
+import {
+  findXmlProtectedSpans,
+  isPreviewStyleElement,
+  stripLingerPreviewComments,
+  stripSvgMarkupMeta,
+} from "./artifact-export-xml-spans";
 
 export { isSafeOfflineImageUrl, stripInvalidXmlChars, stripUnsafeCssUrls };
 
@@ -26,29 +50,15 @@ const wordSet = (words: string): ReadonlySet<string> =>
 const WINDOWS_RESERVED_BASENAMES = wordSet(
   "CON PRN AUX NUL COM0 COM1 COM2 COM3 COM4 COM5 COM6 COM7 COM8 COM9 COM\u00B9 COM\u00B2 COM\u00B3 LPT0 LPT1 LPT2 LPT3 LPT4 LPT5 LPT6 LPT7 LPT8 LPT9 LPT\u00B9 LPT\u00B2 LPT\u00B3",
 );
-const FORBIDDEN_DOM_TAGS = wordSet(
-  "script noscript iframe object embed applet frame frameset base template foreignobject animate animatecolor animatemotion animatetransform set mpath",
-);
-const FORBIDDEN_META_HTTP_EQUIV = wordSet("refresh location set-cookie");
-const VALUED_STRIPPED_ATTRS = wordSet(
-  "srcdoc srcset imagesrcset ping xml:base manifest archive codebase dynsrc lowsrc",
-);
-const BOOLEAN_STRIPPED_ATTRS = wordSet("attributionsrc browsingtopics");
-const URI_ATTRS = wordSet(
-  "href src xlink:href action formaction poster background data cite longdesc",
-);
-const CSS_URL_ATTRS = wordSet(
-  "fill stroke filter clip-path mask marker-start marker-mid marker-end cursor shape-outside",
-);
 const RESOURCE_TAG_NAMES = wordSet("img image use feimage");
-
-const LINGER_PREVIEW_CLASS_RE =
-  /\.linger-(?:office-preview|preview-zoom|preview-bridge|preview-overlay)/iu;
-const LINGER_PREVIEW_COMMENT_RE =
-  /<!--\s*(?:linger|lingerx)[a-z0-9_-]*[\s\S]*?-->/giu;
-const LINGER_PREVIEW_STYLE_RE =
-  /<style\b[^>]*(?:data-linger-[a-z0-9_-]+|id=["'][^"']*linger[^"']*preview[^"']*["'])[^>]*>[\s\S]*?<\/style>/giu;
 const MAX_SANITIZE_PASSES = 5;
+const PROCESSING_INSTRUCTION_NODE = 7;
+const DOCUMENT_TYPE_NODE = 10;
+
+const PREVIEW_CONTAINER_ATTRS =
+  "data-linger-preview-overlay data-linger-preview-toolbar data-linger-preview-bridge data-linger-instrumentation".split(
+    " ",
+  );
 
 /** Escapes text for XML element bodies and attribute values after removing invalid XML 1.0 characters. */
 export function escapeXml(input: string): string {
@@ -95,34 +105,26 @@ export function sanitizeExportFilename(
   return `${safeStem}${normalizedExt}`;
 }
 
-interface HtmlSanitizeOptions {
-  readonly stripExternalUrls: boolean;
-  readonly strictSvg?: boolean;
-  readonly markdownMode?: boolean;
+function stripSvgDirectMetaNodes(root: ParentNode): void {
+  for (const child of [...root.childNodes]) {
+    if (
+      child.nodeType === PROCESSING_INSTRUCTION_NODE ||
+      child.nodeType === DOCUMENT_TYPE_NODE
+    ) {
+      child.parentNode?.removeChild(child);
+    }
+  }
 }
 
-const PREVIEW_CONTAINER_ATTRS =
-  "data-linger-preview-overlay data-linger-preview-toolbar data-linger-preview-bridge data-linger-instrumentation".split(
-    " ",
-  );
-const localNameOf = (rawLower: string): string =>
-  rawLower.includes(":") ? rawLower.slice(rawLower.indexOf(":") + 1) : rawLower;
-const isResourceUriAttr = (lower: string, localAttr: string): boolean =>
-  lower === "src" ||
-  lower === "poster" ||
-  lower === "background" ||
-  localAttr === "href";
-const isValuedForbiddenAttr = (lower: string, localAttr: string): boolean =>
-  VALUED_STRIPPED_ATTRS.has(lower) || VALUED_STRIPPED_ATTRS.has(localAttr);
-const isBooleanForbiddenAttr = (lower: string, localAttr: string): boolean =>
-  BOOLEAN_STRIPPED_ATTRS.has(lower) ||
-  BOOLEAN_STRIPPED_ATTRS.has(localAttr) ||
-  lower.startsWith("data-linger-") ||
-  lower.startsWith("shadowroot");
-
 function sanitizeDomTree(root: ParentNode, options: HtmlSanitizeOptions): void {
+  if (options.strictSvg) {
+    stripSvgDirectMetaNodes(root);
+  }
   for (const element of [...root.querySelectorAll("*")]) {
     if (!element.parentNode) continue;
+    if (options.strictSvg) {
+      stripSvgDirectMetaNodes(element);
+    }
     const tagLower = localNameOf(
       (element.localName || element.tagName).toLowerCase(),
     );
@@ -143,9 +145,7 @@ function sanitizeDomTree(root: ParentNode, options: HtmlSanitizeOptions): void {
       );
     const isPreviewEl =
       PREVIEW_CONTAINER_ATTRS.some((attr) => element.hasAttribute(attr)) ||
-      (tagLower === "style" &&
-        (element.hasAttribute("data-linger-preview") ||
-          element.hasAttribute("data-linger-bridge")));
+      (tagLower === "style" && isPreviewStyleElement(element));
     if (isForbiddenMeta || isPreviewEl) {
       element.remove();
       continue;
@@ -215,343 +215,14 @@ function sanitizeDomTree(root: ParentNode, options: HtmlSanitizeOptions): void {
   }
 }
 
-const UNSAFE_LINK_REL_RE =
-  /(?:preconnect|dns-prefetch|stylesheet|preload|prefetch|modulepreload)/iu;
-
-const readTagAttrValue = (tagText: string, attrName: string): string => {
-  const m = new RegExp(
-    `(?:[\\s/]+)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+?)(?=\\s|\\/?>|$))`,
-    "iu",
-  ).exec(tagText);
-  return m ? (m[1] ?? m[2] ?? m[3] ?? "") : "";
-};
-
-const isForbiddenMetaTag = (tagText: string): boolean => {
-  const raw = readTagAttrValue(tagText, "http-equiv");
-  return (
-    raw.length > 0 &&
-    FORBIDDEN_META_HTTP_EQUIV.has(
-      decodeHtmlEntitiesForUriCheck(raw).toLowerCase(),
-    )
-  );
-};
-
-const isUnsafeLinkTag = (tagText: string): boolean =>
-  EXTERNAL_URL_RE.test(
-    decodeHtmlEntitiesForUriCheck(readTagAttrValue(tagText, "href")),
-  ) || UNSAFE_LINK_REL_RE.test(readTagAttrValue(tagText, "rel"));
-
-const escapeXmlStyleText = (s: string): string =>
-  s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-
-const skipWs = (input: string, start: number): number => {
-  let i = start;
-  while (i < input.length && isAsciiWhitespace(input[i]!)) i += 1;
-  return i;
-};
-
-function isStandaloneBooleanAttr(
-  slice: string,
-  sepStart: number,
-  nameStart: number,
-  end: number,
-): boolean {
-  const sep = slice.slice(sepStart, nameStart);
-  const prev = sepStart > 0 ? slice[sepStart - 1] : undefined;
-  const prevPath =
-    sep.includes("/") &&
-    !/\s/u.test(sep) &&
-    sepStart > 0 &&
-    prev !== '"' &&
-    prev !== "'";
-  const nextPath =
-    !(sepStart === 0 && sep.includes("/")) &&
-    slice[end] === "/" &&
-    end + 1 < slice.length &&
-    !isAsciiWhitespace(slice[end + 1]!) &&
-    !/^\/[^\s/>=]+=/u.test(slice.slice(end));
-  return !prevPath && !nextPath;
-}
-
-function sanitizeStyleBody(cssBody: string, strictSvg: boolean): string | null {
-  if (!strictSvg)
-    return LINGER_PREVIEW_CLASS_RE.test(cssBody)
-      ? null
-      : stripUnsafeCssUrls(cssBody);
-  const cdata = /^(\s*<!\[CDATA\[)([\s\S]*?)(\]\]>\s*)$/u.exec(cssBody);
-  if (cdata) {
-    return LINGER_PREVIEW_CLASS_RE.test(cdata[2]!)
-      ? null
-      : `${cdata[1]!}${stripUnsafeCssUrls(cdata[2]!).replaceAll("]]>", "")}${cdata[3]!}`;
-  }
-  const decoded = decodeHtmlEntitiesBounded(cssBody, {
-    preserveWhitespace: true,
-  });
-  return LINGER_PREVIEW_CLASS_RE.test(decoded)
-    ? null
-    : escapeXmlStyleText(stripUnsafeCssUrls(decoded));
-}
-
-function appendUnmodifiedSpan(
-  out: string,
-  span: string,
-  afterEdit: boolean,
-): string {
-  if (!span) return out;
-  if (!afterEdit) return out + span;
-  if (span.startsWith("/")) {
-    const rest = span.replace(/^\/+/u, "");
-    return rest ? out + (isAsciiWhitespace(rest[0]!) ? rest : ` ${rest}`) : out;
-  }
-  const needsSpace =
-    out.length > 0 &&
-    !isAsciiWhitespace(out[out.length - 1]!) &&
-    !isAsciiWhitespace(span[0]!);
-  return needsSpace ? `${out} ${span}` : out + span;
-}
-
-function sanitizeStartTagAttributes(
-  attrSlice: string,
+const getProtectedSpans = (
+  input: string,
   options: HtmlSanitizeOptions,
-  isClosed: boolean,
-): string {
-  let out = "";
-  let copiedUpTo = 0;
-  let edited = false;
-  let i = 0;
-  while (i < attrSlice.length) {
-    const sepStart = i;
-    while (
-      i < attrSlice.length &&
-      (isAsciiWhitespace(attrSlice[i]!) || attrSlice[i] === "/")
-    )
-      i += 1;
-    if (i >= attrSlice.length) break;
-    const nameStart = i;
-    while (
-      i < attrSlice.length &&
-      !isAsciiWhitespace(attrSlice[i]!) &&
-      attrSlice[i] !== "=" &&
-      attrSlice[i] !== "/"
-    )
-      i += 1;
-    const name = attrSlice.slice(nameStart, i);
-    if (!name) {
-      i += 1;
-      continue;
-    }
-
-    let j = skipWs(attrSlice, i);
-    let hasValue = false;
-    let rawValue = "";
-    let attrEnd = i;
-    if (j < attrSlice.length && attrSlice[j] === "=") {
-      hasValue = true;
-      j = skipWs(attrSlice, j + 1);
-      const ch = attrSlice[j];
-      if (ch === '"' || ch === "'") {
-        const close = attrSlice.indexOf(ch, j + 1);
-        rawValue =
-          close === -1 ? attrSlice.slice(j + 1) : attrSlice.slice(j + 1, close);
-        attrEnd = close === -1 ? attrSlice.length : close + 1;
-      } else {
-        const valStart = j;
-        while (j < attrSlice.length && !isAsciiWhitespace(attrSlice[j]!))
-          j += 1;
-        rawValue = attrSlice.slice(valStart, j);
-        attrEnd = j;
-      }
-    }
-    i = attrEnd;
-
-    const lower = name.toLowerCase();
-    const localAttr = localNameOf(lower);
-    let replacement: string | null | undefined;
-    if (
-      (hasValue &&
-        (lower.startsWith("on") || isValuedForbiddenAttr(lower, localAttr))) ||
-      (isBooleanForbiddenAttr(lower, localAttr) &&
-        (hasValue ||
-          (isClosed &&
-            isStandaloneBooleanAttr(attrSlice, sepStart, nameStart, attrEnd))))
-    ) {
-      replacement = null;
-    } else if (hasValue && (URI_ATTRS.has(lower) || localAttr === "href")) {
-      const stripExternal =
-        options.stripExternalUrls ||
-        (Boolean(options.markdownMode) &&
-          (lower === "src" || lower === "poster" || lower === "background"));
-      if (
-        isBlockedUriValue(rawValue, {
-          allowHashOnly: Boolean(
-            options.strictSvg && isResourceUriAttr(lower, localAttr),
-          ),
-          stripExternalUrls: stripExternal,
-        })
-      )
-        replacement = null;
-    } else if (
-      hasValue &&
-      (lower === "style" ||
-        (options.stripExternalUrls && CSS_URL_ATTRS.has(lower)))
-    ) {
-      const decoded = decodeHtmlEntitiesBounded(rawValue, {
-        preserveWhitespace: true,
-      });
-      const cleanedCss = stripUnsafeCssUrls(decoded).trim();
-      if (!cleanedCss) replacement = null;
-      else if (cleanedCss !== decoded || decoded !== rawValue)
-        replacement = `${name}="${escapeXmlStyleText(cleanedCss).replaceAll('"', "&quot;")}"`;
-    }
-    if (replacement === undefined) continue;
-    out = appendUnmodifiedSpan(
-      out,
-      attrSlice.slice(copiedUpTo, sepStart),
-      edited,
-    );
-    if (replacement !== null) {
-      const sep = attrSlice.slice(sepStart, nameStart);
-      out += `${sep.includes("/") ? " " : sep || " "}${replacement}`;
-    }
-    copiedUpTo = attrEnd;
-    edited = true;
-  }
-  return edited
-    ? appendUnmodifiedSpan(out, attrSlice.slice(copiedUpTo), true)
-    : attrSlice;
-}
-
-function sanitizeTagsAndStyles(
-  html: string,
-  options: HtmlSanitizeOptions,
-  codeSpans: readonly CodeSpan[] = [],
-): string {
-  const spanCursor: SpanCursor = { index: 0 };
-  let out = "";
-  let i = 0;
-  const copyTo = (lt: number, end: number) => {
-    out += html.slice(lt, end);
-    i = end;
-  };
-  while (i < html.length) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) return out + html.slice(i);
-    out += html.slice(i, lt);
-
-    const spanEnd = codeSpanEndAt(codeSpans, spanCursor, lt);
-    if (spanEnd !== -1) {
-      copyTo(lt, spanEnd);
-      continue;
-    }
-
-    const nextChar = html[lt + 1];
-    if (html.startsWith("<!--", lt) || html.startsWith("<![CDATA[", lt)) {
-      const isComment = html.startsWith("<!--", lt);
-      const end = html.indexOf(
-        isComment ? "-->" : "]]>",
-        lt + (isComment ? 4 : 9),
-      );
-      copyTo(lt, end === -1 ? html.length : end + 3);
-      continue;
-    }
-    if (nextChar === "!" || nextChar === "?" || nextChar === "/") {
-      const scan = scanTagEnd(html, lt + 2, "decl");
-      copyTo(lt, scan.closed ? scan.end + 1 : scan.end);
-      continue;
-    }
-
-    TAG_NAME_AT_RE.lastIndex = lt + 1;
-    const nameMatch = TAG_NAME_AT_RE.exec(html);
-    if (!nameMatch) {
-      copyTo(lt, lt + 1);
-      continue;
-    }
-    const tagName = nameMatch[1]!;
-    const afterName = lt + 1 + tagName.length;
-    const localTag = localNameOf(tagName.toLowerCase());
-    const scanMode =
-      localTag === "style" || localTag === "meta" || localTag === "link"
-        ? "raw-tag"
-        : "tag";
-    const scan = scanTagEnd(
-      html,
-      afterName,
-      scanMode,
-      Boolean(options.markdownMode),
-    );
-    const isClosed = scan.closed;
-    const nextI = isClosed ? scan.end + 1 : scan.end;
-    const rawTag = html.slice(lt, nextI);
-
-    if (
-      (localTag === "meta" && isForbiddenMetaTag(rawTag)) ||
-      (options.stripExternalUrls &&
-        localTag === "link" &&
-        isUnsafeLinkTag(rawTag))
-    ) {
-      i = nextI;
-      continue;
-    }
-
-    const beforeSlash =
-      isClosed && scan.end >= 2 ? html[scan.end - 2] : undefined;
-    const isSelfClosing =
-      isClosed &&
-      html[scan.end - 1] === "/" &&
-      (Boolean(options.strictSvg) ||
-        scan.end - 1 === afterName ||
-        beforeSlash === '"' ||
-        beforeSlash === "'" ||
-        (beforeSlash !== undefined && isAsciiWhitespace(beforeSlash)));
-
-    const cleanedAttrs = sanitizeStartTagAttributes(
-      html.slice(afterName, isSelfClosing ? scan.end - 1 : scan.end),
-      options,
-      isClosed,
-    );
-    const rebuiltOpen = isClosed
-      ? `<${tagName}${cleanedAttrs}${isSelfClosing ? "/>" : ">"}`
-      : `<${tagName}${cleanedAttrs}`;
-
-    if (localTag === "style" && isClosed && !isSelfClosing) {
-      const bodyStart = scan.end + 1;
-      const closeRe = new RegExp(`</${tagName}\\s*>`, "giu");
-      closeRe.lastIndex = bodyStart;
-      const closeMatch = closeRe.exec(html);
-      const body = html.slice(bodyStart, closeMatch?.index ?? html.length);
-      const nextBody =
-        options.stripExternalUrls || options.markdownMode
-          ? sanitizeStyleBody(body, Boolean(options.strictSvg))
-          : body;
-      if (nextBody !== null)
-        out += `${rebuiltOpen}${nextBody}${closeMatch ? closeMatch[0] : ""}`;
-      i = closeMatch ? closeMatch.index + closeMatch[0].length : html.length;
-      continue;
-    }
-
-    out += rebuiltOpen;
-    i = nextI;
-  }
-  return out;
-}
-
-const FORBIDDEN_TAG_NAMES_SRC =
-  "script|noscript|iframe|object|embed|applet|frame|frameset|base|template|foreignobject|animate|animatecolor|animatemotion|animatetransform|set|mpath";
-const FORBIDDEN_SELF_CLOSING_TAG_RE = new RegExp(
-  `<(?:[a-z][a-z0-9_-]*:)?(?:${FORBIDDEN_TAG_NAMES_SRC})(?:[\\s/](?:[^>"']|"[^"]*"|'[^']*')*)?\\/\\s*>`,
-  "giu",
-);
-const FORBIDDEN_UNPAIRED_TAG_RE = new RegExp(
-  `<\\/?(?:[a-z][a-z0-9_-]*:)?(?:${FORBIDDEN_TAG_NAMES_SRC})(?:[\\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>`,
-  "giu",
-);
-const FORBIDDEN_TEMPLATE_RE =
-  /<(?:[a-z][a-z0-9_-]*:)?template(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>(?:(?!<(?:[a-z][a-z0-9_-]*:)?template\b)[\s\S])*?<\/(?:[a-z][a-z0-9_-]*:)?template\s*>/giu;
-const FORBIDDEN_PAIRED_RE =
-  /<(?:[a-z][a-z0-9_-]*:)?(script|noscript|iframe|object|embed|applet|frame|frameset|foreignobject|animate|animatecolor|animatemotion|animatetransform|set|mpath)(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>[\s\S]*?<\/(?:[a-z][a-z0-9_-]*:)?\1\s*>/giu;
-
-const getCodeSpans = (input: string, mdMode: boolean): readonly CodeSpan[] =>
-  mdMode ? findInlineCodeSpans(input) : [];
+): readonly CodeSpan[] => {
+  if (options.markdownMode) return findInlineCodeSpans(input);
+  if (options.strictSvg) return findXmlProtectedSpans(input);
+  return [];
+};
 
 function stripHtmlWithRegexFallback(
   html: string,
@@ -561,39 +232,24 @@ function stripHtmlWithRegexFallback(
   const mdMode = Boolean(options.markdownMode);
   for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
     const previous = cleaned;
-    const lastGt = cleaned.lastIndexOf(">");
-    if (lastGt !== -1) {
-      let head = cleaned.slice(0, lastGt + 1);
-      const tail = cleaned.slice(lastGt + 1);
-      for (let p = 0; p < MAX_SANITIZE_PASSES; p += 1) {
-        const before = head;
-        if (head.includes("<!--"))
-          head = head.replace(LINGER_PREVIEW_COMMENT_RE, "");
-        if (head.includes("</"))
-          head = head.replace(LINGER_PREVIEW_STYLE_RE, "");
-        if (head.includes("/"))
-          head = head.replace(FORBIDDEN_SELF_CLOSING_TAG_RE, "");
-        if (head.includes("</")) {
-          head = head
-            .replace(FORBIDDEN_TEMPLATE_RE, "")
-            .replace(FORBIDDEN_PAIRED_RE, "");
-        }
-        if (head === before) break;
-      }
-      cleaned = head.replace(FORBIDDEN_UNPAIRED_TAG_RE, "") + tail;
-    }
-    const spans = getCodeSpans(cleaned, mdMode);
-    const afterUnclosed = stripUnclosedForbiddenTags(
-      cleaned,
+    const spans = getProtectedSpans(cleaned, options);
+    const mdSpans = mdMode ? spans : [];
+    const afterMarkup = sanitizeMarkupLinear(cleaned, options, mdSpans);
+    const spansForUnclosed =
+      afterMarkup === cleaned ? spans : getProtectedSpans(afterMarkup, options);
+    cleaned = stripUnclosedForbiddenTags(
+      afterMarkup,
       mdMode,
-      spans,
+      spansForUnclosed,
       FORBIDDEN_DOM_TAGS,
     );
-    cleaned = sanitizeTagsAndStyles(
-      afterUnclosed,
-      options,
-      afterUnclosed === cleaned ? spans : getCodeSpans(afterUnclosed, mdMode),
-    );
+    if (mdMode && !options.deferMarkdownLinks) {
+      const linkSpans =
+        cleaned === afterMarkup
+          ? spansForUnclosed
+          : findInlineCodeSpans(cleaned);
+      cleaned = stripDangerousMarkdownLinks(cleaned, linkSpans);
+    }
     if (cleaned === previous) break;
   }
   return cleaned;
@@ -606,10 +262,7 @@ export function stripLingerPreviewScriptsFromHtml(
 ): string {
   const stripExternalUrls = options?.stripExternalUrls ?? true;
   if (!rawHtml) return "";
-  const preCleaned = stripInvalidXmlChars(rawHtml).replace(
-    LINGER_PREVIEW_COMMENT_RE,
-    "",
-  );
+  const preCleaned = stripLingerPreviewComments(stripInvalidXmlChars(rawHtml));
   if (typeof DOMParser !== "undefined") {
     try {
       const isFull = /<!doctype|<html\b|<head\b|<body\b/iu.test(preCleaned);
@@ -634,7 +287,7 @@ export function stripLingerPreviewScriptsFromHtml(
 /** Sanitizes SVG markup for 100% offline export. */
 export function sanitizeSvgForOfflineExport(rawSvg: string): string {
   if (!rawSvg) return "";
-  const preCleaned = stripInvalidXmlChars(rawSvg);
+  const preCleaned = stripSvgMarkupMeta(stripInvalidXmlChars(rawSvg));
   const svgOpts: HtmlSanitizeOptions = {
     strictSvg: true,
     stripExternalUrls: true,
@@ -656,54 +309,6 @@ export function sanitizeSvgForOfflineExport(rawSvg: string): string {
   return stripHtmlWithRegexFallback(preCleaned, svgOpts).trim();
 }
 
-function stripDangerousMarkdownLinks(line: string): string {
-  let out = "";
-  let i = 0;
-  while (i < line.length) {
-    const isImage = line[i] === "!" && line[i + 1] === "[";
-    const bracketStart = isImage ? i + 1 : line[i] === "[" ? i : -1;
-    const bracketEnd =
-      bracketStart !== -1 ? line.indexOf("]", bracketStart + 1) : -1;
-    if (bracketEnd !== -1 && line[bracketEnd + 1] === "(") {
-      let depth = 1;
-      let j = bracketEnd + 2;
-      while (j < line.length && depth > 0) {
-        if (line[j] === "(") depth += 1;
-        else if (line[j] === ")") depth -= 1;
-        j += 1;
-      }
-      if (depth === 0) {
-        const target = line
-          .slice(bracketEnd + 2, j - 1)
-          .trim()
-          .replace(/\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$/u, "")
-          .trim()
-          .replace(/^<|>$/gu, "")
-          .trim();
-        const blocked =
-          isBlockedUriValue(target, { stripExternalUrls: false }) ||
-          (isImage && isBlockedUriValue(target, { stripExternalUrls: true }));
-        out += blocked
-          ? line.slice(bracketStart + 1, bracketEnd)
-          : line.slice(i, j);
-        i = j;
-        continue;
-      }
-    }
-    out += line[i]!;
-    i += 1;
-  }
-  return out
-    .replace(/<([^<>\s]+)>/gu, (full, inner: string) =>
-      isBlockedUriValue(inner, { stripExternalUrls: false }) ? "" : full,
-    )
-    .replace(
-      /^(\s*\[[^\]]+\]:\s*)<?([^\s>]+)>?.*$/gmu,
-      (full, _prefix: string, target: string) =>
-        isBlockedUriValue(target, { stripExternalUrls: false }) ? "" : full,
-    );
-}
-
 /** Strips active HTML, dangerous Markdown URLs, external CSS URLs, and preview hooks outside fenced code blocks. */
 export function stripLingerPreviewScriptsFromMarkdown(
   rawMarkdown: string,
@@ -712,48 +317,93 @@ export function stripLingerPreviewScriptsFromMarkdown(
   const lines = stripInvalidXmlChars(rawMarkdown)
     .replace(/\r\n?/gu, "\n")
     .split("\n");
-  const segments: string[] = [];
+  const rawSegments: { readonly text: string; readonly isFence: boolean }[] =
+    [];
   let prose: string[] = [];
-  const flush = () => {
+  const flushRaw = () => {
     if (prose.length === 0) return;
-    const stripped = stripHtmlWithRegexFallback(prose.join("\n"), {
-      markdownMode: true,
-      stripExternalUrls: false,
-    });
+    rawSegments.push({ isFence: false, text: prose.join("\n") });
     prose = [];
-    segments.push(
-      stripped.split("\n").map(stripDangerousMarkdownLinks).join("\n"),
-    );
   };
+  const tracker = new MarkdownBlockTracker();
   for (let idx = 0; idx < lines.length; ) {
     const line = lines[idx]!;
-    const fence = /^(`{3,}|~{3,})/u.exec(line.trim());
-    if (fence) {
-      flush();
-      const closeRe = new RegExp(
-        `^${fence[1]![0]!}{${fence[1]!.length},}\\s*$`,
-        "u",
-      );
+    const lineClass = tracker.advanceLine(line, 0, line.length);
+    const fence =
+      lineClass.kind === "fence" && lineClass.bq.depth === 0
+        ? matchFenceOpen(line.slice(lineClass.ind.next))
+        : null;
+    if (fence !== null) {
+      flushRaw();
       const codeLines: string[] = [line];
       for (idx += 1; idx < lines.length; idx += 1) {
         const candidate = lines[idx]!;
         codeLines.push(candidate);
-        if (closeRe.test(candidate.trim())) {
+        const closeClass = tracker.advanceLine(candidate, 0, candidate.length);
+        if (
+          closeClass.bq.depth === 0 &&
+          closeClass.ind.cols <= 3 &&
+          isFenceClose(candidate.slice(closeClass.ind.next), fence)
+        ) {
           idx += 1;
           break;
         }
       }
-      segments.push(codeLines.join("\n"));
+      rawSegments.push({ isFence: true, text: codeLines.join("\n") });
     } else {
       prose.push(line);
       idx += 1;
     }
   }
-  flush();
-  return segments
-    .join("\n")
-    .replace(/\n{3,}/gu, "\n\n")
-    .trim();
+  flushRaw();
+
+  const mdHtmlOpts: HtmlSanitizeOptions = {
+    deferMarkdownLinks: true,
+    markdownMode: true,
+    stripExternalUrls: false,
+  };
+  const afterHtml = rawSegments.map((seg) => {
+    if (seg.isFence) {
+      return {
+        codeSpans: [] as readonly CodeSpan[],
+        isFence: true,
+        text: seg.text,
+      };
+    }
+    const htmlCleaned = stripHtmlWithRegexFallback(seg.text, mdHtmlOpts);
+    return {
+      codeSpans: findInlineCodeSpans(htmlCleaned),
+      isFence: false,
+      text: htmlCleaned,
+    };
+  });
+
+  const afterLinks = stripDangerousMarkdownLinksAcrossSegments(afterHtml);
+  const finalSegments = afterLinks.map((text, idx) => {
+    const orig = rawSegments[idx]!;
+    if (orig.isFence) return text;
+    let current = text;
+    if (current !== afterHtml[idx]!.text && current.includes("<")) {
+      current = stripHtmlWithRegexFallback(current, {
+        markdownMode: true,
+        stripExternalUrls: false,
+      });
+    }
+    const edited = current !== orig.text;
+    if (!edited) return current;
+    let normalized = current.replace(/\n{3,}/gu, "\n\n");
+    if (/^\n+$/u.test(normalized)) return "";
+    if (idx > 0 && rawSegments[idx - 1]!.isFence) {
+      normalized = collapseLeadingNewlinesLinear(normalized);
+    }
+    if (idx + 1 < rawSegments.length && rawSegments[idx + 1]!.isFence) {
+      normalized = collapseTrailingNewlinesLinear(normalized);
+    }
+    return normalized;
+  });
+
+  const joined = trimOuterBlankLinesLinear(finalSegments.join("\n"));
+  return /^(?: {4}|\t)/u.test(joined) ? joined.trimEnd() : joined.trim();
 }
 
 /** Converts sanitized HTML to readable Markdown without external network access. */

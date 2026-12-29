@@ -210,9 +210,9 @@ func TestGameModeYieldControllerHysteresisAndCooldown(t *testing.T) {
 		t.Fatalf("expected migrate_to_peer yield action, got %+v", act)
 	}
 
-	// Pressure clears -> enters cooldown (does NOT immediately resume).
+	// Pressure clears while peer-studio remains healthy -> enters cooldown (does NOT immediately resume).
 	now = now.Add(5 * time.Second)
-	act = ctrl.Evaluate(calmSnap, ForegroundContext{})
+	act = ctrl.Evaluate(calmSnap, ForegroundContext{PreferredPeerID: "peer-studio"})
 	if act.Kind != YieldActionNone || ctrl.Status().State != YieldStateCooldown {
 		t.Fatalf("expected cooldown state, got action=%+v status=%+v", act, ctrl.Status())
 	}

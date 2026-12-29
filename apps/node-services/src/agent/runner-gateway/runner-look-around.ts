@@ -49,6 +49,12 @@ export const RUNTIME_SECURITY_CAPABILITIES: Readonly<
     readOnlySweepHardEnforced: true,
     unverifiedIsolation: false,
   },
+  acp: {
+    isolatedHome: false,
+    forcedApprovalFlags: false,
+    readOnlySweepHardEnforced: false,
+    unverifiedIsolation: true,
+  },
   gemini: {
     isolatedHome: true,
     forcedApprovalFlags: true,

@@ -135,8 +135,9 @@ func TestRunOCRSuccessAndErrors(t *testing.T) {
 	defer srv.Close()
 
 	svc := NewService(Config{
-		GatewayURL:   srv.URL,
-		GatewayToken: "ocr-token-123",
+		GatewayURL:        srv.URL,
+		GatewayToken:      "ocr-token-123",
+		GatewayComputerID: "comp_1",
 	})
 	scope := OwnerScope{TenantID: "tenant_1", AgentID: "agent_1", ComputerID: "comp_1"}
 
@@ -270,8 +271,9 @@ func TestRunOCRBodyReadTimeoutReturnsErrTimeoutAndMalformedJSONReturnsUpstreamFa
 	defer srv.Close()
 
 	svc := NewService(Config{
-		GatewayURL:   srv.URL,
-		GatewayToken: "ocr-token-timeout",
+		GatewayURL:        srv.URL,
+		GatewayToken:      "ocr-token-timeout",
+		GatewayComputerID: "comp_1",
 	})
 	scope := OwnerScope{TenantID: "tenant_1", AgentID: "agent_1", ComputerID: "comp_1"}
 

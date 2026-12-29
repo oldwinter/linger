@@ -537,13 +537,13 @@ describe("useResolvedAgentModelDisplay", () => {
 });
 
 describe("resolveModelOnRuntime", () => {
-  const piAgent = (model: string) =>
+  const agentWithModel = (model: string, runtimeType: "acp" | "pi" = "pi") =>
     ({
       runtime: {
         model,
         placement: {
           computer_id: "computer-old",
-          runtime_type: "pi",
+          runtime_type: runtimeType,
           type: "local",
           workspace_grant_id: "grant-workspace",
         },
@@ -569,17 +569,31 @@ describe("resolveModelOnRuntime", () => {
     is_default: false,
   };
 
+  it("keeps ACP moves on the original plugin even when a different one is ready first", () => {
+    const agent = agentWithModel("second/old", "acp");
+    const first = { id: "first/basic", label: "Basic" };
+    const second = { id: "second/new", label: "New" };
+    const runtime = { type: "acp", status: "ready" } as const;
+    expect(
+      resolveModelOnRuntime(agent, { ...runtime, models: [first, second] })
+        .model,
+    ).toBe(second.id);
+    expect(
+      resolveModelOnRuntime(agent, { ...runtime, models: [first] }).model,
+    ).toBe("");
+  });
+
   it("preserves local and BYOK source categories for legacy sentinels regardless of catalog order", () => {
     expect(
       resolveModelOnRuntime(
-        piAgent("localmodels/localmodels-agent"),
+        agentWithModel("localmodels/localmodels-agent"),
         piRuntime([byokModel, localModel]),
       ).model,
     ).toBe(localModel.id);
 
     expect(
       resolveModelOnRuntime(
-        piAgent("localmodels/localmodels-byok"),
+        agentWithModel("localmodels/localmodels-byok"),
         piRuntime([
           { ...localModel, is_default: true },
           { ...byokModel, is_default: false },
@@ -589,7 +603,7 @@ describe("resolveModelOnRuntime", () => {
 
     expect(
       resolveModelOnRuntime(
-        piAgent("localmodels-byok"),
+        agentWithModel("localmodels-byok"),
         piRuntime([localModel, byokModel]),
       ).model,
     ).toBe(byokModel.id);
@@ -598,14 +612,14 @@ describe("resolveModelOnRuntime", () => {
   it("leaves the model empty instead of crossing local and BYOK when the target lacks that source", () => {
     expect(
       resolveModelOnRuntime(
-        piAgent("localmodels/localmodels-agent"),
+        agentWithModel("localmodels/localmodels-agent"),
         piRuntime([byokModel]),
       ).model,
     ).toBe("");
 
     expect(
       resolveModelOnRuntime(
-        piAgent("localmodels/localmodels-byok"),
+        agentWithModel("localmodels/localmodels-byok"),
         piRuntime([localModel]),
       ).model,
     ).toBe("");
@@ -623,7 +637,7 @@ describe("resolveModelOnRuntime", () => {
     };
     expect(
       resolveModelOnRuntime(
-        piAgent("localmodels-lib-old/Old-Local"),
+        agentWithModel("localmodels-lib-old/Old-Local"),
         piRuntime([byokModel, standbyLocal, defaultLocal]),
       ).model,
     ).toBe(defaultLocal.id);

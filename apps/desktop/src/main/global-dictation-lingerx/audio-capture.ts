@@ -84,7 +84,11 @@ export interface WindowsDefaultAudioEndpointHint {
   readonly defaultDeviceName?: string;
 }
 
-const DSHOW_PREFIX_RE = /^\s*(?:\[dshow\s+@[^\]]+\]\s*)?/i;
+// Strips FFmpeg DirectShow log prefixes across legacy (`[dshow @ ...]`),
+// modern FFmpeg 7/8/9 (`[in#0 @ ...]`, `[in#0/dshow @ ...]`), and stacked
+// parent+child (`[in#0 @ ...] [dshow @ ...]`) formats.
+const DSHOW_PREFIX_RE =
+  /^\s*(?:\[(?:dshow|in#\d+(?:\/dshow)?)\s+@[^\]]+\]\s*)+/i;
 const DSHOW_VIDEO_HEADER_RE = /^DirectShow video devices\b/i;
 const DSHOW_AUDIO_HEADER_RE = /^DirectShow audio devices\b/i;
 const DSHOW_ALT_NAME_RE = /^Alternative name\s+"([^"]+)"\s*$/i;
@@ -254,7 +258,10 @@ export function parseWindowsDshowAudioDevices(
   };
 
   for (const rawLine of output.split(/\r?\n/)) {
-    const line = stripNullBytes(rawLine).replace(DSHOW_PREFIX_RE, "").trim();
+    const line = stripNullBytes(rawLine)
+      .replace(ANSI_ESCAPE_RE, "")
+      .replace(DSHOW_PREFIX_RE, "")
+      .trim();
     if (!line) continue;
 
     if (DSHOW_VIDEO_HEADER_RE.test(line)) {
@@ -885,10 +892,36 @@ export interface DefaultAudioCaptureOptions {
   readonly killWindowsProcessTree?: (pid: number) => void | Promise<void>;
 }
 
+/**
+ * Resolves the Windows process-tree killer for `createDefaultAudioCapture`.
+ * Returns an explicit override when provided; omits the real OS `taskkill`
+ * killer whenever a custom/mock `spawnImpl` is injected or when targeting a
+ * non-Windows `platform`; wires `createWindowsTaskkillTreeKiller()` for real
+ * Windows production spawning (`platform === "win32"` with no `spawnImpl`).
+ */
+export function resolveWindowsProcessTreeKiller(
+  options: Pick<
+    DefaultAudioCaptureOptions,
+    "spawnImpl" | "killWindowsProcessTree"
+  >,
+  platform: NodeJS.Platform,
+  createDefaultKiller: () => (
+    pid: number,
+  ) => void | Promise<void> = createWindowsTaskkillTreeKiller,
+): ((pid: number) => void | Promise<void>) | undefined {
+  if (options.killWindowsProcessTree) {
+    return options.killWindowsProcessTree;
+  }
+  if (options.spawnImpl || platform !== "win32") {
+    return undefined;
+  }
+  return createDefaultKiller();
+}
+
 interface ChildLifecycleOptions {
   readonly sigkillGraceMs: number;
   readonly exitWaitTimeoutMs: number;
-  readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => void;
+  readonly killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
   readonly killWindowsProcessTree?: (pid: number) => void | Promise<void>;
 }
 
@@ -939,7 +972,8 @@ function attachChildLifecycle(
     if (
       options.platform !== "win32" &&
       typeof activeChild.pid === "number" &&
-      activeChild.pid > 0
+      activeChild.pid > 0 &&
+      options.killProcessGroup
     ) {
       try {
         options.killProcessGroup(activeChild.pid, signal);
@@ -1696,16 +1730,21 @@ function trySpawnCapture(
   });
 }
 
-export function createDefaultAudioCapture(
-  platformOrOptions:
-    | NodeJS.Platform
-    | DefaultAudioCaptureOptions = process.platform,
-): GlobalDictationAudioCapture {
-  const cfg: DefaultAudioCaptureOptions =
-    typeof platformOrOptions === "string"
-      ? { platform: platformOrOptions }
-      : platformOrOptions;
+interface ResolvedAudioCaptureStartConfig {
+  readonly platform: NodeJS.Platform;
+  readonly startupProbeTimeoutMs: number;
+  readonly stderrCloseGraceMs: number;
+  readonly windowsProbeTimeoutMs: number;
+  readonly maxStderrBytes: number;
+  readonly spawnImpl?: AudioCaptureSpawnImpl;
+  readonly lifecycleOpts: ChildLifecycleOptions;
+}
+
+function resolveAudioCaptureStartConfig(
+  cfg: DefaultAudioCaptureOptions,
+): ResolvedAudioCaptureStartConfig {
   const platform = cfg.platform ?? process.platform;
+  const spawnImpl = cfg.spawnImpl;
   const sigkillGraceMs = Math.max(
     1,
     Math.round(cfg.sigkillGraceMs ?? DEFAULT_CAPTURE_SIGKILL_GRACE_MS),
@@ -1730,22 +1769,51 @@ export function createDefaultAudioCapture(
     64,
     Math.round(cfg.maxStderrBytes ?? DEFAULT_CAPTURE_STDERR_MAX_BYTES),
   );
+  const explicitKillProcessGroup = cfg.killProcessGroup;
+  const explicitKillWindowsProcessTree = cfg.killWindowsProcessTree;
   const killProcessGroup =
-    cfg.killProcessGroup ??
-    ((pid: number, signal: NodeJS.Signals) => {
-      process.kill(-pid, signal);
-    });
-  const killWindowsProcessTree =
-    cfg.killWindowsProcessTree ??
-    (platform === "win32" && process.platform === "win32"
-      ? createWindowsTaskkillTreeKiller()
+    explicitKillProcessGroup ??
+    (!spawnImpl && platform !== "win32"
+      ? (pid: number, signal: NodeJS.Signals) => {
+          process.kill(-pid, signal);
+        }
       : undefined);
+  const killWindowsProcessTree = resolveWindowsProcessTreeKiller(
+    {
+      ...(spawnImpl ? { spawnImpl } : {}),
+      ...(explicitKillWindowsProcessTree
+        ? { killWindowsProcessTree: explicitKillWindowsProcessTree }
+        : {}),
+    },
+    platform,
+  );
   const lifecycleOpts: ChildLifecycleOptions = {
     sigkillGraceMs,
     exitWaitTimeoutMs,
-    killProcessGroup,
+    ...(killProcessGroup ? { killProcessGroup } : {}),
     ...(killWindowsProcessTree ? { killWindowsProcessTree } : {}),
   };
+
+  return {
+    platform,
+    startupProbeTimeoutMs,
+    stderrCloseGraceMs,
+    windowsProbeTimeoutMs,
+    maxStderrBytes,
+    ...(spawnImpl ? { spawnImpl } : {}),
+    lifecycleOpts,
+  };
+}
+
+export function createDefaultAudioCapture(
+  platformOrOptions:
+    | NodeJS.Platform
+    | DefaultAudioCaptureOptions = process.platform,
+): GlobalDictationAudioCapture {
+  const cfg: DefaultAudioCaptureOptions =
+    typeof platformOrOptions === "string"
+      ? { platform: platformOrOptions }
+      : platformOrOptions;
 
   return {
     async start(options): Promise<GlobalDictationAudioCaptureSession> {
@@ -1754,13 +1822,26 @@ export function createDefaultAudioCapture(
         throw new AudioCaptureAbortedError();
       }
 
+      // Resolve all spawns and both OS process killers from one immutable
+      // per-start() snapshot so mutating the options object before or during
+      // start() can never pair a mocked spawnImpl with a real OS killer.
+      const {
+        platform,
+        startupProbeTimeoutMs,
+        stderrCloseGraceMs,
+        windowsProbeTimeoutMs,
+        maxStderrBytes,
+        spawnImpl,
+        lifecycleOpts,
+      } = resolveAudioCaptureStartConfig(cfg);
+
       const commands =
         platform === "win32"
           ? await resolveWindowsCaptureCommands({
               signal: options.signal,
               timeoutMs: windowsProbeTimeoutMs,
               lifecycleOpts,
-              ...(cfg.spawnImpl ? { spawnImpl: cfg.spawnImpl } : {}),
+              ...(spawnImpl ? { spawnImpl } : {}),
             })
           : defaultCaptureCommands(platform);
 
@@ -1780,7 +1861,7 @@ export function createDefaultAudioCapture(
           maxStderrBytes,
           startupProbeTimeoutMs,
           stderrCloseGraceMs,
-          cfg.spawnImpl,
+          spawnImpl,
         );
         if (attempt.kind === "aborted") {
           throw new AudioCaptureAbortedError();

@@ -8,6 +8,7 @@ import { cn } from "@/lib/cn";
 
 import {
   clampPct,
+  finiteNumber,
   formatGiB,
   formatInteger,
   formatTokenCapacity,
@@ -44,23 +45,27 @@ function pressureTone(
 }
 
 function buildMemorySegments(
-  memory: SystemTelemetryMemory,
+  memory: SystemTelemetryMemory | null | undefined,
   mode: "uma" | "discrete" | "host",
   primaryTotal: number,
   primaryUsed: number,
   kvNote: string,
   t: Translate,
 ): MemorySegment[] {
-  const pinnedBytes = memory.pinned_retrieval_bytes ?? 0;
-  const pinnedSource = memory.pinned_retrieval_source ?? null;
-  const multimodalBytes = memory.multimodal_bytes ?? 0;
-  const voiceBytes = memory.voice_bytes ?? 0;
+  const pinnedBytes = finiteNumber(memory?.pinned_retrieval_bytes) ?? 0;
+  const pinnedSource = memory?.pinned_retrieval_source ?? null;
+  const multimodalBytes = finiteNumber(memory?.multimodal_bytes) ?? 0;
+  const voiceBytes = finiteNumber(memory?.voice_bytes) ?? 0;
+  const modelWeightsBytes = finiteNumber(memory?.model_weights_bytes) ?? 0;
+  const kvCacheBytes = finiteNumber(memory?.kv_cache_bytes) ?? 0;
+  const computeBufferBytes = finiteNumber(memory?.compute_buffer_bytes) ?? 0;
+  const osWiredBytes = finiteNumber(memory?.os_wired_bytes) ?? 0;
+  const activeAppsBytes = finiteNumber(memory?.active_apps_bytes) ?? 0;
+  const compressedBytes = finiteNumber(memory?.compressed_bytes) ?? 0;
+  const freeHeadroomBytes = finiteNumber(memory?.free_headroom_bytes) ?? 0;
 
   if (mode === "discrete") {
-    const modelTotal =
-      memory.model_weights_bytes +
-      memory.kv_cache_bytes +
-      memory.compute_buffer_bytes;
+    const modelTotal = modelWeightsBytes + kvCacheBytes + computeBufferBytes;
     const companionVram = multimodalBytes + voiceBytes;
     const otherGpu = Math.max(0, primaryUsed - modelTotal - companionVram);
     const allocated = Math.min(
@@ -73,21 +78,21 @@ function buildMemorySegments(
       {
         id: "weights",
         label: t(m.segmentWeights),
-        bytes: memory.model_weights_bytes,
+        bytes: modelWeightsBytes,
         colorVar: "var(--telemetry-weights)",
         note: t(m.segmentWeightsNote),
       },
       {
         id: "kv",
         label: t(m.segmentKv),
-        bytes: memory.kv_cache_bytes,
+        bytes: kvCacheBytes,
         colorVar: "var(--telemetry-kv)",
         note: kvNote,
       },
       {
         id: "compute",
         label: t(m.segmentCompute),
-        bytes: memory.compute_buffer_bytes,
+        bytes: computeBufferBytes,
         colorVar: "var(--telemetry-compute)",
         note: t(m.segmentComputeNote),
       },
@@ -159,21 +164,21 @@ function buildMemorySegments(
     {
       id: "weights",
       label: t(m.segmentWeights),
-      bytes: memory.model_weights_bytes,
+      bytes: modelWeightsBytes,
       colorVar: "var(--telemetry-weights)",
       note: t(m.segmentWeightsNote),
     },
     {
       id: "kv",
       label: t(m.segmentKv),
-      bytes: memory.kv_cache_bytes,
+      bytes: kvCacheBytes,
       colorVar: "var(--telemetry-kv)",
       note: kvNote,
     },
     {
       id: "compute",
       label: t(m.segmentCompute),
-      bytes: memory.compute_buffer_bytes,
+      bytes: computeBufferBytes,
       colorVar: "var(--telemetry-compute)",
       note: t(m.segmentComputeNote),
     },
@@ -196,11 +201,11 @@ function buildMemorySegments(
       note: t(m.segmentVoiceNote),
     });
   }
-  if (mode === "uma" || (memory.os_wired_bytes ?? 0) > 0) {
+  if (mode === "uma" || osWiredBytes > 0) {
     segments.push({
       id: "wired",
       label: t(m.segmentWired),
-      bytes: memory.os_wired_bytes ?? 0,
+      bytes: osWiredBytes,
       colorVar: "var(--telemetry-wired)",
       note: t(m.segmentWiredNote),
     });
@@ -208,15 +213,15 @@ function buildMemorySegments(
   segments.push({
     id: "apps",
     label: t(m.segmentApps),
-    bytes: memory.active_apps_bytes,
+    bytes: activeAppsBytes,
     colorVar: "var(--telemetry-apps)",
     note: t(m.segmentAppsNote),
   });
-  if (mode === "uma" || (memory.compressed_bytes ?? 0) > 0) {
+  if (mode === "uma" || compressedBytes > 0) {
     segments.push({
       id: "compressed",
       label: t(m.segmentCompressed),
-      bytes: memory.compressed_bytes ?? 0,
+      bytes: compressedBytes,
       colorVar: "var(--telemetry-compressed)",
       note: t(m.segmentCompressedNote),
       hatch: "compressed",
@@ -225,7 +230,7 @@ function buildMemorySegments(
   segments.push({
     id: "free",
     label: t(m.segmentFree),
-    bytes: memory.free_headroom_bytes,
+    bytes: freeHeadroomBytes,
     colorVar: "var(--telemetry-free)",
     note: t(m.segmentFreeNote),
     hatch: "free",
@@ -237,45 +242,58 @@ export function MemoryPoolPanel({
   hardware,
   inference,
 }: {
-  readonly hardware: SystemTelemetryHardware;
-  readonly inference: SystemTelemetryInference;
+  readonly hardware: SystemTelemetryHardware | null | undefined;
+  readonly inference: SystemTelemetryInference | null | undefined;
 }) {
   const { language, t } = useTranslation();
   const [activeSegmentId, setActiveSegmentId] = useState<string>("weights");
 
-  const { memory } = hardware;
-  const isUma = hardware.architecture === "uma";
+  const memory = hardware?.memory;
+  const rawArch = hardware?.architecture;
+  const architecture: "uma" | "discrete" | "host" =
+    rawArch === "uma" || rawArch === "discrete" || rawArch === "host"
+      ? rawArch
+      : "host";
+  const vramTotalBytes = finiteNumber(memory?.vram_total_bytes);
+  const vramUsedBytes = finiteNumber(memory?.vram_used_bytes);
+  const totalBytes = finiteNumber(memory?.total_bytes);
+  const usedBytes = finiteNumber(memory?.used_bytes);
+  const systemRamTotalBytes = finiteNumber(memory?.system_ram_total_bytes) ?? 0;
+  const systemRamAvailableBytes = finiteNumber(
+    memory?.system_ram_available_bytes,
+  );
+  const recommendedWorkingSetBytes = finiteNumber(
+    memory?.recommended_working_set_bytes,
+  );
+  const isUma = architecture === "uma";
   const isDiscrete =
-    hardware.architecture === "discrete" &&
-    memory.vram_total_bytes != null &&
-    memory.vram_total_bytes > 0;
+    architecture === "discrete" && vramTotalBytes != null && vramTotalBytes > 0;
   const mode: "uma" | "discrete" | "host" = isUma
     ? "uma"
     : isDiscrete
       ? "discrete"
       : "host";
   const primaryTotal = isDiscrete
-    ? (memory.vram_total_bytes ?? memory.total_bytes)
-    : memory.total_bytes;
+    ? (vramTotalBytes ?? totalBytes ?? 0)
+    : (totalBytes ?? 0);
   const primaryUsed = isDiscrete
-    ? Math.min(
-        primaryTotal,
-        Math.max(memory.used_bytes, memory.vram_used_bytes ?? 0),
-      )
-    : memory.used_bytes;
+    ? Math.min(primaryTotal, Math.max(usedBytes ?? 0, vramUsedBytes ?? 0))
+    : (usedBytes ?? 0);
+  const hasPrimaryMemory = primaryTotal > 0;
 
+  const kvUsageRatio = finiteNumber(inference?.kv_cache_usage_ratio);
   const liveKvRatioPct =
-    inference.kv_cache_usage_ratio != null &&
-    Number.isFinite(inference.kv_cache_usage_ratio)
-      ? Math.round(clampPct(inference.kv_cache_usage_ratio * 100))
-      : null;
+    kvUsageRatio != null ? Math.round(clampPct(kvUsageRatio * 100)) : null;
 
-  const kvPctForNote = inference.kv_cache_used_pct ?? liveKvRatioPct;
+  const kvPctForNote =
+    finiteNumber(inference?.kv_cache_used_pct) ?? liveKvRatioPct;
+  const kvTokensCapacity =
+    finiteNumber(inference?.kv_cache_tokens_capacity) ?? 0;
 
   const kvNote =
-    inference.kv_cache_tokens_capacity > 0 && kvPctForNote != null
+    kvTokensCapacity > 0 && kvPctForNote != null
       ? t(m.segmentKvNote, {
-          capacity: formatTokenCapacity(inference.kv_cache_tokens_capacity),
+          capacity: formatTokenCapacity(kvTokensCapacity),
           pct: formatInteger(kvPctForNote, language),
         })
       : liveKvRatioPct != null
@@ -296,48 +314,59 @@ export function MemoryPoolPanel({
     segments.find((segment) => segment.id === activeSegmentId) ?? segments[0]!;
 
   const workingSetPct =
-    isUma && memory.recommended_working_set_bytes && primaryTotal > 0
+    isUma &&
+    recommendedWorkingSetBytes != null &&
+    recommendedWorkingSetBytes > 0 &&
+    primaryTotal > 0
       ? Math.min(
           99,
-          Math.round(
-            (memory.recommended_working_set_bytes / primaryTotal) * 100,
-          ),
+          Math.round((recommendedWorkingSetBytes / primaryTotal) * 100),
         )
       : null;
 
   const pressureLabel =
-    memory.memory_pressure === "normal"
+    memory?.memory_pressure === "normal"
       ? t(m.pressureNormal)
-      : memory.memory_pressure === "warning"
+      : memory?.memory_pressure === "warning"
         ? t(m.pressureWarning)
-        : memory.memory_pressure === "critical"
+        : memory?.memory_pressure === "critical"
           ? t(m.pressureCritical)
           : null;
 
+  const swapUsedBytes = finiteNumber(memory?.swap_used_bytes);
+  const swapIoMbS = finiteNumber(memory?.swap_io_mb_s);
   const swapText =
-    memory.swap_used_bytes != null
-      ? memory.swap_io_mb_s != null
+    swapUsedBytes != null
+      ? swapIoMbS != null
         ? t(m.swapSummary, {
-            io: formatInteger(memory.swap_io_mb_s, language),
-            used: formatGiB(memory.swap_used_bytes, language),
+            io: formatInteger(swapIoMbS, language),
+            used: formatGiB(swapUsedBytes, language),
           })
         : t(m.swapUsedOnly, {
-            used: formatGiB(memory.swap_used_bytes, language),
+            used: formatGiB(swapUsedBytes, language),
           })
       : null;
 
+  const pinnedRetrievalBytes = finiteNumber(memory?.pinned_retrieval_bytes);
+  const rawPinnedSource = memory?.pinned_retrieval_source;
+  const pinnedRetrievalSource =
+    rawPinnedSource === "measured" ||
+    rawPinnedSource === "estimated" ||
+    rawPinnedSource === "unavailable"
+      ? rawPinnedSource
+      : null;
   const pinnedRetrievalState =
-    memory.pinned_retrieval_source === "unavailable"
+    pinnedRetrievalSource === "unavailable"
       ? "unavailable"
-      : (memory.pinned_retrieval_bytes ?? 0) > 0
-        ? (memory.pinned_retrieval_source ?? "reserved")
+      : (pinnedRetrievalBytes ?? 0) > 0
+        ? (pinnedRetrievalSource ?? "reserved")
         : "none";
 
   return (
     <section
       aria-label={t(m.memoryRegion)}
       className="rounded-xl border border-border bg-card p-4"
-      data-memory-architecture={hardware.architecture}
+      data-memory-architecture={architecture}
       data-pinned-retrieval-source={pinnedRetrievalState}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -351,20 +380,25 @@ export function MemoryPoolPanel({
           </h2>
           <p className="text-xs tabular-nums text-muted-foreground">
             {t(m.memoryUsedOfTotal, {
-              total: formatGiB(primaryTotal, language),
-              used: formatGiB(primaryUsed, language),
+              total: hasPrimaryMemory
+                ? formatGiB(primaryTotal, language)
+                : t(m.unavailableValue),
+              used: hasPrimaryMemory
+                ? formatGiB(primaryUsed, language)
+                : t(m.unavailableValue),
             })}
-            {isUma && memory.recommended_working_set_bytes
-              ? ` · ${t(m.memoryWorkingSetSummary, {
-                  size: formatGiB(
-                    memory.recommended_working_set_bytes,
-                    language,
-                  ),
+            {isUma &&
+            recommendedWorkingSetBytes != null &&
+            recommendedWorkingSetBytes > 0
+              ? ` \u00b7 ${t(m.memoryWorkingSetSummary, {
+                  size: formatGiB(recommendedWorkingSetBytes, language),
                 })}`
               : ""}
             {!isDiscrete
-              ? ` · ${t(m.memorySystemRamFree, {
-                  free: formatGiB(memory.system_ram_available_bytes, language),
+              ? ` \u00b7 ${t(m.memorySystemRamFree, {
+                  free: hasPrimaryMemory
+                    ? formatGiB(systemRamAvailableBytes, language)
+                    : t(m.unavailableValue),
                 })}`
               : ""}
           </p>
@@ -381,7 +415,7 @@ export function MemoryPoolPanel({
             </span>
           ) : null}
           {pressureLabel ? (
-            <StatusPill tone={pressureTone(memory.memory_pressure)}>
+            <StatusPill tone={pressureTone(memory?.memory_pressure)}>
               {t(m.pressureLabel, { level: pressureLabel })}
             </StatusPill>
           ) : null}
@@ -404,7 +438,7 @@ export function MemoryPoolPanel({
       />
 
       {mode !== "discrete" &&
-      memory.pinned_retrieval_source === "unavailable" ? (
+      memory?.pinned_retrieval_source === "unavailable" ? (
         <p
           className="mt-2 text-xs text-muted-foreground"
           data-pinned-retrieval-unavailable=""
@@ -413,7 +447,7 @@ export function MemoryPoolPanel({
         </p>
       ) : null}
 
-      {isDiscrete && memory.system_ram_total_bytes > 0 ? (
+      {isDiscrete && memory && systemRamTotalBytes > 0 ? (
         <HostSystemRamBar language={language} memory={memory} />
       ) : null}
     </section>
@@ -537,12 +571,10 @@ function HostSystemRamBar({
   readonly memory: SystemTelemetryMemory;
 }) {
   const { t } = useTranslation();
+  const ramTotal = finiteNumber(memory.system_ram_total_bytes) ?? 0;
+  const ramUsed = finiteNumber(memory.system_ram_used_bytes) ?? 0;
   const hostRamUsedPct =
-    memory.system_ram_total_bytes > 0
-      ? clampPct(
-          (memory.system_ram_used_bytes / memory.system_ram_total_bytes) * 100,
-        )
-      : 0;
+    ramTotal > 0 ? clampPct((ramUsed / ramTotal) * 100) : 0;
 
   return (
     <div
@@ -555,10 +587,10 @@ function HostSystemRamBar({
         </span>
         <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
           {t(m.memoryUsedOfTotal, {
-            total: formatGiB(memory.system_ram_total_bytes, language),
-            used: formatGiB(memory.system_ram_used_bytes, language),
+            total: formatGiB(ramTotal, language),
+            used: formatGiB(ramUsed, language),
           })}{" "}
-          ·{" "}
+          {"\u00b7"}{" "}
           {t(m.memorySystemRamFree, {
             free: formatGiB(memory.system_ram_available_bytes, language),
           })}

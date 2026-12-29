@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localmedia"
+	agentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -287,8 +288,9 @@ func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
 		cfg:       config.Config{},
 		agentAuth: stubAuth,
 		localMedia: localmedia.NewService(localmedia.Config{
-			GatewayURL:   daemon.URL,
-			GatewayToken: "daemon-secret",
+			GatewayURL:        daemon.URL,
+			GatewayToken:      "daemon-secret",
+			GatewayComputerID: "comp_local_1",
 		}),
 		localMediaPlacement: func(_ context.Context, tenantID, agentActorID string) (string, string, error) {
 			if tenantID == "tenant_1" && agentActorID == "actor_agent_1" {
@@ -709,6 +711,121 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 	engine.ServeHTTP(rec, req)
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("direct local A body read timeout status=%d want 504 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRunAgentLocalOcrStaticGatewayRequiresMatchingComputerID(t *testing.T) {
+	t.Parallel()
+	var (
+		mu    sync.Mutex
+		calls int
+	)
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text":       "Should Not Run",
+			"lines":      []any{},
+			"latency_ms": 5.0,
+			"provider":   "CPUExecutionProvider",
+			"model":      localmedia.DefaultOCRModel,
+		})
+	}))
+	defer daemon.Close()
+
+	stubAuth := &stubLocalOcrAgentAuth{
+		token: "th_agent_ocr_static",
+		auth: agentauth.Authorization{
+			Principal: &agentcredential.Principal{
+				TenantID:     "tenant_1",
+				AgentID:      "agent_1",
+				AgentActorID: "actor_agent_1",
+				AgentType:    "general",
+			},
+		},
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"image_base64": base64.StdEncoding.EncodeToString(ocrTestPNGBytes),
+	})
+
+	for name, boundID := range map[string]string{
+		"empty":      "",
+		"whitespace": "  \t\n ",
+		"mismatched": "comp_other",
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := &App{
+				cfg:       config.Config{},
+				agentAuth: stubAuth,
+				localMediaPlacement: func(_ context.Context, _, _ string) (string, string, error) {
+					return "comp_local_1", "actor_owner_1", nil
+				},
+			}
+			app.registerLocalMedia(config.Config{
+				LocalMedia: config.LocalMediaConfig{
+					GatewayURL:        daemon.URL,
+					GatewayToken:      "daemon-secret",
+					GatewayComputerID: boundID,
+				},
+			}, Deps{})
+
+			engine := gin.New()
+			engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-ocr-static-guard") })
+			engine.POST("/api/agent/v1/computer/local-ocr", app.agentAPITarget, app.runAgentLocalOcr)
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer th_agent_ocr_static")
+			req.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("static OCR (%s) status = %d, want 503 (body=%s)", name, rec.Code, rec.Body.String())
+			}
+			assertAgentAPIError(t, rec, agentapi.AgentApiErrorCodeDependencyUnavailable)
+		})
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("static OCR daemon received %d calls for unbound/mismatched GatewayComputerID, want 0", gotCalls)
+	}
+
+	// Positive check: matching GatewayComputerID wired via registerLocalMedia reaches static daemon.
+	matchedApp := &App{
+		cfg:       config.Config{},
+		agentAuth: stubAuth,
+		localMediaPlacement: func(_ context.Context, _, _ string) (string, string, error) {
+			return "comp_local_1", "actor_owner_1", nil
+		},
+	}
+	matchedApp.registerLocalMedia(config.Config{
+		LocalMedia: config.LocalMediaConfig{
+			GatewayURL:        daemon.URL,
+			GatewayToken:      "daemon-secret",
+			GatewayComputerID: "comp_local_1",
+		},
+	}, Deps{})
+	matchedEngine := gin.New()
+	matchedEngine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-ocr-static-ok") })
+	matchedEngine.POST("/api/agent/v1/computer/local-ocr", matchedApp.agentAPITarget, matchedApp.runAgentLocalOcr)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer th_agent_ocr_static")
+	req.Header.Set("Content-Type", "application/json")
+	matchedEngine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("static OCR (matching) status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	gotCalls = calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("static OCR daemon received %d calls for matching GatewayComputerID, want 1", gotCalls)
 	}
 }
 

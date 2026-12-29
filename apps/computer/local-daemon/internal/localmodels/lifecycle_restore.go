@@ -228,7 +228,7 @@ func readSavedPlanModelID(stateDir string) string {
 		return ""
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || !ownedByCurrentUser(info) || info.Size() > maxPlanFileBytes {
+	if err != nil || !info.Mode().IsRegular() || !ownedByCurrentUserAtPath(path, info) || info.Size() > maxPlanFileBytes {
 		return ""
 	}
 	raw, err := readBounded(path, maxPlanFileBytes)

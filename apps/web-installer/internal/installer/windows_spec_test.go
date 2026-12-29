@@ -98,6 +98,7 @@ func TestWriteWindowsCLIWrappers(t *testing.T) {
 	if len(written) != 2 {
 		t.Fatalf("expected 2 wrappers, got %v", written)
 	}
+	wantContent := "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%~dp0..\\resources\\computer\\linger-computer-daemon.exe\" cli %*\r\n"
 	for _, name := range []string{"linger.cmd", "lingerx.cmd"} {
 		p := filepath.Join(installDir, "bin", name)
 		raw, err := os.ReadFile(p)
@@ -105,11 +106,13 @@ func TestWriteWindowsCLIWrappers(t *testing.T) {
 			t.Fatalf("read %s: %v", p, err)
 		}
 		content := string(raw)
-		if !strings.Contains(content, "\r\n") {
-			t.Fatalf("%s should use CRLF line endings: %q", name, content)
+		if content != wantContent {
+			t.Fatalf("%s unexpected wrapper content:\ngot:  %q\nwant: %q", name, content, wantContent)
 		}
-		if !strings.Contains(content, `"%~dp0..\resources\computer\linger-computer-daemon.exe" cli %*`) {
-			t.Fatalf("%s unexpected wrapper content: %q", name, content)
+		for i := 0; i < len(raw); i++ {
+			if raw[i] > 0x7f {
+				t.Fatalf("%s must be pure 7-bit ASCII, found byte 0x%02x at offset %d", name, raw[i], i)
+			}
 		}
 	}
 }
@@ -120,6 +123,7 @@ func TestBuildWindowsUninstallScriptStopsProcessesAndAvoidsBrokenNestedQuotes(t 
 		t.Fatalf("uninstall script must use CRLF line endings")
 	}
 	for _, required := range []string{
+		"setlocal DisableDelayedExpansion",
 		`set "INSTALL_DIR=%~dp0"`,
 		`"%INSTALL_DIR%\LingerX.exe" --quit --keep-services`,
 		`set "ELECTRON_RUN_AS_NODE=1"`,
