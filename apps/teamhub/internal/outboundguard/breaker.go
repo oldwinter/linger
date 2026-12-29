@@ -700,15 +700,16 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events 
 		return nil
 	}
 
-	// Provider and authenticated connector buckets have their own quota and
-	// business-error policies. A web open, like a bare domain, names one site.
+	// A web open names a site for denials and faults, but its rate limits
+	// come from the search provider and use the search threshold per host.
 	site := isSiteTarget(target)
+	siteRateLimit := class == outcomeRateLimit && !strings.HasPrefix(target, WebSearchTargetPrefix)
 	denied := outcome.ExplicitDenial || (site && !outcome.RateLimited &&
 		(outcome.StatusCode == http.StatusForbidden || outcome.StatusCode == http.StatusUnauthorized))
 	b.lastStatusCode = outcome.StatusCode
 	b.lastRequestAt = now
 
-	if denied || (site && (class == outcomeRateLimit || class == outcomeUpstreamFault)) {
+	if denied || (site && (siteRateLimit || class == outcomeUpstreamFault)) {
 		if !denied && state == stateOpen && b.cooldownUntil.After(now) {
 			return s.recordFailureLocked(st, b, cfg, state, class, outcome, now, events)
 		}
@@ -1016,8 +1017,8 @@ func (s *Service) ActiveAlerts(tenantID string) []Alert {
 	}
 	for _, b := range st.buckets {
 		pruneTimestamps(b, now)
-		waiting := isSiteTarget(b.target) && (b.tripReason == TripReasonUpstreamRateLimit || b.tripReason == "upstream_error")
-		if b.halted() || (!waiting && bucketState(b) == stateOpen && b.cooldownUntil.After(now)) {
+		// Rate-limit cooldowns remain visible without emitting a halt notification.
+		if b.halted() || (b.tripReason != "upstream_error" && bucketState(b) == stateOpen && b.cooldownUntil.After(now)) {
 			out = append(out, makeAlert(b, s.effectiveConfigLocked(st, b.target), now))
 		}
 	}
@@ -1256,7 +1257,9 @@ func tripBucket(st *tenantState, b *bucket, cfg Config, reason TripReason, now t
 	}
 	cooldown := time.Duration(cooldownSecs) * time.Second
 	maxCooldown := time.Duration(maxSecs) * time.Second
-	if retryAfter > cooldown || (retryAfter > 0 && (!isSiteTarget(b.target) || b.tripCount == 1)) {
+	// Search quota probes keep honoring the provider's Retry-After on every trip.
+	searchLimit := reason == TripReasonConsecutiveHTTP && strings.HasPrefix(b.target, WebSearchTargetPrefix)
+	if retryAfter > cooldown || (retryAfter > 0 && (searchLimit || !isSiteTarget(b.target) || b.tripCount == 1)) {
 		cooldown = min(max(retryAfter, time.Second), maxCooldown)
 	}
 	b.cooldownUntil = now.Add(cooldown)
