@@ -202,6 +202,14 @@ def read_hardware_accel_enabled(state_dir: str, default: bool = True) -> bool:
     return default
 
 
+WAV_FORMAT_PCM = 0x0001
+WAV_FORMAT_EXTENSIBLE = 0xFFFE
+WAV_UNKNOWN_CHUNK_SIZE = 0xFFFFFFFF
+KSDATAFORMAT_SUBTYPE_PCM = (
+    b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+)
+
+
 def validate_wav_bytes(
     wav_bytes: bytes,
     *,
@@ -218,18 +226,21 @@ def validate_wav_bytes(
         raise ValueError("Invalid WAV header")
 
     (riff_size,) = struct.unpack_from("<I", wav_bytes, 4)
-    if riff_size < 36:
-        raise ValueError("Invalid WAV RIFF chunk size")
-    riff_end = 8 + riff_size
-    if riff_end > total_len:
-        raise ValueError(
-            f"Truncated WAV container: RIFF declares {riff_end} bytes, got {total_len}"
-        )
-    padded_riff_end = riff_end + (riff_size & 1)
-    if total_len > padded_riff_end:
-        raise ValueError(
-            f"Corrupt WAV container: {total_len - padded_riff_end} unexpected trailing bytes after RIFF"
-        )
+    if riff_size == WAV_UNKNOWN_CHUNK_SIZE:
+        riff_end = total_len
+    else:
+        if riff_size < 36:
+            raise ValueError("Invalid WAV RIFF chunk size")
+        riff_end = 8 + riff_size
+        if riff_end > total_len:
+            raise ValueError(
+                f"Truncated WAV container: RIFF declares {riff_end} bytes, got {total_len}"
+            )
+        padded_riff_end = riff_end + (riff_size & 1)
+        if total_len > padded_riff_end:
+            raise ValueError(
+                f"Corrupt WAV container: {total_len - padded_riff_end} unexpected trailing bytes after RIFF"
+            )
 
     offset = 12
     seen_fmt = False
@@ -247,13 +258,24 @@ def validate_wav_bytes(
         if offset + 8 > riff_end:
             raise ValueError("Truncated WAV chunk header")
         chunk_id = bytes(wav_bytes[offset : offset + 4])
-        (chunk_size,) = struct.unpack_from("<I", wav_bytes, offset + 4)
+        (raw_chunk_size,) = struct.unpack_from("<I", wav_bytes, offset + 4)
         payload_start = offset + 8
-        payload_end = payload_start + chunk_size
-        if payload_end > riff_end:
-            raise ValueError(
-                f"Truncated WAV chunk {chunk_id!r}: declares {chunk_size} bytes, only {riff_end - payload_start} remain"
-            )
+        is_data_chunk = chunk_id == b"data"
+
+        if is_data_chunk and raw_chunk_size == WAV_UNKNOWN_CHUNK_SIZE:
+            if riff_end != total_len:
+                raise ValueError(
+                    "Corrupt WAV container: unknown-size data chunk conflicts with RIFF size"
+                )
+            chunk_size = total_len - payload_start
+            payload_end = total_len
+        else:
+            chunk_size = raw_chunk_size
+            payload_end = payload_start + raw_chunk_size
+            if payload_end > riff_end:
+                raise ValueError(
+                    f"Truncated WAV chunk {chunk_id!r}: declares {raw_chunk_size} bytes, only {riff_end - payload_start} remain"
+                )
 
         if chunk_id == b"fmt ":
             if seen_fmt:
@@ -268,22 +290,46 @@ def validate_wav_bytes(
                 block_align,
                 bits_per_sample,
             ) = struct.unpack_from("<HHIIHH", wav_bytes, payload_start)
-            if audio_format != 1:
+            valid_bits_per_sample = 0
+            if audio_format == WAV_FORMAT_PCM:
+                pass
+            elif audio_format == WAV_FORMAT_EXTENSIBLE:
+                if chunk_size < 40:
+                    raise ValueError(
+                        f"Invalid WAV extensible fmt chunk size: {chunk_size}"
+                    )
+                (cb_size, valid_bits_per_sample, _channel_mask) = struct.unpack_from(
+                    "<HHI", wav_bytes, payload_start + 16
+                )
+                if cb_size < 22 or (18 + cb_size) > chunk_size:
+                    raise ValueError(f"Invalid WAV extensible fmt cbSize: {cb_size}")
+                subformat = bytes(wav_bytes[payload_start + 24 : payload_start + 40])
+                if subformat != KSDATAFORMAT_SUBTYPE_PCM:
+                    raise ValueError("Unsupported WAV extensible SubFormat GUID")
+            else:
                 raise ValueError(f"Unsupported WAV audio format tag: {audio_format}")
-            if nchannels < 1 or nchannels > 8:
+
+            if nchannels < 1:
                 raise ValueError(f"Unsupported channel count: {nchannels}")
-            if sample_rate < 8000 or sample_rate > 192000:
+            if sample_rate < 1:
                 raise ValueError(f"Unsupported sample rate: {sample_rate}")
-            if bits_per_sample not in (8, 16, 32):
+            if bits_per_sample not in (8, 16, 24, 32):
                 raise ValueError(f"Unsupported WAV bits per sample: {bits_per_sample}")
+            if (
+                audio_format == WAV_FORMAT_EXTENSIBLE
+                and valid_bits_per_sample > bits_per_sample
+            ):
+                raise ValueError(
+                    f"Invalid WAV extensible valid bits per sample: {valid_bits_per_sample} exceeds {bits_per_sample}"
+                )
             sampwidth = bits_per_sample // 8
             frame_size = nchannels * sampwidth
-            if frame_size <= 0 or block_align != frame_size:
+            if frame_size <= 0 or frame_size > 0xFFFF or block_align != frame_size:
                 raise ValueError(
                     f"Invalid WAV block align: {block_align} (expected {frame_size})"
                 )
             seen_fmt = True
-        elif chunk_id == b"data":
+        elif is_data_chunk:
             if not seen_fmt:
                 raise ValueError("Corrupt WAV audio: data chunk precedes fmt chunk")
             if seen_data:
@@ -309,7 +355,11 @@ def validate_wav_bytes(
             data_end = payload_end
 
         offset = payload_end
-        if (chunk_size & 1) == 1 and offset < riff_end:
+        if (
+            not (is_data_chunk and raw_chunk_size == WAV_UNKNOWN_CHUNK_SIZE)
+            and (raw_chunk_size & 1) == 1
+            and offset < riff_end
+        ):
             offset += 1
 
     if not seen_fmt or not seen_data:
@@ -364,6 +414,14 @@ def decode_wav_to_mono_float32(
             arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         elif sampwidth == 1:
             arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sampwidth == 3:
+            u8 = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            i32 = (
+                u8[:, 0].astype(np.int32)
+                | (u8[:, 1].astype(np.int32) << 8)
+                | (u8[:, 2].view(np.int8).astype(np.int32) << 16)
+            )
+            arr = i32.astype(np.float32) / 8388608.0
         elif sampwidth == 4:
             arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
         else:
@@ -390,6 +448,11 @@ def decode_wav_to_mono_float32(
         vals = [s / 32768.0 for s in struct.unpack(f"<{count}h", raw)]
     elif sampwidth == 1:
         vals = [(b - 128.0) / 128.0 for b in raw]
+    elif sampwidth == 3:
+        vals = [
+            int.from_bytes(raw[i : i + 3], "little", signed=True) / 8388608.0
+            for i in range(0, len(raw), 3)
+        ]
     elif sampwidth == 4:
         count = len(raw) // 4
         vals = [s / 2147483648.0 for s in struct.unpack(f"<{count}i", raw)]
@@ -1074,14 +1137,13 @@ def is_wav_non_silent(wav_bytes: bytes) -> Tuple[bool, float, int]:
     """Utility helper returning (non_silent, rms, duration_ms) for WAV bytes."""
     import math
 
-    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-        sr = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
-    count = len(raw) // 2
-    if count == 0:
+    samples, _sr, duration_s = decode_wav_to_mono_float32(
+        wav_bytes, target_sample_rate=0
+    )
+    vals = [float(x) for x in samples]
+    if not vals:
         return False, 0.0, 0
-    samples = struct.unpack(f"<{count}h", raw)
-    mean_sq = sum(s * s for s in samples) / float(count)
-    rms = math.sqrt(mean_sq) / 32768.0
-    duration_ms = int(round((count / float(max(1, sr))) * 1000.0))
+    mean_sq = sum(v * v for v in vals) / float(len(vals))
+    rms = math.sqrt(mean_sq)
+    duration_ms = int(round(duration_s * 1000.0))
     return rms > 1e-4, rms, duration_ms

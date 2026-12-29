@@ -377,11 +377,22 @@ var errMLXColdSpawnNeedsReadmit = errors.New("mlx audio cold spawn requires non-
 
 var errWAVZeroFrames = errors.New("empty WAV audio: zero audio frames")
 
+const (
+	wavFormatPCM        uint16 = 0x0001
+	wavFormatExtensible uint16 = 0xFFFE
+	wavUnknownChunkSize uint64 = 0xFFFFFFFF
+)
+
+var wavKSDATAFORMATSubtypePCM = [16]byte{
+	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+	0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+}
+
 type parsedWAVMeta struct {
 	numChannels     uint16
 	sampleWidth     uint16
 	sampleRate      uint32
-	numFrames       uint32
+	numFrames       uint64
 	durationSeconds float64
 }
 
@@ -398,16 +409,21 @@ func validateWAVPayload(wavBytes []byte, maxBytes int, maxDurationSeconds float6
 	}
 
 	riffSize := uint64(binary.LittleEndian.Uint32(wavBytes[4:8]))
-	if riffSize < 36 {
-		return parsedWAVMeta{}, errors.New("invalid WAV RIFF chunk size")
-	}
-	riffEnd := uint64(8) + riffSize
-	if riffEnd > totalLen {
-		return parsedWAVMeta{}, fmt.Errorf("truncated WAV container: RIFF declares %d bytes, got %d", riffEnd, totalLen)
-	}
-	paddedRiffEnd := riffEnd + (riffSize & 1)
-	if totalLen > paddedRiffEnd {
-		return parsedWAVMeta{}, fmt.Errorf("corrupt WAV container: %d unexpected trailing bytes after RIFF", totalLen-paddedRiffEnd)
+	var riffEnd uint64
+	if riffSize == wavUnknownChunkSize {
+		riffEnd = totalLen
+	} else {
+		if riffSize < 36 {
+			return parsedWAVMeta{}, errors.New("invalid WAV RIFF chunk size")
+		}
+		riffEnd = uint64(8) + riffSize
+		if riffEnd > totalLen {
+			return parsedWAVMeta{}, fmt.Errorf("truncated WAV container: RIFF declares %d bytes, got %d", riffEnd, totalLen)
+		}
+		paddedRiffEnd := riffEnd + (riffSize & 1)
+		if totalLen > paddedRiffEnd {
+			return parsedWAVMeta{}, fmt.Errorf("corrupt WAV container: %d unexpected trailing bytes after RIFF", totalLen-paddedRiffEnd)
+		}
 	}
 
 	offset := uint64(12)
@@ -421,11 +437,24 @@ func validateWAVPayload(wavBytes []byte, maxBytes int, maxDurationSeconds float6
 			return parsedWAVMeta{}, errors.New("truncated WAV chunk header")
 		}
 		chunkID := wavBytes[offset : offset+4]
-		chunkSize := uint64(binary.LittleEndian.Uint32(wavBytes[offset+4 : offset+8]))
+		rawChunkSize := uint64(binary.LittleEndian.Uint32(wavBytes[offset+4 : offset+8]))
 		payloadStart := offset + 8
-		payloadEnd := payloadStart + chunkSize
-		if payloadEnd > riffEnd {
-			return parsedWAVMeta{}, fmt.Errorf("truncated WAV chunk %q: declares %d bytes, only %d remain", string(chunkID), chunkSize, riffEnd-payloadStart)
+		isDataChunk := bytes.Equal(chunkID, []byte("data"))
+
+		var chunkSize uint64
+		var payloadEnd uint64
+		if isDataChunk && rawChunkSize == wavUnknownChunkSize {
+			if riffEnd != totalLen {
+				return parsedWAVMeta{}, errors.New("corrupt WAV container: unknown-size data chunk conflicts with RIFF size")
+			}
+			chunkSize = totalLen - payloadStart
+			payloadEnd = totalLen
+		} else {
+			chunkSize = rawChunkSize
+			payloadEnd = payloadStart + rawChunkSize
+			if payloadEnd > riffEnd {
+				return parsedWAVMeta{}, fmt.Errorf("truncated WAV chunk %q: declares %d bytes, only %d remain", string(chunkID), rawChunkSize, riffEnd-payloadStart)
+			}
 		}
 
 		switch {
@@ -436,37 +465,56 @@ func validateWAVPayload(wavBytes []byte, maxBytes int, maxDurationSeconds float6
 			if chunkSize < 16 {
 				return parsedWAVMeta{}, fmt.Errorf("invalid WAV fmt chunk size: %d", chunkSize)
 			}
-			fmtBuf := wavBytes[payloadStart : payloadStart+16]
+			fmtBuf := wavBytes[payloadStart : payloadStart+chunkSize]
 			audioFormat := binary.LittleEndian.Uint16(fmtBuf[0:2])
 			numChannels := binary.LittleEndian.Uint16(fmtBuf[2:4])
 			sampleRate := binary.LittleEndian.Uint32(fmtBuf[4:8])
 			blockAlign := binary.LittleEndian.Uint16(fmtBuf[12:14])
 			bitsPerSample := binary.LittleEndian.Uint16(fmtBuf[14:16])
 
-			if audioFormat != 1 {
+			var validBitsPerSample uint16
+			switch audioFormat {
+			case wavFormatPCM:
+			case wavFormatExtensible:
+				if chunkSize < 40 {
+					return parsedWAVMeta{}, fmt.Errorf("invalid WAV extensible fmt chunk size: %d", chunkSize)
+				}
+				cbSize := binary.LittleEndian.Uint16(fmtBuf[16:18])
+				if cbSize < 22 || uint64(18)+uint64(cbSize) > chunkSize {
+					return parsedWAVMeta{}, fmt.Errorf("invalid WAV extensible fmt cbSize: %d", cbSize)
+				}
+				validBitsPerSample = binary.LittleEndian.Uint16(fmtBuf[18:20])
+				if !bytes.Equal(fmtBuf[24:40], wavKSDATAFORMATSubtypePCM[:]) {
+					return parsedWAVMeta{}, errors.New("unsupported WAV extensible SubFormat GUID")
+				}
+			default:
 				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV audio format tag: %d", audioFormat)
 			}
-			if numChannels < 1 || numChannels > 8 {
+
+			if numChannels < 1 {
 				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV channel count: %d", numChannels)
 			}
-			if sampleRate < 8000 || sampleRate > 192000 {
+			if sampleRate < 1 {
 				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV sample rate: %d", sampleRate)
 			}
-			if bitsPerSample != 8 && bitsPerSample != 16 && bitsPerSample != 32 {
+			if bitsPerSample != 8 && bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32 {
 				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV bits per sample: %d", bitsPerSample)
 			}
+			if audioFormat == wavFormatExtensible && validBitsPerSample > bitsPerSample {
+				return parsedWAVMeta{}, fmt.Errorf("invalid WAV extensible valid bits per sample: %d exceeds %d", validBitsPerSample, bitsPerSample)
+			}
 			sampleWidth := bitsPerSample / 8
-			expectedBlockAlign := numChannels * sampleWidth
-			if expectedBlockAlign == 0 || blockAlign != expectedBlockAlign {
+			expectedBlockAlign := uint32(numChannels) * uint32(sampleWidth)
+			if expectedBlockAlign == 0 || expectedBlockAlign > 0xFFFF || uint32(blockAlign) != expectedBlockAlign {
 				return parsedWAVMeta{}, fmt.Errorf("invalid WAV block align: %d (expected %d)", blockAlign, expectedBlockAlign)
 			}
 			meta.numChannels = numChannels
 			meta.sampleWidth = sampleWidth
 			meta.sampleRate = sampleRate
-			frameSize = uint32(expectedBlockAlign)
+			frameSize = expectedBlockAlign
 			seenFmt = true
 
-		case bytes.Equal(chunkID, []byte("data")):
+		case isDataChunk:
 			if !seenFmt {
 				return parsedWAVMeta{}, errors.New("corrupt WAV audio: data chunk precedes fmt chunk")
 			}
@@ -490,13 +538,13 @@ func validateWAVPayload(wavBytes []byte, maxBytes int, maxDurationSeconds float6
 			if maxDurationSeconds > 0 && durSec > maxDurationSeconds {
 				return parsedWAVMeta{}, fmt.Errorf("WAV audio duration %.1fs exceeds %.0fs limit", durSec, maxDurationSeconds)
 			}
-			meta.numFrames = uint32(numFrames)
+			meta.numFrames = numFrames
 			meta.durationSeconds = durSec
 			seenData = true
 		}
 
 		offset = payloadEnd
-		if (chunkSize&1) == 1 && offset < riffEnd {
+		if !(isDataChunk && rawChunkSize == wavUnknownChunkSize) && (rawChunkSize&1) == 1 && offset < riffEnd {
 			offset++
 		}
 	}

@@ -102,7 +102,7 @@ ALLOWED_IMAGE_CONTENT_TYPES = frozenset(
 )
 
 
-class RequestValidationError(Exception):
+class RequestValidationError(ValueError):
     def __init__(self, status: int, code: str, message: str) -> None:
         super().__init__(message)
         self.status = status
@@ -615,12 +615,41 @@ def _load_tokenizer(tok_path: Path) -> Any:
     return tok
 
 
-def _resolve_embed_max_seq_tokens(config: Dict[str, Any]) -> int:
+def _resolve_embed_max_seq_tokens(
+    config: Dict[str, Any],
+    *,
+    requested_max_length: Any = None,
+) -> int:
     """Return effective embedding sequence cap respecting model max_position_embeddings."""
     raw_max_pos = config.get("max_position_embeddings")
-    if isinstance(raw_max_pos, int) and not isinstance(raw_max_pos, bool) and raw_max_pos > 0:
-        return min(MAX_EMBED_SEQ_TOKENS, raw_max_pos)
-    return MAX_EMBED_SEQ_TOKENS
+    if raw_max_pos is None:
+        model_cap = MAX_EMBED_SEQ_TOKENS
+    elif (
+        isinstance(raw_max_pos, bool)
+        or not isinstance(raw_max_pos, int)
+        or raw_max_pos <= 0
+    ):
+        raise RequestValidationError(
+            HTTPStatus.BAD_REQUEST,
+            "INVALID_MAX_LENGTH",
+            f"max_position_embeddings must be a positive integer, got {raw_max_pos!r}",
+        )
+    else:
+        model_cap = min(MAX_EMBED_SEQ_TOKENS, raw_max_pos)
+
+    if requested_max_length is None:
+        return model_cap
+    if (
+        isinstance(requested_max_length, bool)
+        or not isinstance(requested_max_length, int)
+        or requested_max_length <= 0
+    ):
+        raise RequestValidationError(
+            HTTPStatus.BAD_REQUEST,
+            "INVALID_MAX_LENGTH",
+            f"max_length must be a positive integer, got {requested_max_length!r}",
+        )
+    return min(model_cap, requested_max_length)
 
 
 def _prepare_embedding_token_ids(
@@ -637,7 +666,17 @@ def _prepare_embedding_token_ids(
     BOS/CLS token at index 0 and exact trailing EOS/SEP placement at index -1
     for both short and at/over-limit sequences (avoiding 2048 + EOS -> 2049).
     """
-    max_limit = max(1, int(max_seq_tokens))
+    if (
+        isinstance(max_seq_tokens, bool)
+        or not isinstance(max_seq_tokens, int)
+        or max_seq_tokens <= 0
+    ):
+        raise RequestValidationError(
+            HTTPStatus.BAD_REQUEST,
+            "INVALID_MAX_LENGTH",
+            f"max_seq_tokens must be a positive integer, got {max_seq_tokens!r}",
+        )
+    max_limit = int(max_seq_tokens)
     if eos_id is not None and not isinstance(eos_id, bool):
         eos_tok = int(eos_id)
         if max_limit == 1:
@@ -662,15 +701,41 @@ def _prepare_embedding_token_ids(
     return out if out else [int(pad_id)]
 
 
+def _resolve_live_session_provider(sess: Any, cached_provider: Any = "") -> str:
+    """Return the primary active ORT execution provider from a live session when available."""
+    if sess is not None:
+        get_providers = getattr(sess, "get_providers", None)
+        if callable(get_providers):
+            try:
+                live_providers = get_providers()
+            except Exception:
+                live_providers = None
+            if isinstance(live_providers, (list, tuple)):
+                for item in live_providers:
+                    if isinstance(item, str) and item.strip():
+                        return item.strip()
+                return "CPUExecutionProvider"
+    if isinstance(cached_provider, str) and cached_provider.strip():
+        return cached_provider.strip()
+    return ""
+
+
 def _summarize_ocr_providers(
     bundle: Dict[str, Any],
 ) -> Tuple[str, Dict[str, str], List[str], bool]:
-    """Summarize per-stage and aggregated OCR execution providers without CPU collapse."""
+    """Summarize per-stage and aggregated OCR execution providers from live sub-sessions."""
     stage_providers: Dict[str, str] = {}
     for stage in ("det", "cls", "rec"):
-        prov_val = bundle.get(f"{stage}_provider")
-        if isinstance(prov_val, str) and prov_val.strip():
-            stage_providers[stage] = prov_val.strip()
+        stage_sess = bundle.get(f"{stage}_sess")
+        cached_val = bundle.get(f"{stage}_provider")
+        has_cached = isinstance(cached_val, str) and bool(cached_val.strip())
+        if stage_sess is None and not has_cached:
+            continue
+        resolved = (
+            _resolve_live_session_provider(stage_sess, cached_val)
+            or "CPUExecutionProvider"
+        )
+        stage_providers[stage] = resolved
 
     unique_providers: List[str] = []
     for prov in stage_providers.values():
@@ -682,6 +747,22 @@ def _summarize_ocr_providers(
 
     aggregated = "+".join(unique_providers)
     is_mixed = len(unique_providers) > 1
+    return aggregated, stage_providers, unique_providers, is_mixed
+
+
+def _sync_ocr_bundle_providers(
+    bundle: Dict[str, Any],
+) -> Tuple[str, Dict[str, str], List[str], bool]:
+    """Refresh cached OCR bundle provider fields from live sub-sessions under lock."""
+    aggregated, stage_providers, unique_providers, is_mixed = _summarize_ocr_providers(
+        bundle
+    )
+    for stage, prov in stage_providers.items():
+        bundle[f"{stage}_provider"] = prov
+    bundle["provider"] = aggregated
+    bundle["providers"] = stage_providers
+    bundle["active_providers"] = unique_providers
+    bundle["mixed_providers"] = is_mixed
     return aggregated, stage_providers, unique_providers, is_mixed
 
 
@@ -910,6 +991,7 @@ class ONNXInferenceRuntime:
                 )
             assert_no_symlink_in_tree(tok_path, trusted_root)
             config = self._load_json_safe(model_dir / "config.json", trusted_root)
+            _resolve_embed_max_seq_tokens(config)
             tok_cfg = self._load_json_safe(model_dir / "tokenizer_config.json", trusted_root)
             tokenizer = _load_tokenizer(tok_path)
             padding_side = str(tok_cfg.get("padding_side") or "left").lower()
@@ -994,6 +1076,7 @@ class ONNXInferenceRuntime:
                 )
             assert_no_symlink_in_tree(tok_path, trusted_root)
             config = self._load_json_safe(model_dir / "config.json", trusted_root)
+            _resolve_embed_max_seq_tokens(config)
             tok_cfg = self._load_json_safe(model_dir / "tokenizer_config.json", trusted_root)
             tokenizer = _load_tokenizer(tok_path)
             sess, provider = self._create_session(onnx_path, trusted_root)
@@ -1086,11 +1169,7 @@ class ONNXInferenceRuntime:
                 "rec_provider": rec_provider,
                 "model_id": ONNX_MODEL_OCR_ID,
             }
-            active_provider, stage_providers, unique_providers, is_mixed = _summarize_ocr_providers(bundle)
-            bundle["provider"] = active_provider
-            bundle["providers"] = stage_providers
-            bundle["active_providers"] = unique_providers
-            bundle["mixed_providers"] = is_mixed
+            active_provider, _, _, _ = _sync_ocr_bundle_providers(bundle)
             with self._state_lock:
                 self._ocr_bundle = bundle
                 self._refresh_active_provider_locked(fallback_provider=active_provider)
@@ -1115,12 +1194,24 @@ class ONNXInferenceRuntime:
 
         if self._embed_bundle is not None:
             loaded.append(ONNX_MODEL_EMBEDDING_ID)
-            emb_p = str(self._embed_bundle.get("provider") or "CPUExecutionProvider")
+            emb_p = (
+                _resolve_live_session_provider(
+                    self._embed_bundle.get("sess"),
+                    self._embed_bundle.get("provider"),
+                )
+                or "CPUExecutionProvider"
+            )
             model_providers[ONNX_MODEL_EMBEDDING_ID] = emb_p
             _record_providers(emb_p)
         if self._rerank_bundle is not None:
             loaded.append(ONNX_MODEL_RERANKER_ID)
-            rerank_p = str(self._rerank_bundle.get("provider") or "CPUExecutionProvider")
+            rerank_p = (
+                _resolve_live_session_provider(
+                    self._rerank_bundle.get("sess"),
+                    self._rerank_bundle.get("provider"),
+                )
+                or "CPUExecutionProvider"
+            )
             model_providers[ONNX_MODEL_RERANKER_ID] = rerank_p
             _record_providers(rerank_p)
         if self._ocr_bundle is not None:
@@ -1235,27 +1326,60 @@ class ONNXInferenceRuntime:
         (e.g. dynamic zero-length KV-cache tensors rejected by CoreML)."""
         with self._lock:
             sess = bundle["sess"]
-            used_provider = str(bundle.get("provider") or "CPUExecutionProvider")
+            used_provider = (
+                _resolve_live_session_provider(sess, bundle.get("provider"))
+                or "CPUExecutionProvider"
+            )
         try:
-            return list(sess.run(list(output_names), feed))
+            outputs = list(sess.run(list(output_names), feed))
         except Exception:
             if used_provider == "CPUExecutionProvider":
+                with self._lock:
+                    if bundle.get("sess") is sess and bundle.get("provider") != "CPUExecutionProvider":
+                        bundle["provider"] = "CPUExecutionProvider"
+                        with self._state_lock:
+                            self._refresh_active_provider_locked(
+                                fallback_provider="CPUExecutionProvider"
+                            )
                 raise
             onnx_path = bundle.get("onnx_path")
             trusted_root = bundle.get("trusted_root")
             if not isinstance(onnx_path, Path) or not isinstance(trusted_root, Path):
                 raise
             with self._lock:
-                if bundle.get("provider") != "CPUExecutionProvider":
+                cur_prov = (
+                    _resolve_live_session_provider(
+                        bundle.get("sess"), bundle.get("provider")
+                    )
+                    or "CPUExecutionProvider"
+                )
+                if cur_prov != "CPUExecutionProvider":
                     cpu_sess = self._create_cpu_session(onnx_path, trusted_root)
                     bundle["sess"] = cpu_sess
-                    bundle["provider"] = "CPUExecutionProvider"
+                    bundle["provider"] = (
+                        _resolve_live_session_provider(cpu_sess, "CPUExecutionProvider")
+                        or "CPUExecutionProvider"
+                    )
                     with self._state_lock:
                         self._refresh_active_provider_locked(
-                            fallback_provider="CPUExecutionProvider"
+                            fallback_provider=str(bundle["provider"])
                         )
                 cpu_sess_ready = bundle["sess"]
             return list(cpu_sess_ready.run(list(output_names), feed))
+
+        live_provider = (
+            _resolve_live_session_provider(sess, used_provider)
+            or "CPUExecutionProvider"
+        )
+        if live_provider != bundle.get("provider"):
+            with self._lock:
+                if bundle.get("sess") is sess and bundle.get("provider") != live_provider:
+                    bundle["provider"] = live_provider
+                    with self._state_lock:
+                        self._refresh_active_provider_locked(
+                            fallback_provider=live_provider
+                        )
+        return outputs
 
     def _run_ocr_stage_with_cpu_fallback(
         self,
@@ -1279,51 +1403,88 @@ class ONNXInferenceRuntime:
         with self._lock:
             sess = bundle[sess_key]
             input_name = bundle[input_key]
-            used_provider = str(bundle.get(provider_key) or "CPUExecutionProvider")
+            used_provider = (
+                _resolve_live_session_provider(sess, bundle.get(provider_key))
+                or "CPUExecutionProvider"
+            )
         try:
-            return list(sess.run(None, {input_name: tensor}))
+            outputs = list(sess.run(None, {input_name: tensor}))
         except Exception:
             if used_provider == "CPUExecutionProvider":
+                with self._lock:
+                    if bundle.get(sess_key) is sess and bundle.get(provider_key) != "CPUExecutionProvider":
+                        agg_p, _, _, _ = _sync_ocr_bundle_providers(bundle)
+                        with self._state_lock:
+                            self._refresh_active_provider_locked(fallback_provider=agg_p)
                 raise
             onnx_path = bundle.get(path_key)
             trusted_root = bundle.get("trusted_root")
             if not isinstance(onnx_path, Path) or not isinstance(trusted_root, Path):
                 raise
             with self._lock:
-                if bundle.get(provider_key) != "CPUExecutionProvider":
+                cur_prov = (
+                    _resolve_live_session_provider(
+                        bundle.get(sess_key), bundle.get(provider_key)
+                    )
+                    or "CPUExecutionProvider"
+                )
+                if cur_prov != "CPUExecutionProvider":
                     cpu_sess = self._create_cpu_session(onnx_path, trusted_root)
                     bundle[sess_key] = cpu_sess
                     inputs = cpu_sess.get_inputs()
                     if inputs:
                         bundle[input_key] = inputs[0].name
-                    bundle[provider_key] = "CPUExecutionProvider"
-                    agg_p, stage_provs, uniq_provs, is_mixed = _summarize_ocr_providers(bundle)
-                    bundle["provider"] = agg_p
-                    bundle["providers"] = stage_provs
-                    bundle["active_providers"] = uniq_provs
-                    bundle["mixed_providers"] = is_mixed
+                    bundle[provider_key] = (
+                        _resolve_live_session_provider(cpu_sess, "CPUExecutionProvider")
+                        or "CPUExecutionProvider"
+                    )
+                    agg_p, _, _, _ = _sync_ocr_bundle_providers(bundle)
                     with self._state_lock:
                         self._refresh_active_provider_locked(fallback_provider=agg_p)
                 cpu_sess_ready = bundle[sess_key]
                 cpu_input_name = bundle[input_key]
             return list(cpu_sess_ready.run(None, {cpu_input_name: tensor}))
 
+        live_provider = (
+            _resolve_live_session_provider(sess, used_provider)
+            or "CPUExecutionProvider"
+        )
+        if live_provider != bundle.get(provider_key):
+            with self._lock:
+                agg_p, _, _, _ = _sync_ocr_bundle_providers(bundle)
+                with self._state_lock:
+                    self._refresh_active_provider_locked(fallback_provider=agg_p)
+        return outputs
+
     def embed(
         self,
         texts: Sequence[str],
         *,
         dimensions: Optional[int] = None,
+        max_length: Optional[int] = None,
         requested_model: Optional[str] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         self._begin_active_request()
         try:
-            return self._embed_impl(
-                texts,
-                dimensions=dimensions,
-                requested_model=requested_model,
-                cancel_check=cancel_check,
-            )
+            if max_length is not None and (
+                isinstance(max_length, bool)
+                or not isinstance(max_length, int)
+                or max_length <= 0
+            ):
+                raise RequestValidationError(
+                    HTTPStatus.BAD_REQUEST,
+                    "INVALID_MAX_LENGTH",
+                    f"max_length must be a positive integer, got {max_length!r}",
+                )
+            impl_kwargs: Dict[str, Any] = {
+                "dimensions": dimensions,
+                "requested_model": requested_model,
+                "cancel_check": cancel_check,
+            }
+            if max_length is not None:
+                impl_kwargs["max_length"] = max_length
+            return self._embed_impl(texts, **impl_kwargs)
         finally:
             self._end_active_request()
 
@@ -1332,6 +1493,7 @@ class ONNXInferenceRuntime:
         texts: Sequence[str],
         *,
         dimensions: Optional[int] = None,
+        max_length: Optional[int] = None,
         requested_model: Optional[str] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
@@ -1339,6 +1501,16 @@ class ONNXInferenceRuntime:
 
         if not texts:
             raise RequestValidationError(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "input must not be empty")
+        if max_length is not None and (
+            isinstance(max_length, bool)
+            or not isinstance(max_length, int)
+            or max_length <= 0
+        ):
+            raise RequestValidationError(
+                HTTPStatus.BAD_REQUEST,
+                "INVALID_MAX_LENGTH",
+                f"max_length must be a positive integer, got {max_length!r}",
+            )
         if len(texts) > MAX_EMBED_BATCH:
             raise RequestValidationError(
                 HTTPStatus.BAD_REQUEST,
@@ -1371,7 +1543,9 @@ class ONNXInferenceRuntime:
                 raw_sep = raw_sep[0]
             if isinstance(raw_sep, int) and not isinstance(raw_sep, bool):
                 sep_id = raw_sep
-        max_seq_tokens = _resolve_embed_max_seq_tokens(config)
+        max_seq_tokens = _resolve_embed_max_seq_tokens(
+            config, requested_max_length=max_length
+        )
         hidden_size = bundle["hidden_size"]
 
         target_dim = hidden_size
@@ -1806,7 +1980,11 @@ class ONNXInferenceRuntime:
         full_text = "\n".join(item["text"] for item in lines)
         latency_ms = int(round((time.monotonic() - t0) * 1000))
         with self._lock:
-            ocr_provider, ocr_stage_providers, _, ocr_mixed = _summarize_ocr_providers(bundle)
+            ocr_provider, ocr_stage_providers, _, ocr_mixed = _sync_ocr_bundle_providers(
+                bundle
+            )
+            with self._state_lock:
+                self._refresh_active_provider_locked(fallback_provider=ocr_provider)
         out: Dict[str, Any] = {
             "text": full_text,
             "lines": lines,
@@ -2114,10 +2292,12 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                         "input must be a string or list of strings.",
                     )
                 dims = body.get("dimensions")
+                max_len = body.get("max_length")
                 model_name = body.get("model") if isinstance(body.get("model"), str) else None
                 res = runtime.embed(
                     texts,
                     dimensions=dims,
+                    max_length=max_len,
                     requested_model=model_name,
                     cancel_check=cancel_check,
                 )
