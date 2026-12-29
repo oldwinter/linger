@@ -95,6 +95,31 @@ const ORB_CIRCUMFERENCE = 2 * Math.PI * ORB_RADIUS;
 const COMPLETED_TOAST_AUTO_DISMISS_MS = 8_000;
 const UP_TO_DATE_TOAST_AUTO_DISMISS_MS = 4_000;
 
+const DESKTOP_UPDATE_STATE_KIND_MAP = {
+  idle: true,
+  checking: true,
+  downloading: true,
+  ready: true,
+  waiting: true,
+  installing: true,
+  available: true,
+  failed: true,
+} as const satisfies Record<DesktopUpdateState["kind"], true>;
+
+const DESKTOP_UPDATE_STATE_KINDS = new Set<string>(
+  Object.keys(DESKTOP_UPDATE_STATE_KIND_MAP),
+);
+
+function isValidDesktopUpdateState(
+  value: unknown,
+): value is DesktopUpdateState {
+  return (
+    isRecord(value) &&
+    typeof value.kind === "string" &&
+    DESKTOP_UPDATE_STATE_KINDS.has(value.kind)
+  );
+}
+
 function readDesktopHost(): DesktopShellUpdateHost | undefined {
   return typeof window === "undefined"
     ? undefined
@@ -328,13 +353,59 @@ function UpdateStatusToast({
  * back (never for background/manual check failures where no update is known),
  * and hosts the lazy-loaded centered macOS Software Update sheet on demand.
  */
-export function DesktopUpdateRuntime() {
+export interface DesktopUpdateRuntimeProps {
+  readonly onPanelOpenerMount?: () => boolean;
+  readonly onPanelOpenerUnmount?: () => void;
+}
+
+export function DesktopUpdateRuntime({
+  onPanelOpenerMount,
+  onPanelOpenerUnmount,
+}: DesktopUpdateRuntimeProps = {}) {
   const { language, t } = useTranslation();
   const isZh = language === "zh-CN";
   const inRouter = useInRouterContext();
   const [host] = useState(readDesktopHost);
   const api = host?.update;
   const [state, setState] = useState<DesktopUpdateState>();
+  const [initialStateHydration, setInitialStateHydration] = useState<
+    "pending" | "ready" | "failed"
+  >(() => (api ? "pending" : "ready"));
+  const initialStateHydrationRef = useRef<"pending" | "ready" | "failed">(
+    api ? "pending" : "ready",
+  );
+  const liveStateVersionRef = useRef(0);
+  const stateReadSeqRef = useRef(0);
+  const updateInitialStateHydration = useCallback(
+    (next: "pending" | "ready" | "failed") => {
+      initialStateHydrationRef.current = next;
+      setInitialStateHydration(next);
+    },
+    [],
+  );
+  const applyStateSnapshot = useCallback(
+    (next: DesktopUpdateState) => {
+      const previousKind = stateRef.current?.kind;
+      if (next.kind === "downloading" && previousKind !== "downloading") {
+        downloadEpochRef.current += 1;
+        canceledDownloadEpochRef.current = null;
+        setCancelDownloadRequested(false);
+      } else if (next.kind !== "downloading") {
+        canceledDownloadEpochRef.current = null;
+        setCancelDownloadRequested(false);
+      }
+      stateRef.current = next;
+      setState(next);
+      updateInitialStateHydration("ready");
+      if (next.kind === "idle" && sheetCheckTrackingRef.current) {
+        sheetCheckTrackingRef.current = false;
+        setSheetCheckedAt(new Date().toISOString());
+      } else if (next.kind !== "checking") {
+        sheetCheckTrackingRef.current = false;
+      }
+    },
+    [updateInitialStateHydration],
+  );
   const [deferredUpgrade, setDeferredUpgrade] =
     useState<DeferredBackgroundUpgradeState | null>(null);
   const [confirmForceSwitch, setConfirmForceSwitch] = useState(false);
@@ -359,6 +430,9 @@ export function DesktopUpdateRuntime() {
     null,
   );
   const sheetActionInFlightRef = useRef(false);
+  const sheetActionTokenSeqRef = useRef(0);
+  const activeSheetActionTokenRef = useRef<number | null>(null);
+  const recoveryReadActionTokenRef = useRef<number | null>(null);
   const cancelDownloadInFlightRef = useRef(false);
   const downloadCanceledDuringActionRef = useRef(false);
   const downloadEpochRef = useRef(0);
@@ -593,34 +667,56 @@ export function DesktopUpdateRuntime() {
         })
         .catch(() => undefined);
     };
-    let receivedLiveState = false;
+    const initialReadSeq = ++stateReadSeqRef.current;
+    const liveVersionAtMount = liveStateVersionRef.current;
     void api
       .getState()
       .then((next) => {
-        if (!active || receivedLiveState || !next || typeof next !== "object") {
+        if (
+          !active ||
+          stateReadSeqRef.current !== initialReadSeq ||
+          liveStateVersionRef.current !== liveVersionAtMount
+        ) {
           return;
         }
-        const previousKind = stateRef.current?.kind;
-        if (next.kind === "downloading" && previousKind !== "downloading") {
-          downloadEpochRef.current += 1;
-          canceledDownloadEpochRef.current = null;
-          setCancelDownloadRequested(false);
-        } else if (next.kind !== "downloading") {
-          canceledDownloadEpochRef.current = null;
-          setCancelDownloadRequested(false);
+        if (!isValidDesktopUpdateState(next)) {
+          if (stateRef.current === undefined) {
+            updateInitialStateHydration("failed");
+          }
+          return;
         }
-        stateRef.current = next;
-        setState(next);
-        if (next.kind === "idle" && sheetCheckTrackingRef.current) {
-          sheetCheckTrackingRef.current = false;
-          setSheetCheckedAt(new Date().toISOString());
-        }
+        applyStateSnapshot(next);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (
+          !active ||
+          stateReadSeqRef.current !== initialReadSeq ||
+          liveStateVersionRef.current !== liveVersionAtMount
+        ) {
+          return;
+        }
+        if (stateRef.current === undefined) {
+          updateInitialStateHydration("failed");
+        }
+      });
     refreshInfo();
     const off = api.onState((next) => {
-      if (!active || !next || typeof next !== "object") return;
-      receivedLiveState = true;
+      if (!active || !isValidDesktopUpdateState(next)) return;
+      liveStateVersionRef.current += 1;
+      updateInitialStateHydration("ready");
+      if (
+        recoveryReadActionTokenRef.current !== null &&
+        activeSheetActionTokenRef.current === recoveryReadActionTokenRef.current
+      ) {
+        recoveryReadActionTokenRef.current = null;
+        activeSheetActionTokenRef.current = null;
+        sheetActionSeqRef.current += 1;
+        sheetActionInFlightRef.current = false;
+        downloadCanceledDuringActionRef.current = false;
+        canceledSheetActionSeqRef.current = null;
+        canceledSheetActionGenRef.current = null;
+        setSheetActionBusy(false);
+      }
       const previous = stateRef.current;
       const previousKind = previous?.kind;
       const prevIdentity = updateStateTargetIdentity(previous);
@@ -653,6 +749,8 @@ export function DesktopUpdateRuntime() {
           canceledSheetActionSeqRef.current === sheetActionSeqRef.current)
       ) {
         sheetActionSeqRef.current += 1;
+        activeSheetActionTokenRef.current = null;
+        recoveryReadActionTokenRef.current = null;
         sheetActionInFlightRef.current = false;
         downloadCanceledDuringActionRef.current = false;
         canceledSheetActionSeqRef.current = null;
@@ -745,7 +843,13 @@ export function DesktopUpdateRuntime() {
       offOpenPanel?.();
       offDeferred?.();
     };
-  }, [api, handleStateChange, openPanelAndClearToast]);
+  }, [
+    api,
+    applyStateSnapshot,
+    handleStateChange,
+    openPanelAndClearToast,
+    updateInitialStateHydration,
+  ]);
 
   useEffect(() => {
     if (!api) return;
@@ -756,6 +860,9 @@ export function DesktopUpdateRuntime() {
       }
       triggerMenuAction();
     });
+    if (onPanelOpenerMount?.()) {
+      openPanelAndClearToast();
+    }
     const offWhatsNew = registerDesktopWhatsNewOpener(openWhatsNewReplay);
     const offCancel = subscribeDesktopUpdateDownloadCanceled((event) => {
       if (event.source === "sheet") return;
@@ -785,6 +892,8 @@ export function DesktopUpdateRuntime() {
           stateRef.current?.kind === "failed"
         ) {
           sheetActionSeqRef.current += 1;
+          activeSheetActionTokenRef.current = null;
+          recoveryReadActionTokenRef.current = null;
           sheetActionInFlightRef.current = false;
           downloadCanceledDuringActionRef.current = false;
           canceledSheetActionSeqRef.current = null;
@@ -798,13 +907,36 @@ export function DesktopUpdateRuntime() {
       }
     });
     return () => {
+      onPanelOpenerUnmount?.();
       offUpdate();
       offWhatsNew();
       offCancel();
     };
-  }, [api, openPanelAndClearToast, openWhatsNewReplay, triggerMenuAction]);
+  }, [
+    api,
+    onPanelOpenerMount,
+    onPanelOpenerUnmount,
+    openPanelAndClearToast,
+    openWhatsNewReplay,
+    triggerMenuAction,
+  ]);
 
-  const isCheckFailed = state?.kind === "failed" && state.phase === "check";
+  const isSheetStatePending =
+    state === undefined && initialStateHydration === "pending";
+  const sheetState: DesktopUpdateState | undefined =
+    state !== undefined
+      ? state
+      : initialStateHydration === "pending"
+        ? { kind: "checking" }
+        : initialStateHydration === "failed"
+          ? {
+              kind: "failed",
+              phase: "check",
+              error: "Unable to read update state",
+            }
+          : undefined;
+  const isCheckFailed =
+    sheetState?.kind === "failed" && sheetState.phase === "check";
 
   const orbKind = useMemo<DesktopUpdateOrbKind | null>(() => {
     if (state) {
@@ -1048,7 +1180,13 @@ export function DesktopUpdateRuntime() {
     (changelogResult.matched || changelogResult.attempt === openCount);
 
   useEffect(() => {
-    if (!open || isCheckFailed || !api?.getChangelog || hasSettledChangelog) {
+    if (
+      !open ||
+      isCheckFailed ||
+      isSheetStatePending ||
+      !api?.getChangelog ||
+      hasSettledChangelog
+    ) {
       return;
     }
     let active = true;
@@ -1076,21 +1214,33 @@ export function DesktopUpdateRuntime() {
     return () => {
       active = false;
     };
-  }, [api, cacheKey, hasSettledChangelog, isCheckFailed, open, openCount]);
+  }, [
+    api,
+    cacheKey,
+    hasSettledChangelog,
+    isCheckFailed,
+    isSheetStatePending,
+    open,
+    openCount,
+  ]);
 
   const changelogLoading = Boolean(
-    open && !isCheckFailed && api?.getChangelog && !hasSettledChangelog,
+    open &&
+    !isCheckFailed &&
+    (isSheetStatePending || (api?.getChangelog && !hasSettledChangelog)),
   );
   const changelog = changelogResult?.feed ?? null;
 
-  const sheetMode = resolveSheetTargetMode(state, rollbackNotice);
+  const sheetMode = resolveSheetTargetMode(sheetState, rollbackNotice);
   const sheetScope =
-    state && "scope" in state && typeof state.scope === "string"
-      ? state.scope
+    sheetState && "scope" in sheetState && typeof sheetState.scope === "string"
+      ? sheetState.scope
       : "";
   const sheetAction =
-    state && "action" in state && typeof state.action === "string"
-      ? state.action
+    sheetState &&
+    "action" in sheetState &&
+    typeof sheetState.action === "string"
+      ? sheetState.action
       : "";
   const sheetTargetKey = `${sheetScope}|${sheetMode}|${sheetAction}|${normalizeVersion(targetVersion)}|${normalizeVersion(rollbackNotice?.fromVersion)}|${normalizeVersion(rollbackNotice?.toVersion)}`;
 
@@ -1111,23 +1261,74 @@ export function DesktopUpdateRuntime() {
     sheetCheckTrackingRef.current = false;
   }, []);
   const runSheetAction = useCallback(
-    async (action: (() => Promise<void>) | undefined): Promise<boolean> => {
-      if (sheetActionInFlightRef.current || typeof action !== "function") {
+    async (
+      action: (() => Promise<void>) | undefined,
+      options?: { readonly recoverUnhydratedState?: boolean },
+    ): Promise<boolean> => {
+      if (
+        sheetActionInFlightRef.current ||
+        activeSheetActionTokenRef.current !== null ||
+        typeof action !== "function"
+      ) {
         return false;
       }
       const actionGen = sheetGenerationRef.current;
       const actionTarget = sheetTargetKeyRef.current;
       const actionSeq = ++sheetActionSeqRef.current;
+      const actionToken = ++sheetActionTokenSeqRef.current;
+      const liveVersionBeforeAction = liveStateVersionRef.current;
       downloadCanceledDuringActionRef.current = false;
       canceledSheetActionSeqRef.current = null;
       canceledSheetActionGenRef.current = null;
       sheetActionInFlightRef.current = true;
+      activeSheetActionTokenRef.current = actionToken;
       setSheetActionBusy(true);
       setSheetActionError(null);
       try {
         await action();
+        if (
+          options?.recoverUnhydratedState &&
+          api &&
+          runtimeMountedRef.current &&
+          activeSheetActionTokenRef.current === actionToken &&
+          liveStateVersionRef.current === liveVersionBeforeAction &&
+          initialStateHydrationRef.current !== "ready"
+        ) {
+          const readSeq = ++stateReadSeqRef.current;
+          recoveryReadActionTokenRef.current = actionToken;
+          try {
+            const snapshot = await api.getState();
+            if (
+              runtimeMountedRef.current &&
+              stateReadSeqRef.current === readSeq &&
+              liveStateVersionRef.current === liveVersionBeforeAction
+            ) {
+              if (!isValidDesktopUpdateState(snapshot)) {
+                if (stateRef.current === undefined) {
+                  updateInitialStateHydration("failed");
+                }
+              } else {
+                applyStateSnapshot(snapshot);
+              }
+            }
+          } catch {
+            if (
+              runtimeMountedRef.current &&
+              stateReadSeqRef.current === readSeq &&
+              liveStateVersionRef.current === liveVersionBeforeAction &&
+              stateRef.current === undefined
+            ) {
+              updateInitialStateHydration("failed");
+            }
+          } finally {
+            if (recoveryReadActionTokenRef.current === actionToken) {
+              recoveryReadActionTokenRef.current = null;
+            }
+          }
+        }
         return (
           runtimeMountedRef.current &&
+          activeSheetActionTokenRef.current === actionToken &&
           sheetActionSeqRef.current === actionSeq &&
           sheetGenerationRef.current === actionGen &&
           sheetTargetKeyRef.current === actionTarget
@@ -1135,6 +1336,7 @@ export function DesktopUpdateRuntime() {
       } catch {
         if (
           runtimeMountedRef.current &&
+          activeSheetActionTokenRef.current === actionToken &&
           sheetActionSeqRef.current === actionSeq &&
           !downloadCanceledDuringActionRef.current &&
           sheetGenerationRef.current === actionGen &&
@@ -1144,7 +1346,14 @@ export function DesktopUpdateRuntime() {
         }
         return false;
       } finally {
-        if (sheetActionSeqRef.current === actionSeq) {
+        if (recoveryReadActionTokenRef.current === actionToken) {
+          recoveryReadActionTokenRef.current = null;
+        }
+        if (
+          activeSheetActionTokenRef.current === actionToken &&
+          sheetActionSeqRef.current === actionSeq
+        ) {
+          activeSheetActionTokenRef.current = null;
           sheetActionInFlightRef.current = false;
           downloadCanceledDuringActionRef.current = false;
           if (canceledSheetActionSeqRef.current === actionSeq) {
@@ -1157,7 +1366,7 @@ export function DesktopUpdateRuntime() {
         }
       }
     },
-    [t],
+    [api, applyStateSnapshot, t, updateInitialStateHydration],
   );
   const runDeferredAction = useCallback(
     async (action: (() => Promise<void>) | undefined): Promise<void> => {
@@ -1268,6 +1477,8 @@ export function DesktopUpdateRuntime() {
                     stateRef.current?.kind === "failed"
                   ) {
                     sheetActionSeqRef.current += 1;
+                    activeSheetActionTokenRef.current = null;
+                    recoveryReadActionTokenRef.current = null;
                     sheetActionInFlightRef.current = false;
                     downloadCanceledDuringActionRef.current = false;
                     canceledSheetActionSeqRef.current = null;
@@ -1320,13 +1531,25 @@ export function DesktopUpdateRuntime() {
     [api, runSheetAction],
   );
   const handleCheck = useCallback(() => {
-    if (sheetActionInFlightRef.current || !api) return;
+    if (
+      sheetActionInFlightRef.current ||
+      activeSheetActionTokenRef.current !== null ||
+      !api
+    ) {
+      return;
+    }
     setJustUpdatedVersion(null);
     sheetCheckTrackingRef.current = true;
-    void runSheetAction(() => api.check());
+    void runSheetAction(() => api.check(), { recoverUnhydratedState: true });
   }, [api, runSheetAction]);
   const handleRetryDownload = useCallback(() => {
-    if (sheetActionInFlightRef.current || !api) return;
+    if (
+      sheetActionInFlightRef.current ||
+      activeSheetActionTokenRef.current !== null ||
+      !api
+    ) {
+      return;
+    }
     setJustUpdatedVersion(null);
     if (
       stateRef.current?.kind === "failed" &&
@@ -1337,7 +1560,7 @@ export function DesktopUpdateRuntime() {
       return;
     }
     sheetCheckTrackingRef.current = true;
-    void runSheetAction(() => api.check());
+    void runSheetAction(() => api.check(), { recoverUnhydratedState: true });
   }, [api, runSheetAction]);
   const handleDismissRollback = useCallback(() => {
     setInfo((prev) => (prev ? { ...prev, rollbackNotice: undefined } : prev));
@@ -1804,7 +2027,7 @@ export function DesktopUpdateRuntime() {
             onOpenDownloadPage={handleOpenDownloadPage}
             onRetryDownload={handleRetryDownload}
             rollbackNotice={rollbackNotice}
-            state={state}
+            state={sheetState}
             targetVersion={targetVersion}
           />
         </Suspense>

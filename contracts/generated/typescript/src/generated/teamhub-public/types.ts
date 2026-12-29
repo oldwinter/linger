@@ -1696,6 +1696,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List approved MCP tool baselines and pending tool-change diffs on an owned Local Computer. */
+    get: operations["getLocalComputerMcpToolsBaselines"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Create a Tier C cli_action_confirmation card to approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU). */
+    post: operations["approveLocalComputerMcpToolsBaseline"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reject a drifted MCP tools/list snapshot, preserving the prior baseline and keeping the server blocked. */
+    post: operations["rejectLocalComputerMcpToolsBaseline"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -16934,6 +16994,112 @@ export interface components {
       platform: string;
       apps: components["schemas"]["RunningCuaApp"][];
     };
+    McpToolBaselineApprovedSummary: {
+      server_key: string;
+      server_id: string;
+      display_name: string;
+      transport: string;
+      endpoint_fingerprint: string;
+      tools_list_digest: string;
+      approved_at: string;
+      tool_count: number;
+    };
+    McpToolBaselineDiffEntry: {
+      name: string;
+      /** @enum {string} */
+      risk_level: "low" | "high";
+      risk_reasons?: string[];
+      claims_confirmation_exempt?: boolean;
+      change_kinds?: string[];
+      before_summary?: string;
+      after_summary?: string;
+    };
+    McpToolBaselineDiff: {
+      added?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      modified?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      removed?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      high_risk_count: number;
+      exempt_claim_count: number;
+      plain_summary: string;
+      initial_unverified?: boolean;
+    };
+    McpToolBaselinePendingView: {
+      server_key: string;
+      server_id: string;
+      display_name: string;
+      transport: string;
+      endpoint_fingerprint: string;
+      baseline_digest?: string;
+      pending_digest: string;
+      reason: string;
+      rejected: boolean;
+      observed_at: string;
+      diff: components["schemas"]["McpToolBaselineDiff"];
+    };
+    LocalMcpToolsBaselinesView: {
+      computer_id: string;
+      online: boolean;
+      unsupported?: boolean;
+      updated_at?: string;
+      fail_closed: boolean;
+      fail_closed_reason?: string;
+      approved: components["schemas"]["McpToolBaselineApprovedSummary"][];
+      pending: components["schemas"]["McpToolBaselinePendingView"][];
+    };
+    LocalMcpToolsBaselineDecisionRequest: {
+      server_key: string;
+      expected_digest: string;
+    };
+    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
+    CliActionDiffItem: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /**
+     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
+     * @enum {string}
+     */
+    CliActionRiskFlag: "security_downgrade" | "irreversible";
+    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
+    CliActionConfirmationDecisionView: {
+      action_code: string;
+      domain: string;
+      /** @enum {string} */
+      risk_level: "high" | "critical";
+      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
+      agent_rationale?: string;
+      target_summary?: string;
+      action_digest: string;
+      can_remember: boolean;
+      /** @description Sanitized command preview with host paths stripped. */
+      command_preview?: string;
+      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
+    };
+    /** @description Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest. */
+    McpToolsBaselineApprovalConfirmationView: {
+      decision_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      card_version: number;
+      /** @enum {string} */
+      status:
+        | "pending"
+        | "approved"
+        | "executing"
+        | "succeeded"
+        | "failed"
+        | "denied"
+        | "expired"
+        | "unknown";
+      /** Format: date-time */
+      expires_at?: string;
+      payload_digest?: string;
+      server_key: string;
+      expected_digest: string;
+      cli_action_confirmation: components["schemas"]["CliActionConfirmationDecisionView"];
+    };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
       package_name: string;
@@ -20923,32 +21089,6 @@ export interface components {
       external_url?: string;
       message_preview?: string;
     };
-    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
-    CliActionDiffItem: {
-      field: string;
-      before?: string;
-      after?: string;
-    };
-    /**
-     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
-     * @enum {string}
-     */
-    CliActionRiskFlag: "security_downgrade" | "irreversible";
-    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
-    CliActionConfirmationDecisionView: {
-      action_code: string;
-      domain: string;
-      /** @enum {string} */
-      risk_level: "high" | "critical";
-      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
-      agent_rationale?: string;
-      target_summary?: string;
-      action_digest: string;
-      can_remember: boolean;
-      /** @description Sanitized command preview with host paths stripped. */
-      command_preview?: string;
-      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
-    };
     /** @enum {string} */
     SecureFormVaultKind: "login" | "totp" | "contact";
     /** @enum {string} */
@@ -21219,6 +21359,8 @@ export interface components {
       run_id?: string;
     };
     Message: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
@@ -21425,7 +21567,8 @@ export interface components {
       | "start_failed"
       | "timeout"
       | "credentials_missing"
-      | "policy_blocked";
+      | "policy_blocked"
+      | "tools_changed";
     /** @description Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths. */
     AgentRuntimeMcpServerDiagnosis: {
       server_id: string;
@@ -21865,6 +22008,8 @@ export interface components {
       status: "canceled" | "not_running";
     };
     RoomQueuedMessage: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       message_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
       raw_message: string;
@@ -22415,6 +22560,8 @@ export interface components {
     };
     /** @description context_message_ids are optional context and never satisfy the Message content requirement by themselves. raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is non-empty. */
     MessageCreateRequest: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       /** @description Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED. */
       expected_membership?: {
         actor_id: components["schemas"]["Id"];
@@ -28328,7 +28475,10 @@ export interface components {
         | "minute_quota_exceeded"
         | "hour_quota_exceeded"
         | "consecutive_429_403"
-        | "upstream_rate_limited";
+        | "upstream_rate_limited"
+        | "explicit_denial"
+        | "transient_limit"
+        | "consecutive_upstream_error";
       requests_last_minute: number;
       requests_last_hour: number;
       limit_per_minute: number;
@@ -28339,6 +28489,13 @@ export interface components {
       cooldown_until: string;
       can_manual_reset: boolean;
       source?: string;
+      /** @enum {string} */
+      state?: "halted" | "cooldown";
+      /** @enum {string} */
+      kind?: "explicit_denial" | "rate_limit_cooldown" | "transient_halt";
+      /** Format: date-time */
+      retry_after_until?: string;
+      manual_resume_required?: boolean;
     };
     AutoReviewBreakerTargetState: {
       target: string;
@@ -37106,6 +37263,129 @@ export interface operations {
           "application/json": components["schemas"]["LocalCuaRunningAppsView"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLocalComputerMcpToolsBaselines: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current MCP tools baseline status and pending drift diffs. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  approveLocalComputerMcpToolsBaseline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMcpToolsBaselineDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Created or reused Tier C cli_action_confirmation card bound to the exact reviewed MCP tools/list digest. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["McpToolsBaselineApprovalConfirmationView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  rejectLocalComputerMcpToolsBaseline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMcpToolsBaselineDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated MCP tools baseline snapshot after rejection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];

@@ -412,7 +412,7 @@ func TestHardeningONNXAdapterReloadHardwareAccelDrainsInFlight(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		IdleTTL:         30 * time.Second,
 	})
@@ -501,7 +501,7 @@ func TestHardeningONNXAdapterCloseTerminatesDrainingWorker(t *testing.T) {
 		StateDirectory:      stateDir,
 		BaseDirectory:       baseDir,
 		ToolsDirectory:      toolsDir,
-		PythonPath:          "python3",
+		PythonPath:          resolveArbiterTestPython3(t),
 		ModuleDirectory:     modDir,
 		GracefulStopTimeout: 500 * time.Millisecond,
 	})
@@ -562,7 +562,7 @@ func TestHardeningONNXAdapterConcurrentAccelToggleDuringInFlightProxy(t *testing
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
-		PythonPath:      "python3",
+		PythonPath:      resolveArbiterTestPython3(t),
 		ModuleDirectory: modDir,
 		IdleTTL:         30 * time.Second,
 	})
@@ -644,7 +644,7 @@ func TestHardeningONNXAdapterStartupStdoutPipeNoRace(t *testing.T) {
 				StateDirectory:  stateDir,
 				BaseDirectory:   baseDir,
 				ToolsDirectory:  toolsDir,
-				PythonPath:      "python3",
+				PythonPath:      resolveArbiterTestPython3(t),
 				ModuleDirectory: modDir,
 				IdleTTL:         100 * time.Millisecond,
 			})

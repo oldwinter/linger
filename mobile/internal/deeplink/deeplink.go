@@ -20,7 +20,9 @@ const (
 	MaxQueryParams = 32
 	// MaxQueryKeyLength bounds the byte length of any single query parameter name.
 	MaxQueryKeyLength = 64
-	// MaxQueryValueLength bounds the decoded byte length of any single query parameter value.
+	// MaxQueryValueLength bounds the decoded byte length of any single query
+	// parameter value, except the pair route's d payload which is bounded by
+	// MaxURILength.
 	MaxQueryValueLength = 2048
 )
 
@@ -144,15 +146,15 @@ func IsSupportedScheme(raw string) bool {
 // (raw or percent-encoded), invalid UTF-8, fragments, path traversal segments,
 // duplicate or unknown parameters, unknown routes/actions, and malformed IDs.
 func Parse(raw string) (Link, error) {
+	if len(raw) > MaxURILength {
+		return Link{}, newParseError(ReasonOversized, "URI exceeds max length")
+	}
+	if containsUnsafeChars(raw) {
+		return Link{}, newParseError(ReasonUnsafeChars, "unsafe characters in URI")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return Link{}, newParseError(ReasonMalformed, "empty URI")
-	}
-	if len(trimmed) > MaxURILength {
-		return Link{}, newParseError(ReasonOversized, "URI exceeds max length")
-	}
-	if containsUnsafeChars(trimmed) {
-		return Link{}, newParseError(ReasonUnsafeChars, "unsafe characters in URI")
 	}
 	if strings.Contains(trimmed, "#") {
 		return Link{}, newParseError(ReasonMalformed, "fragment not permitted")
@@ -189,7 +191,7 @@ func Parse(raw string) (Link, error) {
 	if err != nil {
 		return Link{}, newParseError(ReasonMalformed, "malformed query string")
 	}
-	if err := validateQueryCommon(q); err != nil {
+	if err := validateQueryCommon(route, q); err != nil {
 		return Link{}, err
 	}
 
@@ -634,7 +636,7 @@ func isValidID(v string) bool {
 	return idSegmentRE.MatchString(v)
 }
 
-func validateQueryCommon(q url.Values) error {
+func validateQueryCommon(route string, q url.Values) error {
 	if len(q) > MaxQueryParams {
 		return newParseError(ReasonOversized, "too many query parameters")
 	}
@@ -654,8 +656,12 @@ func validateQueryCommon(q url.Values) error {
 			return newParseError(ReasonDuplicateParam, "duplicate query parameter "+k)
 		}
 		seenLower[low] = struct{}{}
+		maxValLen := MaxQueryValueLength
+		if route == string(KindPair) && k == "d" {
+			maxValLen = MaxURILength
+		}
 		for _, v := range vals {
-			if len(v) > MaxQueryValueLength {
+			if len(v) > maxValLen {
 				return newParseError(ReasonOversized, "query parameter value too long")
 			}
 			if containsUnsafeChars(v) {

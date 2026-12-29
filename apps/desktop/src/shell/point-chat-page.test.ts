@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import regionLabels from "../i18n/locales/point-chat-card.json" with { type: "json" };
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import {
   localizePage,
@@ -650,6 +651,95 @@ describe("point-chat-overlay.html pointer snapping, marquee drag, locked stage, 
 });
 
 describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdown, and WAV voice input", () => {
+  it("keeps compact region actions clickable and clears both image sources on discard", () => {
+    let update!: (state: object) => void;
+    let localize!: (payload: object) => void;
+    const recaptureRegion = vi.fn();
+    const discardRecapture = vi.fn();
+    const repoint = vi.fn();
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: (cb: typeof localize) => {
+          localize = cb;
+        },
+      },
+    });
+    mountShellHtml(rawCard);
+    // The shell harness mounts the body only. Apply the actual compact rules.
+    const style = document.createElement("style");
+    style.textContent = rawCard.match(/<style>([\s\S]*?)<\/style>/u)![1]!;
+    document.body.appendChild(style);
+    const button =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discard =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const pair = document.getElementById("region-pair")!;
+    const notice = document.getElementById("region-notice")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    update({
+      stage: "composer",
+      compactMode: true,
+      pendingTurnCapture: true,
+      capture: { captureId: "cap", mode: "region", screenshotDataUrl },
+      regionPreview: { busy: false },
+    });
+    localize({
+      ...resolvePageMessages(pointChatMessages, "en"),
+      language: "unknown",
+    });
+    expect(
+      button.closest('main[data-stage="composer"][data-compact="true"]'),
+    ).toBeTruthy();
+    expect(
+      getComputedStyle(document.querySelector(".context-strip .toggle-pill")!)
+        .display,
+    ).toBe("none");
+    expect(button.closest("[hidden]")).toBeNull();
+    expect(getComputedStyle(button).display).not.toBe("none");
+    expect(button.textContent).toBe(regionLabels.en.recapture);
+    expect(discard.hidden).toBe(true);
+    button.click();
+    expect(recaptureRegion).toHaveBeenCalledOnce();
+    update({ regionPreview: { busy: true } });
+    button.click();
+    expect(recaptureRegion).toHaveBeenCalledOnce();
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(pair.hidden).toBe(false);
+    expect([...pair.querySelectorAll("img")].map((img) => img.src)).toEqual([
+      beforeDataUrl,
+      screenshotDataUrl,
+    ]);
+    expect(pair.textContent).toContain(regionLabels.en.before);
+    expect(pair.textContent).toContain(regionLabels.en.pending);
+    expect(discard.closest("[hidden]")).toBeNull();
+    expect(getComputedStyle(discard).display).not.toBe("none");
+    discard.click();
+    expect(discardRecapture).toHaveBeenCalledOnce();
+    update({ regionPreview: { busy: false, error: "permissionDenied" } });
+    expect(pair.hidden).toBe(true);
+    expect(pair.querySelector("img[src]")).toBeNull();
+    expect(notice.textContent).toBe(regionLabels.en.permissionDenied);
+    update({
+      stage: "chat",
+      regionPreview: { busy: false, error: "displayChanged" },
+    });
+    expect(notice.textContent).toBe(regionLabels.en.displayChanged);
+    expect(button.textContent).toBe(regionLabels.en.reselect);
+    button.click();
+    expect(repoint).toHaveBeenCalledOnce();
+    update({ regionPreview: null });
+    expect(button.closest("[hidden]")).toBeTruthy();
+  });
+
   it("handles Stage 1 composer guards, Stage 2 safe Markdown + privacy badges, and 16kHz PCM16 WAV voice capture", async () => {
     let stateCb: ((next: unknown) => void) | undefined;
     const selectAgent = vi.fn();

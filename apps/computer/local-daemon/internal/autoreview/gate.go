@@ -163,8 +163,11 @@ func (g *Gate) RecordOutboundOutcome(rawTarget string, statusCode int, retryAfte
 		return nil
 	}
 	alert := g.breaker.RecordOutcome(rawTarget, statusCode, retryAfter)
-	if alert != nil || statusCode == 429 || statusCode == 403 {
+	// Persist waits and halts immediately. Coalesce successful streak resets.
+	if alert != nil || statusCode == 429 || statusCode == 408 || statusCode >= 500 {
 		g.persistBestEffort()
+	} else {
+		g.schedulePersist()
 	}
 	return alert
 }

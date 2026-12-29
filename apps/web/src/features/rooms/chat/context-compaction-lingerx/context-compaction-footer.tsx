@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   useIsMutating,
   useMutation,
@@ -8,7 +9,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubRoomAgentContextTelemetry } from "@/features/teamhub/teamhub-types";
-import { useT } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
@@ -17,6 +18,8 @@ import {
 } from "../../room-queries";
 import { compactionKeys } from "./use-pi-threshold";
 import { contextCompactionMessages as m } from "./context-compaction.messages";
+
+import { cooldownCopy } from "./cooldown-copy";
 
 const presets = [0, 60, 75, 85] as const;
 type Preset = (typeof presets)[number];
@@ -27,7 +30,7 @@ interface Props {
   tenantId: string;
   roomId: string;
   sideChatId?: string;
-  entry: TeamHubRoomAgentContextTelemetry;
+  entry: TeamHubRoomAgentContextTelemetry & { cooldownUntil?: number };
   working: boolean;
   inspectingThreshold: boolean;
 }
@@ -55,6 +58,29 @@ function CompactionControls({
 }: Props) {
   const t = useT();
   const cache = useQueryClient();
+  const copy = cooldownCopy(useTranslation().language);
+  const until = entry.cooldownUntil ?? 0;
+  const [expired, setExpired] = useState(0);
+  useEffect(() => {
+    if (!until) return;
+    const timeout = setTimeout(
+      () => setExpired(until),
+      Math.max(0, until - Date.now()),
+    );
+    return () => clearTimeout(timeout);
+  }, [until]);
+  const used = entry.last_usage?.context_used_tokens;
+  const windowSize = entry.context_window;
+  const remaining =
+    entry.availability === "exact" &&
+    windowSize &&
+    windowSize > 0 &&
+    used != null &&
+    used >= 0 &&
+    used <= windowSize &&
+    used >= windowSize * 0.9
+      ? windowSize - used
+      : undefined;
   const room = sideChatId ?? roomId;
   const agent = entry.agent_actor_id;
   const runtime = entry.runtime_type;
@@ -95,6 +121,12 @@ function CompactionControls({
       }
       if (result.status !== "compacted" && result.status !== "configured")
         return;
+      if (pi && result.status === "compacted")
+        cache.setQueryData<{ cooldownUntil?: number }>(inspectKey, (current) =>
+          current?.cooldownUntil === until
+            ? { ...current, cooldownUntil: 0 }
+            : current,
+        );
       await Promise.all([
         cache.invalidateQueries({
           queryKey: roomContextTelemetryQueryKey(tenantId, roomId, sideChatId),
@@ -110,6 +142,7 @@ function CompactionControls({
     },
   });
   const status = update.data?.status;
+  const paused = pi && until > expired && until > Date.now();
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
   function feedback() {
@@ -123,7 +156,7 @@ function CompactionControls({
         : t(m.failed);
     switch (status) {
       case "compacted":
-        return t(m.compacted);
+        return t(paused ? m.model : m.compacted);
       case "input_arrived":
         return t(m.interrupted);
       case "nothing_to_compact":
@@ -176,6 +209,16 @@ function CompactionControls({
           </div>
         </div>
       )}
+      {available && (paused || remaining !== undefined) && (
+        <div role="note" className="space-y-1 text-xs leading-4">
+          {paused && <p>{copy.paused}</p>}
+          {remaining !== undefined && (
+            <p className="font-medium text-destructive">
+              {copy.low(remaining)}
+            </p>
+          )}
+        </div>
+      )}
       <button
         type="button"
         disabled={disabled}
@@ -186,7 +229,9 @@ function CompactionControls({
       >
         {pending
           ? t(update.variables === "compact" ? m.compacting : m.saving)
-          : t(m.compact)}
+          : paused
+            ? copy.retry
+            : t(m.compact)}
       </button>
       <p role="status" className="text-[11px] leading-4 text-muted-foreground">
         {feedback()}

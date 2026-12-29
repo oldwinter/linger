@@ -599,7 +599,6 @@ func TestRunR2BaselineReadOnlyGitAndFileCommandsEndToEnd(t *testing.T) {
 		"git ls-files -x '*.XML'",
 		"git ls-files -x 'src/my.env.go'",
 		"git ls-files -x 'config.environment.json'",
-		"ls src/my.env.go",
 	} {
 		res, err := Run(context.Background(), Request{
 			Command:   cmd,
@@ -628,6 +627,20 @@ func TestRunR2BaselineReadOnlyGitAndFileCommandsEndToEnd(t *testing.T) {
 		}
 		if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
 			t.Fatalf("Run(%q) = %+v, want Passed=false RejectedByPolicy=true ExitCode=-1", rejectedCmd, res)
+		}
+	}
+
+	if _, err := exec.LookPath("ls"); err == nil {
+		res, err := Run(context.Background(), Request{
+			Command:   "ls src/my.env.go",
+			GrantRoot: grant,
+			Timeout:   5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run(ls src/my.env.go) unexpected err: %v", err)
+		}
+		if res.RejectedByPolicy || !res.Passed || res.ExitCode != 0 {
+			t.Fatalf("Run(ls src/my.env.go) failed: %+v", res)
 		}
 	}
 

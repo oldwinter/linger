@@ -23,6 +23,7 @@ import {
   type PointChatStage,
   type PointChatTargetCapture,
   type PointChatTurnMessage,
+  type RegionCaptureError,
 } from "../../shared/point-chat.js";
 import {
   attachAirgapSessionGuard,
@@ -62,6 +63,7 @@ import {
   clampResizableChatCardSize,
   computeStage2WindowSizeBounds,
   isPointChatOpacitySupported,
+  matchesRegionDisplay,
   normalizePointChatPlatform,
   pointChatCardShadowInset,
   pointChatCardUsesTransparency,
@@ -227,6 +229,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #captureIdentities: readonly HoverIdentityRecord[] = [];
   #captureIdentitiesComplete = true;
   #pendingScreenshot: CroppedScreenshot | null = null;
+  #region: {
+    display: ch.DisplaySummary;
+    crop: PointChatBounds;
+    error?: RegionCaptureError;
+    before?: {
+      shot: CroppedScreenshot;
+      capture: PointChatTargetCapture;
+      identities: readonly HoverIdentityRecord[];
+      pending: boolean;
+    };
+  } | null = null;
   #pendingTurnCapture = false;
   #sideChatId: string | null = null;
   #parentRoomId: string | null = null;
@@ -364,6 +377,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
       submit: (input) => this.#handleSubmit(input),
       runLocalAction: (input) => this.#handleRunLocalAction(input),
       cancelRun: () => this.#handleCancelRun(),
+      recaptureRegion: () => this.#recaptureRegion(),
+      discardRecapture: () => this.#discardRecapture(),
       repoint: () => this.#handleRepoint(),
       openInMain: () => this.#handleOpenInMain(),
       openSettings: () => this.#handleOpenSettings(),
@@ -650,7 +665,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
   getCardState(): PointChatCardState {
     const saved = this.#readSettings();
-    return ch.buildPointChatCardState({
+    const state = ch.buildPointChatCardState({
       stage: this.#stage,
       platform: this.#platform,
       connected: this.#connected,
@@ -682,6 +697,32 @@ export class PointChatController implements Module, PointChatDesktopHost {
       activeRun: this.#activeRun,
       error: this.#error,
     });
+    return {
+      ...state,
+      regionPreview:
+        this.#region &&
+        state.includeScreenshot &&
+        (this.#pendingScreenshot || this.#region.error)
+          ? {
+              busy: this.#screenshotHideInFlight,
+              error: this.#region.error,
+              beforeDataUrl: this.#region.before?.shot.dataUrl,
+            }
+          : null,
+    };
+  }
+
+  #releaseBefore(): void {
+    if (!this.#region?.before) return;
+    this.#region.before.shot.bytes.fill(0);
+    this.#region.before = undefined;
+  }
+
+  #clearFrames(): void {
+    this.#releaseBefore();
+    this.#region = null;
+    this.#pendingScreenshot?.bytes.fill(0);
+    this.#pendingScreenshot = null;
   }
 
   #resetTransientSessionState(stage: PointChatStage): void {
@@ -690,7 +731,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#captureIdentities = [];
     this.#captureIdentitiesComplete = true;
     this.#captureWindowMeta = null;
-    this.#pendingScreenshot = null;
+    this.#clearFrames();
     this.#pendingTurnCapture = false;
     this.#sideChatId = null;
     this.#parentRoomId = null;
@@ -896,8 +937,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
               exclusionPolicy: capture.privacyExclusionPolicy ?? null,
             },
           ];
+    const before = this.#region?.before;
     return this.#evaluateIdentitiesPrivacy(
-      identities,
+      before ? [...identities, ...before.identities] : identities,
       this.#captureIdentitiesComplete,
       capture.mode,
       capture.privacyExclusionPolicy ?? null,
@@ -1001,7 +1043,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const { effectivePolicy, sensitive } = this.#evaluateActiveCapturePolicy();
 
     if (effectivePolicy === "block_all") {
-      this.#pendingScreenshot = null;
+      this.#clearFrames();
       this.#includeScreenshot = false;
       this.#capture = {
         ...capture,
@@ -1024,7 +1066,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     }
 
     if (effectivePolicy === "no_screenshot" || sensitive) {
-      this.#pendingScreenshot = null;
+      this.#clearFrames();
       this.#includeScreenshot = false;
       this.#capture = {
         ...capture,
@@ -1145,6 +1187,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     }
     return {
       safe: true,
+      primaryHit: probe.primaryHit,
       approvedWindows: probe.approvedWindows,
       intersectingIdentities: probe.intersectingIdentities,
     };
@@ -1585,11 +1628,13 @@ export class PointChatController implements Module, PointChatDesktopHost {
         });
 
     if (this.#stopping || input.gen !== this.#sessionGen) {
+      rawScreenshot?.bytes.fill(0);
       return { ok: false, error: "Session cancelled." };
     }
 
     const rulesChangedMidCapture =
       this.#privacyRulesVersion !== rulesVersionAtStart;
+    if (rulesChangedMidCapture) rawScreenshot?.bytes.fill(0);
     const screenshot = rulesChangedMidCapture ? null : rawScreenshot;
     const screenshotUnavailableReason = rulesChangedMidCapture
       ? "privacy_exclusion"
@@ -1600,7 +1645,19 @@ export class PointChatController implements Module, PointChatDesktopHost {
     void this.#nativeBridge?.endSession?.().catch(() => undefined);
     ch.lockTargetOverlayWindow(targetOverlay, perms, input.bounds, input.mode);
 
+    this.#clearFrames();
     this.#pendingScreenshot = screenshot;
+    if (input.mode === "region") {
+      this.#region = {
+        display: {
+          id: targetDisplay.id,
+          scaleFactor: targetDisplay.scaleFactor,
+          bounds: { ...targetDisplay.bounds },
+          workArea: { ...targetDisplay.workArea },
+        },
+        crop: { ...input.bounds },
+      };
+    }
     this.#pendingTurnCapture = true;
     this.#captureIdentities = capturedIdentities
       ? this.#mergeCaptureIdentities(
@@ -2421,6 +2478,12 @@ export class PointChatController implements Module, PointChatDesktopHost {
     if (incrementGen) {
       this.#sessionGen += 1;
       this.#submitInFlight = false;
+      // A cancelled capture cannot restore the card from its stale session.
+      if (this.#screenshotHideInFlight) {
+        this.#screenshotHideInFlight = false;
+        this.#syncCardOpacity();
+        if (this.#cardWindow?.isVisible?.() === false) this.#cardWindow.show();
+      }
     }
     this.#stopWatching();
     this.#sideChatId = null;
@@ -2491,6 +2554,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     includeScreenshot?: boolean;
     includeSurrounding?: boolean;
   }): Promise<void> {
+    if (this.#screenshotHideInFlight) return;
     const gen = this.#sessionGen;
     this.#reevaluateActiveCapturePrivacy();
     if (patch.includeScreenshot !== undefined) {
@@ -2521,19 +2585,96 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#pushCardState();
   }
 
+  async #recaptureRegion(): Promise<void> {
+    if (
+      !this.#region ||
+      (!this.#pendingScreenshot && !this.#region.error) ||
+      !this.#includeScreenshot ||
+      this.#submitInFlight ||
+      this.#screenshotHideInFlight ||
+      (this.#stage !== "composer" && this.#stage !== "chat") ||
+      this.#selectedAgent()?.supportsVision === false
+    )
+      return;
+    const gen = this.#sessionGen;
+    await this.#captureScreenshotOnDemand(gen);
+    if (gen === this.#sessionGen) this.#pushCardState();
+  }
+
+  #discardRecapture(): void {
+    const region = this.#region;
+    if (
+      !region?.before ||
+      !this.#pendingTurnCapture ||
+      this.#submitInFlight ||
+      this.#screenshotHideInFlight ||
+      (this.#stage !== "composer" && this.#stage !== "chat")
+    )
+      return;
+    this.#pendingScreenshot?.bytes.fill(0);
+    this.#pendingScreenshot = region.before.shot;
+    this.#capture = region.before.capture;
+    this.#captureIdentities = region.before.identities;
+    this.#pendingTurnCapture = region.before.pending;
+    region.before = undefined;
+    this.#reevaluateActiveCapturePrivacy();
+    this.#pushCardState();
+  }
+
   async #captureScreenshotOnDemand(gen: number): Promise<void> {
     this.#reevaluateActiveCapturePrivacy();
     const capture = this.#capture;
     if (!capture) return;
     const rulesVersionAtStart = this.#privacyRulesVersion;
+    const region = this.#region;
+    const isAborted = () => this.#stopping || gen !== this.#sessionGen;
+    // Check again at the native call boundary, after window enumeration and
+    // before a multi-window retry. A stale descriptor needs a fresh selection.
+    const canCaptureRegion = () => {
+      if (isAborted() || !region || region !== this.#region) return false;
+      if (
+        !this.#includeScreenshot ||
+        this.#selectedAgent()?.supportsVision === false
+      )
+        return false;
+      if (
+        region.error === "displayChanged" ||
+        !matchesRegionDisplay(
+          region.display,
+          region.crop,
+          screen.getAllDisplays?.() ?? [],
+        )
+      ) {
+        region.error = "displayChanged";
+      } else if (!this.#probePermissions().screenRecordingGranted) {
+        region.error = "permissionDenied";
+        if (!this.#pendingScreenshot)
+          this.#capture = {
+            ...capture,
+            screenshotUnavailableReason: "permission_denied",
+          };
+      } else if (
+        this.#privacyRulesVersion !== rulesVersionAtStart ||
+        this.#ctx?.config.pointChatPrivacyExclusionsCorrupted?.()
+      ) {
+        region.error = "privacyBlocked";
+      } else {
+        region.error = undefined;
+        return true;
+      }
+      return false;
+    };
+    if (capture.mode === "region" && !canCaptureRegion()) return;
     const restoreOpacity = this.#effectiveCardOpacity();
     this.#screenshotHideInFlight = true;
+    if (region) this.#pushCardState();
+    let appIconDataUrl = capture.appIconDataUrl;
     let outcome: Awaited<
       ReturnType<typeof ch.captureScreenshotOnDemandForCard>
     >;
     try {
       outcome = await ch.captureScreenshotOnDemandForCard({
-        capture,
+        capture: region ? { ...capture, bounds: region.crop } : capture,
         platform: this.#platform,
         screenRecordingGranted: this.#probePermissions().screenRecordingGranted,
         hideDelayMs: this.#captureHideDelayMs,
@@ -2550,22 +2691,41 @@ export class PointChatController implements Module, PointChatDesktopHost {
         }),
         verifyRegionTargets: () =>
           this.#verifyRegionCaptureSafety({
-            bounds: capture.bounds,
+            bounds: region?.crop ?? capture.bounds,
             mode: capture.mode,
             rulesVersionAtStart,
           }),
-        isAborted: () => this.#stopping || gen !== this.#sessionGen,
+        canCaptureRegion,
+        isAborted,
       });
+      if (
+        region &&
+        this.#pendingScreenshot &&
+        outcome.kind === "captured" &&
+        outcome.shot &&
+        outcome.primaryHit?.appPath
+      ) {
+        appIconDataUrl =
+          (await this.#iconCache.getIconDataUrl(outcome.primaryHit.appPath)) ??
+          appIconDataUrl;
+      }
     } finally {
-      this.#screenshotHideInFlight = false;
-      this.#cardShownAtMs = this.#now();
-      this.#syncCardOpacity();
+      if (!isAborted()) {
+        this.#screenshotHideInFlight = false;
+        this.#cardShownAtMs = this.#now();
+        this.#syncCardOpacity();
+      }
     }
     if (
       this.#stopping ||
       gen !== this.#sessionGen ||
       this.#capture?.captureId !== capture.captureId
     ) {
+      if (outcome.kind === "captured") outcome.shot?.bytes.fill(0);
+      return;
+    }
+    if (region && !canCaptureRegion()) {
+      if (outcome.kind === "captured") outcome.shot?.bytes.fill(0);
       return;
     }
     if (this.#privacyRulesVersion !== rulesVersionAtStart) {
@@ -2573,6 +2733,13 @@ export class PointChatController implements Module, PointChatDesktopHost {
       return;
     }
     if (outcome.kind === "blocked_by_policy") {
+      if (region && this.#pendingScreenshot) {
+        region.error =
+          outcome.reason === "capture_failed"
+            ? "captureFailed"
+            : "privacyBlocked";
+        return;
+      }
       this.#includeScreenshot = false;
       this.#capture = {
         ...this.#capture,
@@ -2585,10 +2752,48 @@ export class PointChatController implements Module, PointChatDesktopHost {
       return;
     }
     if (outcome.kind === "permission_denied") {
+      if (region && this.#pendingScreenshot) {
+        region.error = "permissionDenied";
+        return;
+      }
       this.#capture = {
         ...this.#capture,
         screenshotUnavailableReason: "permission_denied",
       };
+      return;
+    }
+    if (region && outcome.shot && this.#pendingScreenshot) {
+      if (!region.before) {
+        region.before = {
+          shot: this.#pendingScreenshot,
+          capture,
+          identities: this.#captureIdentities,
+          pending: this.#pendingTurnCapture,
+        };
+      } else {
+        this.#pendingScreenshot.bytes.fill(0);
+      }
+      this.#pendingScreenshot = outcome.shot;
+      this.#pendingTurnCapture = true;
+      this.#capture = ch.buildCommittedCapture({
+        captureId: this.#uuid(),
+        capturedAt: new Date(this.#now()).toISOString(),
+        mode: "region",
+        bounds: region.crop,
+        displayId: capture.displayId,
+        displayBounds: region.display.bounds,
+        appIconDataUrl,
+        sanitized: ch.sanitizeRegionCaptureHint(
+          outcome.primaryHit,
+          region.crop,
+          this.#readSettings().privacyExclusions,
+        ),
+        scopeDepth: 0,
+        maxScopeDepth: 0,
+        screenshot: outcome.shot,
+      });
+      this.#captureIdentities = outcome.capturedIdentities ?? [];
+      this.#reevaluateActiveCapturePrivacy();
       return;
     }
     if (outcome.capturedIdentities && outcome.capturedIdentities.length > 0) {
@@ -2603,6 +2808,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         postPolicy === "block_all" ||
         postPolicy === "no_screenshot"
       ) {
+        outcome.shot?.bytes.fill(0);
         return;
       }
     }
@@ -2630,7 +2836,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
     if (!this.#service) {
       return { ok: false, error: "Point & Chat service is unavailable." };
     }
-    if (this.#stopping || this.#submitInFlight) {
+    if (
+      this.#stopping ||
+      this.#submitInFlight ||
+      this.#screenshotHideInFlight
+    ) {
       return {
         ok: false,
         error: "A message is already being sent. Please wait.",
@@ -2961,6 +3171,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           this.#sideChatReasoningEffort = effectiveReasoningEffort;
           this.#lastWatchActiveRun = null;
           this.#pendingTurnCapture = false;
+          this.#releaseBefore();
           this.#bindPreviewServerMessageId(optimisticLocalId, res.messageId);
           this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
             ch.enrichMessagesWithLocalPreviews(
@@ -3009,6 +3220,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           );
         }
         this.#pendingTurnCapture = false;
+        this.#releaseBefore();
         if (this.#privacyRulesVersion !== rulesVersionAtSubmit) {
           this.#reevaluateActiveCapturePrivacy();
           this.#scrubHistoricalPreviewsForCurrentPrivacy();
@@ -3075,6 +3287,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     );
     this.#preRepointStage = this.#sideChatId ? "chat" : "composer";
     this.#repointing = hadCard;
+    this.#screenshotHideInFlight = false;
     this.#sessionGen += 1;
     this.#commitInFlight = false;
     this.#submitInFlight = false;
@@ -3147,6 +3360,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
       this.#destroyAllOverlays();
       this.#openPickingOverlays();
       return;
+    }
+    if (
+      this.#region &&
+      !matchesRegionDisplay(
+        this.#region.display,
+        this.#region.crop,
+        screen.getAllDisplays?.() ?? [],
+      )
+    ) {
+      this.#region.error = "displayChanged";
+      this.#pushCardState();
     }
     this.#withSuppressedResizePersist(() => {
       const bounds = ch.reconcileActiveCardDisplays({

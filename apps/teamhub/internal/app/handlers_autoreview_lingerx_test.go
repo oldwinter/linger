@@ -399,3 +399,58 @@ func TestEnterpriseAutoReviewLockLookupErrorsFailClosed(t *testing.T) {
 		t.Fatalf("PUT autoreview rule under policy lookup err status=%d want 503 body=%s", recRule.Code, recRule.Body.String())
 	}
 }
+
+func TestAutoReviewSiteHaltAndManualResumeHTTP(t *testing.T) {
+	const tenant, site = "tenant_space", "example.org"
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	guard := outboundguard.New(func() time.Time { return now })
+	guard.UpdateTenantConfig(tenant, outboundguard.Config{Enabled: true, BaseCooldownSeconds: 2, ConsecutiveErrorThreshold: 3})
+	application := &App{outboundGuard: guard}
+	original := lookupLocalAiComputer
+	t.Cleanup(func() { lookupLocalAiComputer = original })
+	lookupLocalAiComputer = func(_ context.Context, _ *App, id string) (agentruntimestate.LocalComputer, error) {
+		return agentruntimestate.LocalComputer{ComputerID: id, Status: "offline", Owner: agentruntimestate.LocalComputerOwner{TenantID: tenant, OwnerActorID: "actor_alice"}}, nil
+	}
+	const path = "/v0/tenants/tenant_space/local-computers/comp_1/autoreview"
+	params := gin.Params{{Key: "tenantId", Value: tenant}, {Key: "computerId", Value: "comp_1"}}
+	overview := func() outboundguard.TargetState {
+		t.Helper()
+		c, rec := localAiTestContext(http.MethodGet, path, nil, params)
+		application.getAutoReviewOverview(c)
+		var result struct {
+			Targets []outboundguard.TargetState `json:"circuit_breaker_targets"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || len(result.Targets) != 1 || result.Targets[0].Target != site {
+			t.Fatalf("GET %d %s", rec.Code, rec.Body)
+		}
+		return result.Targets[0]
+	}
+	guard.RecordOutcome(tenant, site, 429, 5*time.Second)
+	if wait := overview(); wait.Halted || wait.RetryAfterUntil != now.Add(5*time.Second).Format(time.RFC3339) {
+		t.Fatalf("missing retry deadline: %+v", wait)
+	}
+	guard.RecordOutcome(tenant, site, 403, 0)
+	haltedAt := now
+	now = now.Add(365 * 24 * time.Hour)
+	state := overview()
+	if !state.Halted || state.TripReason != outboundguard.TripReasonExplicitDenial || state.LastStatusCode != 403 || state.HaltedAt != haltedAt.Format(time.RFC3339Nano) || state.RetryAfterUntil != "" {
+		t.Fatalf("halt metadata: %+v", state)
+	}
+	for range 4 {
+		if c := guard.CheckAndConsume(tenant, site); c.Allowed || !c.Halted {
+			t.Fatalf("allowed before reset: %+v", c)
+		}
+	}
+	c, rec := localAiTestContext(http.MethodPost, path+"/circuit-breaker/reset", map[string]any{"target": site}, params)
+	application.resetAutoReviewCircuitBreaker(c)
+	var reset struct {
+		Cleared int `json:"cleared"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &reset) != nil || reset.Cleared != 1 {
+		t.Fatalf("POST %d %s", rec.Code, rec.Body)
+	}
+	if got := overview(); got.Halted || got.ConsecutiveErrors != 0 || got.AlertEmitted || !guard.CheckAndConsume(tenant, site).Allowed {
+		t.Fatalf("not resumed: %+v", got)
+	}
+	t.Logf("GET halted=%t trip_reason=%s halted_at=%s blocked=4 allowed_before_resume=0 POST cleared=%d allowed_after_resume=1", state.Halted, state.TripReason, state.HaltedAt, reset.Cleared)
+}

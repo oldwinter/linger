@@ -423,16 +423,87 @@ function resolveCatalogModelFits(raw: RawCatalogModel): boolean {
   return asBool(raw.best_for_host);
 }
 
-function extractCatalogModelError(rawError: unknown): string {
-  if (typeof rawError === "string") return rawError.trim();
-  if (rawError && typeof rawError === "object") {
-    const obj = rawError as Record<string, unknown>;
-    const detail = asString(obj.detail) || asString(obj.message);
-    if (detail) return detail;
-    const code = asString(obj.code);
-    if (code) return code;
+function sanitizeDiagnosticText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("[object Object]")) return "";
+  return trimmed;
+}
+
+function extractUsableDiagnosticText(
+  value: unknown,
+  seen: Set<object>,
+): string {
+  if (value == null) return "";
+  if (typeof value === "string") return sanitizeDiagnosticText(value);
+  if (typeof value !== "object" || Array.isArray(value)) return "";
+  if (seen.has(value)) return "";
+  seen.add(value);
+  try {
+    if ("detail" in value) {
+      const detail = extractUsableDiagnosticText(value.detail, seen);
+      if (detail) return detail;
+    }
+    if ("message" in value) {
+      const message = extractUsableDiagnosticText(value.message, seen);
+      if (message) return message;
+    }
+    if ("error" in value) {
+      const nestedError = extractUsableDiagnosticText(value.error, seen);
+      if (nestedError) return nestedError;
+    }
+    if ("reason" in value) {
+      const reason = extractUsableDiagnosticText(value.reason, seen);
+      if (reason) return reason;
+    }
+    if ("code" in value) {
+      const code = sanitizeDiagnosticText(value.code);
+      if (code) return code;
+    }
+  } catch {
+    return "";
   }
   return "";
+}
+
+function extractRawDiagnosticMarker(value: unknown, seen: Set<object>): string {
+  if (value == null || value === false) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value !== "object" || Array.isArray(value)) return "";
+  if (seen.has(value)) return "[object Object]";
+  seen.add(value);
+  try {
+    if ("detail" in value) {
+      const detail = extractRawDiagnosticMarker(value.detail, seen);
+      if (detail) return detail;
+    }
+    if ("message" in value) {
+      const message = extractRawDiagnosticMarker(value.message, seen);
+      if (message) return message;
+    }
+    if ("error" in value) {
+      const nestedError = extractRawDiagnosticMarker(value.error, seen);
+      if (nestedError) return nestedError;
+    }
+    if ("reason" in value) {
+      const reason = extractRawDiagnosticMarker(value.reason, seen);
+      if (reason) return reason;
+    }
+    if ("code" in value) {
+      const code = extractRawDiagnosticMarker(value.code, seen);
+      if (code) return code;
+    }
+  } catch {
+    return "[object Object]";
+  }
+  return "";
+}
+
+function extractCatalogModelError(rawError: unknown): string {
+  return (
+    extractUsableDiagnosticText(rawError, new Set()) ||
+    extractRawDiagnosticMarker(rawError, new Set())
+  );
 }
 
 function unwrapCatalogSnapshotPayload(
@@ -502,7 +573,11 @@ function mapCatalogSnapshot(
   if (!raw || typeof raw !== "object") {
     return { available: false, airgapBlocked: false, models: [] };
   }
-  const reason = asString(raw.unavailable_reason) || asString(raw.reason);
+  const reason =
+    extractUsableDiagnosticText(raw.unavailable_reason, new Set()) ||
+    extractUsableDiagnosticText(raw.reason, new Set()) ||
+    asString(raw.unavailable_reason).trim() ||
+    asString(raw.reason).trim();
   const modelsRaw = Array.isArray(raw.models)
     ? (raw.models as RawCatalogModel[])
     : [];
@@ -518,8 +593,11 @@ function extractError(
   envelope: ControlEnvelope | null,
   fallbackMessage: string,
 ): { readonly code: string; readonly message: string } {
-  const code = asString(envelope?.error?.code, "DAEMON_ERROR");
-  const message = asString(envelope?.error?.message, fallbackMessage);
+  const cleanCode = sanitizeDiagnosticText(envelope?.error?.code);
+  const code = cleanCode || "DAEMON_ERROR";
+  const cleanMessage = sanitizeDiagnosticText(envelope?.error?.message);
+  const rawMessage = asString(envelope?.error?.message).trim();
+  const message = cleanMessage || cleanCode || rawMessage || fallbackMessage;
   return { code, message };
 }
 

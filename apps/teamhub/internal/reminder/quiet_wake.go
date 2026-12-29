@@ -166,7 +166,12 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 			return err
 		}
 	}
-	return jobs.InsertTx(ctx, tx, deliverArgs{WakeID: id}, deliverInsertOpts(wake, now))
+	args := deliverArgs{WakeID: id}
+	if routineRunID.Valid && firedRoutineID.Valid {
+		args.TenantID = wake.TenantID
+		args.RoutineRunID = routineRunID.String
+	}
+	return jobs.InsertTx(ctx, tx, args, deliverInsertOpts(wake, now))
 }
 
 func deliverInsertOpts(wake Wake, now time.Time) *river.InsertOpts {
@@ -187,7 +192,9 @@ func deliverInsertOpts(wake Wake, now time.Time) *river.InsertOpts {
 }
 
 type deliverArgs struct {
-	WakeID string `json:"wake_id"`
+	WakeID       string `json:"wake_id"`
+	TenantID     string `json:"tenant_id,omitempty"`
+	RoutineRunID string `json:"routine_run_id,omitempty"`
 }
 
 func (deliverArgs) Kind() string { return "proactive.quiet_wake" }
@@ -216,7 +223,7 @@ func (w *worker) Work(ctx context.Context, job *river.Job[deliverArgs]) error {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	wait, err := Deliver(ctx, w.pool, job.Args.WakeID, nowFn(), Window)
+	wait, err := deliverWake(ctx, w.pool, job.Args, nowFn(), Window)
 	if err != nil {
 		return err
 	}
@@ -230,7 +237,16 @@ func (w *worker) Work(ctx context.Context, job *river.Job[deliverArgs]) error {
 // returns how long to wait when the Room is still in conversation, and zero
 // once delivered or when the wake was already delivered or cancelled.
 func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Time, quiet time.Duration) (time.Duration, error) {
+	return deliverWake(ctx, pool, deliverArgs{WakeID: wakeID}, now, quiet)
+}
+
+func deliverWake(ctx context.Context, pool *pgxpool.Pool, args deliverArgs, now time.Time, quiet time.Duration) (time.Duration, error) {
+	wakeID := args.WakeID
 	wake, err := store.New(pool).GetPendingWakeRoom(ctx, wakeID)
+	if errors.Is(err, pgx.ErrNoRows) && args.RoutineRunID != "" {
+		// Archived Rooms and revoked Agents are filtered from the live queue.
+		return 0, suspendUnavailableWake(ctx, pool, args, now)
+	}
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && wake.DeliveredAt.Valid {
 		return 0, nil
 	}
@@ -240,27 +256,38 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 	// Ordinary wakes need just one pass. If a quiet batch needs Tracking
 	// Items, release the Room and lock those items first, like Done and
 	// Memory. Recheck the queue under the Room lock before any writes.
-	var locks store.LockDeliveryTrackingItemsParams
+	var locks wakeLocks
 	for {
 		wait, err := deliverBatch(ctx, pool, wake.RoomID, wakeID, now, quiet, &locks)
+		if errors.Is(err, errWakeUnavailable) {
+			if args.RoutineRunID != "" {
+				return 0, suspendUnavailableWake(ctx, pool, args, now)
+			}
+			return 0, nil
+		}
 		if !errors.Is(err, errDeliveryLocksChanged) {
 			return wait, err
 		}
 	}
 }
 
+var errWakeUnavailable = errors.New("wake no longer in live queue")
 var errDeliveryLocksChanged = errors.New("quiet wake batch needs different tracking locks")
 
 // deliverBatch updates locks for the next transaction only when the due
 // batch has changed. Database errors go back to the worker unchanged.
-func deliverBatch(ctx context.Context, pool *pgxpool.Pool, roomID, wakeID string, now time.Time, quiet time.Duration, locks *store.LockDeliveryTrackingItemsParams) (time.Duration, error) {
+func deliverBatch(ctx context.Context, pool *pgxpool.Pool, roomID, wakeID string, now time.Time, quiet time.Duration, locks *wakeLocks) (time.Duration, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
-	open, err := lockDeliveryItems(ctx, queries, *locks)
+	open, err := lockDeliveryItems(ctx, queries, locks.items)
+	if err != nil {
+		return 0, err
+	}
+	routines, err := lockWakeRoutines(ctx, queries, roomID, locks.routines)
 	if err != nil {
 		return 0, err
 	}
@@ -268,8 +295,11 @@ func deliverBatch(ctx context.Context, pool *pgxpool.Pool, roomID, wakeID string
 		return 0, err
 	}
 	pending, err := queries.ListUndeliveredWakes(ctx, roomID)
-	if err != nil || !slices.ContainsFunc(pending, func(w store.ProactivePendingWake) bool { return w.ID == wakeID }) {
+	if err != nil {
 		return 0, err
+	}
+	if !slices.ContainsFunc(pending, func(w store.ProactivePendingWake) bool { return w.ID == wakeID }) {
+		return 0, errWakeUnavailable
 	}
 	last, err := queries.GetRoomLastConversationAt(ctx, roomID)
 	if err != nil {
@@ -278,90 +308,38 @@ func deliverBatch(ctx context.Context, pool *pgxpool.Pool, roomID, wakeID string
 	if wait := deliverWait(pending, now, Wait(last, now, quiet)); wait > 0 {
 		return wait, nil
 	}
-	required := deliveryLocks(pending, now)
-	if !slices.Equal(required.Ids, locks.Ids) || !slices.Equal(required.RebuildOwners, locks.RebuildOwners) {
+	required := wakeLocks{items: deliveryLocks(pending, now), routines: dueWakeRoutines(pending, now)}
+	if !slices.Equal(required.routines, locks.routines) || !slices.Equal(required.items.Ids, locks.items.Ids) || !slices.Equal(required.items.RebuildOwners, locks.items.RebuildOwners) {
 		*locks = required
 		return 0, errDeliveryLocksChanged
 	}
+	blocked := make(map[string]string)
 	deliver, snooze, err := planWakeDelivery(pending, wakeID, now, func(item store.ProactivePendingWake) (bool, error) {
-		if item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
-			exists, existErr := queries.RoomReminderExists(ctx, store.RoomReminderExistsParams{
-				ID:       item.FiredRoutineID.String,
-				TenantID: item.TenantID,
-			})
-			if existErr != nil {
-				return false, existErr
+		if item.FiredRoutineID.Valid {
+			r, exists := routines[item.FiredRoutineID.String]
+			if !exists || r.TenantID != item.TenantID {
+				return false, queries.DeletePendingWake(ctx, item.ID)
 			}
-			if !exists {
-				if delErr := queries.DeletePendingWake(ctx, item.ID); delErr != nil {
-					return false, delErr
-				}
-				return false, nil
-			}
+			return admitRoutineWake(ctx, queries, r, item, blocked)
 		}
 		authorized, err := CheckPendingWakeAuthorized(ctx, queries, item)
-		if err != nil {
-			return false, err
+		if err != nil || authorized {
+			return authorized, err
 		}
-		if !authorized {
-			if err := queries.DeletePendingWake(ctx, item.ID); err != nil {
-				return false, err
-			}
-			if item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
-				routineRecord, loadErr := queries.GetRoomReminderByIDInTenant(ctx, store.GetRoomReminderByIDInTenantParams{
-					ID:       item.FiredRoutineID.String,
-					TenantID: item.TenantID,
-				})
-				if loadErr == nil && routineRecord.FailLoudOnMissingSource {
-					sourceLabel, reconnectHint := describeRevokedWakeAuthority(item)
-					detail := formatFireDetail(fmt.Sprintf("source %q disconnected or authorization revoked", sourceLabel))
-					if item.RoutineRunID.Valid && strings.TrimSpace(item.RoutineRunID.String) != "" {
-						if _, settleErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
-							Status:       RunStatusFailedMissingSource,
-							FinishedAt:   requiredTimestamptz(now),
-							Summary:      detail,
-							ErrorMessage: detail,
-							ID:           item.RoutineRunID.String,
-							RoutineID:    routineRecord.ID,
-							TenantID:     item.TenantID,
-						}); settleErr != nil && !errors.Is(settleErr, pgx.ErrNoRows) {
-							return false, settleErr
-						}
-					}
-					if outcomeErr := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-						ID:             routineRecord.ID,
-						LastFireStatus: RunStatusFailedMissingSource,
-						LastFireAt:     requiredTimestamptz(now),
-						LastFireDetail: detail,
-					}); outcomeErr != nil {
-						return false, outcomeErr
-					}
-					if _, alertErr := postMissingSourceAlertTx(ctx, queries, routineRecord, sourceLabel, "authorization revoked or source disconnected", reconnectHint); alertErr != nil {
-						return false, alertErr
-					}
-					return false, nil
-				}
-			}
-			if item.RoutineRunID.Valid && strings.TrimSpace(item.RoutineRunID.String) != "" &&
-				item.FiredRoutineID.Valid && strings.TrimSpace(item.FiredRoutineID.String) != "" {
-				if _, settleErr := queries.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
-					Status:       RunStatusCanceled,
-					FinishedAt:   requiredTimestamptz(now),
-					Summary:      "canceled: wake authority revoked",
-					ErrorMessage: "",
-					ID:           item.RoutineRunID.String,
-					RoutineID:    item.FiredRoutineID.String,
-					TenantID:     item.TenantID,
-				}); settleErr != nil && !errors.Is(settleErr, pgx.ErrNoRows) {
-					return false, settleErr
-				}
-			}
-			return false, nil
-		}
-		return true, nil
+		return false, queries.DeletePendingWake(ctx, item.ID)
 	})
 	if err != nil {
 		return 0, err
+	}
+	if len(blocked) > 0 {
+		for _, id := range locks.routines {
+			if reason := blocked[id]; reason != "" {
+				if err := suspendWakesTx(ctx, queries, routines[id], reason, now); err != nil {
+					return 0, err
+				}
+			}
+		}
+		deliver = slices.DeleteFunc(deliver, func(w store.ProactivePendingWake) bool { return blocked[w.FiredRoutineID.String] != "" })
 	}
 	rebuild := make(map[string][]string)
 	for _, item := range deliver {
@@ -606,16 +584,6 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 
 func wakeIsExternalTrigger(explicit bool, source, webhookEndpointID string) bool {
 	return explicit || source == SourceEvent || strings.TrimSpace(webhookEndpointID) != ""
-}
-
-func describeRevokedWakeAuthority(item store.ProactivePendingWake) (sourceLabel, reconnectHint string) {
-	if item.WebhookEndpointID.Valid && strings.TrimSpace(item.WebhookEndpointID.String) != "" {
-		return "Webhook endpoint", "Automations > Webhooks"
-	}
-	if item.LocalComputerID.Valid && strings.TrimSpace(item.LocalComputerID.String) != "" {
-		return "Local Computer", "Settings > Computers"
-	}
-	return "Connected App", "Settings > Connected Apps"
 }
 
 // QueueTrackingPlanTx queues plans for the requested items still open.

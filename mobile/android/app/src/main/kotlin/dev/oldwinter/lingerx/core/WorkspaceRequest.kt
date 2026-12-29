@@ -58,7 +58,7 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
     // a client. SendMessage can enqueue locally only for this exact generation.
     return when (type) {
         "snapshot", "rooms.loadMessages", "rooms.setDraft", "rooms.sendMessage",
-        "search.query", "media.fetch", "decisions.screenshot" -> true
+        "rooms.retractMessage", "search.query", "media.fetch", "decisions.screenshot" -> true
         else -> false
     }
 }

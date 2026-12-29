@@ -266,6 +266,12 @@ SELECT EXISTS(
   SELECT 1 FROM messages
   WHERE room_id=$1::text AND author_actor_id=$2::text
     AND message_kind='conversation' AND room_seq IS NOT NULL AND card_context_message_id IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=messages.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+    )
 )::boolean
 `
 
@@ -336,7 +342,7 @@ func (q *Queries) InsertDecision(ctx context.Context, arg InsertDecisionParams) 
 const listDecisionsByMessages = `-- name: ListDecisionsByMessages :many
 SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
        request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
-       (screenshot IS NOT NULL)::boolean AS has_screenshot
+       (screenshot_media_type IS NOT NULL)::boolean AS has_screenshot
 FROM decisions
 WHERE message_id=ANY($1::text[])
 `
@@ -363,7 +369,9 @@ type ListDecisionsByMessagesRow struct {
 	HasScreenshot      bool               `json:"has_screenshot"`
 }
 
-// A card page never reads a permission card's screenshot.
+// A card page never reads a permission card's screenshot; decisions_screenshot_check
+// guarantees screenshot_media_type IS NOT NULL matches screenshot IS NOT NULL
+// without referencing the TOASTed bytea column.
 func (q *Queries) ListDecisionsByMessages(ctx context.Context, messageIds []string) ([]ListDecisionsByMessagesRow, error) {
 	rows, err := q.db.Query(ctx, listDecisionsByMessages, messageIds)
 	if err != nil {
@@ -407,7 +415,7 @@ func (q *Queries) ListDecisionsByMessages(ctx context.Context, messageIds []stri
 const listDecisionsByTenantMessages = `-- name: ListDecisionsByTenantMessages :many
 SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
        request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
-       (screenshot IS NOT NULL)::boolean AS has_screenshot
+       (screenshot_media_type IS NOT NULL)::boolean AS has_screenshot
 FROM decisions
 WHERE tenant_id=$1::text
   AND message_id=ANY($2::text[])
@@ -440,7 +448,9 @@ type ListDecisionsByTenantMessagesRow struct {
 	HasScreenshot      bool               `json:"has_screenshot"`
 }
 
-// A tenant-scoped card snapshot batch never reads a permission card's screenshot.
+// A tenant-scoped card snapshot batch never reads a permission card's screenshot;
+// decisions_screenshot_check guarantees screenshot_media_type IS NOT NULL matches
+// screenshot IS NOT NULL without referencing the TOASTed bytea column.
 func (q *Queries) ListDecisionsByTenantMessages(ctx context.Context, arg ListDecisionsByTenantMessagesParams) ([]ListDecisionsByTenantMessagesRow, error) {
 	rows, err := q.db.Query(ctx, listDecisionsByTenantMessages, arg.TenantID, arg.MessageIds)
 	if err != nil {

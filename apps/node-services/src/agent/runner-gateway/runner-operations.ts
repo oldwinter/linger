@@ -644,6 +644,7 @@ export class RunnerOperations {
       resolvedTarget,
       connection.hello.daemon_version,
       lease.queuedMs,
+      connection.mcpToolsBaselineSupported,
     );
     const operation: RunnerOperationState = new RunnerOperationState({
       target: targetForDaemon,
@@ -1378,10 +1379,11 @@ function yieldLowerRun(
   for (const operation of lower) if (operation.requestYield()) return;
 }
 
-function filterOperationTargetForDaemon(
+export function filterOperationTargetForDaemon(
   target: RunnerOperationTarget,
   daemonVersion: string,
   queueWaitMs?: number,
+  supportsMcpToolsBaseline = true,
 ): RunnerOperationTarget {
   const supportsQueueWaitMs = isComputerVersionAtLeast(
     daemonVersion,
@@ -1409,12 +1411,21 @@ function filterOperationTargetForDaemon(
       daemonVersion,
       FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
     ) && target.request.previous_session !== undefined;
+  const stripMcpBaselineIdentity =
+    !supportsMcpToolsBaseline &&
+    target.request.run_resources.mcp_servers.some(
+      (server) =>
+        server.server_id !== undefined ||
+        server.transport !== undefined ||
+        server.endpoint_fingerprint !== undefined,
+    );
   if (
     !attachQueueWaitMs &&
     !stripQueueWaitMs &&
     !stripStopHook &&
     !stripWorktreeIsolation &&
-    !stripPreviousSession
+    !stripPreviousSession &&
+    !stripMcpBaselineIdentity
   ) {
     return target;
   }
@@ -1436,6 +1447,19 @@ function filterOperationTargetForDaemon(
   }
   if (stripPreviousSession) {
     delete filteredRequest.previous_session;
+  }
+  if (stripMcpBaselineIdentity) {
+    filteredRequest.run_resources = {
+      ...filteredRequest.run_resources,
+      mcp_servers: filteredRequest.run_resources.mcp_servers.map(
+        ({
+          server_id: _serverId,
+          transport: _transport,
+          endpoint_fingerprint: _endpointFingerprint,
+          ...legacyDescriptor
+        }) => legacyDescriptor,
+      ),
+    };
   }
   return {
     ...target,

@@ -23,7 +23,10 @@ export interface LocalVaultStatus {
   readonly updated_at: string;
 }
 
+export type LocalVaultSearchMode = "all" | "filename" | "content";
+
 export interface LocalVaultSearchHit {
+  readonly matchKind?: "filename" | "content" | "both";
   readonly vault_id: string;
   readonly vault_name: string;
   readonly is_obsidian_vault: boolean;
@@ -38,6 +41,18 @@ export interface LocalVaultSearchHit {
 }
 
 export interface LocalVaultSearchResult {
+  readonly contentIndexState?:
+    | "ready"
+    | "disabled"
+    | "unavailable"
+    | "unindexed";
+  readonly degraded?: boolean;
+  readonly searchedScope?:
+    | "all"
+    | "content"
+    | "filename_only"
+    | "none"
+    | "partial";
   readonly query: string;
   readonly total_hits: number;
   readonly duration_ms: number;

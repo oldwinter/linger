@@ -1,16 +1,20 @@
 -- name: ListDecisionsByMessages :many
--- A card page never reads a permission card's screenshot.
+-- A card page never reads a permission card's screenshot; decisions_screenshot_check
+-- guarantees screenshot_media_type IS NOT NULL matches screenshot IS NOT NULL
+-- without referencing the TOASTed bytea column.
 SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
        request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
-       (screenshot IS NOT NULL)::boolean AS has_screenshot
+       (screenshot_media_type IS NOT NULL)::boolean AS has_screenshot
 FROM decisions
 WHERE message_id=ANY(sqlc.arg(message_ids)::text[]);
 
 -- name: ListDecisionsByTenantMessages :many
--- A tenant-scoped card snapshot batch never reads a permission card's screenshot.
+-- A tenant-scoped card snapshot batch never reads a permission card's screenshot;
+-- decisions_screenshot_check guarantees screenshot_media_type IS NOT NULL matches
+-- screenshot IS NOT NULL without referencing the TOASTed bytea column.
 SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
        request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
-       (screenshot IS NOT NULL)::boolean AS has_screenshot
+       (screenshot_media_type IS NOT NULL)::boolean AS has_screenshot
 FROM decisions
 WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND message_id=ANY(sqlc.arg(message_ids)::text[]);
@@ -168,6 +172,12 @@ SELECT EXISTS(
   SELECT 1 FROM messages
   WHERE room_id=sqlc.arg(room_id)::text AND author_actor_id=sqlc.arg(human_actor_id)::text
     AND message_kind='conversation' AND room_seq IS NOT NULL AND card_context_message_id IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=messages.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+    )
 )::boolean;
 
 -- name: LockHerdrAnswerDecision :one

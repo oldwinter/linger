@@ -532,6 +532,7 @@ export interface VerifyPartAndPromoteOptions extends SafePartOptions {
 }
 
 function effectivePlatform(options?: SafePartOptions): NodeJS.Platform {
+  if (process.platform === "win32") return "win32";
   return options?.platform ?? process.platform;
 }
 
@@ -540,22 +541,14 @@ function effectiveExpectedUid(options?: SafePartOptions): number | undefined {
   return options?.expectedUid ?? process.getuid?.();
 }
 
-function readOnlyNoFollowFlags(platform: NodeJS.Platform): number {
-  const noFollow = platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  return fsConstants.O_RDONLY | noFollow;
-}
-
-function writeExclusiveNoFollowFlags(platform: NodeJS.Platform): number {
-  const noFollow = platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  return (
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow
-  );
-}
-
-function readWriteAppendNoFollowFlags(platform: NodeJS.Platform): number {
-  const noFollow = platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
-  return fsConstants.O_RDWR | fsConstants.O_APPEND | noFollow;
-}
+const noFollow = (p: NodeJS.Platform): number =>
+  p === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+const readOnlyNoFollowFlags = (p: NodeJS.Platform): number =>
+  fsConstants.O_RDONLY | noFollow(p);
+const writeExclusiveNoFollowFlags = (p: NodeJS.Platform): number =>
+  fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow(p);
+const readWriteAppendNoFollowFlags = (p: NodeJS.Platform): number =>
+  fsConstants.O_RDWR | fsConstants.O_APPEND | noFollow(p);
 
 function normalizePathForCompare(p: string, isWin: boolean): string {
   const resolved = path.normalize(p);

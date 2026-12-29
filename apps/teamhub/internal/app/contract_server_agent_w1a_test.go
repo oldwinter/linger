@@ -229,10 +229,11 @@ func invokeAgentJSON(handler gin.HandlerFunc, method, target string, body any) *
 	return rec
 }
 
-func TestW1ARegistersAllTenTierCExecutors(t *testing.T) {
+func TestW1ARegistersAllTierCExecutors(t *testing.T) {
 	t.Parallel()
 	app, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
 	want := []string{
+		"mcp.tools_baseline.approve",
 		"models.custom.install",
 		"models.custom.remove",
 		"models.download",
@@ -250,7 +251,7 @@ func TestW1ARegistersAllTenTierCExecutors(t *testing.T) {
 	}
 	got := app.cliActions.RegisteredActions()
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("registered Tier C actions=%v want %v", got, want)
+		t.Fatalf("registered Tier C actions (%d)=%v want (%d)=%v", len(got), got, len(want), want)
 	}
 }
 

@@ -130,6 +130,9 @@ public final class LingerAppStore {
     }
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
+    public var inlineQuotesByRoom: [String: [InlineQuoteProvenance]] = [:]
+    public var retractedNoticesByRoom: [String: RetractedQuoteNoticeState] = [:]
+    public var retractedMessageIdsByRoom: [String: Set<String>] = [:]
     var newSessionActorID: String?
     public var roomDetailsById: [String: RoomDetailScopeDTO] = [:] {
         didSet {
@@ -320,6 +323,12 @@ public final class LingerAppStore {
     internal var activeVoiceWorkspaceLease: ActiveVoiceWorkspaceLease?
     public private(set) var companionSurfacesController: CompanionSurfacesController
     public private(set) var worldRadioController: WorldRadioController
+    public private(set) var personalPulseController: PersonalPulseController
+    public private(set) var voiceVocabularyController: VoiceVocabularyController
+    public var pulseShowQuickIdeaSheet: Bool = false
+    public var pulseQuickIdeaSheetWorkspace: WorkspaceLease?
+    public var pulseShowPreferencesSheet: Bool = false
+    public var pulsePreferencesSheetWorkspace: WorkspaceLease?
     public var commuteCreationTarget: (roomId: String, messageId: String)?
     public var debugOpenPinnedCardEditor: Bool = false
 
@@ -501,6 +510,20 @@ public final class LingerAppStore {
             audioSession: audioMgr,
             featureConfig: radioConfig,
             isDemoMode: { launchConfig.demoMode },
+            languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
+        self.personalPulseController = PersonalPulseController(
+            bridge: bridge,
+            workspaceProvider: { nil },
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
+        self.voiceVocabularyController = VoiceVocabularyController(
+            bridge: bridge,
+            workspaceProvider: { nil },
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
             languageProvider: { launchConfig.initialLanguage ?? .system }
         )
         let labsStore = ExperimentalFeaturesStore()
@@ -726,6 +749,28 @@ public final class LingerAppStore {
             audioSession: audioMgr,
             featureConfig: radioConfig,
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
+        self.personalPulseController = PersonalPulseController(
+            bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() },
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
+        self.voiceVocabularyController = VoiceVocabularyController(
+            bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() },
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },
             onToast: { [weak self] message, isError in
                 self?.showToast(message, isError: isError)
@@ -2448,6 +2493,8 @@ public final class LingerAppStore {
                     await self.handleWave7DirtyScopes(legacyDirty)
                 case "terminals.output":
                     self.handleWave7TerminalOutputEvent(envelope.data)
+                case "message.retracted":
+                    self.handleMessageRetractedEvent(envelope.data)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

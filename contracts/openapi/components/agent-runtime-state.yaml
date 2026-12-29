@@ -1515,12 +1515,14 @@ components:
         - timeout
         - credentials_missing
         - policy_blocked
+        - tools_changed
       x-enum-varnames:
         [
           AgentRuntimeMcpFailureReasonStartFailed,
           AgentRuntimeMcpFailureReasonTimeout,
           AgentRuntimeMcpFailureReasonCredentialsMissing,
           AgentRuntimeMcpFailureReasonPolicyBlocked,
+          AgentRuntimeMcpFailureReasonToolsChanged,
         ]
       description: Structured cause of a bound MCP server failure; never derived from prose matching.
     AgentRuntimeMcpDiagnosisStatus:

@@ -387,6 +387,9 @@ func collectProviderIDFieldSlots(parent map[string]any, key string, trusted opaq
 		appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 		return
 	}
+	if len(raw) <= 4096 {
+		appendCompactTokenSubScans(raw, trusted, slots)
+	}
 	appendScalarInspectionSlots(raw, 0, trusted, slots)
 }
 

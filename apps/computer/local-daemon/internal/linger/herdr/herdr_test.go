@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -145,28 +146,55 @@ func (s *fakeServer) methods() []string {
 
 func TestLocateUsesTheTerminalPathAndTheCLISocketDefault(t *testing.T) {
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "herdr"), []byte("#!/bin/sh\necho herdr 0.9.5\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	home := t.TempDir()
-	if _, ok := Locate(map[string]string{"PATH": "/nonexistent", "HOME": home}); ok {
-		t.Fatal("herdr found without being on PATH")
+	defaultSock := filepath.Join(home, ".config", "herdr", "herdr.sock")
+
+	if runtime.GOOS == "windows" {
+		stub := filepath.Join(bin, "herdr.cmd")
+		if err := os.WriteFile(stub, []byte("@echo off\r\necho herdr 0.9.5\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := Locate(map[string]string{"PATH": bin, "HOME": home}); ok {
+			t.Fatal("herdr Locate must report unsupported on Windows")
+		}
+		installation := Installation{Executable: stub, Socket: defaultSock}
+		if installation.Running() {
+			t.Fatal("a missing socket is not a running server")
+		}
+		if version := installation.Version(t.Context()); version != "0.9.5" {
+			t.Fatalf("version=%q", version)
+		}
+	} else {
+		if err := os.WriteFile(filepath.Join(bin, "herdr"), []byte("#!/bin/sh\necho herdr 0.9.5\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := Locate(map[string]string{"PATH": "/nonexistent", "HOME": home}); ok {
+			t.Fatal("herdr found without being on PATH")
+		}
+		installation, ok := Locate(map[string]string{"PATH": "/nonexistent:" + bin, "HOME": home})
+		if !ok || installation.Executable != filepath.Join(bin, "herdr") || installation.Socket != defaultSock {
+			t.Fatalf("installation=%+v ok=%v", installation, ok)
+		}
+		if installation.Running() {
+			t.Fatal("a missing socket is not a running server")
+		}
+		if version := installation.Version(t.Context()); version != "0.9.5" {
+			t.Fatalf("version=%q", version)
+		}
 	}
-	installation, ok := Locate(map[string]string{"PATH": "/nonexistent:" + bin, "HOME": home})
-	if !ok || installation.Executable != filepath.Join(bin, "herdr") || installation.Socket != filepath.Join(home, ".config", "herdr", "herdr.sock") {
-		t.Fatalf("installation=%+v ok=%v", installation, ok)
-	}
-	if installation.Running() {
-		t.Fatal("a missing socket is not a running server")
-	}
-	if version := installation.Version(t.Context()); version != "0.9.5" {
-		t.Fatalf("version=%q", version)
-	}
+
+	xdgDir := filepath.Join(home, "xdg")
+	customSock := filepath.Join(home, "run", "herdr.sock")
 	for environment, want := range map[[2]string]string{
-		{"XDG_CONFIG_HOME", "/xdg"}:              "/xdg/herdr/herdr.sock",
-		{"HERDR_SOCKET_PATH", "/run/herdr.sock"}: "/run/herdr.sock",
+		{"", ""}:                          defaultSock,
+		{"XDG_CONFIG_HOME", xdgDir}:       filepath.Join(xdgDir, "herdr", "herdr.sock"),
+		{"HERDR_SOCKET_PATH", customSock}: customSock,
 	} {
-		if got := SocketPath(map[string]string{"HOME": home, environment[0]: environment[1]}); got != want {
+		env := map[string]string{"HOME": home}
+		if environment[0] != "" {
+			env[environment[0]] = environment[1]
+		}
+		if got := SocketPath(env); got != want {
 			t.Fatalf("%s: socket=%q, want %q", environment[0], got, want)
 		}
 	}

@@ -627,7 +627,7 @@ WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
             ON registration.actor_id = sponsored_assignment.actor_id
            AND registration.tenant_id = wi.tenant_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = sqlc.arg(owner_actor_id)::text
       )
   )
 ORDER BY wi.updated_at DESC, wi.id DESC
@@ -778,6 +778,12 @@ WHERE msg.tenant_id = sqlc.arg(tenant_id)::text
   AND msg.message_kind = 'conversation'
   AND msg.card_context_message_id IS NULL
   AND char_length(btrim(msg.body)) >= 6
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=msg.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND msg.created_at >= sqlc.arg(start_at)::timestamptz
   AND msg.created_at < sqlc.arg(end_at)::timestamptz
 ORDER BY msg.created_at DESC, msg.id DESC
@@ -1340,6 +1346,12 @@ WHERE msg.tenant_id = sqlc.arg(tenant_id)::text
   AND msg.message_kind = 'conversation'
   AND msg.card_context_message_id IS NULL
   AND char_length(btrim(msg.body)) >= 6
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=msg.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND NOT EXISTS (
       SELECT 1 FROM public.work_item_room_links work_room
       WHERE work_room.tenant_id = msg.tenant_id

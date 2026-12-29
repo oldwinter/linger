@@ -17,7 +17,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.net.URI
-import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -102,6 +101,7 @@ object PairUriPreviewParser {
     private const val MAX_QUERY_PARAMS = 32
     private const val MAX_QUERY_KEY_LENGTH = 64
     private const val MAX_QUERY_VALUE_LENGTH = 2048
+    private const val MAX_RELAY_DATA_QUERY_VALUE_LENGTH = MAX_URI_LENGTH
     private const val DEFAULT_COMPANION_PORT = 48210
     private val HEX_64_RE = Regex("^[0-9a-fA-F]{64}$")
     private val ID_SEGMENT_RE = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -136,7 +136,9 @@ object PairUriPreviewParser {
     )
 
     fun parse(rawUri: String): PendingPairConfirmation? {
-        val trimmed = trimGoSpace(rawUri)
+        if (rawUri.isEmpty() || rawUri.toByteArray(StandardCharsets.UTF_8).size > MAX_URI_LENGTH) return null
+        if (containsUnsafeChars(rawUri)) return null
+        val trimmed = rawUri.trim { it == ' ' }
         if (!hasValidBasicShape(trimmed)) return null
 
         val schemeSep = trimmed.indexOf("://")
@@ -149,7 +151,7 @@ object PairUriPreviewParser {
         if (queryIdx < 0) return null
 
         val authorityAndPath = afterScheme.substring(0, queryIdx)
-        if (authorityAndPath.contains('@') || authorityAndPath.contains(':')) return null
+        if (authorityAndPath.contains('@') || authorityAndPath.contains(':') || authorityAndPath.contains('\\')) return null
         val slashIdx = authorityAndPath.indexOf('/')
         val hostPart = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
         val pathPart = if (slashIdx >= 0) authorityAndPath.substring(slashIdx) else ""
@@ -183,7 +185,7 @@ object PairUriPreviewParser {
         val authority = authorityAndPath.substringBefore('/').lowercase(Locale.ROOT)
         if (authority.isEmpty() || authority.contains(':')) return false
         if (authority == "pair") {
-            return parse(trimmed) != null
+            return parse(rawUri) != null
         }
         if (authority !in SUPPORTED_NON_PAIR_HOSTS) return false
         val path = authorityAndPath.substringAfter('/', "")
@@ -569,64 +571,107 @@ object PairUriPreviewParser {
 
         val (hostKeyOk, hostKeyRaw) = readOptionalJsonString(obj, "host_key")
         if (!hostKeyOk) return null
-        val rawHostKey = hostKeyRaw.orEmpty().trim()
-        if (containsUnsafeChars(rawHostKey)) return null
+        val hostKeyStr = hostKeyRaw.orEmpty()
+        if (containsUnsafeChars(hostKeyStr)) return null
+        val rawHostKey = trimGoSpace(hostKeyStr)
         val hostKeyBytes = decode32ByteKey(rawHostKey) ?: return null
 
         val (inviteOk, inviteRaw) = readOptionalJsonString(obj, "invite")
         if (!inviteOk) return null
-        val invite = inviteRaw.orEmpty().trim()
+        val inviteStr = inviteRaw.orEmpty()
+        if (containsUnsafeChars(inviteStr)) return null
+        val invite = trimGoSpace(inviteStr)
         if (!isSafeToken(invite)) return null
 
         val (nameOk, nameRaw) = readOptionalJsonString(obj, "name")
         if (!nameOk) return null
-        val rawName = nameRaw.orEmpty().trim()
-        if (containsUnsafeChars(rawName)) return null
+        val nameStr = nameRaw.orEmpty()
+        if (containsUnsafeChars(nameStr)) return null
+        val rawName = trimGoSpace(nameStr)
 
-        val (expiresOk, _) = readOptionalJsonString(obj, "expires_at")
-        if (!expiresOk) return null
+        val (expiresOk, expiresRaw) = readOptionalJsonString(obj, "expires_at")
+        if (!expiresOk || containsUnsafeChars(expiresRaw.orEmpty())) return null
 
         val (singleRelayOk, singleRelayRaw) = readOptionalJsonString(obj, "relay")
         if (!singleRelayOk) return null
-        val singleRelay = singleRelayRaw.orEmpty().trim().trimEnd('/')
+        val singleRelayStr = singleRelayRaw.orEmpty()
+        if (containsUnsafeChars(singleRelayStr)) return null
+        val singleRelay = trimGoSpace(singleRelayStr).trimEnd('/')
         if (singleRelay.isNotEmpty() && !isValidEndpointUrl(singleRelay)) return null
 
         val rawRelays = obj["relays"]
         if (rawRelays != null && rawRelays !is JsonNull && rawRelays !is JsonArray) return null
         val relayUrls = mutableListOf<String>()
         if (rawRelays is JsonArray) {
+            val seenPinSetsByKey = HashMap<String, List<String>>()
+            val seenStaticKeysByKey = HashMap<String, String>()
             for (item in rawRelays) {
                 if (item is JsonNull) return null
                 val entry = item as? JsonObject ?: return null
                 val (idOk, idRaw) = readOptionalJsonString(entry, "id")
-                val (labelOk, _) = readOptionalJsonString(entry, "label")
+                val (labelOk, labelRaw) = readOptionalJsonString(entry, "label")
                 val (urlOk, urlRaw) = readOptionalJsonString(entry, "url")
                 val (staticKeyOk, staticKeyRaw) = readOptionalJsonString(entry, "static_public_key")
                 if (!idOk || !labelOk || !urlOk || !staticKeyOk) return null
 
+                val idStr = idRaw.orEmpty()
+                val labelStr = labelRaw.orEmpty()
+                val urlStr = urlRaw.orEmpty()
+                val staticKeyStr = staticKeyRaw.orEmpty()
+                if (
+                    containsUnsafeChars(idStr) ||
+                    containsUnsafeChars(labelStr) ||
+                    containsUnsafeChars(urlStr) ||
+                    containsUnsafeChars(staticKeyStr)
+                ) {
+                    return null
+                }
+
                 val rawPins = entry["spki_pins"]
                 if (rawPins != null && rawPins !is JsonNull && rawPins !is JsonArray) return null
-                val hasPins = (rawPins as? JsonArray)?.let { pinsArr ->
-                    for (pinItem in pinsArr) {
+                val canonicalPins = mutableListOf<String>()
+                if (rawPins is JsonArray) {
+                    for (pinItem in rawPins) {
                         val pinPrim = pinItem as? JsonPrimitive ?: return null
-                        if (!pinPrim.isString || pinPrim.content.trim().isEmpty()) return null
+                        if (!pinPrim.isString) return null
+                        val pinStr = pinPrim.content
+                        if (containsUnsafeChars(pinStr)) return null
+                        val digest = parseSpkiPin(pinStr) ?: return null
+                        canonicalPins += Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
                     }
-                    pinsArr.isNotEmpty()
-                } == true
+                }
+                val hasPins = canonicalPins.isNotEmpty()
 
-                val id = idRaw.orEmpty().trim()
-                val url = urlRaw.orEmpty().trim().trimEnd('/')
-                val staticKey = staticKeyRaw.orEmpty().trim()
+                val id = trimGoSpace(idStr)
+                val url = trimGoSpace(urlStr).trimEnd('/')
+                val staticKey = trimGoSpace(staticKeyStr)
                 if (url.isEmpty()) {
                     if (hasPins || staticKey.isNotEmpty()) return null
                     continue
                 }
                 if (!isValidEndpointUrl(url)) return null
+                val canonEndpointKey = normalizeRelayEndpointKey(url) ?: return null
                 if (hasPins) {
                     val lower = url.lowercase(Locale.ROOT)
                     if (!lower.startsWith("wss://") && !lower.startsWith("https://")) return null
+                    val canonPinSet = canonicalPins.distinct().sorted()
+                    val existingPins = seenPinSetsByKey[canonEndpointKey]
+                    if (existingPins != null) {
+                        if (existingPins != canonPinSet) return null
+                    } else {
+                        seenPinSetsByKey[canonEndpointKey] = canonPinSet
+                    }
                 }
-                if (staticKey.isNotEmpty() && decode32ByteKey(staticKey) == null) return null
+                if (staticKey.isNotEmpty()) {
+                    val decodedKey = decode32ByteKey(staticKey) ?: return null
+                    val canonStaticKey = Base64.getUrlEncoder().withoutPadding().encodeToString(decodedKey)
+                    val existingKey = seenStaticKeysByKey[canonEndpointKey]
+                    if (existingKey != null) {
+                        if (existingKey != canonStaticKey) return null
+                    } else {
+                        seenStaticKeysByKey[canonEndpointKey] = canonStaticKey
+                    }
+                }
                 if (isEligibleAdvertisedRelay(id, url) && url !in relayUrls) {
                     relayUrls += url
                 }
@@ -642,7 +687,8 @@ object PairUriPreviewParser {
             if (item is JsonNull) return null
             val prim = item as? JsonPrimitive ?: return null
             if (!prim.isString) return null
-            val url = prim.content.trim().trimEnd('/')
+            if (containsUnsafeChars(prim.content)) return null
+            val url = trimGoSpace(prim.content).trimEnd('/')
             if (url.isNotEmpty()) {
                 if (!isValidEndpointUrl(url)) return null
                 if (url !in lanUrls) lanUrls += url
@@ -656,7 +702,8 @@ object PairUriPreviewParser {
             if (item is JsonNull) return null
             val prim = item as? JsonPrimitive ?: return null
             if (!prim.isString) return null
-            val url = prim.content.trim().trimEnd('/')
+            if (containsUnsafeChars(prim.content)) return null
+            val url = trimGoSpace(prim.content).trimEnd('/')
             if (url.isNotEmpty()) {
                 if (!isValidEndpointUrl(url)) return null
                 if (url !in vpnUrls) vpnUrls += url
@@ -665,7 +712,7 @@ object PairUriPreviewParser {
 
         if (relayUrls.isEmpty() && lanUrls.isEmpty() && vpnUrls.isEmpty()) return null
 
-        val hostName = rawName.ifBlank { "Desktop" }.take(128)
+        val hostName = truncateUtf8Bytes(rawName.ifEmpty { "Desktop" }, 128)
         val keyShortCode = formatGroupedHex(sha256(hostKeyBytes))
 
         val mode: PairConfirmationMode
@@ -717,30 +764,28 @@ object PairUriPreviewParser {
         rawUri: String,
         params: Map<String, String>,
     ): PendingPairConfirmation? {
-        if (params["v"]?.trim() != "1") return null
+        if (trimGoSpace(params["v"].orEmpty()) != "1") return null
 
-        val host = params["host"]?.trim().orEmpty()
+        val host = trimGoSpace(params["host"].orEmpty())
         if (!isValidHost(host)) return null
 
-        val portStr = params["port"]?.trim().orEmpty()
+        val portStr = trimGoSpace(params["port"].orEmpty())
         val port = if (portStr.isEmpty()) {
             DEFAULT_COMPANION_PORT
         } else {
-            val parsedPort = portStr.toIntOrNull() ?: return null
-            if (parsedPort !in 1..65535) return null
-            parsedPort
+            parseStrictPort(portStr) ?: return null
         }
 
-        val tlsEnabled = when (params["tls"]?.trim()) {
+        val tlsEnabled = when (trimGoSpace(params["tls"].orEmpty())) {
             "1", "true" -> true
             "0", "false" -> false
             else -> return null
         }
 
-        val code = params["code"]?.trim().orEmpty()
+        val code = trimGoSpace(params["code"].orEmpty())
         if (!isSafeToken(code)) return null
 
-        val fpRaw = params["fp"]?.trim().orEmpty()
+        val fpRaw = trimGoSpace(params["fp"].orEmpty())
         val fpShort = if (fpRaw.isNotEmpty()) {
             val digest = decodeSpkiFingerprint(fpRaw) ?: return null
             formatGroupedHex(digest)
@@ -749,13 +794,13 @@ object PairUriPreviewParser {
             null
         }
 
-        val tsHost = params["ts"]?.trim().orEmpty()
+        val tsHost = trimGoSpace(params["ts"].orEmpty())
         if (tsHost.isNotEmpty() && !isValidHost(tsHost)) return null
 
-        val relayUrl = params["relay"]?.trim()?.trimEnd('/').orEmpty()
+        val relayUrl = trimGoSpace(params["relay"].orEmpty()).trimEnd('/')
         if (relayUrl.isNotEmpty() && !isValidEndpointUrl(relayUrl)) return null
 
-        val hostKeyRaw = params["host_key"]?.trim().orEmpty()
+        val hostKeyRaw = trimGoSpace(params["host_key"].orEmpty())
         val keyShort = if (hostKeyRaw.isNotEmpty()) {
             val keyBytes = decode32ByteKey(hostKeyRaw) ?: return null
             formatGroupedHex(sha256(keyBytes))
@@ -763,7 +808,7 @@ object PairUriPreviewParser {
             null
         }
 
-        val name = params["name"]?.trim().orEmpty().ifBlank { host }.take(128)
+        val name = truncateUtf8Bytes(trimGoSpace(params["name"].orEmpty()).ifEmpty { host }, 128)
         val scheme = if (tlsEnabled) "https" else "http"
         val targetAddress = "$scheme://${formatHostPort(host, port)}"
         val additionalEndpoints = buildList {
@@ -799,7 +844,7 @@ object PairUriPreviewParser {
     }
 
     private fun hasValidBasicShape(raw: String): Boolean {
-        if (raw.isEmpty() || raw.length > MAX_URI_LENGTH) return false
+        if (raw.isEmpty() || raw.toByteArray(StandardCharsets.UTF_8).size > MAX_URI_LENGTH) return false
         if (raw.contains('#')) return false
         if (containsUnsafeChars(raw)) return false
         return true
@@ -816,9 +861,10 @@ object PairUriPreviewParser {
             val eqIdx = part.indexOf('=')
             val rawKey = if (eqIdx >= 0) part.substring(0, eqIdx) else part
             val rawVal = if (eqIdx >= 0) part.substring(eqIdx + 1) else ""
-            val key = decodeQueryComponent(rawKey) ?: return null
-            val value = decodeQueryComponent(rawVal) ?: return null
-            if (key.isEmpty() || key.length > MAX_QUERY_KEY_LENGTH || value.length > MAX_QUERY_VALUE_LENGTH) {
+            val (key, keyByteLen) = decodeStrictQueryComponent(rawKey) ?: return null
+            val (value, valueByteLen) = decodeStrictQueryComponent(rawVal) ?: return null
+            val maxValueLen = if (key == "d") MAX_RELAY_DATA_QUERY_VALUE_LENGTH else MAX_QUERY_VALUE_LENGTH
+            if (key.isEmpty() || keyByteLen > MAX_QUERY_KEY_LENGTH || valueByteLen > maxValueLen) {
                 return null
             }
             if (containsUnsafeChars(key) || containsUnsafeChars(value)) return null
@@ -829,11 +875,32 @@ object PairUriPreviewParser {
         return out
     }
 
-    private fun decodeQueryComponent(raw: String): String? =
-        runCatching { URLDecoder.decode(raw, StandardCharsets.UTF_8.name()) }.getOrNull()
+    private fun isBase64UrlChar(ch: Char): Boolean =
+        ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '_'
 
-    private fun decodeBase64Url(raw: String): ByteArray? =
-        runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull()
+    private fun isStdBase64Char(ch: Char): Boolean =
+        ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '+' || ch == '/'
+
+    private fun decodeBase64Url(raw: String): ByteArray? {
+        if (raw.isEmpty()) return null
+        var padIdx = -1
+        for (i in raw.indices) {
+            val ch = raw[i]
+            when {
+                isBase64UrlChar(ch) -> if (padIdx >= 0) return null
+                ch == '=' -> if (padIdx < 0) padIdx = i
+                else -> return null
+            }
+        }
+        if (padIdx >= 0) {
+            if (raw.length % 4 != 0) return null
+            val padCount = raw.length - padIdx
+            if (padCount !in 1..2) return null
+        } else if (raw.length % 4 == 1) {
+            return null
+        }
+        return runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull()
+    }
 
     private fun decodeSpkiFingerprint(fp: String): ByteArray? {
         if (fp.length != 43 || fp.contains('=')) return null
@@ -841,18 +908,66 @@ object PairUriPreviewParser {
         return bytes.takeIf { it.size == 32 }
     }
 
+    private fun stripSpkiPinPrefix(trimmed: String): String {
+        if (trimmed.startsWith("sha256//")) {
+            val rest = trimmed.removePrefix("sha256//")
+            return if (rest.length == 43 && rest.endsWith('=')) "/$rest" else rest
+        }
+        if (trimmed.startsWith("sha256/")) return trimmed.removePrefix("sha256/")
+        if (trimmed.startsWith("sha256:")) return trimmed.removePrefix("sha256:")
+        return trimmed
+    }
+
+    private fun parseSpkiPin(raw: String): ByteArray? {
+        if (containsUnsafeChars(raw)) return null
+        val trimmed = stripSpkiPinPrefix(trimGoSpace(raw))
+        if (trimmed.isEmpty()) return null
+        val digest = when (trimmed.length) {
+            43 -> {
+                if (!trimmed.all(::isBase64UrlChar)) return null
+                runCatching { Base64.getUrlDecoder().decode(trimmed) }.getOrNull()
+            }
+            44 -> {
+                if (trimmed[43] != '=' || !trimmed.substring(0, 43).all(::isStdBase64Char)) return null
+                runCatching { Base64.getDecoder().decode(trimmed) }.getOrNull()
+            }
+            64 -> {
+                if (!HEX_64_RE.matches(trimmed)) return null
+                ByteArray(32) { idx ->
+                    trimmed.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+                }
+            }
+            else -> return null
+        } ?: return null
+        return digest.takeIf { it.size == 32 }
+    }
+
     internal fun decode32ByteKey(raw: String): ByteArray? {
-        if (raw.isEmpty()) return null
-        if (HEX_64_RE.matches(raw)) {
+        if (raw.isEmpty() || containsUnsafeChars(raw)) return null
+        if (raw.length == 64 && HEX_64_RE.matches(raw)) {
             return ByteArray(32) { idx ->
                 raw.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
             }
         }
-        val candidates = listOf(
-            runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull(),
-            runCatching { Base64.getDecoder().decode(raw) }.getOrNull(),
-        )
-        return candidates.firstOrNull { it != null && it.size == 32 }
+        val bytes = when (raw.length) {
+            43 -> when {
+                raw.all(::isBase64UrlChar) -> runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull()
+                raw.all(::isStdBase64Char) -> runCatching { Base64.getDecoder().decode(raw) }.getOrNull()
+                else -> null
+            }
+            44 -> if (raw[43] == '=') {
+                val body = raw.substring(0, 43)
+                when {
+                    body.all(::isBase64UrlChar) -> runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull()
+                    body.all(::isStdBase64Char) -> runCatching { Base64.getDecoder().decode(raw) }.getOrNull()
+                    else -> null
+                }
+            } else {
+                null
+            }
+            else -> null
+        }
+        return bytes?.takeIf { it.size == 32 }
     }
 
     private fun sha256(bytes: ByteArray): ByteArray =
@@ -876,19 +991,124 @@ object PairUriPreviewParser {
     private fun isSafeToken(token: String): Boolean =
         token.isNotEmpty() && token.length <= 256 && token.all { it.code in 0x21..0x7E }
 
-    private fun isValidHost(host: String): Boolean {
-        if (host.isEmpty() || host.length > 253) return false
-        for (ch in host) {
-            if (ch <= ' ' || ch == '/' || ch == '\\' || ch == '@' || ch == '?' || ch == '#') {
-                return false
+    private fun parseStrictPort(portPart: String): Int? {
+        if (portPart.isEmpty() || !portPart.all { it in '0'..'9' }) return null
+        val trimmed = portPart.trimStart('0')
+        if (trimmed.isEmpty() || trimmed.length > 5) return null
+        val port = trimmed.toIntOrNull() ?: return null
+        return port.takeIf { it in 1..65535 }
+    }
+
+    private fun parseIpv6(raw: String): IntArray? {
+        if (raw.isEmpty() || raw.length > 253 || !raw.contains(':')) return null
+        for (ch in raw) {
+            if (ch !in '0'..'9' && ch !in 'a'..'f' && ch !in 'A'..'F' && ch != ':' && ch != '.') {
+                return null
             }
         }
-        if (host.startsWith('[') && host.endsWith(']')) {
-            val inner = host.substring(1, host.length - 1)
-            return inner.isNotEmpty() && inner.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+        val doubleColonIdx = raw.indexOf("::")
+        if (doubleColonIdx >= 0 && raw.indexOf("::", doubleColonIdx + 2) >= 0) return null
+        val leftPart = if (doubleColonIdx >= 0) raw.substring(0, doubleColonIdx) else raw
+        val rightPart = if (doubleColonIdx >= 0) raw.substring(doubleColonIdx + 2) else null
+
+        if (leftPart.startsWith(':') || leftPart.endsWith(':')) return null
+        if (rightPart != null && (rightPart.startsWith(':') || rightPart.endsWith(':'))) return null
+
+        fun parseSegmentGroups(segment: String, allowIpv4Tail: Boolean): List<Int>? {
+            if (segment.isEmpty()) return emptyList()
+            val tokens = segment.split(':')
+            val groups = ArrayList<Int>(tokens.size + 1)
+            for (i in tokens.indices) {
+                val tok = tokens[i]
+                if (tok.isEmpty()) return null
+                if (tok.contains('.')) {
+                    if (!allowIpv4Tail || i != tokens.lastIndex) return null
+                    val octets = parseIpv4(tok) ?: return null
+                    groups += (octets[0] shl 8) or octets[1]
+                    groups += (octets[2] shl 8) or octets[3]
+                } else {
+                    if (tok.length > 4) return null
+                    var v = 0
+                    for (ch in tok) {
+                        val n = hexNibble(ch)
+                        if (n < 0) return null
+                        v = (v shl 4) or n
+                    }
+                    groups += v
+                }
+            }
+            return groups
         }
-        if (host.contains(':')) {
-            return host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+
+        val leftGroups = parseSegmentGroups(leftPart, allowIpv4Tail = rightPart == null) ?: return null
+        val rightGroups = if (rightPart != null) {
+            parseSegmentGroups(rightPart, allowIpv4Tail = true) ?: return null
+        } else {
+            emptyList()
+        }
+
+        val out = IntArray(8)
+        if (rightPart == null) {
+            if (leftGroups.size != 8) return null
+            for (i in 0 until 8) out[i] = leftGroups[i]
+        } else {
+            val missing = 8 - leftGroups.size - rightGroups.size
+            if (missing < 1) return null
+            for (i in leftGroups.indices) out[i] = leftGroups[i]
+            val rightStart = leftGroups.size + missing
+            for (i in rightGroups.indices) out[rightStart + i] = rightGroups[i]
+        }
+        return out
+    }
+
+    private fun canonicalizeIpv6(hextets: IntArray): String {
+        if (
+            hextets[0] == 0 && hextets[1] == 0 && hextets[2] == 0 &&
+            hextets[3] == 0 && hextets[4] == 0 && hextets[5] == 0xFFFF
+        ) {
+            val a = hextets[6] ushr 8
+            val b = hextets[6] and 0xFF
+            val c = hextets[7] ushr 8
+            val d = hextets[7] and 0xFF
+            return "::ffff:$a.$b.$c.$d"
+        }
+        var bestStart = -1
+        var bestLen = 1
+        var i = 0
+        while (i < 8) {
+            if (hextets[i] == 0) {
+                val start = i
+                while (i < 8 && hextets[i] == 0) i++
+                val len = i - start
+                if (len > bestLen) {
+                    bestStart = start
+                    bestLen = len
+                }
+            } else {
+                i++
+            }
+        }
+        val sb = StringBuilder()
+        var idx = 0
+        while (idx < 8) {
+            if (idx == bestStart) {
+                sb.append("::")
+                idx += bestLen
+            } else {
+                if (sb.isNotEmpty() && sb[sb.length - 1] != ':') sb.append(':')
+                sb.append(Integer.toHexString(hextets[idx]))
+                idx++
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun isValidNonIpv6Host(host: String): Boolean {
+        if (host.isEmpty() || host.length > 253 || containsUnsafeChars(host)) return false
+        for (ch in host) {
+            if (ch <= ' ' || ch == '/' || ch == '\\' || ch == '@' || ch == '?' || ch == '#' || ch == ':' || ch == '[' || ch == ']') {
+                return false
+            }
         }
         if (parseIpv4(host) != null) return true
         val trimmedDot = host.removeSuffix(".")
@@ -903,37 +1123,149 @@ object PairUriPreviewParser {
         }
     }
 
-    private fun isValidEndpointUrl(raw: String): Boolean {
-        if (raw.isEmpty() || containsUnsafeChars(raw)) return false
-        val uri = runCatching { URI(raw) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-        if (scheme !in setOf("ws", "wss", "http", "https")) return false
-        if (uri.userInfo != null) return false
-        val rawAuthority = uri.rawAuthority.orEmpty()
-        if (rawAuthority.isEmpty() || rawAuthority.contains('@')) return false
-        val afterHost = if (rawAuthority.startsWith('[')) {
-            val closeBracket = rawAuthority.indexOf(']')
-            if (closeBracket < 0) return false
-            rawAuthority.substring(closeBracket + 1)
+    private fun isValidHost(host: String): Boolean {
+        if (host.isEmpty() || host.length > 253 || containsUnsafeChars(host)) return false
+        for (ch in host) {
+            if (ch <= ' ' || ch == '/' || ch == '\\' || ch == '@' || ch == '?' || ch == '#' || ch == '[' || ch == ']') {
+                return false
+            }
+        }
+        if (host.contains(':')) {
+            return parseIpv6(host) != null
+        }
+        return isValidNonIpv6Host(host)
+    }
+
+    private data class EndpointUrlParts(
+        val scheme: String,
+        val canonicalHost: String,
+        val isIpv6: Boolean,
+        val port: Int?,
+    )
+
+    private fun truncateUtf8Bytes(s: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || s.isEmpty()) return ""
+        var totalBytes = 0
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val utf8Len = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (totalBytes + utf8Len > maxBytes) break
+            totalBytes += utf8Len
+            i += charCount
+        }
+        return s.substring(0, i)
+    }
+
+    private fun hasDisallowedEndpointPathQueryChars(s: String): Boolean {
+        for (ch in s) {
+            when (ch) {
+                ' ', '"', '#', '<', '>', '[', '\\', ']', '^', '`', '{', '|', '}' -> return true
+            }
+        }
+        return false
+    }
+
+    private fun hasValidPercentEscapes(s: String): Boolean {
+        var i = 0
+        while (i < s.length) {
+            if (s[i] == '%') {
+                if (i + 2 >= s.length || hexNibble(s[i + 1]) < 0 || hexNibble(s[i + 2]) < 0) {
+                    return false
+                }
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return true
+    }
+
+    private fun parseEndpointUrlParts(raw: String): EndpointUrlParts? {
+        if (raw.isEmpty() || containsUnsafeChars(raw)) return null
+        if (raw.contains(' ') || raw.contains('\\') || raw.contains('#')) return null
+        val schemeSep = raw.indexOf("://")
+        if (schemeSep <= 0) return null
+        val scheme = raw.substring(0, schemeSep).lowercase(Locale.ROOT)
+        if (scheme !in setOf("ws", "wss", "http", "https")) return null
+
+        val afterScheme = raw.substring(schemeSep + 3)
+        val pathStart = afterScheme.indexOfAny(charArrayOf('/', '?'))
+        val authority = if (pathStart >= 0) afterScheme.substring(0, pathStart) else afterScheme
+        val pathAndQuery = if (pathStart >= 0) afterScheme.substring(pathStart) else ""
+        if (authority.isEmpty() || authority.contains('@')) return null
+
+        val canonicalHost: String
+        val isIpv6: Boolean
+        val afterHost: String
+        if (authority.startsWith('[')) {
+            val closeBracket = authority.indexOf(']')
+            if (closeBracket < 0) return null
+            val inner = authority.substring(1, closeBracket)
+            val hextets = parseIpv6(inner) ?: return null
+            canonicalHost = canonicalizeIpv6(hextets)
+            isIpv6 = true
+            afterHost = authority.substring(closeBracket + 1)
         } else {
-            val colonIdx = rawAuthority.indexOf(':')
-            if (colonIdx < 0) "" else rawAuthority.substring(colonIdx)
+            val colonIdx = authority.indexOf(':')
+            val hostPart = if (colonIdx >= 0) authority.substring(0, colonIdx) else authority
+            afterHost = if (colonIdx >= 0) authority.substring(colonIdx) else ""
+            if (!isValidNonIpv6Host(hostPart)) return null
+            val lowerHost = hostPart.lowercase(Locale.ROOT)
+            canonicalHost = if (lowerHost.endsWith('.') && !lowerHost.endsWith("..")) {
+                val candidate = lowerHost.dropLast(1)
+                if (candidate.isEmpty()) return null
+                if (parseIpv4(candidate) == null) candidate else lowerHost
+            } else {
+                lowerHost
+            }
+            isIpv6 = false
         }
-        if (afterHost.isNotEmpty()) {
-            if (!afterHost.startsWith(':')) return false
-            val portPart = afterHost.substring(1)
-            if (portPart.isEmpty() || !portPart.all { it in '0'..'9' }) return false
-            val parsedPort = portPart.toIntOrNull() ?: return false
-            if (parsedPort !in 1..65535 || uri.port != parsedPort) return false
-        } else if (uri.port != -1) {
-            return false
+
+        val port: Int? = if (afterHost.isEmpty()) {
+            null
+        } else {
+            if (!afterHost.startsWith(':')) return null
+            parseStrictPort(afterHost.substring(1)) ?: return null
         }
-        val host = uri.host?.trim().orEmpty()
-        return host.isNotEmpty() && isValidHost(host)
+
+        if (pathAndQuery.isNotEmpty()) {
+            if (hasDisallowedEndpointPathQueryChars(pathAndQuery) || !hasValidPercentEscapes(pathAndQuery)) {
+                return null
+            }
+        }
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+        if (uri.userInfo != null || uri.rawFragment != null) return null
+        return EndpointUrlParts(scheme = scheme, canonicalHost = canonicalHost, isIpv6 = isIpv6, port = port)
+    }
+
+    private fun isValidEndpointUrl(raw: String): Boolean = parseEndpointUrlParts(raw) != null
+
+    private fun normalizeRelayEndpointKey(raw: String): String? {
+        val parts = parseEndpointUrlParts(raw) ?: return null
+        val normScheme = when (parts.scheme) {
+            "https" -> "wss"
+            "http" -> "ws"
+            else -> parts.scheme
+        }
+        val effectivePort = when {
+            normScheme == "wss" && parts.port == 443 -> null
+            normScheme == "ws" && parts.port == 80 -> null
+            else -> parts.port
+        }
+        val hostPart = if (parts.isIpv6) "[${parts.canonicalHost}]" else parts.canonicalHost
+        val hostPort = if (effectivePort != null) "$hostPart:$effectivePort" else hostPart
+        return "$normScheme://$hostPort"
     }
 
     private fun extractUrlHost(raw: String): String =
-        runCatching { URI(raw).host?.trim().orEmpty() }.getOrDefault("")
+        parseEndpointUrlParts(raw)?.canonicalHost ?: runCatching { URI(raw).host?.trim().orEmpty() }.getOrDefault("")
 
     private fun formatHostPort(host: String, port: Int): String {
         val clean = host.trim()
@@ -966,7 +1298,10 @@ object PairUriPreviewParser {
         if (parts.size != 4) return null
         val out = IntArray(4)
         for (i in 0 until 4) {
-            val n = parts[i].toIntOrNull() ?: return null
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || (part.length > 1 && part[0] == '0')) return null
+            if (!part.all { it in '0'..'9' }) return null
+            val n = part.toIntOrNull() ?: return null
             if (n !in 0..255) return null
             out[i] = n
         }
@@ -1080,14 +1415,30 @@ class DeepLinkSecurityController(
         state.core.biometricLocked
 
     fun handleDeepLink(rawUri: String) {
-        val link = PairUriPreviewParser.trimGoSpace(rawUri)
-        if (link.isEmpty()) return
+        val trimmed = PairUriPreviewParser.trimGoSpace(rawUri)
+        if (trimmed.isEmpty()) return
         val state = currentState()
-        if (!ready(state, link)) {
-            defer(link, state)
+        if (DeepLinkRoutes.resolve(trimmed) is DeepLinkDestination.Pair) {
+            val preview = PairUriPreviewParser.parse(rawUri)
+            if (preview == null) {
+                if (ready(state, trimmed)) {
+                    onBannerError(strings(R.string.connect_pair_link_invalid))
+                }
+                return
+            }
+            val canonicalLink = preview.rawUri
+            if (!ready(state, canonicalLink)) {
+                defer(canonicalLink, state)
+                return
+            }
+            offerDeepLink(canonicalLink)
             return
         }
-        offerDeepLink(link)
+        if (!ready(state, trimmed)) {
+            defer(trimmed, state)
+            return
+        }
+        offerDeepLink(trimmed)
     }
 
     /**
@@ -1130,17 +1481,18 @@ class DeepLinkSecurityController(
      * Stages an external pairing URI into explicit confirmation state without executing pairing.
      */
     fun requestPairConfirmation(rawUri: String): Boolean {
-        val link = PairUriPreviewParser.trimGoSpace(rawUri)
-        if (link.isEmpty()) return false
+        if (PairUriPreviewParser.trimGoSpace(rawUri).isEmpty()) return false
         val state = currentState()
         if (state.restricted) return false
-        if (isBiometricLockActive(state)) {
-            defer(link, state)
+        val preview = PairUriPreviewParser.parse(rawUri)
+        if (preview == null) {
+            if (!isBiometricLockActive(state)) {
+                onBannerError(strings(R.string.connect_pair_link_invalid))
+            }
             return false
         }
-        val preview = PairUriPreviewParser.parse(link)
-        if (preview == null) {
-            onBannerError(strings(R.string.connect_pair_link_invalid))
+        if (isBiometricLockActive(state)) {
+            defer(preview.rawUri, state)
             return false
         }
         stage(preview)

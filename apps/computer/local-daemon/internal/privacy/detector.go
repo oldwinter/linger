@@ -13,14 +13,15 @@ import (
 const maxHighEntropyTokenLen = 4096
 
 var (
-	placeholderPattern  = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
-	emailPattern        = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
-	ipv4Pattern         = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
-	ssnPattern          = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
-	cnResidentIDPattern = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
-	creditCardPattern   = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
-	phonePattern        = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
-	cnMobilePattern     = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
+	placeholderPattern      = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
+	emailPattern            = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
+	ipv4Pattern             = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
+	ssnPattern              = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
+	cnResidentIDPattern     = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
+	creditCardPattern       = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
+	phonePattern            = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
+	cnMobilePattern         = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
+	credentialFieldReplacer = strings.NewReplacer("-", "_", ".", "_")
 )
 
 // DetectResult contains all normalized findings plus classifier execution status.
@@ -156,6 +157,7 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	if regexMatcher != nil {
 		raw = append(raw, regexMatcher.Detect(text)...)
 	}
+	raw = append(raw, d.detectZeroWidthStripped(text, glossary, regexMatcher, enableHighEntropy, minLen, minEntropy)...)
 
 	result := DetectResult{}
 	if classifier != nil {
@@ -283,6 +285,8 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 				Confidence: 0.85,
 				Source:     SourceDeterministic,
 			})
+		} else if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
+			findings = append(findings, dotFindings...)
 		}
 
 		// 2. Bearer / Basic auth tokens (capture only the credential value).
@@ -360,7 +364,7 @@ func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
 	if (strings.HasPrefix(token, "sk-") || strings.HasPrefix(token, "pk-") || strings.HasPrefix(token, "rk-")) && len(token) >= 19 {
 		return CategoryAPIKey, "API_KEY", RiskHigh
 	}
-	if strings.HasPrefix(token, "AKIA") && len(token) == 20 && isUpperAlphaNum(token) {
+	if (strings.HasPrefix(token, "AKIA") || strings.HasPrefix(token, "ASIA")) && len(token) == 20 && isUpperAlphaNum(token) {
 		return CategoryAPIKey, "AWS_ACCESS_KEY", RiskHigh
 	}
 	if strings.HasPrefix(token, "LTAI") && len(token) >= 16 && len(token) <= 28 && isAlphaNumStr(token) {
@@ -398,24 +402,7 @@ func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
 }
 
 func isHighEntropyCandidate(input string, start, end int, minLen int, minEntropy float64) bool {
-	token := strings.TrimRight(input[start:end], ".")
-	if len(token) < minLen || len(token) > maxHighEntropyTokenLen {
-		return false
-	}
-	// Skip URLs and filesystem paths while still inspecting base64 tokens
-	// that legitimately contain '/' characters (e.g. "Pz8/c2stcHJvai...").
-	if (start > 0 && input[start-1] == '/') || (end < len(input) && input[end] == '/') {
-		if isURLOrFilePathSpan(input, start, end) {
-			return false
-		}
-	}
-	if strings.Count(token, ".") >= 2 {
-		return false
-	}
-	if isUUIDShape(token) {
-		return false
-	}
-	return hasHighEntropyShape(token, minEntropy)
+	return isHighEntropyCandidate3187(input, start, end, minLen, minEntropy)
 }
 
 func hasHighEntropyShape(token string, minEntropy float64) bool {
@@ -485,10 +472,7 @@ func shannonEntropy(s string) float64 {
 }
 
 func isUUIDShape(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	return s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-'
+	return isUUIDShapeStrict(s)
 }
 
 func detectInternalIPs(input string) []Finding {
@@ -576,7 +560,7 @@ func detectEmails(input string) []Finding {
 }
 
 func detectCreditCards(input string) []Finding {
-	if !hasASCIIDigit(input) {
+	if !hasCreditCardDigitRun(input) {
 		return nil
 	}
 	matches := creditCardPattern.FindAllStringIndex(input, -1)
@@ -707,7 +691,7 @@ func detectSSNs(input string) []Finding {
 }
 
 func detectCNResidentIDs(input string) []Finding {
-	if !hasASCIIDigit(input) {
+	if !hasConsecutiveDigits(input, 17) {
 		return nil
 	}
 	matches := cnResidentIDPattern.FindAllStringIndex(input, -1)
@@ -771,7 +755,7 @@ func isValidCNResidentID(id string) bool {
 }
 
 func detectPhones(input string) []Finding {
-	if !hasASCIIDigit(input) {
+	if !hasPhoneDigitRun(input) {
 		return nil
 	}
 	var findings []Finding
@@ -894,15 +878,6 @@ func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
 }
 
-func hasASCIIDigit(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= '0' && s[i] <= '9' {
-			return true
-		}
-	}
-	return false
-}
-
 func isAlphaNumStr(s string) bool {
 	if s == "" {
 		return false
@@ -970,7 +945,7 @@ func extractAssignedValue(input string, at int) (int, int) {
 }
 
 func isCredentialFieldName(name string) bool {
-	norm := strings.ToLower(strings.NewReplacer("-", "_", ".", "_").Replace(name))
+	norm := strings.ToLower(credentialFieldReplacer.Replace(name))
 	switch norm {
 	case "password", "passwd", "secret", "api_key", "apikey", "access_token", "auth_token", "refresh_token", "client_secret", "private_key", "database_url", "db_url", "redis_url":
 		return true

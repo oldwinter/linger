@@ -51,7 +51,7 @@ export interface CliActionCatalogEntry {
 }
 
 /**
- * Canonical 13-action Tier C client dictionary (1:1 aligned across W1-A,
+ * Canonical 14-action Tier C client dictionary (1:1 aligned across W1-A,
  * W0-3-Web, and W0-3-Mobile).
  * Note: `privacy.intercept.allow` is permanently Hard DENY (never in Agent CLI)
  * and is intentionally absent here.
@@ -215,6 +215,18 @@ export const CLI_ACTION_CATALOG: Readonly<
     title: m.modelsSourceSwitchTitle,
     tone: "danger",
   },
+  "mcp.tools_baseline.approve": {
+    approve: m.mcpToolsBaselineApproveApprove,
+    approved: m.mcpToolsBaselineApproveApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.mcpToolsBaselineApproveDenied,
+    deny: m.mcpToolsBaselineApproveDeny,
+    impact: m.mcpToolsBaselineApproveImpact,
+    requireSecondConfirm: true,
+    running: m.mcpToolsBaselineApproveRunning,
+    title: m.mcpToolsBaselineApproveTitle,
+    tone: "danger",
+  },
 };
 
 const ACTION_CODE_ALIASES: Readonly<Record<string, string>> = {
@@ -223,20 +235,25 @@ const ACTION_CODE_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  added_tools: m.diffFieldAddedTools,
   airlock_mode: m.diffFieldMode,
   capture_enabled: m.diffFieldScreenRecall,
+  changed_tools: m.diffFieldChangedTools,
   computer: m.diffFieldComputer,
   computer_name: m.diffFieldComputer,
   desktop_pinned: m.diffFieldDesktopPin,
   disk_size: m.diffFieldSize,
   entry_count: m.diffFieldVaultEntries,
+  exempt_claim_tools: m.diffFieldExemptClaimTools,
   gateway_port: m.diffFieldGatewayPort,
   gateway_target: m.diffFieldGatewayTarget,
   glossary_count: m.diffFieldGlossaryCount,
   glossary_terms: m.diffFieldGlossaryTerms,
+  high_risk_tools: m.diffFieldHighRiskTools,
   host: m.diffFieldComputer,
   inference_source: m.diffFieldInferenceSource,
   kit_version: m.diffFieldVersion,
+  mcp_server: m.diffFieldMcpServer,
   memory_guard: m.diffFieldMemoryGuard,
   mode: m.diffFieldMode,
   model: m.diffFieldModel,
@@ -247,7 +264,10 @@ const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
   preference: m.diffFieldSetting,
   privacy_mode: m.diffFieldMode,
   provider: m.diffFieldRuntime,
+  removed_tools: m.diffFieldRemovedTools,
   require_airlock: m.diffFieldRequireAirlock,
+  review_type: m.diffFieldReviewType,
+  risk_summary: m.diffFieldRiskSummary,
   room: m.diffFieldRoom,
   room_name: m.diffFieldRoom,
   room_state: m.diffFieldRoomState,
@@ -406,6 +426,49 @@ export interface CliActionPresentation {
   readonly title: Message<string>;
 }
 
+const PLAIN_VALUE_DIFF_FIELDS = new Set([
+  "review_type",
+  "mcp_server",
+  "added_tools",
+  "changed_tools",
+  "high_risk_tools",
+  "exempt_claim_tools",
+]);
+
+export function isPlainValueCliDiffField(field: string): boolean {
+  return PLAIN_VALUE_DIFF_FIELDS.has(field.trim().toLowerCase());
+}
+
+export function localizeCliDiffValue(
+  field: string,
+  value: string,
+  t: Translate,
+): string {
+  const cleaned = stripUnsafeDisplayChars(value);
+  if (field.trim().toLowerCase() === "review_type") {
+    if (cleaned === "initial_unverified") {
+      return t(m.diffValueInitialUnverified);
+    }
+    if (cleaned === "baseline_drift") {
+      return t(m.diffValueBaselineDrift);
+    }
+  }
+  return cleaned;
+}
+
+export function isMcpToolsBaselineInitialView(
+  view: CliActionConfirmationView,
+): boolean {
+  if (view.action_code !== "mcp.tools_baseline.approve") return false;
+  return Boolean(
+    view.frozen_diff?.some(
+      (item) =>
+        item.field.trim().toLowerCase() === "review_type" &&
+        item.after?.trim() === "initial_unverified",
+    ),
+  );
+}
+
 /**
  * Computes authoritative client-side presentation, risk badges, button tone,
  * and 2-step arming strictly from `action_code`, `risk_level`, and `risk_flags`.
@@ -414,6 +477,7 @@ export function resolveCliActionPresentation(
   view: CliActionConfirmationView,
 ): CliActionPresentation {
   const entry = lookupCliActionCatalog(view.action_code);
+  const initialMcpTools = isMcpToolsBaselineInitialView(view);
   const flags = new Set<CliActionRiskFlag>(entry?.defaultFlags ?? []);
   for (const flag of view.risk_flags ?? []) {
     flags.add(flag);
@@ -462,16 +526,24 @@ export function resolveCliActionPresentation(
   }
 
   return {
-    approve: entry?.approve ?? m.unknownActionApprove,
-    approved: entry?.approved ?? m.executed,
+    approve: initialMcpTools
+      ? m.mcpToolsBaselineInitialApprove
+      : (entry?.approve ?? m.unknownActionApprove),
+    approved: initialMcpTools
+      ? m.mcpToolsBaselineInitialApproved
+      : (entry?.approved ?? m.executed),
     approveTone: isDanger ? "danger" : "primary",
     badges: badges.slice(0, 2),
     denied: entry?.denied ?? m.unknownActionDenied,
     deny: entry?.deny ?? m.unknownActionDeny,
-    impact: entry?.impact ?? m.unknownActionImpact,
+    impact: initialMcpTools
+      ? m.mcpToolsBaselineInitialImpact
+      : (entry?.impact ?? m.unknownActionImpact),
     requireSecondConfirm,
     running: entry?.running ?? m.unknownActionRunning,
-    title: entry?.title ?? m.unknownActionTitle,
+    title: initialMcpTools
+      ? m.mcpToolsBaselineInitialTitle
+      : (entry?.title ?? m.unknownActionTitle),
   };
 }
 
@@ -479,6 +551,9 @@ export function cliActionAuthoritativeHeading(
   view: CliActionConfirmationView,
   t: Translate,
 ): string {
+  if (isMcpToolsBaselineInitialView(view)) {
+    return t(m.mcpToolsBaselineInitialTitle);
+  }
   const entry = lookupCliActionCatalog(view.action_code);
   return entry ? t(entry.title) : t(m.unknownActionTitle);
 }

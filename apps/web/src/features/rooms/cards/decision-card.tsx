@@ -526,6 +526,7 @@ function ApprovalDecision({
           <CliActionDecisionView
             expiringMinutes={expiringMinutes}
             presentation={cliActionPresentation}
+            requesterKind={card.requester?.kind === "human" ? "human" : "agent"}
             requesterName={card.requester?.display_name ?? ""}
             view={cliActionView}
           />

@@ -69,6 +69,7 @@ type putModelPresetRequest struct {
 	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
 	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
 	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
+	AdditionalAliases    []string `json:"additional_aliases,omitempty"`
 }
 
 func isLocalModelRowVLM(row *wire.LocalModel) bool {
@@ -442,6 +443,9 @@ func mergeEffectivePreset(defaults ModelPreset, override *ModelPreset) ModelPres
 	if override.MoEOffloadEnabled != nil {
 		v := *override.MoEOffloadEnabled
 		eff.MoEOffloadEnabled = &v
+	}
+	if len(override.AdditionalAliases) > 0 {
+		eff.AdditionalAliases = cloneStringSlice(override.AdditionalAliases)
 	}
 	if eff.MaxTokens != nil && *eff.MaxTokens > 0 {
 		var effCtx uint64
@@ -1089,6 +1093,12 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
+	if presence.AdditionalAliases && len(incoming.AdditionalAliases) > 0 {
+		if _, aliasErr := ValidateOMLXAdditionalAliases(incoming.AdditionalAliases, modelID); aliasErr != nil {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_additional_aliases", aliasErr.Error())
+			return
+		}
+	}
 	patchTx, err := store.PatchWithTx(modelID, incoming, presence, caps)
 	if err != nil {
 		switch {
@@ -1098,6 +1108,8 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			writeLocalModelsControlError(w, http.StatusBadRequest, "non_vlm_skip_vision_encoder", err.Error())
 		case errors.Is(err, ErrUnsupportedOMLXPresetField):
 			writeLocalModelsControlError(w, http.StatusBadRequest, "unsupported_preset_field", err.Error())
+		case errors.Is(err, ErrInvalidOMLXAdditionalAliases), errors.Is(err, ErrDuplicateOMLXAlias), errors.Is(err, ErrTooManyOMLXAliases):
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_additional_aliases", err.Error())
 		case errors.Is(err, ErrSpeculativeLoRAConflict):
 			writeLocalModelsControlError(w, http.StatusConflict, "speculative_lora_conflict", err.Error())
 		case errors.Is(err, ErrSpeculativeMoEOffloadConflict):

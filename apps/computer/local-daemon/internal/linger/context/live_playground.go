@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -140,7 +141,7 @@ func (s *ViewStore) OpenPlaygroundFile(ctx context.Context, tenantID, agentID st
 		return nil, nil, err
 	}
 	info, err := file.Stat()
-	if err == nil && (!info.Mode().IsRegular() || !singleLink(info)) {
+	if err == nil && (!info.Mode().IsRegular() || !singleLinkFile(file)) {
 		err = ErrPlaygroundNotFile
 	}
 	if err != nil {
@@ -162,11 +163,47 @@ func (s *ViewStore) PlaygroundFilePath(ctx context.Context, tenantID, agentID st
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(directory, filepath.FromSlash(strings.Trim(relative, "/"))), nil
+	return filepath.Join(directory, filepath.FromSlash(strings.TrimRight(relative, "/"))), nil
+}
+
+func hasWindowsDrivePrefix(relative string) bool {
+	if len(relative) < 2 || relative[1] != ':' {
+		return false
+	}
+	ch := relative[0]
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+type openFileLinkState struct {
+	regular      bool
+	reparsePoint bool
+	linkCount    uint64
+}
+
+func toLinkCount[T ~uint16 | ~uint32 | ~uint64](n T) uint64 {
+	return uint64(n)
+}
+
+func isSingleLinkFileState(state openFileLinkState, err error) bool {
+	return err == nil && state.regular && !state.reparsePoint && state.linkCount == 1
+}
+
+func checkSingleLinkFile(file *os.File, inspect func(*os.File) (openFileLinkState, error)) bool {
+	if file == nil || inspect == nil {
+		return false
+	}
+	state, err := inspect(file)
+	return isSingleLinkFileState(state, err)
 }
 
 func openPlaygroundPath(directory, relative string) (*os.File, error) {
-	relative = filepath.FromSlash(strings.Trim(relative, "/"))
+	if strings.ContainsAny(relative, "\\\x00") || strings.HasPrefix(relative, "/") || hasWindowsDrivePrefix(relative) {
+		return nil, ErrPlaygroundPath
+	}
+	if slices.Contains(strings.Split(relative, "/"), "..") {
+		return nil, ErrPlaygroundPath
+	}
+	relative = strings.TrimRight(relative, "/")
 	if relative == "" || relative == "." {
 		return os.Open(directory)
 	}
@@ -174,10 +211,22 @@ func openPlaygroundPath(directory, relative string) (*os.File, error) {
 		return nil, ErrPlaygroundPath
 	}
 	file, err := openContextFile(directory, relative)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrPlaygroundPath
+		}
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
 		return nil, ErrPlaygroundPath
 	}
-	return file, err
+	if !info.IsDir() && (!info.Mode().IsRegular() || !singleLinkFile(file)) {
+		_ = file.Close()
+		return nil, ErrPlaygroundNotFile
+	}
+	return file, nil
 }
 
 // ListPlayground lists one folder: name, whether it is a folder, size and
@@ -189,6 +238,9 @@ func (s *ViewStore) ListPlayground(ctx context.Context, tenantID, agentID string
 	}
 	file, err := openPlaygroundPath(directory, relative)
 	if err != nil {
+		if errors.Is(err, ErrPlaygroundNotFile) {
+			return nil, ErrPlaygroundNotFolder
+		}
 		return nil, err
 	}
 	defer file.Close()

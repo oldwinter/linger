@@ -141,23 +141,28 @@ type AirlockConfig struct {
 	// DefaultProtocol provides an explicit fallback WireProtocol for POST requests
 	// targeting custom non-standard upstream paths whose suffix does not match
 	// /chat/completions, /responses, or /messages.
-	DefaultProtocol WireProtocol
-	MaxPayloadBytes int64
-	Clock           func() time.Time
+	DefaultProtocol        WireProtocol
+	LocalFallbackResolver  LocalFallbackResolver
+	LocalFallbackTransport http.RoundTripper
+	MaxPayloadBytes        int64
+	Clock                  func() time.Time
 }
 
 type airlockCore struct {
-	detector         *HybridDetector
-	policy           *PolicyEngine
-	vault            *Vault
-	audit            AuditSink
-	logger           *slog.Logger
-	decisionResolver DecisionResolver
-	sessionIDFunc    func(r *http.Request) string
-	defaultProtocol  WireProtocol
-	maxPayloadBytes  int64
-	now              func() time.Time
-	seq              atomic.Uint64
+	detector               *HybridDetector
+	policy                 *PolicyEngine
+	vault                  *Vault
+	audit                  AuditSink
+	logger                 *slog.Logger
+	decisionResolver       DecisionResolver
+	sessionIDFunc          func(r *http.Request) string
+	defaultProtocol        WireProtocol
+	localFallbackResolver  LocalFallbackResolver
+	localFallbackTransport http.RoundTripper
+	fallbackMetrics        localFallbackMetrics
+	maxPayloadBytes        int64
+	now                    func() time.Time
+	seq                    atomic.Uint64
 }
 
 func newAirlockCore(cfg AirlockConfig) *airlockCore {
@@ -186,16 +191,18 @@ func newAirlockCore(cfg AirlockConfig) *airlockCore {
 		clock = time.Now
 	}
 	return &airlockCore{
-		detector:         detector,
-		policy:           policy,
-		vault:            vault,
-		audit:            cfg.AuditSink,
-		logger:           logger,
-		decisionResolver: cfg.DecisionResolver,
-		sessionIDFunc:    cfg.SessionIDFunc,
-		defaultProtocol:  cfg.DefaultProtocol,
-		maxPayloadBytes:  maxBytes,
-		now:              clock,
+		detector:               detector,
+		policy:                 policy,
+		vault:                  vault,
+		audit:                  cfg.AuditSink,
+		logger:                 logger,
+		decisionResolver:       cfg.DecisionResolver,
+		sessionIDFunc:          cfg.SessionIDFunc,
+		defaultProtocol:        cfg.DefaultProtocol,
+		localFallbackResolver:  cfg.LocalFallbackResolver,
+		localFallbackTransport: resolveLocalFallbackTransport(cfg),
+		maxPayloadBytes:        maxBytes,
+		now:                    clock,
 	}
 }
 
@@ -305,6 +312,7 @@ type inspectedRequest struct {
 	domainClass        string
 	bytesSent          int64
 	rewrittenBody      []byte
+	fallbackDoc        map[string]any
 	action             PolicyAction
 	decision           PolicyDecision
 	resolved           ResolvedDecision
@@ -350,7 +358,16 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			"unsupported_content_encoding",
 		)
 	}
-	if !isJSONContentType(r.Header.Get("Content-Type")) {
+	ctValues := r.Header.Values("Content-Type")
+	if len(ctValues) > 1 {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_HEADER_BLOCKED",
+			"Duplicate Content-Type headers are not permitted while Privacy Airlock is active.",
+			"duplicate_content_type",
+		)
+	}
+	if len(ctValues) != 1 || !isJSONContentType(ctValues[0]) || hasDisallowedJSONContentTypeParams(ctValues[0]) {
 		return reject(
 			http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_MEDIA_TYPE",
@@ -370,6 +387,14 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	_ = r.Body.Close()
 	if err != nil {
 		return nil, nil, err
+	}
+	if hasRequestTrailers(r) || hasInboundTrailers(r.Context()) {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
 	}
 	if int64(len(rawBody)) > c.maxPayloadBytes {
 		return reject(
@@ -438,7 +463,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		decisionCtx := WithAuditEndpoint(ctx, endpoint)
 		choice = c.decisionResolver(decisionCtx, sessionID, decision)
 	}
-	resolved := c.policy.ApplyDecision(decision, choice)
+	resolved := enforceLocalFallbackChoicePolicy(decision, c.policy.ApplyDecision(decision, choice))
 
 	out := &inspectedRequest{
 		sessionID:          sessionID,
@@ -483,6 +508,9 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			filteredPerSlot[i] = filtered
 		}
 		out.maskedCount, postStrictSanitizers = pseudonymizeFilteredSlots(c.vault, sessionID, slots, filteredPerSlot)
+	}
+	if rejOut, rej, handled := c.prepareLocalFallbackInspection(doc, proto, trustedTokens, postStrictSanitizers, out, reject); handled {
+		return rejOut, rej, nil
 	}
 	if out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict {
 		if field, opaque := findOpaqueMultimodalField(doc, proto, trustedTokens); opaque {
@@ -723,7 +751,12 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return nil, bodyGuard.abortPeek(boundary)
 	}
 	if boundary.rej != nil {
-		return t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej), nil
+		resp := t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej)
+		if boundary.closeConn {
+			resp.Header.Set("Connection", "close")
+			resp.Close = true
+		}
+		return resp, nil
 	}
 	proto := t.core.resolveWireProtocol(req)
 	if proto == ProtocolUnknown {
@@ -738,11 +771,27 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
+	if rej == nil && (hasRequestTrailers(req) || hasInboundTrailers(req.Context())) {
+		inspected, rej = t.core.buildGuardRejection(
+			req, proto, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
+	}
 	if rej != nil {
-		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
+		resp := t.core.syntheticRejectionResponse(req, inspected, rej)
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
+			resp.Header.Set("Connection", "close")
+			resp.Close = true
+		}
+		return resp, nil
 	}
 
 	if inspected.action == ActionBlock {
+		if inspected.resolved.FallbackLocal && t.core.localFallbackResolver != nil {
+			return t.core.roundTripLocalFallback(req, inspected)
+		}
 		t.core.emitAudit(inspected, 0, 0)
 		status, body, headers := t.core.buildBlockedResponse(inspected)
 		return buildSyntheticResponse(req, status, body, headers), nil
@@ -903,11 +952,18 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rej != nil {
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
+			w.Header().Set("Connection", "close")
+		}
 		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 
 	if inspected.action == ActionBlock {
+		if inspected.resolved.FallbackLocal && h.core.localFallbackResolver != nil {
+			h.core.serveLocalFallbackHTTP(w, r, inspected)
+			return
+		}
 		h.core.emitAudit(inspected, 0, 0)
 		status, body, headers := h.core.buildBlockedResponse(inspected)
 		for k, v := range headers {

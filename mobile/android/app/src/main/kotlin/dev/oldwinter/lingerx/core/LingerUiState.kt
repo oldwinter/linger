@@ -58,6 +58,8 @@ sealed interface AppRoute {
     ) : AppRoute
     data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
     data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
+    data class PersonalPulse(val returnRoute: AppRoute? = null) : AppRoute
+    data class VoiceVocabulary(val returnRoute: AppRoute? = null) : AppRoute
     data class SettingsDetail(val section: SettingsDetailSection, val returnTab: RootTab = RootTab.MORE) : AppRoute
     data class LocalChat(val returnRoute: AppRoute? = null) : AppRoute
     data class OnDeviceSettings(val returnRoute: AppRoute? = null) : AppRoute
@@ -125,6 +127,9 @@ data class LingerUiState(
     val pendingDirectReplyConfirmation: PendingDirectReplyConfirmation? = null,
     val pendingSystemShare: PendingSystemShare? = null,
     val pendingShareOverflow: SystemShareOverflowPrompt? = null,
+    val replyTargetsByRoom: Map<String, ComposerReplyQuoteTarget> = emptyMap(),
+    val retractedNoticesByRoom: Map<String, RetractedQuoteNoticeState> = emptyMap(),
+    val retractedMessageIdsByRoom: Map<String, Set<String>> = emptyMap(),
     val profile: Pair<RootTab, String>? = null,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {

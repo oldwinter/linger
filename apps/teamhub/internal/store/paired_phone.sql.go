@@ -243,6 +243,12 @@ WHERE e.event_id = $1 AND e.event_type = 'message.created'
   AND NOT r.quick_ask_ephemeral
   AND NOT r.mute_notifications
   AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 `
 
 type GetMobilePushMessageRow struct {

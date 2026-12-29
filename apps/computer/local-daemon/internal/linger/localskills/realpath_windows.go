@@ -91,6 +91,17 @@ func lstatSkillPath(path string) (os.FileInfo, error) {
 	return os.Lstat(openPath)
 }
 
+func openSkillRoot(root string) (*os.Root, error) {
+	if root == "" {
+		return os.OpenRoot("")
+	}
+	openPath, err := windowsOpenPath(root)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(openPath)
+}
+
 // isDirectoryJunction reports whether info represents an NTFS directory mount
 // point (junction) that Go reports as os.ModeIrregular rather than
 // os.ModeSymlink. Non-junction irregular reparse points return false so they

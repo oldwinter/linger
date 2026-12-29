@@ -2,7 +2,7 @@ import {
   countCodePoints,
   safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
-import { truncateCodePoints } from "./ops-canvas-model";
+import { safeIdString, truncateCodePoints } from "./ops-canvas-model";
 import type {
   OpsCanvasGroupGeometry,
   OpsCanvasMobileOutlineApprovalItem,
@@ -251,17 +251,24 @@ export function nodeToZoneMember(
   node: OpsCanvasNode | null | undefined,
 ): OpsCanvasZoneMemberRef | null {
   if (!node || typeof node !== "object") return null;
+  const nodeId = safeIdString(node.id);
   switch (node.kind) {
     case "room": {
-      const id = (node.roomId || stripPrefix(node.id, "room:")).trim();
+      const id = (
+        safeIdString(node.roomId) || stripPrefix(nodeId, "room:")
+      ).trim();
       return id ? { id, kind: "room" } : null;
     }
     case "side_chat": {
-      const id = (node.roomId || stripPrefix(node.id, "side_chat:")).trim();
+      const id = (
+        safeIdString(node.roomId) || stripPrefix(nodeId, "side_chat:")
+      ).trim();
       return id ? { id, kind: "room" } : null;
     }
     case "agent": {
-      const id = (node.agentId || stripPrefix(node.id, "agent:")).trim();
+      const id = (
+        safeIdString(node.agentId) || stripPrefix(nodeId, "agent:")
+      ).trim();
       return id ? { id, kind: "agent" } : null;
     }
     default:
@@ -678,7 +685,12 @@ export function buildFallbackMobileOutline(
     }
   }
 
-  const resolveNodeZones = (roomId?: string, agentId?: string): string[] => {
+  const resolveNodeZones = (
+    rawRoomId?: unknown,
+    rawAgentId?: unknown,
+  ): string[] => {
+    const roomId = safeIdString(rawRoomId);
+    const agentId = safeIdString(rawAgentId);
     const matched = new Set<string>();
     if (roomId) {
       for (const zid of roomToZones.get(roomId) ?? []) matched.add(zid);
@@ -807,15 +819,18 @@ export function buildFallbackMobileOutline(
     if (node.kind === "approval" || seenApprovalNodeIds.has(node.id)) {
       continue;
     }
-    const matchedZones = resolveNodeZones(node.roomId, node.agentId);
+    const normalizedRoomId = safeIdString(node.roomId) || undefined;
+    const normalizedAgentId = safeIdString(node.agentId) || undefined;
+    const normalizedTaskId = safeIdString(node.taskId) || undefined;
+    const matchedZones = resolveNodeZones(normalizedRoomId, normalizedAgentId);
     const item: OpsCanvasMobileOutlineItem = {
-      agentId: node.agentId,
+      agentId: normalizedAgentId,
       kind: node.kind,
       nodeId: node.id,
-      roomId: node.roomId,
+      roomId: normalizedRoomId,
       status: node.status,
       summary: truncateCodePoints(node.summary, 120),
-      taskId: node.taskId,
+      taskId: normalizedTaskId,
       title: truncateCodePoints(node.title || node.id, 120),
       updatedAt: node.updatedAt,
     };

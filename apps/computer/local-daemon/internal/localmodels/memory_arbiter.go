@@ -922,7 +922,11 @@ func (l *Library) AcquireAuxiliaryUseCheckedWithError(modelID string) (func(), e
 		}
 		act.activeLeases++
 	}
+	benchCancels := l.preemptOMLXBenchReservationsLocked()
 	l.mu.Unlock()
+	for _, cancel := range benchCancels {
+		cancel()
+	}
 
 	var once sync.Once
 	release := func() {

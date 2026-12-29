@@ -2257,7 +2257,7 @@
           metrics: null,
           networkEvents: [],
           networkLoaded: false,
-          networkError: null,
+          networkError: { hasError: false, detail: null },
           resources: null,
           resourcesAttempted: false,
           settings: null,
@@ -2278,12 +2278,107 @@
           toastTimer: null,
         };
 
+        let secretEpoch = 0;
+        let docsModalEpoch = 0;
+        let keyRotationInFlight = false;
+        let pendingCopy = null;
+        let pendingReveal = null;
+        let pendingDocsReveal = null;
+        let clipboardWriteChain = Promise.resolve();
+
         const $ = (id) => document.getElementById(id);
 
-        function formatErrorMessage(err) {
-          if (err instanceof Error && err.message) return err.message;
-          const text = String(err ?? "").trim();
-          return text || "Request failed";
+        function isCurrentCopyInFlight() {
+          return pendingCopy !== null && pendingCopy.epoch === secretEpoch;
+        }
+
+        function isCurrentRevealInFlight() {
+          return pendingReveal !== null && pendingReveal.epoch === secretEpoch;
+        }
+
+        function isCurrentDocsRevealInFlight() {
+          return (
+            pendingDocsReveal !== null &&
+            pendingDocsReveal.secretEpoch === secretEpoch &&
+            pendingDocsReveal.docsModalEpoch === docsModalEpoch
+          );
+        }
+
+        function syncKeyControlLocks() {
+          const copyBtn = $("btn-copy-key");
+          if (copyBtn) {
+            const copyBusy = isCurrentCopyInFlight();
+            copyBtn.disabled = keyRotationInFlight || copyBusy;
+            if (copyBusy) copyBtn.setAttribute?.("aria-busy", "true");
+            else copyBtn.removeAttribute?.("aria-busy");
+          }
+          const revealBtn = $("btn-reveal-key");
+          if (revealBtn) {
+            const revealBusy = !state.revealedKey && isCurrentRevealInFlight();
+            revealBtn.disabled = state.revealedKey
+              ? false
+              : keyRotationInFlight || revealBusy;
+            if (revealBusy) revealBtn.setAttribute?.("aria-busy", "true");
+            else revealBtn.removeAttribute?.("aria-busy");
+          }
+          const docsRevealBtn = $("btn-docs-reveal-key");
+          if (docsRevealBtn) {
+            const docsRevealBusy =
+              !state.docsRevealedKey && isCurrentDocsRevealInFlight();
+            docsRevealBtn.disabled = state.docsRevealedKey
+              ? false
+              : keyRotationInFlight || docsRevealBusy;
+            if (docsRevealBusy) {
+              docsRevealBtn.setAttribute?.("aria-busy", "true");
+            } else {
+              docsRevealBtn.removeAttribute?.("aria-busy");
+            }
+          }
+        }
+
+        function sanitizeErrorText(val) {
+          if (typeof val !== "string") return "";
+          const trimmed = val.trim();
+          if (!trimmed || trimmed.includes("[object Object]")) return "";
+          return trimmed;
+        }
+
+        function extractErrorText(val, seen) {
+          if (val == null) return "";
+          if (typeof val === "string") return sanitizeErrorText(val);
+          if (typeof val !== "object" || Array.isArray(val)) return "";
+          if (seen.has(val)) return "";
+          seen.add(val);
+          try {
+            const msg =
+              typeof val.message === "string"
+                ? sanitizeErrorText(val.message)
+                : extractErrorText(val.message, seen);
+            if (msg) return msg;
+            const nestedErr = extractErrorText(val.error, seen);
+            if (nestedErr) return nestedErr;
+            const detail = extractErrorText(val.detail, seen);
+            if (detail) return detail;
+            const reason = extractErrorText(val.reason, seen);
+            if (reason) return reason;
+            const code = sanitizeErrorText(val.code);
+            if (code) return code;
+          } catch {
+            return "";
+          }
+          return "";
+        }
+
+        function formatErrorMessage(err, fallback) {
+          const extracted = extractErrorText(err, new Set());
+          if (extracted) return extracted;
+          return sanitizeErrorText(fallback) || t("errUnknownAction");
+        }
+
+        function normalizeCatalogItemError(rawError) {
+          if (rawError == null || rawError === false) return "";
+          if (typeof rawError === "string" && !rawError.trim()) return "";
+          return formatErrorMessage(rawError);
         }
 
         async function runLockedAction(lockKey, task, options = {}) {
@@ -2352,14 +2447,37 @@
           }
         }
 
-        async function copyText(text) {
-          try {
-            const ok = await api.clipboard.writeText(String(text));
-            if (ok) showToast(t("toastCopied"));
-            else showToast(t("toastCopyFailed"), true);
-          } catch {
-            showToast(t("toastCopyFailed"), true);
+        function writeClipboardText(text, isStillValid) {
+          const runWrite = async () => {
+            if (typeof isStillValid === "function" && !isStillValid()) {
+              return "skipped";
+            }
+            if (typeof api.clipboard?.writeText !== "function") return "failed";
+            try {
+              return (await api.clipboard.writeText(String(text)))
+                ? "ok"
+                : "failed";
+            } catch {
+              return "failed";
+            }
+          };
+          const nextWrite = clipboardWriteChain.then(runWrite, runWrite);
+          clipboardWriteChain = nextWrite.then(
+            () => undefined,
+            () => undefined,
+          );
+          return nextWrite;
+        }
+
+        async function copyText(text, isStillValid) {
+          const status = await writeClipboardText(text, isStillValid);
+          if (status === "skipped") return false;
+          if (status === "ok") {
+            showToast(t("toastCopied"));
+            return true;
           }
+          showToast(t("toastCopyFailed"), true);
+          return false;
         }
 
         const initialTheme = document.documentElement.dataset.theme ?? "system";
@@ -2903,12 +3021,12 @@
           if (gm?.lastError) {
             banner.className = "banner danger";
             banner.textContent = t("gatewayErrorBanner", {
-              error: gm.lastError,
+              error: formatErrorMessage(gm.lastError),
             });
           } else if (gm?.gatewayAutoStartError && !state.gwStatus?.running) {
             banner.className = "banner";
             banner.textContent = t("gatewayAutoStartBanner", {
-              error: gm.gatewayAutoStartError,
+              error: formatErrorMessage(gm.gatewayAutoStartError),
             });
           } else {
             banner.classList.add("hidden");
@@ -3102,6 +3220,7 @@
           $("btn-reveal-key").textContent = state.revealedKey
             ? t("actionHide")
             : t("actionReveal");
+          syncKeyControlLocks();
         }
 
         function renderGatewaySection() {
@@ -3110,8 +3229,19 @@
           const s = state.gwStatus;
           const m = state.metrics;
           const errBanner = $("gw-error-banner");
-          if (s?.lastError) {
-            errBanner.textContent = s.lastError;
+          const hasStatusError = Boolean(
+            (typeof s?.lastError === "string"
+              ? s.lastError.trim()
+              : s?.lastError) ||
+            (typeof s?.lastErrorCode === "string"
+              ? s.lastErrorCode.trim()
+              : s?.lastErrorCode),
+          );
+          if (hasStatusError) {
+            errBanner.textContent = formatErrorMessage({
+              message: s.lastError,
+              code: s.lastErrorCode,
+            });
             errBanner.classList.remove("hidden");
           } else {
             errBanner.classList.add("hidden");
@@ -3280,7 +3410,7 @@
                     }
                     await refreshGatewayData();
                   } else {
-                    showToast(res?.message || formatErrorMessage(res), true);
+                    showToast(formatErrorMessage(res), true);
                   }
                 },
                 {
@@ -3445,23 +3575,38 @@
               )
             : [];
           const items = catalogModels.filter((item) => !item.installed);
+          const itemErrors = new Map();
+          for (const item of items) {
+            itemErrors.set(item.id, normalizeCatalogItemError(item.error));
+          }
           const layout = JSON.stringify([
             airgapBlocked,
             MESSAGES.language,
             items.map((item) => [
-              item.id,
-              item.name,
-              item.installed,
-              item.state,
-              item.error,
-              item.engine,
-              item.quant,
-              item.capabilities,
-              item.downloadBytes,
-              item.memoryBytes,
-              item.contextTokens,
-              item.fits,
-              item.recommended,
+              String(item.id),
+              typeof item.name === "string" ? item.name : "",
+              Boolean(item.installed),
+              typeof item.state === "string" ? item.state : "",
+              itemErrors.get(item.id) || "",
+              typeof item.engine === "string" ? item.engine : "",
+              typeof item.quant === "string" ? item.quant : "",
+              Array.isArray(item.capabilities)
+                ? item.capabilities.filter((cap) => typeof cap === "string")
+                : [],
+              typeof item.downloadBytes === "number" &&
+              Number.isFinite(item.downloadBytes)
+                ? item.downloadBytes
+                : 0,
+              typeof item.memoryBytes === "number" &&
+              Number.isFinite(item.memoryBytes)
+                ? item.memoryBytes
+                : 0,
+              typeof item.contextTokens === "number" &&
+              Number.isFinite(item.contextTokens)
+                ? item.contextTokens
+                : 0,
+              Boolean(item.fits),
+              Boolean(item.recommended),
               state.busyModelIds.has(item.id),
             ]),
           ]);
@@ -3475,7 +3620,10 @@
           if (!catalog || (!catalog.available && catalogModels.length === 0)) {
             const empty = document.createElement("div");
             empty.className = "empty-state";
-            empty.textContent = catalog?.reason || t("catalogUnavailable");
+            empty.textContent = formatErrorMessage(
+              catalog?.reason,
+              t("catalogUnavailable"),
+            );
             list.appendChild(empty);
             return;
           }
@@ -3540,14 +3688,12 @@
               details.appendChild(sub);
             }
             meta.append(top, details);
-            if (item.error) {
+            const itemError = itemErrors.get(item.id) || "";
+            if (itemError) {
               const errEl = document.createElement("div");
               errEl.className = "subtext";
               errEl.style.color = "var(--danger)";
-              errEl.textContent =
-                typeof item.error === "string"
-                  ? item.error
-                  : formatErrorMessage(item.error);
+              errEl.textContent = itemError;
               meta.appendChild(errEl);
             }
 
@@ -3662,7 +3808,7 @@
               );
               syncCatalogPolling();
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3687,7 +3833,7 @@
               showToast(t("catalogDownloadCancelled", { model: modelId }));
               syncCatalogPolling();
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3721,7 +3867,7 @@
               }
               showToast(t("catalogModelRemoved", { model: modelId }));
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3754,7 +3900,7 @@
                 state.gwStatus = res.data.status;
               }
             } else {
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -3794,15 +3940,17 @@
           const tbody = $("network-tbody");
           tbody.replaceChildren();
 
-          if (!state.networkLoaded || state.networkError) {
+          if (!state.networkLoaded || state.networkError.hasError) {
             cloudBadge.className = "chip danger";
             cloudBadge.textContent = t("networkUnavailableBadge");
             const tr = document.createElement("tr");
             const td = document.createElement("td");
             td.colSpan = 7;
             td.className = "empty-state";
-            td.textContent = state.networkError
-              ? t("networkLoadFailed", { error: state.networkError })
+            td.textContent = state.networkError.hasError
+              ? t("networkLoadFailed", {
+                  error: state.networkError.detail || t("errUnknownAction"),
+                })
               : t("networkUnavailableBadge");
             tr.appendChild(td);
             tbody.appendChild(tr);
@@ -4218,6 +4366,7 @@
               btn.getAttribute("data-preset") === state.docsPreset,
             );
           }
+          syncKeyControlLocks();
         }
 
         async function refreshGatewayData() {
@@ -4265,12 +4414,14 @@
             state.networkEvents = Array.isArray(events)
               ? events.filter((ev) => ev && typeof ev === "object")
               : [];
-            state.networkError = null;
+            state.networkError = { hasError: false, detail: null };
             state.networkLoaded = true;
           } catch (err) {
             state.networkEvents = [];
-            state.networkError =
-              err instanceof Error ? err.message : String(err);
+            state.networkError = {
+              hasError: true,
+              detail: extractErrorText(err, new Set()) || null,
+            };
             state.networkLoaded = true;
           }
           renderNetworkSection();
@@ -4530,6 +4681,7 @@
         }
 
         function openDocsModal() {
+          docsModalEpoch += 1;
           state.docsModalTrigger = getFocusableTrigger($("btn-open-docs"));
           state.docsRevealedKey = null;
           renderDocsModal();
@@ -4537,10 +4689,61 @@
           $("btn-close-docs")?.focus?.();
         }
 
+        function isAnyModalOpen() {
+          return [
+            "docs-modal",
+            "reset-key-modal",
+            "upgrade-full-modal",
+            "remove-model-modal",
+          ].some((id) => !$(id)?.classList.contains("hidden"));
+        }
+
+        function isWithinElement(node, container) {
+          if (!node || !container) return false;
+          if (typeof container.contains === "function") {
+            return container.contains(node);
+          }
+          let cur = node;
+          while (cur) {
+            if (cur === container) return true;
+            cur = cur.parentElement || null;
+          }
+          return false;
+        }
+
+        function isResetKeyModalElement(el) {
+          if (!el) return false;
+          const modal = $("reset-key-modal");
+          if (isWithinElement(el, modal)) return true;
+          return (
+            el === modal ||
+            el === $("btn-cancel-reset-key") ||
+            el === $("btn-confirm-reset-key") ||
+            el === $("reset-key-modal-title")
+          );
+        }
+
+        function shouldRestoreResetKeyFocus() {
+          const modal = $("reset-key-modal");
+          if (!modal?.classList.contains("hidden")) return false;
+          if (isAnyModalOpen() || state.tab !== "gateway") return false;
+          const active = document.activeElement;
+          return (
+            !active ||
+            active === document.body ||
+            active === document.documentElement ||
+            active.isConnected !== true ||
+            isResetKeyModalElement(active) ||
+            !isFocusableElement(active)
+          );
+        }
+
         function closeDocsModal(options = {}) {
           const modal = $("docs-modal");
           if (modal.classList.contains("hidden")) return;
+          docsModalEpoch += 1;
           state.docsRevealedKey = null;
+          renderDocsModal();
           modal.classList.add("hidden");
           const trigger = state.docsModalTrigger;
           state.docsModalTrigger = null;
@@ -4643,7 +4846,7 @@
               if (res?.data && typeof res.data === "object") {
                 state.gwStatus = res.data;
               }
-              showToast(res?.message || formatErrorMessage(res), true);
+              showToast(formatErrorMessage(res), true);
             }
           } catch (err) {
             showToast(formatErrorMessage(err), true);
@@ -4672,7 +4875,7 @@
                   state.gwStatus = res.data;
                 }
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4705,7 +4908,7 @@
                 }
                 showToast(t("actionSave"));
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4717,46 +4920,90 @@
 
         $("btn-reveal-key").addEventListener("click", async () => {
           if (state.revealedKey) {
+            secretEpoch += 1;
             state.revealedKey = null;
             renderGatewaySection();
             return;
           }
-          await runLockedAction(
-            "reveal-key",
-            async () => {
-              const res = await api.unifiedGateway.getSecret();
-              if (res?.ok && res.data?.apiKey) {
-                state.revealedKey = res.data.apiKey;
-              } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+          if (keyRotationInFlight || isCurrentRevealInFlight()) return;
+          const opEpoch = secretEpoch;
+          const token = {};
+          pendingReveal = { token, epoch: opEpoch };
+          syncKeyControlLocks();
+          try {
+            let res;
+            try {
+              res = await api.unifiedGateway.getSecret();
+            } catch (err) {
+              if (opEpoch === secretEpoch && !keyRotationInFlight) {
+                showToast(formatErrorMessage(err), true);
               }
-            },
-            {
-              controls: [$("btn-reveal-key")],
-              onSettled: () => renderGatewaySection(),
-            },
-          );
+              return;
+            }
+            if (opEpoch !== secretEpoch || keyRotationInFlight) return;
+            if (res?.ok && res.data?.apiKey) {
+              state.revealedKey = res.data.apiKey;
+            } else {
+              showToast(formatErrorMessage(res), true);
+            }
+          } finally {
+            if (pendingReveal?.token === token) {
+              pendingReveal = null;
+            }
+            if (opEpoch === secretEpoch) {
+              renderGatewaySection();
+            } else {
+              syncKeyControlLocks();
+            }
+          }
         });
 
         $("btn-copy-key").addEventListener("click", async () => {
-          if (state.revealedKey) {
-            await copyText(state.revealedKey);
-            return;
-          }
-          await runLockedAction(
-            "copy-key",
-            async () => {
-              const res = await api.unifiedGateway.getSecret();
-              if (res?.ok && res.data?.apiKey) {
-                await copyText(res.data.apiKey);
-              } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+          if (keyRotationInFlight || isCurrentCopyInFlight()) return;
+          const opEpoch = secretEpoch;
+          const token = {};
+          pendingCopy = { token, epoch: opEpoch };
+          syncKeyControlLocks();
+          const isCopyStillValid = () =>
+            opEpoch === secretEpoch && !keyRotationInFlight;
+          try {
+            if (state.revealedKey) {
+              const status = await writeClipboardText(
+                state.revealedKey,
+                isCopyStillValid,
+              );
+              if (status === "skipped" || !isCopyStillValid()) return;
+              if (status === "ok") showToast(t("toastCopied"));
+              else showToast(t("toastCopyFailed"), true);
+              return;
+            }
+            let res;
+            try {
+              res = await api.unifiedGateway.getSecret();
+            } catch (err) {
+              if (isCopyStillValid()) {
+                showToast(formatErrorMessage(err), true);
               }
-            },
-            {
-              controls: [$("btn-copy-key")],
-            },
-          );
+              return;
+            }
+            if (!isCopyStillValid()) return;
+            if (res?.ok && res.data?.apiKey) {
+              const status = await writeClipboardText(
+                res.data.apiKey,
+                isCopyStillValid,
+              );
+              if (status === "skipped" || !isCopyStillValid()) return;
+              if (status === "ok") showToast(t("toastCopied"));
+              else showToast(t("toastCopyFailed"), true);
+            } else {
+              showToast(formatErrorMessage(res), true);
+            }
+          } finally {
+            if (pendingCopy?.token === token) {
+              pendingCopy = null;
+            }
+            syncKeyControlLocks();
+          }
         });
 
         $("btn-reset-key").addEventListener("click", () => {
@@ -4772,23 +5019,69 @@
           await runLockedAction(
             "rotate-key",
             async () => {
-              closeResetKeyModal({ restoreFocus: false });
-              const res = await api.unifiedGateway.rotateKey();
-              if (res?.ok && res.data?.apiKey) {
-                state.revealedKey = res.data.apiKey;
-                state.docsRevealedKey = null;
-                await refreshGatewayData();
-                showToast(t("toastCopied"));
-              } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+              keyRotationInFlight = true;
+              syncKeyControlLocks();
+              try {
+                closeResetKeyModal({ restoreFocus: false });
+                let rotateEpoch = ++secretEpoch;
+                docsModalEpoch += 1;
+                const res = await api.unifiedGateway.rotateKey();
+                if (res?.ok) {
+                  const nextKey =
+                    typeof res.data?.apiKey === "string" &&
+                    res.data.apiKey.trim()
+                      ? res.data.apiKey
+                      : null;
+                  state.docsRevealedKey = null;
+                  docsModalEpoch += 1;
+                  renderDocsModal();
+                  if (rotateEpoch !== secretEpoch) {
+                    secretEpoch += 1;
+                    state.revealedKey = null;
+                    renderGatewayKey();
+                    await refreshGatewayData();
+                    return;
+                  }
+                  const rotateCopyEpoch = ++secretEpoch;
+                  state.revealedKey = nextKey;
+                  renderGatewayKey();
+                  const copyStatus = nextKey
+                    ? await writeClipboardText(
+                        nextKey,
+                        () => rotateCopyEpoch === secretEpoch,
+                      )
+                    : "failed";
+                  if (rotateCopyEpoch !== secretEpoch) {
+                    state.revealedKey = null;
+                    renderGatewayKey();
+                    await refreshGatewayData();
+                    return;
+                  }
+                  await refreshGatewayData();
+                  if (rotateCopyEpoch !== secretEpoch) {
+                    state.revealedKey = null;
+                    renderGatewaySection();
+                    return;
+                  }
+                  showToast(
+                    t(copyStatus === "ok" ? "toastCopied" : "toastKeyRotated"),
+                  );
+                } else {
+                  showToast(formatErrorMessage(res), true);
+                }
+              } finally {
+                keyRotationInFlight = false;
+                syncKeyControlLocks();
               }
             },
             {
               controls: [$("btn-confirm-reset-key"), $("btn-reset-key")],
               onSettled: () => {
-                if ($("reset-key-modal").classList.contains("hidden")) {
+                syncKeyControlLocks();
+                if (shouldRestoreResetKeyFocus()) {
                   restoreModalFocus(trigger, [
                     $("btn-reset-key"),
+                    $("btn-toggle-advanced"),
                     $("btn-return-full"),
                   ]);
                 }
@@ -4812,7 +5105,7 @@
                   state.gwStatus = res.data;
                 }
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4836,7 +5129,7 @@
                   state.gwStatus = res.data;
                 }
               } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+                showToast(formatErrorMessage(res), true);
               }
             },
             {
@@ -4890,28 +5183,74 @@
         }
         $("btn-docs-reveal-key").addEventListener("click", async () => {
           if (state.docsRevealedKey) {
+            secretEpoch += 1;
+            docsModalEpoch += 1;
             state.docsRevealedKey = null;
             renderDocsModal();
             return;
           }
-          await runLockedAction(
-            "docs-reveal-key",
-            async () => {
-              const res = await api.unifiedGateway.getSecret();
-              if (res?.ok && res.data?.apiKey) {
-                state.docsRevealedKey = res.data.apiKey;
-              } else {
-                showToast(res?.message || formatErrorMessage(res), true);
+          if (keyRotationInFlight || isCurrentDocsRevealInFlight()) return;
+          const opEpoch = secretEpoch;
+          const opDocsEpoch = docsModalEpoch;
+          const token = {};
+          pendingDocsReveal = {
+            token,
+            secretEpoch: opEpoch,
+            docsModalEpoch: opDocsEpoch,
+          };
+          syncKeyControlLocks();
+          const isDocsRevealStillValid = () =>
+            opEpoch === secretEpoch &&
+            opDocsEpoch === docsModalEpoch &&
+            !keyRotationInFlight &&
+            !$("docs-modal").classList.contains("hidden");
+          try {
+            let res;
+            try {
+              res = await api.unifiedGateway.getSecret();
+            } catch (err) {
+              if (isDocsRevealStillValid()) {
+                showToast(formatErrorMessage(err), true);
               }
-            },
-            {
-              controls: [$("btn-docs-reveal-key")],
-              onSettled: () => renderDocsModal(),
-            },
-          );
+              return;
+            }
+            if (!isDocsRevealStillValid()) return;
+            if (res?.ok && res.data?.apiKey) {
+              state.docsRevealedKey = res.data.apiKey;
+            } else {
+              showToast(formatErrorMessage(res), true);
+            }
+          } finally {
+            if (pendingDocsReveal?.token === token) {
+              pendingDocsReveal = null;
+            }
+            if (
+              opEpoch === secretEpoch &&
+              opDocsEpoch === docsModalEpoch &&
+              !$("docs-modal").classList.contains("hidden")
+            ) {
+              renderDocsModal();
+            } else {
+              syncKeyControlLocks();
+            }
+          }
         });
         $("btn-docs-copy").addEventListener("click", () => {
-          void copyText(buildDocsSnippet());
+          const hasRevealedSecret = Boolean(state.docsRevealedKey);
+          const snippet = buildDocsSnippet();
+          if (!hasRevealedSecret) {
+            void copyText(snippet, null);
+            return;
+          }
+          const snippetSecretEpoch = secretEpoch;
+          const snippetDocsEpoch = docsModalEpoch;
+          void copyText(
+            snippet,
+            () =>
+              snippetSecretEpoch === secretEpoch &&
+              snippetDocsEpoch === docsModalEpoch &&
+              !keyRotationInFlight,
+          );
         });
 
         // Airgap toggles
@@ -4963,7 +5302,10 @@
               }
               const res = await api.gatewayMode.upgradeStandaloneToFull();
               if (!res || !res.ok) {
-                showToast(res?.message || t("upgradeErrorFallback"), true);
+                showToast(
+                  formatErrorMessage(res, t("upgradeErrorFallback")),
+                  true,
+                );
               }
             },
             {
@@ -5040,11 +5382,10 @@
               state.gatewayMode = res.state;
             } else {
               if (res && res.state) state.gatewayMode = res.state;
-              showToast(res?.message || t("exitFailedFallback"), true);
+              showToast(formatErrorMessage(res, t("exitFailedFallback")), true);
             }
           } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            showToast(message || t("exitFailedFallback"), true);
+            showToast(formatErrorMessage(err, t("exitFailedFallback")), true);
           } finally {
             if (!exitedOk) {
               state.exiting = false;
@@ -5085,7 +5426,10 @@
               const res = await api.resources.exportDiagnostics();
               if (res?.ok) showToast(t("settingsDiagnosticsSaved"));
               else if (res?.code !== "CANCELLED")
-                showToast(res?.message || t("resourcesExportFailed"), true);
+                showToast(
+                  formatErrorMessage(res, t("resourcesExportFailed")),
+                  true,
+                );
             },
             {
               controls: [$("btn-export-resources")],
@@ -5349,6 +5693,8 @@
           if (themeErrorTimer && themeErrorTimer === state.toastTimer)
             $("toast").textContent = t("settingsThemeFailed");
           renderLanguageChoice();
+          secretEpoch += 1;
+          docsModalEpoch += 1;
           state.revealedKey = null;
           state.docsRevealedKey = null;
           renderTopBar();

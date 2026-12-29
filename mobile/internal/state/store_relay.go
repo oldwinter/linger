@@ -191,6 +191,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	}
 	s.connGen++
 	s.appliedRefreshSeq = 0
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
@@ -572,6 +574,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	}
 	s.transientError = ""
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
+	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
 	s.notify()
 
@@ -579,6 +582,14 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	// mobile UIs leave the confirmation screen immediately and never drop the
 	// transition on an intermediate RefreshActiveHost notification.
 	s.bgWG.Go(func() {
+		ended := false
+		finishDrain := func() {
+			if !ended {
+				ended = true
+				s.endBackgroundDrain()
+			}
+		}
+		defer finishDrain()
 		bgCtx, prof := sessCtx, profile
 		if err := s.RefreshActiveHost(bgCtx); err != nil {
 			if bgCtx.Err() != nil {
@@ -595,6 +606,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 			return
 		}
 		s.drainOutboxes(bgCtx)
+		finishDrain()
 		if prof.PushEnabled {
 			_, _ = s.SyncPushGrant(bgCtx)
 		}
@@ -636,9 +648,13 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	}
 	s.transientError = ""
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
+	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
 	s.startRealtime(client, myGen)
-	s.bgWG.Go(func() { s.drainOutboxes(sessCtx) })
+	s.bgWG.Go(func() {
+		defer s.endBackgroundDrain()
+		s.drainOutboxes(sessCtx)
+	})
 	if profile.PushEnabled {
 		s.bgWG.Go(func() {
 			_, _ = s.SyncPushGrant(sessCtx)

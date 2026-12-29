@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -160,5 +161,399 @@ func TestLivePlaygroundReadsCrossSpecialistDelegatedTaskForCoordinatorOnly(t *te
 		if _, err := fixture.store.ReadPlayground(t.Context(), wrong.tenant, wrong.agent, wrong.folder, "summary.md", 0, 32); !errors.Is(err, ErrPlaygroundFolder) {
 			t.Fatalf("unauthorized cross-specialist read %+v = %v, want ErrPlaygroundFolder", wrong, err)
 		}
+	}
+}
+
+func TestLivePlaygroundNestedPathsAndFailClosedTraversal(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-nested", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+
+	if err := os.MkdirAll(filepath.Join(roomDir, "drafts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(roomDir, "a", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(roomDir, "drafts", "note.md")
+	deepPath := filepath.Join(roomDir, "a", "b", "c.txt")
+	if err := os.WriteFile(notePath, []byte("# Initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deepPath, []byte("deep payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	folder := PlaygroundFolder{RoomID: "room-1"}
+
+	// Nested reads and PlaygroundFilePath resolution.
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "drafts/note.md"); string(got) != "# Initial" {
+		t.Fatalf("read drafts/note.md = %q, want %q", got, "# Initial")
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "a/b/c.txt"); string(got) != "deep payload" {
+		t.Fatalf("read a/b/c.txt = %q, want %q", got, "deep payload")
+	}
+	resolvedNote, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, "drafts/note.md")
+	if err != nil {
+		t.Fatalf("PlaygroundFilePath(drafts/note.md): %v", err)
+	}
+	if resolvedNote != notePath {
+		t.Fatalf("PlaygroundFilePath(drafts/note.md) = %q, want %q", resolvedNote, notePath)
+	}
+
+	// Updating a nested file through its resolved path is reflected on subsequent reads.
+	if err := os.WriteFile(resolvedNote, []byte("# Updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "drafts/note.md"); string(got) != "# Updated" {
+		t.Fatalf("read updated drafts/note.md = %q, want %q", got, "# Updated")
+	}
+
+	// Nested directory listings (with and without trailing slash).
+	for _, dirRel := range []string{"drafts", "drafts/", "a", "a/b"} {
+		listed, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, dirRel)
+		if err != nil {
+			t.Fatalf("ListPlayground(%q): %v", dirRel, err)
+		}
+		files := listed["files"].([]map[string]any)
+		if len(files) != 1 {
+			t.Fatalf("ListPlayground(%q) = %v, want 1 entry", dirRel, listed)
+		}
+	}
+	deepList, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, "a/b")
+	if err != nil {
+		t.Fatalf("ListPlayground(a/b): %v", err)
+	}
+	deepFiles := deepList["files"].([]map[string]any)
+	if len(deepFiles) != 1 || deepFiles[0]["name"] != "c.txt" || deepFiles[0]["directory"] != false {
+		t.Fatalf("ListPlayground(a/b) = %v", deepList)
+	}
+
+	// Plant decoy relative files matching rooted/drive-prefixed paths inside the
+	// playground root to prove rejection happens before trimming or joining.
+	if err := os.MkdirAll(filepath.Join(roomDir, "etc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "etc", "passwd"), []byte("decoy-passwd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(filepath.Join(roomDir, "C:"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roomDir, "C:", "Windows"), []byte("decoy-win"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roomDir, "C:foo"), []byte("decoy-drive-rel"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fail-closed rejection of rooted, drive-prefixed, backslash, and traversal inputs on all OSes.
+	for _, bad := range []string{
+		`/`,
+		`/etc/passwd`,
+		`/drafts/note.md`,
+		`//server/share`,
+		`C:/Windows`,
+		`c:/Windows`,
+		`C:\Windows`,
+		`C:foo`,
+		`foo\bar`,
+		`drafts\note.md`,
+		`a\b\c.txt`,
+		`..\secret`,
+		`drafts\..\secret`,
+		`\`,
+		`..`,
+		`../escape`,
+		`../secret`,
+		`drafts/../../secret`,
+	} {
+		if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, bad, 0, 16); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ReadPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ListPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("PlaygroundFilePath(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+	}
+}
+
+func TestLivePlaygroundRejectsInteriorParentTraversalAndSymlinkHardLinkBypass(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-interior-dotdot", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+
+	for _, dir := range []string{
+		filepath.Join(roomDir, "sub", "dir"),
+		filepath.Join(roomDir, "other", "nested"),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "other", "secret.txt"), []byte("internal-nlink1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "sub", "dir", "ok.txt"), []byte("legit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant an outside secret file and hard-link sub/secret.txt to it so any
+	// lexical-vs-kernel divergence via interior ".." would bypass singleLinkFile.
+	outsideSecret := filepath.Join(t.TempDir(), "outside-secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subSecret := filepath.Join(roomDir, "sub", "secret.txt")
+	if linkErr := os.Link(outsideSecret, subSecret); linkErr != nil {
+		if err := os.WriteFile(subSecret, []byte("fallback-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join("..", "other", "nested"), filepath.Join(roomDir, "sub", "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	folder := PlaygroundFolder{RoomID: "room-1"}
+
+	// Legitimate canonical paths without ".." continue to succeed.
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "other/secret.txt"); string(got) != "internal-nlink1" {
+		t.Fatalf("read other/secret.txt = %q", got)
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "sub/dir/ok.txt"); string(got) != "legit" {
+		t.Fatalf("read sub/dir/ok.txt = %q", got)
+	}
+
+	// Any interior or bare ".." segment must fail closed with ErrPlaygroundPath
+	// across ReadPlayground, ListPlayground, OpenPlaygroundFile, and PlaygroundFilePath.
+	for _, bad := range []string{
+		"sub/link/../secret.txt",
+		"sub/link/..",
+		"sub/dir/../secret.txt",
+		"sub/dir/..",
+		"sub/dir/../dir/ok.txt",
+		"..",
+	} {
+		if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, bad, 0, 64); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ReadPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ListPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if f, _, err := fixture.store.OpenPlaygroundFile(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenPlaygroundFile(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("PlaygroundFilePath(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+	}
+}
+
+func TestCheckSingleLinkFileEvaluatesLinkStateFailClosed(t *testing.T) {
+	probePath := filepath.Join(t.TempDir(), "probe.txt")
+	if err := os.WriteFile(probePath, []byte("probe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := os.Open(probePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+
+	if checkSingleLinkFile(nil, func(*os.File) (openFileLinkState, error) {
+		return openFileLinkState{regular: true, linkCount: 1}, nil
+	}) {
+		t.Fatal("checkSingleLinkFile accepted nil *os.File")
+	}
+	if checkSingleLinkFile(probe, nil) {
+		t.Fatal("checkSingleLinkFile accepted nil inspector")
+	}
+
+	cases := []struct {
+		name  string
+		state openFileLinkState
+		err   error
+		want  bool
+	}{
+		{
+			name:  "regular single-link file",
+			state: openFileLinkState{regular: true, reparsePoint: false, linkCount: 1},
+			want:  true,
+		},
+		{
+			name:  "hard-linked file (2 links)",
+			state: openFileLinkState{regular: true, reparsePoint: false, linkCount: 2},
+			want:  false,
+		},
+		{
+			name:  "zero-link file",
+			state: openFileLinkState{regular: true, reparsePoint: false, linkCount: 0},
+			want:  false,
+		},
+		{
+			name:  "reparse point",
+			state: openFileLinkState{regular: true, reparsePoint: true, linkCount: 1},
+			want:  false,
+		},
+		{
+			name:  "non-regular entry",
+			state: openFileLinkState{regular: false, reparsePoint: false, linkCount: 1},
+			want:  false,
+		},
+		{
+			name:  "query error fails closed",
+			state: openFileLinkState{regular: true, reparsePoint: false, linkCount: 1},
+			err:   errors.New("metadata query failed"),
+			want:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkSingleLinkFile(probe, func(*os.File) (openFileLinkState, error) {
+				return tc.state, tc.err
+			})
+			if got != tc.want {
+				t.Fatalf("checkSingleLinkFile(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSingleLinkFileAndPlaygroundRejectHardLinks(t *testing.T) {
+	if singleLinkFile(nil) {
+		t.Fatal("singleLinkFile(nil) = true, want false")
+	}
+
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-hardlink", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+	if err := os.MkdirAll(filepath.Join(roomDir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	normalPath := filepath.Join(roomDir, "normal.txt")
+	nestedNormalPath := filepath.Join(roomDir, "sub", "normal.txt")
+	if err := os.WriteFile(normalPath, []byte("normal-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedNormalPath, []byte("nested-normal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideSecret := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("outside-secret-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hardTop := filepath.Join(roomDir, "hard-secret.txt")
+	hardNested := filepath.Join(roomDir, "sub", "hard-secret.txt")
+	if err := os.Link(outsideSecret, hardTop); err != nil {
+		t.Fatalf("os.Link(%s, %s): %v", outsideSecret, hardTop, err)
+	}
+	if err := os.Link(outsideSecret, hardNested); err != nil {
+		t.Fatalf("os.Link(%s, %s): %v", outsideSecret, hardNested, err)
+	}
+
+	normalFile, err := os.Open(normalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !singleLinkFile(normalFile) {
+		_ = normalFile.Close()
+		t.Fatal("singleLinkFile rejected normal single-link file")
+	}
+	if err := normalFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if singleLinkFile(normalFile) {
+		t.Fatal("singleLinkFile accepted closed *os.File")
+	}
+
+	dirFile, err := os.Open(roomDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirAccepted := singleLinkFile(dirFile)
+	_ = dirFile.Close()
+	if dirAccepted {
+		t.Fatal("singleLinkFile accepted directory handle")
+	}
+
+	hardFile, err := os.Open(hardTop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardAccepted := singleLinkFile(hardFile)
+	_ = hardFile.Close()
+	if hardAccepted {
+		t.Fatal("singleLinkFile accepted hard-linked file")
+	}
+
+	folder := PlaygroundFolder{RoomID: "room-1"}
+
+	for _, okRel := range []string{"normal.txt", "sub/normal.txt"} {
+		f, err := openPlaygroundPath(roomDir, okRel)
+		if err != nil {
+			t.Fatalf("openPlaygroundPath(%q) = %v, want nil", okRel, err)
+		}
+		_ = f.Close()
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "normal.txt"); string(got) != "normal-payload" {
+		t.Fatalf("ReadPlayground(normal.txt) = %q", got)
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "sub/normal.txt"); string(got) != "nested-normal" {
+		t.Fatalf("ReadPlayground(sub/normal.txt) = %q", got)
+	}
+
+	for _, hardRel := range []string{"hard-secret.txt", "sub/hard-secret.txt"} {
+		if f, err := openPlaygroundPath(roomDir, hardRel); !errors.Is(err, ErrPlaygroundNotFile) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("openPlaygroundPath(%q) = %v, want ErrPlaygroundNotFile", hardRel, err)
+		}
+		if f, _, err := fixture.store.OpenPlaygroundFile(t.Context(), "tenant-1", "agent-1", folder, hardRel); !errors.Is(err, ErrPlaygroundNotFile) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenPlaygroundFile(%q) = %v, want ErrPlaygroundNotFile", hardRel, err)
+		}
+		if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, hardRel, 0, 64); !errors.Is(err, ErrPlaygroundNotFile) {
+			t.Fatalf("ReadPlayground(%q) = %v, want ErrPlaygroundNotFile", hardRel, err)
+		}
+		if _, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, hardRel); !errors.Is(err, ErrPlaygroundNotFile) {
+			t.Fatalf("PlaygroundFilePath(%q) = %v, want ErrPlaygroundNotFile", hardRel, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, hardRel); !errors.Is(err, ErrPlaygroundNotFolder) {
+			t.Fatalf("ListPlayground(%q) = %v, want ErrPlaygroundNotFolder", hardRel, err)
+		}
+	}
+
+	// Removing all other links restores NumberOfLinks == 1 so the remaining
+	// file becomes readable; adding another link rejects it again immediately.
+	if err := os.Remove(outsideSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(hardNested); err != nil {
+		t.Fatal(err)
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "hard-secret.txt"); string(got) != "outside-secret-payload" {
+		t.Fatalf("ReadPlayground(unlinked hard-secret.txt) = %q", got)
+	}
+	if err := os.Link(hardTop, outsideSecret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, "hard-secret.txt", 0, 64); !errors.Is(err, ErrPlaygroundNotFile) {
+		t.Fatalf("ReadPlayground(re-linked hard-secret.txt) = %v, want ErrPlaygroundNotFile", err)
 	}
 }

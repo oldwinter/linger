@@ -243,8 +243,12 @@ func harvestAllJSONStrings(v any, jsonDepth int, emit func(string)) {
 			harvestEmbeddedStringSecrets(typed, jsonDepth+1, emit)
 		}
 	case json.Number:
-		if raw := typed.String(); len(raw) >= 8 {
+		raw := typed.String()
+		if len(raw) >= 8 && len(raw) <= maxRawJSONNumberScanLen {
 			emit(raw)
+		}
+		if normalized, ok := normalizeJSONNumberForInspection(raw); ok {
+			emit(normalized)
 		}
 	case map[string]any:
 		keys := make([]string, 0, len(typed))

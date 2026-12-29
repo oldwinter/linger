@@ -1139,3 +1139,49 @@ func TestDirectGoogleVirtualConnectionEnforcesPerAgentGrantsAndAlwaysAsk(t *test
 		t.Fatalf("resolveVirtualNativeGrantPolicy(active always_ask) = (%v, %q), want (true, always_ask)", allowed, policy)
 	}
 }
+
+func TestDirectGoogleMigratedCalendarConnectionCreatesTimedEvent(t *testing.T) {
+	const start, end = "2027-01-02T16:00:00+08:00", "2027-01-02T16:30:00+08:00"
+	direct, transport := seedDirectGoogleFixture(t, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		directgoogle.AuthModeDirectOAuth, []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeCalendarEvents}, nil,
+		func(req directgoogle.RPCRequest) (directgoogle.RPCResponse, error) {
+			// Decode the same JSON fields the daemon consumes at the RPC boundary.
+			var payload struct {
+				Start, End struct {
+					DateTime string `json:"dateTime"`
+				}
+			}
+			raw, err := json.Marshal(req.Arguments)
+			if err != nil || json.Unmarshal(raw, &payload) != nil || req.Action != directgoogle.ActionCalendarCreateEvent ||
+				payload.Start.DateTime != start || payload.End.DateTime != end {
+				t.Errorf("invalid daemon payload: %s %s", req.Action, raw)
+				return directgoogle.RPCResponse{}, directgoogle.ErrInvalid
+			}
+			return directgoogle.RPCResponse{Action: req.Action, Result: map[string]any{"id": "event_1"}}, nil
+		})
+	logger := slog.New(slog.DiscardHandler)
+	svc := &Service{provider: &countingComposioProvider{failOnUnexpected: true, t: t}, logger: logger}
+	svc.RegisterNativeToolkitSelector(NewDirectGoogleToolkitSelector(direct, logger))
+	ctx := withRouteTenantID(t.Context(), "tenant_1")
+	conn := externalsource.AgentToolConnection{
+		ID: "conn_migrated_123", AccountID: "acct_owner", AgentActorID: "actor_agent",
+		AppKey: "google_calendar", ToolkitSlug: "googlecalendar", UpstreamConnectionID: "ca_legacy",
+		WritePolicy: externalsource.WritePolicyAlwaysAllow,
+	}
+	result, err := svc.execute(ctx, ExecuteInput{
+		ConnectionID: conn.ID, ToolSlug: "GOOGLECALENDAR_CREATE_EVENT", ToolVersion: "20261010_00",
+		Arguments: map[string]any{
+			"calendar_id": "primary", "summary": "Team Sync", "start_datetime": start, "end_datetime": end,
+			"attendees": []string{"guest@example.test"}, "location": "Room A", "description": "Roadmap",
+			"send_updates": "all", "create_meeting_room": false, "exclude_organizer": false,
+		},
+	}, func(context.Context) (externalsource.AgentToolConnection, error) { return conn, nil })
+	if err != nil || result.Confirmation == nil || result.Confirmation.Connection.ID != conn.ID || len(transport.snapshotRequests()) != 0 {
+		t.Fatalf("expected a held migrated connection write: %+v err=%v", result, err)
+	}
+	status, outcome, _ := svc.executeConfirmedWithConnection(ctx, "dec_migrated", "tenant_1", conn, result.Confirmation.Action)
+	if status != "succeeded" || len(transport.snapshotRequests()) != 1 {
+		t.Fatalf("status=%s outcome=%q calls=%d", status, outcome, len(transport.snapshotRequests()))
+	}
+	t.Logf("connection=%s action=%s start=%s end=%s rpc_calls=1", conn.ID, directgoogle.ActionCalendarCreateEvent, start, end)
+}

@@ -1163,6 +1163,7 @@ const (
 	AgentRuntimeMcpFailureReasonPolicyBlocked      AgentRuntimeMcpFailureReason = "policy_blocked"
 	AgentRuntimeMcpFailureReasonStartFailed        AgentRuntimeMcpFailureReason = "start_failed"
 	AgentRuntimeMcpFailureReasonTimeout            AgentRuntimeMcpFailureReason = "timeout"
+	AgentRuntimeMcpFailureReasonToolsChanged       AgentRuntimeMcpFailureReason = "tools_changed"
 )
 
 // Valid indicates whether the value is a known member of the AgentRuntimeMcpFailureReason enum.
@@ -1175,6 +1176,8 @@ func (e AgentRuntimeMcpFailureReason) Valid() bool {
 	case AgentRuntimeMcpFailureReasonStartFailed:
 		return true
 	case AgentRuntimeMcpFailureReasonTimeout:
+		return true
+	case AgentRuntimeMcpFailureReasonToolsChanged:
 		return true
 	default:
 		return false
@@ -1625,12 +1628,36 @@ func (e AntigravityStorageMode) Valid() bool {
 	}
 }
 
+// Defines values for AutoReviewBreakerAlertKind.
+const (
+	AutoReviewBreakerAlertKindExplicitDenial    AutoReviewBreakerAlertKind = "explicit_denial"
+	AutoReviewBreakerAlertKindRateLimitCooldown AutoReviewBreakerAlertKind = "rate_limit_cooldown"
+	AutoReviewBreakerAlertKindTransientHalt     AutoReviewBreakerAlertKind = "transient_halt"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertKind enum.
+func (e AutoReviewBreakerAlertKind) Valid() bool {
+	switch e {
+	case AutoReviewBreakerAlertKindExplicitDenial:
+		return true
+	case AutoReviewBreakerAlertKindRateLimitCooldown:
+		return true
+	case AutoReviewBreakerAlertKindTransientHalt:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AutoReviewBreakerAlertReason.
 const (
-	AutoReviewBreakerReasonConsecutiveHttp     AutoReviewBreakerAlertReason = "consecutive_429_403"
-	AutoReviewBreakerReasonHourQuota           AutoReviewBreakerAlertReason = "hour_quota_exceeded"
-	AutoReviewBreakerReasonMinuteQuota         AutoReviewBreakerAlertReason = "minute_quota_exceeded"
-	AutoReviewBreakerReasonUpstreamRateLimited AutoReviewBreakerAlertReason = "upstream_rate_limited"
+	AutoReviewBreakerReasonConsecutiveHttp          AutoReviewBreakerAlertReason = "consecutive_429_403"
+	AutoReviewBreakerReasonConsecutiveUpstreamError AutoReviewBreakerAlertReason = "consecutive_upstream_error"
+	AutoReviewBreakerReasonExplicitDenial           AutoReviewBreakerAlertReason = "explicit_denial"
+	AutoReviewBreakerReasonHourQuota                AutoReviewBreakerAlertReason = "hour_quota_exceeded"
+	AutoReviewBreakerReasonMinuteQuota              AutoReviewBreakerAlertReason = "minute_quota_exceeded"
+	AutoReviewBreakerReasonTransientLimit           AutoReviewBreakerAlertReason = "transient_limit"
+	AutoReviewBreakerReasonUpstreamRateLimited      AutoReviewBreakerAlertReason = "upstream_rate_limited"
 )
 
 // Valid indicates whether the value is a known member of the AutoReviewBreakerAlertReason enum.
@@ -1638,11 +1665,35 @@ func (e AutoReviewBreakerAlertReason) Valid() bool {
 	switch e {
 	case AutoReviewBreakerReasonConsecutiveHttp:
 		return true
+	case AutoReviewBreakerReasonConsecutiveUpstreamError:
+		return true
+	case AutoReviewBreakerReasonExplicitDenial:
+		return true
 	case AutoReviewBreakerReasonHourQuota:
 		return true
 	case AutoReviewBreakerReasonMinuteQuota:
 		return true
+	case AutoReviewBreakerReasonTransientLimit:
+		return true
 	case AutoReviewBreakerReasonUpstreamRateLimited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewBreakerAlertState.
+const (
+	AutoReviewBreakerAlertStateCooldown AutoReviewBreakerAlertState = "cooldown"
+	AutoReviewBreakerAlertStateHalted   AutoReviewBreakerAlertState = "halted"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertState enum.
+func (e AutoReviewBreakerAlertState) Valid() bool {
+	switch e {
+	case AutoReviewBreakerAlertStateCooldown:
+		return true
+	case AutoReviewBreakerAlertStateHalted:
 		return true
 	default:
 		return false
@@ -11354,6 +11405,60 @@ func (e ManagedSetupRuntime) Valid() bool {
 	case ManagedSetupRuntimeClaude:
 		return true
 	case ManagedSetupRuntimeCodex:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for McpToolBaselineDiffEntryRiskLevel.
+const (
+	McpToolBaselineDiffEntryRiskLevelHigh McpToolBaselineDiffEntryRiskLevel = "high"
+	McpToolBaselineDiffEntryRiskLevelLow  McpToolBaselineDiffEntryRiskLevel = "low"
+)
+
+// Valid indicates whether the value is a known member of the McpToolBaselineDiffEntryRiskLevel enum.
+func (e McpToolBaselineDiffEntryRiskLevel) Valid() bool {
+	switch e {
+	case McpToolBaselineDiffEntryRiskLevelHigh:
+		return true
+	case McpToolBaselineDiffEntryRiskLevelLow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for McpToolsBaselineApprovalConfirmationViewStatus.
+const (
+	McpToolsBaselineApprovalStatusApproved  McpToolsBaselineApprovalConfirmationViewStatus = "approved"
+	McpToolsBaselineApprovalStatusDenied    McpToolsBaselineApprovalConfirmationViewStatus = "denied"
+	McpToolsBaselineApprovalStatusExecuting McpToolsBaselineApprovalConfirmationViewStatus = "executing"
+	McpToolsBaselineApprovalStatusExpired   McpToolsBaselineApprovalConfirmationViewStatus = "expired"
+	McpToolsBaselineApprovalStatusFailed    McpToolsBaselineApprovalConfirmationViewStatus = "failed"
+	McpToolsBaselineApprovalStatusPending   McpToolsBaselineApprovalConfirmationViewStatus = "pending"
+	McpToolsBaselineApprovalStatusSucceeded McpToolsBaselineApprovalConfirmationViewStatus = "succeeded"
+	McpToolsBaselineApprovalStatusUnknown   McpToolsBaselineApprovalConfirmationViewStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the McpToolsBaselineApprovalConfirmationViewStatus enum.
+func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
+	switch e {
+	case McpToolsBaselineApprovalStatusApproved:
+		return true
+	case McpToolsBaselineApprovalStatusDenied:
+		return true
+	case McpToolsBaselineApprovalStatusExecuting:
+		return true
+	case McpToolsBaselineApprovalStatusExpired:
+		return true
+	case McpToolsBaselineApprovalStatusFailed:
+		return true
+	case McpToolsBaselineApprovalStatusPending:
+		return true
+	case McpToolsBaselineApprovalStatusSucceeded:
+		return true
+	case McpToolsBaselineApprovalStatusUnknown:
 		return true
 	default:
 		return false
@@ -21660,22 +21765,32 @@ type AutoReviewAutonomyRevokeResponse struct {
 
 // AutoReviewBreakerAlert defines model for AutoReviewBreakerAlert.
 type AutoReviewBreakerAlert struct {
-	CanManualReset     bool                         `json:"can_manual_reset"`
-	ConsecutiveErrors  int                          `json:"consecutive_errors"`
-	CooldownUntil      string                       `json:"cooldown_until"`
-	LastStatusCode     *int                         `json:"last_status_code,omitempty"`
-	LimitPerHour       int                          `json:"limit_per_hour"`
-	LimitPerMinute     int                          `json:"limit_per_minute"`
-	Reason             AutoReviewBreakerAlertReason `json:"reason"`
-	RequestsLastHour   int                          `json:"requests_last_hour"`
-	RequestsLastMinute int                          `json:"requests_last_minute"`
-	Source             *string                      `json:"source,omitempty"`
-	Target             string                       `json:"target"`
-	TrippedAt          string                       `json:"tripped_at"`
+	CanManualReset       bool                         `json:"can_manual_reset"`
+	ConsecutiveErrors    int                          `json:"consecutive_errors"`
+	CooldownUntil        string                       `json:"cooldown_until"`
+	Kind                 *AutoReviewBreakerAlertKind  `json:"kind,omitempty"`
+	LastStatusCode       *int                         `json:"last_status_code,omitempty"`
+	LimitPerHour         int                          `json:"limit_per_hour"`
+	LimitPerMinute       int                          `json:"limit_per_minute"`
+	ManualResumeRequired *bool                        `json:"manual_resume_required,omitempty"`
+	Reason               AutoReviewBreakerAlertReason `json:"reason"`
+	RequestsLastHour     int                          `json:"requests_last_hour"`
+	RequestsLastMinute   int                          `json:"requests_last_minute"`
+	RetryAfterUntil      *time.Time                   `json:"retry_after_until,omitempty"`
+	Source               *string                      `json:"source,omitempty"`
+	State                *AutoReviewBreakerAlertState `json:"state,omitempty"`
+	Target               string                       `json:"target"`
+	TrippedAt            string                       `json:"tripped_at"`
 }
+
+// AutoReviewBreakerAlertKind defines model for AutoReviewBreakerAlert.Kind.
+type AutoReviewBreakerAlertKind string
 
 // AutoReviewBreakerAlertReason defines model for AutoReviewBreakerAlert.Reason.
 type AutoReviewBreakerAlertReason string
+
+// AutoReviewBreakerAlertState defines model for AutoReviewBreakerAlert.State.
+type AutoReviewBreakerAlertState string
 
 // AutoReviewBreakerResetRequest defines model for AutoReviewBreakerResetRequest.
 type AutoReviewBreakerResetRequest struct {
@@ -30623,6 +30738,24 @@ type LocalIdentityProof struct {
 	Proof string `json:"proof"`
 }
 
+// LocalMcpToolsBaselineDecisionRequest defines model for LocalMcpToolsBaselineDecisionRequest.
+type LocalMcpToolsBaselineDecisionRequest struct {
+	ExpectedDigest string `json:"expected_digest"`
+	ServerKey      string `json:"server_key"`
+}
+
+// LocalMcpToolsBaselinesView defines model for LocalMcpToolsBaselinesView.
+type LocalMcpToolsBaselinesView struct {
+	Approved         []McpToolBaselineApprovedSummary `json:"approved"`
+	ComputerId       string                           `json:"computer_id"`
+	FailClosed       bool                             `json:"fail_closed"`
+	FailClosedReason *string                          `json:"fail_closed_reason,omitempty"`
+	Online           bool                             `json:"online"`
+	Pending          []McpToolBaselinePendingView     `json:"pending"`
+	Unsupported      *bool                            `json:"unsupported,omitempty"`
+	UpdatedAt        *string                          `json:"updated_at,omitempty"`
+}
+
 // LocalModel One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them.
 type LocalModel struct {
 	// ActiveParameters Parameters active per token on an moe model, such as 3B.
@@ -32496,6 +32629,83 @@ type MarkPersonalMomentsSeenResponse struct {
 	LastSeenAt Timestamp `json:"last_seen_at"`
 }
 
+// McpToolBaselineApprovedSummary defines model for McpToolBaselineApprovedSummary.
+type McpToolBaselineApprovedSummary struct {
+	ApprovedAt          string `json:"approved_at"`
+	DisplayName         string `json:"display_name"`
+	EndpointFingerprint string `json:"endpoint_fingerprint"`
+	ServerId            string `json:"server_id"`
+	ServerKey           string `json:"server_key"`
+	ToolCount           int    `json:"tool_count"`
+	ToolsListDigest     string `json:"tools_list_digest"`
+	Transport           string `json:"transport"`
+}
+
+// McpToolBaselineDiff defines model for McpToolBaselineDiff.
+type McpToolBaselineDiff struct {
+	Added             *[]McpToolBaselineDiffEntry `json:"added,omitempty"`
+	ExemptClaimCount  int                         `json:"exempt_claim_count"`
+	HighRiskCount     int                         `json:"high_risk_count"`
+	InitialUnverified *bool                       `json:"initial_unverified,omitempty"`
+	Modified          *[]McpToolBaselineDiffEntry `json:"modified,omitempty"`
+	PlainSummary      string                      `json:"plain_summary"`
+	Removed           *[]McpToolBaselineDiffEntry `json:"removed,omitempty"`
+}
+
+// McpToolBaselineDiffEntry defines model for McpToolBaselineDiffEntry.
+type McpToolBaselineDiffEntry struct {
+	AfterSummary             *string                           `json:"after_summary,omitempty"`
+	BeforeSummary            *string                           `json:"before_summary,omitempty"`
+	ChangeKinds              *[]string                         `json:"change_kinds,omitempty"`
+	ClaimsConfirmationExempt *bool                             `json:"claims_confirmation_exempt,omitempty"`
+	Name                     string                            `json:"name"`
+	RiskLevel                McpToolBaselineDiffEntryRiskLevel `json:"risk_level"`
+	RiskReasons              *[]string                         `json:"risk_reasons,omitempty"`
+}
+
+// McpToolBaselineDiffEntryRiskLevel defines model for McpToolBaselineDiffEntry.RiskLevel.
+type McpToolBaselineDiffEntryRiskLevel string
+
+// McpToolBaselinePendingView defines model for McpToolBaselinePendingView.
+type McpToolBaselinePendingView struct {
+	BaselineDigest      *string             `json:"baseline_digest,omitempty"`
+	Diff                McpToolBaselineDiff `json:"diff"`
+	DisplayName         string              `json:"display_name"`
+	EndpointFingerprint string              `json:"endpoint_fingerprint"`
+	ObservedAt          string              `json:"observed_at"`
+	PendingDigest       string              `json:"pending_digest"`
+	Reason              string              `json:"reason"`
+	Rejected            bool                `json:"rejected"`
+	ServerId            string              `json:"server_id"`
+	ServerKey           string              `json:"server_key"`
+	Transport           string              `json:"transport"`
+}
+
+// McpToolsBaselineApprovalConfirmationView Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest.
+type McpToolsBaselineApprovalConfirmationView struct {
+	CardVersion int64 `json:"card_version"`
+
+	// CliActionConfirmation Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
+	CliActionConfirmation CliActionConfirmationDecisionView `json:"cli_action_confirmation"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId     Id         `json:"decision_id"`
+	ExpectedDigest string     `json:"expected_digest"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId     Id      `json:"message_id"`
+	PayloadDigest *string `json:"payload_digest,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id                                             `json:"room_id"`
+	ServerKey string                                         `json:"server_key"`
+	Status    McpToolsBaselineApprovalConfirmationViewStatus `json:"status"`
+}
+
+// McpToolsBaselineApprovalConfirmationViewStatus defines model for McpToolsBaselineApprovalConfirmationView.Status.
+type McpToolsBaselineApprovalConfirmationViewStatus string
+
 // MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
 type MeetingAutoFormatPreference struct {
 	Instructions string   `json:"instructions"`
@@ -32875,6 +33085,9 @@ type Message struct {
 	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
 	Segments          []MessageSegment   `json:"segments"`
 
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id                    `json:"tenant_id"`
 	Thread   *MessageThreadSummary `json:"thread,omitempty"`
@@ -33087,6 +33300,9 @@ type MessageCreateRequest struct {
 	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
 	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
 	Segments          []MessageSegment   `json:"segments"`
+
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
 
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
@@ -37142,6 +37358,9 @@ type RoomQueuedMessage struct {
 
 	// TargetAgents Agents whose queued Local Run currently holds this unclaimed Message.
 	TargetAgents []ActorRef `json:"target_agents"`
+
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
 }
 
 // RoomQueuedMessageCancelResult defines model for RoomQueuedMessageCancelResult.
@@ -45322,6 +45541,12 @@ type SearchLocalComputerLocalVaultsJSONRequestBody = LocalVaultSearchRequest
 
 // UpdateLocalComputerLocalVaultAccessJSONRequestBody defines body for UpdateLocalComputerLocalVaultAccess for application/json ContentType.
 type UpdateLocalComputerLocalVaultAccessJSONRequestBody = LocalVaultAccessUpdateRequest
+
+// ApproveLocalComputerMcpToolsBaselineJSONRequestBody defines body for ApproveLocalComputerMcpToolsBaseline for application/json ContentType.
+type ApproveLocalComputerMcpToolsBaselineJSONRequestBody = LocalMcpToolsBaselineDecisionRequest
+
+// RejectLocalComputerMcpToolsBaselineJSONRequestBody defines body for RejectLocalComputerMcpToolsBaseline for application/json ContentType.
+type RejectLocalComputerMcpToolsBaselineJSONRequestBody = LocalMcpToolsBaselineDecisionRequest
 
 // SwitchLocalComputerModelSourceJSONRequestBody defines body for SwitchLocalComputerModelSource for application/json ContentType.
 type SwitchLocalComputerModelSourceJSONRequestBody = ModelSourceSwitchRequest

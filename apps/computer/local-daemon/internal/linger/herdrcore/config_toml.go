@@ -3,7 +3,6 @@ package herdrcore
 import (
 	"errors"
 	"io"
-	"path/filepath"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -61,10 +60,13 @@ func ConfigPath(goos string, environment map[string]string) string {
 		if home := strings.TrimSpace(lookupEnv(goos, environment, "USERPROFILE")); isSafeStateAbsForOS(goos, home) {
 			return joinStatePathForOS(goos, home, ".config", "herdr-core", "config.toml")
 		}
+		if home := strings.TrimSpace(lookupEnv(goos, environment, "HOME")); isSafeStateAbsForOS(goos, home) {
+			return joinStatePathForOS(goos, home, ".config", "herdr-core", "config.toml")
+		}
 		return ""
 	}
 	if home := strings.TrimSpace(lookupEnv(goos, environment, "HOME")); isSafeStateAbsForOS(goos, home) {
-		return filepath.Join(home, ".config", "herdr-core", "config.toml")
+		return joinStatePathForOS(goos, home, ".config", "herdr-core", "config.toml")
 	}
 	return ""
 }

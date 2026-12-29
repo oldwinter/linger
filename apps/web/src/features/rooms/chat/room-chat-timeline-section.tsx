@@ -55,6 +55,7 @@ import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/r
 import { useRoomLiveTruncatedMessageIds } from "./reply-telemetry-lingerx/reply-telemetry-store";
 import { withDirectRoomWireBody } from "./direct-room-message";
 import type { MessageComposition } from "./message-composer";
+import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import type { ChatHistoryRailProps } from "./history-rail-lingerx/chat-history-rail";
 
 const LazyTruncationContinueRoomBridge = lazy(async () => ({
@@ -260,6 +261,7 @@ export function RoomChatTimelineSection({
     conversation,
     currentActorId,
     delivery,
+    draftScope,
     directRoomWorkItems,
     dock,
     documentMetadata,
@@ -601,6 +603,11 @@ export function RoomChatTimelineSection({
       if (!pending || !composerRef.current) return;
       await cancelMessage(clientId, () => {
         if (!composerRef.current) return false;
+        const currentDraft = readRoomComposerDraft(draftScope);
+        writeRoomComposerDraft(draftScope, {
+          ...currentDraft,
+          targetComputerId: pending.targetComputerId,
+        });
         composerRef.current.restoreDraft({
           body: pending.body,
           mentions: pending.mentions,
@@ -612,7 +619,13 @@ export function RoomChatTimelineSection({
         return true;
       });
     },
-    [cancelMessage, composerRef, conversation.pendingMessages, holdReply],
+    [
+      cancelMessage,
+      composerRef,
+      conversation.pendingMessages,
+      draftScope,
+      holdReply,
+    ],
   );
   const viewportOnScroll = useCallback(
     (event: Parameters<NonNullable<ComponentProps<"div">["onScroll"]>>[0]) => {

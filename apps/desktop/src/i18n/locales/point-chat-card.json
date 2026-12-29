@@ -1,0 +1,26 @@
+{
+  "en": {
+    "recapture": "Re-capture same region",
+    "reselect": "Select a new region",
+    "before": "Before",
+    "after": "After",
+    "pending": "After · ready to send",
+    "discard": "Discard update",
+    "displayChanged": "Display or scaling changed. Select a new region.",
+    "permissionDenied": "Allow screen recording to capture this region again.",
+    "privacyBlocked": "A protected or excluded window blocks this capture.",
+    "captureFailed": "Couldn’t verify or capture this region. Try again."
+  },
+  "zh-CN": {
+    "recapture": "重截同一区域",
+    "reselect": "重新选择区域",
+    "before": "原截图",
+    "after": "新截图",
+    "pending": "新截图 · 待发送",
+    "discard": "放弃新截图",
+    "displayChanged": "显示器或缩放比例已变化，请重新选择区域。",
+    "permissionDenied": "请允许屏幕录制后再重截此区域。",
+    "privacyBlocked": "受保护或已排除的窗口阻止了本次截图。",
+    "captureFailed": "无法验证或截取此区域，请重试。"
+  }
+}

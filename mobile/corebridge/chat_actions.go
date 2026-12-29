@@ -29,15 +29,16 @@ const (
 )
 
 type roomSendPayload struct {
-	RoomID               string   `json:"room_id"`
-	Text                 string   `json:"text"`
-	ReplyToID            *string  `json:"reply_to_id,omitempty"`
-	UploadIDs            []string `json:"upload_ids,omitempty"`
-	ObserveDelivery      bool     `json:"observe_delivery,omitempty"`
-	PreserveDraft        bool     `json:"preserveDraft,omitempty"`
-	PreserveDraftSnake   bool     `json:"preserve_draft,omitempty"`
-	ClientMessageID      string   `json:"clientMessageId,omitempty"`
-	ClientMessageIDSnake string   `json:"client_message_id,omitempty"`
+	RoomID               string              `json:"room_id"`
+	Text                 string              `json:"text"`
+	ReplyToID            *string             `json:"reply_to_id,omitempty"`
+	UploadIDs            []string            `json:"upload_ids,omitempty"`
+	InlineQuotes         []state.InlineQuote `json:"inline_quotes,omitempty"`
+	ObserveDelivery      bool                `json:"observe_delivery,omitempty"`
+	PreserveDraft        bool                `json:"preserveDraft,omitempty"`
+	PreserveDraftSnake   bool                `json:"preserve_draft,omitempty"`
+	ClientMessageID      string              `json:"clientMessageId,omitempty"`
+	ClientMessageIDSnake string              `json:"client_message_id,omitempty"`
 }
 
 func (p roomSendPayload) effectivePreserveDraft() bool {
@@ -117,6 +118,9 @@ func (r *Runtime) dispatchChatAction(ctx context.Context, actionType string, pay
 		return data, code, true, err
 	case "rooms.openThread":
 		data, code, err := r.handleOpenThread(ctx, payload)
+		return data, code, true, err
+	case "rooms.retractMessage":
+		data, code, err := r.handleRetractMessage(ctx, payload)
 		return data, code, true, err
 	default:
 		return nil, "", false, nil
@@ -521,7 +525,47 @@ func (r *Runtime) handleListMessagePins(ctx context.Context, payload json.RawMes
 	if err != nil {
 		return nil, "", err
 	}
-	return map[string]any{"room_id": roomID, "messages": nonNilSlice(msgs)}, "", nil
+	filtered := r.store.FilterAndCacheRoomPins(ctx, roomID, msgs)
+	return map[string]any{"room_id": roomID, "messages": nonNilSlice(filtered)}, "", nil
+}
+
+func (r *Runtime) handleRetractMessage(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		RoomID     string   `json:"room_id"`
+		MessageID  string   `json:"message_id,omitempty"`
+		MessageIDs []string `json:"message_ids,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	roomID := strings.TrimSpace(p.RoomID)
+	var ids []string
+	if id := strings.TrimSpace(p.MessageID); id != "" {
+		ids = append(ids, id)
+	}
+	for _, raw := range p.MessageIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if roomID == "" || len(ids) == 0 {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: rooms.retractMessage requires room_id and message_id")
+	}
+	if d := r.demoRef(); d != nil {
+		ev := d.retractDemoMessages(roomID, ids)
+		dirty := []string{"core", "rooms", "live", "room:" + roomID}
+		r.coalescer.MarkDirty(dirty...)
+		dto := toRetractedMessageEventDTO(ev)
+		r.emitEvent(EventEnvelope{
+			Type:  "message.retracted",
+			Rev:   r.coalescer.Rev(),
+			Dirty: dirty,
+			Data:  dto,
+		})
+		return dto, "", nil
+	}
+	ev := r.store.RetractRoomMessages(ctx, roomID, ids)
+	return toRetractedMessageEventDTO(ev), "", nil
 }
 
 func (r *Runtime) handleForwardMessage(ctx context.Context, payload json.RawMessage) (any, string, error) {

@@ -119,14 +119,14 @@ func stopRunStatuses(ctx context.Context, queries *store.Queries, runs []store.T
 	type shown struct{ runID, roomID string }
 	statuses := make([]shown, 0, len(runs))
 	for _, run := range runs {
-		status, err := queries.GetAgentRunStatus(ctx, run.RunID)
+		statusRoomID, err := queries.GetAgentRunStatusRoomID(ctx, run.RunID)
 		if isNoRows(err) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		statuses = append(statuses, shown{runID: run.RunID, roomID: status.StatusRoomID})
+		statuses = append(statuses, shown{runID: run.RunID, roomID: statusRoomID})
 	}
 	slices.SortFunc(statuses, func(left, right shown) int {
 		if order := strings.Compare(left.roomID, right.roomID); order != 0 {

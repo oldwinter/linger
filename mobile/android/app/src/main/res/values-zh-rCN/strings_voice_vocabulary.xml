@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_vocab_entry_title">专属词库与多语言</string>
+    <string name="voice_vocab_entry_subtitle">专属常用词、Wiki 导入与会议语言</string>
+    <string name="voice_vocab_screen_title">专属词库与多语言</string>
+    <string name="voice_vocab_back_a11y">返回</string>
+    <string name="voice_vocab_refresh_a11y">刷新设置</string>
+
+    <string name="voice_vocab_section_title">专属常用词</string>
+    <string name="voice_vocab_section_description">加入常用人名、项目名和专有缩写，语音转文字和会议纪要会优先按你的写法记录。</string>
+    <string name="voice_vocab_count">已添加 %1$d / %2$d</string>
+    <string name="voice_vocab_input_placeholder">输入词汇，多个词可用逗号分隔…</string>
+    <string name="voice_vocab_add_action">添加</string>
+    <string name="voice_vocab_import_wiki">从 Wiki 导入</string>
+    <string name="voice_vocab_clear_all">清空全部</string>
+    <string name="voice_vocab_empty_hint">还没有添加专属常用词。可在上方输入，或直接从个人 Wiki 导入。</string>
+    <string name="voice_vocab_show_more">展开全部 %1$d 个词汇</string>
+    <string name="voice_vocab_show_less">收起列表</string>
+    <string name="voice_vocab_remove_a11y">移除「%1$s」</string>
+
+    <string name="voice_vocab_clear_confirm_title">清空专属常用词？</string>
+    <string name="voice_vocab_clear_confirm_body">将清空你个人空间中已保存的 %1$d 个常用词。之后随时可以重新添加或从 Wiki 导入。</string>
+    <string name="voice_vocab_clear_confirm_action">确认清空</string>
+    <string name="voice_vocab_clear_changed_notice">你的专属常用词已更新（当前共 %1$d 个），请确认最新列表后再清空。</string>
+
+    <string name="voice_vocab_err_empty">请先输入至少一个词汇。</string>
+    <string name="voice_vocab_err_invalid_chars">词汇不能包含不可见的控制或格式字符。</string>
+    <string name="voice_vocab_err_too_long">单个词汇长度不能超过 %1$d 个字符。</string>
+    <string name="voice_vocab_err_duplicate_only">输入的词汇都已在词库中，无需重复添加。</string>
+    <string name="voice_vocab_err_limit_reached">常用词已达上限（%1$d / %2$d），请先移除部分词汇后再添加。</string>
+    <string name="voice_vocab_err_exceeds_limit">超出数量上限，当前最多还可添加 %1$d 个词（上限 %2$d 个）。</string>
+
+    <string name="voice_vocab_saved_added">已添加 %1$d 个词汇到专属词库。</string>
+    <string name="voice_vocab_saved_removed">已从专属词库中移除。</string>
+    <string name="voice_vocab_saved_cleared">已清空专属常用词。</string>
+    <string name="voice_vocab_save_failed">保存专属词库失败，请稍后重试。</string>
+    <string name="voice_vocab_load_failed">无法加载专属词库与语言设置，请重试。</string>
+    <string name="voice_vocab_loading">正在加载专属词库与语言设置…</string>
+    <string name="voice_vocab_offline_hint">连接主机后即可编辑专属词库与多语言设置。</string>
+    <string name="voice_vocab_retry">重试</string>
+
+    <string name="voice_vocab_wiki_title">从 Wiki 导入常用词</string>
+    <string name="voice_vocab_wiki_description">以下词汇来自你的个人 Wiki，仅作只读推荐。勾选后点击导入才会加入常用词库。</string>
+    <string name="voice_vocab_wiki_search_placeholder">搜索词汇或来源页面…</string>
+    <string name="voice_vocab_wiki_clear_search">清空搜索</string>
+    <string name="voice_vocab_wiki_source_all">全部</string>
+    <string name="voice_vocab_wiki_source_contact">联系人</string>
+    <string name="voice_vocab_wiki_source_client">客户</string>
+    <string name="voice_vocab_wiki_source_project">项目</string>
+    <string name="voice_vocab_wiki_source_glossary">常用术语</string>
+    <string name="voice_vocab_wiki_source_topic">主题</string>
+    <string name="voice_vocab_wiki_source_entity">知识条目</string>
+    <string name="voice_vocab_wiki_already_added">已在词库中</string>
+    <string name="voice_vocab_wiki_select_visible">全选当前结果</string>
+    <string name="voice_vocab_wiki_clear_selection">取消选择</string>
+    <string name="voice_vocab_wiki_quota_summary">已选 %1$d · 剩余可添加 %2$d</string>
+    <string name="voice_vocab_wiki_confirm_import">导入已选（%1$d）</string>
+    <string name="voice_vocab_wiki_importing">正在导入…</string>
+    <string name="voice_vocab_wiki_loading">正在从你的个人 Wiki 读取推荐词汇…</string>
+    <string name="voice_vocab_wiki_empty">你的个人 Wiki 暂时没有可推荐的词汇，你仍可以手动添加常用词。</string>
+    <string name="voice_vocab_wiki_no_matches">没有匹配当前筛选条件的 Wiki 推荐词汇。</string>
+    <string name="voice_vocab_wiki_unsupported">当前服务版本暂不支持 Wiki 词库推荐，你仍可手动添加常用词。</string>
+    <string name="voice_vocab_wiki_unauthorized">登录状态已失效，请重新登录后再读取 Wiki 推荐词汇。</string>
+    <string name="voice_vocab_wiki_load_failed">读取 Wiki 推荐词汇失败，请稍后重试。</string>
+    <string name="voice_vocab_wiki_quota_full">常用词已达上限（%1$d / %2$d），请先移除已有词汇后再导入。</string>
+
+    <string name="voice_vocab_spoken_title">会中常说语言</string>
+    <string name="voice_vocab_spoken_description">中英混说或多语种对话时可多选（最多 %1$d 种）；不选则按默认语言或自动识别处理。</string>
+    <string name="voice_vocab_spoken_empty_fallback">当前按默认语言或自动识别处理</string>
+    <string name="voice_vocab_spoken_ordered_hint">已选 %1$d / %2$d · 按顺序优先识别主语言</string>
+    <string name="voice_vocab_spoken_single_hint">已选 %1$d / %2$d</string>
+    <string name="voice_vocab_spoken_limit_hint">已选满 %1$d 种常说语言，取消勾选后可更换。</string>
+    <string name="voice_vocab_spoken_clear_all">恢复默认语言</string>
+    <string name="voice_vocab_spoken_saved">已更新会中常说语言。</string>
+    <string name="voice_vocab_spoken_save_failed">保存会中常说语言失败，请稍后重试。</string>
+
+    <string name="voice_vocab_summary_title">纪要输出语言</string>
+    <string name="voice_vocab_summary_description">决定会议纪要与速记最终用哪种语言整理，不影响上面听写识别的语言。</string>
+    <string name="voice_vocab_summary_auto_dominant">自动 — 跟随主要说话语言</string>
+    <string name="voice_vocab_summary_saved">已更新纪要输出语言。</string>
+    <string name="voice_vocab_summary_save_failed">保存纪要输出语言失败，请稍后重试。</string>
+    <string name="voice_vocab_footer_note">以上偏好在「本机」与「云端」语音模式下通用，且仅保存在你的个人空间内。</string>
+
+    <string name="voice_vocab_lang_zh">中文</string>
+    <string name="voice_vocab_lang_zh_cn">简体中文</string>
+    <string name="voice_vocab_lang_zh_tw">繁体中文</string>
+    <string name="voice_vocab_lang_en">English</string>
+    <string name="voice_vocab_lang_ja">日语</string>
+    <string name="voice_vocab_lang_ko">韩语</string>
+    <string name="voice_vocab_lang_yue">粤语</string>
+    <string name="voice_vocab_lang_es">西班牙语</string>
+    <string name="voice_vocab_lang_fr">法语</string>
+    <string name="voice_vocab_lang_de">德语</string>
+    <string name="voice_vocab_lang_pt">葡萄牙语</string>
+    <string name="voice_vocab_lang_ru">俄语</string>
+    <string name="voice_vocab_lang_ar">阿拉伯语</string>
+    <string name="voice_vocab_lang_hi">印地语</string>
+</resources>

@@ -12,6 +12,7 @@ export const mcpDiagnosisMessages = defineMessages("mcpDiagnosis", {
   reasonTimeout: "connection timed out",
   reasonCredentialsMissing: "credentials missing",
   reasonPolicyBlocked: "blocked by policy",
+  reasonToolsChanged: "tools changed — approval required",
   retry: "Retry",
   retrying: "Retrying…",
   checkSettings: "Check settings",

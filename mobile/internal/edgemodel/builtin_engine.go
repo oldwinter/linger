@@ -48,7 +48,16 @@ func (e *BuiltinEngine) Probe(_ context.Context) (ProbeResult, error) {
 // directly via the generic Engine interface.
 func (e *BuiltinEngine) GenerateText(_ context.Context, req TextRequest) (TextResponse, error) {
 	start := time.Now()
-	cleaned := strings.Join(strings.Fields(strings.TrimSpace(req.Prompt)), " ")
+	src := strings.TrimSpace(req.Prompt)
+	if src == "" && len(req.Messages) > 0 {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if normalizeChatRole(req.Messages[i].Role) == "user" && strings.TrimSpace(req.Messages[i].Content) != "" {
+				src = strings.TrimSpace(req.Messages[i].Content)
+				break
+			}
+		}
+	}
+	cleaned := strings.Join(strings.Fields(src), " ")
 	if req.MaxTokens > 0 {
 		maxRunes := req.MaxTokens * 4
 		if runes := []rune(cleaned); len(runes) > maxRunes {
@@ -61,6 +70,31 @@ func (e *BuiltinEngine) GenerateText(_ context.Context, req TextRequest) (TextRe
 		Model:     string(req.Model),
 		LatencyMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// StreamText emits the deterministic BuiltinEngine result through onDelta.
+func (e *BuiltinEngine) StreamText(ctx context.Context, req TextRequest, onDelta TextStreamCallback) (TextResponse, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return TextResponse{}, err
+		}
+	}
+	resp, err := e.GenerateText(ctx, req)
+	if err != nil {
+		return TextResponse{}, err
+	}
+	if onDelta != nil {
+		if err := onDelta(TextStreamDelta{
+			Delta:        resp.Text,
+			FinishReason: "stop",
+			Model:        resp.Model,
+			Backend:      BackendBuiltin,
+			Done:         true,
+		}); err != nil {
+			return TextResponse{}, err
+		}
+	}
+	return resp, nil
 }
 
 // Embed produces L2-normalized compact semantic vectors using dual-sign feature

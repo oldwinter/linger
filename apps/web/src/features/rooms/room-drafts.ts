@@ -32,6 +32,7 @@ const draftContextMessagesLimit = 10;
 const draftContextMessageBodyMaxLength = 4_000;
 
 export interface RoomDraftScope {
+  memoryOnly?: boolean;
   accountId: string;
   roomId: string;
   tenantId: string;
@@ -39,6 +40,8 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  targetComputerId?: string;
+  inlineQuotes?: { messageId: string; text: string }[];
   blockQuote?: RoomBlockQuote;
   contextMessages?: TeamHubMessage[];
   voiceMaterials?: VoiceDocumentSelection[];
@@ -103,6 +106,7 @@ type DraftListener = (change?: DraftChange) => void;
 const draftListeners = new Set<DraftListener>();
 // A failed write may leave a readable older draft. Keep the serialized
 // replacement local to this tab until the next successful write or clear.
+const privateDrafts = new Map<string, string>();
 const pendingDrafts = new Map<string, string | null>();
 
 /** Calls `listener` after any Room composer draft in this tab changes. */
@@ -122,16 +126,23 @@ export function readRoomComposerDraft(
 ): RoomComposerDraft {
   try {
     const key = roomComposerDraftKey(scope);
-    const stored = pendingDrafts.has(key)
-      ? pendingDrafts.get(key)
-      : resolveLocalStorage()?.getItem(key);
+    const stored = scope.memoryOnly
+      ? privateDrafts.get(key)
+      : pendingDrafts.has(key)
+        ? pendingDrafts.get(key)
+        : resolveLocalStorage()?.getItem(key);
     return stored ? parseComposerDraft(stored) : emptyComposerDraft();
   } catch {
     return emptyComposerDraft();
   }
 }
 
-function storeDraft(key: string, value: string | null) {
+function storeDraft(key: string, value: string | null, memoryOnly?: boolean) {
+  if (memoryOnly) {
+    if (value === null) privateDrafts.delete(key);
+    else privateDrafts.set(key, value);
+    return;
+  }
   try {
     if (value === null) window.localStorage.removeItem(key);
     else window.localStorage.setItem(key, value);
@@ -155,22 +166,30 @@ export function writeRoomComposerDraft(
       .map(sanitizeDraftContextMessage);
     if (
       !draft.body &&
+      !draft.targetComputerId &&
       !draft.blockQuote &&
       draft.documentContexts.length === 0 &&
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
     ) {
-      storeDraft(key, null);
+      storeDraft(key, null, scope.memoryOnly);
     } else {
-      const { contextMessages: _discarded, ...rest } = draft;
+      const {
+        contextMessages: _discarded,
+        inlineQuotes: saved,
+        ...rest
+      } = draft;
+      const inlineQuotes = draftPrefixes(draft.body, saved ?? []);
       void _discarded;
       storeDraft(
         key,
         JSON.stringify({
           ...rest,
+          ...(inlineQuotes.length ? { inlineQuotes } : {}),
           ...(contextMessages?.length ? { contextMessages } : {}),
           format: composerDraftFormat,
         }),
+        scope.memoryOnly,
       );
     }
     change = { scope, key, hasText: Boolean(draft.body.trim()) };
@@ -194,6 +213,7 @@ function removeStorageMatching(predicate: (key: string) => boolean) {
 }
 
 export function clearRoomDrafts() {
+  privateDrafts.clear();
   const draftKeys = new Set<string>(pendingDrafts.keys());
   const historyKeys: string[] = [];
   let storage: Storage | undefined;
@@ -353,14 +373,20 @@ export function hasStoredLocalQueue(
 export function resolveQueuedSubmissionRoute(
   composition: {
     readonly deliveryMode?: string;
+    readonly hasQuote?: boolean;
+    readonly targetComputerId?: string;
     readonly documentContexts?: readonly unknown[];
     readonly files: readonly unknown[];
     readonly voiceLiveTurn?: unknown;
   },
   hasPendingLocalQueue: boolean,
+  memoryOnly = false,
 ): "local_queue" | "block_mixed" | "direct_send" {
+  if (memoryOnly) return "direct_send";
   if (composition.deliveryMode === "steer") return "direct_send";
   const textOnly =
+    !composition.targetComputerId &&
+    !composition.hasQuote &&
     !composition.files.length &&
     !composition.documentContexts?.length &&
     !composition.voiceLiveTurn;
@@ -399,6 +425,7 @@ export function draftStorageEntries(): [string, string][] {
 export function readRoomComposerHistory(
   scope: RoomDraftScope,
 ): RoomComposerHistoryEntry[] {
+  if (scope.memoryOnly) return [];
   try {
     const stored = resolveLocalStorage()?.getItem(
       roomScopeKey(roomComposerHistoryPrefix, scope),
@@ -477,7 +504,11 @@ export function appendRoomComposerHistory(
   scope: RoomDraftScope,
   entry: RoomComposerHistoryEntry,
 ) {
-  if (!entry.body.trim() || entry.body.length > composerHistoryEntryMaxLength) {
+  if (
+    scope.memoryOnly ||
+    !entry.body.trim() ||
+    entry.body.length > composerHistoryEntryMaxLength
+  ) {
     return;
   }
   const entries = readRoomComposerHistory(scope);
@@ -502,7 +533,7 @@ export function isRoomComposerDraftKey(key: string) {
   return key.startsWith(roomComposerDraftPrefix);
 }
 
-function roomComposerDraftKey(scope: RoomDraftScope) {
+export function roomComposerDraftKey(scope: RoomDraftScope) {
   return roomScopeKey(roomComposerDraftPrefix, scope);
 }
 
@@ -520,6 +551,28 @@ function resolveLocalStorage() {
   return typeof window === "undefined" ? undefined : window.localStorage;
 }
 
+// Only persist provenance for prefixes still present verbatim. Editing
+// or removing the prefix must not leave a copy of it in local storage.
+function draftPrefixes(body: string, candidates: readonly unknown[]) {
+  const quotes: NonNullable<RoomComposerDraft["inlineQuotes"]> = [];
+  for (const item of candidates) {
+    if (
+      !isRecord(item) ||
+      typeof item.messageId !== "string" ||
+      !item.messageId ||
+      typeof item.text !== "string" ||
+      !item.text
+    )
+      break;
+    if (body !== item.text && !body.startsWith(item.text + "\n")) break;
+    quotes.push({ messageId: item.messageId, text: item.text });
+    body = body.slice(
+      item.text.length + (body.startsWith(item.text + "\n\n") ? 2 : 1),
+    );
+  }
+  return quotes;
+}
+
 function parseComposerDraft(stored: string): RoomComposerDraft {
   try {
     const candidate: unknown = JSON.parse(stored);
@@ -527,7 +580,19 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
       return emptyComposerDraft();
     }
     const mentionTokens = parseMentionTokens(candidate.mentionTokens);
+    // Older drafts held one inlineQuote rather than a list.
+    const inlineQuotes = draftPrefixes(
+      typeof candidate.body === "string" ? candidate.body : "",
+      Array.isArray(candidate.inlineQuotes)
+        ? candidate.inlineQuotes
+        : [candidate.inlineQuote],
+    );
     return {
+      ...(typeof candidate.targetComputerId === "string" &&
+      candidate.targetComputerId
+        ? { targetComputerId: candidate.targetComputerId }
+        : {}),
+      ...(inlineQuotes.length ? { inlineQuotes } : {}),
       ...(isBlockQuote(candidate.blockQuote)
         ? { blockQuote: candidate.blockQuote }
         : {}),

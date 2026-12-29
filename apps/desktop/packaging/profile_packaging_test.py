@@ -334,15 +334,19 @@ class FastPackagingHelpersTest(unittest.TestCase):
             # Simulate unmounting the fake volume by removing only the files
             # this test's build_dmg_ulmo call created inside mountpoint so
             # non-recursive os.rmdir removes the temp mountpoint cleanly.
-            bg_file = os.path.join(mountpoint, ".background", "background.tiff")
-            if os.path.isfile(bg_file):
-                os.unlink(bg_file)
-            bg_dir = os.path.join(mountpoint, ".background")
-            if os.path.isdir(bg_dir):
-                os.rmdir(bg_dir)
-            ds_store = os.path.join(mountpoint, ".DS_Store")
-            if os.path.isfile(ds_store):
-                os.unlink(ds_store)
+            for rel in (
+                os.path.join(".background", "background.tiff"),
+                ".DS_Store",
+                ".metadata_never_index",
+                os.path.join(".fseventsd", "no_log"),
+            ):
+                path = os.path.join(mountpoint, rel)
+                if os.path.isfile(path):
+                    os.unlink(path)
+            for rel_dir in (".background", ".fseventsd"):
+                dir_path = os.path.join(mountpoint, rel_dir)
+                if os.path.isdir(dir_path):
+                    os.rmdir(dir_path)
 
         with (
             mock.patch.object(self.mac, "hdiutil_available", return_value=True),

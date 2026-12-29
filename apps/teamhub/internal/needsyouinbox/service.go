@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/coalesce"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -121,9 +122,11 @@ type SnoozeResult struct {
 
 // Service aggregates and updates a Human's Needs You / Waiting orchestration inbox.
 type Service struct {
-	pool       *pgxpool.Pool
-	typedCards *typedcard.Service
-	now        func() time.Time
+	pool        *pgxpool.Pool
+	typedCards  *typedcard.Service
+	now         func() time.Time
+	inboxFlight coalesce.Group[Inbox]
+	loadFn      func(ctx context.Context, accountID, tenantID string, includeSnoozed bool, limit int32) (Inbox, error)
 }
 
 // New constructs a Needs You inbox service backed by PostgreSQL and Typed Card hydration.
@@ -135,23 +138,12 @@ func New(pool *pgxpool.Pool, typedCards *typedcard.Service) *Service {
 	}
 }
 
-// GetInbox returns open decisions, waiting Work Items, and blocked herdr-core terminals
-// authorized for the signed-in Human in the requested Tenant.
-func (s *Service) GetInbox(
+func (s *Service) loadInbox(
 	ctx context.Context,
 	accountID, tenantID string,
 	includeSnoozed bool,
 	limit int32,
 ) (Inbox, error) {
-	if s == nil || s.pool == nil || s.typedCards == nil {
-		return Inbox{}, ErrUnavailable
-	}
-	if limit == 0 {
-		limit = defaultInboxLimit
-	}
-	if limit < 1 || limit > maxInboxLimit {
-		return Inbox{}, ErrInvalid
-	}
 	now := s.now().UTC()
 	queries := store.New(s.pool)
 	actor, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{

@@ -192,6 +192,7 @@ type LocalAiController struct {
 	dshRuntimeLookup      dshplugins.DSHRuntimeLookup
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
+	localLeaseAcquire     func(piModel string) (string, func(), bool)
 	omlxDescriptorPath    string
 	onAirlockPolicyChange func()
 	onHardwareAccelChange func(bool)
@@ -290,13 +291,14 @@ func (c *LocalAiController) AirlockConfig() *privacy.AirlockConfig {
 		return nil
 	}
 	return &privacy.AirlockConfig{
-		Detector:         c.detector,
-		Policy:           c.policyEngine,
-		Vault:            c.vault,
-		AuditSink:        c,
-		DecisionResolver: c.resolveBlockedDecision,
-		SessionIDFunc:    func(*http.Request) string { return c.activeSessionID() },
-		Clock:            c.now,
+		Detector:              c.detector,
+		Policy:                c.policyEngine,
+		Vault:                 c.vault,
+		AuditSink:             c,
+		DecisionResolver:      c.resolveBlockedDecision,
+		LocalFallbackResolver: c.resolveAirlockLocalFallbackTarget,
+		SessionIDFunc:         func(*http.Request) string { return c.activeSessionID() },
+		Clock:                 c.now,
 	}
 }
 
@@ -346,7 +348,8 @@ func (c *LocalAiController) SetLocalModelsSnapshotter(fn func() *wire.LocalModel
 }
 
 // SetLocalModelAuthResolver attaches an optional loopback model auth resolver
-// (e.g. localmodels.BackendAuthProvider.LookupProbeAuth) for L2 classifier requests.
+// (e.g. localmodels.BackendAuthProvider.LookupProbeAuth) for L2 classifier requests
+// and Privacy Airlock local-fallback inference.
 func (c *LocalAiController) SetLocalModelAuthResolver(fn func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)) {
 	if c == nil {
 		return
@@ -854,34 +857,7 @@ func (c *LocalAiController) syncClassifierLocked() {
 }
 
 func selectHotLoopbackClassifierModel(snap *wire.LocalModelsSnapshot) (selected *wire.LocalModel, baseURL, modelName string, ok bool) {
-	if snap == nil || !snap.Available || len(snap.Models) == 0 {
-		return nil, "", "", false
-	}
-	var fallbackRow *wire.LocalModel
-	var fallbackURL, fallbackModel string
-	for i := range snap.Models {
-		row := &snap.Models[i]
-		if row.State != "loaded" || row.Endpoint == nil {
-			continue
-		}
-		rawURL := strings.TrimSpace(row.Endpoint.BaseURL)
-		if !isLoopbackEndpointURL(rawURL) {
-			continue
-		}
-		served := servedModelNameForRow(row)
-		if strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX) {
-			return row, rawURL, served, true
-		}
-		if fallbackURL == "" {
-			fallbackRow = row
-			fallbackURL = rawURL
-			fallbackModel = served
-		}
-	}
-	if fallbackURL != "" {
-		return fallbackRow, fallbackURL, fallbackModel, true
-	}
-	return nil, "", "", false
+	return selectHotLoopbackModel(snap, false)
 }
 
 func servedModelNameForRow(row *wire.LocalModel) string {

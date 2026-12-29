@@ -286,8 +286,9 @@ func isJSONSchemaPrimitiveType(t string) bool {
 
 func isMultimodalBlockType(lowerType string) bool {
 	switch normalizeFieldKey(lowerType) {
-	case "document", "image", "inputimage", "imageurl", "imagefile", "file", "inputfile",
-		"audio", "inputaudio", "video", "inputvideo":
+	case "document", "image", "inputimage", "imageurl", "imagefile", "imagegenerationcall",
+		"computerscreenshot", "computercalloutput",
+		"file", "inputfile", "audio", "inputaudio", "video", "inputvideo":
 		return true
 	default:
 		return false
@@ -449,6 +450,9 @@ func checkMultimodalBlockByType(m map[string]any, lowerType string) (string, boo
 	if !isMultimodalBlockType(lowerType) {
 		return "", false
 	}
+	if field, opaque := checkComputerCallOutputOpaque(m, lowerType); opaque {
+		return field, true
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -476,6 +480,13 @@ func checkMultimodalBlockByType(m map[string]any, lowerType string) (string, boo
 		case "image", "inputimage", "imageurl", "imagefile":
 			switch nk {
 			case "data", "b64json", "filedata", "url", "fileurl", "audiourl", "fileuri", "fileid", "imagefile":
+				if isPresentNonEmptyOrNonString(m, k) {
+					return lowerType + "." + k, true
+				}
+			}
+		case "imagegenerationcall":
+			switch nk {
+			case "result", "data", "b64json", "filedata", "url", "fileurl", "audiourl", "fileuri", "fileid", "imagefile":
 				if isPresentNonEmptyOrNonString(m, k) {
 					return lowerType + "." + k, true
 				}

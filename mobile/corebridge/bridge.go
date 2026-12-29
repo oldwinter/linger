@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -239,6 +240,16 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 				"preference": pref,
 				"locale":     resolved,
 			},
+		})
+	})
+	rt.store.SetOnMessageRetracted(func(ev state.RetractedMessageEvent) {
+		dirty := []string{"core", "rooms", "live", "room:" + ev.RoomID}
+		rt.coalescer.MarkDirty(dirty...)
+		rt.emitEvent(EventEnvelope{
+			Type:  "message.retracted",
+			Rev:   rt.coalescer.Rev(),
+			Dirty: dirty,
+			Data:  toRetractedMessageEventDTO(ev),
 		})
 	})
 
@@ -791,14 +802,17 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		if len(p.URL) > deeplink.MaxURILength {
+			return nil, "INVALID_DEEP_LINK", fmt.Errorf("%w (oversized: URI exceeds max length)", deeplink.ErrInvalidURI)
+		}
 		link, err := deeplink.Parse(p.URL)
 		if err != nil {
 			return nil, "INVALID_DEEP_LINK", err
 		}
 		if link.Kind == deeplink.KindPair {
-			r.store.SetPendingPairURI(link.RawURI)
+			r.store.SetPendingPairURI(p.URL)
 		} else {
-			r.store.SetPendingDeepLink(link.RawURI)
+			r.store.SetPendingDeepLink(p.URL)
 		}
 		r.coalescer.MarkDirty("core")
 		return map[string]any{"kind": link.Kind, "raw_uri": link.RawURI}, "", nil
@@ -1249,9 +1263,14 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			state.SendMessageOptions{
 				PreserveDraft:   p.effectivePreserveDraft(),
 				ClientMessageID: clientMsgID,
+				InlineQuotes:    p.InlineQuotes,
 			},
 		)
 		if err != nil {
+			if errors.Is(err, state.ErrQuotedMessageWithdrawn) {
+				r.coalescer.MarkDirty("core", "room:"+p.RoomID)
+				return nil, "QUOTED_MESSAGE_WITHDRAWN", err
+			}
 			return nil, observedSendCode(p.ObserveDelivery, err), err
 		}
 		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
@@ -1259,15 +1278,28 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "rooms.setDraft":
 		var p struct {
-			RoomID string `json:"room_id"`
-			Text   string `json:"text"`
+			RoomID       string              `json:"room_id"`
+			Text         string              `json:"text"`
+			ReplyToID    *string             `json:"reply_to_id,omitempty"`
+			InlineQuotes []state.InlineQuote `json:"inline_quotes,omitempty"`
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.store.SetDraftFor(ctx, p.RoomID, p.Text)
-		if d := r.demoRef(); d != nil {
-			d.setDraft(p.RoomID, p.Text)
+		if p.ReplyToID != nil || p.InlineQuotes != nil {
+			replyID := ""
+			if p.ReplyToID != nil {
+				replyID = *p.ReplyToID
+			}
+			r.store.SetDraftWithMetaFor(ctx, p.RoomID, p.Text, replyID, p.InlineQuotes)
+			if d := r.demoRef(); d != nil {
+				d.setDraftWithMeta(p.RoomID, p.Text, replyID, p.InlineQuotes)
+			}
+		} else {
+			r.store.SetDraftFor(ctx, p.RoomID, p.Text)
+			if d := r.demoRef(); d != nil {
+				d.setDraft(p.RoomID, p.Text)
+			}
 		}
 		return map[string]any{"room_id": p.RoomID, "seq": r.store.DraftSeq(p.RoomID)}, "", nil
 
@@ -2037,6 +2069,12 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if data, code, handled, err := r.dispatchWorldRadioAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
+		if data, code, handled, err := r.dispatchPersonalPulseAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchVoiceVocabularyAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }
@@ -2270,19 +2308,22 @@ func (r *Runtime) buildRoomDetailScope(snap state.Snapshot, demo *demoState, roo
 		}
 	}
 	msgs, hasMore := r.store.RoomMessages(roomID)
+	draftMeta := r.store.GetDraftMeta(roomID)
 	var roomsForAvatars []api.RoomListItem
 	if roomCopy != nil {
 		roomsForAvatars = []api.RoomListItem{*roomCopy}
 	}
 	return RoomDetailScopeDTO{
-		RoomID:       roomID,
-		Room:         roomCopy,
-		Messages:     nonNilSlice(msgs),
-		HasMore:      hasMore,
-		Draft:        r.store.GetDraft(roomID),
-		RunStatuses:  r.store.RoomRunStatuses(roomID),
-		RunningTasks: r.store.RunningTasksForRoom(roomID),
-		ActorAvatars: BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
+		RoomID:              roomID,
+		Room:                roomCopy,
+		Messages:            nonNilSlice(msgs),
+		HasMore:             hasMore,
+		Draft:               r.store.GetDraft(roomID),
+		DraftReplyToID:      draftMeta.ReplyToID,
+		RetractedMessageIDs: r.store.RetractedMessageIDs(roomID),
+		RunStatuses:         r.store.RoomRunStatuses(roomID),
+		RunningTasks:        r.store.RunningTasksForRoom(roomID),
+		ActorAvatars:        BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
 	}
 }
 
@@ -2418,6 +2459,24 @@ func classifyErrorCode(err error) string {
 	}
 }
 
+func toRetractedMessageEventDTO(ev state.RetractedMessageEvent) RetractedMessageEventDTO {
+	return RetractedMessageEventDTO{
+		WorkspaceScope:       ev.WorkspaceScope,
+		WorkspaceGeneration:  ev.WorkspaceGeneration,
+		RoomID:               ev.RoomID,
+		MessageIDs:           nonNilSlice(ev.MessageIDs),
+		DraftCleared:         ev.DraftCleared,
+		DraftText:            ev.DraftText,
+		DraftReplyToID:       ev.DraftReplyToID,
+		DraftReplyCleared:    ev.DraftReplyCleared,
+		OutboxUpdatedCount:   ev.OutboxUpdatedCount,
+		OutboxDroppedCount:   ev.OutboxDroppedCount,
+		PinsRemovedCount:     ev.PinsRemovedCount,
+		TimelineRemovedCount: ev.TimelineRemovedCount,
+		CacheScrubError:      ev.CacheScrubError,
+	}
+}
+
 func toPendingDecisionDTOs(items []state.PendingDecisionItem) []PendingDecisionDTO {
 	out := make([]PendingDecisionDTO, len(items))
 	for i, it := range items {
@@ -2501,8 +2560,15 @@ func decodeBoundedBase64(encoded string, maxBytes int) ([]byte, string, error) {
 }
 
 func containsControlChar(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' || r == '\uFEFF' {
+			return true
+		}
+		if r == '\u200E' || r == '\u200F' || r == '\u061C' ||
+			(r >= '\u202A' && r <= '\u202E') || (r >= '\u2066' && r <= '\u2069') {
 			return true
 		}
 	}
@@ -2510,26 +2576,26 @@ func containsControlChar(s string) bool {
 }
 
 func classifyQRPayload(raw string) QRDecodeResultDTO {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return QRDecodeResultDTO{Found: false}
-	}
-	if len(trimmed) > maxQRDecodedTextBytes {
+	if len(raw) > maxQRDecodedTextBytes {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload exceeds maximum length",
 		}
 	}
-	if containsControlChar(trimmed) {
+	if containsControlChar(raw) {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload contains invalid control characters",
 		}
 	}
-	if discovery.IsRelayPairingURI(trimmed) {
-		rp, err := discovery.ParseRelayPairingURI(trimmed)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return QRDecodeResultDTO{Found: false}
+	}
+	if discovery.IsRelayPairingURI(raw) {
+		rp, err := discovery.ParseRelayPairingURI(raw)
 		if err == nil {
 			return QRDecodeResultDTO{
 				Found:                 true,
@@ -2550,7 +2616,7 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			Error:        err.Error(),
 		}
 	}
-	if cp, err := discovery.ParsePairingURI(trimmed); err == nil {
+	if cp, err := discovery.ParsePairingURI(raw); err == nil {
 		return QRDecodeResultDTO{
 			Found:        true,
 			Text:         trimmed,
@@ -2560,10 +2626,10 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			HostName:     cp.Name,
 		}
 	} else {
-		if link, dErr := deeplink.Parse(trimmed); dErr == nil && link.Kind != deeplink.KindPair {
+		if link, dErr := deeplink.Parse(raw); dErr == nil && link.Kind != deeplink.KindPair {
 			return QRDecodeResultDTO{
 				Found:        true,
-				Text:         trimmed,
+				Text:         link.RawURI,
 				IsPairingURI: false,
 				Kind:         string(link.Kind),
 			}

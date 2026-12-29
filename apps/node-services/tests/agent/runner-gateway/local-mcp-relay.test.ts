@@ -1314,6 +1314,50 @@ describe("LocalMcpRelay", () => {
       await relay.close();
     }
   });
+
+  it("populates stable server_id, transport, and query-stripped endpoint_fingerprint on descriptors", async () => {
+    const relay = new LocalMcpRelay({
+      publicOrigin: "http://127.0.0.1:58802",
+      authorizer: { authorizeLocalMcpRelay: vi.fn() },
+      auditLog: createAuditLog().logger,
+    });
+    try {
+      const [first] = relay.register({
+        run: localRun("run-fp-1"),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        servers: [
+          {
+            mcpId: "mcp_github_1",
+            name: "GitHub Display Name A",
+            transport: "streamable_http",
+            url: "https://MCP.Example.com:443/v1/mcp?token=secret-a",
+            toolNames: ["list_repos"],
+          },
+        ],
+      });
+      const [second] = relay.register({
+        run: localRun("run-fp-2"),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        servers: [
+          {
+            mcpId: "mcp_github_1",
+            name: "Renamed Display Name B",
+            transport: "streamable_http",
+            url: "https://mcp.example.com/v1/mcp?token=secret-b",
+            toolNames: ["list_repos"],
+          },
+        ],
+      });
+
+      expect(first?.server_id).toBe("mcp_github_1");
+      expect(first?.transport).toBe("streamable_http");
+      expect(first?.endpoint_fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/u);
+      expect(first?.endpoint_fingerprint).toBe(second?.endpoint_fingerprint);
+      expect(first?.endpoint_fingerprint).not.toContain("secret");
+    } finally {
+      await relay.close();
+    }
+  });
 });
 
 const relayRequest = (

@@ -18,6 +18,7 @@ WHERE message.tenant_id = sqlc.arg(tenant_id)::text
   AND message.room_id = sqlc.arg(source_room_id)::text
   AND message.id = sqlc.arg(source_message_id)::text
   AND message.message_kind = 'conversation'
+  AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs withdrawn WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE))
 FOR KEY SHARE OF message, membership;
 
 -- name: HasPinnedWidgetRoutineAccess :one
@@ -371,6 +372,7 @@ JOIN LATERAL (
     AND m.created_at >= sqlc.arg(since)::timestamptz AND m.created_at <= now()
     AND m.message_kind='conversation' AND m.card_context_message_id IS NULL
     AND m.id<>sqlc.arg(source_message_id)::text AND btrim(m.body)<>''
+    AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs withdrawn WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE))
   ORDER BY m.created_at DESC, m.id DESC
   LIMIT 20
 ) excerpt ON TRUE

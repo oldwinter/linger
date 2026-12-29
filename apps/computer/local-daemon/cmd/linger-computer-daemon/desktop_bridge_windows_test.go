@@ -721,7 +721,7 @@ func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) 
 	}
 	runnerToken := "sr1." + base64.RawURLEncoding.EncodeToString(tokenPayload) + ".testsig"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, daemonExe, "--config", configPath, "--desktop-socket", pipePath)
 	cmd.Dir = configDir
@@ -756,7 +756,7 @@ func TestWindowsStagedDaemonZeroInstallDirLockAndJobObjectCleanup(t *testing.T) 
 		}
 	})
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-done:

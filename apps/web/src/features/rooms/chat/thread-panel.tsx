@@ -119,6 +119,7 @@ import { createLocalMessageId } from "./use-room-message-delivery";
 import { useRoomTimelineScroll } from "./use-room-timeline-scroll";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
+import { QuoteExpiredNotice } from "./retracted-quote-lingerx/notice";
 import { roomChatPath } from "../room-routes";
 import { panelTabTitle } from "../task-sidebar/panel-tab-title";
 import {
@@ -369,6 +370,9 @@ function ThreadPanelContent({
   );
   const draftScope = {
     accountId,
+    memoryOnly:
+      parentRoom.data?.memory_excluded === true ||
+      parentRoom.data?.side_chat_kind === "btw",
     roomId: parentRoomId,
     tenantId,
     threadId: rootMessage.id,
@@ -388,6 +392,10 @@ function ThreadPanelContent({
     [messagesQuery.data, threadRoomId],
   );
   const conversation = useRoomConversation({
+    draftScope,
+    onQuoteExpired: (_id, body) => {
+      if (body !== undefined) composerRef.current?.replaceBody(body);
+    },
     client,
     composition,
     currentActorId,
@@ -416,7 +424,14 @@ function ThreadPanelContent({
         focusActivityId,
       ),
     membershipRoomId: parentRoomId,
-    outboxScope: { accountId, roomId: threadRoomId ?? "", tenantId },
+    outboxScope: {
+      accountId,
+      memoryOnly:
+        parentRoom.data?.memory_excluded === true ||
+        parentRoom.data?.side_chat_kind === "btw",
+      roomId: threadRoomId ?? "",
+      tenantId,
+    },
     roomId: threadRoomId ?? "",
     tenantId,
   });
@@ -774,6 +789,7 @@ function ThreadPanelContent({
     [conversation.pendingMessages],
   );
   const queuedMessages = useRoomQueuedMessages({
+    draftScope,
     client,
     enabled: participating && Boolean(threadRoomId),
     roomId: threadRoomId ?? "",
@@ -1027,7 +1043,13 @@ function ThreadPanelContent({
             privacy={privacy}
             delivery={conversation.delivery}
             composer={composerRef}
+            draftScope={draftScope}
           />
+          {conversation.delivery.quoteExpired && (
+            <QuoteExpiredNotice
+              onDismiss={conversation.delivery.dismissQuoteNotice}
+            />
+          )}
           {privacy.banner}
           {participating &&
           !parentRoom.data?.archived_at &&
@@ -1103,6 +1125,7 @@ function ThreadPanelContent({
               const stored = readRoomComposerDraft(draftScope);
               writeRoomComposerDraft(draftScope, {
                 ...draft,
+                inlineQuotes: stored.inlineQuotes,
                 contextMessages: stored.contextMessages,
                 voiceMaterials: stored.voiceMaterials,
               });

@@ -20,7 +20,9 @@ StateMatches(e) ==
   /\ reviewMode' = e.reviewMode
   /\ gateLive' = e.gateLive
   /\ streamCancelled' = e.streamCancelled
+  /\ callCtxCancelled' = e.callCtxCancelled
   /\ grantState' = e.grantState
+  /\ snapGrant' = e.snapGrant
   /\ renewCount' = e.renewCount
   /\ slotDigest' = e.slotDigest
   /\ inflightWriteDigest' = e.inflightWriteDigest

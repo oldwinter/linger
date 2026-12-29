@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -227,11 +229,15 @@ func (s *Service) openMountedVault(rec VaultRecord) (*mountedVault, error) {
 	if err != nil {
 		return nil, err
 	}
+	store.mountedRoot = rec.RootPath
+	store.disableContentIndex = rec.DisableContentIndex
+	store.exclude = rec.Exclude
+	store.refreshLegacyIndex(rec)
 	mv := &mountedVault{
 		record: rec,
 		store:  store,
 	}
-	if !s.disableWatcher {
+	if !s.disableWatcher && !rec.DisableContentIndex {
 		vaultID := rec.VaultID
 		mv.watcher = newDebouncedWatcher(func(ctx context.Context) {
 			s.syncMountedQuietly(ctx, vaultID)
@@ -278,6 +284,11 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 		return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "writable_subpath is only allowed when access_mode is append_inbox.", http.StatusBadRequest)
 	}
 
+	for _, pattern := range req.Exclude {
+		if _, err := path.Match(pattern, ""); err != nil || !fs.ValidPath(pattern) || pattern == "." || strings.Contains(pattern, `\`) {
+			return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "Invalid vault exclusion pattern.", http.StatusBadRequest)
+		}
+	}
 	isObsidian, vaultName := DetectObsidianVault(realRoot)
 	label := strings.TrimSpace(req.Label)
 	if label == "" {
@@ -294,6 +305,10 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 	}
 	for _, existing := range s.vaults {
 		if sameHostPath(existing.record.RootPath, realRoot) {
+			if req.DisableContentIndex != existing.record.DisableContentIndex || len(req.Exclude) > 0 && !slices.Equal(req.Exclude, existing.record.Exclude) {
+				s.mu.Unlock()
+				return VaultStatus{}, newVaultError(ErrCodeInvalidInput, "Unmount before changing vault indexing or exclusions.", http.StatusBadRequest)
+			}
 			// Idempotently return existing mount after refreshing metadata/index.
 			snap := existing.snapshotLocked()
 			s.mu.Unlock()
@@ -304,17 +319,19 @@ func (s *Service) Mount(ctx context.Context, req MountRequest) (VaultStatus, err
 
 	nowStr := nowUTCString(s.now)
 	rec := VaultRecord{
-		VaultID:         "lvlt_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20],
-		TenantID:        strings.TrimSpace(req.TenantID),
-		OwnerActorID:    strings.TrimSpace(req.OwnerActorID),
-		RootPath:        realRoot,
-		Label:           label,
-		VaultName:       vaultName,
-		IsObsidianVault: isObsidian,
-		AccessMode:      mode,
-		WritableSubpath: writableSubpath,
-		CreatedAt:       nowStr,
-		UpdatedAt:       nowStr,
+		DisableContentIndex: req.DisableContentIndex,
+		Exclude:             slices.Clone(req.Exclude),
+		VaultID:             "lvlt_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:20],
+		TenantID:            strings.TrimSpace(req.TenantID),
+		OwnerActorID:        strings.TrimSpace(req.OwnerActorID),
+		RootPath:            realRoot,
+		Label:               label,
+		VaultName:           vaultName,
+		IsObsidianVault:     isObsidian,
+		AccessMode:          mode,
+		WritableSubpath:     writableSubpath,
+		CreatedAt:           nowStr,
+		UpdatedAt:           nowStr,
 	}
 	mv, err := s.openMountedVault(rec)
 	if err != nil {
@@ -474,83 +491,85 @@ func (s *Service) Reindex(ctx context.Context, selector string, full bool) ([]Re
 	return results, nil
 }
 
-// Search runs a CJK+EN FTS5 query across the allowed mounted vaults.
+// Search combines authorized filename and indexed note matches across mounted vaults.
 func (s *Service) Search(ctx context.Context, req SearchRequest, allowedIDs []string) (SearchResponse, error) {
 	started := time.Now()
 	if strings.TrimSpace(req.Query) == "" && len(req.Tags) == 0 && len(req.Frontmatter) == 0 && strings.TrimSpace(req.PathPrefix) == "" {
 		return SearchResponse{}, newVaultError(ErrCodeInvalidInput, "Search requires a query, tag, frontmatter filter, or path_prefix.", http.StatusBadRequest)
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = DefaultSearchLimit
-	}
-	if limit > MaxSearchLimit {
-		limit = MaxSearchLimit
-	}
+	limit := limitOrDefault(req.Limit)
 	targets, err := s.selectVaults(req.Vault, allowedIDs)
 	if err != nil {
 		return SearchResponse{}, err
 	}
-	allHits := make([]SearchHit, 0, limit)
-	if len(targets) == 1 {
-		mv := targets[0]
-		if mv.watcher != nil {
-			mv.watcher.MarkActive()
+	if req.Caller != nil {
+		targets = slices.DeleteFunc(targets, func(v mountedVaultSnapshot) bool {
+			return v.record.TenantID != "" && v.record.TenantID != req.Caller.TenantID ||
+				v.record.OwnerActorID != "" && v.record.OwnerActorID != req.Caller.OwnerActorID
+		})
+		if len(targets) == 0 {
+			return SearchResponse{}, newVaultError(ErrCodeNotFound, "No mounted local vaults are available.", http.StatusNotFound)
 		}
-		if mv.store.Stale(queryFreshnessTTL) {
-			_, _ = mv.store.Sync(ctx, mv.record.VaultID, mv.record.VaultName, mv.record.RootPath, false)
-		}
-		hits, serr := mv.store.Search(ctx, mv.record, req, limit)
-		if serr != nil {
-			return SearchResponse{}, sanitizeServiceError(serr, "Local vault search failed")
-		}
-		allHits = append(allHits, hits...)
-	} else if len(targets) > 1 {
-		hitsByVault := make([][]SearchHit, len(targets))
-		errs := make([]error, len(targets))
-		sem := make(chan struct{}, min(len(targets), 4))
-		var wg sync.WaitGroup
-		for i, mv := range targets {
-			wg.Add(1)
-			go func(idx int, vault mountedVaultSnapshot) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				if vault.watcher != nil {
-					vault.watcher.MarkActive()
-				}
-				if vault.store.Stale(queryFreshnessTTL) {
-					_, _ = vault.store.Sync(ctx, vault.record.VaultID, vault.record.VaultName, vault.record.RootPath, false)
-				}
-				hitsByVault[idx], errs[idx] = vault.store.Search(ctx, vault.record, req, limit)
-			}(i, mv)
-		}
-		wg.Wait()
-		for i := range targets {
-			if errs[i] != nil {
-				return SearchResponse{}, sanitizeServiceError(errs[i], "Local vault search failed")
+	}
+	results := make([]vaultSearchResult, len(targets))
+	sem := make(chan struct{}, min(len(targets), 4))
+	var wg sync.WaitGroup
+	for i, mv := range targets {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if mv.watcher != nil {
+				mv.watcher.MarkActive()
 			}
-			allHits = append(allHits, hitsByVault[i]...)
+			results[i] = mv.store.search(ctx, mv.record, req, limit)
+		})
+	}
+	wg.Wait()
+	allHits := make([]SearchHit, 0, limit)
+	response := SearchResponse{Query: req.Query, SearchedScope: "filename_only"}
+	ready := 0
+	for _, result := range results {
+		if result.err != nil {
+			return SearchResponse{}, sanitizeServiceError(result.err, "Local vault search failed")
+		}
+		allHits = append(allHits, result.hits...)
+		switch result.index {
+		case "ready":
+			ready++
+		case "":
+		default:
+			response.Degraded = true
+			if response.ContentIndexState != "" && response.ContentIndexState != result.index {
+				response.ContentIndexState = "unavailable"
+			} else {
+				response.ContentIndexState = result.index
+			}
 		}
 	}
-	sort.Slice(allHits, func(i, j int) bool {
-		if allHits[i].Score != allHits[j].Score {
-			return allHits[i].Score > allHits[j].Score
-		}
-		if allHits[i].VaultID != allHits[j].VaultID {
-			return allHits[i].VaultID < allHits[j].VaultID
-		}
-		return allHits[i].RelPath < allHits[j].RelPath
-	})
-	if len(allHits) > limit {
-		allHits = allHits[:limit]
+	if response.Degraded {
+		response.DegradedReason = "content_index_" + response.ContentIndexState
 	}
-	return SearchResponse{
-		Query:      req.Query,
-		TotalHits:  len(allHits),
-		DurationMs: time.Since(started).Milliseconds(),
-		Hits:       allHits,
-	}, nil
+	switch {
+	case ready == len(targets):
+		response.ContentIndexState = "ready"
+		switch req.Mode {
+		case "content":
+			response.SearchedScope = "content"
+		case "filename":
+			response.SearchedScope = "filename_only"
+		default:
+			response.SearchedScope = "all"
+		}
+	case ready > 0:
+		response.SearchedScope = "partial"
+	case req.Mode == "content" || req.hasIndexFilters():
+		response.SearchedScope = "none"
+	}
+	allHits = rankedHits(allHits, limit)
+	response.TotalHits = len(allHits)
+	response.DurationMs = time.Since(started).Milliseconds()
+	response.Hits = allHits
+	return response, nil
 }
 
 // Read reads a bounded section or line range of a vault note by rel_path or wikilink.
@@ -569,7 +588,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 	effectiveHeading := strings.TrimSpace(req.Heading)
 	var normRel string
 	if strings.TrimSpace(req.Path) != "" {
-		normRel, err = ValidateRelativePath(strings.TrimSpace(req.Path))
+		normRel, err = ValidateRelativePath(req.Path)
 		if err != nil {
 			return ReadResponse{}, err
 		}
@@ -586,9 +605,15 @@ func (s *Service) Read(ctx context.Context, req ReadRequest, allowedIDs []string
 		return ReadResponse{}, newVaultError(ErrCodeInvalidInput, "vault_read requires path or wikilink.", http.StatusBadRequest)
 	}
 
-	data, verifiedRel, err := SafeReadFile(mv.record.RootPath, normRel, MaxNoteFileBytes)
+	if excluded(normRel, mv.record.Exclude) {
+		return ReadResponse{}, excludedPathError()
+	}
+	data, verifiedRel, err := SafeReadFile(mv.record.RootPath, normRel, MaxNoteFileBytes, mv.record.Exclude...)
 	if err != nil {
 		return ReadResponse{}, sanitizeServiceError(err, "Failed to read local vault note")
+	}
+	if excluded(verifiedRel, mv.record.Exclude) {
+		return ReadResponse{}, excludedPathError()
 	}
 	content := strings.TrimPrefix(string(data), "\ufeff")
 	content = strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
@@ -721,7 +746,7 @@ func (s *Service) AppendInbox(ctx context.Context, req AppendInboxRequest, allow
 		)
 	}
 	finalRel, written, created, err := SafeAppendInboxFile(
-		rec.RootPath, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading,
+		rec.RootPath, rec.WritableSubpath, req.RelativePath, req.Content, req.Mode, req.Heading, rec.Exclude...,
 	)
 	if err != nil {
 		return AppendInboxResponse{}, err
@@ -754,7 +779,7 @@ func (s *Service) ResolveFile(ctx context.Context, vaultSelector, relPath string
 	if err != nil {
 		return ResolvedFileResult{}, err
 	}
-	normRel, realTarget, err := SafeResolveFile(snap.record.RootPath, relPath)
+	normRel, realTarget, err := SafeResolveFile(snap.record.RootPath, relPath, snap.record.Exclude...)
 	if err != nil {
 		return ResolvedFileResult{}, err
 	}
@@ -854,7 +879,9 @@ func (s *Service) statusFor(ctx context.Context, snap mountedVaultSnapshot, incl
 		}
 	}
 	watcherMode := "adaptive_stat"
-	if s.disableWatcher {
+	if rec.DisableContentIndex {
+		watcherMode = "disabled"
+	} else if s.disableWatcher {
 		watcherMode = "manual"
 	}
 	st := VaultStatus{

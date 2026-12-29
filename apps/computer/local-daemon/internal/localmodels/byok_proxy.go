@@ -114,6 +114,7 @@ type byokPathProxy struct {
 	addr            string
 	capabilityToken string
 	airlockActive   bool
+	airlockRT       *privacy.AirlockRoundTripper
 	creds           ByokCredentials
 	listener        net.Listener
 	server          *http.Server
@@ -209,6 +210,9 @@ func startByokPathProxyWithAirlock(
 			pr.Out.Host = targetBase.Host
 			pr.Out.URL.RawQuery = sanitizeByokQuery(pr.In.URL.Path, pr.In.URL.RawQuery)
 			pr.Out.URL.ForceQuery = false
+			pr.Out.Header.Del("Trailer")
+			pr.Out.Trailer = nil
+			sanitizeByokAuthHeaders(pr, creds)
 			switch pr.In.URL.Path {
 			case "/v1/models", "/models":
 				pr.Out.URL.Path = modelsURL.Path
@@ -225,7 +229,9 @@ func startByokPathProxyWithAirlock(
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				return fmt.Errorf("upstream redirect (%d) is not allowed", resp.StatusCode)
 			}
-			if resp.StatusCode >= 400 && resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.ActionBlock) &&
+			if resp.StatusCode >= 400 &&
+				(resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.ActionBlock) ||
+					resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.DecisionFallbackLocal)) &&
 				resp.Request != nil && (resp.Request.ContentLength != 0 || len(resp.Request.TransferEncoding) > 0) {
 				resp.Header.Set("Connection", "close")
 			}
@@ -250,9 +256,14 @@ func startByokPathProxyWithAirlock(
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		if r.Header.Get("Origin") != "" {
+		if len(r.Header.Values("Origin")) > 0 {
 			closeProxyConnIfUnread(w, r)
 			http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
+			return
+		}
+		if len(r.Header.Values("Upgrade")) > 0 {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "protocol upgrade requests are not allowed", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/health" {
@@ -308,7 +319,10 @@ func startByokPathProxyWithAirlock(
 		reqCtx := r.Context()
 		if isInferencePath {
 			wireProto := wireProtocolForByok(creds.Protocol)
-			if strippedPath == "/v1/messages/count_tokens" || strippedPath == "/messages/count_tokens" {
+			switch strippedPath {
+			case "/v1/responses", "/responses":
+				wireProto = privacy.ProtocolOpenAIResponses
+			case "/v1/messages", "/messages", "/v1/messages/count_tokens", "/messages/count_tokens":
 				wireProto = privacy.ProtocolAnthropicMessages
 			}
 			reqCtx = privacy.WithWireProtocol(reqCtx, wireProto)
@@ -316,6 +330,12 @@ func startByokPathProxyWithAirlock(
 		} else {
 			reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)
 		}
+
+		expectedAuth := "authorization"
+		if creds.Protocol == "anthropic" {
+			expectedAuth = "x-api-key"
+		}
+		reqCtx = privacy.WithExpectedProxyAuthHeader(reqCtx, expectedAuth)
 
 		// Strip the /p/<token> prefix before routing, upstream forwarding, and
 		// Airlock audit recording so the capability token is never leaked.
@@ -330,7 +350,7 @@ func startByokPathProxyWithAirlock(
 		cleanReq.RequestURI = ""
 		if airlockRT != nil {
 			var handled bool
-			cleanReq, handled = airlockRT.PrepareServerReadOnlyRequest(w, cleanReq, targetBase)
+			cleanReq, handled = airlockRT.PrepareServerRequest(w, r, cleanReq, targetBase)
 			if handled {
 				return
 			}
@@ -355,6 +375,7 @@ func startByokPathProxyWithAirlock(
 		addr:            boundAddr,
 		capabilityToken: capabilityToken,
 		airlockActive:   airlockActive,
+		airlockRT:       airlockRT,
 		creds:           creds,
 		listener:        listener,
 		server:          server,
@@ -377,6 +398,46 @@ func closeProxyConnIfUnread(w http.ResponseWriter, r *http.Request) {
 func writeProxyMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
 	closeProxyConnIfUnread(w, r)
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+// sanitizeByokAuthHeaders strips all inbound provider auth headers,
+// Proxy-Authorization, and Cookie before injecting only the configured target
+// protocol's credential (or a single matching client header when creds.APIKey
+// is unset) so unused or multi-value auth headers never leak upstream.
+func sanitizeByokAuthHeaders(pr *httputil.ProxyRequest, creds ByokCredentials) {
+	var preservedAuth string
+	if creds.APIKey == "" {
+		if creds.Protocol == "anthropic" {
+			if vals := pr.In.Header.Values("X-Api-Key"); len(vals) == 1 {
+				preservedAuth = vals[0]
+			}
+		} else if vals := pr.In.Header.Values("Authorization"); len(vals) == 1 {
+			preservedAuth = vals[0]
+		}
+	}
+	for _, hdr := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Api-Key",
+		"Api-Key",
+		"X-Goog-Api-Key",
+		"Cookie",
+	} {
+		pr.Out.Header.Del(hdr)
+	}
+	if creds.Protocol == "anthropic" {
+		if creds.APIKey != "" {
+			pr.Out.Header.Set("x-api-key", creds.APIKey)
+		} else if preservedAuth != "" {
+			pr.Out.Header.Set("x-api-key", preservedAuth)
+		}
+		return
+	}
+	if creds.APIKey != "" {
+		pr.Out.Header.Set("Authorization", "Bearer "+creds.APIKey)
+	} else if preservedAuth != "" {
+		pr.Out.Header.Set("Authorization", preservedAuth)
+	}
 }
 
 // sanitizeByokQuery drops client query parameters on all BYOK proxy routes
@@ -503,6 +564,9 @@ func (p *byokPathProxy) Close() {
 		}
 		if p.serveDone != nil {
 			<-p.serveDone
+		}
+		if p.airlockRT != nil {
+			p.airlockRT.CloseIdleConnections()
 		}
 		if p.transport != nil {
 			p.transport.CloseIdleConnections()

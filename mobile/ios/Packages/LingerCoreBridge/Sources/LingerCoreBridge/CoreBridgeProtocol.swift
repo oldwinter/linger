@@ -77,6 +77,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     private var dispatches = 0
     private var snapshots = 0
     private var dispatchedHistory: [(type: String, payload: JSONValue?)] = []
+    private var dispatchedWorkspaceHistory: [(type: String, payload: JSONValue?, scope: String?, generation: UInt64?)] = []
 
     public var prefs = AppPreferencesDTO()
     public var simulateNativeActive = false
@@ -111,6 +112,82 @@ public actor MockCoreBridge: CoreBridgeClient {
     public var nextErrorByAction: [String: (code: String, message: String)] = [:]
     public var pendingPairUri: String = ""
     public var pendingDeepLink: String = ""
+    public var personalPulseMoments: [PersonalMomentItemDTO] = [
+        PersonalMomentItemDTO(
+            key: "mock_mom_goal_1",
+            category: "goal_proof",
+            kind: "checkpoint_ready",
+            title: "Release checkpoint ready to verify",
+            summary: "CoreBridge contract parity and mobile build checks passed cleanly overnight.",
+            timestamp: "2026-12-29T06:40:00Z",
+            sourceLabel: "Goal progress",
+            isNew: true,
+            priorityScore: 94,
+            topicSignature: "mobile-release-checkpoint"
+        ),
+        PersonalMomentItemDTO(
+            key: "mock_mom_meeting_2",
+            category: "reflections",
+            kind: "meeting_digest",
+            title: "Product review wrapped with two crisp UX decisions",
+            summary: "Keep 1-tap feedback calm and offer instant undo whenever a topic is quieted for 30 days.",
+            timestamp: "2026-12-29T06:00:00Z",
+            sourceLabel: "Meeting notes",
+            isNew: true,
+            priorityScore: 86,
+            topicSignature: "product-review-ux"
+        ),
+        PersonalMomentItemDTO(
+            key: "mock_mom_agent_3",
+            category: "agent_work",
+            kind: "work_completed",
+            title: "Another Me completed the overnight dependency check",
+            summary: "All local packages verified with zero high-severity advisories.",
+            timestamp: "2026-12-29T04:15:00Z",
+            sourceLabel: "Tasks",
+            priorityScore: 75,
+            topicSignature: "overnight-dependency-check"
+        ),
+    ]
+    public var personalPulseOverflowMoments: [PersonalMomentItemDTO] = [
+        PersonalMomentItemDTO(
+            key: "mock_mom_overflow_4",
+            category: "reflections",
+            kind: "pocket_reflection",
+            title: "Note from Tuesday: revisit quiet hours copy",
+            summary: "Shorten morning schedule helper text before public rollout.",
+            timestamp: "2026-12-28T19:00:00Z",
+            sourceLabel: "Pocket Notes",
+            priorityScore: 48,
+            topicSignature: "quiet-hours-copy"
+        ),
+    ]
+    public var personalPulseCuration = PersonalPulseCurationDTO(
+        focusPrompt: "Prioritize mobile shipping blockers and customer feedback",
+        mutedTopics: ["Daily dependency bumps", "Newsletter roundups"],
+        autoNightlyEnabled: true,
+        localMorningHour: 8,
+        timezone: "UTC",
+        updatedAt: "2026-12-29T06:00:00Z"
+    )
+    public var personalPulseIdeas: [PersonalIdeaDTO] = []
+    public var mockPulseCurationLoadFails: Bool = false
+    public var mockPulseSaveToPocketFails: Bool = false
+    public var mockPulseGeneratingRemaining: Int = 0
+    public var voiceVocabularySettings = VoiceVocabularySettingsDTO(
+        customVocabulary: ["Linger", "CoreBridge", "Soniox", "LiveKit"],
+        spokenLanguages: ["en", "zh"],
+        summaryOutputLanguage: "auto_dominant",
+        legacyLanguage: "auto",
+        updatedAt: "2026-12-30T00:00:00Z"
+    )
+    public var voiceVocabularyWikiSuggestions: [VoiceVocabularyWikiSuggestionDTO] = [
+        VoiceVocabularyWikiSuggestionDTO(term: "Linger", sourceKind: "project", pageId: "mock_wiki_1", pageTitle: "Linger Architecture", alreadyInVocabulary: true),
+        VoiceVocabularyWikiSuggestionDTO(term: "TeamHub", sourceKind: "project", pageId: "mock_wiki_2", pageTitle: "TeamHub Service Guide", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Noise XK", sourceKind: "glossary", pageId: "mock_wiki_3", pageTitle: "Relay Security Spec", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Alex Rivera", sourceKind: "contact", pageId: "mock_wiki_4", pageTitle: "Core Contacts", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Northstar Labs", sourceKind: "client", pageId: "mock_wiki_5", pageTitle: "Q4 Client Brief", alreadyInVocabulary: false),
+    ]
 
     public init(
         hosts: [HostProfileDTO] = [
@@ -258,6 +335,31 @@ public actor MockCoreBridge: CoreBridgeClient {
         dispatchedHistory.map(\.type)
     }
 
+    public func recordedWorkspaceDispatches() -> [(type: String, payload: JSONValue?, scope: String?, generation: UInt64?)] {
+        dispatchedWorkspaceHistory
+    }
+
+    public func setPulseMockOptions(
+        curationLoadFails: Bool? = nil,
+        saveToPocketFails: Bool? = nil,
+        generatingRemaining: Int? = nil,
+        curationTimezone: String? = nil
+    ) {
+        if let curationLoadFails { mockPulseCurationLoadFails = curationLoadFails }
+        if let saveToPocketFails { mockPulseSaveToPocketFails = saveToPocketFails }
+        if let generatingRemaining { mockPulseGeneratingRemaining = generatingRemaining }
+        if let curationTimezone {
+            personalPulseCuration = PersonalPulseCurationDTO(
+                focusPrompt: personalPulseCuration.focusPrompt,
+                mutedTopics: personalPulseCuration.mutedTopics,
+                autoNightlyEnabled: personalPulseCuration.autoNightlyEnabled,
+                localMorningHour: personalPulseCuration.localMorningHour,
+                timezone: curationTimezone,
+                updatedAt: personalPulseCuration.updatedAt
+            )
+        }
+    }
+
     public func start(config: StartConfigDTO) async throws {
         running = true
         demoMode = config.demoMode
@@ -301,6 +403,19 @@ public actor MockCoreBridge: CoreBridgeClient {
             payload: payload,
             orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
             id: id
+        )
+    }
+
+    public func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace.isCurrent else {
+            return ActionResponseDTO(ok: false, rev: rev, code: "WORKSPACE_CHANGED", message: "workspace changed")
+        }
+        dispatchedWorkspaceHistory.append((type: type, payload: payload, scope: workspace.scope, generation: workspace.generation))
+        return await dispatchInternal(
+            type: type,
+            payload: payload,
+            orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
+            id: nil
         )
     }
 
@@ -809,6 +924,247 @@ public actor MockCoreBridge: CoreBridgeClient {
             )
             let resp = LocalArenaDebateResponseDTO(debateId: card.debateId, topic: topic, completedRounds: 2, totalTokens: 860, verdictCard: card)
             return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        case "pulse.brief.get":
+            let category = payload?.objectValue?["category"]?.stringValue ?? "all"
+            let includeHidden = payload?.objectValue?["include_hidden"]?.boolValue ?? false
+            var hiddenCount = 0
+            let filtered = personalPulseMoments.filter { item in
+                let catOK = category.isEmpty || category == "all" || item.category == category
+                guard catOK else { return false }
+                let hidden = item.muted || !item.snoozedUntil.isEmpty
+                if hidden && !includeHidden {
+                    hiddenCount += 1
+                    return false
+                }
+                return true
+            }
+            let filteredOverflow = personalPulseOverflowMoments.filter { item in
+                let catOK = category.isEmpty || category == "all" || item.category == category
+                guard catOK else { return false }
+                let hidden = item.muted || !item.snoozedUntil.isEmpty
+                if hidden && !includeHidden {
+                    hiddenCount += 1
+                    return false
+                }
+                return true
+            }
+            let newCount = filtered.filter(\.isNew).count
+            let isGenerating = mockPulseGeneratingRemaining > 0
+            if mockPulseGeneratingRemaining > 0 {
+                mockPulseGeneratingRemaining -= 1
+            }
+            let edition = PersonalMomentsEditionResponseDTO(
+                editionSlot: "morning",
+                referenceDay: "2026-12-29",
+                generatedAt: ISO8601DateFormatter().string(from: Date()),
+                headline: "Three calm highlights from your notes, meetings, and active goals.",
+                summaryNarration: "Your mobile release checklist moved forward overnight and two reflections are ready.",
+                metrics: PersonalMomentsMetricsDTO(
+                    activeGoals: 3,
+                    lockedContracts: 1,
+                    verifiedCheckpoints: 5,
+                    freshIdeas: 2 + personalPulseIdeas.count,
+                    completedWorkItems: 4,
+                    activeProactiveRules: 2
+                ),
+                moments: filtered,
+                hiddenCount: hiddenCount,
+                newCount: newCount,
+                locale: "en",
+                synthesisMode: "deterministic",
+                highlights: [
+                    "Mobile gateway allowlist and Go CoreBridge checks are green.",
+                    "Design sync distilled 2 UX polish notes for Today's Brief.",
+                ],
+                generating: isGenerating,
+                curatedCount: filtered.count,
+                overflowMoments: filteredOverflow
+            )
+            let dto = PersonalPulseBriefDTO(
+                edition: edition,
+                curation: mockPulseCurationLoadFails ? nil : personalPulseCuration,
+                curationLoaded: !mockPulseCurationLoadFails,
+                demo: demoMode
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.brief.markSeen":
+            let nowStr = ISO8601DateFormatter().string(from: Date())
+            personalPulseMoments = personalPulseMoments.map { item in
+                PersonalMomentItemDTO(
+                    key: item.key,
+                    category: item.category,
+                    kind: item.kind,
+                    title: item.title,
+                    summary: item.summary,
+                    timestamp: item.timestamp,
+                    sourceLabel: item.sourceLabel,
+                    sourceRef: item.sourceRef,
+                    routePath: item.routePath,
+                    proof: item.proof,
+                    feedbackAction: item.feedbackAction,
+                    feedbackRuleId: item.feedbackRuleId,
+                    isNew: false,
+                    snoozedUntil: item.snoozedUntil,
+                    muted: item.muted,
+                    priorityScore: item.priorityScore,
+                    goalId: item.goalId,
+                    evidenceRefs: item.evidenceRefs,
+                    recommendedAction: item.recommendedAction,
+                    topicSignature: item.topicSignature
+                )
+            }
+            let dto = PersonalPulseSeenDTO(lastSeenAt: nowStr, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.moment.feedback":
+            let key = payload?.objectValue?["moment_key"]?.stringValue ?? ""
+            let action = payload?.objectValue?["action"]?.stringValue ?? ""
+            guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !action.isEmpty else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "moment_key and action are required")
+            }
+            let now = Date()
+            let nowStr = ISO8601DateFormatter().string(from: now)
+            let snoozeHours = Int(payload?.objectValue?["snooze_hours"]?.intValue ?? 8)
+            let snoozedUntil = action == "follow_up_later"
+                ? ISO8601DateFormatter().string(from: now.addingTimeInterval(TimeInterval(max(1, snoozeHours) * 3600)))
+                : ""
+            let muted = action == "stay_silent"
+            let savedPocket = action == "keep_note" && !mockPulseSaveToPocketFails
+            let updateList: ([PersonalMomentItemDTO]) -> [PersonalMomentItemDTO] = { items in
+                items.map { item in
+                    guard item.key == key else { return item }
+                    return PersonalMomentItemDTO(
+                        key: item.key,
+                        category: item.category,
+                        kind: item.kind,
+                        title: item.title,
+                        summary: item.summary,
+                        timestamp: item.timestamp,
+                        sourceLabel: item.sourceLabel,
+                        sourceRef: item.sourceRef,
+                        routePath: item.routePath,
+                        proof: item.proof,
+                        feedbackAction: action,
+                        feedbackRuleId: item.feedbackRuleId,
+                        isNew: item.isNew,
+                        snoozedUntil: action == "acknowledge" ? "" : snoozedUntil,
+                        muted: action == "acknowledge" ? false : muted,
+                        priorityScore: item.priorityScore,
+                        goalId: item.goalId,
+                        evidenceRefs: item.evidenceRefs,
+                        recommendedAction: item.recommendedAction,
+                        topicSignature: item.topicSignature
+                    )
+                }
+            }
+            personalPulseMoments = updateList(personalPulseMoments)
+            personalPulseOverflowMoments = updateList(personalPulseOverflowMoments)
+            let res = PersonalMomentFeedbackResponseDTO(
+                momentKey: key,
+                action: action,
+                recordedClue: action == "follow_up_later" || action == "stay_silent" || action == "tell_sooner",
+                snoozedUntil: snoozedUntil,
+                muted: muted,
+                savedToPocketNote: savedPocket,
+                updatedAt: nowStr
+            )
+            let dto = PersonalPulseFeedbackResultDTO(result: res, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.preferences.get":
+            let dto = PersonalPulsePreferencesDTO(curation: personalPulseCuration, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.preferences.update":
+            let focusPrompt = payload?.objectValue?["focus_prompt"]?.stringValue ?? personalPulseCuration.focusPrompt
+            let mutedTopics: [String]
+            if let arr = payload?.objectValue?["muted_topics"]?.arrayValue {
+                mutedTopics = arr.compactMap(\.stringValue)
+            } else {
+                mutedTopics = personalPulseCuration.mutedTopics
+            }
+            let autoNightly = payload?.objectValue?["auto_nightly_enabled"]?.boolValue ?? personalPulseCuration.autoNightlyEnabled
+            let morningHour = payload?.objectValue?["local_morning_hour"]?.intValue.map(Int.init) ?? personalPulseCuration.localMorningHour
+            let tz = payload?.objectValue?["timezone"]?.stringValue ?? personalPulseCuration.timezone
+            personalPulseCuration = PersonalPulseCurationDTO(
+                focusPrompt: focusPrompt,
+                mutedTopics: mutedTopics,
+                autoNightlyEnabled: autoNightly,
+                localMorningHour: min(23, max(0, morningHour)),
+                timezone: tz,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = PersonalPulsePreferencesDTO(curation: personalPulseCuration, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.idea.create":
+            let title = (payload?.objectValue?["title"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "title is required")
+            }
+            let summary = payload?.objectValue?["summary"]?.stringValue ?? ""
+            let nowStr = ISO8601DateFormatter().string(from: Date())
+            let idea = PersonalIdeaDTO(
+                id: "idea_mock_\(personalPulseIdeas.count + 1)",
+                tenantId: activeHost?.tenantId ?? "ten_demo",
+                ownerActorId: "act_demo",
+                originKind: "manual",
+                status: "fresh",
+                title: title,
+                summary: summary,
+                confidence: 80,
+                suggestionCategory: "manual",
+                createdAt: nowStr,
+                updatedAt: nowStr
+            )
+            personalPulseIdeas.insert(idea, at: 0)
+            let dto = PersonalPulseIdeaResultDTO(idea: idea, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.get":
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateTerms":
+            let terms = payload?.objectValue?["terms"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: terms,
+                spokenLanguages: voiceVocabularySettings.spokenLanguages,
+                summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateSpokenLanguages":
+            let langs = payload?.objectValue?["spoken_languages"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: voiceVocabularySettings.customVocabulary,
+                spokenLanguages: langs,
+                summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateSummaryLanguage":
+            let code = payload?.objectValue?["summary_output_language"]?.stringValue ?? "auto_dominant"
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: voiceVocabularySettings.customVocabulary,
+                spokenLanguages: voiceVocabularySettings.spokenLanguages,
+                summaryOutputLanguage: code,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.wikiSuggestions":
+            let existingKeys = Set(voiceVocabularySettings.customVocabulary.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let items = voiceVocabularyWikiSuggestions.map { item in
+                VoiceVocabularyWikiSuggestionDTO(
+                    term: item.term,
+                    sourceKind: item.sourceKind,
+                    pageId: item.pageId,
+                    pageTitle: item.pageTitle,
+                    alreadyInVocabulary: existingKeys.contains(item.term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                )
+            }
+            let dto = VoiceVocabularyWikiSuggestionsDTO(suggestions: items, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
         default:
             break
         }

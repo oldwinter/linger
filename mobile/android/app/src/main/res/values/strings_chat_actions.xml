@@ -53,4 +53,13 @@
     <string name="chat_actions_archived_banner">This room is archived and read-only.</string>
     <string name="chat_actions_left_banner">You left this room. Rejoin to keep up with updates.</string>
     <string name="chat_actions_mention_inline_label">Mention</string>
+
+    <!-- Retracted quote guard & inline reply-quote composer -->
+    <string name="chat_actions_quote_reply">Quote reply</string>
+    <string name="chat_composer_replying_to">Replying to %1$s</string>
+    <string name="chat_composer_clear_reply_a11y">Clear quoted reply</string>
+    <string name="chat_retracted_quote_cleared_notice">Quoted message was withdrawn. Its quote was cleared from your draft.</string>
+    <string name="chat_retracted_outbox_cleared_notice">Quoted message was withdrawn. Its quote was removed from a queued message.</string>
+    <string name="chat_retracted_outbox_dropped_notice">Quoted message was withdrawn. A quote-only queued message was canceled.</string>
+    <string name="chat_retracted_notice_dismiss_a11y">Dismiss withdrawn quote notice</string>
 </resources>

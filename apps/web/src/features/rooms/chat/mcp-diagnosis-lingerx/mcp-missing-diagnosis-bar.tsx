@@ -62,6 +62,7 @@ const reasonMessages: Record<McpFailureReason, Message<string>> = {
   policy_blocked: m.reasonPolicyBlocked,
   start_failed: m.reasonStartFailed,
   timeout: m.reasonTimeout,
+  tools_changed: m.reasonToolsChanged,
 };
 
 function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
@@ -109,6 +110,10 @@ function resolveUserSafeRetryError(error: unknown, t: Translate): string {
 }
 
 export interface McpMissingDiagnosisHostProps {
+  readonly agentComputerByActorId?: ReadonlyMap<
+    string,
+    { readonly computer: { readonly computerId: string } }
+  >;
   readonly redeliverRoomRun?: (runId: string) => Promise<unknown> | void;
   readonly roomId?: string;
   readonly runStatuses: readonly TeamHubRunStatus[];
@@ -126,6 +131,7 @@ export interface McpMissingDiagnosisHostProps {
  * unmounts from the parent Room Chat while preserving `#2970` caching.
  */
 export function McpMissingDiagnosisHost({
+  agentComputerByActorId,
   redeliverRoomRun,
   roomId,
   runStatuses,
@@ -236,6 +242,12 @@ export function McpMissingDiagnosisHost({
   ]);
 
   if (!diagnosis || !storeEntryKey || !retryLockKey) return null;
+
+  const settingsActorId =
+    diagnosis.settingsAgentActorId ?? diagnosis.agentActorId;
+  const computerId = settingsActorId
+    ? agentComputerByActorId?.get(settingsActorId)?.computer.computerId
+    : undefined;
 
   const sharedEntry = peekMcpRetryEntry(storeOwner, storeEntryKey);
   const isSameNonNullDiagnosis =
@@ -349,6 +361,7 @@ export function McpMissingDiagnosisHost({
 
   return (
     <McpMissingDiagnosisBar
+      computerId={computerId}
       diagnosis={diagnosis}
       key={retryLockKey}
       managedRetryError={activeRetryError}
@@ -367,6 +380,7 @@ export function McpMissingDiagnosisHost({
 }
 
 export interface McpMissingDiagnosisBarProps {
+  readonly computerId?: string;
   readonly diagnosis: ActiveRoomMcpDiagnosis | null;
   readonly managedRetryError?: string | null;
   readonly managedRetrying?: boolean;
@@ -381,6 +395,7 @@ export interface McpMissingDiagnosisBarProps {
  * by policy. Renders 0 pixels and 0 DOM nodes when all servers are healthy.
  */
 export function McpMissingDiagnosisBar({
+  computerId,
   diagnosis,
   managedRetryError,
   managedRetrying,
@@ -476,11 +491,14 @@ export function McpMissingDiagnosisBar({
   );
   const hasDangerReason = diagnosis.servers.some(
     (server) =>
-      server.reason === "start_failed" || server.reason === "policy_blocked",
+      server.reason === "start_failed" ||
+      server.reason === "policy_blocked" ||
+      server.reason === "tools_changed",
   );
   const settingsTo = resolveSafeMcpSettingsRoute(
     tenantId,
     diagnosis.settingsRoute,
+    computerId,
   );
   const showRetry = Boolean(diagnosis.retryable && onRetry);
 

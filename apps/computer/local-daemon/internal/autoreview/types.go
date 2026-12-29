@@ -253,6 +253,10 @@ const (
 	TripReasonConsecutiveHTTP BreakerTripReason = "consecutive_429_403"
 	// TripReasonUpstreamRateLimit reports an explicit upstream rate-limit signal.
 	TripReasonUpstreamRateLimit BreakerTripReason = "upstream_rate_limited"
+	// TripReasonExplicitDenial requires a manual reset after a target refused access.
+	TripReasonExplicitDenial BreakerTripReason = "explicit_denial"
+	// TripReasonTransientLimit requires a manual reset after repeated transient failures.
+	TripReasonTransientLimit BreakerTripReason = "transient_limit"
 )
 
 // BreakerTargetState describes live counters and open-circuit state for one domain/service.
@@ -267,22 +271,31 @@ type BreakerTargetState struct {
 	TripReason        BreakerTripReason `json:"trip_reason,omitempty"`
 	TrippedAt         string            `json:"tripped_at,omitempty"`
 	CooldownUntil     string            `json:"cooldown_until,omitempty"`
+	Halted            bool              `json:"halted,omitempty"`
+	HaltedAt          string            `json:"halted_at,omitempty"`
+	AlertEmitted      bool              `json:"alert_emitted,omitempty"`
+	RetryAfterUntil   string            `json:"retry_after_until,omitempty"`
 	LastRequestAt     string            `json:"last_request_at,omitempty"`
 }
 
 // BreakerAlert is an operator-facing active alert emitted when a domain/service trips.
 type BreakerAlert struct {
-	Target            string            `json:"target"`
-	Reason            BreakerTripReason `json:"reason"`
-	RequestsLastMin   int               `json:"requests_last_minute"`
-	RequestsLastHour  int               `json:"requests_last_hour"`
-	LimitPerMin       int               `json:"limit_per_minute"`
-	LimitPerHour      int               `json:"limit_per_hour"`
-	ConsecutiveErrors int               `json:"consecutive_errors"`
-	LastStatusCode    int               `json:"last_status_code,omitempty"`
-	TrippedAt         string            `json:"tripped_at"`
-	CooldownUntil     string            `json:"cooldown_until"`
-	CanManualReset    bool              `json:"can_manual_reset"`
+	Target               string            `json:"target"`
+	State                string            `json:"state"`
+	Kind                 string            `json:"kind"`
+	Reason               BreakerTripReason `json:"reason"`
+	RequestsLastMin      int               `json:"requests_last_minute"`
+	RequestsLastHour     int               `json:"requests_last_hour"`
+	LimitPerMin          int               `json:"limit_per_minute"`
+	LimitPerHour         int               `json:"limit_per_hour"`
+	ConsecutiveErrors    int               `json:"consecutive_errors"`
+	LastStatusCode       int               `json:"last_status_code,omitempty"`
+	TrippedAt            string            `json:"tripped_at"`
+	CooldownUntil        string            `json:"cooldown_until"`
+	RetryAfterUntil      string            `json:"retry_after_until,omitempty"`
+	ShouldNotify         bool              `json:"should_notify,omitempty"`
+	CanManualReset       bool              `json:"can_manual_reset"`
+	ManualResumeRequired bool              `json:"manual_resume_required"`
 }
 
 // AuditRecord stores one secret-free Auto-review evaluation entry.

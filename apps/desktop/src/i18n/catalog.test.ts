@@ -18,6 +18,8 @@ import { startupRecoveryMessages } from "../shell/startup-recovery-lingerx.messa
 import { titlebarMessages } from "../shell/titlebar.messages.js";
 import { watchPipMessages } from "../shell/watch-pip-lingerx.messages.js";
 import { LANGUAGES, SOURCE_LANGUAGE, catalogFor } from "./language.js";
+import pointChatCard from "./locales/point-chat-card.json" with { type: "json" };
+import quickPanelDisplay from "./locales/quick-panel-display.json" with { type: "json" };
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -63,6 +65,21 @@ const openingTag = /<(\w+)>/gu;
 const span = /<(\w+)>.*?<\/\1>/gsu;
 
 describe("desktop message catalogs", () => {
+  it.each([pointChatCard, quickPanelDisplay])(
+    "keeps dedicated card and panel labels complete for each language",
+    (dict) => {
+      for (const language of LANGUAGES) {
+        expect(Object.keys(dict[language]).sort()).toEqual(
+          Object.keys(dict.en).sort(),
+        );
+        for (const label of Object.values(dict[language])) {
+          expect(label.trim()).not.toBe("");
+          expect(label).not.toMatch(/\bLinger\b|\bAnotherme\b|linger:\/\//u);
+        }
+      }
+    },
+  );
+
   it("finds the message modules of the shell", () => {
     expect(source.size).toBeGreaterThan(0);
     for (const id of source.keys()) expect(id.split(".")).toHaveLength(2);

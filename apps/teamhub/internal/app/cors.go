@@ -21,25 +21,26 @@ func (a *App) cors() gin.HandlerFunc {
 			allowed[origin] = struct{}{}
 		}
 	}
-	// Never grant credentialed CORS access to an isolated document preview
-	// origin, even if a local or custom allowlist contains it. Also block
-	// state-changing cross-origin or opaque-origin (`Origin: null`, emitted by
-	// same-site form POSTs under `Referrer-Policy: no-referrer` or sandboxed
-	// frames) requests carrying the session cookie.
-	isolatedPreviewOrigin := ""
-	if a.cfg.DocumentPreviewOriginIsIsolated() {
-		if previewOrigins, err := config.ParseCORSAllowedOrigins(a.cfg.DocumentPreviewPublicOrigin); err == nil && len(previewOrigins) == 1 {
-			isolatedPreviewOrigin = previewOrigins[0]
-			delete(allowed, isolatedPreviewOrigin)
+	// Never grant credentialed CORS access to a dedicated document preview
+	// origin, even if a local or custom allowlist contains it or the preview
+	// origin fails full cross-site isolation. Also block state-changing
+	// cross-origin or opaque-origin (`Origin: null`, emitted by same-site form
+	// POSTs under `Referrer-Policy: no-referrer` or sandboxed frames) requests
+	// carrying the session cookie.
+	blockedPreviewOrigin := ""
+	if a.cfg.HasDistinctDocumentPreviewOrigin() {
+		if previewOrigin, err := config.ParseOrigin(a.cfg.DocumentPreviewPublicOrigin); err == nil {
+			blockedPreviewOrigin = previewOrigin
+			delete(allowed, blockedPreviewOrigin)
 		}
 	}
 	trustedMutationOrigins := make(map[string]struct{}, len(allowed)+1)
 	for origin := range allowed {
 		trustedMutationOrigins[origin] = struct{}{}
 	}
-	if webOrigins, err := config.ParseCORSAllowedOrigins(a.cfg.PublicWebURL); err == nil && len(webOrigins) == 1 {
-		if webOrigins[0] != isolatedPreviewOrigin {
-			trustedMutationOrigins[webOrigins[0]] = struct{}{}
+	if webOrigin, err := config.ParseOrigin(a.cfg.PublicWebURL); err == nil {
+		if webOrigin != blockedPreviewOrigin {
+			trustedMutationOrigins[webOrigin] = struct{}{}
 		}
 	}
 	rejectCrossOriginMutation := func(c *gin.Context) {
@@ -66,8 +67,8 @@ func (a *App) cors() gin.HandlerFunc {
 				hasSessionCookie = true
 			}
 		}
-		canonicalOrigins, err := config.ParseCORSAllowedOrigins(origin)
-		if err != nil || len(canonicalOrigins) != 1 {
+		canonicalOrigin, err := config.ParseOrigin(origin)
+		if err != nil {
 			if !isSafeMethod && hasSessionCookie {
 				rejectCrossOriginMutation(c)
 				return
@@ -75,8 +76,7 @@ func (a *App) cors() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		canonicalOrigin := canonicalOrigins[0]
-		if isolatedPreviewOrigin != "" && canonicalOrigin == isolatedPreviewOrigin {
+		if blockedPreviewOrigin != "" && canonicalOrigin == blockedPreviewOrigin {
 			if !isSafeMethod {
 				rejectCrossOriginMutation(c)
 				return
@@ -84,12 +84,17 @@ func (a *App) cors() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		hasTrailingDot := config.OriginHostHasTrailingDot(origin)
 		if !isSafeMethod && hasSessionCookie {
 			_, trusted := trustedMutationOrigins[canonicalOrigin]
-			if !trusted && !originMatchesRequestAuthority(c.Request, canonicalOrigin) {
+			if hasTrailingDot || (!trusted && !a.originMatchesRequestAuthority(c.Request, canonicalOrigin)) {
 				rejectCrossOriginMutation(c)
 				return
 			}
+		}
+		if hasTrailingDot || strings.HasSuffix(origin, "/") {
+			c.Next()
+			return
 		}
 		if _, explicitlyAllowed := allowed[canonicalOrigin]; !explicitlyAllowed {
 			c.Next()
@@ -117,7 +122,11 @@ func (a *App) cors() gin.HandlerFunc {
 	}
 }
 
-func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string) bool {
+func (a *App) originMatchesRequestAuthority(r *http.Request, canonicalOrigin string) bool {
+	return originMatchesRequestAuthority(r, canonicalOrigin, a.cfg.TrustedProxies)
+}
+
+func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string, trustedProxies []string) bool {
 	if r == nil || !requestHostMatchesOrigin(r, canonicalOrigin) {
 		return false
 	}
@@ -126,7 +135,7 @@ func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string) bool
 		return false
 	}
 	reqScheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+	if r.TLS != nil || (isTrustedProxyRequest(r, trustedProxies) && strings.EqualFold(forwardedProtoFirstHop(r), "https")) {
 		reqScheme = "https"
 	}
 	return strings.EqualFold(parsed.Scheme, reqScheme)

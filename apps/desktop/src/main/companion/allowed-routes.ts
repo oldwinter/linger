@@ -305,4 +305,18 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v1/rooms/:/runs/:/resume"],
   ["GET", "/v1/tenants/:/restart-resume-settings"],
   ["PUT", "/v1/tenants/:/restart-resume-settings"],
+  // Personal Pulse v2 Today's Brief: moments stream, feedback/undo, read watermark,
+  // brief preferences (curation), and quick idea capture.
+  ["GET", "/v0/tenants/:/personal-pulse/moments"],
+  ["POST", "/v0/tenants/:/personal-pulse/moments/feedback"],
+  ["POST", "/v0/tenants/:/personal-pulse/moments/seen"],
+  ["GET", "/v0/tenants/:/personal-pulse/curation"],
+  ["PUT", "/v0/tenants/:/personal-pulse/curation"],
+  ["POST", "/v0/tenants/:/personal-pulse/ideas"],
+  // Personal Vocabulary, read-only Wiki suggestions, and decoupled voice languages.
+  // PATCH is strictly field-allowlisted in voice-settings-guard.ts (only
+  // custom_vocabulary, spoken_languages, summary_output_language); PUT remains blocked.
+  ["GET", "/v0/tenants/:/voice-settings"],
+  ["PATCH", "/v0/tenants/:/voice-settings"],
+  ["GET", "/v0/tenants/:/voice-settings/vocabulary/wiki-suggestions"],
 ];

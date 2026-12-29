@@ -11,6 +11,15 @@ export const LOCAL_MODELS_UX_IPC = {
   localModelsUxClearOmlxSsdCache: "local-models-ux.clear-omlx-ssd-cache",
   localModelsUxProbeOmlxCache: "local-models-ux.probe-omlx-cache",
   localModelsUxDownloadOmlxModel: "local-models-ux.download-omlx-model",
+  localModelsUxStartOmlxBench: "local-models-ux.start-omlx-bench",
+  localModelsUxCancelOmlxBench: "local-models-ux.cancel-omlx-bench",
+  localModelsUxOmlxBenchEvent: "local-models-ux.omlx-bench-event",
+  localModelsUxGetOmlxUsage: "local-models-ux.get-omlx-usage",
+  localModelsUxLoadOmlxModelByAlias: "local-models-ux.load-omlx-model-by-alias",
+  localModelsUxUnloadOmlxModelByAlias:
+    "local-models-ux.unload-omlx-model-by-alias",
+  localModelsUxGetOmlxEmbeddingCapabilities:
+    "local-models-ux.get-omlx-embedding-capabilities",
   localModelsUxGetModelStorage: "local-models-ux.get-model-storage",
   localModelsUxPreflightRelocate: "local-models-ux.preflight-relocate",
   localModelsUxRelocateModels: "local-models-ux.relocate-models",
@@ -77,6 +86,16 @@ export const LOCAL_MODEL_PRESET_LORA_ADAPTER_MAX_LEN = 160;
 export const LOCAL_MODEL_OMLX_CACHE_PROBE_MAX_PROMPT_BYTES = 65_536;
 export const LOCAL_MODEL_OMLX_SELECTED_FILES_MAX_COUNT = 64;
 export const LOCAL_MODEL_OMLX_SELECTED_FILE_MAX_LEN = 256;
+export const LOCAL_MODEL_PRESET_ADDITIONAL_ALIASES_MAX_COUNT = 16;
+export const LOCAL_MODEL_PRESET_ALIAS_MAX_LEN = 128;
+export const LOCAL_MODEL_OMLX_BENCH_PROMPT_TOKENS_MIN = 32;
+export const LOCAL_MODEL_OMLX_BENCH_PROMPT_TOKENS_MAX = 16_384;
+export const LOCAL_MODEL_OMLX_BENCH_OUTPUT_TOKENS_MIN = 16;
+export const LOCAL_MODEL_OMLX_BENCH_OUTPUT_TOKENS_MAX = 2_048;
+export const LOCAL_MODEL_OMLX_BENCH_RUNS_MIN = 1;
+export const LOCAL_MODEL_OMLX_BENCH_RUNS_MAX = 10;
+export const LOCAL_MODEL_OMLX_USAGE_LIMIT_MIN = 1;
+export const LOCAL_MODEL_OMLX_USAGE_LIMIT_MAX = 500;
 
 export interface LocalModelRuntimePreset {
   readonly contextLength?: number;
@@ -93,6 +112,7 @@ export interface LocalModelRuntimePreset {
   readonly speculativeDrafter?: string;
   readonly loraAdapter?: string;
   readonly moeOffloadEnabled?: boolean;
+  readonly additionalAliases?: readonly string[];
   readonly updatedAt?: string;
 }
 
@@ -132,6 +152,7 @@ export interface LocalModelPresetCapabilities {
   readonly supportsGpuPowerLimit: boolean;
   readonly supportsThinkingBudget: boolean;
   readonly supportsSpeculativeDecoding: boolean;
+  readonly supportsAdditionalAliases?: boolean;
   readonly hasActiveLora?: boolean;
   readonly moeOffloadEnabled?: boolean;
   readonly hasActiveSpeculative?: boolean;
@@ -305,6 +326,168 @@ export interface OmlxDownloadModelData {
   readonly weightsDir?: string;
 }
 
+export type OmlxBenchPhase =
+  | "starting"
+  | "warmup"
+  | "prefill"
+  | "decode"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export type OmlxBenchStatus =
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed"
+  | "rejected"
+  | "idle";
+
+export interface OmlxBenchStartRequest {
+  readonly modelId: string;
+  readonly promptTokens?: number;
+  readonly outputTokens?: number;
+  readonly runs?: number;
+}
+
+export interface OmlxBenchEvent {
+  readonly benchId: string;
+  readonly modelId: string;
+  readonly phase: OmlxBenchPhase;
+  readonly progress: number;
+  readonly run?: number;
+  readonly totalRuns?: number;
+  readonly prefillTokS?: number;
+  readonly decodeTokS?: number;
+  readonly ttftMs?: number;
+  readonly promptTokens?: number;
+  readonly outputTokens?: number;
+  readonly status: OmlxBenchStatus;
+  readonly errorCode?: string;
+  readonly observedAt?: string;
+}
+
+export interface OmlxBenchStartData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly benchId?: string;
+  readonly modelId?: string;
+  readonly status?: OmlxBenchStatus;
+  readonly errorCode?: string;
+  readonly promptTokens?: number;
+  readonly outputTokens?: number;
+  readonly runs?: number;
+  readonly clampedParams?: readonly string[];
+  readonly prefillTokS?: number;
+  readonly decodeTokS?: number;
+  readonly ttftMs?: number;
+  readonly events?: readonly OmlxBenchEvent[];
+  readonly observedAt?: string;
+}
+
+export interface OmlxBenchCancelRequest {
+  readonly benchId?: string;
+}
+
+export interface OmlxBenchCancelData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly cancelled: boolean;
+  readonly benchId?: string;
+  readonly status: OmlxBenchStatus;
+  readonly observedAt?: string;
+}
+
+export type OmlxUsageWindow = "1h" | "6h" | "24h" | "7d" | "30d" | "all";
+
+export interface OmlxUsageRequest {
+  readonly window?: OmlxUsageWindow;
+  readonly limit?: number;
+  readonly modelId?: string;
+}
+
+export interface OmlxUsageModelSummary {
+  readonly modelId: string;
+  readonly requests: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cachedTokens?: number;
+  readonly avgPrefillTokS?: number;
+  readonly avgDecodeTokS?: number;
+  readonly avgTtftMs?: number;
+}
+
+export interface OmlxUsageBucket {
+  readonly timestamp?: string;
+  readonly modelId?: string;
+  readonly requests: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cachedTokens?: number;
+  readonly avgPrefillTokS?: number;
+  readonly avgDecodeTokS?: number;
+  readonly avgTtftMs?: number;
+}
+
+export interface OmlxUsageData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly window?: string;
+  readonly totalRequests: number;
+  readonly totalPromptTokens: number;
+  readonly totalCompletionTokens: number;
+  readonly totalCachedTokens?: number;
+  readonly avgPrefillTokS?: number;
+  readonly avgDecodeTokS?: number;
+  readonly avgTtftMs?: number;
+  readonly models: readonly OmlxUsageModelSummary[];
+  readonly buckets: readonly OmlxUsageBucket[];
+  readonly truncated?: boolean;
+  readonly observedAt?: string;
+}
+
+export interface OmlxAliasModelActionRequest {
+  readonly modelId?: string;
+  readonly alias?: string;
+}
+
+export interface OmlxAliasModelActionData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly action: "load" | "unload";
+  readonly target: string;
+  readonly resolvedModelId?: string;
+  readonly accepted: boolean;
+  readonly status?: string;
+  readonly observedAt?: string;
+}
+
+export type OmlxEmbeddingModality = "text" | "image" | "audio" | "video";
+
+export interface OmlxEmbeddingCapabilityItem {
+  readonly modelId: string;
+  readonly servedModel?: string;
+  readonly state?: string;
+  readonly family?: string;
+  readonly multimodal: boolean;
+  readonly modalities: readonly OmlxEmbeddingModality[];
+  readonly capabilities: readonly string[];
+  readonly dimensions?: number;
+  readonly contextLength?: number;
+}
+
+export interface OmlxEmbeddingCapabilitiesRequest {
+  readonly modelId?: string;
+}
+
+export interface OmlxEmbeddingCapabilitiesData {
+  readonly supported: boolean;
+  readonly reason?: string;
+  readonly models: readonly OmlxEmbeddingCapabilityItem[];
+  readonly observedAt?: string;
+}
+
 export type OmlxWave2Result<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly code: string; readonly message: string };
@@ -402,6 +585,25 @@ export interface DesktopLocalModelsUxApi {
   downloadOmlxModel(
     request: OmlxDownloadModelRequest,
   ): Promise<OmlxWave2Result<OmlxDownloadModelData>>;
+  startOmlxBench(
+    request: OmlxBenchStartRequest,
+  ): Promise<OmlxWave2Result<OmlxBenchStartData>>;
+  cancelOmlxBench(
+    request?: OmlxBenchCancelRequest,
+  ): Promise<OmlxWave2Result<OmlxBenchCancelData>>;
+  onOmlxBenchEvent(callback: (event: OmlxBenchEvent) => void): () => void;
+  getOmlxUsage(
+    request?: OmlxUsageRequest,
+  ): Promise<OmlxWave2Result<OmlxUsageData>>;
+  loadOmlxModelByAlias(
+    request: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>>;
+  unloadOmlxModelByAlias(
+    request: OmlxAliasModelActionRequest,
+  ): Promise<OmlxWave2Result<OmlxAliasModelActionData>>;
+  getOmlxEmbeddingCapabilities(
+    request?: OmlxEmbeddingCapabilitiesRequest,
+  ): Promise<OmlxWave2Result<OmlxEmbeddingCapabilitiesData>>;
   getModelStorage(): Promise<
     LocalModelStorageResult<LocalModelStorageSnapshot>
   >;
@@ -423,4 +625,148 @@ export interface DesktopLocalModelsUxApi {
     request: LocalModelTrashDeleteRequest,
   ): Promise<LocalModelStorageResult<LocalModelTrashDeleteData>>;
   pickModelsDir(): Promise<{ readonly path: string | null }>;
+}
+
+export interface LocalModelsUxPreloadBridge {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  on(
+    channel: string,
+    listener: (_event: unknown, payload: unknown) => void,
+  ): unknown;
+  off(
+    channel: string,
+    listener: (_event: unknown, payload: unknown) => void,
+  ): unknown;
+}
+
+export function createLocalModelsUxPreloadApi(
+  ipc: LocalModelsUxPreloadBridge,
+): DesktopLocalModelsUxApi {
+  return {
+    getEngineLogs: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxGetEngineLogs,
+        request,
+      ) as Promise<LocalModelEngineLogsResponse>,
+    resetDefaults: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxResetDefaults,
+        request,
+      ) as Promise<LocalModelResetDefaultsResult>,
+    getModelPreset: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxGetModelPreset,
+        request,
+      ) as Promise<LocalModelPresetResult<LocalModelPresetView>>,
+    saveModelPreset: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxSaveModelPreset,
+        request,
+      ) as Promise<LocalModelPresetResult<LocalModelPresetSaveData>>,
+    deleteModelPreset: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxDeleteModelPreset,
+        request,
+      ) as Promise<LocalModelPresetResult<LocalModelPresetDeleteData>>,
+    getOmlxHfRecommendations: () =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxHfRecommendations,
+      ) as Promise<OmlxWave2Result<OmlxHfRecommendationsData>>,
+    getOmlxMoeOffloadFit: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxMoeOffloadFit,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxMoeOffloadFitData>>,
+    clearOmlxHotCache: () =>
+      ipc.invoke(LOCAL_MODELS_UX_IPC.localModelsUxClearOmlxHotCache) as Promise<
+        OmlxWave2Result<OmlxCacheClearData>
+      >,
+    clearOmlxSsdCache: () =>
+      ipc.invoke(LOCAL_MODELS_UX_IPC.localModelsUxClearOmlxSsdCache) as Promise<
+        OmlxWave2Result<OmlxCacheClearData>
+      >,
+    probeOmlxCache: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxProbeOmlxCache,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxCacheProbeData>>,
+    downloadOmlxModel: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxDownloadOmlxModel,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxDownloadModelData>>,
+    startOmlxBench: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxStartOmlxBench,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxBenchStartData>>,
+    cancelOmlxBench: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxCancelOmlxBench,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxBenchCancelData>>,
+    onOmlxBenchEvent: (callback) => {
+      const listener = (_event: unknown, payload: unknown): void => {
+        callback(payload as OmlxBenchEvent);
+      };
+      ipc.on(LOCAL_MODELS_UX_IPC.localModelsUxOmlxBenchEvent, listener);
+      return () => {
+        ipc.off(LOCAL_MODELS_UX_IPC.localModelsUxOmlxBenchEvent, listener);
+      };
+    },
+    getOmlxUsage: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxUsage,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxUsageData>>,
+    loadOmlxModelByAlias: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxLoadOmlxModelByAlias,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxAliasModelActionData>>,
+    unloadOmlxModelByAlias: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxUnloadOmlxModelByAlias,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxAliasModelActionData>>,
+    getOmlxEmbeddingCapabilities: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxEmbeddingCapabilities,
+        request,
+      ) as Promise<OmlxWave2Result<OmlxEmbeddingCapabilitiesData>>,
+    getModelStorage: () =>
+      ipc.invoke(LOCAL_MODELS_UX_IPC.localModelsUxGetModelStorage) as Promise<
+        LocalModelStorageResult<LocalModelStorageSnapshot>
+      >,
+    preflightRelocate: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxPreflightRelocate,
+        request,
+      ) as Promise<LocalModelStorageResult<LocalModelRelocatePreflight>>,
+    relocateModels: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxRelocateModels,
+        request,
+      ) as Promise<
+        LocalModelStorageResult<{
+          readonly relocation: LocalModelRelocationStatus;
+        }>
+      >,
+    cancelRelocateModels: () =>
+      ipc.invoke(LOCAL_MODELS_UX_IPC.localModelsUxCancelRelocate) as Promise<
+        LocalModelStorageResult<{
+          readonly cancelled: boolean;
+          readonly relocation: LocalModelRelocationStatus;
+        }>
+      >,
+    trashDeleteModel: (request) =>
+      ipc.invoke(
+        LOCAL_MODELS_UX_IPC.localModelsUxTrashDeleteModel,
+        request,
+      ) as Promise<LocalModelStorageResult<LocalModelTrashDeleteData>>,
+    pickModelsDir: () =>
+      ipc.invoke(LOCAL_MODELS_UX_IPC.localModelsUxPickModelsDir) as Promise<{
+        readonly path: string | null;
+      }>,
+  };
 }

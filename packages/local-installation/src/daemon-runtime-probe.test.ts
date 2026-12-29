@@ -49,6 +49,20 @@ describe("resolveDaemonExecutable", () => {
       expect(resolveDaemonExecutable({ PATH: "/nonexistent-dir" })).toBeNull();
     },
   );
+
+  it("checks POSIX execute bits only on POSIX hosts while allowing cross-OS layout lookups on Windows", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "daemon-resolve-mode-"));
+    roots.push(dir);
+    const nonExec = path.join(dir, "linger-computer-daemon");
+    await writeFile(nonExec, "#!/bin/sh\n", { mode: 0o600 });
+
+    const resolved = resolveDaemonExecutable({}, nonExec, "linux");
+    if (process.platform === "win32") {
+      expect(resolved).toMatch(/linger-computer-daemon$/);
+    } else {
+      expect(resolved).toBeNull();
+    }
+  });
 });
 
 describe("probeRuntimesWithDaemon", () => {

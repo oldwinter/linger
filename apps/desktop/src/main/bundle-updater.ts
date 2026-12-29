@@ -185,6 +185,8 @@ export interface BundleUpdaterOptions {
     readonly background: boolean;
     readonly signal?: AbortSignal;
     readonly sourceGeneration?: number;
+    readonly rawManifestBytes?: Buffer;
+    readonly signature?: string;
   }) =>
     | Promise<DelegatedShellCheckResult | void>
     | DelegatedShellCheckResult
@@ -1079,7 +1081,7 @@ export class BundleUpdaterModule implements Module {
 
     if (compat.status === "shell-upgrade-required") {
       return await this.#handleShellUpgradeRequired(
-        manifest,
+        signed,
         compat.minShellVersion,
         installId,
         stopSignal,
@@ -1097,7 +1099,7 @@ export class BundleUpdaterModule implements Module {
     );
     if (!fallback) {
       return await this.#handleShellUpgradeRequired(
-        manifest,
+        signed,
         compat.minShellVersion,
         installId,
         stopSignal,
@@ -1119,7 +1121,7 @@ export class BundleUpdaterModule implements Module {
         );
       }
       return await this.#handleShellUpgradeRequired(
-        manifest,
+        signed,
         compat.minShellVersion,
         installId,
         stopSignal,
@@ -1131,13 +1133,14 @@ export class BundleUpdaterModule implements Module {
   }
 
   async #handleShellUpgradeRequired(
-    manifest: AppManifestV3,
+    signed: SignedAppManifest,
     minShellVersion: string,
     installId: string,
     stopSignal: AbortSignal,
     generation: number,
     sourceGeneration?: number,
   ): Promise<{ readonly delegatedFailure: boolean }> {
+    const manifest = signed.manifest;
     if (stopSignal.aborted || this.#generation !== generation) {
       return { delegatedFailure: false };
     }
@@ -1161,6 +1164,8 @@ export class BundleUpdaterModule implements Module {
       background: this.#activeCheckBackground,
       signal: stopSignal,
       ...(sourceGeneration !== undefined ? { sourceGeneration } : {}),
+      rawManifestBytes: signed.rawBytes,
+      signature: signed.signature,
     });
     if (stopSignal.aborted || this.#generation !== generation) {
       return { delegatedFailure: false };

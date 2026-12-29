@@ -1,3 +1,4 @@
+import { ComputerLabel } from "./target-computer/computer-label";
 import {
   ArrowTurnBackwardIcon,
   Cancel01Icon,
@@ -175,6 +176,9 @@ export function QueuedMessagesBar({
                     data-queued-message-id={item.message_id}
                     key={item.message_id}
                   >
+                    {item.target_computer_id ? (
+                      <ComputerLabel id={item.target_computer_id} />
+                    ) : null}
                     {agentNames ? (
                       <span className="max-w-28 shrink-0 truncate rounded bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium text-app-muted">
                         @{agentNames}

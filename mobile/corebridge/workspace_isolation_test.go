@@ -18,6 +18,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -644,7 +645,18 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 			rt, srv := startConnectedWorkFakeRuntime(t)
 			ctx := t.Context()
 			owner := rt.store.OutboxSession()
+			waitSSEState := func(want realtime.StreamState) {
+				t.Helper()
+				waitDeadline := time.Now().Add(4 * time.Second)
+				for rt.store.Snapshot().SSEState != want {
+					if time.Now().After(waitDeadline) {
+						t.Fatalf("SSE did not reach %q (got %q)", want, rt.store.Snapshot().SSEState)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
 			rt.store.SetOnline(false)
+			waitSSEState(realtime.StatePaused)
 			if _, err := rt.store.QueueQuickAsk(ctx, "queued", api.QuickAskSourceMobile); err != nil {
 				t.Fatal(err)
 			}
@@ -755,11 +767,18 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			pending.Store(false)
 			if mode != "same" {
 				if len(keys) != 0 {
 					t.Fatal("sent original work after identity loss")
 				}
+				if mode != "rejected" {
+					waitSSEState(realtime.StateConnected)
+				}
+				rt.store.SetOnline(false)
+				if mode != "rejected" {
+					waitSSEState(realtime.StatePaused)
+				}
+				pending.Store(false)
 				if err := rt.store.RefreshActiveHost(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -769,6 +788,9 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 				if got, err := rt.store.Cache().ListOutbox(ctx); err != nil || !slices.Equal(got, rows) {
 					t.Fatal("stale retry changed pending work")
 				}
+				rt.store.SetOnline(true)
+			} else {
+				pending.Store(false)
 			}
 			_, _ = rt.store.DrainMessageOutbox(ctx)
 			_, _ = rt.store.DrainQuickAskOutbox(ctx)
@@ -826,4 +848,171 @@ func TestWorkspaceStampedSnapshot(t *testing.T) {
 	read(valid, false)
 	rt.store.SetBiometricLocked(false)
 	read(valid, false)
+}
+
+func TestWorkspaceHostRefreshRejectsUnboundSupersession(t *testing.T) {
+	t.Parallel()
+	t.Run("during-rooms", func(t *testing.T) {
+		t.Parallel()
+		rt, srv := startConnectedWorkFakeRuntime(t)
+		ctx := t.Context()
+		rt.store.SetOnline(false)
+
+		var switchOwner atomic.Bool
+		var gateRooms atomic.Bool
+		gateRooms.Store(true)
+		var gateTenants atomic.Bool
+		r1AtRooms := make(chan struct{})
+		releaseR1 := make(chan struct{})
+		r2AtTenants := make(chan struct{})
+		releaseR2 := make(chan struct{})
+		freeR1 := sync.OnceFunc(func() { close(releaseR1) })
+		freeR2 := sync.OnceFunc(func() { close(releaseR2) })
+		t.Cleanup(func() {
+			freeR1()
+			freeR2()
+		})
+
+		srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/v0/me":
+				if switchOwner.Load() {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_host_refresh_b"}})
+					return true
+				}
+			case "/v0/tenants":
+				if gateTenants.Swap(false) {
+					close(r2AtTenants)
+					select {
+					case <-releaseR2:
+					case <-r.Context().Done():
+						return true
+					}
+				}
+			case "/v0/tenants/" + srv.TenantID + "/rooms":
+				if gateRooms.Swap(false) {
+					close(r1AtRooms)
+					select {
+					case <-releaseR1:
+					case <-r.Context().Done():
+						return true
+					}
+				}
+			}
+			return false
+		})
+
+		type refreshOut struct {
+			resp ActionResponse
+			err  error
+		}
+		r1Done := make(chan refreshOut, 1)
+		go func() {
+			resp, _, err := dispatchCompanionAction(t, rt, "host.refresh", nil)
+			r1Done <- refreshOut{resp: resp, err: err}
+		}()
+		select {
+		case <-r1AtRooms:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for host.refresh at /rooms")
+		}
+
+		switchOwner.Store(true)
+		gateTenants.Store(true)
+		r2Done := make(chan error, 1)
+		go func() { r2Done <- rt.store.RefreshActiveHost(ctx) }()
+		select {
+		case <-r2AtTenants:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for R2 at /v0/tenants")
+		}
+
+		freeR1()
+		out1 := <-r1Done
+		if out1.err == nil || out1.resp.OK {
+			t.Fatalf("host.refresh reported success while workspace was unbound: err=%v resp=%+v", out1.err, out1.resp)
+		}
+
+		freeR2()
+		if err2 := <-r2Done; err2 != nil {
+			t.Fatalf("R2 RefreshActiveHost failed: %v", err2)
+		}
+		if core := workspaceCore(t, rt); !core.WorkspaceVerified || core.WorkspaceScope == "" {
+			t.Fatalf("expected verified workspace after R2, got %+v", core)
+		}
+	})
+
+	t.Run("during-upsert-rooms", func(t *testing.T) {
+		t.Parallel()
+		rt, srv := startConnectedWorkFakeRuntime(t)
+		ctx := t.Context()
+		waitInitialOutboxDrainsSettled(t, rt)
+		rt.store.SetOnline(false)
+
+		var blockEmbed atomic.Bool
+		embedStarted := make(chan struct{})
+		releaseEmbed := make(chan struct{})
+		freeEmbed := sync.OnceFunc(func() { close(releaseEmbed) })
+		t.Cleanup(freeEmbed)
+
+		rt.store.Cache().SetEmbedder("r3-corebridge-block", func(string) []float32 {
+			if blockEmbed.Swap(false) {
+				close(embedStarted)
+				<-releaseEmbed
+			}
+			return []float32{1, 0}
+		})
+
+		var switchToB503 atomic.Bool
+		srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+			if !switchToB503.Load() {
+				return false
+			}
+			switch r.URL.Path {
+			case "/v0/me":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_host_refresh_upsert_b"}})
+				return true
+			case "/v0/tenants":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			return false
+		})
+
+		type refreshOut struct {
+			resp ActionResponse
+			err  error
+		}
+		blockEmbed.Store(true)
+		r1Done := make(chan refreshOut, 1)
+		go func() {
+			resp, _, err := dispatchCompanionAction(t, rt, "host.refresh", nil)
+			r1Done <- refreshOut{resp: resp, err: err}
+		}()
+		select {
+		case <-embedStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for host.refresh inside UpsertRooms")
+		}
+
+		switchToB503.Store(true)
+		if err2 := rt.store.RefreshActiveHost(ctx); err2 == nil {
+			t.Fatal("expected R2 to fail on 503 /v0/tenants")
+		}
+
+		freeEmbed()
+		out1 := <-r1Done
+		if out1.err == nil || out1.resp.OK {
+			t.Fatalf("host.refresh reported success after unbound supersession during UpsertRooms: err=%v resp=%+v", out1.err, out1.resp)
+		}
+		core := workspaceCore(t, rt)
+		if core.WorkspaceVerified || core.WorkspaceScope != "" {
+			t.Fatalf("expected unbound workspace after UpsertRooms supersession, got %+v", core)
+		}
+		if rooms := rt.store.Snapshot().Rooms; len(rooms) != 0 {
+			t.Fatalf("expected 0 rooms after unbound supersession during UpsertRooms, got %+v", rooms)
+		}
+	})
 }

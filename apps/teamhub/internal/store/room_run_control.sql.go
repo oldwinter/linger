@@ -696,6 +696,7 @@ const listRoomQueuedMessagesForAccount = `-- name: ListRoomQueuedMessagesForAcco
 SELECT m.id AS message_id,
        m.tenant_id,
        m.room_id,
+       COALESCE(m.runtime_directives->>'target_computer_id', '')::text AS target_computer_id,
        m.body AS raw_message,
        m.created_at,
        author.id AS author_id,
@@ -787,6 +788,7 @@ type ListRoomQueuedMessagesForAccountRow struct {
 	MessageID         string             `json:"message_id"`
 	TenantID          string             `json:"tenant_id"`
 	RoomID            string             `json:"room_id"`
+	TargetComputerID  string             `json:"target_computer_id"`
 	RawMessage        string             `json:"raw_message"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	AuthorID          string             `json:"author_id"`
@@ -815,6 +817,7 @@ func (q *Queries) ListRoomQueuedMessagesForAccount(ctx context.Context, arg List
 			&i.MessageID,
 			&i.TenantID,
 			&i.RoomID,
+			&i.TargetComputerID,
 			&i.RawMessage,
 			&i.CreatedAt,
 			&i.AuthorID,

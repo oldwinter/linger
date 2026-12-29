@@ -1331,6 +1331,9 @@ const (
 	LocalVaultSearch            LocalAiControlRequestAction = "local_vault_search"
 	LocalVaultStatus            LocalAiControlRequestAction = "local_vault_status"
 	LocalVaultUpdateAccess      LocalAiControlRequestAction = "local_vault_update_access"
+	McpToolsBaselineApprove     LocalAiControlRequestAction = "mcp_tools_baseline_approve"
+	McpToolsBaselineList        LocalAiControlRequestAction = "mcp_tools_baseline_list"
+	McpToolsBaselineReject      LocalAiControlRequestAction = "mcp_tools_baseline_reject"
 	MeshStatus                  LocalAiControlRequestAction = "mesh_status"
 	OrgPolicyStatus             LocalAiControlRequestAction = "org_policy_status"
 	PiCompactionThreshold       LocalAiControlRequestAction = "pi_compaction_threshold"
@@ -1461,6 +1464,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalVaultStatus:
 		return true
 	case LocalVaultUpdateAccess:
+		return true
+	case McpToolsBaselineApprove:
+		return true
+	case McpToolsBaselineList:
+		return true
+	case McpToolsBaselineReject:
 		return true
 	case MeshStatus:
 		return true
@@ -5545,15 +5554,24 @@ type MeetingSummaryRegenerateRequest struct {
 	Force *bool `json:"force,omitempty"`
 
 	// LengthMode Output detail density for generated meeting summaries and quick notes.
-	LengthMode   *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
-	OwnerActorId AgentId                   `json:"owner_actor_id"`
-	TemplateId   *string                   `json:"template_id,omitempty"`
-	TenantId     AgentId                   `json:"tenant_id"`
+	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
+
+	// OptionsExplicit True when Web requests supply explicit resolved effective summary options (including empty-body reset to series/workspace defaults); false or omitted for Agent requests so Memory reads confirmed owner config.
+	OptionsExplicit            *bool                            `json:"options_explicit,omitempty"`
+	OwnerActorId               AgentId                          `json:"owner_actor_id"`
+	TemplateAllowedVariables   *[]string                        `json:"template_allowed_variables,omitempty"`
+	TemplateId                 *string                          `json:"template_id,omitempty"`
+	TemplateNameEn             *string                          `json:"template_name_en,omitempty"`
+	TemplatePromptInstructions *string                          `json:"template_prompt_instructions,omitempty"`
+	TemplateSections           *[]MeetingSummaryTemplateSection `json:"template_sections,omitempty"`
+	TenantId                   AgentId                          `json:"tenant_id"`
 }
 
 // MeetingSummaryRegenerateResult defines model for MeetingSummaryRegenerateResult.
 type MeetingSummaryRegenerateResult struct {
-	CaptureId string `json:"capture_id"`
+	// AcceptedAt Monotonic PostgreSQL server timestamp assigned when Memory accepted this regeneration request.
+	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
+	CaptureId  string     `json:"capture_id"`
 
 	// LengthMode Output detail density for generated meeting summaries and quick notes.
 	LengthMode    *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
@@ -5564,6 +5582,14 @@ type MeetingSummaryRegenerateResult struct {
 
 // MeetingSummaryStatus defines model for MeetingSummaryStatus.
 type MeetingSummaryStatus string
+
+// MeetingSummaryTemplateSection defines model for MeetingSummaryTemplateSection.
+type MeetingSummaryTemplateSection struct {
+	Guidance    *string `json:"guidance,omitempty"`
+	HeadingEn   string  `json:"heading_en"`
+	HeadingZhCn *string `json:"heading_zh_cn,omitempty"`
+	Key         string  `json:"key"`
+}
 
 // MemoryCalendarFailure defines model for MemoryCalendarFailure.
 type MemoryCalendarFailure struct {

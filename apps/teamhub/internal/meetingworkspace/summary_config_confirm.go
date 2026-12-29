@@ -1,0 +1,246 @@
+package meetingworkspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+// PreparedWebSummaryRegenerate holds read-only validated options, resolved
+// template metadata, and current memo-fusion status ready to bind on Memory
+// enqueue and confirm in PostgreSQL only after Memory returns pending.
+type PreparedWebSummaryRegenerate struct {
+	Template           Template
+	TemplateID         string
+	LengthMode         LengthMode
+	ExplicitTemplateID string
+	ExplicitLengthMode string
+	CalendarSeriesID   string
+	MemoFused          bool
+}
+
+// PrepareWebSummaryRegenerateOptions validates capture authorization, finalized
+// non-hidden state, and Web template/length/series options read-only without
+// mutating PostgreSQL. Unknown explicit template_id returns ErrInvalidInput;
+// stale stored defaults fall back to built-in "auto".
+func (s *Service) PrepareWebSummaryRegenerateOptions(
+	ctx context.Context, tenantID, ownerActorID, captureID, templateID, lengthMode, calendarSeriesID string,
+) (PreparedWebSummaryRegenerate, error) {
+	if err := s.authorizeRegenerateCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
+		return PreparedWebSummaryRegenerate{}, err
+	}
+	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
+	if err != nil {
+		return PreparedWebSummaryRegenerate{}, err
+	}
+
+	explicitTemplateID := strings.TrimSpace(templateID)
+	if utf8.RuneCountInString(explicitTemplateID) > 128 {
+		return PreparedWebSummaryRegenerate{}, fmt.Errorf("%w: template_id exceeds max length", ErrInvalidInput)
+	}
+	explicitLengthMode := strings.TrimSpace(lengthMode)
+	resolvedTemplateID := explicitTemplateID
+	resolvedLengthMode := explicitLengthMode
+	seriesID := strings.TrimSpace(calendarSeriesID)
+	if utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes {
+		return PreparedWebSummaryRegenerate{}, fmt.Errorf("%w: calendar_series_id exceeds max length", ErrInvalidInput)
+	}
+
+	if seriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
+		seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CalendarSeriesID: seriesID,
+		})
+		if sErr == nil {
+			if resolvedTemplateID == "" {
+				resolvedTemplateID = seriesRow.TemplateID
+			}
+			if resolvedLengthMode == "" {
+				resolvedLengthMode = seriesRow.LengthMode
+			}
+		} else if !errors.Is(sErr, pgx.ErrNoRows) {
+			return PreparedWebSummaryRegenerate{}, fmt.Errorf("read series default: %w", sErr)
+		}
+	}
+	if resolvedTemplateID == "" {
+		resolvedTemplateID = prefs.DefaultTemplateID
+	}
+	if resolvedTemplateID == "" {
+		resolvedTemplateID = "auto"
+	}
+
+	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, resolvedTemplateID, prefs.FavoriteTemplateIDs)
+	if err != nil {
+		if explicitTemplateID != "" {
+			return PreparedWebSummaryRegenerate{}, fmt.Errorf("%w: unknown template_id %q", ErrInvalidInput, explicitTemplateID)
+		}
+		tpl, _ = LookupBuiltinTemplate("auto")
+	}
+
+	if resolvedLengthMode == "" {
+		resolvedLengthMode = string(prefs.DefaultLengthMode)
+	}
+	if !ValidLengthMode(resolvedLengthMode) {
+		return PreparedWebSummaryRegenerate{}, fmt.Errorf("%w: invalid length_mode %q", ErrInvalidInput, resolvedLengthMode)
+	}
+
+	memoFused, err := s.readMemoFused(ctx, tenantID, ownerActorID, captureID)
+	if err != nil {
+		return PreparedWebSummaryRegenerate{}, err
+	}
+
+	canonicalExplicitTemplate := ""
+	if explicitTemplateID != "" {
+		canonicalExplicitTemplate = tpl.ID
+	}
+	return PreparedWebSummaryRegenerate{
+		Template:           tpl,
+		TemplateID:         tpl.ID,
+		LengthMode:         LengthMode(resolvedLengthMode),
+		ExplicitTemplateID: canonicalExplicitTemplate,
+		ExplicitLengthMode: explicitLengthMode,
+		CalendarSeriesID:   seriesID,
+		MemoFused:          memoFused,
+	}, nil
+}
+
+// PrepareAgentSummaryRegenerate validates capture authorization, finalized
+// non-hidden state, and memo-fusion taint read-only for an Agent regeneration
+// call without reading or overriding owner summary options.
+func (s *Service) PrepareAgentSummaryRegenerate(
+	ctx context.Context, tenantID, ownerActorID, captureID string,
+) (bool, error) {
+	if err := s.authorizeRegenerateCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
+		return false, err
+	}
+	return s.readMemoFused(ctx, tenantID, ownerActorID, captureID)
+}
+
+func (s *Service) authorizeRegenerateCapture(ctx context.Context, tenantID, ownerActorID, captureID string) error {
+	capture, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID)
+	if err != nil {
+		return err
+	}
+	if capture.IsHidden {
+		return ErrNotFound
+	}
+	if capture.Status != "finalized" {
+		return ErrMeetingNotEligible
+	}
+	return nil
+}
+
+func optionalTimestamp(ts *time.Time) pgtype.Timestamptz {
+	if ts == nil || ts.IsZero() {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{Time: ts.UTC(), Valid: true}
+}
+
+func (s *Service) readMemoFused(ctx context.Context, tenantID, ownerActorID, captureID string) (bool, error) {
+	memoRow, err := s.queries.GetMeetingMemo(ctx, store.GetMeetingMemoParams{
+		TenantID:         tenantID,
+		OwnerActorID:     ownerActorID,
+		CaptureSessionID: captureID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read meeting memo: %w", err)
+	}
+	return strings.TrimSpace(memoRow.MemoMarkdown) != "", nil
+}
+
+// ConfirmWebSummaryConfig commits Web summary options after Memory returns
+// pending. Out-of-order confirms converge to the highest accepted_at timestamp,
+// and custom templates lock meeting_summary_templates FOR SHARE before
+// LockMeetingSummaryConfig to stay deadlock-free and atomic with DeleteTemplate.
+func (s *Service) ConfirmWebSummaryConfig(
+	ctx context.Context, tenantID, ownerActorID, captureID string,
+	prepared PreparedWebSummaryRegenerate, acceptedAt *time.Time,
+) (store.MeetingSummaryConfig, error) {
+	explicitTpl := strings.TrimSpace(prepared.ExplicitTemplateID)
+	isBuiltin := explicitTpl == "" || IsBuiltinTemplate(explicitTpl)
+
+	var saved store.MeetingSummaryConfig
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		// Canonical lock order matching DeleteTemplate:
+		// meeting_summary_templates (FOR SHARE) -> LockMeetingSummaryConfig -> meeting_summary_configs.
+		if !isBuiltin {
+			if err := q.LockMeetingSummaryTemplateForShare(ctx, store.LockMeetingSummaryTemplateForShareParams{
+				TenantID:     tenantID,
+				OwnerActorID: ownerActorID,
+				TemplateID:   explicitTpl,
+			}); err != nil {
+				return fmt.Errorf("lock summary template for share: %w", err)
+			}
+		}
+		if err := q.LockMeetingSummaryConfig(ctx, store.LockMeetingSummaryConfigParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+		}); err != nil {
+			return fmt.Errorf("lock meeting summary config: %w", err)
+		}
+		row, err := q.ConfirmWebMeetingSummaryConfig(ctx, store.ConfirmWebMeetingSummaryConfigParams{
+			TemplateID:           optionalText(explicitTpl),
+			TemplateIsBuiltin:    isBuiltin,
+			TenantID:             tenantID,
+			OwnerActorID:         ownerActorID,
+			AcceptedAt:           optionalTimestamp(acceptedAt),
+			CaptureSessionID:     captureID,
+			LengthMode:           optionalText(prepared.ExplicitLengthMode),
+			CalendarSeriesID:     optionalText(prepared.CalendarSeriesID),
+			LastSummaryMemoFused: prepared.MemoFused,
+		})
+		if err != nil {
+			return fmt.Errorf("confirm web meeting summary config: %w", err)
+		}
+		saved = row
+		return nil
+	})
+	return saved, err
+}
+
+// ConfirmAgentSummaryConfig records an accepted Agent summary regeneration by
+// advancing manual_requested_at and preserving memo-fusion taint without ever
+// modifying owner template_id, length_mode, calendar_series_id, or updated_at.
+func (s *Service) ConfirmAgentSummaryConfig(
+	ctx context.Context, tenantID, ownerActorID, captureID string,
+	memoFused bool, acceptedAt *time.Time,
+) (store.MeetingSummaryConfig, error) {
+	var saved store.MeetingSummaryConfig
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := q.LockMeetingSummaryConfig(ctx, store.LockMeetingSummaryConfigParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+		}); err != nil {
+			return fmt.Errorf("lock meeting summary config: %w", err)
+		}
+		row, err := q.ConfirmAgentMeetingSummaryConfig(ctx, store.ConfirmAgentMeetingSummaryConfigParams{
+			TenantID:             tenantID,
+			OwnerActorID:         ownerActorID,
+			CaptureSessionID:     captureID,
+			AcceptedAt:           optionalTimestamp(acceptedAt),
+			LastSummaryMemoFused: memoFused,
+		})
+		if err != nil {
+			return fmt.Errorf("confirm agent meeting summary config: %w", err)
+		}
+		saved = row
+		return nil
+	})
+	return saved, err
+}

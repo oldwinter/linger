@@ -93,7 +93,44 @@ describe("formal gate Windows CRLF resilience", () => {
     expect(lines).toContain("*.cfg text eol=lf");
   });
 
-  it("matches all 27/27 real repository mutations on CRLF .tla checkouts and normalizes output to LF", () => {
+  it("matches all real repository mutations on CRLF .tla checkouts and normalizes output to LF", () => {
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "scripts/formal/formal-gate.manifest.json"),
+        "utf8",
+      ),
+    );
+    const expectedPerModelCounts: Record<string, number> = {};
+    let expectedTotalMutations = 0;
+
+    for (const entry of manifest.models) {
+      if (entry.mutations === undefined || entry.mutations === null) {
+        continue;
+      }
+      expect(
+        Object.hasOwn(expectedPerModelCounts, entry.id),
+        `${entry.id}: duplicate model id in formal-gate.manifest.json`,
+      ).toBe(false);
+      const mutationsManifest = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, entry.mutations), "utf8"),
+      );
+      expect(
+        Array.isArray(mutationsManifest.mutations),
+        `${entry.id}: mutations manifest must define a mutations array`,
+      ).toBe(true);
+      expect(
+        mutationsManifest.mutations.length,
+        `${entry.id}: mutations manifest must define at least 1 mutation`,
+      ).toBeGreaterThanOrEqual(1);
+      expectedPerModelCounts[entry.id] = mutationsManifest.mutations.length;
+      expectedTotalMutations += mutationsManifest.mutations.length;
+    }
+
+    expect(Object.keys(expectedPerModelCounts).length).toBeGreaterThanOrEqual(
+      3,
+    );
+    expect(expectedTotalMutations).toBeGreaterThanOrEqual(27);
+
     const gateManifest = loadManifest();
     const tempDir = mkdtempSync(path.join(tmpdir(), "linger-formal-crlf-"));
     let totalMutations = 0;
@@ -101,6 +138,9 @@ describe("formal gate Windows CRLF resilience", () => {
 
     try {
       for (const entry of gateManifest.models) {
+        if (entry.mutations === undefined || entry.mutations === null) {
+          continue;
+        }
         const mutationsManifest = JSON.parse(
           readFileSync(path.join(REPO_ROOT, entry.mutations), "utf8"),
         );
@@ -153,12 +193,12 @@ describe("formal gate Windows CRLF resilience", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
 
-    expect(perModelCounts).toEqual({
-      "document-durability": 4,
-      "runner-operation-lifecycle": 9,
-      "run-communication-safety": 14,
-    });
-    expect(totalMutations).toBe(27);
+    expect(Object.keys(perModelCounts).sort()).toEqual(
+      Object.keys(expectedPerModelCounts).sort(),
+    );
+    expect(perModelCounts).toEqual(expectedPerModelCounts);
+    expect(totalMutations).toBe(expectedTotalMutations);
+    expect(totalMutations).toBeGreaterThanOrEqual(27);
   });
 
   it("still rejects 0-match, multi-match, empty find, and CRLF-only no-op mutations fail-closed", () => {

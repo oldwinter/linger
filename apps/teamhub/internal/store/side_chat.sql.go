@@ -460,7 +460,13 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
            SELECT count(*)
            FROM room_events message_event
            JOIN LATERAL (
-             SELECT m.room_id, m.tenant_id, m.message_kind
+             SELECT m.room_id, m.tenant_id, m.message_kind,
+                    NOT EXISTS (
+                      SELECT 1 FROM agent_runtime_inputs withdrawn
+                      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                    ) AS visible
              FROM messages m
              WHERE m.id = message_event.resource_id
              LIMIT 1
@@ -472,6 +478,7 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              AND unread_message.room_id = message_event.room_id
              AND unread_message.tenant_id = sc.tenant_id
              AND unread_message.message_kind = 'conversation'
+             AND unread_message.visible
          )::bigint
        END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
@@ -511,7 +518,13 @@ LEFT JOIN LATERAL (
     FROM room_events event
     JOIN LATERAL (
       SELECT m.id, m.room_id, m.tenant_id, m.body, m.created_at,
-             m.author_actor_id, m.message_kind, m.card_context_message_id
+             m.author_actor_id, m.message_kind, m.card_context_message_id,
+             NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs withdrawn
+               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                 AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+             ) AS visible
       FROM messages m
       WHERE m.id = event.resource_id
       LIMIT 1
@@ -522,6 +535,7 @@ LEFT JOIN LATERAL (
       AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
       AND message.card_context_message_id IS NULL
+      AND message.visible
     ORDER BY event.room_seq DESC
     LIMIT 1
 ) latest ON true
@@ -883,6 +897,12 @@ WHERE m.room_id = $1::text
   AND m.message_kind = 'conversation'
   AND m.card_context_message_id IS NULL
   AND m.room_seq IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY m.room_seq DESC
 LIMIT $2::int
 `
@@ -1060,7 +1080,13 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
            SELECT count(*)
            FROM room_events message_event
            JOIN LATERAL (
-             SELECT m.room_id, m.tenant_id, m.message_kind
+             SELECT m.room_id, m.tenant_id, m.message_kind,
+                    NOT EXISTS (
+                      SELECT 1 FROM agent_runtime_inputs withdrawn
+                      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                    ) AS visible
              FROM messages m
              WHERE m.id = message_event.resource_id
              LIMIT 1
@@ -1072,6 +1098,7 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              AND unread_message.room_id = message_event.room_id
              AND unread_message.tenant_id = sc.tenant_id
              AND unread_message.message_kind = 'conversation'
+             AND unread_message.visible
          )::bigint
        END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
@@ -1111,7 +1138,13 @@ LEFT JOIN LATERAL (
     FROM room_events event
     JOIN LATERAL (
       SELECT m.id, m.room_id, m.tenant_id, m.body, m.created_at,
-             m.author_actor_id, m.message_kind, m.card_context_message_id
+             m.author_actor_id, m.message_kind, m.card_context_message_id,
+             NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs withdrawn
+               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                 AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+             ) AS visible
       FROM messages m
       WHERE m.id = event.resource_id
       LIMIT 1
@@ -1122,6 +1155,7 @@ LEFT JOIN LATERAL (
       AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
       AND message.card_context_message_id IS NULL
+      AND message.visible
     ORDER BY event.room_seq DESC
     LIMIT 1
 ) latest ON true
@@ -1326,7 +1360,13 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
            SELECT count(*)
            FROM room_events message_event
            JOIN LATERAL (
-             SELECT m.room_id, m.tenant_id, m.message_kind
+             SELECT m.room_id, m.tenant_id, m.message_kind,
+                    NOT EXISTS (
+                      SELECT 1 FROM agent_runtime_inputs withdrawn
+                      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                    ) AS visible
              FROM messages m
              WHERE m.id = message_event.resource_id
              LIMIT 1
@@ -1338,6 +1378,7 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
              AND unread_message.room_id = message_event.room_id
              AND unread_message.tenant_id = sc.tenant_id
              AND unread_message.message_kind = 'conversation'
+             AND unread_message.visible
          )::bigint
        END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
@@ -1379,7 +1420,13 @@ LEFT JOIN LATERAL (
     FROM room_events event
     JOIN LATERAL (
       SELECT m.id, m.room_id, m.tenant_id, m.body, m.created_at,
-             m.author_actor_id, m.message_kind, m.card_context_message_id
+             m.author_actor_id, m.message_kind, m.card_context_message_id,
+             NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs withdrawn
+               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                 AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+             ) AS visible
       FROM messages m
       WHERE m.id = event.resource_id
       LIMIT 1
@@ -1390,6 +1437,7 @@ LEFT JOIN LATERAL (
       AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
       AND message.card_context_message_id IS NULL
+      AND message.visible
     ORDER BY event.room_seq DESC
     LIMIT 1
 ) latest ON true

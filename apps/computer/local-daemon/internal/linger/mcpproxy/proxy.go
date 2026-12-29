@@ -23,11 +23,14 @@ const (
 )
 
 type Descriptor struct {
-	Name       string    `json:"name"`
-	RelayURL   string    `json:"relay_url"`
-	RelayToken string    `json:"relay_token"`
-	ToolNames  []string  `json:"tool_names"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	Name                string    `json:"name"`
+	ServerID            string    `json:"server_id,omitempty"`
+	Transport           string    `json:"transport,omitempty"`
+	EndpointFingerprint string    `json:"endpoint_fingerprint,omitempty"`
+	RelayURL            string    `json:"relay_url"`
+	RelayToken          string    `json:"relay_token"`
+	ToolNames           []string  `json:"tool_names"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 type OperationIdentity struct {
@@ -35,6 +38,8 @@ type OperationIdentity struct {
 	ExecutionLeaseID string
 	RuntimeType      string
 	OutputSpillDir   string
+	BaselineStore    *ToolBaselineStore
+	OnBaselineDrift  func(ToolBaselineDrift)
 	BeforeRequest    func(context.Context) error
 	BeforeToolCall   func() error
 }
@@ -180,6 +185,7 @@ type proxy struct {
 	slots      chan struct{}
 	catalog    *catalogState
 	guard      *proxyOutputGuard
+	baseline   *proxyBaselineGuard
 }
 
 func openProxy(ctx context.Context, descriptor Descriptor, operation OperationIdentity) (*proxy, error) {
@@ -195,8 +201,9 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 			CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Local MCP redirect is forbidden") },
 		},
 		ctx: proxyCtx, cancel: cancel, slots: make(chan struct{}, maxActiveRequests),
-		catalog: newCatalogState(),
-		guard:   newProxyOutputGuard(operation.OutputSpillDir),
+		catalog:  newCatalogState(),
+		guard:    newProxyOutputGuard(operation.OutputSpillDir),
+		baseline: newProxyBaselineGuard(descriptor, operation),
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -276,6 +283,14 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	blockBaseline, interceptBaselineList, baselineRPC := p.baseline.shouldInterceptRequest(request.Method, body)
+	if blockBaseline {
+		if baselineRPC.hasList {
+			p.catalog.finish(ErrToolsBaselineBlocked)
+		}
+		p.baseline.writeBlockedRPC(writer, baselineRPC.singleRPCID)
+		return
+	}
 	deadline := time.Now().Add(reconnectGrace)
 	if p.descriptor.ExpiresAt.Before(deadline) {
 		deadline = p.descriptor.ExpiresAt
@@ -329,6 +344,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	defer response.Body.Close()
 	responseMedia := mediaType(response.Header.Get("Content-Type"))
+	if interceptBaselineList {
+		p.baseline.handleToolsListResponse(writer, baselineRPC, response, responseMedia, observed, p.catalog)
+		return
+	}
 	if p.guard != nil && request.Method == http.MethodPost && rpc.Method == "tools/call" &&
 		response.StatusCode == http.StatusOK && responseMedia == "application/json" &&
 		response.ContentLength <= proxyToolOutputBufferCapBytes {

@@ -39,14 +39,16 @@ func (s *AppStore) scheduleRefresh(ctx context.Context, gen uint64, targets rout
 		return
 	}
 	s.refreshRunning = true
+	s.beginBackgroundDrainLocked()
 	s.bgWG.Go(func() {
+		defer s.endBackgroundDrain()
 		for {
 			if ctx.Err() == nil {
-				// Join the reachability check so a concurrent identity-only
-				// response cannot supersede this full refresh.
-				s.ReplaySession(ctx)
-				if err := s.refreshActiveHost(ctx, targets); err == nil && targets == nil {
-					s.drainOutboxes(ctx)
+				// Wait for any active reachability recheck to complete (even across
+				// an account switch) so this full refresh never races with it.
+				s.waitRecheck(ctx)
+				if session, err := s.refreshHost(ctx, targets, nil, true); err == nil && targets == nil && session.Verified {
+					s.drainOutboxesForSession(ctx, session)
 				}
 			}
 			s.mu.Lock()

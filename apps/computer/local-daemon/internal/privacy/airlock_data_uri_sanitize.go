@@ -139,6 +139,9 @@ func findStrictOpaqueDataURI(doc map[string]any, trusted opaqueTokenChecker) (st
 		if trusted(strictEncodingDepthQueryKind, "") {
 			return "encoding_depth_exceeded", true
 		}
+		if trusted(strictBinaryBase64QueryKind, "") {
+			return "opaque_binary_base64", true
+		}
 	}
 	return findStrictOpaqueStringTree(doc, 0, 0)
 }
@@ -362,6 +365,8 @@ func matchingClosingWrapper(open byte) byte {
 		return '"'
 	case '\'':
 		return '\''
+	case '`':
+		return '`'
 	case '(':
 		return ')'
 	default:
@@ -378,7 +383,7 @@ func isValidPostWrapperByte(c byte) bool {
 		return true
 	}
 	switch c {
-	case '<', '>', '"', '\'', ')', ']', '}', ',', '.', ';', ':', '!', '?':
+	case '<', '>', '"', '\'', '`', ')', ']', '}', ',', '.', ';', ':', '!', '?':
 		return true
 	default:
 		return false
@@ -420,7 +425,7 @@ func findDataURICandidates(s string) []dataURICandidate {
 		var closeDelim byte
 		if i > 0 {
 			prev := s[i-1]
-			if !isASCIIWhitespace(prev) {
+			if !isASCIIWhitespace(prev) && !isRFCSanitizePrefixBeforeDataURI(prev) {
 				closeDelim = matchingClosingWrapper(prev)
 				if closeDelim == 0 {
 					i++

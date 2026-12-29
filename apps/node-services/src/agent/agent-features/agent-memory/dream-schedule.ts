@@ -90,6 +90,8 @@ export interface DreamRunSummary {
 interface AgentDreamState {
   lastCheckedSlot: number;
   lastDreamedRevision?: number;
+  lastModelReviewRevision?: number;
+  lastModelReviewAt?: number;
   lastBloatAttemptAt?: number;
   consecutiveFailures: number;
   disabledSlot?: number;
@@ -297,17 +299,29 @@ export class AgentMemoryDreamScheduler {
     readonly reason: DreamTriggerReason;
     readonly revision: number;
     readonly metrics: MemoryMetrics;
+    readonly nowMs?: number;
   }): boolean {
-    const { agentId, reason, revision, metrics } = params;
+    const { agentId, reason, revision, metrics, nowMs } = params;
     if (metrics.durableLines === 0) return false;
     if (reason === "manual") return true;
+    const state = this.#agents.get(agentId);
+    // Avoid back-to-back double dispatch only when an actual Dream model
+    // review already succeeded on this revision shortly before 03:00.
+    if (
+      reason === "daily_schedule" &&
+      state?.lastModelReviewAt !== undefined &&
+      state.lastModelReviewRevision === revision &&
+      nowMs !== undefined &&
+      nowMs - state.lastModelReviewAt < this.config.bloatCooldownMs
+    ) {
+      return false;
+    }
     if (metrics.isBloated) return true;
     if (reason === "over_budget") {
       // Stage-0 already converged the memory below the bloat threshold.
       return false;
     }
     // Daily scheduled Dream: skip tiny or unchanged memories (0 LLM tokens).
-    const state = this.#agents.get(agentId);
     const meetsReviewSize =
       metrics.durableLines >= this.config.minReviewLines &&
       metrics.bytes >= this.config.minReviewBytes;
@@ -327,11 +341,29 @@ export class AgentMemoryDreamScheduler {
     agentId: string,
     reason: DreamTriggerReason,
     nowMs: number,
-  ): void {
+  ): number | undefined {
     const slot = dreamSlotAt(nowMs, this.config.at);
     const state = this.#ensureState(agentId, slot);
-    if (reason === "over_budget") {
+    const previous = state.lastBloatAttemptAt;
+    if (
+      reason === "over_budget" ||
+      (reason === "daily_schedule" && this.#knownBloated.has(agentId))
+    ) {
       state.lastBloatAttemptAt = nowMs;
+    }
+    return previous;
+  }
+
+  restoreBloatAttemptAt(
+    agentId: string,
+    previousAttemptAt: number | undefined,
+  ): void {
+    const state = this.#agents.get(agentId);
+    if (!state) return;
+    if (previousAttemptAt === undefined) {
+      delete state.lastBloatAttemptAt;
+    } else {
+      state.lastBloatAttemptAt = previousAttemptAt;
     }
   }
 
@@ -348,17 +380,27 @@ export class AgentMemoryDreamScheduler {
     revision: number,
     summary: DreamRunSummary,
     resultingMemory: string,
+    options?: { readonly llmInvoked?: boolean },
   ): void {
     const state = this.#ensureState(agentId, summary.slot);
+    const wasBloated = this.#knownBloated.has(agentId);
     state.lastCheckedSlot = Math.max(state.lastCheckedSlot, summary.slot);
     state.lastDreamedRevision = revision;
+    if (options?.llmInvoked !== false) {
+      state.lastModelReviewRevision = revision;
+      state.lastModelReviewAt = summary.at;
+    }
     state.consecutiveFailures = 0;
     state.disabledSlot = undefined;
     state.lastSummary = summary;
-    if (summary.reason === "over_budget") {
+    this.observeMemory(agentId, resultingMemory);
+    if (
+      summary.reason === "over_budget" ||
+      wasBloated ||
+      this.#knownBloated.has(agentId)
+    ) {
       state.lastBloatAttemptAt = summary.at;
     }
-    this.observeMemory(agentId, resultingMemory);
   }
 
   /**

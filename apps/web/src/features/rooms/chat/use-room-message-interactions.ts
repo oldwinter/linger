@@ -39,6 +39,7 @@ function sameMessageList(
 
 export function useRoomMessageInteractions(input: {
   accountId?: string;
+  memoryOnly?: boolean;
   canCompose: boolean;
   currentActorId?: string;
   mentionOptions: TeamHubActorRef[];
@@ -72,12 +73,19 @@ export function useRoomMessageInteractions(input: {
       input.accountId
         ? {
             accountId: input.accountId,
+            memoryOnly: input.memoryOnly,
             roomId: input.roomId,
             tenantId: input.tenantId,
             ...(input.threadId ? { threadId: input.threadId } : {}),
           }
         : undefined,
-    [input.accountId, input.roomId, input.tenantId, input.threadId],
+    [
+      input.accountId,
+      input.roomId,
+      input.tenantId,
+      input.threadId,
+      input.memoryOnly,
+    ],
   );
   const [contextSelection, setContextSelection] = useState<{
     messages: TeamHubMessage[];
@@ -191,8 +199,33 @@ export function useRoomMessageInteractions(input: {
                 });
             }
           : undefined,
-      stageQuoteReply: (reply: StagedQuoteReply) =>
-        composerRef.current?.stageQuoteReply(reply),
+      stageQuoteReply: (reply: StagedQuoteReply) => {
+        if (!composerRef.current || activeScope.current !== scopeKey) return;
+        const before = draftScope && readRoomComposerDraft(draftScope);
+        const prior = before?.inlineQuotes ?? [];
+        const previousQuote = prior[0]?.text;
+        composerRef.current.stageQuoteReply(
+          previousQuote ? { ...reply, previousQuote } : reply,
+        );
+        if (draftScope && reply.sourceMessageId) {
+          const draft = readRoomComposerDraft(draftScope);
+          if (draft.blockQuote?.messageId === reply.sourceMessageId) return;
+          // updateBody synchronously wrote the replacement text. Keep only
+          // its actual prefix chain, including any older, stacked prefixes.
+          if (
+            draft.body !== reply.quote &&
+            !draft.body.startsWith(reply.quote + "\n")
+          )
+            return;
+          writeRoomComposerDraft(draftScope, {
+            ...draft,
+            inlineQuotes: [
+              { messageId: reply.sourceMessageId, text: reply.quote },
+              ...prior.slice(1),
+            ],
+          });
+        }
+      },
     };
   }, [
     canCompose,

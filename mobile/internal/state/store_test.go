@@ -56,7 +56,21 @@ func TestAppStorePairRotateDiagnosticsAndUnpair(t *testing.T) {
 		t.Fatalf("unexpected paired profile: %+v", prof)
 	}
 
+	// PairWithPIN caps its inline refresh wait at pairInitialRefreshWait (500ms)
+	// and completes initial workspace hydration asynchronously. Wait
+	// deterministically for the background refresh to settle under -race load.
+	hydrateCtx, hydrateCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer hydrateCancel()
+	if err := store.WaitBackgroundDrains(hydrateCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains initial: %v", err)
+	}
+	hydrateDeadline := time.Now().Add(5 * time.Second)
 	snap := store.Snapshot()
+	for (snap.Phase != state.PhaseConnected || len(snap.Rooms) != 1 || len(snap.WorkItems) != 1 || len(snap.Documents) != 1) &&
+		time.Now().Before(hydrateDeadline) {
+		time.Sleep(5 * time.Millisecond)
+		snap = store.Snapshot()
+	}
 	if snap.Phase != state.PhaseConnected || len(snap.Rooms) != 1 || len(snap.WorkItems) != 1 || len(snap.Documents) != 1 {
 		t.Fatalf("expected hydrated live workspace, got phase=%s rooms=%d wi=%d docs=%d",
 			snap.Phase, len(snap.Rooms), len(snap.WorkItems), len(snap.Documents))
@@ -74,7 +88,7 @@ func TestAppStorePairRotateDiagnosticsAndUnpair(t *testing.T) {
 	// Wait for the initial SSE stream to connect with the paired token before
 	// rotating it, otherwise a delayed initial /v0/events handshake can hit 401
 	// after FakeServer rotates ValidToken and expire the workspace mid-rotation.
-	sseDeadline := time.Now().Add(3 * time.Second)
+	sseDeadline := time.Now().Add(5 * time.Second)
 	for store.Snapshot().SSEState != realtime.StateConnected && time.Now().Before(sseDeadline) {
 		time.Sleep(5 * time.Millisecond)
 	}

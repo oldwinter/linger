@@ -49,6 +49,12 @@ WHERE registration.agent_type = 'anotherme'
             AND room.deleted_at IS NULL
             AND NOT room.memory_excluded
             AND octet_length(btrim(message.body)) >= sqlc.arg(style_min_message_bytes)::integer
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
             AND message.created_at > coalesce(
                   state.synced_style_at,
                   clock_timestamp() - make_interval(secs => sqlc.arg(style_initial_lookback_seconds)::double precision)
@@ -205,6 +211,12 @@ WHERE message.tenant_id = sqlc.arg(tenant_id)
   AND room.deleted_at IS NULL
   AND NOT room.memory_excluded
   AND octet_length(btrim(message.body)) >= sqlc.arg(min_message_bytes)::integer
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND message.created_at > sqlc.arg(since_at)::timestamptz;
 
 -- name: ListHumanStyleMessages :many
@@ -223,6 +235,12 @@ WHERE message.tenant_id = sqlc.arg(tenant_id)
   AND room.deleted_at IS NULL
   AND NOT room.memory_excluded
   AND octet_length(btrim(message.body)) >= sqlc.arg(min_message_bytes)::integer
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND message.created_at > sqlc.arg(since_at)::timestamptz
   AND message.created_at <= sqlc.arg(until_at)::timestamptz
 ORDER BY message.created_at DESC, message.id DESC

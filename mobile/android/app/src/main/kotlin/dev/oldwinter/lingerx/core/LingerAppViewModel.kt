@@ -627,6 +627,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private val roomDetailsCache get() = cacheFor(_uiState.value)
+    private val inlineQuotesByRoom = ConcurrentHashMap<String, List<InlineQuoteProvenance>>()
     private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
     private val previousWorkStatuses = ConcurrentHashMap<String, String>()
 
@@ -926,6 +927,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         { message, isError -> showToast(message, isError = isError) }, ::appString,
     )
     val worldRadio = WorldRadioController(application.applicationContext, workspaceJobs, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
+    val personalPulse = PersonalPulseController(
+        scope = workspaceJobs,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        isOnline = { _uiState.value.core.online },
+        isDemoMode = { _uiState.value.core.demoMode },
+        localeProvider = { _uiState.value.core.activeLocale },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = ::appString,
+    )
+    val voiceVocabulary = VoiceVocabularyController(
+        scope = workspaceJobs,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        isOnline = { _uiState.value.core.online },
+        isDemoMode = { _uiState.value.core.demoMode },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = ::appString,
+    )
 
     /** Native on-device LiteRT-LM inference, local model manager, and Phone Pi bridge controller. */
     val onDevice: dev.oldwinter.lingerx.ondevice.OnDeviceController by lazy {
@@ -1469,6 +1487,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
             "route.changed" -> handleRouteChangedEvent(event)
 
+            "message.retracted" -> {
+                val data = event.data ?: return
+                runCatching { CoreBridgeJson.decodeFromJsonElement<RetractedMessageEventDto>(data) }
+                    .onSuccess { handleMessageRetractedEvent(it) }
+            }
+
             "nav.replace" -> {
                 val obj = event.data as? JsonObject ?: return
                 val path = (obj["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -1508,6 +1532,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 pendingDirectReplyConfirmation = null,
                 pendingSystemShare = null,
                 pendingShareOverflow = null,
+                replyTargetsByRoom = emptyMap(),
+                retractedNoticesByRoom = emptyMap(),
+                retractedMessageIdsByRoom = emptyMap(),
             )
         }
         clearPerHostCaches()
@@ -1632,6 +1659,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         var conflict: LingerUiState? = null
         var ended: HostProfileDto? = null
         var confirmedFullSync = false
+        val detectedRetractions = mutableListOf<Pair<String, Set<String>>>()
         val ticket: Long
         synchronized(snapshotLock) {
             if (authenticating) return false
@@ -1772,7 +1800,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 reload = read.reloadAfterChange(next, changed) || needsLockedVoiceRoomsReload
                 recheck = prev.revalidationTarget(next)
                 val cache = cacheFor(next)
-                cache.putAll(snapshot.details(next))
+                val incomingDetails = snapshot.details(next)
+                incomingDetails.forEach { (rid, incomingDetail) ->
+                    val prevDetail = cache[rid] ?: prev.activeRoomDetail?.takeIf { it.roomId == rid }
+                    val newlyWithdrawn = RetractedQuoteGuard.detectWithdrawnMessageIds(
+                        previousMessages = prevDetail?.messages.orEmpty(),
+                        nextMessages = incomingDetail.messages,
+                        nextHasMore = incomingDetail.hasMore,
+                        explicitRetractedIds = incomingDetail.retractedMessageIds.toSet(),
+                    )
+                    val alreadyKnown = next.retractedMessageIdsByRoom[rid].orEmpty()
+                    if (newlyWithdrawn.any { it !in alreadyKnown }) {
+                        detectedRetractions.add(rid to newlyWithdrawn)
+                    }
+                }
+                cache.putAll(incomingDetails)
                 if ("rooms" in resp.data) next.roomsScope.rooms.forEach { room ->
                     cache.computeIfPresent(room.id) { _, existing ->
                         existing.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + existing.actorAvatars)
@@ -1833,6 +1875,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         if (confirmedFullSync && unlockCatchUpPolicy.pendingUnlockCatchUp) {
             unlockCatchUpPolicy.onCatchUpCompleted(SystemClock.elapsedRealtime(), succeededFullSync = true)
+        }
+        if (detectedRetractions.isNotEmpty()) {
+            val pending = detectedRetractions.toList()
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                pending.forEach { (rid, ids) ->
+                    applyRetractedMessagesLocally(rid, ids)
+                }
+            }
         }
         deepLinks.flushPendingIfReady()
         val state = _uiState.value
@@ -2006,6 +2056,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val seededDetail = if (unlisted) RoomDetailScopeDto(roomId) else buildCachedOrFallbackDetail(roomId, state)
         cacheFor(state)[roomId] = seededDetail
         demoUnreadOverrides.remove(roomId)
+        hydratePersistedRoomQuoteMeta(roomId, state)
 
         val returning = activeVoiceRoute?.returnChat?.takeIf { it.roomId == roomId }
         val targetRoute = AppRoute.RoomChat(
@@ -2373,6 +2424,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.PinnedCards(returnRoute = backRoute)) }
     }
 
+    fun openPersonalPulse() {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.PersonalPulse) current.returnRoute else current
+        _uiState.update { it.copy(route = AppRoute.PersonalPulse(returnRoute = backRoute)) }
+    }
+
+    fun openVoiceVocabulary() {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.VoiceVocabulary) current.returnRoute else current
+        _uiState.update { it.copy(route = AppRoute.VoiceVocabulary(returnRoute = backRoute)) }
+    }
+
     fun openQuickTalk(prefill: String = "") {
         companion.openQuickTalk(prefill)
     }
@@ -2662,6 +2725,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is AppRoute.WorldRadio -> navigateBackFromWorldRadio(route)
             is AppRoute.PinnedCards -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
+            is AppRoute.PersonalPulse -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
+            is AppRoute.VoiceVocabulary -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
                 _uiState.update { it.copy(route = dest) }
                 true
@@ -3064,27 +3137,342 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun persistRoomQuoteMeta(
+        key: String,
+        replyTarget: ComposerReplyQuoteTarget?,
+        inlineQuotes: List<InlineQuoteProvenance>,
+    ) {
+        val meta = PersistedDraftQuoteMeta(
+            replyTarget = replyTarget?.toPersisted(),
+            replyToId = replyTarget?.messageId.orEmpty(),
+            inlineQuotes = inlineQuotes,
+        )
+        drafts.editQuoteMeta(key, meta.takeUnless { it.isEmpty() })
+    }
+
+    private fun hydratePersistedRoomQuoteMeta(roomId: String, state: LingerUiState) {
+        val key = draftId(roomId, state) ?: return
+        if (state.replyTargetsByRoom[roomId] != null || !inlineQuotesByRoom[roomId].isNullOrEmpty()) return
+        val persisted = drafts.readQuoteMeta(key) ?: return
+        val draftText = drafts.readDraftSync(key)
+        val knownWithdrawn = state.retractedMessageIdsByRoom[roomId].orEmpty()
+        val restoredReply = persisted.replyTarget?.toComposerTarget()
+        val reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft = draftText,
+            replyTarget = restoredReply,
+            inlineQuotes = persisted.inlineQuotes,
+            withdrawnIds = knownWithdrawn,
+            fallbackReplyToId = persisted.effectiveReplyToId(),
+        )
+        if (reconciled.nextInlineQuotes.isNotEmpty()) {
+            inlineQuotesByRoom[roomId] = reconciled.nextInlineQuotes
+        }
+        val effectiveReply = reconciled.nextReplyTarget
+        if (effectiveReply != null) {
+            _uiState.update { st ->
+                if (st.identityKey() != state.identityKey() || st.replyTargetsByRoom[roomId] != null) st
+                else st.copy(replyTargetsByRoom = st.replyTargetsByRoom + (roomId to effectiveReply))
+            }
+        }
+        if (reconciled.draftChanged || reconciled.replyCleared) {
+            drafts.edit(key, reconciled.nextDraft)
+            persistRoomQuoteMeta(key, effectiveReply, reconciled.nextInlineQuotes)
+            updateRoomDetailDraftCopies(roomId, reconciled.nextDraft)
+        }
+    }
+
     fun setDraft(roomId: String, text: String) {
         val origin = _uiState.value
         if (!origin.canWriteRoom(roomId)) return
+        val withdrawnIds = origin.retractedMessageIdsByRoom[roomId].orEmpty()
+        val curReply = origin.replyTargetsByRoom[roomId]
+        val curQuotes = inlineQuotesByRoom[roomId].orEmpty()
+        val reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft = text,
+            replyTarget = curReply,
+            inlineQuotes = curQuotes,
+            withdrawnIds = withdrawnIds,
+        )
+        val effectiveText = reconciled.nextDraft
+        val activeQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(effectiveText, reconciled.nextInlineQuotes)
+        if (activeQuotes.isEmpty()) {
+            inlineQuotesByRoom.remove(roomId)
+        } else {
+            inlineQuotesByRoom[roomId] = activeQuotes
+        }
+        if (reconciled.replyCleared) {
+            _uiState.update { st ->
+                st.copy(replyTargetsByRoom = st.replyTargetsByRoom - roomId)
+            }
+        }
         val key = draftId(roomId, origin)
         val clamped = if (key != null) {
-            drafts.edit(key, text)
+            drafts.edit(key, effectiveText)
+            persistRoomQuoteMeta(key, reconciled.nextReplyTarget, activeQuotes)
             val editor = drafts.open(key)
             val bounded = SystemShareIntentPolicy.clampComposerDraft(editor.value)
             draftTouchRegistry.recordWrite(key, editor, bounded)
             bounded
         } else {
-            SystemShareIntentPolicy.clampComposerDraft(text)
+            SystemShareIntentPolicy.clampComposerDraft(effectiveText)
         }
         updateRoomDetailDraftCopies(roomId, clamped)
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             return
         }
+        val activeReplyId = reconciled.nextReplyTarget?.messageId.orEmpty()
+        val finalQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(clamped, activeQuotes)
         dispatchAsync("rooms.setDraft", buildJsonObject {
             put("room_id", roomId)
             put("text", clamped)
+            put("reply_to_id", activeReplyId)
+            put("inline_quotes", buildJsonArray {
+                finalQuotes.forEach { q ->
+                    add(buildJsonObject {
+                        put("message_id", q.messageId)
+                        put("text", q.text)
+                        if (q.sourceText.isNotEmpty()) put("source_text", q.sourceText)
+                    })
+                }
+            })
         }, allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) })
+    }
+
+    fun stageReplyQuote(roomId: String, message: MessageDto) {
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(roomId)) return
+        val withdrawn = origin.retractedMessageIdsByRoom[roomId].orEmpty()
+        if (message.id.isBlank() || message.id in withdrawn) return
+        val target = RetractedQuoteGuard.buildReplyQuoteTarget(message)
+        val key = draftId(roomId, origin)
+        val currentDraft = key?.let { drafts.open(it).value }
+            ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draft.orEmpty()
+        val nextDraft = RetractedQuoteGuard.prependQuoteToDraft(currentDraft, target.quoteText)
+        val nextQuotes = listOf(
+            InlineQuoteProvenance(
+                messageId = target.messageId,
+                text = target.quoteText,
+                sourceText = target.quoteText,
+            ),
+        ) + inlineQuotesByRoom[roomId].orEmpty()
+        inlineQuotesByRoom[roomId] = RetractedQuoteGuard.filterActiveInlineQuotes(nextDraft, nextQuotes)
+        _uiState.update { st ->
+            st.copy(
+                replyTargetsByRoom = st.replyTargetsByRoom + (roomId to target),
+                retractedNoticesByRoom = st.retractedNoticesByRoom - roomId,
+            )
+        }
+        setDraft(roomId, nextDraft)
+    }
+
+    fun clearReplyQuote(roomId: String) {
+        val origin = _uiState.value
+        val curReply = origin.replyTargetsByRoom[roomId] ?: return
+        val key = draftId(roomId, origin)
+        val currentDraft = key?.let { drafts.open(it).value }
+            ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draft.orEmpty()
+        val cleaned = RetractedQuoteGuard.cleanQuotePrefixes(
+            body = currentDraft,
+            quotes = inlineQuotesByRoom[roomId].orEmpty(),
+            withdrawnIds = setOf(curReply.messageId),
+        )
+        if (cleaned.keptQuotes.isEmpty()) {
+            inlineQuotesByRoom.remove(roomId)
+        } else {
+            inlineQuotesByRoom[roomId] = cleaned.keptQuotes
+        }
+        _uiState.update { st ->
+            st.copy(replyTargetsByRoom = st.replyTargetsByRoom - roomId)
+        }
+        setDraft(roomId, cleaned.body)
+    }
+
+    fun dismissRetractedQuoteNotice(roomId: String) {
+        _uiState.update { st ->
+            if (roomId !in st.retractedNoticesByRoom) st
+            else st.copy(retractedNoticesByRoom = st.retractedNoticesByRoom - roomId)
+        }
+    }
+
+    fun retractLocalMessage(roomId: String, messageId: String) {
+        val cleanRoom = roomId.trim()
+        val cleanMsg = messageId.trim()
+        if (cleanRoom.isEmpty() || cleanMsg.isEmpty()) return
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(cleanRoom)) return
+        applyRetractedMessagesLocally(cleanRoom, setOf(cleanMsg))
+        if (!origin.nativeCoreActive || isLocalDemoRoom(cleanRoom)) return
+        dispatchAsync("rooms.retractMessage", buildJsonObject {
+            put("room_id", cleanRoom)
+            put("message_id", cleanMsg)
+        }, scopes = listOf("core", "rooms", "live", "room:$cleanRoom"), allowed = {
+            it.identityKey() == origin.identityKey() && it.canWriteRoom(cleanRoom)
+        })
+    }
+
+    private fun handleMessageRetractedEvent(dto: RetractedMessageEventDto) {
+        val st = _uiState.value
+        if (!RetractedQuoteGuard.matchesWorkspaceEvent(
+                event = dto,
+                currentScope = st.core.workspaceScope,
+                currentGeneration = st.core.workspaceGeneration,
+                isDemoMode = st.core.demoMode,
+            )
+        ) {
+            return
+        }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            applyRetractedMessagesLocally(
+                roomId = dto.roomId,
+                withdrawnIds = dto.messageIds.toSet(),
+                event = dto,
+            )
+        }
+    }
+
+    private fun applyRetractedMessagesLocally(
+        roomId: String,
+        withdrawnIds: Set<String>,
+        event: RetractedMessageEventDto? = null,
+    ) {
+        val cleanRoom = roomId.trim()
+        val cleanIds = withdrawnIds.map(String::trim).filter(String::isNotEmpty).toSet()
+        if (cleanRoom.isEmpty() || cleanIds.isEmpty()) return
+        val st = _uiState.value
+        if (event != null && !RetractedQuoteGuard.matchesWorkspaceEvent(
+                event = event,
+                currentScope = st.core.workspaceScope,
+                currentGeneration = st.core.workspaceGeneration,
+                isDemoMode = st.core.demoMode,
+            )
+        ) {
+            return
+        }
+        val mergedWithdrawn = st.retractedMessageIdsByRoom[cleanRoom].orEmpty() + cleanIds
+        val key = draftId(cleanRoom, st)
+        val currentDraft = key?.let { drafts.readDraftSync(it) }
+            ?: st.activeRoomDetail?.takeIf { it.roomId == cleanRoom }?.draft.orEmpty()
+        val curReply = st.replyTargetsByRoom[cleanRoom]
+        val curQuotes = inlineQuotesByRoom[cleanRoom].orEmpty()
+        val persistedMeta = if (key != null && curReply == null && curQuotes.isEmpty()) {
+            drafts.readQuoteMeta(key)
+        } else {
+            null
+        }
+        val effectiveReply = curReply ?: persistedMeta?.replyTarget?.toComposerTarget()
+        val effectiveQuotes = if (curQuotes.isNotEmpty()) curQuotes else persistedMeta?.inlineQuotes.orEmpty()
+        val fallbackReplyId = persistedMeta?.effectiveReplyToId().orEmpty()
+        val reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft = currentDraft,
+            replyTarget = effectiveReply,
+            inlineQuotes = effectiveQuotes,
+            withdrawnIds = mergedWithdrawn,
+            fallbackReplyToId = fallbackReplyId,
+        )
+        val nextDraft = when {
+            reconciled.draftChanged -> reconciled.nextDraft
+            event != null && event.draftCleared -> event.draftText
+            else -> currentDraft
+        }
+        val draftWasCleaned = reconciled.draftChanged || (event != null && event.draftCleared && nextDraft != currentDraft)
+        val replyWasCleared = reconciled.replyCleared || (event != null && event.draftReplyCleared)
+        if (reconciled.nextInlineQuotes.isEmpty()) {
+            inlineQuotesByRoom.remove(cleanRoom)
+        } else {
+            inlineQuotesByRoom[cleanRoom] = reconciled.nextInlineQuotes
+        }
+        if (key != null && (draftWasCleaned || replyWasCleared || persistedMeta != null)) {
+            persistRoomQuoteMeta(
+                key = key,
+                replyTarget = if (replyWasCleared) null else reconciled.nextReplyTarget,
+                inlineQuotes = reconciled.nextInlineQuotes,
+            )
+        }
+        if (draftWasCleaned) {
+            val bounded = SystemShareIntentPolicy.clampComposerDraft(nextDraft)
+            if (key != null) {
+                drafts.edit(key, bounded)
+                val editor = drafts.open(key)
+                draftTouchRegistry.recordWrite(key, editor, bounded)
+            }
+            updateRoomDetailDraftCopies(cleanRoom, bounded)
+        }
+
+        chatController?.scrubRetractedPins(cleanRoom, mergedWithdrawn)
+        roomAdmin.scrubRetractedPins(cleanRoom, mergedWithdrawn)
+        localMessages[cleanRoom]?.let { existingLocal ->
+            localMessages[cleanRoom] = RetractedQuoteGuard.scrubRoomMessages(existingLocal, mergedWithdrawn)
+        }
+        roomDetailsCache[cleanRoom]?.let { cached ->
+            val scrubbed = RetractedQuoteGuard.scrubRoomMessages(cached.messages, mergedWithdrawn)
+            roomDetailsCache[cleanRoom] = cached.copy(
+                messages = scrubbed,
+                draft = if (draftWasCleaned) nextDraft else cached.draft,
+                draftReplyToId = if (replyWasCleared) "" else cached.draftReplyToId,
+                retractedMessageIds = (cached.retractedMessageIds + mergedWithdrawn).distinct().sorted(),
+            )
+        }
+
+        val noticeKind = RetractedQuoteGuard.resolveNoticeKind(
+            event = event,
+            localDraftChanged = draftWasCleaned,
+            localReplyCleared = replyWasCleared,
+        )
+
+        _uiState.update { cur ->
+            val nextRooms = cur.roomsScope.rooms.map { rm ->
+                if (rm.id == cleanRoom && rm.latestMessage?.id in mergedWithdrawn) {
+                    val remainingMsgs = roomDetailsCache[cleanRoom]?.messages
+                        ?: cur.activeRoomDetail?.takeIf { it.roomId == cleanRoom }?.messages
+                            ?.let { RetractedQuoteGuard.scrubRoomMessages(it, mergedWithdrawn) }
+                        ?: emptyList()
+                    val last = remainingMsgs.lastOrNull()
+                    rm.copy(
+                        latestMessage = last?.let {
+                            LatestMessageSummaryDto(
+                                id = it.id,
+                                roomSeq = it.roomSeq ?: 0L,
+                                rawMessage = it.rawMessage,
+                                messageKind = it.messageKind,
+                                author = it.author,
+                                createdAt = it.createdAt,
+                            )
+                        },
+                    )
+                } else {
+                    rm
+                }
+            }
+            val nextActiveDetail = cur.activeRoomDetail?.takeIf { it.roomId == cleanRoom }?.let { detail ->
+                detail.copy(
+                    messages = RetractedQuoteGuard.scrubRoomMessages(detail.messages, mergedWithdrawn),
+                    draft = if (draftWasCleaned) nextDraft else detail.draft,
+                    draftReplyToId = if (replyWasCleared) "" else detail.draftReplyToId,
+                    retractedMessageIds = (detail.retractedMessageIds + mergedWithdrawn).distinct().sorted(),
+                )
+            } ?: cur.activeRoomDetail
+            val nextReplyMap = if (replyWasCleared) {
+                cur.replyTargetsByRoom - cleanRoom
+            } else {
+                cur.replyTargetsByRoom
+            }
+            val nextNotices = if (noticeKind != null) {
+                cur.retractedNoticesByRoom + (cleanRoom to RetractedQuoteNoticeState(
+                    roomId = cleanRoom,
+                    kind = noticeKind,
+                    retractedMessageIds = mergedWithdrawn,
+                ))
+            } else {
+                cur.retractedNoticesByRoom
+            }
+            cur.copy(
+                roomsScope = cur.roomsScope.copy(rooms = nextRooms),
+                activeRoomDetail = nextActiveDetail,
+                replyTargetsByRoom = nextReplyMap,
+                retractedNoticesByRoom = nextNotices,
+                retractedMessageIdsByRoom = cur.retractedMessageIdsByRoom + (cleanRoom to mergedWithdrawn),
+            )
+        }
     }
 
     fun sendMessage(
@@ -3101,11 +3489,71 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             observeAlways?.invoke(ActionResponseDto(ok = false, code = "STALE_SCOPE"), false)
             return
         }
-        val trimmed = text.trim()
         val cleanUploads = uploadIds.map { it.trim() }.filter { it.isNotEmpty() }
+        val knownWithdrawn = origin.retractedMessageIdsByRoom[roomId].orEmpty()
+        val keyForSend = if (clearComposerDraft) draftId(roomId, origin) else null
+        val persistedSendMeta = if (keyForSend != null && origin.replyTargetsByRoom[roomId] == null && inlineQuotesByRoom[roomId].isNullOrEmpty()) {
+            drafts.readQuoteMeta(keyForSend)
+        } else {
+            null
+        }
+        val stagedReply = if (clearComposerDraft) {
+            origin.replyTargetsByRoom[roomId] ?: persistedSendMeta?.replyTarget?.toComposerTarget()
+        } else {
+            null
+        }
+        val stagedQuotes = if (clearComposerDraft) {
+            inlineQuotesByRoom[roomId].orEmpty().ifEmpty { persistedSendMeta?.inlineQuotes.orEmpty() }
+        } else {
+            emptyList()
+        }
+        val reconciled = RetractedQuoteGuard.reconcileComposerState(
+            draft = text,
+            replyTarget = stagedReply,
+            inlineQuotes = stagedQuotes,
+            withdrawnIds = knownWithdrawn,
+            fallbackReplyToId = persistedSendMeta?.effectiveReplyToId().orEmpty(),
+        )
+        val trimmed = reconciled.nextDraft.trim()
+        val effectiveReplyId = reconciled.nextReplyTarget?.messageId?.takeIf(String::isNotBlank)
+        val effectiveQuotes = RetractedQuoteGuard.filterActiveInlineQuotes(trimmed, reconciled.nextInlineQuotes)
+        if ((reconciled.draftChanged || reconciled.replyCleared) && trimmed.isEmpty() && cleanUploads.isEmpty()) {
+            if (clearComposerDraft) {
+                inlineQuotesByRoom.remove(roomId)
+                keyForSend?.let {
+                    drafts.edit(it, "")
+                    drafts.editQuoteMeta(it, null)
+                }
+                updateRoomDetailDraftCopies(roomId, "")
+                _uiState.update { st ->
+                    st.copy(
+                        replyTargetsByRoom = st.replyTargetsByRoom - roomId,
+                        retractedNoticesByRoom = st.retractedNoticesByRoom + (roomId to RetractedQuoteNoticeState(
+                            roomId = roomId,
+                            kind = RetractedQuoteNoticeKind.DRAFT_QUOTE_CLEARED,
+                            retractedMessageIds = knownWithdrawn,
+                        )),
+                    )
+                }
+            }
+            val rejected = ActionResponseDto(ok = false, code = "QUOTED_MESSAGE_WITHDRAWN")
+            observe?.invoke(rejected)
+            observeAlways?.invoke(rejected, false)
+            return
+        }
         if (trimmed.isEmpty() && cleanUploads.isEmpty()) {
             observeAlways?.invoke(ActionResponseDto(ok = false, code = "INVALID_PAYLOAD"), false)
             return
+        }
+        if (clearComposerDraft) {
+            inlineQuotesByRoom.remove(roomId)
+            keyForSend?.let { drafts.editQuoteMeta(it, null) }
+            _uiState.update { st ->
+                st.copy(
+                    replyTargetsByRoom = st.replyTargetsByRoom - roomId,
+                    retractedNoticesByRoom = st.retractedNoticesByRoom - roomId,
+                )
+            }
         }
         demoUnreadOverrides.remove(roomId)
 
@@ -3229,12 +3677,35 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (cleanClientMsgId != null) put("clientMessageId", cleanClientMsgId)
             put("room_id", roomId)
             put("text", trimmed)
+            if (effectiveReplyId != null) put("reply_to_id", effectiveReplyId)
+            if (effectiveQuotes.isNotEmpty()) {
+                put("inline_quotes", buildJsonArray {
+                    effectiveQuotes.forEach { q ->
+                        add(buildJsonObject {
+                            put("message_id", q.messageId)
+                            put("text", q.text)
+                            if (q.sourceText.isNotEmpty()) put("source_text", q.sourceText)
+                        })
+                    }
+                })
+            }
             if (cleanUploads.isNotEmpty()) {
                 put("upload_ids", buildJsonArray { cleanUploads.forEach { add(JsonPrimitive(it)) } })
             }
         }, scopes = listOf("rooms", "room:$roomId"), allowed = {
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
+            if (!result.ok && result.code == "QUOTED_MESSAGE_WITHDRAWN") {
+                _uiState.update { st ->
+                    st.copy(
+                        replyTargetsByRoom = st.replyTargetsByRoom - roomId,
+                        retractedNoticesByRoom = st.retractedNoticesByRoom + (roomId to RetractedQuoteNoticeState(
+                            roomId = roomId,
+                            kind = RetractedQuoteNoticeKind.DRAFT_QUOTE_CLEARED,
+                        )),
+                    )
+                }
+            }
             observe?.invoke(result)
         }, observeAlways = { result, dispatchedToCore ->
             observeAlways?.invoke(result, dispatchedToCore)
@@ -3953,6 +4424,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         sourceRequest.incrementAndGet()
         terminalsReturnTab = RootTab.LIVE
         draftTouchRegistry.clear()
+        inlineQuotesByRoom.clear()
         _briefingForcePrivate.value = false
         briefingTrackSyncCoordinator.reset()
         workspaceControllerKey = null
@@ -3965,6 +4437,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         wikiMemory.reset()
         terminals.reset()
         companion.reset()
+        personalPulse.reset()
+        voiceVocabulary.reset()
         helpers.resetForHostSwitch()
         clearDemoRuntimeCaches()
         localMessages.clear()
@@ -3996,6 +4470,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 pendingDirectReplyConfirmation = null,
                 pendingSystemShare = null,
                 pendingShareOverflow = null,
+                replyTargetsByRoom = emptyMap(),
+                retractedNoticesByRoom = emptyMap(),
+                retractedMessageIdsByRoom = emptyMap(),
                 core = it.core.copy(
                     phase = "disconnected", demoMode = false, relayPendingCode = "", activeHost = null,
                     identity = null, tenantId = null, offlineViewingCache = false,

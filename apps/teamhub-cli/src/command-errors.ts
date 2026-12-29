@@ -8,6 +8,13 @@ import {
   type undeclaredTeamHubCodes,
 } from "./errors.js";
 import { accountIdentityText, displayText } from "./display-text.js";
+import {
+  MAX_SUGGESTED_COMMAND_LENGTH,
+  isSafeSuggestedDisplayName,
+  sanitizeSuggestedCommand,
+} from "./suggested-command-sanitizer.js";
+
+export { sanitizeSuggestedCommand };
 
 export type ErrorNextAction =
   | "wait_for_approval"
@@ -285,15 +292,6 @@ export const knownErrorCodes = Object.keys(exitCodes) as ErrorCode[];
 /** Every code TeamHub can send with a template; the closed-set test reads it. */
 export const templatedErrorCodes = Object.keys(templates) as RemoteCode[];
 
-const SAFE_SUGGESTED_COMMAND_RE =
-  /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u;
-
-export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  return SAFE_SUGGESTED_COMMAND_RE.test(trimmed) ? trimmed : undefined;
-}
-
 function safeWaitApprovalSuggestedCommand(
   details: Record<string, unknown>,
 ): string | undefined {
@@ -311,9 +309,7 @@ function safeWaitApprovalSuggestedCommand(
 
 const GALLERY_OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const MEETING_SPEAKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
-const SAFE_DISPLAY_NAME_RE =
-  /^[^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"`$;|&<>()\\]{1,120}$/u;
-const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/-]{1,120}$/u;
+const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,255}$/u;
 const GALLERY_VALID_ORIGINS = new Set(["all", "generated", "uploaded"]);
 
 function buildVersionConflictDryRunSuggestion(
@@ -388,65 +384,89 @@ function buildVersionConflictDryRunSuggestion(
     ) {
       return undefined;
     }
-    const formatOption = (
-      flag: string,
-      value: string,
-      quote: boolean,
-    ): string[] => {
-      if (value.startsWith("-")) {
-        return [quote ? `${flag}="${value}"` : `${flag}=${value}`];
-      }
-      return [flag, quote ? `"${value}"` : value];
-    };
+    const formatDisplayNameOption = (value: string): string[] =>
+      value.startsWith("-")
+        ? [`--display-name="${value}"`]
+        : ["--display-name", `"${value}"`];
+    const isSafeOption = (optionParts: readonly string[]): boolean =>
+      sanitizeSuggestedCommand(
+        ["teamhub", "check", ...optionParts].join(" "),
+      ) !== undefined;
     const rawName =
       typeof input?.display_name === "string" ? input.display_name.trim() : "";
-    const safeName =
-      rawName && SAFE_DISPLAY_NAME_RE.test(rawName) ? rawName : "NAME";
-    const parts = [
-      "teamhub",
-      "meetings",
-      "speakers",
-      "set",
-      captureId,
-      speakerId,
-      ...formatOption("--display-name", safeName, true),
-    ];
+    const candidateNameOption =
+      rawName && isSafeSuggestedDisplayName(rawName)
+        ? formatDisplayNameOption(rawName)
+        : undefined;
+    const safeNameOption =
+      candidateNameOption && isSafeOption(candidateNameOption)
+        ? candidateNameOption
+        : formatDisplayNameOption("NAME");
+    const optionalParts: string[] = [];
+    const rawWikiContactId =
+      typeof input?.wiki_contact_id === "string"
+        ? input.wiki_contact_id.trim()
+        : "";
     if (
-      typeof input?.wiki_contact_id === "string" &&
-      SAFE_WIKI_CONTACT_RE.test(input.wiki_contact_id)
+      rawWikiContactId &&
+      !rawWikiContactId.startsWith("-") &&
+      SAFE_WIKI_CONTACT_RE.test(rawWikiContactId)
     ) {
-      parts.push(
-        ...formatOption("--wiki-contact-id", input.wiki_contact_id, false),
-      );
-    }
-    if (
-      typeof input?.contact_document_id === "string" &&
-      GALLERY_OPAQUE_ID_RE.test(input.contact_document_id)
-    ) {
-      parts.push("--contact-document-id", input.contact_document_id);
-    }
-    if (input?.self === true) {
-      parts.push("--self");
-      if (input?.no_save_self_profile === true) {
-        parts.push("--no-save-self-profile");
+      const wikiOption = ["--wiki-contact-id", rawWikiContactId];
+      if (isSafeOption(wikiOption)) {
+        optionalParts.push(...wikiOption);
       }
     }
-    parts.push("--dry-run", "--json");
-    const fullCandidate = parts.join(" ");
+    const rawContactDocumentId =
+      typeof input?.contact_document_id === "string"
+        ? input.contact_document_id.trim()
+        : "";
+    if (
+      rawContactDocumentId &&
+      !rawContactDocumentId.startsWith("-") &&
+      GALLERY_OPAQUE_ID_RE.test(rawContactDocumentId)
+    ) {
+      const docOption = ["--contact-document-id", rawContactDocumentId];
+      if (isSafeOption(docOption)) {
+        optionalParts.push(...docOption);
+      }
+    }
+    if (input?.self === true) {
+      optionalParts.push("--self");
+      if (input?.no_save_self_profile === true) {
+        optionalParts.push("--no-save-self-profile");
+      }
+    }
+    const buildCandidate = (
+      nameOption: readonly string[],
+      extraOptions: readonly string[],
+    ): string =>
+      [
+        "teamhub",
+        "meetings",
+        "speakers",
+        "set",
+        captureId,
+        speakerId,
+        ...nameOption,
+        ...extraOptions,
+        "--dry-run",
+        "--json",
+      ].join(" ");
+    const fullCandidate = buildCandidate(safeNameOption, optionalParts);
     const safeFull =
-      fullCandidate.length <= 500
+      fullCandidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
         ? sanitizeSuggestedCommand(fullCandidate)
         : undefined;
-    if (safeFull && safeFull.length <= 500) {
+    if (safeFull) {
       return safeFull;
     }
-    const fallbackCandidate = `teamhub meetings speakers set ${captureId} ${speakerId} --display-name "NAME" --dry-run --json`;
-    const safeFallback =
-      fallbackCandidate.length <= 500
-        ? sanitizeSuggestedCommand(fallbackCandidate)
-        : undefined;
-    return safeFallback && safeFallback.length <= 500
-      ? safeFallback
+    const fallbackCandidate = buildCandidate(
+      formatDisplayNameOption("NAME"),
+      [],
+    );
+    return fallbackCandidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
+      ? sanitizeSuggestedCommand(fallbackCandidate)
       : undefined;
   }
   if (command === "meetings speakers delete") {

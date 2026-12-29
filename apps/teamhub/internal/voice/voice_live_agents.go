@@ -34,9 +34,9 @@ func (s *Service) createVoiceLiveAgent(ctx context.Context, session voicelive.Se
 		return voicelive.ErrorOutput("invalid_agent"), nil
 	}
 	// Only a General Agent or AnotherMe may create Agents, and only for its
-	// own Sponsor: the Human on this call.
-	caller, err := s.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{ActorID: session.Agent.ID, TenantID: session.TenantID})
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && (caller.Status != "active" || caller.CreatedByActorID != session.HumanActorID ||
+	// own effective owner: the Human on this call.
+	caller, err := s.queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{ActorID: session.Agent.ID, TenantID: session.TenantID})
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (caller.Status != "active" || effectiveAgentRegistrationOwner(caller) != session.HumanActorID ||
 		caller.AgentType != "general" && caller.AgentType != "anotherme") {
 		return voicelive.ErrorOutput("agent_unavailable"), nil
 	}
@@ -82,6 +82,19 @@ func (s *Service) createVoiceLiveAgent(ctx context.Context, session voicelive.Se
 		s.logger.Warn("live Agent creation not announced", "voice_session_id", session.ID, "error_type", fmt.Sprintf("%T", err))
 	}
 	return voicelive.Output(output), nil
+}
+
+// effectiveAgentRegistrationOwner returns the canonical effective owner of an
+// Agent registration: user_artifact_owner_actor_id, falling back to
+// represented_human_actor_id and then created_by_actor_id.
+func effectiveAgentRegistrationOwner(reg store.GetAgentRegistrationRow) string {
+	if reg.UserArtifactOwnerActorID.Valid && reg.UserArtifactOwnerActorID.String != "" {
+		return reg.UserArtifactOwnerActorID.String
+	}
+	if reg.RepresentedHumanActorID.Valid && reg.RepresentedHumanActorID.String != "" {
+		return reg.RepresentedHumanActorID.String
+	}
+	return reg.CreatedByActorID
 }
 
 // announceVoiceLiveAgent posts the creation notice in the Direct Room, matching
