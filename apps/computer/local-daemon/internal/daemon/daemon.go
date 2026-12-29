@@ -681,6 +681,7 @@ type Daemon struct {
 	airlockReconcileMu              sync.Mutex
 	airlockReconcileCancel          context.CancelFunc
 	airlockReconcileWG              sync.WaitGroup
+	capabilityCommands              capabilityCommandTracker
 	heartbeat                       connectionHeartbeat
 	heartbeatNotify                 chan struct{}
 	draining                        bool
@@ -885,6 +886,7 @@ func New(options Options) (*Daemon, error) {
 		runtimeSetup:                   options.RuntimeSetup,
 		welcomeRefreshStagger:          defaultWelcomeRefreshStagger,
 		contextDispatchLimit:           defaultContextDispatchLimit,
+		capabilityCommands:             capabilityCommandTracker{maxConcurrent: defaultCapabilityCommandLimit},
 		retryDelay:                     defaultRetryDelay(options.RetryDelay),
 		stableConnection:               stableGatewayConnection,
 		now:                            time.Now,
@@ -1642,6 +1644,7 @@ func (d *Daemon) BeginTerminalDrain(reason string) {
 	d.cancelAllTtsStreams()
 	d.cancelWelcomeBootstrap()
 	d.cancelAirlockReconcile()
+	d.capabilityCommands.closeAndCancel()
 	d.activeMu.Lock()
 	for _, active := range d.activeOperations {
 		if active.reason == "" {
@@ -1805,6 +1808,7 @@ func (d *Daemon) WaitForOperations() {
 	d.ttsStreamsWG.Wait()
 	d.herdrCoreStreamsWG.Wait()
 	d.airlockReconcileWG.Wait()
+	d.capabilityCommands.wait()
 }
 
 func mustJSON(value any) json.RawMessage {
