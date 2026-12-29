@@ -3,6 +3,7 @@
 package native
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -147,6 +148,7 @@ type formalTraceHarness struct {
 	t                      *testing.T
 	reviewMode, grantState string
 	activeSnapGrantHeader  string
+	observedChildCtx       context.Context
 	standard               bool
 	useSynctest            bool
 	tokenTTL               time.Duration
@@ -667,10 +669,16 @@ func (h *formalTraceHarness) captureSnapshot() runtimeSnapshot {
 	h.srvMu.Unlock()
 	streamCancelled := h.op.streamCtx.Err() != nil
 	denied := h.op.runToolDenied.Load()
-	h.op.mu.Lock()
-	runToolsClosed := h.op.runToolClosed || h.op.gateClosed || h.op.terminalSeen
-	h.op.mu.Unlock()
-	callCtxCancelled := streamCancelled || denied || runToolsClosed
+	var callCtxCancelled bool
+	if h.observedChildCtx != nil {
+		// Observe real derived child callCtx.Err() directly when registered.
+		callCtxCancelled = h.observedChildCtx.Err() != nil
+	} else {
+		h.op.mu.Lock()
+		runToolsClosed := h.op.runToolClosed || h.op.gateClosed || h.op.terminalSeen
+		h.op.mu.Unlock()
+		callCtxCancelled = streamCancelled || denied || runToolsClosed
+	}
 	snapGrant := h.snapGrantForHeader(h.activeSnapGrantHeader, liveGrant, h.grantState, time.Now())
 	return runtimeSnapshot{
 		gateLive:             h.op.liveRunCall(h.probeCall()),
@@ -718,22 +726,6 @@ func (h *formalTraceHarness) gateClose() {
 	n := &codexNotification{}
 	n.Turn.ID, n.Turn.Status = formalTraceTurnID, "completed"
 	h.op.turnFinished(n)
-	h.record("GateClose", "", "", nil, "")
-}
-
-func (h *formalTraceHarness) transportDeadPendingDeadHook() {
-	if !h.op.liveRunCall(h.probeCall()) {
-		return
-	}
-	if h.proc.transport == nil {
-		h.proc.transport = &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
-	}
-	h.proc.transport.fail(errCodexChildGone)
-	h.record("GateClose", "", "", nil, "")
-}
-
-func (h *formalTraceHarness) completeDeadHookClose() {
-	h.op.closeRunTools()
 	h.record("GateClose", "", "", nil, "")
 }
 

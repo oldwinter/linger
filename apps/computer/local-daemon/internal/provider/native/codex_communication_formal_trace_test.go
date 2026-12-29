@@ -3,9 +3,11 @@
 package native
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
@@ -795,13 +797,70 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 		}},
 		{"34_transport_dead_then_deadhook_close", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
-			h.proc.transport = &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+			hookEntered := make(chan struct{})
+			releaseHook := make(chan struct{})
+			hookDone := make(chan struct{})
+			tr := &codexTransport{pending: map[int64]*codexPending{}, dead: make(chan struct{})}
+			tr.setDeadHook(func() {
+				close(hookEntered)
+				<-releaseHook
+				if current := h.proc.currentOp(); current != nil {
+					current.closeRunTools()
+				}
+				close(hookDone)
+			})
+			h.proc.transport = tr
 			c := wCall("d1", permission.Allow, "503", false, "match")
 			c.inFlight = func(h *formalTraceHarness) {
-				// Phase 1: close(t.dead) makes liveRunCallLocked=false before deadHook runs closeRunTools().
-				h.transportDeadPendingDeadHook()
-				// Phase 2: deadHook calls op.closeRunTools(), cancelling active callCtx entries.
-				h.completeDeadHookClose()
+				// Register a real derived child callCtx via beginRunToolCall so
+				// captureSnapshot observes childCtx.Err() directly rather than inferring flags.
+				childCtx, releaseChild, ok := h.op.beginRunToolCall(h.probeCall())
+				if !ok {
+					t.Fatal("expected beginRunToolCall for active child context observer")
+				}
+				h.observedChildCtx = childCtx
+				defer func() {
+					h.observedChildCtx = nil
+					releaseChild()
+				}()
+
+				failDone := make(chan struct{})
+				hookReleased := false
+				defer func() {
+					if !hookReleased {
+						close(releaseHook)
+					}
+					recvWithin(t, failDone, "codexTransport.fail cleanup")
+				}()
+				go func() {
+					tr.fail(errCodexChildGone)
+					close(failDone)
+				}()
+
+				// Phase 1: codexTransport.fail closed t.dead and entered the installed deadHook,
+				// paused strictly before closeRunTools() runs.
+				recvWithin(t, hookEntered, "installed deadHook entry")
+				if h.op.liveRunCall(h.probeCall()) {
+					t.Fatal("expected liveRunCall=false immediately after close(t.dead)")
+				}
+				if childCtx.Err() != nil {
+					t.Fatalf("expected active child callCtx still live before deadHook runs closeRunTools, got %v", childCtx.Err())
+				}
+				h.record("GateClose", "", "", nil, "")
+
+				// Phase 2: release the installed deadHook so it invokes op.closeRunTools(),
+				// cancelling the real derived child callCtx while leaving parent streamCtx live.
+				hookReleased = true
+				close(releaseHook)
+				recvWithin(t, hookDone, "installed deadHook completion")
+				recvWithin(t, failDone, "codexTransport.fail return")
+				if !errors.Is(childCtx.Err(), context.Canceled) {
+					t.Fatalf("expected installed deadHook closeRunTools to cancel child callCtx, got %v", childCtx.Err())
+				}
+				if h.op.streamCtx.Err() != nil {
+					t.Fatalf("parent streamCtx must remain live, got %v", h.op.streamCtx.Err())
+				}
+				h.record("GateClose", "", "", nil, "")
 			}
 			h.runCall(c)
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))

@@ -26,13 +26,13 @@ func TestCodexRunToolPreHandoffCancelAvoidsUncertainLatch(t *testing.T) {
 			trigger func(*codexOperation, *runcommunication.Client)
 		}{
 			{
-				name: "w2_turn_completed_before_client_dispatch",
+				name: "w2_turn_completed_during_review_rejected_at_beginRunToolCall",
 				trigger: func(op *codexOperation, _ *runcommunication.Client) {
 					op.admit("turn/completed", "turn", "")
 				},
 			},
 			{
-				name: "w3_cli_decline_before_client_dispatch",
+				name: "w3_cli_decline_during_review_rejected_at_beginRunToolCall",
 				trigger: func(op *codexOperation, _ *runcommunication.Client) {
 					op.item("item/completed", &codexItem{
 						ID:      "cli-pre-transport",
@@ -43,7 +43,7 @@ func TestCodexRunToolPreHandoffCancelAvoidsUncertainLatch(t *testing.T) {
 				},
 			},
 			{
-				name: "grant_revoked_after_beginRunToolCall_before_transport",
+				name: "grant_revoked_during_review_rejected_after_beginRunToolCall_before_transport",
 				trigger: func(_ *codexOperation, client *runcommunication.Client) {
 					if client.Renew(clicredential.IssuedRunToken{}) {
 						t.Error("expected invalid renew to fail")
@@ -136,6 +136,10 @@ func TestCodexRunToolPreHandoffCancelAvoidsUncertainLatch(t *testing.T) {
 					t.Fatal("timed out waiting for review entry")
 				}
 
+				// Trigger runs while the active op.runToolResult call is paused inside
+				// reviewer.Review (before runToolDenied is latched). After Allow arrives,
+				// W2/W3 reject at beginRunToolCall, whereas grant revocation passes
+				// beginRunToolCall and rejects in Client.once before transport handoff.
 				tc.trigger(op, client)
 
 				allowRaw, err := json.Marshal(permission.Verdict{Decision: permission.Allow})
