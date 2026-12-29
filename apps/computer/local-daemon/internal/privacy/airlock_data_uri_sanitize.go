@@ -30,6 +30,17 @@ type parsedDataURI struct {
 	droppedParam bool
 }
 
+type replacementCursor struct {
+	replacements []mintedReplacement
+	idx          int
+	deltaBefore  int
+}
+
+type spanCursor struct {
+	spans []byteSpan
+	idx   int
+}
+
 func pseudonymizeFilteredSlots(
 	vault *Vault,
 	sessionID string,
@@ -120,14 +131,14 @@ func findStrictOpaqueDataURI(doc map[string]any, trusted opaqueTokenChecker) (st
 	if trusted != nil && trusted(strictDataURIQueryKind, "") {
 		return "data_uri", true
 	}
-	if valueHasStrictOpaqueDataURI(doc, 0) {
+	if valueHasStrictOpaqueDataURI(doc, 0, 0) {
 		return "data_uri", true
 	}
 	return "", false
 }
 
-func valueHasStrictOpaqueDataURI(v any, depth int) bool {
-	if depth > maxStrictJSONDepth || v == nil {
+func valueHasStrictOpaqueDataURI(v any, structDepth, encodedJSONDepth int) bool {
+	if structDepth > maxStrictJSONDepth || v == nil {
 		return false
 	}
 	switch typed := v.(type) {
@@ -135,23 +146,23 @@ func valueHasStrictOpaqueDataURI(v any, depth int) bool {
 		if stringHasStrictOpaqueDataURI(typed) {
 			return true
 		}
-		if depth < maxNestedJSONStringDepth && looksLikeJSONContainerString(typed) && containsDataSchemeASCII(typed) {
+		if encodedJSONDepth < maxNestedJSONStringDepth && looksLikeJSONContainerString(typed) && containsDataSchemeASCII(typed) {
 			stream := decodeStrictJSONStream(typed)
 			for _, seg := range stream.segments {
-				if valueHasStrictOpaqueDataURI(seg.value, depth+1) {
+				if valueHasStrictOpaqueDataURI(seg.value, structDepth+1, encodedJSONDepth+1) {
 					return true
 				}
 			}
 		}
 	case map[string]any:
 		for _, val := range typed {
-			if valueHasStrictOpaqueDataURI(val, depth+1) {
+			if valueHasStrictOpaqueDataURI(val, structDepth+1, encodedJSONDepth) {
 				return true
 			}
 		}
 	case []any:
 		for _, item := range typed {
-			if valueHasStrictOpaqueDataURI(item, depth+1) {
+			if valueHasStrictOpaqueDataURI(item, structDepth+1, encodedJSONDepth) {
 				return true
 			}
 		}
@@ -200,11 +211,11 @@ func sanitizeNonStrictDataURIs(doc map[string]any, postStrictSanitizers []func()
 	for _, apply := range postStrictSanitizers {
 		apply()
 	}
-	sanitizeDataURIsValue(doc, 0)
+	sanitizeDataURIsValue(doc, 0, 0)
 }
 
-func sanitizeDataURIsValue(v any, depth int) bool {
-	if depth > maxStrictJSONDepth || v == nil {
+func sanitizeDataURIsValue(v any, structDepth, encodedJSONDepth int) bool {
+	if structDepth > maxStrictJSONDepth || v == nil {
 		return false
 	}
 	changedAny := false
@@ -212,22 +223,22 @@ func sanitizeDataURIsValue(v any, depth int) bool {
 	case map[string]any:
 		for k, val := range typed {
 			if s, ok := val.(string); ok {
-				if cleaned, changed := sanitizeStringOrJSONDataURIs(s, depth); changed {
+				if cleaned, changed := sanitizeStringOrJSONDataURIs(s, structDepth, encodedJSONDepth); changed {
 					typed[k] = cleaned
 					changedAny = true
 				}
-			} else if sanitizeDataURIsValue(val, depth+1) {
+			} else if sanitizeDataURIsValue(val, structDepth+1, encodedJSONDepth) {
 				changedAny = true
 			}
 		}
 	case []any:
 		for i, item := range typed {
 			if s, ok := item.(string); ok {
-				if cleaned, changed := sanitizeStringOrJSONDataURIs(s, depth); changed {
+				if cleaned, changed := sanitizeStringOrJSONDataURIs(s, structDepth, encodedJSONDepth); changed {
 					typed[i] = cleaned
 					changedAny = true
 				}
-			} else if sanitizeDataURIsValue(item, depth+1) {
+			} else if sanitizeDataURIsValue(item, structDepth+1, encodedJSONDepth) {
 				changedAny = true
 			}
 		}
@@ -235,14 +246,14 @@ func sanitizeDataURIsValue(v any, depth int) bool {
 	return changedAny
 }
 
-func sanitizeStringOrJSONDataURIs(raw string, depth int) (string, bool) {
+func sanitizeStringOrJSONDataURIs(raw string, structDepth, encodedJSONDepth int) (string, bool) {
 	if !containsDataSchemeASCII(raw) {
 		return raw, false
 	}
-	if depth < maxNestedJSONStringDepth && looksLikeJSONContainerString(raw) {
+	if encodedJSONDepth < maxNestedJSONStringDepth && looksLikeJSONContainerString(raw) {
 		stream := decodeStrictJSONStream(raw)
 		if len(stream.segments) == 1 && !stream.hasTrailing && stream.tail == "" {
-			if sanitizeDataURIsValue(stream.segments[0].value, depth+1) {
+			if sanitizeDataURIsValue(stream.segments[0].value, structDepth+1, encodedJSONDepth+1) {
 				if encoded, err := encodeCanonicalJSON(stream.segments[0].value); err == nil {
 					return string(encoded), true
 				}
@@ -265,7 +276,8 @@ func looksLikeJSONContainerString(raw string) bool {
 // sanitizePseudonymizedDataURIs normalizes valid RFC 2397 data: URIs (both
 // standalone and cleanly delimited embedded URIs) inside a pseudonymized string
 // by validating each candidate against orig with zero placeholder exemptions
-// and rebasing only the freshly minted placeholder intervals into masked.
+// and rebasing only the freshly minted placeholder intervals into masked in
+// strictly linear O(N) time across sorted candidates and replacements.
 func sanitizePseudonymizedDataURIs(orig, masked string, replacements []mintedReplacement) (string, bool) {
 	if len(replacements) == 0 || !containsDataSchemeASCII(orig) {
 		return masked, false
@@ -274,6 +286,7 @@ func sanitizePseudonymizedDataURIs(orig, masked string, replacements []mintedRep
 	if len(candidates) == 0 {
 		return masked, false
 	}
+	cursor := replacementCursor{replacements: replacements}
 	var out strings.Builder
 	prevMasked := 0
 	changed := false
@@ -282,7 +295,7 @@ func sanitizePseudonymizedDataURIs(orig, masked string, replacements []mintedRep
 		if !ok || !parsedOrig.droppedParam {
 			continue
 		}
-		mStart, mEnd, localMinted, mapped := mapCandidateToMasked(cand, replacements, len(masked))
+		mStart, mEnd, localMinted, mapped := cursor.mapCandidate(cand, len(masked))
 		if !mapped || mStart < prevMasked {
 			continue
 		}
@@ -305,22 +318,17 @@ func sanitizePseudonymizedDataURIs(orig, masked string, replacements []mintedRep
 	return out.String(), true
 }
 
-func mapCandidateToMasked(
-	cand dataURICandidate,
-	replacements []mintedReplacement,
-	maskedLen int,
-) (int, int, []byteSpan, bool) {
-	deltaBefore := 0
+func (c *replacementCursor) mapCandidate(cand dataURICandidate, maskedLen int) (int, int, []byteSpan, bool) {
+	for c.idx < len(c.replacements) && c.replacements[c.idx].origEnd <= cand.start {
+		r := c.replacements[c.idx]
+		c.deltaBefore += (r.maskedEnd - r.maskedStart) - (r.origEnd - r.origStart)
+		c.idx++
+	}
 	deltaInside := 0
 	var localMinted []byteSpan
-	for _, r := range replacements {
-		if r.origEnd <= cand.start {
-			deltaBefore += (r.maskedEnd - r.maskedStart) - (r.origEnd - r.origStart)
-			continue
-		}
-		if r.origStart >= cand.end {
-			break
-		}
+	j := c.idx
+	for j < len(c.replacements) && c.replacements[j].origStart < cand.end {
+		r := c.replacements[j]
 		// Never slice across a minted placeholder straddling the candidate edge.
 		if r.origStart < cand.start || r.origEnd > cand.end {
 			return 0, 0, nil, false
@@ -330,12 +338,15 @@ func mapCandidateToMasked(
 			start: r.maskedStart,
 			end:   r.maskedEnd,
 		})
+		j++
 	}
-	mStart := cand.start + deltaBefore
-	mEnd := cand.end + deltaBefore + deltaInside
+	mStart := cand.start + c.deltaBefore
+	mEnd := cand.end + c.deltaBefore + deltaInside
 	if mStart < 0 || mEnd < mStart || mEnd > maskedLen {
 		return 0, 0, nil, false
 	}
+	c.deltaBefore += deltaInside
+	c.idx = j
 	for i := range localMinted {
 		localMinted[i].start -= mStart
 		localMinted[i].end -= mStart
@@ -414,11 +425,30 @@ func isValidPostWrapperByte(c byte) bool {
 	}
 }
 
+func canCloseSingleQuotedCandidate(s string, j int, seenComma bool) bool {
+	n := len(s)
+	if j+1 >= n || isASCIIWhitespace(s[j+1]) {
+		return true
+	}
+	if !seenComma {
+		return false
+	}
+	switch s[j+1] {
+	case '<', '>', '"', ')', ']', '}', ':', '!', '?':
+		return true
+	case ',', '.', ';':
+		return j+2 >= n || isASCIIWhitespace(s[j+2]) || matchingClosingWrapper(s[j+2]) != 0
+	default:
+		return false
+	}
+}
+
 // findDataURICandidates extracts standalone or cleanly delimited embedded data:
 // URI candidates. Wrapped candidates (<...>, "...", '...', (...)) only end at
 // the matching closing delimiter when the corresponding opening delimiter
-// immediately preceded data:, so unmatched trailing delimiters in free text
-// (such as data:text/plain;note=one,hello>) stay attached and fail validation.
+// immediately preceded data:, continuing past legal internal apostrophes inside
+// single-quoted URIs while leaving unmatched trailing delimiters attached so
+// they fail validation and stay untouched.
 func findDataURICandidates(s string) []dataURICandidate {
 	var out []dataURICandidate
 	n := len(s)
@@ -441,7 +471,11 @@ func findDataURICandidates(s string) []dataURICandidate {
 		j := i + 5
 		if closeDelim != 0 {
 			parenDepth := 0
+			seenComma := false
 			for j < n && !isASCIIWhitespace(s[j]) {
+				if s[j] == ',' {
+					seenComma = true
+				}
 				if closeDelim == ')' {
 					if s[j] == '(' {
 						parenDepth++
@@ -455,6 +489,10 @@ func findDataURICandidates(s string) []dataURICandidate {
 					}
 				}
 				if s[j] == closeDelim {
+					if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, seenComma) {
+						j++
+						continue
+					}
 					break
 				}
 				j++
@@ -474,6 +512,11 @@ func findDataURICandidates(s string) []dataURICandidate {
 		for j < n && !isASCIIWhitespace(s[j]) {
 			j++
 		}
+		// Reject unwrapped candidates ending with an unmatched trailing apostrophe.
+		if j > i+5 && s[j-1] == '\'' {
+			i = j
+			continue
+		}
 		out = append(out, dataURICandidate{start: i, end: j})
 		i = j
 	}
@@ -481,8 +524,9 @@ func findDataURICandidates(s string) []dataURICandidate {
 }
 
 // parseRFC2397DataURI validates raw strictly against RFC 2397 Section 3,
-// RFC 2045 Section 5.1, and RFC 2396 uric (*urlchar), skipping only freshly
-// minted Vault spans in parameter values and <data> payload.
+// RFC 2045 Section 5.1, and RFC 2396 uric (*urlchar) in a single left-to-right
+// pass using a monotonic spanCursor, skipping only freshly minted Vault spans
+// in parameter values and <data> payload.
 func parseRFC2397DataURI(raw string, minted []byteSpan) (parsedDataURI, bool) {
 	if len(raw) < 6 || !equalFoldASCII(raw[:5], "data:") {
 		return parsedDataURI{}, false
@@ -494,30 +538,24 @@ func parseRFC2397DataURI(raw string, minted []byteSpan) (parsedDataURI, bool) {
 	commaIdx := 5 + commaRel
 	header := raw[5:commaIdx]
 	payload := raw[commaIdx+1:]
-	if !isValidRFC2396UricWithMinted(payload, commaIdx+1, minted) {
-		return parsedDataURI{}, false
-	}
 
+	sc := spanCursor{spans: minted}
 	parts := strings.Split(header, ";")
 	base := parts[0]
 	if base != "" && !isValidRFC2397BaseMediaType(base) {
 		return parsedDataURI{}, false
 	}
-	if spansOverlapRange(minted, 0, 5+len(base)) {
+	if sc.overlaps(0, 5+len(base)) {
 		return parsedDataURI{}, false
 	}
 
 	paramParts := parts[1:]
 	hasBase64 := false
+	base64Start := commaIdx
 	if len(paramParts) > 0 && equalFoldASCII(paramParts[len(paramParts)-1], "base64") {
-		base64Start := commaIdx - len(paramParts[len(paramParts)-1])
-		if spansOverlapRange(minted, base64Start-1, commaIdx+1) {
-			return parsedDataURI{}, false
-		}
+		base64Start = commaIdx - len(paramParts[len(paramParts)-1])
 		hasBase64 = true
 		paramParts = paramParts[:len(paramParts)-1]
-	} else if spansOverlapRange(minted, commaIdx, commaIdx+1) {
-		return parsedDataURI{}, false
 	}
 
 	kept := make([]string, 0, len(parts))
@@ -525,7 +563,7 @@ func parseRFC2397DataURI(raw string, minted []byteSpan) (parsedDataURI, bool) {
 	dropped := false
 	offset := 5 + len(base)
 	for _, tok := range paramParts {
-		if spansOverlapRange(minted, offset, offset+1) {
+		if sc.overlaps(offset, offset+1) {
 			return parsedDataURI{}, false
 		}
 		tokStart := offset + 1
@@ -535,18 +573,39 @@ func parseRFC2397DataURI(raw string, minted []byteSpan) (parsedDataURI, bool) {
 		}
 		k, v := tok[:eqRel], tok[eqRel+1:]
 		valStart := tokStart + eqRel + 1
-		if spansOverlapRange(minted, tokStart, valStart) ||
-			!isValidRFC2397MIMEToken(k) || v == "" ||
-			!isValidRFC2397ParamValueWithMinted(v, valStart, minted) {
+		if sc.overlaps(tokStart, valStart) {
 			return parsedDataURI{}, false
 		}
-		if equalFoldASCII(k, "charset") && !spansOverlapRange(minted, valStart, valStart+len(v)) && isAllowedTextCharset(v) {
-			kept = append(kept, "charset="+v)
-		} else {
-			dropped = true
+		kDecoded, okKey := decodeRFC2397MIMEToken(k)
+		if !okKey || v == "" {
+			return parsedDataURI{}, false
 		}
+		beforeValIdx := sc.idx
+		if !isValidRFC2397ParamValueWithMinted(v, valStart, &sc) {
+			return parsedDataURI{}, false
+		}
+		hadMintedInVal := sc.idx != beforeValIdx
+		if equalFoldASCII(kDecoded, "charset") && !hadMintedInVal {
+			if charsetVal, okCharset := isValidAllowedCharsetValue(v); okCharset {
+				kept = append(kept, "charset="+charsetVal)
+				offset = tokStart + len(tok)
+				continue
+			}
+		}
+		dropped = true
 		offset = tokStart + len(tok)
 	}
+	if hasBase64 {
+		if sc.overlaps(base64Start-1, commaIdx+1) {
+			return parsedDataURI{}, false
+		}
+	} else if sc.overlaps(commaIdx, commaIdx+1) {
+		return parsedDataURI{}, false
+	}
+	if !isValidRFC2396UricWithMinted(payload, commaIdx+1, &sc) {
+		return parsedDataURI{}, false
+	}
+
 	cleaned := raw
 	if dropped {
 		if hasBase64 {
@@ -587,7 +646,12 @@ func equalFoldASCII(a, b string) bool {
 
 func isValidRFC2397BaseMediaType(base string) bool {
 	major, minor, ok := strings.Cut(base, "/")
-	return ok && !strings.ContainsRune(minor, '/') && isValidRFC2397MIMEToken(major) && isValidRFC2397MIMEToken(minor)
+	if !ok || strings.ContainsRune(minor, '/') {
+		return false
+	}
+	_, okMajor := decodeRFC2397MIMEToken(major)
+	_, okMinor := decodeRFC2397MIMEToken(minor)
+	return okMajor && okMinor
 }
 
 // isRFC2045TokenByte reports whether c is a valid RFC 2045 Section 5.1 token
@@ -618,39 +682,92 @@ func isRFC2045UricTokenByte(c byte) bool {
 	}
 }
 
-// isValidRFC2397MIMEToken validates RFC 2397 Section 3 MIME tokens (type,
-// subtype, and parameter attribute): raw bytes must lie in RFC 2045 token and
-// RFC 2396 uric, and %HH escapes must decode to a valid RFC 2045 token byte.
-func isValidRFC2397MIMEToken(s string) bool {
+// decodeRFC2397MIMEToken validates RFC 2397 Section 3 MIME tokens (type,
+// subtype, and parameter attribute) and returns the once-decoded token string
+// without allocating when no %HH escape is present.
+func decodeRFC2397MIMEToken(s string) (string, bool) {
 	if s == "" {
-		return false
+		return "", false
 	}
+	hasPercent := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '%' {
 			decoded, ok := decodePercentOctet(s, i)
 			if !ok || !isRFC2045TokenByte(decoded) {
-				return false
+				return "", false
 			}
+			hasPercent = true
 			i += 2
 			continue
 		}
 		if !isRFC2045UricTokenByte(c) {
-			return false
+			return "", false
 		}
 	}
-	return true
+	if !hasPercent {
+		return s, true
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			decoded, _ := decodePercentOctet(s, i)
+			b.WriteByte(decoded)
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), true
+}
+
+func isValidAllowedCharsetValue(v string) (string, bool) {
+	decoded, ok := decodePercentOnce(v)
+	if !ok || decoded == "" {
+		return "", false
+	}
+	for i := 0; i < len(decoded); i++ {
+		if !isRFC2045TokenByte(decoded[i]) {
+			return "", false
+		}
+	}
+	if !isAllowedTextCharset(decoded) {
+		return "", false
+	}
+	return decoded, true
+}
+
+func decodePercentOnce(s string) (string, bool) {
+	if strings.IndexByte(s, '%') < 0 {
+		return s, true
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			decoded, ok := decodePercentOctet(s, i)
+			if !ok {
+				return "", false
+			}
+			b.WriteByte(decoded)
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), true
 }
 
 // isValidRFC2397ParamValueWithMinted validates RFC 2397 Section 3 parameter
 // values: RFC 2045 Section 5.1 token intersected with RFC 2396 uric plus
-// complete %HH percent-escapes, skipping only freshly minted Vault spans.
-func isValidRFC2397ParamValueWithMinted(s string, baseOffset int, minted []byteSpan) bool {
+// complete %HH percent-escapes, advancing sc monotonically across minted spans.
+func isValidRFC2397ParamValueWithMinted(s string, baseOffset int, sc *spanCursor) bool {
 	if s == "" {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		if next, ok := matchMintedSpan(minted, baseOffset, i, len(s)); ok {
+		if next, ok := sc.matchAt(baseOffset, i, len(s)); ok {
 			i = next - 1
 			continue
 		}
@@ -670,11 +787,11 @@ func isValidRFC2397ParamValueWithMinted(s string, baseOffset int, minted []byteS
 }
 
 // isValidRFC2396UricWithMinted validates RFC 2396 uric (unreserved | reserved |
-// escaped) used by RFC 2397 Section 3 *urlchar, skipping only freshly minted
-// Vault spans and rejecting every un-minted non-uric byte.
-func isValidRFC2396UricWithMinted(s string, baseOffset int, minted []byteSpan) bool {
+// escaped) used by RFC 2397 Section 3 *urlchar, advancing sc monotonically
+// across freshly minted Vault spans and rejecting every un-minted non-uric byte.
+func isValidRFC2396UricWithMinted(s string, baseOffset int, sc *spanCursor) bool {
 	for i := 0; i < len(s); i++ {
-		if next, ok := matchMintedSpan(minted, baseOffset, i, len(s)); ok {
+		if next, ok := sc.matchAt(baseOffset, i, len(s)); ok {
 			i = next - 1
 			continue
 		}
@@ -699,29 +816,27 @@ func isValidRFC2396UricWithMinted(s string, baseOffset int, minted []byteSpan) b
 	return true
 }
 
-func spansOverlapRange(spans []byteSpan, start, end int) bool {
-	for _, sp := range spans {
-		if sp.end <= start {
-			continue
-		}
-		return sp.start < end
+func (c *spanCursor) overlaps(start, end int) bool {
+	for c.idx < len(c.spans) && c.spans[c.idx].end <= start {
+		c.idx++
 	}
-	return false
+	return c.idx < len(c.spans) && c.spans[c.idx].start < end
 }
 
-func matchMintedSpan(spans []byteSpan, baseOffset, relPos, limit int) (int, bool) {
+func (c *spanCursor) matchAt(baseOffset, relPos, limit int) (int, bool) {
 	absPos := baseOffset + relPos
-	absLimit := baseOffset + limit
-	for _, sp := range spans {
-		if sp.start < absPos {
-			continue
-		}
-		if sp.start > absPos || sp.end <= sp.start || sp.end > absLimit {
-			return 0, false
-		}
-		return sp.end - baseOffset, true
+	for c.idx < len(c.spans) && c.spans[c.idx].end <= absPos {
+		c.idx++
 	}
-	return 0, false
+	if c.idx >= len(c.spans) {
+		return 0, false
+	}
+	sp := c.spans[c.idx]
+	if sp.start != absPos || sp.end <= sp.start || sp.end > baseOffset+limit {
+		return 0, false
+	}
+	c.idx++
+	return sp.end - baseOffset, true
 }
 
 func verbatimPlainDataURIPayload(raw string) (string, bool) {

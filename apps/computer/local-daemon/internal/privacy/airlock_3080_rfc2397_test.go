@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -396,4 +397,169 @@ func TestAirlockIssue3080RFC2397WireFidelityAndSanitization(t *testing.T) {
 			assertExactUpstreamBodyBothTransports(t, mode, "/v1/responses", invalidAttrFile, string(invalidAttrFileRaw))
 		}
 	})
+
+	t.Run("r7_nested_json_depth_percent_charset_single_quote_and_linear_cursor", func(t *testing.T) {
+		t.Parallel()
+		toolArgsDoubleNested := func(rawVal string) map[string]any {
+			inner, err := encodeCanonicalJSON(map[string]any{"payload": rawVal})
+			if err != nil {
+				t.Fatalf("encode inner: %v", err)
+			}
+			outer, err := encodeCanonicalJSON(map[string]any{"nested": string(inner)})
+			if err != nil {
+				t.Fatalf("encode outer: %v", err)
+			}
+			return chatMessagesBody(map[string]any{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"id":   "call_r7_nested",
+					"type": "function",
+					"function": map[string]any{
+						"name":      "inspect_nested",
+						"arguments": string(outer),
+					},
+				}},
+			})
+		}
+		toolArgsSingle := func(rawVal string) map[string]any {
+			argsJSON, err := encodeCanonicalJSON(map[string]any{"payload": rawVal})
+			if err != nil {
+				t.Fatalf("encode args: %v", err)
+			}
+			return chatMessagesBody(map[string]any{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"id":   "call_r7_single",
+					"type": "function",
+					"function": map[string]any{
+						"name":      "inspect_uri",
+						"arguments": string(argsJSON),
+					},
+				}},
+			})
+		}
+
+		// P2-1: Double-nested JSON string inside messages[0].tool_calls[0].function.arguments.
+		for _, tc := range []struct{ in, want string }{
+			{"data:text/plain;no%23te=one,clean", "data:text/plain,clean"},
+			{"data:text/x-a*b'c;note=one,clean", "data:text/x-a*b'c,clean"},
+			{"data:text/plain;note=one,", "data:text/plain,"},
+		} {
+			inBody := toolArgsDoubleNested(tc.in)
+			wantBody := toolArgsDoubleNested(tc.want)
+			wantRaw, _ := encodeCanonicalJSON(wantBody)
+			for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+				assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", inBody, string(wantRaw))
+			}
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", inBody)
+		}
+
+		// P2-2: Percent-encoded charset attribute preserved verbatim (and retained when dropping sibling covert params).
+		charsetPreserved := "data:text/plain;char%73et=utf-8,caf%C3%A9"
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+			chatBody := chatMessagesBody(map[string]any{"role": "user", "content": charsetPreserved})
+			chatRaw, _ := encodeCanonicalJSON(chatBody)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", chatBody, string(chatRaw))
+
+			fileBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": charsetPreserved}}})
+			fileRaw, _ := encodeCanonicalJSON(fileBody)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/responses", fileBody, string(fileRaw))
+
+			argsBody := toolArgsSingle(charsetPreserved)
+			argsRaw, _ := encodeCanonicalJSON(argsBody)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", argsBody, string(argsRaw))
+
+			// When a covert param is also present alongside char%73et=utf-8, keep charset=utf-8 and drop covert param.
+			withCovertIn := chatMessagesBody(map[string]any{"role": "user", "content": "data:text/plain;char%73et=utf-8;note=one,caf%C3%A9"})
+			withCovertWant := chatMessagesBody(map[string]any{"role": "user", "content": "data:text/plain;charset=utf-8,caf%C3%A9"})
+			withCovertRaw, _ := encodeCanonicalJSON(withCovertWant)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", withCovertIn, string(withCovertRaw))
+		}
+
+		// P3-1: Single-quoted wrapper containing legal internal apostrophe normalizes, while unmatched trailing apostrophe stays unchanged.
+		sqIn := "See 'data:text/x-a*b'c;note=one,clean' here"
+		sqWant := "See 'data:text/x-a*b'c,clean' here"
+		sqUnmatched := "data:text/x-a*b'c;note=one,clean'"
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+			chatIn := chatMessagesBody(map[string]any{"role": "user", "content": sqIn})
+			chatWant := chatMessagesBody(map[string]any{"role": "user", "content": sqWant})
+			chatWantRaw, _ := encodeCanonicalJSON(chatWant)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", chatIn, string(chatWantRaw))
+
+			argsIn := toolArgsSingle(sqIn)
+			argsWant := toolArgsSingle(sqWant)
+			argsWantRaw, _ := encodeCanonicalJSON(argsWant)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", argsIn, string(argsWantRaw))
+
+			unmatchedChat := chatMessagesBody(map[string]any{"role": "user", "content": sqUnmatched})
+			unmatchedChatRaw, _ := encodeCanonicalJSON(unmatchedChat)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", unmatchedChat, string(unmatchedChatRaw))
+
+			unmatchedArgs := toolArgsSingle(sqUnmatched)
+			unmatchedArgsRaw, _ := encodeCanonicalJSON(unmatchedArgs)
+			assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", unmatchedArgs, string(unmatchedArgsRaw))
+		}
+		// Strict mode still blocks wrapped single-quoted covert URI in chat/arguments and unmatched malformed file_data.
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", chatMessagesBody(map[string]any{"role": "user", "content": sqIn}))
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", toolArgsSingle(sqIn))
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", responsesInputBody(map[string]any{
+			"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": sqUnmatched}},
+		}))
+
+		// P2-3: Verify monotonic replacementCursor maps 2048 ordered candidate-replacement pairs accurately.
+		orig, masked, want, reps := buildOrderedDataURIScalingFixture(2048)
+		got, changed := sanitizePseudonymizedDataURIs(orig, masked, reps)
+		if !changed || got != want {
+			t.Fatalf("2048-pair sanitizePseudonymizedDataURIs mismatch (changed=%t len=%d wantLen=%d)", changed, len(got), len(want))
+		}
+	})
+}
+
+func buildOrderedDataURIScalingFixture(n int) (orig, masked, want string, reps []mintedReplacement) {
+	var origBuf, maskedBuf, wantBuf strings.Builder
+	reps = make([]mintedReplacement, 0, n)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			origBuf.WriteByte(' ')
+			maskedBuf.WriteByte(' ')
+			wantBuf.WriteByte(' ')
+		}
+		email := fmt.Sprintf("u%04d@example.com", i)
+		ph := fmt.Sprintf("{{EMAIL_%d}}", i+1)
+		origBuf.WriteString("<data:text/plain;note=one,")
+		maskedBuf.WriteString("<data:text/plain;note=one,")
+		wantBuf.WriteString("<data:text/plain,")
+		origStart := origBuf.Len()
+		origBuf.WriteString(email)
+		origEnd := origBuf.Len()
+		maskedStart := maskedBuf.Len()
+		maskedBuf.WriteString(ph)
+		maskedEnd := maskedBuf.Len()
+		wantBuf.WriteString(ph)
+		origBuf.WriteByte('>')
+		maskedBuf.WriteByte('>')
+		wantBuf.WriteByte('>')
+		reps = append(reps, mintedReplacement{
+			origStart:   origStart,
+			origEnd:     origEnd,
+			maskedStart: maskedStart,
+			maskedEnd:   maskedEnd,
+		})
+	}
+	return origBuf.String(), maskedBuf.String(), wantBuf.String(), reps
+}
+
+func BenchmarkSanitizePseudonymizedDataURIsScaling(b *testing.B) {
+	for _, n := range []int{256, 512, 1024, 2048} {
+		orig, masked, want, reps := buildOrderedDataURIScalingFixture(n)
+		b.Run(fmt.Sprintf("pairs_%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				got, changed := sanitizePseudonymizedDataURIs(orig, masked, reps)
+				if !changed || len(got) != len(want) {
+					b.Fatalf("unexpected result: changed=%t len=%d want=%d", changed, len(got), len(want))
+				}
+			}
+		})
+	}
 }
