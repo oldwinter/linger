@@ -1,20 +1,23 @@
 import { ChatComposerNotice } from "./chat-notice-bar";
-import { useState } from "react";
+import { useTranslation } from "@/i18n/use-translation";
+import { useEffect, useState } from "react";
+import { computerCopy } from "./target-computer/computer-copy";
 
 export function highRiskSendBlockMessage(
   computerBlocked: boolean,
   currentTargetComputerId: string | undefined,
   pendingTargetComputerId: string | undefined,
+  language: string,
 ) {
   if (!computerBlocked && pendingTargetComputerId === currentTargetComputerId)
     return undefined;
-  return "The selected computer is unavailable or changed. Your draft was kept. Choose a computer and confirm again.";
+  return computerCopy(language).highRiskTargetChanged;
 }
 
-export function highRiskSendErrorMessage(error: unknown) {
+export function highRiskSendErrorMessage(error: unknown, language: string) {
   return error instanceof Error
     ? error.message
-    : "The message could not be sent. Your draft was kept.";
+    : computerCopy(language).highRiskSendError;
 }
 
 export function HighRiskSendNotice({
@@ -32,9 +35,14 @@ export function HighRiskSendNotice({
   );
 }
 
-export function useHighRiskSendNotice() {
+export function useHighRiskSendNotice(scopeKey?: string) {
+  const { language } = useTranslation();
   const [message, setMessage] = useState<string | null>(null);
+  useEffect(() => {
+    setMessage(null);
+  }, [scopeKey]);
   return {
+    language,
     message,
     setMessage,
     notice: (

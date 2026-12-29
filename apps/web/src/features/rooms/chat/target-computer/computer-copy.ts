@@ -17,6 +17,9 @@ const en = {
     "This Agent runs on a different computer. Choose its computer to send this draft.",
   command:
     "This action can\u2019t be limited to the selected computer. Keep the draft or change the target first.",
+  highRiskTargetChanged:
+    "The selected computer is unavailable or changed. Your draft was kept. Choose a computer and confirm again.",
+  highRiskSendError: "The message could not be sent. Your draft was kept.",
 };
 const zh: typeof en = {
   choose: "\u9009\u62e9\u7535\u8111",
@@ -37,6 +40,10 @@ const zh: typeof en = {
     "\u5f53\u524d\u52a9\u624b\u5728\u53e6\u4e00\u53f0\u7535\u8111\u4e0a\u8fd0\u884c\u3002\u8bf7\u9009\u62e9\u52a9\u624b\u6240\u5728\u7684\u7535\u8111\u540e\u518d\u53d1\u9001\u3002",
   command:
     "\u6b64\u64cd\u4f5c\u65e0\u6cd5\u9650\u5b9a\u5728\u6240\u9009\u7535\u8111\u4e0a\u6267\u884c\u3002\u8bf7\u4fdd\u7559\u8349\u7a3f\u6216\u5148\u6539\u9009\u76ee\u6807\u3002",
+  highRiskTargetChanged:
+    "\u6240\u9009\u7535\u8111\u4e0d\u53ef\u7528\u6216\u5df2\u53d8\u66f4\u3002\u8349\u7a3f\u5df2\u4fdd\u7559\uff0c\u8bf7\u6539\u9009\u7535\u8111\u540e\u91cd\u65b0\u786e\u8ba4\u3002",
+  highRiskSendError:
+    "\u6d88\u606f\u53d1\u9001\u5931\u8d25\u3002\u8349\u7a3f\u5df2\u4fdd\u7559\u3002",
 };
 export function computerCopy(language: string) {
   return language === "zh-CN" ? zh : en;

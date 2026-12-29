@@ -23,7 +23,11 @@ const messageDeliveredOnlyToComputer = `-- name: MessageDeliveredOnlyToComputer 
 SELECT COALESCE(bool_and(
     registration.actor_id IS NOT NULL
     AND registration.computer_id IS NOT DISTINCT FROM $1::text
-    AND registration.created_by_actor_id = $2::text
+    AND COALESCE(
+        NULLIF(registration.user_artifact_owner_actor_id, ''),
+        NULLIF(registration.represented_human_actor_id, ''),
+        registration.created_by_actor_id
+    ) = $2::text
     AND registration.status = 'active'
     AND input.payload #>> '{acceptedNotification,messages,0,runtimeDirectives,target_computer_id}'
         IS NOT DISTINCT FROM $1::text

@@ -547,10 +547,6 @@ export function RoomChatComposerSection({
       voiceRoomName,
     ],
   );
-  // A Direct Room wakes its Agent without a mention, so only a collaboration
-  // Room needs the "nobody will run" reminder. Another Me wakes on every
-  // unmentioned message in a Room, and an Agent that is offline or missing
-  // from the directory is not offered by @, so neither gets the warning.
   const agentRegistrations = useMemo(
     () =>
       new Map(
@@ -829,7 +825,7 @@ export function RoomChatComposerSection({
     readonly channel: PrivacyChannelStatus;
     readonly clearComposerDraft?: boolean;
   } | null>(null);
-  const highRiskSend = useHighRiskSendNotice();
+  const highRiskSend = useHighRiskSendNotice(localQueueScopeKey);
   useEffect(() => {
     setPendingHighRiskSend(null);
   }, [localQueueScopeKey]);
@@ -1090,8 +1086,6 @@ export function RoomChatComposerSection({
   const deliverConfirmedComposition = useCallback(
     (composition: MessageComposition, bypassLocalQueueRouting?: boolean) => {
       if (bypassLocalQueueRouting) return commitSend(composition);
-      // The text-only local queue cannot carry quote provenance. Use
-      // the durable outbox and TeamHub queue for referenced messages.
       const route = resolveQueuedSubmissionRoute(
         {
           ...composition,
@@ -1210,6 +1204,7 @@ export function RoomChatComposerSection({
       computer.blocked,
       targetComputerId,
       pending.composition.targetComputerId,
+      highRiskSend.language,
     );
     if (blockedMessage) {
       setPendingHighRiskSend(null);
@@ -1229,7 +1224,9 @@ export function RoomChatComposerSection({
         interactions.composerRef.current?.clearDraft();
       }
     } catch (error) {
-      highRiskSend.setMessage(highRiskSendErrorMessage(error));
+      highRiskSend.setMessage(
+        highRiskSendErrorMessage(error, highRiskSend.language),
+      );
     }
   };
 
@@ -1377,7 +1374,7 @@ export function RoomChatComposerSection({
           return { resumed: true };
         }
       } catch {
-        // Fail closed: never fall back to sending a synthetic chat message.
+        // Keep the existing fail-closed behavior when redelivery fails.
       }
       return {
         resumed: false,

@@ -6,8 +6,9 @@ import (
 )
 
 const (
-	unqualifiedEffectiveOwnerExpr = "COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)"
-	qualifiedEffectiveOwnerExpr   = "COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)"
+	unqualifiedEffectiveOwnerExpr     = "COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)"
+	qualifiedEffectiveOwnerExpr       = "COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)"
+	messageComputerEffectiveOwnerExpr = "COALESCE(NULLIF(registration.user_artifact_owner_actor_id, ''), NULLIF(registration.represented_human_actor_id, ''), registration.created_by_actor_id)"
 )
 
 func TestAgentRegistryEffectiveOwnerSQLInvariants(t *testing.T) {
@@ -112,6 +113,23 @@ func TestAgentRegistryEffectiveOwnerSQLInvariants(t *testing.T) {
 					t.Fatalf("%s missing %q:\n%s", name, want, sqlText)
 				}
 			}
+		}
+	})
+
+	t.Run("MessageDeliveredOnlyToComputer authorizes an admin-created Another Me", func(t *testing.T) {
+		for _, want := range []string{
+			"COALESCE(",
+			"NULLIF(registration.user_artifact_owner_actor_id, '')",
+			"NULLIF(registration.represented_human_actor_id, '')",
+			"registration.created_by_actor_id",
+			") = $2::text",
+		} {
+			if !strings.Contains(messageDeliveredOnlyToComputer, want) {
+				t.Fatalf("messageDeliveredOnlyToComputer missing effective owner fragment %q:\n%s", want, messageDeliveredOnlyToComputer)
+			}
+		}
+		if strings.Contains(messageDeliveredOnlyToComputer, "registration.created_by_actor_id = $2::text") {
+			t.Fatalf("messageDeliveredOnlyToComputer contains raw creator ownership:\n%s", messageDeliveredOnlyToComputer)
 		}
 	})
 }
