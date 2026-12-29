@@ -219,6 +219,14 @@ export function parseMacScutilProxyState(stdout: string): OsProxyConfigState {
   return "none";
 }
 
+const WINDOWS_PROXY_FLAG_PROXY = 0x02;
+const WINDOWS_PROXY_FLAG_AUTO_URL = 0x04;
+const WINDOWS_PROXY_FLAG_AUTO_DETECT = 0x08;
+const WINDOWS_PROXY_ACTIVE_FLAGS =
+  WINDOWS_PROXY_FLAG_PROXY |
+  WINDOWS_PROXY_FLAG_AUTO_URL |
+  WINDOWS_PROXY_FLAG_AUTO_DETECT;
+
 export function parseWindowsInternetSettingsProxyState(
   stdout: string,
 ): OsProxyConfigState {
@@ -231,12 +239,35 @@ export function parseWindowsInternetSettingsProxyState(
   if (proxyEnableMatch && Number.parseInt(proxyEnableMatch[1]!, 16) !== 0) {
     return "configured";
   }
+  const autoDetectMatch = /\bAutoDetect\s+REG_DWORD\s+0x([0-9a-f]+)\b/i.exec(
+    stdout,
+  );
+  if (autoDetectMatch && Number.parseInt(autoDetectMatch[1]!, 16) !== 0) {
+    return "configured";
+  }
   const autoConfigMatch =
     /\bAutoConfigURL\s+REG_(?:SZ|EXPAND_SZ)\s+(\S+)/i.exec(stdout);
   if (autoConfigMatch?.[1]?.trim()) {
     return "configured";
   }
   return "none";
+}
+
+export function parseWindowsDefaultConnectionSettingsState(
+  stdout: string,
+): OsProxyConfigState {
+  const match = /\bDefaultConnectionSettings\s+REG_BINARY\s+([^\r\n]+)/i.exec(
+    stdout,
+  );
+  if (!match?.[1]) return "unknown";
+  const hex = match[1].trim();
+  if (hex.length < 18 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    return "unknown";
+  }
+  // WinINET connection flags live in the little-endian uint32 at byte offset 8
+  // (low byte hex chars 16..17): 0x02 proxy, 0x04 PAC URL, 0x08 WPAD auto-detect.
+  const flags = Number.parseInt(hex.slice(16, 18), 16);
+  return (flags & WINDOWS_PROXY_ACTIVE_FLAGS) !== 0 ? "configured" : "none";
 }
 
 export function parseLinuxGnomeProxyMode(stdout: string): OsProxyConfigState {
@@ -311,6 +342,7 @@ export async function detectSystemProxyConfig(options?: {
     return res.ok ? parseMacScutilProxyState(res.stdout) : "unknown";
   }
   if (platform === "win32") {
+    const startedAt = Date.now();
     const systemRoot = env.SYSTEMROOT?.trim() || env.SystemRoot?.trim();
     const regExe = systemRoot
       ? path.win32.join(systemRoot, "System32", "reg.exe")
@@ -323,8 +355,23 @@ export async function detectSystemProxyConfig(options?: {
       ],
       timeoutMs,
     );
-    return res.ok
-      ? parseWindowsInternetSettingsProxyState(res.stdout)
+    if (!res.ok) return "unknown";
+    const baseState = parseWindowsInternetSettingsProxyState(res.stdout);
+    if (baseState !== "none") return baseState;
+    const remainingMs = timeoutMs - (Date.now() - startedAt);
+    if (remainingMs <= 0) return "unknown";
+    const connRes = await run(
+      regExe,
+      [
+        "query",
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections",
+        "/v",
+        "DefaultConnectionSettings",
+      ],
+      remainingMs,
+    );
+    return connRes.ok
+      ? parseWindowsDefaultConnectionSettingsState(connRes.stdout)
       : "unknown";
   }
   if (platform === "linux") {

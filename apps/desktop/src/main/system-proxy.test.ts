@@ -9,6 +9,7 @@ import {
   openDaemonProxy,
   parseLinuxGnomeProxyMode,
   parseMacScutilProxyState,
+  parseWindowsDefaultConnectionSettingsState,
   parseWindowsInternetSettingsProxyState,
   proxyUrlFromResolution,
   shouldOpenDaemonProxy,
@@ -415,12 +416,119 @@ describe("system proxy", () => {
         "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n    AutoConfigURL    REG_SZ    http://pac.corp/proxy.pac\n",
       ),
     ).toBe("configured");
+    expect(
+      parseWindowsInternetSettingsProxyState(
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n    AutoDetect    REG_DWORD    0x1\n",
+      ),
+    ).toBe("configured");
     expect(parseWindowsInternetSettingsProxyState("invalid")).toBe("unknown");
+
+    // WinINET DefaultConnectionSettings byte offset 8 flags (little-endian uint32).
+    const connOutput = (flagHex: string) =>
+      `HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections\n    DefaultConnectionSettings    REG_BINARY    4600000002000000${flagHex}00000000000000\n`;
+    expect(parseWindowsDefaultConnectionSettingsState(connOutput("01"))).toBe(
+      "none",
+    );
+    for (const activeFlag of ["09", "08", "05", "03"]) {
+      expect(
+        parseWindowsDefaultConnectionSettingsState(connOutput(activeFlag)),
+        `flag 0x${activeFlag}`,
+      ).toBe("configured");
+    }
+    expect(parseWindowsDefaultConnectionSettingsState("missing value")).toBe(
+      "unknown",
+    );
+    expect(
+      parseWindowsDefaultConnectionSettingsState(
+        "    DefaultConnectionSettings    REG_BINARY    4600000002000000\n",
+      ),
+    ).toBe("unknown");
+    expect(
+      parseWindowsDefaultConnectionSettingsState(
+        "    DefaultConnectionSettings    REG_BINARY    460000000200000001Z\n",
+      ),
+    ).toBe("unknown");
 
     expect(parseLinuxGnomeProxyMode("'none'\n")).toBe("none");
     expect(parseLinuxGnomeProxyMode("'manual'\n")).toBe("configured");
     expect(parseLinuxGnomeProxyMode("'auto'\n")).toBe("configured");
     expect(parseLinuxGnomeProxyMode("weird")).toBe("unknown");
+
+    // End-to-end Windows detectSystemProxyConfig + shouldOpenDaemonProxy fail-closed WPAD checks.
+    const winDirectBase =
+      "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n    AutoDetect    REG_DWORD    0x0\n";
+    const winAutoDetectBase =
+      "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n    AutoDetect    REG_DWORD    0x1\n";
+
+    // AutoDetect=1 short-circuits without needing Connections query -> relay.
+    let autoDetectCalls = 0;
+    await expect(
+      shouldOpenDaemonProxy({}, async () => "DIRECT", [], 250, {
+        detectOsProxyConfig: () =>
+          detectSystemProxyConfig({
+            platform: "win32",
+            env: {},
+            runCommand: async () => {
+              autoDetectCalls += 1;
+              return { ok: true, stdout: winAutoDetectBase };
+            },
+          }),
+      }),
+    ).resolves.toBe("relay");
+    expect(autoDetectCalls).toBe(1);
+
+    // ProxyEnable=0, AutoDetect=0, DefaultConnectionSettings flag=0x09 (WPAD) -> relay.
+    await expect(
+      shouldOpenDaemonProxy({}, async () => "DIRECT", [], 250, {
+        detectOsProxyConfig: () =>
+          detectSystemProxyConfig({
+            platform: "win32",
+            env: {},
+            runCommand: async (_file, args) =>
+              args.includes("DefaultConnectionSettings")
+                ? { ok: true, stdout: connOutput("09") }
+                : { ok: true, stdout: winDirectBase },
+          }),
+      }),
+    ).resolves.toBe("relay");
+
+    // ProxyEnable=0, AutoDetect=0, DefaultConnectionSettings flag=0x01 (DIRECT only) -> direct.
+    await expect(
+      shouldOpenDaemonProxy({}, async () => "DIRECT", [], 250, {
+        detectOsProxyConfig: () =>
+          detectSystemProxyConfig({
+            platform: "win32",
+            env: {},
+            runCommand: async (_file, args) =>
+              args.includes("DefaultConnectionSettings")
+                ? { ok: true, stdout: connOutput("01") }
+                : { ok: true, stdout: winDirectBase },
+          }),
+      }),
+    ).resolves.toBe("direct");
+
+    // Missing DefaultConnectionSettings or reg.exe error/timeout -> unknown -> relay.
+    await expect(
+      shouldOpenDaemonProxy({}, async () => "DIRECT", [], 250, {
+        detectOsProxyConfig: () =>
+          detectSystemProxyConfig({
+            platform: "win32",
+            env: {},
+            runCommand: async (_file, args) =>
+              args.includes("DefaultConnectionSettings")
+                ? { ok: false, stdout: "" }
+                : { ok: true, stdout: winDirectBase },
+          }),
+      }),
+    ).resolves.toBe("relay");
+
+    await expect(
+      detectSystemProxyConfig({
+        platform: "win32",
+        env: {},
+        runCommand: async () => ({ ok: false, stdout: "", code: "ETIMEDOUT" }),
+      }),
+    ).resolves.toBe("unknown");
 
     await expect(
       detectSystemProxyConfig({
