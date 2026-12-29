@@ -24,5 +24,5 @@ With the same acknowledgement missing a delete-set hash, an editor can show `Syn
 - [`apps/web/src/features/rooms/documents/room-document-save-tracker.test.ts`](../../apps/web/src/features/rooms/documents/room-document-save-tracker.test.ts)
 - [`ff4bcd6e0`](https://github.com/oldwinter/linger/commit/ff4bcd6e09af796d2edd259fc24f339feb5d732c) used separate save checks for editable and read-only sessions.
 - [`b989f5ec1`](https://github.com/oldwinter/linger/commit/b989f5ec1e7063944e42c1cd92a2a59b530a125b) ordered restore broadcasts before acknowledgements.
-- [`77e345f94`](https://github.com/oldwinter/linger/commit/77e345f948edd1bf9e895dad3a31a7ac009b2735) checked local copies before mail and sign-out.
 - [`e03f84f4c`](https://github.com/oldwinter/linger/commit/e03f84f4c7f75b0fa61a8cb27fd646a84e807d64) separated handshake traffic from local edits.
+- [`77e345f94`](https://github.com/oldwinter/linger/commit/77e345f948edd1bf9e895dad3a31a7ac009b2735) checked local copies before mail and sign-out.
