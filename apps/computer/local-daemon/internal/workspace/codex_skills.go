@@ -11,6 +11,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1145,10 +1146,10 @@ func normalizeWindowsFinalPath(raw string) (string, error) {
 	if rest, ok := strings.CutPrefix(raw, `\\?\UNC\`); ok {
 		server, after, hasSlash := strings.Cut(rest, `\`)
 		share, _, _ := strings.Cut(after, `\`)
-		if hasSlash && server != "" && server != "." && server != ".." && !strings.ContainsAny(server, `/?*`) && share != "" && share != "." && share != ".." {
+		if hasSlash && server != "" && server != "." && server != ".." && !strings.ContainsAny(server, `/?*:`) && share != "" && share != "." && share != ".." && !strings.ContainsAny(share, `/?*:`) && !strings.Contains(after, ":") {
 			return `\\` + rest, nil
 		}
-	} else if rest, ok := strings.CutPrefix(raw, `\\?\`); ok && len(rest) >= 3 && ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) && rest[1] == ':' && rest[2] == '\\' {
+	} else if rest, ok := strings.CutPrefix(raw, `\\?\`); ok && len(rest) >= 3 && hasWin32DrivePrefix(rest) && rest[2] == '\\' && !strings.Contains(rest[2:], ":") {
 		return rest, nil
 	}
 	return "", errors.New("unsupported Windows final path prefix")
@@ -1208,7 +1209,7 @@ func resolveTrueDiskPathUnderRoot(rootDir, targetPath string, cache *trueDiskNam
 		if seg == "" || seg == "." {
 			continue
 		}
-		info, lstatErr := os.Lstat(filepath.Join(cur, seg))
+		info, lstatErr := lstatSkillPath(filepath.Join(cur, seg))
 		if lstatErr != nil {
 			if isPermissionError(lstatErr) {
 				return "", ErrSkillDirectoryUnreadable
@@ -1256,7 +1257,7 @@ func resolveTrueDiskPathUnderRoot(rootDir, targetPath string, cache *trueDiskNam
 			}
 			trueSeg = seg
 			for _, n := range idx[foldSkillPathKey(seg)] {
-				if ei, eErr := os.Lstat(filepath.Join(cur, n)); eErr == nil && os.SameFile(ei, info) {
+				if ei, eErr := lstatSkillPath(filepath.Join(cur, n)); eErr == nil && os.SameFile(ei, info) {
 					trueSeg = n
 					break
 				}
@@ -1286,7 +1287,7 @@ func classifyManifestIOErr(err error) (confinedManifestInspection, error) {
 // canonicalDir, discarding raw bytes immediately and failing closed on
 // non-ENOENT stat/open errors.
 func inspectConfinedManifestState(canonicalDir, fallbackDirName string) (confinedManifestInspection, error) {
-	dirRoot, err := os.OpenRoot(canonicalDir)
+	dirRoot, err := openSkillRoot(canonicalDir)
 	if err != nil {
 		return classifyManifestIOErr(err)
 	}
@@ -1333,6 +1334,10 @@ func inspectConfinedManifestState(canonicalDir, fallbackDirName string) (confine
 }
 
 func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, pluginRoot string, rawConfig []byte) (codexSkillCatalog, error) {
+	return discoverCodexSkillCatalogFromConfigForOS(sharedHome, userHome, workingDir, pluginRoot, rawConfig, runtime.GOOS)
+}
+
+func discoverCodexSkillCatalogFromConfigForOS(sharedHome, userHome, workingDir, pluginRoot string, rawConfig []byte, targetOS string) (codexSkillCatalog, error) {
 	if int64(len(rawConfig)) > maxCodexConfigBytes {
 		return codexSkillCatalog{}, ErrCodexConfigLimitExceeded
 	}
@@ -1507,7 +1512,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 		var baseRep string
 		foundAncestor := false
 		for cur := filepath.Dir(child); cur != "" && cur != child; cur = filepath.Dir(cur) {
-			curInfo, statErr := os.Stat(cur)
+			curInfo, statErr := statSkillPath(cur)
 			if statErr != nil || !curInfo.IsDir() {
 				break
 			}
@@ -1554,7 +1559,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 			continue
 		}
 		resolved = filepath.Clean(resolved)
-		info, err := os.Stat(resolved)
+		info, err := statSkillPath(resolved)
 		if err != nil {
 			if isPermissionError(err) {
 				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
@@ -1601,7 +1606,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 			break
 		}
 		repoDir := filepath.Join(workingDir, sub, "skills")
-		if _, lstatErr := os.Lstat(repoDir); lstatErr != nil {
+		if _, lstatErr := lstatSkillPath(repoDir); lstatErr != nil {
 			if errors.Is(lstatErr, os.ErrNotExist) || os.IsNotExist(lstatErr) {
 				continue
 			}
@@ -1613,7 +1618,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 		resolvedRepo, err := resolveDirectoryLinkPath(repoDir)
 		var repoInfo os.FileInfo
 		if err == nil {
-			repoInfo, err = os.Stat(resolvedRepo)
+			repoInfo, err = statSkillPath(resolvedRepo)
 		}
 		if isPermissionError(err) {
 			return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
@@ -1703,7 +1708,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 	// rules and SkillDigest coverage without polluting custom CODEX_HOME's
 	// discovered source catalog.
 	if homeCodexSkillsDir != "" {
-		if _, lstatErr := os.Lstat(homeCodexSkillsDir); lstatErr != nil {
+		if _, lstatErr := lstatSkillPath(homeCodexSkillsDir); lstatErr != nil {
 			if isPermissionError(lstatErr) {
 				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 			}
@@ -1712,13 +1717,13 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 				return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
 			}
 			if !errors.Is(resolveErr, os.ErrNotExist) && !os.IsNotExist(resolveErr) {
-				_, statErr := os.Stat(homeCodexSkillsDir)
+				_, statErr := statSkillPath(homeCodexSkillsDir)
 				if isSymlinkLoopError(resolveErr) || isSymlinkLoopError(statErr) || strings.Contains(resolveErr.Error(), "too many links") {
 					nativeVisibilityErr = fmt.Errorf("%w: symlink resolution loop in default Codex Skill tree", ErrCodexNativeVisibilityUnsafe)
 				}
 			}
 		} else {
-			info, statErr := os.Stat(resolved)
+			info, statErr := statSkillPath(resolved)
 			if statErr != nil {
 				if isPermissionError(statErr) {
 					return codexSkillCatalog{}, ErrSkillDirectoryUnreadable
@@ -1833,7 +1838,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 			return
 		case manifestSymlink:
 			skippedInvalidCount++
-			_, targetErr := os.Stat(filepath.Join(graphDir, "SKILL.md"))
+			_, targetErr := statSkillPath(filepath.Join(graphDir, "SKILL.md"))
 			switch {
 			case targetErr == nil:
 				recordUnsafeDir(graphDir, root.isNativeRoot, "SKILL.md manifest is a symlink inside native Skill tree")
@@ -2058,8 +2063,13 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 			return nil
 		}
 		for _, entryName := range candidateNames {
+			if isUnsafeSkillEntryNameForOS(targetOS, entryName) {
+				skippedInvalidCount++
+				recordUnsafeDir(currentCanonicalDir, root.isNativeRoot, "unsafe Windows directory entry name inside Skill tree")
+				continue
+			}
 			entryPath := filepath.Join(currentDir, entryName)
-			entryInfo, err := os.Lstat(entryPath)
+			entryInfo, err := lstatSkillPath(entryPath)
 			if isPermissionError(err) {
 				return ErrSkillDirectoryUnreadable
 			}
@@ -2074,7 +2084,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 			if isLinkEntry {
 				rawCanonicalDir, err = resolveDirectoryLinkPath(entryPath)
 				if err == nil {
-					dirInfo, err = os.Stat(rawCanonicalDir)
+					dirInfo, err = statSkillPath(rawCanonicalDir)
 				}
 				if isPermissionError(err) {
 					return ErrSkillDirectoryUnreadable
@@ -2170,7 +2180,7 @@ func discoverCodexSkillCatalogFromConfig(sharedHome, userHome, workingDir, plugi
 	}
 
 	for _, root := range roots {
-		rootInfo, statErr := os.Stat(root.dir)
+		rootInfo, statErr := statSkillPath(root.dir)
 		if errors.Is(statErr, os.ErrNotExist) || os.IsNotExist(statErr) {
 			continue
 		}
@@ -2674,14 +2684,14 @@ func compileCodexSkillRules(entries []codexSkillConfigEntry, sharedHome, userHom
 			}
 			configured = filepath.Clean(configured)
 			statTarget := configured
-			if resolved, err := filepath.EvalSymlinks(configured); err == nil {
+			if resolved, err := resolveDirectoryLinkPath(configured); err == nil {
 				canonical = filepath.Clean(resolved)
 				statTarget = canonical
 			}
-			if info, statErr := os.Stat(statTarget); statErr == nil {
+			if info, statErr := statSkillPath(statTarget); statErr == nil {
 				fileInfo = info
 				if !info.IsDir() {
-					if parentInfo, parentErr := os.Stat(filepath.Dir(statTarget)); parentErr == nil && parentInfo.IsDir() {
+					if parentInfo, parentErr := statSkillPath(filepath.Dir(statTarget)); parentErr == nil && parentInfo.IsDir() {
 						parentDirInfo = parentInfo
 					}
 				}

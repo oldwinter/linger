@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -274,11 +275,11 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 		}
 		scannedEntries += len(entries)
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() || (source == "user" && strings.EqualFold(entry.Name(), "synced")) {
+			if strings.HasPrefix(entry.Name(), ".") || entry.Type().IsRegular() || (source == "user" && strings.EqualFold(entry.Name(), "synced")) || isUnsafeSkillEntryNameForOS(runtime.GOOS, entry.Name()) {
 				continue
 			}
 			entryPath := filepath.Join(root, entry.Name())
-			entryInfo, err := os.Lstat(entryPath)
+			entryInfo, err := lstatSkillPath(entryPath)
 			if isPermissionError(err) {
 				return ErrSkillDirectoryUnreadable
 			}
@@ -289,7 +290,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 			canonicalDir, err := resolveDirectoryLinkPath(entryPath)
 			var dirInfo os.FileInfo
 			if err == nil {
-				dirInfo, err = os.Stat(canonicalDir)
+				dirInfo, err = statSkillPath(canonicalDir)
 			}
 			if isPermissionError(err) {
 				return ErrSkillDirectoryUnreadable
