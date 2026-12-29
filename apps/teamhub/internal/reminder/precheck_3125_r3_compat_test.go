@@ -309,7 +309,7 @@ func TestPrecheck3125R3P22GitLogFollowNoDoubleDashAndHistoricalRename(t *testing
 		{"historical_old_patch_with_dd", "git log -p --follow -- OLD.md"},
 		{"historical_old_head1_with_dd", "git log --follow HEAD~1 -- OLD.md"},
 		{"head1_existing_file_no_dd", "git log --follow HEAD~1 STILL_HERE.md"},
-		{"head1_renamed_new_no_dd", "git log --follow HEAD~1 NEW.md"},
+		{"head_renamed_new_no_dd", "git log --follow HEAD NEW.md"},
 	}
 	for _, tc := range allowedZero {
 		t.Run("allow/"+tc.name, func(t *testing.T) {
@@ -532,27 +532,38 @@ func TestPrecheck3125R4P2GitLogFollowUnchangedRangeAtPositiveEndpoint(t *testing
 		}
 	}
 
-	// Commit 1 (HEAD~2): adds OLD.md, sub/OLD_NESTED.md, old_dir/.env, old_symlink.
+	// Commit 1 (HEAD~2): adds OLD.md, STILL_HERE.md, sub/OLD_NESTED.md, old_dir/.env, old_symlink, symlink_then_file.
 	writeFile("OLD.md", "old content\n")
+	writeFile("STILL_HERE.md", "still here content\n")
 	writeFile("sub/OLD_NESTED.md", "nested old content\n")
 	writeFile("old_dir/.env", "SECRET="+dirSecret+"\n")
 	if err := os.Symlink("OLD.md", filepath.Join(repo, "old_symlink")); err != nil {
 		t.Fatalf("symlink old_symlink: %v", err)
 	}
-	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "OLD.md", "sub/OLD_NESTED.md", "old_dir/.env", "old_symlink")
+	if err := os.Symlink("OLD.md", filepath.Join(repo, "symlink_then_file")); err != nil {
+		t.Fatalf("symlink symlink_then_file: %v", err)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "OLD.md", "STILL_HERE.md", "sub/OLD_NESTED.md", "old_dir/.env", "old_symlink", "symlink_then_file")
 	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c1-add-old")
 
-	// Commit 2 (HEAD~1): touches only README.md (OLD.md unchanged in HEAD~2..HEAD~1).
+	// Commit 2 (HEAD~1): touches only README.md (OLD.md and STILL_HERE.md unchanged in HEAD~2..HEAD~1).
 	writeFile("README.md", "readme update\n")
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "README.md")
 	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c2-readme-only")
 
-	// Commit 3 (HEAD): renames OLD.md -> NEW.md, sub/OLD_NESTED.md -> NEW_NESTED.md, removes old_dir and old_symlink.
+	// Commit 3 (HEAD): renames OLD.md -> NEW.md, sub/OLD_NESTED.md -> NEW_NESTED.md,
+	// removes old_dir and old_symlink, and replaces symlink_then_file with a regular file.
 	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "OLD.md", "NEW.md")
 	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/OLD_NESTED.md", "NEW_NESTED.md")
 	runGitFixtureCmd(t, repo, fixtureEnv, "rm", "-qr", "old_dir")
 	runGitFixtureCmd(t, repo, fixtureEnv, "rm", "-q", "old_symlink")
+	runGitFixtureCmd(t, repo, fixtureEnv, "rm", "-q", "symlink_then_file")
+	writeFile("symlink_then_file", "regular file at HEAD\n")
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "symlink_then_file")
 	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c3-rename-and-remove")
+
+	// Untracked on-disk file (?? LOCAL.md) with zero Git history.
+	writeFile("LOCAL.md", "untracked local file\n")
 
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
@@ -566,6 +577,7 @@ func TestPrecheck3125R4P2GitLogFollowUnchangedRangeAtPositiveEndpoint(t *testing
 		cmd  string
 	}{
 		{"top_level_old_md", "git log --follow HEAD~2..HEAD~1 -- OLD.md"},
+		{"tracked_unchanged_on_disk_still_here", "git log --follow HEAD~2..HEAD~1 -- STILL_HERE.md"},
 		{"nested_old_md", "git log --follow HEAD~2..HEAD~1 -- sub/OLD_NESTED.md"},
 		{"symmetric_range_old_md", "git log --follow HEAD~2...HEAD~1 -- OLD.md"},
 	} {
@@ -579,14 +591,17 @@ func TestPrecheck3125R4P2GitLogFollowUnchangedRangeAtPositiveEndpoint(t *testing
 		})
 	}
 
-	// Never-existent paths, directories, and symlinks at the positive endpoint must still fail closed.
+	// Never-existent paths, untracked on-disk files, directories, and symlinks must fail closed.
 	for _, tc := range []struct {
 		name string
 		cmd  string
 	}{
 		{"never_existed", "git log --follow HEAD~2..HEAD~1 -- NEVER_EXISTED.md && false"},
+		{"untracked_on_disk_range", "git log --follow HEAD~2..HEAD~1 -- LOCAL.md && false"},
+		{"untracked_on_disk_head", "git log --follow -- LOCAL.md && false"},
 		{"old_dir", "git log --follow HEAD~2..HEAD~1 -- old_dir && false"},
 		{"old_symlink", "git log --follow HEAD~2..HEAD~1 -- old_symlink && false"},
+		{"symlink_at_endpoint_now_regular_on_disk", "git log --follow HEAD~2..HEAD~1 -- symlink_then_file && false"},
 	} {
 		t.Run("block/"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -605,9 +620,15 @@ func TestPrecheck3125R4P31RevListMinMaxParentsStrictIntValidation(t *testing.T) 
 		args []string
 	}{
 		{"min_parents_zero", []string{"rev-list", "--count", "--min-parents=0", "HEAD"}},
+		{"min_parents_plus_zero", []string{"rev-list", "--count", "--min-parents=+0", "HEAD"}},
+		{"min_parents_plus_one", []string{"rev-list", "--count", "--min-parents=+1", "HEAD"}},
+		{"min_parents_plus_max_i32", []string{"rev-list", "--count", "--min-parents=+2147483647", "HEAD"}},
+		{"min_parents_neg_min_i32", []string{"rev-list", "--count", "--min-parents=-2147483648", "HEAD"}},
 		{"max_parents_one", []string{"rev-list", "--count", "--max-parents=1", "HEAD"}},
+		{"max_parents_plus_one", []string{"rev-list", "--count", "--max-parents=+1", "HEAD"}},
 		{"max_parents_neg_one", []string{"rev-list", "--count", "--max-parents=-1", "HEAD"}},
 		{"min_parents_neg_one", []string{"rev-list", "--count", "--min-parents=-1", "HEAD"}},
+		{"log_min_parents_plus_zero", []string{"log", "--oneline", "--min-parents=+0", "HEAD"}},
 	}
 	for _, tc := range validCases {
 		t.Run("pure/"+tc.name, func(t *testing.T) {
@@ -630,7 +651,15 @@ func TestPrecheck3125R4P31RevListMinMaxParentsStrictIntValidation(t *testing.T) 
 		{"non_int_min_parents", []string{"rev-list", "--min-parents=abc", "HEAD"}},
 		{"trailing_junk_max_parents", []string{"rev-list", "--max-parents=1a", "HEAD"}},
 		{"dash_only_min_parents", []string{"rev-list", "--min-parents=-", "HEAD"}},
+		{"plus_only_min_parents", []string{"rev-list", "--min-parents=+", "HEAD"}},
+		{"double_plus_min_parents", []string{"rev-list", "--min-parents=++1", "HEAD"}},
+		{"plus_minus_min_parents", []string{"rev-list", "--min-parents=+-1", "HEAD"}},
+		{"double_minus_min_parents", []string{"rev-list", "--min-parents=--1", "HEAD"}},
+		{"plus_space_min_parents", []string{"rev-list", "--min-parents=+ 1", "HEAD"}},
+		{"hex_min_parents", []string{"rev-list", "--min-parents=0x1", "HEAD"}},
 		{"whitespace_min_parents", []string{"rev-list", "--min-parents= 1", "HEAD"}},
+		{"overflow_plus_i32_min_parents", []string{"rev-list", "--min-parents=+2147483648", "HEAD"}},
+		{"underflow_neg_i32_min_parents", []string{"rev-list", "--min-parents=-2147483649", "HEAD"}},
 		{"overflow_max_parents", []string{"rev-list", "--max-parents=99999999999999999999999", "HEAD"}},
 	}
 	for _, tc := range invalidCases {
@@ -656,6 +685,11 @@ func TestPrecheck3125R4P32ShortlogWrapArgValidation(t *testing.T) {
 		{"w0_6_9", []string{"shortlog", "-w0,6,9", "HEAD"}},
 		{"w0_100_200", []string{"shortlog", "-w0,100,200", "HEAD"}},
 		{"w80", []string{"shortlog", "-w80", "HEAD"}},
+		{"w_plus_80", []string{"shortlog", "-w+80", "HEAD"}},
+		{"w80_plus_6_9", []string{"shortlog", "-w80,+6,9", "HEAD"}},
+		{"w_plus_80_plus_6_plus_9", []string{"shortlog", "-w+80,+6,+9", "HEAD"}},
+		{"w_plus_0_plus_indents", []string{"shortlog", "-w+0,+100,+200", "HEAD"}},
+		{"w_plus_max_i32", []string{"shortlog", "-w+2147483647", "HEAD"}},
 		{"w80_6", []string{"shortlog", "-w80,6", "HEAD"}},
 		{"w80_6_9", []string{"shortlog", "-w80,6,9", "HEAD"}},
 		{"w10_6_9", []string{"shortlog", "-w10,6,9", "HEAD"}},
@@ -686,6 +720,13 @@ func TestPrecheck3125R4P32ShortlogWrapArgValidation(t *testing.T) {
 		{"width_lt_default_indent2_empty", []string{"shortlog", "-w7,6,", "HEAD"}},
 		{"negative_width", []string{"shortlog", "-w-1", "HEAD"}},
 		{"negative_indent", []string{"shortlog", "-w80,-1,9", "HEAD"}},
+		{"plus_only_width", []string{"shortlog", "-w+", "HEAD"}},
+		{"double_plus_width", []string{"shortlog", "-w++80", "HEAD"}},
+		{"plus_minus_width", []string{"shortlog", "-w+-80", "HEAD"}},
+		{"plus_space_width", []string{"shortlog", "-w+ 80", "HEAD"}},
+		{"plus_only_indent", []string{"shortlog", "-w80,+", "HEAD"}},
+		{"double_plus_indent", []string{"shortlog", "-w80,++6,9", "HEAD"}},
+		{"overflow_plus_i32_width", []string{"shortlog", "-w+2147483648", "HEAD"}},
 		{"trailing_alpha", []string{"shortlog", "-w80,6,9a", "HEAD"}},
 		{"overflow_width", []string{"shortlog", "-w9999999999999999999999", "HEAD"}},
 		{"four_empty_segments", []string{"shortlog", "-w80,,,", "HEAD"}},
@@ -697,6 +738,70 @@ func TestPrecheck3125R4P32ShortlogWrapArgValidation(t *testing.T) {
 			hardened := hardenGitPrecheckArgs(tc.args)
 			if !hasProtectedExcludeArg(hardened) {
 				t.Fatalf("hardenGitPrecheckArgs(%v) did NOT append excludes: %v", tc.args, hardened)
+			}
+		})
+	}
+}
+
+func TestPrecheck3125R5RealGitLeadingPlusPreservesEmptyCommitCounts(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX paths and git binary")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	const emptySubject = "r5-empty-commit-3125"
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+	repo := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "README.md")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c1-root")
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("SECRET=r5_canary\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", ".env")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c2-dotenv-only")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "--allow-empty", "-qm", emptySubject)
+
+	runner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		Timeout: 5 * time.Second,
+		WorkDir: repo,
+	})
+
+	cases := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"rev_list_min_parents_plus_1", "git rev-list --count --min-parents=+1 HEAD && false", "2"},
+		{"rev_list_max_parents_plus_1", "git rev-list --count --max-parents=+1 HEAD && false", "3"},
+		{"log_min_parents_plus_0_empty", "git log --oneline --min-parents=+0 HEAD && false", emptySubject},
+		{"shortlog_w_plus_80", "git shortlog -s -n -w+80 HEAD && false", "3 Tester"},
+		{"shortlog_w_80_plus_6_9", "git shortlog -s -n -w80,+6,9 HEAD && false", "3 Tester"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := tc.cmd
+			res, err := runner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			if err != nil {
+				t.Fatalf("runner(%q) err=%v", cmd, err)
+			}
+			if res.Passed || res.RejectedByPolicy {
+				t.Fatalf("runner(%q) = %+v, want non-policy failure from && false", cmd, res)
+			}
+			if !strings.Contains(res.Detail, tc.want) {
+				t.Fatalf("runner(%q) Detail=%q, want containing %q", cmd, res.Detail, tc.want)
 			}
 		})
 	}

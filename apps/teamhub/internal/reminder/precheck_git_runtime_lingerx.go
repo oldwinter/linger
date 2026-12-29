@@ -147,12 +147,10 @@ func verifyConfinedGitFollowTarget(
 		return false, false, false
 	}
 
-	isRegularOnDisk := false
 	if info, lerr := os.Lstat(absTarget); lerr == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(absTarget, info) {
 			return false, false, false
 		}
-		isRegularOnDisk = true
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		return false, false, false
 	}
@@ -166,7 +164,7 @@ func verifyConfinedGitFollowTarget(
 	if !historyOK {
 		return false, false, false
 	}
-	if isRegularOnDisk || validRecords > 0 {
+	if validRecords > 0 {
 		return true, false, false
 	}
 	return verifyConfinedGitFollowAtEndpoints(

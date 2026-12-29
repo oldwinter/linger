@@ -341,7 +341,7 @@ func isValidGitSignedASCIIInt(val string) bool {
 		return false
 	}
 	digits := val
-	if digits[0] == '-' {
+	if digits[0] == '-' || digits[0] == '+' {
 		digits = digits[1:]
 	}
 	if digits == "" || !isAllASCIIDigits(digits) {
@@ -446,7 +446,11 @@ func isValidGitShortlogWidthSpec(spec string) bool {
 		if part == "" {
 			continue
 		}
-		if !isAllASCIIDigits(part) {
+		digits := part
+		if digits[0] == '+' {
+			digits = digits[1:]
+		}
+		if digits == "" || !isAllASCIIDigits(digits) {
 			return false
 		}
 		parsed, err := strconv.ParseInt(part, 10, 32)
