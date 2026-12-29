@@ -461,6 +461,18 @@ export function validateMutationsManifest(manifest, parsedConfig) {
       );
     }
     if (
+      mutation.expectedTraceActionSequence !== undefined &&
+      (!Array.isArray(mutation.expectedTraceActionSequence) ||
+        mutation.expectedTraceActionSequence.length === 0 ||
+        mutation.expectedTraceActionSequence.some(
+          (action) => typeof action !== "string" || !action.trim(),
+        ))
+    ) {
+      errors.push(
+        `${label} expectedTraceActionSequence must be a non-empty array of non-empty strings`,
+      );
+    }
+    if (
       !Array.isArray(mutation.replacements) ||
       mutation.replacements.length === 0
     ) {
@@ -512,6 +524,30 @@ export function applyMutationReplacements(specText, mutation) {
     mutated = `${parts[0]}${rep.replace}${parts[1]}`;
   }
   return mutated;
+}
+
+/**
+ * Checks whether expectedSequence appears as an ordered subsequence (preserving
+ * chronological order and multiplicity of repeated actions) in traceActions.
+ */
+export function matchOrderedActionSubsequence(traceActions, expectedSequence) {
+  let cursor = 0;
+  for (const action of traceActions) {
+    if (
+      cursor < expectedSequence.length &&
+      action === expectedSequence[cursor]
+    ) {
+      cursor += 1;
+    }
+  }
+  if (cursor === expectedSequence.length) {
+    return { ok: true, matchedCount: cursor, remaining: [] };
+  }
+  return {
+    ok: false,
+    matchedCount: cursor,
+    remaining: expectedSequence.slice(cursor),
+  };
 }
 
 async function runSingleMutation({
@@ -603,8 +639,8 @@ async function runSingleMutation({
     };
   }
 
+  const traceActions = trace.map((step) => step.label.split(" ")[0]);
   if (mutation.expectedTraceActions?.length) {
-    const traceActions = trace.map((step) => step.label.split(" ")[0]);
     const missingActions = mutation.expectedTraceActions.filter(
       (action) => !traceActions.includes(action),
     );
@@ -616,6 +652,25 @@ async function runSingleMutation({
         killed: false,
         hardError: false,
         reason: `counterexample trace missing expected action(s): ${missingActions.join(", ")}`,
+        distinctStates: outcome.distinctStates,
+        trace,
+        output,
+      };
+    }
+  }
+  if (mutation.expectedTraceActionSequence?.length) {
+    const seqMatch = matchOrderedActionSubsequence(
+      traceActions,
+      mutation.expectedTraceActionSequence,
+    );
+    if (!seqMatch.ok) {
+      return {
+        id: mutation.id,
+        expectedViolation: mutation.expectedViolation,
+        verdict: outcome.verdict,
+        killed: false,
+        hardError: false,
+        reason: `counterexample trace did not match ordered action subsequence [${mutation.expectedTraceActionSequence.join(" -> ")}] (unmatched tail: [${seqMatch.remaining.join(" -> ")}]; actual: [${traceActions.join(" -> ")}])`,
         distinctStates: outcome.distinctStates,
         trace,
         output,
