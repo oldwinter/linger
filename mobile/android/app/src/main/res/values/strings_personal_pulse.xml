@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pulse_more_entry_title">Today\'s Brief</string>
+    <string name="pulse_more_entry_subtitle">Daily highlights, focus &amp; quick ideas</string>
+    <string name="pulse_title">Today\'s Brief</string>
+    <string name="pulse_subtitle">What matters most today from your notes, meetings, and active goals.</string>
+    <string name="pulse_back_a11y">Back</string>
+    <string name="pulse_refresh_a11y">Refresh brief</string>
+    <string name="pulse_preferences_a11y">Brief preferences</string>
+    <string name="pulse_quick_idea_a11y">Capture quick idea</string>
+
+    <string name="pulse_slot_morning">Morning brief</string>
+    <string name="pulse_slot_midday">Midday brief</string>
+    <string name="pulse_slot_evening">Evening brief</string>
+    <string name="pulse_slot_late">Late brief</string>
+    <string name="pulse_at_a_glance">At a glance</string>
+    <string name="pulse_stream_title">Today\'s highlights</string>
+    <string name="pulse_focus_badge">Focus: %1$s</string>
+    <string name="pulse_quieted_count">%1$d quieted</string>
+    <string name="pulse_new_badge">New</string>
+    <string name="pulse_generating_banner">Putting together today\'s brief from your recent records…</string>
+
+    <string name="pulse_filter_all">All</string>
+    <string name="pulse_filter_needs_you">Needs you</string>
+    <string name="pulse_filter_goals">Goals</string>
+    <string name="pulse_filter_assistant">Assistant</string>
+    <string name="pulse_filter_notes">Notes</string>
+
+    <string name="pulse_action_got_it">Got it</string>
+    <string name="pulse_action_snooze_8h">Snooze 8h</string>
+    <string name="pulse_action_save_pocket">Save to Pocket Notes</string>
+    <string name="pulse_action_less_like_this">Less like this</string>
+    <string name="pulse_action_undo">Undo</string>
+    <string name="pulse_action_restore">Show again</string>
+    <string name="pulse_toast_got_it">Marked as reviewed.</string>
+    <string name="pulse_toast_snoozed">Snoozed for 8 hours.</string>
+    <string name="pulse_toast_saved_pocket">Saved to today\'s Pocket Notes.</string>
+    <string name="pulse_toast_muted_cooldown">Quieted similar topics for 30 days.</string>
+    <string name="pulse_toast_undone">Restored to Today\'s Brief.</string>
+    <string name="pulse_overflow_show">Show %1$d more updates</string>
+    <string name="pulse_overflow_hide">Hide minor updates</string>
+
+    <string name="pulse_idea_cta">Quick idea</string>
+    <string name="pulse_idea_sheet_title">Capture a quick idea</string>
+    <string name="pulse_idea_sheet_subtitle">Save a spark now and let your brief connect the dots later.</string>
+    <string name="pulse_idea_title_label">Idea</string>
+    <string name="pulse_idea_title_placeholder">Jot down a quick idea…</string>
+    <string name="pulse_idea_notes_label">Notes (optional)</string>
+    <string name="pulse_idea_notes_placeholder">Why now or a first small step…</string>
+    <string name="pulse_idea_save">Save idea</string>
+    <string name="pulse_idea_saved_toast">Idea saved to Personal Pulse.</string>
+    <string name="pulse_idea_offline_hint">Connect to your host to save new ideas.</string>
+    <string name="pulse_idea_title_required">Enter an idea title first.</string>
+    <string name="pulse_idea_title_too_long">Keep your idea title within 140 characters.</string>
+
+    <string name="pulse_prefs_title">Brief preferences</string>
+    <string name="pulse_prefs_subtitle">Tune what Today\'s Brief watches for and when it prepares overnight.</string>
+    <string name="pulse_prefs_focus_label">What should today\'s brief focus on?</string>
+    <string name="pulse_prefs_focus_placeholder">Tell your assistant what to watch for lately…</string>
+    <string name="pulse_prefs_focus_counter">%1$d / 400</string>
+    <string name="pulse_prefs_focus_too_long">Keep your focus note within 400 characters.</string>
+    <string name="pulse_prefs_auto_nightly_title">Prepare morning brief automatically</string>
+    <string name="pulse_prefs_auto_nightly_subtitle">Organizes recent notes and meetings overnight so your brief is ready in the morning.</string>
+    <string name="pulse_prefs_morning_hour_label">Morning delivery time</string>
+    <string name="pulse_prefs_quieted_label">Quieted topics</string>
+    <string name="pulse_prefs_quieted_empty">No quieted topics yet.</string>
+    <string name="pulse_prefs_unmute_action">Unmute</string>
+    <string name="pulse_prefs_unmute_a11y">Unmute topic %1$s</string>
+    <string name="pulse_prefs_save">Save preferences</string>
+    <string name="pulse_prefs_saved_toast">Brief preferences saved.</string>
+    <string name="pulse_prefs_schedule_auto">Nightly · %1$s</string>
+    <string name="pulse_prefs_schedule_manual">Manual refresh</string>
+
+    <string name="pulse_empty_title">You\'re all caught up</string>
+    <string name="pulse_empty_body">As you capture notes, wrap up meetings, or make progress on goals, today\'s top highlights will gather here.</string>
+    <string name="pulse_loading">Loading Today\'s Brief…</string>
+    <string name="pulse_offline_title">Brief unavailable offline</string>
+    <string name="pulse_offline_body">Reconnect to your host to refresh Today\'s Brief, capture ideas, or tune preferences.</string>
+    <string name="pulse_err_load">Could not load Today\'s Brief. Try again shortly.</string>
+    <string name="pulse_err_feedback">Could not save your feedback. Please try again.</string>
+    <string name="pulse_err_prefs">Could not save brief preferences. Please try again.</string>
+    <string name="pulse_err_idea">Could not save your idea. Please try again.</string>
+    <string name="pulse_retry">Try again</string>
+</resources>

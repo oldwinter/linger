@@ -326,6 +326,14 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/channels/pairings/:"},
 	{"POST", "/v0/channels/pairings/:/verify-code"},
 	{"POST", "/v0/tenants/:/another-me/channels/:"},
+	// Personal Pulse v2 Today's Brief: moments stream, feedback/undo, read watermark,
+	// brief preferences (curation), and quick idea capture.
+	{"GET", "/v0/tenants/:/personal-pulse/moments"},
+	{"POST", "/v0/tenants/:/personal-pulse/moments/feedback"},
+	{"POST", "/v0/tenants/:/personal-pulse/moments/seen"},
+	{"GET", "/v0/tenants/:/personal-pulse/curation"},
+	{"PUT", "/v0/tenants/:/personal-pulse/curation"},
+	{"POST", "/v0/tenants/:/personal-pulse/ideas"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

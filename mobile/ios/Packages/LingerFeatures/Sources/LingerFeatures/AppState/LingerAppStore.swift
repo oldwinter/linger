@@ -320,6 +320,7 @@ public final class LingerAppStore {
     internal var activeVoiceWorkspaceLease: ActiveVoiceWorkspaceLease?
     public private(set) var companionSurfacesController: CompanionSurfacesController
     public private(set) var worldRadioController: WorldRadioController
+    public private(set) var personalPulseController: PersonalPulseController
     public var commuteCreationTarget: (roomId: String, messageId: String)?
     public var debugOpenPinnedCardEditor: Bool = false
 
@@ -501,6 +502,12 @@ public final class LingerAppStore {
             audioSession: audioMgr,
             featureConfig: radioConfig,
             isDemoMode: { launchConfig.demoMode },
+            languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
+        self.personalPulseController = PersonalPulseController(
+            bridge: bridge,
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
             languageProvider: { launchConfig.initialLanguage ?? .system }
         )
         let labsStore = ExperimentalFeaturesStore()
@@ -726,6 +733,15 @@ public final class LingerAppStore {
             audioSession: audioMgr,
             featureConfig: radioConfig,
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
+        self.personalPulseController = PersonalPulseController(
+            bridge: bridge,
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },
             onToast: { [weak self] message, isError in
                 self?.showToast(message, isError: isError)
