@@ -1,10 +1,36 @@
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const { execFileMock } = vi.hoisted(() => {
+  const fn = vi.fn();
+  return { execFileMock: fn };
+});
+
+vi.mock("node:child_process", async () => {
+  const { promisify: nodePromisify } =
+    await vi.importActual<typeof import("node:util")>("node:util");
+  const wrapped = Object.assign((...args: unknown[]) => execFileMock(...args), {
+    [nodePromisify.custom]: (...args: unknown[]) =>
+      new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+        execFileMock(
+          ...args,
+          (err: Error | null, stdout: string, stderr: string) => {
+            if (err) reject(err);
+            else resolve({ stdout, stderr });
+          },
+        );
+      }),
+  });
+  return { execFile: wrapped };
+});
+
+import type { Logger } from "./log.js";
 import { tempDirectory } from "./test-support.js";
 import {
+  MAX_SIGNATURE_OUTPUT_BYTES,
+  defaultWindowsAuthenticodeRunner,
   parseWindowsAuthenticodeSignature,
   verifyWindowsAppBundleSignature,
   type WindowsAuthenticodeDetails,
@@ -50,19 +76,38 @@ function makeProbe(table: Record<string, WindowsAuthenticodeDetails>) {
   };
 }
 
+function makeCaptureLogger() {
+  const warnings: Array<{
+    readonly event: string;
+    readonly fields?: Record<string, unknown>;
+  }> = [];
+  const log: Logger = {
+    info: () => {},
+    warn: (event, fields) => warnings.push({ event, fields }),
+    error: () => {},
+  };
+  return { log, warnings };
+}
+
 describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
-  it("parses Get-AuthenticodeSignature JSON output fail-closed", () => {
+  beforeEach(() => {
+    execFileMock.mockReset();
+  });
+
+  it("parses Get-AuthenticodeSignature JSON output (Status, Subject, Issuer, Thumbprint) fail-closed", () => {
     expect(
       parseWindowsAuthenticodeSignature(
         JSON.stringify({
           Status: "Valid",
           Subject: "CN=SimplexAI Inc., O=SimplexAI Inc., C=US",
+          Issuer: "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1",
           Thumbprint: "abcdef1234",
         }),
       ),
     ).toEqual({
       status: "Valid",
       subject: "CN=SimplexAI Inc., O=SimplexAI Inc., C=US",
+      issuer: "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1",
       thumbprint: "ABCDEF1234",
     });
     expect(() => parseWindowsAuthenticodeSignature("not-json")).toThrow(
@@ -76,30 +121,76 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
     );
   });
 
-  it("enforces Authenticode parity against the running Windows executable across archive and setup targets", async () => {
+  it("invokes PowerShell via execFile with explicit shell:false, maxBuffer, windowsHide:true, and env target path", async () => {
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        _args: readonly string[],
+        _options: Record<string, unknown>,
+        cb: (err: Error | null, stdout: string, stderr: string) => void,
+      ) => {
+        cb(
+          null,
+          JSON.stringify({
+            Status: "Valid",
+            Subject: "CN=LingerX Publisher, O=LingerX, C=US",
+            Issuer: "CN=Trusted CA, O=DigiCert, C=US",
+            Thumbprint: "aabbcc",
+          }),
+          "",
+        );
+      },
+    );
+
+    const exeTarget = "C:\\Program Files\\LingerX\\LingerX.exe";
+    const result = await defaultWindowsAuthenticodeRunner(exeTarget);
+    expect(result).toEqual({
+      status: "Valid",
+      subject: "CN=LingerX Publisher, O=LingerX, C=US",
+      issuer: "CN=Trusted CA, O=DigiCert, C=US",
+      thumbprint: "AABBCC",
+    });
+    expect(execFileMock).toHaveBeenCalledOnce();
+    const callOptions = execFileMock.mock.calls[0]?.[2] as Record<
+      string,
+      unknown
+    >;
+    expect(callOptions.shell).toBe(false);
+    expect(callOptions.maxBuffer).toBe(MAX_SIGNATURE_OUTPUT_BYTES);
+    expect(callOptions.windowsHide).toBe(true);
+    expect(
+      (callOptions.env as Record<string, string>).LINGER_APP_SIGNATURE_EXE,
+    ).toBe(exeTarget);
+  });
+
+  it("enforces Subject + Issuer + Thumbprint parity when signed and requireSigned/warning policy when unsigned", async () => {
     const f = createStagedWindowsApp();
     const validPub: WindowsAuthenticodeDetails = {
       status: "Valid",
       subject: "CN=LingerX Publisher, O=LingerX, C=US",
-      thumbprint: "1111",
+      issuer: "CN=DigiCert Trusted G4 Code Signing CA, O=DigiCert, C=US",
+      thumbprint: "1111AAAA",
     };
-    const evilPub: WindowsAuthenticodeDetails = {
-      status: "Valid",
+    const sameSubjectDiffThumbprint: WindowsAuthenticodeDetails = {
+      ...validPub,
+      thumbprint: "2222BBBB",
+    };
+    const sameSubjectDiffIssuer: WindowsAuthenticodeDetails = {
+      ...validPub,
+      issuer: "CN=Rogue Self-Signed CA, O=Attacker, C=US",
+    };
+    const otherSubject: WindowsAuthenticodeDetails = {
+      ...validPub,
       subject: "CN=Evil Corp, O=Evil, C=US",
-      thumbprint: "2222",
     };
     const notSigned: WindowsAuthenticodeDetails = {
       status: "NotSigned",
       subject: undefined,
+      issuer: undefined,
       thumbprint: undefined,
     };
-    const hashMismatch: WindowsAuthenticodeDetails = {
-      status: "HashMismatch",
-      subject: validPub.subject,
-      thumbprint: "1111",
-    };
 
-    // Signed running app + matching signed archive -> ACCEPTED.
+    // 1. Signed running app + matching Subject + Issuer + Thumbprint -> PASS.
     await expect(
       verifyWindowsAppBundleSignature(
         f.stagedDir,
@@ -112,7 +203,60 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
       ),
     ).resolves.toBeUndefined();
 
-    // Signed running app + unsigned downgrade -> REJECTED.
+    // 2. Signed running app + matching Subject + mismatched Thumbprint -> FAIL.
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: sameSubjectDiffThumbprint,
+          [f.stagedHelper]: validPub,
+        }),
+      ),
+    ).rejects.toThrow(/thumbprint does not match/i);
+
+    // 3. Explicit rotation allowlist passes matching Subject+Issuer, still rejects mismatched Issuer.
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: sameSubjectDiffThumbprint,
+          [f.stagedHelper]: validPub,
+        }),
+        { allowedThumbprints: ["2222bbbb"] },
+      ),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: sameSubjectDiffIssuer,
+          [f.stagedHelper]: validPub,
+        }),
+        { allowedThumbprints: ["1111AAAA"] },
+      ),
+    ).rejects.toThrow(/issuer does not match/i);
+
+    // 4. Signed running app + different Subject -> FAIL.
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: otherSubject,
+          [f.stagedHelper]: validPub,
+        }),
+      ),
+    ).rejects.toThrow(/signing subject does not match/i);
+
+    // 5. Signed running app vs NotSigned staged binary -> FAIL.
     await expect(
       verifyWindowsAppBundleSignature(
         f.stagedDir,
@@ -125,20 +269,7 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
       ),
     ).rejects.toThrow(/Authenticode verification \(NotSigned\)/i);
 
-    // Signed running app + different publisher -> REJECTED.
-    await expect(
-      verifyWindowsAppBundleSignature(
-        f.stagedDir,
-        f.runningExe,
-        makeProbe({
-          [f.runningExe]: validPub,
-          [f.stagedExe]: evilPub,
-          [f.stagedHelper]: validPub,
-        }),
-      ),
-    ).rejects.toThrow(/signing subject does not match/i);
-
-    // Signed running app + matching signed setup.exe -> ACCEPTED.
+    // 6. Signed running app + matching signed setup.exe -> PASS.
     await expect(
       verifyWindowsAppBundleSignature(
         f.setupExe,
@@ -147,16 +278,9 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
       ),
     ).resolves.toBeUndefined();
 
-    // Omitted runningExecutable requires Valid signature fail-closed.
-    await expect(
-      verifyWindowsAppBundleSignature(
-        f.setupExe,
-        undefined,
-        makeProbe({ [f.setupExe]: notSigned }),
-      ),
-    ).rejects.toThrow(/Authenticode verification \(NotSigned\)/i);
-
-    // Unsigned running build + unsigned staged build -> ACCEPTED; tampered signature -> REJECTED.
+    // 7. Unsigned running app vs NotSigned staged binary:
+    //    requireSigned: false -> PASS + structured warning; requireSigned: true -> FAIL!
+    const { log, warnings } = makeCaptureLogger();
     await expect(
       verifyWindowsAppBundleSignature(
         f.stagedDir,
@@ -166,8 +290,17 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
           [f.stagedExe]: notSigned,
           [f.stagedHelper]: notSigned,
         }),
+        { requireSigned: false, log },
       ),
     ).resolves.toBeUndefined();
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        event: "update.windows_authenticode_deferred_unsigned_host",
+        fields: expect.objectContaining({
+          reason: "running_executable_not_signed",
+        }),
+      }),
+    ]);
 
     await expect(
       verifyWindowsAppBundleSignature(
@@ -176,12 +309,51 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
         makeProbe({
           [f.runningExe]: notSigned,
           [f.stagedExe]: notSigned,
-          [f.stagedHelper]: hashMismatch,
+          [f.stagedHelper]: notSigned,
         }),
+        { requireSigned: true },
       ),
-    ).rejects.toThrow(/Authenticode verification \(HashMismatch\)/i);
+    ).rejects.toThrow(/Authenticode verification \(NotSigned\)/i);
 
-    // Symlinked target is rejected before invoking the probe.
+    // 8. Unsigned running app vs ANY tampered/invalid Authenticode status -> ALWAYS FAIL.
+    for (const badStatus of [
+      "HashMismatch",
+      "NotTrusted",
+      "UnknownError",
+      "Incompatible",
+      "NotSupportedFileFormat",
+    ]) {
+      await expect(
+        verifyWindowsAppBundleSignature(
+          f.stagedDir,
+          f.runningExe,
+          makeProbe({
+            [f.runningExe]: notSigned,
+            [f.stagedExe]: notSigned,
+            [f.stagedHelper]: {
+              status: badStatus,
+              subject: validPub.subject,
+              issuer: validPub.issuer,
+              thumbprint: validPub.thumbprint,
+            },
+          }),
+          { requireSigned: false },
+        ),
+        badStatus,
+      ).rejects.toThrow(
+        new RegExp(`Authenticode verification \\(${badStatus}\\)`),
+      );
+    }
+
+    // 9. Omitted runningExecutable or symlink target -> FAIL CLOSED.
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.setupExe,
+        undefined,
+        makeProbe({ [f.setupExe]: notSigned }),
+      ),
+    ).rejects.toThrow(/Authenticode verification \(NotSigned\)/i);
+
     const linkedSetup = path.join(f.root, "linked-setup.exe");
     symlinkSync(f.setupExe, linkedSetup);
     await expect(
@@ -200,9 +372,8 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
       );
     expect(updaterBlock).not.toBeNull();
     expect(updaterBlock![0]).toContain("verifyWindowsAppSignature:");
-    expect(updaterBlock![0]).toContain(
-      "verifyWindowsAppBundleSignature(stagedTarget, process.execPath)",
-    );
+    expect(updaterBlock![0]).toContain("verifyWindowsAppBundleSignature(");
+    expect(updaterBlock![0]).toContain("process.execPath");
     expect(updaterBlock![0]).toContain(
       'process.platform === "win32" && app.isPackaged',
     );

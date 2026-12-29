@@ -641,7 +641,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     ...(process.platform === "win32" && app.isPackaged
       ? {
           verifyWindowsAppSignature: (stagedTarget) =>
-            verifyWindowsAppBundleSignature(stagedTarget, process.execPath),
+            verifyWindowsAppBundleSignature(
+              stagedTarget,
+              process.execPath,
+              undefined,
+              { log },
+            ),
         }
       : {}),
     canSurviveShellRestart: createCanSurviveShellRestart({

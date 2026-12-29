@@ -1,12 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import {
-  lstat,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
 
@@ -16,9 +9,12 @@ import type { Logger } from "./log.js";
 import { UpdateError } from "./update-download.js";
 import {
   computeBundleTreeManifest,
+  getUnpatchedFsPromises,
   sha256RegularFileNoFollow,
+  type UnpatchedFsPromises,
 } from "./updater-staged-bundle.js";
 import {
+  MAX_MANIFEST_BYTES,
   UPDATE_PUBLIC_KEY,
   archivePackageFor,
   compareVersions,
@@ -103,8 +99,11 @@ export interface PersistedStagedUpdate {
 }
 
 const STAGED_METADATA_SCHEMA = 1;
-const STAGED_METADATA_MAX_BYTES = 256 * 1024;
-const MAX_SIGNED_MANIFEST_BYTES = 180 * 1024;
+export const MAX_SIGNED_MANIFEST_BYTES = MAX_MANIFEST_BYTES;
+const MAX_SIGNED_MANIFEST_BASE64_CHARS =
+  Math.ceil(MAX_SIGNED_MANIFEST_BYTES / 3) * 4;
+export const STAGED_METADATA_MAX_BYTES =
+  MAX_SIGNED_MANIFEST_BASE64_CHARS + 64 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const SAFE_PACKAGE_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
@@ -148,6 +147,7 @@ function decodeCanonicalManifestBase64(
 ): Buffer | undefined {
   if (
     manifestBase64.length === 0 ||
+    manifestBase64.length > MAX_SIGNED_MANIFEST_BASE64_CHARS ||
     manifestBase64.length % 4 !== 0 ||
     !BASE64_RE.test(manifestBase64)
   ) {
@@ -157,10 +157,7 @@ function decodeCanonicalManifestBase64(
   if (bytes.length === 0 || bytes.length > MAX_SIGNED_MANIFEST_BYTES) {
     return undefined;
   }
-  if (bytes.toString("base64") !== manifestBase64) {
-    return undefined;
-  }
-  return bytes;
+  return bytes.toString("base64") === manifestBase64 ? bytes : undefined;
 }
 
 export function parseSignedStagedManifest(
@@ -355,7 +352,9 @@ export async function verifyPackageStream(
 
 export async function verifyStagedWindowsApp(
   appDir: string,
+  options?: { readonly fs?: UnpatchedFsPromises },
 ): Promise<VerifiedStagedWindowsApp> {
+  const fsOps = options?.fs ?? getUnpatchedFsPromises();
   const resourcesDir = path.join(appDir, "resources");
   const computerDir = path.join(resourcesDir, "computer");
   const exePath = path.join(appDir, "LingerX.exe");
@@ -373,14 +372,14 @@ export async function verifyStagedWindowsApp(
     unpackedStat,
     appSubDirStat,
   ] = await Promise.all([
-    lstat(appDir).catch(() => undefined),
-    lstat(resourcesDir).catch(() => undefined),
-    lstat(computerDir).catch(() => undefined),
-    lstat(exePath).catch(() => undefined),
-    lstat(helperPath).catch(() => undefined),
-    lstat(appAsarPath).catch(() => undefined),
-    lstat(appUnpackedDir).catch(() => undefined),
-    lstat(appSubDir).catch(() => undefined),
+    fsOps.lstat(appDir).catch(() => undefined),
+    fsOps.lstat(resourcesDir).catch(() => undefined),
+    fsOps.lstat(computerDir).catch(() => undefined),
+    fsOps.lstat(exePath).catch(() => undefined),
+    fsOps.lstat(helperPath).catch(() => undefined),
+    fsOps.lstat(appAsarPath).catch(() => undefined),
+    fsOps.lstat(appUnpackedDir).catch(() => undefined),
+    fsOps.lstat(appSubDir).catch(() => undefined),
   ]);
   if (!appStat?.isDirectory() || appStat.isSymbolicLink())
     throw new UpdateError("Update package has no LingerX folder");
@@ -406,7 +405,11 @@ export async function verifyStagedWindowsApp(
     if (!asarStat.isFile() || asarStat.isSymbolicLink() || asarStat.size <= 0) {
       throw new UpdateError("Update package has an invalid resources/app.asar");
     }
-    const hashedAsar = await sha256RegularFileNoFollow(appAsarPath, undefined);
+    const hashedAsar = await sha256RegularFileNoFollow(
+      appAsarPath,
+      undefined,
+      fsOps,
+    );
     appAsarSha256 = hashedAsar.sha256;
     if (unpackedStat !== undefined) {
       if (!unpackedStat.isDirectory() || unpackedStat.isSymbolicLink()) {
@@ -417,6 +420,7 @@ export async function verifyStagedWindowsApp(
       const unpackedTree = await computeBundleTreeManifest(
         appUnpackedDir,
         undefined,
+        { allowInternalSymlinks: false, fs: fsOps },
       );
       appUnpackedSha256 = unpackedTree.treeDigest;
     }
@@ -431,21 +435,24 @@ export async function verifyStagedWindowsApp(
         "Update package has unexpected resources/app.asar.unpacked without resources/app.asar",
       );
     }
-    const appEntries = await readdir(appSubDir).catch(() => undefined);
+    const appEntries = await fsOps.readdir(appSubDir).catch(() => undefined);
     if (!Array.isArray(appEntries) || appEntries.length === 0) {
       throw new UpdateError(
         "Update package has an empty resources/app directory",
       );
     }
-    const appTree = await computeBundleTreeManifest(appSubDir, undefined);
+    const appTree = await computeBundleTreeManifest(appSubDir, undefined, {
+      allowInternalSymlinks: false,
+      fs: fsOps,
+    });
     appAsarSha256 = appTree.treeDigest;
   } else {
     throw new UpdateError("Update package has no resources/app.asar");
   }
 
   const [hashedHelper, hashedExe] = await Promise.all([
-    sha256RegularFileNoFollow(helperPath, undefined),
-    sha256RegularFileNoFollow(exePath, undefined),
+    sha256RegularFileNoFollow(helperPath, undefined, fsOps),
+    sha256RegularFileNoFollow(exePath, undefined, fsOps),
   ]);
   return {
     helperSha256: hashedHelper.sha256,
@@ -550,23 +557,18 @@ export function parsePersistedStagedUpdate(options: {
   readonly publicKey?: string;
   readonly install: StagedUpdateInstallTarget;
 }): StagedUpdate | undefined {
-  const {
-    raw,
-    currentVersion,
-    downloadDirectory,
-    platform,
-    arch,
-    publicKey,
-    install,
-  } = options;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  if (hasForbiddenKeys(raw)) return undefined;
+  const { raw, currentVersion, downloadDirectory, platform, install } = options;
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    Array.isArray(raw) ||
+    hasForbiddenKeys(raw)
+  ) {
+    return undefined;
+  }
   const record = raw as Record<string, unknown>;
   if (record.schema !== STAGED_METADATA_SCHEMA) return undefined;
-  const mode = record.mode;
-  const version = record.version;
-  const stagedPath = record.path;
-  const pkgRaw = record.pkg;
+  const { mode, version, path: stagedPath, pkg: pkgRaw } = record;
   if (
     typeof version !== "string" ||
     !isValidVersion(version) ||
@@ -580,9 +582,7 @@ export function parsePersistedStagedUpdate(options: {
     return undefined;
   }
   try {
-    if (compareVersions(version, currentVersion) <= 0) {
-      return undefined;
-    }
+    if (compareVersions(version, currentVersion) <= 0) return undefined;
   } catch {
     return undefined;
   }
@@ -592,8 +592,7 @@ export function parsePersistedStagedUpdate(options: {
     !SAFE_PACKAGE_FILE_RE.test(pkgRecord.file) ||
     pkgRecord.file === "." ||
     pkgRecord.file === ".." ||
-    typeof pkgRecord.sha256 !== "string" ||
-    !SHA256_HEX_RE.test(pkgRecord.sha256) ||
+    !isSha256Hex(pkgRecord.sha256) ||
     typeof pkgRecord.size !== "number" ||
     !Number.isSafeInteger(pkgRecord.size) ||
     pkgRecord.size <= 0
@@ -605,6 +604,7 @@ export function parsePersistedStagedUpdate(options: {
     sha256: pkgRecord.sha256,
     size: pkgRecord.size,
   };
+  const { arch, publicKey } = options;
   const isWindows = platform === "win32";
   const expectedWrapper = isWindows
     ? `${STAGED_PREFIX}${version}`.toLowerCase()
@@ -807,17 +807,19 @@ export async function verifyRestoredStagedUpdate(
     readonly platform?: string;
     readonly arch?: string;
     readonly publicKey?: string;
+    readonly fs?: UnpatchedFsPromises;
     readonly verifyWindowsAppSignature?: (
       stagedTarget: string,
     ) => Promise<void>;
   } = {},
 ): Promise<boolean> {
   if (!isValidVersion(staged.version)) return false;
+  const fsOps = options.fs ?? getUnpatchedFsPromises();
   if (staged.mode === "app-bundle") {
     const wrapper = path.dirname(staged.path);
     const [wrapperStat, appStat] = await Promise.all([
-      lstat(wrapper).catch(() => undefined),
-      lstat(staged.path).catch(() => undefined),
+      fsOps.lstat(wrapper).catch(() => undefined),
+      fsOps.lstat(staged.path).catch(() => undefined),
     ]);
     if (
       !wrapperStat?.isDirectory() ||
@@ -827,7 +829,7 @@ export async function verifyRestoredStagedUpdate(
     ) {
       return false;
     }
-    const entries = await readdir(staged.path).catch(() => undefined);
+    const entries = await fsOps.readdir(staged.path).catch(() => undefined);
     return Array.isArray(entries) && entries.length > 0;
   }
   const compat = extractCompat(staged);
@@ -838,11 +840,7 @@ export async function verifyRestoredStagedUpdate(
       !SHA256_HEX_RE.test(staged.exeSha256) ||
       !SHA256_HEX_RE.test(staged.appAsarSha256) ||
       (staged.appUnpackedSha256 !== undefined &&
-        !SHA256_HEX_RE.test(staged.appUnpackedSha256))
-    ) {
-      return false;
-    }
-    if (
+        !SHA256_HEX_RE.test(staged.appUnpackedSha256)) ||
       !verifySignedManifestForStagedUpdate({
         signedManifest: staged.signedManifest,
         mode: "windows-archive",
@@ -856,19 +854,20 @@ export async function verifyRestoredStagedUpdate(
     ) {
       return false;
     }
-    const wrapper = path.dirname(staged.path);
-    const wrapperStat = await lstat(wrapper).catch(() => undefined);
-    if (!wrapperStat?.isDirectory() || wrapperStat.isSymbolicLink()) {
+    const wrapperStat = await fsOps
+      .lstat(path.dirname(staged.path))
+      .catch(() => undefined);
+    if (!wrapperStat?.isDirectory() || wrapperStat.isSymbolicLink())
       return false;
-    }
     try {
-      const verified = await verifyStagedWindowsApp(staged.path);
-      if (!sha256DigestsEqual(verified.helperSha256, staged.helperSha256))
+      const verified = await verifyStagedWindowsApp(staged.path, { fs: fsOps });
+      if (
+        !sha256DigestsEqual(verified.helperSha256, staged.helperSha256) ||
+        !sha256DigestsEqual(verified.exeSha256, staged.exeSha256) ||
+        !sha256DigestsEqual(verified.appAsarSha256, staged.appAsarSha256)
+      ) {
         return false;
-      if (!sha256DigestsEqual(verified.exeSha256, staged.exeSha256))
-        return false;
-      if (!sha256DigestsEqual(verified.appAsarSha256, staged.appAsarSha256))
-        return false;
+      }
       if (staged.appUnpackedSha256 !== undefined) {
         if (
           !verified.appUnpackedSha256 ||
@@ -904,7 +903,7 @@ export async function verifyRestoredStagedUpdate(
   ) {
     return false;
   }
-  const fileStat = await lstat(staged.path).catch(() => undefined);
+  const fileStat = await fsOps.lstat(staged.path).catch(() => undefined);
   if (
     !fileStat?.isFile() ||
     fileStat.isSymbolicLink() ||
@@ -913,7 +912,11 @@ export async function verifyRestoredStagedUpdate(
     return false;
   }
   try {
-    const hashed = await sha256RegularFileNoFollow(staged.path, undefined);
+    const hashed = await sha256RegularFileNoFollow(
+      staged.path,
+      undefined,
+      fsOps,
+    );
     if (
       hashed.size !== staged.pkg.size ||
       !sha256DigestsEqual(hashed.sha256, staged.pkg.sha256)
@@ -935,6 +938,7 @@ export async function restorePersistedStagedUpdate(options: {
   readonly platform: string;
   readonly arch?: string;
   readonly publicKey?: string;
+  readonly fs?: UnpatchedFsPromises;
   readonly install: StagedUpdateInstallTarget | undefined;
   readonly verifyWindowsAppSignature?: (stagedTarget: string) => Promise<void>;
   readonly log?: Logger;
@@ -978,6 +982,7 @@ export async function restorePersistedStagedUpdate(options: {
     platform: options.platform,
     arch: options.arch,
     publicKey: options.publicKey,
+    fs: options.fs,
     verifyWindowsAppSignature: options.verifyWindowsAppSignature,
   });
   if (!verified) return discard("staged_artifact_invalid");

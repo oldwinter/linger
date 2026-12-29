@@ -8,6 +8,7 @@ import {
   windowsPowerShellPath,
 } from "@linger/service-kit/windows-private";
 
+import type { Logger } from "./log.js";
 import { UpdateVerificationError } from "./update-download.js";
 
 const runFile = promisify(execFile);
@@ -15,18 +16,36 @@ const runFile = promisify(execFile);
 const BASE_ARGS = ["-NoProfile", "-NonInteractive", "-Command"] as const;
 const ISOLATE_PS_MODULE_PATH =
   "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules'); ";
-const AUTHENTICODE_SCRIPT = `${ISOLATE_PS_MODULE_PATH}$sig = Get-AuthenticodeSignature -LiteralPath $env:LINGER_APP_SIGNATURE_EXE; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; Thumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' } } | ConvertTo-Json -Compress`;
+const AUTHENTICODE_SCRIPT = `${ISOLATE_PS_MODULE_PATH}$sig = Get-AuthenticodeSignature -LiteralPath $env:LINGER_APP_SIGNATURE_EXE; [PSCustomObject]@{ Status = [string]$sig.Status; Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; Issuer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Issuer } else { '' }; Thumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' } } | ConvertTo-Json -Compress`;
 const AUTHENTICODE_TIMEOUT_MS = 30_000;
+
+export const MAX_SIGNATURE_OUTPUT_BYTES = 1024 * 1024;
 
 export interface WindowsAuthenticodeDetails {
   readonly status: string;
   readonly subject: string | undefined;
+  readonly issuer?: string | undefined;
   readonly thumbprint: string | undefined;
 }
 
 export type WindowsAuthenticodeRunner = (
   exePath: string,
 ) => Promise<WindowsAuthenticodeDetails>;
+
+export interface VerifyWindowsAppSignatureOptions {
+  /**
+   * When true, unconditionally requires every staged binary to have a `Valid`
+   * Authenticode signature even if `runningExecutable` is `NotSigned`.
+   */
+  readonly requireSigned?: boolean;
+  /**
+   * Optional uppercase SHA-1/SHA-256 certificate thumbprint allowlist for
+   * explicit code-signing certificate rotation with matching `Subject` and
+   * `Issuer`.
+   */
+  readonly allowedThumbprints?: readonly string[];
+  readonly log?: Logger;
+}
 
 export function parseWindowsAuthenticodeSignature(
   stdout: string,
@@ -47,6 +66,7 @@ export function parseWindowsAuthenticodeSignature(
   const record = parsed as {
     readonly Status?: unknown;
     readonly Subject?: unknown;
+    readonly Issuer?: unknown;
     readonly Thumbprint?: unknown;
   };
   const status = typeof record.Status === "string" ? record.Status.trim() : "";
@@ -57,6 +77,8 @@ export function parseWindowsAuthenticodeSignature(
   }
   const subjectRaw =
     typeof record.Subject === "string" ? record.Subject.trim() : "";
+  const issuerRaw =
+    typeof record.Issuer === "string" ? record.Issuer.trim() : "";
   const thumbprintRaw =
     typeof record.Thumbprint === "string"
       ? record.Thumbprint.trim().toUpperCase()
@@ -64,6 +86,7 @@ export function parseWindowsAuthenticodeSignature(
   return {
     status,
     subject: subjectRaw || undefined,
+    issuer: issuerRaw || undefined,
     thumbprint: thumbprintRaw || undefined,
   };
 }
@@ -80,6 +103,8 @@ export const defaultWindowsAuthenticodeRunner: WindowsAuthenticodeRunner =
             LINGER_APP_SIGNATURE_EXE: exePath,
           },
           timeout: AUTHENTICODE_TIMEOUT_MS,
+          maxBuffer: MAX_SIGNATURE_OUTPUT_BYTES,
+          shell: false,
           windowsHide: true,
         },
       );
@@ -136,43 +161,79 @@ async function resolveWindowsSignatureTargets(
   );
 }
 
+function normalizeThumbprint(value: string | undefined): string | undefined {
+  const trimmed = value?.trim().toUpperCase();
+  return trimmed || undefined;
+}
+
 /**
  * Verifies Authenticode signatures on a staged Windows update (either a staged
  * portable archive directory containing `LingerX.exe` and
  * `resources/computer/linger-computer-daemon.exe`, or a staged setup `.exe`),
  * mirroring macOS `verifyMacAppBundleSignature`:
- * - Any corrupt, tampered, untrusted, or unreadable signature always fails
- *   closed (`UpdateVerificationError`).
+ * - Any invalid, tampered, untrusted, or unreadable signature (`HashMismatch`,
+ *   `NotTrusted`, `UnknownError`, `Incompatible`, `NotSupportedFileFormat`,
+ *   etc.) ALWAYS fails closed (`UpdateVerificationError`), regardless of
+ *   whether `runningExecutable` is signed.
  * - When `runningExecutable` is Authenticode-signed (`Status === "Valid"`),
- *   every staged binary must also be `Valid` and match the exact signer
- *   `Subject` (blocking unsigned downgrades and publisher substitution).
+ *   every staged binary must also be `Valid` and match `Subject`, `Issuer`,
+ *   and `Thumbprint` (or an explicitly allowlisted rotation thumbprint with
+ *   matching `Subject` and `Issuer`), never comparing `Subject` alone.
  * - When `runningExecutable` is explicitly `NotSigned` (unsigned local/CI
- *   build), staged binaries must be either `Valid` or `NotSigned` (never
- *   `HashMismatch` / `NotTrusted` / `UnknownError`).
+ *   `package.py` builds where Ed25519 signed manifests + SHA-256 already
+ *   enforce provenance), setting `options.requireSigned: true` fails closed
+ *   unconditionally; otherwise staged binaries must be strictly `NotSigned`
+ *   (or `Valid` with complete certificate metadata and matching
+ *   `allowedThumbprints` if supplied), emitting a structured warning when
+ *   Authenticode parity is deferred solely because the running binary is
+ *   unsigned.
  * - When `runningExecutable` is omitted, every staged binary must be `Valid`.
  */
 export async function verifyWindowsAppBundleSignature(
   stagedTarget: string,
   runningExecutable?: string,
   runProbe: WindowsAuthenticodeRunner = defaultWindowsAuthenticodeRunner,
+  options: VerifyWindowsAppSignatureOptions = {},
 ): Promise<void> {
   const targets = await resolveWindowsSignatureTargets(stagedTarget);
+  const allowedThumbprints = new Set(
+    (options.allowedThumbprints ?? [])
+      .map((item) => normalizeThumbprint(item))
+      .filter((item): item is string => item !== undefined),
+  );
 
   let requireSigned = true;
   let expectedSubject: string | undefined;
+  let expectedIssuer: string | undefined;
+  let expectedThumbprint: string | undefined;
 
   if (runningExecutable !== undefined) {
     const runningInfo = await runProbe(runningExecutable);
     if (runningInfo.status === "Valid") {
-      if (!runningInfo.subject) {
+      const runningThumbprint = normalizeThumbprint(runningInfo.thumbprint);
+      if (!runningInfo.subject || !runningThumbprint) {
         throw new UpdateVerificationError(
-          "Running Windows executable signature has no signer subject",
+          "Running Windows executable signature is missing subject or thumbprint",
         );
       }
       requireSigned = true;
       expectedSubject = runningInfo.subject;
+      expectedIssuer = runningInfo.issuer;
+      expectedThumbprint = runningThumbprint;
     } else if (runningInfo.status === "NotSigned") {
-      requireSigned = false;
+      if (options.requireSigned === true) {
+        requireSigned = true;
+      } else {
+        requireSigned = false;
+        options.log?.warn(
+          "update.windows_authenticode_deferred_unsigned_host",
+          {
+            reason: "running_executable_not_signed",
+            running_executable: path.basename(runningExecutable),
+            staged_targets: targets.map((target) => target.label),
+          },
+        );
+      }
     } else {
       throw new UpdateVerificationError(
         `Running Windows executable failed Authenticode inspection (${runningInfo.status})`,
@@ -182,15 +243,21 @@ export async function verifyWindowsAppBundleSignature(
 
   for (const target of targets) {
     const stagedInfo = await runProbe(target.path);
+    if (stagedInfo.status !== "Valid" && stagedInfo.status !== "NotSigned") {
+      throw new UpdateVerificationError(
+        `Staged Windows ${target.label} failed Authenticode verification (${stagedInfo.status})`,
+      );
+    }
     if (requireSigned) {
       if (stagedInfo.status !== "Valid") {
         throw new UpdateVerificationError(
           `Staged Windows ${target.label} failed Authenticode verification (${stagedInfo.status})`,
         );
       }
-      if (!stagedInfo.subject) {
+      const stagedThumbprint = normalizeThumbprint(stagedInfo.thumbprint);
+      if (!stagedInfo.subject || !stagedThumbprint) {
         throw new UpdateVerificationError(
-          `Staged Windows ${target.label} signature has no signer subject`,
+          `Staged Windows ${target.label} signature is missing subject or thumbprint`,
         );
       }
       if (
@@ -201,16 +268,46 @@ export async function verifyWindowsAppBundleSignature(
           `Staged Windows ${target.label} signing subject does not match the running app`,
         );
       }
-    } else if (stagedInfo.status === "Valid") {
-      if (!stagedInfo.subject) {
+      if (
+        expectedIssuer !== undefined &&
+        stagedInfo.issuer !== expectedIssuer
+      ) {
         throw new UpdateVerificationError(
-          `Staged Windows ${target.label} signature has no signer subject`,
+          `Staged Windows ${target.label} signing issuer does not match the running app`,
         );
       }
-    } else if (stagedInfo.status !== "NotSigned") {
-      throw new UpdateVerificationError(
-        `Staged Windows ${target.label} failed Authenticode verification (${stagedInfo.status})`,
-      );
+      if (expectedThumbprint !== undefined) {
+        const thumbprintMatches =
+          stagedThumbprint === expectedThumbprint ||
+          allowedThumbprints.has(stagedThumbprint);
+        if (!thumbprintMatches) {
+          throw new UpdateVerificationError(
+            `Staged Windows ${target.label} signing certificate thumbprint does not match the running app`,
+          );
+        }
+      } else if (
+        allowedThumbprints.size > 0 &&
+        !allowedThumbprints.has(stagedThumbprint)
+      ) {
+        throw new UpdateVerificationError(
+          `Staged Windows ${target.label} signing certificate thumbprint is not allowlisted`,
+        );
+      }
+    } else if (stagedInfo.status === "Valid") {
+      const stagedThumbprint = normalizeThumbprint(stagedInfo.thumbprint);
+      if (!stagedInfo.subject || !stagedThumbprint) {
+        throw new UpdateVerificationError(
+          `Staged Windows ${target.label} signature is missing subject or thumbprint`,
+        );
+      }
+      if (
+        allowedThumbprints.size > 0 &&
+        !allowedThumbprints.has(stagedThumbprint)
+      ) {
+        throw new UpdateVerificationError(
+          `Staged Windows ${target.label} signing certificate thumbprint is not allowlisted`,
+        );
+      }
     }
   }
 }

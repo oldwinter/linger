@@ -150,6 +150,7 @@ import {
 } from "./archive-extract.js";
 import {
   DEFAULT_FEED_URL,
+  MAX_MANIFEST_BYTES,
   ManifestError,
   UPDATE_PUBLIC_KEY,
   applyUpdateMirrorUrl,
@@ -452,7 +453,6 @@ const LEGACY_STAGED_PREFIX = ".Linger-update-";
 const LEGACY_OLD_PREFIX = ".Linger-old-";
 const WINDOWS_APPLY_COMMAND = "apply-windows-update";
 const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 
 class DownloadCanceledError extends Error {
@@ -5256,6 +5256,8 @@ export class UpdaterModule implements Module {
     await verifyWindowsAppBundleSignature(
       stagedTarget,
       this.#runningWindowsExecutable(),
+      undefined,
+      { ...(this.#ctx?.log ? { log: this.#ctx.log } : {}) },
     );
   }
 
