@@ -99,6 +99,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The task sidebar's last open tab, per-Room layout state.",
   "features/rooms/task-sidebar/panel-width.ts":
     "The task sidebar's width, layout state.",
+  "features/rooms/task-sidebar/routine-local-draft.ts":
+    "Unsynced Automation drafts are user-authored work scoped to an Account, Tenant and Room. The Automation editor owns resume and explicit discard, so clearing browser preferences must not delete them.",
   "features/rooms/voice-control/voice-control-storage.ts":
     "Voice control's device and session keys, owned by the microphone session and its own disconnect.",
   "features/settings/notification-preferences.ts":
