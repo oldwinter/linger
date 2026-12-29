@@ -428,6 +428,8 @@ class MlxAudioBackend:
             combined = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
             if abs(speed - 1.0) >= 1e-3:
                 combined = _apply_linear_speed(combined, speed)
+            if combined.size == 0:
+                raise RuntimeError("Qwen3-TTS produced empty audio")
             wav_bytes, duration_ms = encode_float32_wav(combined, sample_rate)
             latency_ms = int(round((time.monotonic() - started) * 1000.0))
             return {

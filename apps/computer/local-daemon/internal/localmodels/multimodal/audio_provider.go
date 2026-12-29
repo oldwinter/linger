@@ -4658,6 +4658,9 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			Retryable: false,
 		}
 	}
+	if wavErr := validateASRWAVPayload(wavBytes); wavErr != nil {
+		return localmodels.SpeechTranscribeResult{}, wavErr
+	}
 
 	lang := strings.TrimSpace(req.Language)
 	if len(req.SpokenLanguages) == 1 {
@@ -4729,20 +4732,7 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			completeHTTP = true
 		}
 		if resp.StatusCode != http.StatusOK {
-			var errPayload struct {
-				Code  string `json:"code"`
-				Error string `json:"error"`
-			}
-			_ = json.Unmarshal(body, &errPayload)
-			code := strings.TrimSpace(errPayload.Code)
-			if code == "" {
-				code = "TRANSCRIBE_FAILED"
-			}
-			msg := strings.TrimSpace(errPayload.Error)
-			if msg == "" {
-				msg = fmt.Sprintf("audio worker HTTP %d", resp.StatusCode)
-			}
-			return &localmodels.SpeechTranscribeError{Code: code, Message: msg, Retryable: resp.StatusCode >= 500}
+			return decodeASRWorkerHTTPError(resp.StatusCode, body)
 		}
 		var payload struct {
 			Text            string `json:"text"`
@@ -4934,20 +4924,7 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 			if readErr == nil && leaseCtx.Err() == nil {
 				completeHTTP = true
 			}
-			var errPayload struct {
-				Code  string `json:"code"`
-				Error string `json:"error"`
-			}
-			_ = json.Unmarshal(raw, &errPayload)
-			code := strings.TrimSpace(errPayload.Code)
-			if code == "" {
-				code = "SYNTHESIZE_FAILED"
-			}
-			msg := strings.TrimSpace(errPayload.Error)
-			if msg == "" {
-				msg = fmt.Sprintf("audio worker HTTP %d", resp.StatusCode)
-			}
-			return &localmodels.TtsSynthesizeError{Code: code, Message: msg, Retryable: resp.StatusCode >= 500}
+			return decodeTTSWorkerHTTPError(resp.StatusCode, raw)
 		}
 
 		wavBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, audioMaxWavResponseBytes+1))
@@ -4957,18 +4934,18 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 		if leaseCtx.Err() == nil {
 			completeHTTP = true
 		}
-		if len(wavBytes) == 0 {
-			return &localmodels.TtsSynthesizeError{Code: "SYNTHESIZE_FAILED", Message: "Empty WAV response from audio worker.", Retryable: true}
-		}
-		if len(wavBytes) > audioMaxWavResponseBytes {
-			return &localmodels.TtsSynthesizeError{Code: "AUDIO_TOO_LARGE", Message: "Synthesized WAV exceeds frame limit.", Retryable: false}
+		wavMeta, wavErr := validateSynthesizedWAVResponse(wavBytes)
+		if wavErr != nil {
+			return wavErr
 		}
 
 		sampleRate := entry.SampleRate
 		if sr, parseErr := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-Audio-Sample-Rate")), 10, 64); parseErr == nil && sr >= 8000 {
 			sampleRate = sr
+		} else if wavMeta.sampleRate >= 8000 {
+			sampleRate = uint64(wavMeta.sampleRate)
 		}
-		durSec := 0.0
+		durSec := wavMeta.durationSeconds
 		if dms, parseErr := strconv.ParseFloat(strings.TrimSpace(resp.Header.Get("X-Audio-Duration-Ms")), 64); parseErr == nil && dms > 0 {
 			durSec = dms / 1000.0
 		}
@@ -5140,20 +5117,7 @@ func (p *AudioProvider) SynthesizeStream(
 			if readErr == nil && leaseCtx.Err() == nil {
 				completeHTTP = true
 			}
-			var errPayload struct {
-				Code  string `json:"code"`
-				Error string `json:"error"`
-			}
-			_ = json.Unmarshal(raw, &errPayload)
-			code := strings.TrimSpace(errPayload.Code)
-			if code == "" {
-				code = "SYNTHESIZE_FAILED"
-			}
-			msg := strings.TrimSpace(errPayload.Error)
-			if msg == "" {
-				msg = fmt.Sprintf("audio worker HTTP %d", resp.StatusCode)
-			}
-			return &localmodels.TtsSynthesizeError{Code: code, Message: msg, Retryable: resp.StatusCode >= 500}
+			return decodeTTSWorkerHTTPError(resp.StatusCode, raw)
 		}
 
 		sampleRate := entry.SampleRate
@@ -5227,8 +5191,17 @@ func (p *AudioProvider) SynthesizeStream(
 				if errors.Is(rErr, io.EOF) {
 					break
 				}
-				return rErr
+				return &localmodels.TtsSynthesizeError{
+					Code:      "SYNTHESIZE_READ_FAILED",
+					Message:   rErr.Error(),
+					Retryable: chunkCount == 0,
+				}
 			}
+		}
+
+		if streamErr := validatePCM16StreamEnd(len(pending), totalBytes, chunkCount); streamErr != nil {
+			completeHTTP = leaseCtx.Err() == nil
+			return streamErr
 		}
 
 		p.mu.Lock()

@@ -1,8 +1,10 @@
 package multimodal
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -172,7 +174,7 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 				return
 			}
 			w.Header().Set("Content-Type", "audio/wav")
-			_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+			_, _ = w.Write(makeValidTestPCM16WAV())
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -240,7 +242,7 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 	asrRes, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDQwen3ASR8Bit,
 		Language:       "zh",
-		AudioWavBase64: base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+		AudioWavBase64: base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV()),
 	})
 	if err != nil {
 		t.Fatalf("Transcribe failed: %v", err)
@@ -256,7 +258,7 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 		ModelID:          ModelIDQwen3ASR8Bit,
 		SpokenLanguages:  []string{"ja"},
 		CustomVocabulary: []string{"SECRET_VOCAB_NOOP"},
-		AudioWavBase64:   base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+		AudioWavBase64:   base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV()),
 	}); err != nil {
 		t.Fatalf("Transcribe single spoken language + vocab no-op failed: %v", err)
 	}
@@ -270,7 +272,7 @@ func TestAudioProviderAirgapBlocksDownloadAndInferenceUsesLoopbackAuthAndArbiter
 		ModelID:          ModelIDQwen3ASR8Bit,
 		SpokenLanguages:  []string{"zh", "en"},
 		CustomVocabulary: []string{"oMLX", "LingerX"},
-		AudioWavBase64:   base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+		AudioWavBase64:   base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV()),
 	}); err != nil {
 		t.Fatalf("Transcribe multi spoken languages + vocab no-op failed: %v", err)
 	}
@@ -515,7 +517,7 @@ func TestP1_1_PreflightBlocksEmptyWeightsAndMissingEngineWithoutEvictingLLMOrSpa
 
 	_, asrErr := provMLX.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDQwen3ASR8Bit,
-		AudioWavBase64: base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVE")),
+		AudioWavBase64: base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV()),
 	})
 	var spErr *localmodels.SpeechTranscribeError
 	if !errors.As(asrErr, &spErr) || spErr.Code != "ENGINE_NOT_INSTALLED" {
@@ -824,7 +826,7 @@ func TestP1_3_SharedArbiterBlocksMLXAudioDuringVideoExclusiveLeaseAndEvictsResid
 	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	_, blockedErr := prov.Transcribe(shortCtx, localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDQwen3ASR8Bit,
-		AudioWavBase64: base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVE")),
+		AudioWavBase64: base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV()),
 	})
 	cancel()
 	if blockedErr == nil {
@@ -835,7 +837,7 @@ func TestP1_3_SharedArbiterBlocksMLXAudioDuringVideoExclusiveLeaseAndEvictsResid
 	videoLease.Release()
 	res, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDQwen3ASR8Bit,
-		AudioWavBase64: base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVE")),
+		AudioWavBase64: base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV()),
 	})
 	if err != nil || res.Text != "ok" {
 		t.Fatalf("expected MLX audio to succeed after video lease release, got res=%+v err=%v", res, err)
@@ -956,7 +958,7 @@ func TestP1_6_ColdStartRechecksHardwareAccelGenAndDiscardsStaleWorker(t *testing
 		w.Header().Set("X-Audio-Voice", "lx_kokoro_zf_001")
 		w.Header().Set("X-Effective-Device", "cpu")
 		w.Header().Set("Content-Type", "audio/wav")
-		_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		_, _ = w.Write(makeValidTestPCM16WAV())
 	}))
 	defer srv.Close()
 
@@ -1096,7 +1098,7 @@ func TestP2_PlatformConsistencyDefaultsAndAirgapLedger(t *testing.T) {
 		w.Header().Set("Content-Type", "audio/wav")
 		w.Header().Set("X-Audio-Sample-Rate", "24000")
 		w.Header().Set("X-Audio-Voice", body.Voice)
-		_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		_, _ = w.Write(makeValidTestPCM16WAV())
 	}))
 	defer srv.Close()
 
@@ -1603,7 +1605,7 @@ func TestRound2_P1_4_AtomicHardwareAccelSamplingPreventsStaleGenMismatch(t *test
 		w.Header().Set("X-Audio-Voice", "lx_kokoro_zf_001")
 		w.Header().Set("X-Effective-Device", "cpu")
 		w.Header().Set("Content-Type", "audio/wav")
-		_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		_, _ = w.Write(makeValidTestPCM16WAV())
 	}))
 	defer srv.Close()
 
@@ -1916,5 +1918,821 @@ echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
 				}
 			}
 		})
+	}
+}
+
+func buildTestRIFFWAV(
+	audioFormat uint16,
+	numChannels uint16,
+	sampleRate uint32,
+	bitsPerSample uint16,
+	blockAlignOverride *uint16,
+	declaredDataSize uint32,
+	actualData []byte,
+	riffSizeOverride *uint32,
+	trailing []byte,
+) []byte {
+	sampWidth := uint16(0)
+	if bitsPerSample > 0 {
+		sampWidth = bitsPerSample / 8
+	}
+	blockAlign := numChannels * sampWidth
+	if blockAlignOverride != nil {
+		blockAlign = *blockAlignOverride
+	}
+	byteRate := sampleRate * uint32(blockAlign)
+
+	riffSize := uint32(36) + declaredDataSize
+	if riffSizeOverride != nil {
+		riffSize = *riffSizeOverride
+	}
+
+	out := make([]byte, 0, 44+len(actualData)+len(trailing))
+	putU16 := func(v uint16) {
+		out = append(out, byte(v), byte(v>>8))
+	}
+	putU32 := func(v uint32) {
+		out = append(out, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+	}
+
+	out = append(out, 'R', 'I', 'F', 'F')
+	putU32(riffSize)
+	out = append(out, 'W', 'A', 'V', 'E')
+	out = append(out, 'f', 'm', 't', ' ')
+	putU32(16)
+	putU16(audioFormat)
+	putU16(numChannels)
+	putU32(sampleRate)
+	putU32(byteRate)
+	putU16(blockAlign)
+	putU16(bitsPerSample)
+	out = append(out, 'd', 'a', 't', 'a')
+	putU32(declaredDataSize)
+	out = append(out, actualData...)
+	out = append(out, trailing...)
+	return out
+}
+
+func makeValidTestPCM16WAV() []byte {
+	return buildTestRIFFWAV(1, 1, 16000, 16, nil, 4, []byte{1, 0, 2, 0}, nil, nil)
+}
+
+func TestPostP05_TranscribeRejectsTruncatedUnalignedInvalidAndZeroFrameWAVBeforeArbiter(t *testing.T) {
+	t.Parallel()
+
+	var workerStarts atomic.Int32
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"should-not-be-called","language":"en","duration_ms":100,"effective_device":"metal"}`))
+	}))
+	defer srv.Close()
+
+	llm := &stubArbiterLLM{
+		loaded: []LoadedModelInfo{{ID: "qwen3-14b-q4", Engine: "omlx", MemoryBytes: 14 << 30, State: "loaded"}},
+	}
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+		PinnedBytes:          1 << 30,
+		LLM:                  llm,
+	})
+	defer arb.Close()
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		Arbiter:        arb,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			workerStarts.Add(1)
+			return &managedAudioWorker{
+				engine:      engine,
+				baseURL:     srv.URL,
+				bearerToken: "tok-wav-validation-1234",
+				useGPU:      useGPU,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	defer func() { _ = prov.Close(context.Background()) }()
+
+	badAlign := uint16(2)
+	forgedRiff := uint32(36 + 20)
+	cases := []struct {
+		name string
+		wav  []byte
+	}{
+		{
+			name: "truncated_header_only_declares_32000_bytes",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 16, nil, 32000, nil, nil, nil),
+		},
+		{
+			name: "truncated_20_of_32000_bytes",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 16, nil, 32000, make([]byte, 20), nil, nil),
+		},
+		{
+			name: "forged_riff_size_with_truncated_data_chunk",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 16, nil, 32000, make([]byte, 20), &forgedRiff, nil),
+		},
+		{
+			name: "non_frame_aligned_mono_pcm16_odd_5_bytes",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 16, nil, 5, make([]byte, 5), nil, nil),
+		},
+		{
+			name: "non_frame_aligned_stereo_pcm16_6_bytes",
+			wav:  buildTestRIFFWAV(1, 2, 16000, 16, nil, 6, make([]byte, 6), nil, nil),
+		},
+		{
+			name: "trailing_unaligned_bytes_after_riff",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 16, nil, 4, []byte{1, 0, 2, 0}, nil, []byte{0xaa, 0xbb, 0xcc}),
+		},
+		{
+			name: "zero_audio_frames",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 16, nil, 0, nil, nil, nil),
+		},
+		{
+			name: "channels_zero",
+			wav:  buildTestRIFFWAV(1, 0, 16000, 16, &badAlign, 4, make([]byte, 4), nil, nil),
+		},
+		{
+			name: "bits_per_sample_zero",
+			wav:  buildTestRIFFWAV(1, 1, 16000, 0, &badAlign, 4, make([]byte, 4), nil, nil),
+		},
+		{
+			name: "sample_rate_zero",
+			wav:  buildTestRIFFWAV(1, 1, 0, 16, nil, 4, make([]byte, 4), nil, nil),
+		},
+		{
+			name: "block_align_mismatch",
+			wav:  buildTestRIFFWAV(1, 2, 16000, 16, &badAlign, 8, make([]byte, 8), nil, nil),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, trErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+				ModelID:        ModelIDQwen3ASR8Bit,
+				AudioWavBase64: base64.StdEncoding.EncodeToString(tc.wav),
+			})
+			var spErr *localmodels.SpeechTranscribeError
+			if !errors.As(trErr, &spErr) || spErr.Code != "INVALID_AUDIO" || spErr.Retryable {
+				t.Fatalf("%s: Transcribe err = %v (spErr=%+v), want non-retryable INVALID_AUDIO", tc.name, trErr, spErr)
+			}
+		})
+	}
+
+	llm.mu.Lock()
+	evictions := len(llm.unloaded)
+	llm.mu.Unlock()
+	if evictions != 0 {
+		t.Fatalf("corrupt WAV must not trigger MemoryArbiter LLM eviction, got %d evictions", evictions)
+	}
+	if workerStarts.Load() != 0 || httpCalls.Load() != 0 {
+		t.Fatalf("corrupt WAV must fail before worker spawn/HTTP: starts=%d httpCalls=%d", workerStarts.Load(), httpCalls.Load())
+	}
+}
+
+func TestPostP05_TtsRejectsOddByteStreamEOFAndZeroSampleResponses(t *testing.T) {
+	t.Parallel()
+
+	var mode atomic.Value
+	mode.Store("odd_5_bytes_stream")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/tts/synthesize" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		curMode, _ := mode.Load().(string)
+		w.Header().Set("X-Audio-Sample-Rate", "24000")
+		w.Header().Set("X-Audio-Voice", "lx_kokoro_zf_001")
+		w.Header().Set("X-Effective-Device", "cpu")
+		switch curMode {
+		case "odd_5_bytes_stream":
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = w.Write([]byte{1, 2, 3, 4, 5})
+		case "odd_1_byte_stream":
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = w.Write([]byte{0x7f})
+		case "zero_sample_stream":
+			w.Header().Set("Content-Type", "audio/pcm")
+			w.WriteHeader(http.StatusOK)
+		case "zero_frame_header_only_wav":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(buildTestRIFFWAV(1, 1, 24000, 16, nil, 0, nil, nil, nil))
+		case "truncated_wav_batch":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(buildTestRIFFWAV(1, 1, 24000, 16, nil, 100, []byte{1, 0, 2, 0}, nil, nil))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			return &managedAudioWorker{
+				engine:      engine,
+				baseURL:     srv.URL,
+				bearerToken: "tok-tts-eof-guard-1234",
+				useGPU:      useGPU,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	defer func() { _ = prov.Close(context.Background()) }()
+
+	// 1a. Streaming PCM16 ending on 5 bytes (2 samples + 1 hanging byte) MUST fail (non-retryable after chunk emitted).
+	mode.Store("odd_5_bytes_stream")
+	var chunks5 int
+	_, err = prov.SynthesizeStream(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "odd 5 bytes",
+	}, func(_ localmodels.TtsStreamMeta, pcm []byte) error {
+		if len(pcm)%2 != 0 {
+			t.Fatalf("emitted chunk must be even-length, got %d", len(pcm))
+		}
+		chunks5++
+		return nil
+	})
+	var ttsErr *localmodels.TtsSynthesizeError
+	if !errors.As(err, &ttsErr) || ttsErr.Retryable {
+		t.Fatalf("odd 5-byte PCM16 stream err = %v (ttsErr=%+v), want non-retryable TtsSynthesizeError", err, ttsErr)
+	}
+	if chunks5 != 1 {
+		t.Fatalf("expected 1 even chunk before odd-EOF rejection, got %d", chunks5)
+	}
+
+	// 1b. Streaming PCM16 ending on 1 byte (0 complete samples + 1 hanging byte) MUST fail (retryable=true, 0 chunks).
+	mode.Store("odd_1_byte_stream")
+	var chunks1 int
+	_, err = prov.SynthesizeStream(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "odd 1 byte",
+	}, func(_ localmodels.TtsStreamMeta, _ []byte) error {
+		chunks1++
+		return nil
+	})
+	ttsErr = nil
+	if !errors.As(err, &ttsErr) || !ttsErr.Retryable {
+		t.Fatalf("odd 1-byte PCM16 stream err = %v (ttsErr=%+v), want retryable TtsSynthesizeError", err, ttsErr)
+	}
+	if chunks1 != 0 {
+		t.Fatalf("expected 0 chunks for 1-byte odd PCM16 stream, got %d", chunks1)
+	}
+
+	// 2a. Streaming PCM16 reaching EOF with 0 audio samples MUST fail with SYNTHESIZE_EMPTY_AUDIO.
+	mode.Store("zero_sample_stream")
+	_, err = prov.SynthesizeStream(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "empty stream",
+	}, func(_ localmodels.TtsStreamMeta, _ []byte) error {
+		t.Fatal("unexpected chunk on empty stream")
+		return nil
+	})
+	ttsErr = nil
+	if !errors.As(err, &ttsErr) || ttsErr.Code != "SYNTHESIZE_EMPTY_AUDIO" || !ttsErr.Retryable {
+		t.Fatalf("zero-sample PCM16 stream err = %v (ttsErr=%+v), want retryable SYNTHESIZE_EMPTY_AUDIO", err, ttsErr)
+	}
+
+	// 2b. Batch WAV synthesis returning 44-byte header-only WAV (0 frames) MUST fail with SYNTHESIZE_EMPTY_AUDIO.
+	mode.Store("zero_frame_header_only_wav")
+	_, err = prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "zero frame wav",
+	})
+	ttsErr = nil
+	if !errors.As(err, &ttsErr) || ttsErr.Code != "SYNTHESIZE_EMPTY_AUDIO" || !ttsErr.Retryable {
+		t.Fatalf("header-only 0-frame WAV err = %v (ttsErr=%+v), want retryable SYNTHESIZE_EMPTY_AUDIO", err, ttsErr)
+	}
+
+	// 2c. Batch WAV synthesis returning truncated WAV (declares 100 bytes, only 4 bytes present) MUST fail.
+	mode.Store("truncated_wav_batch")
+	_, err = prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "truncated wav",
+	})
+	ttsErr = nil
+	if !errors.As(err, &ttsErr) {
+		t.Fatalf("truncated batch WAV err = %v, want TtsSynthesizeError", err)
+	}
+}
+
+var (
+	testGUIDSubFormatPCM = []byte{
+		0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+		0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+	}
+	testGUIDSubFormatIEEEFloat = []byte{
+		0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+		0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+	}
+)
+
+type extensibleWAVTestSpec struct {
+	audioFormat        uint16
+	numChannels        uint16
+	sampleRate         uint32
+	bitsPerSample      uint16
+	blockAlignOverride *uint16
+	cbSize             uint16
+	validBitsPerSample *uint16
+	channelMask        uint32
+	subFormatGUID      []byte
+	extraFmtBytes      []byte
+	rawFmtOverride     []byte
+	preDataChunks      []byte
+	declaredDataSize   uint32
+	actualData         []byte
+	riffSizeOverride   *uint32
+}
+
+func buildExtensibleOrStreamingWAV(spec extensibleWAVTestSpec) []byte {
+	sampWidth := uint16(0)
+	if spec.bitsPerSample > 0 {
+		sampWidth = spec.bitsPerSample / 8
+	}
+	blockAlign := spec.numChannels * sampWidth
+	if spec.blockAlignOverride != nil {
+		blockAlign = *spec.blockAlignOverride
+	}
+	byteRate := spec.sampleRate * uint32(blockAlign)
+
+	putU16 := func(buf []byte, v uint16) []byte {
+		return append(buf, byte(v), byte(v>>8))
+	}
+	putU32 := func(buf []byte, v uint32) []byte {
+		return append(buf, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+	}
+
+	var fmtPayload []byte
+	switch {
+	case spec.rawFmtOverride != nil:
+		fmtPayload = append(fmtPayload, spec.rawFmtOverride...)
+	case spec.audioFormat == 1:
+		fmtPayload = putU16(fmtPayload, spec.audioFormat)
+		fmtPayload = putU16(fmtPayload, spec.numChannels)
+		fmtPayload = putU32(fmtPayload, spec.sampleRate)
+		fmtPayload = putU32(fmtPayload, byteRate)
+		fmtPayload = putU16(fmtPayload, blockAlign)
+		fmtPayload = putU16(fmtPayload, spec.bitsPerSample)
+	default:
+		validBits := spec.bitsPerSample
+		if spec.validBitsPerSample != nil {
+			validBits = *spec.validBitsPerSample
+		}
+		guid := spec.subFormatGUID
+		if guid == nil {
+			guid = testGUIDSubFormatPCM
+		}
+		fmtPayload = putU16(fmtPayload, spec.audioFormat)
+		fmtPayload = putU16(fmtPayload, spec.numChannels)
+		fmtPayload = putU32(fmtPayload, spec.sampleRate)
+		fmtPayload = putU32(fmtPayload, byteRate)
+		fmtPayload = putU16(fmtPayload, blockAlign)
+		fmtPayload = putU16(fmtPayload, spec.bitsPerSample)
+		fmtPayload = putU16(fmtPayload, spec.cbSize)
+		fmtPayload = putU16(fmtPayload, validBits)
+		fmtPayload = putU32(fmtPayload, spec.channelMask)
+		fmtPayload = append(fmtPayload, guid...)
+		fmtPayload = append(fmtPayload, spec.extraFmtBytes...)
+	}
+
+	var body []byte
+	body = append(body, 'W', 'A', 'V', 'E')
+	body = append(body, 'f', 'm', 't', ' ')
+	body = putU32(body, uint32(len(fmtPayload)))
+	body = append(body, fmtPayload...)
+	if len(fmtPayload)%2 == 1 {
+		body = append(body, 0)
+	}
+	body = append(body, spec.preDataChunks...)
+	body = append(body, 'd', 'a', 't', 'a')
+	body = putU32(body, spec.declaredDataSize)
+	body = append(body, spec.actualData...)
+
+	riffSize := uint32(len(body))
+	if spec.riffSizeOverride != nil {
+		riffSize = *spec.riffSizeOverride
+	}
+
+	out := make([]byte, 0, 8+len(body))
+	out = append(out, 'R', 'I', 'F', 'F')
+	out = putU32(out, riffSize)
+	out = append(out, body...)
+	return out
+}
+
+func TestPostP05_R2_WaveFormatExtensibleAndUnknownSizeWAVMatrix(t *testing.T) {
+	t.Parallel()
+
+	u16Ptr := func(v uint16) *uint16 { return &v }
+	u32Ptr := func(v uint32) *uint32 { return &v }
+
+	listChunk := []byte{'L', 'I', 'S', 'T', 4, 0, 0, 0, 'I', 'N', 'F', 'O'}
+	junkUnknown := []byte{'J', 'U', 'N', 'K', 0xff, 0xff, 0xff, 0xff}
+
+	validCases := []struct {
+		name       string
+		wav        []byte
+		wantFrames uint64
+	}{
+		{
+			name: "extensible_pcm16_mono",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        1,
+				sampleRate:         16000,
+				bitsPerSample:      16,
+				cbSize:             22,
+				validBitsPerSample: u16Ptr(16),
+				declaredDataSize:   8,
+				actualData:         []byte{0, 0x40, 0, 0xc0, 0, 0x20, 0, 0xe0},
+			}),
+			wantFrames: 4,
+		},
+		{
+			name: "extensible_pcm24_stereo_valid_20_bits",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        2,
+				sampleRate:         16000,
+				bitsPerSample:      24,
+				cbSize:             22,
+				validBitsPerSample: u16Ptr(20),
+				channelMask:        0x3,
+				declaredDataSize:   12,
+				actualData:         make([]byte, 12),
+			}),
+			wantFrames: 2,
+		},
+		{
+			name: "extensible_pcm24_valid_bits_zero_default",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        1,
+				sampleRate:         16000,
+				bitsPerSample:      24,
+				cbSize:             22,
+				validBitsPerSample: u16Ptr(0),
+				declaredDataSize:   6,
+				actualData:         make([]byte, 6),
+			}),
+			wantFrames: 2,
+		},
+		{
+			name: "extensible_pcm32_mono_valid_24_bits",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        1,
+				sampleRate:         16000,
+				bitsPerSample:      32,
+				cbSize:             22,
+				validBitsPerSample: u16Ptr(24),
+				declaredDataSize:   8,
+				actualData:         make([]byte, 8),
+			}),
+			wantFrames: 2,
+		},
+		{
+			name: "extensible_pcm8_mono_extra_cb_bytes",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        1,
+				sampleRate:         16000,
+				bitsPerSample:      8,
+				cbSize:             30,
+				validBitsPerSample: u16Ptr(8),
+				extraFmtBytes:      make([]byte, 8),
+				declaredDataSize:   4,
+				actualData:         []byte{0xc0, 0x40, 0xa0, 0x60},
+			}),
+			wantFrames: 4,
+		},
+		{
+			name: "streaming_both_riff_and_data_0xffffffff_with_list_chunk",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				preDataChunks:    listChunk,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       make([]byte, 8),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+			wantFrames: 4,
+		},
+		{
+			name: "streaming_riff_0xffffffff_known_data_size",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      2,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				declaredDataSize: 8,
+				actualData:       make([]byte, 8),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+			wantFrames: 2,
+		},
+		{
+			name: "streaming_known_riff_data_0xffffffff",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       make([]byte, 4),
+			}),
+			wantFrames: 2,
+		},
+		{
+			name: "streaming_extensible_pcm24_both_0xffffffff",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      0xFFFE,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    24,
+				cbSize:           22,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       make([]byte, 6),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+			wantFrames: 2,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			meta, err := validateWAVPayload(tc.wav, audioMaxASRRequestBytes, audioMaxASRDurationSeconds)
+			if err != nil {
+				t.Fatalf("validateWAVPayload(%s) unexpected error: %v", tc.name, err)
+			}
+			if meta.numFrames != tc.wantFrames {
+				t.Fatalf("validateWAVPayload(%s) numFrames = %d, want %d", tc.name, meta.numFrames, tc.wantFrames)
+			}
+		})
+	}
+
+	truncExt16 := buildTestRIFFWAV(0xFFFE, 1, 16000, 16, nil, 4, []byte{1, 0, 2, 0}, nil, nil)
+	truncExt38Fmt := make([]byte, 38)
+	binary.LittleEndian.PutUint16(truncExt38Fmt[0:2], 0xFFFE)
+	binary.LittleEndian.PutUint16(truncExt38Fmt[2:4], 1)
+	binary.LittleEndian.PutUint32(truncExt38Fmt[4:8], 16000)
+	binary.LittleEndian.PutUint32(truncExt38Fmt[8:12], 32000)
+	binary.LittleEndian.PutUint16(truncExt38Fmt[12:14], 2)
+	binary.LittleEndian.PutUint16(truncExt38Fmt[14:16], 16)
+	binary.LittleEndian.PutUint16(truncExt38Fmt[16:18], 22)
+	binary.LittleEndian.PutUint16(truncExt38Fmt[18:20], 16)
+	copy(truncExt38Fmt[24:38], testGUIDSubFormatPCM[:14])
+
+	invalidCases := []struct {
+		name string
+		wav  []byte
+	}{
+		{
+			name: "extensible_ieee_float_guid_rejected",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      0xFFFE,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    32,
+				cbSize:           22,
+				subFormatGUID:    testGUIDSubFormatIEEEFloat,
+				declaredDataSize: 8,
+				actualData:       make([]byte, 8),
+			}),
+		},
+		{
+			name: "extensible_unknown_guid_rejected",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      0xFFFE,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				cbSize:           22,
+				subFormatGUID:    bytes.Repeat([]byte{0x99}, 16),
+				declaredDataSize: 4,
+				actualData:       make([]byte, 4),
+			}),
+		},
+		{
+			name: "extensible_truncated_fmt_16_bytes",
+			wav:  truncExt16,
+		},
+		{
+			name: "extensible_truncated_fmt_38_bytes",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				rawFmtOverride:   truncExt38Fmt,
+				declaredDataSize: 4,
+				actualData:       make([]byte, 4),
+			}),
+		},
+		{
+			name: "extensible_cb_size_under_22",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      0xFFFE,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				cbSize:           20,
+				declaredDataSize: 4,
+				actualData:       make([]byte, 4),
+			}),
+		},
+		{
+			name: "extensible_cb_size_exceeds_fmt_chunk",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      0xFFFE,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				cbSize:           26,
+				declaredDataSize: 4,
+				actualData:       make([]byte, 4),
+			}),
+		},
+		{
+			name: "extensible_valid_bits_exceeds_container_bits",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        1,
+				sampleRate:         16000,
+				bitsPerSample:      16,
+				cbSize:             22,
+				validBitsPerSample: u16Ptr(24),
+				declaredDataSize:   4,
+				actualData:         make([]byte, 4),
+			}),
+		},
+		{
+			name: "extensible_pcm24_block_align_mismatch",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:        0xFFFE,
+				numChannels:        2,
+				sampleRate:         16000,
+				bitsPerSample:      24,
+				blockAlignOverride: u16Ptr(4),
+				cbSize:             22,
+				declaredDataSize:   12,
+				actualData:         make([]byte, 12),
+			}),
+		},
+		{
+			name: "unknown_data_zero_bytes",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       nil,
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+		},
+		{
+			name: "unknown_data_odd_bytes_pcm16",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       make([]byte, 5),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+		},
+		{
+			name: "unknown_data_partial_frame_stereo_pcm16",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      2,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       make([]byte, 6),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+		},
+		{
+			name: "unknown_data_partial_frame_mono_pcm24",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      0xFFFE,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    24,
+				cbSize:           22,
+				declaredDataSize: 0xFFFFFFFF,
+				actualData:       make([]byte, 5),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+		},
+		{
+			name: "unknown_riff_truncated_known_data",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				declaredDataSize: 16,
+				actualData:       make([]byte, 4),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+		},
+		{
+			name: "non_data_chunk_0xffffffff_rejected",
+			wav: buildExtensibleOrStreamingWAV(extensibleWAVTestSpec{
+				audioFormat:      1,
+				numChannels:      1,
+				sampleRate:       16000,
+				bitsPerSample:    16,
+				preDataChunks:    junkUnknown,
+				declaredDataSize: 4,
+				actualData:       make([]byte, 4),
+				riffSizeOverride: u32Ptr(0xFFFFFFFF),
+			}),
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			if _, err := validateWAVPayload(tc.wav, audioMaxASRRequestBytes, audioMaxASRDurationSeconds); err == nil {
+				t.Fatalf("validateWAVPayload(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	// End-to-end AudioProvider.Transcribe verification: valid extensible + 0xFFFFFFFF WAVs
+	// reach the worker, while invalid extensible + partial-frame 0xFFFFFFFF WAVs fail fast
+	// with non-retryable INVALID_AUDIO before MemoryArbiter eviction.
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/asr/transcribe" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		httpHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":250,"effective_device":"cpu"}`))
+	}))
+	defer srv.Close()
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			return &managedAudioWorker{
+				engine:      engine,
+				baseURL:     srv.URL,
+				bearerToken: "tok-r2-wav-matrix-1234",
+				useGPU:      useGPU,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	defer func() { _ = prov.Close(context.Background()) }()
+
+	for _, tc := range validCases {
+		res, trErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+			ModelID:        ModelIDFunASRNano,
+			AudioWavBase64: base64.StdEncoding.EncodeToString(tc.wav),
+		})
+		if trErr != nil || res.Text != "ok" {
+			t.Fatalf("Transcribe(%s) = (%+v, %v), want ok", tc.name, res, trErr)
+		}
+	}
+	if got := int(httpHits.Load()); got != len(validCases) {
+		t.Fatalf("worker HTTP hits = %d, want %d", got, len(validCases))
+	}
+
+	for _, tc := range invalidCases {
+		_, trErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+			ModelID:        ModelIDFunASRNano,
+			AudioWavBase64: base64.StdEncoding.EncodeToString(tc.wav),
+		})
+		var spErr *localmodels.SpeechTranscribeError
+		if !errors.As(trErr, &spErr) || spErr.Code != "INVALID_AUDIO" || spErr.Retryable {
+			t.Fatalf("Transcribe(%s) err = %v (spErr=%+v), want non-retryable INVALID_AUDIO", tc.name, trErr, spErr)
+		}
+	}
+	if got := int(httpHits.Load()); got != len(validCases) {
+		t.Fatalf("invalid WAVs must not reach worker HTTP: hits=%d, want %d", got, len(validCases))
 	}
 }
