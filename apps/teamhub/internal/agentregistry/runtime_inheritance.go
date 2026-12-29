@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -277,6 +278,19 @@ func ResolveInheritedAgentRuntimeInTx(
 	}, nil
 }
 
+// EffectiveRegistrationOwner resolves the canonical effective Human owner of an
+// Agent registration: user_artifact_owner_actor_id, falling back to
+// represented_human_actor_id and then created_by_actor_id.
+func EffectiveRegistrationOwner(userArtifactOwner, representedHuman pgtype.Text, createdBy string) string {
+	if userArtifactOwner.Valid && userArtifactOwner.String != "" {
+		return userArtifactOwner.String
+	}
+	if representedHuman.Valid && representedHuman.String != "" {
+		return representedHuman.String
+	}
+	return createdBy
+}
+
 func resolveBaseInheritedRuntimeInTx(
 	ctx context.Context,
 	queries *store.Queries,
@@ -290,8 +304,9 @@ func resolveBaseInheritedRuntimeInTx(
 		if err != nil {
 			return httpapi.AgentRuntimeConfig{}, false, "", err
 		}
-		// Strictly enforce same-Tenant, same-Sponsor, active caller ownership.
-		if caller.Status != "active" || caller.TenantID != tenantID || caller.CreatedByActorID != sponsorActorID {
+		// Strictly enforce same-Tenant, same-effective-owner, active caller ownership.
+		if caller.Status != "active" || caller.TenantID != tenantID ||
+			EffectiveRegistrationOwner(caller.UserArtifactOwnerActorID, caller.RepresentedHumanActorID, caller.CreatedByActorID) != sponsorActorID {
 			return httpapi.AgentRuntimeConfig{}, false, "", collaboration.ErrAgentSponsorRequired
 		}
 
@@ -414,7 +429,8 @@ func effectiveRuntimeFromInheritanceRowInTx(
 	tenantID, sponsorActorID string,
 	row store.GetAgentRuntimeInheritanceSourceRow,
 ) (httpapi.AgentRuntimeConfig, bool, error) {
-	if row.Status != "active" || row.TenantID != tenantID || row.CreatedByActorID != sponsorActorID {
+	if row.Status != "active" || row.TenantID != tenantID ||
+		EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != sponsorActorID {
 		return httpapi.AgentRuntimeConfig{}, false, nil
 	}
 	cfg, ok := EffectiveRuntimeFromSourceRow(row)

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -734,6 +735,24 @@ func seedMLXAudioModelOnDisk(t *testing.T, baseDir, toolsDir, dirName string) {
 	}
 }
 
+// minimalTestPCM16WAV returns a valid 48-byte 16 kHz mono 16-bit PCM RIFF/WAVE
+// fixture (44-byte header + 2 real PCM16 frames) so ASR tests exercising
+// downstream MemoryArbiter admission pass pre-admission WAV integrity checks.
+func minimalTestPCM16WAV() []byte {
+	return []byte{
+		'R', 'I', 'F', 'F', 40, 0, 0, 0, 'W', 'A', 'V', 'E',
+		'f', 'm', 't', ' ', 16, 0, 0, 0,
+		1, 0, // PCM format tag (0x0001)
+		1, 0, // 1 channel (mono)
+		0x80, 0x3e, 0, 0, // 16000 Hz sample rate
+		0x00, 0x7d, 0, 0, // 32000 byte rate (16000 * 1 * 2)
+		2, 0, // block align (1 * 2)
+		16, 0, // 16 bits per sample
+		'd', 'a', 't', 'a', 4, 0, 0, 0,
+		1, 0, 2, 0, // 2 PCM16 frames
+	}
+}
+
 type realAudioSpeechBridge struct {
 	provider *multimodal.AudioProvider
 }
@@ -755,7 +774,7 @@ func (b realAudioSpeechBridge) Transcribe(ctx context.Context, req unifiedgatewa
 	_, err := b.provider.Transcribe(ctx, localmodels.SpeechTranscribeRequest{
 		ModelID:        req.ModelID,
 		Language:       req.Language,
-		AudioWavBase64: "UklGRiQAAABXQVZFZm10IA==",
+		AudioWavBase64: base64.StdEncoding.EncodeToString(req.Audio),
 	})
 	if err != nil {
 		if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
@@ -955,7 +974,7 @@ func TestR3_P2_9_RealMLXBudgetRefusalReturnsSanitizedHTTP503WithRetryAfter(t *te
 	mw := multipart.NewWriter(&mpBuf)
 	_ = mw.WriteField("model", multimodal.ModelIDQwen3ASR8Bit)
 	fw, _ := mw.CreateFormFile("file", "clip.wav")
-	_, _ = fw.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	_, _ = fw.Write(minimalTestPCM16WAV())
 	_ = mw.Close()
 	asrReq, _ := http.NewRequest(http.MethodPost, st.BaseURL+"/audio/transcriptions", &mpBuf)
 	asrReq.Header.Set("Authorization", "Bearer "+apiKey)

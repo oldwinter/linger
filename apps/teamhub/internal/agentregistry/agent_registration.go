@@ -545,6 +545,31 @@ func optionalString(value *string) string {
 	return *value
 }
 
+func agentRegistrationFromFullRow(row store.GetAgentRegistrationRow) store.AgentRegistration {
+	return store.AgentRegistration{
+		ActorID: row.ActorID, TenantID: row.TenantID,
+		AgentManagementID: row.AgentManagementID, Status: row.Status,
+		Description: row.Description, AvatarKey: row.AvatarKey, ConfigurationRevision: row.ConfigurationRevision,
+		RuntimeConfigurationRevision: row.RuntimeConfigurationRevision,
+		AssignmentRevision:           row.AssignmentRevision,
+		Instructions:                 row.Instructions, RuntimeModel: row.RuntimeModel,
+		RuntimeReasoningEffort: row.RuntimeReasoningEffort,
+		ComputerID:             row.ComputerID,
+		LocalRuntimeType:       row.LocalRuntimeType, WorkspaceGrantID: row.WorkspaceGrantID,
+		CreatedByActorID:         row.CreatedByActorID,
+		RepresentedHumanActorID:  row.RepresentedHumanActorID,
+		UserArtifactOwnerActorID: row.UserArtifactOwnerActorID,
+		VisibilityScope:          row.VisibilityScope,
+		AgentType:                row.AgentType,
+		CreatedAt:                row.CreatedAt, UpdatedAt: row.UpdatedAt,
+		FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
+		ArchivedAt:              row.ArchivedAt,
+		ArchivedByActorID:       row.ArchivedByActorID,
+		HelperPurpose:           row.HelperPurpose,
+		HelperRule:              row.HelperRule,
+	}
+}
+
 func agentRegistrationFromRow(row store.GetAgentRegistrationByActorRow) store.AgentRegistration {
 	return store.AgentRegistration{
 		ActorID: row.ActorID, TenantID: row.TenantID,

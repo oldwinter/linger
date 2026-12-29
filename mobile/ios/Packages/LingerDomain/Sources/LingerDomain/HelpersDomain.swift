@@ -65,6 +65,7 @@ public enum HelpersNavDestination: Hashable, Sendable {
     case worldRadio
     case pinnedCards
     case personalPulse
+    case voiceVocabulary
     case settingsDetail(SettingsDetailSection)
 }
 

@@ -334,6 +334,12 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/personal-pulse/curation"},
 	{"PUT", "/v0/tenants/:/personal-pulse/curation"},
 	{"POST", "/v0/tenants/:/personal-pulse/ideas"},
+	// Personal Vocabulary, read-only Wiki suggestions, and decoupled voice languages.
+	// PATCH is strictly field-allowlisted in voice_settings_guard.go (only
+	// custom_vocabulary, spoken_languages, summary_output_language); PUT remains blocked.
+	{"GET", "/v0/tenants/:/voice-settings"},
+	{"PATCH", "/v0/tenants/:/voice-settings"},
+	{"GET", "/v0/tenants/:/voice-settings/vocabulary/wiki-suggestions"},
 }
 
 func hasUnsafeGatewayPath(path string) bool {

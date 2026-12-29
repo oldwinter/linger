@@ -65,13 +65,14 @@ func (s *Service) executeTenantAgentDeletionAttempt(
 	}
 	// The registration row is locked later, after the membership rows, in the
 	// order Room reception and deletion take them.
-	registration, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+	registration, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
 		ActorID: actorID, TenantID: tenantID,
 	})
 	if err != nil {
 		return idempotency.Result{}, err
 	}
-	if registration.CreatedByActorID != caller.ID {
+	effectiveOwnerID := EffectiveRegistrationOwner(registration.UserArtifactOwnerActorID, registration.RepresentedHumanActorID, registration.CreatedByActorID)
+	if effectiveOwnerID != caller.ID {
 		return idempotency.Result{}, collaboration.ErrAgentSponsorRequired
 	}
 	if registration.AgentType == "anotherme" {
@@ -80,7 +81,7 @@ func (s *Service) executeTenantAgentDeletionAttempt(
 	// Serialize the selected Direct Room membership before finalization.
 	var directRoomID string
 	room, lookupErr := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
-		TenantID: tenantID, HumanActorID: registration.CreatedByActorID, AgentActorID: actorID,
+		TenantID: tenantID, HumanActorID: effectiveOwnerID, AgentActorID: actorID,
 	})
 	if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
 		return idempotency.Result{}, lookupErr
@@ -113,7 +114,7 @@ func (s *Service) executeTenantAgentDeletionAttempt(
 			return idempotency.Result{}, err
 		}
 	}
-	if err := s.revokeTenantAgentInTx(ctx, tx, tenantID, actorID, registration.CreatedByActorID, directRoomID); err != nil {
+	if err := s.revokeTenantAgentInTx(ctx, tx, tenantID, actorID, effectiveOwnerID, directRoomID); err != nil {
 		return idempotency.Result{}, err
 	}
 	if directRoomID != "" {

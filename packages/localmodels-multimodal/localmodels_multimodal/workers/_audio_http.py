@@ -202,6 +202,180 @@ def read_hardware_accel_enabled(state_dir: str, default: bool = True) -> bool:
     return default
 
 
+WAV_FORMAT_PCM = 0x0001
+WAV_FORMAT_EXTENSIBLE = 0xFFFE
+WAV_UNKNOWN_CHUNK_SIZE = 0xFFFFFFFF
+KSDATAFORMAT_SUBTYPE_PCM = (
+    b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+)
+
+
+def validate_wav_bytes(
+    wav_bytes: bytes,
+    *,
+    max_bytes: int = MAX_AUDIO_REQUEST_BYTES,
+    max_duration_seconds: float = MAX_AUDIO_DURATION_SECONDS,
+) -> Dict[str, Any]:
+    """Validate RIFF/WAVE PCM container, fmt parameters, frame alignment, and exact data bounds."""
+    if not isinstance(wav_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("WAV payload must be bytes")
+    total_len = len(wav_bytes)
+    if total_len < 44 or (max_bytes > 0 and total_len > max_bytes):
+        raise ValueError("WAV payload size out of bounds")
+    if wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("Invalid WAV header")
+
+    (riff_size,) = struct.unpack_from("<I", wav_bytes, 4)
+    if riff_size == WAV_UNKNOWN_CHUNK_SIZE:
+        riff_end = total_len
+    else:
+        if riff_size < 36:
+            raise ValueError("Invalid WAV RIFF chunk size")
+        riff_end = 8 + riff_size
+        if riff_end > total_len:
+            raise ValueError(
+                f"Truncated WAV container: RIFF declares {riff_end} bytes, got {total_len}"
+            )
+        padded_riff_end = riff_end + (riff_size & 1)
+        if total_len > padded_riff_end:
+            raise ValueError(
+                f"Corrupt WAV container: {total_len - padded_riff_end} unexpected trailing bytes after RIFF"
+            )
+
+    offset = 12
+    seen_fmt = False
+    seen_data = False
+    nchannels = 0
+    sample_rate = 0
+    sampwidth = 0
+    frame_size = 0
+    nframes = 0
+    duration_s = 0.0
+    data_start = 0
+    data_end = 0
+
+    while offset < riff_end:
+        if offset + 8 > riff_end:
+            raise ValueError("Truncated WAV chunk header")
+        chunk_id = bytes(wav_bytes[offset : offset + 4])
+        (raw_chunk_size,) = struct.unpack_from("<I", wav_bytes, offset + 4)
+        payload_start = offset + 8
+        is_data_chunk = chunk_id == b"data"
+
+        if is_data_chunk and raw_chunk_size == WAV_UNKNOWN_CHUNK_SIZE:
+            if riff_end != total_len:
+                raise ValueError(
+                    "Corrupt WAV container: unknown-size data chunk conflicts with RIFF size"
+                )
+            chunk_size = total_len - payload_start
+            payload_end = total_len
+        else:
+            chunk_size = raw_chunk_size
+            payload_end = payload_start + raw_chunk_size
+            if payload_end > riff_end:
+                raise ValueError(
+                    f"Truncated WAV chunk {chunk_id!r}: declares {raw_chunk_size} bytes, only {riff_end - payload_start} remain"
+                )
+
+        if chunk_id == b"fmt ":
+            if seen_fmt:
+                raise ValueError("Corrupt WAV audio: duplicate fmt chunk")
+            if chunk_size < 16:
+                raise ValueError(f"Invalid WAV fmt chunk size: {chunk_size}")
+            (
+                audio_format,
+                nchannels,
+                sample_rate,
+                _byte_rate,
+                block_align,
+                bits_per_sample,
+            ) = struct.unpack_from("<HHIIHH", wav_bytes, payload_start)
+            valid_bits_per_sample = 0
+            if audio_format == WAV_FORMAT_PCM:
+                pass
+            elif audio_format == WAV_FORMAT_EXTENSIBLE:
+                if chunk_size < 40:
+                    raise ValueError(
+                        f"Invalid WAV extensible fmt chunk size: {chunk_size}"
+                    )
+                (cb_size, valid_bits_per_sample, _channel_mask) = struct.unpack_from(
+                    "<HHI", wav_bytes, payload_start + 16
+                )
+                if cb_size < 22 or (18 + cb_size) > chunk_size:
+                    raise ValueError(f"Invalid WAV extensible fmt cbSize: {cb_size}")
+                subformat = bytes(wav_bytes[payload_start + 24 : payload_start + 40])
+                if subformat != KSDATAFORMAT_SUBTYPE_PCM:
+                    raise ValueError("Unsupported WAV extensible SubFormat GUID")
+            else:
+                raise ValueError(f"Unsupported WAV audio format tag: {audio_format}")
+
+            if nchannels < 1:
+                raise ValueError(f"Unsupported channel count: {nchannels}")
+            if sample_rate < 1:
+                raise ValueError(f"Unsupported sample rate: {sample_rate}")
+            if bits_per_sample not in (8, 16, 24, 32):
+                raise ValueError(f"Unsupported WAV bits per sample: {bits_per_sample}")
+            if (
+                audio_format == WAV_FORMAT_EXTENSIBLE
+                and valid_bits_per_sample > bits_per_sample
+            ):
+                raise ValueError(
+                    f"Invalid WAV extensible valid bits per sample: {valid_bits_per_sample} exceeds {bits_per_sample}"
+                )
+            sampwidth = bits_per_sample // 8
+            frame_size = nchannels * sampwidth
+            if frame_size <= 0 or frame_size > 0xFFFF or block_align != frame_size:
+                raise ValueError(
+                    f"Invalid WAV block align: {block_align} (expected {frame_size})"
+                )
+            seen_fmt = True
+        elif is_data_chunk:
+            if not seen_fmt:
+                raise ValueError("Corrupt WAV audio: data chunk precedes fmt chunk")
+            if seen_data:
+                raise ValueError("Corrupt WAV audio: duplicate data chunk")
+            if chunk_size == 0:
+                raise ValueError("Empty WAV audio: zero audio frames")
+            if chunk_size % frame_size != 0:
+                raise ValueError(
+                    f"Corrupt WAV audio: data size {chunk_size} is not aligned to frame size {frame_size}"
+                )
+            nframes = chunk_size // frame_size
+            if nframes <= 0:
+                raise ValueError("Empty WAV audio: zero audio frames")
+            duration_s = nframes / float(sample_rate)
+            if duration_s <= 0.0:
+                raise ValueError("Empty WAV audio")
+            if max_duration_seconds > 0.0 and duration_s > max_duration_seconds:
+                raise ValueError(
+                    f"Audio duration {duration_s:.1f}s exceeds limit ({max_duration_seconds:.0f}s)"
+                )
+            seen_data = True
+            data_start = payload_start
+            data_end = payload_end
+
+        offset = payload_end
+        if (
+            not (is_data_chunk and raw_chunk_size == WAV_UNKNOWN_CHUNK_SIZE)
+            and (raw_chunk_size & 1) == 1
+            and offset < riff_end
+        ):
+            offset += 1
+
+    if not seen_fmt or not seen_data:
+        raise ValueError("Invalid WAV audio: missing fmt or data chunk")
+
+    return {
+        "nchannels": nchannels,
+        "sampwidth": sampwidth,
+        "framerate": sample_rate,
+        "nframes": nframes,
+        "duration_s": duration_s,
+        "data_start": data_start,
+        "data_end": data_end,
+    }
+
+
 def decode_wav_to_mono_float32(
     wav_bytes: bytes,
     *,
@@ -213,29 +387,22 @@ def decode_wav_to_mono_float32(
     pure Python stdlib arrays so validation and tests work without third-party
     packages. Returns (samples_float32, sample_rate, duration_seconds).
     """
-    if len(wav_bytes) < 44 or len(wav_bytes) > MAX_AUDIO_REQUEST_BYTES:
-        raise ValueError("WAV payload size out of bounds")
-    if wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
-        raise ValueError("Invalid WAV header")
-
-    try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-            nchannels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            framerate = wf.getframerate()
-            nframes = wf.getnframes()
-            if nchannels < 1 or nchannels > 8:
-                raise ValueError(f"Unsupported channel count: {nchannels}")
-            if framerate < 8000 or framerate > 192000:
-                raise ValueError(f"Unsupported sample rate: {framerate}")
-            duration_s = nframes / float(framerate)
-            if duration_s <= 0.0:
-                raise ValueError("Empty WAV audio")
-            if duration_s > MAX_AUDIO_DURATION_SECONDS:
-                raise ValueError(f"Audio duration {duration_s:.1f}s exceeds limit ({MAX_AUDIO_DURATION_SECONDS:.0f}s)")
-            raw = wf.readframes(nframes)
-    except wave.Error as exc:
-        raise ValueError(f"Corrupt WAV audio: {exc}") from exc
+    meta = validate_wav_bytes(
+        wav_bytes,
+        max_bytes=MAX_AUDIO_REQUEST_BYTES,
+        max_duration_seconds=MAX_AUDIO_DURATION_SECONDS,
+    )
+    nchannels = int(meta["nchannels"])
+    sampwidth = int(meta["sampwidth"])
+    framerate = int(meta["framerate"])
+    nframes = int(meta["nframes"])
+    duration_s = float(meta["duration_s"])
+    raw = bytes(wav_bytes[int(meta["data_start"]) : int(meta["data_end"])])
+    expected_bytes = nframes * nchannels * sampwidth
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"Truncated WAV audio: expected {expected_bytes} PCM bytes, got {len(raw)}"
+        )
 
     try:
         import numpy as np
@@ -247,14 +414,23 @@ def decode_wav_to_mono_float32(
             arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         elif sampwidth == 1:
             arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sampwidth == 3:
+            u8 = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            i32 = (
+                u8[:, 0].astype(np.int32)
+                | (u8[:, 1].astype(np.int32) << 8)
+                | (u8[:, 2].view(np.int8).astype(np.int32) << 16)
+            )
+            arr = i32.astype(np.float32) / 8388608.0
         elif sampwidth == 4:
             arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
         else:
             raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
 
+        if arr.size == 0 or arr.size % nchannels != 0:
+            raise ValueError("Corrupt WAV audio: decoded sample count is not channel-aligned")
         if nchannels > 1:
-            usable = (arr.size // nchannels) * nchannels
-            arr = arr[:usable].reshape(-1, nchannels).mean(axis=1)
+            arr = arr.reshape(-1, nchannels).mean(axis=1)
 
         arr = np.clip(arr, -1.0, 1.0).astype(np.float32, copy=False)
 
@@ -269,20 +445,26 @@ def decode_wav_to_mono_float32(
 
     if sampwidth == 2:
         count = len(raw) // 2
-        vals = [s / 32768.0 for s in struct.unpack(f"<{count}h", raw[: count * 2])]
+        vals = [s / 32768.0 for s in struct.unpack(f"<{count}h", raw)]
     elif sampwidth == 1:
         vals = [(b - 128.0) / 128.0 for b in raw]
+    elif sampwidth == 3:
+        vals = [
+            int.from_bytes(raw[i : i + 3], "little", signed=True) / 8388608.0
+            for i in range(0, len(raw), 3)
+        ]
     elif sampwidth == 4:
         count = len(raw) // 4
-        vals = [s / 2147483648.0 for s in struct.unpack(f"<{count}i", raw[: count * 4])]
+        vals = [s / 2147483648.0 for s in struct.unpack(f"<{count}i", raw)]
     else:
         raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
 
+    if not vals or len(vals) % nchannels != 0:
+        raise ValueError("Corrupt WAV audio: decoded sample count is not channel-aligned")
     if nchannels > 1:
-        usable = (len(vals) // nchannels) * nchannels
         vals = [
             sum(vals[i : i + nchannels]) / float(nchannels)
-            for i in range(0, usable, nchannels)
+            for i in range(0, len(vals), nchannels)
         ]
 
     vals = [max(-1.0, min(1.0, float(v))) for v in vals]
@@ -334,6 +516,10 @@ def float32_to_pcm16_bytes(samples: Any) -> bytes:
 
 def encode_pcm16_wav(pcm16_bytes: bytes, sample_rate: int) -> bytes:
     """Wrap mono 16-bit PCM little-endian bytes in a standard RIFF/WAVE header."""
+    if len(pcm16_bytes) % 2 != 0:
+        raise ValueError("PCM16 audio byte length must be even")
+    if int(sample_rate) <= 0:
+        raise ValueError("sample_rate must be positive")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
@@ -796,6 +982,17 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 if cancel_check():
                     raise ClientDisconnectedError("client disconnected before TTS WAV write")
                 wav_bytes: bytes = synth["wav_bytes"]
+                try:
+                    validate_wav_bytes(wav_bytes, max_bytes=0, max_duration_seconds=0.0)
+                except ValueError as exc:
+                    self._send_json(
+                        500,
+                        {
+                            "error": f"TTS synthesis produced empty or invalid WAV audio: {exc}",
+                            "code": "EMPTY_AUDIO",
+                        },
+                    )
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
                 self.send_header("Content-Length", str(len(wav_bytes)))
@@ -854,37 +1051,64 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     pass
 
         try:
+            pending = b""
+            total_pcm_bytes = 0
+            first_meta: Optional[Dict[str, Any]] = None
             for meta, pcm_chunk in stream_iter:
                 if cancel_check is not None and cancel_check():
                     self.close_connection = True
                     return
+                if first_meta is None:
+                    first_meta = meta
+                if not pcm_chunk:
+                    continue
+                chunk_bytes = (pending + bytes(pcm_chunk)) if pending else bytes(pcm_chunk)
+                pending = b""
+                if len(chunk_bytes) % 2 == 1:
+                    pending = chunk_bytes[-1:]
+                    chunk_bytes = chunk_bytes[:-1]
+                if not chunk_bytes:
+                    continue
                 if not headers_sent:
+                    hdr_meta = first_meta if first_meta is not None else meta
                     self.send_response(200)
                     self.send_header("Content-Type", "audio/pcm")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
-                    self.send_header("X-Audio-Sample-Rate", str(meta["sample_rate"]))
-                    self.send_header("X-First-Chunk-Ms", str(meta.get("first_chunk_ms", 0)))
-                    self.send_header("X-Audio-Model", str(meta["model"]))
-                    self.send_header("X-Audio-Voice", str(meta["voice"]))
-                    self.send_header("X-Audio-Provider", str(meta["provider"]))
-                    self.send_header("X-Effective-Device", str(meta["effective_device"]))
-                    if meta.get("fallback_reason"):
-                        self.send_header("X-Fallback-Reason", str(meta["fallback_reason"]))
+                    self.send_header("X-Audio-Sample-Rate", str(hdr_meta["sample_rate"]))
+                    self.send_header("X-First-Chunk-Ms", str(hdr_meta.get("first_chunk_ms", 0)))
+                    self.send_header("X-Audio-Model", str(hdr_meta["model"]))
+                    self.send_header("X-Audio-Voice", str(hdr_meta["voice"]))
+                    self.send_header("X-Audio-Provider", str(hdr_meta["provider"]))
+                    self.send_header("X-Effective-Device", str(hdr_meta["effective_device"]))
+                    if hdr_meta.get("fallback_reason"):
+                        self.send_header("X-Fallback-Reason", str(hdr_meta["fallback_reason"]))
                     self.end_headers()
                     headers_sent = True
-                if pcm_chunk:
-                    self.wfile.write(f"{len(pcm_chunk):x}\r\n".encode("ascii"))
-                    self.wfile.write(pcm_chunk)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
-            if headers_sent:
-                _close_stream_iter()
+                total_pcm_bytes += len(chunk_bytes)
+                self.wfile.write(f"{len(chunk_bytes):x}\r\n".encode("ascii"))
+                self.wfile.write(chunk_bytes)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+            _close_stream_iter()
+            if pending:
+                if headers_sent:
+                    # Drop connection without terminal 0\r\n\r\n chunk so clients detect truncated PCM16 EOF.
+                    self.close_connection = True
+                    return
+                self._send_json(
+                    500,
+                    {
+                        "error": "TTS synthesis ended on an odd PCM16 byte count",
+                        "code": "TRUNCATED_AUDIO",
+                    },
+                )
+                return
+            if headers_sent and total_pcm_bytes > 0:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
-                _close_stream_iter()
                 self._send_json(500, {"error": "TTS synthesis produced empty audio", "code": "EMPTY_AUDIO"})
         except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
@@ -913,14 +1137,13 @@ def is_wav_non_silent(wav_bytes: bytes) -> Tuple[bool, float, int]:
     """Utility helper returning (non_silent, rms, duration_ms) for WAV bytes."""
     import math
 
-    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-        sr = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
-    count = len(raw) // 2
-    if count == 0:
+    samples, _sr, duration_s = decode_wav_to_mono_float32(
+        wav_bytes, target_sample_rate=0
+    )
+    vals = [float(x) for x in samples]
+    if not vals:
         return False, 0.0, 0
-    samples = struct.unpack(f"<{count}h", raw)
-    mean_sq = sum(s * s for s in samples) / float(count)
-    rms = math.sqrt(mean_sq) / 32768.0
-    duration_ms = int(round((count / float(max(1, sr))) * 1000.0))
+    mean_sq = sum(v * v for v in vals) / float(len(vals))
+    rms = math.sqrt(mean_sq)
+    duration_ms = int(round(duration_s * 1000.0))
     return rms > 1e-4, rms, duration_ms

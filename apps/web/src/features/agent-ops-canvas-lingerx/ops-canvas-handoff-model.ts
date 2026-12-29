@@ -1,6 +1,7 @@
 import type { Message } from "@/i18n/messages";
 
 import { isCompletableNodeKind } from "./ops-canvas-model";
+import { safeIdString } from "./ops-canvas-model";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   OpsCanvasActionError,
@@ -45,16 +46,11 @@ export type LocalHandoffCycleResult =
   | { readonly kind: "cycle"; readonly path: readonly string[] }
   | null;
 
-export interface HandoffWireCurveGeometry {
-  readonly wireId: string;
-  readonly d: string;
-  readonly midX: number;
-  readonly midY: number;
-  readonly fromX: number;
-  readonly fromY: number;
-  readonly toX: number;
-  readonly toY: number;
-}
+export {
+  computeHandoffWireGeometry,
+  findClearWirePillPosition,
+  type HandoffWireCurveGeometry,
+} from "./ops-canvas-handoff-geometry";
 
 export interface PendingHandoffMatch {
   readonly wire: OpsCanvasHandoffWire;
@@ -70,8 +66,8 @@ export interface HandoffPromptValidationResult {
 
 let handoffOpSeq = 0;
 
-function stripNodePrefix(nodeId: string, prefix: string): string {
-  const trimmed = nodeId.trim();
+function stripNodePrefix(nodeId: unknown, prefix: string): string {
+  const trimmed = safeIdString(nodeId);
   if (trimmed.startsWith(prefix)) {
     return trimmed.slice(prefix.length).trim();
   }
@@ -84,19 +80,21 @@ export function nodeToHandoffSource(
 ): OpsCanvasHandoffSource | null {
   switch (node.kind) {
     case "room": {
-      const id = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      const id = safeIdString(node.roomId) || stripNodePrefix(node.id, "room:");
       return id ? { id, kind: "room" } : null;
     }
     case "side_chat": {
-      const id = (node.roomId || stripNodePrefix(node.id, "side_chat:")).trim();
+      const id =
+        safeIdString(node.roomId) || stripNodePrefix(node.id, "side_chat:");
       return id ? { id, kind: "room" } : null;
     }
     case "agent": {
-      const id = (node.agentId || stripNodePrefix(node.id, "agent:")).trim();
+      const id =
+        safeIdString(node.agentId) || stripNodePrefix(node.id, "agent:");
       return id ? { id, kind: "agent" } : null;
     }
     case "task": {
-      const id = (node.taskId || stripNodePrefix(node.id, "task:")).trim();
+      const id = safeIdString(node.taskId) || stripNodePrefix(node.id, "task:");
       return id ? { id, kind: "task" } : null;
     }
     default:
@@ -110,15 +108,17 @@ export function nodeToHandoffTarget(
 ): OpsCanvasHandoffTarget | null {
   switch (node.kind) {
     case "room": {
-      const id = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      const id = safeIdString(node.roomId) || stripNodePrefix(node.id, "room:");
       return id ? { id, kind: "room" } : null;
     }
     case "side_chat": {
-      const id = (node.roomId || stripNodePrefix(node.id, "side_chat:")).trim();
+      const id =
+        safeIdString(node.roomId) || stripNodePrefix(node.id, "side_chat:");
       return id ? { id, kind: "room" } : null;
     }
     case "agent": {
-      const id = (node.agentId || stripNodePrefix(node.id, "agent:")).trim();
+      const id =
+        safeIdString(node.agentId) || stripNodePrefix(node.id, "agent:");
       return id ? { id, kind: "agent" } : null;
     }
     default:
@@ -250,14 +250,10 @@ export function resolveWireEndpointNodeId(
   geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
   nodes: readonly OpsCanvasNode[],
 ): string | null {
-  if (
-    !endpoint ||
-    typeof endpoint !== "object" ||
-    typeof endpoint.id !== "string"
-  ) {
+  if (!endpoint || typeof endpoint !== "object") {
     return null;
   }
-  const id = endpoint.id.trim();
+  const id = safeIdString(endpoint.id);
   if (!id) return null;
 
   if (endpoint.kind === "room") {
@@ -267,8 +263,9 @@ export function resolveWireEndpointNodeId(
     if (geometries.has(sideChatKey)) return sideChatKey;
     for (const node of nodes) {
       if (
+        node &&
         (node.kind === "room" || node.kind === "side_chat") &&
-        node.roomId === id &&
+        safeIdString(node.roomId) === id &&
         geometries.has(node.id)
       ) {
         return node.id;
@@ -282,8 +279,9 @@ export function resolveWireEndpointNodeId(
     if (geometries.has(agentKey)) return agentKey;
     for (const node of nodes) {
       if (
+        node &&
         node.kind === "agent" &&
-        node.agentId === id &&
+        safeIdString(node.agentId) === id &&
         geometries.has(node.id)
       ) {
         return node.id;
@@ -295,7 +293,12 @@ export function resolveWireEndpointNodeId(
   const taskKey = `task:${id}`;
   if (geometries.has(taskKey)) return taskKey;
   for (const node of nodes) {
-    if (node.kind === "task" && node.taskId === id && geometries.has(node.id)) {
+    if (
+      node &&
+      node.kind === "task" &&
+      safeIdString(node.taskId) === id &&
+      geometries.has(node.id)
+    ) {
       return node.id;
     }
   }
@@ -374,23 +377,24 @@ function buildTargetCompletionAliases(
 
   const parentDirectAgent = new Map<string, string>();
   for (const node of nodes) {
-    if (node.kind === "room" && node.agentId?.trim()) {
-      const roomId = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+    const directAgent = safeIdString(node.agentId);
+    if (node.kind === "room" && directAgent) {
+      const roomId =
+        safeIdString(node.roomId) || stripNodePrefix(node.id, "room:");
       if (roomId) {
-        parentDirectAgent.set(roomId, node.agentId.trim());
+        parentDirectAgent.set(roomId, directAgent);
       }
     }
   }
 
   for (const node of nodes) {
     if (node.kind !== "room" && node.kind !== "side_chat") continue;
-    const roomId = (
-      node.roomId || stripNodePrefix(node.id, `${node.kind}:`)
-    ).trim();
+    const roomId =
+      safeIdString(node.roomId) || stripNodePrefix(node.id, `${node.kind}:`);
     if (!roomId) continue;
 
-    let directAgent = node.agentId?.trim() ?? "";
-    const parentRoomId = node.parentRoomId?.trim() ?? "";
+    let directAgent = safeIdString(node.agentId);
+    const parentRoomId = safeIdString(node.parentRoomId);
     if (!directAgent && parentRoomId) {
       directAgent = parentDirectAgent.get(parentRoomId) ?? "";
     }
@@ -509,74 +513,6 @@ export function detectLocalHandoffCycle(
   }
 
   return null;
-}
-
-/**
- * Computes a cubic Bezier path and exact `t = 0.5` midpoint for a handoff wire,
- * offsetting parallel wires between the same unordered node pair by
- * `(laneIndex - (laneCount - 1) / 2) * 28`.
- */
-export function computeHandoffWireGeometry(
-  wire: Pick<OpsCanvasHandoffWire, "wireId">,
-  fromGeom: OpsCanvasNodeGeometry,
-  toGeom: OpsCanvasNodeGeometry,
-  cardWidth: number,
-  cardHeight: number,
-  laneIndex: number,
-  laneCount: number,
-): HandoffWireCurveGeometry {
-  const safeCount = Math.max(1, laneCount);
-  const laneOffset = (laneIndex - (safeCount - 1) / 2) * 28;
-  const sameColumn = Math.abs(fromGeom.x - toGeom.x) < cardWidth * 0.6;
-
-  let p0x: number;
-  let p0y: number;
-  let p1x: number;
-  let p1y: number;
-  let p2x: number;
-  let p2y: number;
-  let p3x: number;
-  let p3y: number;
-
-  if (sameColumn) {
-    const topToBottom = fromGeom.y <= toGeom.y;
-    p0x = fromGeom.x + cardWidth / 2;
-    p0y = topToBottom ? fromGeom.y + cardHeight : fromGeom.y;
-    p3x = toGeom.x + cardWidth / 2;
-    p3y = topToBottom ? toGeom.y : toGeom.y + cardHeight;
-    const dirY = topToBottom ? 1 : -1;
-    const dy = Math.max(40, Math.abs(p3y - p0y) * 0.45) * dirY;
-    p1x = p0x + laneOffset;
-    p1y = p0y + dy;
-    p2x = p3x + laneOffset;
-    p2y = p3y - dy;
-  } else {
-    const leftToRight = fromGeom.x <= toGeom.x;
-    p0x = leftToRight ? fromGeom.x + cardWidth : fromGeom.x;
-    p0y = fromGeom.y + cardHeight / 2;
-    p3x = leftToRight ? toGeom.x : toGeom.x + cardWidth;
-    p3y = toGeom.y + cardHeight / 2;
-    const dirX = leftToRight ? 1 : -1;
-    const dx = Math.max(56, Math.abs(p3x - p0x) * 0.42) * dirX;
-    p1x = p0x + dx;
-    p1y = p0y + laneOffset;
-    p2x = p3x - dx;
-    p2y = p3y + laneOffset;
-  }
-
-  const midX = 0.125 * p0x + 0.375 * p1x + 0.375 * p2x + 0.125 * p3x;
-  const midY = 0.125 * p0y + 0.375 * p1y + 0.375 * p2y + 0.125 * p3y;
-
-  return {
-    d: `M ${p0x} ${p0y} C ${p1x} ${p1y}, ${p2x} ${p2y}, ${p3x} ${p3y}`,
-    fromX: p0x,
-    fromY: p0y,
-    midX,
-    midY,
-    toX: p3x,
-    toY: p3y,
-    wireId: wire.wireId,
-  };
 }
 
 /** Returns valid pending run entries even when a wire payload omits `pendingRuns`. */

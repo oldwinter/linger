@@ -1,4 +1,4 @@
-import { authorizationLink } from "./index.js";
+import { authorizationLink, classifyOmlxDescriptorProvider } from "./index.js";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -215,4 +215,74 @@ it("limits browser authorization to external secure names", () => {
   expect(authorizationLink("https://login.example.org/start")?.host).toBe(
     "login.example.org",
   );
+});
+
+describe("classifyOmlxDescriptorProvider", () => {
+  it("accepts omitted, omlx, and space-padded mlx chat providers while rejecting control characters, whitespace-only, and non-string values", () => {
+    for (const chatProvider of [
+      undefined,
+      "omlx",
+      "  oMLX  ",
+      "omlx-managed",
+      "localmodels-lib-omlx-qwen",
+      "mlx",
+      "  MLX  ",
+      "mlx-lm",
+      "mlx_lm",
+      "localmodels-lib-mlx-qwen",
+    ]) {
+      expect(classifyOmlxDescriptorProvider(chatProvider)).toEqual({
+        kind: "omlx",
+      });
+    }
+
+    for (const [nonChat, expected] of [
+      ["onnx-runtime", "onnx-runtime"],
+      ["  ONNX-RUNTIME  ", "onnx-runtime"],
+      ["mlx-audio", "mlx-audio"],
+      ["mlx-video", "mlx-video"],
+      ["sherpa-onnx", "sherpa-onnx"],
+    ] as const) {
+      expect(classifyOmlxDescriptorProvider(nonChat)).toEqual({
+        kind: "non_chat_provider",
+        provider: expected,
+      });
+    }
+
+    for (const invalid of [
+      "",
+      "   ",
+      "\t\r\n",
+      null,
+      false,
+      true,
+      0,
+      42,
+      [],
+      { id: "omlx" },
+      "omlx\n",
+      "\tmlx",
+      "mlx-lm\r",
+      "  oMLX \n",
+      "  MLX \t",
+      "  ONNX-RUNTIME \n",
+      "omlx\tmanaged",
+      "omlx\u0000",
+      "\u0007",
+      "\u000bomlx",
+      "omlx\u007f",
+      "omlx-test\u0081",
+      "\u0080omlx",
+      "omlx\u0085",
+      "omlx\u009f",
+      "\u00a0omlx",
+      "omlx\u2028",
+      "omlx\u2029",
+      "\ufeffomlx",
+    ] as const) {
+      expect(classifyOmlxDescriptorProvider(invalid)).toEqual({
+        kind: "invalid",
+      });
+    }
+  });
 });

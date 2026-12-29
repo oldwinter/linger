@@ -284,10 +284,7 @@ func (s *Service) AllowAskerForAgent(
 	if err != nil {
 		return Asker{}, err
 	}
-	granter := auth.SponsorActorID
-	if granter == "" {
-		granter = auth.UserArtifactOwnerActorID
-	}
+	granter := effectiveAgentOwnerActorID(auth)
 	if granter == "" {
 		return Asker{}, ErrForbidden
 	}
@@ -512,10 +509,7 @@ func (s *Service) CreateBindingForAgent(
 	if err := s.rejectIfExternalNonOwnerContext(ctx, auth); err != nil {
 		return Binding{}, err
 	}
-	creator := auth.SponsorActorID
-	if creator == "" {
-		creator = auth.UserArtifactOwnerActorID
-	}
+	creator := effectiveAgentOwnerActorID(auth)
 	if creator == "" {
 		return Binding{}, ErrForbidden
 	}
@@ -1636,6 +1630,13 @@ func (s *Service) openCredentials(tenantID, bindingID string, sealed []byte) (Bi
 		return BindingCredentials{}, err
 	}
 	return creds, nil
+}
+
+func effectiveAgentOwnerActorID(auth agentauth.Authorization) string {
+	if owner := strings.TrimSpace(auth.UserArtifactOwnerActorID); owner != "" {
+		return owner
+	}
+	return strings.TrimSpace(auth.SponsorActorID)
 }
 
 func authorizeHumanWrite(

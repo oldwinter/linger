@@ -41,6 +41,7 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 		appendStandaloneBase64InspectionSlotsDepth(raw, depth, trusted, slots)
 	}
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
+	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -466,11 +467,16 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)
 		}
 		cand := s[i:j]
-		if prev == '=' || prev == ':' {
+		rawUntrimmed := cand
+		if isStrictDataURIDelimiterPrefix(prev) {
 			strictWrap = prev
 		}
 		if prev != '=' {
 			cand = strings.TrimRight(cand, `'"<>)]}`)
+		}
+		if strictWrap != 0 && strictWrap != '=' && cand != rawUntrimmed {
+			// Leave unmatched trailing wrapper punctuation untouched for RFC validation.
+			strictWrap = 0
 		}
 		if len(cand) > 5 {
 			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})
@@ -484,8 +490,13 @@ func stringHasStrictOpaqueDataURI(s string) bool {
 	if rawStrictOpaqueDataURI(s) {
 		return true
 	}
-	if unescaped, changed := unescapeJSONUnicodeEscapes(s); changed {
-		return rawStrictOpaqueDataURI(unescaped)
+	if unescaped, changed := unescapeJSONUnicodeEscapes(s); changed && rawStrictOpaqueDataURI(unescaped) {
+		return true
+	}
+	if needsInvisibleOrFullwidthNormalize(s) {
+		if normalized := normalizeInvisibleAndFullwidth(s); normalized != s && rawStrictOpaqueDataURI(normalized) {
+			return true
+		}
 	}
 	return false
 }
@@ -541,7 +552,7 @@ func isStrictOpaqueInspectionDataURI(cand inspectionDataURICandidate) bool {
 			return true
 		}
 	}
-	if cand.strictWrapperKind == '=' || cand.strictWrapperKind == '[' || cand.strictWrapperKind == ':' {
+	if cand.strictWrapperKind != 0 {
 		if parsed, ok := parseRFC2397DataURI(cand.raw, nil); ok && isStrictOpaqueParsedDataURI(parsed) {
 			return true
 		}

@@ -92,6 +92,7 @@ extension LingerAppStore {
         clearPulseQuickIdeaSheet()
         clearPulsePreferencesSheet()
         personalPulseController.reset()
+        voiceVocabularyController.reset()
         closeMailCanvas()
     }
 

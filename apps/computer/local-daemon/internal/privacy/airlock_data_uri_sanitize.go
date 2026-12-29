@@ -423,7 +423,7 @@ func findDataURICandidates(s string) []dataURICandidate {
 		var closeDelim byte
 		if i > 0 {
 			prev := s[i-1]
-			if !isASCIIWhitespace(prev) && prev != ':' {
+			if !isASCIIWhitespace(prev) && !isRFCSanitizePrefixBeforeDataURI(prev) {
 				closeDelim = matchingClosingWrapper(prev)
 				if closeDelim == 0 {
 					i++

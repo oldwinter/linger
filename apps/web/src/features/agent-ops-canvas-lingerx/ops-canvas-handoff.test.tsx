@@ -1020,7 +1020,7 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
     expect(cutNotice).toHaveTextContent("2");
   });
 
-  it("gates SVG <animate> strictly on visibility and prefers-reduced-motion, with zero animate-pulse or animate-ping", async () => {
+  it("gates CSS wire flow animation strictly on visibility and prefers-reduced-motion, with zero SMIL <animate>, animate-pulse, or animate-ping", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
       makeHandoffSnapshot({
@@ -1028,11 +1028,16 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
       }),
     );
 
-    // 1. Visible + normal motion -> renders SVG <animate>, 0 animate-pulse/ping
+    // 1. Visible + normal motion -> CSS flow animation active, 0 SMIL <animate>, 0 animate-pulse/ping
     const normalView = renderStrictCanvas({ runtime });
     await screen.findByTestId("ops-canvas-handoff-wires-svg");
+    expect(
+      normalView.view.container.querySelectorAll(
+        '[data-ops-wire-animated="true"].ops-canvas-wire-flow',
+      ).length,
+    ).toBe(1);
     expect(normalView.view.container.querySelectorAll("animate").length).toBe(
-      1,
+      0,
     );
     expect(
       normalView.view.container.querySelectorAll(
@@ -1040,26 +1045,30 @@ describe("Agent Ops Canvas Live Handoff Wire UI (Wave A2a)", () => {
       ).length,
     ).toBe(0);
 
-    // 2. Hidden tab -> 0 <animate> elements
+    // 2. Hidden tab -> 0 animated wires
     visibilityStateValue = "hidden";
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await waitFor(() => {
-      expect(normalView.view.container.querySelectorAll("animate").length).toBe(
-        0,
-      );
+      expect(
+        normalView.view.container.querySelectorAll(
+          '[data-ops-wire-animated="true"]',
+        ).length,
+      ).toBe(0);
     });
     normalView.view.unmount();
 
-    // 3. prefers-reduced-motion: reduce -> 0 <animate> elements even while visible
+    // 3. prefers-reduced-motion: reduce -> 0 animated wires even while visible
     visibilityStateValue = "visible";
     mockMediaQueries({ mobile: false, reducedMotion: true });
     const reducedView = renderStrictCanvas({ runtime });
     await screen.findByTestId("ops-canvas-handoff-wires-svg");
-    expect(reducedView.view.container.querySelectorAll("animate").length).toBe(
-      0,
-    );
+    expect(
+      reducedView.view.container.querySelectorAll(
+        '[data-ops-wire-animated="true"]',
+      ).length,
+    ).toBe(0);
   });
 
   it("isolates tenant switches, hides write controls in readOnly fallback, and renders Mobile Auto-handoffs at 390px", async () => {

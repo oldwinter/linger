@@ -34,6 +34,7 @@ type demoState struct {
 	pendingDecisions []PendingDecisionDTO
 	blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
 	pulse            *personalPulseDemoState
+	voiceVocabulary  *voiceVocabularyDemoState
 	nextSeq          int64
 }
 

@@ -279,7 +279,8 @@ export interface DeleteHandoffWireVariables {
 }
 
 interface DeleteHandoffWireContext {
-  readonly previousSnapshot: OpsCanvasSnapshotResponse | undefined;
+  readonly removedIndex: number;
+  readonly removedWire: OpsCanvasHandoffWire | undefined;
   readonly targetTenantId: string;
 }
 
@@ -313,10 +314,31 @@ export function useDeleteOpsCanvasHandoffWire(defaultTenantId: string) {
       );
     },
     onError: (_error, _variables, context) => {
-      if (!context?.previousSnapshot) return;
+      if (!context?.removedWire) return;
+      const { removedIndex, removedWire, targetTenantId } = context;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(context.targetTenantId),
-        context.previousSnapshot,
+        opsCanvasSnapshotQueryKey(targetTenantId),
+        (current) => {
+          // R8-04: NEVER recreate an evicted (`undefined`) cache entry from an
+          // optimistic rollback, and re-insert only the failed wire without
+          // reverting unrelated layout or zone edits.
+          if (!current) return undefined;
+          const existing = Array.isArray(current.handoffWires)
+            ? current.handoffWires
+            : [];
+          if (existing.some((wire) => wire?.wireId === removedWire.wireId)) {
+            return current;
+          }
+          const insertAt = Math.max(0, Math.min(removedIndex, existing.length));
+          return {
+            ...current,
+            handoffWires: [
+              ...existing.slice(0, insertAt),
+              removedWire,
+              ...existing.slice(insertAt),
+            ],
+          };
+        },
       );
     },
     onMutate: (variables) => {
@@ -324,13 +346,25 @@ export function useDeleteOpsCanvasHandoffWire(defaultTenantId: string) {
       const key = opsCanvasSnapshotQueryKey(targetTenantId);
       const previousSnapshot =
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
+      let removedWire: OpsCanvasHandoffWire | undefined;
+      let removedIndex = -1;
       if (previousSnapshot) {
-        queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-          key,
-          removeWireFromSnapshot(previousSnapshot, variables.wireId),
+        const existing = Array.isArray(previousSnapshot.handoffWires)
+          ? previousSnapshot.handoffWires
+          : [];
+        removedIndex = existing.findIndex(
+          (wire) => wire?.wireId === variables.wireId,
+        );
+        if (removedIndex >= 0) {
+          removedWire = existing[removedIndex];
+        }
+        queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (current) =>
+          current
+            ? removeWireFromSnapshot(current, variables.wireId)
+            : undefined,
         );
       }
-      return { previousSnapshot, targetTenantId };
+      return { removedIndex, removedWire, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;

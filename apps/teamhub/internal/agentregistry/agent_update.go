@@ -53,7 +53,7 @@ func (s *Service) ExecuteTenantAgentUpdate(
 		return httpapi.TenantAgent{}, err
 	}
 	switch {
-	case row.CreatedByActorID != creator.ID:
+	case EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != creator.ID:
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	case row.Status != "active",
 		// Another Me keeps its product-owned description, instructions, and purpose;
@@ -305,7 +305,7 @@ func syncAnotherMeRuntimeFollowersTx(
 			return nil, err
 		}
 		if follower.Status != "active" || follower.AgentType != "general" ||
-			follower.CreatedByActorID != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
+			EffectiveRegistrationOwner(follower.UserArtifactOwnerActorID, follower.RepresentedHumanActorID, follower.CreatedByActorID) != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
 			follower.ComputerID.String != computerID || follower.WorkspaceGrantID.String != workspaceGrantID {
 			continue
 		}
@@ -440,7 +440,8 @@ func agentRegistrationFromUpdateRow(row store.GetAgentRegistrationForUpdateRow) 
 		Instructions:                 row.Instructions, RuntimeModel: row.RuntimeModel,
 		RuntimeReasoningEffort: row.RuntimeReasoningEffort,
 		ComputerID:             row.ComputerID, LocalRuntimeType: row.LocalRuntimeType, WorkspaceGrantID: row.WorkspaceGrantID,
-		CreatedByActorID: row.CreatedByActorID, VisibilityScope: row.VisibilityScope, AgentType: row.AgentType,
+		CreatedByActorID: row.CreatedByActorID, RepresentedHumanActorID: row.RepresentedHumanActorID,
+		UserArtifactOwnerActorID: row.UserArtifactOwnerActorID, VisibilityScope: row.VisibilityScope, AgentType: row.AgentType,
 		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
 		ArchivedAt: row.ArchivedAt, ArchivedByActorID: row.ArchivedByActorID,
 		HelperPurpose: row.HelperPurpose, HelperRule: row.HelperRule,

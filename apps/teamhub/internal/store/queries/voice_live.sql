@@ -242,7 +242,7 @@ FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
 WHERE registration.actor_id=sqlc.arg(agent_actor_id)::text
  AND registration.tenant_id=sqlc.arg(tenant_id)::text
- AND registration.created_by_actor_id=sqlc.arg(human_actor_id)::text
+ AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=sqlc.arg(human_actor_id)::text
  AND registration.status='active' AND computer.status='online';
 
 -- name: CountVoiceLiveTurnToolCalls :one
@@ -270,56 +270,143 @@ ORDER BY created_at DESC LIMIT 1;
 
 -- name: SearchVoiceLiveMessagesForAccount :many
 -- Keyword search over conversation Messages the caller can read across one
--- Tenant. Visibility is the Message list's: membership through the parent Room
--- for threads, and after leaving, only Messages up to each Room's own frozen
--- left_room_seq. The Room list exclusions also apply, so every hit opens
--- through an existing route. The query is one substring; both sides are
--- lower-cased here. The page is chosen from narrow rows first and only its
--- hits are joined to authors and Rooms, so a word found in every Message sorts
--- ids instead of whole rows.
-WITH page AS (
-  SELECT m.id, m.created_at
-  FROM messages m
-  JOIN rooms r ON r.id=m.room_id
-  JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
-  JOIN rooms access_room
-    ON access_room.id=COALESCE(r.parent_room_id, r.id)
-   AND access_room.deleted_at IS NULL
-   AND access_room.deletion_started_at IS NULL
+-- Tenant. Parameter-gated UNION ALL branches separate single-room vs all-room
+-- and uncursored vs cursored paths so PG17 plans each mode natively without
+-- optional-parameter OR distortion, redundant top-level Room self-joins, or
+-- data-dependent heuristics.
+WITH cursor_bound AS MATERIALIZED (
+  SELECT created_at, id FROM messages
+  WHERE sqlc.arg(cursor)::text <> '' AND id = sqlc.arg(cursor)::text
+),
+target_room AS MATERIALIZED (
+  SELECT r.id AS room_id, r.tenant_id, (departure.room_id IS NOT NULL) AS has_departed,
+         CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END AS left_room_seq
+  FROM (
+    SELECT r.id, r.tenant_id, r.parent_room_id FROM rooms r
+    WHERE sqlc.arg(room_id)::text <> '' AND r.id = sqlc.arg(room_id)::text AND r.tenant_id = sqlc.arg(tenant_id)::text
+      AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+    LIMIT 1
+  ) r
+  CROSS JOIN LATERAL (
+    SELECT a.id FROM actors a
+    WHERE a.account_id = sqlc.arg(account_id)::text AND a.tenant_id = sqlc.arg(tenant_id)::text AND a.kind = 'human'
+    LIMIT 1
+  ) caller
   JOIN active_room_members membership
-    ON membership.room_id=access_room.id AND membership.actor_id=caller.id
-  -- Leaving is recorded on the Room that grants membership, while the frozen
-  -- position is each Room's own: a thread numbers its Messages separately.
-  -- Joining both per Room keeps the check off every matching Message.
-  LEFT JOIN room_member_states departure
-    ON departure.room_id=access_room.id AND departure.actor_id=caller.id
-   AND departure.participation_epoch_id=membership.membership_epoch_id
-   AND departure.left_at IS NOT NULL
-  LEFT JOIN room_member_states frozen
-    ON frozen.room_id=r.id AND frozen.actor_id=caller.id
-   AND frozen.participation_epoch_id=membership.membership_epoch_id
-   AND frozen.left_at IS NOT NULL
-  WHERE r.tenant_id=sqlc.arg(tenant_id)::text
-    AND r.deleted_at IS NULL
-    AND r.deletion_started_at IS NULL
-    AND (sqlc.arg(room_id)::text='' OR m.room_id=sqlc.arg(room_id)::text)
-    AND m.message_kind='conversation'
-    AND m.card_context_message_id IS NULL
-    AND (departure.room_id IS NULL OR EXISTS (
-      SELECT 1 FROM room_events saved
-      WHERE saved.tenant_id=r.tenant_id AND saved.room_id=r.id AND saved.resource_id=m.id
-        AND saved.event_type='message.created' AND saved.room_seq<=frozen.left_room_seq
-    ))
-    AND NOT EXISTS (
-      SELECT 1 FROM work_item_room_links work_room
-      WHERE work_room.tenant_id=r.tenant_id AND work_room.room_id=r.id AND work_room.link_type='work'
-    )
-    AND strpos(lower(m.body),lower(sqlc.arg(query)::text))>0
-    AND (sqlc.arg(cursor)::text='' OR (m.created_at,m.id) < (
-      SELECT created_at,id FROM messages WHERE id=sqlc.arg(cursor)::text
-    ))
-  ORDER BY m.created_at DESC, m.id DESC
-  LIMIT sqlc.arg(page_limit)::int
+    ON membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id
+  LEFT JOIN LATERAL (
+    SELECT pr.id FROM rooms pr
+    WHERE r.parent_room_id IS NOT NULL AND pr.id = r.parent_room_id
+      AND pr.deleted_at IS NULL AND pr.deletion_started_at IS NULL
+    LIMIT 1
+  ) parent_room ON true
+  LEFT JOIN LATERAL (
+    SELECT rms.room_id, rms.left_room_seq FROM room_member_states rms
+    WHERE rms.room_id = membership.room_id AND rms.actor_id = caller.id
+      AND rms.participation_epoch_id = membership.membership_epoch_id AND rms.left_at IS NOT NULL
+    LIMIT 1
+  ) departure ON true
+  LEFT JOIN LATERAL (
+    SELECT rms.room_id, rms.left_room_seq FROM room_member_states rms
+    WHERE departure.room_id IS NOT NULL AND r.parent_room_id IS NOT NULL AND rms.room_id = r.id
+      AND rms.actor_id = caller.id AND rms.participation_epoch_id = membership.membership_epoch_id AND rms.left_at IS NOT NULL
+    LIMIT 1
+  ) frozen ON true
+  WHERE (r.parent_room_id IS NULL OR parent_room.id IS NOT NULL)
+    AND (departure.room_id IS NULL OR r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room
+      WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work')
+),
+page_candidates AS (
+  (SELECT m.id, m.created_at FROM target_room tr
+   CROSS JOIN LATERAL (
+     SELECT m.id, m.created_at FROM messages m
+     WHERE m.room_id = tr.room_id AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+       AND strpos(lower(m.body), lower(sqlc.arg(query)::text)) > 0
+       AND (NOT tr.has_departed OR EXISTS (SELECT 1 FROM room_events saved
+         WHERE saved.tenant_id = tr.tenant_id AND saved.room_id = tr.room_id
+           AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= tr.left_room_seq))
+     ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
+   ) m
+   WHERE sqlc.arg(room_id)::text <> '' AND sqlc.arg(cursor)::text = '')
+  UNION ALL
+  (SELECT m.id, m.created_at FROM target_room tr JOIN cursor_bound cb ON true
+   CROSS JOIN LATERAL (
+     SELECT m.id, m.created_at FROM messages m
+     WHERE m.room_id = tr.room_id AND (m.created_at, m.id) < (cb.created_at, cb.id)
+       AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+       AND strpos(lower(m.body), lower(sqlc.arg(query)::text)) > 0
+       AND (NOT tr.has_departed OR EXISTS (SELECT 1 FROM room_events saved
+         WHERE saved.tenant_id = tr.tenant_id AND saved.room_id = tr.room_id
+           AND saved.resource_id = m.id AND saved.event_type = 'message.created' AND saved.room_seq <= tr.left_room_seq))
+     ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int
+   ) m
+   WHERE sqlc.arg(room_id)::text <> '' AND sqlc.arg(cursor)::text <> '')
+  UNION ALL
+  (SELECT m.id, m.created_at
+   FROM messages m
+   JOIN rooms r ON r.id = m.room_id
+   JOIN actors caller ON caller.tenant_id = r.tenant_id AND caller.account_id = sqlc.arg(account_id)::text AND caller.kind = 'human'
+   JOIN active_room_members membership ON membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id
+   LEFT JOIN rooms parent_room
+    ON r.parent_room_id IS NOT NULL AND parent_room.id = r.parent_room_id
+   AND parent_room.deleted_at IS NULL AND parent_room.deletion_started_at IS NULL
+   LEFT JOIN room_member_states departure ON departure.room_id = membership.room_id AND departure.actor_id = caller.id
+    AND departure.participation_epoch_id = membership.membership_epoch_id AND departure.left_at IS NOT NULL
+   LEFT JOIN room_member_states frozen ON departure.room_id IS NOT NULL AND r.parent_room_id IS NOT NULL
+    AND frozen.room_id = r.id AND frozen.actor_id = caller.id
+    AND frozen.participation_epoch_id = membership.membership_epoch_id AND frozen.left_at IS NOT NULL
+   WHERE sqlc.arg(room_id)::text = '' AND sqlc.arg(cursor)::text = ''
+     AND m.tenant_id = sqlc.arg(tenant_id)::text
+     AND r.tenant_id = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+     AND (r.parent_room_id IS NULL OR parent_room.id IS NOT NULL)
+     AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+     AND strpos(lower(m.body), lower(sqlc.arg(query)::text)) > 0
+     AND (departure.room_id IS NULL OR ((r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL) AND EXISTS (
+       SELECT 1 FROM room_events saved
+       WHERE saved.tenant_id = r.tenant_id AND saved.room_id = r.id
+         AND saved.resource_id = m.id AND saved.event_type = 'message.created'
+         AND saved.room_seq <= CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END)))
+     AND CASE WHEN (departure.room_id IS NULL OR departure.room_id IS NOT NULL) AND EXISTS (
+       SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work'
+     ) THEN 'work' ELSE '' END <> 'work'
+   ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int)
+  UNION ALL
+  (SELECT m.id, m.created_at
+   FROM messages m
+   JOIN rooms r ON r.id = m.room_id
+   JOIN actors caller ON caller.tenant_id = r.tenant_id AND caller.account_id = sqlc.arg(account_id)::text AND caller.kind = 'human'
+   JOIN active_room_members membership ON membership.room_id = COALESCE(r.parent_room_id, r.id) AND membership.actor_id = caller.id
+   LEFT JOIN rooms parent_room
+    ON r.parent_room_id IS NOT NULL AND parent_room.id = r.parent_room_id
+   AND parent_room.deleted_at IS NULL AND parent_room.deletion_started_at IS NULL
+   LEFT JOIN room_member_states departure ON departure.room_id = membership.room_id AND departure.actor_id = caller.id
+    AND departure.participation_epoch_id = membership.membership_epoch_id AND departure.left_at IS NOT NULL
+   LEFT JOIN room_member_states frozen ON departure.room_id IS NOT NULL AND r.parent_room_id IS NOT NULL
+    AND frozen.room_id = r.id AND frozen.actor_id = caller.id
+    AND frozen.participation_epoch_id = membership.membership_epoch_id AND frozen.left_at IS NOT NULL
+   WHERE sqlc.arg(room_id)::text = '' AND sqlc.arg(cursor)::text <> ''
+     AND EXISTS (SELECT 1 FROM cursor_bound)
+     AND (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb)
+     AND m.tenant_id = sqlc.arg(tenant_id)::text
+     AND r.tenant_id = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+     AND (r.parent_room_id IS NULL OR parent_room.id IS NOT NULL)
+     AND m.message_kind = 'conversation' AND m.card_context_message_id IS NULL
+     AND strpos(lower(m.body), lower(sqlc.arg(query)::text)) > 0
+     AND (departure.room_id IS NULL OR ((r.parent_room_id IS NULL OR frozen.room_id IS NOT NULL) AND EXISTS (
+       SELECT 1 FROM room_events saved
+       WHERE saved.tenant_id = r.tenant_id AND saved.room_id = r.id
+         AND saved.resource_id = m.id AND saved.event_type = 'message.created'
+         AND saved.room_seq <= CASE WHEN r.parent_room_id IS NULL THEN departure.left_room_seq ELSE frozen.left_room_seq END)))
+     AND CASE WHEN (departure.room_id IS NULL OR departure.room_id IS NOT NULL) AND EXISTS (
+       SELECT 1 FROM work_item_room_links work_room
+       WHERE work_room.tenant_id = r.tenant_id AND work_room.room_id = r.id AND work_room.link_type = 'work'
+     ) THEN 'work' ELSE '' END <> 'work'
+   ORDER BY m.created_at DESC, m.id DESC LIMIT sqlc.arg(page_limit)::int)
+),
+page AS (
+  SELECT id, created_at FROM page_candidates
 )
 SELECT m.id, m.tenant_id, m.room_id, m.author_actor_id, m.body, m.segments, m.message_kind,
        m.card_context_message_id, m.card_title, m.card_kind, m.created_at,
@@ -341,11 +428,10 @@ SELECT m.id, m.tenant_id, m.room_id, m.author_actor_id, m.body, m.segments, m.me
         JOIN capture_sessions capture ON capture.id=segment->>'capture_id' AND capture.tenant_id=m.tenant_id
         WHERE segment->>'type'='meeting_notes' AND capture.quick_notes_state='ready' LIMIT 1),'null'::jsonb)::jsonb AS meeting_summary
 FROM page
-JOIN messages m ON m.id=page.id
-JOIN rooms r ON r.id=m.room_id
-JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_id
-LEFT JOIN actors direct_peer
-  ON direct_peer.id=r.direct_agent_actor_id AND direct_peer.tenant_id=r.tenant_id
+CROSS JOIN LATERAL (SELECT * FROM messages m WHERE m.id = page.id LIMIT 1) m
+CROSS JOIN LATERAL (SELECT * FROM rooms r WHERE r.id = m.room_id LIMIT 1) r
+CROSS JOIN LATERAL (SELECT * FROM actors author WHERE author.id = m.author_actor_id AND author.tenant_id = m.tenant_id LIMIT 1) author
+LEFT JOIN LATERAL (SELECT * FROM actors direct_peer WHERE direct_peer.id = r.direct_agent_actor_id AND direct_peer.tenant_id = r.tenant_id LIMIT 1) direct_peer ON true
 ORDER BY page.created_at DESC, page.id DESC;
 
 -- name: RenewVoiceLiveLease :execrows
@@ -357,22 +443,124 @@ WHERE id=sqlc.arg(voice_session_id)::text AND purpose='chat_live'
 SELECT voice_live_owns_context(sqlc.arg(context_key)::text)::boolean;
 
 -- name: GetVoiceLiveHandoverForContext :one
-SELECT voice.id,voice.room_id,voice.created_by_actor_id,voice.live_agent_actor_id
-FROM agent_execution_contexts context JOIN voice_sessions voice
- ON voice.tenant_id=context.tenant_id AND voice.live_agent_actor_id=context.agent_actor_id
-WHERE context.context_key=sqlc.arg(context_key)::text AND context.context_kind='meta'
- AND voice.purpose='chat_live' AND (voice.status IN ('closing','closed') OR voice.live_lease_until<=now())
- AND (voice.room_id=context.room_id OR EXISTS(SELECT 1 FROM voice_live_tasks task
-  WHERE task.room_id=voice.room_id AND task.owner_actor_id=voice.created_by_actor_id AND task.home_room_id=context.room_id))
- AND EXISTS(SELECT 1 FROM active_room_members member WHERE member.room_id=voice.room_id AND member.actor_id=context.agent_actor_id)
- AND NOT EXISTS(SELECT 1 FROM agent_live_handover_receipts receipt
-  JOIN agent_runtime_inputs input ON input.context_key=receipt.context_key AND input.input_id=receipt.input_id
-  WHERE receipt.context_key=context.context_key AND receipt.voice_session_id=voice.id
-   AND (input.status='steering' OR EXISTS(SELECT 1 FROM agent_local_run_inputs link
-    JOIN agent_local_runs run ON run.run_id=link.run_id
-    WHERE link.context_key=receipt.context_key AND link.input_id=receipt.input_id
-     AND run.status IN ('queued','running','succeeded'))))
-ORDER BY voice.created_at DESC,voice.id DESC LIMIT 1;
+-- Materialize agent Room membership, blocked handover receipts, and candidate
+-- Rooms once. When candidate_rooms is small relative to voice_sessions pages,
+-- probe voice_sessions_room_created_idx per Room via LATERAL LIMIT 1; when
+-- candidate_rooms is wide or voice_sessions is small, scan voice_sessions once
+-- with a Hash Semi Join so planner selectivity changes on
+-- agent_execution_contexts never trigger thousands of repeated index probes.
+WITH target_context AS MATERIALIZED (
+  SELECT context.context_key,
+         context.tenant_id,
+         context.agent_actor_id,
+         context.room_id
+  FROM agent_execution_contexts context
+  WHERE context.context_key = sqlc.arg(context_key)::text
+    AND context.context_kind = 'meta'
+),
+agent_rooms AS MATERIALIZED (
+  SELECT member.room_id
+  FROM target_context context
+  JOIN active_room_members member
+    ON member.actor_id = context.agent_actor_id
+),
+blocked_receipts AS MATERIALIZED (
+  SELECT DISTINCT receipt.voice_session_id
+  FROM target_context context
+  JOIN agent_live_handover_receipts receipt
+    ON receipt.context_key = context.context_key
+  JOIN agent_runtime_inputs input
+    ON input.context_key = receipt.context_key
+   AND input.input_id = receipt.input_id
+  WHERE input.status = 'steering'
+     OR EXISTS (
+       SELECT 1
+       FROM agent_local_run_inputs link
+       JOIN agent_local_runs run
+         ON run.run_id = link.run_id
+       WHERE link.context_key = receipt.context_key
+         AND link.input_id = receipt.input_id
+         AND run.status IN ('queued', 'running', 'succeeded')
+     )
+),
+candidate_rooms AS MATERIALIZED (
+  SELECT context.context_key,
+         context.tenant_id,
+         context.agent_actor_id,
+         context.room_id AS candidate_room_id,
+         NULL::text[] AS allowed_owner_ids
+  FROM target_context context
+  JOIN agent_rooms member
+    ON member.room_id = context.room_id
+  UNION ALL
+  SELECT context.context_key,
+         context.tenant_id,
+         context.agent_actor_id,
+         task.room_id AS candidate_room_id,
+         array_agg(DISTINCT task.owner_actor_id)::text[] AS allowed_owner_ids
+  FROM target_context context
+  JOIN voice_live_tasks task
+    ON task.home_room_id = context.room_id
+   AND task.room_id <> context.room_id
+  JOIN agent_rooms member
+    ON member.room_id = task.room_id
+  GROUP BY context.context_key, context.tenant_id, context.agent_actor_id, task.room_id
+),
+scan_mode AS MATERIALIZED (
+  SELECT (count(*) > 0) AS has_candidates,
+         (count(*) * 4 < (pg_catalog.pg_relation_size('voice_sessions'::regclass) / 8192)) AS use_per_room
+  FROM candidate_rooms
+),
+candidates AS (
+  (
+    SELECT hit.id, hit.room_id, hit.created_by_actor_id, hit.live_agent_actor_id, hit.created_at
+    FROM candidate_rooms room_scope
+    CROSS JOIN LATERAL (
+      SELECT voice.id, voice.room_id, voice.created_by_actor_id, voice.live_agent_actor_id, voice.created_at
+      FROM voice_sessions voice
+      WHERE voice.room_id = room_scope.candidate_room_id
+        AND voice.tenant_id = room_scope.tenant_id
+        AND voice.live_agent_actor_id = room_scope.agent_actor_id
+        AND voice.purpose = 'chat_live'
+        AND (voice.status IN ('closing', 'closed') OR voice.live_lease_until <= now())
+        AND (room_scope.allowed_owner_ids IS NULL OR voice.created_by_actor_id = ANY(room_scope.allowed_owner_ids))
+        AND NOT EXISTS (
+          SELECT 1 FROM blocked_receipts br WHERE br.voice_session_id = voice.id
+        )
+      ORDER BY voice.created_at DESC, voice.id DESC
+      LIMIT 1
+    ) hit
+    WHERE (SELECT has_candidates AND use_per_room FROM scan_mode)
+    ORDER BY hit.created_at DESC, hit.id DESC
+    LIMIT 1
+  )
+  UNION ALL
+  (
+    SELECT voice.id, voice.room_id, voice.created_by_actor_id, voice.live_agent_actor_id, voice.created_at
+    FROM target_context tc
+    JOIN voice_sessions voice
+      ON voice.tenant_id = tc.tenant_id
+     AND voice.live_agent_actor_id = tc.agent_actor_id
+    WHERE (SELECT has_candidates AND NOT use_per_room FROM scan_mode)
+      AND voice.purpose = 'chat_live'
+      AND (voice.status IN ('closing', 'closed') OR voice.live_lease_until <= now())
+      AND EXISTS (
+        SELECT 1
+        FROM candidate_rooms room_scope
+        WHERE room_scope.candidate_room_id = (voice.room_id || '')
+          AND (room_scope.allowed_owner_ids IS NULL OR voice.created_by_actor_id = ANY(room_scope.allowed_owner_ids))
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM blocked_receipts br WHERE br.voice_session_id = voice.id
+      )
+    ORDER BY voice.created_at DESC, voice.id DESC
+    LIMIT 1
+  )
+)
+SELECT id, room_id, created_by_actor_id, live_agent_actor_id
+FROM candidates
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
 
 -- name: RecordVoiceLiveHandoverReceipt :exec
 INSERT INTO agent_live_handover_receipts(context_key,voice_session_id,input_id)

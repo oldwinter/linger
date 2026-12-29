@@ -180,3 +180,48 @@ it("allows Personal Pulse v2 Today's Brief routes and rejects unallowlisted meth
     ).toBe(false);
   }
 });
+
+it("allows Personal Vocabulary & Languages routes and rejects PUT, mutations on wiki-suggestions, and traversal", () => {
+  const allowedCases: readonly (readonly [string, string])[] = [
+    ["GET", "/v0/tenants/ten_1/voice-settings"],
+    ["PATCH", "/v0/tenants/ten_1/voice-settings"],
+    ["GET", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+  ];
+  for (const [method, routePath] of allowedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be allowed`,
+    ).toBe(true);
+  }
+
+  const deniedCases: readonly (readonly [string, string])[] = [
+    ["PUT", "/v0/tenants/ten_1/voice-settings"],
+    ["POST", "/v0/tenants/ten_1/voice-settings"],
+    ["DELETE", "/v0/tenants/ten_1/voice-settings"],
+    ["POST", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["PUT", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["PATCH", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["DELETE", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["GET", "/v0/tenants/ten_1/voice-settings/extra"],
+    [
+      "GET",
+      "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions/extra",
+    ],
+    ["GET", "/v0/tenants/../voice-settings"],
+    ["PATCH", "/v0/tenants/%2e%2e/voice-settings"],
+    ["PATCH", "/v0/tenants/ten_1%2fadmin/voice-settings"],
+    [
+      "GET",
+      "/v0/tenants/ten_1%5cadmin/voice-settings/vocabulary/wiki-suggestions",
+    ],
+    ["PATCH", "/v0/tenants/ten_1/voice-settings/"],
+    ["GET", "/v0/tenants//voice-settings"],
+    ["GET", "/v0/voice-provider-keys"],
+  ];
+  for (const [method, routePath] of deniedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be rejected`,
+    ).toBe(false);
+  }
+});

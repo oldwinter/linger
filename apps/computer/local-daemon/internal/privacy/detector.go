@@ -285,6 +285,8 @@ func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEn
 				Confidence: 0.85,
 				Source:     SourceDeterministic,
 			})
+		} else if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
+			findings = append(findings, dotFindings...)
 		}
 
 		// 2. Bearer / Basic auth tokens (capture only the credential value).
@@ -470,10 +472,7 @@ func shannonEntropy(s string) float64 {
 }
 
 func isUUIDShape(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	return s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-'
+	return isUUIDShapeStrict(s)
 }
 
 func detectInternalIPs(input string) []Finding {

@@ -215,14 +215,19 @@ func (s *Service) precheckSponsorAvatarTarget(
 	if queries == nil {
 		return nil
 	}
-	row, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+	row, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
 		ActorID:  actorID,
 		TenantID: tenantID,
 	})
 	if err != nil {
 		return err
 	}
-	return validateSponsorAvatarTargetRow(row.Status, row.AgentType, row.CreatedByActorID, sponsorActorID)
+	return validateSponsorAvatarTargetRow(
+		row.Status,
+		row.AgentType,
+		EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID),
+		sponsorActorID,
+	)
 }
 
 func validateSponsorAvatarTargetRow(status, agentType, createdByActorID, sponsorActorID string) error {
@@ -525,7 +530,12 @@ func lockSponsorAnyAgent(
 	if err != nil {
 		return sponsorAgent{}, err
 	}
-	if err := validateSponsorAvatarTargetRow(row.Status, row.AgentType, row.CreatedByActorID, sponsorActorID); err != nil {
+	if err := validateSponsorAvatarTargetRow(
+		row.Status,
+		row.AgentType,
+		EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID),
+		sponsorActorID,
+	); err != nil {
 		return sponsorAgent{}, err
 	}
 	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: actorID, TenantID: tenantID})

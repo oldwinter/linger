@@ -144,6 +144,7 @@ fun MoreScreen(
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
     onOpenPersonalPulse: () -> Unit = {},
+    onOpenVoiceVocabulary: () -> Unit = {},
     onOpenHelpers: (() -> Unit)? = null,
     onOpenOnDeviceSettings: (() -> Unit)? = null,
     onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
@@ -624,6 +625,13 @@ fun MoreScreen(
                         )
                         val filtered = entries.filter { matches(it.third.first, it.third.second) }
                         val cacheVisible = matches(R.string.settings_section_cache, R.string.settings_cache_clear, R.string.settings_cache_items)
+                        val voiceVocabVisible = matches(
+                            R.string.voice_vocab_entry_title,
+                            R.string.voice_vocab_entry_subtitle,
+                            R.string.voice_vocab_spoken_title,
+                            R.string.voice_vocab_summary_title,
+                            R.string.voice_vocab_import_wiki,
+                        )
                         val voiceVisible = matches(R.string.voice_pack_section_title)
                         val updatesVisible = matches(R.string.settings_section_updates, R.string.settings_update_check)
                         val aboutVisible = matches(R.string.more_section_about, R.string.more_version_label, R.string.more_engine_label)
@@ -857,6 +865,20 @@ fun MoreScreen(
                                 )
                             }
                         }
+                        if (voiceVocabVisible) {
+                            SectionEyebrow(stringResource(R.string.voice_vocab_entry_title))
+                            Column {
+                                WorkspaceRow(
+                                    R.drawable.ic_town_subtitles,
+                                    stringResource(R.string.voice_vocab_entry_title),
+                                    onClick = {
+                                        haptics?.tick()
+                                        onOpenVoiceVocabulary()
+                                    },
+                                    caption = stringResource(R.string.voice_vocab_entry_subtitle),
+                                )
+                            }
+                        }
                         if (voiceVisible) {
                             // Live voice pack (on-demand LiveKit WebRTC native split)
                             SectionEyebrow(stringResource(R.string.voice_pack_section_title))
@@ -944,7 +966,7 @@ fun MoreScreen(
                             }
                         }
                         if (visible.isEmpty() && !showConnection && filtered.isEmpty() && !cacheVisible &&
-                            !voiceVisible && !updatesVisible && !aboutVisible) {
+                            !voiceVocabVisible && !voiceVisible && !updatesVisible && !aboutVisible) {
                             Text(stringResource(R.string.graphite_no_settings), color = colors.inkMuted)
                         }
                     }

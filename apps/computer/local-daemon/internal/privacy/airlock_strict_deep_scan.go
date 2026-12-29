@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"mime"
-	"net/url"
 	"slices"
 	"strings"
 )
@@ -145,6 +144,9 @@ func collectCompactTopLevelIDValue(raw string, allowSlash bool, trusted opaqueTo
 		return
 	}
 	if !isCompactTopLevelIDToken(raw, allowSlash) {
+		if len(raw) <= 4096 {
+			appendCompactTokenSubScans(raw, trusted, slots)
+		}
 		appendScalarInspectionSlots(raw, 0, trusted, slots)
 		return
 	}
@@ -178,6 +180,11 @@ func isCompactTopLevelIDToken(raw string, allowSlash bool) bool {
 // linear time and slot bytes while preserving underscore- and hyphen-prefixed
 // secret patterns intact.
 func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[]textSlot) {
+	if needsInvisibleOrFullwidthNormalize(raw) {
+		if norm := normalizeInvisibleAndFullwidth(raw); norm != "" && norm != raw {
+			appendCompactTokenSubScans(norm, trusted, slots)
+		}
+	}
 	seen := map[string]struct{}{raw: {}}
 	seenB64 := map[string]struct{}{raw: {}}
 	emitStructured := func(s string) {
@@ -190,6 +197,7 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 		seen[s] = struct{}{}
 		appendReadOnlyTextSlot(s, true, slots)
 	}
+	subB64Trusted := compactSubScanBase64Tracker(raw, trusted)
 	emitBase64 := func(s string) {
 		if len(s) < 12 {
 			return
@@ -198,7 +206,7 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 			return
 		}
 		seenB64[s] = struct{}{}
-		appendStandaloneBase64InspectionSlots(s, trusted, slots)
+		appendStandaloneBase64InspectionSlots(s, subB64Trusted, slots)
 	}
 
 	if strings.ContainsAny(raw, "./:") {
@@ -342,7 +350,7 @@ func isKnownTopLevelProtocolKeyName(key string) bool {
 
 func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
 	raw := num.String()
-	if len(raw) >= 8 {
+	if len(raw) >= 8 && len(raw) <= maxRawJSONNumberScanLen {
 		appendReadOnlyTextSlot(raw, true, slots)
 	}
 	if normalized, ok := normalizeJSONNumberForInspection(raw); ok {
@@ -517,75 +525,7 @@ func isThoughtSignatureFieldKey(key string) bool {
 }
 
 func looksLikeStandaloneBase64(raw string) bool {
-	trimmed := strings.Trim(raw, " \t\r\n")
-	if len(trimmed) < 12 {
-		return false
-	}
-	nonWS := 0
-	lineCount := 0
-	firstLineLen := -1
-	curLineLen := 0
-	padCount := 0
-	hasMixedSignal := false
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		switch {
-		case c == '\r' || c == '\n':
-			if curLineLen > 0 {
-				if lineCount == 0 {
-					firstLineLen = curLineLen
-				} else if curLineLen != firstLineLen {
-					// Allow a shorter final line only; checked if another line follows.
-					if i+1 < len(trimmed) && strings.Trim(trimmed[i+1:], " \t\r\n") != "" {
-						return false
-					}
-					if curLineLen > firstLineLen {
-						return false
-					}
-				}
-				lineCount++
-				curLineLen = 0
-			}
-		case c == ' ' || c == '\t':
-			// Single-space/tab prose sentences are not standalone base64.
-			return false
-		case c == '=':
-			padCount++
-			if padCount > 2 {
-				return false
-			}
-			hasMixedSignal = true
-			nonWS++
-			curLineLen++
-		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			c == '+' || c == '/' || c == '-' || c == '_':
-			if padCount > 0 {
-				return false
-			}
-			if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' {
-				hasMixedSignal = true
-			}
-			nonWS++
-			curLineLen++
-		default:
-			return false
-		}
-	}
-	if curLineLen > 0 {
-		if lineCount > 0 && curLineLen > firstLineLen {
-			return false
-		}
-		lineCount++
-	}
-	if nonWS < 12 {
-		return false
-	}
-	if lineCount > 1 {
-		if firstLineLen < 8 || (!hasMixedSignal && firstLineLen < 16) {
-			return false
-		}
-	}
-	return true
+	return looksLikeStandaloneBase643236(raw)
 }
 
 // collectMediaTypeParametersResilient extracts inspection slots for every
@@ -610,7 +550,7 @@ func collectMediaTypeParametersResilient(raw string, trusted opaqueTokenChecker,
 		appendReadOnlyTextSlot(keyNorm, false, slots)
 		appendReadOnlyTextSlot(valNorm, false, slots)
 		appendDecodedInspectionSlot(valNorm, true, trusted, slots)
-		if unescaped, err := url.PathUnescape(valNorm); err == nil && unescaped != valNorm {
+		if unescaped, pctChanged, _ := lenientPercentDecode(valNorm, false); pctChanged && unescaped != valNorm {
 			appendReadOnlyTextSlot(unescaped, false, slots)
 			appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 		}
@@ -657,7 +597,7 @@ func collectDataURIParameterSlots(raw string, trusted opaqueTokenChecker, slots 
 	baseMT := strings.TrimSpace(parts[0])
 	if baseMT != "" && !equalFoldASCII(baseMT, "base64") && !isCanonicalCleanMediaType(baseMT) {
 		appendReadOnlyTextSlot(baseMT, false, slots)
-		if unescaped, err := url.PathUnescape(baseMT); err == nil && unescaped != baseMT {
+		if unescaped, pctChanged, _ := lenientPercentDecode(baseMT, false); pctChanged && unescaped != baseMT {
 			appendReadOnlyTextSlot(unescaped, false, slots)
 			appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 		}
@@ -676,7 +616,7 @@ func collectDataURIParameterSlots(raw string, trusted opaqueTokenChecker, slots 
 			appendReadOnlyTextSlot(strings.TrimSpace(k), false, slots)
 			appendReadOnlyTextSlot(valNorm, false, slots)
 			appendDecodedInspectionSlot(valNorm, true, trusted, slots)
-			if unescaped, err := url.PathUnescape(valNorm); err == nil && unescaped != valNorm {
+			if unescaped, pctChanged, _ := lenientPercentDecode(valNorm, false); pctChanged && unescaped != valNorm {
 				appendReadOnlyTextSlot(unescaped, false, slots)
 				appendDecodedInspectionSlot(unescaped, true, trusted, slots)
 			}

@@ -15,3 +15,7 @@ func statSkillPath(path string) (os.FileInfo, error) {
 func openSkillRoot(dir string) (*os.Root, error) {
 	return os.OpenRoot(dir)
 }
+
+func removeAllSkillPath(path string) error {
+	return os.RemoveAll(path)
+}

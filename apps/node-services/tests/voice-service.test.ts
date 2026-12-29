@@ -1,10 +1,52 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const fsAccessCounts = vi.hoisted(() => ({
+  stats: new Map<string, number>(),
+  reads: new Map<string, number>(),
+  reset(): void {
+    this.stats.clear();
+    this.reads.clear();
+  },
+  statCount(targetPath: string): number {
+    return this.stats.get(targetPath) ?? 0;
+  },
+  readCount(targetPath: string): number {
+    return this.reads.get(targetPath) ?? 0;
+  },
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: new Proxy(actual.lstatSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.stats.set(key, (fsAccessCounts.stats.get(key) ?? 0) + 1);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+    readFileSync: new Proxy(actual.readFileSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.reads.set(key, (fsAccessCounts.reads.get(key) ?? 0) + 1);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
+  };
+});
 import { serviceCredential, type JsonLogger } from "@linger/service-kit/node";
 import {
   resolveCompanionLocalAsrEnv,
@@ -1067,34 +1109,287 @@ describe("voice worker reconcile", () => {
         { mode: 0o600 },
       );
 
-      // Resolves loopback URL from MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE and forwards descriptor path.
+      // Resolves loopback URL from MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE and forwards descriptor path with managed provenance.
       const resolved = resolveCompanionLocalLlmEnv({
         MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: descriptorPath,
       });
       expect(resolved).toEqual({
         LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "http://127.0.0.1:8123/v1/chat/completions",
         VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8123/v1/chat/completions",
       });
       expect(JSON.stringify(resolved)).not.toContain(secretKey);
 
-      // Rejects non-loopback VOICE_LOCAL_LLM_URL and falls back to descriptor base_url.
+      // Rejects non-loopback VOICE_LOCAL_LLM_URL and falls back to managed descriptor base_url.
       const safe = resolveCompanionLocalLlmEnv({
         VOICE_LOCAL_LLM_URL: "https://remote.example.com/v1",
         LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
       });
-      expect(safe.VOICE_LOCAL_LLM_URL).toBe(
-        "http://127.0.0.1:8123/v1/chat/completions",
-      );
+      expect(safe).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "http://127.0.0.1:8123/v1/chat/completions",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8123/v1/chat/completions",
+      });
 
-      // Preserves explicit loopback VOICE_LOCAL_LLM_URL override.
+      // Preserves explicit loopback VOICE_LOCAL_LLM_URL override without setting managed OMLX_BASE_URL marker.
       const explicit = resolveCompanionLocalLlmEnv({
         VOICE_LOCAL_LLM_URL: "http://localhost:11434",
         LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
       });
-      expect(explicit.VOICE_LOCAL_LLM_URL).toBe(
-        "http://localhost:11434/v1/chat/completions",
+      expect(explicit).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        VOICE_LOCAL_LLM_URL: "http://localhost:11434/v1/chat/completions",
+      });
+
+      // Explicit OMLX_BASE_URL or LINGER_LOCAL_INFERENCE_URL normalizes into VOICE_LOCAL_LLM_URL and clears inherited OMLX_BASE_URL.
+      const explicitFromOmlxEnv = resolveCompanionLocalLlmEnv({
+        OMLX_BASE_URL: "http://127.0.0.1:8000",
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      });
+      expect(explicitFromOmlxEnv).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores provider=onnx-runtime and non-string retrieval descriptors for VOICE_LOCAL_LLM_URL, preserves omlx and explicit URL provenance, and handles oMLX <-> onnx-runtime transitions", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-voice-onnx-sep-"));
+    try {
+      const descriptorPath = path.join(dir, "omlx-runtime.json");
+      const onnxKeyFile = path.join(dir, "onnx-retrieval-api-key");
+      const onnxSecret = "onnx-voice-canary-do-not-leak";
+      writeFileSync(onnxKeyFile, `${onnxSecret}\n`, { mode: 0o600 });
+
+      // 1. Exact and uppercase/space-padded onnx-runtime descriptors never route VOICE_LOCAL_LLM_URL to ONNX proxy or touch keyfile.
+      for (const provider of ["onnx-runtime", "  ONNX-RUNTIME  "]) {
+        const tempDesc = `${descriptorPath}.tmp-${String(process.hrtime.bigint())}`;
+        writeFileSync(
+          tempDesc,
+          JSON.stringify({
+            version: 1,
+            provider,
+            base_url: "http://127.0.0.1:41234",
+            api_key_file: onnxKeyFile,
+            embedding_model: "qwen3-embedding-0.6b-onnx",
+          }),
+          { mode: 0o600 },
+        );
+        renameSync(tempDesc, descriptorPath);
+        fsAccessCounts.reset();
+        const resolvedOnnx = resolveCompanionLocalLlmEnv({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        });
+        expect(resolvedOnnx).toEqual({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+          OMLX_BASE_URL: "http://127.0.0.1:8000/v1/chat/completions",
+          VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+        });
+        expect(fsAccessCounts.statCount(onnxKeyFile)).toBe(0);
+        expect(fsAccessCounts.readCount(onnxKeyFile)).toBe(0);
+        expect(JSON.stringify(resolvedOnnx)).not.toContain("41234");
+        expect(JSON.stringify(resolvedOnnx)).not.toContain(onnxSecret);
+      }
+
+      // 1b. Explicit whitespace-only, null, and all non-string provider values never stat or read api_key_file and never select port 41234.
+      for (const nonStringProvider of [
+        "",
+        "   ",
+        "\t\r\n",
+        null,
+        false,
+        true,
+        0,
+        42,
+        [],
+        { provider: "omlx" },
+        "omlx\n",
+        "\tmlx",
+        "mlx-lm\r",
+        "  ONNX-RUNTIME \t",
+        "omlx\tmanaged",
+        "omlx\u0000",
+        "omlx\u007f",
+        "omlx-test\u0081",
+      ]) {
+        writeFileSync(
+          descriptorPath,
+          JSON.stringify({
+            version: 1,
+            provider: nonStringProvider,
+            base_url: "http://127.0.0.1:41234",
+            api_key_file: onnxKeyFile,
+          }),
+          { mode: 0o600 },
+        );
+        fsAccessCounts.reset();
+        const resolvedInvalid = resolveCompanionLocalLlmEnv({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        });
+        expect(resolvedInvalid).toEqual({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+          OMLX_BASE_URL: "http://127.0.0.1:8000/v1/chat/completions",
+          VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+        });
+        expect(fsAccessCounts.statCount(onnxKeyFile)).toBe(0);
+        expect(fsAccessCounts.readCount(onnxKeyFile)).toBe(0);
+      }
+
+      // 2. Explicit user-configured chat URL overrides (including :8000 and :11434) preserve explicit provenance without touching ONNX keyfile.
+      writeFileSync(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "onnx-runtime",
+          base_url: "http://127.0.0.1:41234",
+          api_key_file: onnxKeyFile,
+        }),
+        { mode: 0o600 },
       );
-      expect(explicit.LINGER_OMLX_DESCRIPTOR_FILE).toBe(descriptorPath);
+      fsAccessCounts.reset();
+      for (const [inputUrl, expectedUrl] of [
+        [
+          "http://127.0.0.1:11434",
+          "http://127.0.0.1:11434/v1/chat/completions",
+        ],
+        ["http://127.0.0.1:8000", "http://127.0.0.1:8000/v1/chat/completions"],
+      ] as const) {
+        const explicitVoiceUrl = resolveCompanionLocalLlmEnv({
+          VOICE_LOCAL_LLM_URL: inputUrl,
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        });
+        expect(explicitVoiceUrl).toEqual({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+          VOICE_LOCAL_LLM_URL: expectedUrl,
+        });
+        expect(JSON.stringify(explicitVoiceUrl)).not.toContain(onnxSecret);
+      }
+      expect(fsAccessCounts.statCount(onnxKeyFile)).toBe(0);
+      expect(fsAccessCounts.readCount(onnxKeyFile)).toBe(0);
+
+      // 2b. LOCAL_AI_LAB_LLM_URL explicit port 8000 preserves explicit provenance across cold ONNX switches, while non-loopback 192.168.1.50:8000 falls back cleanly.
+      expect(
+        resolveCompanionLocalLlmEnv({
+          LOCAL_AI_LAB_LLM_URL: "http://127.0.0.1:8000",
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        }),
+      ).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        LOCAL_AI_LAB_LLM_URL: "",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+      });
+      expect(
+        resolveCompanionLocalLlmEnv({
+          LOCAL_AI_LAB_LLM_URL: "http://192.168.1.50:8000",
+          OMLX_BASE_URL: "http://127.0.0.1:8000",
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        }),
+      ).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        LOCAL_AI_LAB_LLM_URL: "",
+        OMLX_BASE_URL: "",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+      });
+
+      // 2c. provider="mlx" is accepted as a valid managed chat runtime descriptor.
+      writeFileSync(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "  MLX ",
+          base_url: "http://127.0.0.1:8123",
+          api_key: "mlx-key-1",
+        }),
+        { mode: 0o600 },
+      );
+      expect(
+        resolveCompanionLocalLlmEnv({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        }),
+      ).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "http://127.0.0.1:8123/v1/chat/completions",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8123/v1/chat/completions",
+      });
+
+      // 3. Bidirectional transition: explicit provider="omlx" -> onnx-runtime -> legacy omitted provider oMLX + malformed JSON resilience.
+      writeFileSync(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "  oMLX ",
+          base_url: "http://127.0.0.1:8123",
+          api_key: "omlx-key-1",
+          chat_model: "mlx-community/Qwen3-8B-4bit",
+        }),
+        { mode: 0o600 },
+      );
+      expect(
+        resolveCompanionLocalLlmEnv({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        }),
+      ).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "http://127.0.0.1:8123/v1/chat/completions",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8123/v1/chat/completions",
+      });
+
+      writeFileSync(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          provider: "onnx-runtime",
+          base_url: "http://127.0.0.1:41234",
+          api_key_file: onnxKeyFile,
+          embedding_model: "qwen3-embedding-0.6b-onnx",
+        }),
+        { mode: 0o600 },
+      );
+      expect(
+        resolveCompanionLocalLlmEnv({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        }),
+      ).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "http://127.0.0.1:8000/v1/chat/completions",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+      });
+
+      for (const badRaw of ["", "{malformed-json"]) {
+        writeFileSync(descriptorPath, badRaw, { mode: 0o600 });
+        expect(
+          resolveCompanionLocalLlmEnv({
+            LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+          }),
+        ).toEqual({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+          OMLX_BASE_URL: "http://127.0.0.1:8000/v1/chat/completions",
+          VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+        });
+      }
+
+      writeFileSync(
+        descriptorPath,
+        JSON.stringify({
+          version: 1,
+          base_url: "http://127.0.0.1:8456",
+          api_key: "omlx-key-2",
+          chat_model: "mlx-community/Qwen3-4B-4bit",
+        }),
+        { mode: 0o600 },
+      );
+      expect(
+        resolveCompanionLocalLlmEnv({
+          LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        }),
+      ).toEqual({
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+        OMLX_BASE_URL: "http://127.0.0.1:8456/v1/chat/completions",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8456/v1/chat/completions",
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

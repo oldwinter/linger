@@ -25,10 +25,11 @@ from ._audio_http import (
     LoopbackAudioServer,
     decode_wav_to_mono_float32,
     emit_ready_line,
-    encode_float32_wav,
+    encode_pcm16_wav,
     enforce_offline_env,
     float32_to_pcm16_bytes,
     load_bearer_token,
+    normalize_pcm_duration_ms,
     read_hardware_accel_enabled,
 )
 
@@ -404,7 +405,11 @@ class SherpaAudioBackend:
             if aborted or (cancel_check is not None and cancel_check()):
                 raise ClientDisconnectedError("client disconnected during TTS synthesis")
             sample_rate = int(getattr(audio, "sample_rate", 24000) or 24000)
-            wav_bytes, duration_ms = encode_float32_wav(audio.samples, sample_rate)
+            pcm = float32_to_pcm16_bytes(getattr(audio, "samples", ()) or ())
+            if not pcm:
+                raise RuntimeError("Kokoro TTS produced empty audio")
+            duration_ms = normalize_pcm_duration_ms(len(pcm), sample_rate)
+            wav_bytes = encode_pcm16_wav(pcm, sample_rate)
             latency_ms = int(round((time.monotonic() - started) * 1000.0))
             return {
                 "wav_bytes": wav_bytes,
