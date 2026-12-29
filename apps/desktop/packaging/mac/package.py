@@ -1338,7 +1338,9 @@ _HDIUTIL_INFO_TIMEOUT_SECONDS = 15
 _HDIUTIL_DETACH_TIMEOUT_SECONDS = 30
 _DEFAULT_DETACH_MAX_TOTAL_SECONDS = 90.0
 _MDUTIL_TIMEOUT_SECONDS = 5
+_SYNC_TIMEOUT_SECONDS = 5.0
 _LSOF_TIMEOUT_SECONDS = 5
+_SUBPROCESS_REAP_RESERVE_SECONDS = 0.3
 _LSOF_MAX_LINES = 20
 _LSOF_MAX_CHARS = 1500
 _LSOF_MAX_BYTES = 8192
@@ -1359,15 +1361,99 @@ def _warn(message):
         pass
 
 
-def _flush_filesystem_buffers():
-    """Best-effort kernel filesystem buffer flush before detaching a DMG."""
-    sync_fn = getattr(os, "sync", None)
-    if sync_fn is None:
+def _reap_subprocess(
+    proc,
+    *,
+    deadline,
+    monotonic,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
+    graceful=False,
+):
+    """Stops and reaps a subprocess using the reserved reap window (never `wait(0)` after kill)."""
+    if proc.poll() is not None:
+        try:
+            proc.wait(timeout=0)
+        except Exception:
+            pass
         return
+    if graceful:
+        grace_wait = (deadline - reap_reserve) - monotonic()
+        if grace_wait > 0:
+            try:
+                proc.wait(timeout=min(0.1, grace_wait))
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        remaining = deadline - monotonic()
+        reap_wait = max(0.2, min(float(reap_reserve), remaining))
+        try:
+            proc.wait(timeout=reap_wait)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def _flush_filesystem_buffers(
+    *,
+    deadline=None,
+    monotonic_fn=None,
+    timeout=_SYNC_TIMEOUT_SECONDS,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
+):
+    """Best-effort abortable kernel filesystem buffer flush bounded by deadline.
+
+    Runs the system `sync` binary in a child process with an explicit reserved
+    child-reap window so a slow or stalled flush never blocks past the detach
+    budget and never leaves an unreaped child. Non-fatal.
+    """
+    sync_bin = shutil.which("sync")
+    if not sync_bin and os.path.isfile("/bin/sync"):
+        sync_bin = "/bin/sync"
+    if not sync_bin:
+        return False
+
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    local_deadline = monotonic() + max(0.0, float(timeout))
+    effective_deadline = (
+        min(float(deadline), local_deadline) if deadline is not None else local_deadline
+    )
+    reserve = max(0.0, float(reap_reserve))
+    work_deadline = effective_deadline - reserve
+    if (work_deadline - monotonic()) <= 0:
+        return False
+
     try:
-        sync_fn()
-    except OSError:
-        pass
+        proc = subprocess.Popen(
+            [sync_bin],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        _warn(f"warning: failed to start sync flush ({sync_bin}): {error}")
+        return False
+
+    completed = False
+    try:
+        wait_timeout = work_deadline - monotonic()
+        if wait_timeout > 0:
+            proc.wait(timeout=wait_timeout)
+            completed = proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        completed = False
+    except (OSError, subprocess.SubprocessError):
+        completed = False
+    finally:
+        _reap_subprocess(
+            proc,
+            deadline=effective_deadline,
+            monotonic=monotonic,
+            reap_reserve=reserve,
+            graceful=False,
+        )
+    return completed
 
 
 def _coerce_path_str(path):
@@ -1386,23 +1472,30 @@ def _coerce_path_str(path):
 
 
 def _is_device_target(path):
-    """Returns True if path (raw, normpath, abspath, realpath, or stat) targets a device node or /dev/*."""
+    """Returns True if exact unstripped path (raw, normpath, abspath, realpath, or stat) targets a device."""
     raw = _coerce_path_str(path)
-    if not raw:
+    if not raw or not raw.strip():
         return False
+
+    exact_candidates = [raw]
+    for transform in (os.path.normpath, os.path.abspath, os.path.realpath):
+        try:
+            exact_candidates.append(transform(raw))
+        except OSError:
+            pass
+
+    textual_candidates = list(exact_candidates)
+    # Also check whitespace-stripped string ONLY for textual /dev/* matching
+    # (never substituting stripped for exact unstripped realpath/stat inspection).
     stripped = raw.strip()
-    if not stripped:
-        return False
-    candidates = [stripped, os.path.normpath(stripped)]
-    try:
-        candidates.append(os.path.abspath(stripped))
-    except OSError:
-        pass
-    try:
-        candidates.append(os.path.realpath(stripped))
-    except OSError:
-        pass
-    for candidate in candidates:
+    if stripped != raw:
+        textual_candidates.append(stripped)
+        try:
+            textual_candidates.append(os.path.normpath(stripped))
+        except OSError:
+            pass
+
+    for candidate in textual_candidates:
         collapsed = (
             "/" + candidate.lstrip("/") if candidate.startswith("/") else candidate
         )
@@ -1415,13 +1508,19 @@ def _is_device_target(path):
             or collapsed.startswith("/private/dev/")
         ):
             return True
-    for stat_fn in (os.lstat, os.stat):
-        try:
-            mode = stat_fn(stripped).st_mode
-        except OSError:
+
+    seen_stat = set()
+    for target in exact_candidates:
+        if target in seen_stat:
             continue
-        if stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
-            return True
+        seen_stat.add(target)
+        for stat_fn in (os.lstat, os.stat):
+            try:
+                mode = stat_fn(target).st_mode
+            except OSError:
+                continue
+            if stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
+                return True
     return False
 
 
@@ -1500,16 +1599,17 @@ def _verify_mounted_dmg_mountpoint(
     return real_mp, mp_stat
 
 
-def _run_mdutil_disable(real_mp, *, timeout=_MDUTIL_TIMEOUT_SECONDS):
+def _run_mdutil_disable(real_mp, *, timeout=_MDUTIL_TIMEOUT_SECONDS, mdutil_bin=None):
     """Invokes `mdutil -i off` against an already-verified mountpoint path. Non-fatal."""
-    if not real_mp or not shutil.which("mdutil"):
+    executable = mdutil_bin if mdutil_bin is not None else shutil.which("mdutil")
+    if not real_mp or not executable:
         return False
     bounded_timeout = float(timeout)
     if bounded_timeout <= 0:
         return False
     try:
         result = subprocess.run(
-            ["mdutil", "-i", "off", real_mp],
+            [executable, "-i", "off", real_mp],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=bounded_timeout,
@@ -1535,17 +1635,18 @@ def _disable_spotlight_for_mount(
 ):
     """Best-effort request for Spotlight (mds/mds_stores) to disengage a verified mounted DMG.
 
-    Only invokes `mdutil -i off` when `mountpoint` is verified as a real non-symlink
-    mounted directory (and bound to canonical `image_path` via `hdiutil info` when
-    `image_path` is provided), re-verifying mountpoint identity right before invoking
-    `mdutil`. When `fail_closed=True`, uncertain ownership (`unknown`, timeout, or
-    missing validated `/dev/diskN`) raises `_UnconfirmedDmgDetachError` instead of
-    silently returning.
+    Resolves `mdutil` ONCE before mount verification, verifies `mountpoint` is a
+    real non-symlink mounted directory bound to canonical `image_path` (when
+    provided), and immediately after the final mount-identity re-verification
+    launches the pre-resolved `mdutil` executable with zero intervening lookups.
+    When `fail_closed=True`, uncertain ownership (`unknown`, timeout, or missing
+    validated `/dev/diskN`) raises `_UnconfirmedDmgDetachError`.
     """
     def _finish(ran_ok, status):
         return (ran_ok, status) if return_status else ran_ok
 
-    if not shutil.which("mdutil"):
+    mdutil_bin = shutil.which("mdutil")
+    if not mdutil_bin:
         return _finish(False, None)
 
     monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
@@ -1583,12 +1684,6 @@ def _disable_spotlight_for_mount(
     if not real_mp or mp_stat is None:
         return _finish(False, status)
 
-    # Re-verify mountpoint identity immediately before invoking `mdutil -i off`
-    # so an unmount or swap after `hdiutil info` / `dir_fd` close skips `mdutil`.
-    recheck_mp, _ = _stat_verified_mountpoint(mountpoint, expected_stat=mp_stat)
-    if not recheck_mp or recheck_mp != real_mp:
-        return _finish(False, status)
-
     effective_mdutil_timeout = mdutil_timeout
     if deadline is not None:
         effective_mdutil_timeout = _remaining_budget_timeout(
@@ -1602,7 +1697,18 @@ def _disable_spotlight_for_mount(
                 )
             return _finish(False, status)
 
-    return _finish(_run_mdutil_disable(real_mp, timeout=effective_mdutil_timeout), status)
+    # Final mount-identity re-verification immediately before launching the
+    # pre-resolved `mdutil_bin` (zero `which()` or other lookups in between).
+    recheck_mp, _ = _stat_verified_mountpoint(mountpoint, expected_stat=mp_stat)
+    if not recheck_mp or recheck_mp != real_mp:
+        return _finish(False, status)
+
+    return _finish(
+        _run_mdutil_disable(
+            real_mp, timeout=effective_mdutil_timeout, mdutil_bin=mdutil_bin
+        ),
+        status,
+    )
 
 
 def _suppress_dmg_indexing(
@@ -1737,6 +1843,7 @@ def _run_bounded_diagnostic_command(
     *,
     timeout=_LSOF_TIMEOUT_SECONDS,
     deadline=None,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
     max_lines=_LSOF_MAX_LINES,
     max_chars=_LSOF_MAX_CHARS,
     max_bytes=_LSOF_MAX_BYTES,
@@ -1744,10 +1851,9 @@ def _run_bounded_diagnostic_command(
 ):
     """Runs a diagnostic command, reading stdout incrementally with strict memory and time caps.
 
-    Respects the shared absolute `deadline` (if provided) across spawn, read,
-    and child reaping so elapsed time never stretches past the caller's budget.
-    Terminates and reaps the child cleanly in `finally` as soon as `max_lines`,
-    `max_chars`, `max_bytes`, or `deadline` is hit. Returns `(output_text, note_text)`.
+    Reserves `reap_reserve` seconds inside the effective deadline BEFORE spawning
+    so timed-out or truncated children are killed and fully reaped (never `wait(0)`
+    after `kill()`) without stretching past the caller's budget. Returns `(output, note)`.
     """
     monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
     budget = max(0.0, float(timeout))
@@ -1755,7 +1861,9 @@ def _run_bounded_diagnostic_command(
     effective_deadline = (
         min(float(deadline), local_deadline) if deadline is not None else local_deadline
     )
-    if (effective_deadline - monotonic()) <= 0:
+    reserve = max(0.0, float(reap_reserve))
+    read_deadline = effective_deadline - reserve
+    if (read_deadline - monotonic()) <= 0:
         return "", "diagnostics skipped: detach time budget exhausted"
     try:
         proc = subprocess.Popen(
@@ -1784,11 +1892,11 @@ def _run_bounded_diagnostic_command(
                 selector = selectors.DefaultSelector()
                 selector.register(fd, selectors.EVENT_READ)
                 while True:
-                    remaining = effective_deadline - monotonic()
-                    if remaining <= 0:
+                    remaining_read = read_deadline - monotonic()
+                    if remaining_read <= 0:
                         timed_out = True
                         break
-                    events = selector.select(timeout=min(remaining, 0.25))
+                    events = selector.select(timeout=min(remaining_read, 0.05))
                     if not events:
                         if proc.poll() is not None and not selector.select(timeout=0):
                             break
@@ -1824,7 +1932,7 @@ def _run_bounded_diagnostic_command(
                         break
             else:
                 while True:
-                    if effective_deadline - monotonic() <= 0:
+                    if read_deadline - monotonic() <= 0:
                         timed_out = True
                         break
                     to_read = min(4096, max_bytes - total_bytes + 1)
@@ -1871,39 +1979,13 @@ def _run_bounded_diagnostic_command(
                 proc.stdout.close()
             except Exception:
                 pass
-        if proc.poll() is None:
-            remaining = effective_deadline - monotonic()
-            if not truncated and not timed_out and remaining > 0:
-                try:
-                    proc.wait(timeout=min(0.2, remaining))
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-            if proc.poll() is None:
-                remaining = effective_deadline - monotonic()
-                if remaining > 0:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=min(0.2, remaining))
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    kill_wait = max(0.0, min(0.2, effective_deadline - monotonic()))
-                    try:
-                        proc.wait(timeout=kill_wait)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
-        else:
-            try:
-                proc.wait(timeout=0)
-            except Exception:
-                pass
+        _reap_subprocess(
+            proc,
+            deadline=effective_deadline,
+            monotonic=monotonic,
+            reap_reserve=reserve,
+            graceful=(not truncated and not timed_out),
+        )
 
     raw_text = b"".join(chunks).decode("utf-8", errors="replace")
     output = _truncate_diagnostic_output(
@@ -1926,16 +2008,18 @@ def _collect_dmg_busy_diagnostics(
     info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
     timeout=_LSOF_TIMEOUT_SECONDS,
     deadline=None,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
     monotonic_fn=None,
 ):
     """Collects a bounded, best-effort summary of processes holding a busy DMG open.
 
-    Shares the caller's absolute `deadline` (if provided) across `hdiutil info`
-    and incremental `Popen` `lsof` reads/reaping so diagnostics never push total
-    elapsed time past the detach budget. Never raises.
+    Shares the caller's absolute `deadline` (if provided) and reserves
+    `reap_reserve` seconds before spawning `lsof` so diagnostics and child
+    reaping never push total elapsed time past the detach budget. Never raises.
     """
     monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
-    if deadline is not None and (deadline - monotonic()) <= 0:
+    reserve = max(0.0, float(reap_reserve))
+    if deadline is not None and (deadline - monotonic()) <= reserve:
         return "diagnostics skipped: detach time budget exhausted"
     if not shutil.which("lsof"):
         return ""
@@ -1945,13 +2029,13 @@ def _collect_dmg_busy_diagnostics(
         effective_info_timeout = float(info_timeout)
         if deadline is not None:
             remaining = deadline - monotonic()
-            if remaining <= 0:
+            if remaining <= reserve:
                 return "diagnostics skipped: detach time budget exhausted"
             effective_info_timeout = min(effective_info_timeout, remaining)
         status, _, _, dev_entries, mount_points = _inspect_attached_dmg(
             image_path, timeout=effective_info_timeout
         )
-        if deadline is not None and (deadline - monotonic()) <= 0:
+        if deadline is not None and (deadline - monotonic()) <= reserve:
             return "diagnostics skipped: detach time budget exhausted"
         if status != _DMG_STATUS_ATTACHED:
             return ""
@@ -1991,7 +2075,7 @@ def _collect_dmg_busy_diagnostics(
     notes = []
     for cmd in commands:
         cmd_timeout = diag_deadline - monotonic()
-        if cmd_timeout <= 0:
+        if cmd_timeout <= reserve:
             if not notes:
                 notes.append("diagnostics skipped: detach time budget exhausted")
             break
@@ -1999,6 +2083,7 @@ def _collect_dmg_busy_diagnostics(
             cmd,
             timeout=cmd_timeout,
             deadline=diag_deadline,
+            reap_reserve=reserve,
             monotonic_fn=monotonic,
         )
         if output:
@@ -2324,18 +2409,18 @@ def _detach_dmg_mount(
                 "detaching a disk device requires image_path so device identity "
                 "can be verified via hdiutil info"
             )
-        if _is_device_target(mountpoint):
-            raise _UnconfirmedDmgDetachError(
-                f"Refusing unverified device detach for {mountpoint!r}: "
-                "detaching a disk device requires image_path so device identity "
-                "can be verified via hdiutil info"
-            )
         mountpoint_str = _coerce_path_str(mountpoint)
-        if not mountpoint_str:
+        if not mountpoint_str or not mountpoint_str.strip():
             raise _UnconfirmedDmgDetachError(
-                f"Refusing detach for invalid mountpoint {mountpoint!r}"
+                f"Refusing detach for empty or invalid mountpoint {mountpoint!r}"
             )
         target = os.path.realpath(mountpoint_str)
+        if _is_device_target(mountpoint_str) or _is_device_target(target):
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing unverified device detach for {mountpoint!r} "
+                f"(resolved={target!r}): detaching a disk device requires "
+                "image_path so device identity can be verified via hdiutil info"
+            )
         last_error = ""
         for attempt in range(1, total_attempts + 1):
             cmd_timeout = _remaining_budget_timeout(detach_timeout, deadline, monotonic)
@@ -2546,8 +2631,8 @@ def _detach_dmg_mount(
             f"hdiutil info confirms {image_path} is detached before Spotlight nudge"
         )
         return
-    if (deadline - monotonic()) > 0:
-        _flush_filesystem_buffers()
+    if (deadline - monotonic()) > _SUBPROCESS_REAP_RESERVE_SECONDS:
+        _flush_filesystem_buffers(deadline=deadline, monotonic_fn=monotonic)
 
     # Re-verify live attachment IMMEDIATELY before EVERY -force attempt (with zero
     # external helper commands in between) so a stale device entry or unknown
