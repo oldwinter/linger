@@ -1428,3 +1428,387 @@ it("skips unwritable loopback headers atomically without throwing or partially a
     "X-oMLX-Cache": "off",
   });
 });
+
+it("ignores prototypes and records with revoked or live callable proxy constructors without throwing or invoking traps", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64 }),
+  );
+  const emit = await loadHooks(68);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+  const cacheFlags = ["X-oMLX-Cache-Store", "X-oMLX-Cache"] as const;
+
+  let trapCount = 0;
+  const makeLiveProxyCtor = () =>
+    new Proxy(function C() {}, {
+      getOwnPropertyDescriptor() {
+        trapCount += 1;
+        throw new Error("proxy getOwnPropertyDescriptor trap must not run");
+      },
+      get() {
+        trapCount += 1;
+        throw new Error("proxy get trap must not run");
+      },
+      has() {
+        trapCount += 1;
+        throw new Error("proxy has trap must not run");
+      },
+      ownKeys() {
+        trapCount += 1;
+        throw new Error("proxy ownKeys trap must not run");
+      },
+      getPrototypeOf() {
+        trapCount += 1;
+        throw new Error("proxy getPrototypeOf trap must not run");
+      },
+    });
+  const makeRevokedProxyCtor = () => {
+    const revocable = Proxy.revocable(function C() {}, {
+      getOwnPropertyDescriptor() {
+        trapCount += 1;
+        throw new Error("revoked proxy trap must not run");
+      },
+    });
+    revocable.revoke();
+    return revocable.proxy;
+  };
+
+  for (const proxyKind of ["revoked", "live"] as const) {
+    for (const realm of ["foreign", "frozen foreign", "local"] as const) {
+      const protoTarget: object =
+        realm === "local"
+          ? Object.prototype
+          : runInNewContext("Object.prototype");
+      const originalDescriptors = Object.getOwnPropertyDescriptors(protoTarget);
+      const existingChild: object = Object.create(protoTarget);
+      try {
+        const proxyCtor =
+          proxyKind === "revoked"
+            ? makeRevokedProxyCtor()
+            : makeLiveProxyCtor();
+        Reflect.set(protoTarget, "constructor", proxyCtor);
+        if (realm === "frozen foreign") {
+          Object.freeze(protoTarget);
+        }
+        const beforeKeys = Reflect.ownKeys(protoTarget);
+        expect(
+          emit(
+            "before_provider_request",
+            { payload: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${proxyKind} ${realm} request`,
+        ).toBeUndefined();
+        expect(
+          emit(
+            "before_provider_headers",
+            { headers: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${proxyKind} ${realm} headers`,
+        ).toBeUndefined();
+        expect(Reflect.ownKeys(protoTarget)).toEqual(beforeKeys);
+        expect(
+          cacheFlags.map((flag) => Reflect.get(existingChild, flag)),
+        ).toEqual([undefined, undefined]);
+      } finally {
+        if (realm === "local") {
+          for (const flag of cacheFlags) {
+            if (!Object.hasOwn(originalDescriptors, flag)) {
+              Reflect.deleteProperty(protoTarget, flag);
+            }
+          }
+          Object.defineProperties(protoTarget, originalDescriptors);
+        }
+      }
+    }
+  }
+
+  const mutableHiddenRevoked: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(mutableHiddenRevoked, "constructor", {
+    value: makeRevokedProxyCtor(),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const frozenHiddenRevoked: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(frozenHiddenRevoked, "constructor", {
+    value: makeRevokedProxyCtor(),
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  Object.freeze(frozenHiddenRevoked);
+  const mutableEnumerableRevoked = {
+    constructor: makeRevokedProxyCtor(),
+    max_tokens: 0.5,
+  };
+  const frozenEnumerableRevoked = Object.freeze({
+    constructor: makeRevokedProxyCtor(),
+    max_tokens: 0.5,
+  });
+  const nullProtoRevoked: object = Object.assign(Object.create(null), {
+    constructor: makeRevokedProxyCtor(),
+    max_tokens: 0.5,
+  });
+  const mutableHiddenLive: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(mutableHiddenLive, "constructor", {
+    value: makeLiveProxyCtor(),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const frozenHiddenLive: Record<string, unknown> = { max_tokens: 0.5 };
+  Object.defineProperty(frozenHiddenLive, "constructor", {
+    value: makeLiveProxyCtor(),
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  Object.freeze(frozenHiddenLive);
+
+  for (const ambiguousRecord of [
+    mutableHiddenRevoked,
+    frozenHiddenRevoked,
+    mutableEnumerableRevoked,
+    frozenEnumerableRevoked,
+    nullProtoRevoked,
+    mutableHiddenLive,
+    frozenHiddenLive,
+  ]) {
+    const beforeKeys = Reflect.ownKeys(ambiguousRecord);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: ambiguousRecord, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(
+      emit(
+        "before_provider_headers",
+        { headers: ambiguousRecord, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(ambiguousRecord)).toEqual(beforeKeys);
+  }
+  expect(trapCount).toBe(0);
+
+  // Positive controls: empty literal, non-function constructor keys, local
+  // Object.create(null), and foreign Object.create(null) remain eligible.
+  expect(emit("before_provider_request", { payload: {} })).toEqual({
+    max_tokens: 64,
+  });
+  expect(
+    emit("before_provider_request", {
+      payload: { constructor: "foo", max_tokens: 0.5 },
+    }),
+  ).toEqual({
+    constructor: "foo",
+    max_tokens: 64,
+  });
+  const plainCtorHeaders: Record<string, string> = { constructor: "foo" };
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: plainCtorHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(plainCtorHeaders).toEqual({
+    constructor: "foo",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+
+  const emptyNullProto: object = Object.create(null);
+  expect(emit("before_provider_request", { payload: emptyNullProto })).toEqual({
+    max_tokens: 64,
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: emptyNullProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect({ ...emptyNullProto }).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+
+  const foreignEmptyNullProto: object = runInNewContext("Object.create(null)");
+  expect(
+    emit("before_provider_request", { payload: foreignEmptyNullProto }),
+  ).toEqual({
+    max_tokens: 64,
+  });
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: foreignEmptyNullProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect({ ...foreignEmptyNullProto }).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("ignores partially stripped and mutated Object.prototype instances across realms without polluting inherited lookups", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64 }),
+  );
+  const emit = await loadHooks(69);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+  const cacheFlags = ["X-oMLX-Cache-Store", "X-oMLX-Cache"] as const;
+
+  for (const mutation of [
+    "delete-ctor-and-hasOwnProperty",
+    "delete-ctor-and-zero-propertyIsEnumerable",
+  ] as const) {
+    for (const realm of ["foreign", "frozen foreign", "local"] as const) {
+      const protoTarget: object =
+        realm === "local"
+          ? Object.prototype
+          : runInNewContext("Object.prototype");
+      const originalDescriptors = Object.getOwnPropertyDescriptors(protoTarget);
+      const existingChild: object = Object.create(protoTarget);
+      try {
+        Reflect.deleteProperty(protoTarget, "constructor");
+        if (mutation === "delete-ctor-and-hasOwnProperty") {
+          Reflect.deleteProperty(protoTarget, "hasOwnProperty");
+        } else {
+          Reflect.set(protoTarget, "propertyIsEnumerable", 0);
+        }
+        if (realm === "frozen foreign") {
+          Object.freeze(protoTarget);
+        }
+        const beforeKeys = Reflect.ownKeys(protoTarget);
+        expect(
+          emit(
+            "before_provider_request",
+            { payload: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${mutation} ${realm} request`,
+        ).toBeUndefined();
+        expect(
+          emit(
+            "before_provider_headers",
+            { headers: protoTarget, url: loopbackUrl },
+            loopbackCtx,
+          ),
+          `${mutation} ${realm} headers`,
+        ).toBeUndefined();
+        expect(Reflect.ownKeys(protoTarget)).toEqual(beforeKeys);
+        expect(
+          cacheFlags.map((flag) => Reflect.get(existingChild, flag)),
+        ).toEqual([undefined, undefined]);
+      } finally {
+        if (realm === "local") {
+          for (const flag of cacheFlags) {
+            if (!Object.hasOwn(originalDescriptors, flag)) {
+              Reflect.deleteProperty(protoTarget, flag);
+            }
+          }
+          Object.defineProperties(protoTarget, originalDescriptors);
+        }
+      }
+    }
+  }
+
+  // Foreign Object.prototype stripped down to two remaining built-in
+  // non-enumerable descriptors (toString + __proto__) is still rejected.
+  const minimalForeignProto: object = runInNewContext(`
+    const p = Object.prototype;
+    for (const key of [
+      "constructor",
+      "hasOwnProperty",
+      "isPrototypeOf",
+      "propertyIsEnumerable",
+      "valueOf",
+      "toLocaleString",
+      "__defineGetter__",
+      "__defineSetter__",
+      "__lookupGetter__",
+      "__lookupSetter__",
+    ]) {
+      delete p[key];
+    }
+    p;
+  `);
+  const minimalChild: object = Object.create(minimalForeignProto);
+  const minimalBeforeKeys = Reflect.ownKeys(minimalForeignProto);
+  expect(
+    emit(
+      "before_provider_request",
+      { payload: minimalForeignProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: minimalForeignProto, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(Reflect.ownKeys(minimalForeignProto)).toEqual(minimalBeforeKeys);
+  expect(cacheFlags.map((flag) => Reflect.get(minimalChild, flag))).toEqual([
+    undefined,
+    undefined,
+  ]);
+
+  // Real null-prototype dictionaries with ordinary properties shadowing
+  // Object.prototype names have zero non-enumerable intrinsic descriptors and
+  // remain eligible in both local and foreign realms.
+  const localShadowedNullProto: object = Object.assign(Object.create(null), {
+    constructor: "foo",
+    toString: "bar",
+    hasOwnProperty: 1,
+    propertyIsEnumerable: 0,
+    max_tokens: 0.5,
+  });
+  expect(
+    emit("before_provider_request", { payload: localShadowedNullProto }),
+  ).toEqual({
+    constructor: "foo",
+    toString: "bar",
+    hasOwnProperty: 1,
+    propertyIsEnumerable: 0,
+    max_tokens: 64,
+  });
+
+  const foreignShadowedNullProto: object = runInNewContext(`
+    Object.assign(Object.create(null), {
+      constructor: "foo",
+      toString: "bar",
+      hasOwnProperty: 1,
+      propertyIsEnumerable: 0,
+      max_tokens: 0.5,
+    })
+  `);
+  expect(
+    emit("before_provider_request", { payload: foreignShadowedNullProto }),
+  ).toEqual({
+    constructor: "foo",
+    toString: "bar",
+    hasOwnProperty: 1,
+    propertyIsEnumerable: 0,
+    max_tokens: 64,
+  });
+});

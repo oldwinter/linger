@@ -55,36 +55,64 @@ function nonNegativeInt(value) {
   return value === 0 ? 0 : value;
 }
 
-function hasOwnNonEnumerableMethod(value, key) {
-  const desc = Object.getOwnPropertyDescriptor(value, key);
-  return (
-    desc !== undefined &&
-    desc.enumerable === false &&
-    typeof desc.value === "function"
-  );
-}
+const OBJECT_PROTOTYPE_INTRINSIC_METHODS = [
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toString",
+  "valueOf",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+];
 
-function isPrototypeObject(value, proto) {
-  const ctorDesc = Object.getOwnPropertyDescriptor(value, "constructor");
-  if (ctorDesc !== undefined && "value" in ctorDesc) {
-    const ctor = ctorDesc.value;
-    if (typeof ctor === "function") {
-      const protoDesc = Object.getOwnPropertyDescriptor(ctor, "prototype");
-      if (
-        protoDesc !== undefined &&
-        "value" in protoDesc &&
-        protoDesc.value === value
-      ) {
+function hasForeignObjectPrototypeIntrinsics(value) {
+  let count = 0;
+  for (const key of OBJECT_PROTOTYPE_INTRINSIC_METHODS) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      desc !== undefined &&
+      !desc.enumerable &&
+      typeof desc.value === "function"
+    ) {
+      count += 1;
+      if (count >= 2) {
         return true;
       }
     }
   }
-  return (
-    proto === null &&
-    hasOwnNonEnumerableMethod(value, "hasOwnProperty") &&
-    hasOwnNonEnumerableMethod(value, "isPrototypeOf") &&
-    hasOwnNonEnumerableMethod(value, "propertyIsEnumerable")
-  );
+  const protoDesc = Object.getOwnPropertyDescriptor(value, "__proto__");
+  if (
+    protoDesc !== undefined &&
+    !protoDesc.enumerable &&
+    (typeof protoDesc.get === "function" || typeof protoDesc.set === "function")
+  ) {
+    count += 1;
+  }
+  return count >= 2;
+}
+
+function isObjectPrototypeLike(value, proto) {
+  const ctorDesc = Object.getOwnPropertyDescriptor(value, "constructor");
+  if (ctorDesc !== undefined && typeof ctorDesc.value === "function") {
+    if (types.isProxy(ctorDesc.value)) {
+      return true;
+    }
+    try {
+      const protoDesc = Object.getOwnPropertyDescriptor(
+        ctorDesc.value,
+        "prototype",
+      );
+      if (protoDesc !== undefined && protoDesc.value === value) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return proto === null && hasForeignObjectPrototypeIntrinsics(value);
 }
 
 function isBuiltinOrExoticObject(value) {
@@ -113,6 +141,9 @@ function isBuiltinOrExoticObject(value) {
 }
 
 function isPlainRecord(value) {
+  if (value === Object.prototype) {
+    return false;
+  }
   if (
     value === null ||
     typeof value !== "object" ||
@@ -126,7 +157,7 @@ function isPlainRecord(value) {
     return false;
   }
   if (
-    isPrototypeObject(value, proto) ||
+    isObjectPrototypeLike(value, proto) ||
     Object.hasOwn(value, Symbol.toStringTag)
   ) {
     return false;
