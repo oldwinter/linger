@@ -7040,6 +7040,19 @@ export const runnerGatewayEnvelopeSchema = {
             model_id: {
               $ref: "#/$defs/LocalModelId",
             },
+            selected_files: {
+              description:
+                "Only for download. Optional allowlist of clean POSIX relative filenames to fetch into the existing weights directory.",
+              type: "array",
+              minItems: 1,
+              maxItems: 64,
+              uniqueItems: true,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+              },
+            },
             unload_first: {
               type: "array",
               maxItems: 64,
@@ -7074,6 +7087,7 @@ export const runnerGatewayEnvelopeSchema = {
           then: {
             properties: {
               model_id: false,
+              selected_files: false,
               unload_first: false,
               force: false,
               defer_until_idle: false,
@@ -7087,6 +7101,20 @@ export const runnerGatewayEnvelopeSchema = {
               },
             },
             required: ["model_id"],
+          },
+        },
+        {
+          if: {
+            properties: {
+              action: {
+                const: "download",
+              },
+            },
+          },
+          else: {
+            properties: {
+              selected_files: false,
+            },
           },
         },
         {

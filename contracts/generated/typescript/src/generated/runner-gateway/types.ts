@@ -245,6 +245,13 @@ export type CapabilityLocalModelsExecute = LocalSkillCommandIdentity & {
     | "upgrade_engine";
   model_id?: LocalModelId;
   /**
+   * Only for download. Optional allowlist of clean POSIX relative filenames to fetch into the existing weights directory.
+   *
+   * @minItems 1
+   * @maxItems 64
+   */
+  selected_files?: [string, ...string[]];
+  /**
    * @maxItems 64
    */
   unload_first?: LocalModelId[];

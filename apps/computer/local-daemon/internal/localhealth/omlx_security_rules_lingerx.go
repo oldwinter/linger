@@ -28,6 +28,7 @@ const (
 	OMLXMinSafeVersion             = "0.8.6"
 	OMLXRecommendedVersion         = "0.8.9"
 	OMLXOfficialReleasesURL        = "https://github.com/jundot/omlx/releases/latest"
+	OMLXRecommendedUpgradeBrewCmd  = "brew install --cask omlx"
 	OMLXRecommendedUpgradeCLICmd   = "pip install --upgrade 'omlx>=0.8.9'"
 	OMLXCustomKernelInstallCLICmd  = "pip install --force-reinstall --no-binary omlx omlx --config-settings=--with-custom-kernel"
 	omlxMaxMemoryGBForAffine8Rec   = 26.0
@@ -388,6 +389,12 @@ func evalOMLXSecurityVersion(in EvalInput) (plannedFinding, bool) {
 				},
 				{
 					Engine:    in.EngineKind,
+					LabelCode: "local_health.manual.omlx_upgrade_brew",
+					Command:   OMLXRecommendedUpgradeBrewCmd,
+					Kind:      ManualCommandKindShell,
+				},
+				{
+					Engine:    in.EngineKind,
 					LabelCode: "local_health.manual.omlx_upgrade_cli",
 					Command:   OMLXRecommendedUpgradeCLICmd,
 					Kind:      ManualCommandKindShell,
@@ -405,6 +412,7 @@ func evalOMLXSecurityVersion(in EvalInput) (plannedFinding, bool) {
 					"trace_log_admin_key_leak",
 				},
 				"download_url":     releaseURL,
+				"brew_command":     OMLXRecommendedUpgradeBrewCmd,
 				"update_available": updateAvailable,
 				"summary":          omlxSecuritySummaryDescription,
 			},

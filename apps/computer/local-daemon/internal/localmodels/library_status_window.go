@@ -28,11 +28,14 @@ func (l *Library) jobsAtReadStartLocked() map[string]*job {
 // applying its row would roll the model back until the read that follows the
 // transition. A read that begins after the transition applies it, so
 // cancellations, removals, failed resets and new download rounds still land.
-// It runs with mu held.
-func (l *Library) keepRowsForJobsChangedDuringReadLocked(snapshot *wire.LocalModelsSnapshot, started map[string]*job) {
+// It returns every model ID whose row was restored from l.current so the
+// co-published metadata marks those restored rows stale until a fresh read
+// confirms their identity and storage. It runs with mu held.
+func (l *Library) keepRowsForJobsChangedDuringReadLocked(snapshot *wire.LocalModelsSnapshot, started map[string]*job) []string {
 	if snapshot == nil || !snapshot.Available || l.current == nil || !l.current.Available {
-		return
+		return nil
 	}
+	var restored []string
 	keep := func(id string) {
 		from := slices.IndexFunc(l.current.Models, func(model wire.LocalModel) bool { return model.ID == id })
 		to := slices.IndexFunc(snapshot.Models, func(model wire.LocalModel) bool { return model.ID == id })
@@ -45,6 +48,7 @@ func (l *Library) keepRowsForJobsChangedDuringReadLocked(snapshot *wire.LocalMod
 			row.ConcurrencyProbing = probing
 		}
 		snapshot.Models[to] = row
+		restored = append(restored, id)
 	}
 	for id, runningAtStart := range started {
 		if l.jobs[id] != runningAtStart {
@@ -56,4 +60,5 @@ func (l *Library) keepRowsForJobsChangedDuringReadLocked(snapshot *wire.LocalMod
 			keep(id)
 		}
 	}
+	return restored
 }
