@@ -38,33 +38,6 @@ func newProxyBaselineGuard(descriptor Descriptor, operation OperationIdentity) *
 	}
 }
 
-func newCredentialRouteBaselineGuard(store *ToolBaselineStore, route *credentialRoute) *proxyBaselineGuard {
-	if store == nil || route == nil {
-		return nil
-	}
-	identity := ToolBaselineServerIdentity{
-		ServerID:            route.id,
-		DisplayName:         route.name,
-		Transport:           route.transport,
-		EndpointFingerprint: ComputeEndpointFingerprint(route.upstream.String()),
-		OwnerConfigured:     true,
-	}
-	return &proxyBaselineGuard{
-		store:    store,
-		identity: identity,
-		key:      identity.ServerKey(),
-	}
-}
-
-// WithToolBaselineStore attaches a fail-closed ToolBaselineStore to a
-// CredentialProxy so every external HTTP/SSE MCP server enforces tools/list
-// baseline verification and blocks drifted tool calls.
-func WithToolBaselineStore(store *ToolBaselineStore) CredentialProxyOption {
-	return func(cfg *credentialProxyConfig) {
-		cfg.baselineStore = store
-	}
-}
-
 type parsedBaselineRPC struct {
 	isBatch     bool
 	hasList     bool

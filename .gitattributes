@@ -28,3 +28,8 @@ contracts/mobile-session/vectors.json text eol=lf
 scripts/installs/stack.ps1 text eol=lf
 apps/teamhub/internal/personalprofile/skill/** text eol=lf
 skills/** text eol=lf
+
+# Formal TLA+ specs and TLC model configs stay LF so line-oriented mutation
+# matching and TLC parsing behave identically on Windows checkouts with autocrlf.
+*.tla text eol=lf
+*.cfg text eol=lf

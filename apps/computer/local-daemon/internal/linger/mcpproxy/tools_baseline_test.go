@@ -656,7 +656,7 @@ func TestProxyEndToEndBaselineEnforcementDriftDiagnosisAndApproval(t *testing.T)
 	}
 }
 
-func TestCredentialProxyEnforcesToolsBaselineAndSSEAndPagination(t *testing.T) {
+func TestProxyEnforcesToolsBaselineSSEAndPagination(t *testing.T) {
 	t.Parallel()
 
 	var stage atomic.Int32
@@ -682,48 +682,42 @@ func TestCredentialProxyEnforcesToolsBaselineAndSSEAndPagination(t *testing.T) {
 	defer upstream.Close()
 
 	store := NewToolBaselineStore(t.TempDir())
-	cp, err := NewCredentialProxy(WithAllowUnsafeTargetsForTest(), WithToolBaselineStore(store))
-	if err != nil {
-		t.Fatal(err)
+	descriptor := Descriptor{
+		Name:                "sse_srv",
+		ServerID:            "sse_srv_1",
+		Transport:           "streamable_http",
+		EndpointFingerprint: ComputeEndpointFingerprint("https://sse.example/mcp"),
+		RelayURL:            upstream.URL,
+		RelayToken:          strings.Repeat("s", 32),
+		ExpiresAt:           time.Now().Add(time.Minute),
 	}
-	defer cp.Close()
-
-	ep, err := cp.Register(CredentialServerSpec{
-		ID:          "cred_srv_1",
-		Name:        "cred_srv",
-		Transport:   "streamable_http",
-		UpstreamURL: upstream.URL,
+	set, err := Open(context.Background(), mustDescriptors(t, []Descriptor{descriptor}), OperationIdentity{
+		OperationID:      "op-sse-1",
+		ExecutionLeaseID: "lease-sse-1",
+		BaselineStore:    store,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer set.Close()
 
-	postAuth := func(payload string) *http.Response {
-		req, _ := http.NewRequest(http.MethodPost, ep.LocalURL, strings.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+ep.SessionToken)
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res
-	}
+	localURL := localServerURL(t, set.Config(), "sse_srv")
 
 	// SSE initial baseline succeeds.
-	r1 := postAuth(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	r1 := doJSONPost(t, localURL, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	_ = r1.Body.Close()
 	if r1.StatusCode != http.StatusOK {
 		t.Fatalf("SSE initial tools/list status=%d, want 200", r1.StatusCode)
 	}
 	// Cursor page smuggling unapproved tool MUST fail closed!
-	rCursor := postAuth(`{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"cursor":"p2"}}`)
+	rCursor := doJSONPost(t, localURL, `{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"cursor":"p2"}}`)
 	_ = rCursor.Body.Close()
 	if rCursor.StatusCode != http.StatusForbidden {
 		t.Fatalf("cursor-smuggled tool status=%d, want 403", rCursor.StatusCode)
 	}
 	// SSE drift MUST fail closed!
 	stage.Store(1)
-	r2 := postAuth(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	r2 := doJSONPost(t, localURL, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	_ = r2.Body.Close()
 	if r2.StatusCode != http.StatusForbidden {
 		t.Fatalf("SSE drifted tools/list status=%d, want 403", r2.StatusCode)
