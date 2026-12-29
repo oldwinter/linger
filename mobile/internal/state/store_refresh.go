@@ -57,12 +57,13 @@ func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
 //   - If the connection/client changed, the workspace is currently unbound or
 //     unverified, or the live verified workspace no longer matches the exact
 //     pinned (host, scope, tenant, generation) captured before supersession
-//     (for example switched to a different account or tenant, or started
-//     unbound/unverified), return context.Canceled so callers never report
-//     false success or adopt a newer workspace's outbox session.
-//   - If the live verified workspace matches expectedSession identically, return
-//     (cur, nil) when online so reconnect replay is preserved, or (empty, nil)
-//     when offline so offline replay stays suppressed.
+//     (for example switched to a different account or tenant, started unbound,
+//     or advanced to a newer generation), return context.Canceled so callers
+//     never report false success or adopt a newer workspace's outbox session.
+//   - If a previously paused or verified pinned (host, scope, tenant, generation)
+//     is now verified and identical to expectedSession, return (cur, nil) when
+//     online so reconnect replay is preserved, or (empty, nil) when offline so
+//     offline replay stays suppressed.
 func (s *AppStore) supersededRefreshOutcomeLocked(
 	connGen uint64,
 	client *api.Client,
@@ -75,8 +76,9 @@ func (s *AppStore) supersededRefreshOutcomeLocked(
 	if !cur.Verified || cur.Scope == "" || cur.Client != client {
 		return OutboxSession{}, context.Canceled
 	}
-	if !expectedSession.Verified ||
+	if expectedSession.hostID == "" ||
 		expectedSession.Scope == "" ||
+		expectedSession.Generation == 0 ||
 		cur.Scope != expectedSession.Scope ||
 		cur.TenantID != expectedSession.TenantID ||
 		cur.hostID != expectedSession.hostID ||
@@ -148,7 +150,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	}
 	accountChanged := false
 	if myRefreshSeq < s.observedIdentitySeq {
-		if s.observedAccountID != "" && s.observedAccountID != accountID {
+		if s.observedAccountID != accountID {
 			// A newer refresh already observed a different account (even if unchanged
 			// from the active binding and even if its subsequent /tenants failed).
 			s.mu.Unlock()
@@ -254,15 +256,21 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.mu.RUnlock()
 		return sess, supErr
 	}
-	if myRefreshSeq < s.observedIdentitySeq && s.observedAccountID != "" && s.observedAccountID != accountID {
+	if myRefreshSeq < s.observedIdentitySeq && s.observedAccountID != accountID {
 		s.mu.RUnlock()
 		return OutboxSession{}, context.Canceled
 	}
 	s.mu.RUnlock()
-	if err := s.bindWorkspace(ctx, client, connGen, myRefreshSeq, &me, tenantID); err != nil {
+	session, err := s.bindWorkspaceSession(ctx, client, connGen, myRefreshSeq, &me, tenantID)
+	if err != nil {
 		return OutboxSession{}, err
 	}
-	session := s.OutboxSession()
+	s.mu.RLock()
+	afterBindHook := s.testAfterBindWorkspace
+	s.mu.RUnlock()
+	if afterBindHook != nil {
+		afterBindHook()
+	}
 	if !session.Verified || session.Client != client {
 		return OutboxSession{}, context.Canceled
 	}

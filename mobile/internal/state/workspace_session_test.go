@@ -353,6 +353,150 @@ func TestWorkspaceRefreshStaleDifferentIdentityFencedByUnchangedNewerObservation
 	}
 }
 
+func TestWorkspaceRefreshOlderSameAccountBindNeverRegressesObservedIdentitySeq(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, store)
+	store.SetOnline(false)
+
+	const tenant2 = "ten_2_monotonic"
+	var meCalls atomic.Int32
+	var tenantCalls atomic.Int32
+	r2AtTenants := make(chan struct{})
+	releaseR2Tenants := make(chan struct{})
+	freeR2Tenants := sync.OnceFunc(func() { close(releaseR2Tenants) })
+	r3AtMe := make(chan struct{})
+	releaseR3Me := make(chan struct{})
+	freeR3Me := sync.OnceFunc(func() { close(releaseR3Me) })
+	t.Cleanup(func() {
+		freeR2Tenants()
+		freeR3Me()
+	})
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.URL.Path == "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			switch meCalls.Add(1) {
+			case 1:
+				// seq 2: account A (will stall at /v0/tenants and bind tenant2 later).
+				_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: srv.Identity.Account})
+				return true
+			case 2:
+				// seq 3: stale account B stalled in /v0/me.
+				close(r3AtMe)
+				select {
+				case <-releaseR3Me:
+				case <-r.Context().Done():
+					return true
+				}
+				_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_stale_B_seq3"}})
+				return true
+			default:
+				// seq 4: unchanged account A (no actor fallback so 503 /v0/tenants fails seq 4).
+				_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: srv.Identity.Account})
+				return true
+			}
+		case r.URL.Path == "/v0/tenants":
+			switch tenantCalls.Add(1) {
+			case 1:
+				// seq 2 stalls here, then returns tenant2 under the same account A.
+				close(r2AtTenants)
+				select {
+				case <-releaseR2Tenants:
+				case <-r.Context().Done():
+					return true
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.TenantList{
+					Items: []api.Tenant{{ID: tenant2, Name: "Tenant 2 Monotonic", CreatedAt: time.Now().UTC()}},
+				})
+				return true
+			case 2:
+				// seq 4 fails transiently on /v0/tenants with 503.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+		case r.URL.Path == "/v0/tenants/"+tenant2+"/rooms":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.RoomListPage{
+				Items: []api.RoomListItem{{ID: "room_a_t2", TenantID: tenant2, Name: "Account A Tenant 2"}},
+			})
+			return true
+		case strings.HasPrefix(r.URL.Path, "/v0/tenants/"+tenant2+"/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return true
+		case r.URL.Path == "/v0/tenants/"+srv.TenantID+"/rooms":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.RoomListPage{
+				Items: []api.RoomListItem{{ID: "room_stale_b_seq3", TenantID: srv.TenantID, Name: "Stale B Seq 3"}},
+			})
+			return true
+		}
+		return false
+	})
+
+	// 1. seq 2 (account A) finishes /v0/me and stalls at /v0/tenants.
+	r2Done := make(chan error, 1)
+	go func() { r2Done <- store.RefreshActiveHost(ctx) }()
+	select {
+	case <-r2AtTenants:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for seq 2 at /v0/tenants")
+	}
+
+	// 2. seq 3 (account B) starts and stalls inside /v0/me.
+	r3Done := make(chan error, 1)
+	go func() { r3Done <- store.RefreshActiveHost(ctx) }()
+	select {
+	case <-r3AtMe:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for seq 3 at /v0/me")
+	}
+
+	// 3. seq 4 (unchanged account A) finishes /v0/me (advancing observedIdentitySeq) and hits 503 /v0/tenants.
+	if err4 := store.RefreshActiveHost(ctx); err4 == nil {
+		t.Fatal("expected seq 4 to fail on 503 /v0/tenants")
+	}
+
+	// 4. Release older seq 2 (A -> tenant2): binding (A, T2) must NOT regress observedIdentitySeq below seq 4.
+	freeR2Tenants()
+	if err2 := <-r2Done; err2 != nil {
+		t.Fatalf("seq 2 bind (A, T2) failed: %v", err2)
+	}
+	boundT2 := store.OutboxSession()
+	if !boundT2.Verified || boundT2.TenantID != tenant2 {
+		t.Fatalf("expected verified (A, %s), got %+v", tenant2, boundT2)
+	}
+
+	// 5. Release stale seq 3 (B): must be fenced out by seq 4's observation and NEVER bind B.
+	freeR3Me()
+	if err3 := <-r3Done; !errors.Is(err3, context.Canceled) {
+		t.Fatalf("expected stale seq 3 (B) to fail with context.Canceled, got %v", err3)
+	}
+	after := store.OutboxSession()
+	if !after.Verified || after.Scope != boundT2.Scope || after.TenantID != tenant2 {
+		t.Fatalf("stale seq 3 (B) corrupted (A, T2) workspace: got %+v, want scope=%q tenant=%q", after, boundT2.Scope, tenant2)
+	}
+	if rooms := store.Snapshot().Rooms; len(rooms) != 1 || rooms[0].ID != "room_a_t2" {
+		t.Fatalf("expected only Account A Tenant 2 room, got %+v", rooms)
+	}
+}
+
 func TestWorkspaceRefreshCrossIdentitySwitchFencesStaleRefresh(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -772,6 +916,214 @@ func TestWorkspaceSupersededRefreshNeverAdoptsDifferentTenantUnderSameAccount(t 
 			}
 			if got := len(store.PendingQuickAskItems(ctx)); got != 1 {
 				t.Fatalf("expected T2 QuickAsk to remain pending, got %d", got)
+			}
+		})
+	}
+}
+
+func TestWorkspaceBindSessionCapturedAtomicallyBeforeConcurrentTenantSwitch(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, store)
+	t1Session := store.OutboxSession()
+	if !t1Session.Verified || t1Session.TenantID != srv.TenantID {
+		t.Fatalf("unexpected initial T1 session: %+v", t1Session)
+	}
+
+	const tenant2 = "ten_2_post_bind_race"
+	var switchTenant2 atomic.Bool
+	var t2QuickAsks atomic.Int32
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.URL.Path == "/v0/tenants" && switchTenant2.Load():
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.TenantList{
+				Items: []api.Tenant{{ID: tenant2, Name: "Tenant 2 Post-Bind", CreatedAt: time.Now().UTC()}},
+			})
+			return true
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/tenants/"+tenant2+"/quick-ask":
+			t2QuickAsks.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.TenantQuickAskResponse{
+				Status:    api.QuickAskStatusAnswered,
+				RoomID:    "room_t2_post_bind",
+				MessageID: "msg_t2_post_bind",
+			})
+			return true
+		case strings.HasPrefix(r.URL.Path, "/v0/tenants/"+tenant2+"/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return true
+		}
+		return false
+	})
+
+	// Pause R1 right after its bindWorkspace call returns while R2 switches to T2 and queues a T2 QuickAsk.
+	var pauseOnce atomic.Bool
+	pauseOnce.Store(true)
+	r1AfterBind := make(chan struct{})
+	releaseR1AfterBind := make(chan struct{})
+	freeR1AfterBind := sync.OnceFunc(func() { close(releaseR1AfterBind) })
+	t.Cleanup(freeR1AfterBind)
+	store.mu.Lock()
+	store.testAfterBindWorkspace = func() {
+		if pauseOnce.Swap(false) {
+			close(r1AfterBind)
+			select {
+			case <-releaseR1AfterBind:
+			case <-ctx.Done():
+			}
+		}
+	}
+	gen := store.connGen
+	store.mu.Unlock()
+
+	store.scheduleCoalescedRefresh(ctx, gen)
+	select {
+	case <-r1AfterBind:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for R1 right after bindWorkspace")
+	}
+
+	switchTenant2.Store(true)
+	if err := store.RefreshActiveHost(ctx); err != nil {
+		t.Fatalf("R2 switch to T2 failed: %v", err)
+	}
+	t2Session := store.OutboxSession()
+	if !t2Session.Verified || t2Session.TenantID != tenant2 || t2Session.Scope == t1Session.Scope {
+		t.Fatalf("expected verified T2 workspace, got %+v", t2Session)
+	}
+	if _, err := store.QueueQuickAsk(ctx, "t2-post-bind-ask", api.QuickAskSourceMobile); err != nil {
+		t.Fatalf("QueueQuickAsk in T2: %v", err)
+	}
+
+	freeR1AfterBind()
+	if err := store.WaitBackgroundDrains(ctx); err != nil {
+		t.Fatalf("WaitBackgroundDrains: %v", err)
+	}
+	if got := t2QuickAsks.Load(); got != 0 {
+		t.Fatalf("R1 read T2 session after bindWorkspace and sent %d QuickAsk POSTs, want 0", got)
+	}
+	if got := len(store.PendingQuickAskItems(ctx)); got != 1 {
+		t.Fatalf("expected T2 QuickAsk to remain pending, got %d", got)
+	}
+}
+
+func TestWorkspacePausedReconnectReverifiedSameOwnerPreservesReplay(t *testing.T) {
+	t.Parallel()
+	for _, blockAt := range []string{"me", "tenants"} {
+		t.Run("blocked-at-"+blockAt, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			srv, err := testutil.NewFakeServer(false)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			t.Cleanup(srv.Close)
+			srv.SeedAllFixtures()
+
+			store := newTestAppStore(t, nil)
+			if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+				t.Fatalf("ConfigurePreviewHost: %v", err)
+			}
+			waitInitialConnectSettled(t, ctx, store)
+			initial := store.OutboxSession()
+
+			if _, err := store.QueueQuickAsk(ctx, "paused-reconnect-same-owner-"+blockAt, api.QuickAskSourceMobile); err != nil {
+				t.Fatalf("QueueQuickAsk: %v", err)
+			}
+			if got := len(store.PendingQuickAskItems(ctx)); got != 1 {
+				t.Fatalf("pending quick asks = %d, want 1", got)
+			}
+
+			// Simulate SSE drop while online: pauses the workspace (Verified=false, generation+1, same scope/tenant).
+			store.mu.RLock()
+			gen := store.connGen
+			store.mu.RUnlock()
+			store.applyRealtimeState(ctx, gen, realtime.StateReconnecting, errors.New("stream drop"))
+			paused := store.OutboxSession()
+			if paused.Verified || paused.Scope != initial.Scope || paused.TenantID != initial.TenantID || paused.Generation != initial.Generation+1 {
+				t.Fatalf("expected paused unverified same owner at gen+1, got %+v (initial=%+v)", paused, initial)
+			}
+
+			var gateMe atomic.Bool
+			var gateTenants atomic.Bool
+			gateMe.Store(blockAt == "me")
+			gateTenants.Store(blockAt == "tenants")
+			r1Blocked := make(chan struct{})
+			releaseR1 := make(chan struct{})
+			freeR1 := sync.OnceFunc(func() { close(releaseR1) })
+			t.Cleanup(freeR1)
+
+			srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/v0/me":
+					if gateMe.Swap(false) {
+						close(r1Blocked)
+						select {
+						case <-releaseR1:
+						case <-r.Context().Done():
+							return true
+						}
+					}
+				case "/v0/tenants":
+					if gateTenants.Swap(false) {
+						close(r1Blocked)
+						select {
+						case <-releaseR1:
+						case <-r.Context().Done():
+							return true
+						}
+					}
+				}
+				return false
+			})
+
+			// Simulate SSE StateReconnecting -> StateConnected: launches reconnect full refresh R1 while paused.
+			store.applyRealtimeState(ctx, gen, realtime.StateConnected, nil)
+			select {
+			case <-r1Blocked:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for paused reconnect refresh R1 at %s", blockAt)
+			}
+
+			// Manual refresh verifies the exact same (host, scope, tenant, generation) online while R1 is stalled.
+			if err := store.RefreshActiveHost(ctx); err != nil {
+				t.Fatalf("manual RefreshActiveHost failed: %v", err)
+			}
+			verified := store.OutboxSession()
+			if !verified.Verified || verified.Scope != paused.Scope || verified.TenantID != paused.TenantID || verified.Generation != paused.Generation {
+				t.Fatalf("expected identical reverified owner at gen %d, got %+v (paused=%+v)", paused.Generation, verified, paused)
+			}
+			if got := len(srv.SnapshotQuickAskRequests()); got != 0 {
+				t.Fatalf("expected 0 quick-ask POSTs before R1 releases, got %d", got)
+			}
+
+			// Releasing R1 must preserve replay for the identical reverified online owner.
+			freeR1()
+			if err := store.WaitBackgroundDrains(ctx); err != nil {
+				t.Fatalf("WaitBackgroundDrains: %v", err)
+			}
+			if got := len(srv.SnapshotQuickAskRequests()); got != 1 {
+				t.Fatalf("quick-ask POSTs = %d, want 1", got)
+			}
+			if got := len(store.PendingQuickAskItems(ctx)); got != 0 {
+				t.Fatalf("remaining queued quick asks = %d, want 0", got)
 			}
 		})
 	}

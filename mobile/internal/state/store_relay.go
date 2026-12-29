@@ -191,6 +191,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	}
 	s.connGen++
 	s.appliedRefreshSeq = 0
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()

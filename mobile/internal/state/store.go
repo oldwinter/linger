@@ -222,6 +222,7 @@ type AppStore struct {
 	testBeforeResumeLANUpgrade  func(context.Context) func()
 	testBeforeLANRoutePublish   func()
 	testAfterRelayWithdraw      func()
+	testAfterBindWorkspace      func()
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
 	rttMs                       int
@@ -1499,6 +1500,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.connGen++
 	s.appliedRefreshSeq = 0
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
@@ -1927,6 +1930,8 @@ func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, pr
 // disconnectLocked consumes the lock and closes detached resources outside it.
 func (s *AppStore) disconnectLocked() {
 	s.connGen++
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
