@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -132,9 +133,82 @@ func TestClaudeProbeReleasesNativeKeychain(t *testing.T) {
 	}
 	root := prepared["CLAUDE_CONFIG_DIR"]
 	entries[root] = []byte(refreshedClaudeFixture)
-	release()
+	if err := release(); err != nil {
+		t.Fatalf("release failed: %v", err)
+	}
 	if _, exists := entries[root]; exists {
 		t.Fatal("probe leaked a native Keychain login")
+	}
+}
+
+func TestClaudeProbeReleasesNativeKeychainEvenAfterContextCancel(t *testing.T) {
+	var mu sync.Mutex
+	entries := map[string][]byte{"": []byte(hostClaudeFixture)}
+	removed := make(chan string, 1)
+	previousRead, previousRemove := claudeKeychainRead, claudeKeychainRemove
+	claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return entries[root], nil
+	}
+	claudeKeychainRemove = func(ctx context.Context, root string) error {
+		if root == "" {
+			return errors.New("attempted to delete Host login")
+		}
+		// Delay slightly to prove caller cancellation returns before detached
+		// cleanup finishes, while detached cleanup still removes the entry.
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		mu.Lock()
+		delete(entries, root)
+		mu.Unlock()
+		removed <- root
+		return nil
+	}
+	t.Cleanup(func() {
+		claudeKeychainCleanupWG.Wait()
+		claudeKeychainRead, claudeKeychainRemove = previousRead, previousRemove
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	prepared, release, err := ClaudeProbeEnvironment(ctx, map[string]string{"HOME": t.TempDir()}, "")
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	root := prepared["CLAUDE_CONFIG_DIR"]
+	mu.Lock()
+	entries[root] = []byte(refreshedClaudeFixture)
+	mu.Unlock()
+
+	cancel()
+	started := time.Now()
+	if err := release(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("release after cancel err = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(started); elapsed >= 100*time.Millisecond {
+		t.Fatalf("release after cancel blocked for %v instead of returning promptly", elapsed)
+	}
+	if _, err := os.Stat(filepath.Dir(root)); !os.IsNotExist(err) {
+		t.Fatalf("probe temp dir was not removed immediately: %v", err)
+	}
+	select {
+	case deleted := <-removed:
+		if deleted != root {
+			t.Fatalf("detached cleanup removed %q, want %q", deleted, root)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("detached cleanup never removed synthetic scoped Keychain entry")
+	}
+	claudeKeychainCleanupWG.Wait()
+	mu.Lock()
+	_, exists := entries[root]
+	mu.Unlock()
+	if exists {
+		t.Fatal("scoped Keychain entry still present after detached cleanup")
 	}
 }
 

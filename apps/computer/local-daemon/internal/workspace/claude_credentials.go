@@ -179,13 +179,35 @@ func explicitClaudeAuthEnvironment(environment map[string]string) bool {
 	return false
 }
 
+var claudeKeychainCleanupWG sync.WaitGroup
+
+// WaitForClaudeKeychainCleanup blocks until any detached macOS Keychain cleanup
+// goroutines scheduled by canceled ClaudeProbeEnvironment releases finish.
+func WaitForClaudeKeychainCleanup() {
+	claudeKeychainCleanupWG.Wait()
+}
+
+func scheduleDetachedClaudeKeychainRemove(removeFn func(context.Context, string) error, capturedBinary, configRoot string) {
+	if removeFn == nil || configRoot == "" {
+		return
+	}
+	budget := claudeKeychainDetachedCleanupBudget()
+	claudeKeychainCleanupWG.Add(1)
+	go func() {
+		defer claudeKeychainCleanupWG.Done()
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		_ = removeFn(withClaudeKeychainBinary(cleanupCtx, capturedBinary), configRoot)
+	}()
+}
+
 // ClaudeProbeEnvironment prepares an isolated temporary Claude configuration
 // directory. When baseDir is non-empty, the directory is allocated inside
 // baseDir via PrepareOperationTemp so it stays inside the Daemon's private
 // state directory and abandoned directories are swept on restart. When empty,
 // it falls back to the OS temp directory and hardens the created directory with
 // privatefs before any credential is written.
-func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, baseDir string) (map[string]string, func(), error) {
+func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, baseDir string) (map[string]string, func() error, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -201,14 +223,35 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 		return nil, nil, err
 	}
 	configRoot := filepath.Join(root, ".claude")
+	removeFn := claudeKeychainRemove
+	capturedBinary := captureClaudeKeychainBinary()
 	var releaseOnce sync.Once
-	release := func() {
+	var releaseErr error
+	release := func() error {
 		releaseOnce.Do(func() {
 			if ctx.Err() == nil {
-				_ = claudeKeychainRemove(ctx, configRoot)
+				if err := removeFn(withClaudeKeychainBinary(ctx, capturedBinary), configRoot); err != nil {
+					releaseErr = err
+					if ctx.Err() != nil {
+						// Synchronous delete was aborted by caller cancellation
+						// or deadline; finish removing any scoped Keychain entry
+						// asynchronously without blocking caller return.
+						scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot)
+					}
+				}
+			} else {
+				// Caller context already ended; report the cancellation/deadline
+				// consistently and delete any synthetic scoped Keychain entry
+				// asynchronously with a bounded budget so caller cancellation
+				// returns promptly without leaking entries.
+				releaseErr = ctx.Err()
+				scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot)
 			}
-			_ = removeRoot()
+			if err := removeRoot(); err != nil && releaseErr == nil {
+				releaseErr = err
+			}
 		})
+		return releaseErr
 	}
 	if err := privatefs.EnsureDir(configRoot); err != nil {
 		_ = removeRoot()

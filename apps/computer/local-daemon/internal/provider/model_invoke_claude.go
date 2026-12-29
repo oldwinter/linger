@@ -21,7 +21,11 @@ func claudeModelInvocation(ctx context.Context, request ModelInvokeRequest, envi
 	var release func()
 	var err error
 	if configRoot == "" {
-		prepared, release, err = localworkspace.ClaudeProbeEnvironment(ctx, environment, tempBase)
+		var releaseErr func() error
+		prepared, releaseErr, err = localworkspace.ClaudeProbeEnvironment(ctx, environment, tempBase)
+		if releaseErr != nil {
+			release = func() { _ = releaseErr() }
+		}
 	} else {
 		prepared, err = localworkspace.ClaudeModelInvokeEnvironment(ctx, configRoot, environment)
 	}

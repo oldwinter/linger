@@ -171,12 +171,37 @@ exec /bin/sleep 30
 		t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		for _, tc := range []struct {
-			name        string
-			useSessions bool
-			sessionKey  string
+			name         string
+			useSessions  bool
+			sessionKey   string
+			instructions string
+			streamDeltas bool
+			reqTimeout   time.Duration
+			wantOutcome  string
 		}{
-			{name: "configured_daemon_root_one_shot"},
-			{name: "configured_daemon_root_resident_session", useSessions: true, sessionKey: "session-cancel-key"},
+			{
+				name:        "configured_daemon_root_one_shot",
+				reqTimeout:  time.Minute,
+				wantOutcome: ModelInvokeCanceled,
+			},
+			{
+				name:         "configured_daemon_root_resident_session_cancel",
+				useSessions:  true,
+				sessionKey:   "session-cancel-key",
+				instructions: "resident session system instructions",
+				streamDeltas: true,
+				reqTimeout:   time.Minute,
+				wantOutcome:  ModelInvokeCanceled,
+			},
+			{
+				name:         "configured_daemon_root_resident_session_timeout",
+				useSessions:  true,
+				sessionKey:   "session-timeout-key",
+				instructions: "resident session system instructions",
+				streamDeltas: true,
+				reqTimeout:   200 * time.Millisecond,
+				wantOutcome:  ModelInvokeTimedOut,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				startedFile := filepath.Join(root, "started-"+tc.name)
@@ -203,8 +228,9 @@ exec /bin/sleep 30
 						return nil
 					},
 				}
+				sessionDir := filepath.Join(sessionRoot, tc.name)
 				if tc.useSessions {
-					sessions := &ClaudeSessions{Root: filepath.Join(sessionRoot, tc.name)}
+					sessions := &ClaudeSessions{Root: sessionDir}
 					t.Cleanup(sessions.Close)
 					invoker.ClaudeSessions = sessions
 				}
@@ -212,13 +238,16 @@ exec /bin/sleep 30
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				done := make(chan ModelInvokeResult, 1)
+				started := time.Now()
 				go func() {
 					done <- invoker.Invoke(ctx, ModelInvokeRequest{
-						RuntimeType: "claude",
-						Mode:        ModelInvokeText,
-						SessionKey:  tc.sessionKey,
-						Input:       "hello",
-						Timeout:     time.Minute,
+						RuntimeType:  "claude",
+						Mode:         ModelInvokeText,
+						SessionKey:   tc.sessionKey,
+						Instructions: tc.instructions,
+						StreamDeltas: tc.streamDeltas,
+						Input:        "hello",
+						Timeout:      tc.reqTimeout,
 					})
 				}()
 
@@ -234,18 +263,31 @@ exec /bin/sleep 30
 					<-done
 					t.Fatalf("%s: slow security stub did not start: %v", tc.name, err)
 				}
-				cancelStarted := time.Now()
-				cancel()
-				result := <-done
-				cancelElapsed := time.Since(cancelStarted)
-				if result.Outcome != ModelInvokeCanceled {
-					t.Fatalf("%s: outcome = %+v, want %q", tc.name, result, ModelInvokeCanceled)
+				if tc.useSessions {
+					// claudeSessionInvoke creates sessions.Root/work before
+					// ClaudeModelInvokeEnvironment; its presence proves the
+					// resident path was genuinely entered (not one-shot fallback).
+					if info, err := os.Stat(filepath.Join(sessionDir, "work")); err != nil || !info.IsDir() {
+						cancel()
+						<-done
+						t.Fatalf("%s: resident session entry path was not entered (missing %s/work: %v)", tc.name, sessionDir, err)
+					}
 				}
-				if cancelElapsed >= 1500*time.Millisecond {
-					t.Fatalf("%s: configured daemon root setup ignored cancellation for %v", tc.name, cancelElapsed)
+				actionStarted := started
+				if tc.wantOutcome == ModelInvokeCanceled {
+					actionStarted = time.Now()
+					cancel()
+				}
+				result := <-done
+				elapsed := time.Since(actionStarted)
+				if result.Outcome != tc.wantOutcome {
+					t.Fatalf("%s: outcome = %+v, want %q", tc.name, result, tc.wantOutcome)
+				}
+				if elapsed >= 1500*time.Millisecond {
+					t.Fatalf("%s: configured daemon root setup blocked for %v", tc.name, elapsed)
 				}
 				if runCalled {
-					t.Fatalf("%s: ModelInvoker.Run executed despite canceled setup", tc.name)
+					t.Fatalf("%s: ModelInvoker.Run executed despite aborted setup", tc.name)
 				}
 			})
 		}

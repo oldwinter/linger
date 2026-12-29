@@ -565,8 +565,12 @@ func TestPiAuthenticationNormalizesZeroTimeoutAndHonorsExplicitTimeout(t *testin
 	script := `#!/bin/sh
 if [ "$WARM_STUB" = "1" ]; then exit 0; fi
 if [ "$SLOW_PROBE" = "1" ]; then
+  sleep_pid=""
+  trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null; exit 143' TERM INT
   printf '%s\n' "$$" > "$SLOW_PID_FILE.tmp" && /bin/mv "$SLOW_PID_FILE.tmp" "$SLOW_PID_FILE"
-  /bin/sleep 6 || exit 143
+  /bin/sleep 6 &
+  sleep_pid=$!
+  wait "$sleep_pid" || exit 143
   printf 'completed\n' > "$SLOW_COMPLETED_FILE"
 fi
 if [ "$1" = "auth" ]; then
@@ -597,54 +601,26 @@ done
 		t.Fatalf("probeRuntimeAuthentication(pi, timeout=0) = %+v, want ready", outcome)
 	}
 
-	pidFile := filepath.Join(root, "slow-pi.pid")
-	completedFile := filepath.Join(root, "slow-pi.completed")
-	slowEnv := map[string]string{
-		"HOME":                root,
-		"PATH":                root + string(os.PathListSeparator) + "/usr/bin:/bin",
-		"PI_CODING_AGENT_DIR": managedPiDir,
-		"SLOW_PROBE":          "1",
-		"SLOW_PID_FILE":       pidFile,
-		"SLOW_COMPLETED_FILE": completedFile,
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	result := make(chan runtimeProbeOutcome, 1)
-	go func() {
-		// The 6s stub delay is well below authProbeCap (15s), so falling back
-		// to the default cap would succeed as ready instead of timing out, while
-		// 1.2s gives slow CI runners ample headroom for the stub to publish its PID.
-		result <- probePiAuthentication(ctx, executable, slowEnv, 1200*time.Millisecond, probeOptions{})
-	}()
+	t.Run("explicit_timeout_interrupts_slow_stub_before_default_cap", func(t *testing.T) {
+		completedFile := filepath.Join(root, "slow-pi-timeout.completed")
+		slowEnv := map[string]string{
+			"HOME":                root,
+			"PATH":                root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"PI_CODING_AGENT_DIR": managedPiDir,
+			"SLOW_PROBE":          "1",
+			"SLOW_PID_FILE":       filepath.Join(root, "slow-pi-timeout.pid"),
+			"SLOW_COMPLETED_FILE": completedFile,
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan runtimeProbeOutcome, 1)
+		go func() {
+			// The 6s stub delay is well below authProbeCap (15s), so falling back
+			// to the default cap would succeed as ready instead of timing out.
+			result <- probePiAuthentication(ctx, executable, slowEnv, 250*time.Millisecond, probeOptions{})
+		}()
 
-	var (
-		outcome  runtimeProbeOutcome
-		haveOut  bool
-		pidBytes []byte
-	)
-	pidDeadline := time.NewTimer(10 * time.Second)
-	defer pidDeadline.Stop()
-	for len(pidBytes) == 0 {
-		if raw, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-			pidBytes = raw
-			break
-		}
-		select {
-		case outcome = <-result:
-			haveOut = true
-			if raw, err := os.ReadFile(pidFile); err == nil {
-				pidBytes = raw
-			}
-			goto gotOutcome
-		case <-pidDeadline.C:
-			cancel()
-			<-result
-			t.Fatal("slow Pi stub did not publish its PID before readiness deadline")
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-gotOutcome:
-	if !haveOut {
+		var outcome runtimeProbeOutcome
 		select {
 		case outcome = <-result:
 		case <-time.After(20 * time.Second):
@@ -652,31 +628,80 @@ gotOutcome:
 			<-result
 			t.Fatal("probePiAuthentication blocked past safety guard on slow stub")
 		}
-	}
-	// Assert timeout detection independently of subprocess teardown latency.
-	if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || !outcome.timedOut || outcome.Message != "Pi model catalog timed out" {
-		t.Fatalf("probePiAuthentication(1.2s, slow) = %+v, want timed-out catalog error", outcome)
-	}
-	if ctx.Err() != nil {
-		t.Fatalf("probePiAuthentication canceled caller context: %v", ctx.Err())
-	}
-	if _, err := os.Stat(completedFile); !os.IsNotExist(err) {
-		t.Fatalf("slow stub finished sleeping instead of being interrupted by explicit timeout: err=%v", err)
-	}
-	// Verify deterministic subprocess termination and cleanup.
-	if len(strings.TrimSpace(string(pidBytes))) == 0 {
-		t.Fatalf("slow Pi probe exited before publishing its PID (outcome=%+v)", outcome)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
-	if err != nil {
-		t.Fatalf("parse slow stub pid %q: %v", string(pidBytes), err)
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		t.Fatalf("find slow stub process %d: %v", pid, err)
-	}
-	defer proc.Release()
-	if err := proc.Signal(syscall.Signal(0)); err == nil {
-		t.Fatalf("slow Pi probe process %d survived timeout cleanup", pid)
-	}
+		if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || !outcome.timedOut || outcome.Message != "Pi model catalog timed out" {
+			t.Fatalf("probePiAuthentication(250ms, slow) = %+v, want timed-out catalog error", outcome)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("probePiAuthentication canceled caller context: %v", ctx.Err())
+		}
+		if _, err := os.Stat(completedFile); !os.IsNotExist(err) {
+			t.Fatalf("slow stub finished sleeping instead of being interrupted by explicit timeout: err=%v", err)
+		}
+	})
+
+	t.Run("pid_confirmed_child_is_terminated_cleanly_after_startup", func(t *testing.T) {
+		pidFile := filepath.Join(root, "slow-pi-confirmed.pid")
+		completedFile := filepath.Join(root, "slow-pi-confirmed.completed")
+		slowEnv := map[string]string{
+			"HOME":                root,
+			"PATH":                root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"PI_CODING_AGENT_DIR": managedPiDir,
+			"SLOW_PROBE":          "1",
+			"SLOW_PID_FILE":       pidFile,
+			"SLOW_COMPLETED_FILE": completedFile,
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan runtimeProbeOutcome, 1)
+		go func() {
+			// Generous 10s probe budget ensures slow CI startup always publishes
+			// its atomic PID file before cancellation triggers teardown.
+			result <- probePiAuthentication(ctx, executable, slowEnv, 10*time.Second, probeOptions{})
+		}()
+
+		var pidBytes []byte
+		pidDeadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(pidDeadline) {
+			if raw, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+				pidBytes = raw
+				break
+			}
+			select {
+			case early := <-result:
+				t.Fatalf("slow Pi probe exited before publishing its PID: %+v", early)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if len(pidBytes) == 0 {
+			cancel()
+			<-result
+			t.Fatal("slow Pi stub did not publish its PID within 8s readiness budget")
+		}
+
+		cancel()
+		var outcome runtimeProbeOutcome
+		select {
+		case outcome = <-result:
+		case <-time.After(10 * time.Second):
+			t.Fatal("probePiAuthentication did not exit promptly after cancellation")
+		}
+		if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || outcome.Message != "Pi model catalog was canceled" {
+			t.Fatalf("canceled probePiAuthentication = %+v, want canceled catalog error", outcome)
+		}
+		if _, err := os.Stat(completedFile); !os.IsNotExist(err) {
+			t.Fatalf("slow stub finished sleeping instead of being terminated: err=%v", err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if err != nil {
+			t.Fatalf("parse slow stub pid %q: %v", string(pidBytes), err)
+		}
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			t.Fatalf("find slow stub process %d: %v", pid, err)
+		}
+		defer proc.Release()
+		if err := proc.Signal(syscall.Signal(0)); err == nil {
+			t.Fatalf("slow Pi probe process %d survived teardown cleanup", pid)
+		}
+	})
 }

@@ -18,6 +18,29 @@ import (
 // while no lookup runs.
 var claudeKeychainTimeout = 5 * time.Second
 
+type claudeKeychainBinaryKey struct{}
+
+func captureClaudeKeychainBinary() string {
+	if path, err := exec.LookPath("security"); err == nil {
+		return path
+	}
+	return "security"
+}
+
+func withClaudeKeychainBinary(ctx context.Context, binary string) context.Context {
+	if binary == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeKeychainBinaryKey{}, binary)
+}
+
+func claudeKeychainDetachedCleanupBudget() time.Duration {
+	if claudeKeychainTimeout > 0 {
+		return claudeKeychainTimeout
+	}
+	return 5 * time.Second
+}
+
 func claudeKeychainService(configRoot string) string {
 	service := "Claude Code-credentials"
 	if configRoot != "" {
@@ -45,7 +68,11 @@ func runClaudeKeychain(ctx context.Context, action, configRoot string) ([]byte, 
 	}
 	keychainCtx, cancel := context.WithTimeout(ctx, claudeKeychainTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(keychainCtx, "security", args...)
+	binary := "security"
+	if captured, ok := ctx.Value(claudeKeychainBinaryKey{}).(string); ok && captured != "" {
+		binary = captured
+	}
+	cmd := exec.CommandContext(keychainCtx, binary, args...)
 	cmd.WaitDelay = 200 * time.Millisecond
 	output, err := cmd.Output()
 	var exit *exec.ExitError

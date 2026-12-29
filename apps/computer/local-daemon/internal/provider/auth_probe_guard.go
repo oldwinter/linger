@@ -208,24 +208,74 @@ func (f *authProbeSingleFlight) do(
 }
 
 func (f *authProbeSingleFlight) await(ctx context.Context, key string, call *authProbeFlightCall, waiterID uint64) runtimeProbeOutcome {
-	select {
-	case <-call.done:
+	deregistered := false
+	removeWaiter := func(markCanceledIfLast bool) bool {
+		if deregistered {
+			return false
+		}
+		deregistered = true
 		f.mu.Lock()
-		call.removeWaiterLocked(waiterID)
+		lastWaiter := call.removeWaiterLocked(waiterID)
+		if lastWaiter && markCanceledIfLast {
+			call.canceled = true
+			if f.inFlight[key] == call {
+				delete(f.inFlight, key)
+			}
+		}
+		f.mu.Unlock()
+		return lastWaiter
+	}
+	// Guarantee waiter deregistration before touching ctx.Done() or ctx.Deadline(),
+	// so even a panicking custom context never leaks an active waiter slot.
+	defer func() {
+		if removeWaiter(true) {
+			call.cancel(context.Canceled)
+		}
+	}()
+
+	finishCompleted := func() runtimeProbeOutcome {
+		f.mu.Lock()
+		if !deregistered {
+			deregistered = true
+			call.removeWaiterLocked(waiterID)
+		}
 		outcome := cloneProbeOutcome(call.outcome)
 		completedAt := call.completedAt
 		optionalReady := call.optionalScanReady
 		optionalReadyAt := call.optionalScanReadyAt
 		f.mu.Unlock()
 		return resolveCompletedOutcomeForWaiter(ctx, outcome, completedAt, optionalReady, optionalReadyAt)
+	}
+
+	select {
+	case <-call.done:
+		return finishCompleted()
+	default:
+	}
+
+	select {
+	case <-call.done:
+		return finishCompleted()
 	case <-ctx.Done():
+		// Always route already-completed flights through
+		// resolveCompletedOutcomeForWaiter so racing <-call.done and <-ctx.Done()
+		// cannot misclassify completed outcomes as incomplete optional scans or
+		// false timeouts.
+		select {
+		case <-call.done:
+			return finishCompleted()
+		default:
+		}
 		f.mu.Lock()
+		deregistered = true
 		lastWaiter := call.removeWaiterLocked(waiterID)
-		completed := call.completed
-		completedAt := call.completedAt
-		var completedOutcome runtimeProbeOutcome
-		if completed {
-			completedOutcome = cloneProbeOutcome(call.outcome)
+		if call.completed {
+			outcome := cloneProbeOutcome(call.outcome)
+			completedAt := call.completedAt
+			optionalReady := call.optionalScanReady
+			optionalReadyAt := call.optionalScanReadyAt
+			f.mu.Unlock()
+			return resolveCompletedOutcomeForWaiter(ctx, outcome, completedAt, optionalReady, optionalReadyAt)
 		}
 		definiteLogout := call.definiteLogout
 		optionalReady := call.optionalScanReady
@@ -268,24 +318,12 @@ func (f *authProbeSingleFlight) await(ctx context.Context, key string, call *aut
 			}
 			return canceledProbeOutcome(ctx.Err())
 		}
-		if completed && completedOutcome.Status == "authentication_required" {
-			return completedOutcome
-		}
 		if definiteLogout {
 			return optionalOutcome
 		}
 		if optionalReadyBeforeDeadline && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			if completed && completedOutcome.Status == "ready" {
-				return completedOutcome
-			}
 			slog.Warn("runner.runtime_auth.context_check_incomplete", "runtime_type", optionalRuntime)
 			return optionalOutcome
-		}
-		if completed && completedOutcome.Status == "ready" && errors.Is(ctx.Err(), context.DeadlineExceeded) && publishedBeforeWaiterDeadline(ctx, completedAt) {
-			return completedOutcome
-		}
-		if completed && completedOutcome.Status != "ready" && completedOutcome.Status != "error" && completedOutcome.Status != "" {
-			return completedOutcome
 		}
 		return canceledProbeOutcome(ctx.Err())
 	}
@@ -318,6 +356,9 @@ func resolveCompletedOutcomeForWaiter(
 		return outcome
 	}
 	if err := ctx.Err(); err != nil && outcome.Status == "error" {
+		if errors.Is(err, context.DeadlineExceeded) && !outcome.timedOut && outcome.failureKind != runtimeProbeFailureCanceled && publishedBeforeWaiterDeadline(ctx, completedAt) {
+			return outcome
+		}
 		if outcome.timedOut || errors.Is(err, context.DeadlineExceeded) {
 			return alignErrorOutcomeWithWaiter(ctx, outcome)
 		}

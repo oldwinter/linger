@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func TestClaudeDiscoveryDefaultTimeoutManagedHomeScanPolicies(t *testing.T) {
@@ -588,6 +590,7 @@ echo '{"loggedIn":true}'
 				tracePath := filepath.Join(root, "trace-"+tc.name)
 				t.Setenv("DELETE_STARTED_FILE", deleteStarted)
 				t.Setenv("DELETE_RELEASE_FILE", deleteRelease)
+				t.Cleanup(localworkspace.WaitForClaudeKeychainCleanup)
 				env := map[string]string{
 					"HOME":       home,
 					"PATH":       root + string(os.PathListSeparator) + "/usr/bin:/bin",
@@ -684,11 +687,21 @@ echo '{"loggedIn":true}'
 		if err := os.WriteFile(filepath.Join(hostConfig, ".credentials.json"), []byte(hostCred), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		firstDeleteMarker := filepath.Join(root, "first-delete-seen")
+		detachedRemovedFile := filepath.Join(root, "detached-removed")
 		securityPath := filepath.Join(root, "security")
 		securityScript := `#!/bin/sh
 if [ "$WARM_STUB" = "1" ]; then exit 0; fi
 if [ "$1" = "delete-generic-password" ]; then
-  exec /bin/sleep 30
+  if [ "$ALWAYS_WEDGE_DELETE" = "1" ]; then
+    exec /bin/sleep 30
+  fi
+  if [ ! -f "$FIRST_DELETE_MARKER" ]; then
+    printf 'first\n' > "$FIRST_DELETE_MARKER"
+    exec /bin/sleep 30
+  fi
+  printf '%s\n' "$*" > "$DETACHED_REMOVED_FILE"
+  exit 0
 fi
 exit 44
 `
@@ -702,8 +715,13 @@ exit 44
 		primeTestExecutable(t, securityPath, "WARM_STUB=1")
 		primeTestExecutable(t, executable, "WARM_STUB=1")
 		t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("FIRST_DELETE_MARKER", firstDeleteMarker)
+		t.Setenv("DETACHED_REMOVED_FILE", detachedRemovedFile)
+		t.Cleanup(localworkspace.WaitForClaudeKeychainCleanup)
 		env := map[string]string{"HOME": home, "PATH": root + string(os.PathListSeparator) + "/usr/bin:/bin"}
 
+		// 1. Short caller deadline aborts wedged delete promptly (<2s, not 5s)
+		// without returning ready, and detached cleanup deletes the scoped entry.
 		ctx, cancel := context.WithTimeout(t.Context(), 350*time.Millisecond)
 		defer cancel()
 		started := time.Now()
@@ -719,6 +737,32 @@ exit 44
 			t.Fatalf("read tempBase: %v", err)
 		} else if len(entries) != 0 {
 			t.Fatalf("wedged delete cleanup leaked tempBase entries: %v", entries)
+		}
+		detachedDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(detachedDeadline) {
+			if raw, err := os.ReadFile(detachedRemovedFile); err == nil && strings.Contains(string(raw), "delete-generic-password") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if raw, err := os.ReadFile(detachedRemovedFile); err != nil || !strings.Contains(string(raw), "Claude Code-credentials-") {
+			t.Fatalf("detached cleanup did not delete synthetic scoped Keychain entry: err=%v raw=%q", err, string(raw))
+		}
+		localworkspace.WaitForClaudeKeychainCleanup()
+
+		// 2. Internal 5s Keychain deletion timeout under a 15s live caller ctx
+		// must propagate as timeout error and never return ready.
+		t.Setenv("ALWAYS_WEDGE_DELETE", "1")
+		liveCtx, liveCancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer liveCancel()
+		liveStarted := time.Now()
+		liveOutcome := probeRuntimeAuthentication(liveCtx, "claude", executable, env, 15*time.Second, probeOptions{tempBase: tempBase})
+		liveElapsed := time.Since(liveStarted)
+		if liveOutcome.Status != "error" || !liveOutcome.timedOut || liveOutcome.failureKind != runtimeProbeFailureTimeout {
+			t.Fatalf("internal Keychain delete timeout outcome = %+v, want timeout error (not ready)", liveOutcome)
+		}
+		if liveElapsed >= 12*time.Second {
+			t.Fatalf("internal 5s Keychain delete timeout waited for 15s outer budget (%v)", liveElapsed)
 		}
 	})
 }

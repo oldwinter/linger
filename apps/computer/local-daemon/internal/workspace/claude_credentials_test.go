@@ -142,7 +142,7 @@ func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer func() { _ = release() }()
 	if environment["CLAUDE_CONFIG_DIR"] != "" {
 		t.Fatal("probe preparation mutated the shared discovery environment")
 	}
@@ -157,7 +157,9 @@ func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 	if got, want := string(content), `{"claudeAiOauth":{"accessToken":"keychain"}}`; got != want {
 		t.Fatalf("probe credential = %s, want %s", got, want)
 	}
-	release()
+	if err := release(); err != nil {
+		t.Fatalf("release probe environment: %v", err)
+	}
 	if _, err := os.Stat(probeRoot); !os.IsNotExist(err) {
 		t.Fatalf("probe configuration outlived its release: %v", err)
 	}
@@ -170,7 +172,7 @@ func TestClaudeProbeEnvironmentReportsNoCredentialWhenTheHostHasNone(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer func() { _ = release() }()
 	if _, err := os.Stat(filepath.Join(prepared["CLAUDE_CONFIG_DIR"], ".credentials.json")); !os.IsNotExist(err) {
 		t.Fatalf("probe invented a credential: %v", err)
 	}
@@ -380,7 +382,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer release()
+		defer func() { _ = release() }()
 		probeConfig := prepared["CLAUDE_CONFIG_DIR"]
 		probeRoot := filepath.Dir(probeConfig)
 		if !strings.HasPrefix(probeRoot, stateTempBase+string(os.PathSeparator)) {
@@ -403,8 +405,12 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 			t.Fatalf("prune removed active probe: removed=%d err=%v", removed, err)
 		}
 		// Release is idempotent and removes the probe directory completely.
-		release()
-		release()
+		if err := release(); err != nil {
+			t.Fatalf("first release: %v", err)
+		}
+		if err := release(); err != nil {
+			t.Fatalf("second release: %v", err)
+		}
 		if _, err := os.Stat(probeRoot); !os.IsNotExist(err) {
 			t.Fatalf("probe root outlived release: %v", err)
 		}
@@ -417,7 +423,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer release()
+		defer func() { _ = release() }()
 		probeConfig := prepared["CLAUDE_CONFIG_DIR"]
 		if err := privatefs.CheckPath(filepath.Dir(probeConfig), "directory", true); err != nil {
 			t.Fatalf("fallback probe root not private: %v", err)

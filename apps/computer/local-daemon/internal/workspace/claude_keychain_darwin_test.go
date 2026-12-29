@@ -236,8 +236,31 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"fixture"}}'
 			t.Fatalf("ConfigureClaudeContextHome blocked for %v past 150ms deadline", elapsed)
 		}
 
-		// Probe cleanup release() also aborts promptly when the probe context
-		// expires during delete-generic-password instead of stalling 5s.
+		// Probe cleanup release() propagates internal Keychain timeout errors
+		// under a live caller context AND aborts promptly when the probe
+		// context is canceled while still scheduling detached Keychain deletion.
+		t.Setenv("SLEEP_STUB", "0")
+		liveCtx, liveCancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer liveCancel()
+		prevTimeout := claudeKeychainTimeout
+		claudeKeychainTimeout = 150 * time.Millisecond
+		t.Cleanup(func() {
+			claudeKeychainCleanupWG.Wait()
+			claudeKeychainTimeout = prevTimeout
+		})
+		livePrepared, liveRelease, err := ClaudeProbeEnvironment(liveCtx, map[string]string{"HOME": root}, filepath.Join(root, "live-release-tmp"))
+		if err != nil {
+			t.Fatalf("ClaudeProbeEnvironment(live) setup: %v", err)
+		}
+		liveDir := filepath.Dir(livePrepared["CLAUDE_CONFIG_DIR"])
+		t.Setenv("SLEEP_STUB", "1")
+		if err := liveRelease(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("liveRelease() on internal Keychain timeout err = %v, want context.DeadlineExceeded", err)
+		}
+		if _, err := os.Stat(liveDir); !os.IsNotExist(err) {
+			t.Fatalf("liveRelease leaked probe dir %q: err=%v", liveDir, err)
+		}
+
 		t.Setenv("SLEEP_STUB", "0")
 		probeCtx, probeCancel := context.WithCancel(t.Context())
 		prepared, release, err := ClaudeProbeEnvironment(probeCtx, map[string]string{"HOME": root}, filepath.Join(root, "release-tmp"))
@@ -246,18 +269,29 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"fixture"}}'
 			t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
 		}
 		probeDir := filepath.Dir(prepared["CLAUDE_CONFIG_DIR"])
+		scopedService := claudeKeychainService(prepared["CLAUDE_CONFIG_DIR"])
 		t.Setenv("SLEEP_STUB", "1")
 		releaseStarted := time.Now()
 		go func() {
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(80 * time.Millisecond)
 			probeCancel()
 		}()
-		release()
-		if elapsed := time.Since(releaseStarted); elapsed >= 1500*time.Millisecond {
+		releaseErr := release()
+		if !errors.Is(releaseErr, context.Canceled) {
+			t.Fatalf("canceled release() err = %v, want context.Canceled", releaseErr)
+		}
+		if elapsed := time.Since(releaseStarted); elapsed >= 1000*time.Millisecond {
 			t.Fatalf("ClaudeProbeEnvironment release blocked for %v after context cancel", elapsed)
 		}
 		if _, err := os.Stat(probeDir); !os.IsNotExist(err) {
 			t.Fatalf("ClaudeProbeEnvironment release leaked probe dir %q: err=%v", probeDir, err)
+		}
+		// Wait for detached cleanup to finish cleanly before TempDir teardown
+		// and confirm delete-generic-password ran for the scoped service.
+		claudeKeychainCleanupWG.Wait()
+		traceBytes, err := os.ReadFile(trace)
+		if err != nil || !strings.Contains(string(traceBytes), "delete-generic-password") || !strings.Contains(string(traceBytes), scopedService) {
+			t.Fatalf("detached cleanup did not invoke delete-generic-password for %s: err=%v trace=%q", scopedService, err, string(traceBytes))
 		}
 	})
 }

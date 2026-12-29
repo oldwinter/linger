@@ -393,13 +393,18 @@ func probeClaudeAuthentication(ctx context.Context, executable string, environme
 		}
 	}
 	outcome := probeClaudeAuthStatus(hostCtx, executable, prepared, effectiveTimeout)
-	release()
-	if outcome.Status == "ready" && (ctx.Err() != nil || hostCtx.Err() != nil) {
-		cause := context.Cause(ctx)
-		if cause == nil {
-			cause = context.Cause(hostCtx)
+	cleanupErr := release()
+	if outcome.Status == "ready" {
+		if ctx.Err() != nil || hostCtx.Err() != nil {
+			cause := context.Cause(ctx)
+			if cause == nil {
+				cause = context.Cause(hostCtx)
+			}
+			return canceledProbeOutcome(cause)
 		}
-		return canceledProbeOutcome(cause)
+		if errors.Is(cleanupErr, context.DeadlineExceeded) || errors.Is(cleanupErr, context.Canceled) {
+			return canceledProbeOutcome(cleanupErr)
+		}
 	}
 	return outcome
 }

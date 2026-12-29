@@ -580,34 +580,28 @@ func TestRefreshRuntimeAuthenticationNeverFlipsToReadyAfterCallerDeadline(t *tes
 
 	// Multi-waiter check: Waiter 1 expires BEFORE host publishes ready while
 	// Waiter 2 stays alive; Waiter 1 must get timeout error (not ready) and
-	// Waiter 2 must receive ready.
+	// Waiter 2 must receive ready. Synchronize on leader registration BEFORE
+	// starting Waiter 1's timeout so scheduling jitter never misses sharing.
 	t.Run("multi_waiter_rejects_late_ready_for_expired_waiter_only", func(t *testing.T) {
 		sf := newAuthProbeSingleFlight()
+		leaderEntered := make(chan struct{})
 		waiter1Expired := make(chan struct{})
 		releaseReady := make(chan struct{})
 		leaderDone := make(chan runtimeProbeOutcome, 1)
 
 		go func() {
 			out, _ := sf.do(t.Context(), "claude-late-ready-multi-waiter", func(flightCtx context.Context) runtimeProbeOutcome {
+				close(leaderEntered)
 				<-releaseReady
 				publishOptionalAuthScanState(flightCtx, "claude", runtimeProbeOutcome{Status: "ready"})
 				return runtimeProbeOutcome{Status: "ready"}
 			})
 			leaderDone <- out
 		}()
-		waiter1Ctx, cancel1 := context.WithTimeout(t.Context(), 25*time.Millisecond)
+		<-leaderEntered
+
+		waiter1Ctx, cancel1 := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel1()
-		// Wait until leader has registered the flight before joining as Waiter 1.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			sf.mu.Lock()
-			_, ok := sf.inFlight["claude-late-ready-multi-waiter"]
-			sf.mu.Unlock()
-			if ok {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
 		go func() {
 			<-waiter1Ctx.Done()
 			close(waiter1Expired)
@@ -624,6 +618,169 @@ func TestRefreshRuntimeAuthenticationNeverFlipsToReadyAfterCallerDeadline(t *tes
 		}
 		if outLeader.Status != "ready" {
 			t.Fatalf("live leader got %+v, want ready", outLeader)
+		}
+	})
+}
+
+type panickingDoneContext struct {
+	context.Context
+}
+
+func (panickingDoneContext) Done() <-chan struct{} {
+	panic("synthetic Done() panic")
+}
+
+func TestAuthProbeSingleFlightCompletedCallRacingCtxDoneAndPanickingContext(t *testing.T) {
+	t.Run("completed_managed_dir_error_never_returns_ready_or_warns_when_ctx_also_expired", func(t *testing.T) {
+		logged := captureSyncProbeLog(t)
+		for iter := range 100 {
+			sf := newAuthProbeSingleFlight()
+			call := &authProbeFlightCall{
+				done:                make(chan struct{}),
+				cancel:              func(error) {},
+				completed:           true,
+				completedAt:         time.Now().Add(-5 * time.Millisecond),
+				outcome:             runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Claude Context authentication could not be verified"},
+				optionalScanReady:   true,
+				optionalScanReadyAt: time.Now().Add(-10 * time.Millisecond),
+				optionalScanRuntime: "claude",
+				optionalScanOutcome: runtimeProbeOutcome{Status: "ready"},
+			}
+			close(call.done)
+
+			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Millisecond))
+			sf.mu.Lock()
+			sf.nextWaiterID++
+			waiterID := sf.nextWaiterID
+			call.addWaiterLocked(ctx, waiterID)
+			// Keep a second synthetic waiter so await would have hit the
+			// non-last waiter branch if <-ctx.Done() bypassed completed check.
+			sf.nextWaiterID++
+			call.addWaiterLocked(t.Context(), sf.nextWaiterID)
+			sf.mu.Unlock()
+
+			out := sf.await(ctx, "completed-error-race", call, waiterID)
+			cancel()
+			if out.Status != "error" || out.Code != "RUNTIME_DIAGNOSTIC_FAILED" || out.timedOut || out.Message != "Claude Context authentication could not be verified" {
+				t.Fatalf("iter %d: completed error racing expired ctx = %+v, want preserved managed-dir error (never ready or false timeout)", iter, out)
+			}
+		}
+		if strings.Contains(logged.String(), "runner.runtime_auth.context_check_incomplete") {
+			t.Fatalf("completed managed-dir error emitted spurious context_check_incomplete warning:\n%s", logged.String())
+		}
+	})
+
+	t.Run("completed_unscanned_ready_before_deadline_never_falsely_times_out_when_ctx_also_expired", func(t *testing.T) {
+		for iter := range 100 {
+			sf := newAuthProbeSingleFlight()
+			deadline := time.Now().Add(-time.Millisecond)
+			call := &authProbeFlightCall{
+				done:        make(chan struct{}),
+				cancel:      func(error) {},
+				completed:   true,
+				completedAt: deadline.Add(-5 * time.Millisecond),
+				outcome:     runtimeProbeOutcome{Status: "ready"},
+			}
+			close(call.done)
+
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			sf.mu.Lock()
+			sf.nextWaiterID++
+			waiterID := sf.nextWaiterID
+			call.addWaiterLocked(ctx, waiterID)
+			sf.mu.Unlock()
+
+			out := sf.await(ctx, "completed-ready-race", call, waiterID)
+			cancel()
+			if out.Status != "ready" {
+				t.Fatalf("iter %d: completed unscanned ready before deadline = %+v, want ready (0/100 false timeouts)", iter, out)
+			}
+		}
+	})
+
+	t.Run("panicking_ctx_done_deregisters_waiter_immediately_upon_recovery", func(t *testing.T) {
+		sf := newAuthProbeSingleFlight()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		leaderDone := make(chan runtimeProbeOutcome, 1)
+
+		go func() {
+			out, _ := sf.do(t.Context(), "panic-done-key", func(flightCtx context.Context) runtimeProbeOutcome {
+				close(entered)
+				select {
+				case <-release:
+					return runtimeProbeOutcome{Status: "ready"}
+				case <-flightCtx.Done():
+					return canceledProbeOutcome(flightCtx.Err())
+				}
+			})
+			leaderDone <- out
+		}()
+		<-entered
+
+		recovered := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					recovered = true
+				}
+			}()
+			_, _ = sf.do(panickingDoneContext{Context: t.Context()}, "panic-done-key", func(context.Context) runtimeProbeOutcome {
+				return runtimeProbeOutcome{Status: "ready"}
+			})
+		}()
+		if !recovered {
+			close(release)
+			<-leaderDone
+			t.Fatal("expected panicking Done() context to panic")
+		}
+		sf.mu.Lock()
+		call := sf.inFlight["panic-done-key"]
+		waiters := -1
+		entries := -1
+		if call != nil {
+			waiters = call.waiters
+			entries = len(call.waiterEntries)
+		}
+		sf.mu.Unlock()
+		if waiters != 1 || entries != 1 {
+			close(release)
+			<-leaderDone
+			t.Fatalf("after panic recovery on shared flight, waiters=%d entries=%d, want 1/1 (only leader)", waiters, entries)
+		}
+		close(release)
+		if out := <-leaderDone; out.Status != "ready" {
+			t.Fatalf("leader outcome = %+v, want ready", out)
+		}
+
+		// Also verify a sole panicking waiter leaves waiters=0 and removes the in-flight entry.
+		soleCanceled := make(chan struct{})
+		soleRecovered := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					soleRecovered = true
+				}
+			}()
+			_, _ = sf.do(panickingDoneContext{Context: t.Context()}, "panic-sole-key", func(flightCtx context.Context) runtimeProbeOutcome {
+				<-flightCtx.Done()
+				close(soleCanceled)
+				return canceledProbeOutcome(flightCtx.Err())
+			})
+		}()
+		if !soleRecovered {
+			t.Fatal("expected sole panicking waiter to panic")
+		}
+		sf.mu.Lock()
+		_, stillInFlight := sf.inFlight["panic-sole-key"]
+		sf.mu.Unlock()
+		if stillInFlight {
+			t.Fatal("sole panicking waiter left inFlight entry active")
+		}
+		select {
+		case <-soleCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sole panicking waiter did not cancel underlying flight")
 		}
 	})
 }
