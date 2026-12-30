@@ -142,3 +142,27 @@ func TestE02JITReplacementKeepsManualAndBusyModels(t *testing.T) {
 		t.Fatalf("busy JIT model became an eviction candidate: %v", got)
 	}
 }
+
+func TestE02FastPathReplacementAndIdleHealthThrottle(t *testing.T) {
+	now := time.Unix(3_000, 0)
+	lib := &Library{
+		current: &wire.LocalModelsSnapshot{Available: true, Models: []wire.LocalModel{
+			{ID: "ManualResident", State: "loaded"}, {ID: "JITOld", State: "loaded"},
+		}},
+		activity: map[string]*modelActivity{
+			"ManualResident": {lastUsedAt: now}, "JITOld": {lastUsedAt: now.Add(-time.Minute)},
+		},
+		jitOrigins: map[string]jitModelOrigin{"JITOld": jitModelOriginAuto, "ManualResident": jitModelOriginManual},
+		jobs:       map[string]*job{}, probes: map[string]*activeProbe{}, prefixWarmups: map[string]*activePrefixWarmup{}, unloading: map[string]int{},
+		idleSweepInterval: 500 * time.Millisecond,
+	}
+	action, replacements := lib.prepareJITLoadAction(Action{Name: ActionLoad, Model: "JITNew"}, true)
+	if action.Name != ActionLoad || len(replacements) != 1 || replacements[0] != "JITOld" {
+		t.Fatalf("fast path replacements=%v action=%+v", replacements, action)
+	}
+	firstDue, firstAt := lib.idleHealthCheckDue(time.Time{})
+	secondDue, _ := lib.idleHealthCheckDue(firstAt)
+	if !firstDue || secondDue {
+		t.Fatalf("health check throttle due=%v then=%v", firstDue, secondDue)
+	}
+}

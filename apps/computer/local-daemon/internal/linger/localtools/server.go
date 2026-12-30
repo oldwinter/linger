@@ -345,7 +345,7 @@ type toolSchedulingKey struct{}
 
 func writeToolRPCError(w http.ResponseWriter, id json.RawMessage, message string) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(mustToolJSON(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32001, "message": message}})))
+	_, _ = w.Write(mustToolJSON(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32001, "message": message}}))
 }
 
 func mustToolJSON(v any) []byte { b, _ := json.Marshal(v); return b }

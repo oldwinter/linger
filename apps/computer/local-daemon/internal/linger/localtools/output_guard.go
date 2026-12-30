@@ -394,8 +394,10 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 		if len(text) > budget {
 			var headBytes int
 			kept, headBytes = mcpproxy.HeadTailExcerptWithHeadBytes(text, budget)
-			headTotal += headBytes
-			seenTruncation = true
+			if !seenTruncation {
+				headTotal += headBytes
+				seenTruncation = true
+			}
 			changed = true
 		} else if !seenTruncation {
 			headTotal += len(kept)

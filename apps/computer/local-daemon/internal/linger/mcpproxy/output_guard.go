@@ -260,8 +260,10 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 		if len(text) > share {
 			var headBytes int
 			kept, headBytes = HeadTailExcerptWithHeadBytes(text, share)
-			headTotal += headBytes
-			seenTruncation = true
+			if !seenTruncation {
+				headTotal += headBytes
+				seenTruncation = true
+			}
 		} else if !seenTruncation {
 			headTotal += len(kept)
 		}

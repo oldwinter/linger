@@ -1618,9 +1618,7 @@ func (m *Manager) resolveUIOutputGuard(spec provider.OperationSpec, identity mcp
 }
 
 var (
-	guardOperationSpillDir           = mcpproxy.OperationSpillDir
-	guardWriteSpillFile              = mcpproxy.WriteSpillFile
-	guardFormatMaskedNoticeWithSpill = mcpproxy.FormatMaskedOutputNoticeWithSpill
-	guardHeadTailExcerpt             = mcpproxy.HeadTailExcerpt
-	guardSpillFileBytes              = mcpproxy.SpillFileBytes
+	guardOperationSpillDir = mcpproxy.OperationSpillDir
+	guardWriteSpillFile    = mcpproxy.WriteSpillFile
+	guardSpillFileBytes    = mcpproxy.SpillFileBytes
 )

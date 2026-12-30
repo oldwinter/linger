@@ -514,6 +514,27 @@ func TestProxyCancelledContextReturnsServiceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("read_spill_already_cancelled_returns_json_rpc_error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		item := &proxy{ctx: ctx, upstream: upstreamURL, localPath: "/mcp", slots: make(chan struct{}, 1),
+			descriptor: Descriptor{ExpiresAt: time.Now().Add(time.Minute)}, client: &http.Client{}, guard: newProxyOutputGuardForContext(t.TempDir(), 8*1024, "scope"),
+			baseline: newProxyBaselineGuard(Descriptor{}, OperationIdentity{})}
+		defer item.guard.close()
+		payload := `{"jsonrpc":"2.0","id":7,"method":"tools/read_spill","params":{"spill_id":"missing.txt","offset":0}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(payload))
+		req.ContentLength = int64(len(payload))
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		item.handle(recorder, req)
+		var envelope map[string]any
+		if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("invalid JSON-RPC response status=%d body=%q: %v", recorder.Code, recorder.Body.String(), err)
+		}
+		if envelope["jsonrpc"] != "2.0" || envelope["id"].(float64) != 7 || envelope["error"] == nil {
+			t.Fatalf("unexpected read_spill response: %s", recorder.Body.String())
+		}
+	})
 	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{}}}`
 
 	t.Run("already_cancelled_with_before_request", func(t *testing.T) {

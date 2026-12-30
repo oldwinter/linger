@@ -257,7 +257,11 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	body, err := readBodyWithContext(p.ctx, request)
+	readContext := p.ctx
+	if p.ctx.Err() != nil && request.Method == http.MethodPost && request.ContentLength > 0 && mediaType(request.Header.Get("Content-Type")) == "application/json" {
+		readContext = request.Context()
+	}
+	body, err := readBodyWithContext(readContext, request)
 	if err != nil {
 		if errors.Is(err, errBodyLimit) {
 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -291,7 +295,7 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		readCtx, cancel := context.WithCancel(request.Context())
 		stopOnClose := context.AfterFunc(p.ctx, cancel)
 		defer func() { stopOnClose(); cancel() }()
-		if err := readCtx.Err(); err != nil {
+		if p.ctx.Err() != nil || readCtx.Err() != nil {
 			writeRPCError(writer, rpc.ID, "Operation is no longer active")
 			return
 		}

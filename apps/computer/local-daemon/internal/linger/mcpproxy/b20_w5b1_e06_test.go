@@ -5,10 +5,64 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
+
+func TestE06MCPMultiSegmentContinuationStopsAtFirstTruncation(t *testing.T) {
+	guard := newProxyOutputGuardForContext(t.TempDir(), 8*1024, "scope")
+	defer guard.close()
+	seg0 := strings.Repeat("first segment ", 800)
+	seg1 := strings.Repeat("second segment ", 800)
+	full := seg0 + "\n\n" + seg1
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"content": []any{
+		map[string]any{"type": "text", "text": seg0}, map[string]any{"type": "text", "text": seg1},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	masked, changed := guard.maskRPCResponse("multi", body)
+	if !changed {
+		t.Fatal("expected masking")
+	}
+	marker := "next_offset="
+	start := strings.Index(string(masked), marker)
+	start += len(marker)
+	end := strings.IndexByte(string(masked)[start:], '.')
+	if start < len(marker) || end < 0 {
+		t.Fatal("missing continuation offset")
+	}
+	offset, err := strconv.Atoi(string(masked)[start : start+end])
+	if err != nil || offset <= 0 {
+		t.Fatalf("invalid offset %q: %v", string(masked)[start:start+end], err)
+	}
+	_, expectedHead := HeadTailExcerptWithHeadBytes(seg0, guard.maxBytes/2)
+	if offset != expectedHead {
+		t.Fatalf("next_offset=%d want first head=%d", offset, expectedHead)
+	}
+	spillEntries, err := os.ReadDir(guard.spillDir)
+	if err != nil || len(spillEntries) != 1 {
+		t.Fatalf("spill entries=%d err=%v", len(spillEntries), err)
+	}
+	continuationOffset := offset
+	var continuation bytes.Buffer
+	for {
+		page, err := guard.ReadSpill(spillEntries[0].Name(), offset, len(full))
+		if err != nil {
+			t.Fatalf("continuation read failed: %v", err)
+		}
+		continuation.Write(page.Data)
+		if page.EOF {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if continuation.String() != full[continuationOffset:] {
+		t.Fatalf("continuation mismatch offset=%d got=%d want=%d", continuationOffset, continuation.Len(), len(full[continuationOffset:]))
+	}
+}
 
 func TestE06SharedDynamicBudgetAndSpillContinuation(t *testing.T) {
 	small := newProxyOutputGuardForContext(t.TempDir(), 8*1024, "small-scope")
