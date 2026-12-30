@@ -10,6 +10,7 @@ import {
   normalizeLoopbackChatCompletionsUrl,
 } from "../local-arena/types.js";
 import {
+  resolveAvailabilityEventFilePath,
   watchAvailabilityEventFile,
   type AvailabilityEventFileWatcherHandle,
 } from "./availability-event-watcher.js";
@@ -42,8 +43,8 @@ export interface OmlxAvailabilitySyncOptions {
   readonly hasExplicitUrlOverride?: boolean;
   /** Optional explicit path to `omlx-runtime.json`. */
   readonly descriptorFile?: string;
-  /** Optional atomic daemon availability-event signal file watched via `fs.watch` (`<100ms` propagation). */
-  readonly availabilityEventFile?: string;
+  /** Optional atomic daemon availability-event signal file watched via `fs.watch` (`<100ms` propagation); pass `""` or `null` to disable auto-discovery. */
+  readonly availabilityEventFile?: string | null;
   /** Optional environment override for descriptor and API key resolution. */
   readonly environment?: NodeJS.ProcessEnv;
   /** Periodic poll interval in ms (default 15,000 ms). */
@@ -457,7 +458,15 @@ export function startOmlxAvailabilitySync(
     options.signal.addEventListener("abort", onParentAbort, { once: true });
   }
 
-  const eventFile = options.availabilityEventFile?.trim();
+  const eventFile = resolveAvailabilityEventFilePath({
+    ...(options.availabilityEventFile !== undefined
+      ? { availabilityEventFile: options.availabilityEventFile }
+      : {}),
+    ...(options.descriptorFile
+      ? { descriptorFile: options.descriptorFile }
+      : {}),
+    environment: env,
+  });
   if (eventFile) {
     fileWatcher = watchAvailabilityEventFile({
       filePath: eventFile,

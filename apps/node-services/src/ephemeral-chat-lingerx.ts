@@ -4,11 +4,14 @@ import { isManagedLocalOrByokPiModel } from "@linger/service-kit/local-pi-model"
 import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
 import type { RunnerGateway } from "./agent/runner-gateway/runner-gateway.js";
-import {
-  isNodeAirgapBlockingOutbound,
-  onNodeAirgapChange,
-} from "./airgap-runtime.js";
 import { runPriorities } from "./model-tasks.js";
+import {
+  isLocalRuntimeExplicitlyUnavailable,
+  isLocalRuntimeYielded,
+  isStrictPrivacyOrAirgapActive,
+  onHybridPrivacyBlockChange,
+  type HybridRouterBridgeProvider,
+} from "./task-tier-routing.js";
 
 export const EPHEMERAL_CHAT_PATH = "/internal/v1/ephemeral-chat";
 
@@ -88,6 +91,7 @@ export function ephemeralChat(
   raw: unknown,
   request: AbortSignal,
   fail: Failure,
+  hybridRouterBridge?: HybridRouterBridgeProvider,
 ): Response {
   if (!validInput(raw)) return fail(400, "INVALID_REQUEST");
   if (!gateway) return fail(503, "SERVICE_UNAVAILABLE");
@@ -98,8 +102,14 @@ export function ephemeralChat(
   const target = items.find((item) => item.id === chat.model);
   if (!target || target.local !== chat.local_only)
     return fail(400, "INVALID_MODEL");
-  if (!target.local && isNodeAirgapBlockingOutbound())
+  if (!target.local && isStrictPrivacyOrAirgapActive(hybridRouterBridge))
     return fail(403, "AIRGAP_BLOCKED");
+  if (
+    target.local &&
+    (isLocalRuntimeYielded(hybridRouterBridge) ||
+      isLocalRuntimeExplicitlyUnavailable(hybridRouterBridge))
+  )
+    return fail(503, "SERVICE_UNAVAILABLE");
 
   const stop = new AbortController();
   const signal = AbortSignal.any([
@@ -112,8 +122,8 @@ export function ephemeralChat(
     start(controller) {
       const unsubscribe = target.local
         ? undefined
-        : onNodeAirgapChange((blocked) => {
-            if (blocked) stop.abort();
+        : onHybridPrivacyBlockChange(hybridRouterBridge, () => {
+            stop.abort();
           });
       let cancelled = false;
       const push = (event: object) => {

@@ -17,13 +17,17 @@ import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/
 
 import type { RunnerGateway } from "./agent/runner-gateway/runner-gateway.js";
 import { loadedLocalPiModels } from "./agent/runner-gateway/standby-policy.js";
-import {
-  isNodeAirgapBlockingOutbound,
-  onNodeAirgapChange,
-} from "./airgap-runtime.js";
+import { isNodeAirgapBlockingOutbound } from "./airgap-runtime.js";
 import { FAST_BACKGROUND_PRIORITY } from "./model-tasks.js";
 import { ModelCallError, type ModelCall } from "./runtime-model-call.js";
 import { redactSensitiveText } from "./sensitive-text.js";
+import {
+  isLocalRuntimeExplicitlyUnavailable,
+  isLocalRuntimeYielded,
+  isStrictPrivacyOrAirgapActive,
+  onHybridPrivacyBlockChange,
+  type HybridRouterBridgeProvider,
+} from "./task-tier-routing.js";
 
 export const ACTIVITY_GROUP_SUMMARY_PATH =
   "/internal/v1/activity-group-summary";
@@ -203,11 +207,13 @@ function parseBilingualSummaryJson(
 export async function handleActivityGroupSummary(options: {
   readonly modelCall: ModelCall | undefined;
   readonly gateway: ActivitySummaryGateway | undefined;
+  readonly hybridRouterBridge?: HybridRouterBridgeProvider;
   readonly body: unknown;
   readonly signal: AbortSignal;
   readonly fail: ActivitySummaryErrorResponder;
 }): Promise<Response> {
-  const { modelCall, gateway, body, signal, fail } = options;
+  const { modelCall, gateway, hybridRouterBridge, body, signal, fail } =
+    options;
   if (!validGenerateRequest(body)) {
     return fail(
       400,
@@ -225,20 +231,31 @@ export async function handleActivityGroupSummary(options: {
     return fail(400, "INVALID_REQUEST", "Empty activity group summary prompt");
   }
 
-  const enforceLocalOnly =
-    Boolean(body.local_only) || isNodeAirgapBlockingOutbound();
+  const strictPrivacy = isStrictPrivacyOrAirgapActive(hybridRouterBridge);
+  const enforceLocalOnly = Boolean(body.local_only) || strictPrivacy;
   const headers = { "Cache-Control": "no-store" };
 
   if (enforceLocalOnly) {
+    const localBlocked =
+      isLocalRuntimeYielded(hybridRouterBridge) ||
+      isLocalRuntimeExplicitlyUnavailable(hybridRouterBridge);
     const computerId = body.computer_id?.trim();
     const agentId = body.agent_id?.trim();
-    const localModel = selectLoadedTrustedLocalModel(gateway, computerId);
+    const localModel = localBlocked
+      ? undefined
+      : selectLoadedTrustedLocalModel(gateway, computerId);
     if (!gateway || !computerId || !agentId || !localModel) {
-      return fail(
-        403,
-        "AIRGAP_BLOCKED",
-        "Air-Gapped Mode requires a loaded local model for activity summaries",
-      );
+      return strictPrivacy
+        ? fail(
+            403,
+            "AIRGAP_BLOCKED",
+            "Strict local-only privacy policy requires a non-yielded loaded local model for activity summaries",
+          )
+        : fail(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Local model is unavailable or yielded for activity summaries",
+          );
     }
     const localSignal = AbortSignal.any([
       signal,
@@ -304,9 +321,12 @@ export async function handleActivityGroupSummary(options: {
   }
 
   const airgapAbort = new AbortController();
-  const unsubscribeAirgap = onNodeAirgapChange((blocked) => {
-    if (blocked) airgapAbort.abort();
-  });
+  const unsubscribeAirgap = onHybridPrivacyBlockChange(
+    hybridRouterBridge,
+    () => {
+      airgapAbort.abort();
+    },
+  );
   const callSignal = AbortSignal.any([
     signal,
     airgapAbort.signal,
@@ -317,6 +337,7 @@ export async function handleActivityGroupSummary(options: {
     const result = await modelCall.call({
       kind: "triage",
       workloadKind: "triage",
+      taskTier: "summary_compact",
       key: `activity-summary:${body.room_id}:${body.segment_key}`,
       owner: {
         tenantId: body.tenant_id,
@@ -344,7 +365,11 @@ export async function handleActivityGroupSummary(options: {
     };
     return Response.json(responseBody, { headers });
   } catch (error) {
-    if (airgapAbort.signal.aborted || isNodeAirgapBlockingOutbound()) {
+    if (
+      airgapAbort.signal.aborted ||
+      isNodeAirgapBlockingOutbound() ||
+      isStrictPrivacyOrAirgapActive(hybridRouterBridge)
+    ) {
       return fail(
         403,
         "AIRGAP_BLOCKED",

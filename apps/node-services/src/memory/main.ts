@@ -74,12 +74,15 @@ export async function startMemoryService({
   logger,
   modelCall,
   meetingGenerator,
+  isMemoryArbiterYielded,
 }: {
   meetingGenerator?: () => GenerateMeetingSummary | undefined;
   http: HttpHost;
   logger: JsonLogger;
   /** The agent role's model call once it has started in this process. */
   modelCall: () => ModelCall | undefined;
+  /** Live MemoryArbiter yield state from Hybrid Router (`<100ms`). */
+  isMemoryArbiterYielded?: () => boolean;
 }): Promise<{
   /** Another Me flashback, which the host hands to the agent role. */
   flashback: Flashback;
@@ -99,7 +102,11 @@ export async function startMemoryService({
   // database, so the role does not start without it.
   const calendar = await openPostgresCalendarStore(memoryDatabase());
   await migrateMemoryLayout(config.dataRoot);
-  const chunkIndex = createMemoryChunkIndexFromEnvironment(config.dataRoot);
+  const chunkIndex = createMemoryChunkIndexFromEnvironment(
+    config.dataRoot,
+    process.env,
+    isMemoryArbiterYielded ? { isMemoryArbiterYielded } : undefined,
+  );
   // The published Wiki and the Daily and Weekly reports are sources of the
   // same index.
   const wikiIndex = createWikiIndex(chunkIndex, config.dataRoot);

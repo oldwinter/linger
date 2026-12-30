@@ -10,6 +10,11 @@ import type {
   RunnerOperation,
   RunnerOperationTarget,
 } from "./runner-operation.js";
+import { resolveLookAroundTaskTierRoute } from "./look-around-task-tier.js";
+import type {
+  HybridRouterBridgeProvider,
+  TaskTierGatewayView,
+} from "../../task-tier-routing.js";
 
 export const DEFAULT_LOOK_AROUND_MAX_DURATION_SEC = 180;
 export const MIN_LOOK_AROUND_MAX_DURATION_SEC = 1;
@@ -182,6 +187,8 @@ export interface RunnerLookAroundDependencies {
   readonly startOperation: (
     target: RunnerOperationTarget,
   ) => Promise<RunnerOperation>;
+  readonly taskTierGateway?: TaskTierGatewayView;
+  readonly hybridRouterBridge?: HybridRouterBridgeProvider;
   readonly createOfflineError: () => Error;
   readonly createNotFoundError: () => Error;
 }
@@ -231,6 +238,45 @@ export class RunnerLookAround {
       connection.tenantOwners.get(command.tenantId) !== command.ownerActorId
     ) {
       throw this.deps.createNotFoundError();
+    }
+
+    let effectiveRuntimeOverride = command.runtimeOverride;
+    let effectiveModelOverride = command.modelOverride;
+    if (this.deps.taskTierGateway) {
+      const tierRoute = resolveLookAroundTaskTierRoute({
+        gateway: this.deps.taskTierGateway,
+        computerId: command.computerId,
+        bridgeProvider: this.deps.hybridRouterBridge,
+        runtimeType: command.runtimeType,
+        modelId: command.modelId,
+        ...(command.runtimeOverride
+          ? { runtimeOverride: command.runtimeOverride }
+          : {}),
+        ...(command.modelOverride
+          ? { modelOverride: command.modelOverride }
+          : {}),
+        ...((command.reasoningEffortOverride ?? command.reasoningEffort)
+          ? {
+              reasoningEffort:
+                command.reasoningEffortOverride ?? command.reasoningEffort,
+            }
+          : {}),
+        supportsReadOnlySweep: supportsLookAroundReadOnlySweep,
+      });
+      if (tierRoute.kind === "blocked") {
+        throw new LocalLookAroundSweepError(
+          tierRoute.code,
+          tierRoute.message,
+          tierRoute.retryable,
+        );
+      }
+      if (tierRoute.kind === "offload_local") {
+        effectiveRuntimeOverride = "pi";
+        effectiveModelOverride = tierRoute.modelId;
+      } else if (tierRoute.kind === "failover_cloud") {
+        effectiveRuntimeOverride = tierRoute.runtimeType;
+        effectiveModelOverride = tierRoute.modelId;
+      }
     }
 
     const boundedDurationSec = Math.min(
@@ -339,11 +385,11 @@ export class RunnerLookAround {
         executionContextKey,
         runtimeInstanceId,
         contextViewRef,
-        ...(command.runtimeOverride
-          ? { runtimeOverride: command.runtimeOverride }
+        ...(effectiveRuntimeOverride
+          ? { runtimeOverride: effectiveRuntimeOverride }
           : {}),
-        ...(command.modelOverride
-          ? { modelOverride: command.modelOverride }
+        ...(effectiveModelOverride
+          ? { modelOverride: effectiveModelOverride }
           : {}),
         ...(command.reasoningEffortOverride
           ? { reasoningEffortOverride: command.reasoningEffortOverride }

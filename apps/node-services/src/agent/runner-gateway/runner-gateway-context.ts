@@ -80,6 +80,7 @@ import type { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
 import type { RunnerGoogleDirect } from "./runner-google-direct.js";
 import type { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
 import type { RunnerLookAroundProbe } from "./runner-look-around-probe.js";
+import type { HybridRouterBridgeProvider } from "../../task-tier-routing.js";
 
 export type AgentCliCredentialOutcome =
   | AgentCliCredentialStored
@@ -317,6 +318,8 @@ export interface RunnerGatewayOptions {
   readonly onSessionCompactUsage?: (
     event: RunnerSessionCompactUsageEvent,
   ) => void | Promise<void>;
+  /** Optional live Hybrid Router bridge providing `<100ms` MemoryArbiter yield and task-tier policy state. */
+  readonly hybridRouterBridge?: HybridRouterBridgeProvider;
 }
 
 export interface LocalAgentRunnerOptions {

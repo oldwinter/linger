@@ -4,6 +4,12 @@ import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/
 
 import { isNodeAirgapEnabled } from "../../../airgap-runtime.js";
 import {
+  isLocalRuntimeExplicitlyUnavailable,
+  isLocalRuntimeYielded,
+  isStrictPrivacyOrAirgapActive,
+  type HybridRouterBridgeProvider,
+} from "../../../task-tier-routing.js";
+import {
   ModelCallError,
   type ModelCall,
   type ModelTarget,
@@ -163,6 +169,7 @@ export interface SoulGrowthServiceOptions extends SoulGrowthStoreOptions {
   readonly getLocalModelsSnapshot?: (
     computerId: string,
   ) => LocalModelsSnapshot | undefined;
+  readonly hybridRouterBridge?: HybridRouterBridgeProvider;
   /**
    * Optional read-only ownership resolver for fresh installs where neither
    * live registrations nor persisted sidecar files exist on disk yet.
@@ -269,6 +276,7 @@ export class SoulGrowthService {
   readonly #getLocalModelsSnapshot?: (
     computerId: string,
   ) => LocalModelsSnapshot | undefined;
+  readonly #hybridRouterBridge?: HybridRouterBridgeProvider;
   readonly #authorizationResolver?: SoulGrowthAuthorizationResolver;
   readonly #isAirgapEnabled: () => boolean;
   readonly #hasReadyLocalModelOverride?: (
@@ -305,8 +313,13 @@ export class SoulGrowthService {
     this.#logger = options.logger;
     this.#modelCall = options.modelCall;
     this.#getLocalModelsSnapshot = options.getLocalModelsSnapshot;
+    this.#hybridRouterBridge = options.hybridRouterBridge;
     this.#authorizationResolver = options.authorizationResolver;
-    this.#isAirgapEnabled = options.isAirgapEnabled ?? isNodeAirgapEnabled;
+    this.#isAirgapEnabled =
+      options.isAirgapEnabled ??
+      (() =>
+        isNodeAirgapEnabled() ||
+        isStrictPrivacyOrAirgapActive(this.#hybridRouterBridge));
     this.#hasReadyLocalModelOverride = options.hasReadyLocalModel;
     this.#isLocalModelStandbyOnlyOverride = options.isLocalModelStandbyOnly;
     this.#now = options.now ?? Date.now;
@@ -1109,6 +1122,12 @@ export class SoulGrowthService {
   #hasReadyLocalModel(tenantId: string, agentId: string): boolean {
     if (this.#hasReadyLocalModelOverride) {
       return this.#hasReadyLocalModelOverride(agentId, tenantId);
+    }
+    if (
+      isLocalRuntimeYielded(this.#hybridRouterBridge) ||
+      isLocalRuntimeExplicitlyUnavailable(this.#hybridRouterBridge)
+    ) {
+      return false;
     }
     const meta = this.#getAgentMetadata(tenantId, agentId);
     if (!meta?.computerId || !this.#getLocalModelsSnapshot) {

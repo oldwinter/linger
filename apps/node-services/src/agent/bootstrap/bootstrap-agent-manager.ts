@@ -53,6 +53,7 @@ import {
 } from "../executor/teamhub-runtime-state-client.js";
 import { createRuntimeStatusPublisher } from "../executor/runtime-status.js";
 import type { RuntimeModelCall } from "../../runtime-model-call.js";
+import type { HybridRouterBridgeProvider } from "../../task-tier-routing.js";
 import {
   createTaskWorker,
   createTeamHubTaskWorkerClient,
@@ -101,6 +102,8 @@ export interface BootstrapAgentManagerOptions {
   modelCall?: RuntimeModelCall;
   /** Independent sidecar soul-growth service; off when absent. */
   soulGrowth?: import("../agent-features/builtin.js").BuiltinFeatureServices["soulGrowth"];
+  /** Optional live Hybrid Router bridge providing `<100ms` MemoryArbiter yield and task-tier policy state. */
+  hybridRouterBridge?: HybridRouterBridgeProvider;
 }
 
 export interface AgentManagerApplication {
@@ -278,6 +281,9 @@ export const bootstrapAgentManager = async (
   const server = createAgentManagerHttpServer({
     api: httpApi,
     ...(options.modelCall ? { modelCall: options.modelCall } : {}),
+    ...(options.hybridRouterBridge
+      ? { hybridRouterBridge: options.hybridRouterBridge }
+      : {}),
     ...(application.tidyAgentMemory
       ? {
           memoryTidy: {

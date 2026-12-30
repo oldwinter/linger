@@ -96,6 +96,9 @@ const roles = {
       logger: host.logger,
       modelCall: () => host.seams.modelCall,
       meetingGenerator: () => host.seams.generateMeetingSummary,
+      isMemoryArbiterYielded: () =>
+        host.seams.hybridRouterBridge?.getAvailability()
+          .memoryArbiterYielded === true,
     });
     host.seams.readMeetingSummary = memory.readMeetingSummary;
     host.seams.flashback = memory.flashback;
