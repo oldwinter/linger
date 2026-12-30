@@ -1,10 +1,5 @@
-import type { Audience } from "../privacy-hold-lingerx/membership";
 import "@/app/room-chat-surface.css";
-import type {
-  TeamHubMessageDeliveryMode,
-  TeamHubRuntimeDirectives,
-  TeamHubVoiceLiveTurnMarker,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -48,6 +43,7 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
+import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
 import {
   findEveryoneMentionMatches,
   hasEveryoneMentionToken,
@@ -58,13 +54,9 @@ import {
   findTeamHubMessageTokenMatches,
   teamHubActorMentionTokens,
 } from "@/features/teamhub/teamhub-message-content";
-import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
-import type {
-  TeamHubMessageDocumentReference,
-  TeamHubMessageSkillReference,
-} from "@/features/teamhub/teamhub-message-content";
+import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
 import type {
   RoomComposerDocumentContext,
   RoomComposerDocumentReference,
@@ -86,6 +78,7 @@ import {
   VoiceModeSessionProvider,
 } from "./voice-mode/voice-mode-session";
 import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
+import { ActiveRunVoiceSteer } from "./voice-mode/active-run-voice-steer";
 
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
 import {
@@ -164,30 +157,8 @@ import type { PromptOptimizeRunner } from "./prompt-optimize-lingerx/prompt-opti
 import { PromptOptimizeControls } from "./prompt-optimize-lingerx/prompt-optimize-controls";
 import { usePromptOptimize } from "./prompt-optimize-lingerx/use-prompt-optimize";
 import { resolveActivePrefixInlineHint } from "./runtime-slash-lingerx/parse-runtime-slash-submission";
-
-export interface MessageComposition {
-  expectedMembership?: Audience;
-  /** Only LocalQueueBar supplies this per-item, per-audience check. */
-  validateQueuedSend?: () => boolean;
-  clientId?: string;
-  deliveryMode?: TeamHubMessageDeliveryMode;
-  targetComputerId?: string;
-  runtimeDirectives?: TeamHubRuntimeDirectives;
-  voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
-  contextMessages?: TeamHubMessage[];
-  messageIdempotencyKey?: string;
-  attachmentIdempotencyKey?: string;
-  attachmentInputs?: TeamHubCompositionAttachmentInput[];
-  documentContexts?: RoomComposerDocumentContext[];
-  body: string;
-  documentReferences?: TeamHubMessageDocumentReference[];
-  files: File[];
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  skillReferences?: TeamHubMessageSkillReference[];
-  /** Runs once the server message is appended to the Room message query. */
-  onCommitted?: (messageId: string, createdAt?: string) => void;
-}
+import type { MessageComposition } from "./message-composition";
+export type { MessageComposition } from "./message-composition";
 
 /**
  * Whether the composer should say that this draft wakes no Agent. A Direct
@@ -914,6 +885,10 @@ function useMessageComposer(
     voiceModeEntered: voice.voiceMode.entered,
   });
   const voiceTurn = useComposerVoiceTurn({
+    agentWorking,
+    disabled,
+    sendBlocked,
+    submitting: draft.submitting,
     draft,
     isVoiceDraftCurrent,
     onSend,
@@ -1149,6 +1124,19 @@ function MessageComposerView({
         ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
+        ) : null}
+        {controller.activeRunVoiceDraft ? (
+          <ActiveRunVoiceSteer
+            disabled={
+              controller.disabled ||
+              controller.sendBlocked ||
+              controller.submitting
+            }
+            draft={controller.activeRunVoiceDraft}
+            onCancel={controller.cancelActiveRunVoiceDraft}
+            onChange={controller.updateActiveRunVoiceDraft}
+            onSend={controller.confirmActiveRunVoiceDraft}
+          />
         ) : null}
         {controller.unresolvedDocuments.map(({ reference, issue }) => (
           <div
@@ -1841,17 +1829,19 @@ function ComposerSendControls({
         ((voiceModeEmpty && !draftHasMentions && !blockQuote.quote) ||
           voiceMode.entered ||
           voiceSessionActiveHere) ? (
-          <Suspense fallback={null}>
-            <VoiceModeControls
-              key={voiceModeTarget.roomId}
-              target={voiceModeTarget}
-              disabled={disabled || submitting}
-              empty={voiceModeEmpty}
-              prefix={voicePrefix}
-              policy={voicePolicy}
-              slimVoicePackInstallable={slimVoicePackInstallable}
-            />
-          </Suspense>
+          <>
+            <Suspense fallback={null}>
+              <VoiceModeControls
+                key={voiceModeTarget.roomId}
+                target={voiceModeTarget}
+                disabled={disabled || submitting}
+                empty={voiceModeEmpty}
+                prefix={voicePrefix}
+                policy={voicePolicy}
+                slimVoicePackInstallable={slimVoicePackInstallable}
+              />
+            </Suspense>
+          </>
         ) : undefined
       }
       modelSwitch={modelSwitch}

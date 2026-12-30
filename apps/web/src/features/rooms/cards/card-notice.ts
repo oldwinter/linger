@@ -19,6 +19,10 @@ import {
 } from "./cli-action-confirmation";
 import { cliActionCardsMessages } from "./cli-action-confirmation.messages";
 import { connectedAppDisplayName } from "./connected-app-names";
+import {
+  approvedNoOpMessages,
+  approvedNoOpReason,
+} from "./approved-no-op.messages";
 
 /**
  * A settled card no longer asks anything, so the chat shows what happened as
@@ -122,6 +126,16 @@ export function cardNoticeLines(
       reason
         ? line(cardsMessages.noticeDeclinedWithReason, { reason, title, who })
         : line(cardsMessages.noticeDeclined, { title, who }),
+    ];
+  }
+
+  if (card.status === "succeeded" && card.outcome_code === "approved_no_op") {
+    return [
+      line(approvedNoOpMessages.notice, {
+        reason: approvedNoOpReason(card.outcome_reason_code, t),
+        title,
+        who,
+      }),
     ];
   }
 

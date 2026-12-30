@@ -984,8 +984,16 @@ components:
           type: string
           maxLength: 64
           description: >-
-            Optional structured terminal reason code when status is expired
-            (for example withdrawn_by_agent or stopped_by_user).
+            Optional structured terminal reason code. approved_no_op is a
+            successful (status=succeeded) approval with no applied change.
+            Other examples include withdrawn_by_agent and stopped_by_user.
+        outcome_reason_code:
+          type: string
+          maxLength: 64
+          description: >-
+            Optional structured reason for an outcome code. For approved_no_op,
+            this is one of no_changes_needed, precondition_skipped, dry_run_only,
+            or aborted_before_apply.
         expires_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
           description: >-

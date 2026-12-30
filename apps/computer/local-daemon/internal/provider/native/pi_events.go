@@ -405,15 +405,26 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		case event.ErrorMessage != "" || result == "" || result == "null":
 			outcome = "failed"
 		}
-		t.emit(Event{Kind: EventCompaction, Status: outcome, ObservedAt: observed})
+		var parsed struct {
+			TokensBefore *int64 `json:"tokensBefore"`
+			TokensAfter  *int64 `json:"tokensAfter"`
+			PostTokens   *int64 `json:"postTokens"`
+			Details      struct {
+				FallbackModel string `json:"fallbackModel"`
+			} `json:"details"`
+			FallbackModel string `json:"fallbackModel"`
+		}
+		fallbackModel := ""
 		if !event.Aborted && result != "" && result != "null" {
-			var parsed struct {
-				TokensBefore *int64 `json:"tokensBefore"`
-				TokensAfter  *int64 `json:"tokensAfter"`
-				PostTokens   *int64 `json:"postTokens"`
-			}
 			_ = json.Unmarshal([]byte(result), &parsed)
+			fallbackModel = strings.TrimSpace(parsed.Details.FallbackModel)
+			if fallbackModel == "" {
+				fallbackModel = strings.TrimSpace(parsed.FallbackModel)
+			}
 			t.mu.Lock()
+			if fallbackModel != "" {
+				t.compactionFallbackModel = fallbackModel
+			}
 			t.compactions++
 			switch {
 			case parsed.TokensBefore != nil && *parsed.TokensBefore > 0:
@@ -432,7 +443,9 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 				t.compactionPostTokens = &post
 			}
 			t.mu.Unlock()
-		} else if !event.Aborted && (result == "" || result == "null") && event.Reason == "overflow" && !event.WillRetry {
+		}
+		t.emit(Event{Kind: EventCompaction, Status: outcome, ObservedAt: observed, CompactionFallbackModel: fallbackModel})
+		if !event.Aborted && (result == "" || result == "null") && event.Reason == "overflow" && !event.WillRetry {
 			// Pi emits message_end before _checkCompaction emits compaction_end,
 			// so an unretried overflow failure upgrades a preceding turn error (or a
 			// turn with no assistant reply) while leaving completed replies and

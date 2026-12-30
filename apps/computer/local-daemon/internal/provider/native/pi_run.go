@@ -120,6 +120,7 @@ type piTurnState struct {
 	compactions               int64
 	compactionPreTokens       *int64
 	compactionPostTokens      *int64
+	compactionFallbackModel   string
 	turnIndex                 int
 	sawTurnStart              bool
 	deferredToolsLoaded       bool

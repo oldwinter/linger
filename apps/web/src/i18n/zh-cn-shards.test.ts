@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Catalog } from "./messages";
 import {
   isZhCnShardFilename,
+  loadZhCnCatalog,
   loadZhCnCatalogWithShards,
   mergeZhCnCatalogShards,
   unwrapZhCnCatalogModule,
@@ -10,6 +11,20 @@ import {
 } from "./zh-cn-shards";
 
 describe("zh-CN catalog shard loader", () => {
+  it("loads the complete zh-CN catalog with unique B22-3 namespaces and copy", async () => {
+    const catalog = await loadZhCnCatalog();
+
+    expect(catalog.compactionFallback?.noticeContextCompactedModel).toBe(
+      "\u4e3b\u6a21\u578b\u6682\u65f6\u7e41\u5fd9\uff0c\u5df2\u4f7f\u7528 {model} \u5b8c\u6210\u957f\u5bf9\u8bdd\u6574\u7406",
+    );
+    expect(catalog.approvedNoOp?.notice).toBe(
+      "{who} \u5df2\u540c\u610f\u201c{title}\u201d\uff0c\u4f46\u672c\u6b21\u672a\u5b9e\u9645\u6539\u52a8\uff08{reason}\uff09",
+    );
+    expect(catalog.activeRunVoiceSteer?.label).toBe(
+      "\u8bed\u97f3\u7ea0\u504f\u5df2\u51c6\u5907",
+    );
+  });
+
   it("matches Vite import.meta.glob dot:false filename semantics", () => {
     expect(isZhCnShardFilename("feature.zh-CN.json")).toBe(true);
     expect(isZhCnShardFilename("a.zh-CN.json")).toBe(true);

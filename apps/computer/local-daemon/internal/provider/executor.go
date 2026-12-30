@@ -374,22 +374,23 @@ type Result struct {
 	ModelRejected bool
 	// OfferedModelsCount records the offered-model count observed by the
 	// Runtime when FailureCode is model_not_offered, if known.
-	OfferedModelsCount   *int
-	NativeResume         *native.NativeResumeMeasurement
-	LastUsage            map[string]native.TokenCount
-	CompactionCount      *int64
-	CompactionPreTokens  *int64
-	CompactionPostTokens *int64
-	CleanupConfirmed     bool
-	CleanupUnconfirmed   bool
-	Status               string
-	Output               string
-	Error                string
-	PublicDetail         string
-	Warnings             []string
-	SessionID            string
-	Usage                map[string]native.TokenCount
-	TurnID               string
+	OfferedModelsCount      *int
+	NativeResume            *native.NativeResumeMeasurement
+	LastUsage               map[string]native.TokenCount
+	CompactionCount         *int64
+	CompactionPreTokens     *int64
+	CompactionPostTokens    *int64
+	CompactionFallbackModel string
+	CleanupConfirmed        bool
+	CleanupUnconfirmed      bool
+	Status                  string
+	Output                  string
+	Error                   string
+	PublicDetail            string
+	Warnings                []string
+	SessionID               string
+	Usage                   map[string]native.TokenCount
+	TurnID                  string
 	// PreparedParked reports whether a Provider prepare left its process parked.
 	PreparedParked bool
 	// QuotaLimit is populated when a subscription runtime hits quota/rate limits
@@ -991,6 +992,23 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		if spec.Ephemeral && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)) {
 			environment[native.PiOMLXCacheOffEnvKey] = "1"
+		}
+		localModel := native.IsLocalOMLXModel(spec.Model, spec.LocalEngine) ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Model)), "localmodels-")
+		privacy := map[string]any{
+			"local_only":      localModel,
+			"memory_excluded": spec.Ephemeral,
+		}
+		if spec.ExternalGateway != nil {
+			privacy["airlock"] = spec.ExternalGateway.AirlockActive
+			privacy["boundary"] = "airlock"
+		} else if localModel {
+			privacy["boundary"] = "local_only"
+		} else {
+			privacy["boundary"] = "cloud"
+		}
+		if encoded, marshalErr := json.Marshal(privacy); marshalErr == nil {
+			environment["LINGER_PI_COMPACTION_PRIVACY"] = string(encoded)
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
@@ -1848,26 +1866,27 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		result := Result{
-			Diagnostics:          providerResult.Diagnostics,
-			FailureCode:          providerResult.FailureCode,
-			ModelRejected:        providerResult.ModelRejected,
-			OfferedModelsCount:   providerResult.OfferedModelsCount,
-			CleanupConfirmed:     cleanupConfirmed,
-			CleanupUnconfirmed:   providerResult.ExitUnconfirmed,
-			Status:               providerResult.Status,
-			Output:               providerResult.Output,
-			Error:                providerResult.Error,
-			PublicDetail:         providerResult.PublicDetail,
-			Warnings:             mergedWarnings,
-			SessionID:            providerResult.SessionID,
-			Usage:                providerResult.Usage,
-			LastUsage:            providerResult.LastUsage,
-			NativeResume:         providerResult.NativeResume,
-			CompactionCount:      providerResult.CompactionCount,
-			CompactionPreTokens:  providerResult.CompactionPreTokens,
-			CompactionPostTokens: providerResult.CompactionPostTokens,
-			TurnID:               providerResult.TurnID,
-			PreparedParked:       spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
+			Diagnostics:             providerResult.Diagnostics,
+			FailureCode:             providerResult.FailureCode,
+			ModelRejected:           providerResult.ModelRejected,
+			OfferedModelsCount:      providerResult.OfferedModelsCount,
+			CleanupConfirmed:        cleanupConfirmed,
+			CleanupUnconfirmed:      providerResult.ExitUnconfirmed,
+			Status:                  providerResult.Status,
+			Output:                  providerResult.Output,
+			Error:                   providerResult.Error,
+			PublicDetail:            providerResult.PublicDetail,
+			Warnings:                mergedWarnings,
+			SessionID:               providerResult.SessionID,
+			Usage:                   providerResult.Usage,
+			LastUsage:               providerResult.LastUsage,
+			NativeResume:            providerResult.NativeResume,
+			CompactionCount:         providerResult.CompactionCount,
+			CompactionPreTokens:     providerResult.CompactionPreTokens,
+			CompactionPostTokens:    providerResult.CompactionPostTokens,
+			CompactionFallbackModel: providerResult.CompactionFallbackModel,
+			TurnID:                  providerResult.TurnID,
+			PreparedParked:          spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
 		if blockedByLogin != nil {
 			blockedByLogin.CleanupConfirmed, blockedByLogin.CleanupUnconfirmed = cleanupConfirmed, providerResult.ExitUnconfirmed

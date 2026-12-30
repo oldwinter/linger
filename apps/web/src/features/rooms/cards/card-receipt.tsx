@@ -34,6 +34,10 @@ import {
 import { cardsMessages as m } from "./cards.messages";
 import { ConnectedAppIcon } from "./connected-app-identity";
 import { connectedAppDisplayName } from "./connected-app-names";
+import {
+  approvedNoOpMessages,
+  approvedNoOpReason,
+} from "./approved-no-op.messages";
 import { RoomMessageCard } from "./room-message-card";
 import type {
   DecisionMessageCard,
@@ -47,6 +51,7 @@ export interface CardReceiptSummary {
   iconVariant: "brand" | "system";
   primary: string;
   secondary?: string;
+  stacked?: boolean;
 }
 
 /**
@@ -124,6 +129,7 @@ function SettledCardReceiptInner({
             onExpand={() => setExpanded(true)}
             primary={summary.primary}
             secondary={summary.secondary}
+            stacked={summary.stacked}
           />
         )}
       </AutoHeight>
@@ -200,6 +206,18 @@ function buildCardReceiptSummary(
       iconVariant,
       primary: t(m.receiptUnknown, { title }),
       secondary: outcome || undefined,
+    };
+  }
+
+  if (card.status === "succeeded" && card.outcome_code === "approved_no_op") {
+    return {
+      badgeKind: "alert",
+      badgeTone: "warning",
+      icon,
+      iconVariant,
+      primary: t(approvedNoOpMessages.receipt, { title }),
+      secondary: approvedNoOpReason(card.outcome_reason_code, t),
+      stacked: true,
     };
   }
 

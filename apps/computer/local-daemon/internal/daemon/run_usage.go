@@ -191,6 +191,9 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 				if result.CompactionPostTokens != nil && *result.CompactionPostTokens > 0 {
 					value["compaction_post_tokens"] = *result.CompactionPostTokens
 				}
+				if result.CompactionFallbackModel != "" && reportedModelPattern.MatchString(result.CompactionFallbackModel) {
+					value["compaction_fallback_model"] = result.CompactionFallbackModel
+				}
 			}
 		}
 		usage = append(usage, value)
@@ -308,6 +311,10 @@ func downgradeUsageProviderArray(raw json.RawMessage, targetProvider string, str
 			}
 			if _, ok := items[i]["compaction_post_tokens"]; ok {
 				delete(items[i], "compaction_post_tokens")
+				changed = true
+			}
+			if _, ok := items[i]["compaction_fallback_model"]; ok && stripCompactionDetails {
+				delete(items[i], "compaction_fallback_model")
 				changed = true
 			}
 		}

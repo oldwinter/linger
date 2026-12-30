@@ -19,6 +19,7 @@ import {
 import { runtimeModelLabel } from "../members/runtime-model-label";
 import { reasoningEffortLabel } from "../members/reasoning-effort-label";
 import { chatDividersMessages } from "./chat-dividers.messages";
+import { compactionFallbackMessages } from "./compaction-fallback.messages";
 
 type RoomNotice = NonNullable<TeamHubMessage["notice"]>;
 export type ContextCompactedNotice = Extract<
@@ -302,6 +303,19 @@ function ContextCompactedDivider({
     tooltipParts.push(appNames[runtimeType]);
   }
   const triggerLabel = compactionTriggerLabel(notice.trigger, t);
+  const fallbackModelLabel = notice.fallback_model?.trim()
+    ? runtimeModelLabel(
+        { id: notice.fallback_model, label: notice.fallback_model },
+        t,
+      )
+    : undefined;
+  if (fallbackModelLabel) {
+    tooltipParts.push(
+      t(compactionFallbackMessages.noticeContextCompactedModel, {
+        model: fallbackModelLabel,
+      }),
+    );
+  }
   if (triggerLabel) {
     tooltipParts.push(triggerLabel);
   }
@@ -337,6 +351,16 @@ function ContextCompactedDivider({
             <DividerDot />
             <span className="font-medium text-foreground/85 tabular-nums">
               {tokenText}
+            </span>
+          </span>
+        ) : null}
+        {fallbackModelLabel ? (
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <DividerDot />
+            <span className="min-w-0 break-words">
+              {t(compactionFallbackMessages.noticeContextCompactedModel, {
+                model: fallbackModelLabel,
+              })}
             </span>
           </span>
         ) : null}
@@ -524,7 +548,11 @@ function RuntimeEndpointBadge({
 
 function DividerDot() {
   return (
-    <span aria-hidden="true" className="text-muted-foreground/50">
+    <span
+      aria-hidden="true"
+      className="text-muted-foreground/50 max-sm:hidden"
+      data-divider-dot="true"
+    >
       ·
     </span>
   );

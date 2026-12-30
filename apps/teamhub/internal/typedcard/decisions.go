@@ -61,6 +61,13 @@ const (
 	// OutcomeCodeStoppedByUser marks an expired decision card invalidated by
 	// an explicit user Stop on the originating Run.
 	OutcomeCodeStoppedByUser = "stopped_by_user"
+	// OutcomeCodeApprovedNoOp marks an approved write whose executor completed
+	// without changing the target.
+	OutcomeCodeApprovedNoOp          = "approved_no_op"
+	OutcomeReasonNoChangesNeeded     = "no_changes_needed"
+	OutcomeReasonPreconditionSkipped = "precondition_skipped"
+	OutcomeReasonDryRunOnly          = "dry_run_only"
+	OutcomeReasonAbortedBeforeApply  = "aborted_before_apply"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -258,6 +265,10 @@ type DecisionResult struct {
 	// Status is succeeded, failed (it did not take effect), or unknown.
 	Status  string
 	Outcome string
+	// OutcomeCode and OutcomeReasonCode carry structured terminal semantics
+	// that the card and client can render without parsing prose.
+	OutcomeCode       string
+	OutcomeReasonCode string
 	// FenceStatus is optionally set to "pending" when a terminal failed Skill
 	// publish could not prove exhaustive legacy-writer fencing yet.
 	FenceStatus string
@@ -1129,7 +1140,7 @@ func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string)
 		if err != nil {
 			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
-		out, err := s.finishDecisionWithCleanup(ctx, claim, result)
+		out, err := s.finishDecisionWithCleanup(ctx, claim, NormalizeApprovedNoOp(result))
 		if err != nil {
 			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
@@ -1210,6 +1221,12 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 
 func encodeDecisionStoredResult(result DecisionResult) ([]byte, error) {
 	stored := map[string]any{"outcome": truncateText(result.Outcome, 2000)}
+	if code := strings.TrimSpace(result.OutcomeCode); code != "" {
+		stored["outcome_code"] = code
+	}
+	if reason := strings.TrimSpace(result.OutcomeReasonCode); reason != "" {
+		stored["outcome_reason_code"] = reason
+	}
 	if fs := strings.TrimSpace(result.FenceStatus); fs != "" {
 		stored["fence_status"] = fs
 		if fs == "pending" {
@@ -1234,7 +1251,7 @@ type finishDecisionOutcome struct {
 // finishDecision records how a claimed run ended and triggers post-commit
 // cleanup when the decision terminates in failed status without taking effect.
 func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
-	out, err := s.finishDecisionWithCleanup(ctx, claim, result)
+	out, err := s.finishDecisionWithCleanup(ctx, claim, NormalizeApprovedNoOp(result))
 	if err != nil {
 		return err
 	}
@@ -1657,17 +1674,16 @@ func decisionEnded(status string) bool {
 }
 
 type decisionStoredResult struct {
-	Outcome     string          `json:"outcome"`
-	OutcomeCode string          `json:"outcome_code,omitempty"`
-	FenceStatus string          `json:"fence_status,omitempty"`
-	Data        json.RawMessage `json:"data,omitempty"`
+	Outcome           string          `json:"outcome"`
+	OutcomeCode       string          `json:"outcome_code,omitempty"`
+	OutcomeReasonCode string          `json:"outcome_reason_code,omitempty"`
+	FenceStatus       string          `json:"fence_status,omitempty"`
+	Data              json.RawMessage `json:"data,omitempty"`
 }
 
-// decisionNoticeText tells the requesting Agent how its decision ended; a
-// delegated Task's AlterEgo may be told differently from a Room Agent. It is
-// empty when nobody waits to hear: an AnotherMe setup card or a Room creation
-// answers with Messages, a native question whose Run ended has nobody to
-// answer, and a Document access card's Room Agents hear from the request.
+// decisionNoticeText tells the requesting Agent how its decision ended. It is
+// empty when nobody waits to hear, including setup cards, Room creation,
+// completed native questions, and Document access cards.
 func decisionNoticeText(decisionID string, decision decisionRecord) (string, error) {
 	var answer decisionAnswer
 	if len(decision.Answer) > 0 {
@@ -1687,13 +1703,13 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		if err := json.Unmarshal(decision.View, &view); err != nil {
 			return "", err
 		}
-		return connectorWriteNoticeText(decisionID, view.Title, decision.Status, answer.Comment, result), nil
+		return approvedNoOpNoticeOrFallback(decisionID, decision.Status, result, connectorWriteNoticeText(decisionID, view.Title, decision.Status, answer.Comment, result)), nil
 	case DecisionKindAgentChange:
 		var view AgentChangeView
 		if err := json.Unmarshal(decision.View, &view); err != nil {
 			return "", err
 		}
-		return agentChangeNoticeText(decisionID, view, decision.Status, answer.Comment, result), nil
+		return approvedNoOpNoticeOrFallback(decisionID, decision.Status, result, agentChangeNoticeText(decisionID, view, decision.Status, answer.Comment, result)), nil
 	case DecisionKindRuntimePermission:
 		var view RuntimePermissionCard
 		if err := json.Unmarshal(decision.View, &view); err != nil {
@@ -1784,23 +1800,24 @@ func deniedNotice(text, comment string) string {
 
 // decisionCard is the projection of a decision card.
 type decisionCard struct {
-	CardType      string          `json:"card_type"`
-	Intent        string          `json:"intent"`
-	Version       int64           `json:"version"`
-	DecisionOwner cardActor       `json:"decision_owner"`
-	Requester     cardActor       `json:"requester"`
-	DecisionID    string          `json:"decision_id"`
-	Kind          string          `json:"kind"`
-	Title         string          `json:"title"`
-	Status        string          `json:"status"`
-	Outcome       string          `json:"outcome,omitempty"`
-	OutcomeCode   string          `json:"outcome_code,omitempty"`
-	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
-	PayloadDigest string          `json:"payload_digest,omitempty"`
-	TriggerSource string          `json:"trigger_source,omitempty"`
-	Answer        *decisionAnswer `json:"answer,omitempty"`
-	DecidedBy     *cardActor      `json:"decided_by,omitempty"`
-	DecidedAt     *time.Time      `json:"decided_at,omitempty"`
+	CardType          string          `json:"card_type"`
+	Intent            string          `json:"intent"`
+	Version           int64           `json:"version"`
+	DecisionOwner     cardActor       `json:"decision_owner"`
+	Requester         cardActor       `json:"requester"`
+	DecisionID        string          `json:"decision_id"`
+	Kind              string          `json:"kind"`
+	Title             string          `json:"title"`
+	Status            string          `json:"status"`
+	Outcome           string          `json:"outcome,omitempty"`
+	OutcomeCode       string          `json:"outcome_code,omitempty"`
+	OutcomeReasonCode string          `json:"outcome_reason_code,omitempty"`
+	ExpiresAt         *time.Time      `json:"expires_at,omitempty"`
+	PayloadDigest     string          `json:"payload_digest,omitempty"`
+	TriggerSource     string          `json:"trigger_source,omitempty"`
+	Answer            *decisionAnswer `json:"answer,omitempty"`
+	DecidedBy         *cardActor      `json:"decided_by,omitempty"`
+	DecidedAt         *time.Time      `json:"decided_at,omitempty"`
 	// Exactly the view named by Kind is set; both AnotherMe setup kinds use
 	// ProfileSetup.
 	ConnectorWrite        json.RawMessage `json:"connector_write,omitempty"`
@@ -1951,6 +1968,7 @@ func encodeDecisionCard(
 		}
 		card.Outcome = result.Outcome
 		card.OutcomeCode = result.OutcomeCode
+		card.OutcomeReasonCode = result.OutcomeReasonCode
 	}
 	if len(decision.Answer) > 0 {
 		card.Answer = &decisionAnswer{}

@@ -321,17 +321,18 @@ type Outcome struct {
 	ModelRejected bool
 	// OfferedModelsCount records the number of offered models observed by the
 	// Runtime when FailureCode is model_not_offered, if known.
-	OfferedModelsCount   *int
-	Usage                map[string]TokenCount
-	LastUsage            map[string]TokenCount
-	LastUsageUnavailable bool
-	CompactionCount      *int64
-	CompactionPreTokens  *int64
-	CompactionPostTokens *int64
-	NativeResume         *NativeResumeMeasurement
-	ExitConfirmed        bool
-	ExitUnconfirmed      bool
-	ResumeRefused        bool
+	OfferedModelsCount      *int
+	Usage                   map[string]TokenCount
+	LastUsage               map[string]TokenCount
+	LastUsageUnavailable    bool
+	CompactionCount         *int64
+	CompactionPreTokens     *int64
+	CompactionPostTokens    *int64
+	CompactionFallbackModel string
+	NativeResume            *NativeResumeMeasurement
+	ExitConfirmed           bool
+	ExitUnconfirmed         bool
+	ResumeRefused           bool
 	// StopReason is the runtime's structured stopReason on the final assistant
 	// message when reported (for example "stop", "length", "aborted", "error").
 	StopReason string

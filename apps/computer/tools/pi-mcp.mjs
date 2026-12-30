@@ -41,6 +41,12 @@ import {
   buildIncompleteResponseRetryPrompt,
   registerIncompleteResponseGuard as registerIncompleteResponseGuardImpl,
 } from "./pi-incomplete-response.mjs";
+import {
+  compactionModelName,
+  compactionPrivacyBoundary,
+  isQuotaCompactionFailure,
+  selectCompactionFallbackModel,
+} from "./pi-compaction-fallback.mjs";
 // The Daemon puts the Computer tools on NODE_PATH so Pi can load this
 // extension. Node has read it by now; put back the value Pi inherited so the
 // commands Pi starts never resolve a package from the tools.
@@ -70,6 +76,19 @@ delete process.env.LINGER_PI_OMLX_WARMUP;
 // extension load; cleared immediately so child processes never observe it.
 const omlxCacheOffEnabled = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_OFF;
+// Privacy boundary is a one-shot daemon capability. Consume and clear it
+// before Pi can spawn child processes, then pass only the parsed value to the
+// compaction policy.
+const compactionPrivacyEnvRaw = process.env.LINGER_PI_COMPACTION_PRIVACY;
+delete process.env.LINGER_PI_COMPACTION_PRIVACY;
+let compactionPrivacyEnv;
+if (compactionPrivacyEnvRaw) {
+  try {
+    compactionPrivacyEnv = JSON.parse(compactionPrivacyEnvRaw);
+  } catch {
+    compactionPrivacyEnv = { boundary: "unknown", parse_failed: true };
+  }
+}
 // Universal external MCP deferral: all context windows (local and cloud)
 // defer non-core external MCP servers behind tool_search by default to keep
 // token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
@@ -4900,6 +4919,7 @@ export async function runGuardedCompaction({
   customInstructions,
   signal,
   conductCompress,
+  fallbackCompaction,
   sleepFn = abortableCompactionSleep,
   retryDelayMs = DEFAULT_COMPACTION_RETRY_DELAY_MS,
 }) {
@@ -4973,6 +4993,32 @@ export async function runGuardedCompaction({
       continue;
     }
     if (classified.kind === "retryable") {
+      if (
+        isQuotaCompactionFailure(outcome) &&
+        typeof fallbackCompaction === "function"
+      ) {
+        let fallback;
+        try {
+          fallback = await fallbackCompaction(currentPrep);
+        } catch (error) {
+          fallback = { ok: false, error };
+        }
+        if (fallback?.ok) {
+          return {
+            status: "compacted",
+            compaction: fallback.compaction,
+            attempts: attempt + 2,
+            fallbackModel: fallback.modelName,
+          };
+        }
+        if (signal?.aborted || fallback?.error?.name === "AbortError") {
+          return { status: "aborted", attempts: attempt + 2 };
+        }
+        if (typeof fallback?.detail === "string" && fallback.detail.trim()) {
+          lastDetail = fallback.detail.trim();
+        }
+        return { status: "failed", detail: lastDetail, admission };
+      }
       const delayMs =
         Number.isFinite(outcome?.retryAfterMs) && outcome.retryAfterMs >= 0
           ? Math.min(outcome.retryAfterMs, MAX_COMPACTION_RETRY_DELAY_MS)
@@ -5573,6 +5619,71 @@ export function registerCompactionGuard(
         undefined,
       );
 
+    const availableFallbackModels =
+      typeof ctx?.modelRegistry?.getAvailable === "function"
+        ? ctx.modelRegistry.getAvailable()
+        : Array.isArray(ctx?.compactionFallbackModels)
+          ? ctx.compactionFallbackModels
+          : [];
+    const fallbackModel = selectCompactionFallbackModel({
+      currentModel: ctx.model,
+      candidates: availableFallbackModels,
+      privacy: compactionPrivacyBoundary({
+        ...ctx,
+        ...event,
+        compactionPrivacy: compactionPrivacyEnv ?? ctx.compactionPrivacy,
+      }),
+    });
+    const fallbackCompaction = fallbackModel
+      ? async (prep) => {
+          resetAttemptObservations();
+          try {
+            const result = await compactFn(
+              prep,
+              fallbackModel,
+              undefined,
+              undefined,
+              customInstructions,
+              event.signal,
+              ctx.thinkingLevel,
+              wrappedStreamFn,
+              undefined,
+              { enabled: false, maxRetries: 0 },
+              undefined,
+              undefined,
+            );
+            return {
+              ok: true,
+              compaction: result,
+              modelName: compactionModelName(fallbackModel),
+            };
+          } catch (error) {
+            return {
+              ok: false,
+              error,
+              response: lastResponse,
+              streamError: lastStreamError,
+              transportError: lastTransportError,
+              httpStatus: lastHttpStatus,
+              detail:
+                lastResponse?.errorMessage ||
+                (error instanceof Error ? error.message : String(error)),
+            };
+          }
+        }
+      : undefined;
+    const decorateFallbackCompaction = (result) =>
+      fallbackModel
+        ? {
+            ...result,
+            details: {
+              ...(isPlainRecord(result?.details) ? result.details : {}),
+              compactionModel: compactionModelName(fallbackModel),
+              fallbackModel: compactionModelName(fallbackModel),
+            },
+          }
+        : result;
+
     if (manual) {
       // A manual attempt bypasses the pause without consuming it.
       try {
@@ -5583,6 +5694,23 @@ export function registerCompactionGuard(
         resetCooldown(ctx);
         return completed;
       } catch (error) {
+        const failure = {
+          error,
+          response: lastResponse,
+          streamError: lastStreamError,
+          transportError: lastTransportError,
+          httpStatus: lastHttpStatus,
+        };
+        if (fallbackCompaction && isQuotaCompactionFailure(failure)) {
+          const fallback = await fallbackCompaction(preparation);
+          if (fallback?.ok) {
+            resetCooldown(ctx);
+            return finish(decorateFallbackCompaction(fallback.compaction));
+          }
+          if (event.signal?.aborted || fallback?.error?.name === "AbortError") {
+            return { cancel: true };
+          }
+        }
         armCooldown(ctx);
         throw error;
       }
@@ -5630,12 +5758,17 @@ export function registerCompactionGuard(
       customInstructions,
       signal: event.signal,
       conductCompress,
+      fallbackCompaction,
       ...(typeof sleepFn === "function" ? { sleepFn } : {}),
       ...(retryDelayMs !== undefined ? { retryDelayMs } : {}),
     });
 
     if (result.status === "compacted") {
-      return finish(result.compaction);
+      return finish(
+        result.fallbackModel
+          ? decorateFallbackCompaction(result.compaction)
+          : result.compaction,
+      );
     }
     if (result.status === "aborted") {
       return { cancel: true };
