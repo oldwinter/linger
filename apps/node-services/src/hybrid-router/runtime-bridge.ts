@@ -2,7 +2,7 @@ import { isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import { isModelCallKind, type RunKind } from "../model-tasks.js";
-import type { ModelCallUsageReport } from "../runtime-model-call.js";
+import type { ModelCallUsageReport } from "../runtime-model-call-teamhub.js";
 import {
   hasNonZeroUsageCounts,
   normalizeCompactionResultToRunUsage,

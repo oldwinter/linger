@@ -92,7 +92,7 @@ import {
 import type {
   RoutableTaskKind,
   TaskCallerPolicy,
-} from "./hybrid-router/index.js";
+} from "./hybrid-router/task-tier-policy.js";
 import {
   enforceLiveAttemptYieldAndPrivacy,
   resolveAttemptOrChainTaskTier,

@@ -9,16 +9,16 @@ import {
   isNodeAirgapBlockingOutbound,
   onNodeAirgapChange,
 } from "./airgap-runtime.js";
+import type { HybridRouterRuntimeBridge } from "./hybrid-router/runtime-bridge.js";
 import {
   evaluateTaskTierPolicy,
   isRoutableTaskKind,
-  normalizeHybridReasoningEffort,
-  type HybridRouterRuntimeBridge,
   type RoutableTaskKind,
   type TaskCallerPolicy,
   type TaskTierClassificationInput,
   type TaskTierRoutingDecision,
-} from "./hybrid-router/index.js";
+} from "./hybrid-router/task-tier-policy.js";
+import { normalizeHybridReasoningEffort } from "./hybrid-router/types.js";
 import type { ModelCallKind } from "./model-tasks.js";
 import {
   backgroundBreakerKey,

@@ -4,7 +4,7 @@ import { LOCAL_MODEL_STANDBY_MESSAGE } from "./agent/runner-gateway/standby-poli
 import type {
   RoutableTaskKind,
   TaskCallerPolicy,
-} from "./hybrid-router/index.js";
+} from "./hybrid-router/task-tier-policy.js";
 import type { ModelCallKind } from "./model-tasks.js";
 import { ModelCallError } from "./runtime-model-call-diagnostics.js";
 import {
