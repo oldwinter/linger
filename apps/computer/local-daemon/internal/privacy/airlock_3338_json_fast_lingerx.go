@@ -530,46 +530,56 @@ func validateUnescapedJSONString3338(rawSpan []byte) (string, error) {
 }
 
 func (p *fastStrictJSONParser3338) parseEscapedString(start int) (string, error) {
+	if val, endPos, handled, err := parseEscapedASCIIJSONString3432(p.raw, start); handled {
+		if err != nil {
+			return "", err
+		}
+		p.pos = endPos
+		return val, nil
+	}
 	raw := p.raw
 	n := len(raw)
 	i := start
-	var b bytes.Buffer
-	b.Grow(64)
+	initCap := 64
+	if rem := n - start; rem > initCap {
+		initCap = min(rem, 65536)
+	}
+	out := make([]byte, 0, initCap)
 	chunkStart := i
 	for i < n {
 		c := raw[i]
 		if c == '"' {
-			b.Write(raw[chunkStart:i])
+			out = append(out, raw[chunkStart:i]...)
 			p.pos = i + 1
-			return b.String(), nil
+			return string(out), nil
 		}
 		if c < 0x20 {
 			return "", errors.New("invalid control character in JSON string")
 		}
 		if c == '\\' {
-			b.Write(raw[chunkStart:i])
+			out = append(out, raw[chunkStart:i]...)
 			i++
 			if i >= n {
 				return "", errors.New("unterminated JSON string escape")
 			}
 			switch raw[i] {
 			case '"', '\\', '/':
-				b.WriteByte(raw[i])
+				out = append(out, raw[i])
 				i++
 			case 'b':
-				b.WriteByte('\b')
+				out = append(out, '\b')
 				i++
 			case 'f':
-				b.WriteByte('\f')
+				out = append(out, '\f')
 				i++
 			case 'n':
-				b.WriteByte('\n')
+				out = append(out, '\n')
 				i++
 			case 'r':
-				b.WriteByte('\r')
+				out = append(out, '\r')
 				i++
 			case 't':
-				b.WriteByte('\t')
+				out = append(out, '\t')
 				i++
 			case 'u':
 				if i+5 > n {
@@ -583,15 +593,15 @@ func (p *fastStrictJSONParser3338) parseEscapedString(start int) (string, error)
 				if utf16.IsSurrogate(r1) {
 					if r1 >= 0xD800 && r1 <= 0xDBFF && i+6 <= n && raw[i] == '\\' && raw[i+1] == 'u' {
 						if r2, ok2 := parseHex4Bytes3338(raw[i+2 : i+6]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
-							b.WriteRune(utf16.DecodeRune(r1, r2))
+							out = utf8.AppendRune(out, utf16.DecodeRune(r1, r2))
 							i += 6
 							chunkStart = i
 							continue
 						}
 					}
-					b.WriteRune(utf8.RuneError)
+					out = utf8.AppendRune(out, utf8.RuneError)
 				} else {
-					b.WriteRune(r1)
+					out = utf8.AppendRune(out, r1)
 				}
 			default:
 				return "", errors.New("invalid JSON string escape")
@@ -605,8 +615,8 @@ func (p *fastStrictJSONParser3338) parseEscapedString(start int) (string, error)
 		}
 		r, size := utf8.DecodeRune(raw[i:])
 		if r == utf8.RuneError && size == 1 {
-			b.Write(raw[chunkStart:i])
-			b.WriteRune(utf8.RuneError)
+			out = append(out, raw[chunkStart:i]...)
+			out = utf8.AppendRune(out, utf8.RuneError)
 			i++
 			chunkStart = i
 			continue
@@ -884,6 +894,10 @@ func writeCanonicalJSONStringFast3338(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
 	if len(s) >= simdASCIIProveMinBytes3338 && isAllCleanJSONStringASCIIString3338(s) {
 		buf.WriteString(s)
+		buf.WriteByte('"')
+		return
+	}
+	if writeCanonicalJSONStringEscapedFast3432(buf, s) {
 		buf.WriteByte('"')
 		return
 	}

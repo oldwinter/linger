@@ -670,7 +670,7 @@ func passesLuhn(digits string) bool {
 }
 
 func detectSSNs(input string) []Finding {
-	if strings.IndexByte(input, '-') < 0 {
+	if len(input) < 11 || strings.IndexByte(input, '-') < 0 || !hasASCIIDigitSIMD3432(input) {
 		return nil
 	}
 	matches := ssnPattern.FindAllStringSubmatchIndex(input, -1)

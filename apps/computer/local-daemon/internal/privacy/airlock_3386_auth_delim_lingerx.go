@@ -19,7 +19,7 @@ func authTokenCheckDelimitedAndMultilineBase643386(
 		return false
 	}
 	hasLineBreak := strings.ContainsAny(candidate, "\r\n")
-	hasDelimOrWrap := strings.ContainsAny(candidate, ",;|.`\"':\\=([<*{~") ||
+	hasDelimOrWrap := strings.ContainsAny(candidate, ",;|.`\"':\\=([<*{~&!@#$?^") ||
 		strings.Contains(candidate, "\u201c") || strings.Contains(candidate, "\u2018")
 	if !hasLineBreak && !hasDelimOrWrap {
 		return false
@@ -168,7 +168,7 @@ func authTokenCheckDelimitedAndMultilineBase643386(
 			return
 		}
 		if !allOrdinaryProse && !allWordOrIdent &&
-			shouldTrustSpaceSplitBinary3366(sub, dec, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse) {
+			shouldTrustSpaceSplitBinary3366(sub, 0, dec, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse) {
 			found = true
 		}
 	}
@@ -242,169 +242,29 @@ func authTokenCheckDelimitedAndMultilineBase643386(
 	}
 
 	if hasDelimOrWrap {
-		authScanSingleLineDelimitedAndQuoted3386(candidate, &found, flushTrimmed)
+		scanUnifiedWrappedRuns3432(candidate, &found, flushTrimmed)
 		if found {
 			return true
 		}
-		appendExtraDelimitedAndWrappedBase64Slots3386(candidate, &found, flushTrimmed)
+		scanUnifiedDelimitedRuns3432(candidate, &found, flushTrimmed)
 		if found {
 			return true
 		}
 	}
 
 	if hasLineBreak {
-		authScanMultilineBase643386(candidate, false, &found, flushTrimmed)
-		if found {
-			return true
+		if sawBlank := authScanMultilineBase643386(candidate, false, &found, flushTrimmed); sawBlank && !found {
+			authScanMultilineBase643386(candidate, true, &found, flushTrimmed)
 		}
-		authScanMultilineBase643386(candidate, true, &found, flushTrimmed)
 	}
 	return found
 }
 
-func authScanSingleLineDelimitedAndQuoted3386(raw string, stop *bool, flushWithTrim func([]string, int)) {
-	if strings.ContainsAny(raw, "`\"'") {
-		for _, quote := range []byte{'`', '"', '\''} {
-			if *stop || strings.IndexByte(raw, quote) < 0 {
-				continue
-			}
-			var runBacking [16]string
-			run := runBacking[:0]
-			runBytes := 0
-			n := len(raw)
-			for i := 0; i < n && !*stop; {
-				c := raw[i]
-				if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' {
-					i++
-					continue
-				}
-				if c == quote {
-					start := i + 1
-					end := start
-					for end < n && raw[end] != quote && raw[end] != '\n' && raw[end] != '\r' {
-						end++
-					}
-					if end < n && raw[end] == quote {
-						tok := raw[start:end]
-						if isCompactBase64Token(tok) && !isMultilineRuleSeparator3366(tok) && !isCodeCommentOrOperatorToken3366(tok) &&
-							!(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-							i = end + 1
-							run = append(run, tok)
-							runBytes += len(tok)
-							if strings.HasSuffix(tok, "=") {
-								flushWithTrim(run, runBytes)
-								run = run[:0]
-								runBytes = 0
-							}
-							continue
-						}
-					}
-					i = end
-				} else {
-					i++
-				}
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-			}
-			if len(run) > 0 && !*stop {
-				flushWithTrim(run, runBytes)
-			}
-		}
-	}
-
-	for _, delim := range []byte{',', ';', '|', '.', '\''} {
-		if *stop || strings.IndexByte(raw, delim) < 0 {
-			continue
-		}
-		allowWS := delim != '.' && delim != '\''
-		symWS := delim == '\''
-		var runBacking [16]string
-		run := runBacking[:0]
-		runBytes := 0
-		needDelim := false
-		n := len(raw)
-		for i := 0; i < n && !*stop; {
-			c := raw[i]
-			if c == '\n' || c == '\r' {
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				needDelim = false
-				i++
-				continue
-			}
-			if needDelim {
-				next, ok := matchSingleLineDelim3378(raw, i, delim, allowWS, symWS)
-				i = next
-				needDelim = false
-				if ok {
-					continue
-				}
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-				continue
-			}
-			if allowWS && (c == ' ' || c == '\t') {
-				i++
-				continue
-			}
-			if !isEmbeddedBase64Byte(c) {
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				i++
-				continue
-			}
-			start := i
-			for i < n && isEmbeddedBase64Byte(raw[i]) {
-				i++
-			}
-			tok := raw[start:i]
-			if !isCompactBase64Token(tok) || isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok) ||
-				(strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok))) {
-				if len(run) > 0 {
-					flushWithTrim(run, runBytes)
-					run = run[:0]
-					runBytes = 0
-				}
-				needDelim = false
-				continue
-			}
-			if len(run) == 0 {
-				if next, ok := matchSingleLineDelim3378(raw, i, delim, allowWS, symWS); !ok {
-					i = next
-					continue
-				}
-			}
-			run = append(run, tok)
-			runBytes += len(tok)
-			if strings.HasSuffix(tok, "=") {
-				flushWithTrim(run, runBytes)
-				run = run[:0]
-				runBytes = 0
-				needDelim = false
-				continue
-			}
-			needDelim = true
-		}
-		if len(run) > 0 && !*stop {
-			flushWithTrim(run, runBytes)
-		}
-	}
-}
-
-func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, flushWithTrim func([]string, int)) {
+func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, flushWithTrim func([]string, int)) bool {
 	var run []string
 	runBytes := 0
 	runHasPrefix := false
+	sawBlank := false
 	flush := func() {
 		if len(run) >= 2 && runBytes >= 12 {
 			flushWithTrim(run, runBytes)
@@ -412,19 +272,14 @@ func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, f
 		run = run[:0]
 		runBytes = 0
 	}
+	hasCR := strings.IndexByte(raw, '\r') >= 0
 	start := 0
-	for start <= len(raw) && !*stop {
-		nl := strings.IndexByte(raw[start:], '\n')
+	for start < len(raw) && !*stop {
 		var line string
-		if nl < 0 {
-			line = raw[start:]
-			start = len(raw) + 1
-		} else {
-			line = raw[start : start+nl]
-			start += nl + 1
-		}
-		trimmed, lineHasPrefix := stripMultilinePrefix3386(line, len(run) > 0 && runHasPrefix)
+		line, start = nextLineBreak3432(raw, start, hasCR)
+		trimmed, lineHasPrefix := stripMultilinePrefix3432(line, len(run) > 0 && runHasPrefix)
 		if trimmed == "" {
+			sawBlank = true
 			if allowBlankLines && len(run) > 0 && (!lineHasPrefix || runHasPrefix) {
 				continue
 			}
@@ -434,7 +289,7 @@ func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, f
 		if len(run) > 0 && lineHasPrefix != runHasPrefix {
 			flush()
 		}
-		unwrapped := stripMultilineLineWrapper3386(trimmed)
+		unwrapped := stripMultilineLineWrapperFast3432(trimmed)
 		if isMultilineRuleSeparator3366(unwrapped) || !isCompactBase64Token(unwrapped) {
 			flush()
 			continue
@@ -455,4 +310,5 @@ func authScanMultilineBase643386(raw string, allowBlankLines bool, stop *bool, f
 	if !*stop {
 		flush()
 	}
+	return sawBlank
 }

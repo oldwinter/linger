@@ -146,8 +146,8 @@ func collectCompactTopLevelIDValue(raw string, allowSlash bool, trusted opaqueTo
 	if !isCompactTopLevelIDToken(raw, allowSlash) {
 		if len(raw) <= 4096 {
 			appendCompactTokenSubScans(raw, trusted, slots)
-			appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 		}
+		appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 		appendScalarInspectionSlots(raw, 0, trusted, slots)
 		return
 	}

@@ -294,20 +294,41 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		}
 		if isOrdinaryProseWord(cand) || isUUIDShape(cand) || isGitSHAShape(cand) ||
 			isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) ||
-			isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) {
+			isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) ||
+			isISO8601DateHourPrefix3432(cand) || isBenignKeyValueToken3432(cand) {
 			return false
 		}
-		candidates++
-		if candidates > maxEmbeddedBase64Candidates {
-			budgetExhausted = true
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
+		if !isSyntacticallyDecodableBase643378(cand) {
 			return false
+		}
+		benignSlash := !strings.ContainsAny(cand, "+=") && strings.IndexByte(cand, '/') >= 0 && looksLikeBenignSlashToken(cand)
+		if !benignSlash {
+			candidates++
+			if candidates > maxEmbeddedBase64Candidates {
+				budgetExhausted = true
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return false
+			}
 		}
 		decoded, ok := decodeBoundedBase64(cand)
 		if !ok {
 			return false
+		}
+		if benignSlash {
+			if !isValidAuditableTextBytes(decoded) && !hasBinaryFileMagic(decoded) &&
+				!hasExplicitControlHeavyBinary3265(decoded) && !hasPrintableTextRun3366(decoded) {
+				return false
+			}
+			candidates++
+			if candidates > maxEmbeddedBase64Candidates {
+				budgetExhausted = true
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return false
+			}
 		}
 		totalDecoded += len(decoded)
 		if totalDecoded > maxMultimodalBase64InspectBytes {
@@ -347,9 +368,6 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			continue
 		}
 		hasSlash := strings.IndexByte(tok, '/') >= 0
-		if len(tok) == len(raw) && !hasSlash && !isKnownProviderIDPrefixToken(tok) {
-			continue
-		}
 		nextByte := byte(0)
 		if i < len(raw) {
 			nextByte = raw[i]
@@ -536,6 +554,61 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 				}
 				j++
 			}
+			if !seenComma && j < n && (s[j] == ' ' || s[j] == '\t') {
+				if hdrComma, ok := findDataURIHeaderCommaWithOWS3432(s, i+5); ok && hdrComma > j &&
+					shouldInspectOWSDataURIHeader3432(s, i+5, hdrComma) {
+					closedBefore := false
+					for k := j; k < hdrComma; k++ {
+						if closeDelim == ')' {
+							if s[k] == '(' {
+								parenDepth++
+								continue
+							}
+							if s[k] == ')' && parenDepth > 0 {
+								parenDepth--
+								continue
+							}
+						}
+						if s[k] == closeDelim {
+							if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, k, false) {
+								continue
+							}
+							closedBefore = true
+							break
+						}
+					}
+					if !closedBefore {
+						seenComma = true
+						commaIdx = hdrComma
+						j = hdrComma + 1
+						for j < n && !isASCIIWhitespace(s[j]) {
+							if closeDelim == ')' {
+								if s[j] == '(' {
+									parenDepth++
+									j++
+									continue
+								}
+								if s[j] == ')' && parenDepth > 0 {
+									parenDepth--
+									j++
+									continue
+								}
+							}
+							if s[j] == closeDelim {
+								if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, true) {
+									j++
+									continue
+								}
+								if prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^' {
+									strictWrap = prev
+								}
+								break
+							}
+							j++
+						}
+					}
+				}
+			}
 			if seenComma && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
 				j, oversized = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, closeDelim, prev)
 				if (prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^') && j < n && s[j] == closeDelim {
@@ -580,6 +653,29 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 					break
 				}
 				j++
+			}
+		}
+		if commaIdx < 0 && j < n && (s[j] == ' ' || s[j] == '\t') {
+			if hdrComma, ok := findDataURIHeaderCommaWithOWS3432(s, i+5); ok && hdrComma > j &&
+				shouldInspectOWSDataURIHeader3432(s, i+5, hdrComma) {
+				commaIdx = hdrComma
+				if closeRune == 0 && prev != '=' {
+					j = findFirstASCIIWhitespaceSIMD3338(s, hdrComma+1)
+				} else {
+					j = hdrComma + 1
+					for j < n && !isASCIIWhitespace(s[j]) {
+						if closeRune != 0 && s[j] >= 0x80 {
+							if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
+								strictWrap = 1
+								break
+							}
+						}
+						if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
+							break
+						}
+						j++
+					}
+				}
 			}
 		}
 		if commaIdx >= 0 && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {

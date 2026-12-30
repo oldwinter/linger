@@ -526,20 +526,14 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	hasMixedSignal := false
 	sawPad := false
 
+	hasCR := strings.IndexByte(trimmed, '\r') >= 0
 	start := 0
-	for start <= len(trimmed) {
-		nl := strings.IndexByte(trimmed[start:], '\n')
+	for start < len(trimmed) {
 		var line string
-		if nl < 0 {
-			line = trimmed[start:]
-			start = len(trimmed) + 1
-		} else {
-			line = trimmed[start : start+nl]
-			start += nl + 1
-		}
+		line, start = nextLineBreak3432(trimmed, start, hasCR)
 		line = strings.Trim(line, " \t\r")
 		if line == "" {
-			if lineCount > 0 && start <= len(trimmed) {
+			if lineCount > 0 && start < len(trimmed) {
 				return false
 			}
 			continue
@@ -606,7 +600,7 @@ func looksLikeStandaloneBase643236(raw string) bool {
 // blank-line-separated wrapped base64 blocks) for runs of >=2 base64 lines,
 // joining and decoding each run with fail-closed bounded budgets.
 func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if !strings.ContainsAny(raw, "\r\n") {
+	if strings.IndexByte(raw, '\n') < 0 && strings.IndexByte(raw, '\r') < 0 {
 		return
 	}
 	if sawBlank := scanMultilineWrappedBase64Pass3338(raw, false, depth, trusted, slots); sawBlank {
@@ -730,6 +724,9 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		runBytes = 0
 		bridgedBlank = false
 
+		if isFastBenignLowercaseNarrowStack3432(lines) {
+			return
+		}
 		inspectLines(lines, totalLen, hadBlank)
 		// If a prefixed run started with leading prose heading lines (e.g. "# Note\n> QUtJ\n- QTAw..."),
 		// also inspect the sub-slice after stripping leading prose lines.
@@ -744,18 +741,12 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		}
 	}
 
+	hasCR := strings.IndexByte(raw, '\r') >= 0
 	start := 0
-	for start <= len(raw) {
-		nl := strings.IndexByte(raw[start:], '\n')
+	for start < len(raw) {
 		var line string
-		if nl < 0 {
-			line = raw[start:]
-			start = len(raw) + 1
-		} else {
-			line = raw[start : start+nl]
-			start += nl + 1
-		}
-		trimmed, lineHasPrefix := stripMultilinePrefix3386(line, len(run) > 0 && runHasPrefix)
+		line, start = nextLineBreak3432(raw, start, hasCR)
+		trimmed, lineHasPrefix := stripMultilinePrefix3432(line, len(run) > 0 && runHasPrefix)
 		if trimmed == "" {
 			sawBlank = true
 			if allowBlankLines && len(run) > 0 && (!lineHasPrefix || runHasPrefix) {
@@ -768,7 +759,7 @@ func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth 
 		if len(run) > 0 && lineHasPrefix != runHasPrefix {
 			flushRun()
 		}
-		unwrapped := stripMultilineLineWrapper3386(trimmed)
+		unwrapped := stripMultilineLineWrapperFast3432(trimmed)
 		if isMultilineRuleSeparator3366(unwrapped) || !isCompactBase64Token(unwrapped) {
 			flushRun()
 			continue
