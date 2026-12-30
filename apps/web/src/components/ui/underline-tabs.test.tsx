@@ -20,6 +20,24 @@ function Tabs() {
   );
 }
 
+it("aligns the row and the short All underline with mobile tab padding", () => {
+  render(<Tabs />);
+  const row = screen.getByRole("tablist");
+  const first = screen.getByRole("tab", { name: "In progress" });
+  const all = screen.getByRole("tab", { name: "All" });
+  first.style.paddingLeft = "6px";
+  all.style.padding = "0 6px";
+  Object.defineProperty(all, "offsetLeft", { value: 196 });
+  Object.defineProperty(all, "offsetWidth", { value: 32 });
+
+  fireEvent.click(all);
+  expect(row.style.marginLeft).toBe("-6px");
+  expect(row.querySelector(".workspace-tab-indicator")).toHaveStyle({
+    left: "202px",
+    width: "20px",
+  });
+});
+
 it("fades only the edges with more tabs as the row scrolls and resizes", () => {
   const callbacks = new Set<() => void>();
   vi.stubGlobal(
@@ -55,6 +73,10 @@ it("fades only the edges with more tabs as the row scrolls and resizes", () => {
   );
   fireEvent.scroll(row, { target: { scrollLeft: 50 } });
   expect(row.style.maskImage).toMatch(/transparent.*black.*transparent/);
+  resize(36);
+  expect(row.style.maskImage).toContain("black 12px, black 24px");
+  expect(row.style.webkitMaskImage).toBe(row.style.maskImage);
+  resize(300);
   fireEvent.scroll(row, { target: { scrollLeft: 99.5 } });
   expect(row.style.maskImage).toMatch(/transparent.*black\)$/);
   fireEvent.scroll(row, { target: { scrollLeft: 0 } });

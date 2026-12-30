@@ -28,18 +28,20 @@ export function UnderlineTabs<K extends string>({
   const rowRef = useRef<HTMLDivElement>(null);
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [maskImage, setMaskImage] = useState<string>();
+  const [marginLeft, setMarginLeft] = useState<number>();
   const selectedIndex = items.findIndex((item) => item.id === value);
   const hasSelected = selectedIndex >= 0;
 
   useLayoutEffect(() => {
     const row = rowRef.current;
     if (!row) return;
-    const measure = () => {
+    const updateMask = () => {
+      const fadePx = Math.min(24, Math.floor(row.clientWidth / 3));
       const left = row.scrollLeft > 1;
       const right = row.scrollWidth - row.clientWidth - row.scrollLeft > 1;
-      const start = left ? "transparent, black 24px" : "black";
+      const start = left ? `transparent, black ${fadePx}px` : "black";
       const end = right
-        ? `black ${row.clientWidth - 24}px, transparent`
+        ? `black ${row.clientWidth - fadePx}px, transparent`
         : "black";
       setMaskImage(
         left || right
@@ -47,8 +49,16 @@ export function UnderlineTabs<K extends string>({
           : undefined,
       );
     };
+    const measure = () => {
+      const first = buttonRefs.current[0];
+      const padding = first
+        ? Number.parseFloat(getComputedStyle(first).paddingLeft)
+        : 0;
+      setMarginLeft(padding > 0 ? -padding : undefined);
+      updateMask();
+    };
     measure();
-    row.addEventListener("scroll", measure, { passive: true });
+    row.addEventListener("scroll", updateMask, { passive: true });
     const observer =
       typeof ResizeObserver === "undefined"
         ? null
@@ -58,7 +68,7 @@ export function UnderlineTabs<K extends string>({
       if (button) observer?.observe(button);
     }
     return () => {
-      row.removeEventListener("scroll", measure);
+      row.removeEventListener("scroll", updateMask);
       observer?.disconnect();
     };
   }, [items]);
@@ -107,7 +117,12 @@ export function UnderlineTabs<K extends string>({
       )}
       ref={rowRef}
       role="tablist"
-      style={{ maskImage, scrollPaddingInline: 24 }}
+      style={{
+        marginLeft,
+        maskImage,
+        WebkitMaskImage: maskImage,
+        scrollPaddingInline: 24,
+      }}
     >
       {items.map((item, index) => {
         const selected = item.id === value;
