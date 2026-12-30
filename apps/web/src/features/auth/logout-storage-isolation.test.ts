@@ -21,6 +21,11 @@ import {
   saveLocalDecisionDraft,
 } from "@/features/helpers/decision-drafts/decision-draft-storage";
 import {
+  readSyncDeliveryReceipts,
+  recordSyncDeliveryReceipt,
+  syncDeliveryReceiptStorageKey,
+} from "@/features/rooms/chat/room-message-delivery-receipts";
+import {
   pocketNoteDraftKey,
   readPocketNoteDraft,
   writePocketNoteDraft,
@@ -144,8 +149,27 @@ describe("Wave 1B post-logout localStorage isolation and safe storage access", (
     // Non-account device preference should remain untouched.
     window.localStorage.setItem("linger.theme", "dark");
 
+    const receiptScope = {
+      accountId: "acc-a",
+      roomId: "room-1",
+      tenantId: "tenant-a",
+    };
+    recordSyncDeliveryReceipt(receiptScope, {
+      clientId: "client-logout",
+      idempotencyKey: "idem-logout",
+      serverMessageId: "msg-logout",
+    });
+    expect(readSyncDeliveryReceipts(receiptScope)).toHaveLength(1);
+
     const queryClient = new QueryClient();
     clearLocalAuthenticatedState(queryClient);
+
+    expect(
+      window.sessionStorage.getItem(
+        syncDeliveryReceiptStorageKey(receiptScope),
+      ),
+    ).toBeNull();
+    expect(readSyncDeliveryReceipts(receiptScope)).toEqual([]);
 
     expect(window.localStorage.getItem(DECISION_DRAFTS_STORAGE_KEY)).toBeNull();
     expect(hasLocalDecisionDrafts()).toBe(false);

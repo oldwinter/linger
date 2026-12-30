@@ -10,6 +10,7 @@ import { clearClosedSideChatStack } from "@/features/rooms/archive-reopen-linger
 import { clearAllChatNoticeDismissals } from "@/features/rooms/chat/chat-notice-dismissal";
 import { clearChatUxPreferences } from "@/features/rooms/chat/chat-ux-lingerx/chat-ux-preferences";
 import { clearEditTargetRecoveryState } from "@/features/rooms/chat/edit-recovery-lingerx/edit-target-recovery-store";
+import { clearAllSyncDeliveryReceipts } from "@/features/rooms/chat/room-message-delivery-receipts";
 import { clearReplyTelemetryVisibility } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
 import { purgeMessageReplyTelemetry } from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-store";
 import { clearReadAloudRate } from "@/features/rooms/read-aloud-lingerx/read-aloud-preference";
@@ -64,6 +65,7 @@ export function clearLocalAuthenticatedStorage() {
   clearAllChatNoticeDismissals();
   clearChatUxPreferences();
   clearEditTargetRecoveryState();
+  clearAllSyncDeliveryReceipts();
   clearLocalQueuedPromptsStorage();
   clearReplyTelemetryVisibility();
   purgeMessageReplyTelemetry();
