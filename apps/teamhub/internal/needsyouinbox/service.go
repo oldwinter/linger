@@ -235,7 +235,7 @@ func (s *Service) loadInbox(
 		for i, row := range workItemRows {
 			storeWorkItems[i] = store.WorkItem(row)
 		}
-		loadedWorkItems, err = workitem.LoadItems(ctx, queries, storeWorkItems)
+		loadedWorkItems, err = workitem.LoadItemsForHuman(ctx, queries, storeWorkItems, actor.ID)
 		if err != nil {
 			return Inbox{}, err
 		}

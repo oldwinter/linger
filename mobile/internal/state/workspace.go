@@ -37,6 +37,10 @@ func (s *AppStore) resetWorkspaceLocked() {
 			s.workspaceDrafts = make(map[string]map[string]string)
 		}
 		s.workspaceDrafts[s.workspaceScope] = s.roomDrafts
+		if s.workspaceDraftMeta == nil {
+			s.workspaceDraftMeta = make(map[string]map[string]RoomDraftMeta)
+		}
+		s.workspaceDraftMeta[s.workspaceScope] = cloneDraftMetaMap(s.roomDraftMeta)
 	}
 	s.workspaceScope = ""
 	s.recheckIdentity = false
@@ -44,7 +48,9 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
 	s.resetHelpersStateLocked()
+	s.roomBodies.stopRetryTimer()
 	s.roomBodies = roomBodySync{}
+	s.cancelAllInFlightSendsLocked()
 	s.memQuickAsks = nil
 	s.memHandoffs = nil
 	s.liveHandoff = nil
@@ -80,7 +86,15 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.roomHasMore = map[string]bool{}
 	s.roomNextCursor = map[string]string{}
 	s.roomDrafts = map[string]string{}
+	s.roomDraftMeta = map[string]RoomDraftMeta{}
 	s.roomDraftSeq = map[string]uint64{}
+	s.roomPins = map[string][]api.Message{}
+	s.retractedMessages = map[string]map[string]bool{}
+	s.retractedRoomOrder = map[string][]string{}
+	s.retractedOrder = nil
+	s.retractedTotal = 0
+	s.inferredRetractedSeq = map[string]map[string]int64{}
+	s.pendingCacheScrubs = map[string]map[string]bool{}
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}
@@ -269,6 +283,10 @@ func (s *AppStore) bindWorkspaceSession(
 			s.roomDrafts = drafts
 			delete(s.workspaceDrafts, scope)
 		}
+		if draftMeta := s.workspaceDraftMeta[scope]; draftMeta != nil {
+			s.roomDraftMeta = draftMeta
+			delete(s.workspaceDraftMeta, scope)
+		}
 	} else if s.identity == nil && me != nil {
 		s.advanceWorkspaceLocked()
 	}
@@ -410,9 +428,11 @@ func (s *AppStore) resumeWorkspace(ctx context.Context) {
 		if err != nil || !session.Verified {
 			return
 		}
+		_ = s.RetryPendingCacheScrubs(ctx)
 		s.drainOutboxesForSession(ctx, session)
 		return
 	}
+	_ = s.RetryPendingCacheScrubs(ctx)
 	s.drainOutboxes(ctx)
 }
 

@@ -455,6 +455,8 @@ func New(ctx context.Context, cfg config.Config, deps Deps) (*App, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
+	a := &App{}
+	a.configureAirgap(cfg)
 	if err := linkAgentService(cfg, &deps); err != nil {
 		return nil, err
 	}
@@ -471,14 +473,7 @@ func New(ctx context.Context, cfg config.Config, deps Deps) (*App, error) {
 		pool.Close()
 		return nil, err
 	}
-	a := newApp(cfg, deps, pool, signingKey, core)
-	if cfg.AirgapHome != "" {
-		airgap.InitFromEnvOrFile(cfg.AirgapHome)
-	}
-	if cfg.AirgapMode && !airgap.Enabled() {
-		_, _ = airgap.SetEnabled(true, "env", false)
-	}
-	airgap.InstallDefaultTransportGuard(&a.activity.ledger, "sync", "unknown")
+	a.initCore(cfg, deps, pool, signingKey, core)
 	if err := a.registerFeatures(ctx, cfg, deps, core); err != nil {
 		a.closeBuilt()
 		return nil, err
@@ -669,8 +664,19 @@ func newDocumentTextNormalizer(cfg config.Config, injected documenttext.Normaliz
 	return normalizer, nil
 }
 
-// newApp assembles the App around the core services; it builds no feature.
-func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte, core coreServices) *App {
+func (a *App) configureAirgap(cfg config.Config) {
+	if cfg.AirgapHome != "" {
+		airgap.InitFromEnvOrFile(cfg.AirgapHome)
+	}
+	if cfg.AirgapMode && !airgap.Enabled() {
+		_, _ = airgap.SetEnabled(true, "env", false)
+	}
+	airgap.InstallDefaultTransportGuard(&a.activity.ledger, "sync", "unknown")
+}
+
+// initCore wires the core services onto an already-allocated App without
+// moving its activity ledger; it builds no feature.
+func (a *App) initCore(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte, core coreServices) {
 	streamsDone, stopStreams := context.WithCancel(context.Background())
 	broker := deps.RealtimeBroker
 	if broker == nil {
@@ -678,36 +684,31 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	}
 	workerContext, stopWorkers := context.WithCancel(context.Background())
 	queries := store.New(pool)
-	application := &App{
-		cfg: cfg, pool: pool, queryTracer: deps.QueryTracer, queries: queries, logger: slog.Default(),
-		broker: broker, streamsDone: streamsDone, stopStreams: stopStreams,
-		workerContext: workerContext, stopWorkers: stopWorkers,
-		artifacts: core.artifacts, documentPreviews: document.NewPreviewService(pool, core.artifacts, cfg.DocumentPreviewPublicOrigin, signingKey, previewLinkTTL(cfg)), signingKey: signingKey, agentManagement: deps.AgentManagement,
-		localComputers:         deps.LocalComputers,
-		memory:                 core.memory,
-		documents:              core.documents,
-		documentComments:       document.NewCommentService(pool, core.commentRuntime),
-		documentRuntime:        core.documentRuntime,
-		documentTextNormalizer: core.documentTextNormalizer,
-		wikiDispatch:           core.wikiDispatch,
-		wikiGardenSnapshots:    wikisync.NewPostgresSnapshotStore(pool),
-		localSessionNonces:     localidentity.NewNonceCache(),
-		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
-		localAiLab:             localailab.NewService(queries),
-		outboundGuard:          outboundguard.New(nil),
-		cliActions:             NewCliActionRegistry(),
-	}
-	application.registerW1ACliActionHandlers()
-	application.registerRoomCliActionHandlers()
-	application.registerSideChatCliActionHandlers()
-	application.registerWikiPersonalCliActionHandlers()
-	application.registerLibraryGalleryCliActionHandlers()
-	application.registerMeetingWorkspaceCliActionHandlers()
-	application.registerWidgetCliActionHandlers()
-	application.registerBriefingCliActionHandlers()
-	application.localHealthOrchestrator = application.newLocalHealthOrchestrator()
-	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
-	return application
+	a.cfg, a.pool, a.queryTracer, a.queries, a.logger = cfg, pool, deps.QueryTracer, queries, slog.Default()
+	a.broker, a.streamsDone, a.stopStreams = broker, streamsDone, stopStreams
+	a.workerContext, a.stopWorkers = workerContext, stopWorkers
+	a.artifacts = core.artifacts
+	a.documentPreviews = document.NewPreviewService(pool, core.artifacts, cfg.DocumentPreviewPublicOrigin, signingKey, previewLinkTTL(cfg))
+	a.signingKey, a.agentManagement, a.localComputers = signingKey, deps.AgentManagement, deps.LocalComputers
+	a.memory, a.documents = core.memory, core.documents
+	a.documentComments = document.NewCommentService(pool, core.commentRuntime)
+	a.documentRuntime, a.documentTextNormalizer = core.documentRuntime, core.documentTextNormalizer
+	a.wikiDispatch, a.wikiGardenSnapshots = core.wikiDispatch, wikisync.NewPostgresSnapshotStore(pool)
+	a.localSessionNonces = localidentity.NewNonceCache()
+	a.benchmarkHandler = benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries)))
+	a.localAiLab = localailab.NewService(queries)
+	a.outboundGuard = outboundguard.New(nil)
+	a.cliActions = NewCliActionRegistry()
+	a.registerW1ACliActionHandlers()
+	a.registerRoomCliActionHandlers()
+	a.registerSideChatCliActionHandlers()
+	a.registerWikiPersonalCliActionHandlers()
+	a.registerLibraryGalleryCliActionHandlers()
+	a.registerMeetingWorkspaceCliActionHandlers()
+	a.registerWidgetCliActionHandlers()
+	a.registerBriefingCliActionHandlers()
+	a.localHealthOrchestrator = a.newLocalHealthOrchestrator()
+	broker.SetRoomTenantLookup(a.roomTenants.Lookup)
 }
 
 // registerFeatures builds every domain feature in dependency order; a

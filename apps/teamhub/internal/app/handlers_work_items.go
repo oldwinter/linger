@@ -525,7 +525,7 @@ func (a *App) writeWorkItemHasOpenWorkError(c *gin.Context, openWorkErr *workite
 }
 
 func publicOpenWorkErrorDetails(err *workitem.OpenWorkError) []httpapi.ErrorDetail {
-	details := make([]httpapi.ErrorDetail, 0, len(err.BlockingDecisionIDs)+len(err.BlockingChildren)+1)
+	details := make([]httpapi.ErrorDetail, 0, len(err.BlockingDecisionIDs)+len(err.BlockingChildren)+2)
 	for _, decisionID := range err.BlockingDecisionIDs {
 		code := "pending_decision"
 		details = append(details, httpapi.ErrorDetail{
@@ -540,6 +540,18 @@ func publicOpenWorkErrorDetails(err *workitem.OpenWorkError) []httpapi.ErrorDeta
 			Field:  "children",
 			Code:   &code,
 			Reason: fmt.Sprintf("#%d %s [%s] (%s)", child.Number, child.Title, child.State, child.ID),
+		})
+	}
+	if err.HiddenBlockingChildCount > 0 {
+		code := "open_child_work_item"
+		reason := "1 unresolved private child work item"
+		if err.HiddenBlockingChildCount > 1 {
+			reason = fmt.Sprintf("%d unresolved private child work items", err.HiddenBlockingChildCount)
+		}
+		details = append(details, httpapi.ErrorDetail{
+			Field:  "children",
+			Code:   &code,
+			Reason: reason,
 		})
 	}
 	if err.ActiveTaskStatus != "" {

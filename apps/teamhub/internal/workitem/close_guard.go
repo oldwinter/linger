@@ -25,10 +25,11 @@ type BlockingChildItem struct {
 // resolve a Work Item that still has pending decisions, unresolved child items,
 // or an active delegated Task execution.
 type OpenWorkError struct {
-	WorkItemID          string
-	BlockingDecisionIDs []string
-	BlockingChildren    []BlockingChildItem
-	ActiveTaskStatus    string
+	WorkItemID               string
+	BlockingDecisionIDs      []string
+	BlockingChildren         []BlockingChildItem
+	HiddenBlockingChildCount int
+	ActiveTaskStatus         string
 }
 
 // Error summarizes all open blockers preventing this Work Item from closing.
@@ -37,8 +38,8 @@ func (e *OpenWorkError) Error() string {
 	if len(e.BlockingDecisionIDs) > 0 {
 		parts = append(parts, fmt.Sprintf("%d open decision(s)", len(e.BlockingDecisionIDs)))
 	}
-	if len(e.BlockingChildren) > 0 {
-		parts = append(parts, fmt.Sprintf("%d unresolved child item(s)", len(e.BlockingChildren)))
+	if totalChildren := len(e.BlockingChildren) + e.HiddenBlockingChildCount; totalChildren > 0 {
+		parts = append(parts, fmt.Sprintf("%d unresolved child item(s)", totalChildren))
 	}
 	if e.ActiveTaskStatus != "" {
 		parts = append(parts, fmt.Sprintf("active task execution (%s)", e.ActiveTaskStatus))
@@ -56,10 +57,10 @@ func (e *OpenWorkError) Is(target error) bool {
 
 // HasBlockers reports whether any open work blocker was found.
 func (e *OpenWorkError) HasBlockers() bool {
-	return e != nil && (len(e.BlockingDecisionIDs) > 0 || len(e.BlockingChildren) > 0 || e.ActiveTaskStatus != "")
+	return e != nil && (len(e.BlockingDecisionIDs) > 0 || len(e.BlockingChildren) > 0 || e.HiddenBlockingChildCount > 0 || e.ActiveTaskStatus != "")
 }
 
-// BlockingChildIDs returns the IDs of all unresolved child Work Items.
+// BlockingChildIDs returns the IDs of all caller-visible unresolved child Work Items.
 func (e *OpenWorkError) BlockingChildIDs() []string {
 	if e == nil || len(e.BlockingChildren) == 0 {
 		return nil
@@ -71,10 +72,51 @@ func (e *OpenWorkError) BlockingChildIDs() []string {
 	return ids
 }
 
+func visibleCloseGuardChildIDs(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	childIDs []string,
+	caller store.Actor,
+) (map[string]struct{}, error) {
+	visible := make(map[string]struct{}, len(childIDs))
+	if len(childIDs) == 0 {
+		return visible, nil
+	}
+	switch caller.Kind {
+	case "agent":
+		rows, err := queries.ListVisibleWorkItemSummariesByIDsForAgent(ctx, store.ListVisibleWorkItemSummariesByIDsForAgentParams{
+			TenantID:     tenantID,
+			WorkItemIds:  childIDs,
+			AgentActorID: caller.ID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			visible[row.ID] = struct{}{}
+		}
+	case "human":
+		rows, err := queries.ListVisibleWorkItemSummariesByIDsForHuman(ctx, store.ListVisibleWorkItemSummariesByIDsForHumanParams{
+			TenantID:     tenantID,
+			WorkItemIds:  childIDs,
+			HumanActorID: caller.ID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			visible[row.ID] = struct{}{}
+		}
+	}
+	return visible, nil
+}
+
 func checkCloseGuardInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	item store.WorkItem,
+	caller store.Actor,
 ) (*OpenWorkError, error) {
 	decisions, err := queries.ListOpenBlockingDecisionsForWorkItem(ctx, store.ListOpenBlockingDecisionsForWorkItemParams{
 		TenantID:   item.TenantID,
@@ -94,13 +136,27 @@ func checkCloseGuardInTx(
 	for _, decision := range decisions {
 		blocker.BlockingDecisionIDs = append(blocker.BlockingDecisionIDs, decision.ID)
 	}
-	for _, child := range children {
-		blocker.BlockingChildren = append(blocker.BlockingChildren, BlockingChildItem{
-			ID:     child.ID,
-			Number: child.Number,
-			Title:  child.Title,
-			State:  child.State,
-		})
+	if len(children) > 0 {
+		childIDs := make([]string, 0, len(children))
+		for _, child := range children {
+			childIDs = append(childIDs, child.ID)
+		}
+		visibleIDs, err := visibleCloseGuardChildIDs(ctx, queries, item.TenantID, childIDs, caller)
+		if err != nil {
+			return nil, err
+		}
+		for _, child := range children {
+			if _, ok := visibleIDs[child.ID]; ok {
+				blocker.BlockingChildren = append(blocker.BlockingChildren, BlockingChildItem{
+					ID:     child.ID,
+					Number: child.Number,
+					Title:  child.Title,
+					State:  child.State,
+				})
+			} else {
+				blocker.HiddenBlockingChildCount++
+			}
+		}
 	}
 	if item.TaskExecutionStatus.Valid {
 		switch item.TaskExecutionStatus.String {
@@ -202,13 +258,13 @@ func enforceTransitionCloseGuardInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	item store.WorkItem,
-	actorID string,
+	actor store.Actor,
 	input TransitionInput,
 	allowManagedHumanTransition bool,
 ) (*OpenWorkError, error) {
 	if isActiveManagedTask(item) {
 		if input.State == "resolved" && (item.State == "in_progress" || item.State == "waiting") {
-			closeBlockers, err := checkCloseGuardInTx(ctx, queries, item)
+			closeBlockers, err := checkCloseGuardInTx(ctx, queries, item, actor)
 			if err != nil {
 				return nil, err
 			}
@@ -216,7 +272,7 @@ func enforceTransitionCloseGuardInTx(
 				return nil, closeBlockers
 			}
 			if input.Force && closeBlockers != nil && closeBlockers.ActiveTaskStatus != "" {
-				if _, stopErr := taskexecution.StopTask(ctx, queries, item.ID, actorID); stopErr != nil {
+				if _, stopErr := taskexecution.StopTask(ctx, queries, item.ID, actor.ID); stopErr != nil {
 					return nil, stopErr
 				}
 			}
@@ -233,7 +289,7 @@ func enforceTransitionCloseGuardInTx(
 	if input.State != "resolved" {
 		return nil, nil
 	}
-	closeBlockers, err := checkCloseGuardInTx(ctx, queries, item)
+	closeBlockers, err := checkCloseGuardInTx(ctx, queries, item, actor)
 	if err != nil {
 		return nil, err
 	}

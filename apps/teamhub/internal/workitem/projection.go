@@ -103,7 +103,7 @@ func loadItemsForViewerWithScope(ctx context.Context, queries *store.Queries, re
 	if err != nil {
 		return nil, err
 	}
-	parentRefs, childRefs, err := loadHierarchySummaries(ctx, queries, records[0].TenantID, records, workItemIDs, agentViewerActorID)
+	parentRefs, childRefs, err := loadHierarchySummaries(ctx, queries, records[0].TenantID, records, workItemIDs, viewerActorID, agentViewerActorID)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func loadItemsForViewerWithScope(ctx context.Context, queries *store.Queries, re
 			if ref, ok := parentRefs[parentID]; ok {
 				item.ParentWorkItemID = &parentID
 				item.ParentWorkItem = ref
-			} else if agentViewerActorID == "" {
+			} else if viewerActorID == "" {
 				item.ParentWorkItemID = &parentID
 			}
 		}

@@ -45,14 +45,18 @@ func verifyConfinedGitRuntimePolicy(
 	if !ok {
 		return gitRuntimePolicyOutcome{}
 	}
+	topLevel, ctrlOK := verifyConfinedGitControlFiles(inv, workDir, resolvedRoot)
+	if !ctrlOK {
+		return gitRuntimePolicyOutcome{}
+	}
 	switch inv.subcommand {
 	case "grep", "diff", "blame":
-		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, inv, env, workDir, resolvedRoot, true)
+		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, topLevel, env, resolvedRoot, true)
 		if !treeOK || timedOut || canceled {
 			return gitRuntimePolicyOutcome{timedOut: timedOut, canceled: canceled}
 		}
-	case "status", "show", "log", "ls-files":
-		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, inv, env, workDir, resolvedRoot, false)
+	case "status", "show", "log", "ls-files", "shortlog", "rev-list":
+		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, topLevel, env, resolvedRoot, false)
 		if !treeOK || timedOut || canceled {
 			return gitRuntimePolicyOutcome{timedOut: timedOut, canceled: canceled}
 		}
@@ -66,6 +70,15 @@ func verifyConfinedGitRuntimePolicy(
 			timedOut:                  timedOut,
 			canceled:                  canceled,
 		}
+	case "blame":
+		leadRevs, blamePath, blameOK := gitBlameTarget(inv)
+		if !blameOK {
+			return gitRuntimePolicyOutcome{}
+		}
+		blameAllowed, blameTO, blameCanc := verifyConfinedGitFollowTarget(
+			runCtx, parentCtx, execPath, args, inv, leadRevs, blamePath, true, env, workDir, resolvedRoot,
+		)
+		return gitRuntimePolicyOutcome{allowed: blameAllowed, timedOut: blameTO, canceled: blameCanc}
 	case "show":
 		allowed, confirmedBlobs, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir)
 		if !allowed || timedOut || canceled {
@@ -99,24 +112,12 @@ func verifyConfinedGitRuntimePolicy(
 func verifyConfinedGitWorkingTree(
 	runCtx, parentCtx context.Context,
 	execPath string,
-	inv parsedReadOnlyGitInvocation,
+	topLevel string,
 	env []string,
-	workDir, resolvedRoot string,
+	resolvedRoot string,
 	checkWorkingTreeFiles bool,
 ) (allowed, timedOut, canceled bool) {
-	if resolvedRoot == "" {
-		return false, false, false
-	}
-	effectiveDir := workDir
-	for _, cDir := range inv.globalCDirs {
-		effectiveDir = filepath.Join(effectiveDir, cDir)
-	}
-	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
-	if err != nil {
-		return false, false, false
-	}
-	topLevel, _, err := findConfinedGitRepoRoot(resolvedRoot, resolvedEff)
-	if err != nil {
+	if resolvedRoot == "" || topLevel == "" {
 		return false, false, false
 	}
 
@@ -212,13 +213,17 @@ func inspectGitTrackedWorkingTreeEntries(
 	if checkWorkingTreeFiles {
 		checkedDirs = make(map[string]uint8, 64)
 	}
+	checkedControlDirs := make(map[string]uint8, 64)
 	seenGitlinks := make(map[string]struct{}, 4)
 	scanSafe := true
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
 		reader := bufio.NewReaderSize(r, 32<<10)
-		var scratch []byte
+		var (
+			scratch        []byte
+			lastControlDir []byte
+		)
 		for {
 			var (
 				rec []byte
@@ -240,10 +245,24 @@ func inspectGitTrackedWorkingTreeEntries(
 				closeRead()
 				return
 			}
-			// Subcommands that do not read regular working-tree files only need
-			// to discover and audit 160000 gitlinks, avoiding per-file Lstat
-			// overhead on large repositories while still scanning every entry.
-			if !checkWorkingTreeFiles && !bytes.HasPrefix(rec[:tabIdx], gitIndexGitlinkModePrefix) {
+			relBytes := rec[tabIdx+1:]
+			if lastSlash := bytes.LastIndexByte(relBytes, '/'); lastSlash > 0 {
+				dirBytes := relBytes[:lastSlash]
+				if !bytes.Equal(dirBytes, lastControlDir) {
+					if !verifyConfinedGitAncestorControlDirs(topLevel, string(dirBytes), checkedControlDirs) {
+						scanSafe = false
+						closeRead()
+						return
+					}
+					lastControlDir = append(lastControlDir[:0], dirBytes...)
+				}
+			}
+			// Subcommands that do not read regular working-tree files still
+			// audit 160000 gitlinks and tracked Git control files while
+			// avoiding per-file Lstat overhead on large repositories.
+			if !checkWorkingTreeFiles &&
+				!bytes.HasPrefix(rec[:tabIdx], gitIndexGitlinkModePrefix) &&
+				!isGitControlFilePathBytes(relBytes) {
 				continue
 			}
 			if checkedDirs == nil {
@@ -347,8 +366,12 @@ func verifyTrackedGitIndexEntryOnDisk(topLevel, record string, checkedDirs map[s
 		return false, ""
 	}
 	if finfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(fullPath, finfo) {
-		// Allow legitimately tracked git symlinks (mode 120000); reject any
+		// Control files must never be symlinks. For other tracked entries,
+		// allow legitimately tracked git symlinks (mode 120000) and reject any
 		// tracked regular file or 160000 gitlink swapped for a symlink on disk.
+		if isGitWorkingTreeControlFileName(filepath.Base(slashed)) {
+			return false, ""
+		}
 		return mode == "120000", ""
 	}
 	if mode == "160000" {
@@ -430,6 +453,9 @@ func verifyConfinedGitGitlinks(
 
 		subRoot, subGitDir, repoErr := verifyConfinedGitRepositoryDetailed(resolvedRoot, resolvedSub)
 		if repoErr != nil || subRoot != resolvedSub {
+			return false, false, false
+		}
+		if !verifyConfinedGitControlFilesInDir(resolvedSub) {
 			return false, false, false
 		}
 		cfgOK, cfgTO, cfgCanc := gitPrecheckSubmoduleConfigSafe(runCtx, parentCtx, execPath, resolvedSub, subGitDir, env, resolvedRoot)
@@ -678,6 +704,12 @@ func verifyConfinedGitObjectOperands(
 		return true, false, false, false
 
 	case "show", "diff":
+		if inv.subcommand == "show" && len(inv.preDoubleDashArgs) == 0 {
+			headOK, to, canc := verifyCommitOrMissing("HEAD")
+			if !headOK || to || canc {
+				return false, false, to, canc
+			}
+		}
 		allConfirmedBlobs := len(inv.preDoubleDashArgs) > 0 &&
 			len(inv.preDoubleDashArgs) == len(inv.positionalArgs) &&
 			(inv.subcommand == "show" || len(inv.preDoubleDashArgs) == 2) &&

@@ -194,6 +194,7 @@ fun MessageActionsSheet(
     onTearOff: (() -> Unit)? = null,
     onRoutine: (() -> Unit)? = null,
     onSaveToHelper: (() -> Unit)? = null,
+    onQuoteReply: (() -> Unit)? = null,
     onForward: () -> Unit,
     onReplyInThread: () -> Unit,
     onCopyText: () -> Unit,
@@ -262,6 +263,15 @@ fun MessageActionsSheet(
             color = colors.dividerInset,
             modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
         )
+
+        if (onQuoteReply != null) {
+            TownSheetActionRow(
+                iconRes = R.drawable.ic_town_compose,
+                label = stringResource(R.string.chat_actions_quote_reply),
+                showChevron = false,
+                onClick = onQuoteReply,
+            )
+        }
 
         if (!isThreadView) {
             TownSheetActionRow(

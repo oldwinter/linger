@@ -55,18 +55,19 @@ SELECT EXISTS (
         OR EXISTS (
           SELECT 1
           FROM agent_registrations registration
-          WHERE registration.tenant_id = item.tenant_id
-            AND registration.created_by_actor_id = caller.id
-            AND (
-              registration.actor_id = item.created_by_actor_id
-              OR EXISTS (
-                SELECT 1
-                FROM work_item_assignments sponsored_assignment
-                WHERE sponsored_assignment.work_item_id = item.id
-                  AND sponsored_assignment.tenant_id = item.tenant_id
-                  AND sponsored_assignment.actor_id = registration.actor_id
-              )
-            )
+          WHERE registration.actor_id = item.created_by_actor_id
+            AND registration.tenant_id = item.tenant_id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM work_item_assignments sponsored_assignment
+          JOIN agent_registrations registration
+            ON registration.actor_id = sponsored_assignment.actor_id
+           AND registration.tenant_id = item.tenant_id
+          WHERE sponsored_assignment.work_item_id = item.id
+            AND sponsored_assignment.tenant_id = item.tenant_id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
         )
         OR (
           item.kind <> 'task'

@@ -25,6 +25,9 @@ func TestSiteDenialRequiresManualResume(t *testing.T) {
 		calls++
 		if a := b.RecordOutcome("tenant", site, 403, 0); a != nil && a.ShouldNotify && a.Reason == TripReasonExplicitDenial {
 			alerts++
+			if a.State != "halted" || a.Kind != "explicit_denial" || !a.ManualResumeRequired || a.RetryAfterUntil != "" {
+				t.Fatalf("incomplete denial alert: %+v", a)
+			}
 		}
 	}
 	attempt()
@@ -86,6 +89,9 @@ func TestSiteTransientWaitAndHalt(t *testing.T) {
 	now = now.Add(365 * 24 * time.Hour)
 	if alerts != 1 || !b.CheckAndConsume("tenant", site).Halted || b.RecordOutcome("tenant", site, 429, 0) != nil {
 		t.Fatal("missing or duplicate halt")
+	}
+	if alerts := b.ActiveAlerts("tenant"); len(alerts) != 1 || alerts[0].RetryAfterUntil != "" || alerts[0].Kind != "transient_halt" {
+		t.Fatalf("transient halt advertised a retry deadline: %+v", alerts)
 	}
 	if b.Reset("tenant", site) != 1 || !b.CheckAndConsume("tenant", site).Allowed {
 		t.Fatal("manual resume failed")

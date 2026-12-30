@@ -62,6 +62,7 @@ func (s *Service) buildGatewayHandler() http.Handler {
 			s.recordBlockedMetric("metadata", "auth_failed", boundary, http.StatusUnauthorized)
 			return
 		}
+		r = r.WithContext(withInboundMeshHop(r.Context(), r.Header))
 
 		s.activeRequests.Add(1)
 		s.notifyActivityChange()

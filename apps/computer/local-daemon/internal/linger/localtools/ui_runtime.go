@@ -276,7 +276,19 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if u.pauseGate != nil {
 		bindingTimeout += defaultMaxPauseBudget
 	}
-	if err = set.AddLocal(mcpproxy.LocalBinding{Name: "computer", URL: server.url, ToolNames: []string{"ui_exec", "ui_reset"}, WaitReady: server.waitReady, Close: u.close, Timeout: bindingTimeout, WaitingForHuman: u.waitingForPhone.Load}); err != nil {
+	exposure, contextAware, description := computerMCPExposureForSpec(spec)
+	if err = set.AddLocal(mcpproxy.LocalBinding{
+		Name:            "computer",
+		URL:             server.url,
+		ToolNames:       []string{"ui_exec", "ui_reset"},
+		WaitReady:       server.waitReady,
+		Close:           u.close,
+		Timeout:         bindingTimeout,
+		WaitingForHuman: u.waitingForPhone.Load,
+		Exposure:        exposure,
+		ContextAware:    contextAware,
+		Description:     description,
+	}); err != nil {
 		return errors.Join(err, u.close())
 	}
 	return nil

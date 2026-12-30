@@ -3,8 +3,6 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
-export type AutoReviewOverviewResponse =
-  components["schemas"]["AutoReviewOverviewResponse"];
 export type AutoReviewConfigPatchRequest =
   components["schemas"]["AutoReviewConfigPatchRequest"];
 export type AutoReviewPersonalRuleInput =
@@ -21,6 +19,8 @@ export type AutoReviewEvaluateResponse =
   components["schemas"]["AutoReviewEvaluateResponse"];
 export type AutoReviewBreakerAlert =
   components["schemas"]["AutoReviewBreakerAlert"];
+export type AutoReviewOverviewResponse =
+  components["schemas"]["AutoReviewOverviewResponse"];
 
 export interface AutoReviewClient {
   getOverview: () => Promise<AutoReviewOverviewResponse>;

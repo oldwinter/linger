@@ -2749,6 +2749,15 @@ private fun RenderRoomChatDestination(
             pendingDirectReply = visiblePendingDirectReply,
             onConfirmDirectReply = { replyId -> viewModel.confirmSendPendingDirectReply(replyId) },
             onDiscardDirectReply = { replyId -> viewModel.discardPendingDirectReply(replyId) },
+            replyTarget = if (writable) state.replyTargetsByRoom[roomId] else null,
+            retractedNotice = state.retractedNoticesByRoom[roomId],
+            onQuoteReplyMessage = if (writable) {
+                { msg -> viewModel.stageReplyQuote(roomId, msg) }
+            } else {
+                null
+            },
+            onClearReplyTarget = { viewModel.clearReplyQuote(roomId) },
+            onDismissRetractedNotice = { viewModel.dismissRetractedQuoteNotice(roomId) },
             onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,

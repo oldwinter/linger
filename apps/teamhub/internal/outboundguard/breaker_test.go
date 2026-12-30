@@ -43,6 +43,9 @@ func TestOutboundGuardWindowAndConsecutive429TripAndReset(t *testing.T) {
 	if len(alerts) != 1 || alerts[0].Target != "connector:gmail" {
 		t.Fatalf("expected active alert for connector:gmail, got %+v", alerts)
 	}
+	if alerts[0].State != "cooldown" || alerts[0].Kind != "rate_limit_cooldown" || alerts[0].RetryAfterUntil == "" || alerts[0].ManualResumeRequired {
+		t.Fatalf("incomplete cooldown alert: %+v", alerts[0])
+	}
 
 	if cleared := svc.Reset("t1", "connector:gmail"); cleared != 1 {
 		t.Fatalf("expected 1 cleared target, got %d", cleared)

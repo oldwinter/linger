@@ -73,6 +73,11 @@ export interface AgentMemoryServices {
   start(host: AgentMemoryHost): void;
   /** Manually trigger one Ops-Diff memory consolidation pass for an Agent. */
   tidy(agentId: string): MemoryTidyResult;
+  /** Wake passes deferred while initial Runtime diagnostics were pending. */
+  notifyRuntimeReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly LocalRuntimeType[],
+  ): void;
   /** Stop shared maintenance and drain in-flight work; concurrent calls share one completion. */
   close(): Promise<void>;
 }
@@ -159,6 +164,10 @@ export const createAgentMemoryServices = (
         };
       }
       return coordinator.tidy(agentId);
+    },
+    notifyRuntimeReady(computerId, readyRuntimeTypes) {
+      if (closed || !started) return;
+      coordinator?.notifyRuntimeReady(computerId, readyRuntimeTypes);
     },
     close: () =>
       (closePromise ??= (async () => {

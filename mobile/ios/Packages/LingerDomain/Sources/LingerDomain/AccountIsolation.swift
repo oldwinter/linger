@@ -196,6 +196,7 @@ public final class ScopedDraftsStore {
     private let maxEditors: Int
     private var editors: [String: Editor] = [:]
     private var attachmentsByKey: [String: [ComposerUploadItem]] = [:]
+    private var quoteMetaByKey: [String: PersistedDraftQuoteMeta] = [:]
     private var reviewDrafts: [DecisionReviewDraftKey: DecisionReviewDraft] = [:]
     private var reviewDraftOrder: [DecisionReviewDraftKey] = []
     private var accessCounter: UInt64 = 0
@@ -357,6 +358,34 @@ public final class ScopedDraftsStore {
         }
     }
 
+    public func openQuoteMeta(key: String) -> PersistedDraftQuoteMeta? {
+        if let cached = quoteMetaByKey[key] {
+            return cached
+        }
+        let metaKey = "\(key).qmeta"
+        guard let data = try? secretStore.get(key: metaKey),
+              let decoded = try? CoreBridgeCodec.decoder.decode(PersistedDraftQuoteMeta.self, from: data),
+              !decoded.isEmpty
+        else {
+            return nil
+        }
+        quoteMetaByKey[key] = decoded
+        return decoded
+    }
+
+    public func setQuoteMeta(key: String, meta: PersistedDraftQuoteMeta?) {
+        let metaKey = "\(key).qmeta"
+        guard let meta, !meta.isEmpty else {
+            quoteMetaByKey.removeValue(forKey: key)
+            try? secretStore.delete(key: metaKey)
+            return
+        }
+        quoteMetaByKey[key] = meta
+        if let data = try? CoreBridgeCodec.encoder.encode(meta) {
+            try? secretStore.set(key: metaKey, value: data)
+        }
+    }
+
     public func edit(key: String, text: String) {
         let bounded = clampDraft(text)
         let editor = ensureEditor(for: key)
@@ -406,6 +435,7 @@ public final class ScopedDraftsStore {
                 editor.saveTask = nil
                 editor.pendingText = nil
                 self.writeToStore(key: key, text: "")
+                self.setQuoteMeta(key: key, meta: nil)
             } else {
                 editor.text = original
                 if !original.isEmpty {
@@ -441,6 +471,7 @@ public final class ScopedDraftsStore {
         }
         editors.removeAll()
         attachmentsByKey.removeAll()
+        quoteMetaByKey.removeAll()
         clearReviewDrafts()
     }
 
@@ -457,6 +488,9 @@ public final class ScopedDraftsStore {
         for key in attachmentsByKey.keys where key.hasPrefix(prefix) {
             attachmentsByKey.removeValue(forKey: key)
         }
+        for key in quoteMetaByKey.keys where key.hasPrefix(prefix) {
+            quoteMetaByKey.removeValue(forKey: key)
+        }
         clearReviewDrafts()
         try? secretStore.deleteByPrefix(prefix)
     }
@@ -471,6 +505,7 @@ public final class ScopedDraftsStore {
         }
         editors.removeAll()
         attachmentsByKey.removeAll()
+        quoteMetaByKey.removeAll()
         clearReviewDrafts()
         try? secretStore.clearAll()
     }

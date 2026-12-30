@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -75,7 +76,7 @@ func NewNormalizerClient(baseURL, token string, httpClient *http.Client) (*Norma
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	var client *http.Client
 	if httpClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := airgap.CloneDefaultTransport()
 		tr.MaxResponseHeaderBytes = normalizerMaxResponseHeaderBytes
 		client = &http.Client{
 			Timeout:       defaultNormalizerTimeout,
@@ -85,6 +86,15 @@ func NewNormalizerClient(baseURL, token string, httpClient *http.Client) (*Norma
 	} else {
 		cloned := *httpClient
 		cloned.CheckRedirect = noRedirect
+		if cloned.Transport == nil {
+			tr := airgap.CloneDefaultTransport()
+			tr.MaxResponseHeaderBytes = normalizerMaxResponseHeaderBytes
+			cloned.Transport = tr
+		} else if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
+			trCopy := tr.Clone()
+			airgap.GuardTransportInPlace(trCopy, nil, "sync", "unknown")
+			cloned.Transport = trCopy
+		}
 		client = &cloned
 	}
 	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/v0/document-normalizations"

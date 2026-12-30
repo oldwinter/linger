@@ -279,6 +279,9 @@ components:
               hour_quota_exceeded,
               consecutive_429_403,
               upstream_rate_limited,
+              explicit_denial,
+              transient_limit,
+              consecutive_upstream_error,
             ]
           x-enum-varnames:
             [
@@ -286,6 +289,9 @@ components:
               AutoReviewBreakerReasonHourQuota,
               AutoReviewBreakerReasonConsecutiveHttp,
               AutoReviewBreakerReasonUpstreamRateLimited,
+              AutoReviewBreakerReasonExplicitDenial,
+              AutoReviewBreakerReasonTransientLimit,
+              AutoReviewBreakerReasonConsecutiveUpstreamError,
             ]
         requests_last_minute:
           type: integer
@@ -314,6 +320,28 @@ components:
         source:
           type: string
           maxLength: 32
+        state:
+          type: string
+          enum: [halted, cooldown]
+          x-enum-varnames:
+            [
+              AutoReviewBreakerAlertStateHalted,
+              AutoReviewBreakerAlertStateCooldown,
+            ]
+        kind:
+          type: string
+          enum: [explicit_denial, rate_limit_cooldown, transient_halt]
+          x-enum-varnames:
+            [
+              AutoReviewBreakerAlertKindExplicitDenial,
+              AutoReviewBreakerAlertKindRateLimitCooldown,
+              AutoReviewBreakerAlertKindTransientHalt,
+            ]
+        retry_after_until:
+          type: string
+          format: date-time
+        manual_resume_required:
+          type: boolean
     AutoReviewBreakerTargetState:
       type: object
       additionalProperties: false

@@ -155,7 +155,11 @@ func (r *Runtime) handleRoomsInspect(ctx context.Context, payload json.RawMessag
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
 	snap := r.store.Snapshot()
-	return inspectRoomConcurrently(ctx, client, snap, roomID), "", nil
+	dto := inspectRoomConcurrently(ctx, client, snap, roomID)
+	if dto.Errors.Pins == "" {
+		dto.Pins = nonNilSlice(r.store.FilterAndCacheRoomPins(ctx, roomID, dto.Pins))
+	}
+	return dto, "", nil
 }
 
 func inspectRoomConcurrently(

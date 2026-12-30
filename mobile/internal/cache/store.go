@@ -105,7 +105,7 @@ func (s *Store) Close() error {
 // latestCacheSchemaVersion is the highest schema_migrations version applied by
 // Store.migrate. Keep in lockstep with every migration step below; enforced by
 // TestLatestCacheSchemaVersionMatchesMigrations.
-const latestCacheSchemaVersion int64 = 5
+const latestCacheSchemaVersion int64 = 6
 
 func (s *Store) migrate(ctx context.Context) error {
 	// Fast path for already-migrated databases: skip DDL parsing and write
@@ -378,6 +378,21 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if err := s.db.Transaction(ctx, v5); err != nil {
 			return fmt.Errorf("cache: migrate v5: %w", err)
+		}
+	}
+	// Migration v6: workspace-scoped room draft & quote-provenance persistence
+	// so retracted quotes remain strippable across app relaunches.
+	if !applied[6] {
+		v6 := []Statement{
+			{SQL: `CREATE TABLE IF NOT EXISTS room_draft_meta (
+				room_id TEXT PRIMARY KEY,
+				payload_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`},
+			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (6, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
+		}
+		if err := s.db.Transaction(ctx, v6); err != nil {
+			return fmt.Errorf("cache: migrate v6: %w", err)
 		}
 	}
 	return nil

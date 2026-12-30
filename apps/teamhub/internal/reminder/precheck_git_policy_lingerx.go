@@ -106,6 +106,13 @@ var bannedGitLongFlags = []string{
 	"--batch-all-objects",
 	"--batch-command",
 	"--full-diff",
+	"--indexed-objects",
+	"--objects",
+	"--objects-edge",
+	"--objects-edge-aggressive",
+	"--notes",
+	"--show-notes",
+	"--standard-notes",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -224,18 +231,16 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 				return true
 			}
 		}
-		if subcommand == "rev-list" && len(flagName) > 2 {
-			for _, banned := range []string{"--objects", "--objects-edge", "--objects-edge-aggressive", "--indexed-objects"} {
-				if strings.HasPrefix(banned, flagName) {
-					return true
-				}
-			}
-		}
 		if subcommand == "ls-tree" && len(flagName) > 2 {
 			for _, banned := range []string{"--object-only", "--format"} {
 				if strings.HasPrefix(banned, flagName) {
 					return true
 				}
+			}
+		}
+		if (subcommand == "show" || subcommand == "blame") && len(flagName) > 2 {
+			if isBannedGitShowOrBlameLongFlag(subcommand, flagName) {
+				return true
 			}
 		}
 		// Git accepts unique prefixes. The shortest one depends on the
@@ -267,8 +272,14 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 		if hasBundledShortFlag(arg, 'O', "SGILCMUln") {
 			return true
 		}
+		if subcommand == "show" && hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") {
+			return true
+		}
 	case "blame":
-		if hasBundledShortFlag(arg, 'S', "LCMGIU") {
+		if hasBundledShortFlag(arg, 'S', "LCM") ||
+			hasBundledShortFlag(arg, 'C', "LS") ||
+			hasBundledShortFlag(arg, 'M', "LS") ||
+			hasBundledShortFlag(arg, 'g', "LSCM") {
 			return true
 		}
 	case "ls-files":
@@ -321,12 +332,14 @@ func isUnsafeGitPathOperand(arg string) bool {
 
 var gitPrecheckConfig = []string{
 	"core.fsmonitor=false", "diff.external=", "core.pager=cat", "pager.grep=false",
-	"log.showSignature=false", "gpg.program=false", "gpg.ssh.program=false", "gpg.x509.program=false",
+	"log.showSignature=false", "gpg.program=false", "gpg.openpgp.program=false",
+	"gpg.ssh.program=false", "gpg.x509.program=false",
 	"core.sshCommand=false", "core.askPass=false", "core.editor=true",
 	"core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
 	"credential.helper=", "submodule.recurse=false",
 	"diff.submodule=short", "status.submoduleSummary=false", "diff.ignoreSubmodules=all",
 	"blame.ignoreRevsFile=", "mailmap.file=", "mailmap.blob=", "log.mailmap=false",
+	"core.notesRef=", "notes.displayRef=",
 	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
 	"core.quotePath=false",
 }
@@ -358,12 +371,14 @@ func hardenGitPrecheckArgsWithOptions(args []string, opts gitPrecheckHardenOptio
 	hardened = append(hardened, args[:idx+1]...)
 	subcmd := args[idx]
 	switch subcmd {
-	case "diff", "log", "show":
+	case "diff":
 		// Repository attributes still select local drivers even when the
 		// global attributes file and diff.external are disabled, and
 		// .gitmodules `ignore = none` overrides diff.ignoreSubmodules=all
 		// unless --ignore-submodules=all is passed on the command line.
 		hardened = append(hardened, "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
+	case "log", "show":
+		hardened = append(hardened, "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--no-notes")
 	case "status":
 		hardened = append(hardened, "--ignore-submodules=all")
 	case "blame", "grep":

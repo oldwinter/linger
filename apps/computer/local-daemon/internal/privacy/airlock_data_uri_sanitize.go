@@ -365,6 +365,8 @@ func matchingClosingWrapper(open byte) byte {
 		return '"'
 	case '\'':
 		return '\''
+	case '`':
+		return '`'
 	case '(':
 		return ')'
 	default:
@@ -381,7 +383,7 @@ func isValidPostWrapperByte(c byte) bool {
 		return true
 	}
 	switch c {
-	case '<', '>', '"', '\'', ')', ']', '}', ',', '.', ';', ':', '!', '?':
+	case '<', '>', '"', '\'', '`', ')', ']', '}', ',', '.', ';', ':', '!', '?':
 		return true
 	default:
 		return false

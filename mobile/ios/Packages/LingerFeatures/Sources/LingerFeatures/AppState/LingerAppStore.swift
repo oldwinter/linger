@@ -130,6 +130,9 @@ public final class LingerAppStore {
     }
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
+    public var inlineQuotesByRoom: [String: [InlineQuoteProvenance]] = [:]
+    public var retractedNoticesByRoom: [String: RetractedQuoteNoticeState] = [:]
+    public var retractedMessageIdsByRoom: [String: Set<String>] = [:]
     var newSessionActorID: String?
     public var roomDetailsById: [String: RoomDetailScopeDTO] = [:] {
         didSet {
@@ -2490,6 +2493,8 @@ public final class LingerAppStore {
                     await self.handleWave7DirtyScopes(legacyDirty)
                 case "terminals.output":
                     self.handleWave7TerminalOutputEvent(envelope.data)
+                case "message.retracted":
+                    self.handleMessageRetractedEvent(envelope.data)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

@@ -175,6 +175,13 @@ type MessageThreadSummary struct {
 	LatestReplyAt *time.Time `json:"latest_reply_at,omitempty"`
 }
 
+// MessageContextPreview represents a referenced quoted/reply message preview returned by TeamHub.
+type MessageContextPreview struct {
+	MessageID  string   `json:"message_id"`
+	RawMessage string   `json:"raw_message,omitempty"`
+	Author     ActorRef `json:"author,omitempty"`
+}
+
 // Message represents a single Room Message.
 type Message struct {
 	ID                   string                        `json:"id"`
@@ -186,6 +193,7 @@ type Message struct {
 	RawMessage           string                        `json:"raw_message"`
 	Segments             []MessageSegment              `json:"segments"`
 	Attachments          []MessageAttachment           `json:"attachments"`
+	ContextMessages      []MessageContextPreview       `json:"context_messages,omitempty"`
 	Card                 *DecisionRequestedMessageCard `json:"card,omitempty"`
 	CardTitle            *string                       `json:"card_title,omitempty"`
 	CardKind             *string                       `json:"card_kind,omitempty"`
@@ -195,7 +203,26 @@ type Message struct {
 	ReplyToMessageID     *string                       `json:"reply_to_message_id,omitempty"`
 	RoutineName          *string                       `json:"routine_name,omitempty"`
 	Thread               *MessageThreadSummary         `json:"thread,omitempty"`
+	Hidden               bool                          `json:"hidden,omitempty"`
+	Withdrawn            bool                          `json:"withdrawn,omitempty"`
+	Deleted              bool                          `json:"deleted,omitempty"`
+	HiddenAt             *time.Time                    `json:"hidden_at,omitempty"`
+	WithdrawnAt          *time.Time                    `json:"withdrawn_at,omitempty"`
+	DeletedAt            *time.Time                    `json:"deleted_at,omitempty"`
 	CreatedAt            time.Time                     `json:"created_at"`
+}
+
+// IsRetracted reports whether the message was hidden, withdrawn, or deleted.
+func (m Message) IsRetracted() bool {
+	if m.Hidden || m.Withdrawn || m.Deleted || m.HiddenAt != nil || m.WithdrawnAt != nil || m.DeletedAt != nil {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(m.MessageKind)) {
+	case "hidden", "withdrawn", "deleted":
+		return true
+	default:
+		return false
+	}
 }
 
 // MessagePage wraps GET /v0/rooms/:roomId/messages.
@@ -220,6 +247,7 @@ type RoomEventEnvelope struct {
 	RoomID     string          `json:"room_id"`
 	RoomSeq    int64           `json:"room_seq"`
 	EventType  string          `json:"event_type"`
+	ResourceID string          `json:"resource_id,omitempty"`
 	OccurredAt time.Time       `json:"occurred_at"`
 	Actor      *ActorRef       `json:"actor,omitempty"`
 	Payload    json.RawMessage `json:"payload"`

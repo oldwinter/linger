@@ -1,9 +1,6 @@
 package native
 
 import (
-	"encoding/json"
-	"regexp"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -12,29 +9,10 @@ import (
 // An angle token's closing '>' must lie within the first 64 bytes.
 const piAngleLimit = 64
 
-var (
-	piControlTagNames = []string{
-		"think",
-		"thinking",
-		"scratchpad",
-		"thought",
-		"analysis",
-		"reasoning",
-		"tool_call",
-		"tool_response",
-		"function_call",
-		"invoke",
-	}
-	piTruncatedControlTagPattern = regexp.MustCompile(`(?i)</?(?:think|thinking|scratchpad|thought|analysis|reasoning|tool_call|tool_response|function_call|invoke)(?:\b|[\s>/]|$)`)
-	// Harmony-style channel headers carry private reasoning payloads under
-	// non-final channels; any channel header in truncated text fails closed.
-	piChannelControlPattern = regexp.MustCompile(`(?i)<\|channel\|>|<\|(?:analysis|commentary|thought|thinking|reasoning|scratchpad|internal|tool_call|function_call)\|>`)
-)
-
 // piToolBlockLimit bounds a leaked XML tool block (<tool_call>...</tool_call>
 // or <tool_response>...</tool_response>). Blocks longer than this or left
-// unclosed fall back to literal text so memory stays bounded and chunk
-// invariance holds across all split boundaries.
+// unclosed fall back to bounded suppression or literal plain-prose text so
+// memory stays bounded and chunk invariance holds across all split boundaries.
 const piToolBlockLimit = 16 * 1024
 
 const piAltQuote = `<|"|>`
@@ -48,277 +26,100 @@ const (
 	piObject
 	piAngle
 	piXMLToolBlock
+	piSpecialToolBlock
 	piSkipName
-	piPrivateBlock
-	piChannelName
-	piSuppressChannel
+	piPrivate
 	piLeadJSON
 	piTagAttrs
+	piFenceHeader
+	piFenceToolCall
 )
 
-// piPrivateBlockTags are reasoning/scratchpad tags whose contents must never
-// stream out as visible text; suppression runs until the matching close tag.
-var piPrivateBlockTags = map[string]bool{
-	"think":      true,
-	"thinking":   true,
-	"scratchpad": true,
-	"thought":    true,
-	"reasoning":  true,
-	"analysis":   true,
-}
+const (
+	piFenceStageTicks uint8 = iota
+	piFenceStageBeforeInfo
+	piFenceStageToolWord
+	piFenceStageAfterToolWord
+)
 
-func piIsPrivateBlockTag(body string) bool {
-	return piPrivateBlockTags[strings.ToLower(body)]
-}
-
-// piControlEnvelopeFirstKeys are JSON object keys that structurally begin an
-// internal action/tool envelope. A truncated prefix that is still a prefix of
-// one of these keys (e.g. {"act) fails closed as well.
-var piControlEnvelopeFirstKeys = []string{
-	"action", "no_reply", "tool_call", "tool_calls", "tool", "tool_name",
-	"function_call", "function", "name", "arguments", "args", "type",
-	"content", "input", "parameters",
-}
-
-// piStrictControlKeys are decoded JSON keys that always signal an internal
-// control/tool envelope when they appear as an object key.
-var piStrictControlKeys = map[string]bool{
-	"action": true, "no_reply": true, "tool_call": true,
-	"tool_calls": true, "tool_name": true, "function_call": true,
-}
-
-// piPrivateDirectTokens are harmony-style special tokens that open a private
-// channel payload directly, without a preceding <|channel|> header.
-var piPrivateDirectTokens = map[string]bool{
-	"analysis": true, "commentary": true, "thought": true, "thinking": true,
-	"reasoning": true, "scratchpad": true, "internal": true,
-	"tool_call": true, "function_call": true,
-}
+const (
+	piSetextULLead uint8 = iota
+	piSetextULBlankOrIndent
+	piSetextULChars
+	piSetextULPara
+	piSetextULBlockCheck
+	piSetextULAbort
+)
 
 func piIsJSONSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-// piDecodeJSONStringContent decodes JSON string escapes (\uXXXX including
-// surrogate pairs, \", \\, \/, \b, \f, \n, \r, \t) in raw string content
-// (the bytes between the quotes). dangling reports an incomplete escape at
-// EOF, whose decoded prefix could still complete a control key.
-func piDecodeJSONStringContent(content string) (decoded string, dangling bool) {
-	var b strings.Builder
-	b.Grow(len(content))
-	for i := 0; i < len(content); {
-		c := content[i]
-		if c != '\\' {
-			b.WriteByte(c)
-			i++
-			continue
-		}
-		if i+1 >= len(content) {
-			return b.String(), true
-		}
-		switch content[i+1] {
-		case '"', '\\', '/':
-			b.WriteByte(content[i+1])
-			i += 2
-		case 'b':
-			b.WriteByte('\b')
-			i += 2
-		case 'f':
-			b.WriteByte('\f')
-			i += 2
-		case 'n':
-			b.WriteByte('\n')
-			i += 2
-		case 'r':
-			b.WriteByte('\r')
-			i += 2
-		case 't':
-			b.WriteByte('\t')
-			i += 2
-		case 'u':
-			if i+6 > len(content) {
-				return b.String(), true
-			}
-			v, err := strconv.ParseUint(content[i+2:i+6], 16, 32)
-			if err != nil {
-				b.WriteRune(unicode.ReplacementChar)
-				i += 6
-				continue
-			}
-			r := rune(v)
-			switch {
-			case r >= 0xD800 && r <= 0xDBFF:
-				if i+12 <= len(content) && content[i+6] == '\\' && content[i+7] == 'u' {
-					if v2, err2 := strconv.ParseUint(content[i+8:i+12], 16, 32); err2 == nil {
-						if r2 := rune(v2); r2 >= 0xDC00 && r2 <= 0xDFFF {
-							b.WriteRune(0x10000 + ((r - 0xD800) << 10) + (r2 - 0xDC00))
-							i += 12
-							continue
-						}
-					}
-				}
-				b.WriteRune(unicode.ReplacementChar)
-				i += 6
-			case r >= 0xDC00 && r <= 0xDFFF:
-				b.WriteRune(unicode.ReplacementChar)
-				i += 6
-			default:
-				b.WriteRune(r)
-				i += 6
-			}
-		default:
-			b.WriteByte(content[i+1])
-			i += 2
-		}
-	}
-	return b.String(), false
+func piIsASCIIPunct(c byte) bool {
+	return (c >= '!' && c <= '/') ||
+		(c >= ':' && c <= '@') ||
+		(c >= '[' && c <= '`') ||
+		(c >= '{' && c <= '~')
 }
 
-// piHasControlEnvelope reports whether raw contains a JSON object envelope
-// beginning with a control/tool key, complete or truncated mid-JSON. Keys
-// are compared after JSON escape decoding, so {"\u0061ction":...} counts as
-// "action"; an unterminated first key whose decoded prefix (or dangling
-// escape) could still complete a control key fails closed as well.
-func piHasControlEnvelope(raw string) bool {
-	if strings.TrimSpace(raw) == "{" {
-		return true
-	}
-	firstNonWS := -1
-	for i := 0; i < len(raw); i++ {
-		if !piIsJSONSpace(raw[i]) {
-			firstNonWS = i
-			break
-		}
-	}
-	for i := 0; i < len(raw); {
-		if raw[i] != '"' {
-			i++
-			continue
-		}
-		// Locate the previous non-whitespace byte to tell first object keys
-		// (immediately after '{') from ordinary string values.
-		prevIdx := -1
-		var prev byte
-		for p := i - 1; p >= 0; p-- {
-			if !piIsJSONSpace(raw[p]) {
-				prevIdx, prev = p, raw[p]
-				break
-			}
-		}
-		isFirstKey := prev == '{'
-		isLeadBrace := isFirstKey && prevIdx == firstNonWS
-		j := i + 1
-		escaped := false
-		closed := false
-		for j < len(raw) {
-			c := raw[j]
-			if escaped {
-				escaped = false
-				j++
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				j++
-				continue
-			}
-			if c == '"' {
-				closed = true
-				break
-			}
-			j++
-		}
-		if !closed {
-			decoded, dangling := piDecodeJSONStringContent(raw[i+1:])
-			if piStrictControlKeys[decoded] {
-				return true
-			}
-			if isFirstKey {
-				for _, key := range piControlEnvelopeFirstKeys {
-					if strings.HasPrefix(key, decoded) && (decoded != "" || dangling || isLeadBrace) {
-						return true
-					}
-				}
-			}
-			return false
-		}
-		decoded, _ := piDecodeJSONStringContent(raw[i+1 : j])
-		k := j + 1
-		for k < len(raw) && piIsJSONSpace(raw[k]) {
-			k++
-		}
-		if k < len(raw) && raw[k] == ':' && piStrictControlKeys[decoded] {
-			return true
-		}
-		if isFirstKey {
-			for _, candidate := range piControlEnvelopeFirstKeys {
-				if decoded == candidate {
-					return true
-				}
-			}
-		}
-		i = j + 1
-	}
-	return false
+func piNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
 }
 
-// piMarkupFilter removes model control fragments from assistant text. It is
-// byte-oriented; push holds back possible fragment prefixes until more bytes
-// arrive, and flush releases anything still incomplete as literal text.
-// Only ambiguous bytes are retained. A balanced object or bounded XML tool
-// block can be discarded immediately, while an unterminated fragment is
-// returned verbatim at EOF.
+// piMarkupFilter strips private reasoning blocks, Harmony channels, and
+// control envelopes unconditionally across all contexts via piPrivateMachine,
+// while driving raw tool-call markup suppression directly from the single-pass
+// Stage A/B/C positive allowlist.
 type piMarkupFilter struct {
 	state                      piMarkupState
 	held                       []byte
-	prefix                     string
-	closeTag                   string
-	depth                      int
+	prefix, closeTag           string
+	depth, bracket, altMatch   int
 	quoted, escaped, alternate bool
-	altMatch                   int
+	tagLastByte, attrQuote     byte
+	leadDone                   bool
 
-	// Private reasoning blocks keep only a close-tag suffix tail so memory
-	// stays bounded while content is suppressed across chunk boundaries.
-	angleSuppress  bool
-	tagLastByte    byte
-	tagTool        bool
-	channelBuf     []byte
-	hasChannel     bool
-	channelPrivate bool
-	leadDone       bool
-	bracket        int
-	leadExpectKey  bool
-	leadPendingKey bool
-	leadKey        string
-	leadKeyString  bool
-	leadKeyBuf     []byte
-
-	// Round-4 additions: sticky lead-JSON control/overflow flags, emitted-
-	// control scan variant, tool-block overflow suppression, nested private
-	// tag depth, and held leading invisible (whitespace/Cf) runes.
-	leadJSONControl bool
-	leadOverflow    bool
-	leadEmitControl bool
-	// leadPassthrough disables lead-JSON holding for one-shot (background
-	// model-call) turns, whose machine-consumed structured output may
-	// legitimately carry envelope-like keys (e.g. tool_calls) and must
-	// stream progressively. Interactive turns always hold (zero value).
-	leadPassthrough     bool
-	toolOverflow        bool
-	privStack           []string
-	privPendingName     string
-	privMismatch        bool
-	privPendingOpen     bool
-	channelRuneBuf      []byte
-	sawToolTag          bool
-	attrQuote           byte
-	leadRuneBuf         []byte
-	leadInvisiblePrefix []byte
+	leadExpectKey, leadPendingKey, leadKeyString    bool
+	leadJSONControl, leadOverflow                   bool
+	leadEmitControl, leadPassthrough                bool
+	leadKey                                         string
+	leadKeyBuf, leadRuneBuf, leadInvisiblePrefix    []byte
+	priv                                            piPrivateMachine
+	toolJSON                                        piToolJSONMachine
+	toolOverflow, toolSawPrivate, sawToolTag        bool
+	toolXMLStack                                    []string
+	toolXMLMismatch, toolXMLPendingOpen             bool
+	toolXMLPendingName                              string
+	stageInitialized, toolSuppressionDisabled       bool
+	stageInB, stageInC, stageClosedByBlank          bool
+	stageAtLineIndent, stageLineHasTab              bool
+	stageOrderedDelim, stagePendingBackslash        bool
+	stagePendingUnderscore, stagePrevWordRune       bool
+	stageLineSpaces                                 int
+	stagePendingSign                                byte
+	stageOrderedDigits, stageUTF8Len                uint8
+	stageUTF8Buf                                    [4]byte
+	lastWasCR                                       bool
+	lineLeadStart, fenceLen, fenceExtra             int
+	lineLeadSpaces                                  []byte
+	fenceChar                                       byte
+	fenceStage, fenceToolIdx                        uint8
+	fenceSkipLF, fenceCloseCR, fenceCloseTrl        bool
+	fenceCloseBad                                   bool
+	fenceCloseSp, fenceCloseCnt                     int
+	specialToolDepth                                int
+	specialToolOverflow, specialToolRawOverflow     bool
+	specialRaw                                      []byte
+	ambigPending, ambigOverflowOrPrivate            bool
+	ambigTailSawPrivate                             bool
+	ambigRaw, ambigTail                             []byte
+	setextActive, setextAborted, setextOnNewLine    bool
+	setextULTrailWS, setextBlockDelim               bool
+	setextULPhase                                   uint8
+	setextULSpaces, setextULCount, setextBlockCount int
+	setextULChar, setextBlockMarker                 byte
+	setextRaw, setextPub                            []byte
 }
-
-const piLeadJSONLimit = 64 * 1024
-const piPrivateMaxDepth = 32
-const piPrivateWindowLimit = 64
 
 func piFilterMarkup(text string) string {
 	var f piMarkupFilter
@@ -326,39 +127,486 @@ func piFilterMarkup(text string) string {
 	return visible + f.flush()
 }
 
-func (f *piMarkupFilter) flush() string {
-	// Unclosed private reasoning/channel content and unresolved lead JSON
-	// are dropped at EOF rather than released as literal text, so a
-	// truncated private/control payload can never reach visible output
-	// through the flush path.
+func (f *piMarkupFilter) ensureStageInit() {
+	if !f.stageInitialized {
+		f.stageInitialized = true
+		f.stageAtLineIndent = true
+	}
+}
+
+func (f *piMarkupFilter) disableToolSuppression() { f.toolSuppressionDisabled = true }
+
+func (f *piMarkupFilter) beginStageLine() {
+	f.ensureStageInit()
+	f.stageAtLineIndent, f.stageLineSpaces, f.stageLineHasTab = true, 0, false
+	f.stagePendingSign, f.stageOrderedDigits, f.stageOrderedDelim = 0, 0, false
+	f.stagePendingBackslash, f.stagePendingUnderscore = false, false
+	f.stagePrevWordRune, f.stageUTF8Len = false, 0
+}
+
+func (f *piMarkupFilter) onStagePrivateSpan() {
+	f.ensureStageInit()
+	if !f.toolSuppressionDisabled && !f.stageInB && !f.stageInC && f.stageAtLineIndent &&
+		(f.stageLineHasTab || f.stageLineSpaces >= 4) {
+		f.disableToolSuppression()
+	}
+}
+
+func (f *piMarkupFilter) resolveStageBeforeCandidate(c byte) {
+	f.ensureStageInit()
+	if f.toolSuppressionDisabled {
+		return
+	}
+	if f.stageAtLineIndent && (f.stageLineHasTab || f.stageLineSpaces >= 4) {
+		f.disableToolSuppression()
+		return
+	}
+	if f.stageUTF8Len > 0 {
+		f.stageUTF8Len, f.stagePrevWordRune = 0, false
+		if f.stagePendingUnderscore {
+			f.stagePendingUnderscore = false
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stagePendingSign != 0 {
+		sign := f.stagePendingSign
+		f.stagePendingSign = 0
+		if c == ' ' || c == '\t' || c == sign {
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stageOrderedDigits > 0 {
+		if f.stageOrderedDelim {
+			f.stageOrderedDigits, f.stageOrderedDelim = 0, false
+			if c == ' ' || c == '\t' {
+				f.disableToolSuppression()
+				return
+			}
+		} else if (c < '0' || c > '9' || f.stageOrderedDigits >= 9) && c != '.' && c != ')' {
+			f.stageOrderedDigits = 0
+		}
+	}
+	if f.stagePendingBackslash {
+		f.stagePendingBackslash = false
+		if piIsASCIIPunct(c) {
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stagePendingUnderscore {
+		f.stagePendingUnderscore = false
+		if c < 0x80 && !piIsASCIIAlnum(c) {
+			f.disableToolSuppression()
+		}
+	}
+}
+
+func (f *piMarkupFilter) observeStageNewline() {
+	f.ensureStageInit()
+	if !f.toolSuppressionDisabled {
+		if f.stageUTF8Len > 0 {
+			f.stageUTF8Len = 0
+			if f.stagePendingUnderscore {
+				f.stagePendingUnderscore = false
+				f.disableToolSuppression()
+			}
+		}
+		if f.stagePendingBackslash || f.stagePendingUnderscore || f.stagePendingSign != 0 || f.stageOrderedDelim {
+			f.disableToolSuppression()
+		} else if f.stageAtLineIndent && f.stageInB && !f.stageInC {
+			f.stageClosedByBlank = true
+		}
+	}
+	f.beginStageLine()
+}
+
+func (f *piMarkupFilter) observeStagePlainByte(c byte) {
+	f.ensureStageInit()
+	if f.toolSuppressionDisabled {
+		return
+	}
+	if c == '\r' || c == '\n' {
+		f.observeStageNewline()
+		return
+	}
+	if f.stageAtLineIndent {
+		if c == ' ' {
+			f.stageLineSpaces++
+			return
+		}
+		if c == '\t' {
+			f.stageLineHasTab = true
+			return
+		}
+		if f.stageLineHasTab || f.stageLineSpaces >= 4 {
+			f.stageAtLineIndent = false
+			f.disableToolSuppression()
+			return
+		}
+		f.stageAtLineIndent = false
+		if f.stageClosedByBlank && !f.stageInC {
+			f.disableToolSuppression()
+			return
+		}
+		f.stageInB = true
+		if c < 0x80 {
+			switch c {
+			case '>', '#', '`', '~', '<', '{', '}', '[', ']', '|', '=', '*', '_':
+				f.disableToolSuppression()
+			case '-', '+':
+				f.stagePendingSign, f.stagePrevWordRune = c, false
+			case '\\':
+				f.stagePendingBackslash, f.stagePrevWordRune = true, false
+			default:
+				if c >= '0' && c <= '9' {
+					f.stageOrderedDigits, f.stageOrderedDelim, f.stagePrevWordRune = 1, false, true
+				} else {
+					f.stagePrevWordRune = piIsASCIIAlnum(c)
+				}
+			}
+			return
+		}
+	}
+
+	if c >= 0x80 {
+		f.stagePendingSign, f.stageOrderedDigits, f.stageOrderedDelim, f.stagePendingBackslash = 0, 0, false, false
+		if int(f.stageUTF8Len) < len(f.stageUTF8Buf) {
+			f.stageUTF8Buf[f.stageUTF8Len] = c
+			f.stageUTF8Len++
+		}
+		if utf8.FullRune(f.stageUTF8Buf[:f.stageUTF8Len]) || int(f.stageUTF8Len) == len(f.stageUTF8Buf) {
+			r, _ := utf8.DecodeRune(f.stageUTF8Buf[:f.stageUTF8Len])
+			f.stageUTF8Len = 0
+			isWord := r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsNumber(r))
+			if f.stagePendingUnderscore {
+				f.stagePendingUnderscore = false
+				if !isWord {
+					f.disableToolSuppression()
+					return
+				}
+			}
+			f.stagePrevWordRune = isWord
+		}
+		return
+	}
+
+	if f.stageOrderedDigits > 0 && !f.stageOrderedDelim {
+		if c >= '0' && c <= '9' && f.stageOrderedDigits < 9 {
+			f.stageOrderedDigits++
+			f.stagePrevWordRune = true
+			return
+		}
+		if c == '.' || c == ')' {
+			f.stageOrderedDelim, f.stagePrevWordRune = true, false
+			return
+		}
+		f.stageOrderedDigits = 0
+	}
+	f.resolveStageBeforeCandidate(c)
+	if f.toolSuppressionDisabled {
+		return
+	}
+	if piIsDisallowedPreambleInlineByte(c) || c == '<' {
+		f.disableToolSuppression()
+		return
+	}
+	if c == '\\' {
+		f.stagePendingBackslash, f.stagePrevWordRune = true, false
+		return
+	}
+	if c == '_' {
+		if !f.stagePrevWordRune {
+			f.disableToolSuppression()
+			return
+		}
+		f.stagePendingUnderscore, f.stagePrevWordRune = true, false
+		return
+	}
+	f.stagePrevWordRune = piIsASCIIAlnum(c)
+}
+
+func (f *piMarkupFilter) resetLineLeadTracking() {
+	f.lineLeadSpaces = f.lineLeadSpaces[:0]
+	f.lineLeadStart = len(f.leadInvisiblePrefix)
+}
+
+func (f *piMarkupFilter) resetFenceCloseLine() {
+	f.fenceCloseSp, f.fenceCloseCnt = 0, 0
+	f.fenceCloseTrl, f.fenceCloseBad = false, false
+}
+
+func (f *piMarkupFilter) resetToolPayloadTracking() {
+	f.toolJSON.reset()
+	f.priv.reset()
+	f.toolSawPrivate, f.ambigPending = false, false
+	f.ambigOverflowOrPrivate, f.ambigTailSawPrivate = false, false
+	f.ambigRaw, f.ambigTail = f.ambigRaw[:0], f.ambigTail[:0]
+}
+
+func (f *piMarkupFilter) clearSetext() {
+	f.setextActive, f.setextAborted, f.setextOnNewLine = false, false, false
+	f.beginSetextNewLine()
+	f.setextOnNewLine = false
+	f.setextRaw, f.setextPub = f.setextRaw[:0], f.setextPub[:0]
+}
+
+func (f *piMarkupFilter) beginSetextNewLine() {
+	f.setextOnNewLine, f.setextULPhase = true, piSetextULLead
+	f.setextULSpaces, f.setextULChar, f.setextULCount = 0, 0, 0
+	f.setextULTrailWS, f.setextBlockDelim = false, false
+	f.setextBlockMarker, f.setextBlockCount = 0, 0
+}
+
+func (f *piMarkupFilter) isConfirmedSetextUnderline() bool {
+	return f.setextActive && !f.setextAborted && f.setextOnNewLine &&
+		f.setextULPhase == piSetextULChars && f.setextULCount >= 1
+}
+
+func (f *piMarkupFilter) observeSetextNewLineByte(c byte) {
+	switch f.setextULPhase {
+	case piSetextULLead:
+		if c == ' ' && f.setextULSpaces < 3 {
+			f.setextULSpaces++
+		} else if c == ' ' || c == '\t' {
+			f.setextULPhase = piSetextULBlankOrIndent
+		} else if c == '=' || c == '-' {
+			f.setextULChar, f.setextULCount, f.setextULTrailWS = c, 1, false
+			f.setextULPhase = piSetextULChars
+		} else if c == '>' {
+			f.setextULPhase = piSetextULAbort
+		} else if c == '#' || c == '*' || c == '+' || c == '_' || c == '1' {
+			f.setextBlockMarker, f.setextBlockCount, f.setextBlockDelim = c, 1, false
+			f.setextULPhase = piSetextULBlockCheck
+		} else {
+			f.setextULPhase = piSetextULPara
+		}
+
+	case piSetextULBlankOrIndent:
+		if c != ' ' && c != '\t' {
+			f.setextULPhase = piSetextULPara
+		}
+
+	case piSetextULChars:
+		if c == f.setextULChar && !f.setextULTrailWS {
+			f.setextULCount++
+		} else if c == ' ' || c == '\t' {
+			f.setextULTrailWS = true
+		} else if f.setextULChar == '-' && f.setextULTrailWS {
+			f.setextULPhase = piSetextULAbort
+		} else {
+			f.setextULPhase = piSetextULPara
+		}
+
+	case piSetextULBlockCheck:
+		switch f.setextBlockMarker {
+		case '#':
+			if c == '#' && f.setextBlockCount < 6 {
+				f.setextBlockCount++
+			} else if c == ' ' || c == '\t' {
+				f.setextULPhase = piSetextULAbort
+			} else {
+				f.setextULPhase = piSetextULPara
+			}
+		case '+':
+			if c == ' ' || c == '\t' {
+				f.setextULPhase = piSetextULAbort
+			} else {
+				f.setextULPhase = piSetextULPara
+			}
+		case '*', '_':
+			if c == f.setextBlockMarker {
+				f.setextBlockCount++
+				if f.setextBlockCount >= 3 {
+					f.setextULPhase = piSetextULAbort
+				}
+			} else if c == ' ' || c == '\t' {
+				if f.setextBlockMarker == '*' && f.setextBlockCount == 1 {
+					f.setextULPhase = piSetextULAbort
+				}
+			} else {
+				f.setextULPhase = piSetextULPara
+			}
+		case '1':
+			if !f.setextBlockDelim && (c == '.' || c == ')') {
+				f.setextBlockDelim = true
+			} else if f.setextBlockDelim && (c == ' ' || c == '\t') {
+				f.setextULPhase = piSetextULAbort
+			} else {
+				f.setextULPhase = piSetextULPara
+			}
+		default:
+			f.setextULPhase = piSetextULPara
+		}
+	}
+}
+
+func (f *piMarkupFilter) recordClosedToolBlock(raw []byte, overflowOrPrivate bool) {
+	f.stageInC, f.stageAtLineIndent = true, false
+	if !overflowOrPrivate && !f.toolSuppressionDisabled && len(raw) > 0 && len(f.setextRaw)+len(raw) <= 2*piToolBlockLimit {
+		if !f.setextActive {
+			f.setextActive, f.setextAborted, f.setextOnNewLine = true, false, false
+			f.setextRaw, f.setextPub = f.setextRaw[:0], f.setextPub[:0]
+			if !f.leadDone && len(f.leadInvisiblePrefix) > 0 {
+				f.setextRaw = append(f.setextRaw, f.leadInvisiblePrefix...)
+				f.setextPub = append(f.setextPub, f.leadInvisiblePrefix...)
+				f.leadInvisiblePrefix, f.lineLeadStart = f.leadInvisiblePrefix[:0], 0
+			}
+			if len(f.lineLeadSpaces) > 0 {
+				f.setextRaw = append(f.setextRaw, f.lineLeadSpaces...)
+				f.setextPub = append(f.setextPub, f.lineLeadSpaces...)
+				f.lineLeadSpaces = f.lineLeadSpaces[:0]
+			}
+			f.leadDone = true
+		} else {
+			f.setextOnNewLine = false
+		}
+		f.setextRaw = append(f.setextRaw, raw...)
+		return
+	}
+	f.sawToolTag = true
+	if f.setextActive {
+		f.setextAborted = true
+	}
+}
+
+func (f *piMarkupFilter) emitLineLeadSpaces(out *strings.Builder) {
+	if len(f.lineLeadSpaces) > 0 {
+		out.Write(f.lineLeadSpaces)
+		f.lineLeadSpaces = f.lineLeadSpaces[:0]
+	}
+}
+
+func (f *piMarkupFilter) writeHeldFenceHeader(out *strings.Builder) {
+	f.emitLeadPrefix(out)
+	f.leadDone = true
+	out.Write(f.held)
+	for range f.fenceExtra {
+		out.WriteByte(' ')
+	}
+	f.fenceExtra = 0
+	f.held = f.held[:0]
+}
+
+func (f *piMarkupFilter) consumeFenceCloseByte(c byte) bool {
+	if f.fenceSkipLF {
+		f.fenceSkipLF = false
+		if c == '\n' {
+			return false
+		}
+	}
+	if c == '\n' && f.fenceCloseCR {
+		f.fenceCloseCR = false
+		return false
+	}
+	if c == '\r' || c == '\n' {
+		f.fenceCloseCR = (c == '\r')
+		closed := !f.fenceCloseBad && f.fenceCloseCnt >= f.fenceLen
+		f.resetFenceCloseLine()
+		return closed
+	}
+	f.fenceCloseCR = false
+	if f.fenceCloseBad {
+		return false
+	}
+	if f.fenceCloseCnt == 0 {
+		if c == ' ' && f.fenceCloseSp < 3 {
+			f.fenceCloseSp++
+		} else if c == f.fenceChar {
+			f.fenceCloseCnt = 1
+		} else {
+			f.fenceCloseBad = true
+		}
+		return false
+	}
+	if !f.fenceCloseTrl && c == f.fenceChar {
+		f.fenceCloseCnt++
+	} else if c == ' ' || c == '\t' {
+		f.fenceCloseTrl = true
+	} else {
+		f.fenceCloseBad = true
+	}
+	return false
+}
+
+func (f *piMarkupFilter) trimAmbigTailWindow() {
+	if len(f.ambigTail) >= piToolBlockLimit {
+		f.ambigOverflowOrPrivate, f.ambigRaw = true, f.ambigRaw[:0]
+		if len(f.ambigTail) > piPrivateWindowLimit {
+			trim := len(f.ambigTail) - piPrivateWindowLimit
+			copy(f.ambigTail, f.ambigTail[trim:])
+			f.ambigTail = f.ambigTail[:piPrivateWindowLimit]
+		}
+	}
+}
+
+func (f *piMarkupFilter) trimXMLHeld() {
+	if !f.toolOverflow && len(f.held) >= piToolBlockLimit {
+		f.toolOverflow = true
+	}
+	if f.toolOverflow && len(f.held) > piPrivateWindowLimit {
+		trim := len(f.held) - piPrivateWindowLimit
+		copy(f.held, f.held[trim:])
+		f.held = f.held[:piPrivateWindowLimit]
+	}
+}
+
+func (f *piMarkupFilter) trimPrivateWindow() {
+	if len(f.held) > piPrivateWindowLimit {
+		trim := len(f.held) - piPrivateWindowLimit
+		copy(f.held, f.held[trim:])
+		f.held = f.held[:piPrivateWindowLimit]
+	}
+}
+
+func (f *piMarkupFilter) flushStateTail() string {
 	switch f.state {
-	case piPrivateBlock, piSuppressChannel, piChannelName, piTagAttrs, piLeadJSON:
-		*f = piMarkupFilter{}
+	case piPrivate, piTagAttrs, piLeadJSON, piFenceToolCall, piSpecialToolBlock:
 		return ""
+	case piFenceHeader:
+		if !f.toolSuppressionDisabled && f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord {
+			return ""
+		}
+		var out strings.Builder
+		out.Write(f.leadInvisiblePrefix)
+		out.Write(f.lineLeadSpaces)
+		out.Write(f.leadRuneBuf)
+		out.Write(f.held)
+		for range f.fenceExtra {
+			out.WriteByte(' ')
+		}
+		return out.String()
 	case piXMLToolBlock:
-		if f.toolOverflow {
-			*f = piMarkupFilter{}
+		if f.priv.isActive() || f.ambigPending || f.toolOverflow || f.toolSawPrivate ||
+			piHasTrailingPartialControlTag(string(f.held)) || piXMLHeldBodyLooksToolAttempt(f.held) {
 			return ""
 		}
 	}
-	literal := string(f.leadInvisiblePrefix) + string(f.leadRuneBuf) + string(f.held)
-	*f = piMarkupFilter{}
-	return literal
+	return string(f.leadInvisiblePrefix) + string(f.lineLeadSpaces) + string(f.leadRuneBuf) + string(f.held)
 }
 
-// emitLeadPrefix releases held leading invisible bytes (whitespace/Cf)
-// immediately before the first visible public byte.
+func (f *piMarkupFilter) flush() string {
+	prefix := ""
+	if f.setextActive {
+		if f.state == piPlain && f.isConfirmedSetextUnderline() {
+			prefix = string(f.setextRaw)
+		} else {
+			prefix = string(f.setextPub)
+		}
+	}
+	tail := f.flushStateTail()
+	*f = piMarkupFilter{}
+	return prefix + tail
+}
+
 func (f *piMarkupFilter) emitLeadPrefix(out *strings.Builder) {
 	if len(f.leadInvisiblePrefix) > 0 {
 		out.Write(f.leadInvisiblePrefix)
-		f.leadInvisiblePrefix = f.leadInvisiblePrefix[:0]
+		f.leadInvisiblePrefix, f.lineLeadStart = f.leadInvisiblePrefix[:0], 0
 	}
 }
 
-// consumeLeadRune buffers a leading multi-byte UTF-8 rune across chunk
-// boundaries. Invisible runes (whitespace or unicode.Cf, matching
-// piHasVisibleText) join the held prefix; the first visible rune emits the
-// prefix and itself and clears lead-pending state.
 func (f *piMarkupFilter) consumeLeadRune(c byte, out *strings.Builder) {
 	f.leadRuneBuf = append(f.leadRuneBuf, c)
 	if !utf8.FullRune(f.leadRuneBuf) {
@@ -371,22 +619,21 @@ func (f *piMarkupFilter) consumeLeadRune(c byte, out *strings.Builder) {
 		f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, buf...)
 		return
 	}
+	for _, b := range buf {
+		f.observeStagePlainByte(b)
+	}
 	f.emitLeadPrefix(out)
 	out.Write(buf)
 	f.leadDone = true
 }
 
-// hasUnclosedControl reports whether the filter is currently holding an
-// unterminated model control fragment (<tool_call>, <tool_response>,
-// call:name{..., response:name{..., or <|... / truncated control tag) at EOF.
 func (f *piMarkupFilter) hasUnclosedControl() bool {
 	switch f.state {
-	case piXMLToolBlock, piObject, piPrivateBlock, piSuppressChannel, piLeadJSON, piChannelName, piTagAttrs:
+	case piXMLToolBlock, piSpecialToolBlock, piFenceToolCall, piObject, piPrivate, piLeadJSON, piTagAttrs:
 		return true
+	case piFenceHeader:
+		return !f.toolSuppressionDisabled && f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord
 	case piAngle:
-		if f.angleSuppress {
-			return true
-		}
 		return piHasTrailingPartialControlTag(string(f.held))
 	default:
 		return false
@@ -407,16 +654,18 @@ func piHasTrailingPartialControlTag(raw string) bool {
 	}
 	lower := strings.ToLower(tail)
 	for _, tag := range piControlTagNames {
-		if strings.HasPrefix("<"+tag, lower) || strings.HasPrefix("</"+tag, lower) {
+		if strings.HasPrefix("<"+tag, lower) || strings.HasPrefix("</"+tag, lower) || strings.HasPrefix("<"+tag+"|", lower) {
+			return true
+		}
+	}
+	for _, hdr := range []string{"<channel|", "<message|"} {
+		if strings.HasPrefix(hdr, lower) {
 			return true
 		}
 	}
 	return false
 }
 
-// piTextHasUnsafeTruncatedControl reports whether raw assistant text contains
-// control/thinking/tool markup or an unclosed tool-call/control fragment that
-// must fail closed when a response hits stopReason=length/max_tokens.
 func piTextHasUnsafeTruncatedControl(raw string) bool {
 	if raw == "" {
 		return false
@@ -430,36 +679,21 @@ func piTextHasUnsafeTruncatedControl(raw string) bool {
 	return f.hasUnclosedControl()
 }
 
-// piTextHasUnclosedTruncatedControl is the parser-state gate for Pi
-// max_tokens preservation: raw is unsafe only when a control/tool envelope
-// is present (keys compared after JSON escape decoding) or the streaming
-// markup parser ends inside an unclosed private tag/channel, tool block,
-// inline call object, leading JSON object, or partial control tag. Closed
-// private blocks followed by public prose are safe and preserve cleanly
-// (their sanitized public text is what gets delivered).
 func piTextHasUnclosedTruncatedControl(raw string) bool {
 	if raw == "" {
 		return false
 	}
-	// Envelope scanning runs on sanitized public text only, so JSON inside
-	// closed private spans cannot taint the preserved public prose, while
-	// public envelopes (retained/emitted by the scan variant) fail closed.
 	if piHasControlEnvelope(piSanitizedPublicText(raw)) {
 		return true
 	}
 	var f piMarkupFilter
 	_ = f.push(raw)
-	// Any XML tool tag ever opened fails closed for max_tokens preservation:
-	// raw tool payloads must never be stamped or delivered as prose.
-	if f.sawToolTag {
+	if f.sawToolTag || (f.setextActive && !(f.state == piPlain && f.isConfirmedSetextUnderline())) {
 		return true
 	}
 	return f.hasUnclosedControl()
 }
 
-// piSanitizedPublicText returns the public text with private spans removed
-// but complete lead JSON retained verbatim (even control envelopes), for
-// envelope scanning outside closed private spans.
 func piSanitizedPublicText(raw string) string {
 	var f piMarkupFilter
 	f.leadEmitControl = true
@@ -467,98 +701,314 @@ func piSanitizedPublicText(raw string) string {
 	return visible + f.flush()
 }
 
-func piNameByte(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
-}
-
-func piToolBlockCloseTag(name string) string {
-	switch name {
-	case "tool_call":
-		return "</tool_call>"
-	case "tool_response":
-		return "</tool_response>"
-	case "function_call":
-		return "</function_call>"
-	case "invoke":
-		return "</invoke>"
-	default:
-		return ""
-	}
-}
-
 func (f *piMarkupFilter) push(chunk string) string {
 	var out strings.Builder
 	for i := 0; i < len(chunk); i++ {
-		f.consume(chunk[i], &out)
+		f.step(chunk[i], &out)
 	}
 	return out.String()
 }
 
+func (f *piMarkupFilter) step(c byte, out *strings.Builder) {
+	if !f.setextActive {
+		f.consume(c, out)
+		return
+	}
+
+	if f.state == piPlain && c == '\n' && f.lastWasCR {
+		var stage strings.Builder
+		f.consume(c, &stage)
+		if stage.Len() > 0 {
+			emitted := stage.String()
+			f.setextRaw = append(f.setextRaw, emitted...)
+			f.setextPub = append(f.setextPub, emitted...)
+		}
+		return
+	}
+
+	if f.state == piPlain && (c == '\r' || c == '\n') {
+		if f.setextOnNewLine {
+			if f.isConfirmedSetextUnderline() {
+				var stage strings.Builder
+				f.consume(c, &stage)
+				if stage.Len() > 0 {
+					f.setextRaw = append(f.setextRaw, stage.String()...)
+				}
+				out.Write(f.setextRaw)
+				f.clearSetext()
+				f.disableToolSuppression()
+				return
+			}
+			if f.setextULPhase == piSetextULLead || f.setextULPhase == piSetextULBlankOrIndent ||
+				(f.setextULPhase == piSetextULBlockCheck && (f.setextBlockMarker == '#' || f.setextBlockMarker == '+' || (f.setextBlockMarker == '*' && f.setextBlockCount == 1) || (f.setextBlockMarker == '1' && f.setextBlockDelim))) {
+				var stage strings.Builder
+				f.consume(c, &stage)
+				if stage.Len() > 0 {
+					f.setextPub = append(f.setextPub, stage.String()...)
+				}
+				out.Write(f.setextPub)
+				f.sawToolTag = true
+				f.clearSetext()
+				return
+			}
+		}
+		var stage strings.Builder
+		f.consume(c, &stage)
+		if stage.Len() > 0 {
+			emitted := stage.String()
+			f.setextRaw = append(f.setextRaw, emitted...)
+			f.setextPub = append(f.setextPub, emitted...)
+		}
+		f.beginSetextNewLine()
+		if f.setextAborted || len(f.setextRaw) > 2*piToolBlockLimit {
+			out.Write(f.setextPub)
+			f.sawToolTag = true
+			f.clearSetext()
+		}
+		return
+	}
+
+	var stage strings.Builder
+	f.consume(c, &stage)
+	if stage.Len() > 0 {
+		emitted := stage.String()
+		f.setextPub = append(f.setextPub, emitted...)
+		f.setextRaw = append(f.setextRaw, emitted...)
+		if f.setextOnNewLine {
+			for i := 0; i < len(emitted); i++ {
+				f.observeSetextNewLineByte(emitted[i])
+			}
+		}
+	}
+	if f.setextAborted || f.setextULPhase == piSetextULAbort || len(f.setextRaw) > 2*piToolBlockLimit ||
+		f.state == piFenceToolCall || f.state == piLeadJSON {
+		out.Write(f.setextPub)
+		f.sawToolTag = true
+		f.clearSetext()
+	}
+}
+
 func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
+	f.ensureStageInit()
 	switch f.state {
 	case piPlain:
-		// leadDone tracks whether any *visible* public byte has been
-		// emitted yet. Silently consumed private blocks, channels, tokens,
-		// and leading invisible runes (whitespace/unicode.Cf buffered across
-		// chunks) do not clear it, so a candidate JSON object is still
-		// buffered when "{" is the first visible token after them.
 		if !f.leadDone && (len(f.leadRuneBuf) > 0 || c >= 0x80) {
+			f.lastWasCR = false
 			f.consumeLeadRune(c, out)
 			return
 		}
-		switch c {
-		case '<':
+		if c == '\n' && f.lastWasCR {
+			f.lastWasCR = false
+			if !f.leadDone {
+				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, '\n')
+			} else {
+				f.emitLineLeadSpaces(out)
+				out.WriteByte('\n')
+			}
+			f.resetLineLeadTracking()
+			return
+		}
+		if c == '\r' || c == '\n' {
+			f.lastWasCR = (c == '\r')
+			f.observeStageNewline()
+			if !f.leadDone {
+				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+			} else {
+				f.emitLineLeadSpaces(out)
+				out.WriteByte(c)
+			}
+			f.resetLineLeadTracking()
+			return
+		}
+		f.lastWasCR = false
+
+		if !f.toolSuppressionDisabled && f.stageAtLineIndent && !f.stageLineHasTab && c == ' ' && f.stageLineSpaces < 3 {
+			f.observeStagePlainByte(' ')
+			if !f.leadDone {
+				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, ' ')
+			} else {
+				f.lineLeadSpaces = append(f.lineLeadSpaces, ' ')
+			}
+			return
+		}
+
+		if !f.toolSuppressionDisabled && (c == '`' || c == '~') {
+			f.resolveStageBeforeCandidate(c)
+			if !f.toolSuppressionDisabled && f.stageAtLineIndent && !f.stageLineHasTab && f.stageLineSpaces <= 3 {
+				f.held = f.held[:0]
+				if !f.leadDone {
+					if f.lineLeadStart < len(f.leadInvisiblePrefix) {
+						f.held = append(f.held, f.leadInvisiblePrefix[f.lineLeadStart:]...)
+						f.leadInvisiblePrefix = f.leadInvisiblePrefix[:f.lineLeadStart]
+					}
+				} else if len(f.lineLeadSpaces) > 0 {
+					f.held = append(f.held, f.lineLeadSpaces...)
+					f.lineLeadSpaces = f.lineLeadSpaces[:0]
+				}
+				f.held = append(f.held, c)
+				f.fenceChar, f.fenceLen, f.fenceStage = c, 1, piFenceStageTicks
+				f.fenceToolIdx, f.fenceExtra, f.state = 0, 0, piFenceHeader
+				return
+			}
+		}
+
+		if !f.leadDone && unicode.IsSpace(rune(c)) {
+			f.observeStagePlainByte(c)
+			f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+			return
+		}
+		if f.leadDone && len(f.lineLeadSpaces) > 0 {
+			f.emitLineLeadSpaces(out)
+		}
+		if c == '<' {
+			f.resolveStageBeforeCandidate('<')
 			f.state = piAngle
+			f.held = append(f.held, '<')
+			return
+		}
+
+		switch c {
 		case 'c':
-			f.prefix = "call:"
-			f.state = piPrefix
+			f.resolveStageBeforeCandidate('c')
+			if !f.toolSuppressionDisabled {
+				f.prefix, f.state = "call:", piPrefix
+				f.held = append(f.held, c)
+				return
+			}
 		case 'r':
-			f.prefix = "response:"
-			f.state = piPrefix
+			f.resolveStageBeforeCandidate('r')
+			if !f.toolSuppressionDisabled {
+				f.prefix, f.state = "response:", piPrefix
+				f.held = append(f.held, c)
+				return
+			}
 		case '{':
 			if !f.leadDone && f.leadPassthrough {
+				f.observeStagePlainByte(c)
 				f.emitLeadPrefix(out)
 				f.leadDone = true
 				out.WriteByte(c)
 				return
 			}
 			if !f.leadDone {
-				// A leading JSON object may be an internal control/tool
-				// envelope. Hold it in full until it closes (verified
-				// against the sticky control-key flag) or EOF; truncated
-				// envelopes never stream out. The held invisible prefix
-				// is dropped with the candidate object.
 				f.leadDone = true
-				f.leadInvisiblePrefix = f.leadInvisiblePrefix[:0]
-				f.leadJSONControl = false
-				f.leadOverflow = false
-				f.state = piLeadJSON
+				f.leadInvisiblePrefix, f.lineLeadStart = f.leadInvisiblePrefix[:0], 0
+				f.leadJSONControl, f.leadOverflow, f.state = false, false, piLeadJSON
 				f.held = append(f.held[:0], c)
-				f.depth = 1
-				f.bracket = 0
-				f.quoted = false
-				f.escaped = false
-				f.leadExpectKey = true
-				f.leadPendingKey = false
-				f.leadKeyString = false
+				f.depth, f.bracket, f.quoted, f.escaped = 1, 0, false, false
+				f.leadExpectKey, f.leadPendingKey, f.leadKeyString = true, false, false
 				f.leadKeyBuf = f.leadKeyBuf[:0]
 				return
 			}
-			out.WriteByte(c)
-			return
-		default:
-			if !f.leadDone {
-				if unicode.IsSpace(rune(c)) {
-					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
-					return
-				}
-				f.emitLeadPrefix(out)
-				f.leadDone = true
-			}
-			out.WriteByte(c)
-			return
 		}
-		f.held = append(f.held, c)
+
+		f.observeStagePlainByte(c)
+		if !f.leadDone {
+			f.emitLeadPrefix(out)
+			f.leadDone = true
+		}
+		out.WriteByte(c)
+
+	case piFenceHeader:
+		const toolWord = "tool_call"
+		switch f.fenceStage {
+		case piFenceStageTicks:
+			if c == f.fenceChar {
+				f.fenceLen++
+				if len(f.held) < piToolBlockLimit {
+					f.held = append(f.held, c)
+				} else {
+					f.disableToolSuppression()
+					f.writeHeldFenceHeader(out)
+					out.WriteByte(c)
+					f.state = piPlain
+				}
+				return
+			}
+			if f.fenceLen < 3 {
+				f.disableToolSuppression()
+				f.writeHeldFenceHeader(out)
+				f.state = piPlain
+				f.consume(c, out)
+				return
+			}
+			f.fenceStage = piFenceStageBeforeInfo
+			f.consume(c, out)
+
+		case piFenceStageBeforeInfo:
+			if c == ' ' || c == '\t' {
+				if len(f.held) < piToolBlockLimit {
+					f.held = append(f.held, c)
+				} else if c == ' ' {
+					f.fenceExtra++
+				} else {
+					f.disableToolSuppression()
+					f.writeHeldFenceHeader(out)
+					f.state = piPlain
+					f.consume(c, out)
+				}
+				return
+			}
+			if c != '\r' && c != '\n' && piAsciiLowerByte(c) == toolWord[0] {
+				f.held = append(f.held, c)
+				f.fenceToolIdx, f.fenceStage = 1, piFenceStageToolWord
+				return
+			}
+			f.disableToolSuppression()
+			f.writeHeldFenceHeader(out)
+			f.state = piPlain
+			f.consume(c, out)
+
+		case piFenceStageToolWord:
+			if int(f.fenceToolIdx) < len(toolWord) && piAsciiLowerByte(c) == toolWord[f.fenceToolIdx] {
+				f.held = append(f.held, c)
+				f.fenceToolIdx++
+				if int(f.fenceToolIdx) == len(toolWord) {
+					f.fenceStage = piFenceStageAfterToolWord
+				}
+				return
+			}
+			f.disableToolSuppression()
+			f.writeHeldFenceHeader(out)
+			f.state = piPlain
+			f.consume(c, out)
+
+		case piFenceStageAfterToolWord:
+			if c == ' ' {
+				if len(f.held) < piToolBlockLimit {
+					f.held = append(f.held, c)
+				} else {
+					f.fenceExtra++
+				}
+				return
+			}
+			if c == '\t' && len(f.held) < piToolBlockLimit {
+				f.held = append(f.held, c)
+				return
+			}
+			if c == '\r' || c == '\n' {
+				f.held, f.fenceExtra = f.held[:0], 0
+				f.sawToolTag, f.stageInC = true, true
+				f.fenceSkipLF, f.fenceCloseCR = (c == '\r'), false
+				f.resetFenceCloseLine()
+				f.beginStageLine()
+				f.resetLineLeadTracking()
+				f.state = piFenceToolCall
+				return
+			}
+			f.disableToolSuppression()
+			f.writeHeldFenceHeader(out)
+			f.state = piPlain
+			f.consume(c, out)
+		}
+
+	case piFenceToolCall:
+		if f.consumeFenceCloseByte(c) {
+			f.lastWasCR, f.fenceCloseCR, f.state = f.fenceCloseCR, false, piPlain
+			f.beginStageLine()
+			f.resetLineLeadTracking()
+		}
+
 	case piPrefix:
 		if c == f.prefix[len(f.held)] {
 			f.held = append(f.held, c)
@@ -569,10 +1019,13 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.leadDone = true
 		f.emitLeadPrefix(out)
+		for _, b := range f.held {
+			f.observeStagePlainByte(b)
+		}
 		out.Write(f.held)
-		f.held = f.held[:0]
-		f.state = piPlain
+		f.held, f.state = f.held[:0], piPlain
 		f.consume(c, out)
+
 	case piName:
 		if piNameByte(c) {
 			f.held = append(f.held, c)
@@ -580,11 +1033,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		if c == '{' && len(f.held) > len(f.prefix) {
 			f.held = append(f.held, c)
-			f.state = piObject
-			f.depth = 1
+			f.stageInC, f.stageAtLineIndent = true, false
+			f.state, f.depth = piObject, 1
 			return
 		}
-		// A malformed name can itself end with the start of a new call.
 		if c == ':' {
 			name := f.held[len(f.prefix):]
 			for _, prefix := range []string{"call:", "response:"} {
@@ -592,446 +1044,200 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if len(name) >= n && string(name[len(name)-n:]) == prefix[:n] {
 					f.leadDone = true
 					f.emitLeadPrefix(out)
-					out.Write(f.held[:len(f.held)-n])
-					f.held = append(f.held[:0], prefix...)
-					f.prefix = prefix
+					emitted := f.held[:len(f.held)-n]
+					for _, b := range emitted {
+						f.observeStagePlainByte(b)
+					}
+					out.Write(emitted)
+					f.held, f.prefix = append(f.held[:0], prefix...), prefix
 					return
 				}
 			}
 		}
 		f.leadDone = true
 		f.emitLeadPrefix(out)
+		for _, b := range f.held {
+			f.observeStagePlainByte(b)
+		}
 		out.Write(f.held)
-		f.held = f.held[:0]
-		f.state = piPlain
+		f.held, f.state = f.held[:0], piPlain
 		f.consume(c, out)
+
 	case piAngle:
-		if len(f.held) < piAngleLimit-1 && (piNameByte(c) || c == '|') {
+		if len(f.held) < piAngleLimit-1 &&
+			(piNameByte(c) || c == '|' ||
+				(!f.toolSuppressionDisabled && len(f.held) == 1 && c == '/') ||
+				(!f.toolSuppressionDisabled && len(f.held) == 2 && f.held[1] == '|' && c == '/')) {
 			f.held = append(f.held, c)
 			return
 		}
 		body := string(f.held[1:])
+		if c == '>' && !f.toolSuppressionDisabled {
+			isStrayToolClose := strings.EqualFold(body, "|/tool_call|") ||
+				(strings.HasPrefix(body, "/") && len(body) > 1 && piToolBlockCloseTag(strings.ToLower(body[1:])) != "")
+			if isStrayToolClose {
+				f.held, f.sawToolTag = f.held[:0], true
+				if f.setextActive {
+					f.setextAborted = true
+				}
+				f.state = piPlain
+				return
+			}
+		}
+		isPrivateTag := !strings.Contains(body, "|") && !strings.HasPrefix(body, "/") && piIsPrivateBlockTag(body)
+		isAllowedToolTag := !isPrivateTag && !strings.Contains(body, "|") && !strings.HasPrefix(body, "/") &&
+			!f.toolSuppressionDisabled && piToolBlockCloseTag(strings.ToLower(body)) != ""
 		if c != '>' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/') &&
-			(piIsPrivateBlockTag(body) || piToolBlockCloseTag(strings.ToLower(body)) != "") {
-			// Attributed or self-closing private/tool tag header: consume
-			// bytes until '>' in piTagAttrs, then suppress to close tag.
-			// Tool headers keep their bytes in held so piXMLToolBlock can
-			// reconstruct/flush them like a bare <tool_call> header.
+			(isPrivateTag || isAllowedToolTag) {
 			lower := strings.ToLower(body)
-			f.tagTool = !piIsPrivateBlockTag(body)
-			if f.tagTool {
-				f.sawToolTag = true
-			}
-			f.attrQuote = 0
-			if f.tagTool {
-				f.closeTag = piToolBlockCloseTag(lower)
-				f.held = append(f.held, c)
-			} else {
-				f.closeTag = "</" + lower + ">"
+			if isPrivateTag {
+				f.onStagePrivateSpan()
 				f.held = f.held[:0]
-			}
-			f.tagLastByte = c
-			f.state = piTagAttrs
-			return
-		}
-		core := strings.Trim(body, "|")
-		if c == '>' && core != "" && !strings.Contains(core, "|") && (body[0] == '|' || body[len(body)-1] == '|') {
-			leadingPipe := body[0] == '|'
-			lowerCore := strings.ToLower(core)
-			f.held = f.held[:0]
-			if f.angleSuppress {
-				f.angleSuppress = false
-				switch lowerCore {
-				case "channel":
-					f.state = piChannelName
-					f.channelBuf = f.channelBuf[:0]
-					f.hasChannel = false
-					f.channelPrivate = false
-				case "end", "return", "final":
-					f.state = piPlain
-					f.hasChannel = false
-					f.channelPrivate = false
-				default:
-					f.state = piSuppressChannel
-				}
+				f.priv.reset()
+				f.priv.openXMLAttrs(lower, c)
+				f.state = piPrivate
 				return
 			}
-			f.state = piPlain
-			if leadingPipe {
-				switch lowerCore {
-				case "channel":
-					f.state = piChannelName
-					f.channelBuf = f.channelBuf[:0]
-					f.hasChannel = false
-					f.channelPrivate = false
-					return
-				case "message":
-					if f.hasChannel {
-						private := f.channelPrivate
-						f.hasChannel = false
-						f.channelPrivate = false
-						if private {
-							f.state = piSuppressChannel
-						}
-						return
-					}
-					return
-				case "end", "return", "final":
-					// Delimiters are consumed cleanly without skipping
-					// subsequent public prose.
-					return
-				default:
-					if piPrivateDirectTokens[lowerCore] {
-						// Direct private special token (<|analysis|>, ...):
-						// suppress like a private channel payload until an
-						// explicit public/final boundary.
-						f.state = piSuppressChannel
-						f.hasChannel = false
-						f.channelPrivate = true
-						return
-					}
-					f.state = piSkipName
-				}
-			}
-			return
-		}
-		if c == '>' && piIsPrivateBlockTag(body) {
-			f.held = f.held[:0]
-			if f.angleSuppress {
-				f.angleSuppress = false
-				f.state = piSuppressChannel
-				return
-			}
-			f.closeTag = "</" + strings.ToLower(body) + ">"
-			f.privStack = []string{strings.ToLower(body)}
-			f.privPendingName = ""
-			f.privMismatch = false
-			f.privPendingOpen = false
-			f.state = piPrivateBlock
+			f.attrQuote, f.closeTag = 0, piToolBlockCloseTag(lower)
+			f.held = append(f.held, c)
+			f.tagLastByte, f.state = c, piTagAttrs
 			return
 		}
 		if c == '>' {
-			if closeTag := piToolBlockCloseTag(strings.ToLower(body)); closeTag != "" {
-				if f.angleSuppress {
+			if lowerCore, leadingPipe, ok := piParsePipeToken(body); ok {
+				if !(leadingPipe && lowerCore == "tool_call" && f.toolSuppressionDisabled) {
+					rawAngle := f.held
 					f.held = f.held[:0]
-					f.angleSuppress = false
-					f.state = piSuppressChannel
+					switch {
+					case lowerCore == "channel":
+						f.onStagePrivateSpan()
+						f.priv.reset()
+						f.priv.openChannelHeader()
+						f.state = piPrivate
+					case lowerCore == "message" || piIsHarmonyBoundaryCore(lowerCore):
+						f.state = piPlain
+					case leadingPipe && lowerCore == "tool_call":
+						f.specialToolDepth, f.specialToolOverflow, f.specialToolRawOverflow = 1, false, false
+						f.specialRaw = append(append(f.specialRaw[:0], rawAngle...), '>')
+						f.resetToolPayloadTracking()
+						f.state = piSpecialToolBlock
+					case piIsHarmonyPrivateDirectCore(lowerCore):
+						f.onStagePrivateSpan()
+						f.priv.reset()
+						f.priv.openDirectChannel()
+						f.state = piPrivate
+					case leadingPipe:
+						f.state = piSkipName
+					default:
+						f.state = piPlain
+					}
 					return
 				}
+			}
+		}
+		if c == '>' && isPrivateTag {
+			f.held = f.held[:0]
+			f.onStagePrivateSpan()
+			f.priv.reset()
+			f.priv.openXML(strings.ToLower(body))
+			f.state = piPrivate
+			return
+		}
+		if c == '>' && !f.toolSuppressionDisabled {
+			lower := strings.ToLower(body)
+			if closeTag := piToolBlockCloseTag(lower); closeTag != "" {
 				f.held = append(f.held, c)
-				f.closeTag = closeTag
-				f.toolOverflow = false
-				f.sawToolTag = true
-				f.privStack = []string{strings.ToLower(body)}
-				f.privPendingName = ""
-				f.privMismatch = false
-				f.privPendingOpen = false
+				f.closeTag, f.toolOverflow = closeTag, false
+				f.toolXMLStack = append(f.toolXMLStack[:0], lower)
+				f.toolXMLMismatch, f.toolXMLPendingOpen, f.toolXMLPendingName = false, false, ""
+				f.resetToolPayloadTracking()
 				f.state = piXMLToolBlock
 				return
 			}
 		}
-		// The bounded angle candidate may contain a trailing call prefix.
 		held := f.held
 		f.held = nil
-		if f.angleSuppress {
-			f.angleSuppress = false
-			f.state = piSuppressChannel
-			return
-		}
-		f.state = piPlain
-		f.leadDone = true
+		f.observeStagePlainByte('<')
+		f.state, f.leadDone = piPlain, true
 		f.emitLeadPrefix(out)
 		out.WriteByte('<')
 		for _, b := range held[1:] {
 			f.consume(b, out)
 		}
 		f.consume(c, out)
+
+	case piSpecialToolBlock:
+		f.consumeSpecialToolBlock(c, out)
+
 	case piXMLToolBlock:
-		f.held = append(f.held, c)
-		if f.privPendingOpen {
-			if f.attrQuote != 0 {
-				if c == f.attrQuote {
-					f.attrQuote = 0
-					f.tagLastByte = c
-				}
-				f.trimXMLHeld()
-				return
-			}
-			if c == '\'' || c == '"' {
-				f.attrQuote = c
-				f.tagLastByte = c
-				f.trimXMLHeld()
-				return
-			}
-			if c != '>' {
-				f.tagLastByte = c
-			} else {
-				f.privPendingOpen = false
-				if piToolTagNames[f.privPendingName] {
-					f.sawToolTag = true
-				}
-				if f.tagLastByte != '/' {
-					if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
-						f.privMismatch = true
-						f.toolOverflow = true
-					} else {
-						f.privStack = append(f.privStack, f.privPendingName)
-					}
-				}
-				f.privPendingName = ""
-			}
-			f.trimXMLHeld()
-			return
-		}
-		if name, ok := piPrivateCloseSuffix(f.held); ok {
-			if !f.privMismatch {
-				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
-					f.privStack = f.privStack[:n-1]
-					if len(f.privStack) == 0 {
-						f.held = f.held[:0]
-						f.closeTag = ""
-						f.toolOverflow = false
-						f.privPendingName = ""
-						f.state = piPlain
-						return
-					}
-				} else {
-					f.privMismatch = true
-					f.toolOverflow = true
-				}
-			}
-			f.trimXMLHeld()
-			return
-		}
-		if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
-			if exact {
-				if piToolTagNames[name] {
-					f.sawToolTag = true
-				}
-				if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
-					f.privMismatch = true
-					f.toolOverflow = true
-				} else {
-					f.privStack = append(f.privStack, name)
-				}
-			} else {
-				f.privPendingOpen = true
-				f.privPendingName = name
-				f.attrQuote = 0
-				f.tagLastByte = c
-			}
-			f.trimXMLHeld()
-			return
-		}
-		if !f.toolOverflow && len(f.held) >= piToolBlockLimit {
-			f.toolOverflow = true
-		}
-		f.trimXMLHeld()
+		f.consumeXMLToolBlock(c, out)
+
 	case piSkipName:
 		if !piNameByte(c) {
 			f.state = piPlain
 			f.consume(c, out)
 		}
-	case piPrivateBlock:
-		f.held = append(f.held, c)
-		if f.privPendingOpen {
-			if f.attrQuote != 0 {
-				if c == f.attrQuote {
-					f.attrQuote = 0
-					f.tagLastByte = c
-				}
-				f.trimPrivateWindow()
-				return
-			}
-			if c == '\'' || c == '"' {
-				f.attrQuote = c
-				f.tagLastByte = c
-				f.trimPrivateWindow()
-				return
-			}
-			if c != '>' {
-				f.tagLastByte = c
-			} else {
-				f.privPendingOpen = false
-				if piToolTagNames[f.privPendingName] {
-					f.sawToolTag = true
-				}
-				if f.tagLastByte != '/' {
-					if len(f.privStack) >= piPrivateMaxDepth {
-						f.privMismatch = true
-					} else {
-						f.privStack = append(f.privStack, f.privPendingName)
-					}
-				}
-				f.privPendingName = ""
-			}
-			f.trimPrivateWindow()
-			return
+
+	case piPrivate:
+		replay, reconsume, _ := f.priv.step(c)
+		if f.priv.sawToolTag {
+			f.sawToolTag = true
 		}
-		if name, ok := piPrivateCloseSuffix(f.held); ok {
-			if !f.privMismatch {
-				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
-					f.privStack = f.privStack[:n-1]
-					if len(f.privStack) == 0 {
-						f.held = f.held[:0]
-						f.closeTag = ""
-						f.privPendingName = ""
-						f.state = piPlain
-						return
-					}
-				} else {
-					// Mismatched close: sticky fail-closed suppression
-					// through EOF (never resume public output).
-					f.privMismatch = true
-				}
-			}
-			f.trimPrivateWindow()
-			return
-		}
-		if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
-			if exact {
-				if piToolTagNames[name] {
-					f.sawToolTag = true
-				}
-				if len(f.privStack) >= piPrivateMaxDepth {
-					f.privMismatch = true
-				} else {
-					f.privStack = append(f.privStack, name)
-				}
-			} else {
-				f.privPendingOpen = true
-				f.privPendingName = name
-				f.attrQuote = 0
-				f.tagLastByte = c
-			}
-			f.trimPrivateWindow()
-			return
-		}
-		f.trimPrivateWindow()
-	case piChannelName:
-		if len(f.channelBuf) == 0 && (len(f.channelRuneBuf) > 0 || c >= 0x80) {
-			// Buffer complete UTF-8 runes across chunks and skip ALL
-			// whitespace/Cf runes (U+0085, U+200B, U+00A0, U+3000, ...)
-			// before the channel name, reusing the chunk-safe decoder.
-			f.channelRuneBuf = append(f.channelRuneBuf, c)
-			if !utf8.FullRune(f.channelRuneBuf) {
-				return
-			}
-			r, _ := utf8.DecodeRune(f.channelRuneBuf)
-			buf := f.channelRuneBuf
-			f.channelRuneBuf = nil
-			if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
-				return
-			}
-			// First visible rune: finalize an empty channel name and
-			// replay the rune bytes as public plain text.
-			f.hasChannel = true
-			f.channelPrivate = false
-			f.state = piPlain
-			for _, b := range buf {
+		if !f.priv.isActive() {
+			f.lastWasCR, f.state = false, piPlain
+			for _, b := range replay {
 				f.consume(b, out)
 			}
-			return
-		}
-		if len(f.channelBuf) == 0 && unicode.IsSpace(rune(c)) {
-			// Skip whitespace between <|channel|> and the channel name so
-			// "<|channel|> analysis<|message|>" is the private channel.
-			return
-		}
-		if piNameByte(c) {
-			if len(f.channelBuf) < 128 {
-				f.channelBuf = append(f.channelBuf, c)
+			if reconsume {
+				f.consume(c, out)
 			}
-			return
 		}
-		name := strings.ToLower(string(f.channelBuf))
-		f.channelBuf = f.channelBuf[:0]
-		f.hasChannel = true
-		f.channelPrivate = name != "" && name != "final"
-		if c == '<' {
-			f.state = piAngle
-			f.angleSuppress = false
-			f.held = append(f.held[:0], c)
-			return
-		}
-		if f.channelPrivate {
-			f.state = piSuppressChannel
-			return
-		}
-		f.state = piPlain
-		f.consume(c, out)
-	case piSuppressChannel:
-		if c == '<' {
-			f.state = piAngle
-			f.angleSuppress = true
-			f.held = append(f.held[:0], c)
-		}
+
 	case piLeadJSON:
 		f.consumeLeadJSON(c, out)
+
 	case piTagAttrs:
-		if f.tagTool {
-			f.held = append(f.held, c)
-			if f.toolOverflow {
-				if len(f.held) > piPrivateWindowLimit {
-					trim := len(f.held) - piPrivateWindowLimit
-					copy(f.held, f.held[trim:])
-					f.held = f.held[:piPrivateWindowLimit]
-				}
-			} else if len(f.held) >= piToolBlockLimit {
-				f.toolOverflow = true
-				if len(f.held) > piPrivateWindowLimit {
-					trim := len(f.held) - piPrivateWindowLimit
-					copy(f.held, f.held[trim:])
-					f.held = f.held[:piPrivateWindowLimit]
-				}
+		f.held = append(f.held, c)
+		if f.toolOverflow {
+			if len(f.held) > piPrivateWindowLimit {
+				trim := len(f.held) - piPrivateWindowLimit
+				copy(f.held, f.held[trim:])
+				f.held = f.held[:piPrivateWindowLimit]
+			}
+		} else if len(f.held) >= piToolBlockLimit {
+			f.toolOverflow = true
+			if len(f.held) > piPrivateWindowLimit {
+				trim := len(f.held) - piPrivateWindowLimit
+				copy(f.held, f.held[trim:])
+				f.held = f.held[:piPrivateWindowLimit]
 			}
 		}
-		// Track single/double quotes across chunks: '>' and '/>' are only
-		// recognized outside quotes; an unclosed quote stays in piTagAttrs.
 		if f.attrQuote != 0 {
 			if c == f.attrQuote {
-				f.attrQuote = 0
-				f.tagLastByte = c
+				f.attrQuote, f.tagLastByte = 0, c
 			}
 			return
 		}
 		if c == '\'' || c == '"' {
-			f.attrQuote = c
-			f.tagLastByte = c
+			f.attrQuote, f.tagLastByte = c, c
 			return
 		}
 		if c == '>' {
-			if f.angleSuppress {
-				f.angleSuppress = false
-				f.held = f.held[:0]
-				f.tagTool = false
-				f.toolOverflow = false
-				f.state = piSuppressChannel
-			} else if f.tagLastByte == '/' {
-				f.held = f.held[:0]
-				f.closeTag = ""
-				f.tagTool = false
-				f.toolOverflow = false
-				f.state = piPlain
-			} else if f.tagTool {
-				f.tagTool = false
-				f.sawToolTag = true
-				f.privStack = []string{strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")}
-				f.privPendingName = ""
-				f.privMismatch = false
-				f.privPendingOpen = false
-				f.state = piXMLToolBlock
+			if f.tagLastByte == '/' {
+				f.recordClosedToolBlock(f.held, f.toolOverflow)
+				f.held, f.closeTag, f.toolOverflow = f.held[:0], "", false
+				f.lastWasCR, f.state = false, piPlain
 			} else {
-				f.held = f.held[:0]
-				f.privStack = []string{strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")}
-				f.privPendingName = ""
-				f.privMismatch = false
-				f.privPendingOpen = false
-				f.state = piPrivateBlock
+				toolName := strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")
+				f.toolXMLStack = append(f.toolXMLStack[:0], toolName)
+				f.toolXMLMismatch, f.toolXMLPendingOpen, f.toolXMLPendingName = false, false, ""
+				f.resetToolPayloadTracking()
+				f.state = piXMLToolBlock
 			}
 			return
 		}
 		f.tagLastByte = c
+
 	case piObject:
 		f.held = append(f.held, c)
 		if f.escaped {
@@ -1058,212 +1264,8 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.objectByte(c)
 		if f.depth == 0 {
-			f.held = f.held[:0]
-			f.state = piPlain
+			f.held, f.state = f.held[:0], piPlain
 		}
-	}
-}
-
-var piLeadControlKeys = map[string]bool{
-	"action": true, "no_reply": true, "tool_call": true, "tool_calls": true,
-	"tool": true, "tool_name": true, "function_call": true, "function": true,
-	"name": true, "arguments": true, "args": true, "type": true,
-	"content": true, "input": true, "parameters": true,
-}
-
-func piLeadJSONIsControl(raw []byte) bool {
-	var envelope map[string]any
-	if json.Unmarshal(raw, &envelope) != nil {
-		return false
-	}
-	for _, key := range []string{"action", "no_reply", "tool_call", "tool_calls", "tool", "tool_name", "function_call"} {
-		if _, ok := envelope[key]; ok {
-			return true
-		}
-	}
-	if _, ok := envelope["name"]; ok {
-		for _, key := range []string{"arguments", "args", "input", "parameters"} {
-			if _, present := envelope[key]; present {
-				return true
-			}
-		}
-	}
-	if typ, _ := envelope["type"].(string); typ == "tool_call" || typ == "function_call" {
-		return true
-	}
-	return false
-}
-
-func (f *piMarkupFilter) completeLeadJSON(out *strings.Builder) {
-	held := f.held
-	f.held = nil
-	f.state = piPlain
-	f.depth = 0
-	f.bracket = 0
-	f.quoted = false
-	f.escaped = false
-	f.leadKeyString = false
-	f.leadPendingKey = false
-	control := f.leadJSONControl
-	overflow := f.leadOverflow
-	f.leadJSONControl = false
-	f.leadOverflow = false
-	if f.leadEmitControl {
-		out.Write(held)
-		return
-	}
-	if control || overflow || piLeadJSONIsControl(held) {
-		return
-	}
-	out.Write(held)
-}
-
-// consumeLeadJSON holds a leading candidate JSON object in full until its
-// closing brace returns depth to zero or EOF. A sticky flag records any
-// decoded top-level control key at any position; objects exceeding the
-// safe cap switch to bounded suppression (bytes dropped, fail closed)
-// instead of ever flushing unresolved JSON.
-func (f *piMarkupFilter) consumeLeadJSON(c byte, out *strings.Builder) {
-	if !f.leadOverflow {
-		f.held = append(f.held, c)
-		if len(f.held) > piLeadJSONLimit {
-			f.leadOverflow = true
-			f.held = nil
-			f.leadKeyBuf = nil
-			f.leadKey = ""
-			f.leadPendingKey = false
-			f.leadKeyString = false
-		}
-	}
-	if f.quoted {
-		if f.leadKeyString {
-			f.leadKeyBuf = append(f.leadKeyBuf, c)
-		}
-		if f.escaped {
-			f.escaped = false
-			return
-		}
-		if c == '\\' {
-			f.escaped = true
-			return
-		}
-		if c == '"' {
-			f.quoted = false
-			if f.leadKeyString {
-				f.leadKeyString = false
-				if len(f.leadKeyBuf) >= 2 {
-					decoded, _ := piDecodeJSONStringContent(string(f.leadKeyBuf[1 : len(f.leadKeyBuf)-1]))
-					f.leadKey = decoded
-				} else {
-					f.leadKey = ""
-				}
-				f.leadPendingKey = true
-				f.leadKeyBuf = f.leadKeyBuf[:0]
-			}
-		}
-		return
-	}
-	switch c {
-	case '"':
-		f.quoted = true
-		f.escaped = false
-		f.leadKeyString = !f.leadOverflow && f.depth == 1 && f.bracket == 0 && f.leadExpectKey
-		if f.leadKeyString {
-			f.leadKeyBuf = append(f.leadKeyBuf[:0], c)
-		}
-	case '{':
-		f.depth++
-	case '}':
-		f.depth--
-		if f.depth == 0 {
-			f.completeLeadJSON(out)
-		}
-	case '[':
-		f.bracket++
-	case ']':
-		if f.bracket > 0 {
-			f.bracket--
-		}
-	case ',':
-		if f.depth == 1 && f.bracket == 0 {
-			f.leadExpectKey = true
-			f.leadPendingKey = false
-		}
-	case ':':
-		if f.depth == 1 && f.bracket == 0 {
-			f.leadExpectKey = false
-			if f.leadPendingKey {
-				f.leadPendingKey = false
-				if piLeadControlKeys[f.leadKey] {
-					f.leadJSONControl = true
-				}
-			}
-		}
-	}
-}
-
-// piToolTagNames are XML tool tags sharing the unified suppression stack
-// with private reasoning tags (one case-insensitive depth-32 stack).
-var piToolTagNames = map[string]bool{
-	"tool_call": true, "tool_response": true, "function_call": true, "invoke": true,
-}
-
-var piUnifiedTagNames = []string{
-	"think", "thinking", "scratchpad", "thought", "reasoning", "analysis",
-	"tool_call", "tool_response", "function_call", "invoke",
-}
-
-func piUnifiedCloseTag(name string) string {
-	if piIsPrivateBlockTag(name) {
-		return "</" + name + ">"
-	}
-	return piToolBlockCloseTag(name)
-}
-
-func piPrivateCloseSuffix(held []byte) (string, bool) {
-	for _, name := range piUnifiedTagNames {
-		tag := piUnifiedCloseTag(name)
-		if tag != "" && len(held) >= len(tag) && strings.EqualFold(string(held[len(held)-len(tag):]), tag) {
-			return name, true
-		}
-	}
-	return "", false
-}
-
-func piPrivateOpenSuffix(held []byte) (string, bool, bool) {
-	for _, name := range piUnifiedTagNames {
-		exact := "<" + name + ">"
-		if len(held) >= len(exact) && strings.EqualFold(string(held[len(held)-len(exact):]), exact) {
-			return name, true, true
-		}
-		if len(held) >= len(name)+2 {
-			suffix := string(held[len(held)-(len(name)+2):])
-			last := suffix[len(suffix)-1]
-			if strings.EqualFold(suffix[:len(suffix)-1], "<"+name) &&
-				(last == ' ' || last == '\t' || last == '\n' || last == '\r' || last == '/') {
-				return name, false, true
-			}
-		}
-	}
-	return "", false, false
-}
-
-func (f *piMarkupFilter) trimXMLHeld() {
-	if !f.toolOverflow && len(f.held) >= piToolBlockLimit {
-		f.toolOverflow = true
-	}
-	if f.toolOverflow && len(f.held) > piPrivateWindowLimit {
-		trim := len(f.held) - piPrivateWindowLimit
-		copy(f.held, f.held[trim:])
-		f.held = f.held[:piPrivateWindowLimit]
-	}
-}
-
-func (f *piMarkupFilter) trimPrivateWindow() {
-	if len(f.held) > piPrivateWindowLimit {
-		trim := len(f.held) - piPrivateWindowLimit
-		copy(f.held, f.held[trim:])
-		f.held = f.held[:piPrivateWindowLimit]
 	}
 }
 
