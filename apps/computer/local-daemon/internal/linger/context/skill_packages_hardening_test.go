@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func TestSafeSkillPathAndExtractRejectUnifiedDOSLeadingSpaceControlBeforeDiskWrite(t *testing.T) {
@@ -199,4 +201,105 @@ func TestFetchManifestAndEnsureRejectReservedSkillPackageNameBeforeFetchOrCache(
 			t.Fatalf("benign skill projection failed: got=%q err=%v", got, err)
 		}
 	})
+}
+
+func TestASCIIOnlyDOSFoldingAcceptsTurkishDotlessIAndMatchesWorkspaceParity(t *testing.T) {
+	t.Parallel()
+
+	// Turkish dotless i (U+0131) must NOT fold to ASCII 'I' during Windows DOS
+	// device checks; context must match workspace and actual Win32 ASCII rules.
+	allowedSegments := []string{
+		"con\u0131n",
+		"con\u0131n.md",
+		"con\u0131n$",
+	}
+	for _, seg := range allowedSegments {
+		if isWindowsReservedDeviceName(seg) {
+			t.Errorf("isWindowsReservedDeviceName(%q) = true, want false", seg)
+		}
+		if workspace.IsUnsafeWindowsPathSegment(seg) {
+			t.Errorf("workspace.IsUnsafeWindowsPathSegment(%q) = true, want false", seg)
+		}
+	}
+
+	allowedRelPaths := []string{
+		"con\u0131n",
+		"con\u0131n.md",
+		"references/con\u0131n.md",
+	}
+	for _, rel := range allowedRelPaths {
+		if err := validateWindowsRelativePath(rel); err != nil {
+			t.Errorf("validateWindowsRelativePath(%q) unexpected err: %v", rel, err)
+		}
+		if !safeSkillPath(rel) {
+			t.Errorf("safeSkillPath(%q) = false, want true", rel)
+		}
+	}
+
+	// ASCII reserved DOS names must remain 100% rejected across context and workspace.
+	rejectedRelPaths := []string{
+		"references/conin.md",
+		"references/CONIN.md",
+		"references/conout.md",
+		"references/COM0.md",
+		"references/LPT0.md",
+		"CONIN",
+		"conin",
+		"CONOUT",
+		"COM0",
+		"LPT0",
+		" CON",
+		" NUL",
+		" COM1",
+	}
+	for _, rel := range rejectedRelPaths {
+		if err := validateWindowsRelativePath(rel); err == nil {
+			t.Errorf("validateWindowsRelativePath(%q) = nil, want error", rel)
+		}
+		if safeSkillPath(rel) {
+			t.Errorf("safeSkillPath(%q) = true, want false", rel)
+		}
+		leaf := rel
+		if idx := strings.LastIndexByte(rel, '/'); idx >= 0 {
+			leaf = rel[idx+1:]
+		}
+		if !workspace.IsUnsafeWindowsPathSegment(leaf) {
+			t.Errorf("workspace.IsUnsafeWindowsPathSegment(%q) = false, want true", leaf)
+		}
+	}
+
+	// End-to-end extraction and ViewStore.Ensure projection for references/con\u0131n.md.
+	const manifestBody = "---\nname: unicode-dotless\n---\nDotless i skill\n"
+	const refBody = "Turkish dotless i reference content\n"
+	const refPath = "references/con\u0131n.md"
+
+	archive := skillArchive(t, []zipEntry{
+		{name: "SKILL.md", body: manifestBody},
+		{name: refPath, body: refBody},
+	})
+	extracted, err := extractSkillPackage(archive, filepath.Join(t.TempDir(), "files"))
+	if err != nil {
+		t.Fatalf("extractSkillPackage(%q) unexpected err: %v", refPath, err)
+	}
+	if len(extracted) != 2 {
+		t.Fatalf("extractSkillPackage file count = %d, want 2", len(extracted))
+	}
+	digest := skillPackageDigest(extracted)
+
+	content := newTestContent(t)
+	store := openTestStore(t)
+	var calls atomic.Int32
+	source := ContentSource{ContentURL: content.url(), FetchSkillPackage: skillFetcher(archive, &calls)}
+	skills := []Skill{{PackageName: "unicode-dotless", ManifestID: "manifest_demo", PackageSHA256: digest}}
+	viewDigest := content.publish(t, "context-dotless", "runtime-1", nil, nil, skills)
+
+	record, err := store.Ensure(t.Context(), testRequest("context-dotless", viewDigest), source)
+	if err != nil {
+		t.Fatalf("ViewStore.Ensure(%q) failed: %v", refPath, err)
+	}
+	projectedRef := filepath.Join(record.WorkspacePath, ".agents", "skills", "unicode-dotless", filepath.FromSlash(refPath))
+	gotRef, err := os.ReadFile(projectedRef)
+	if err != nil || string(gotRef) != refBody {
+		t.Fatalf("projected %q = (%q, %v), want %q", refPath, gotRef, err, refBody)
+	}
 }
