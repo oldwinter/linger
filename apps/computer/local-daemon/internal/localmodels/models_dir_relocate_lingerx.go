@@ -266,7 +266,11 @@ func (r *DirRelocator) Preflight(ctx context.Context, targetDir string) (Relocat
 	if ferr != nil {
 		return RelocationPreflight{}, fmt.Errorf("%w: cannot check free space on target drive", ErrRelocationInvalidPath)
 	}
-	if !sameFS && freeBytes < uint64(bytesTotal)+relocationSafetyMarginBytes {
+	requiredFreeBytes, rerr := relocationRequiredFreeBytes(bytesTotal, relocationSafetyMarginBytes)
+	if rerr != nil {
+		return RelocationPreflight{}, rerr
+	}
+	if !sameFS && freeBytes < requiredFreeBytes {
 		return RelocationPreflight{}, ErrRelocationInsufficientSpace
 	}
 	return RelocationPreflight{
@@ -959,9 +963,12 @@ func copyFileStreaming(ctx context.Context, src, dest string, info os.FileInfo, 
 	if !current.Mode().IsRegular() || !sameRelocationIdentity(output, current) {
 		return copiedFileRecord{}, fmt.Errorf("staging file changed during copy: %s", dest)
 	}
-	if total < source.Size() && current.Size() == total {
-		// Discard a known short write only if the original still matches.
-		if original, err := os.Lstat(src); err == nil && sameRelocationFile(source, original) {
+	copyFailed := copyErr != nil || syncErr != nil || closeErr != nil || total != source.Size() || current.Size() != total
+	if copyFailed {
+		// Remove our incomplete or size-mismatched staging file whenever the
+		// source path still exists on disk so corrupt partial copies never
+		// linger in staging or block staging directory cleanup.
+		if original, err := os.Lstat(src); err == nil && original.Mode().IsRegular() {
 			_ = os.Remove(dest)
 		}
 	}
@@ -1045,11 +1052,18 @@ func listTreeFiles(ctx context.Context, root string) (map[string]os.FileInfo, er
 }
 
 func sha256OfFile(ctx context.Context, path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := openNoFollowReadOnly(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("path is not a regular file")
+	}
 	h := sha256.New()
 	buf := make([]byte, 128*1024)
 	for {
