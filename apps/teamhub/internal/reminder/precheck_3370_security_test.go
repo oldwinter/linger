@@ -602,3 +602,167 @@ func TestPrecheck3370BenignReadOnlyControlsNoFalsePositives(t *testing.T) {
 		})
 	})
 }
+
+func TestPrecheck3370R2CodexFindingsClosed(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX symlinks and git binary")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+	cleanOutside := filepath.Join(outer, "r2_unused_outside")
+	mustWriteFile3213(t, filepath.Join(cleanOutside, "note.txt"), "outside\n", 0o600)
+
+	t.Run("p2_ambiguous_branch_and_tag_rejected", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(outer, "r2_ambiguous_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "readme.md"), "v1\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "readme.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+		c1 := runGitFixtureOut(t, repo, fixtureEnv, "rev-parse", "HEAD")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "tag", "release", c1)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "update-ref", "refs/remotes/origin/main", c1)
+
+		mustWriteFile3213(t, filepath.Join(repo, "readme.md"), "v2\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:31:00 +0000", "add", "readme.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:31:00 +0000", "commit", "-qm", "c2")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:31:00 +0000", "branch", "release")
+
+		// Even without outside symlinks, --follow must reject ambiguous refnames.
+		runnersNoSym := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllRejected(t, runnersNoSym, "rem_3370_r2_ambig_follow", []string{
+			"git log --follow -1 --oneline release -- readme.md && false",
+			"git log --follow HEAD ^release -- readme.md && false",
+			"git log --follow release..HEAD -- readme.md && false",
+		})
+
+		if symErr := os.Symlink(cleanOutside, filepath.Join(repo, "unused_link")); symErr != nil {
+			t.Fatalf("symlink unused_link: %v", symErr)
+		}
+
+		// Repo setting core.warnAmbiguousRefs=false must not suppress detection.
+		runGitFixtureCmd(t, repo, fixtureEnv, "config", "core.warnAmbiguousRefs", "false")
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllRejected(t, runners, "rem_3370_r2_ambig_sym", []string{
+			"git log -1 --oneline release -- readme.md",
+			"git log HEAD ^release",
+			"git log release..HEAD",
+			"git show release:readme.md",
+		})
+
+		// Fully disambiguated refs and normal main + origin/main remain allowed.
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r2_ambig_disambig", []string{
+			"git log -1 --oneline refs/heads/release -- readme.md",
+			"git log -1 --oneline refs/tags/release -- readme.md",
+			"git log -1 --oneline main -- readme.md",
+		})
+	})
+
+	t.Run("p3_1_unresolvable_rev_before_double_dash_rejected", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(outer, "r2_pre_dd_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "readme.md"), "hello\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "readme.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+		if symErr := os.Symlink(cleanOutside, filepath.Join(repo, "unused_link")); symErr != nil {
+			t.Fatalf("symlink unused_link: %v", symErr)
+		}
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllRejected(t, runners, "rem_3370_r2_pre_dd_rej", []string{
+			"git log nonexistent -- readme.md",
+			"git diff nonexistent -- readme.md",
+			"git show nonexistent -- readme.md",
+			"git grep hello nonexistent -- readme.md",
+		})
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r2_pre_dd_ok", []string{
+			"git log -1 --oneline HEAD -- readme.md",
+			"git log -1 --oneline -- readme.md",
+		})
+	})
+
+	t.Run("p3_2_unresolvable_dot_range_rejected_in_clean_repo", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(outer, "r2_clean_range_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "readme.md"), "get v1\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "readme.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+		mustWriteFile3213(t, filepath.Join(repo, "readme.md"), "get v2\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:31:00 +0000", "add", "readme.md")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:31:00 +0000", "commit", "-qm", "c2")
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllRejected(t, runners, "rem_3370_r2_range_rej", []string{
+			"git show nonexistent..HEAD",
+			"git diff nonexistent..HEAD",
+			"git grep get nonexistent..HEAD",
+			"git ls-tree nonexistent..HEAD",
+			"git show HEAD..nonexistent",
+			"git diff HEAD...nonexistent",
+			"git grep get HEAD...nonexistent",
+			"git ls-tree HEAD...nonexistent",
+		})
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r2_range_ok", []string{
+			"git diff HEAD~1..HEAD",
+			"git show HEAD~1..HEAD",
+		})
+	})
+
+	t.Run("p3_3_grep_post_double_dash_caret_filename_allowed", func(t *testing.T) {
+		t.Parallel()
+		const envCanary = "R2_GREP_CARET_ENV_CANARY_3370"
+		repo := filepath.Join(outer, "r2_grep_caret_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "^notes.txt"), "get caret line\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, ".env"), "SECRET="+envCanary+"\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "-f", "^notes.txt", ".env")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+		envBlob := runGitFixtureOut(t, repo, fixtureEnv, "rev-parse", "HEAD:.env")
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r2_grep_caret_ok", []string{
+			"git grep get -- '^notes.txt'",
+			"git grep -e get -- '^notes.txt'",
+			"git grep -- get -- '^notes.txt'",
+			"git grep get HEAD -- '^notes.txt'",
+		})
+		// Leading `--` before pattern only ends options; raw blob OIDs stay blocked.
+		assertPrecheck3240AllRejected(t, runners, "rem_3370_r2_grep_opt_dd_blob", []string{
+			"git grep -- . " + envBlob + " && false",
+			"git grep -- -- " + envBlob + " && false",
+		}, envCanary)
+	})
+
+	t.Run("p3_4_status_and_ls_files_special_filenames_with_unused_symlink_allowed", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(outer, "r2_pathspec_subcmds_repo")
+		mustWriteFile3213(t, filepath.Join(repo, "draft.txt~"), "draft\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "v1..v2.md"), "range-like filename\n", 0o600)
+		mustWriteFile3213(t, filepath.Join(repo, "^notes.txt"), "get caret with sym\n", 0o600)
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "init", "-q", "-b", "main")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "add", "draft.txt~", "v1..v2.md", "^notes.txt")
+		runGitFixtureDated3370(t, repo, fixtureEnv, "2025-06-15 12:30:00 +0000", "commit", "-qm", "c1")
+		if symErr := os.Symlink(cleanOutside, filepath.Join(repo, "unused_link")); symErr != nil {
+			t.Fatalf("symlink unused_link: %v", symErr)
+		}
+
+		runners := newPrecheck3213Runners(repo)
+		assertPrecheck3240AllPass(t, runners, "rem_3370_r2_pathspec_ok", []string{
+			"git status --short draft.txt~",
+			"git status --short v1..v2.md",
+			"git ls-files v1..v2.md",
+			"git ls-files draft.txt~",
+			"git ls-tree HEAD v1..v2.md",
+			"git show HEAD:v1..v2.md",
+			"git grep get -- '^notes.txt'",
+		})
+	})
+}

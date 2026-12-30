@@ -595,8 +595,108 @@ func isGitRevLikeOperand(arg string) bool {
 		strings.Contains(arg, "..")
 }
 
+// gitSubcommandTakesRevisionOperands reports whether a read-only Git
+// subcommand accepts revision/object operands before `--`, excluding pure
+// pathspec or ref-pattern commands (`status`, `ls-files`, `branch`, `show-ref`).
+func gitSubcommandTakesRevisionOperands(subcommand string) bool {
+	switch subcommand {
+	case "status", "ls-files", "branch", "show-ref":
+		return false
+	default:
+		return true
+	}
+}
+
+// gitGrepPrePathspecOperands extracts the `<rev>...` operands from `git grep`
+// arguments before the pathspec `--` separator. In Git's `grep` grammar, a
+// `--` appearing before any pattern only ends options rather than starting
+// pathspecs; operands after that pattern remain revision/object candidates
+// until a subsequent `--`.
+func gitGrepPrePathspecOperands(subArgs []string) (operands []string, hasPathspecSep bool) {
+	afterOptions := false
+	expectPathVal := false
+	expectNonPathVal := false
+	hasPattern := false
+
+	for _, arg := range subArgs {
+		if expectPathVal {
+			expectPathVal = false
+			continue
+		}
+		if expectNonPathVal {
+			expectNonPathVal = false
+			continue
+		}
+		if !afterOptions {
+			if arg == "--" {
+				if hasPattern {
+					return operands, true
+				}
+				afterOptions = true
+				continue
+			}
+			if arg == "--end-of-options" {
+				afterOptions = true
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				if name, _, hasEq := strings.Cut(arg, "="); hasEq {
+					if isGitLongFlagPrefix("--regexp", name, 5) {
+						hasPattern = true
+					}
+					continue
+				}
+				if isGitSeparatePathValueFlag(arg) {
+					expectPathVal = true
+					continue
+				}
+				setsPattern, needsNext := parseGitGrepOption(arg)
+				if setsPattern {
+					hasPattern = true
+				}
+				if needsNext {
+					expectNonPathVal = true
+				}
+				continue
+			}
+		} else if hasPattern && arg == "--" {
+			return operands, true
+		}
+
+		if !hasPattern {
+			hasPattern = true
+			continue
+		}
+		operands = append(operands, arg)
+	}
+	return operands, false
+}
+
+func collectGitOutsideSymlinkOperandSpecs(inv parsedReadOnlyGitInvocation) (operands []string, requireRev bool) {
+	if !gitSubcommandTakesRevisionOperands(inv.subcommand) {
+		return nil, false
+	}
+	switch inv.subcommand {
+	case "grep":
+		return gitGrepPrePathspecOperands(inv.subArgs)
+	case "ls-tree":
+		if len(inv.preDoubleDashArgs) == 0 {
+			return nil, false
+		}
+		return inv.preDoubleDashArgs[:1], true
+	case "cat-file":
+		if operand, ok := gitCatFileObjectOperand(inv); ok {
+			return []string{operand}, true
+		}
+		return inv.preDoubleDashArgs, inv.hasDoubleDash
+	default:
+		return inv.preDoubleDashArgs, inv.hasDoubleDash
+	}
+}
+
 func collectGitHistoryRevCandidates(inv parsedReadOnlyGitInvocation) []string {
-	seen := make(map[string]struct{}, len(inv.preDoubleDashArgs)+1)
+	operands, _ := collectGitOutsideSymlinkOperandSpecs(inv)
+	seen := make(map[string]struct{}, len(operands)+1)
 	var out []string
 	add := func(cand string) {
 		trimmed := strings.TrimSpace(strings.TrimPrefix(cand, "^"))
@@ -621,7 +721,13 @@ func collectGitHistoryRevCandidates(inv parsedReadOnlyGitInvocation) []string {
 		add(raw)
 	}
 	add("HEAD")
-	for _, arg := range inv.preDoubleDashArgs {
+	for _, arg := range operands {
+		if rev, _, isIndexStage, isRevPath := splitGitRevPathSpec(arg); isRevPath {
+			if !isIndexStage {
+				add(rev)
+			}
+			continue
+		}
 		if left, right, isRange := splitGitDotRange(arg); isRange {
 			addOperand(left)
 			addOperand(right)
@@ -638,11 +744,14 @@ func runGitRevsOnlyProbe(
 	env []string,
 	arg string,
 ) (oids []string, ok, timedOut, canceled bool) {
-	probeArgs := []string{"rev-parse", "--revs-only", "--no-flags", "--end-of-options", arg}
+	// Force core.warnAmbiguousRefs=true and merge stderr so any refname
+	// ambiguity warning (regardless of repo config or locale) fails the strict
+	// lower-hex OID check and rejects fail-closed.
+	probeArgs := []string{"-c", "core.warnAmbiguousRefs=true", "rev-parse", "--revs-only", "--no-flags", "--end-of-options", arg}
 	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
 	cmd.Dir, cmd.Env = topLevel, env
 	out := &limitedPrecheckBuffer{limit: 4096}
-	code, to, canc, err := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+	code, to, canc, err := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrToStdout, out)
 	if to || canc {
 		return nil, false, to, canc
 	}
@@ -672,6 +781,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 	execPath, topLevel string,
 	env []string,
 	arg string,
+	requireRev bool,
 	checkedCands map[string]struct{},
 ) (shas []string, ok, timedOut, canceled bool) {
 	trimmed := strings.TrimSpace(arg)
@@ -679,6 +789,20 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		return nil, false, false, false
 	}
 	checkedCands[trimmed] = struct{}{}
+	if rev, _, isIndexStage, isRevPath := splitGitRevPathSpec(trimmed); isRevPath {
+		if isIndexStage {
+			return nil, true, false, false
+		}
+		sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, rev)
+		if to || canc {
+			return nil, false, to, canc
+		}
+		if !valid {
+			return nil, false, false, false
+		}
+		checkedCands[strings.TrimSpace(rev)] = struct{}{}
+		return []string{sha}, true, false, false
+	}
 	if left, right, isRange := splitGitDotRange(trimmed); isRange {
 		if left == "" && right == "" {
 			return nil, false, false, false
@@ -691,7 +815,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 			if strings.HasPrefix(side, "^") || strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
 				return nil, false, false, false
 			}
-			sha, valid, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, side)
+			sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, side)
 			if to || canc {
 				return nil, false, to, canc
 			}
@@ -703,26 +827,12 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		}
 		return shas, true, false, false
 	}
-	if rev, _, isIndexStage, isRevPath := splitGitRevPathSpec(trimmed); isRevPath {
-		if isIndexStage {
-			return nil, true, false, false
-		}
-		sha, valid, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, rev)
-		if to || canc {
-			return nil, false, to, canc
-		}
-		if !valid {
-			return nil, false, false, false
-		}
-		checkedCands[strings.TrimSpace(rev)] = struct{}{}
-		return []string{sha}, true, false, false
-	}
 	if strings.HasPrefix(trimmed, "^") {
 		inner := trimmed[1:]
 		if inner == "" || strings.HasPrefix(inner, "^") {
 			return nil, false, false, false
 		}
-		sha, valid, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, inner)
+		sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, inner)
 		if to || canc {
 			return nil, false, to, canc
 		}
@@ -741,13 +851,13 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		return nil, false, false, false
 	}
 	if len(oids) == 0 {
-		if isGitRevLikeOperand(trimmed) {
+		if requireRev || isGitRevLikeOperand(trimmed) {
 			return nil, false, false, false
 		}
 		return nil, true, false, false
 	}
 	for _, oid := range oids {
-		sha, valid, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, oid)
+		sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, oid)
 		if to || canc {
 			return nil, false, to, canc
 		}
@@ -771,9 +881,10 @@ func verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
 		return true, false, false
 	}
 
-	validRevs := make([]string, 0, len(inv.preDoubleDashArgs)+1)
-	seenRev := make(map[string]struct{}, len(inv.preDoubleDashArgs)+1)
-	checkedCands := make(map[string]struct{}, len(inv.preDoubleDashArgs)+2)
+	operands, requireRev := collectGitOutsideSymlinkOperandSpecs(inv)
+	validRevs := make([]string, 0, len(operands)+1)
+	seenRev := make(map[string]struct{}, len(operands)+1)
+	checkedCands := make(map[string]struct{}, len(operands)+2)
 	addRev := func(sha string) {
 		if sha == "" {
 			return
@@ -785,11 +896,11 @@ func verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
 		validRevs = append(validRevs, sha)
 	}
 
-	// Resolve every pre-`--` positional operand fail-closed whenever outside
+	// Resolve every pre-`--` revision operand fail-closed whenever outside
 	// symlink directories exist, never silently dropping unverified rev specs.
-	for _, arg := range inv.preDoubleDashArgs {
+	for _, arg := range operands {
 		operandSHAs, ok, to, canc := resolveConfinedGitOutsideSymlinkOperandSHAs(
-			runCtx, parentCtx, execPath, topLevel, env, arg, checkedCands,
+			runCtx, parentCtx, execPath, topLevel, env, arg, requireRev, checkedCands,
 		)
 		if to || canc {
 			return false, to, canc
@@ -804,16 +915,19 @@ func verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
 	}
 
 	// Include HEAD (when present) and any extracted revision candidates from
-	// inv.preDoubleDashArgs; unborn repos have no HEAD commit yet and stay
-	// allowed when rev-list --all --reflog is empty.
+	// inv; unborn repos have no HEAD commit yet and stay allowed when rev-list
+	// --all --reflog is empty, while any ambiguous ref fails closed.
 	for _, cand := range collectGitHistoryRevCandidates(inv) {
 		if _, already := checkedCands[cand]; already {
 			continue
 		}
 		checkedCands[cand] = struct{}{}
-		sha, valid, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, cand)
+		sha, valid, ambiguous, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, cand)
 		if to || canc {
 			return false, to, canc
+		}
+		if ambiguous {
+			return false, false, false
 		}
 		if valid {
 			addRev(sha)

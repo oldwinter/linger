@@ -683,12 +683,18 @@ func verifyConfinedGitObjectOperands(
 		return verifyCommitOrMissing(trimmed)
 	}
 	verifyRangeSides := func(left, right string) (ok, to, canc bool) {
+		if strings.TrimSpace(left) == "" && strings.TrimSpace(right) == "" {
+			return false, false, false
+		}
 		for _, side := range []string{left, right} {
 			side = strings.TrimSpace(side)
 			if side == "" {
 				continue
 			}
-			sideOK, to, canc := verifyCommitOperand(side)
+			if strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
+				return false, false, false
+			}
+			sideOK, to, canc := verifyRequiredCommit(side)
 			if !sideOK || to || canc {
 				return false, to, canc
 			}
@@ -707,6 +713,9 @@ func verifyConfinedGitObjectOperands(
 			return false, false, false, false
 		}
 		if !isIndexStage {
+			if _, _, isRevRange := splitGitDotRange(rev); isRevRange {
+				return false, false, false, false
+			}
 			revOK, to, canc := verifyCommitOrMissing(rev)
 			if !revOK || to || canc {
 				return false, false, to, canc
@@ -734,20 +743,15 @@ func verifyConfinedGitObjectOperands(
 			(inv.subcommand != "show" || len(inv.lineRangeSpecs) == 0)
 
 		for _, arg := range inv.preDoubleDashArgs {
-			if left, right, isRange := splitGitDotRange(arg); isRange {
-				allConfirmedBlobs = false
-				rangeOK, to, canc := verifyRangeSides(left, right)
-				if !rangeOK || to || canc {
-					return false, false, to, canc
-				}
-				continue
-			}
 			rev, pathPart, isIndexStage, isRevPath := splitGitRevPathSpec(arg)
 			if isRevPath {
 				if !validateGitPathOperandLexical(pathPart) {
 					return false, false, false, false
 				}
 				if !isIndexStage {
+					if _, _, isRevRange := splitGitDotRange(rev); isRevRange {
+						return false, false, false, false
+					}
 					revOK, to, canc := verifyCommitOrMissing(rev)
 					if !revOK || to || canc {
 						return false, false, to, canc
@@ -774,6 +778,14 @@ func verifyConfinedGitObjectOperands(
 				allConfirmedBlobs = false
 				continue
 			}
+			if left, right, isRange := splitGitDotRange(arg); isRange {
+				allConfirmedBlobs = false
+				rangeOK, to, canc := verifyRangeSides(left, right)
+				if !rangeOK || to || canc {
+					return false, false, to, canc
+				}
+				continue
+			}
 
 			allConfirmedBlobs = false
 			argOK, to, canc := verifyCommitOperand(arg)
@@ -784,7 +796,8 @@ func verifyConfinedGitObjectOperands(
 		return true, allConfirmedBlobs, false, false
 
 	case "grep":
-		for _, arg := range inv.positionalArgs {
+		grepOperands, _ := gitGrepPrePathspecOperands(inv.subArgs)
+		for _, arg := range grepOperands {
 			if left, right, isRange := splitGitDotRange(arg); isRange {
 				rangeOK, to, canc := verifyRangeSides(left, right)
 				if !rangeOK || to || canc {
@@ -813,11 +826,16 @@ func verifyConfinedGitObjectOperands(
 				return false, false, false, false
 			}
 			if !isIndexStage {
+				if _, _, isRevRange := splitGitDotRange(rev); isRevRange {
+					return false, false, false, false
+				}
 				revOK, to, canc := verifyCommitOrMissing(rev)
 				if !revOK || to || canc {
 					return false, false, to, canc
 				}
 			}
+		} else if _, _, isRange := splitGitDotRange(treeIsh); isRange {
+			return false, false, false, false
 		}
 		objType, found, to, canc := probeType(treeIsh)
 		if to || canc {

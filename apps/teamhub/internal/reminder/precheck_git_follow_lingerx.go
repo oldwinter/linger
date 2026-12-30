@@ -195,7 +195,7 @@ func verifyConfinedGitFollowTarget(
 				return false, false, false
 			}
 		}
-		validRev, to, canc := verifyGitCommitRevOrRange(runCtx, parentCtx, execPath, topLevel, env, rev)
+		validRev, _, to, canc := verifyGitCommitRevOrRange(runCtx, parentCtx, execPath, topLevel, env, rev)
 		if to || canc {
 			return false, to, canc
 		}
@@ -207,11 +207,11 @@ func verifyConfinedGitFollowTarget(
 	// Without `--`, reject a bare commit revision/range passed with no pathspec
 	// (for example `git log --follow HEAD` or `git log --follow HEAD~1..HEAD`).
 	if requireNonRevPath && !inv.hasDoubleDash {
-		isRev, to, canc := verifyGitCommitRevOrRange(runCtx, parentCtx, execPath, topLevel, env, followPath)
+		isRev, isAmbiguous, to, canc := verifyGitCommitRevOrRange(runCtx, parentCtx, execPath, topLevel, env, followPath)
 		if to || canc {
 			return false, to, canc
 		}
-		if isRev {
+		if isRev || isAmbiguous {
 			return false, false, false
 		}
 	}
@@ -405,15 +405,15 @@ func verifyGitCommitRevOrRange(
 	execPath, topLevel string,
 	env []string,
 	rev string,
-) (valid, timedOut, canceled bool) {
+) (valid, ambiguous, timedOut, canceled bool) {
 	trimmed := strings.TrimSpace(rev)
 	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsRune(trimmed, ':') {
-		return false, false, false
+		return false, false, false, false
 	}
 	if strings.HasPrefix(trimmed, "^") {
 		inner := trimmed[1:]
 		if inner == "" || strings.HasPrefix(inner, "^") || strings.Contains(inner, "..") {
-			return false, false, false
+			return false, false, false, false
 		}
 		return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, inner)
 	}
@@ -428,21 +428,21 @@ func verifyGitCommitRevOrRange(
 		if (left == "" && right == "") || strings.HasPrefix(right, ".") ||
 			strings.HasPrefix(left, "^") || strings.HasPrefix(right, "^") ||
 			strings.Contains(left, "..") || strings.Contains(right, "..") {
-			return false, false, false
+			return false, false, false, false
 		}
 		if left != "" {
-			ok, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, left)
+			ok, amb, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, left)
 			if !ok || to || canc {
-				return false, to, canc
+				return false, amb, to, canc
 			}
 		}
 		if right != "" {
-			ok, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, right)
+			ok, amb, to, canc := verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, right)
 			if !ok || to || canc {
-				return false, to, canc
+				return false, amb, to, canc
 			}
 		}
-		return true, false, false
+		return true, false, false, false
 	}
 	return verifyGitSingleCommitRev(runCtx, parentCtx, execPath, topLevel, env, trimmed)
 }
@@ -452,9 +452,9 @@ func verifyGitSingleCommitRev(
 	execPath, topLevel string,
 	env []string,
 	rev string,
-) (valid, timedOut, canceled bool) {
-	_, valid, timedOut, canceled = resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, rev)
-	return valid, timedOut, canceled
+) (valid, ambiguous, timedOut, canceled bool) {
+	_, valid, ambiguous, timedOut, canceled = resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, rev)
+	return valid, ambiguous, timedOut, canceled
 }
 
 func resolveGitSingleCommitSHA(
@@ -462,26 +462,32 @@ func resolveGitSingleCommitSHA(
 	execPath, topLevel string,
 	env []string,
 	rev string,
-) (sha string, valid, timedOut, canceled bool) {
+) (sha string, valid, ambiguous, timedOut, canceled bool) {
 	if rev == "" || strings.HasPrefix(rev, "-") || strings.ContainsRune(rev, '\x00') || hasUnbracketedGitColon(rev) {
-		return "", false, false, false
+		return "", false, false, false, false
 	}
-	probeArgs := []string{"rev-parse", "--verify", "--end-of-options", rev + "^{commit}"}
+	// Force core.warnAmbiguousRefs=true and merge stderr so any refname
+	// ambiguity warning (regardless of repo config or locale) fails the strict
+	// lower-hex SHA check and rejects fail-closed.
+	probeArgs := []string{"-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", rev + "^{commit}"}
 	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
 	cmd.Dir, cmd.Env = topLevel, env
-	out := &limitedPrecheckBuffer{limit: 256}
-	code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+	out := &limitedPrecheckBuffer{limit: 512}
+	code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrToStdout, out)
 	if to || canc {
-		return "", false, to, canc
+		return "", false, false, to, canc
 	}
-	if execErr != nil || code != 0 || out.Truncated() {
-		return "", false, false, false
+	if execErr != nil || code != 0 {
+		return "", false, false, false, false
+	}
+	if out.Truncated() {
+		return "", false, true, false, false
 	}
 	sha = strings.TrimSpace(string(out.Bytes()))
 	if len(sha) < 40 || !isLowerHexString(sha) {
-		return "", false, false, false
+		return "", false, true, false, false
 	}
-	return sha, true, false, false
+	return sha, true, false, false, false
 }
 
 func isGitFollowCommitFilterSeparateValueFlag(arg string) bool {
