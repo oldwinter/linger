@@ -1,6 +1,12 @@
 import "@/app/library-surface.css";
 
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 
 import { useTabIndicator } from "@/components/ui/tab-indicator";
 import { cn } from "@/lib/cn";
@@ -19,10 +25,45 @@ export function UnderlineTabs<K extends string>({
   onChange: (id: K) => void;
   value: K;
 }) {
-  const { tabRef, indicator } = useTabIndicator(value);
+  const rowRef = useRef<HTMLDivElement>(null);
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [maskImage, setMaskImage] = useState<string>();
   const selectedIndex = items.findIndex((item) => item.id === value);
   const hasSelected = selectedIndex >= 0;
+
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row) return;
+    const measure = () => {
+      const left = row.scrollLeft > 1;
+      const right = row.scrollWidth - row.clientWidth - row.scrollLeft > 1;
+      const start = left ? "transparent, black 24px" : "black";
+      const end = right
+        ? `black ${row.clientWidth - 24}px, transparent`
+        : "black";
+      setMaskImage(
+        left || right
+          ? `linear-gradient(to right, ${start}, ${end})`
+          : undefined,
+      );
+    };
+    measure();
+    row.addEventListener("scroll", measure, { passive: true });
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(measure);
+    observer?.observe(row);
+    for (const button of buttonRefs.current) {
+      if (button) observer?.observe(button);
+    }
+    return () => {
+      row.removeEventListener("scroll", measure);
+      observer?.disconnect();
+    };
+  }, [items]);
+
+  const { tabRef, indicator } = useTabIndicator(value);
 
   useEffect(() => {
     if (selectedIndex < 0) return;
@@ -61,10 +102,12 @@ export function UnderlineTabs<K extends string>({
       className={cn(
         // Tabs that do not fit scroll sideways; the bar under them would read
         // as part of the underline, so it stays hidden.
-        "workspace-file-tabs relative flex max-w-full gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        "workspace-file-tabs relative flex max-w-full overflow-x-auto sm:gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         className,
       )}
+      ref={rowRef}
       role="tablist"
+      style={{ maskImage, scrollPaddingInline: 24 }}
     >
       {items.map((item, index) => {
         const selected = item.id === value;
@@ -72,7 +115,7 @@ export function UnderlineTabs<K extends string>({
         return (
           <button
             aria-selected={selected}
-            className="workspace-view-tab inline-flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap px-3 text-sm font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0 sm:h-9"
+            className="workspace-view-tab inline-flex min-h-10 min-w-8 shrink-0 items-center gap-1.5 whitespace-nowrap px-1.5 text-[13px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0 sm:h-9 sm:px-3 sm:text-sm"
             key={item.id}
             onClick={() => onChange(item.id)}
             onKeyDown={(event) => handleKeyDown(event, index)}

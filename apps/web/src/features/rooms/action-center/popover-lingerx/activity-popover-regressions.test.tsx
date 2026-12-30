@@ -5043,9 +5043,10 @@ describe("Activity Popover regressions (Codex Round 4)", () => {
       </QueryClientProvider>,
     );
 
-    const trackingBtn = await screen.findByRole("button", {
+    const trackingRow = {
       name: /^To-do\s*Overdue\s*Verify quarterly invoice/i,
-    });
+    };
+    const trackingBtn = await screen.findByRole("button", trackingRow);
     fireEvent.click(trackingBtn);
     await screen.findByTestId("activity-popover-tracking-view");
 
@@ -5055,9 +5056,7 @@ describe("Activity Popover regressions (Codex Round 4)", () => {
     });
 
     await waitFor(() => {
-      expect(
-        screen.queryByRole("button", { name: /Verify quarterly invoice/i }),
-      ).toBeNull();
+      expect(screen.queryByRole("button", trackingRow)).toBeNull();
     });
 
     // Popover MUST NOT falsely mark the item gone or disable Complete / composer!
