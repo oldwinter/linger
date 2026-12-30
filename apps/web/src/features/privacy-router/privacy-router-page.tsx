@@ -6,7 +6,7 @@ import {
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
@@ -32,6 +32,8 @@ import { useT } from "@/i18n/use-translation";
 
 import { AirlockDryRunTester } from "./airlock-dry-run-tester";
 import { AutoreviewConsoleSection } from "@/features/autoreview/autoreview-console-section";
+import { OutboundBreakerAlertHost } from "@/features/autoreview/outbound-breaker-alert-host";
+import { autoreviewOverviewQueryKey } from "@/features/autoreview/queries";
 import {
   createPrivacyRouterClient,
   type DecisionChoice,
@@ -75,6 +77,7 @@ export function PrivacyRouterPage({
   tenantId: tenantIdProp,
 }: PrivacyRouterPageProps = {}) {
   const t = useT();
+  const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isEveryday = Boolean(interfaceMode?.simple);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -395,6 +398,14 @@ export function PrivacyRouterPage({
               setMutationError(null);
               setDecisionNotice(null);
               void overviewQuery.refetch();
+              if (teamHubRuntime && resolvedTenantId && computerId) {
+                void queryClient.invalidateQueries({
+                  queryKey: autoreviewOverviewQueryKey(
+                    resolvedTenantId,
+                    computerId,
+                  ),
+                });
+              }
             }}
             size="compact"
             tone="secondary"
@@ -580,6 +591,13 @@ export function PrivacyRouterPage({
             sessionAudit={overview.session_audit}
           />
 
+          {teamHubRuntime && resolvedTenantId && computerId ? (
+            <OutboundBreakerAlertHost
+              computerId={computerId}
+              tenantId={resolvedTenantId}
+            />
+          ) : null}
+
           {!isEveryday ? (
             <>
               <details
@@ -608,6 +626,7 @@ export function PrivacyRouterPage({
                     <AutoreviewConsoleSection
                       computerId={computerId}
                       key={`autoreview:${resolvedTenantId}:${computerId}`}
+                      showBreakerAlerts={false}
                       tenantId={resolvedTenantId}
                     />
                   ) : null}

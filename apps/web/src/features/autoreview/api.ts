@@ -47,6 +47,84 @@ const DEFAULT_CIRCUIT_BREAKER = {
   max_requests_per_minute: 15,
 };
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Filters and normalizes outbound circuit-breaker alerts so null, array,
+ * empty-object, missing-target, or duplicate entries never crash rendering or
+ * issue wildcard resets.
+ */
+export function sanitizeAutoReviewBreakerAlerts(
+  raw: unknown,
+): AutoReviewBreakerAlert[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const alerts: AutoReviewBreakerAlert[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const target = nonEmptyString(record.target);
+    if (!target) continue;
+
+    const reason = nonEmptyString(record.reason);
+    const state = nonEmptyString(record.state);
+    const kind = nonEmptyString(record.kind);
+    const cooldownUntil =
+      typeof record.cooldown_until === "string" ? record.cooldown_until : "";
+    const retryAfterUntil =
+      typeof record.retry_after_until === "string"
+        ? record.retry_after_until
+        : undefined;
+    const manualResumeRequired =
+      typeof record.manual_resume_required === "boolean"
+        ? record.manual_resume_required
+        : undefined;
+
+    // Require at least one semantic alert descriptor alongside target so
+    // malformed placeholder objects cannot produce broken alerts.
+    if (
+      !reason &&
+      !state &&
+      !kind &&
+      manualResumeRequired !== true &&
+      cooldownUntil.trim().length === 0 &&
+      (!retryAfterUntil || retryAfterUntil.trim().length === 0)
+    ) {
+      continue;
+    }
+
+    const source = nonEmptyString(record.source);
+    const dedupeKey = `${source ?? "daemon"}:${target}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    alerts.push({
+      ...(record as unknown as AutoReviewBreakerAlert),
+      can_manual_reset: record.can_manual_reset !== false,
+      cooldown_until: cooldownUntil,
+      ...(kind ? { kind: kind as AutoReviewBreakerAlert["kind"] } : {}),
+      last_status_code:
+        typeof record.last_status_code === "number" &&
+        Number.isFinite(record.last_status_code)
+          ? record.last_status_code
+          : undefined,
+      manual_resume_required: manualResumeRequired,
+      reason: (reason ?? "") as AutoReviewBreakerAlert["reason"],
+      retry_after_until: retryAfterUntil,
+      source,
+      ...(state ? { state: state as AutoReviewBreakerAlert["state"] } : {}),
+      target,
+    });
+  }
+
+  return alerts;
+}
+
 /**
  * Normalizes Auto-review overview payloads so Go-nil slices or omitted nested
  * objects never crash Settings -> Privacy & Safety.
@@ -62,15 +140,12 @@ export function normalizeAutoReviewOverview(
           (
             cat,
           ): cat is AutoReviewOverviewResponse["autonomy_categories"][number] =>
-            Boolean(cat) && typeof cat === "object",
+            Boolean(cat) && typeof cat === "object" && !Array.isArray(cat),
         )
       : [],
-    circuit_breaker_alerts: Array.isArray(raw?.circuit_breaker_alerts)
-      ? raw.circuit_breaker_alerts.filter(
-          (alert): alert is AutoReviewBreakerAlert =>
-            Boolean(alert) && typeof alert === "object",
-        )
-      : [],
+    circuit_breaker_alerts: sanitizeAutoReviewBreakerAlerts(
+      raw?.circuit_breaker_alerts,
+    ),
     config: {
       ...(raw?.config ?? {}),
       circuit_breaker: {

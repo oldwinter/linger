@@ -4,8 +4,7 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -13,26 +12,25 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
-import {
-  TeamHubError,
-  TeamHubTransportError,
-} from "@/features/teamhub/teamhub-error";
-import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 
-import {
-  type AutoReviewClient,
-  type AutoReviewEvaluateResponse,
-  type AutoReviewOverviewResponse,
-  createAutoReviewClient,
-  normalizeAutoReviewOverview,
+import type {
+  AutoReviewClient,
+  AutoReviewEvaluateResponse,
+  AutoReviewOverviewResponse,
 } from "./api";
 import { formatAutoreviewCategoryLabel } from "./autoreview-category-label";
 import { autoreviewMessages as m } from "./autoreview.messages";
 import { OutboundBreakerAlertBanner } from "./outbound-breaker-alert-banner";
+import {
+  autoreviewOverviewQueryKey,
+  formatAutoReviewError,
+  useAutoreviewClient,
+  useAutoreviewOverview,
+  useResetOutboundBreaker,
+} from "./queries";
 
 const SURFACE_OPTIONS = [
   { id: "all", label: m.ruleSurfaceAll },
@@ -60,53 +58,17 @@ function boundaryLabel(
   }
 }
 
-function formatAutoReviewError(err: unknown, t: Translate): string {
-  if (err instanceof TeamHubTransportError) {
-    return t(m.errorNetworkUnreachable);
-  }
-  if (err instanceof TeamHubError) {
-    switch (err.code) {
-      case "AUTOREVIEW_EVALUATE_FAILED":
-        return t(m.errorEvaluateFailed);
-      case "AUTOREVIEW_DAEMON_SYNC_FAILED":
-        return t(m.errorConfigSyncFailed);
-      case "AUTOREVIEW_RULE_SAVE_FAILED":
-        return t(m.errorRuleSaveFailed);
-      case "AUTOREVIEW_RULE_DELETE_FAILED":
-        return t(m.errorRuleDeleteFailed);
-      case "AUTOREVIEW_NON_LOOPBACK_ENDPOINT":
-        return t(m.errorNonLoopbackEndpoint);
-      case "AUTOREVIEW_INVALID":
-      case "INVALID_REQUEST":
-        return t(m.errorInvalidRequest);
-      case "POLICY_LOCKED":
-      case "AUTOREVIEW_POLICY_LOCKED":
-      case "ENTERPRISE_POLICY_LOCKED":
-        return t(m.errorPolicyLocked);
-      case "LOCAL_COMPUTER_OFFLINE":
-        return t(m.errorComputerOffline);
-      case "LOCAL_AI_CONTROL_UNSUPPORTED":
-        return t(m.errorUnsupported);
-      case "LOCAL_AI_CONTROL_TIMEOUT":
-      case "LOCAL_AI_CONTROL_EXPIRED":
-        return t(m.errorTimeout);
-      case "FORBIDDEN":
-        return t(m.errorForbidden);
-      case "SERVICE_UNAVAILABLE":
-      case "BAD_GATEWAY":
-        return t(m.errorEvaluateFailed);
-      default:
-        return err.message || t(m.errorGeneric);
-    }
-  }
-  return errorMessage(err) || t(m.errorGeneric);
-}
-
 export interface AutoreviewConsoleSectionProps {
   readonly tenantId: string;
   readonly computerId: string;
   /** Optional typed client override for unit tests. */
   readonly client?: AutoReviewClient;
+  /**
+   * Controls whether the inline outbound breaker alert banner renders inside
+   * this console. Hosts that hoist the banner above a collapsible fold pass
+   * `false` to prevent duplicate banners.
+   */
+  readonly showBreakerAlerts?: boolean;
 }
 
 /**
@@ -129,36 +91,20 @@ export function AutoreviewConsoleSection(props: AutoreviewConsoleSectionProps) {
 function AutoreviewConsoleSectionBody({
   client: clientOverride,
   computerId,
+  showBreakerAlerts = true,
   tenantId,
 }: AutoreviewConsoleSectionProps) {
   const t = useT();
   const queryClient = useQueryClient();
-  const teamHubRuntime = useOptionalTeamHubRuntime();
-
-  const client = useMemo(() => {
-    if (clientOverride) return clientOverride;
-    if (!teamHubRuntime || !tenantId || !computerId) return null;
-    return createAutoReviewClient(teamHubRuntime.client, tenantId, computerId);
-  }, [clientOverride, computerId, teamHubRuntime, tenantId]);
-
+  const client = useAutoreviewClient(tenantId, computerId, clientOverride);
   const queryKey = useMemo(
-    () => ["autoreview", "overview", tenantId, computerId] as const,
+    () => autoreviewOverviewQueryKey(tenantId, computerId),
     [computerId, tenantId],
   );
-
-  const overviewQuery = useQuery({
-    enabled: Boolean(client),
-    queryFn: () => client!.getOverview(),
-    queryKey,
-    retry: false,
-  });
-
-  const overview = useMemo(
-    () =>
-      overviewQuery.data
-        ? normalizeAutoReviewOverview(overviewQuery.data)
-        : undefined,
-    [overviewQuery.data],
+  const { overview, query: overviewQuery } = useAutoreviewOverview(
+    client,
+    tenantId,
+    computerId,
   );
 
   const [rpmDraft, setRpmDraft] = useState("15");
@@ -175,9 +121,6 @@ function AutoreviewConsoleSectionBody({
     useState<AutoReviewEvaluateResponse | null>(null);
   const [dryRunError, setDryRunError] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [resetBreakerError, setResetBreakerError] = useState<string | null>(
-    null,
-  );
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -191,10 +134,16 @@ function AutoreviewConsoleSectionBody({
   const saveConfigPendingRef = useRef(false);
   const upsertRulePendingRef = useRef(false);
   const deleteRulePendingRef = useRef(false);
-  const resetBreakerPendingRef = useRef(false);
-  const resetBreakerRemainingRef = useRef(0);
   const revokeAutonomyPendingRef = useRef(false);
   const dryRunPendingRef = useRef(false);
+
+  const breakerReset = useResetOutboundBreaker({
+    client,
+    computerId,
+    onResetError: () => setFeedbackNotice(null),
+    onSuccessNotice: (notice) => setFeedbackNotice(notice),
+    tenantId,
+  });
 
   const saveConfigMutation = useMutation({
     mutationFn: () => {
@@ -260,31 +209,6 @@ function AutoreviewConsoleSectionBody({
     },
     onSuccess: () => {
       setFeedbackError(null);
-      void queryClient.invalidateQueries({ queryKey });
-    },
-  });
-
-  const resetBreakerMutation = useMutation({
-    mutationFn: (target?: string) => client!.resetBreaker(target),
-    onMutate: () => {
-      setResetBreakerError(null);
-    },
-    onError: (err) => {
-      setFeedbackNotice(null);
-      setResetBreakerError(formatAutoReviewError(err, t));
-    },
-    onSettled: () => {
-      resetBreakerRemainingRef.current = Math.max(
-        0,
-        resetBreakerRemainingRef.current - 1,
-      );
-      if (resetBreakerRemainingRef.current === 0) {
-        resetBreakerPendingRef.current = false;
-      }
-    },
-    onSuccess: (_res, target) => {
-      setResetBreakerError(null);
-      setFeedbackNotice(t(m.breakerResetNotice, { target: target || "*" }));
       void queryClient.invalidateQueries({ queryKey });
     },
   });
@@ -478,45 +402,15 @@ function AutoreviewConsoleSectionBody({
         </div>
       ) : null}
 
-      <OutboundBreakerAlertBanner
-        alerts={circuitBreakerAlerts}
-        isResetting={resetBreakerMutation.isPending}
-        resetError={resetBreakerError}
-        onResetAll={(targets) => {
-          if (
-            targets.length === 0 ||
-            resetBreakerPendingRef.current ||
-            resetBreakerMutation.isPending
-          ) {
-            return;
-          }
-          resetBreakerPendingRef.current = true;
-          resetBreakerRemainingRef.current = targets.length;
-          void (async () => {
-            try {
-              for (const target of targets) {
-                await resetBreakerMutation.mutateAsync(target);
-              }
-            } catch {
-              // The mutation renders the localized failure inline.
-            } finally {
-              resetBreakerRemainingRef.current = 0;
-              resetBreakerPendingRef.current = false;
-            }
-          })();
-        }}
-        onResetTarget={(target) => {
-          if (
-            resetBreakerPendingRef.current ||
-            resetBreakerMutation.isPending
-          ) {
-            return;
-          }
-          resetBreakerPendingRef.current = true;
-          resetBreakerRemainingRef.current = 1;
-          resetBreakerMutation.mutate(target);
-        }}
-      />
+      {showBreakerAlerts ? (
+        <OutboundBreakerAlertBanner
+          alerts={circuitBreakerAlerts}
+          isResetting={breakerReset.isResetting}
+          onResetAll={breakerReset.resetAll}
+          onResetTarget={breakerReset.resetTarget}
+          resetError={breakerReset.resetError}
+        />
+      ) : null}
 
       {feedbackError ? (
         <FormFeedback tone="danger">{feedbackError}</FormFeedback>

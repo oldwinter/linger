@@ -7,7 +7,10 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime, parseValidTimestamp } from "@/lib/date-format";
 
-import type { AutoReviewBreakerAlert } from "./api";
+import {
+  type AutoReviewBreakerAlert,
+  sanitizeAutoReviewBreakerAlerts,
+} from "./api";
 import { outboundBreakerAlertMessages as m } from "./outbound-breaker-alert.messages";
 
 function isExplicitDenial(alert: AutoReviewBreakerAlert): boolean {
@@ -78,12 +81,7 @@ export function OutboundBreakerAlertBanner({
 }: OutboundBreakerAlertBannerProps) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const safeAlerts = Array.isArray(alerts)
-    ? alerts.filter(
-        (alert): alert is AutoReviewBreakerAlert =>
-          Boolean(alert) && typeof alert === "object",
-      )
-    : [];
+  const safeAlerts = sanitizeAutoReviewBreakerAlerts(alerts);
   const hasCooldown = safeAlerts.some((alert) => !isHalted(alert));
   const resumableAlerts = safeAlerts.filter(
     (alert) => isHalted(alert) && alert.can_manual_reset !== false,
@@ -141,7 +139,12 @@ export function OutboundBreakerAlertBanner({
         {safeAlerts.map((alert) => {
           const explicitDenial = isExplicitDenial(alert);
           const halted = isHalted(alert);
-          const until = alert.retry_after_until || alert.cooldown_until;
+          const until =
+            (typeof alert.retry_after_until === "string" &&
+              alert.retry_after_until) ||
+            (typeof alert.cooldown_until === "string" &&
+              alert.cooldown_until) ||
+            "";
           const parsedUntil = parseValidTimestamp(until);
           const formattedUntil = parsedUntil
             ? formatDateTime(parsedUntil, undefined, locale)
