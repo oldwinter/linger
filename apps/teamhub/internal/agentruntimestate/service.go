@@ -212,9 +212,10 @@ type AgentLocalWorkSettledHook func(ctx context.Context, tenantID, agentActorID 
 // after an Agent Service epoch reset interrupts earlier-epoch Runs.
 type AgentWorkReconcileHook func(ctx context.Context) error
 
-// RunsInterruptedHook reacts after StartEpoch or FinishLocalRun commits one or
-// more failed Local Runs so L2 recovery can classify and schedule eligible work.
-type RunsInterruptedHook func(ctx context.Context, events []InterruptedRunEvent, fromEpochStart bool) error
+// RunsInterruptedHook records interruptions through the supplied queries. The
+// caller owns the transaction for both StartEpoch and FinishLocalRun. Defer
+// in-memory changes and notifications to the returned post-commit callback.
+type RunsInterruptedHook func(ctx context.Context, queries *store.Queries, events []InterruptedRunEvent, fromEpochStart bool) (afterCommit func(), err error)
 
 // OnAgentLocalWorkSettled subscribes a hook invoked when an Agent's local work
 // settles or before a queued Run is claimed while a deferred switch is pending.
@@ -249,8 +250,7 @@ func (s *Service) OnAgentWorkReconcile(hook AgentWorkReconcileHook) {
 	s.hooksMu.Unlock()
 }
 
-// OnRunsInterrupted subscribes a hook invoked after StartEpoch or FinishLocalRun
-// commits failed Runs.
+// OnRunsInterrupted registers a recovery recorder for StartEpoch and FinishLocalRun.
 func (s *Service) OnRunsInterrupted(hook RunsInterruptedHook) {
 	if s == nil || hook == nil {
 		return
@@ -260,19 +260,21 @@ func (s *Service) OnRunsInterrupted(hook RunsInterruptedHook) {
 	s.hooksMu.Unlock()
 }
 
-func (s *Service) notifyRunsInterrupted(ctx context.Context, events []InterruptedRunEvent, fromEpochStart bool) {
-	if s == nil || (len(events) == 0 && !fromEpochStart) {
-		return
-	}
+func (s *Service) recordInterruptions(ctx context.Context, queries *store.Queries, events []InterruptedRunEvent, fromEpochStart bool) ([]func(), error) {
 	s.hooksMu.RLock()
-	hooks := append([]RunsInterruptedHook(nil), s.interruptedHooks...)
+	hooks := slices.Clone(s.interruptedHooks)
 	s.hooksMu.RUnlock()
+	var afterCommit []func()
 	for _, hook := range hooks {
-		if err := hook(ctx, events, fromEpochStart); err != nil {
-			slog.WarnContext(ctx, "agent_runtime_state.runs_interrupted_hook_failed",
-				"from_epoch_start", fromEpochStart, "count", len(events), "error", err)
+		after, err := hook(ctx, queries, events, fromEpochStart)
+		if err != nil {
+			return nil, err
+		}
+		if after != nil {
+			afterCommit = append(afterCommit, after)
 		}
 	}
+	return afterCommit, nil
 }
 
 func (s *Service) hasWorkSettledHooks() bool {

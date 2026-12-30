@@ -27,9 +27,9 @@ func (s *Service) GetSettings(ctx context.Context, tenantID string) (Settings, e
 func (s *Service) getSettingsWithQueries(ctx context.Context, queries *store.Queries, tenantID string) (Settings, error) {
 	row, err := queries.GetRestartResumeSettings(ctx, tenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		now := time.Now().UTC()
-		if dbNow, dbErr := queries.RestartResumeDatabaseNow(ctx); dbErr == nil && dbNow.Valid {
-			now = dbNow.Time.UTC()
+		now, err := s.databaseNow(ctx, queries)
+		if err != nil {
+			return Settings{}, err
 		}
 		return DefaultSettings(tenantID, now), nil
 	}
@@ -116,13 +116,25 @@ func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, ownerActorID
 	default:
 		return ShutdownHint{}, ErrInvalid
 	}
-	queries := store.New(s.pool)
+	// Order reports before assigning database timestamps. Otherwise an
+	// older quit could commit after a newer upgrade was already observed
+	// and retired, making the quit appear current again. Readers never
+	// take this lock, including the shutdown transaction itself.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ShutdownHint{}, err
+	}
+	defer tx.Rollback(ctx)
+	queries := store.New(tx)
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "restart-resume-shutdown|"+trimmedComputer); err != nil {
+		return ShutdownHint{}, err
+	}
 	now, err := queries.RestartResumeDatabaseNow(ctx)
-	if err != nil || !now.Valid {
-		if err != nil {
-			return ShutdownHint{}, err
-		}
-		now = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+	if err != nil {
+		return ShutdownHint{}, err
+	}
+	if !now.Valid {
+		return ShutdownHint{}, ErrInvalid
 	}
 	row, err := queries.InsertRestartResumeShutdownHint(ctx, store.InsertRestartResumeShutdownHintParams{
 		ID:           ids.Prefixed("rshint-"),
@@ -136,6 +148,9 @@ func (s *Service) RecordShutdownHint(ctx context.Context, tenantID, ownerActorID
 		return ShutdownHint{}, ErrNotFound
 	}
 	if err != nil {
+		return ShutdownHint{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return ShutdownHint{}, err
 	}
 	return ShutdownHint{

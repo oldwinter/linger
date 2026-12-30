@@ -31,13 +31,19 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 	if !validEpoch(epoch) {
 		return EpochStart{}, ErrInvalid
 	}
-	var interruptedEvents []InterruptedRunEvent
+	var afterCommit []func()
 	result, err := executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (EpochStart, error) {
+		var interruptedEvents []InterruptedRunEvent
+		previousStart, err := queries.GetInterruptionEpochStart(ctx)
+		if err != nil {
+			return EpochStart{}, err
+		}
 		// Deleting the previous epoch waits for every write that still holds it.
 		if err := queries.ReplaceAgentServiceEpoch(ctx); err != nil {
 			return EpochStart{}, err
 		}
-		if err := markLocalComputersOffline(ctx, queries); err != nil {
+		offline, err := markLocalComputersOffline(ctx, queries)
+		if err != nil {
 			return EpochStart{}, err
 		}
 		if err := queries.InsertAgentServiceEpoch(ctx, epoch); err != nil {
@@ -79,10 +85,16 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 						return EpochStart{}, err
 					}
 					result.InterruptedRunIDs = append(result.InterruptedRunIDs, run.RunID)
+					// Delegated Tasks have their own recovery gate. Use the locked
+					// execution context, never the Run's presentation kind.
+					if owner.ContextKind == "alter_ego" {
+						continue
+					}
 					ev := InterruptedRunEvent{
-						RunID:      run.RunID,
-						ContextKey: run.ContextKey,
-						Terminal:   append(json.RawMessage(nil), interruptedTerminal...),
+						PreviousEpochStart: previousStart.Time,
+						RunID:              run.RunID,
+						ContextKey:         run.ContextKey,
+						Terminal:           append(json.RawMessage(nil), interruptedTerminal...),
 					}
 					if ts, ok := preTimestamps[run.RunID]; ok {
 						if ts.UpdatedAt.Valid {
@@ -105,17 +117,30 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 				return EpochStart{}, err
 			}
 		}
+		if len(result.InterruptedRunIDs) == 0 && len(offline) > 0 {
+			if err := queries.RetireIdleShutdownHints(ctx, offline); err != nil {
+				return EpochStart{}, err
+			}
+		}
 		waiting, err := queries.ListAgentContextsWithQueuedWork(ctx)
 		if err != nil {
 			return EpochStart{}, err
 		}
 		result.WaitingContextKeys = append(result.WaitingContextKeys, waiting...)
+		// A later epoch only sees running work. Never commit an interrupted
+		// terminal without its recovery decision, even partway through a batch.
+		afterCommit, err = s.recordInterruptions(ctx, queries, interruptedEvents, true)
+		if err != nil {
+			return EpochStart{}, err
+		}
 		return result, nil
 	})
 	if err == nil {
 		slog.InfoContext(ctx, "agent_service.epoch_started", "epoch", epoch,
 			"interrupted_runs", len(result.InterruptedRunIDs), "waiting_contexts", len(result.WaitingContextKeys))
-		s.notifyRunsInterrupted(ctx, interruptedEvents, true)
+		for _, after := range afterCommit {
+			after()
+		}
 		s.notifyAgentWorkReconcile(ctx)
 	}
 	return result, err

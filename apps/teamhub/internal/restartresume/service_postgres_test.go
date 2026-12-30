@@ -25,7 +25,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
-func setupIsolatedRestartResumePool(t *testing.T) *pgxpool.Pool {
+func setupIsolatedRestartResumePool(t testing.TB, tracer pgx.QueryTracer) *pgxpool.Pool {
 	t.Helper()
 	controlURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
 	if controlURL == "" {
@@ -64,7 +64,12 @@ func setupIsolatedRestartResumePool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("migrations.Up(%s): %v", dbName, err)
 	}
 
-	pool, err := pgxpool.New(ctx, testDBURL)
+	cfg, err := pgxpool.ParseConfig(testDBURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("connect isolated test db: %v", err)
 	}
@@ -73,7 +78,7 @@ func setupIsolatedRestartResumePool(t *testing.T) *pgxpool.Pool {
 }
 
 type fixtureEnv struct {
-	t            *testing.T
+	t            testing.TB
 	pool         *pgxpool.Pool
 	runtimeState *agentruntimestate.Service
 	svc          *restartresume.Service
@@ -93,7 +98,12 @@ type fixtureEnv struct {
 
 func newFixture(t *testing.T, settleWindow, stagger time.Duration) *fixtureEnv {
 	t.Helper()
-	pool := setupIsolatedRestartResumePool(t)
+	return newTracedFixture(t, settleWindow, stagger, nil)
+}
+
+func newTracedFixture(t testing.TB, settleWindow, stagger time.Duration, tracer pgx.QueryTracer) *fixtureEnv {
+	t.Helper()
+	pool := setupIsolatedRestartResumePool(t, tracer)
 	ctx := t.Context()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -156,11 +166,11 @@ func (f *fixtureEnv) seedBaseEntities(runtimeType, runtimeModel string) {
 	f.mustExec(`INSERT INTO agent_registrations (actor_id, tenant_id, agent_management_id, status, instructions, runtime_model, created_by_actor_id, computer_id, local_runtime_type, workspace_grant_id) VALUES ($1, $2, $3, 'active', 'Help the owner.', $4, $5, $6, $7, 'grant_1')`,
 		f.agentActorID, f.tenantID, f.agentManagementID, runtimeModel, f.humanActorID, f.computerID, runtimeType)
 	f.mustExec(`INSERT INTO rooms (id, tenant_id, name, created_by_actor_id) VALUES ($1, $2, 'General', $3)`, f.roomID, f.tenantID, f.humanActorID)
-	f.mustExec(`INSERT INTO room_members (room_id, actor_id, tenant_id, role, added_by_actor_id, membership_epoch_id) VALUES ($1, $2, $3, 'owner', $2, 'ep_human_1')`, f.roomID, f.humanActorID, f.tenantID)
-	f.mustExec(`INSERT INTO room_members (room_id, actor_id, tenant_id, role, added_by_actor_id, membership_epoch_id) VALUES ($1, $2, $3, 'member', $4, 'ep_agent_1')`, f.roomID, f.agentActorID, f.tenantID, f.humanActorID)
+	f.mustExec(`INSERT INTO room_members (room_id, actor_id, tenant_id, role, added_by_actor_id, membership_epoch_id) VALUES ($1, $2, $3, 'owner', $2, 'ep_' || $2::text)`, f.roomID, f.humanActorID, f.tenantID)
+	f.mustExec(`INSERT INTO room_members (room_id, actor_id, tenant_id, role, added_by_actor_id, membership_epoch_id) VALUES ($1, $2, $3, 'member', $4, 'ep_' || $2::text)`, f.roomID, f.agentActorID, f.tenantID, f.humanActorID)
 
 	f.contextKey = "meta:" + f.agentManagementID + ":" + f.roomID
-	f.mustExec(`INSERT INTO agent_execution_contexts (context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind) VALUES ($1, $2, $3, $4, 'meta', 'active', $5, 'ep_agent_1', 'collaboration')`,
+	f.mustExec(`INSERT INTO agent_execution_contexts (context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind) VALUES ($1, $2, $3, $4, 'meta', 'active', $5, 'ep_' || $3::text, 'collaboration')`,
 		f.contextKey, f.tenantID, f.agentActorID, f.agentManagementID, f.roomID)
 }
 

@@ -233,16 +233,18 @@ func localComputerChanged(previous, current store.RuntimeLocalComputer) (bool, e
 
 // markLocalComputersOffline records that no Computer is connected: a newly
 // started Agent Service process holds no Runner connection.
-func markLocalComputersOffline(ctx context.Context, queries *store.Queries) error {
+func markLocalComputersOffline(ctx context.Context, queries *store.Queries) ([]string, error) {
 	computers, err := queries.MarkAgentRuntimeLocalComputersOffline(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	ids := make([]string, len(computers))
 	owners := make([]LocalComputerOwner, len(computers))
 	for index, computer := range computers {
+		ids[index] = computer.ComputerID
 		owners[index] = LocalComputerOwner{TenantID: computer.OwnerTenantID, OwnerActorID: computer.OwnerActorID}
 	}
-	return publishLocalComputerChanges(ctx, queries, owners...)
+	return ids, publishLocalComputerChanges(ctx, queries, owners...)
 }
 
 func (s *Service) RemoveLocalComputer(ctx context.Context, input LocalComputerCredentialInput) (string, error) {
