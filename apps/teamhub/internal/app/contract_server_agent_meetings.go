@@ -19,7 +19,7 @@ var (
 	agentMeetingCaptureIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
-func (a *App) authorizeAgentMeetings(c *gin.Context, tool string) (agentauth.Authorization, bool) {
+func (a *App) authorizeAgentMeetingsAccess(c *gin.Context, tool string) (agentauth.Authorization, bool) {
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
 		return agentauth.Authorization{}, false
@@ -29,6 +29,14 @@ func (a *App) authorizeAgentMeetings(c *gin.Context, tool string) (agentauth.Aut
 		err = agentauth.ErrForbidden
 	}
 	if a.writeAgentAuthError(c, "authorize meetings command", err) {
+		return agentauth.Authorization{}, false
+	}
+	return auth, true
+}
+
+func (a *App) authorizeAgentMeetings(c *gin.Context, tool string) (agentauth.Authorization, bool) {
+	auth, ok := a.authorizeAgentMeetingsAccess(c, tool)
+	if !ok {
 		return agentauth.Authorization{}, false
 	}
 	if a.memory == nil {
@@ -100,7 +108,7 @@ func (a *App) listAgentMeetings(c *gin.Context) {
 // regenerateAgentMeetingSummary queues regeneration of one unavailable meeting
 // summary for the Agent's owner.
 func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
-	auth, ok := a.authorizeAgentMeetings(c, "regenerate_meeting_summary")
+	auth, ok := a.authorizeAgentMeetingsAccess(c, "regenerate_meeting_summary")
 	if !ok {
 		return
 	}
@@ -142,6 +150,10 @@ func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
 			return
 		}
+	}
+	if a.memory == nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Personal Memory is not configured")
+		return
 	}
 	result, err := a.memory.RegenerateMeetingSummary(c.Request.Context(), auth.TenantID, auth.UserArtifactOwnerActorID, input.CaptureId)
 	if err != nil {

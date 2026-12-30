@@ -438,11 +438,40 @@ LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: ListOwnerFinalizedMeetingsInRange :many
 WITH member_rooms AS MATERIALIZED (
-    SELECT room.id, room.parent_room_id
+    SELECT
+        room.id,
+        room.parent_room_id,
+        membership.membership_epoch_id,
+        membership.joined_at,
+        coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
+        (
+            coalesce(parent_floor.floor_room_seq, 0) > 0
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = membership.room_id
+                      AND prior_departure.actor_id = membership.actor_id
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_membership
+                    WHERE prior_membership.room_id = membership.room_id
+                      AND prior_membership.event_type IN ('room.member.added', 'room.member.removed')
+                      AND prior_membership.resource_id = membership.actor_id
+                      AND prior_membership.room_seq <= parent_floor.floor_room_seq
+                )
+            )
+        )::boolean AS has_parent_rejoin_floor
     FROM public.room_members membership
     JOIN public.rooms room
       ON room.id = membership.room_id
      AND room.tenant_id = membership.tenant_id
+    LEFT JOIN public.room_membership_event_floors parent_floor
+      ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+     AND parent_floor.room_id = membership.room_id
     WHERE membership.actor_id = sqlc.arg(owner_actor_id)::text
       AND membership.tenant_id = sqlc.arg(tenant_id)::text
       AND room.deleted_at IS NULL
@@ -457,11 +486,32 @@ WITH member_rooms AS MATERIALIZED (
       )
 ),
 accessible_rooms AS (
-    SELECT mr.id AS room_id
+    SELECT
+        mr.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        mr.parent_floor_seq AS target_floor_seq,
+        mr.has_parent_rejoin_floor AS rejoin_floor_active
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
     UNION ALL
-    SELECT thread.id AS room_id
+    SELECT
+        thread.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
+        (
+            mr.has_parent_rejoin_floor
+            OR (
+                coalesce(thread_floor.floor_room_seq, 0) > 0
+                AND EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = mr.id
+                      AND prior_departure.actor_id = sqlc.arg(owner_actor_id)::text
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                )
+            )
+        )::boolean AS rejoin_floor_active
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
@@ -470,6 +520,9 @@ accessible_rooms AS (
      AND thread.tenant_id = sqlc.arg(tenant_id)::text
      AND thread.deleted_at IS NULL
      AND thread.deletion_started_at IS NULL
+    LEFT JOIN public.room_membership_event_floors thread_floor
+      ON thread_floor.membership_epoch_id = mr.membership_epoch_id
+     AND thread_floor.room_id = thread.id
 )
 SELECT
     capture.id,
@@ -488,6 +541,24 @@ JOIN public.capture_sessions capture
  AND capture.tenant_id = sqlc.arg(tenant_id)::text
 WHERE capture.status = 'finalized'
   AND capture.hidden_at IS NULL
+  AND (
+      NOT accessible.rejoin_floor_active
+      OR (
+          capture.created_at >= accessible.floor_joined_at
+          AND (
+              accessible.target_floor_seq = 0
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM public.room_events cap_ev
+                  WHERE cap_ev.room_id = capture.room_id
+                    AND cap_ev.tenant_id = capture.tenant_id
+                    AND cap_ev.event_type = 'capture.session.changed'
+                    AND cap_ev.resource_id = capture.id
+                    AND cap_ev.room_seq <= accessible.target_floor_seq
+              )
+          )
+      )
+  )
   AND NOT EXISTS (
       SELECT 1
       FROM public.hidden_meetings hidden
@@ -502,11 +573,40 @@ LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: ListOwnerActivityDatesSince :many
 WITH member_rooms AS MATERIALIZED (
-    SELECT room.id, room.parent_room_id
+    SELECT
+        room.id,
+        room.parent_room_id,
+        membership.membership_epoch_id,
+        membership.joined_at,
+        coalesce(parent_floor.floor_room_seq, 0)::bigint AS parent_floor_seq,
+        (
+            coalesce(parent_floor.floor_room_seq, 0) > 0
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = membership.room_id
+                      AND prior_departure.actor_id = membership.actor_id
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.room_events prior_membership
+                    WHERE prior_membership.room_id = membership.room_id
+                      AND prior_membership.event_type IN ('room.member.added', 'room.member.removed')
+                      AND prior_membership.resource_id = membership.actor_id
+                      AND prior_membership.room_seq <= parent_floor.floor_room_seq
+                )
+            )
+        )::boolean AS has_parent_rejoin_floor
     FROM public.room_members membership
     JOIN public.rooms room
       ON room.id = membership.room_id
      AND room.tenant_id = membership.tenant_id
+    LEFT JOIN public.room_membership_event_floors parent_floor
+      ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+     AND parent_floor.room_id = membership.room_id
     WHERE membership.tenant_id = sqlc.arg(tenant_id)::text
       AND membership.actor_id = sqlc.arg(owner_actor_id)::text
       AND room.deleted_at IS NULL
@@ -521,11 +621,32 @@ WITH member_rooms AS MATERIALIZED (
       )
 ),
 accessible_capture_rooms AS (
-    SELECT mr.id AS room_id
+    SELECT
+        mr.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        mr.parent_floor_seq AS target_floor_seq,
+        mr.has_parent_rejoin_floor AS rejoin_floor_active
     FROM member_rooms mr
     WHERE mr.parent_room_id IS NULL
     UNION ALL
-    SELECT thread.id AS room_id
+    SELECT
+        thread.id AS room_id,
+        mr.joined_at AS floor_joined_at,
+        coalesce(thread_floor.floor_room_seq, 0)::bigint AS target_floor_seq,
+        (
+            mr.has_parent_rejoin_floor
+            OR (
+                coalesce(thread_floor.floor_room_seq, 0) > 0
+                AND EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states prior_departure
+                    WHERE prior_departure.room_id = mr.id
+                      AND prior_departure.actor_id = sqlc.arg(owner_actor_id)::text
+                      AND prior_departure.left_at IS NOT NULL
+                      AND prior_departure.participation_epoch_id IS DISTINCT FROM mr.membership_epoch_id
+                )
+            )
+        )::boolean AS rejoin_floor_active
     FROM member_rooms mr
     JOIN public.rooms thread
       ON thread.parent_room_id = mr.id
@@ -534,6 +655,9 @@ accessible_capture_rooms AS (
      AND thread.tenant_id = sqlc.arg(tenant_id)::text
      AND thread.deleted_at IS NULL
      AND thread.deletion_started_at IS NULL
+    LEFT JOIN public.room_membership_event_floors thread_floor
+      ON thread_floor.membership_epoch_id = mr.membership_epoch_id
+     AND thread_floor.room_id = thread.id
 )
 SELECT activity_date::date AS activity_date, count(*)::bigint AS event_count
 FROM (
@@ -565,7 +689,25 @@ FROM (
      AND capture.status = 'finalized'
      AND capture.hidden_at IS NULL
      AND capture.created_at >= sqlc.arg(since_at)::timestamptz
-    WHERE NOT EXISTS (
+    WHERE (
+        NOT accessible.rejoin_floor_active
+        OR (
+            capture.created_at >= accessible.floor_joined_at
+            AND (
+                accessible.target_floor_seq = 0
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_events cap_ev
+                    WHERE cap_ev.room_id = capture.room_id
+                      AND cap_ev.tenant_id = capture.tenant_id
+                      AND cap_ev.event_type = 'capture.session.changed'
+                      AND cap_ev.resource_id = capture.id
+                      AND cap_ev.room_seq <= accessible.target_floor_seq
+                )
+            )
+        )
+    )
+      AND NOT EXISTS (
         SELECT 1
         FROM public.hidden_meetings hidden
         WHERE hidden.tenant_id = capture.tenant_id
