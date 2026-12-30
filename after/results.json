@@ -1,0 +1,412 @@
+{
+  "issue": 3061,
+  "capture": "direct",
+  "captured_on": "2026-12-30",
+  "base": "fdc530c02439469fdfdaaf42aac90723d59d31c4",
+  "before_tree": "615ad7ccab1d4e0b7e306af0d93c5b531448d6cf",
+  "applied_candidate": "4016eb4eccde77fd917f4a4aae75f22478958fe2",
+  "after_tree": "a7368c4e166e581e3bcb37878fc6fce72b1dfaac",
+  "trial_tree": null,
+  "patch_sha256": "caac7f671f7af68c75a77ff819fb87d2503b28ebcb827a222f38e5b9a8719e04",
+  "runtime": "Chromium 149.0.7827.55 headless, macOS arm64, Vite 8.1.5 component harness, RoomSecondaryNavigation and TeamHubTestServer with synthetic data.",
+  "conditions": "Desktop layout 260 px, viewport 1280 x 820 at DPR 1. Each capture used a fresh context. Hover 750 ms for previews. Open More actions, Organize, Rename for hints. Expand the pinned snoozed row for widths.",
+  "scope": "Captured from clean base and patched working sources matching the frozen commit. No trial merge captures. No packaged desktop, native AX or manual testing.",
+  "title_source": "Playwright page.title() reads document.title set by resolveShellPageTitle and useRoomWindowTitle in the isolated route. The tooltip name comes from the Chromium accessibility tree.",
+  "contrast": "WCAG relative luminance from computed hint color composited on the measured row background in Canvas sRGB. These are not pure-black background estimates.",
+  "checks": "Validate the image bytes with shasum -a 256 -c screenshots.sha256 from the extracted root. Compare git rev-parse <commit>^{tree} for each commit against the tree IDs. Compare git diff --binary <base> <applied_candidate> | shasum -a 256 with patch_sha256.",
+  "side": "after",
+  "commit": "4016eb4eccde77fd917f4a4aae75f22478958fe2",
+  "tree": "a7368c4e166e581e3bcb37878fc6fce72b1dfaac",
+  "original_result_sha256": "ebd1142a8834fe0ffdd2ccd25cf47dd243dfe06f08e6c47c0901d308916fea24",
+  "version": "149.0.7827.55",
+  "runs": [
+    {
+      "variant": "default",
+      "lang": "zh-CN",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "新 Agent · Sample 的空间",
+      "width": 260,
+      "row": "新 Agent",
+      "side": "为 新 Agent 新建旁聊",
+      "tooltip": "置顶 Room\n新 Agent\n暂无已缓存的消息",
+      "axName": "置顶 Room 新 Agent 暂无已缓存的消息",
+      "ax": "- tooltip \"置顶 Room 新 Agent 暂无已缓存的消息\"",
+      "hint": {
+        "text": "↵ 保存 · Esc 取消",
+        "color": "rgb(107, 106, 95)",
+        "background": "rgb(255, 255, 255)",
+        "fontSize": "12px",
+        "bg": [
+          255,
+          255,
+          255,
+          255
+        ],
+        "fg": [
+          107,
+          106,
+          95,
+          255
+        ],
+        "contrast": 5.451687546675011
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "default",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "新 Agent · Sample 的空间",
+      "width": 260,
+      "row": "新 Agent",
+      "side": "为 新 Agent 新建旁聊",
+      "tooltip": "置顶 Room\n新 Agent\n暂无已缓存的消息",
+      "axName": "置顶 Room 新 Agent 暂无已缓存的消息",
+      "ax": "- tooltip \"置顶 Room 新 Agent 暂无已缓存的消息\"",
+      "hint": {
+        "text": "↵ 保存 · Esc 取消",
+        "color": "rgb(166, 170, 180)",
+        "background": "rgb(37, 40, 48)",
+        "fontSize": "12px",
+        "bg": [
+          37,
+          40,
+          48,
+          255
+        ],
+        "fg": [
+          166,
+          170,
+          180,
+          255
+        ],
+        "contrast": 6.337708684513297
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "default",
+      "lang": "en",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "New Agent · Sample's space",
+      "width": 260,
+      "row": "New Agent",
+      "side": "New Side Chat with New Agent",
+      "tooltip": "Pinned room\nNew Agent\nNo cached messages",
+      "axName": "Pinned room New Agent No cached messages",
+      "ax": "- tooltip \"Pinned room New Agent No cached messages\"",
+      "hint": {
+        "text": "↵ Save · Esc Cancel",
+        "color": "rgb(107, 106, 95)",
+        "background": "rgb(255, 255, 255)",
+        "fontSize": "12px",
+        "bg": [
+          255,
+          255,
+          255,
+          255
+        ],
+        "fg": [
+          107,
+          106,
+          95,
+          255
+        ],
+        "contrast": 5.451687546675011
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "default",
+      "lang": "en",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "New Agent · Sample's space",
+      "width": 260,
+      "row": "New Agent",
+      "side": "New Side Chat with New Agent",
+      "tooltip": "Pinned room\nNew Agent\nNo cached messages",
+      "axName": "Pinned room New Agent No cached messages",
+      "ax": "- tooltip \"Pinned room New Agent No cached messages\"",
+      "hint": {
+        "text": "↵ Save · Esc Cancel",
+        "color": "rgb(166, 170, 180)",
+        "background": "rgb(37, 40, 48)",
+        "fontSize": "12px",
+        "bg": [
+          37,
+          40,
+          48,
+          255
+        ],
+        "fg": [
+          166,
+          170,
+          180,
+          255
+        ],
+        "contrast": 6.337708684513297
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "custom",
+      "lang": "zh-CN",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "Atlas · Sample 的空间",
+      "width": 260,
+      "row": "Atlas",
+      "side": "为 Atlas 新建旁聊",
+      "tooltip": "置顶 Room\nAtlas\n暂无已缓存的消息",
+      "axName": "置顶 Room Atlas 暂无已缓存的消息",
+      "ax": "- tooltip \"置顶 Room Atlas 暂无已缓存的消息\"",
+      "hint": {
+        "text": "↵ 保存 · Esc 取消",
+        "color": "rgb(107, 106, 95)",
+        "background": "rgb(255, 255, 255)",
+        "fontSize": "12px",
+        "bg": [
+          255,
+          255,
+          255,
+          255
+        ],
+        "fg": [
+          107,
+          106,
+          95,
+          255
+        ],
+        "contrast": 5.451687546675011
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "custom",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "Atlas · Sample 的空间",
+      "width": 260,
+      "row": "Atlas",
+      "side": "为 Atlas 新建旁聊",
+      "tooltip": "置顶 Room\nAtlas\n暂无已缓存的消息",
+      "axName": "置顶 Room Atlas 暂无已缓存的消息",
+      "ax": "- tooltip \"置顶 Room Atlas 暂无已缓存的消息\"",
+      "hint": {
+        "text": "↵ 保存 · Esc 取消",
+        "color": "rgb(166, 170, 180)",
+        "background": "rgb(37, 40, 48)",
+        "fontSize": "12px",
+        "bg": [
+          37,
+          40,
+          48,
+          255
+        ],
+        "fg": [
+          166,
+          170,
+          180,
+          255
+        ],
+        "contrast": 6.337708684513297
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "custom",
+      "lang": "en",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "Atlas · Sample's space",
+      "width": 260,
+      "row": "Atlas",
+      "side": "New Side Chat with Atlas",
+      "tooltip": "Pinned room\nAtlas\nNo cached messages",
+      "axName": "Pinned room Atlas No cached messages",
+      "ax": "- tooltip \"Pinned room Atlas No cached messages\"",
+      "hint": {
+        "text": "↵ Save · Esc Cancel",
+        "color": "rgb(107, 106, 95)",
+        "background": "rgb(255, 255, 255)",
+        "fontSize": "12px",
+        "bg": [
+          255,
+          255,
+          255,
+          255
+        ],
+        "fg": [
+          107,
+          106,
+          95,
+          255
+        ],
+        "contrast": 5.451687546675011
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "custom",
+      "lang": "en",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "Atlas · Sample's space",
+      "width": 260,
+      "row": "Atlas",
+      "side": "New Side Chat with Atlas",
+      "tooltip": "Pinned room\nAtlas\nNo cached messages",
+      "axName": "Pinned room Atlas No cached messages",
+      "ax": "- tooltip \"Pinned room Atlas No cached messages\"",
+      "hint": {
+        "text": "↵ Save · Esc Cancel",
+        "color": "rgb(166, 170, 180)",
+        "background": "rgb(37, 40, 48)",
+        "fontSize": "12px",
+        "bg": [
+          37,
+          40,
+          48,
+          255
+        ],
+        "fg": [
+          166,
+          170,
+          180,
+          255
+        ],
+        "contrast": 6.337708684513297
+      },
+      "cancelled": true
+    },
+    {
+      "variant": "snooze",
+      "lang": "zh-CN",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "消息 · Sample 的空间",
+      "width": 260,
+      "dim": {
+        "text": "新 Agent",
+        "textWidth": 49.296875,
+        "client": 66,
+        "scroll": 66,
+        "font": "12px / 16px \"Geist Variable\", \"PingFang SC\", \"Noto Sans SC Variable\", ui-sans-serif, system-ui, -apple-system, \"system-ui\", \"Segoe UI\", Helvetica, Arial, sans-serif"
+      },
+      "ax": "- listitem:\n  - text: 新 Agent\n  - img \"已置顶\"\n  - button \"取消置顶 新 Agent\": 取消置顶\n  - button \"恢复显示 新 Agent\": 恢复显示"
+    },
+    {
+      "variant": "snooze",
+      "lang": "zh-CN",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "消息 · Sample 的空间",
+      "width": 260,
+      "dim": {
+        "text": "新 Agent",
+        "textWidth": 49.296875,
+        "client": 66,
+        "scroll": 66,
+        "font": "12px / 16px \"Geist Variable\", \"PingFang SC\", \"Noto Sans SC Variable\", ui-sans-serif, system-ui, -apple-system, \"system-ui\", \"Segoe UI\", Helvetica, Arial, sans-serif"
+      },
+      "ax": "- listitem:\n  - text: 新 Agent\n  - img \"已置顶\"\n  - button \"取消置顶 新 Agent\": 取消置顶\n  - button \"恢复显示 新 Agent\": 恢复显示"
+    },
+    {
+      "variant": "snooze",
+      "lang": "en",
+      "theme": "light",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "Messages · Sample's space",
+      "width": 260,
+      "dim": {
+        "text": "New Agent",
+        "textWidth": 62.84375,
+        "client": 68,
+        "scroll": 68,
+        "font": "12px / 16px \"Geist Variable\", ui-sans-serif, ui-sans-serif, system-ui, -apple-system, \"system-ui\", \"Segoe UI\", Helvetica, Arial, sans-serif"
+      },
+      "ax": "- listitem:\n  - text: New Agent\n  - img \"Pinned\"\n  - button \"Unpin New Agent\": Unpin\n  - button \"Bring back New Agent\": Bring back"
+    },
+    {
+      "variant": "snooze",
+      "lang": "en",
+      "theme": "dark",
+      "viewport": {
+        "width": 1280,
+        "height": 820
+      },
+      "errors": [],
+      "blocked": [],
+      "title": "Messages · Sample's space",
+      "width": 260,
+      "dim": {
+        "text": "New Agent",
+        "textWidth": 62.84375,
+        "client": 68,
+        "scroll": 68,
+        "font": "12px / 16px \"Geist Variable\", ui-sans-serif, ui-sans-serif, system-ui, -apple-system, \"system-ui\", \"Segoe UI\", Helvetica, Arial, sans-serif"
+      },
+      "ax": "- listitem:\n  - text: New Agent\n  - img \"Pinned\"\n  - button \"Unpin New Agent\": Unpin\n  - button \"Bring back New Agent\": Bring back"
+    }
+  ]
+}

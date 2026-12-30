@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sidebar evidence</title>
+<style>body{margin:32px auto;padding:0 16px;max-width:840px;color:#172520;background:#f5f6f4;font:15px/1.5 system-ui}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px}article{padding:12px;background:white;border:1px solid #ddd;border-radius:10px}img{display:block;width:100%;height:280px;object-fit:none;object-position:top left;margin:8px 0}code{overflow-wrap:anywhere}a{color:#164e45}h2{margin:35px 0 8px;font-size:18px}p{margin:8px 0}</style><body>
+<h1>#3061 · Direct sidebar captures</h1>
+<p>Chromium 149.0.7827.55 headless, macOS arm64, Vite 8.1.5 component harness, RoomSecondaryNavigation and TeamHubTestServer with synthetic data.</p>
+<p>Desktop layout 260 px, viewport 1280 x 820 at DPR 1. Each capture used a fresh context. Hover 750 ms for previews. Open More actions, Organize, Rename for hints. Expand the pinned snoozed row for widths.</p>
+<p>Captured from clean base and patched working sources matching the frozen commit. No trial merge captures. No packaged desktop, native AX or manual testing.</p>
+<p>Playwright page.title() reads document.title set by resolveShellPageTitle and useRoomWindowTitle in the isolated route. The tooltip name comes from the Chromium accessibility tree.</p>
+<p>WCAG relative luminance from computed hint color composited on the measured row background in Canvas sRGB. These are not pure-black background estimates.</p>
+<div>base　<code>fdc530c02439469fdfdaaf42aac90723d59d31c4</code></div>
+<div>before_tree　<code>615ad7ccab1d4e0b7e306af0d93c5b531448d6cf</code></div>
+<div>applied_candidate　<code>4016eb4eccde77fd917f4a4aae75f22478958fe2</code></div>
+<div>after_tree　<code>a7368c4e166e581e3bcb37878fc6fce72b1dfaac</code></div>
+<p><a href="manifest.json">Manifest</a> · <a href="screenshots.sha256">SHA-256</a> · <a href="before/results.json">Before data</a> · <a href="after/results.json">After data</a></p><p>Open a preview for the full image. Hover controls still shorten the ordinary English row. The last pair concerns only the expanded snoozed row.</p>
+<h2>glance · default · zh-CN · light</h2><section>
+<article><b>Before · fdc530c02439</b><a href="before/default-zh-CN-light-glance.png"><img src="before/default-zh-CN-light-glance.png" alt="glance · default · zh-CN · light before"></a>置顶 Room New Agent 暂无已缓存的消息<br>Document title · New Agent · Sample 的空间</article>
+<article><b>After · 4016eb4eccde</b><a href="after/default-zh-CN-light-glance.png"><img src="after/default-zh-CN-light-glance.png" alt="glance · default · zh-CN · light after"></a>置顶 Room 新 Agent 暂无已缓存的消息<br>Document title · 新 Agent · Sample 的空间</article>
+</section>
+<h2>glance · default · en · light</h2><section>
+<article><b>Before · fdc530c02439</b><a href="before/default-en-light-glance.png"><img src="before/default-en-light-glance.png" alt="glance · default · en · light before"></a>Pinned room New Agent No cached messages<br>Document title · New Agent · Sample&#x27;s space</article>
+<article><b>After · 4016eb4eccde</b><a href="after/default-en-light-glance.png"><img src="after/default-en-light-glance.png" alt="glance · default · en · light after"></a>Pinned room New Agent No cached messages<br>Document title · New Agent · Sample&#x27;s space</article>
+</section>
+<h2>glance · custom · zh-CN · dark</h2><section>
+<article><b>Before · fdc530c02439</b><a href="before/custom-zh-CN-dark-glance.png"><img src="before/custom-zh-CN-dark-glance.png" alt="glance · custom · zh-CN · dark before"></a>置顶 Room Atlas 暂无已缓存的消息<br>Document title · Atlas · Sample 的空间</article>
+<article><b>After · 4016eb4eccde</b><a href="after/custom-zh-CN-dark-glance.png"><img src="after/custom-zh-CN-dark-glance.png" alt="glance · custom · zh-CN · dark after"></a>置顶 Room Atlas 暂无已缓存的消息<br>Document title · Atlas · Sample 的空间</article>
+</section>
+<h2>rename · default · zh-CN · light</h2><section>
+<article><b>Before · fdc530c02439</b><a href="before/default-zh-CN-light-rename.png"><img src="before/default-zh-CN-light-rename.png" alt="rename · default · zh-CN · light before"></a>Contrast 3.2484 to 1 · background RGB [255, 255, 255]</article>
+<article><b>After · 4016eb4eccde</b><a href="after/default-zh-CN-light-rename.png"><img src="after/default-zh-CN-light-rename.png" alt="rename · default · zh-CN · light after"></a>Contrast 5.4517 to 1 · background RGB [255, 255, 255]</article>
+</section>
+<h2>rename · default · en · dark</h2><section>
+<article><b>Before · fdc530c02439</b><a href="before/default-en-dark-rename.png"><img src="before/default-en-dark-rename.png" alt="rename · default · en · dark before"></a>Contrast 4.2088 to 1 · background RGB [37, 40, 48]</article>
+<article><b>After · 4016eb4eccde</b><a href="after/default-en-dark-rename.png"><img src="after/default-en-dark-rename.png" alt="rename · default · en · dark after"></a>Contrast 6.3377 to 1 · background RGB [37, 40, 48]</article>
+</section>
+<h2>expanded · snooze · en · light</h2><section>
+<article><b>Before · fdc530c02439</b><a href="before/snooze-en-light-expanded.png"><img src="before/snooze-en-light-expanded.png" alt="expanded · snooze · en · light before"></a>Scroll / client width · 63 / 62 px</article>
+<article><b>After · 4016eb4eccde</b><a href="after/snooze-en-light-expanded.png"><img src="after/snooze-en-light-expanded.png" alt="expanded · snooze · en · light after"></a>Scroll / client width · 68 / 68 px</article>
+</section></body></html>

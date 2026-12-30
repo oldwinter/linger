@@ -1,0 +1,115 @@
+{
+  "issue": 3061,
+  "capture": "direct",
+  "captured_on": "2026-12-30",
+  "base": "fdc530c02439469fdfdaaf42aac90723d59d31c4",
+  "before_tree": "615ad7ccab1d4e0b7e306af0d93c5b531448d6cf",
+  "applied_candidate": "4016eb4eccde77fd917f4a4aae75f22478958fe2",
+  "after_tree": "a7368c4e166e581e3bcb37878fc6fce72b1dfaac",
+  "trial_tree": null,
+  "patch_sha256": "caac7f671f7af68c75a77ff819fb87d2503b28ebcb827a222f38e5b9a8719e04",
+  "runtime": "Chromium 149.0.7827.55 headless, macOS arm64, Vite 8.1.5 component harness, RoomSecondaryNavigation and TeamHubTestServer with synthetic data.",
+  "conditions": "Desktop layout 260 px, viewport 1280 x 820 at DPR 1. Each capture used a fresh context. Hover 750 ms for previews. Open More actions, Organize, Rename for hints. Expand the pinned snoozed row for widths.",
+  "scope": "Captured from clean base and patched working sources matching the frozen commit. No trial merge captures. No packaged desktop, native AX or manual testing.",
+  "title_source": "Playwright page.title() reads document.title set by resolveShellPageTitle and useRoomWindowTitle in the isolated route. The tooltip name comes from the Chromium accessibility tree.",
+  "contrast": "WCAG relative luminance from computed hint color composited on the measured row background in Canvas sRGB. These are not pure-black background estimates.",
+  "checks": "Validate the image bytes with shasum -a 256 -c screenshots.sha256 from the extracted root. Compare git rev-parse <commit>^{tree} for each commit against the tree IDs. Compare git diff --binary <base> <applied_candidate> | shasum -a 256 with patch_sha256.",
+  "pairs": [
+    {
+      "variant": "default",
+      "locale": "zh-CN",
+      "theme": "light",
+      "action": "glance",
+      "before": {
+        "path": "before/default-zh-CN-light-glance.png",
+        "sha256": "78c4d54b593ee7f30da3a69b23641d6dab5a1a94bc0a6cb430e51b867c5c690b",
+        "run_index": 0
+      },
+      "after": {
+        "path": "after/default-zh-CN-light-glance.png",
+        "sha256": "c9bfe222652d81e4accd50d00098a9da7ad5c5a525345dc7fa2fc5aab9ddd78b",
+        "run_index": 0
+      }
+    },
+    {
+      "variant": "default",
+      "locale": "en",
+      "theme": "light",
+      "action": "glance",
+      "before": {
+        "path": "before/default-en-light-glance.png",
+        "sha256": "0d1aa2b3688c2fbe144789417af2373e188b96c767a58ba259db63cac695c524",
+        "run_index": 2
+      },
+      "after": {
+        "path": "after/default-en-light-glance.png",
+        "sha256": "eaea291ce28c7339aeb0cd20b612eeab0f44eb9068afc366ff270d1fb059fe20",
+        "run_index": 2
+      }
+    },
+    {
+      "variant": "custom",
+      "locale": "zh-CN",
+      "theme": "dark",
+      "action": "glance",
+      "before": {
+        "path": "before/custom-zh-CN-dark-glance.png",
+        "sha256": "d4cd0dbfede26bcf93445617b74fb026b76650b7a140bbc0dad7bb4fa275bf98",
+        "run_index": 5
+      },
+      "after": {
+        "path": "after/custom-zh-CN-dark-glance.png",
+        "sha256": "d4cd0dbfede26bcf93445617b74fb026b76650b7a140bbc0dad7bb4fa275bf98",
+        "run_index": 5
+      }
+    },
+    {
+      "variant": "default",
+      "locale": "zh-CN",
+      "theme": "light",
+      "action": "rename",
+      "before": {
+        "path": "before/default-zh-CN-light-rename.png",
+        "sha256": "8df4abb745a5739cd6f8ed173bf964fa186c3e0ff3836dc52fd3b5a1f0d7fc4e",
+        "run_index": 0
+      },
+      "after": {
+        "path": "after/default-zh-CN-light-rename.png",
+        "sha256": "40ec01cff5cef730a537b3039707b1259b390d0dc13bd3bf462f240d854b0f12",
+        "run_index": 0
+      }
+    },
+    {
+      "variant": "default",
+      "locale": "en",
+      "theme": "dark",
+      "action": "rename",
+      "before": {
+        "path": "before/default-en-dark-rename.png",
+        "sha256": "140e4dc152e062632570b3b24ed5e8be631c70ad894642382930965d56353e59",
+        "run_index": 3
+      },
+      "after": {
+        "path": "after/default-en-dark-rename.png",
+        "sha256": "eccc0030a6a80d254f9f3ceb1a28c6d21ec831b883622152118243a1017b20e1",
+        "run_index": 3
+      }
+    },
+    {
+      "variant": "snooze",
+      "locale": "en",
+      "theme": "light",
+      "action": "expanded",
+      "before": {
+        "path": "before/snooze-en-light-expanded.png",
+        "sha256": "d6ff867f9c8737d26bb3ed9f3573defc8f34aaa8d5a929ba57d97fef112fafc5",
+        "run_index": 10
+      },
+      "after": {
+        "path": "after/snooze-en-light-expanded.png",
+        "sha256": "ddaa7014cb232f748534fdde9e324c141250e67708329ef9abbcca6336b6ee20",
+        "run_index": 10
+      }
+    }
+  ]
+}
