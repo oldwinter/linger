@@ -466,22 +466,28 @@ func verifyConfinedGitGitlinks(
 		if !verifyConfinedGitControlFilesInDir(resolvedSub) {
 			return false, false, false
 		}
-		if subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub); !subCtrlOK {
+		subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub)
+		if !subCtrlOK {
 			return false, false, false
-		} else if len(subOutsideSymlinks) > 0 {
-			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
-				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
-			)
-			if !unusedOK || symTO || symCanc {
-				return false, symTO, symCanc
-			}
 		}
+		// Audit submodule config (starting with isolated --file --no-includes
+		// pre-scan) strictly before spawning any repo-discovering git subprocess
+		// in resolvedSub so an include.path / includeIf.*.path FIFO cannot block
+		// history discovery or ls-files during setup_git_directory.
 		cfgOK, cfgTO, cfgCanc := gitPrecheckSubmoduleConfigSafe(runCtx, parentCtx, execPath, resolvedSub, subGitDir, env, resolvedRoot)
 		if cfgTO || cfgCanc {
 			return false, cfgTO, cfgCanc
 		}
 		if !cfgOK {
 			return false, false, false
+		}
+		if len(subOutsideSymlinks) > 0 {
+			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
+				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
+			)
+			if !unusedOK || symTO || symCanc {
+				return false, symTO, symCanc
+			}
 		}
 
 		lsCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"ls-files", "-s", "-z"}))

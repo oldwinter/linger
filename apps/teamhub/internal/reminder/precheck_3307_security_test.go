@@ -490,6 +490,55 @@ func TestPrecheck3307Finding3GitConfigIncludePathFIFOFailsFast(t *testing.T) {
 		)
 	})
 
+	t.Run("submodule_risky_symlink_and_include_fifo_fails_fast", func(t *testing.T) {
+		t.Parallel()
+		outsideSubTarget := filepath.Join(outer, "outside_submod_sym_target")
+		mustWriteFile3213(t, filepath.Join(outsideSubTarget, "deep", "note.txt"), "outside\n", 0o600)
+
+		for _, cfgKey := range []struct {
+			name string
+			key  string
+		}{
+			{"include_path", "include.path"},
+			{"includeIf_gitdir", "includeIf.gitdir:/.path"},
+		} {
+			t.Run(cfgKey.name, func(t *testing.T) {
+				t.Parallel()
+				parentRepo := filepath.Join(outer, "cfg_fifo_submod_sym_"+cfgKey.name)
+				submodDir := filepath.Join(parentRepo, "submod")
+				mustWriteFile3213(t, filepath.Join(submodDir, "a.txt"), "sub\n", 0o600)
+				runGitFixtureCmd(t, submodDir, fixtureEnv, "init", "-q", "-b", "main")
+				runGitFixtureCmd(t, submodDir, fixtureEnv, "add", "a.txt")
+				runGitFixtureCmd(t, submodDir, fixtureEnv, "commit", "-qm", "sub init")
+				subSHA := runGitFixtureOut(t, submodDir, fixtureEnv, "rev-parse", "HEAD")
+
+				mustWriteFile3213(t, filepath.Join(parentRepo, "README.md"), "parent\n", 0o600)
+				runGitFixtureCmd(t, parentRepo, fixtureEnv, "init", "-q", "-b", "main")
+				runGitFixtureCmd(t, parentRepo, fixtureEnv, "add", "README.md")
+				runGitFixtureCmd(t, parentRepo, fixtureEnv, "update-index", "--add", "--cacheinfo", "160000,"+subSHA+",submod")
+				runGitFixtureCmd(t, parentRepo, fixtureEnv, "commit", "-qm", "add submod")
+
+				// Combine a risky outside directory symlink inside submod with an
+				// include FIFO so config pre-scan must run before history discovery.
+				if symErr := os.Symlink(outsideSubTarget, filepath.Join(submodDir, "outside_link")); symErr != nil {
+					t.Fatalf("symlink submod/outside_link: %v", symErr)
+				}
+				fifo := filepath.Join(submodDir, "subfifo")
+				mustMkfifo3307(t, mkfifoBin, fifo)
+				runGitFixtureCmd(t, submodDir, fixtureEnv, "config", cfgKey.key, fifo)
+
+				runners := newPrecheck3307TimedRunners(parentRepo, precheck3307FIFOTimeout)
+				assertPrecheck3307RejectedFast(
+					t,
+					runners,
+					"rem_3307_f3_submod_sym_"+cfgKey.name,
+					[]string{"git status && false", "git diff && false", "git show HEAD && false"},
+					precheck3307MaxRejectElapsed,
+				)
+			})
+		}
+	})
+
 	t.Run("benign_config_containing_include_word_in_branch_and_url_allowed", func(t *testing.T) {
 		t.Parallel()
 		repo := filepath.Join(outer, "cfg_benign_include_word")

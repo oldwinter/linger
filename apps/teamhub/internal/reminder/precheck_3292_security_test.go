@@ -872,31 +872,41 @@ func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) 
 	}
 	sharedTail := tail.String()
 
+	commitAt := func(ts, msg string) {
+		t.Helper()
+		runGitFixtureCmdWithEnv(t, repo, fixtureEnv, []string{
+			"GIT_AUTHOR_DATE=" + ts,
+			"GIT_COMMITTER_DATE=" + ts,
+		}, "commit", "-qm", msg)
+	}
+
 	mustWriteFile3213(t, filepath.Join(repo, "README.md"), "base\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q", "-b", "main")
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "README.md")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "base")
+	commitAt("2026-01-01T00:00:00Z", "base")
 
-	// Unmerged side branch renames sub/.env.old -> sub/clean.txt.
+	// Unmerged side branch renames sub/.env.old -> sub/clean.txt with strictly
+	// newer deterministic timestamps than main so raw Git --follow --all does
+	// not flake across 1-second wall-clock boundaries against HEAD.
 	runGitFixtureCmd(t, repo, fixtureEnv, "checkout", "-qb", "side")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", ".env.old"), "SECRET="+canary+"\n"+sharedTail, 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "sub/.env.old")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "side add env.old")
+	commitAt("2026-01-01T00:03:00Z", "side add env.old")
 	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/.env.old", "sub/clean.txt")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "clean.txt"), "SECRET=REDACTED\n"+sharedTail, 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/clean.txt")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "side rename env.old")
+	commitAt("2026-01-01T00:04:00Z", "side rename env.old")
 
 	// main branch has clean sub/foo.txt -> sub/clean.txt plus unrelated sub/safe.txt.
 	runGitFixtureCmd(t, repo, fixtureEnv, "checkout", "-q", "main")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "foo.txt"), "foo\n"+sharedTail, 0o600)
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "safe.txt"), "safe v1\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/foo.txt", "sub/safe.txt")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "main add foo and safe")
+	commitAt("2026-01-01T00:01:00Z", "main add foo and safe")
 	runGitFixtureCmd(t, repo, fixtureEnv, "mv", "sub/foo.txt", "sub/clean.txt")
 	mustWriteFile3213(t, filepath.Join(repo, "sub", "safe.txt"), "safe v2\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "add", "sub/clean.txt", "sub/safe.txt")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "main rename foo and update safe")
+	commitAt("2026-01-01T00:02:00Z", "main rename foo and update safe")
 
 	// Configure fetch.hideRefs=refs/heads/main so --exclude-hidden fetch hides main and exposes side.
 	runGitFixtureCmd(t, repo, fixtureEnv, "config", "fetch.hideRefs", "refs/heads/main")
