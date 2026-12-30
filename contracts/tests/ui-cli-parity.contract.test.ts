@@ -1066,6 +1066,56 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "meetings_hide",
     });
 
+    // Library Full-Text Search, Cloud Storage Summary, and Trash parity (P0-4).
+    expect(byKey.get("GET /v0/library/documents/search")).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["docs", "search"],
+      server_action: "library_docs_search",
+    });
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/storage/summary"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["docs", "storage"],
+      server_action: "library_storage_summary",
+    });
+    expect(byKey.get("GET /v0/tenants/{tenantId}/library/trash")).toMatchObject(
+      {
+        status: "mapped",
+        tier: "A",
+        mapped_cli: ["docs", "trash", "list"],
+        server_action: "library_trash_list",
+      },
+    );
+    expect(byKey.get("DELETE /v0/documents/{documentId}")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["docs", "trash", "move"],
+      server_action: "library_trash_move",
+    });
+    expect(byKey.get("POST /v0/documents/batch-trash")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["docs", "trash", "move"],
+      server_action: "library_trash_move",
+    });
+    expect(byKey.get("POST /v0/documents/{documentId}/restore")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["docs", "trash", "restore"],
+      server_action: "library_trash_restore",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/library/trash/purge"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["docs", "trash", "purge"],
+      server_action: "library_trash_purge",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),

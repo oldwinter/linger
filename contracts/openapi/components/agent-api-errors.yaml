@@ -220,6 +220,13 @@ components:
           type: string
           description: Active delegated Task execution status blocking a Work Item close.
           maxLength: 64
+        current_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: >-
+            Fresh optimistic-concurrency state version token observed by TeamHub
+            when rejecting a stale expected_state_version with version_conflict.
     AgentApiErrorEnvelope:
       type: object
       description: Standard failure envelope for every TeamHub Agent API operation.

@@ -4548,6 +4548,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/library/documents/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Full-text search accessible Library Documents for the calling AnotherMe's bound Human owner inside the authenticated Tenant. */
+    get: operations["searchAgentLibraryDocuments"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/storage/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Retrieve Tenant-pinned Library storage breakdown and Trash footprint for the calling AnotherMe's bound Human owner without host database size. */
+    get: operations["getAgentLibraryStorageSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List paginated trashed Library Documents and reclaimable byte totals for the calling AnotherMe's bound Human owner. */
+    get: operations["listAgentLibraryTrash"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash/move": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Soft-trash 1 to 200 Tenant-pinned Library Documents atomically with optimistic concurrency and transactional idempotency. */
+    post: operations["moveAgentLibraryDocumentsToTrash"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore one Tenant-pinned trashed Library Document to active status atomically with optimistic concurrency and transactional idempotency. */
+    post: operations["restoreAgentLibraryTrashDocument"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash/purge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request irreversible permanent purge of trashed Library Documents behind a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["purgeAgentLibraryTrash"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -5120,6 +5222,8 @@ export interface components {
       blocking_child_work_item_ids?: string[];
       /** @description Active delegated Task execution status blocking a Work Item close. */
       active_task_status?: string;
+      /** @description Fresh optimistic-concurrency state version token observed by TeamHub when rejecting a stale expected_state_version with version_conflict. */
+      current_state_version?: string;
     };
     /** @description Safe error detail returned by the TeamHub Agent API. */
     AgentApiError: {
@@ -11817,6 +11921,185 @@ export interface components {
       operation_id?: string;
     };
     AgentLibraryGalleryClearResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
+    /**
+     * @description Kind of actor associated with a Library Document.
+     * @enum {string}
+     */
+    AgentLibraryActorKind: "human" | "agent";
+    AgentLibraryActor: {
+      id: components["schemas"]["Id"];
+      kind: components["schemas"]["AgentLibraryActorKind"];
+      display_name: string;
+    };
+    AgentLibraryDocumentSource: {
+      binding_kind: string;
+      context_id: components["schemas"]["Id"];
+      label: string;
+      page_key?: string;
+    };
+    AgentLibraryDocumentCapabilities: {
+      read: boolean;
+      write: boolean;
+      manage: boolean;
+      delete: boolean;
+      can_restore: boolean;
+      duplicate: boolean;
+      export: boolean;
+      comment: boolean;
+      use_as_context: boolean;
+    };
+    AgentLibrarySearchMatch: {
+      body_index_status: string;
+      body_snippet?: string;
+    };
+    /** @description Sanitized Library Document search hit scoped to the calling AnotherMe's bound Human owner and authenticated Tenant. Never exposes AccessV2 provenance graphs, account_id, credentials, or host filesystem paths. */
+    AgentLibrarySearchDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      owner: components["schemas"]["AgentLibraryActor"];
+      creator: components["schemas"]["AgentLibraryActor"];
+      from: components["schemas"]["AgentLibraryDocumentSource"][];
+      capabilities: components["schemas"]["AgentLibraryDocumentCapabilities"];
+      search_match?: components["schemas"]["AgentLibrarySearchMatch"];
+    };
+    AgentLibraryDocumentSearchResponse: {
+      items: components["schemas"]["AgentLibrarySearchDocument"][];
+      has_more: boolean;
+      next_cursor?: string;
+    };
+    AgentLibraryStorageScopeBreakdown: {
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    /**
+     * @description Ownership visibility scope for Library storage attribution.
+     * @enum {string}
+     */
+    AgentLibraryStorageScope: "owned" | "shared";
+    AgentLibraryStorageLargeDocumentCapabilities: {
+      delete: boolean;
+      can_restore: boolean;
+    };
+    AgentLibraryStorageLargeDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      owner: components["schemas"]["AgentLibraryActor"];
+      scope: components["schemas"]["AgentLibraryStorageScope"];
+      capabilities: components["schemas"]["AgentLibraryStorageLargeDocumentCapabilities"];
+    };
+    AgentLibraryStorageOwnerBreakdown: {
+      owner: components["schemas"]["AgentLibraryActor"];
+      scope: components["schemas"]["AgentLibraryStorageScope"];
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    /** @description Tenant-pinned Library storage summary for the calling AnotherMe's bound Human owner. Intentionally omits host database_size_bytes. */
+    AgentLibraryStorageSummaryResponse: {
+      active_documents_count: number;
+      /** Format: int64 */
+      active_logical_bytes: number;
+      /** Format: int64 */
+      active_unique_bytes: number;
+      owned: components["schemas"]["AgentLibraryStorageScopeBreakdown"];
+      shared: components["schemas"]["AgentLibraryStorageScopeBreakdown"];
+      trash_documents_count: number;
+      /** Format: int64 */
+      trash_reclaimable_bytes: number;
+      /** Format: int64 */
+      trash_logical_bytes: number;
+      trash_snapshot_token: string;
+      top_large_documents: components["schemas"]["AgentLibraryStorageLargeDocument"][];
+      by_owner: components["schemas"]["AgentLibraryStorageOwnerBreakdown"][];
+    };
+    AgentLibraryTrashItem: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      owner: components["schemas"]["AgentLibraryActor"];
+      /** Format: int64 */
+      size_bytes: number;
+      trashed_at: components["schemas"]["Timestamp"];
+    };
+    AgentLibraryTrashListResponse: {
+      items: components["schemas"]["AgentLibraryTrashItem"][];
+      total_count: number;
+      /** Format: int64 */
+      reclaimable_bytes: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      snapshot_token: string;
+      has_more: boolean;
+      next_cursor?: string;
+    };
+    AgentLibraryTrashMoveRequest: {
+      document_ids: components["schemas"]["Id"][];
+      /** @description When true, authorizes and returns a canonical dry-run plan without moving Documents to Trash. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentLibraryTrashMoveFailure: {
+      document_id: components["schemas"]["Id"];
+      code: string;
+      message: string;
+    };
+    AgentLibraryTrashMoveResult: {
+      succeeded: components["schemas"]["Id"][];
+      failed: components["schemas"]["AgentLibraryTrashMoveFailure"][];
+      state_version: string;
+    };
+    AgentLibraryTrashMoveResponse:
+      | components["schemas"]["AgentLibraryTrashMoveResult"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentLibraryTrashRestoreRequest: {
+      document_id: components["schemas"]["Id"];
+      /** @description When true, authorizes and returns a canonical dry-run plan without restoring the Document. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentLibraryTrashRestoreResult: {
+      document_id: components["schemas"]["Id"];
+      restored: boolean;
+      state_version: string;
+    };
+    AgentLibraryTrashRestoreResponse:
+      | components["schemas"]["AgentLibraryTrashRestoreResult"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentLibraryTrashPurgeRequest: {
+      /** @description When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids. */
+      purge_all?: boolean;
+      /** @description Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all. */
+      document_ids?: components["schemas"]["Id"][];
+      rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentLibraryTrashPurgeResponse:
       | components["schemas"]["AgentCliPendingConfirmationResponse"]
       | components["schemas"]["AgentDryRunPlan"];
   };
@@ -20464,6 +20747,186 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  searchAgentLibraryDocuments: {
+    parameters: {
+      query: {
+        q: string;
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Library Document search page for the bound Human owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryDocumentSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentLibraryStorageSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Library storage summary for the bound Human owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryStorageSummaryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentLibraryTrash: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Library Trash page for the bound Human owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  moveAgentLibraryDocumentsToTrash: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLibraryTrashMoveRequest"];
+      };
+    };
+    responses: {
+      /** @description Soft-trash result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashMoveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  restoreAgentLibraryTrashDocument: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLibraryTrashRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Restore result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashRestoreResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  purgeAgentLibraryTrash: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLibraryTrashPurgeRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashPurgeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

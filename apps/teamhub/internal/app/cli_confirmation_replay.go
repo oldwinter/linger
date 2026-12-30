@@ -83,7 +83,11 @@ func computeCliConfirmationRequestHash(
 	frozenDigest string,
 ) ([32]byte, error) {
 	hashDigest := frozenDigest
-	if spec.ExcludeExpectedStateVersionFromIdempotencyHash || hashDigest == "" {
+	if spec.ExcludeExpectedStateVersionFromIdempotencyHash || len(spec.IdempotencyParams) > 0 || hashDigest == "" {
+		hashParams := spec.Params
+		if len(spec.IdempotencyParams) > 0 {
+			hashParams = spec.IdempotencyParams
+		}
 		hashReq := typedcard.CliActionConfirmationRequest{
 			ActionCode:        spec.ActionCode,
 			Domain:            spec.Domain,
@@ -91,7 +95,7 @@ func computeCliConfirmationRequestHash(
 			HostOwnerRequired: spec.HostOwnerRequired,
 			SponsorActorID:    auth.SponsorActorID,
 			SponsorAccountID:  auth.SponsorAccountID,
-			Params:            spec.Params,
+			Params:            hashParams,
 		}
 		if !spec.ExcludeExpectedStateVersionFromIdempotencyHash {
 			hashReq.ExpectedStateVersion = spec.ExpectedStateVersion

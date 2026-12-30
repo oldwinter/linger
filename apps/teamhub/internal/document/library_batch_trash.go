@@ -236,6 +236,7 @@ type SharedFolderSummaryInput struct {
 // BatchTrashInput specifies up to 200 Documents to move to Trash in one request.
 type BatchTrashInput struct {
 	AccountID   string
+	TenantID    string
 	DocumentIDs []string
 }
 
@@ -464,7 +465,7 @@ func (s *Service) deleteFolderOnce(ctx context.Context, input DeleteFolderInput)
 		TrashedDocumentIDs: make([]string, 0, len(activeDocIDs)),
 	}
 	for _, docID := range activeDocIDs {
-		docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID)
+		docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID, tenantID)
 		if errors.Is(lockErr, ErrNotFound) {
 			result.KeptDocuments++
 			continue
@@ -757,7 +758,7 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 		result.KeptDocuments = len(visibleDocIDs)
 	} else {
 		for _, docID := range visibleDocIDs {
-			docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID)
+			docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID, input.TenantID)
 			if errors.Is(lockErr, ErrNotFound) {
 				result.KeptDocuments++
 				continue
@@ -868,6 +869,7 @@ func listSharedSubtreeVisibleDocumentIDs(ctx context.Context, tx pgx.Tx, account
 // valid deletions.
 func (s *Service) BatchTrash(ctx context.Context, input BatchTrashInput) (BatchTrashResult, error) {
 	if input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		invalidDocumentText(input.TenantID) || (input.TenantID != "" && !validOpaqueID(input.TenantID)) ||
 		len(input.DocumentIDs) == 0 || len(input.DocumentIDs) > MaxBatchDocumentIDs {
 		return BatchTrashResult{}, ErrInvalidInput
 	}
@@ -888,7 +890,7 @@ func (s *Service) BatchTrash(ctx context.Context, input BatchTrashInput) (BatchT
 		Failed:    make([]BatchTrashFailure, 0),
 	}
 	for _, docID := range unique {
-		err := s.Trash(ctx, TrashDocumentInput{AccountID: input.AccountID, DocumentID: docID})
+		err := s.Trash(ctx, TrashDocumentInput{AccountID: input.AccountID, TenantID: input.TenantID, DocumentID: docID})
 		if err == nil {
 			result.Succeeded = append(result.Succeeded, docID)
 			continue

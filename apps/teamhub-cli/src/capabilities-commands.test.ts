@@ -689,6 +689,15 @@ describe("offline capabilities search", () => {
         "meetings speakers delete",
       ],
       ["\u9690\u85cf\u4f1a\u8bae", "meetings hide"],
+      ["\u641c\u7d22\u6587\u6863", "docs search"],
+      ["\u5b58\u50a8\u7a7a\u95f4", "docs storage"],
+      ["\u56de\u6536\u7ad9", "docs trash list"],
+      ["\u79fb\u5165\u56de\u6536\u7ad9", "docs trash move"],
+      ["\u6062\u590d\u6587\u6863", "docs trash restore"],
+      ["\u6e05\u7a7a\u56de\u6536\u7ad9", "docs trash purge"],
+      ["full-text document search", "docs search"],
+      ["storage", "docs storage"],
+      ["empty library trash", "docs trash purge"],
     ];
     for (const [query, expectedCommand] of zhQueries) {
       const res = await runOffline(["capabilities", "search", query, "--json"]);

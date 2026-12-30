@@ -1944,4 +1944,88 @@ describe("MCP progressive discovery and governed invocation", () => {
       /exceeds maximum list length \(64\)/u,
     );
   });
+
+  it("P0-4: honors schema maxItems up to 200 for docs trash move/purge document_ids and rejects 201 before HTTP", async () => {
+    const seenCounts: Array<{ path: string; count: number }> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as { document_ids?: string[] })
+          : {};
+        if (urlText.endsWith("/api/agent/v1/library/trash/move")) {
+          seenCounts.push({
+            path: "move",
+            count: body.document_ids?.length ?? 0,
+          });
+          return Response.json({
+            succeeded: body.document_ids ?? [],
+            failed: [],
+            state_version: `ltrashv1:${"a".repeat(64)}`,
+          });
+        }
+        if (urlText.endsWith("/api/agent/v1/library/trash/purge")) {
+          seenCounts.push({
+            path: "purge",
+            count: body.document_ids?.length ?? 0,
+          });
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_purge_1",
+            room_id: "room_one",
+            message_id: "msg_mcp_purge_1",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "docs.trash.purge",
+            action_summary: "Permanently purge 200 eligible Document(s)",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const ids65 = Array.from({ length: 65 }, (_, i) => `doc_${i + 1}`);
+    const ids200 = Array.from({ length: 200 }, (_, i) => `doc_${i + 1}`);
+    const ids201 = Array.from({ length: 201 }, (_, i) => `doc_${i + 1}`);
+
+    const move65 = await callTool("invoke_capability", {
+      command: "docs trash move",
+      args: { document_ids: ids65 },
+    });
+    expect(move65.isError).toBe(false);
+
+    const purge200 = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_ids: ids200, rationale: "Bulk cleanup" },
+    });
+    expect(purge200.isError).toBe(false);
+    expect(seenCounts).toEqual([
+      { path: "move", count: 65 },
+      { path: "purge", count: 200 },
+    ]);
+
+    const callsBefore201 = fetcher.mock.calls.length;
+    const raw201 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "docs trash move",
+            args: { document_ids: ids201 },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(raw201.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(raw201.error?.message).toMatch(
+      /exceeds maximum list length \(200\)/u,
+    );
+    expect(fetcher.mock.calls.length).toBe(callsBefore201);
+  });
 });

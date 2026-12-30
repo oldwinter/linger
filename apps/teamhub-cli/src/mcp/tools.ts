@@ -804,7 +804,8 @@ function convertObjectArgsToArgv(
         propSchema?.type === "array"
       ) {
         const maxListLength =
-          normalizedKey === "segment_ids" &&
+          (normalizedKey === "segment_ids" ||
+            normalizedKey === "document_ids") &&
           typeof propSchema.maxItems === "number" &&
           Number.isInteger(propSchema.maxItems) &&
           propSchema.maxItems > 0 &&

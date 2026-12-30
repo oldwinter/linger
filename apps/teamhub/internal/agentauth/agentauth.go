@@ -502,6 +502,8 @@ func userArtifactOwnerAction(action string) bool {
 		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze",
 		"briefing_context", "briefing_barge_in", "briefing_latest", "briefing_generate", "briefing_audio",
 		"gallery_list", "gallery_hide", "gallery_restore", "gallery_restore_all", "gallery_clear",
+		"library_docs_search", "library_storage_summary", "library_trash_list",
+		"library_trash_move", "library_trash_restore", "library_trash_purge",
 		"meetings_memo_get", "meetings_memo_set", "meetings_transcript_get", "meetings_transcript_edit",
 		"meetings_speaker_set", "meetings_speaker_delete", "meetings_hide":
 		return true
