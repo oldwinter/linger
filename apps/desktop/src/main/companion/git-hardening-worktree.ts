@@ -72,6 +72,54 @@ export interface ValidateRepoLocalCoreWorktreeOptions {
   readonly formatExecDetail: (error: unknown, fallback: string) => string;
 }
 
+function isSafeRegularFileStat(stat: Stats): boolean {
+  return (
+    !stat.isSymbolicLink() && stat.isFile() && !isHardlinkedRegularFile(stat)
+  );
+}
+
+function isMalformedPathLiteral(
+  raw: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return (
+    !raw ||
+    raw.length > MAX_GITDIR_FILE_BYTES ||
+    CONTROL_CHAR_RE.test(raw) ||
+    hasWindowsAdsPath(raw, platform) ||
+    (platform === "win32" && isWindowsDeviceNamespacePath(raw))
+  );
+}
+
+function pushUniquePath(
+  list: string[],
+  candidate: string | undefined,
+  platform: NodeJS.Platform,
+): void {
+  if (
+    candidate &&
+    !list.some((existing) => sameCanonicalPath(existing, candidate, platform))
+  ) {
+    list.push(candidate);
+  }
+}
+
+async function readSafePointerText(
+  filePath: string,
+): Promise<string | undefined> {
+  const readRes = await readConfinedRegularFileAsync(
+    filePath,
+    MAX_GITDIR_FILE_BYTES,
+  );
+  if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
+    return undefined;
+  }
+  return readRes.bytes
+    .toString("utf8")
+    .replace(/\r?\n$/u, "")
+    .trim();
+}
+
 function sameCanonicalPath(
   left: string,
   right: string,
@@ -146,116 +194,34 @@ export function isDisallowedWorktreeTarget(
   return isDisallowedPosixSystemPath(normalized, allowedTempBasesLower);
 }
 
-/**
- * Pure-FS verification of `<repoRootReal>/.git`: accepts only a non-symlink
- * `.git` directory or a regular non-symlink, non-hardlinked `.git` file whose
- * `gitdir:` pointer resolves to an existing directory.
- */
-export async function readSafeDotGitDir(
-  repoRootReal: string,
-  platform: NodeJS.Platform = process.platform,
-): Promise<string | undefined> {
-  const dotGit = path.join(repoRootReal, ".git");
-  let lst: Stats;
-  try {
-    lst = await fsp.lstat(dotGit);
-  } catch {
-    return undefined;
-  }
-  if (lst.isSymbolicLink()) return undefined;
-  if (lst.isDirectory()) {
-    try {
-      return normalizePlatformPath(await fsp.realpath(dotGit), platform);
-    } catch {
-      return undefined;
+type DotGitEntryInspection =
+  | { readonly kind: "absent" }
+  | { readonly kind: "unsafe" }
+  | { readonly kind: "valid"; readonly gitDirReal: string };
+
+type DiscoveredRepoBoundary =
+  | {
+      readonly kind: "worktree";
+      readonly repoRootReal: string;
+      readonly gitDirReal: string;
     }
-  }
-  if (!lst.isFile()) return undefined;
-  if (
-    isHardlinkedRegularFile(lst) ||
-    lst.size <= 0 ||
-    lst.size > MAX_GITDIR_FILE_BYTES
-  ) {
-    return undefined;
-  }
-  const readRes = await readConfinedRegularFileAsync(
-    dotGit,
-    MAX_GITDIR_FILE_BYTES,
-  );
-  if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
-    return undefined;
-  }
-  const raw = readRes.bytes
-    .toString("utf8")
-    .replace(/\r?\n$/u, "")
-    .trim();
-  if (!raw.startsWith("gitdir:")) return undefined;
-  const target = raw.slice("gitdir:".length).trim();
-  if (!target || CONTROL_CHAR_RE.test(target)) return undefined;
-  if (hasWindowsAdsPath(target, platform)) return undefined;
-  const resolved = path.isAbsolute(target)
-    ? target
-    : path.resolve(repoRootReal, target);
+  | { readonly kind: "standalone"; readonly gitDirReal: string }
+  | { readonly kind: "none" }
+  | { readonly kind: "unsafe" };
+
+async function lstatPresence(
+  targetPath: string,
+): Promise<"present" | "absent" | "error"> {
   try {
-    const st = await fsp.stat(resolved);
-    if (!st.isDirectory()) return undefined;
-    return normalizePlatformPath(await fsp.realpath(resolved), platform);
-  } catch {
-    return undefined;
+    await fsp.lstat(targetPath);
+    return "present";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "error";
   }
 }
 
-/**
- * Walks upward from `startDirReal` to the nearest `.git` boundary without
- * invoking Git. Stops immediately at the first `.git` entry so an invalid
- * symlinked or hardlinked child `.git` never falls through to an outer repo.
- */
-export async function findNearestRepoDotGit(
-  startDirReal: string,
-  platform: NodeJS.Platform = process.platform,
-): Promise<RepoDotGitInfo | undefined> {
-  let dir = normalizePlatformPath(startDirReal, platform);
-  for (;;) {
-    const dotGit = path.join(dir, ".git");
-    let foundDotGit = false;
-    try {
-      await fsp.lstat(dotGit);
-      foundDotGit = true;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
-    }
-    if (foundDotGit) {
-      const gitDirReal = await readSafeDotGitDir(dir, platform);
-      if (!gitDirReal) return undefined;
-      try {
-        const repoRootReal = normalizePlatformPath(
-          await fsp.realpath(dir),
-          platform,
-        );
-        return { repoRootReal, gitDirReal };
-      } catch {
-        return undefined;
-      }
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
-
-async function hasPlausibleGitDirStructure(dirReal: string): Promise<boolean> {
-  const headRead = await readConfinedRegularFileAsync(
-    path.join(dirReal, "HEAD"),
-    MAX_GITDIR_FILE_BYTES,
-  );
-  if (
-    !headRead.ok ||
-    headRead.sizeBytes > MAX_GITDIR_FILE_BYTES ||
-    !GIT_HEAD_CONTENT_RE.test(headRead.bytes.toString("utf8").trim())
-  ) {
-    return false;
-  }
+async function hasGitObjectAndRefDirs(dirReal: string): Promise<boolean> {
   const isDir = (sub: string) =>
     fsp
       .stat(path.join(dirReal, sub))
@@ -267,6 +233,24 @@ async function hasPlausibleGitDirStructure(dirReal: string): Promise<boolean> {
   );
 }
 
+async function hasPlausibleGitDirStructure(dirReal: string): Promise<boolean> {
+  const head = await readSafePointerText(path.join(dirReal, "HEAD"));
+  return (
+    head !== undefined &&
+    GIT_HEAD_CONTENT_RE.test(head) &&
+    hasGitObjectAndRefDirs(dirReal)
+  );
+}
+
+async function looksLikeAnyGitDir(dirReal: string): Promise<boolean> {
+  const head = await lstatPresence(path.join(dirReal, "HEAD"));
+  if (head === "absent") return false;
+  if (head === "error") return true;
+  const common = await lstatPresence(path.join(dirReal, "commondir"));
+  if (common !== "absent") return true;
+  return hasGitObjectAndRefDirs(dirReal);
+}
+
 async function isSafeStandaloneGitDir(
   dirReal: string,
   platform: NodeJS.Platform,
@@ -275,6 +259,136 @@ async function isSafeStandaloneGitDir(
     !isDisallowedWorktreeTarget(dirReal, platform) &&
     hasPlausibleGitDirStructure(dirReal)
   );
+}
+
+async function inspectDotGitEntry(
+  repoRootReal: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<DotGitEntryInspection> {
+  const pathApi = platformPathApi(platform);
+  const dotGit = pathApi.join(repoRootReal, ".git");
+  let lst: Stats;
+  try {
+    lst = await fsp.lstat(dotGit);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "ENOENT" || code === "ENOTDIR"
+      ? { kind: "absent" }
+      : { kind: "unsafe" };
+  }
+  if (lst.isSymbolicLink()) return { kind: "unsafe" };
+  if (lst.isDirectory()) {
+    // Git ignores non-git `.git` directories (such as an empty `/tmp/.git`)
+    // during repository discovery; only claim ownership when `.git` has a
+    // plausible Git directory layout (`HEAD` + `objects`+`refs`/`reftable` or
+    // `commondir`).
+    if (!(await looksLikeAnyGitDir(dotGit))) return { kind: "absent" };
+    try {
+      return {
+        kind: "valid",
+        gitDirReal: normalizePlatformPath(await fsp.realpath(dotGit), platform),
+      };
+    } catch {
+      return { kind: "unsafe" };
+    }
+  }
+  if (
+    !isSafeRegularFileStat(lst) ||
+    lst.size <= 0 ||
+    lst.size > MAX_GITDIR_FILE_BYTES
+  ) {
+    return { kind: "unsafe" };
+  }
+  const raw = await readSafePointerText(dotGit);
+  if (!raw?.startsWith("gitdir:")) return { kind: "unsafe" };
+  const target = raw.slice("gitdir:".length).trim();
+  if (isMalformedPathLiteral(target, platform)) return { kind: "unsafe" };
+  const resolved = isAbsolutePlatformPath(target, platform)
+    ? target
+    : pathApi.resolve(repoRootReal, target);
+  try {
+    const st = await fsp.stat(resolved);
+    if (!st.isDirectory()) return { kind: "unsafe" };
+    return {
+      kind: "valid",
+      gitDirReal: normalizePlatformPath(await fsp.realpath(resolved), platform),
+    };
+  } catch {
+    return { kind: "unsafe" };
+  }
+}
+
+/**
+ * Pure-FS verification of `<repoRootReal>/.git`: accepts only a non-symlink
+ * `.git` directory with plausible Git metadata or a regular non-symlink,
+ * non-hardlinked `.git` file whose `gitdir:` pointer resolves to a directory.
+ */
+export async function readSafeDotGitDir(
+  repoRootReal: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+  const inspected = await inspectDotGitEntry(repoRootReal, platform);
+  return inspected.kind === "valid" ? inspected.gitDirReal : undefined;
+}
+
+async function discoverRepoBoundary(
+  startDirReal: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<DiscoveredRepoBoundary> {
+  const startNorm = normalizePlatformPath(startDirReal, platform);
+  const pathApi = platformPathApi(platform);
+  let dir = startNorm;
+  for (;;) {
+    const dotGit = await inspectDotGitEntry(dir, platform);
+    if (dotGit.kind === "unsafe") return { kind: "unsafe" };
+    if (dotGit.kind === "valid") {
+      try {
+        const repoRootReal = normalizePlatformPath(
+          await fsp.realpath(dir),
+          platform,
+        );
+        return {
+          kind: "worktree",
+          repoRootReal,
+          gitDirReal: dotGit.gitDirReal,
+        };
+      } catch {
+        return { kind: "unsafe" };
+      }
+    }
+    // Mirror Git's setup_git_directory_gently_1 precedence: check whether `dir`
+    // itself is a Git directory before ascending to parent directories so an
+    // outer `.git` (empty `/tmp/.git` or enclosing repo) never shadows a
+    // standalone `--separate-git-dir` / bare gitdir, and an inner standalone
+    // gitdir never falls through to an outer repository.
+    if (await looksLikeAnyGitDir(dir)) {
+      if (
+        sameCanonicalPath(dir, startNorm, platform) &&
+        (await isSafeStandaloneGitDir(dir, platform))
+      ) {
+        return { kind: "standalone", gitDirReal: dir };
+      }
+      return { kind: "unsafe" };
+    }
+    const parent = pathApi.dirname(dir);
+    if (parent === dir) return { kind: "none" };
+    dir = parent;
+  }
+}
+
+/**
+ * Walks upward from `startDirReal` to the nearest `.git` boundary without
+ * invoking Git. Stops immediately at an unsafe `.git` entry or standalone
+ * gitdir so neither can fall through to an outer repo.
+ */
+export async function findNearestRepoDotGit(
+  startDirReal: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<RepoDotGitInfo | undefined> {
+  const boundary = await discoverRepoBoundary(startDirReal, platform);
+  return boundary.kind === "worktree"
+    ? { repoRootReal: boundary.repoRootReal, gitDirReal: boundary.gitDirReal }
+    : undefined;
 }
 
 type SafeCommonDirResult =
@@ -305,9 +419,7 @@ async function readSafeCommonDir(
     );
   }
   if (
-    lst.isSymbolicLink() ||
-    !lst.isFile() ||
-    isHardlinkedRegularFile(lst) ||
+    !isSafeRegularFileStat(lst) ||
     lst.size <= 0 ||
     lst.size > MAX_GITDIR_FILE_BYTES
   ) {
@@ -315,25 +427,13 @@ async function readSafeCommonDir(
       "Refusing to run Git: repository commondir pointer is invalid or unsafe.",
     );
   }
-  const readRes = await readConfinedRegularFileAsync(
-    commonDirFile,
-    MAX_GITDIR_FILE_BYTES,
-  );
-  if (!readRes.ok || readRes.sizeBytes > MAX_GITDIR_FILE_BYTES) {
+  const target = await readSafePointerText(commonDirFile);
+  if (target === undefined) {
     return fail(
       "Refusing to run Git: repository commondir pointer could not be read safely.",
     );
   }
-  const target = readRes.bytes
-    .toString("utf8")
-    .replace(/\r?\n$/u, "")
-    .trim();
-  if (
-    !target ||
-    CONTROL_CHAR_RE.test(target) ||
-    hasWindowsAdsPath(target, platform) ||
-    (platform === "win32" && isWindowsDeviceNamespacePath(target))
-  ) {
+  if (isMalformedPathLiteral(target, platform)) {
     return fail(
       "Refusing to run Git: repository commondir pointer is malformed.",
     );
@@ -374,30 +474,26 @@ async function verifyConfinedOriginFile(
   allowedRoots: readonly string[],
   platform: NodeJS.Platform,
 ): Promise<OriginFileVerifyResult> {
+  const fail = (reason: string, missing?: boolean): OriginFileVerifyResult =>
+    missing ? { ok: false, missing, reason } : { ok: false, reason };
   let lst: Stats;
   try {
     lst = await fsp.lstat(candidatePath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     return code === "ENOENT" || code === "ENOTDIR"
-      ? {
-          ok: false,
-          missing: true,
-          reason:
-            "Refusing to run Git: local core.worktree config origin could not be verified.",
-        }
-      : {
-          ok: false,
-          reason:
-            "Refusing to run Git: local core.worktree config origin is unreadable.",
-        };
+      ? fail(
+          "Refusing to run Git: local core.worktree config origin could not be verified.",
+          true,
+        )
+      : fail(
+          "Refusing to run Git: local core.worktree config origin is unreadable.",
+        );
   }
-  if (lst.isSymbolicLink() || !lst.isFile() || isHardlinkedRegularFile(lst)) {
-    return {
-      ok: false,
-      reason:
-        "Refusing to run Git: local core.worktree config origin must be a regular non-symlink, non-hardlinked file.",
-    };
+  if (!isSafeRegularFileStat(lst)) {
+    return fail(
+      "Refusing to run Git: local core.worktree config origin must be a regular non-symlink, non-hardlinked file.",
+    );
   }
   let originFileReal: string;
   try {
@@ -405,35 +501,24 @@ async function verifyConfinedOriginFile(
       await fsp.realpath(candidatePath),
       platform,
     );
-    const realStat = await fsp.lstat(originFileReal);
-    if (
-      realStat.isSymbolicLink() ||
-      !realStat.isFile() ||
-      isHardlinkedRegularFile(realStat)
-    ) {
-      return {
-        ok: false,
-        reason:
-          "Refusing to run Git: local core.worktree config origin is not a regular file.",
-      };
+    if (!isSafeRegularFileStat(await fsp.lstat(originFileReal))) {
+      return fail(
+        "Refusing to run Git: local core.worktree config origin is not a regular file.",
+      );
     }
   } catch {
-    return {
-      ok: false,
-      reason:
-        "Refusing to run Git: local core.worktree config origin is unreadable.",
-    };
+    return fail(
+      "Refusing to run Git: local core.worktree config origin is unreadable.",
+    );
   }
   if (
     !allowedRoots.some((root) =>
       isPathWithinRoot(root, originFileReal, platform),
     )
   ) {
-    return {
-      ok: false,
-      reason:
-        "Refusing to run Git: local core.worktree config origin escapes the verified repository boundary.",
-    };
+    return fail(
+      "Refusing to run Git: local core.worktree config origin escapes the verified repository boundary.",
+    );
   }
   return { ok: true, originFileReal };
 }
@@ -470,27 +555,13 @@ async function resolveAndVerifyCoreWorktreeOriginFile(options: {
       "Refusing to run Git: local core.worktree config origin could not be verified.",
   };
 
-  if (
-    !originRaw ||
-    originRaw.length > MAX_GITDIR_FILE_BYTES ||
-    CONTROL_CHAR_RE.test(originRaw) ||
-    hasWindowsAdsPath(originRaw, platform) ||
-    (platform === "win32" && isWindowsDeviceNamespacePath(originRaw))
-  ) {
+  if (isMalformedPathLiteral(originRaw, platform)) {
     return unverified;
   }
 
   const candidates: string[] = [];
-  const pushCandidate = (candidate: string | undefined): void => {
-    if (
-      candidate &&
-      !candidates.some((existing) =>
-        sameCanonicalPath(existing, candidate, platform),
-      )
-    ) {
-      candidates.push(candidate);
-    }
-  };
+  const pushCandidate = (candidate: string | undefined): void =>
+    pushUniquePath(candidates, candidate, platform);
 
   const isAbsOrigin = isAbsolutePlatformPath(originRaw, platform);
   const isDotGitRelative =
@@ -733,13 +804,13 @@ export async function validateRepoLocalCoreWorktree(
   }
 
   const pathApi = platformPathApi(options.platform);
-  const repoDotGit = await findNearestRepoDotGit(cwdReal, options.platform);
-  const standaloneGitDir =
-    !repoDotGit && (await isSafeStandaloneGitDir(cwdReal, options.platform));
-  const effectiveGitDir = repoDotGit
-    ? repoDotGit.gitDirReal
-    : standaloneGitDir
-      ? cwdReal
+  const boundary = await discoverRepoBoundary(cwdReal, options.platform);
+  const repoRootReal =
+    boundary.kind === "worktree" ? boundary.repoRootReal : undefined;
+  const standaloneGitDir = boundary.kind === "standalone";
+  const effectiveGitDir =
+    boundary.kind === "worktree" || boundary.kind === "standalone"
+      ? boundary.gitDirReal
       : undefined;
 
   let commonDirReal: string | undefined;
@@ -749,32 +820,16 @@ export async function validateRepoLocalCoreWorktree(
       effectiveGitDir,
       options.platform,
     );
-    if (commonRes.ok) {
-      commonDirReal = commonRes.commonDirReal;
-    } else {
-      commonDirError = commonRes.reason;
-    }
+    if (commonRes.ok) commonDirReal = commonRes.commonDirReal;
+    else commonDirError = commonRes.reason;
   }
 
   const allowedOriginRoots: string[] = [];
-  const pushUniqueRoot = (root: string | undefined): void => {
-    if (!root) return;
-    if (
-      !allowedOriginRoots.some((existing) =>
-        sameCanonicalPath(existing, root, options.platform),
-      )
-    ) {
-      allowedOriginRoots.push(root);
-    }
-  };
-  if (standaloneGitDir) {
-    pushUniqueRoot(effectiveGitDir);
-    pushUniqueRoot(commonDirReal);
-  } else {
-    pushUniqueRoot(repoDotGit?.repoRootReal);
-    pushUniqueRoot(effectiveGitDir);
-    pushUniqueRoot(commonDirReal);
+  if (!standaloneGitDir) {
+    pushUniquePath(allowedOriginRoots, repoRootReal, options.platform);
   }
+  pushUniquePath(allowedOriginRoots, effectiveGitDir, options.platform);
+  pushUniquePath(allowedOriginRoots, commonDirReal, options.platform);
 
   let checkedLocal = 0;
 
@@ -826,7 +881,7 @@ export async function validateRepoLocalCoreWorktree(
     const originCheck = await resolveAndVerifyCoreWorktreeOriginFile({
       originRaw,
       cwdReal,
-      repoRootReal: repoDotGit?.repoRootReal,
+      repoRootReal,
       gitDirReal: effectiveGitDir,
       commonDirReal,
       standaloneGitDir,
@@ -864,30 +919,9 @@ export async function validateRepoLocalCoreWorktree(
     const relativeBaseGitDir = allowCommonMainWorktree
       ? commonDirReal
       : effectiveGitDir;
-
-    // Per git-config(1), relative core.worktree resolves against GIT_DIR.
-    const isAbs = pathApi.isAbsolute(rawValue);
-    const gitDirCandidate = isAbs
-      ? rawValue
-      : pathApi.resolve(relativeBaseGitDir, rawValue);
-    const gitDirCheck = await isConfinedWorktreeCandidate({
-      candidatePath: gitDirCandidate,
-      cwdReal,
-      gitDirReal: effectiveGitDir,
-      commonDirReal,
-      standaloneGitDir,
-      allowCommonMainWorktree,
-      platform: options.platform,
-    });
-    if (!gitDirCheck.ok) return gitDirCheck;
-
-    if (
-      !isAbs &&
-      !sameCanonicalPath(originDirReal, relativeBaseGitDir, options.platform)
-    ) {
-      const originCandidate = pathApi.resolve(originDirReal, rawValue);
-      const originTargetCheck = await isConfinedWorktreeCandidate({
-        candidatePath: originCandidate,
+    const checkCandidate = (candidatePath: string) =>
+      isConfinedWorktreeCandidate({
+        candidatePath,
         cwdReal,
         gitDirReal: effectiveGitDir,
         commonDirReal,
@@ -895,6 +929,21 @@ export async function validateRepoLocalCoreWorktree(
         allowCommonMainWorktree,
         platform: options.platform,
       });
+
+    // Per git-config(1), relative core.worktree resolves against GIT_DIR.
+    const isAbs = pathApi.isAbsolute(rawValue);
+    const gitDirCheck = await checkCandidate(
+      isAbs ? rawValue : pathApi.resolve(relativeBaseGitDir, rawValue),
+    );
+    if (!gitDirCheck.ok) return gitDirCheck;
+
+    if (
+      !isAbs &&
+      !sameCanonicalPath(originDirReal, relativeBaseGitDir, options.platform)
+    ) {
+      const originTargetCheck = await checkCandidate(
+        pathApi.resolve(originDirReal, rawValue),
+      );
       if (!originTargetCheck.ok) return originTargetCheck;
     }
   }
