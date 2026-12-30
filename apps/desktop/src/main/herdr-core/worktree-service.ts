@@ -27,6 +27,7 @@ import {
   createGitHardeningSession,
   hardenedGitEnv,
   hardenedGitPrefixArgs,
+  hasBrokenGitDirFile,
   runHardenedGitWithStderr,
   unsafeGitConfigError,
   type GitHardeningSession,
@@ -1583,6 +1584,15 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
 
     if (!input.force) {
+      if (await hasBrokenGitDirFile(matched.path)) {
+        return {
+          ok: false,
+          status: 500,
+          code: "GIT_FAILED",
+          message:
+            "Unable to verify worktree cleanliness before removal: worktree .git pointer references a missing gitdir.",
+        };
+      }
       const statusRes = await this.#runGit(
         matched.path,
         ["status", "--porcelain=v2", "--", "."],

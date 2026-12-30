@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -18,8 +19,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildHardenedGitSubprocessEnv,
   createGitHardeningSession,
+  hasBrokenGitDirFile,
   parseScopedDangerousGitConfigOverrides,
   probeDynamicGitConfigOverrides,
+  runHardenedGitWithStderr,
 } from "../companion/git-hardening.js";
 import {
   inspectWorkspaceGit,
@@ -678,5 +681,314 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
         .filter(Boolean);
       expect(probesAfterReq2.length).toBe(2);
     }
+  });
+
+  it("R3 Finding 1: fails closed (403 UNSAFE_GIT_CONFIG) on nonexistent or symlink repo-local include.path while allowing valid local/global include.path with <= 1 probe on ordinary repos", async () => {
+    const createPosixGitShim = (
+      dir: string,
+      name: string,
+      mode: "probes" | "all",
+      baseEnv: NodeJS.ProcessEnv = process.env,
+    ) => {
+      const realGit = execFileSync("which", ["git"], {
+        encoding: "utf8",
+      }).trim();
+      const shimDir = path.join(dir, `${name}-bin`);
+      const logPath = path.join(dir, `${name}.log`);
+      mkdirSync(shimDir, { recursive: true });
+      const body =
+        mode === "probes"
+          ? [
+              "#!/bin/sh",
+              `for arg in "$@"; do`,
+              `  if [ "$arg" = "--get-regexp" ]; then printf '%s\\n' "$PWD" >> "${logPath}"; break; fi`,
+              "done",
+              `exec "${realGit}" "$@"`,
+              "",
+            ]
+          : [
+              "#!/bin/sh",
+              `printf '%s\\t%s\\n' "$(pwd -P)" "$*" >> "${logPath}"`,
+              `exec "${realGit}" "$@"`,
+              "",
+            ];
+      const shimPath = path.join(shimDir, "git");
+      writeFileSync(shimPath, body.join("\n"), "utf8");
+      chmodSync(shimPath, 0o755);
+      return {
+        env: { ...baseEnv, PATH: `${shimDir}:${baseEnv.PATH ?? ""}` },
+        readLog: () =>
+          existsSync(logPath)
+            ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean)
+            : [],
+      };
+    };
+
+    const baseDir = makeTempDir("linger-git-rce-3379-r3-inc-");
+    const fakeHome = path.join(baseDir, "home");
+    const xdgConfig = path.join(fakeHome, ".config");
+    mkdirSync(path.join(xdgConfig, "git"), { recursive: true });
+
+    // Benign global ~/.gitconfig with both a present and a nonexistent include.path.
+    writeFileSync(
+      path.join(fakeHome, "present-global.gitconfig"),
+      "[user]\n\tname = Global User\n",
+      "utf8",
+    );
+    writeFileSync(
+      path.join(fakeHome, ".gitconfig"),
+      "[include]\n\tpath = ./present-global.gitconfig\n\tpath = ./missing-global-3379.gitconfig\n",
+      "utf8",
+    );
+    const userEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      XDG_CONFIG_HOME: xdgConfig,
+    };
+
+    const service = new HerdrCoreWorktreeService({
+      stateDir: path.join(baseDir, "wt-state"),
+      env: userEnv,
+      detectPr: async () => null,
+    });
+    const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+    const authHeaders = { authorization: `Bearer ${bridge.token()}` };
+
+    const assertBlocked403 = async (repoDir: string, label: string) => {
+      expect(
+        await inspectWorkspaceGit(makeWorkspaceRoot(repoDir, `ws_${label}`), {
+          env: userEnv,
+        }),
+        `inspectWorkspaceGit(${label})`,
+      ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+      const resp = await fetch(
+        `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(repoDir)}&include_pr=false`,
+        { headers: authHeaders },
+      );
+      expect(resp.status, `HTTP status(${label})`).toBe(403);
+      expect(await resp.text(), `HTTP body(${label})`).toContain(
+        "UNSAFE_GIT_CONFIG",
+      );
+    };
+
+    // 1-3. Relative nonexistent, absolute nonexistent, and empty repo-local include.path -> 403 UNSAFE_GIT_CONFIG.
+    const absMissing = path
+      .join(baseDir, "abs-does-not-exist-3379.gitconfig")
+      .split(path.sep)
+      .join("/");
+    for (const [name, snippet] of [
+      ["rel-missing", "\n[include]\n\tpath = ./does-not-exist.gitconfig\n"],
+      ["abs-missing", `\n[include]\n\tpath = ${absMissing}\n`],
+      [
+        "tilde-missing",
+        "\n[include]\n\tpath = ~/does-not-exist-3379.gitconfig\n",
+      ],
+      ["empty-inc", "\n[include]\n\tpath =\n"],
+    ] as const) {
+      const r = initRepo(baseDir, name, userEnv);
+      writeFileSync(path.join(r, ".git", "config"), snippet, {
+        flag: "a",
+        encoding: "utf8",
+      });
+      await assertBlocked403(r, name);
+    }
+
+    // 4. Symlink repo-local include.path -> 403 UNSAFE_GIT_CONFIG (POSIX).
+    if (process.platform !== "win32") {
+      const symRepo = initRepo(baseDir, "sym-inc", userEnv);
+      const realTarget = path.join(baseDir, "real-local.gitconfig");
+      const symTarget = path.join(baseDir, "sym-local.gitconfig");
+      writeFileSync(realTarget, "[user]\n\tname = Real\n", "utf8");
+      symlinkSync(realTarget, symTarget);
+      writeFileSync(
+        path.join(symRepo, ".git", "config"),
+        `\n[include]\n\tpath = ${symTarget}\n`,
+        { flag: "a", encoding: "utf8" },
+      );
+      await assertBlocked403(symRepo, "symlink_inc");
+    }
+
+    // 5. Existing regular relative repo-local include.path passes; nested missing fails closed.
+    const validLocalRepo = initRepo(baseDir, "valid-local-inc", userEnv);
+    const nestedLocalInc = path.join(
+      validLocalRepo,
+      ".git",
+      "valid-local.gitconfig",
+    );
+    writeFileSync(nestedLocalInc, "[user]\n\tname = Local Valid\n", "utf8");
+    writeFileSync(
+      path.join(validLocalRepo, ".git", "config"),
+      "\n[include]\n\tpath = ./valid-local.gitconfig\n",
+      { flag: "a", encoding: "utf8" },
+    );
+    const validResp = await fetch(
+      `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(validLocalRepo)}&include_pr=false`,
+      { headers: authHeaders },
+    );
+    expect(validResp.status).toBe(200);
+    writeFileSync(
+      nestedLocalInc,
+      "\n[include]\n\tpath = ./nested-missing.gitconfig\n",
+      { flag: "a", encoding: "utf8" },
+    );
+    await assertBlocked403(validLocalRepo, "nested_missing");
+
+    // 6. Ordinary repo with global ~/.gitconfig include.path stays HTTP 200 with <= 1 config probe.
+    const ordinaryRepo = initRepo(baseDir, "ordinary-global-inc", userEnv);
+    writeFileSync(path.join(ordinaryRepo, "ok.txt"), "hello\n", "utf8");
+    runSetupGit(ordinaryRepo, ["add", "ok.txt"], userEnv);
+    runSetupGit(ordinaryRepo, ["commit", "-m", "initial"], userEnv);
+
+    if (process.platform !== "win32") {
+      const shim = createPosixGitShim(baseDir, "inc-probes", "probes", userEnv);
+      const shimmedService = new HerdrCoreWorktreeService({
+        stateDir: path.join(baseDir, "wt-state-shim"),
+        env: shim.env,
+        detectPr: async () => null,
+      });
+      const shimmedBridge = new HerdrCoreLocalBridge({
+        worktreeService: shimmedService,
+      });
+      const shimmedPort = await shimmedBridge.start();
+      cleanups.push(() => shimmedBridge.stop());
+
+      const okResp = await fetch(
+        `http://127.0.0.1:${shimmedPort}/herdr-core/worktrees/status?path=${encodeURIComponent(ordinaryRepo)}&include_pr=false`,
+        { headers: { authorization: `Bearer ${shimmedBridge.token()}` } },
+      );
+      expect(okResp.status).toBe(200);
+      expect(
+        ((await okResp.json()) as { readonly is_git: boolean }).is_git,
+      ).toBe(true);
+      expect(shim.readLog().length).toBe(1);
+    }
+  });
+
+  it("R3 Finding 2: classifies dangling .git pointer with zero git subprocess spawns and returns 500 GIT_FAILED on removeWorktree", async () => {
+    const baseDir = makeTempDir("linger-git-rce-3379-r3-dangling-");
+    const repoDir = initRepo(baseDir, "dangling-wt-repo");
+    const stateDir = path.join(baseDir, "wt-state");
+    const wtRoot = path.join(baseDir, "worktrees");
+
+    writeFileSync(path.join(repoDir, "README.md"), "# repo\n", "utf8");
+    runSetupGit(repoDir, ["add", "README.md"]);
+    runSetupGit(repoDir, ["commit", "-m", "initial"]);
+
+    const setupService = new HerdrCoreWorktreeService({
+      stateDir,
+      detectPr: async () => null,
+    });
+    const created = await setupService.createWorktree({
+      repo_path: repoDir,
+      branch: "linger/dangling-check",
+      worktree_root: wtRoot,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const wtDir = realpathSync.native(created.data.path);
+
+    // Valid linked worktree is NOT broken and still runs its single probe.
+    expect(await hasBrokenGitDirFile(wtDir)).toBe(false);
+    const validSession = createGitHardeningSession();
+    expect(
+      (
+        await probeDynamicGitConfigOverrides(wtDir, {
+          probeSession: validSession,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(validSession.probeSpawns).toBe(1);
+
+    // Corrupt linked worktree .git pointer to a nonexistent gitdir target.
+    writeFileSync(
+      path.join(wtDir, ".git"),
+      "gitdir: /nonexistent/target\n",
+      "utf8",
+    );
+    expect(await hasBrokenGitDirFile(wtDir)).toBe(true);
+
+    let shimmedEnv: NodeJS.ProcessEnv = process.env;
+    let allSpawnsLog: string | undefined;
+    if (process.platform !== "win32") {
+      const realGit = execFileSync("which", ["git"], {
+        encoding: "utf8",
+      }).trim();
+      const shimDir = path.join(baseDir, "dangling-git-shim");
+      allSpawnsLog = path.join(baseDir, "all-git-spawns.log");
+      mkdirSync(shimDir, { recursive: true });
+      const shimPath = path.join(shimDir, "git");
+      writeFileSync(
+        shimPath,
+        `#!/bin/sh\nprintf '%s\\t%s\\n' "$(pwd -P)" "$*" >> "${allSpawnsLog}"\nexec "${realGit}" "$@"\n`,
+        "utf8",
+      );
+      chmodSync(shimPath, 0o755);
+      shimmedEnv = {
+        ...process.env,
+        PATH: `${shimDir}:${process.env.PATH ?? ""}`,
+      };
+    }
+    const readSpawns = () =>
+      allSpawnsLog && existsSync(allSpawnsLog)
+        ? readFileSync(allSpawnsLog, "utf8").trim().split("\n").filter(Boolean)
+        : [];
+
+    // 1. Direct probe, hardened runner, workspace inspector, and inspectStatus execute 0 git spawns.
+    const directSession = createGitHardeningSession();
+    expect(
+      await probeDynamicGitConfigOverrides(wtDir, {
+        env: shimmedEnv,
+        probeSession: directSession,
+      }),
+    ).toMatchObject({ ok: false, invalidGitDir: true });
+    expect(directSession.probeSpawns).toBe(0);
+
+    const directRun = await runHardenedGitWithStderr(wtDir, ["status"], {
+      timeoutMs: 3_000,
+      maxBuffer: 64 * 1024,
+      env: shimmedEnv,
+      probeSession: directSession,
+    });
+    expect(directRun.ok).toBe(false);
+    if (!directRun.ok) expect(directRun.blocked).toBeUndefined();
+    expect(directSession.probeSpawns).toBe(0);
+
+    const wsSession = createGitHardeningSession();
+    const inspected = await inspectWorkspaceGit(
+      makeWorkspaceRoot(wtDir, "ws_dangling"),
+      { env: shimmedEnv, probeSession: wsSession },
+    );
+    expect(inspected.ok && inspected.data.is_git).toBe(false);
+    expect(wsSession.probeSpawns).toBe(0);
+
+    const service = new HerdrCoreWorktreeService({
+      stateDir,
+      env: shimmedEnv,
+      detectPr: async () => null,
+    });
+    const statusRes = await service.inspectStatus(wtDir, { includePr: false });
+    expect(statusRes.ok && statusRes.data.is_git).toBe(false);
+    expect(readSpawns()).toEqual([]);
+
+    // 2. removeWorktree returns 500 GIT_FAILED with 0 git spawns inside the dangling worktree.
+    const rmRes = await service.removeWorktree({
+      repo_path: repoDir,
+      path: wtDir,
+      force: false,
+    });
+    expect(rmRes).toMatchObject({ ok: false, status: 500, code: "GIT_FAILED" });
+    expect(existsSync(wtDir)).toBe(true);
+    expect(
+      readSpawns().filter((line) => line.startsWith(`${wtDir}\t`)),
+    ).toEqual([]);
+    expect(
+      readSpawns().filter(
+        (line) =>
+          line.includes(" status ") || line.includes(" worktree remove "),
+      ),
+    ).toEqual([]);
   });
 });
