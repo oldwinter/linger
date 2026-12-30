@@ -154,13 +154,16 @@ func pythonCandidateCacheKey(candidate string) string {
 // coalescing concurrent probes, caching verified positive hits, and leaving
 // transient failures retryable.
 func resolvePythonExecutable(candidate string) (string, bool) {
-	resolved, err := resolvePythonExecutableWith(candidate, func(path string) (string, error) {
+	resolved, err := resolvePythonExecutableWith(context.Background(), candidate, func(path string) (string, error) {
 		return probePythonExecutable(path, pythonProbeTimeout)
 	})
 	return resolved, err == nil
 }
 
-func resolvePythonExecutableWith(candidate string, probeFn func(string) (string, error)) (string, error) {
+func resolvePythonExecutableWith(ctx context.Context, candidate string, probeFn func(string) (string, error)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := pythonCandidateCacheKey(candidate)
 
 	resolvedPythonMu.Lock()
@@ -170,24 +173,43 @@ func resolvePythonExecutableWith(candidate string, probeFn func(string) (string,
 	}
 	if inFlight, ok := resolvedPythonInFlight[key]; ok {
 		resolvedPythonMu.Unlock()
-		<-inFlight.done
-		return inFlight.resolved, inFlight.err
+		select {
+		case <-inFlight.done:
+			return inFlight.resolved, inFlight.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
 	call := &pythonProbeCall{done: make(chan struct{})}
 	resolvedPythonInFlight[key] = call
 	resolvedPythonMu.Unlock()
 
-	resolved, err := probeFn(candidate)
+	var (
+		resolved string
+		err      error
+		finished bool
+	)
+	defer func() {
+		r := recover()
+		if !finished && r != nil {
+			err = fmt.Errorf("python probe panicked: %v", r)
+		}
+		resolvedPythonMu.Lock()
+		call.resolved = resolved
+		call.err = err
+		if err == nil && finished {
+			resolvedPythonCache[key] = resolved
+		}
+		delete(resolvedPythonInFlight, key)
+		close(call.done)
+		resolvedPythonMu.Unlock()
+		if r != nil {
+			panic(r)
+		}
+	}()
 
-	resolvedPythonMu.Lock()
-	call.resolved = resolved
-	call.err = err
-	if err == nil {
-		resolvedPythonCache[key] = resolved
-	}
-	delete(resolvedPythonInFlight, key)
-	close(call.done)
-	resolvedPythonMu.Unlock()
+	resolved, err = probeFn(candidate)
+	finished = true
 	return resolved, err
 }
 

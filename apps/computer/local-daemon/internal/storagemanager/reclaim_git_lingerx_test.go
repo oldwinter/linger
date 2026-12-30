@@ -2,12 +2,14 @@ package storagemanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,6 +194,39 @@ func TestResolveHostGitAutoCRLFAndRepoLocalPrecedence(t *testing.T) {
 		}
 	})
 
+	// 3b. Bare key (implicit true), explicit empty (explicit off), and quoted whitespace (invalid).
+	t.Run("bare_key_empty_eq_and_quoted_whitespace", func(t *testing.T) {
+		bareCfg := writeCfg("glob-bare.cfg", "[core]\n\tautocrlf\n")
+		got, err := resolveHostGitAutoCRLF(context.Background(), makeIsolatedGitHostEnv(bareCfg, sysEmpty))
+		if err != nil || got != "true" {
+			t.Fatalf("bare key core.autocrlf must resolve to implicit true, got (%q, %v)", got, err)
+		}
+
+		emptyEqCfg := writeCfg("glob-empty-eq.cfg", "[core]\n\tautocrlf =\n")
+		got, err = resolveHostGitAutoCRLF(context.Background(), makeIsolatedGitHostEnv(emptyEqCfg, sysTrue))
+		if err != nil || got != "" {
+			t.Fatalf("explicit empty core.autocrlf = must resolve to explicit off (not system true), got (%q, %v)", got, err)
+		}
+
+		quotedWS := writeCfg("glob-quoted-ws.cfg", "[core]\n\tautocrlf = \" true \"\n")
+		if got, err := resolveHostGitAutoCRLF(context.Background(), makeIsolatedGitHostEnv(quotedWS, sysTrue)); err == nil {
+			t.Fatalf("quoted whitespace \" true \" must fail closed, got %q", got)
+		}
+	})
+
+	// 3c. Conditional includeIf in global or system config must fail closed.
+	t.Run("includeIf_in_global_or_system_fails_closed", func(t *testing.T) {
+		targetOff := writeCfg("cond-off.cfg", "[core]\n\tautocrlf = false\n")
+		globIncIf := writeCfg("glob-incif.cfg", fmt.Sprintf("[includeIf \"gitdir:%s/\"]\n\tpath = %s\n", filepath.ToSlash(cfgDir), filepath.ToSlash(targetOff)))
+		if got, err := resolveHostGitAutoCRLF(context.Background(), makeIsolatedGitHostEnv(globIncIf, sysTrue)); err == nil {
+			t.Fatalf("global includeIf must fail closed instead of falling back to system=true, got %q", got)
+		}
+		sysIncIf := writeCfg("sys-incif.cfg", fmt.Sprintf("[core]\n\tautocrlf = true\n[includeIf \"onbranch:main\"]\n\tpath = %s\n", filepath.ToSlash(targetOff)))
+		if got, err := resolveHostGitAutoCRLF(context.Background(), makeIsolatedGitHostEnv(globEmpty, sysIncIf)); err == nil {
+			t.Fatalf("system includeIf must fail closed, got %q", got)
+		}
+	})
+
 	// 4. Malformed value, corrupt config, directory config, and canceled ctx fail closed.
 	t.Run("malformed_and_corrupt_and_canceled_fail_closed", func(t *testing.T) {
 		badVal := writeCfg("bad-val.cfg", "[core]\n\tautocrlf = maybe\n")
@@ -238,6 +273,16 @@ func TestResolveHostGitAutoCRLFAndRepoLocalPrecedence(t *testing.T) {
 			t.Fatalf("explicit repo-local false must suppress host override, got (%q, %v)", got, err)
 		}
 
+		// Invalid repo-local value (bogus or quoted whitespace) -> fail-closed error.
+		runTestGit(t, wt, "config", "--local", "core.autocrlf", "bogus")
+		if got, err := resolveWindowsStatusAutoCRLF(context.Background(), wt, hostEnv); err == nil {
+			t.Fatalf("invalid repo-local core.autocrlf must fail closed, got %q", got)
+		}
+		runTestGit(t, wt, "config", "--local", "core.autocrlf", " true ")
+		if got, err := resolveWindowsStatusAutoCRLF(context.Background(), wt, hostEnv); err == nil {
+			t.Fatalf("quoted-whitespace repo-local core.autocrlf must fail closed, got %q", got)
+		}
+
 		// Corrupt repo-local .git/config -> fail-closed error.
 		if err := os.WriteFile(filepath.Join(wt, ".git", "config"), []byte("[core\n broken"), 0o600); err != nil {
 			t.Fatal(err)
@@ -273,6 +318,121 @@ func TestResolveHostGitAutoCRLFAndRepoLocalPrecedence(t *testing.T) {
 	})
 }
 
+func makeSyntheticExitError1(t *testing.T) *exec.ExitError {
+	t.Helper()
+	// Produce a genuine *exec.ExitError with exit code 1 via git config --get on an empty file.
+	empty := filepath.Join(t.TempDir(), "empty.cfg")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "config", "--file", empty, "--get", "core.nonexistent")
+	err := cmd.Run()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected bare *exec.ExitError(1), got %T %v", err, err)
+	}
+	return exitErr
+}
+
+func TestVerifyCleanGitWorktreeInjectedFailClosedNeverRunsGitStatus(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	stateDir := t.TempDir()
+	_, cloneDir := createSeededGitWorktrees(t, stateDir)
+	wt := cloneDir("wt_injected_fail_closed")
+	exitErr1 := makeSyntheticExitError1(t)
+
+	cfgDir := t.TempDir()
+	globIncIf := filepath.Join(cfgDir, "glob-incif.cfg")
+	condOff := filepath.Join(cfgDir, "cond-off.cfg")
+	sysTrue := filepath.Join(cfgDir, "sys-true.cfg")
+	if err := os.WriteFile(condOff, []byte("[core]\n\tautocrlf = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globIncIf, []byte(fmt.Sprintf("[includeIf \"gitdir:%s/\"]\n\tpath = %s\n", filepath.ToSlash(filepath.Dir(wt)), filepath.ToSlash(condOff))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sysTrue, []byte("[core]\n\tautocrlf = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name         string
+		configRunner reclaimGitConfigRunner
+		hostEnv      []string
+	}{
+		{
+			name: "timeout_during_config_query",
+			configRunner: func(_ context.Context, _ string, _ []string, _ ...string) ([]byte, []byte, error) {
+				return nil, nil, context.DeadlineExceeded
+			},
+			hostEnv: makeIsolatedGitHostEnv("", sysTrue),
+		},
+		{
+			name: "mixed_benign_warning_and_error_stderr_on_exit_1",
+			configRunner: func(_ context.Context, _ string, _ []string, _ ...string) ([]byte, []byte, error) {
+				stderr := []byte("warning: unable to access '.git/objects/info/alternates': Filename too long\nfatal: unexpected permission error\n")
+				return nil, stderr, exitErr1
+			},
+			hostEnv: makeIsolatedGitHostEnv("", sysTrue),
+		},
+		{
+			name: "joined_process_reap_error_with_exit_1",
+			configRunner: func(_ context.Context, _ string, _ []string, _ ...string) ([]byte, []byte, error) {
+				return nil, nil, errors.Join(exitErr1, errors.New("cleanup unconfirmed"))
+			},
+			hostEnv: makeIsolatedGitHostEnv("", sysTrue),
+		},
+		{
+			name: "malformed_local_config_output",
+			configRunner: func(_ context.Context, _ string, _ []string, _ ...string) ([]byte, []byte, error) {
+				return []byte("core.autocrlf\nbogus\x00"), nil, nil
+			},
+			hostEnv: makeIsolatedGitHostEnv("", sysTrue),
+		},
+		{
+			name:         "host_includeIf_matching_repo_parent",
+			configRunner: defaultReclaimGitConfigRunner,
+			hostEnv:      makeIsolatedGitHostEnv(globIncIf, sysTrue),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var statusCalls atomic.Int32
+			statusRunner := func(ctx context.Context, dir string, extra [][2]string, args ...string) (string, error) {
+				statusCalls.Add(1)
+				return runBoundedGitWithConfig(ctx, dir, extra, args...)
+			}
+			v := verifyCleanGitWorktreeWithHooks(context.Background(), wt, stateDir, tc.configRunner, statusRunner, tc.hostEnv, "windows")
+			if v.Clean || v.Reason != "git_config_failed" {
+				t.Fatalf("got %+v, want Clean=false Reason=git_config_failed", v)
+			}
+			if got := statusCalls.Load(); got != 0 {
+				t.Fatalf("git status must not be called when config resolution fails closed, got %d calls", got)
+			}
+		})
+	}
+
+	// Verify that pure benign Windows alternates warning on bare exit 1 IS accepted.
+	t.Run("benign_windows_alternates_warning_only_is_accepted", func(t *testing.T) {
+		runner := func(_ context.Context, _ string, _ []string, _ ...string) ([]byte, []byte, error) {
+			return nil, []byte("warning: unable to access '.git/objects/info/alternates': Filename too long\n"), exitErr1
+		}
+		localSet, err := repoLocalAutoCRLFStateWithRunner(context.Background(), wt, runner, "windows")
+		if err != nil || localSet {
+			t.Fatalf("pure benign alternates warning on bare exit 1 should report localSet=false, nil; got (%v, %v)", localSet, err)
+		}
+		// On non-Windows, even that stderr warning must fail closed.
+		if _, err := repoLocalAutoCRLFStateWithRunner(context.Background(), wt, runner, "linux"); err == nil {
+			t.Fatal("non-empty stderr on exit 1 must fail closed on non-Windows")
+		}
+	})
+}
+
 func TestVerifyCleanGitWorktreeRespectsRepoLocalAutoCRLFAndRejectsDirtyEdits(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary unavailable")
@@ -284,7 +444,11 @@ func TestVerifyCleanGitWorktreeRespectsRepoLocalAutoCRLFAndRejectsDirtyEdits(t *
 	if err := os.WriteFile(globalCfg, []byte(""), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(systemCfg, []byte("[core]\n\tautocrlf = true\n"), 0o600); err != nil {
+	sysInit := "[core]\n\tautocrlf = false\n"
+	if runtime.GOOS == "windows" {
+		sysInit = "[core]\n\tautocrlf = true\n"
+	}
+	if err := os.WriteFile(systemCfg, []byte(sysInit), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
@@ -294,17 +458,17 @@ func TestVerifyCleanGitWorktreeRespectsRepoLocalAutoCRLFAndRejectsDirtyEdits(t *
 	stateDir := t.TempDir()
 	_, cloneDir := createSeededGitWorktrees(t, stateDir)
 
-	// 1. Clean synced clone with CRLF working file + bumped mtime (invalidates git index stat cache).
+	// 1. Clean synced clone with bumped mtime (invalidates git index stat cache).
 	cleanWT := cloneDir("wt_clean_crlf")
 	readme := filepath.Join(cleanWT, "README.md")
 	if runtime.GOOS == "windows" {
 		if err := os.WriteFile(readme, []byte("seed repo\r\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		bumpFileMtime(t, readme)
 	}
+	bumpFileMtime(t, readme)
 	if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); !v.Clean {
-		t.Fatalf("clean synced worktree with host autocrlf=true should be clean, got %+v", v)
+		t.Fatalf("clean synced worktree should be clean, got %+v", v)
 	}
 
 	if runtime.GOOS == "windows" {
@@ -335,20 +499,20 @@ func TestVerifyCleanGitWorktreeRespectsRepoLocalAutoCRLFAndRejectsDirtyEdits(t *
 			t.Fatalf("switching host config back to system=true must be clean immediately, got %+v", v)
 		}
 
-		// 5. Corrupt host global config -> fail closed (NOT clean).
+		// 5. Corrupt host global config -> fail closed (git_config_failed).
 		if err := os.WriteFile(globalCfg, []byte("[core\n broken"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); v.Clean {
-			t.Fatalf("corrupt host global config must fail closed, got %+v", v)
+		if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); v.Clean || v.Reason != "git_config_failed" {
+			t.Fatalf("corrupt host global config must fail closed with git_config_failed, got %+v", v)
 		}
 
-		// 6. Malformed core.autocrlf value -> fail closed (NOT clean).
+		// 6. Malformed core.autocrlf value -> fail closed (git_config_failed).
 		if err := os.WriteFile(globalCfg, []byte("[core]\n\tautocrlf = bogus\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); v.Clean {
-			t.Fatalf("malformed host core.autocrlf must fail closed, got %+v", v)
+		if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); v.Clean || v.Reason != "git_config_failed" {
+			t.Fatalf("malformed host core.autocrlf must fail closed with git_config_failed, got %+v", v)
 		}
 
 		// Restore valid empty global config (system=true).

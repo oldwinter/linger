@@ -57,9 +57,11 @@ func writeFakePythonRawStub(t *testing.T, dir, baseName string, rawStdout []byte
 	p := filepath.Join(dir, baseName)
 	var body string
 	if exitCode != 0 {
-		body = fmt.Sprintf("#!/bin/sh\necho 'Python was not found' >&2\nexit %d\n", exitCode)
+		body = fmt.Sprintf("#!/bin/sh\nprintf 'Python was not found\\n' >&2\nexit %d\n", exitCode)
 	} else {
-		body = fmt.Sprintf("#!/bin/sh\ncat %q\n", outFile)
+		// Use POSIX shell builtins only (no external `cat`) so stubs still work
+		// when tests narrow PATH to temp directories without /bin or /usr/bin.
+		body = fmt.Sprintf("#!/bin/sh\nwhile IFS= read -r line || [ -n \"$line\" ]; do\n  printf '%%s\\n' \"$line\"\ndone < %q\n", outFile)
 	}
 	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
 		t.Fatalf("write stub %s: %v", p, err)
@@ -122,13 +124,18 @@ func TestProbePythonExecutableRespectsTimeoutWithStartupMarker(t *testing.T) {
 	var slowStub string
 	if runtime.GOOS == "windows" {
 		slowStub = filepath.Join(dir, "python.cmd")
-		body := fmt.Sprintf("@echo off\r\necho started>\"%s\"\r\nping -n 6 127.0.0.1 >nul\r\n", marker)
+		// Use %~dp0 so marker path stays immune to non-UTF-8 Windows ANSI codepages.
+		body := "@echo off\r\necho started>\"%~dp0started.marker\"\r\nping -n 6 127.0.0.1 >nul\r\n"
 		if err := os.WriteFile(slowStub, []byte(body), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	} else {
 		slowStub = filepath.Join(dir, "python3")
-		body := fmt.Sprintf("#!/bin/sh\necho started > %q\nsleep 5\n", marker)
+		sleepBin, lookErr := exec.LookPath("sleep")
+		if lookErr != nil {
+			sleepBin = "/bin/sleep"
+		}
+		body := fmt.Sprintf("#!/bin/sh\nprintf 'started\\n' > %q\nexec %q 5\n", marker, sleepBin)
 		if err := os.WriteFile(slowStub, []byte(body), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -151,24 +158,57 @@ func TestProbePythonExecutableRespectsTimeoutWithStartupMarker(t *testing.T) {
 	}
 }
 
+// findHostPython3Independently locates a runnable Python 3 binary on PATH
+// without calling kitfixture's discoverPythonExecutable / resolvePythonExecutable.
+func findHostPython3Independently() string {
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python.exe", "python3.exe"}
+	}
+	for _, name := range names {
+		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+			dir = strings.Trim(strings.TrimSpace(dir), "\"")
+			if dir == "" || !filepath.IsAbs(dir) {
+				continue
+			}
+			cand := filepath.Join(dir, name)
+			info, err := os.Stat(cand)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			cmd := exec.CommandContext(ctx, cand, "-c", "import sys; print(sys.version_info[0])")
+			out, runErr := cmd.Output()
+			cancel()
+			if runErr == nil && strings.TrimSpace(string(out)) == "3" {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
 func TestProbePythonExecutableRejectsPython2UnderPythonOptimize(t *testing.T) {
 	if strings.Contains(pythonProbeScript, "assert") {
 		t.Fatalf("pythonProbeScript must not use assert (stripped by PYTHONOPTIMIZE=1): %q", pythonProbeScript)
 	}
 
-	python, err := discoverPythonExecutable(os.Getenv("PATH"), os.Getenv("PATHEXT"), runtime.GOOS)
-	if err != nil {
-		t.Skipf("no runnable python 3 available on host: %v", err)
+	python := findHostPython3Independently()
+	if python == "" {
+		t.Skip("no runnable python 3 available on host PATH")
 	}
 
-	// Simulate Python 2 sys.version_info under PYTHONOPTIMIZE=1 against the real probe snippet.
+	// Simulate Python 2 sys.version_info under PYTHONOPTIMIZE=1 against the real probe snippet
+	// and assert explicit exit code 1 (not a generic launch error).
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	py2Sim := "import sys; sys.version_info = (2, 7, 18); " + pythonProbeScript
 	cmd := exec.CommandContext(ctx, python, "-c", py2Sim)
 	cmd.Env = append(os.Environ(), "PYTHONOPTIMIZE=1")
-	if runErr := process.Run(ctx, cmd, 250*time.Millisecond); runErr == nil {
-		t.Fatal("expected pythonProbeScript to reject Python 2 even when PYTHONOPTIMIZE=1")
+	runErr := process.Run(ctx, cmd, 250*time.Millisecond)
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected explicit exit code 1 rejecting Python 2 under PYTHONOPTIMIZE=1, got %v", runErr)
 	}
 
 	// Real Python 3 must still pass with PYTHONOPTIMIZE=1.
@@ -270,7 +310,7 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				results[idx], errs[idx] = resolvePythonExecutableWith(cand, probeFn)
+				results[idx], errs[idx] = resolvePythonExecutableWith(context.Background(), cand, probeFn)
 			}(i)
 		}
 		<-started
@@ -300,17 +340,118 @@ func TestResolvePythonExecutableCoalescesConcurrentProbesAndRetriesTransientFail
 			return want, nil
 		}
 
-		if got, err := resolvePythonExecutableWith(cand, probeFn); err == nil || got != "" {
+		if got, err := resolvePythonExecutableWith(context.Background(), cand, probeFn); err == nil || got != "" {
 			t.Fatalf("first call should fail transiently, got (%q, %v)", got, err)
 		}
-		if got, err := resolvePythonExecutableWith(cand, probeFn); err != nil || got != want {
+		if got, err := resolvePythonExecutableWith(context.Background(), cand, probeFn); err != nil || got != want {
 			t.Fatalf("second call should retry and succeed, got (%q, %v)", got, err)
 		}
-		if got, err := resolvePythonExecutableWith(cand, probeFn); err != nil || got != want {
+		if got, err := resolvePythonExecutableWith(context.Background(), cand, probeFn); err != nil || got != want {
 			t.Fatalf("third call should hit positive cache, got (%q, %v)", got, err)
 		}
 		if gotCalls := calls.Load(); gotCalls != 2 {
 			t.Fatalf("expected exactly 2 probe calls (1 transient fail + 1 cached success), got %d", gotCalls)
+		}
+	})
+
+	t.Run("panic_cleans_up_inflight_and_unblocks_waiters", func(t *testing.T) {
+		cand := filepath.Join(t.TempDir(), "panic-python.exe")
+		want := filepath.Join(t.TempDir(), "recovered-python.exe")
+		started := make(chan struct{})
+		releasePanic := make(chan struct{})
+		leaderDone := make(chan any, 1)
+
+		go func() {
+			defer func() {
+				leaderDone <- recover()
+			}()
+			_, _ = resolvePythonExecutableWith(context.Background(), cand, func(string) (string, error) {
+				close(started)
+				<-releasePanic
+				panic("simulated probe crash")
+			})
+		}()
+		<-started
+
+		waiterErr := make(chan error, 1)
+		go func() {
+			_, err := resolvePythonExecutableWith(context.Background(), cand, func(string) (string, error) {
+				return want, nil
+			})
+			waiterErr <- err
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(releasePanic)
+
+		if rec := <-leaderDone; rec == nil {
+			t.Fatal("expected leader panic to propagate")
+		}
+		select {
+		case err := <-waiterErr:
+			if err == nil {
+				t.Fatal("expected waiter to receive panic error, got nil")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter deadlocked after leader panicked")
+		}
+
+		// Subsequent probe must not see stale in-flight entry and must succeed cleanly.
+		got, err := resolvePythonExecutableWith(context.Background(), cand, func(string) (string, error) {
+			return want, nil
+		})
+		if err != nil || got != want {
+			t.Fatalf("post-panic retry got (%q, %v), want (%q, nil)", got, err, want)
+		}
+	})
+
+	t.Run("waiter_context_cancel_unblocks_without_canceling_shared_probe", func(t *testing.T) {
+		cand := filepath.Join(t.TempDir(), "waiter-cancel-python.exe")
+		want := filepath.Join(t.TempDir(), "shared-probe-python.exe")
+		started := make(chan struct{})
+		release := make(chan struct{})
+		leaderRes := make(chan struct {
+			got string
+			err error
+		}, 1)
+
+		go func() {
+			got, err := resolvePythonExecutableWith(context.Background(), cand, func(string) (string, error) {
+				close(started)
+				<-release
+				return want, nil
+			})
+			leaderRes <- struct {
+				got string
+				err error
+			}{got, err}
+		}()
+		<-started
+
+		waiterCtx, cancel := context.WithCancel(context.Background())
+		waiterDone := make(chan error, 1)
+		go func() {
+			_, err := resolvePythonExecutableWith(waiterCtx, cand, func(string) (string, error) {
+				t.Error("waiter must coalesce onto in-flight probe, not start a new one")
+				return "", nil
+			})
+			waiterDone <- err
+		}()
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-waiterDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled for canceled waiter, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled waiter did not unblock promptly")
+		}
+
+		close(release)
+		res := <-leaderRes
+		if res.err != nil || res.got != want {
+			t.Fatalf("shared leader probe failed after waiter canceled: (%q, %v)", res.got, res.err)
 		}
 	})
 }
