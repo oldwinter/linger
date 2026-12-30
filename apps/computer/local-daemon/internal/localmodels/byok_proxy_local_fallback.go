@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
-	"slices"
+	"regexp"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -71,6 +71,75 @@ func NewLibraryLocalFallbackResolver(
 	}
 }
 
+var (
+	nonChatFallbackModelPattern = regexp.MustCompile(
+		`(?i)(?:embed|rerank|bge-|paddleocr|pp-?ocr|got-?ocr|whisper|sensevoice|funasr|paraformer|cosyvoice|kokoro|sherpa|parakeet|chattts|melotts|transcrib|markitdown|(?:^|[^a-z0-9])(?:ocr|asr|stt|tts)(?:v?\d|[0-9._:/-]|$))`,
+	)
+	nonChatFallbackEnginePattern = regexp.MustCompile(
+		`(?i)(?:onnx|sherpa|kokoro|sensevoice|whisper|paddleocr|mlx-audio|mlx-video)`,
+	)
+)
+
+func isNonChatFallbackCapability(raw string) bool {
+	c := strings.ToLower(strings.TrimSpace(raw))
+	if c == "" {
+		return false
+	}
+	switch c {
+	case "embedding", "embeddings", "embed", "multimodal_embedding",
+		"rerank", "reranker", "cross_encoder", "cross-encoder",
+		"ocr", "document_ocr", "markitdown",
+		"asr", "stt", "tts", "tts_cli",
+		"speech", "speech_cli", "audio", "audio_transcription", "audio_speech", "audio_tts", "audio_stt", "audio_sts", "speech_to_speech",
+		"transcribe", "transcription",
+		"image", "image_generation", "video", "video_generation",
+		"moderation", "classification", "classifier":
+		return true
+	}
+	for _, token := range []string{
+		"embed", "rerank", "ocr", "asr", "stt", "tts", "speech", "transcrib", "image", "video", "audio",
+	} {
+		if strings.Contains(c, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEligibleLoopbackChatModel(row *wire.LocalModel) bool {
+	if row == nil || row.State != "loaded" || row.Endpoint == nil {
+		return false
+	}
+	if nonChatFallbackEnginePattern.MatchString(strings.TrimSpace(row.Engine)) ||
+		nonChatFallbackEnginePattern.MatchString(strings.TrimSpace(row.EngineLabel)) {
+		return false
+	}
+	if len(row.Capabilities) > 0 {
+		hasExplicitChat := false
+		for _, rawCap := range row.Capabilities {
+			trimmed := strings.ToLower(strings.TrimSpace(rawCap))
+			if trimmed == "" {
+				continue
+			}
+			if isNonChatFallbackCapability(trimmed) {
+				return false
+			}
+			if trimmed == "chat" {
+				hasExplicitChat = true
+			}
+		}
+		if !hasExplicitChat {
+			return false
+		}
+	}
+	for _, ident := range []string{row.ID, row.Name, row.DisplayName, row.PiModel} {
+		if trimmed := strings.TrimSpace(ident); trimmed != "" && nonChatFallbackModelPattern.MatchString(trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
 func selectLoadedLoopbackChatModel(snap *wire.LocalModelsSnapshot) (selected *wire.LocalModel, baseURL, servedModel string, ok bool) {
 	if snap == nil || !snap.Available || len(snap.Models) == 0 {
 		return nil, "", "", false
@@ -79,10 +148,7 @@ func selectLoadedLoopbackChatModel(snap *wire.LocalModelsSnapshot) (selected *wi
 	var fallbackURL, fallbackServed string
 	for i := range snap.Models {
 		row := &snap.Models[i]
-		if row.State != "loaded" || row.Endpoint == nil {
-			continue
-		}
-		if slices.Contains(row.Capabilities, "embedding") && !slices.Contains(row.Capabilities, "chat") {
+		if !isEligibleLoopbackChatModel(row) {
 			continue
 		}
 		rawURL := strings.TrimSpace(row.Endpoint.BaseURL)

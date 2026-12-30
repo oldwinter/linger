@@ -1505,3 +1505,169 @@ func TestAirlockLocalFallbackPreserves3245SensitiveHeaderFailClosed(t *testing.T
 		}
 	}
 }
+
+func TestNewLocalFallbackLoopbackTransportDoesNotCloneGlobalDefaultTransport(t *testing.T) {
+	origDefault := http.DefaultTransport
+	sentinel := &http.Transport{
+		Proxy:           http.ProxyFromEnvironment,
+		MaxConnsPerHost: 777,
+	}
+	http.DefaultTransport = sentinel
+	defer func() {
+		http.DefaultTransport = origDefault
+	}()
+
+	tr := newLocalFallbackLoopbackTransport()
+	if tr == nil {
+		t.Fatal("newLocalFallbackLoopbackTransport returned nil")
+	}
+	if tr == sentinel {
+		t.Fatal("newLocalFallbackLoopbackTransport returned global http.DefaultTransport pointer")
+	}
+	if tr.MaxConnsPerHost == 777 {
+		t.Fatalf("newLocalFallbackLoopbackTransport inherited mutated http.DefaultTransport state (MaxConnsPerHost=%d)", tr.MaxConnsPerHost)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("newLocalFallbackLoopbackTransport must set Proxy = nil")
+	}
+	if tr.DialContext == nil {
+		t.Fatal("newLocalFallbackLoopbackTransport must set strict loopback DialContext")
+	}
+	if tr.TLSHandshakeTimeout <= 0 || tr.ExpectContinueTimeout <= 0 || tr.IdleConnTimeout <= 0 {
+		t.Fatalf("newLocalFallbackLoopbackTransport missing explicit timeouts: tls=%v expect=%v idle=%v",
+			tr.TLSHandshakeTimeout, tr.ExpectContinueTimeout, tr.IdleConnTimeout)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "198.51.100.10:443"); err == nil {
+		t.Fatal("expected non-loopback dial on local fallback transport to fail closed")
+	}
+}
+
+func TestIsRemoteNonLoopbackMediaURLRejectsLocalPathsMalformedAndNonLoopbackFailClosed(t *testing.T) {
+	t.Parallel()
+
+	blockedInputs := []string{
+		"",
+		"   ",
+		"\t\r\n",
+		"/etc/passwd",
+		"../../../.ssh/id_rsa",
+		"./foo.png",
+		"../secret.pdf",
+		"relative/image.png",
+		`C:\Windows\win.ini`,
+		"C:/Windows/win.ini",
+		`\\server\share\secret.png`,
+		"//evil.example.com/ssrf.png",
+		"///etc/passwd",
+		"file:///etc/passwd",
+		"file://localhost/etc/passwd",
+		"ftp://127.0.0.1:21/test.png",
+		"gopher://127.0.0.1:70/_",
+		"javascript:alert(1)",
+		"blob:http://127.0.0.1:8000/uuid",
+		"http:/127.0.0.1:8000/a.png",
+		"http:127.0.0.1:8000/a.png",
+		"https://evil.example.com/ssrf.png",
+		"http://169.254.169.254/latest/meta-data",
+		"http://0.0.0.0:8000/a.png",
+		"http://[::]:8000/a.png",
+		"http://0177.0.0.1:8000/a.png",
+		"http://2130706433:8000/a.png",
+		"http://[::1%25lo0]:8000/a.png",
+		"http://user:pass@127.0.0.1:8000/a.png",
+		"http://127.0.0.1:8000/a.png\n",
+		"http://127.0.0.1:0/a.png",
+		"http://127.0.0.1:99999/a.png",
+		"data:",
+		"data:no-comma-payload",
+		"data://127.0.0.1/etc/passwd",
+		"data:../../etc/passwd,abc",
+		"data:image/png;base64,not valid$$$",
+		"data:image/png;base64,iVBORw0KGgo=\x00",
+	}
+
+	for _, raw := range blockedInputs {
+		if !isRemoteNonLoopbackMediaURL(raw) {
+			t.Errorf("isRemoteNonLoopbackMediaURL(%q) = false (allowed), want true (blocked)", raw)
+		}
+	}
+
+	allowedInputs := []string{
+		"data:image/png;base64,iVBORw0KGgo=",
+		"data:text/plain,clean",
+		"data:text/plain;charset=utf-8,hello%20world",
+		"data:,plain-ascii",
+		"data:;base64,SGVsbG8=",
+		"http://127.0.0.1:8000/media/image.png",
+		"http://[::1]:8000/media/image.png",
+		"http://localhost:8000/media/image.png",
+		"https://127.0.0.1:8443/v1/files/audio.wav",
+	}
+
+	for _, raw := range allowedInputs {
+		if isRemoteNonLoopbackMediaURL(raw) {
+			t.Errorf("isRemoteNonLoopbackMediaURL(%q) = true (blocked), want false (allowed)", raw)
+		}
+	}
+
+	// End-to-end RoundTripper check: bare local paths in image_url / file_url / source.url
+	// are blocked with 403 PRIVACY_AIRLOCK_REMOTE_MEDIA_BLOCKED and 0 cloud/local hits.
+	var cloudHits, localHits atomic.Int32
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cloudHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloudSrv.Close()
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		localHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"local ok"}}]}`)
+	}))
+	defer localSrv.Close()
+
+	rt := NewAirlockRoundTripper(cloudSrv.Client().Transport, AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:   NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:    NewVault(VaultConfig{}),
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		DecisionResolver: func(context.Context, string, PolicyDecision) DecisionChoice {
+			return DecisionFallbackLocal
+		},
+		LocalFallbackResolver: func(context.Context, WireProtocol) (LocalFallbackTarget, bool, error) {
+			return LocalFallbackTarget{BaseURL: localSrv.URL, ModelID: "qwen-local"}, true, nil
+		},
+	})
+	defer rt.CloseIdleConnections()
+	client := &http.Client{Transport: rt}
+
+	pemKey := testBlockedPEMKey()
+	for _, localPath := range []string{"/etc/passwd", "../../../.ssh/id_rsa", `C:\Windows\win.ini`} {
+		body, _ := json.Marshal(map[string]any{
+			"model": "gpt-5",
+			"messages": []map[string]any{
+				{
+					"role": "user",
+					"content": []map[string]any{
+						{"type": "text", "text": pemKey},
+						{"type": "image_url", "image_url": map[string]any{"url": localPath}},
+					},
+				},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, cloudSrv.URL+"/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do(%q): %v", localPath, err)
+		}
+		rawBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(rawBody), CodeAirlockRemoteMediaBlocked) {
+			t.Fatalf("localPath %q status=%d body=%s, want 403 %s", localPath, resp.StatusCode, string(rawBody), CodeAirlockRemoteMediaBlocked)
+		}
+	}
+	if cloudHits.Load() != 0 || localHits.Load() != 0 {
+		t.Fatalf("expected 0 cloud and 0 local hits on local filesystem media paths, got cloud=%d local=%d", cloudHits.Load(), localHits.Load())
+	}
+}

@@ -3,6 +3,7 @@ package privacy
 import (
 	"context"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -205,24 +206,25 @@ func (c *airlockCore) prepareLocalFallbackInspection(
 var defaultLocalFallbackLoopbackTransport = sync.OnceValue(newLocalFallbackLoopbackTransport)
 
 func newLocalFallbackLoopbackTransport() *http.Transport {
-	var transport *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		transport = base.Clone()
-	} else {
-		transport = &http.Transport{}
+	// Construct a dedicated transport from scratch with zero dependency on
+	// package-global http.DefaultTransport so mutated global state, custom
+	// TLS/Dial hooks, or ambient HTTP(S)_PROXY settings can never leak into
+	// loopback local fallback. Keep standard HTTP/1.1 framing (no implicit
+	// "Connection: close" on outbound requests) so local HTTP/1.1 servers keep
+	// background disconnect detection active during SSE streaming and cancel
+	// r.Context() immediately when a stream aborts, and verify every resolved
+	// IP is loopback right before dialing.
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           newStrictLoopbackFallbackDialContext(nil, nil),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       15 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 0,
 	}
-	// Never inherit ambient HTTP(S)_PROXY variables, keep standard HTTP/1.1
-	// framing (no implicit "Connection: close" on outbound requests) so local
-	// HTTP/1.1 servers keep background disconnect detection active during SSE
-	// streaming and cancel r.Context() immediately when a stream aborts, and
-	// verify every resolved IP is loopback right before dialing.
-	transport.Proxy = nil
-	transport.MaxIdleConns = 4
-	transport.MaxIdleConnsPerHost = 2
-	transport.IdleConnTimeout = 15 * time.Second
-	transport.ResponseHeaderTimeout = 0
-	transport.DialContext = newStrictLoopbackFallbackDialContext(nil, nil)
-	return transport
 }
 
 func newStrictLoopbackFallbackDialContext(
@@ -493,25 +495,128 @@ func isDisallowedRemoteMediaFieldValue(v any) bool {
 }
 
 func isRemoteNonLoopbackMediaURL(raw string) bool {
+	if hasASCIIControlChars(raw) {
+		return true
+	}
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || isDataURI(trimmed) {
+	if trimmed == "" {
+		return true
+	}
+	if isSafeDataMediaURI(trimmed) {
 		return false
 	}
-	if strings.HasPrefix(trimmed, "//") {
-		return true
+	return !isStrictLoopbackMediaHTTPURL(trimmed)
+}
+
+func isSafeDataMediaURI(trimmed string) bool {
+	if len(trimmed) < 6 || !equalFoldASCII(trimmed[:5], "data:") {
+		return false
+	}
+	rest := trimmed[5:]
+	if strings.HasPrefix(rest, "//") {
+		return false
+	}
+	header, payload, found := strings.Cut(rest, ",")
+	if !found || strings.ContainsAny(header, "\\@:") {
+		return false
+	}
+	parts := strings.Split(header, ";")
+	mediaType := strings.TrimSpace(parts[0])
+	encoded := equalFoldASCII(mediaType, "base64")
+	if encoded {
+		mediaType = ""
+	}
+	params := []string{mediaType}
+	for _, part := range parts[1:] {
+		token := strings.TrimSpace(part)
+		if equalFoldASCII(token, "base64") {
+			if encoded {
+				return false
+			}
+			encoded = true
+		} else {
+			if token == "" || !strings.Contains(token, "=") {
+				return false
+			}
+			params = append(params, token)
+		}
+	}
+	if mediaType != "" {
+		if !strings.Contains(mediaType, "/") {
+			return false
+		}
+		if _, _, err := mime.ParseMediaType(strings.Join(params, ";")); err != nil {
+			return false
+		}
+	}
+	unescaped, err := url.PathUnescape(payload)
+	if err != nil {
+		return false
+	}
+	if encoded {
+		return isValidBase64MediaPayload(unescaped)
+	}
+	return true
+}
+
+func isValidBase64MediaPayload(s string) bool {
+	if len(s) == 0 || len(s)%4 == 1 {
+		return false
+	}
+	padCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '=' {
+			padCount++
+			if padCount > 2 {
+				return false
+			}
+			continue
+		}
+		if padCount > 0 {
+			return false
+		}
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '+' && c != '/' && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictLoopbackMediaHTTPURL(trimmed string) bool {
+	if len(trimmed) > maxLocalFallbackURLBytes || strings.ContainsAny(trimmed, " \\") {
+		return false
+	}
+	hasHTTP := len(trimmed) > 7 && equalFoldASCII(trimmed[:7], "http://")
+	hasHTTPS := len(trimmed) > 8 && equalFoldASCII(trimmed[:8], "https://")
+	if !hasHTTP && !hasHTTPS {
+		return false
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return true
-	}
-	if parsed.Scheme == "" && parsed.Host == "" {
+	if err != nil || parsed.Opaque != "" || parsed.Host == "" ||
+		strings.HasSuffix(parsed.Host, ":") || parsed.User != nil {
 		return false
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return true
+		return false
 	}
-	return parsed.User != nil || !isStrictLoopbackFallbackHost(parsed.Hostname())
+	if portStr := parsed.Port(); portStr != "" {
+		port, portErr := strconv.Atoi(portStr)
+		if portErr != nil || port < 1 || port > 65535 {
+			return false
+		}
+	}
+	if !isStrictLoopbackFallbackHost(parsed.Hostname()) {
+		return false
+	}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == ".." || seg == "." {
+			return false
+		}
+	}
+	return true
 }
 
 func collectConnectionHopHeaders(src http.Header) map[string]struct{} {
