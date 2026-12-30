@@ -1,0 +1,724 @@
+package multimodal
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+// P0-1 RED: WanVideoAdapter must reap detached setsid() grandchildren holding
+// stdout/stderr pipes BEFORE releasing ExclusiveLease, without deadlocking on
+// cancel or stalling to 10-minute RequestTimeout on early exit.
+func TestWanHardening_DetachedSetsidGrandchildPipeHoldReapedBeforeExclusiveLeaseRelease(t *testing.T) {
+	t.Run("CancelReapsSetsidPipeHolderBeforeExclusiveLeaseRelease", func(t *testing.T) {
+		dir := t.TempDir()
+		wrapper := writeHardeningHelperWrapper(t, dir, "mock-wan")
+		pidFile := filepath.Join(dir, "wan_setsid_holder.pid")
+		holdFile := filepath.Join(dir, "wan_hold.lock")
+		if err := os.WriteFile(holdFile, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(holdFile) })
+
+		arbiter := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			PinnedBytes:          giBFloat(1.3),
+		})
+		t.Cleanup(arbiter.Close)
+
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BinaryPath: wrapper,
+			ModelDir:   filepath.Join(dir, "Wan2.1-T2V-1.3B-MLX"),
+			Env: withFakeGoRaceSlice([]string{
+				"LINGER_TEST_HARDENING_HELPER=1",
+				"LINGER_TEST_HARDENING_KIND=wan",
+				"LINGER_TEST_HARDENING_MODE=hang_after_setsid",
+				"LINGER_TEST_SETSID_PIPE_HOLDER_PID=" + pidFile,
+				"LINGER_TEST_HOLD_FILE=" + holdFile,
+			}),
+			RequestTimeout:      10 * time.Second,
+			GracefulStopTimeout: 200 * time.Millisecond,
+			Arbiter:             arbiter,
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+		t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, genErr := adapter.Generate(ctx, VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "cancel wan setsid pipe holder",
+			})
+			errCh <- genErr
+		}()
+
+		grandchildPID := waitForHardeningPIDFile(t, pidFile, 4*time.Second)
+		cancel()
+
+		select {
+		case genErr := <-errCh:
+			if !errors.Is(genErr, context.Canceled) {
+				t.Fatalf("Generate error = %v, want context.Canceled", genErr)
+			}
+		case <-time.After(1800 * time.Millisecond):
+			_ = os.Remove(holdFile)
+			drainErr := <-errCh
+			t.Fatalf("WanVideoAdapter.Generate deadlocked >1.8s holding ExclusiveLease after cancel with setsid pipe holder (err=%v)", drainErr)
+		}
+
+		if status := arbiter.Status(); status.ActiveLeases != 0 || status.ExclusiveActive {
+			t.Fatalf("ExclusiveLease leaked after cancel: %+v", status)
+		}
+		if supportsProcessAliveProbe && processAlive(grandchildPID) {
+			_ = os.Remove(holdFile)
+			t.Fatalf("detached setsid grandchild pid %d survived WanVideoAdapter cancel & ExclusiveLease release", grandchildPID)
+		}
+	})
+
+	t.Run("EarlyExitWithInheritedPipeGrandchildCompletesWithinWaitDelay", func(t *testing.T) {
+		dir := t.TempDir()
+		wrapper := writeHardeningHelperWrapper(t, dir, "mock-wan-early")
+		pidFile := filepath.Join(dir, "wan_early_holder.pid")
+		holdFile := filepath.Join(dir, "wan_early_hold.lock")
+		if err := os.WriteFile(holdFile, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(holdFile) })
+
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BinaryPath: wrapper,
+			ModelDir:   filepath.Join(dir, "Wan2.1-T2V-1.3B-MLX"),
+			Env: withFakeGoRaceSlice([]string{
+				"LINGER_TEST_HARDENING_HELPER=1",
+				"LINGER_TEST_HARDENING_KIND=wan",
+				"LINGER_TEST_HARDENING_MODE=early_exit_with_pipe_holder",
+				"LINGER_TEST_SETSID_PIPE_HOLDER_PID=" + pidFile,
+				"LINGER_TEST_HOLD_FILE=" + holdFile,
+			}),
+			RequestTimeout:      2500 * time.Millisecond,
+			GracefulStopTimeout: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+		t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+		start := time.Now()
+		res, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+			Model:  PresetWan21T2V13BID,
+			Prompt: "wan early exit with background pipe child",
+		})
+		elapsed := time.Since(start)
+		if genErr != nil {
+			t.Fatalf("Generate error = %v (elapsed=%v), want nil", genErr, elapsed)
+		}
+		if res.SizeBytes != len(tinyMP4) || elapsed > 1800*time.Millisecond {
+			t.Fatalf("unexpected result size=%d elapsed=%v", res.SizeBytes, elapsed)
+		}
+		grandchildPID := waitForHardeningPIDFile(t, pidFile, time.Second)
+		if supportsProcessAliveProbe && processAlive(grandchildPID) {
+			_ = os.Remove(holdFile)
+			t.Fatalf("detached setsid grandchild pid %d survived WanVideoAdapter completion", grandchildPID)
+		}
+	})
+}
+
+// P0-2 RED: 1280x720 @ 121 frames (5.7x baseline 832x480@49f spatio-temporal
+// volume) must scale ExclusiveLease peak memory reservation above 10.5 GiB
+// without integer overflow on extreme inputs.
+func TestWanHardening_720p121FramePeakMemoryScalingAndOverflowSafety(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(tinyMP4)
+	}))
+	defer srv.Close()
+
+	// SafeBudget 15.5 GiB with 5.0 GiB non-evictable pinned -> 10.5 GiB headroom.
+	// Default 832x480@49f (6.5 GiB) fits; 1280x720@121f (5.7x volume -> ~12+ GiB) must refuse with ErrExceedsMemoryBudget!
+	arbiter := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+		PinnedBytes:          5 * giB,
+	})
+	t.Cleanup(arbiter.Close)
+
+	adapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+		Arbiter:    arbiter,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+
+	// Default 832x480 @ 3s/16fps (49 frames, 6.5 GiB) fits within 10.5 GiB headroom.
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "default 480p clip",
+	}); err != nil {
+		t.Fatalf("default 832x480@49f Generate: %v", err)
+	}
+
+	// Maximum 1280x720 @ 5s/24fps (121 frames = 5.7x pixel-frame volume) exceeds 10.5 GiB headroom.
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:           PresetWan21T2V13BID,
+		Prompt:          "max 720p 121-frame clip",
+		Width:           1280,
+		Height:          720,
+		FPS:             24,
+		DurationSeconds: 5,
+		NumFrames:       121,
+	}); !errors.Is(err, ErrExceedsMemoryBudget) {
+		t.Fatalf("1280x720@121f Generate error = %v, want ErrExceedsMemoryBudget (flat 6.5 GiB underestimated 5.7x 3D DiT/VAE volume)", err)
+	}
+
+	// Extreme negative/overflow dimensions, frames, fps, duration, steps fail closed with ErrInvalidVideoRequest.
+	for _, badReq := range []VideoGenerateRequest{
+		{Prompt: "x", Width: -832},
+		{Prompt: "x", Height: math.MinInt},
+		{Prompt: "x", Width: math.MaxInt, Height: math.MaxInt},
+		{Prompt: "x", FPS: -16},
+		{Prompt: "x", DurationSeconds: math.MaxInt},
+		{Prompt: "x", NumFrames: math.MinInt},
+		{Prompt: "x", NumFrames: math.MaxInt},
+		{Prompt: "x", Steps: -1},
+	} {
+		if _, badErr := adapter.Generate(t.Context(), badReq); !errors.Is(badErr, ErrInvalidVideoRequest) {
+			t.Fatalf("Generate(%+v) error = %v, want ErrInvalidVideoRequest", badReq, badErr)
+		}
+	}
+}
+
+// P0-3 RED: Closed adapter, airgapped missing local weights, non-executable
+// BinaryPath, and nil contexts must fail in Preflight/Generate BEFORE
+// AcquireExclusive unloads resident LLMs, and Close(nil) must not panic.
+func TestWanHardening_PreLeasePreflightAndNilContextSafety(t *testing.T) {
+	new9BArbiter := func() (*MemoryArbiter, *fakeLLMController) {
+		llm := &fakeLLMController{
+			models: []LoadedModelInfo{
+				{ID: "Qwen3.5-9B-oQ4e", Engine: localmodels.EngineOMLX, MemoryBytes: giBFloat(7.5), State: "loaded"},
+			},
+		}
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			PinnedBytes:          giBFloat(1.3),
+			LLM:                  llm,
+		})
+		t.Cleanup(arb.Close)
+		return arb, llm
+	}
+
+	// 1. Closed adapter rejects Preflight and Generate without unloading 9B LLM.
+	{
+		arb, llm := new9BArbiter()
+		dir := t.TempDir()
+		wrapper := writeHardeningHelperWrapper(t, dir, "wan-closed-check")
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BinaryPath: wrapper,
+			Arbiter:    arb,
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+		var nilCtx context.Context
+		if err := adapter.Close(nilCtx); err != nil {
+			t.Fatalf("Close(nil): %v", err)
+		}
+		if _, _, err := adapter.Preflight(VideoGenerateRequest{Prompt: "closed preflight"}); err == nil {
+			t.Fatal("expected Preflight error on closed WanVideoAdapter")
+		}
+		if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{Prompt: "closed generate"}); err == nil {
+			t.Fatal("expected Generate error on closed WanVideoAdapter")
+		}
+		if unloaded := llm.unloadedIDs(); len(unloaded) != 0 {
+			t.Fatalf("closed WanVideoAdapter unloaded 9B LLM %v", unloaded)
+		}
+	}
+
+	// 2. Non-executable regular file as BinaryPath reports Installed()==false and does not unload 9B LLM.
+	if runtime.GOOS != "windows" {
+		arb, llm := new9BArbiter()
+		nonExec := filepath.Join(t.TempDir(), "not-executable-wan")
+		if err := os.WriteFile(nonExec, []byte("plain text"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BinaryPath: nonExec,
+			Arbiter:    arb,
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+		if adapter.Installed() {
+			t.Fatal("Installed() returned true for 0600 non-executable Wan BinaryPath")
+		}
+		if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+			Model:  PresetWan21T2V13BID,
+			Prompt: "non-exec binary",
+		}); !errors.Is(err, ErrWanVideoNotInstalled) {
+			t.Fatalf("Generate error = %v, want ErrWanVideoNotInstalled", err)
+		}
+		if unloaded := llm.unloadedIDs(); len(unloaded) != 0 {
+			t.Fatalf("non-executable BinaryPath unloaded 9B LLM %v", unloaded)
+		}
+	}
+
+	// 3. Airgap enabled without local weights fails Preflight & Generate BEFORE unloading 9B LLM.
+	{
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(true, "test", false)
+		t.Cleanup(func() {
+			_, _ = airgap.SetEnabled(false, "test", false)
+		})
+
+		arb, llm := new9BArbiter()
+		dir := t.TempDir()
+		wrapper := writeHardeningHelperWrapper(t, dir, "wan-airgap-check")
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BinaryPath:   wrapper,
+			ModelDir:     filepath.Join(dir, "nonexistent-wan-weights"),
+			ModelBaseDir: filepath.Join(dir, "empty-base"),
+			Arbiter:      arb,
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+		_, err = adapter.Generate(t.Context(), VideoGenerateRequest{
+			Model:  PresetWan21T2V13BID,
+			Prompt: "airgapped without local wan weights",
+		})
+		if err == nil || !strings.Contains(err.Error(), airgap.ErrorCodeBlocked) {
+			t.Fatalf("expected %s error, got %v", airgap.ErrorCodeBlocked, err)
+		}
+		if unloaded := llm.unloadedIDs(); len(unloaded) != 0 {
+			t.Fatalf("airgap missing-weights failure unloaded 9B LLM %v before checking weights", unloaded)
+		}
+	}
+}
+
+// P0-4 RED: Attached HTTP Close() must abort in-flight video render (releasing
+// ExclusiveLease immediately instead of stalling 10 minutes), mark
+// Status().Running == false, and reference-count concurrent inFlight ActiveModel.
+func TestWanHardening_CloseAttachedAbortInFlightActiveModelAndStatus(t *testing.T) {
+	t.Run("AttachedHTTPCloseAbortsInFlightAndReleasesExclusiveLease", func(t *testing.T) {
+		entered := make(chan struct{})
+		unblockSrv := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			select {
+			case <-r.Context().Done():
+			case <-unblockSrv:
+			}
+		}))
+		defer srv.Close()
+		defer close(unblockSrv)
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			PinnedBytes:          giBFloat(1.3),
+		})
+		t.Cleanup(arb.Close)
+
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BaseURL:        srv.URL,
+			HTTPClient:     srv.Client(),
+			RequestTimeout: 10 * time.Minute,
+			Arbiter:        arb,
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, genErr := adapter.Generate(context.Background(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "blocking attached video worker",
+			})
+			errCh <- genErr
+		}()
+
+		<-entered
+		closeStart := time.Now()
+		if err := adapter.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if elapsed := time.Since(closeStart); elapsed > 1500*time.Millisecond {
+			t.Fatalf("attached Close took %v, want <= 1.5s", elapsed)
+		}
+		select {
+		case genErr := <-errCh:
+			if genErr == nil {
+				t.Fatal("expected aborted Generate error on Close")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("in-flight attached Generate still running after Close returned")
+		}
+		if st := arb.Status(); st.ActiveLeases != 0 || st.ExclusiveActive {
+			t.Fatalf("ExclusiveLease leaked after Close: %+v", st)
+		}
+		if adapter.Status().Running {
+			t.Fatal("attached WanVideoAdapter.Status().Running remained true after Close()")
+		}
+	})
+
+	t.Run("ConcurrentAttachedRequestsReferenceCountActiveModel", func(t *testing.T) {
+		var mu sync.Mutex
+		reqCount := 0
+		bothEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		releaseSecond := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			reqCount++
+			idx := reqCount
+			if reqCount == 2 {
+				close(bothEntered)
+			}
+			mu.Unlock()
+			if idx == 1 {
+				<-releaseFirst
+			} else {
+				<-releaseSecond
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(tinyMP4)
+		}))
+		defer srv.Close()
+
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BaseURL:    srv.URL,
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+
+		done := make(chan error, 2)
+		go func() {
+			_, e := adapter.Generate(t.Context(), VideoGenerateRequest{Prompt: "req 1"})
+			done <- e
+		}()
+		go func() {
+			_, e := adapter.Generate(t.Context(), VideoGenerateRequest{Prompt: "req 2"})
+			done <- e
+		}()
+
+		<-bothEntered
+		close(releaseFirst)
+		if err := <-done; err != nil {
+			close(releaseSecond)
+			t.Fatalf("first completed req: %v", err)
+		}
+		// While second request is still in-flight, ActiveModel must NOT have been wiped!
+		if got := adapter.Status().ActiveModel; got != PresetWan21T2V13BID {
+			close(releaseSecond)
+			drainErr := <-done
+			t.Fatalf("Status().ActiveModel = %q while second request still active (req2 err=%v), want %q", got, drainErr, PresetWan21T2V13BID)
+		}
+		close(releaseSecond)
+		if err := <-done; err != nil {
+			t.Fatalf("second completed req: %v", err)
+		}
+		if got := adapter.Status().ActiveModel; got != "" {
+			t.Fatalf("Status().ActiveModel = %q after all requests completed, want empty", got)
+		}
+	})
+}
+
+// P1-1 RED: Truncated / unfinalized MP4 (box size > len, ftyp+mdat missing moov,
+// empty 8-byte mdat) and 4-byte magic-only / non-WebM EBML stubs must fail closed.
+func TestWanHardening_RejectsPartialTruncatedMP4AndWebMOutputs(t *testing.T) {
+	t.Parallel()
+	// Crashed ffmpeg MP4: valid ftyp followed by mdat with 4 bytes payload and NO moov box.
+	unfinalizedMP4 := append([]byte(nil), tinyMP4...)
+	unfinalizedMP4 = append(unfinalizedMP4,
+		0x00, 0x00, 0x00, 0x0C, 'm', 'd', 'a', 't', 0x01, 0x02, 0x03, 0x04,
+	)
+	// Truncated MP4: ftyp declares 64 bytes, only 24 bytes present.
+	truncatedFtyp := append([]byte(nil), tinyMP4...)
+	truncatedFtyp[3] = 0x40
+	// Empty 8-byte size-0 mdat after ftyp.
+	emptyMdatMP4 := append([]byte(nil), tinyMP4...)
+	emptyMdatMP4 = append(emptyMdatMP4, 0x00, 0x00, 0x00, 0x00, 'm', 'd', 'a', 't')
+	// Matroska (not WebM) EBML header: 1A 45 DF A3 + size 0x8B (11) + DocType(42 82) len 8 "matroska" + Segment.
+	matroskaStub := []byte{
+		0x1A, 0x45, 0xDF, 0xA3, 0x8B,
+		0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a',
+		0x18, 0x53, 0x80, 0x67, 0x84, 0xEC, 0x82, 0x00, 0x00,
+	}
+
+	corruptVideos := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "mp4_12byte_zero_size_ftyp", raw: []byte{0, 0, 0, 0, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}},
+		{name: "mp4_truncated_ftyp_box", raw: truncatedFtyp},
+		{name: "mp4_unfinalized_mdat_missing_moov", raw: unfinalizedMP4},
+		{name: "mp4_empty_size0_mdat", raw: emptyMdatMP4},
+		{name: "webm_4byte_ebml_magic_only", raw: []byte{0x1A, 0x45, 0xDF, 0xA3}},
+		{name: "webm_truncated_ebml_header", raw: []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82}},
+		{name: "ebml_matroska_not_webm", raw: matroskaStub},
+	}
+
+	for _, tc := range corruptVideos {
+		t.Run(tc.name, func(t *testing.T) {
+			if mime, ok := DetectVideoMimeType(tc.raw); ok {
+				t.Fatalf("DetectVideoMimeType(%s) falsely accepted corrupt video as %q", tc.name, mime)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				_, _ = w.Write(tc.raw)
+			}))
+			defer srv.Close()
+
+			adapter, err := NewWanVideoAdapter(WanVideoConfig{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("NewWanVideoAdapter: %v", err)
+			}
+			if _, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "corrupt video test",
+			}); !errors.Is(genErr, ErrWanWorkerFailed) {
+				t.Fatalf("Generate(%s) error = %v, want ErrWanWorkerFailed", tc.name, genErr)
+			}
+		})
+	}
+}
+
+// P1-2 RED: ModelBaseDir traversal/dash injection, symlinked ModelDir, and
+// hard-linked output.mp4 exfiltration inside tmpDir must be rejected fail-closed.
+func TestWanHardening_HardlinkOutputSymlinkModelDirAndModelBaseDirValidation(t *testing.T) {
+	for _, badDir := range []string{"../escape", "models/../../etc", "-leading-dash", "/tmp/bad\x00dir", "/tmp/bad;dir"} {
+		if _, err := NewWanVideoAdapter(WanVideoConfig{ModelBaseDir: badDir}); !errors.Is(err, ErrInvalidWanConfig) {
+			t.Fatalf("NewWanVideoAdapter(ModelBaseDir=%q) err = %v, want ErrInvalidWanConfig", badDir, err)
+		}
+	}
+
+	dir := t.TempDir()
+	wrapper := writeHardeningHelperWrapper(t, dir, "wan-hardlink")
+	victimMP4 := filepath.Join(dir, "private_host_video.mp4")
+	if err := os.WriteFile(victimMP4, tinyMP4, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hardlink output exfiltration rejected.
+	adapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BinaryPath: wrapper,
+		ModelDir:   filepath.Join(dir, "Wan2.1-T2V-1.3B-MLX"),
+		Env: withFakeGoRaceSlice([]string{
+			"LINGER_TEST_HARDENING_HELPER=1",
+			"LINGER_TEST_HARDENING_KIND=wan",
+			"LINGER_TEST_HARDENING_MODE=hardlink_output",
+			"LINGER_TEST_HARDLINK_TARGET=" + victimMP4,
+		}),
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "attempt hardlink mp4 exfiltration",
+	}); !errors.Is(err, ErrWanWorkerFailed) {
+		t.Fatalf("hard-linked output.mp4 error = %v, want ErrWanWorkerFailed", err)
+	}
+
+	// Symlinked ModelDir rejected instead of passing symlink target to Python worker.
+	outsideTarget := t.TempDir()
+	symModelDir := filepath.Join(dir, "symlink-wan-model")
+	if symErr := os.Symlink(outsideTarget, symModelDir); symErr == nil {
+		symAdapter, err := NewWanVideoAdapter(WanVideoConfig{
+			BinaryPath: wrapper,
+			ModelDir:   symModelDir,
+			Env: withFakeGoRaceSlice([]string{
+				"LINGER_TEST_HARDENING_HELPER=1",
+				"LINGER_TEST_HARDENING_KIND=wan",
+			}),
+			RequestTimeout: 5 * time.Second,
+		})
+		if err == nil {
+			t.Cleanup(func() { _ = symAdapter.Close(context.Background()) })
+			if _, genErr := symAdapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:  PresetWan21T2V13BID,
+				Prompt: "symlink model dir",
+			}); genErr == nil {
+				t.Fatal("expected symlinked ModelDir to be rejected")
+			}
+		}
+	}
+}
+
+// P1-3 RED: Attached HTTP WanVideoAdapter must record DeviceTransport activity,
+// canonicalize -0.0 guidance (never emitting "--guide-scale -0"), and sanitize
+// non-2xx HTTP error bodies.
+func TestWanHardening_DeviceTransportNegativeZeroGuidanceAndDiagnostics(t *testing.T) {
+	// 1. -0.0 guidance canonicalized to "0", never "-0".
+	negZero := math.Copysign(0, -1)
+	norm, preset, err := normalizeVideoRequest(VideoGenerateRequest{
+		Model:    PresetWan21T2V13BID,
+		Prompt:   "calm lake",
+		Guidance: &negZero,
+	})
+	if err != nil {
+		t.Fatalf("normalizeVideoRequest(-0.0): %v", err)
+	}
+	cliArgs := buildWanCLIArgs(preset, norm, "/tmp/wan", "/tmp/out.mp4", nil)
+	for i := 0; i+1 < len(cliArgs); i++ {
+		if cliArgs[i] == "--guide-scale" && cliArgs[i+1] == "-0" {
+			t.Fatalf("buildWanCLIArgs emitted negative-zero flag value '-0': %v", cliArgs)
+		}
+	}
+
+	// 2. Attached HTTP WanVideoAdapter wraps requests in networkactivity.DeviceTransport.
+	networkactivity.Device.Clear("")
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(tinyMP4)
+	}))
+	defer okSrv.Close()
+
+	okAdapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BaseURL:    okSrv.URL,
+		HTTPClient: okSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	if _, err := okAdapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "record networkactivity ledger",
+	}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	events := networkactivity.Device.Snapshot("")
+	foundMediaEvent := false
+	for _, ev := range events {
+		if ev.Source == "media" {
+			foundMediaEvent = true
+			break
+		}
+	}
+	if !foundMediaEvent {
+		t.Fatalf("WanVideoAdapter attached HTTP bypassed networkactivity.DeviceTransport (events=%+v)", events)
+	}
+
+	// 3. HTTP 500 error body with invalid UTF-8, NUL, and ANSI escape sequences is sanitized.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write(append([]byte{0xff, 0xfe, 0x00}, []byte("\x1b[31mwan worker crashed\x1b[0m")...))
+	}))
+	defer errSrv.Close()
+
+	errAdapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BaseURL:    errSrv.URL,
+		HTTPClient: errSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	_, genErr := errAdapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "sanitize 500 body",
+	})
+	if !errors.Is(genErr, ErrWanWorkerFailed) {
+		t.Fatalf("expected ErrWanWorkerFailed, got %v", genErr)
+	}
+	msg := genErr.Error()
+	if !utf8.ValidString(msg) || strings.ContainsRune(msg, '\x00') || bytes.Contains([]byte(msg), []byte{0x1b}) {
+		t.Fatalf("Wan HTTP error string leaked invalid UTF-8, NUL, or ANSI escape: %q", msg)
+	}
+}
+
+func TestWanHardening_PeakBytesOverflowValidContainersAndHomeSymlinkGuard(t *testing.T) {
+	preset := BuiltinVideoPresets()[0]
+
+	// Baseline 832x480@49f matches preset EstimatedPeakBytes.
+	gotBase, err := EstimateVideoPeakBytes(preset, VideoGenerateRequest{
+		Width: 832, Height: 480, FPS: 16, DurationSeconds: 3, NumFrames: 49, Steps: 30,
+	})
+	if err != nil || gotBase != preset.EstimatedPeakBytes {
+		t.Fatalf("baseline wan peak = (%d, %v), want %d", gotBase, err, preset.EstimatedPeakBytes)
+	}
+	// Overflow and non-positive fields fail closed with ErrInvalidVideoRequest.
+	for _, bad := range []VideoGenerateRequest{
+		{Width: 0, Height: 480, FPS: 16, DurationSeconds: 3, NumFrames: 49, Steps: 30},
+		{Width: 832, Height: -16, FPS: 16, DurationSeconds: 3, NumFrames: 49, Steps: 30},
+		{Width: math.MaxInt, Height: math.MaxInt, FPS: 16, DurationSeconds: 3, NumFrames: 49, Steps: 30},
+		{Width: 1<<31 - 1, Height: 1<<31 - 1, FPS: 24, DurationSeconds: 5, NumFrames: 1<<31 - 1, Steps: 30},
+	} {
+		if _, badErr := EstimateVideoPeakBytes(preset, bad); !errors.Is(badErr, ErrInvalidVideoRequest) {
+			t.Fatalf("EstimateVideoPeakBytes(%+v) = %v, want ErrInvalidVideoRequest", bad, badErr)
+		}
+	}
+
+	// Valid multi-box MP4 (ftyp + moov + non-empty mdat) and valid WebM (EBML DocType="webm" + Segment) pass.
+	validMP4 := append([]byte(nil), tinyMP4...)
+	validMP4 = append(validMP4,
+		0x00, 0x00, 0x00, 0x0C, 'm', 'o', 'o', 'v', 0x00, 0x00, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x0C, 'm', 'd', 'a', 't', 0xAA, 0xBB, 0xCC, 0xDD,
+	)
+	if mime, ok := DetectVideoMimeType(validMP4); !ok || mime != "video/mp4" {
+		t.Fatalf("valid multi-box MP4 DetectVideoMimeType = (%q, %v), want video/mp4", mime, ok)
+	}
+
+	validWebM := []byte{
+		0x1A, 0x45, 0xDF, 0xA3, 0x87, // EBML Header (size 7)
+		0x42, 0x82, 0x84, 'w', 'e', 'b', 'm', // DocType = "webm"
+		0x18, 0x53, 0x80, 0x67, 0x84, // Segment (size 4)
+		0xEC, 0x82, 0x00, 0x00, // non-empty Segment child payload
+	}
+	if mime, ok := DetectVideoMimeType(validWebM); !ok || mime != "video/webm" {
+		t.Fatalf("valid WebM DetectVideoMimeType = (%q, %v), want video/webm", mime, ok)
+	}
+
+	// $HOME/.cache/linger/models symlink escaping $HOME must not be trusted by resolveVerifiedModelDir.
+	fakeHome := t.TempDir()
+	outsideWeights := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideWeights, "model.safetensors"), []byte("weights"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cacheParent := filepath.Join(fakeHome, ".cache", "linger")
+	if err := os.MkdirAll(cacheParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if symErr := os.Symlink(outsideWeights, filepath.Join(cacheParent, "models")); symErr == nil {
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
+		adapter, err := NewWanVideoAdapter(WanVideoConfig{})
+		if err != nil {
+			t.Fatalf("NewWanVideoAdapter: %v", err)
+		}
+		gotDir, err := adapter.resolveVerifiedModelDir(preset)
+		if err != nil || gotDir != preset.UpstreamModel {
+			t.Fatalf("resolveVerifiedModelDir trusted symlinked $HOME/.cache path: got (%q, %v), want %q", gotDir, err, preset.UpstreamModel)
+		}
+	}
+}

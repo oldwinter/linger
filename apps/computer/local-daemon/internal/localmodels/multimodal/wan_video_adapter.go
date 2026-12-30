@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -19,9 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
@@ -255,6 +252,11 @@ func (c WanVideoConfig) Validate() error {
 			return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 		}
 	}
+	if baseDir := strings.TrimSpace(c.ModelBaseDir); baseDir != "" {
+		if err := validateSafeConfigDirPath("model_base_dir", baseDir); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
+		}
+	}
 	if err := validateSidecarExtraArgs(c.ExtraArgs); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 	}
@@ -265,19 +267,7 @@ func (c WanVideoConfig) Validate() error {
 }
 
 func validateModelDirPath(modelDir string) error {
-	if strings.ContainsAny(modelDir, "\x00\r\n;|&$`<>") {
-		return errors.New("model_dir contains forbidden control or shell characters")
-	}
-	if strings.HasPrefix(modelDir, "-") {
-		return errors.New("model_dir must not start with '-'")
-	}
-	normalized := strings.ReplaceAll(filepath.ToSlash(modelDir), `\`, "/")
-	for _, seg := range strings.Split(normalized, "/") {
-		if seg == ".." {
-			return errors.New("model_dir must not contain path traversal segments")
-		}
-	}
-	return nil
+	return validateSafeConfigDirPath("model_dir", modelDir)
 }
 
 // VideoGenerateRequest describes one local short-clip text-to-video job.
@@ -345,12 +335,17 @@ type WanVideoAdapter struct {
 	extraPathDirs       []string
 	now                 func() time.Time
 
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	inFlightWg  sync.WaitGroup
+
 	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
 	cmd         *exec.Cmd
 	exited      chan struct{}
 	activeModel string
+	inFlight    int
 }
 
 // NewWanVideoAdapter constructs a validated WanVideoAdapter.
@@ -382,6 +377,7 @@ func NewWanVideoAdapter(cfg WanVideoConfig) (*WanVideoAdapter, error) {
 	if strings.TrimSpace(cfg.BaseURL) != "" {
 		attached = validatedLoopbackHTTPURL(cfg.BaseURL)
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &WanVideoAdapter{
 		cfg:                 cfg,
 		attachedBaseURL:     attached,
@@ -392,6 +388,8 @@ func NewWanVideoAdapter(cfg WanVideoConfig) (*WanVideoAdapter, error) {
 		lookPath:            lookPath,
 		extraPathDirs:       extraPathDirs,
 		now:                 nowFn,
+		closeCtx:            closeCtx,
+		closeCancel:         closeCancel,
 	}, nil
 }
 
@@ -421,7 +419,7 @@ func (a *WanVideoAdapter) Status() WanVideoStatus {
 	installed := a.Installed()
 
 	a.mu.Lock()
-	running := a.cmd != nil || a.attachedBaseURL != ""
+	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")
 	activeModel := a.activeModel
 	a.mu.Unlock()
 
@@ -449,40 +447,114 @@ func (a *WanVideoAdapter) Running() bool {
 	return a.cmd != nil
 }
 
-// Preflight validates req, rejects 14B OOM models, and verifies worker binary
-// availability WITHOUT acquiring ExclusiveLease or unloading any active LLM.
+func (a *WanVideoAdapter) isClosed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closed
+}
+
+func (a *WanVideoAdapter) beginInFlight(modelID string, setActiveModel bool) (func(), error) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errors.New("wan video adapter is closed")
+	}
+	a.inFlight++
+	if setActiveModel {
+		a.activeModel = modelID
+	}
+	a.inFlightWg.Add(1)
+	a.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			if a.inFlight > 0 {
+				a.inFlight--
+			}
+			if a.inFlight == 0 && a.cmd == nil {
+				a.activeModel = ""
+			}
+			a.mu.Unlock()
+			a.inFlightWg.Done()
+		})
+	}, nil
+}
+
+// Preflight validates req, rejects closed state and 14B OOM models, and
+// verifies worker binary and offline local-weight readiness WITHOUT acquiring
+// ExclusiveLease or unloading any active LLM.
 func (a *WanVideoAdapter) Preflight(req VideoGenerateRequest) (VideoGenerateRequest, VideoPreset, error) {
 	if a == nil {
 		return VideoGenerateRequest{}, VideoPreset{}, errors.New("wan video adapter is nil")
 	}
+	if a.isClosed() {
+		return VideoGenerateRequest{}, VideoPreset{}, errors.New("wan video adapter is closed")
+	}
 	normalized, preset, err := normalizeVideoRequest(req)
 	if err != nil {
+		return VideoGenerateRequest{}, VideoPreset{}, err
+	}
+	if _, err := EstimateVideoPeakBytes(preset, normalized); err != nil {
 		return VideoGenerateRequest{}, VideoPreset{}, err
 	}
 	if a.attachedBaseURL == "" {
 		if _, binErr := a.ResolveBinary(); binErr != nil {
 			return VideoGenerateRequest{}, VideoPreset{}, binErr
 		}
+		modelDir, dirErr := a.resolveVerifiedModelDir(preset)
+		if dirErr != nil {
+			return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: %w", ErrInvalidWanConfig, dirErr)
+		}
+		if airgap.Enabled() && (modelDir == preset.UpstreamModel || !verifyLocalModelWeightsDir("", modelDir)) {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "video_inference_weight_fetch", "huggingface.co")
+			return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
+		}
 	}
 	return normalized, preset, nil
 }
 
-// Generate validates req, verifies worker availability before unloading any LLM,
-// acquires an ExclusiveLease from MemoryArbiter, launches a one-shot loopback
-// Wan2.1 MLX worker, collects verified MP4/WebM bytes, and terminates the worker
-// process BEFORE releasing the ExclusiveLease so Metal memory returns immediately.
+// Generate validates req, verifies worker and offline weight readiness before
+// unloading any LLM, acquires a volume-scaled ExclusiveLease from MemoryArbiter,
+// launches a one-shot Wan2.1 MLX worker, collects verified MP4/WebM bytes, and
+// reaps the entire worker process tree BEFORE releasing the ExclusiveLease.
 func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest) (VideoGenerateResult, error) {
+	if a == nil {
+		return VideoGenerateResult{}, errors.New("wan video adapter is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return VideoGenerateResult{}, err
+	}
 	normalized, preset, err := a.Preflight(req)
 	if err != nil {
 		return VideoGenerateResult{}, err
 	}
+	estimatedPeakBytes, err := EstimateVideoPeakBytes(preset, normalized)
+	if err != nil {
+		return VideoGenerateResult{}, err
+	}
+
+	finishInFlight, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
+	if err != nil {
+		return VideoGenerateResult{}, err
+	}
+	defer finishInFlight()
+
+	execCtx, execCancel := context.WithCancel(ctx)
+	stopCloseWatch := context.AfterFunc(a.closeCtx, execCancel)
+	defer stopCloseWatch()
+	defer execCancel()
 
 	var lease *Lease
 	if a.arbiter != nil {
-		lease, err = a.arbiter.AcquireExclusive(ctx, LeaseRequest{
+		lease, err = a.arbiter.AcquireExclusive(execCtx, LeaseRequest{
 			Modality:           ModalityVideo,
 			ModelID:            preset.ID,
-			EstimatedPeakBytes: preset.EstimatedPeakBytes,
+			EstimatedPeakBytes: estimatedPeakBytes,
 			RequireExclusive:   true,
 			DisallowSoftYield:  normalized.DisallowSoftYield,
 		})
@@ -493,7 +565,7 @@ func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest
 	}
 
 	startedAt := a.now().UTC()
-	videoBytes, contentType, err := a.runOneShotWorker(ctx, preset, normalized)
+	videoBytes, contentType, err := a.runOneShotWorker(execCtx, preset, normalized)
 	if err != nil {
 		return VideoGenerateResult{}, err
 	}
@@ -524,21 +596,42 @@ func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest
 	return res, nil
 }
 
-// Close immediately terminates any running managed Wan2.1 worker subprocess.
+// Close immediately terminates any running managed Wan2.1 worker subprocess,
+// cancels in-flight attached HTTP calls, and waits for active Generate calls
+// to release their ExclusiveLease.
 func (a *WanVideoAdapter) Close(ctx context.Context) error {
 	if a == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	a.mu.Lock()
 	a.closed = true
 	cmd := a.cmd
 	exited := a.exited
-	a.cmd = nil
-	a.exited = nil
-	a.activeModel = ""
+	if a.cmd == nil && a.inFlight == 0 {
+		a.activeModel = ""
+	}
+	cancel := a.closeCancel
 	a.mu.Unlock()
 
-	return a.stopProcess(ctx, cmd, exited)
+	if cancel != nil {
+		cancel()
+	}
+	stopErr := a.stopProcess(ctx, cmd, exited)
+
+	waitDone := make(chan struct{})
+	go func() {
+		a.inFlightWg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		return stopErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ResolveBinary locates the Wan2.1 MLX CLI executable (`mlx_video.wan_2.generate`
@@ -552,8 +645,7 @@ func (a *WanVideoAdapter) ResolveBinary() (string, error) {
 			return "", fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 		}
 		if filepath.IsAbs(configured) {
-			info, err := os.Stat(configured)
-			if err != nil || info.IsDir() {
+			if !isRegularExecutableBinary(configured) {
 				return "", &WanVideoNotInstalledError{Binary: configured, Hint: WanVideoInstallHint}
 			}
 			return configured, nil
@@ -570,27 +662,34 @@ func (a *WanVideoAdapter) ResolveBinary() (string, error) {
 	return "", &WanVideoNotInstalledError{Binary: WanVideoGenerateCLI, Hint: WanVideoInstallHint}
 }
 
-func (a *WanVideoAdapter) resolveModelDir(preset VideoPreset) string {
+func (a *WanVideoAdapter) resolveVerifiedModelDir(preset VideoPreset) (string, error) {
 	if configured := strings.TrimSpace(a.cfg.ModelDir); configured != "" {
-		return configured
+		if err := validateModelDirPath(configured); err != nil {
+			return "", err
+		}
+		if err := validateConfiguredWanModelDirOnDisk(configured); err != nil {
+			return "", err
+		}
+		return configured, nil
 	}
 	if baseDir := strings.TrimSpace(a.cfg.ModelBaseDir); baseDir != "" {
 		managed := filepath.Join(filepath.Clean(baseDir), "multimodal", "mlx-video", "Wan2.1-T2V-1.3B")
 		if verifyLocalModelWeightsDir(baseDir, managed) {
-			return managed
+			return managed, nil
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cleanHome := filepath.Clean(strings.TrimSpace(home))
 		for _, candidate := range []string{
-			filepath.Join(home, ".cache", "linger", "models", "Wan2.1-T2V-1.3B-MLX"),
-			filepath.Join(home, ".omlx", "models", "Wan2.1-T2V-1.3B-MLX"),
+			filepath.Join(cleanHome, ".cache", "linger", "models", "Wan2.1-T2V-1.3B-MLX"),
+			filepath.Join(cleanHome, ".omlx", "models", "Wan2.1-T2V-1.3B-MLX"),
 		} {
-			if verifyLocalModelWeightsDir("", candidate) {
-				return candidate
+			if verifyLocalModelWeightsDir(cleanHome, candidate) {
+				return candidate, nil
 			}
 		}
 	}
-	return preset.UpstreamModel
+	return preset.UpstreamModel, nil
 }
 
 func (a *WanVideoAdapter) runOneShotWorker(
@@ -599,34 +698,30 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	req VideoGenerateRequest,
 ) ([]byte, string, error) {
 	if a.attachedBaseURL != "" {
-		a.mu.Lock()
-		if a.closed {
-			a.mu.Unlock()
+		if a.isClosed() {
 			return nil, "", errors.New("wan video adapter is closed")
 		}
-		a.activeModel = preset.ID
-		a.mu.Unlock()
-		defer func() {
-			a.mu.Lock()
-			a.activeModel = ""
-			a.mu.Unlock()
-		}()
 		return a.invokeWorker(ctx, a.attachedBaseURL, preset, req)
 	}
 
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
+	if a.isClosed() {
 		return nil, "", errors.New("wan video adapter is closed")
 	}
-	a.mu.Unlock()
 
 	bin, err := a.ResolveBinary()
 	if err != nil {
 		return nil, "", err
+	}
+	modelDir, err := a.resolveVerifiedModelDir(preset)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
+	}
+	if airgap.Enabled() && (modelDir == preset.UpstreamModel || !verifyLocalModelWeightsDir("", modelDir)) {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "video_inference_weight_fetch", "huggingface.co")
+		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
 	}
 
 	tmpDir, err := createSecureTempDir("linger-wan-*")
@@ -635,19 +730,20 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	outputPath := filepath.Join(tmpDir, "output.mp4")
-	modelDir := a.resolveModelDir(preset)
-	if airgap.Enabled() && (modelDir == preset.UpstreamModel || !verifyLocalModelWeightsDir("", modelDir)) {
-		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "video_inference_weight_fetch", "huggingface.co")
-		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
-	}
+	const outputRelName = "output.mp4"
+	outputPath := filepath.Join(tmpDir, outputRelName)
 	args := buildWanCLIArgs(preset, req, modelDir, outputPath, a.cfg.ExtraArgs)
 
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = appendOfflineInferenceEnv(buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs))
+	cmd.Env = buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.WaitDelay = defaultMultimodalPipeWaitDelay
 	cmd.Stdout = outputBuf
 	cmd.Stderr = outputBuf
+	process.Prepare(cmd)
+	if a.isClosed() {
+		return nil, "", errors.New("wan video adapter is closed")
+	}
 	if err := process.Start(cmd); err != nil {
 		return nil, "", fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, err)
 	}
@@ -656,20 +752,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	waitErrCh := make(chan error, 1)
 
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		go func() {
-			_ = process.Wait(cmd)
-			_ = process.Signal(cmd, syscall.SIGKILL)
-			_ = process.WaitEmpty(cmd, 2*time.Second)
-			process.Release(cmd)
-			close(exited)
-		}()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		cancel()
-		return nil, "", errors.New("wan video adapter closed during startup")
-	}
+	closedDuringStart := a.closed
 	a.cmd = cmd
 	a.exited = exited
 	a.activeModel = preset.ID
@@ -677,39 +760,52 @@ func (a *WanVideoAdapter) runOneShotWorker(
 
 	go func() {
 		waitErr := process.Wait(cmd)
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
+		reapManagedCommandTree(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
 			a.exited = nil
-			a.activeModel = ""
+			if a.inFlight <= 1 {
+				a.activeModel = ""
+			}
 		}
 		a.mu.Unlock()
 		waitErrCh <- waitErr
 		close(exited)
 	}()
 
+	if closedDuringStart {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		<-exited
+		return nil, "", errors.New("wan video adapter closed during startup")
+	}
+
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
 
-	// Wait for full process-group exit BEFORE returning so 100% of Metal
+	// Wait for full process-tree exit BEFORE returning so 100% of Metal
 	// unified memory is returned to macOS prior to ExclusiveLease.Release().
 	select {
 	case waitErr := <-waitErrCh:
 		<-exited
-		if waitErr != nil {
+		if waitErr != nil && !waitErrSucceededAfterPipeDelay(waitErr, cmd, reqCtx.Err()) {
 			return nil, "", fmt.Errorf("%w: wan video CLI failed: %s", ErrWanWorkerFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
 	case <-reqCtx.Done():
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return nil, "", fmt.Errorf("%w: %w", ErrWanWorkerFailed, reqCtx.Err())
+		<-exited
+		cause := reqCtx.Err()
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+		return nil, "", fmt.Errorf("%w: %w", ErrWanWorkerFailed, cause)
 	}
 
-	raw, err := readVerifiedOutputFile(outputPath, MaxGeneratedVideoBytes, ErrWanWorkerFailed)
+	raw, err := readSingleLinkConfinementOutput(tmpDir, outputRelName, MaxGeneratedVideoBytes, ErrWanWorkerFailed)
 	if err != nil {
 		return nil, "", err
 	}
@@ -764,7 +860,9 @@ func (a *WanVideoAdapter) invokeWorker(
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.client.Do(httpReq)
+	client := *a.client
+	client.Transport = networkactivity.DeviceTransport(client.Transport, "media", "unknown", false)
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %w", ErrWanWorkerFailed, err)
 	}
@@ -772,7 +870,7 @@ func (a *WanVideoAdapter) invokeWorker(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, "", fmt.Errorf("%w: worker returned HTTP %d: %s", ErrWanWorkerFailed, resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return nil, "", fmt.Errorf("%w: worker returned HTTP %d: %s", ErrWanWorkerFailed, resp.StatusCode, sanitizeSidecarHTTPErrorBody(errBody))
 	}
 
 	ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
@@ -828,27 +926,7 @@ func (a *WanVideoAdapter) invokeWorker(
 }
 
 func (a *WanVideoAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	_ = signalSidecarGroupStop(cmd)
-	if exited == nil {
-		return nil
-	}
-	timer := time.NewTimer(a.gracefulStopTimeout)
-	defer timer.Stop()
-	select {
-	case <-exited:
-		return nil
-	case <-timer.C:
-		_ = killSidecarGroup(cmd)
-		<-exited
-		return nil
-	case <-ctx.Done():
-		_ = killSidecarGroup(cmd)
-		<-exited
-		return ctx.Err()
-	}
+	return stopManagedProcess(ctx, cmd, exited, a.gracefulStopTimeout)
 }
 
 // buildWanCLIArgs builds upstream Blaizzy/mlx-video (`mlx_video.wan_2.generate`)
@@ -900,128 +978,13 @@ func buildWanCLIArgs(
 	return args
 }
 
-func normalizeVideoRequest(req VideoGenerateRequest) (VideoGenerateRequest, VideoPreset, error) {
-	modelID := strings.TrimSpace(req.Model)
-	if modelID == "" {
-		modelID = PresetWan21T2V13BID
-	}
-	if IsRejectedHeavyVideoModel(modelID) {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf(
-			"%w: %q is a 14B-class/heavy video model that triggers Metal OOM on 24 GB Macs; use %s instead",
-			ErrUnsupportedHeavyVideoModel, modelID, PresetWan21T2V13BID,
-		)
-	}
-	preset, ok := LookupVideoPreset(modelID)
-	if !ok {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf(
-			"%w: %q (supported: %s)",
-			ErrUnknownVideoPreset, modelID, PresetWan21T2V13BID,
-		)
-	}
-	prompt := strings.TrimSpace(req.Prompt)
-	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') || !utf8.ValidString(prompt) {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters without NUL", ErrInvalidVideoRequest, MaxPromptLength)
-	}
-	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') || !utf8.ValidString(req.NegativePrompt) {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidVideoRequest)
-	}
-
-	width := req.Width
-	if width == 0 {
-		width = preset.DefaultWidth
-	}
-	height := req.Height
-	if height == 0 {
-		height = preset.DefaultHeight
-	}
-	if width < MinVideoDimension || width > MaxVideoWidth || width%16 != 0 {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: width must be between %d and %d and divisible by 16", ErrInvalidVideoRequest, MinVideoDimension, MaxVideoWidth)
-	}
-	if height < MinVideoDimension || height > MaxVideoHeight || height%16 != 0 {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: height must be between %d and %d and divisible by 16", ErrInvalidVideoRequest, MinVideoDimension, MaxVideoHeight)
-	}
-
-	fps := req.FPS
-	if fps == 0 {
-		fps = preset.DefaultFPS
-	}
-	if fps < MinVideoFPS || fps > MaxVideoFPS {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: fps must be between %d and %d", ErrInvalidVideoRequest, MinVideoFPS, MaxVideoFPS)
-	}
-
-	duration := req.DurationSeconds
-	if duration == 0 {
-		duration = preset.DefaultDurationSeconds
-	}
-	if duration < MinVideoDurationSeconds || duration > MaxVideoDurationSeconds {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: duration_seconds must be between %d and %d on 24 GB hosts", ErrInvalidVideoRequest, MinVideoDurationSeconds, MaxVideoDurationSeconds)
-	}
-
-	numFrames := req.NumFrames
-	if numFrames == 0 {
-		// Wan2.1 temporal VAE uses 4k+1 frames (for example 49 frames for 3s @ 16fps).
-		raw := duration * fps
-		numFrames = ((raw + 3) / 4 * 4) + 1
-	}
-	maxFrames := MaxVideoDurationSeconds*MaxVideoFPS + 1
-	if numFrames < 5 || numFrames > maxFrames || (numFrames-1)%4 != 0 {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: num_frames must be between 5 and %d and satisfy 4n+1", ErrInvalidVideoRequest, maxFrames)
-	}
-
-	steps := req.Steps
-	if steps == 0 {
-		steps = preset.DefaultSteps
-	}
-	if steps < 1 || steps > MaxVideoInferenceSteps {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidVideoRequest, MaxVideoInferenceSteps)
-	}
-	if req.Guidance != nil && (math.IsNaN(*req.Guidance) || math.IsInf(*req.Guidance, 0) || *req.Guidance < 0 || *req.Guidance > 30) {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidVideoRequest)
-	}
-	if req.Seed != nil && *req.Seed < 0 {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: seed must be non-negative", ErrInvalidVideoRequest)
-	}
-
-	normalized := req
-	normalized.Model = preset.ID
-	normalized.Prompt = prompt
-	normalized.NegativePrompt = strings.TrimSpace(req.NegativePrompt)
-	normalized.Width = width
-	normalized.Height = height
-	normalized.FPS = fps
-	normalized.DurationSeconds = duration
-	normalized.NumFrames = numFrames
-	normalized.Steps = steps
-	return normalized, preset, nil
-}
-
-func readBoundedVideo(r io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: read video bytes: %w", ErrWanWorkerFailed, err)
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: video exceeds %d byte limit", ErrWanWorkerFailed, limit)
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("%w: empty video body", ErrWanWorkerFailed)
-	}
-	return data, nil
-}
-
-// DetectVideoMimeType inspects leading container magic bytes and returns the
-// verified video MIME type (video/mp4 or video/webm).
+// DetectVideoMimeType inspects container box/EBML framing and magic bytes and
+// returns the verified video MIME type (video/mp4 or video/webm). Truncated or
+// unfinalized containers return ("", false).
 func DetectVideoMimeType(data []byte) (string, bool) {
 	return detectVideoMimeType(data)
 }
 
 func detectVideoMimeType(data []byte) (string, bool) {
-	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
-		return "video/mp4", true
-	}
-	if len(data) >= 4 &&
-		data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
-		return "video/webm", true
-	}
-	return "", false
+	return verifyVideoPayloadIntegrity(data)
 }

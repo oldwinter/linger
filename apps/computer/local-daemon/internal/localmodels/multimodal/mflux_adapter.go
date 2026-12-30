@@ -14,17 +14,16 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
@@ -249,6 +248,11 @@ func (c MFluxConfig) Validate() error {
 			return fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
 		}
 	}
+	if baseDir := strings.TrimSpace(c.ModelBaseDir); baseDir != "" {
+		if err := validateSafeConfigDirPath("model_base_dir", baseDir); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
+		}
+	}
 	if err := validateSidecarExtraArgs(c.ExtraArgs); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
 	}
@@ -320,6 +324,10 @@ type MFluxAdapter struct {
 	extraPathDirs       []string
 	now                 func() time.Time
 
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	inFlightWg  sync.WaitGroup
+
 	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
@@ -362,6 +370,7 @@ func NewMFluxAdapter(cfg MFluxConfig) (*MFluxAdapter, error) {
 	if strings.TrimSpace(cfg.BaseURL) != "" {
 		attached = validatedLoopbackHTTPURL(cfg.BaseURL)
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &MFluxAdapter{
 		cfg:                 cfg,
 		attachedBaseURL:     attached,
@@ -373,6 +382,8 @@ func NewMFluxAdapter(cfg MFluxConfig) (*MFluxAdapter, error) {
 		lookPath:            lookPath,
 		extraPathDirs:       extraPathDirs,
 		now:                 nowFn,
+		closeCtx:            closeCtx,
+		closeCancel:         closeCancel,
 	}, nil
 }
 
@@ -437,7 +448,7 @@ func (a *MFluxAdapter) Status() MFluxStatus {
 	}
 
 	a.mu.Lock()
-	running := a.cmd != nil || a.attachedBaseURL != ""
+	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")
 	activeModel := a.activeModel
 	a.mu.Unlock()
 
@@ -467,36 +478,103 @@ func (a *MFluxAdapter) Running() bool {
 	return a.cmd != nil
 }
 
-// Generate validates req, verifies the target preset CLI availability before
-// unloading any LLM, enforces MemoryArbiter budgets (Coexist/SoftYield), and
-// executes either the attached loopback HTTP server or a controlled one-shot
-// upstream mflux CLI subprocess that releases 100% of Metal memory upon exit.
+func (a *MFluxAdapter) isClosed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closed
+}
+
+func (a *MFluxAdapter) beginInFlight(modelID string, setActiveModel bool) (func(), error) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errors.New("mflux adapter is closed")
+	}
+	a.inFlight++
+	if setActiveModel {
+		a.activeModel = modelID
+	}
+	a.inFlightWg.Add(1)
+	a.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			if a.inFlight > 0 {
+				a.inFlight--
+			}
+			if a.inFlight == 0 && a.cmd == nil {
+				a.activeModel = ""
+			}
+			a.mu.Unlock()
+			a.inFlightWg.Done()
+		})
+	}, nil
+}
+
+// Generate validates req, verifies the target preset CLI and offline weight
+// availability before unloading any LLM, enforces scaled MemoryArbiter budgets
+// (Coexist/SoftYield), and executes either the attached loopback HTTP server
+// or a controlled one-shot upstream mflux CLI subprocess that reaps its entire
+// process tree before releasing the MemoryArbiter lease.
 func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (ImageGenerateResult, error) {
 	if a == nil {
 		return ImageGenerateResult{}, errors.New("mflux adapter is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageGenerateResult{}, err
+	}
+	if a.isClosed() {
+		return ImageGenerateResult{}, errors.New("mflux adapter is closed")
 	}
 	normalized, preset, err := normalizeImageRequest(req)
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
+	estimatedPeakBytes, err := EstimateImagePeakBytes(preset, normalized)
+	if err != nil {
+		return ImageGenerateResult{}, err
+	}
 	isEdit := len(normalized.ReferenceImageBytes) > 0
 
-	// Verify mflux availability BEFORE asking MemoryArbiter to soft-yield any
-	// resident LLM so a missing binary never evicts the user's loaded model.
+	// Verify mflux executable and airgap local-weight availability BEFORE asking
+	// MemoryArbiter to soft-yield any resident LLM so preflight failures never
+	// evict the user's loaded model.
 	var resolvedBin string
+	var localModelPath string
 	if a.attachedBaseURL == "" {
 		resolvedBin, err = a.ResolveBinaryForPreset(preset.ID, isEdit)
 		if err != nil {
 			return ImageGenerateResult{}, err
 		}
+		localModelPath = a.resolveLocalModelPath(preset)
+		if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
+			return ImageGenerateResult{}, fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
+		}
 	}
+
+	finishInFlight, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
+	if err != nil {
+		return ImageGenerateResult{}, err
+	}
+	defer finishInFlight()
+
+	execCtx, execCancel := context.WithCancel(ctx)
+	stopCloseWatch := context.AfterFunc(a.closeCtx, execCancel)
+	defer stopCloseWatch()
+	defer execCancel()
 
 	var lease *Lease
 	if a.arbiter != nil {
-		lease, err = a.arbiter.Acquire(ctx, LeaseRequest{
+		lease, err = a.arbiter.Acquire(execCtx, LeaseRequest{
 			Modality:           ModalityImage,
 			ModelID:            preset.ID,
-			EstimatedPeakBytes: preset.EstimatedPeakBytes,
+			EstimatedPeakBytes: estimatedPeakBytes,
 			DisallowSoftYield:  normalized.DisallowSoftYield,
 		})
 		if err != nil {
@@ -509,27 +587,9 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	var imgBytes []byte
 	var contentType string
 	if a.attachedBaseURL != "" {
-		a.mu.Lock()
-		if a.closed {
-			a.mu.Unlock()
-			return ImageGenerateResult{}, errors.New("mflux adapter is closed")
-		}
-		a.inFlight++
-		a.activeModel = preset.ID
-		a.mu.Unlock()
-		defer func() {
-			a.mu.Lock()
-			if a.inFlight > 0 {
-				a.inFlight--
-			}
-			if a.inFlight == 0 {
-				a.activeModel = ""
-			}
-			a.mu.Unlock()
-		}()
-		imgBytes, contentType, err = a.invokeSidecar(ctx, a.attachedBaseURL, preset, normalized)
+		imgBytes, contentType, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized)
 	} else {
-		imgBytes, contentType, err = a.runOneShotCLI(ctx, resolvedBin, preset, normalized)
+		imgBytes, contentType, err = a.runOneShotCLI(execCtx, resolvedBin, preset, normalized)
 	}
 	if err != nil {
 		return ImageGenerateResult{}, err
@@ -559,21 +619,41 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 }
 
 // Close immediately terminates any active managed mflux CLI subprocess and its
-// process group.
+// process tree, cancels in-flight attached HTTP calls, and waits for active
+// Generate calls to release their MemoryArbiter leases.
 func (a *MFluxAdapter) Close(ctx context.Context) error {
 	if a == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	a.mu.Lock()
 	a.closed = true
 	cmd := a.cmd
 	exited := a.exited
-	a.cmd = nil
-	a.exited = nil
-	a.activeModel = ""
+	if a.cmd == nil && a.inFlight == 0 {
+		a.activeModel = ""
+	}
+	cancel := a.closeCancel
 	a.mu.Unlock()
 
-	return a.stopProcess(ctx, cmd, exited)
+	if cancel != nil {
+		cancel()
+	}
+	stopErr := a.stopProcess(ctx, cmd, exited)
+
+	waitDone := make(chan struct{})
+	go func() {
+		a.inFlightWg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		return stopErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ResolveBinaryForPreset locates the executable for presetID (and edit mode).
@@ -605,8 +685,7 @@ func (a *MFluxAdapter) ResolveBinaryForPreset(presetID string, isEdit bool) (str
 			return "", fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
 		}
 		if filepath.IsAbs(configured) {
-			info, err := os.Stat(configured)
-			if err != nil || info.IsDir() {
+			if !isRegularExecutableBinary(configured) {
 				return "", &MFluxNotInstalledError{Binary: configured, Hint: MFluxInstallHint}
 			}
 			return configured, nil
@@ -648,12 +727,15 @@ func (a *MFluxAdapter) runOneShotCLI(
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
+	if a.isClosed() {
 		return nil, "", errors.New("mflux adapter is closed")
 	}
-	a.mu.Unlock()
+
+	localModelPath := a.resolveLocalModelPath(preset)
+	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
+		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
+	}
 
 	tmpDir, err := createSecureTempDir("linger-mflux-*")
 	if err != nil {
@@ -664,24 +746,24 @@ func (a *MFluxAdapter) runOneShotCLI(
 	refImagePath := ""
 	if len(req.ReferenceImageBytes) > 0 {
 		ext := imageExtensionForMime(req.ReferenceImageMimeType)
-		refImagePath = filepath.Join(tmpDir, "reference."+ext)
-		if err := os.WriteFile(refImagePath, req.ReferenceImageBytes, 0o600); err != nil {
+		refImagePath, err = writeExclusiveTempInputFile(tmpDir, "reference."+ext, req.ReferenceImageBytes)
+		if err != nil {
 			return nil, "", fmt.Errorf("%w: write reference image temp file: %w", ErrMFluxSidecarFailed, err)
 		}
 	}
-	outputPath := filepath.Join(tmpDir, "output.png")
-
-	localModelPath := a.resolveLocalModelPath(preset)
-	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
-		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
-		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
-	}
+	const outputRelName = "output.png"
+	outputPath := filepath.Join(tmpDir, outputRelName)
 	args := buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, localModelPath, a.cfg.ExtraArgs)
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = appendOfflineInferenceEnv(buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs))
+	cmd.Env = buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.WaitDelay = defaultMultimodalPipeWaitDelay
 	cmd.Stdout = outputBuf
 	cmd.Stderr = outputBuf
+	process.Prepare(cmd)
+	if a.isClosed() {
+		return nil, "", errors.New("mflux adapter is closed")
+	}
 	if err := process.Start(cmd); err != nil {
 		return nil, "", fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, err)
 	}
@@ -690,20 +772,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 	waitErrCh := make(chan error, 1)
 
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		go func() {
-			_ = process.Wait(cmd)
-			_ = process.Signal(cmd, syscall.SIGKILL)
-			_ = process.WaitEmpty(cmd, 2*time.Second)
-			process.Release(cmd)
-			close(exited)
-		}()
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-		_ = a.stopProcess(stopCtx, cmd, exited)
-		cancel()
-		return nil, "", errors.New("mflux adapter closed during startup")
-	}
+	closedDuringStart := a.closed
 	a.cmd = cmd
 	a.exited = exited
 	a.activeModel = preset.ID
@@ -711,19 +780,27 @@ func (a *MFluxAdapter) runOneShotCLI(
 
 	go func() {
 		waitErr := process.Wait(cmd)
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
+		reapManagedCommandTree(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
 			a.exited = nil
-			a.activeModel = ""
+			if a.inFlight <= 1 {
+				a.activeModel = ""
+			}
 		}
 		a.mu.Unlock()
 		waitErrCh <- waitErr
 		close(exited)
 	}()
+
+	if closedDuringStart {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		<-exited
+		return nil, "", errors.New("mflux adapter closed during startup")
+	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
@@ -731,17 +808,22 @@ func (a *MFluxAdapter) runOneShotCLI(
 	select {
 	case waitErr := <-waitErrCh:
 		<-exited
-		if waitErr != nil {
+		if waitErr != nil && !waitErrSucceededAfterPipeDelay(waitErr, cmd, reqCtx.Err()) {
 			return nil, "", fmt.Errorf("%w: mflux CLI failed: %s", ErrMFluxSidecarFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
 	case <-reqCtx.Done():
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout+defaultMultimodalLineageReapBudget*2)
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return nil, "", fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, reqCtx.Err())
+		<-exited
+		cause := reqCtx.Err()
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+		return nil, "", fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, cause)
 	}
 
-	raw, err := readVerifiedOutputFile(outputPath, MaxGeneratedImageBytes, ErrMFluxSidecarFailed)
+	raw, err := readSingleLinkConfinementOutput(tmpDir, outputRelName, MaxGeneratedImageBytes, ErrMFluxSidecarFailed)
 	if err != nil {
 		return nil, "", err
 	}
@@ -786,7 +868,7 @@ func (a *MFluxAdapter) invokeSidecar(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, "", fmt.Errorf("%w: sidecar returned HTTP %d: %s", ErrMFluxSidecarFailed, resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return nil, "", fmt.Errorf("%w: sidecar returned HTTP %d: %s", ErrMFluxSidecarFailed, resp.StatusCode, sanitizeSidecarHTTPErrorBody(errBody))
 	}
 
 	ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
@@ -838,27 +920,7 @@ func (a *MFluxAdapter) invokeSidecar(
 }
 
 func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-chan struct{}) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	_ = signalSidecarGroupStop(cmd)
-	if exited == nil {
-		return nil
-	}
-	timer := time.NewTimer(a.gracefulStopTimeout)
-	defer timer.Stop()
-	select {
-	case <-exited:
-		return nil
-	case <-timer.C:
-		_ = killSidecarGroup(cmd)
-		<-exited
-		return nil
-	case <-ctx.Done():
-		_ = killSidecarGroup(cmd)
-		<-exited
-		return ctx.Err()
-	}
+	return stopManagedProcess(ctx, cmd, exited, a.gracefulStopTimeout)
 }
 
 // buildMFluxCLIArgs builds upstream filipstrand/mflux v0.24.0 CLI arguments
@@ -904,68 +966,31 @@ func buildMFluxCLIArgsWithPath(
 ) []string {
 	args := make([]string, 0, 22+len(extra))
 	hasLocalPath := strings.TrimSpace(localModelPath) != ""
-	promptArg := "--prompt=" + req.Prompt
-	switch preset.ID {
-	case PresetFlux2Klein4BID:
+	if preset.ID != PresetZImageTurboID {
 		args = append(args, "--model", preset.UpstreamModel)
-		if hasLocalPath {
-			args = append(args, "--path", localModelPath)
-		}
-		if refImagePath != "" {
-			args = append(args, "--image-paths", refImagePath)
-		}
-		args = append(args,
-			promptArg,
-			"--width", strconv.Itoa(req.Width),
-			"--height", strconv.Itoa(req.Height),
-			"--steps", strconv.Itoa(req.Steps),
-		)
-		if !hasLocalPath {
-			args = append(args, "-q", "4")
-		}
-		args = append(args, "--output", outputPath)
-		if req.Seed != nil {
-			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
-		}
-		// Distilled FLUX.2 checkpoints reject any --guidance != 1.0.
-		if req.Guidance != nil && *req.Guidance == 1.0 {
-			args = append(args, "--guidance", "1.0")
-		}
-	case PresetZImageTurboID:
-		if hasLocalPath {
-			args = append(args, "--path", localModelPath)
-		}
-		args = append(args,
-			promptArg,
-			"--width", strconv.Itoa(req.Width),
-			"--height", strconv.Itoa(req.Height),
-			"--steps", strconv.Itoa(req.Steps),
-		)
-		if !hasLocalPath {
-			args = append(args, "-q", "4")
-		}
-		args = append(args, "--output", outputPath)
-		if req.Seed != nil {
-			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
-		}
-	default:
-		args = append(args, "--model", preset.UpstreamModel)
-		if hasLocalPath {
-			args = append(args, "--path", localModelPath)
-		}
-		args = append(args,
-			promptArg,
-			"--width", strconv.Itoa(req.Width),
-			"--height", strconv.Itoa(req.Height),
-			"--steps", strconv.Itoa(req.Steps),
-		)
-		if !hasLocalPath {
-			args = append(args, "-q", "4")
-		}
-		args = append(args, "--output", outputPath)
-		if req.Seed != nil {
-			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
-		}
+	}
+	if hasLocalPath {
+		args = append(args, "--path", localModelPath)
+	}
+	if preset.ID == PresetFlux2Klein4BID && refImagePath != "" {
+		args = append(args, "--image-paths", refImagePath)
+	}
+	args = append(args,
+		"--prompt="+req.Prompt,
+		"--width", strconv.Itoa(req.Width),
+		"--height", strconv.Itoa(req.Height),
+		"--steps", strconv.Itoa(req.Steps),
+	)
+	if !hasLocalPath {
+		args = append(args, "-q", "4")
+	}
+	args = append(args, "--output", outputPath)
+	if req.Seed != nil {
+		args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
+	}
+	// Distilled FLUX.2 checkpoints reject any --guidance != 1.0.
+	if preset.ID == PresetFlux2Klein4BID && req.Guidance != nil && *req.Guidance == 1.0 {
+		args = append(args, "--guidance", "1.0")
 	}
 	for _, arg := range extra {
 		if trimmed := strings.TrimSpace(arg); trimmed != "" {
@@ -1133,6 +1158,7 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 	normalized.Width = width
 	normalized.Height = height
 	normalized.Steps = steps
+	normalized.Guidance = canonicalizeNonNegativeFloatPtr(req.Guidance)
 	normalized.ReferenceImageMimeType = refMime
 	return normalized, preset, nil
 }
@@ -1166,21 +1192,31 @@ var allowedSidecarEnvKeys = map[string]struct{}{
 }
 
 var forbiddenSidecarEnvKeys = map[string]struct{}{
-	"PYTHONSTARTUP":         {},
-	"PYTHONINSPECT":         {},
-	"PYTHONPATH":            {},
-	"PYTHONHOME":            {},
-	"LD_PRELOAD":            {},
-	"LD_LIBRARY_PATH":       {},
-	"DYLD_INSERT_LIBRARIES": {},
-	"DYLD_LIBRARY_PATH":     {},
-	"DYLD_FRAMEWORK_PATH":   {},
-	"BASH_ENV":              {},
-	"ENV":                   {},
-	"NODE_OPTIONS":          {},
-	"HTTP_PROXY":            {},
-	"HTTPS_PROXY":           {},
-	"ALL_PROXY":             {},
+	"PYTHONSTARTUP":                {},
+	"PYTHONINSPECT":                {},
+	"PYTHONPATH":                   {},
+	"PYTHONHOME":                   {},
+	"LD_PRELOAD":                   {},
+	"LD_AUDIT":                     {},
+	"LD_LIBRARY_PATH":              {},
+	"DYLD_INSERT_LIBRARIES":        {},
+	"DYLD_LIBRARY_PATH":            {},
+	"DYLD_FRAMEWORK_PATH":          {},
+	"DYLD_FALLBACK_LIBRARY_PATH":   {},
+	"DYLD_FALLBACK_FRAMEWORK_PATH": {},
+	"BASH_ENV":                     {},
+	"ENV":                          {},
+	"NODE_OPTIONS":                 {},
+	"HTTP_PROXY":                   {},
+	"HTTPS_PROXY":                  {},
+	"ALL_PROXY":                    {},
+	"LINGERX_MANAGED":              {},
+	"LINGERX_DAEMON_INSTANCE":      {},
+	"LINGERX_DAEMON_PID":           {},
+	"LINGERX_OP_ID":                {},
+	"LINGERX_LAUNCH_ID":            {},
+	"LINGERX_AGENT_ID":             {},
+	"LINGERX_WORKITEM_ID":          {},
 }
 
 var blockedSidecarLongFlags = []string{
@@ -1213,20 +1249,32 @@ var blockedSidecarLongFlags = []string{
 var blockedSidecarShortFlags = []string{"-H", "-b", "-p", "-m", "-o", "-q"}
 
 func validateSidecarExtraArgs(extraArgs []string) error {
+	for _, raw := range extraArgs {
+		if !utf8.ValidString(raw) {
+			return errors.New("extra arg contains invalid UTF-8")
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), "@") {
+			return errors.New("extra arg response-file prefix '@' is forbidden")
+		}
+	}
 	return localmodels.ValidateExtraCLIArgs(extraArgs, blockedSidecarLongFlags, blockedSidecarShortFlags)
 }
 
 func validateSidecarExtraEnv(extraEnv []string) error {
 	for _, entry := range extraEnv {
+		if !utf8.ValidString(entry) {
+			return errors.New("env entry contains invalid UTF-8")
+		}
 		if strings.ContainsAny(entry, "\x00\r\n") {
 			return errors.New("env entry contains forbidden control characters")
 		}
-		key, _, ok := strings.Cut(entry, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" {
+		rawKey, _, ok := strings.Cut(entry, "=")
+		key := strings.TrimSpace(rawKey)
+		if !ok || key == "" || strings.ContainsAny(key, " \t") {
 			return errors.New("env entry must be KEY=VALUE")
 		}
-		if _, blocked := forbiddenSidecarEnvKeys[strings.ToUpper(key)]; blocked {
+		upper := strings.ToUpper(key)
+		if _, blocked := forbiddenSidecarEnvKeys[upper]; blocked || process.IsLineageEnvKey(key) {
 			return fmt.Errorf("env key %q is forbidden", key)
 		}
 	}
@@ -1284,7 +1332,15 @@ func buildIsolatedSidecarEnv(hostEnv, extraEnv []string) []string {
 }
 
 func validateExecutableToken(bin string) error {
-	if strings.ContainsAny(bin, "\x00\r\n;|&$`<>") {
+	if !utf8.ValidString(bin) {
+		return errors.New("binary path contains invalid UTF-8")
+	}
+	for _, r := range bin {
+		if unicode.IsControl(r) {
+			return errors.New("binary path contains forbidden control or shell characters")
+		}
+	}
+	if strings.ContainsAny(bin, ";|&$`<>") {
 		return errors.New("binary path contains forbidden control or shell characters")
 	}
 	if !filepath.IsAbs(bin) && strings.HasPrefix(bin, "-") {
@@ -1305,57 +1361,15 @@ func validateExecutableToken(bin string) error {
 }
 
 func validatedLoopbackHTTPURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return ""
-	}
-	host := parsed.Hostname()
-	port := parsed.Port()
-	if host == "" || port == "" {
-		return ""
-	}
-	if !isLoopbackHost(host) {
-		return ""
-	}
-	return strings.TrimRight(parsed.Scheme+"://"+parsed.Host+parsed.Path, "/")
+	return validateStrictLoopbackHTTPURL(raw)
 }
 
 func isLoopbackHost(host string) bool {
-	trimmed := strings.TrimSpace(host)
-	if strings.EqualFold(trimmed, "localhost") {
-		return true
-	}
-	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
-	ip := net.ParseIP(trimmed)
-	return ip != nil && ip.IsLoopback()
+	return isStrictLoopbackHost(host)
 }
 
 func dialLoopbackOnly(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid loopback dial target %q: %w", address, err)
-	}
-	if !isLoopbackHost(host) {
-		return nil, fmt.Errorf("refusing non-loopback dial target %q", host)
-	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	if ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); ip != nil {
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	for _, resolved := range ips {
-		if resolved.IP != nil && resolved.IP.IsLoopback() {
-			return dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
-		}
-	}
-	return nil, fmt.Errorf("loopback host %q resolved to non-loopback address", host)
+	return wrapDialLoopbackOnly(nil)(ctx, network, address)
 }
 
 func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
@@ -1380,8 +1394,14 @@ func wrapLoopbackHTTPClient(base *http.Client, timeout time.Duration) *http.Clie
 	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
 		trClone := tr.Clone()
 		trClone.Proxy = nil
-		if trClone.DialContext == nil {
-			trClone.DialContext = dialLoopbackOnly
+		trClone.Dial = nil
+		trClone.DialTLS = nil
+		trClone.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("TLS is disabled for loopback sidecar transport")
+		}
+		trClone.DialContext = wrapDialLoopbackOnly(trClone.DialContext)
+		if trClone.ResponseHeaderTimeout <= 0 && timeout > 0 {
+			trClone.ResponseHeaderTimeout = timeout
 		}
 		cloned.Transport = trClone
 	} else if base.Transport == nil {
@@ -1390,6 +1410,8 @@ func wrapLoopbackHTTPClient(base *http.Client, timeout time.Duration) *http.Clie
 			DialContext:           dialLoopbackOnly,
 			ResponseHeaderTimeout: timeout,
 		}
+	} else {
+		cloned.Transport = loopbackOnlyRoundTripper{base: base.Transport}
 	}
 	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -1411,26 +1433,15 @@ func readBoundedImage(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// DetectImageMimeType inspects the leading magic bytes of data and returns the
-// verified image MIME type (image/png, image/jpeg, or image/webp).
+// DetectImageMimeType inspects container framing, dimensions, and magic bytes
+// of data and returns the verified image MIME type (image/png, image/jpeg, or
+// image/webp). Truncated or 0-dimension payloads return ("", false).
 func DetectImageMimeType(data []byte) (string, bool) {
 	return detectImageMimeType(data)
 }
 
 func detectImageMimeType(data []byte) (string, bool) {
-	if len(data) >= 8 &&
-		data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
-		data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A {
-		return "image/png", true
-	}
-	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
-		return "image/jpeg", true
-	}
-	if len(data) >= 12 &&
-		string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
-		return "image/webp", true
-	}
-	return "", false
+	return verifyImagePayloadIntegrity(data)
 }
 
 func imageExtensionForMime(mime string) string {
@@ -1445,28 +1456,23 @@ func imageExtensionForMime(mime string) string {
 }
 
 func signalSidecarGroupStop(cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
+	if cmd == nil {
 		return nil
 	}
-	if runtime.GOOS == "windows" {
-		if err := process.Signal(cmd, syscall.SIGTERM); err == nil {
-			return nil
-		}
-		return cmd.Process.Kill()
-	}
-	if err := process.Signal(cmd, syscall.SIGINT); err == nil {
+	err := process.Signal(cmd, syscall.SIGTERM)
+	if errors.Is(err, os.ErrProcessDone) {
 		return nil
 	}
-	return cmd.Process.Signal(os.Interrupt)
+	return err
 }
 
 func killSidecarGroup(cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
+	if cmd == nil {
 		return nil
 	}
 	err := process.Signal(cmd, syscall.SIGKILL)
-	if err != nil {
-		return cmd.Process.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
 	}
-	return nil
+	return err
 }
