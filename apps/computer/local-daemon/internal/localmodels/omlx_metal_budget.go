@@ -151,6 +151,9 @@ func consolidateOMLXCatalogEntries(entries []omlxCatalogEntry) []omlxCatalogEntr
 	}
 	idxByServedID := make(map[string]int, len(entries))
 	out := make([]omlxCatalogEntry, 0, len(entries))
+	loadedMaxBytes := make([]uint64, 0, len(entries))
+	anyMaxBytes := make([]uint64, 0, len(entries))
+	merged := make([]bool, 0, len(entries))
 	for _, cur := range entries {
 		servedID := strings.TrimSpace(cur.ID)
 		if servedID == "" {
@@ -160,8 +163,20 @@ func consolidateOMLXCatalogEntries(entries []omlxCatalogEntry) []omlxCatalogEntr
 		if !exists {
 			idxByServedID[servedID] = len(out)
 			out = append(out, cur)
+			var lm uint64
+			if cur.Loaded {
+				lm = cur.effectiveMemoryBytes(true)
+			}
+			loadedMaxBytes = append(loadedMaxBytes, lm)
+			anyMaxBytes = append(anyMaxBytes, cur.effectiveMemoryBytes(false))
+			merged = append(merged, false)
 			continue
 		}
+		merged[idx] = true
+		if cur.Loaded {
+			loadedMaxBytes[idx] = max(loadedMaxBytes[idx], cur.effectiveMemoryBytes(true))
+		}
+		anyMaxBytes[idx] = max(anyMaxBytes[idx], cur.effectiveMemoryBytes(false))
 		dst := &out[idx]
 		prevLoaded := dst.Loaded
 		switch {
@@ -210,6 +225,23 @@ func consolidateOMLXCatalogEntries(entries []omlxCatalogEntry) []omlxCatalogEntr
 		dst.InputModalities = mergeUniqueOMLXStrings(dst.InputModalities, cur.InputModalities)
 		dst.Capabilities = mergeUniqueOMLXStrings(dst.Capabilities, cur.Capabilities)
 		dst.AdditionalAliases = mergeUniqueOMLXStrings(dst.AdditionalAliases, cur.AdditionalAliases)
+	}
+	for i := range out {
+		if !merged[i] {
+			continue
+		}
+		dst := &out[i]
+		if dst.Loaded {
+			want := loadedMaxBytes[i]
+			if want == 0 {
+				want = anyMaxBytes[i]
+			}
+			if want > 0 && dst.effectiveMemoryBytes(true) < want {
+				dst.ActualSize = want
+			}
+		} else if anyMaxBytes[i] > 0 && dst.effectiveMemoryBytes(false) < anyMaxBytes[i] {
+			dst.EstimatedSize = anyMaxBytes[i]
+		}
 	}
 	return out
 }

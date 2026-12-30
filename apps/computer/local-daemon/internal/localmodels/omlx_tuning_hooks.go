@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -210,6 +211,31 @@ func boundedRollbackTxContext(ctx context.Context, configuredTimeout time.Durati
 	return context.WithCancel(ctx)
 }
 
+type omlxStartHookHandle struct {
+	mu       sync.Mutex
+	finished bool
+	onFinish func()
+}
+
+func (h *omlxStartHookHandle) setOnAbandonedFinish(slot *refreshMutex, cb func()) {
+	if h == nil || cb == nil {
+		return
+	}
+	h.mu.Lock()
+	if !h.finished {
+		h.onFinish = cb
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	if slot == nil || slot.TryLock() {
+		if slot != nil {
+			defer slot.Unlock()
+		}
+		cb()
+	}
+}
+
 func runStartFnBounded(
 	ctx context.Context,
 	slot *refreshMutex,
@@ -217,22 +243,31 @@ func runStartFnBounded(
 	cfg OMLXConfig,
 	baseEnv map[string]string,
 	shutdownCh <-chan struct{},
-) (error, bool) {
+) (*omlxStartHookHandle, bool, error) {
 	if startFn == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := acquireHookSlot(ctx, slot, shutdownCh); err != nil {
-		return err, true
+		return nil, true, err
 	}
 	callCtx, callCancel := context.WithCancel(ctx)
 	defer callCancel()
 
+	handle := &omlxStartHookHandle{}
 	done := make(chan error, 1)
 	go func() {
 		err := startFn(callCtx, cfg, baseEnv)
+		handle.mu.Lock()
+		handle.finished = true
+		cb := handle.onFinish
+		handle.onFinish = nil
+		handle.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
 		if slot != nil {
 			slot.Unlock()
 		}
@@ -240,22 +275,73 @@ func runStartFnBounded(
 	}()
 	select {
 	case err := <-done:
-		return err, false
+		return handle, false, err
 	case <-shutdownCh:
 		select {
 		case err := <-done:
-			return err, false
+			return handle, false, err
 		default:
-			return errOMLXBackendClosed, true
+			return handle, true, errOMLXBackendClosed
 		}
 	case <-ctx.Done():
 		select {
 		case err := <-done:
-			return err, false
+			return handle, false, err
 		default:
-			return ctx.Err(), true
+			return handle, true, ctx.Err()
 		}
 	}
+}
+
+func (b *OMLXBackend) compensateAbandonedStartFn(
+	opts OMLXRestartTuningOptions,
+	baseEnv map[string]string,
+	expectGen, entryExternalStopGen, expectEpoch uint64,
+	rollbackTimeout time.Duration,
+) {
+	if b == nil || opts.StartFn == nil {
+		return
+	}
+	if rollbackTimeout <= 0 {
+		rollbackTimeout = defaultOMLXRestartRollbackTimeout
+	}
+	b.mu.Lock()
+	valid := !b.backendClosedLocked() &&
+		!b.hasExternalStopSinceLocked(entryExternalStopGen) &&
+		b.processGeneration == expectGen &&
+		b.tuningEpoch == expectEpoch
+	b.mu.Unlock()
+	if !valid {
+		return
+	}
+	reconcileCtx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+	stopBridge := make(chan struct{})
+	defer close(stopBridge)
+	go func() {
+		select {
+		case <-b.backendShutdownCh():
+			cancel()
+		case <-stopBridge:
+		}
+	}()
+	if opts.StopFn != nil {
+		stopErr, stopTimedOut := runStopBounded(reconcileCtx, &b.tuningHooks.stopSlot, opts.StopFn)
+		if stopErr != nil || stopTimedOut {
+			return
+		}
+	}
+	b.mu.Lock()
+	valid = !b.backendClosedLocked() &&
+		!b.hasExternalStopSinceLocked(entryExternalStopGen) &&
+		b.processGeneration == expectGen &&
+		b.tuningEpoch == expectEpoch
+	restoreCfg := b.cfg
+	b.mu.Unlock()
+	if !valid {
+		return
+	}
+	_ = opts.StartFn(reconcileCtx, restoreCfg, baseEnv)
 }
 
 func runStopBounded(
@@ -431,27 +517,29 @@ func omlxGlobalPatch(g OMLXMemoryGuard) OMLXRestartTuningPatch {
 // probeHealthyBounded runs a single health check via the generation's
 // single-flight probe slot so callers return promptly at deadline, ctx cancel,
 // child exit, or generation change without accumulating blocked goroutines
-// when a custom RoundTripper ignores req.Context() cancellation. The second
-// return value reports whether capacity saturation prevented probing gen.
+// when a custom RoundTripper ignores req.Context() cancellation. It returns
+// whether the probe was healthy, the executed probe sequence, and whether
+// local capacity saturation (including a cancelled slot) prevented probing gen.
 func (b *OMLXBackend) probeHealthyBounded(
 	ctx context.Context,
 	gen uint64,
 	deadline time.Time,
 	exitedCh, genChangedCh chan struct{},
-) (healthy bool, saturated bool) {
+) (healthy bool, probeSeq uint64, saturated bool) {
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
-		return false, false
+		return false, 0, false
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return false, false
+		return false, 0, false
 	}
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
+	probedGen := false
 	sawSaturation := false
 	for {
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			return false, sawSaturation && ctx.Err() == nil
+			return false, 0, !probedGen && sawSaturation && ctx.Err() == nil
 		}
 		probe, kind, slotWaitCh, release := b.acquireHealthProbe(ctx, gen, deadline)
 		if kind == omlxHealthProbeSaturated {
@@ -460,39 +548,47 @@ func (b *OMLXBackend) probeHealthyBounded(
 			case <-slotWaitCh:
 				continue
 			case <-exitedCh:
-				return false, false
+				return false, 0, false
 			case <-genChangedCh:
-				return false, false
+				return false, 0, false
 			case <-b.backendShutdownCh():
-				return false, false
+				return false, 0, false
 			case <-ctx.Done():
-				return false, false
+				return false, 0, false
 			case <-timer.C:
-				return false, true
+				return false, 0, !probedGen
 			}
+		}
+		if kind == omlxHealthProbeCancelled {
+			sawSaturation = true
+		}
+		if kind == omlxHealthProbeReady {
+			probedGen = true
 		}
 		select {
 		case <-probe.done:
+			seq := probe.seq
+			ok := probe.healthy
 			release(true)
 			if kind == omlxHealthProbeCancelled {
 				continue
 			}
-			return probe.healthy && ctx.Err() == nil && !time.Now().After(deadline), false
+			return ok && ctx.Err() == nil && !time.Now().After(deadline), seq, false
 		case <-exitedCh:
 			release(false)
-			return false, false
+			return false, 0, false
 		case <-genChangedCh:
 			release(false)
-			return false, false
+			return false, 0, false
 		case <-b.backendShutdownCh():
 			release(false)
-			return false, false
+			return false, 0, false
 		case <-ctx.Done():
 			release(false)
-			return false, false
+			return false, 0, false
 		case <-timer.C:
 			release(false)
-			return false, false
+			return false, 0, !probedGen && sawSaturation && ctx.Err() == nil
 		}
 	}
 }
@@ -505,55 +601,61 @@ func unreachableHealthAssessment() OMLXHealthAssessment {
 // the generation's single-flight health probe slot so background reconciliation
 // or repeated refreshes never open duplicate blocked transport calls while a
 // probe for snapGen is already in flight.
-func (b *OMLXBackend) assessHealthForSnapshot(ctx context.Context, snapGen uint64) (OMLXHealthAssessment, bool) {
+func (b *OMLXBackend) assessHealthForSnapshot(ctx context.Context, snapGen uint64) (OMLXHealthAssessment, uint64, bool) {
 	if b == nil || b.telemetry == nil {
-		return OMLXHealthAssessment{Healthy: false, Reason: OMLXHealthReasonInvalidEndpoint, ObservedAt: time.Now().UTC()}, false
+		return OMLXHealthAssessment{Healthy: false, Reason: OMLXHealthReasonInvalidEndpoint, ObservedAt: time.Now().UTC()}, 0, false
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return unreachableHealthAssessment(), false
+		return unreachableHealthAssessment(), 0, false
 	}
 	timeout := b.telemetry.timeout
 	if timeout <= 0 {
 		timeout = defaultOMLXTelemetryTimeout
 	}
-	deadline := time.Now().Add(2 * timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
+	internalDeadline := time.Now().Add(2 * timeout)
+	probeDeadline := internalDeadline
+	callerBounded := false
+	var ctxDeadline time.Time
+	if cd, ok := ctx.Deadline(); ok && !cd.After(internalDeadline) {
+		ctxDeadline = cd
+		probeDeadline = cd
+		callerBounded = true
 	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return unreachableHealthAssessment(), false
+	var timerCh <-chan time.Time
+	if !callerBounded {
+		remaining := time.Until(internalDeadline)
+		if remaining <= 0 {
+			return unreachableHealthAssessment(), 0, false
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timerCh = timer.C
 	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
 
 	probedGen := false
 	sawSaturation := false
 	for {
 		if ctx.Err() != nil {
-			return unreachableHealthAssessment(), false
+			return unreachableHealthAssessment(), 0, false
 		}
-		probe, kind, slotWaitCh, release := b.acquireHealthProbe(ctx, snapGen, deadline)
+		probe, kind, slotWaitCh, release := b.acquireHealthProbe(ctx, snapGen, probeDeadline)
 		if kind == omlxHealthProbeSaturated {
 			sawSaturation = true
 			select {
 			case <-slotWaitCh:
 				continue
 			case <-b.backendShutdownCh():
-				return unreachableHealthAssessment(), true
+				return unreachableHealthAssessment(), 0, true
 			case <-ctx.Done():
-				return unreachableHealthAssessment(), false
-			case <-timer.C:
-				return unreachableHealthAssessment(), !probedGen && sawSaturation
+				return unreachableHealthAssessment(), 0, false
+			case <-timerCh:
+				return unreachableHealthAssessment(), 0, !probedGen && sawSaturation
 			}
 		}
 		if kind == omlxHealthProbeCancelled {
-			// A cancelled probe still in the map belongs to an already-aborted
-			// waiter; wait briefly for cooperative transports to unwind before
-			// returning bounded backpressure on non-cooperative transports.
 			cancelGrace := time.NewTimer(10 * time.Millisecond)
 			select {
 			case <-probe.done:
@@ -562,15 +664,15 @@ func (b *OMLXBackend) assessHealthForSnapshot(ctx context.Context, snapGen uint6
 				continue
 			case <-b.backendShutdownCh():
 				stopAndDrainTimer(cancelGrace)
-				return unreachableHealthAssessment(), true
+				return unreachableHealthAssessment(), 0, true
 			case <-ctx.Done():
 				stopAndDrainTimer(cancelGrace)
-				return unreachableHealthAssessment(), false
-			case <-timer.C:
+				return unreachableHealthAssessment(), 0, false
+			case <-timerCh:
 				stopAndDrainTimer(cancelGrace)
-				return unreachableHealthAssessment(), !probedGen
+				return unreachableHealthAssessment(), 0, !probedGen
 			case <-cancelGrace.C:
-				return unreachableHealthAssessment(), !probedGen
+				return unreachableHealthAssessment(), 0, !probedGen
 			}
 		}
 		if kind == omlxHealthProbeReady {
@@ -579,17 +681,28 @@ func (b *OMLXBackend) assessHealthForSnapshot(ctx context.Context, snapGen uint6
 		select {
 		case <-probe.done:
 			assessment := probe.assessment
+			seq := probe.seq
 			release(true)
-			return assessment, false
+			if callerBounded && !assessment.Healthy && !time.Now().Before(ctxDeadline) {
+				return unreachableHealthAssessment(), 0, false
+			}
+			return assessment, seq, false
 		case <-b.backendShutdownCh():
 			release(false)
-			return unreachableHealthAssessment(), true
+			return unreachableHealthAssessment(), 0, true
 		case <-ctx.Done():
 			release(false)
-			return unreachableHealthAssessment(), false
-		case <-timer.C:
+			return unreachableHealthAssessment(), 0, false
+		case <-timerCh:
+			seq := probe.seq
 			release(false)
-			return unreachableHealthAssessment(), !probedGen && sawSaturation
+			if !probedGen && sawSaturation {
+				return unreachableHealthAssessment(), 0, true
+			}
+			if !probedGen {
+				return unreachableHealthAssessment(), 0, false
+			}
+			return unreachableHealthAssessment(), seq, false
 		}
 	}
 }
@@ -603,17 +716,11 @@ func (l *Library) runFenceReleaseReconcile() {
 			if l.crashRestart != nil {
 				l.crashRestart.fenceReconcilePending = false
 				l.crashRestart.fenceReconcileRunning = false
-				if l.crashRestart.fenceReconcileDone != nil {
-					close(l.crashRestart.fenceReconcileDone)
-					l.crashRestart.fenceReconcileDone = nil
-				}
 			}
 			l.mu.Unlock()
 			return
 		}
 		l.crashRestart.fenceReconcilePending = false
-		batchDone := l.crashRestart.fenceReconcileDone
-		l.crashRestart.fenceReconcileDone = nil
 		baseCtx := l.ctx
 		timeout := l.statusTimeout
 		l.mu.Unlock()
@@ -623,8 +730,5 @@ func (l *Library) runFenceReleaseReconcile() {
 		reconcileCtx, cancel := context.WithTimeout(baseCtx, timeout)
 		l.Refresh(reconcileCtx)
 		cancel()
-		if batchDone != nil {
-			close(batchDone)
-		}
 	}
 }

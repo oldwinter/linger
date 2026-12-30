@@ -522,3 +522,154 @@ func TestOMLXMetalDuplicateServedIDRowOrderInvariantFitsNow(t *testing.T) {
 		t.Fatalf("duplicate servedID row order flipped FitsNow: idle_first=%v loaded_first=%v", idleFirstFits, loadedFirstFits)
 	}
 }
+
+func TestOMLXMetalMixedDuplicateFieldsPreserveResidentFitsNow(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		dupA1     map[string]any
+		dupA2     map[string]any
+		extraRows []map[string]any
+		wantPool  uint64
+		wantAMem  uint64
+	}{
+		{
+			name: "loaded_estimated_12gib_and_idle_actual_4gib",
+			dupA1: map[string]any{
+				"id":             "a",
+				"model_type":     "llm",
+				"loaded":         true,
+				"context_length": 32768,
+				"estimated_size": uint64(12) << 30,
+			},
+			dupA2: map[string]any{
+				"id":             "a",
+				"model_type":     "llm",
+				"loaded":         false,
+				"context_length": 32768,
+				"actual_size":    uint64(4) << 30,
+			},
+			wantPool: uint64(12) << 30,
+			wantAMem: uint64(12) << 30,
+		},
+		{
+			name: "two_loaded_rows_actual_4gib_and_resident_estimated_12gib",
+			dupA1: map[string]any{
+				"id":             "a",
+				"model_type":     "llm",
+				"loaded":         true,
+				"context_length": 32768,
+				"actual_size":    uint64(4) << 30,
+			},
+			dupA2: map[string]any{
+				"id":                      "a",
+				"model_type":              "llm",
+				"loaded":                  true,
+				"context_length":          32768,
+				"resident_estimated_size": uint64(12) << 30,
+			},
+			wantPool: uint64(12) << 30,
+			wantAMem: uint64(12) << 30,
+		},
+		{
+			name: "mixed_8gib_duplicate_plus_4gib_sibling_equals_12gib_pool",
+			dupA1: map[string]any{
+				"id":             "a",
+				"model_type":     "llm",
+				"loaded":         true,
+				"context_length": 32768,
+				"memory_bytes":   uint64(8) << 30,
+			},
+			dupA2: map[string]any{
+				"id":             "a",
+				"model_type":     "llm",
+				"loaded":         false,
+				"context_length": 32768,
+				"actual_size":    uint64(4) << 30,
+			},
+			extraRows: []map[string]any{
+				{
+					"id":             "c",
+					"model_type":     "llm",
+					"loaded":         true,
+					"context_length": 32768,
+					"actual_size":    uint64(4) << 30,
+				},
+			},
+			wantPool: uint64(12) << 30,
+			wantAMem: uint64(8) << 30,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			candidateB := map[string]any{
+				"id":             "b",
+				"model_type":     "llm",
+				"loaded":         false,
+				"context_length": 32768,
+				"estimated_size": uint64(6) << 30,
+			}
+			var modelsDoc []map[string]any
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/health":
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				case "/v1/models/status":
+					mu.Lock()
+					rows := append([]map[string]any(nil), modelsDoc...)
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{"models": rows})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			backend, err := NewOMLXBackend(OMLXConfig{
+				BaseURL: srv.URL,
+				DetectUnifiedMemory: func() (uint64, uint64) {
+					return 24 << 30, 20 << 30
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+			checkOrder := func(label string, first, second map[string]any) {
+				t.Helper()
+				rows := []map[string]any{first, second}
+				rows = append(rows, tc.extraRows...)
+				rows = append(rows, candidateB)
+				mu.Lock()
+				modelsDoc = rows
+				mu.Unlock()
+
+				snap, _, snapErr := backend.Snapshot(context.Background(), time.Now().UTC())
+				if snapErr != nil {
+					t.Fatalf("%s Snapshot: %v", label, snapErr)
+				}
+				rowA := modelState(snap, normalizeOMLXWireModelID("a"))
+				if rowA == nil || rowA.State != "loaded" || rowA.MemoryBytes != tc.wantAMem {
+					t.Fatalf("%s row a = %+v, want loaded with MemoryBytes=%d", label, rowA, tc.wantAMem)
+				}
+				if len(snap.Pools) != 1 || snap.Pools[0].UsedBytes != tc.wantPool {
+					t.Fatalf("%s pools = %+v, want single pool UsedBytes=%d", label, snap.Pools, tc.wantPool)
+				}
+				rowB := modelState(snap, normalizeOMLXWireModelID("b"))
+				if rowB == nil || rowB.FitsNow == nil || *rowB.FitsNow {
+					t.Fatalf("%s candidate b (6 GiB + 12 GiB resident = 18 GiB > 15.5 GiB) must report FitsNow=false, got %+v", label, rowB)
+				}
+			}
+
+			checkOrder("order_1_2", tc.dupA1, tc.dupA2)
+			checkOrder("order_2_1", tc.dupA2, tc.dupA1)
+		})
+	}
+}

@@ -870,9 +870,13 @@ type OMLXBackend struct {
 	unexpectedExit bool
 	// consecutiveUnhealthy counts consecutive failed health reads while
 	// managed+running; >= 3 distinguishes persistent 503 failure from an
-	// isolated probe blip. restartMu serializes managed process restart
-	// and readiness across all models (single shared barrier).
+	// isolated probe blip. healthAccountedGen/Seq ensure each executed
+	// single-flight probe sequence is counted at most once and an older
+	// failed probe can never overwrite a newer healthy result. restartMu
+	// serializes managed process restart and readiness across all models.
 	consecutiveUnhealthy int
+	healthAccountedGen   uint64
+	healthAccountedSeq   uint64
 	restartMu            refreshMutex
 	// processGeneration increments on every spawn and every deliberate
 	// Stop intent, so readiness waiters can atomically recheck whether
@@ -933,10 +937,11 @@ type OMLXBackend struct {
 	// a custom RoundTripper that ignores req.Context() cancellation never
 	// accumulate blocked probes, while a freshly spawned generation is never
 	// blocked behind a dead generation's stuck probe.
-	inflightHealthProbes map[uint64]*omlxInflightHealthProbe
-	healthProbeSeq       uint64
-	healthProbeSlotCh    chan struct{}
-	tuningHooks          omlxTuningHookSlots
+	inflightHealthProbes      map[uint64]*omlxInflightHealthProbe
+	healthProbeSeq            uint64
+	healthProbeSlotCh         chan struct{}
+	tuningHooks               omlxTuningHookSlots
+	pendingProvisionalRetires []chan struct{}
 	// lastAsyncOps retains the most recently settled async operation per
 	// role-qualified key so corrective drain can bind to the ORIGINAL load's
 	// (generation, exited) even after the tracker settles and unregisters.
@@ -1621,6 +1626,9 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
+	if err := b.waitProvisionalRetires(ctx); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	if requireGeneration && b.processGeneration != expectGeneration {
 		b.mu.Unlock()
@@ -1678,6 +1686,8 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 	b.advanceGenerationLocked()
 	b.pruneManagedCancelUnloadsLocked()
 	spawnedGen := b.processGeneration
+	b.healthAccountedGen = spawnedGen
+	b.healthAccountedSeq = 0
 	if baseEnv != nil {
 		envClone := make(map[string]string, len(baseEnv))
 		for k, v := range baseEnv {
@@ -1719,6 +1729,48 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 		b.mu.Unlock()
 	}()
 	return nil
+}
+
+func (b *OMLXBackend) hasPendingProvisionalRetire() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	pending := len(b.pendingProvisionalRetires) > 0
+	b.mu.Unlock()
+	return pending
+}
+
+func (b *OMLXBackend) removeProvisionalRetireLocked(done chan struct{}) {
+	for i, ch := range b.pendingProvisionalRetires {
+		if ch == done {
+			b.pendingProvisionalRetires = append(b.pendingProvisionalRetires[:i], b.pendingProvisionalRetires[i+1:]...)
+			return
+		}
+	}
+}
+
+func (b *OMLXBackend) waitProvisionalRetires(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		b.mu.Lock()
+		if len(b.pendingProvisionalRetires) == 0 {
+			b.mu.Unlock()
+			return nil
+		}
+		ch := b.pendingProvisionalRetires[0]
+		b.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // Running reports whether a supervised headless oMLX subprocess is active.
@@ -1949,6 +2001,7 @@ func (b *OMLXBackend) Close(ctx context.Context) error {
 	})
 	b.telemetry.ResetStallDetector()
 	err := b.Stop(ctx)
+	_ = b.waitProvisionalRetires(ctx)
 	b.telemetry.CloseIdleConnections()
 	closeOwnedHTTPTransport(b.client)
 	closeOwnedHTTPTransport(b.loadClient)
@@ -1961,6 +2014,9 @@ func (b *OMLXBackend) Healthy(ctx context.Context) bool {
 		return false
 	}
 	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if b.hasPendingProvisionalRetire() {
 		return false
 	}
 	if !b.telemetry.AssessHealth(ctx).Healthy {
@@ -1977,6 +2033,9 @@ func (b *OMLXBackend) AssessHealth(ctx context.Context) OMLXHealthAssessment {
 			Reason:     OMLXHealthReasonInvalidEndpoint,
 			ObservedAt: time.Now().UTC(),
 		}
+	}
+	if b.hasPendingProvisionalRetire() {
+		return unreachableHealthAssessment()
 	}
 	return b.telemetry.AssessHealth(ctx)
 }
@@ -3375,6 +3434,9 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := b.waitProvisionalRetires(ctx); err != nil {
+		return err
+	}
 
 	b.mu.Lock()
 	managed := strings.TrimSpace(b.cfg.BinaryPath) != ""
@@ -3430,10 +3492,10 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		b.mu.Unlock()
 		probeDeadline := time.Now().Add(b.readyTimeout())
 		probeCtx, probeCancel := context.WithDeadline(ctx, probeDeadline)
-		healthy, saturated := b.probeHealthyBounded(probeCtx, gen, probeDeadline, exitedCh, genChangedCh)
+		healthy, probeSeq, saturated := b.probeHealthyBounded(probeCtx, gen, probeDeadline, exitedCh, genChangedCh)
 		matched := false
 		if healthy {
-			matched = b.clearManagedFailureIfMatching(probeCtx, gen)
+			matched = b.clearManagedFailureIfMatchingSeq(probeCtx, gen, probeSeq)
 		}
 		probeCancel()
 		if matched {
@@ -3654,6 +3716,10 @@ func exitedClosed(exited chan struct{}) bool {
 // succeeded before child exit or cancellation hit /admin/api/activity) from
 // wiping unexpectedExit and suppressing recovery restarts.
 func (b *OMLXBackend) clearManagedFailureIfMatching(ctx context.Context, expectGen uint64) bool {
+	return b.clearManagedFailureIfMatchingSeq(ctx, expectGen, 0)
+}
+
+func (b *OMLXBackend) clearManagedFailureIfMatchingSeq(ctx context.Context, expectGen, probeSeq uint64) bool {
 	if b == nil {
 		return false
 	}
@@ -3667,6 +3733,10 @@ func (b *OMLXBackend) clearManagedFailureIfMatching(ctx context.Context, expectG
 	}
 	b.unexpectedExit = false
 	b.consecutiveUnhealthy = 0
+	if probeSeq > 0 && (b.healthAccountedGen != expectGen || probeSeq > b.healthAccountedSeq) {
+		b.healthAccountedGen = expectGen
+		b.healthAccountedSeq = probeSeq
+	}
 	return true
 }
 
@@ -3819,19 +3889,23 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 				return timeoutErr()
 			}
 		}
+		if slot.kind == omlxHealthProbeCancelled {
+			sawSaturation = true
+		}
 		if slot.kind == omlxHealthProbeReady {
 			probedGen = true
 		}
 		select {
 		case <-slot.probe.done:
 			healthy := slot.probe.healthy
+			probeSeq := slot.probe.seq
 			kind := slot.kind
 			slot.clear(true)
 			if kind == omlxHealthProbeCancelled {
 				continue
 			}
 			if healthy && readyCtx.Err() == nil && !time.Now().After(readyDeadline) {
-				if b.clearManagedFailureIfMatching(readyCtx, gen0) {
+				if b.clearManagedFailureIfMatchingSeq(readyCtx, gen0, probeSeq) {
 					return nil
 				}
 			}
@@ -6511,7 +6585,7 @@ func clampOMLXContextTokens(nativeTokens, totalMemoryBytes, modelBytes uint64, m
 // still on expectGen (captured before the health/snapshot probe started), so a
 // stale pre-restart snapshot can never overwrite a newer generation's failure
 // counters or crash state.
-func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot, expectGen uint64) {
+func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot, expectGen, probeSeq uint64) {
 	if b == nil {
 		return
 	}
@@ -6549,8 +6623,14 @@ func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot, exp
 		poolCopy.Holders = append([]wire.LocalModelPoolHolder(nil), pool.Holders...)
 		b.lastPools = append(b.lastPools, poolCopy)
 	}
-	b.unexpectedExit = false
-	b.consecutiveUnhealthy = 0
+	if probeSeq == 0 || b.healthAccountedGen != expectGen || probeSeq >= b.healthAccountedSeq {
+		if probeSeq > 0 {
+			b.healthAccountedGen = expectGen
+			b.healthAccountedSeq = probeSeq
+		}
+		b.unexpectedExit = false
+		b.consecutiveUnhealthy = 0
+	}
 }
 
 // unexpectedExitSnapshot builds a structured transient-crash snapshot for
@@ -6570,14 +6650,40 @@ func (b *OMLXBackend) unexpectedExitSnapshot(now time.Time, expectGen uint64) (w
 	return b.buildCrashSnapshotLocked(now), true
 }
 
+// noteHealthyProbeForGen advances the generation's accounted health probe
+// watermark and clears consecutiveUnhealthy when an executed probe on
+// expectGen reports healthy under an active context.
+func (b *OMLXBackend) noteHealthyProbeForGen(ctx context.Context, expectGen, probeSeq uint64) {
+	if b == nil || probeSeq == 0 {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.backendClosedLocked() || b.processGeneration != expectGen {
+		return
+	}
+	if b.isManagedLocked() && (!b.running || b.deliberateStop || exitedClosed(b.exited)) {
+		return
+	}
+	if b.healthAccountedGen != expectGen || probeSeq > b.healthAccountedSeq {
+		b.healthAccountedGen = expectGen
+		b.healthAccountedSeq = probeSeq
+		b.consecutiveUnhealthy = 0
+	}
+}
+
 // notePersistentUnhealthySnapshot counts a failed health read of a managed,
-// non-deliberately-stopped backend on expectGen. Caller-cancelled contexts are
-// excluded so cancelling a snapshot never inflates consecutiveUnhealthy or
-// triggers a spurious managed restart. At 3 consecutive failures it reports
-// the cached loaded models as a structured transient crash (persistent 503
-// recovery), distinct from an isolated single probe blip.
-func (b *OMLXBackend) notePersistentUnhealthySnapshot(ctx context.Context, now time.Time, expectGen uint64) (wire.LocalModelsSnapshot, bool) {
-	if b == nil {
+// non-deliberately-stopped backend on expectGen at most once per executed
+// single-flight probe sequence. Caller-cancelled contexts and older probe
+// sequences superseded by a newer probe or healthy result are excluded so
+// coalesced waiters or late arrivals never inflate consecutiveUnhealthy. At 3
+// distinct consecutive failures it reports the cached loaded models as a
+// structured transient crash (persistent 503 recovery).
+func (b *OMLXBackend) notePersistentUnhealthySnapshot(ctx context.Context, now time.Time, expectGen, probeSeq uint64) (wire.LocalModelsSnapshot, bool) {
+	if b == nil || probeSeq == 0 {
 		return wire.LocalModelsSnapshot{}, false
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -6588,6 +6694,14 @@ func (b *OMLXBackend) notePersistentUnhealthySnapshot(ctx context.Context, now t
 	if !b.isManagedLocked() || b.deliberateStop || b.backendClosedLocked() || b.processGeneration != expectGen {
 		return wire.LocalModelsSnapshot{}, false
 	}
+	if b.healthAccountedGen == expectGen && probeSeq <= b.healthAccountedSeq {
+		if probeSeq == b.healthAccountedSeq && b.consecutiveUnhealthy >= 3 && len(b.lastLoaded) > 0 {
+			return b.buildCrashSnapshotLocked(now), true
+		}
+		return wire.LocalModelsSnapshot{}, false
+	}
+	b.healthAccountedGen = expectGen
+	b.healthAccountedSeq = probeSeq
 	b.consecutiveUnhealthy++
 	if b.consecutiveUnhealthy < 3 || len(b.lastLoaded) == 0 {
 		return wire.LocalModelsSnapshot{}, false
@@ -6679,6 +6793,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	if ctx != nil && ctx.Err() != nil {
 		return wire.LocalModelsSnapshot{}, nil, ctx.Err()
 	}
+	if b.hasPendingProvisionalRetire() {
+		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("omlx backend unhealthy: %s", OMLXHealthReasonUnreachable)
+	}
 	// Snapshot a consistent configuration and processGeneration under b.mu
 	// BEFORE any health or catalog I/O so a stale pre-restart snapshot never
 	// mutates a newer generation's failure counters or cached state.
@@ -6690,7 +6807,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	baseURL := b.baseURL
 	b.mu.Unlock()
 
-	health, probeSaturated := b.assessHealthForSnapshot(ctx, snapGen)
+	health, probeSeq, probeSaturated := b.assessHealthForSnapshot(ctx, snapGen)
 	if !health.Healthy {
 		// Exclude caller-initiated context cancellations (and caller-imposed
 		// deadlines when the server was merely unreachable, as distinct from
@@ -6714,11 +6831,12 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		if crashSnap, crashed := b.unexpectedExitSnapshot(now, snapGen); crashed {
 			return crashSnap, nil, nil
 		}
-		if crashSnap, crashed := b.notePersistentUnhealthySnapshot(ctx, now, snapGen); crashed {
+		if crashSnap, crashed := b.notePersistentUnhealthySnapshot(ctx, now, snapGen, probeSeq); crashed {
 			return crashSnap, nil, nil
 		}
 		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("omlx backend unhealthy: %s", health.Reason)
 	}
+	b.noteHealthyProbeForGen(ctx, snapGen, probeSeq)
 
 	b.mu.Lock()
 	observedUnconfirmedSeqs := b.snapshotUnconfirmedSeqsLocked(snapGen)
@@ -7242,7 +7360,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		Pools:       pools,
 		Models:      models,
 	}
-	b.cacheLoadedSnapshot(snapshot, snapGen)
+	b.cacheLoadedSnapshot(snapshot, snapGen, probeSeq)
 	return snapshot, specs, nil
 }
 

@@ -4,9 +4,70 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+const omlxFenceCtxTagPrefix = "|omlx_fence_ctx:"
+
+var (
+	omlxFenceCtxMu  sync.Mutex
+	omlxFenceCtxSeq uint64
+	omlxFenceCtxMap = make(map[uint64]context.Context)
+)
+
+func registerRestartFenceContext(ctx context.Context) (string, func()) {
+	if ctx == nil || ctx.Done() == nil {
+		return "", func() {}
+	}
+	omlxFenceCtxMu.Lock()
+	omlxFenceCtxSeq++
+	id := omlxFenceCtxSeq
+	omlxFenceCtxMap[id] = ctx
+	omlxFenceCtxMu.Unlock()
+	tag := omlxFenceCtxTagPrefix + strconv.FormatUint(id, 10)
+	return tag, func() {
+		omlxFenceCtxMu.Lock()
+		delete(omlxFenceCtxMap, id)
+		omlxFenceCtxMu.Unlock()
+	}
+}
+
+func resolveRestartFenceContext(reason string) (context.Context, string) {
+	idx := strings.LastIndex(reason, omlxFenceCtxTagPrefix)
+	if idx < 0 {
+		return context.Background(), reason
+	}
+	id, err := strconv.ParseUint(reason[idx+len(omlxFenceCtxTagPrefix):], 10, 64)
+	if err != nil {
+		return context.Background(), reason
+	}
+	cleanReason := reason[:idx]
+	omlxFenceCtxMu.Lock()
+	ctx := omlxFenceCtxMap[id]
+	omlxFenceCtxMu.Unlock()
+	if ctx == nil {
+		return context.Background(), cleanReason
+	}
+	return ctx, cleanReason
+}
+
+func (b *OMLXBackend) acquireRestartFence(ctx context.Context, reason string) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	hook := b.restartFenceHook()
+	if hook == nil {
+		return func() {}, nil
+	}
+	tag, unregister := registerRestartFenceContext(ctx)
+	defer unregister()
+	return hook(reason + tag)
+}
 
 // OMLXRestartTuning summarizes restart-bound oMLX runtime knobs.
 type OMLXRestartTuning struct {
@@ -27,9 +88,12 @@ type OMLXRestartTuningPatch struct {
 
 // OMLXRestartTuningOptions allows injecting drain/lifecycle hooks in tests
 // while defaulting to live oMLX activity polling and Stop/Start/Healthy.
-// Injected ActiveRequests, StopFn, StartFn, and HealthFn callbacks should
-// honor ctx.Done(); all hook invocations are bounded by the active phase or
-// rollback context so non-cooperative callbacks cannot stall tuning locks.
+// Injected ActiveRequests, StopFn, StartFn, and HealthFn callbacks MUST honor
+// ctx.Done() and retain ownership of side effects (do not mutate external state
+// after ctx expires). All hook invocations are bounded by the active phase or
+// rollback context and serialized to one callback per hook type; if an
+// uncooperative primary StartFn completes after failed compensation, the hook
+// slot compensates it back to the committed config before releasing the slot.
 type OMLXRestartTuningOptions struct {
 	DrainTimeout       time.Duration
 	PollInterval       time.Duration
@@ -373,13 +437,11 @@ func (b *OMLXBackend) applyRuntimeRestartTuningInternal(
 	// (including the rollback-to-previous-config path below) so no
 	// automatic load races the process stop/start. Lock order:
 	// crashFence -> b.tuningMu -> b.restartMu -> b.mu.
-	if hook := b.restartFenceHook(); hook != nil {
-		release, err := hook("runtime_restart_tuning")
-		if err != nil {
-			return OMLXTuningApplyResult{}, err
-		}
-		defer release()
+	releaseFence, fenceErr := b.acquireRestartFence(ctx, "runtime_restart_tuning")
+	if fenceErr != nil {
+		return OMLXTuningApplyResult{}, fenceErr
 	}
+	defer releaseFence()
 
 	if err := b.tuningMu.LockContext(ctx); err != nil {
 		return OMLXTuningApplyResult{}, err
@@ -811,13 +873,11 @@ func (b *OMLXBackend) ApplyEffectivePresetBeforeLoadWithToken(
 	}
 	restartCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	if hook := b.restartFenceHook(); hook != nil {
-		release, fenceErr := hook("runtime_restart_tuning")
-		if fenceErr != nil {
-			return OMLXTuningApplyResult{}, fenceErr
-		}
-		defer release()
+	releaseFence, fenceErr := b.acquireRestartFence(restartCtx, "runtime_restart_tuning")
+	if fenceErr != nil {
+		return OMLXTuningApplyResult{}, fenceErr
 	}
+	defer releaseFence()
 
 	if err := b.tuningMu.LockContext(restartCtx); err != nil {
 		return OMLXTuningApplyResult{}, err
@@ -951,13 +1011,11 @@ func (b *OMLXBackend) RollbackTuningTx(
 	b.mu.Unlock()
 	b.tuningMu.Unlock()
 
-	if hook := b.restartFenceHook(); hook != nil {
-		release, fenceErr := hook("runtime_restart_tuning")
-		if fenceErr != nil {
-			return false, fenceErr
-		}
-		defer release()
+	releaseFence, fenceErr := b.acquireRestartFence(rbExecCtx, "runtime_restart_tuning")
+	if fenceErr != nil {
+		return false, fenceErr
 	}
+	defer releaseFence()
 
 	if err := b.tuningMu.LockContext(rbExecCtx); err != nil {
 		return false, err

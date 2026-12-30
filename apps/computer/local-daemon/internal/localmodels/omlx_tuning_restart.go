@@ -230,6 +230,50 @@ func (b *OMLXBackend) runTuningStopBounded(
 	return genAfter, stopErr, timedOut
 }
 
+func (b *OMLXBackend) quarantineProvisionalSpawn(expectGen, entryExternalStopGen uint64) <-chan struct{} {
+	if b == nil || expectGen == 0 {
+		return nil
+	}
+	b.mu.Lock()
+	if b.processGeneration != expectGen || !b.running || b.cmd == nil || b.cmd.Process == nil {
+		b.mu.Unlock()
+		return nil
+	}
+	closed := b.backendClosedLocked()
+	if b.hasExternalStopSinceLocked(entryExternalStopGen) && !closed {
+		b.mu.Unlock()
+		return nil
+	}
+	cmd := b.cmd
+	exited := b.exited
+	b.cmd = nil
+	b.running = false
+	if !closed {
+		b.deliberateStop = false
+		b.unexpectedExit = true
+	}
+	b.advanceGenerationLocked()
+	b.tuningStopGen = b.processGeneration
+	b.cancelInflightRequestsLocked()
+	b.pruneManagedCancelUnloadsLocked()
+	retireDone := make(chan struct{})
+	b.pendingProvisionalRetires = append(b.pendingProvisionalRetires, retireDone)
+	b.mu.Unlock()
+
+	_ = killOMLXGroup(cmd)
+	go func() {
+		defer close(retireDone)
+		if exited != nil {
+			<-exited
+		}
+		b.revokeRuntimeDescriptorOnStop()
+		b.mu.Lock()
+		b.removeProvisionalRetireLocked(retireDone)
+		b.mu.Unlock()
+	}()
+	return retireDone
+}
+
 func (b *OMLXBackend) cleanupTuningSpawn(
 	baseCtx context.Context,
 	spawn omlxRestartSpawn,
@@ -241,7 +285,30 @@ func (b *OMLXBackend) cleanupTuningSpawn(
 	if parent == nil {
 		parent = context.Background()
 	}
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(parent), rollbackTimeout)
+	var (
+		cleanupCtx    context.Context
+		cleanupCancel context.CancelFunc
+	)
+	if deadline, hasDeadline := parent.Deadline(); hasDeadline {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			if spawn.managed {
+				b.quarantineProvisionalSpawn(spawn.gen, entryExternalStopGen)
+			}
+			return
+		}
+		budget := rem
+		if rollbackTimeout > 0 && rollbackTimeout < budget {
+			budget = rollbackTimeout
+		}
+		cleanupCtx, cleanupCancel = context.WithTimeout(context.WithoutCancel(parent), budget)
+	} else {
+		timeout := rollbackTimeout
+		if timeout <= 0 {
+			timeout = defaultOMLXRestartRollbackTimeout
+		}
+		cleanupCtx, cleanupCancel = context.WithTimeout(context.WithoutCancel(parent), timeout)
+	}
 	defer cleanupCancel()
 	if !spawn.managed {
 		if customStopFn != nil {
@@ -249,10 +316,13 @@ func (b *OMLXBackend) cleanupTuningSpawn(
 		}
 		return
 	}
-	_, _ = runStopBounded(cleanupCtx, nil, func(stopCtx context.Context) error {
-		_, err := b.stopForTuning(stopCtx, spawn.gen, entryExternalStopGen)
-		return err
-	})
+	if retireCh := b.quarantineProvisionalSpawn(spawn.gen, entryExternalStopGen); retireCh != nil {
+		select {
+		case <-retireCh:
+		case <-cleanupCtx.Done():
+		}
+		return
+	}
 	if spawn.exitedCh != nil {
 		select {
 		case <-spawn.exitedCh:
@@ -269,30 +339,30 @@ func (b *OMLXBackend) spawnTuningProcess(
 	entryExternalStopGen uint64,
 	opts OMLXRestartTuningOptions,
 	rollbackTimeout time.Duration,
-) (omlxRestartSpawn, error, bool) {
+) (omlxRestartSpawn, *omlxStartHookHandle, bool, error) {
 	if b.isBackendShutdown() {
-		return omlxRestartSpawn{}, errOMLXBackendClosed, false
+		return omlxRestartSpawn{}, nil, false, errOMLXBackendClosed
 	}
 	if b.isExternalStopActive(entryExternalStopGen) {
-		return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+		return omlxRestartSpawn{}, nil, false, errOMLXDeliberateStop
 	}
 	if err := startCtx.Err(); err != nil {
-		return omlxRestartSpawn{}, err, true
+		return omlxRestartSpawn{}, nil, true, err
 	}
 
 	if opts.StartFn != nil {
 		b.mu.Lock()
 		if b.backendClosedLocked() {
 			b.mu.Unlock()
-			return omlxRestartSpawn{}, errOMLXBackendClosed, false
+			return omlxRestartSpawn{}, nil, false, errOMLXBackendClosed
 		}
 		if b.hasExternalStopSinceLocked(entryExternalStopGen) {
 			b.mu.Unlock()
-			return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+			return omlxRestartSpawn{}, nil, false, errOMLXDeliberateStop
 		}
 		if b.processGeneration != expectGen {
 			b.mu.Unlock()
-			return omlxRestartSpawn{}, errOMLXGenerationChanged, false
+			return omlxRestartSpawn{}, nil, false, errOMLXGenerationChanged
 		}
 		launchCfg := b.cfg
 		applyRestartOwnedConfig(&launchCfg, targetOwned)
@@ -300,62 +370,66 @@ func (b *OMLXBackend) spawnTuningProcess(
 		shutdownCh := b.backendShutdownCh()
 		b.mu.Unlock()
 
-		startErr, startTimedOut := runStartFnBounded(startCtx, &b.tuningHooks.startSlot, opts.StartFn, launchCfg, baseEnv, shutdownCh)
+		startHandle, startTimedOut, startErr := runStartFnBounded(startCtx, &b.tuningHooks.startSlot, opts.StartFn, launchCfg, baseEnv, shutdownCh)
 		if startErr != nil {
 			if b.isBackendShutdown() || errors.Is(startErr, errOMLXBackendClosed) {
-				return omlxRestartSpawn{}, errOMLXBackendClosed, startTimedOut
+				return omlxRestartSpawn{}, startHandle, startTimedOut, errOMLXBackendClosed
 			}
 			if b.isExternalStopActive(entryExternalStopGen) {
-				return omlxRestartSpawn{}, errOMLXDeliberateStop, startTimedOut
+				return omlxRestartSpawn{}, startHandle, startTimedOut, errOMLXDeliberateStop
 			}
-			return omlxRestartSpawn{}, startErr, startTimedOut
+			return omlxRestartSpawn{}, startHandle, startTimedOut, startErr
 		}
 		if b.isBackendShutdown() {
 			b.cleanupTuningSpawn(startCtx, omlxRestartSpawn{managed: false, gen: expectGen}, entryExternalStopGen, opts.StopFn, rollbackTimeout)
-			return omlxRestartSpawn{}, errOMLXBackendClosed, false
+			return omlxRestartSpawn{}, startHandle, false, errOMLXBackendClosed
 		}
 		if b.isExternalStopActive(entryExternalStopGen) {
-			return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+			return omlxRestartSpawn{}, startHandle, false, errOMLXDeliberateStop
 		}
 		if b.currentGeneration() != expectGen {
-			return omlxRestartSpawn{}, errOMLXGenerationChanged, false
+			return omlxRestartSpawn{}, startHandle, false, errOMLXGenerationChanged
 		}
-		return omlxRestartSpawn{managed: false, gen: expectGen, genChangedCh: genChangedCh}, nil, false
+		return omlxRestartSpawn{managed: false, gen: expectGen, genChangedCh: genChangedCh}, startHandle, false, nil
+	}
+
+	if err := b.waitProvisionalRetires(startCtx); err != nil {
+		return omlxRestartSpawn{}, nil, true, err
 	}
 
 	b.mu.Lock()
 	if b.backendClosedLocked() {
 		b.mu.Unlock()
-		return omlxRestartSpawn{}, errOMLXBackendClosed, false
+		return omlxRestartSpawn{}, nil, false, errOMLXBackendClosed
 	}
 	if b.hasExternalStopSinceLocked(entryExternalStopGen) {
 		b.mu.Unlock()
-		return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+		return omlxRestartSpawn{}, nil, false, errOMLXDeliberateStop
 	}
 	if b.processGeneration != expectGen || b.running {
 		b.mu.Unlock()
-		return omlxRestartSpawn{}, errOMLXGenerationChanged, false
+		return omlxRestartSpawn{}, nil, false, errOMLXGenerationChanged
 	}
 	probeCfg := b.cfg
 	applyRestartOwnedConfig(&probeCfg, targetOwned)
 	b.mu.Unlock()
 
 	if err := checkManagedAddressAvailable(startCtx, probeCfg); err != nil {
-		return omlxRestartSpawn{}, err, false
+		return omlxRestartSpawn{}, nil, false, err
 	}
 
 	b.mu.Lock()
 	if b.backendClosedLocked() {
 		b.mu.Unlock()
-		return omlxRestartSpawn{}, errOMLXBackendClosed, false
+		return omlxRestartSpawn{}, nil, false, errOMLXBackendClosed
 	}
 	if b.hasExternalStopSinceLocked(entryExternalStopGen) {
 		b.mu.Unlock()
-		return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+		return omlxRestartSpawn{}, nil, false, errOMLXDeliberateStop
 	}
 	if b.processGeneration != expectGen || b.running {
 		b.mu.Unlock()
-		return omlxRestartSpawn{}, errOMLXGenerationChanged, false
+		return omlxRestartSpawn{}, nil, false, errOMLXGenerationChanged
 	}
 	launchCfg := b.cfg
 	applyRestartOwnedConfig(&launchCfg, targetOwned)
@@ -363,12 +437,12 @@ func (b *OMLXBackend) spawnTuningProcess(
 
 	if err := b.startInternalWithConfig(startCtx, baseEnv, expectGen, true, &launchCfg); err != nil {
 		if b.isBackendShutdown() {
-			return omlxRestartSpawn{}, errOMLXBackendClosed, false
+			return omlxRestartSpawn{}, nil, false, errOMLXBackendClosed
 		}
 		if b.isExternalStopActive(entryExternalStopGen) {
-			return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+			return omlxRestartSpawn{}, nil, false, errOMLXDeliberateStop
 		}
-		return omlxRestartSpawn{}, err, false
+		return omlxRestartSpawn{}, nil, false, err
 	}
 
 	wantGen := expectGen + 1
@@ -383,21 +457,21 @@ func (b *OMLXBackend) spawnTuningProcess(
 
 	if closedNow {
 		b.cleanupTuningSpawn(startCtx, omlxRestartSpawn{managed: true, gen: wantGen, exitedCh: exitedCh}, entryExternalStopGen, nil, rollbackTimeout)
-		return omlxRestartSpawn{}, errOMLXBackendClosed, false
+		return omlxRestartSpawn{}, nil, false, errOMLXBackendClosed
 	}
 	if extStopped {
 		b.cleanupTuningSpawn(startCtx, omlxRestartSpawn{managed: true, gen: wantGen, exitedCh: exitedCh}, entryExternalStopGen, nil, rollbackTimeout)
-		return omlxRestartSpawn{}, errOMLXDeliberateStop, false
+		return omlxRestartSpawn{}, nil, false, errOMLXDeliberateStop
 	}
 	if genAfter != wantGen {
-		return omlxRestartSpawn{}, errOMLXGenerationChanged, false
+		return omlxRestartSpawn{}, nil, false, errOMLXGenerationChanged
 	}
 	if !running || exitedCh == nil {
 		closedCh := make(chan struct{})
 		close(closedCh)
 		exitedCh = closedCh
 	}
-	return omlxRestartSpawn{managed: true, gen: genAfter, exitedCh: exitedCh, genChangedCh: genChangedCh}, nil, false
+	return omlxRestartSpawn{managed: true, gen: genAfter, exitedCh: exitedCh, genChangedCh: genChangedCh}, nil, false, nil
 }
 
 func (b *OMLXBackend) executeTuningRestartLifecycleLocked(
@@ -439,7 +513,7 @@ func (b *OMLXBackend) executeTuningRestartLifecycleLocked(
 	}
 
 	primaryStartCtx, primaryStartCancel := context.WithTimeout(ctx, healthTimeout)
-	primarySpawn, primaryStartErr, _ := b.spawnTuningProcess(
+	primarySpawn, primaryStartHandle, primaryStartTimedOut, primaryStartErr := b.spawnTuningProcess(
 		primaryStartCtx, baseEnv, nextOwned, postPrimaryStopGen, entryExternalStopGen, opts, rollbackTimeout,
 	)
 	primaryStartCancel()
@@ -540,6 +614,9 @@ func (b *OMLXBackend) executeTuningRestartLifecycleLocked(
 	}
 	postRbStopGen, rbStopErr, rbStopTimedOut := b.runTuningStopBounded(rbCtx, expectRbGen, entryExternalStopGen, opts.StopFn)
 	if b.isBackendShutdown() || errors.Is(rbStopErr, errOMLXBackendClosed) {
+		if primaryStartErr == nil && primarySpawn.managed {
+			b.quarantineProvisionalSpawn(primarySpawn.gen, entryExternalStopGen)
+		}
 		return OMLXTuningApplyResult{}, fmt.Errorf("omlx restart tuning aborted due to backend shutdown: %w", errOMLXBackendClosed)
 	}
 	if b.isExternalStopActive(entryExternalStopGen) || errors.Is(rbStopErr, errOMLXDeliberateStop) {
@@ -554,13 +631,22 @@ func (b *OMLXBackend) executeTuningRestartLifecycleLocked(
 		errors.Is(rbStopErr, context.Canceled) ||
 		(opts.StartFn == nil && (rbStopErr != nil || b.Running()))
 
+	if unconfirmedStop && primaryStartErr == nil && primarySpawn.managed {
+		if retireCh := b.quarantineProvisionalSpawn(primarySpawn.gen, entryExternalStopGen); retireCh != nil && rbCtx.Err() == nil {
+			select {
+			case <-retireCh:
+			case <-rbCtx.Done():
+			}
+		}
+	}
+
 	var (
 		rbSpawn     omlxRestartSpawn
 		rbStartErr  error
 		rbHealthErr error
 	)
 	if !unconfirmedStop {
-		rbSpawn, rbStartErr, _ = b.spawnTuningProcess(
+		rbSpawn, _, _, rbStartErr = b.spawnTuningProcess(
 			rbCtx, baseEnv, prevOwned, postRbStopGen, entryExternalStopGen, opts, rollbackTimeout,
 		)
 		if b.isBackendShutdown() || errors.Is(rbStartErr, errOMLXBackendClosed) {
@@ -605,6 +691,11 @@ func (b *OMLXBackend) executeTuningRestartLifecycleLocked(
 		}
 	}
 
+	if opts.StartFn != nil && primaryStartTimedOut && primaryStartHandle != nil && !unconfirmedStop && errors.Is(rbStartErr, errOMLXHookBusy) {
+		primaryStartHandle.setOnAbandonedFinish(&b.tuningHooks.startSlot, func() {
+			b.compensateAbandonedStartFn(opts, baseEnv, postPrimaryStopGen, entryExternalStopGen, prevEpoch, rollbackTimeout)
+		})
+	}
 	var rbErrs []error
 	if rbStopErr != nil {
 		rbErrs = append(rbErrs, fmt.Errorf("rollback stop omlx: %w", rbStopErr))

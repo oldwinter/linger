@@ -333,6 +333,9 @@ func (b *OMLXBackend) waitForRestartHealth(
 					return waitCtx.Err()
 				}
 			}
+			if slot.kind == omlxHealthProbeCancelled {
+				sawSaturation = true
+			}
 			if slot.kind == omlxHealthProbeReady {
 				probedGen = true
 			}
@@ -378,6 +381,9 @@ func (b *OMLXBackend) waitForRestartHealth(
 				}
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if !probedGen && sawSaturation {
+					return errOMLXHealthProbeSaturated
 				}
 				return waitCtx.Err()
 			}
