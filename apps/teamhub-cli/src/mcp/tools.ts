@@ -681,10 +681,12 @@ function convertObjectArgsToArgv(
       readonly json?: string;
     }
   >;
+  const positionalNames = extractPositionalNames(def);
   validateObjectArgsAgainstInputSchema(
     def.inputSchema,
     rawArgs,
     allowedOptions,
+    positionalNames,
   );
   const schemaProperties =
     def.inputSchema &&
@@ -692,7 +694,6 @@ function convertObjectArgsToArgv(
     isPlainObject(def.inputSchema.properties)
       ? def.inputSchema.properties
       : undefined;
-  const positionalNames = extractPositionalNames(def);
   const positionalsByIndex = new Map<number, string>();
   const explicitPositionals: string[] = [];
   let explicitPositionalsSeen = false;

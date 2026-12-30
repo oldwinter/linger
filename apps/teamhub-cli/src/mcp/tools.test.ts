@@ -2065,6 +2065,12 @@ describe("MCP progressive discovery and governed invocation", () => {
       { "--all": false, "document-ids": ["doc_1"] },
       { all: false, document_id: ["doc_1"] },
       { all: true, document_id: ["doc_1"] },
+      { positionals: [], all: true, document_id: [] },
+      { _positionals: [], all: true, document_id: [] },
+      { positionals: [], all: false, document_ids: ["doc_1"] },
+      { document_id: [] },
+      { _positionals: ["extra"], all: true, document_id: [] },
+      { _positionals: ["extra"], all: true, document_ids: ["doc_1"] },
     ];
     for (let i = 0; i < invalidArgsList.length; i += 1) {
       const invalidArgs = invalidArgsList[i]!;

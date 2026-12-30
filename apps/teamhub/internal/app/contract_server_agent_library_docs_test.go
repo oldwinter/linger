@@ -1565,6 +1565,12 @@ func TestFormatSampleDocumentTitlesPreservesCompleteMoreSuffix(t *testing.T) {
 		t.Fatalf("tight budget single title must preserve intact (+4 more), got=%q (runes=%d)", gotTight, len([]rune(gotTight)))
 	}
 
+	// 4b. When suffix alone exhausts a tiny budget (0 title runes fit), report all 5 as remaining — never count an empty title as shown.
+	gotZeroFit := formatSampleDocumentTitlesWithBudget([]string{"Very Long Title"}, 5, 10)
+	if gotZeroFit != "(+5 more)" {
+		t.Fatalf("tiny budget with 0 titles fitting must report (+5 more), got=%q", gotZeroFit)
+	}
+
 	// 5. Exact fit without extra items emits no (+N more) suffix.
 	gotExact := formatSampleDocumentTitles([]string{"Alpha", "Beta"}, 2)
 	if gotExact != "Alpha, Beta" {

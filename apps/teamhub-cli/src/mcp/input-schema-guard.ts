@@ -95,6 +95,7 @@ export function validateObjectArgsAgainstInputSchema(
   inputSchema: unknown,
   rawArgs: Readonly<Record<string, unknown>>,
   allowedOptions: Readonly<Record<string, unknown>>,
+  positionalNames: readonly string[] = [],
 ): void {
   if (!isPlainRecord(inputSchema)) return;
 
@@ -102,7 +103,7 @@ export function validateObjectArgsAgainstInputSchema(
     ? inputSchema.properties
     : undefined;
 
-  let hasExplicitPositionals = false;
+  let hasNonEmptyPositionals = false;
   const normalizedArgs: Record<string, unknown> = {};
   for (const [rawKey, value] of Object.entries(rawArgs)) {
     if (value === undefined) continue;
@@ -111,7 +112,9 @@ export function validateObjectArgsAgainstInputSchema(
       (rawKey === "positionals" &&
         !Object.hasOwn(allowedOptions, "--positionals"))
     ) {
-      hasExplicitPositionals = true;
+      if (Array.isArray(value) && value.length > 0) {
+        hasNonEmptyPositionals = true;
+      }
       continue;
     }
     let key = normalizeSchemaArgKey(rawKey);
@@ -131,18 +134,27 @@ export function validateObjectArgsAgainstInputSchema(
     normalizedArgs[key] = value;
   }
 
-  // 1. Enforce property-level `const` constraints (e.g. `all: { const: true }`).
+  // 1. Enforce property-level `const` and `minItems` constraints before CLI
+  //    argv conversion drops `false` booleans or empty arrays.
   if (schemaProperties) {
     for (const [key, value] of Object.entries(normalizedArgs)) {
       const propSchema = schemaProperties[key];
-      if (
-        isPlainRecord(propSchema) &&
-        Object.hasOwn(propSchema, "const") &&
-        value !== propSchema.const
-      ) {
+      if (!isPlainRecord(propSchema)) continue;
+      if (Object.hasOwn(propSchema, "const") && value !== propSchema.const) {
         throw new McpProtocolError(
           JSONRPC_ERROR.INVALID_PARAMS,
           `Argument "${key}" must equal ${JSON.stringify(propSchema.const)}.`,
+        );
+      }
+      if (
+        propSchema.type === "array" &&
+        Array.isArray(value) &&
+        typeof propSchema.minItems === "number" &&
+        value.length < propSchema.minItems
+      ) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Argument "${key}" requires at least ${propSchema.minItems} item(s).`,
         );
       }
     }
@@ -182,19 +194,24 @@ export function validateObjectArgsAgainstInputSchema(
     }
 
     // 2. Enforce `oneOf` selector mutual exclusion / requirement when all
-    //    referenced keys correspond to CLI options and explicit positionals
-    //    were not supplied.
-    if (!hasExplicitPositionals && branches.length > 0) {
+    //    referenced keys correspond to CLI options. Non-empty explicit
+    //    positionals only defer `oneOf` when the command actually declares
+    //    a positional selector matching one of the `oneOf` keys.
+    if (branches.length > 0) {
       const branchKeys = new Set<string>();
       for (const branch of branches) {
         collectBranchKeys(branch, branchKeys);
       }
+      const positionalCoversSelector =
+        hasNonEmptyPositionals &&
+        positionalNames.length > 0 &&
+        [...branchKeys].some((k) => positionalNames.includes(k));
       const allKeysRecognized =
         branchKeys.size > 0 &&
         [...branchKeys].every((k) =>
           isRecognizedCliOptionKey(k, allowedOptions),
         );
-      if (allKeysRecognized) {
+      if (allKeysRecognized && !positionalCoversSelector) {
         let matched = 0;
         for (const branch of branches) {
           if (matchesBranchSchema(branch, normalizedArgs)) {

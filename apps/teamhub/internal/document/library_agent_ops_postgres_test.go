@@ -445,9 +445,10 @@ func TestLibraryAgentPurgeSingleEvaluationConsistencyPostgres(t *testing.T) {
 	sizeA := insertTrashedDoc(docA, "Single Eval A", "payload_A_distinct_bytes")
 	sizeB := insertTrashedDoc(docB, "Single Eval B", "payload_B_distinct_bytes_longer")
 
-	// Give docB a very short upload lease (80ms) and hammer PlanPurgeTrash across the
-	// exact clock_timestamp() expiry boundary to prove every returned field comes from
-	// ONE materialized eligibility evaluation (digest, counts, bytes, and targets always agree).
+	// Give docB a short upload lease (300ms) and hammer PlanPurgeTrash across the
+	// exact clock_timestamp() expiry boundary to prove BOTH pre-expiry (1 eligible,
+	// 1 protected) and post-expiry (2 eligible, 0 protected) states are observed
+	// and every returned field comes from ONE materialized eligibility evaluation.
 	mustExec(`INSERT INTO document_assets(
 		id, tenant_id, document_id, created_by_actor_id, filename, media_type,
 		sha256, size_bytes, content_object_id, status,
@@ -457,7 +458,7 @@ func TestLibraryAgentPurgeSingleEvaluationConsistencyPostgres(t *testing.T) {
 		$1, $2, $3, $4, 'short.bin', 'application/octet-stream',
 		$5, 256, 'obj_se_'||$1, 'planned',
 		1, 'att_'||$1, decode(repeat('cd', 32), 'hex'),
-		clock_timestamp() + interval '80 milliseconds', clock_timestamp()
+		clock_timestamp() + interval '300 milliseconds', clock_timestamp()
 	)`, assetB, tenantID, docB, actorID, strings.Repeat("b", 64))
 
 	sawOneEligible := false
@@ -504,8 +505,8 @@ func TestLibraryAgentPurgeSingleEvaluationConsistencyPostgres(t *testing.T) {
 			break
 		}
 	}
-	if !sawTwoEligible {
-		t.Fatalf("expected lease to expire within 2s and observe consistent 2-eligible plan")
+	if !sawOneEligible || !sawTwoEligible {
+		t.Fatalf("expected to observe BOTH pre-expiry (1 eligible) and post-expiry (2 eligible) plans across live clock_timestamp() transition: sawOne=%v sawTwo=%v", sawOneEligible, sawTwoEligible)
 	}
 
 	// Verify selective mode also yields consistent single-evaluation counts, digest, and bytes.

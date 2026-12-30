@@ -833,12 +833,10 @@ func formatSampleDocumentTitlesWithBudget(titles []string, totalCount, maxTotalR
 		}
 		if len(selected) == 0 {
 			avail := maxTotalRunes - suffixRunes
-			if avail <= 0 {
-				return strings.TrimSpace(suffix)
-			}
-			clipped := truncateRunesStr(title, avail)
-			if clipped != "" {
-				selected = append(selected, clipped)
+			if avail > 0 {
+				if clipped := truncateRunesStr(title, avail); clipped != "" {
+					selected = append(selected, clipped)
+				}
 			}
 		}
 		break
