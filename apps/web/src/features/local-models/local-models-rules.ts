@@ -646,14 +646,15 @@ function assignRecommendations(
 }
 
 function modelRecord(entry: unknown): entry is LocalModelView {
-  const model = (entry as { model?: unknown } | null)?.model;
+  if (!entry || typeof entry !== "object") return false;
+  const model = (entry as { model?: unknown }).model;
   return Boolean(model) && typeof model === "object" && !Array.isArray(model);
 }
 
 /** The library as one list: by status, then memory-aware recommendation / best_for_host, then featured, then fit. */
 export function modelEntries(view: LocalModelsView): ModelEntry[] {
   const models = (Array.isArray(view?.models) ? view.models : []).filter(
-    (item): item is LocalModelView => modelRecord(item) !== null,
+    modelRecord,
   );
   const baseEntries: ModelEntry[] = models.map((item) => ({
     ...item,
