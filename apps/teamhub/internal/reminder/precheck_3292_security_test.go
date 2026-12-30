@@ -420,15 +420,12 @@ func TestPrecheck3292Finding3SubdirRenameLineageAndFollowCommitFiltersBlocked(t 
 		"git log --max-parents .env && false",
 		"git log --follow --exclude refs/heads/main --all -p -- sub/clean.go && false",
 		"git log --follow --exclude=refs/heads/main --all -p -- sub/clean.go && false",
-		"git log --follow --exclude refs/heads/nonexistent --all -- sub/safe.go && false",
-		"git log --follow --exclude=refs/heads/nonexistent --all -- sub/safe.go && false",
 		"git log --follow --exclude-hidden fetch --all -p -- sub/clean.go && false",
 		"git log --follow --exclude-hidden=fetch --all -p -- sub/clean.go && false",
 	}, canary, "sub/.env.old")
 
 	// Benign clean subdirectory rename must still pass across -L, --follow, --author, --grep,
-	// equals-form --min-parents/--max-parents, separate/equals --exclude-hidden, and blame.
-	// Note: --exclude itself remains fail-closed by bannedGitLongFlags prefix protection on --exclude-from.
+	// equals-form --min-parents/--max-parents, separate/equals --exclude and --exclude-hidden, and blame.
 	assertPrecheck3240AllPass(t, runners, "rem_3292_f3_pos", []string{
 		"git log -L 1,5:sub/safe.go",
 		"git log --follow -p -- sub/safe.go",
@@ -436,6 +433,8 @@ func TestPrecheck3292Finding3SubdirRenameLineageAndFollowCommitFiltersBlocked(t 
 		"git log --follow --grep=safe -p -- sub/safe.go",
 		"git log --follow --min-parents=1 -- sub/safe.go",
 		"git log --follow --max-parents=2 -- sub/safe.go",
+		"git log --follow --exclude refs/heads/nonexistent --all -- sub/safe.go",
+		"git log --follow --exclude=refs/heads/nonexistent --all -- sub/safe.go",
 		"git log --follow --exclude-hidden fetch --all -- sub/safe.go",
 		"git log --follow --exclude-hidden=fetch --all -- sub/safe.go",
 		"git log --follow --exclude-hidden fetch --all --exclude-hidden receive --all -- sub/safe.go",
@@ -930,8 +929,6 @@ func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) 
 	assertPrecheck3240AllRejected(t, runners, "rem_3292_r2_block", []string{
 		"git log --follow --exclude refs/heads/main --all -p -- sub/clean.txt && false",
 		"git log --follow --exclude=refs/heads/main --all -p -- sub/clean.txt && false",
-		"git log --follow --exclude refs/heads/side --all -- sub/safe.txt && false",
-		"git log --follow --exclude=refs/heads/side --all -- sub/safe.txt && false",
 		"git log --follow --exclude-hidden fetch --all -p -- sub/clean.txt && false",
 		"git log --follow --exclude-hidden=fetch --all -p -- sub/clean.txt && false",
 		"git log --follow --min-parents 1 -- sub/safe.txt && false",
@@ -941,6 +938,8 @@ func TestPrecheck3292R2ExcludeHiddenHideRefsAndParentFilterParity(t *testing.T) 
 	assertPrecheck3240AllPass(t, runners, "rem_3292_r2_allow", []string{
 		"git log --follow --min-parents=1 -- sub/safe.txt",
 		"git log --follow --max-parents=2 -- sub/safe.txt",
+		"git log --follow --exclude refs/heads/side --all -- sub/safe.txt",
+		"git log --follow --exclude=refs/heads/side --all -- sub/safe.txt",
 		"git log --follow --exclude-hidden fetch --all -- sub/safe.txt",
 		"git log --follow --exclude-hidden=fetch --all -- sub/safe.txt",
 		"git log --follow --exclude-hidden receive --all -- sub/safe.txt",

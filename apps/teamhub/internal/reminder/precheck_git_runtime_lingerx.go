@@ -512,14 +512,19 @@ func gitPrecheckSubmoduleConfigSafe(
 	if parentCtx != nil && parentCtx.Err() != nil {
 		return false, false, errors.Is(parentCtx.Err(), context.Canceled)
 	}
-	localCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--local", "--null", "--list", "--name-only"}))
+	sawWorktree := false
+	if !verifyConfinedGitDirConfigFilesNoIncludes(runCtx, execPath, env, resolvedRoot, subGitDir, func(scope, name string) bool {
+		return isSafeGitSubmoduleConfigEntry(scope, name, &sawWorktree)
+	}) {
+		return checkGitRunCtxOutcome(runCtx, parentCtx)
+	}
+	localCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--local", "--no-includes", "--null", "--list", "--name-only"}))
 	localCmd.Dir, localCmd.Env = subDir, env
 	if !runGitLocalConfigRepoCheck(runCtx, localCmd) {
 		return checkGitRunCtxOutcome(runCtx, parentCtx)
 	}
 
-	sawWorktree := false
-	scopeCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--show-scope", "--includes", "--null", "--list", "--name-only"}))
+	scopeCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--show-scope", "--no-includes", "--null", "--list", "--name-only"}))
 	scopeCmd.Dir, scopeCmd.Env = subDir, env
 	if !streamInspectGitConfigScopeKeysWithPolicy(runCtx, scopeCmd, func(scope, name string) bool {
 		return isSafeGitSubmoduleConfigEntry(scope, name, &sawWorktree)
@@ -542,7 +547,7 @@ func verifyConfinedSubmoduleWorktree(
 	env []string,
 	resolvedRoot string,
 ) (ok, timedOut, canceled bool) {
-	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--includes", "--null", "--get-all", "core.worktree"}))
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--no-includes", "--null", "--get-all", "core.worktree"}))
 	cmd.Dir, cmd.Env = subDir, env
 	out := &limitedPrecheckBuffer{limit: maxGitMetadataFileBytes}
 	code, to, canc, err := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)

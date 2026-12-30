@@ -316,7 +316,7 @@ func inspectGitFollowPathAtEndpoint(
 	env []string,
 	topLevel string,
 ) (present, regularBlob, timedOut, canceled bool) {
-	probeArgs := []string{"ls-tree", "-z", ep, "--", repoRelSlash}
+	probeArgs := []string{"--literal-pathspecs", "ls-tree", "-z", ep, "--", repoRelSlash}
 	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
 	cmd.Dir, cmd.Env = topLevel, env
 	out := &limitedPrecheckBuffer{limit: 16 << 10}
@@ -590,7 +590,7 @@ func inspectConfinedGitFollowHistory(
 	env []string,
 	topLevel string,
 ) (safe bool, validRecords int, timedOut, canceled bool) {
-	probeArgs := []string{"-c", "diff.renameLimit=0", "log", "--follow", "--diff-merges=separate", "--format=", "--raw", "--no-abbrev", "-z"}
+	probeArgs := []string{"--literal-pathspecs", "-c", "diff.renameLimit=0", "log", "--follow", "--diff-merges=separate", "--format=", "--raw", "--no-abbrev", "-z"}
 	probeArgs = append(probeArgs, collectGitFollowProbeFlags(inv.subcommand, inv.subArgs)...)
 	probeArgs = append(probeArgs, leadRevs...)
 	probeArgs = append(probeArgs, "--", repoRelSlash)
