@@ -2,22 +2,16 @@ package multimodal
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
-	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -208,10 +202,8 @@ func isBuiltinMultimodalID(id string) bool {
 }
 
 func (m *Manager) outboundHostForCustomSource(source string) string {
-	if raw := strings.TrimSpace(m.cfg.HFEndpoint); raw != "" {
-		if parsed, err := url.Parse(raw); err == nil && parsed.Hostname() != "" {
-			return strings.ToLower(parsed.Hostname())
-		}
+	if _, epHost, err := validateManagerHFEndpoint(m.cfg.HFEndpoint); err == nil && epHost != "" {
+		return epHost
 	}
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "modelscope":
@@ -241,54 +233,55 @@ func (m *Manager) ListCustomModels(ctx context.Context) ([]CustomModelView, erro
 			Message: "Multimodal package manager is not configured on this computer.",
 		}
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	callCtx, cancel := context.WithTimeout(ctx, defaultManagerStatusTimeout)
-	defer cancel()
-
 	args := append([]string{"custom", "list"}, m.commonArgs()...)
 	args = append(args, "--json")
-	cmd, err := m.buildCommand(callCtx, args)
+
+	res, err := m.runManagedSyncCommand(ctx, defaultManagerStatusTimeout, args)
 	if err != nil {
 		return nil, err
 	}
-	var stdout bytes.Buffer
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
-	cmd.Stderr = &stderr
-
-	if err := process.Start(cmd); err != nil {
-		return nil, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	if res.truncated {
+		return nil, &ManagerActionError{
+			Code:    "OUTPUT_TOO_LARGE",
+			Message: "Custom model list response exceeded maximum size limit.",
+		}
 	}
-	waitErr := process.Wait(cmd)
-	process.Release(cmd)
-
 	var doc struct {
 		OK      bool              `json:"ok"`
 		Code    string            `json:"code"`
 		Message string            `json:"message"`
 		Models  []CustomModelView `json:"models"`
 	}
-	if jsonErr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &doc); jsonErr == nil {
-		if !doc.OK && doc.Code != "" {
-			return nil, &ManagerActionError{Code: doc.Code, Message: doc.Message}
+	parsedOK := len(res.stdout) >= 2 && res.stdout[0] == '{' && json.Unmarshal(res.stdout, &doc) == nil
+	if parsedOK {
+		if !doc.OK {
+			code := strings.TrimSpace(doc.Code)
+			if code == "" {
+				code = "ACTION_FAILED"
+			}
+			msg := strings.TrimSpace(doc.Message)
+			if msg == "" {
+				msg = "Custom model list reported ok=false."
+			}
+			return nil, &ManagerActionError{Code: code, Message: msg}
 		}
-		if waitErr == nil {
+		if res.runErr == nil {
 			if doc.Models == nil {
 				return []CustomModelView{}, nil
 			}
 			return doc.Models, nil
 		}
 	}
-	if waitErr != nil {
+	if res.runErr != nil {
 		return nil, &ManagerActionError{
 			Code:    "ACTION_FAILED",
-			Message: formatCLIExitError(waitErr, stderr.String()),
+			Message: formatCLIExitError(res.runErr, res.stderr),
 		}
 	}
-	return []CustomModelView{}, nil
+	return nil, &ManagerActionError{
+		Code:    "ACTION_FAILED",
+		Message: "Unexpected custom model list response.",
+	}
 }
 
 // ProbeCustomModel inspects a remote HuggingFace/ModelScope repository tree to
@@ -312,6 +305,16 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return CustomModelProbeResult{}, err
+	}
+	if m.isClosed() {
+		return CustomModelProbeResult{}, errManagerClosed()
+	}
+	cleanedEndpoint, _, epErr := validateManagerHFEndpoint(m.cfg.HFEndpoint)
+	if epErr != nil {
+		return CustomModelProbeResult{}, epErr
+	}
 
 	fallbackHost := m.outboundHostForCustomSource(source)
 	if airgap.Enabled() {
@@ -327,15 +330,15 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	if region := strings.TrimSpace(m.cfg.Region); region != "" {
 		args = append(args, "--region", region)
 	}
-	if endpoint := strings.TrimSpace(m.cfg.HFEndpoint); endpoint != "" {
-		args = append(args, "--hf-endpoint", endpoint)
+	if cleanedEndpoint != "" {
+		args = append(args, "--hf-endpoint", cleanedEndpoint)
 	}
 	args = append(args, "--jsonl")
 
 	callCtx, cancel := context.WithTimeout(ctx, defaultCustomProbeTimeout)
 	defer cancel()
 
-	cmd, err := m.buildCommand(callCtx, args)
+	cmd, err := m.buildAsyncCommand(args)
 	if err != nil {
 		return CustomModelProbeResult{}, err
 	}
@@ -357,11 +360,13 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		_ = stdoutPipe.Close()
 		close(job.done)
-		return CustomModelProbeResult{}, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+		return CustomModelProbeResult{}, errManagerClosed()
 	}
 	if airgap.Enabled() {
 		m.mu.Unlock()
+		_ = stdoutPipe.Close()
 		close(job.done)
 		airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, "custom_model_probe", fallbackHost)
 		return CustomModelProbeResult{}, &ManagerActionError{
@@ -370,13 +375,12 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 		}
 	}
 	startGen := m.airgapGen
+	closeCh := m.closeCh
 	m.activeJobs[job] = struct{}{}
 	m.mu.Unlock()
 
 	cleanupJob := func() {
-		m.mu.Lock()
-		delete(m.activeJobs, job)
-		m.mu.Unlock()
+		m.unregisterJob(job)
 		close(job.done)
 	}
 
@@ -391,16 +395,17 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	job.reapMu.Unlock()
 	abortedAirgap := airgap.Enabled() || job.airgapKilled.Load() || m.airgapGen != startGen
 	abortedClosed := m.closed
-	if abortedAirgap || abortedClosed {
+	abortedCtx := callCtx.Err() != nil
+	if abortedAirgap || abortedClosed || abortedCtx {
 		shouldRecord := abortedAirgap && job.airgapKilled.CompareAndSwap(false, true)
 		m.mu.Unlock()
 		if shouldRecord {
 			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, "custom_model_probe", fallbackHost)
 		}
-		job.markReapedAndKillGroup(true)
+		_ = stdoutPipe.Close()
+		job.enterWait(true)
 		_ = process.Wait(cmd)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
+		job.finishWaitAndReap(true)
 		cleanupJob()
 		if abortedAirgap {
 			return CustomModelProbeResult{}, &ManagerActionError{
@@ -408,7 +413,16 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 				Message: "Air-Gapped Mode is active: inspecting remote model repositories is blocked.",
 			}
 		}
-		return CustomModelProbeResult{}, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+		if abortedClosed {
+			return CustomModelProbeResult{}, errManagerClosed()
+		}
+		if errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return CustomModelProbeResult{}, &ManagerActionError{
+				Code:    "LOCAL_MEDIA_TIMEOUT",
+				Message: "Inspecting remote model repository timed out.",
+			}
+		}
+		return CustomModelProbeResult{}, callCtx.Err()
 	}
 	m.mu.Unlock()
 
@@ -416,13 +430,18 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	go func() {
 		select {
 		case <-callCtx.Done():
-			job.signalGroup(syscall.SIGTERM)
-			select {
-			case <-job.done:
-			case <-time.After(200 * time.Millisecond):
-				job.signalGroup(syscall.SIGKILL)
-			}
+			job.ctxCancelled.Store(true)
+		case <-closeCh:
+			cancel()
 		case <-stopCtxWatch:
+			return
+		}
+		job.signalGroup(syscall.SIGTERM)
+		select {
+		case <-job.done:
+		case <-stopCtxWatch:
+		case <-time.After(200 * time.Millisecond):
+			job.signalGroup(syscall.SIGKILL)
 		}
 	}()
 
@@ -460,7 +479,7 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 			default:
 				state = defaultState
 			}
-			if (job.airgapKilled.Load() || errors.Is(ctx.Err(), context.Canceled)) && (state == "failed" || state == "partial") {
+			if (job.airgapKilled.Load() || errors.Is(ctx.Err(), context.Canceled) || m.isClosed()) && (state == "failed" || state == "partial") {
 				state = "cancelled"
 			}
 			m.activityLedger().RecordTransfer(
@@ -469,27 +488,24 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 				"custom_model_probe",
 				host,
 				0,
-				tr.BytesReceived,
+				max(tr.BytesReceived, 0),
 				tr.Estimated,
 				state,
 			)
 		}
 	}
 
-	// Consume stdout to EOF with a per-line size cap (never a whole-stream cap),
-	// so arbitrarily many chunked progress lines never drop terminal transfer_summary
-	// or result events.
 	reader := bufio.NewReaderSize(stdoutPipe, 8192)
 	for {
 		line, oversized, readErr := readBoundedJSONLLine(reader, maxCustomProbeLineBytes)
 		if !oversized && len(line) > 0 {
 			var ev struct {
-				Event     string                 `json:"event"`
-				OK        bool                   `json:"ok"`
-				Code      string                 `json:"code"`
-				Message   string                 `json:"message"`
-				Probe     CustomModelProbeResult `json:"probe"`
-				Transfers []probeTransfer        `json:"transfers"`
+				Event     string                `json:"event"`
+				OK        bool                  `json:"ok"`
+				Code      string                `json:"code"`
+				Message   string                `json:"message"`
+				Probe     rawCustomProbePayload `json:"probe"`
+				Transfers []probeTransfer       `json:"transfers"`
 			}
 			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
 				switch ev.Event {
@@ -508,7 +524,7 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 					}
 				case "transfer_summary":
 					defaultState := "failed"
-					if job.airgapKilled.Load() {
+					if job.airgapKilled.Load() || m.isClosed() {
 						defaultState = "cancelled"
 					}
 					recordTransferBatch(ev.Transfers, defaultState)
@@ -519,9 +535,17 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 					recordTransferBatch(ev.Transfers, "failed")
 				case "result", "":
 					if ev.OK {
-						hasResult = true
-						resultDoc = ev.Probe
-						recordTransferBatch(ev.Transfers, "complete")
+						decoded, decErr := decodeCustomProbePayload(ev.Probe)
+						if decErr != nil {
+							hasError = true
+							errCode = "PROBE_FAILED"
+							errMessage = "Repository metadata contained invalid size fields."
+							recordTransferBatch(ev.Transfers, "failed")
+						} else {
+							hasResult = true
+							resultDoc = decoded
+							recordTransferBatch(ev.Transfers, "complete")
+						}
 					} else if strings.TrimSpace(ev.Code) != "" {
 						hasError = true
 						errCode = strings.TrimSpace(ev.Code)
@@ -537,17 +561,17 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 	}
 	_, _ = io.Copy(io.Discard, reader)
 
-	waitErr := process.Wait(cmd)
 	close(stopCtxWatch)
-	job.markReapedAndKillGroup(job.airgapKilled.Load() || callCtx.Err() != nil)
-	_ = process.WaitEmpty(cmd, 2*time.Second)
-	process.Release(cmd)
+	aborted := job.airgapKilled.Load() || callCtx.Err() != nil || m.isClosed()
+	job.enterWait(aborted)
+	waitErr := process.Wait(cmd)
+	aborted = aborted || job.airgapKilled.Load() || callCtx.Err() != nil || m.isClosed()
+	job.finishWaitAndReap(aborted || waitErr != nil)
 	cleanupJob()
 
-	// Always record exact real bytes received before airgap cutoff, timeout, or cancel.
 	if !recordedTransfers && len(latestHostOrder) > 0 {
 		state := "failed"
-		if job.airgapKilled.Load() || errors.Is(ctx.Err(), context.Canceled) {
+		if job.airgapKilled.Load() || errors.Is(ctx.Err(), context.Canceled) || m.isClosed() {
 			state = "cancelled"
 		}
 		for _, host := range latestHostOrder {
@@ -564,7 +588,6 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 				)
 			}
 		}
-		recordedTransfers = true
 	}
 
 	if job.airgapKilled.Load() {
@@ -572,6 +595,12 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 			Code:    airgap.ErrorCodeBlocked,
 			Message: "Air-Gapped Mode was enabled during repository probe; request aborted.",
 		}
+	}
+	if m.isClosed() {
+		return CustomModelProbeResult{}, errManagerClosed()
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return CustomModelProbeResult{}, ctx.Err()
 	}
 	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return CustomModelProbeResult{}, &ManagerActionError{
@@ -583,7 +612,7 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 		return CustomModelProbeResult{}, &ManagerActionError{Code: errCode, Message: errMessage}
 	}
 	if hasResult && waitErr == nil {
-		resultDoc.Fit = gradeCustomProbeMemoryFit(resultDoc.EstimatedPeakBytes)
+		resultDoc.Fit = m.gradeCustomProbeMemoryFit(resultDoc.EstimatedPeakBytes, resultDoc.EstimatedDiskBytes)
 		return resultDoc, nil
 	}
 	if waitErr != nil {
@@ -596,63 +625,6 @@ func (m *Manager) ProbeCustomModel(ctx context.Context, req CustomModelProbeRequ
 		Code:    "PROBE_FAILED",
 		Message: "Unexpected custom repository probe response.",
 	}
-}
-
-func readBoundedJSONLLine(r *bufio.Reader, maxLineBytes int) ([]byte, bool, error) {
-	if maxLineBytes <= 0 {
-		maxLineBytes = 1 << 20
-	}
-	var buf bytes.Buffer
-	oversized := false
-	for {
-		chunk, err := r.ReadSlice('\n')
-		if errors.Is(err, bufio.ErrBufferFull) {
-			if !oversized {
-				if buf.Len()+len(chunk) > maxLineBytes {
-					oversized = true
-					buf.Reset()
-				} else {
-					buf.Write(chunk)
-				}
-			}
-			continue
-		}
-		if len(chunk) > 0 && !oversized {
-			if buf.Len()+len(chunk) > maxLineBytes {
-				oversized = true
-				buf.Reset()
-			} else {
-				buf.Write(chunk)
-			}
-		}
-		if oversized {
-			return nil, true, err
-		}
-		return bytes.TrimSpace(buf.Bytes()), false, err
-	}
-}
-
-func gradeCustomProbeMemoryFit(estimatedPeakBytes int64) string {
-	if estimatedPeakBytes <= 0 {
-		return localmodels.HubFitUnknown
-	}
-	totalBytes, metalBytes := localmodels.DetectHostUnifiedMemory()
-	if totalBytes == 0 {
-		return localmodels.HubFitUnknown
-	}
-	safeBudget := ComputeSafeMultimodalBudget(totalBytes, metalBytes)
-	if safeBudget == 0 {
-		return localmodels.HubFitUnknown
-	}
-	peak := uint64(estimatedPeakBytes)
-	comfortable := (safeBudget * 80) / 100
-	if peak <= comfortable {
-		return localmodels.HubFitFitsComfortably
-	}
-	if peak <= safeBudget {
-		return localmodels.HubFitTightFit
-	}
-	return localmodels.HubFitExceedsBudget
 }
 
 // InstallCustomModel either registers an existing local directory in read-only
@@ -671,6 +643,12 @@ func (m *Manager) InstallCustomModel(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if m.isClosed() {
+		return nil, nil, errManagerClosed()
+	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
 		if strings.TrimSpace(req.LocalPath) != "" {
@@ -683,9 +661,9 @@ func (m *Manager) InstallCustomModel(
 	if err != nil {
 		return nil, nil, err
 	}
-	name := strings.TrimSpace(req.Name)
-	if len(name) > 128 {
-		return nil, nil, &ManagerActionError{Code: "INVALID_REQUEST", Message: "Custom model name must be at most 128 characters."}
+	name, err := validateCustomDisplayName(req.Name)
+	if err != nil {
+		return nil, nil, err
 	}
 	var modelID string
 	if strings.TrimSpace(req.ModelID) != "" {
@@ -698,7 +676,7 @@ func (m *Manager) InstallCustomModel(
 
 	switch mode {
 	case "local_import":
-		return m.importLocalCustomModel(ctx, strings.TrimSpace(req.LocalPath), category, name, modelID)
+		return m.importLocalCustomModel(ctx, req.LocalPath, category, name, modelID)
 	case "remote":
 		repoID, repoErr := ValidateCustomRepoID(req.RepoID)
 		if repoErr != nil {
@@ -719,20 +697,24 @@ func (m *Manager) InstallCustomModel(
 
 func (m *Manager) importLocalCustomModel(
 	ctx context.Context,
-	localPath, category, name, modelID string,
+	rawLocalPath, category, name, modelID string,
 ) (*CustomModelView, []CustomModelView, error) {
-	if localPath == "" || strings.ContainsRune(localPath, 0) {
-		return nil, nil, &ManagerActionError{Code: "INVALID_LOCAL_PATH", Message: "Local directory path is required."}
+	localPath, pathErr := validateCustomLocalImportPath(rawLocalPath)
+	if pathErr != nil {
+		return nil, nil, pathErr
 	}
-	callCtx, cancel := context.WithTimeout(ctx, defaultCustomImportTimeout)
-	defer cancel()
+	releaseSlot, slotErr := m.acquireCustomRegistrySlot(ctx)
+	if slotErr != nil {
+		return nil, nil, slotErr
+	}
+	defer releaseSlot()
 
 	args := []string{"custom", "import", localPath}
 	if category != "" {
 		args = append(args, "--category", category)
 	}
 	if name != "" {
-		args = append(args, "--name", name)
+		args = append(args, "--name="+name)
 	}
 	if modelID != "" {
 		args = append(args, "--model-id", modelID)
@@ -740,21 +722,16 @@ func (m *Manager) importLocalCustomModel(
 	args = append(args, m.commonArgs()...)
 	args = append(args, "--json")
 
-	cmd, err := m.buildCommand(callCtx, args)
+	res, err := m.runManagedSyncCommand(ctx, defaultCustomImportTimeout, args)
 	if err != nil {
 		return nil, nil, err
 	}
-	var stdout bytes.Buffer
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
-	cmd.Stderr = &stderr
-
-	if err := process.Start(cmd); err != nil {
-		return nil, nil, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	if res.truncated {
+		return nil, nil, &ManagerActionError{
+			Code:    "OUTPUT_TOO_LARGE",
+			Message: "Custom model import response exceeded maximum size limit.",
+		}
 	}
-	waitErr := process.Wait(cmd)
-	process.Release(cmd)
 
 	var doc struct {
 		OK      bool              `json:"ok"`
@@ -763,51 +740,55 @@ func (m *Manager) importLocalCustomModel(
 		Model   *CustomModelView  `json:"model"`
 		Models  []CustomModelView `json:"models"`
 	}
-	if jsonErr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &doc); jsonErr == nil {
-		if !doc.OK && doc.Code != "" {
-			return nil, nil, &ManagerActionError{Code: doc.Code, Message: doc.Message}
+	parsedOK := len(res.stdout) >= 2 && res.stdout[0] == '{' && json.Unmarshal(res.stdout, &doc) == nil
+	if parsedOK {
+		if !doc.OK {
+			code := strings.TrimSpace(doc.Code)
+			if code == "" {
+				code = "ACTION_FAILED"
+			}
+			msg := strings.TrimSpace(doc.Message)
+			if msg == "" {
+				msg = "Custom model import reported ok=false."
+			}
+			return nil, nil, &ManagerActionError{Code: code, Message: msg}
 		}
-		if waitErr == nil {
+		if res.runErr == nil {
+			if doc.Model == nil {
+				return nil, nil, &ManagerActionError{
+					Code:    "ACTION_FAILED",
+					Message: "Custom model import returned empty model entry.",
+				}
+			}
 			if doc.Models == nil {
 				doc.Models = []CustomModelView{}
 			}
 			return doc.Model, doc.Models, nil
 		}
 	}
-	if waitErr != nil {
+	if res.runErr != nil {
 		return nil, nil, &ManagerActionError{
 			Code:    "ACTION_FAILED",
-			Message: formatCLIExitError(waitErr, stderr.String()),
+			Message: formatCLIExitError(res.runErr, res.stderr),
 		}
 	}
 	return nil, nil, &ManagerActionError{Code: "ACTION_FAILED", Message: "Unexpected custom import response."}
-}
-
-func (m *Manager) cleanupStagingForCustomJob(modelID, jobID string) {
-	if m == nil || !isSafeMultimodalJobID(jobID) || !customModelIDPattern.MatchString(modelID) {
-		return
-	}
-	parentDir := filepath.Join(m.baseDir, "multimodal", "custom")
-	if ensureNoSymlinkPath(m.baseDir, parentDir) != nil {
-		return
-	}
-	candidate := filepath.Join(parentDir, "."+modelID+".tmp-"+jobID)
-	if ensureNoSymlinkPath(m.baseDir, candidate) != nil {
-		return
-	}
-	_ = os.RemoveAll(candidate)
 }
 
 func (m *Manager) startCustomRemoteDownload(
 	ctx context.Context,
 	repoID, source, category, name, modelID string,
 ) (*CustomModelView, []CustomModelView, error) {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, nil, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	m.mu.Unlock()
+	if m.isClosed() {
+		return nil, nil, errManagerClosed()
+	}
+	cleanedEndpoint, _, epErr := validateManagerHFEndpoint(m.cfg.HFEndpoint)
+	if epErr != nil {
+		return nil, nil, epErr
+	}
 
 	activityKind := "model_download"
 	fallbackHost := m.outboundHostForCustomSource(source)
@@ -819,41 +800,15 @@ func (m *Manager) startCustomRemoteDownload(
 		}
 	}
 
+	resolvedModelID := modelID
+	if resolvedModelID == "" {
+		resolvedModelID = deriveCustomModelID(repoID)
+	}
+	targetKey := "model:" + resolvedModelID
 	jobID := randomMultimodalJobID("model")
-	args := []string{"custom", "install", repoID, "--source", source}
-	if category != "" {
-		args = append(args, "--category", category)
-	}
-	if name != "" {
-		args = append(args, "--name", name)
-	}
-	if modelID != "" {
-		args = append(args, "--model-id", modelID)
-	}
-	args = append(args, m.commonArgs()...)
-	args = append(args, "--job-id", jobID)
-	if region := strings.TrimSpace(m.cfg.Region); region != "" {
-		args = append(args, "--region", region)
-	}
-	if endpoint := strings.TrimSpace(m.cfg.HFEndpoint); endpoint != "" {
-		args = append(args, "--hf-endpoint", endpoint)
-	}
-	args = append(args, "--jsonl")
-
-	cmd, err := m.buildAsyncCommand(args)
-	if err != nil {
-		return nil, nil, err
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
-	}
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stderr = &stderr
-
 	reqTag := ManagerActionRequest{TargetType: "custom_model", TargetID: repoID, Action: "download"}
 	job := &activeChildJob{
+		targetKey: targetKey,
 		req:       reqTag,
 		jobID:     jobID,
 		kind:      activityKind,
@@ -866,7 +821,7 @@ func (m *Manager) startCustomRemoteDownload(
 	if m.closed {
 		m.mu.Unlock()
 		close(job.done)
-		return nil, nil, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+		return nil, nil, errManagerClosed()
 	}
 	if airgap.Enabled() {
 		m.mu.Unlock()
@@ -877,15 +832,90 @@ func (m *Manager) startCustomRemoteDownload(
 			Message: "Air-Gapped Mode is active: downloading custom models is blocked.",
 		}
 	}
+	if m.inFlightTargets[targetKey] != nil {
+		m.mu.Unlock()
+		close(job.done)
+		return nil, nil, &ManagerActionError{
+			Code:    "JOB_RUNNING",
+			Message: fmt.Sprintf("Custom model %q already has an active operation.", resolvedModelID),
+		}
+	}
 	startGen := m.airgapGen
+	m.inFlightTargets[targetKey] = job
 	m.activeJobs[job] = struct{}{}
 	m.mu.Unlock()
 
-	if err := process.Start(cmd); err != nil {
-		m.mu.Lock()
-		delete(m.activeJobs, job)
-		m.mu.Unlock()
+	releasePreStart := func() {
+		m.unregisterJob(job)
 		close(job.done)
+	}
+
+	releaseSlot, slotErr := m.acquireCustomRegistrySlot(ctx)
+	if slotErr != nil {
+		releasePreStart()
+		return nil, nil, slotErr
+	}
+	defer releaseSlot()
+
+	args := []string{"custom", "install", repoID, "--source", source}
+	if category != "" {
+		args = append(args, "--category", category)
+	}
+	if name != "" {
+		args = append(args, "--name="+name)
+	}
+	if modelID != "" {
+		args = append(args, "--model-id", modelID)
+	}
+	args = append(args, m.commonArgs()...)
+	args = append(args, "--job-id", jobID)
+	if region := strings.TrimSpace(m.cfg.Region); region != "" {
+		args = append(args, "--region", region)
+	}
+	if cleanedEndpoint != "" {
+		args = append(args, "--hf-endpoint", cleanedEndpoint)
+	}
+	args = append(args, "--jsonl")
+
+	cmd, err := m.buildAsyncCommand(args)
+	if err != nil {
+		releasePreStart()
+		return nil, nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		releasePreStart()
+		return nil, nil, ctxErr
+	}
+	m.mu.Lock()
+	preStartClosed := m.closed
+	preStartAirgap := airgap.Enabled() || job.airgapKilled.Load() || m.airgapGen != startGen
+	shouldRecordPreStart := preStartAirgap && job.airgapKilled.CompareAndSwap(false, true)
+	m.mu.Unlock()
+	if preStartClosed || preStartAirgap {
+		if shouldRecordPreStart {
+			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, activityKind, fallbackHost)
+		}
+		releasePreStart()
+		if preStartAirgap {
+			return nil, nil, &ManagerActionError{
+				Code:    airgap.ErrorCodeBlocked,
+				Message: "Air-Gapped Mode is active: downloading custom models is blocked.",
+			}
+		}
+		return nil, nil, errManagerClosed()
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		releasePreStart()
+		return nil, nil, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	}
+	var stderr boundedOutputBuffer
+	stderr.limit = maxCapturedCLIOutputBytes
+	cmd.Stderr = &stderr
+
+	if err := process.Start(cmd); err != nil {
+		releasePreStart()
 		return nil, nil, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
 	}
 
@@ -895,211 +925,62 @@ func (m *Manager) startCustomRemoteDownload(
 	job.reapMu.Unlock()
 	abortedClosed := m.closed
 	abortedAirgap := airgap.Enabled() || job.airgapKilled.Load() || m.airgapGen != startGen
-	if abortedClosed || abortedAirgap {
+	abortedCtx := ctx.Err() != nil
+	if abortedClosed || abortedAirgap || abortedCtx {
 		shouldRecordBlocked := abortedAirgap && job.airgapKilled.CompareAndSwap(false, true)
 		m.mu.Unlock()
 		if shouldRecordBlocked {
 			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, activityKind, fallbackHost)
 		}
-		job.markReapedAndKillGroup(true)
+		_ = stdoutPipe.Close()
+		job.enterWait(true)
 		_ = process.Wait(cmd)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
-		if modelID != "" {
-			m.cleanupStagingForCustomJob(modelID, job.jobID)
-		}
-		m.mu.Lock()
-		delete(m.activeJobs, job)
-		m.mu.Unlock()
-		close(job.done)
+		job.finishWaitAndReap(true)
+		m.cleanupStagingForCustomJob(resolvedModelID, job.jobID)
+		releasePreStart()
 		if abortedAirgap {
 			return nil, nil, &ManagerActionError{
 				Code:    airgap.ErrorCodeBlocked,
 				Message: "Air-Gapped Mode is active: downloading custom models is blocked.",
 			}
 		}
-		return nil, nil, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+		if abortedClosed {
+			return nil, nil, errManagerClosed()
+		}
+		return nil, nil, ctx.Err()
 	}
 	m.mu.Unlock()
 
-	type firstEvent struct {
-		event    string
-		targetID string
-		code     string
-		message  string
-		eof      bool
-	}
-	ackCh := make(chan firstEvent, 1)
-
-	go func() {
-		var settledErr error
-		resolvedTargetID := modelID
-		defer func() {
-			m.mu.Lock()
-			delete(m.activeJobs, job)
-			onSettled := m.onAsyncActionSettled
-			closed := m.closed
-			m.mu.Unlock()
-			if onSettled != nil && !closed {
-				onSettled(reqTag, settledErr)
-			}
-			close(job.done)
-		}()
-		scanner := bufio.NewScanner(stdoutPipe)
-		scanner.Buffer(make([]byte, 4096), maxManagerEventLineBytes)
-		sentAck := false
-		recordedTransfers := false
-		var lastDoneBytes int64
-		var errorCode string
-		for scanner.Scan() {
-			line := bytes.TrimSpace(scanner.Bytes())
-			if len(line) == 0 {
-				continue
-			}
-			var ev struct {
-				Event            string   `json:"event"`
-				TargetID         string   `json:"target_id"`
-				Code             string   `json:"code"`
-				Message          string   `json:"message"`
-				SourceHost       string   `json:"source_host"`
-				SourceHosts      []string `json:"source_hosts"`
-				TransferredBytes int64    `json:"transferred_bytes"`
-				DoneBytes        int64    `json:"done_bytes"`
-				Estimated        bool     `json:"estimated"`
-				Transfers        []struct {
-					Host          string `json:"host"`
-					BytesReceived int64  `json:"bytes_received"`
-					Status        string `json:"status"`
-					Estimated     bool   `json:"estimated"`
-				} `json:"transfers"`
-			}
-			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
-				if strings.TrimSpace(ev.TargetID) != "" {
-					resolvedTargetID = strings.TrimSpace(ev.TargetID)
-				}
-				if ev.Event == "error" && strings.TrimSpace(ev.Code) != "" {
-					errorCode = strings.TrimSpace(ev.Code)
-				}
-				if ev.Event == "progress" && ev.DoneBytes > lastDoneBytes {
-					lastDoneBytes = ev.DoneBytes
-				}
-				if !sentAck && ev.Event != "transfer_summary" {
-					sentAck = true
-					ackCh <- firstEvent{
-						event:    ev.Event,
-						targetID: resolvedTargetID,
-						code:     ev.Code,
-						message:  ev.Message,
-					}
-				}
-				if len(ev.Transfers) > 0 && !recordedTransfers {
-					recordedTransfers = true
-					for _, tr := range ev.Transfers {
-						host := strings.TrimSpace(tr.Host)
-						if host == "" {
-							host = fallbackHost
-						}
-						state := strings.ToLower(strings.TrimSpace(tr.Status))
-						switch state {
-						case "complete", "failed", "cancelled", "partial":
-						case "aborted":
-							state = "cancelled"
-						default:
-							if ev.Event == "result" {
-								state = "complete"
-							} else {
-								state = "failed"
-							}
-						}
-						if job.airgapKilled.Load() && state == "failed" {
-							state = "cancelled"
-						}
-						m.activityLedger().RecordTransfer(
-							networkactivity.Scope{},
-							networkactivity.SourceModel,
-							activityKind,
-							host,
-							0,
-							tr.BytesReceived,
-							tr.Estimated,
-							state,
-						)
-					}
-				} else if ev.Event == "result" && !recordedTransfers && (ev.TransferredBytes > 0 || strings.TrimSpace(ev.SourceHost) != "") {
-					recordedTransfers = true
-					host := strings.TrimSpace(ev.SourceHost)
-					if host == "" && len(ev.SourceHosts) > 0 {
-						host = strings.TrimSpace(ev.SourceHosts[0])
-					}
-					if host == "" {
-						host = fallbackHost
-					}
-					m.activityLedger().RecordTransfer(
-						networkactivity.Scope{},
-						networkactivity.SourceModel,
-						activityKind,
-						host,
-						0,
-						ev.TransferredBytes,
-						ev.Estimated,
-						"complete",
-					)
-				}
-			}
-		}
-		if !sentAck {
-			ackCh <- firstEvent{eof: true, targetID: resolvedTargetID}
-		}
-		_, _ = io.Copy(io.Discard, stdoutPipe)
-		m.mu.Lock()
-		managerClosed := m.closed
-		m.mu.Unlock()
-		job.markReapedAndKillGroup(job.airgapKilled.Load() || managerClosed)
-		waitErr := process.Wait(cmd)
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
-
-		if errorCode != "JOB_RUNNING" && (job.airgapKilled.Load() || waitErr != nil) && resolvedTargetID != "" {
-			m.cleanupStagingForCustomJob(resolvedTargetID, job.jobID)
-		}
-		if !recordedTransfers && lastDoneBytes > 0 {
-			state := "failed"
-			if job.airgapKilled.Load() {
-				state = "cancelled"
-			}
-			m.activityLedger().RecordTransfer(
-				networkactivity.Scope{},
-				networkactivity.SourceModel,
-				activityKind,
-				fallbackHost,
-				0,
-				lastDoneBytes,
-				true,
-				state,
-			)
-		}
-		if waitErr != nil {
-			settledErr = waitErr
-			slog.Debug("local_media.custom_model_job_exited", "repo_id", repoID, "error", waitErr)
-		} else if errorCode != "" {
-			settledErr = &ManagerActionError{Code: errorCode}
-		}
-	}()
+	ackCh := make(chan asyncFirstAck, 1)
+	go m.watchAsyncJobStream(
+		job,
+		cmd,
+		stdoutPipe,
+		resolvedModelID,
+		ackCh,
+		m.cleanupStagingForCustomJob,
+		"local_media.custom_model_job_exited",
+	)
 
 	ackTimer := time.NewTimer(defaultManagerAsyncAckTimeout)
 	defer ackTimer.Stop()
 
-	var resolvedID string
+	resolvedID := resolvedModelID
 	select {
 	case ev := <-ackCh:
-		resolvedID = ev.targetID
+		releaseSlot()
+		if ev.targetID != "" {
+			resolvedID = ev.targetID
+		}
 		if ev.eof {
 			if job.airgapKilled.Load() {
 				return nil, nil, &ManagerActionError{
 					Code:    airgap.ErrorCodeBlocked,
 					Message: "Air-Gapped Mode was enabled while downloading; transfer aborted.",
 				}
+			}
+			if m.isClosed() {
+				return nil, nil, errManagerClosed()
 			}
 			msg := strings.TrimSpace(stderr.String())
 			if msg == "" {
@@ -1121,8 +1002,15 @@ func (m *Manager) startCustomRemoteDownload(
 			return nil, nil, &ManagerActionError{Code: code, Message: ev.message}
 		}
 	case <-ctx.Done():
+		releaseSlot()
+		m.abortAsyncJobAndWait(job)
 		return nil, nil, ctx.Err()
+	case <-m.closeCh:
+		releaseSlot()
+		m.abortAsyncJobAndWait(job)
+		return nil, nil, errManagerClosed()
 	case <-ackTimer.C:
+		releaseSlot()
 	}
 
 	models, listErr := m.ListCustomModels(ctx)
@@ -1131,7 +1019,7 @@ func (m *Manager) startCustomRemoteDownload(
 	}
 	var matched *CustomModelView
 	for i := range models {
-		if (resolvedID != "" && models[i].ID == resolvedID) || (resolvedID == "" && models[i].RepoID == repoID) {
+		if (resolvedID != "" && models[i].ID == resolvedID) || models[i].RepoID == repoID {
 			copyVal := models[i]
 			matched = &copyVal
 			break
@@ -1160,8 +1048,12 @@ func (m *Manager) RemoveCustomModel(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	callCtx, cancel := context.WithTimeout(ctx, defaultManagerSyncActionTimeout)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return CustomModelRemoveResult{}, nil, err
+	}
+	if m.isClosed() {
+		return CustomModelRemoveResult{}, nil, errManagerClosed()
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	wantCancel := req.CancelOnly || req.Cancel
@@ -1178,6 +1070,19 @@ func (m *Manager) RemoveCustomModel(
 		}
 	}
 	isCancel := mode == "cancel" || wantCancel
+	targetKey := "model:" + cleanID
+	if !isCancel && m.hasInFlightTarget(targetKey) {
+		return CustomModelRemoveResult{}, nil, &ManagerActionError{
+			Code:    "JOB_RUNNING",
+			Message: fmt.Sprintf("Custom model %q already has an active operation.", cleanID),
+		}
+	}
+
+	releaseSlot, slotErr := m.acquireCustomRegistrySlot(ctx)
+	if slotErr != nil {
+		return CustomModelRemoveResult{}, nil, slotErr
+	}
+	defer releaseSlot()
 
 	sub := "remove"
 	if isCancel {
@@ -1187,21 +1092,16 @@ func (m *Manager) RemoveCustomModel(
 	args = append(args, m.commonArgs()...)
 	args = append(args, "--json")
 
-	cmd, err := m.buildCommand(callCtx, args)
+	res, err := m.runManagedSyncCommand(ctx, defaultManagerSyncActionTimeout, args)
 	if err != nil {
 		return CustomModelRemoveResult{}, nil, err
 	}
-	var stdout bytes.Buffer
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
-	cmd.Stderr = &stderr
-
-	if err := process.Start(cmd); err != nil {
-		return CustomModelRemoveResult{}, nil, &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	if res.truncated {
+		return CustomModelRemoveResult{}, nil, &ManagerActionError{
+			Code:    "OUTPUT_TOO_LARGE",
+			Message: "Custom model remove response exceeded maximum size limit.",
+		}
 	}
-	waitErr := process.Wait(cmd)
-	process.Release(cmd)
 
 	var doc struct {
 		OK      bool                    `json:"ok"`
@@ -1210,26 +1110,41 @@ func (m *Manager) RemoveCustomModel(
 		Result  CustomModelRemoveResult `json:"result"`
 		Models  []CustomModelView       `json:"models"`
 	}
-	if jsonErr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &doc); jsonErr == nil {
-		if !doc.OK && doc.Code != "" {
-			return CustomModelRemoveResult{}, nil, &ManagerActionError{Code: doc.Code, Message: doc.Message}
+	parsedOK := len(res.stdout) >= 2 && res.stdout[0] == '{' && json.Unmarshal(res.stdout, &doc) == nil
+	if parsedOK {
+		if !doc.OK {
+			code := strings.TrimSpace(doc.Code)
+			if code == "" {
+				code = "ACTION_FAILED"
+			}
+			msg := strings.TrimSpace(doc.Message)
+			if msg == "" {
+				msg = "Custom model remove reported ok=false."
+			}
+			return CustomModelRemoveResult{}, nil, &ManagerActionError{Code: code, Message: msg}
 		}
-		if waitErr == nil {
+		if res.runErr == nil {
 			if doc.Models == nil {
 				doc.Models = []CustomModelView{}
 			}
-			res := doc.Result
-			if res.ID == "" {
-				res.ID = cleanID
-				res.Removed = !isCancel
+			outRes := doc.Result
+			if outRes.ID == "" {
+				outRes.ID = cleanID
+				outRes.Removed = !isCancel
 			}
-			return res, doc.Models, nil
+			if isCancel {
+				abortedInFlight := m.abortTargetJobAndWait(targetKey)
+				if abortedInFlight && !outRes.AlreadyInstalled {
+					outRes.Cancelled = true
+				}
+			}
+			return outRes, doc.Models, nil
 		}
 	}
-	if waitErr != nil {
+	if res.runErr != nil {
 		return CustomModelRemoveResult{}, nil, &ManagerActionError{
 			Code:    "ACTION_FAILED",
-			Message: formatCLIExitError(waitErr, stderr.String()),
+			Message: formatCLIExitError(res.runErr, res.stderr),
 		}
 	}
 	return CustomModelRemoveResult{}, nil, &ManagerActionError{Code: "ACTION_FAILED", Message: "Unexpected custom remove response."}
