@@ -183,9 +183,9 @@ func TestHumanDocumentCore(t *testing.T) {
 	if status != http.StatusRequestedRangeNotSatisfiable || len(downloaded) != 0 || headers.Get("Content-Range") != fmt.Sprintf("bytes */%d", len(content)) {
 		t.Fatalf("unsatisfied range status=%d headers=%v body=%q", status, headers, downloaded)
 	}
-	status, _, _ = artifactContentRequest(t, alice, server.URL+contentPath, http.MethodGet, map[string]string{"Range": "bytes=0-1,4-5"})
-	if status != http.StatusRequestedRangeNotSatisfiable {
-		t.Fatalf("multi-range status=%d want=%d", status, http.StatusRequestedRangeNotSatisfiable)
+	status, headers, downloaded = artifactContentRequest(t, alice, server.URL+contentPath, http.MethodGet, map[string]string{"Range": "bytes=0-1,4-5"})
+	if status != http.StatusOK || headers.Get("Content-Range") != "" || !bytes.Equal(downloaded, content) {
+		t.Fatalf("multi-range status=%d range=%q body=%q", status, headers.Get("Content-Range"), downloaded)
 	}
 	revalidate := map[string]string{"If-None-Match": etag}
 	status, headers, downloaded = artifactContentRequest(t, alice, server.URL+contentPath, http.MethodGet, revalidate)

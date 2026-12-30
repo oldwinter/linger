@@ -191,31 +191,31 @@ func TestLatestContentCacheHeadersApplyToUnavailableResponses(t *testing.T) {
 func TestParseArtifactByteRange(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name   string
-		header string
-		size   int64
-		want   artifactByteRange
-		valid  bool
+		name    string
+		header  string
+		size    int64
+		want    *artifactByteRange
+		invalid bool
 	}{
-		{name: "bounded", header: "bytes=2-8", size: 20, want: artifactByteRange{start: 2, end: 8}, valid: true},
-		{name: "open ended", header: "bytes=7-", size: 20, want: artifactByteRange{start: 7, end: 19}, valid: true},
-		{name: "suffix", header: "bytes=-4", size: 20, want: artifactByteRange{start: 16, end: 19}, valid: true},
-		{name: "clamps end", header: "bytes=18-30", size: 20, want: artifactByteRange{start: 18, end: 19}, valid: true},
-		{name: "suffix larger than file", header: "bytes=-30", size: 20, want: artifactByteRange{start: 0, end: 19}, valid: true},
+		{name: "bounded", header: "bytes=2-8", size: 20, want: &artifactByteRange{start: 2, end: 8}},
+		{name: "open ended", header: "bytes=7-", size: 20, want: &artifactByteRange{start: 7, end: 19}},
+		{name: "suffix", header: "bytes=-4", size: 20, want: &artifactByteRange{start: 16, end: 19}},
+		{name: "clamps end", header: "bytes=18-30", size: 20, want: &artifactByteRange{start: 18, end: 19}},
+		{name: "suffix larger than file", header: "bytes=-30", size: 20, want: &artifactByteRange{start: 0, end: 19}},
 		{name: "multiple unsupported", header: "bytes=0-1,4-5", size: 20},
-		{name: "past end", header: "bytes=20-21", size: 20},
-		{name: "reverse", header: "bytes=8-2", size: 20},
-		{name: "zero suffix", header: "bytes=-0", size: 20},
-		{name: "empty file", header: "bytes=0-", size: 0},
+		{name: "past end", header: "bytes=20-21", size: 20, invalid: true},
+		{name: "reverse", header: "bytes=8-2", size: 20, invalid: true},
+		{name: "zero suffix", header: "bytes=-0", size: 20, invalid: true},
+		{name: "empty file", header: "bytes=0-", size: 0, invalid: true},
 		{name: "wrong unit", header: "items=0-1", size: 20},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := parseArtifactByteRange(test.header, test.size)
-			if (err == nil) != test.valid {
+			if (err != nil) != test.invalid {
 				t.Fatalf("parseArtifactByteRange(%q, %d) err=%v", test.header, test.size, err)
 			}
-			if test.valid && !reflect.DeepEqual(got, test.want) {
+			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("parseArtifactByteRange(%q, %d)=%+v want=%+v", test.header, test.size, got, test.want)
 			}
 		})
