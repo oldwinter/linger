@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   GUARD_ID,
   checkWave6WebVoiceLogoutGlossaryRatchet,
+  extractFinallyBlocks,
   extractResultStringLiterals,
   isSensitiveStorageKey,
   maskJsTsLiterals,
@@ -239,18 +240,29 @@ describe("Guard 71 lexer, TSX tag parser, and key classifier edge cases", () => 
     assert.deepEqual(res3.candidates, ["bogus"]);
   });
 
-  test("isSensitiveStorageKey flags auth credentials/tokens and allows benign preferences", () => {
+  test("isSensitiveStorageKey flags auth credentials/tokens and allows benign preferences and token metrics (P3-2)", () => {
     for (const bad of [
       "access_token",
+      "authToken",
       "refreshToken",
       "id_token",
+      "session_token",
+      "bearerToken",
+      "jwt_token",
+      "oauth_token",
+      "csrf_token",
       "linger.authToken",
       "api_key",
+      "client_secret",
       "clientSecret",
       "private_key",
+      "password",
       "user_password",
       "session_id",
       "bearer_token_abc",
+      "token",
+      "access_token_count",
+      "auth_token_budget",
     ]) {
       assert.equal(
         isSensitiveStorageKey(bad),
@@ -259,6 +271,12 @@ describe("Guard 71 lexer, TSX tag parser, and key classifier edge cases", () => 
       );
     }
     for (const good of [
+      "tokenCount",
+      "token_count",
+      "maxTokens",
+      "tokenBudget",
+      "promptTokens",
+      "outputTokens",
       "linger_theme_mode",
       "linger.roomDiagnostics",
       "linger:desktop-local-signed-out",
@@ -274,16 +292,72 @@ describe("Guard 71 lexer, TSX tag parser, and key classifier edge cases", () => 
     }
   });
 
-  test("bounded rollback keeps pathological malformed < nesting strictly linear", () => {
-    const evil = `${"<a b={".repeat(600)}1${"}".repeat(600)}`;
-    const t0 = performance.now();
-    const tags = scanJsxOpeningTags(evil);
-    const elapsedMs = performance.now() - t0;
-    assert.ok(Array.isArray(tags));
-    assert.ok(
-      elapsedMs < 1000,
-      `Pathological scan took too long: ${elapsedMs.toFixed(1)}ms`,
+  test("extractFinallyBlocks isolates live finally blocks and excludes try body, .finally(), and dead branches (P3-1)", () => {
+    const src = [
+      "async function run() {",
+      "  promise.finally(() => fakeInPromiseFinally());",
+      "  // finally { fakeInComment(); }",
+      '  const s = "} finally { fakeInString(); }";',
+      "  try {",
+      "    clearLocalAuthenticatedState();",
+      "  } finally {",
+      "    if (false) { deadOnly(); }",
+      "    endSignOut();",
+      "  }",
+      "}",
+    ].join("\n");
+    const blocks = extractFinallyBlocks(src);
+    assert.equal(blocks.length, 1);
+    assert.match(blocks[0], /\bendSignOut\s*\(/);
+    assert.doesNotMatch(
+      blocks[0],
+      /clearLocalAuthenticatedState|deadOnly|fake/,
     );
+  });
+
+  test("scanJsxOpeningTags parses live generic JSX tags and complex TypeScript type arguments (P1-1)", () => {
+    const pluginsSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "apps/web/src/features/plugins/plugins-page.tsx"),
+      "utf8",
+    );
+    const liveTabs = scanJsxOpeningTags(pluginsSrc).find(
+      (t) => t.tagName === "SegmentedTabs",
+    );
+    assert.ok(liveTabs, "Expected live <SegmentedTabs<PluginFilter>> to parse");
+    assert.ok(liveTabs.attributes.some((a) => a.name === "onChange"));
+
+    const complex = [
+      "export const C = (a: number, b: number) => (",
+      "  a < b ? (",
+      '    <Grid<{ label: "a>b"; render: (n: number) => `v>${number}`; cols: [string, number] } /* > */>',
+      '      data-voice-risk="confirm"',
+      "    />",
+      "  ) : null",
+      ");",
+    ].join("\n");
+    const grid = scanJsxOpeningTags(complex).find((t) => t.tagName === "Grid");
+    assert.ok(grid, "Expected complex generic <Grid<...>> to parse");
+    assert.ok(
+      grid.attributes.some(
+        (a) => a.name === "data-voice-risk" && a.value === "confirm",
+      ),
+    );
+  });
+
+  test("bounded rollback keeps pathological malformed < nesting and generic <A<B<... strictly linear", () => {
+    for (const evil of [
+      `${"<a b={".repeat(600)}1${"}".repeat(600)}`,
+      `${"<Foo<Bar".repeat(600)}`,
+    ]) {
+      const t0 = performance.now();
+      const tags = scanJsxOpeningTags(evil);
+      const elapsedMs = performance.now() - t0;
+      assert.ok(Array.isArray(tags));
+      assert.ok(
+        elapsedMs < 1000,
+        `Pathological scan took too long: ${elapsedMs.toFixed(1)}ms`,
+      );
+    }
   });
 });
 
@@ -367,23 +441,41 @@ describe("Guard 71 Surface A mutation-kill matrix (#2167)", () => {
     );
   });
 
-  test("M3: invalid setAttribute('data-voice-risk', 'bogus') and dataset.voiceRisk fail", () => {
-    withFixture(
-      (dir, baseline) => {
-        assertKilledRule(
-          checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
-          "voice-risk-legal-literals",
-          dir,
-        );
-      },
-      {
-        "apps/web/src/features/sample/bad-dom.ts":
-          'export function f(el: HTMLElement) { el.setAttribute("data-voice-risk", "bogus"); }\n',
-      },
-    );
+  test("M3: invalid setAttribute, dot dataset.voiceRisk, and bracket dataset['voiceRisk'] fail (P1-2)", () => {
+    for (const snippet of [
+      'export function f(el: HTMLElement) { el.setAttribute("data-voice-risk", "bogus"); }\n',
+      'export function f(el: HTMLElement) { el.dataset.voiceRisk = "always"; }\n',
+      'export function f(el: HTMLElement) { el.dataset["voiceRisk"] = "bogus"; }\n',
+      'export function f(el: HTMLElement, cond: boolean) { el.dataset[\'voiceRisk\'] = cond ? "confirm" : "invalid"; }\n',
+      'export function f(el: HTMLElement) { el.dataset[`voiceRisk`] = "bogus"; }\n',
+    ]) {
+      withFixture(
+        (dir, baseline) => {
+          assertKilledRule(
+            checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
+            "voice-risk-legal-literals",
+            dir,
+          );
+        },
+        { "apps/web/src/features/sample/bad-dom.ts": snippet },
+      );
+    }
 
     withFixture(
       (dir, baseline) => {
+        const res = checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline);
+        assert.equal(res.ok, true, res.violations.join("\n"));
+      },
+      {
+        "apps/web/src/features/sample/good-dataset.ts":
+          'export function f(el: HTMLElement) { el.dataset["voiceRisk"] = "never"; }\n',
+      },
+    );
+  });
+
+  test("M3b: generic JSX tags catch bogus data-voice-risk and close+never while passing valid confirm (P1-1)", () => {
+    withFixture(
+      (dir, baseline) => {
         assertKilledRule(
           checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
           "voice-risk-legal-literals",
@@ -391,8 +483,35 @@ describe("Guard 71 Surface A mutation-kill matrix (#2167)", () => {
         );
       },
       {
-        "apps/web/src/features/sample/bad-dataset.ts":
-          'export function f(el: HTMLElement) { el.dataset.voiceRisk = "always"; }\n',
+        "apps/web/src/features/sample/generic-bad-risk.tsx":
+          'export const X = () => <SegmentedTabs<PluginFilter> data-voice-risk="bogus" />;\n',
+      },
+    );
+
+    for (const snippet of [
+      'export const X = () => <SegmentedTabs<PluginFilter> data-voice-close data-voice-risk="never" />;\n',
+      'export const X = () => <Table<Record<string, Array<number>>> data-voice-close data-voice-risk="never" />;\n',
+    ]) {
+      withFixture(
+        (dir, baseline) => {
+          assertKilledRule(
+            checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
+            "voice-close-never-contradiction-ceiling",
+            dir,
+          );
+        },
+        { "apps/web/src/features/sample/generic-contradiction.tsx": snippet },
+      );
+    }
+
+    withFixture(
+      (dir, baseline) => {
+        const res = checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline);
+        assert.equal(res.ok, true, res.violations.join("\n"));
+      },
+      {
+        "apps/web/src/features/sample/generic-valid.tsx":
+          'export const X = () => <SegmentedTabs<PluginFilter> data-voice-risk="confirm" />;\n',
       },
     );
   });
@@ -633,6 +752,44 @@ describe("Guard 71 Surface C storage & logout mutation-kill matrix (#2166)", () 
     }
   });
 
+  test("M12b: Storage.prototype.setItem.call/.apply and Reflect.apply sensitive writes fail; benign passes (P2-1)", () => {
+    for (const snippet of [
+      'export const f = (t: string) => Storage.prototype.setItem.call(localStorage, "access_token", t);\n',
+      'export const f = (t: string) => window.Storage.prototype.setItem.call(localStorage, "authToken", t);\n',
+      'export const f = (t: string) => Storage.prototype.setItem.apply(sessionStorage, ["refreshToken", t]);\n',
+      'export const f = (t: string) => globalThis.Storage.prototype.setItem.apply(sessionStorage, ["jwt_token", t]);\n',
+      'export const f = (k: string) => Reflect.apply(Storage.prototype.setItem, localStorage, ["api_key", k]);\n',
+      'export const f = (s: string) => Storage.prototype["setItem"].call(localStorage, "client_secret", s);\n',
+    ]) {
+      withFixture(
+        (dir, baseline) => {
+          assertKilledRule(
+            checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
+            "web-no-plaintext-auth-token-storage",
+            dir,
+          );
+        },
+        { "apps/web/src/features/sample/proto-leak.ts": snippet },
+      );
+    }
+
+    withFixture(
+      (dir, baseline) => {
+        const res = checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline);
+        assert.equal(res.ok, true, res.violations.join("\n"));
+      },
+      {
+        "apps/web/src/features/sample/proto-benign.ts": [
+          'export const a = () => Storage.prototype.setItem.call(localStorage, "linger_theme_mode", "dark");',
+          'export const b = () => localStorage.setItem("tokenCount", "42");',
+          'export const c = () => localStorage.setItem("token_count", "42");',
+          'export const d = () => localStorage.setItem("maxTokens", "4096");',
+          'export const e = () => localStorage.setItem("tokenBudget", "8192");',
+        ].join("\n"),
+      },
+    );
+  });
+
   test("M13: benign localStorage preference and commented-out token write pass cleanly", () => {
     withFixture(
       (dir, baseline) => {
@@ -680,6 +837,34 @@ describe("Guard 71 Surface C storage & logout mutation-kill matrix (#2166)", () 
         s.replace(
           "  const invalidate = (reason: TeamHubAuthenticationReason) => {\n    clearAuthenticatedState();",
           "  const invalidate = (reason: TeamHubAuthenticationReason) => {\n    // detached from invalidate",
+        ),
+      );
+      assertKilledRule(
+        checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
+        "logout-storage-cleanup-wiring",
+        dir,
+      );
+    });
+
+    withFixture((dir, baseline) => {
+      editTemp(dir, "apps/web/src/features/auth/use-logout.ts", (s) =>
+        s.replace(
+          "      } finally {\n        endSignOut();\n      }",
+          "        endSignOut();\n      } finally {\n        // moved endSignOut out of finally into try\n      }",
+        ),
+      );
+      assertKilledRule(
+        checkWave6WebVoiceLogoutGlossaryRatchet(dir, baseline),
+        "logout-storage-cleanup-wiring",
+        dir,
+      );
+    });
+
+    withFixture((dir, baseline) => {
+      editTemp(dir, "apps/web/src/features/auth/use-logout.ts", (s) =>
+        s.replace(
+          "      } finally {\n        endSignOut();\n      }",
+          "      } finally {\n        if (false) { endSignOut(); }\n      }",
         ),
       );
       assertKilledRule(

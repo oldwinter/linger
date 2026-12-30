@@ -12,9 +12,37 @@ import {
   escapeRegex,
   loadGuardBaseline,
   splitTopLevelOp,
-  stripDeadFalseBranches,
   unwrapOuterParens,
 } from "./wave4-static-analysis-helpers.mjs";
+import {
+  analyzeJsTsSource,
+  collectConstStringMap,
+  extractFinallyBlocks,
+  extractJsTsFunctionBody,
+  extractKeyParts,
+  extractResultStringLiterals,
+  findBalanced,
+  hasCalls,
+  hasLiveRawMatch,
+  isSensitiveStorageKey,
+  lineAt,
+  maskJsTsLiterals,
+  readWhile,
+  scanDatasetVoiceRiskWrites,
+  unquoteJsString,
+  walkFiles,
+} from "./wave6-web-voice-logout-glossary-helpers.mjs";
+
+export {
+  analyzeJsTsSource,
+  extractFinallyBlocks,
+  extractJsTsFunctionBody,
+  extractResultStringLiterals,
+  isSensitiveStorageKey,
+  maskJsTsLiterals,
+  scanJsxOpeningTags,
+  stripJsTsComments,
+} from "./wave6-web-voice-logout-glossary-helpers.mjs";
 
 export const GUARD_ID = "wave6-web-voice-logout-glossary-ratchet";
 export const LEGAL_VOICE_RISK_VALUES = Object.freeze(["confirm", "never"]);
@@ -49,448 +77,12 @@ const EXCL_TS_FILE_RE =
   /(?:\.(?:test|spec|stories|fixtures|test-support)\.(?:ts|tsx)|(?:-test-helpers?|-fixtures?)\.(?:ts|tsx))$/;
 const ZH_CN_FILE_RE = /(?:^|\.)zh-CN\.json$/i;
 const EXCL_LOCALE_FILE_RE = /\.(?:test|spec|fixture|fixtures)\.zh-CN\.json$/i;
-const EXPR_LEAD_KW = new Set(
-  "await case delete do else in instanceof new of return throw typeof void yield".split(
-    " ",
-  ),
-);
-const SENSITIVE_KEY_RE =
-  /(?:^|[^a-z0-9])(?:(?:access|refresh|id|auth|session|bearer|csrf|xsrf|jwt|oauth|login|secret)[_.-]?token|token|jwt|(?:api|auth|private|secret|signing|encryption|master|session)[_.-]?key|(?:client|auth|session|api|oauth|webhook|signing|shared)[_.-]?secret|secret|(?:session|auth)[_.-]?id|(?:auth|session)[_.-]?cookie|bearer|credentials?|authorization|(?:(?:user|account|login|admin)[_.-]?)?pass(?:word|wd|phrase))(?:$|[^a-z0-9])/i;
 const LOGOUT_CLEARERS =
   "clearAccountPreferenceKeys removePreferenceKeys clearRoomDrafts clearLocalDecisionDrafts clearWorkflowTemplates clearAllPocketNoteDrafts clearAllSpeakerNames clearAllActionHomeLocalState clearAllTeachTaskStorage clearAllSyncDeliveryReceipts clearLocalQueuedPromptsStorage".split(
     " ",
   );
 
-const isIdStart = (c) => Boolean(c && /[A-Za-z_$]/.test(c));
-const isIdChar = (c) => Boolean(c && /[A-Za-z0-9_$]/.test(c));
-const isJsxChar = (c) => Boolean(c && /[A-Za-z0-9_$.:-]/.test(c));
-const isExprLead = (sig, w) =>
-  !sig || "([{:;,=!&|?+-*%^~<>".includes(sig) || EXPR_LEAD_KW.has(w);
 const isValidCap = (n) => Number.isSafeInteger(n) && n >= 0;
-const maskSpan = (s, a, b) => s.slice(a, b).replace(/[^\n]/g, " ");
-const readWhile = (s, i, p) => {
-  while (i < s.length && p(s[i])) i += 1;
-  return i;
-};
-const lineAt = (s, idx) => {
-  let l = 1;
-  for (let i = 0; i < idx && i < s.length; i += 1)
-    if (s.charCodeAt(i) === 10) l += 1;
-  return l;
-};
-
-function scanRegexEnd(src, slashIdx) {
-  let inClass = false;
-  for (let i = slashIdx + 1; i < src.length; i += 1) {
-    const ch = src[i];
-    if (ch === "\n" || ch === "\r") return -1;
-    if (ch === "\\" && i + 1 < src.length) {
-      if (src[i + 1] === "\n" || src[i + 1] === "\r") return -1;
-      i += 1;
-    } else if (inClass) inClass = ch !== "]";
-    else if (ch === "[") inClass = true;
-    else if (ch === "/") return readWhile(src, i + 1, (c) => /[a-z]/i.test(c));
-  }
-  return -1;
-}
-
-function findBalanced(m, openIdx, openCh, closeCh) {
-  if (openIdx < 0 || m[openIdx] !== openCh) return -1;
-  let d = 0;
-  for (let i = openIdx; i < m.length; i += 1) {
-    if (m[i] === openCh) d += 1;
-    else if (m[i] === closeCh && --d === 0) return i;
-  }
-  return -1;
-}
-
-function hasLiveRawMatch(fn, pat) {
-  if (!fn) return false;
-  const f = pat.flags.includes("g") ? pat.flags : `${pat.flags}g`;
-  for (const m of fn.liveRawBody.matchAll(new RegExp(pat.source, f))) {
-    const end = m.index + m[0].length;
-    if (
-      fn.liveCodeBody[m.index] === fn.liveRawBody[m.index] &&
-      fn.liveCodeBody[end - 1] === fn.liveRawBody[end - 1]
-    )
-      return true;
-  }
-  return false;
-}
-
-const hasCalls = (fn, names) =>
-  Boolean(fn) &&
-  names
-    .split(" ")
-    .every((n) =>
-      new RegExp(`\\b${escapeRegex(n)}\\s*\\(`).test(fn.liveCodeBody),
-    );
-const mkAttr = (name, kind, value, line) => ({ name, kind, value, line });
-const mkFrame = (mode, braceDepth = 0, tagName = "") => ({
-  mode,
-  braceDepth,
-  tagName,
-});
-
-/**
- * Single-pass O(N) JS/TS/TSX lexer: strips comments, masks literal/JSX-text
- * interiors, and extracts JSX opening/self-closing tags when `jsx: true`.
- * Bounded rollback budget guarantees O(N) worst-case time on malformed inputs.
- */
-export function analyzeJsTsSource(source, { jsx = false } = {}) {
-  const n = source.length;
-  const closeRe = /<\/([A-Za-z_$][A-Za-z0-9_$.:-]*)\s*>/g;
-  const closingTags = jsx
-    ? new Set([...source.matchAll(closeRe)].map((m) => m[1]))
-    : null;
-  const hasFragClose = jsx && source.includes("</>");
-  const tags = [];
-  const stack = [mkFrame("js")];
-  let stripped = "";
-  let masked = "";
-  let i = 0;
-  let curLine = 1;
-  let budget = Math.max(1024, n);
-  let prevSig = "";
-  let prevWord = "";
-  const adv = (s, m = s) => {
-    for (let k = 0; k < s.length; k += 1)
-      if (s.charCodeAt(k) === 10) curLine += 1;
-    stripped += s;
-    masked += m;
-    i += s.length;
-  };
-  const setPrev = (sig, w = "") => {
-    prevSig = sig;
-    prevWord = w;
-  };
-  const advMask = (ch) => adv(ch, ch === "\n" ? "\n" : " ");
-  const pushBrace = () => {
-    adv("{");
-    stack.push(mkFrame("js", 1));
-    setPrev("{");
-  };
-  const scanBraceExpr = () => {
-    const d = stack.length;
-    pushBrace();
-    runUntil(d);
-    return stack.length === d;
-  };
-  const skipComment = () => {
-    const nx = source[i + 1];
-    if (source[i] !== "/" || (nx !== "/" && nx !== "*")) return false;
-    let end = i + 2;
-    if (nx === "/") while (end < n && source[end] !== "\n") end += 1;
-    else {
-      while (end < n && !(source[end] === "*" && source[end + 1] === "/"))
-        end += 1;
-      if (end < n) end += 2;
-    }
-    adv(maskSpan(source, i, end));
-    return true;
-  };
-  const skipWs = () => {
-    while (i < n) {
-      if (/\s/.test(source[i])) adv(source[i]);
-      else if (!skipComment()) break;
-    }
-  };
-
-  const tryParseTag = () => {
-    if (budget <= 0) return false;
-    const [startIdx, startLine] = [i, curLine];
-    const [sLen, mLen, tLen] = [stripped.length, masked.length, tags.length];
-    if (source[i + 1] === ">" && hasFragClose) {
-      adv("<>");
-      stack.push(mkFrame("jsxText"));
-      setPrev(">");
-      return true;
-    }
-    if (!isIdStart(source[i + 1])) return false;
-    const nameEnd = readWhile(source, i + 2, isJsxChar);
-    const tagName = source.slice(i + 1, nameEnd);
-    const after = source[nameEnd] ?? "";
-    if (after !== ">" && after !== "/" && !/\s/.test(after)) return false;
-
-    adv(source.slice(i, nameEnd));
-    const attrs = [];
-    const rollback = () => {
-      budget -= Math.max(1, i - startIdx);
-      stripped = stripped.slice(0, sLen);
-      masked = masked.slice(0, mLen);
-      tags.length = tLen;
-      [i, curLine] = [startIdx, startLine];
-      return false;
-    };
-
-    skipWs();
-    while (i < n) {
-      if (source[i] === ">" || (source[i] === "/" && source[i + 1] === ">")) {
-        const sc = source[i] === "/";
-        adv(sc ? "/>" : ">");
-        tags.push({ tagName, line: startLine, attributes: attrs });
-        if (!sc && closingTags.has(tagName)) {
-          stack.push(mkFrame("jsxText", 0, tagName));
-        }
-        setPrev(">");
-        return true;
-      }
-      if (source[i] === "{") {
-        if (!scanBraceExpr()) return rollback();
-        skipWs();
-        continue;
-      }
-      if (!isIdStart(source[i])) return rollback();
-      const [attrStart, aLine] = [i, curLine];
-      const name = source.slice(attrStart, readWhile(source, i + 1, isJsxChar));
-      adv(name);
-      skipWs();
-      if (source[i] !== "=") {
-        attrs.push(mkAttr(name, "boolean", "", aLine));
-        continue;
-      }
-      adv("=");
-      skipWs();
-      const q = source[i];
-      if (q === '"' || q === "'") {
-        const endQ = source.indexOf(q, i + 1);
-        if (endQ < 0) return rollback();
-        attrs.push(mkAttr(name, "string", source.slice(i + 1, endQ), aLine));
-        adv(source.slice(i, endQ + 1), q + maskSpan(source, i + 1, endQ) + q);
-      } else if (q === "{") {
-        const exprStart = stripped.length + 1;
-        if (!scanBraceExpr()) return rollback();
-        const val = stripped.slice(exprStart, stripped.length - 1).trim();
-        attrs.push(mkAttr(name, "expr", val, aLine));
-      } else return rollback();
-      skipWs();
-    }
-    return rollback();
-  };
-
-  const runUntil = (targetDepth) => {
-    while (i < n && stack.length > targetDepth) {
-      const top = stack[stack.length - 1];
-      const ch = source[i];
-      if (top.mode === "jsxText") {
-        if (ch === "{") pushBrace();
-        else if (ch === "<" && source[i + 1] === "/") {
-          const end = readWhile(source, i + 2, isJsxChar);
-          const gt = readWhile(source, end, (c) => /\s/.test(c));
-          if (source[gt] === ">") {
-            const closeName = source.slice(i + 2, end);
-            adv(source.slice(i, gt + 1));
-            const idx = stack.findLastIndex(
-              (f) => f.mode === "jsxText" && f.tagName === closeName,
-            );
-            if (closeName === top.tagName) stack.pop();
-            else if (idx >= targetDepth) stack.length = idx;
-            setPrev(">");
-          } else adv(ch, " ");
-        } else if (!(ch === "<" && tryParseTag())) advMask(ch);
-        continue;
-      }
-      if (top.mode === "tpl") {
-        if (ch === "\\" && i + 1 < n) {
-          adv(source.slice(i, i + 2), source[i + 1] === "\n" ? " \n" : "  ");
-        } else if (ch === "`") {
-          adv("`");
-          stack.pop();
-          setPrev("`");
-        } else if (ch === "$" && source[i + 1] === "{") {
-          adv("$");
-          pushBrace();
-        } else advMask(ch);
-        continue;
-      }
-      if (skipComment()) continue;
-      if (ch === "/" && isExprLead(prevSig, prevWord)) {
-        const reEnd = scanRegexEnd(source, i);
-        if (reEnd > i) {
-          adv(source.slice(i, reEnd), "/" + maskSpan(source, i + 1, reEnd));
-          setPrev("/");
-          continue;
-        }
-      }
-      if (ch === '"' || ch === "'") {
-        let j = i + 1;
-        while (j < n && source[j] !== "\n" && source[j] !== ch) {
-          j += source[j] === "\\" && j + 1 < n ? 2 : 1;
-        }
-        const ok = j < n && source[j] === ch;
-        adv(
-          ok ? source.slice(i, j + 1) : ch,
-          ok ? ch + maskSpan(source, i + 1, j) + ch : ch,
-        );
-        setPrev(ch);
-      } else if (ch === "`") {
-        adv("`");
-        stack.push(mkFrame("tpl"));
-      } else if (
-        jsx &&
-        ch === "<" &&
-        isExprLead(prevSig, prevWord) &&
-        tryParseTag()
-      ) {
-        continue;
-      } else if (ch === "{") {
-        top.braceDepth += 1;
-        adv("{");
-        setPrev("{");
-      } else if (ch === "}") {
-        adv("}");
-        setPrev("}");
-        if (top.braceDepth > 0 && --top.braceDepth === 0 && stack.length > 1) {
-          stack.pop();
-        }
-      } else if (isIdStart(ch)) {
-        const w = source.slice(i, readWhile(source, i + 1, isIdChar));
-        adv(w);
-        setPrev(w.at(-1), w);
-      } else {
-        adv(ch);
-        if (!/\s/.test(ch)) setPrev(ch);
-      }
-    }
-  };
-
-  runUntil(0);
-  return { stripped, masked, tags };
-}
-
-export const stripJsTsComments = (src, opts = {}) =>
-  analyzeJsTsSource(src, { jsx: Boolean(opts.jsx) })[
-    opts.maskLiterals ? "masked" : "stripped"
-  ];
-export const maskJsTsLiterals = (src, opts = {}) =>
-  analyzeJsTsSource(src, { jsx: Boolean(opts.jsx) }).masked;
-export const scanJsxOpeningTags = (src) =>
-  analyzeJsTsSource(src, { jsx: true }).tags;
-
-export function extractJsTsFunctionBody(source, fnName) {
-  const { stripped, masked } = analyzeJsTsSource(source, { jsx: false });
-  const esc = escapeRegex(fnName);
-  const pats = [
-    new RegExp(
-      `\\b(?:export\\s+)?(?:async\\s+)?function\\s+${esc}\\s*(?:<[^>]*>)?\\s*\\(`,
-    ),
-    new RegExp(
-      `\\b(?:export\\s+)?(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s*)?\\(`,
-    ),
-  ];
-  for (let kind = 0; kind < 2; kind += 1) {
-    const m = pats[kind].exec(masked);
-    if (!m) continue;
-    const pClose = findBalanced(masked, masked.indexOf("(", m.index), "(", ")");
-    if (pClose < 0) continue;
-    const [opens, closes] = kind ? ["([{<", ")]}>"] : ["(<", ")>"];
-    let [cur, bodyOpen, d] = [pClose + 1, -1, 0];
-    while (cur < masked.length) {
-      const ch = masked[cur];
-      const arrowGt = kind && ch === ">" && masked[cur - 1] === "=";
-      if (opens.includes(ch)) d += 1;
-      else if (closes.includes(ch) && d > 0 && !arrowGt) d -= 1;
-      else if (kind && d === 0 && ch === "=" && masked[cur + 1] === ">") {
-        cur = readWhile(masked, cur + 2, (c) => /\s/.test(c));
-        bodyOpen = masked[cur] === "{" ? cur : -1;
-        break;
-      } else if (!kind && ch === "{" && d === 0) {
-        const end = findBalanced(masked, cur, "{", "}");
-        if (end < 0) break;
-        const nx = masked[readWhile(masked, end + 1, (c) => /\s/.test(c))];
-        if (nx && "{|&".includes(nx)) cur = end;
-        else {
-          bodyOpen = cur;
-          break;
-        }
-      }
-      cur += 1;
-    }
-    const bodyClose = findBalanced(masked, bodyOpen, "{", "}");
-    if (bodyClose < 0) continue;
-    const rawBody = stripped.slice(bodyOpen, bodyClose + 1);
-    const liveRawBody = stripDeadFalseBranches(rawBody);
-    return {
-      rawBody,
-      liveRawBody,
-      liveCodeBody: maskJsTsLiterals(liveRawBody),
-    };
-  }
-  return null;
-}
-
-function unquoteJsString(expr) {
-  const s = unwrapOuterParens(expr);
-  const q = s[0];
-  if (s.length < 2 || (!`"'`.includes(q) && q !== "`") || s.at(-1) !== q)
-    return null;
-  const escMap = { n: "\n", r: "\r", t: "\t" };
-  let out = "";
-  for (let i = 1; i < s.length - 1; i += 1) {
-    const ch = s[i];
-    if (ch === q || (q === "`" && ch === "$" && s[i + 1] === "{")) return null;
-    if (ch !== "\\") out += ch;
-    else if (i + 1 >= s.length - 1) return null;
-    else out += escMap[s[++i]] ?? s[i];
-  }
-  return out;
-}
-
-export function extractResultStringLiterals(expr) {
-  const s = unwrapOuterParens(expr);
-  if (!s) return { definite: null, candidates: [] };
-  const direct = unquoteJsString(s);
-  if (direct !== null) return { definite: direct, candidates: [direct] };
-  const m = maskJsTsLiterals(s);
-  let [d, qIdx, cIdx, td] = [0, -1, -1, 0];
-  for (let i = 0; i < m.length; i += 1) {
-    const ch = m[i];
-    if ("([{".includes(ch)) d += 1;
-    else if (")]}".includes(ch) && d > 0) d -= 1;
-    else if (d === 0 && ch === "?" && m[i + 1] !== "?" && m[i + 1] !== ".") {
-      if (qIdx < 0) qIdx = i;
-      td += 1;
-    } else if (d === 0 && ch === ":" && td > 0 && --td === 0 && qIdx >= 0) {
-      cIdx = i;
-      break;
-    }
-  }
-  if (qIdx >= 0 && cIdx > qIdx) {
-    const l = extractResultStringLiterals(s.slice(qIdx + 1, cIdx));
-    const r = extractResultStringLiterals(s.slice(cIdx + 1));
-    const def =
-      l.definite !== null && l.definite === r.definite ? l.definite : null;
-    return { definite: def, candidates: [...l.candidates, ...r.candidates] };
-  }
-  for (const op of ["??", "||"]) {
-    const parts = splitTopLevelOp(s, op);
-    if (parts.length > 1) {
-      const cands = parts.flatMap(
-        (p) => extractResultStringLiterals(p).candidates,
-      );
-      return { definite: null, candidates: cands };
-    }
-  }
-  return { definite: null, candidates: [] };
-}
-
-function walkFiles(repoRoot, relDir, excludedDirs, pred) {
-  const absDir = path.join(repoRoot, relDir);
-  if (!fs.existsSync(absDir)) return [];
-  const results = [];
-  for (const stack = [absDir]; stack.length; ) {
-    const dir = stack.pop();
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const abs = path.join(dir, e.name);
-      if (e.isDirectory() && !excludedDirs.has(e.name)) stack.push(abs);
-      else if (e.isFile() && pred(e.name, abs)) {
-        const relPath = path.relative(repoRoot, abs).split(path.sep).join("/");
-        results.push({ absPath: abs, relPath });
-      }
-    }
-  }
-  return results.sort((a, b) => a.relPath.localeCompare(b.relPath));
-}
 
 // --- Surface A (#2167): Web Voice Safety Bridge & Risk Markers ---
 
@@ -543,9 +135,8 @@ function checkVoiceBridgeCore(repoRoot, err) {
     fail("voiceRiskyTarget() must call targetRisk().");
   const nvRe =
     /!\s*options\.riskyTargets\s*&&\s*targetRisk\s*\([^)]*\)\s*===\s*"never"\s*\)\s*\)\s*(?:\{\s*)?continue\b/;
-  if (!hasLiveRawMatch(fn("collectVoiceElements"), nvRe)) {
+  if (!hasLiveRawMatch(fn("collectVoiceElements"), nvRe))
     fail('collectVoiceElements() must continue on "never".');
-  }
   const cl = fn("closeButton");
   const fRe =
     /\.filter\s*\(\s*\(?\s*\w+\s*\)?\s*=>\s*(?:\{\s*return\s+)?\bmarkedRisk\s*\(\s*\w+\s*\)\s*!==\s*"never"/;
@@ -569,19 +160,15 @@ function checkSurfaceA(ctx) {
   const checkLits = (lits, loc, label) => {
     for (const lit of lits) {
       checked += 1;
-      if (!LEGAL_RISK_SET.has(lit))
+      if (!LEGAL_RISK_SET.has(lit)) {
         err(R_LIT, loc, `Invalid ${label} ${JSON.stringify(lit)}.`);
+      }
     }
   };
 
   for (const f of webFiles) {
     const raw = fs.readFileSync(f.absPath, "utf8");
-    if (
-      !raw.includes("data-voice-risk") &&
-      !raw.includes("data-voice-close") &&
-      !raw.includes("dataset.voiceRisk")
-    )
-      continue;
+    if (!/(?:data-voice-risk|data-voice-close|voiceRisk)/.test(raw)) continue;
     const isTsx = f.relPath.endsWith(".tsx");
     const { stripped, masked, tags } = analyzeJsTsSource(raw, { jsx: isTsx });
     if (stripped.includes("data-voice-risk")) {
@@ -599,14 +186,14 @@ function checkSurfaceA(ctx) {
         }
       }
     }
-    if (stripped.includes("dataset.voiceRisk")) {
-      for (const m of stripped.matchAll(
-        /\bdataset\.voiceRisk\s*=(?!=)\s*([^;\n]+)/g,
-      )) {
-        if (masked[m.index] === stripped[m.index]) {
-          const lits = extractResultStringLiterals(m[1]).candidates;
-          checkLits(lits, `${f.relPath}:${lineAt(raw, m.index)}`, "voiceRisk");
-        }
+    if (stripped.includes("voiceRisk")) {
+      for (const write of scanDatasetVoiceRiskWrites(stripped, masked)) {
+        const lits = extractResultStringLiterals(write.expr).candidates;
+        checkLits(
+          lits,
+          `${f.relPath}:${lineAt(raw, write.index)}`,
+          "voiceRisk",
+        );
       }
     }
     if (!isTsx) continue;
@@ -617,8 +204,9 @@ function checkSurfaceA(ctx) {
       for (const a of tag.attributes) {
         if (a.name === "data-voice-close") {
           const v = a.kind === "expr" ? unwrapOuterParens(a.value) : null;
-          if (v !== "undefined" && v !== "null" && v !== "false")
+          if (v !== "undefined" && v !== "null" && v !== "false") {
             hasClose = true;
+          }
         }
         if (a.name !== "data-voice-risk") continue;
         const loc = `${f.relPath}:${a.line}`;
@@ -673,8 +261,9 @@ function countBannedJson(val, counts, samples, kp = "") {
   } else if (Array.isArray(val)) {
     val.forEach((v, i) => countBannedJson(v, counts, samples, `${kp}[${i}]`));
   } else if (val && typeof val === "object") {
-    for (const [k, v] of Object.entries(val))
+    for (const [k, v] of Object.entries(val)) {
       countBannedJson(v, counts, samples, kp ? `${kp}.${k}` : k);
+    }
   }
 }
 
@@ -752,69 +341,96 @@ function checkSurfaceB(ctx) {
 
 // --- Surface C (#2166): Zero Plaintext Token Storage & Logout Wiring ---
 
-export function isSensitiveStorageKey(candidate) {
-  if (!candidate || typeof candidate !== "string") return false;
-  const snake = candidate
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-    .toLowerCase();
-  return SENSITIVE_KEY_RE.test(snake);
+function extractApplyFirstArg(expr, constArrayMap) {
+  const raw = unwrapOuterParens(expr);
+  if (!raw) return null;
+  const s =
+    /^[A-Za-z_$]\w*$/.test(raw) && constArrayMap.has(raw)
+      ? constArrayMap.get(raw)
+      : raw;
+  if (!s.startsWith("[")) return null;
+  const close = findBalanced(maskJsTsLiterals(s), 0, "[", "]");
+  if (close < 0) return null;
+  const tail = s.slice(close + 1).trim();
+  if (tail && !/^(?:as|satisfies)\b/.test(tail)) return null;
+  const elems = splitTopLevelOp(s.slice(1, close), ",");
+  return elems.length >= 2 ? elems[0].trim() : null;
 }
 
-function extractKeyParts(expr, constMap) {
+const PROTO_PREFIX =
+  "(?:(?:window|globalThis|self)\\s*\\.\\s*)?Storage\\s*\\.\\s*prototype";
+const PROTO_DOT_RE = new RegExp(`^${PROTO_PREFIX}\\s*\\.\\s*setItem$`);
+const PROTO_BRACKET_RE = new RegExp(
+  `^${PROTO_PREFIX}\\s*\\[\\s*([\\s\\S]+?)\\s*\\]$`,
+);
+const PROTO_ALIAS_RE = new RegExp(
+  `\\b(?:const|let|var)\\s+([A-Za-z_$]\\w*)\\s*(?::[^=]+)?=\\s*${PROTO_PREFIX}\\s*(?:\\.\\s*setItem\\b|\\[\\s*(?:"setItem"|'setItem'|\`setItem\`)\\s*\\])`,
+  "g",
+);
+const PROTO_DESTRUCT_RE = new RegExp(
+  `\\b(?:const|let|var)\\s*\\{\\s*setItem(?:\\s*:\\s*([A-Za-z_$]\\w*))?\\s*\\}\\s*=\\s*${PROTO_PREFIX}\\b`,
+  "g",
+);
+const PROTO_BRACKET_START_RE = new RegExp(`\\b${PROTO_PREFIX}\\s*\\[`, "g");
+
+function isStorageSetItemFn(expr, aliases, setItemAliases) {
   const s = unwrapOuterParens(expr);
-  if (!s) return [];
-  const direct = unquoteJsString(s);
-  if (direct !== null) return [direct];
-  if (s.startsWith("`") && s.endsWith("`")) {
-    let text = "";
-    for (let i = 1; i < s.length - 1; i += 1) {
-      if (s[i] === "\\" && i + 1 < s.length - 1) text += s[++i];
-      else if (s[i] === "$" && s[i + 1] === "{") {
-        const end = findBalanced(s, i + 1, "{", "}");
-        const inner = end > i + 2 ? s.slice(i + 2, end).trim() : "";
-        text += constMap.get(inner) ?? "_";
-        i = end < 0 ? s.length : end;
-      } else text += s[i];
-    }
-    return text ? [text] : [];
-  }
-  if (/^[A-Za-z_$]\w*$/.test(s))
-    return constMap.has(s) ? [constMap.get(s), s] : [s];
-  const litRe =
-    /"([^"\n\\]*(?:\\.[^"\n\\]*)*)"|'([^'\n\\]*(?:\\.[^"\n\\]*)*)'/g;
-  return [...s.matchAll(litRe)].map((m) => m[1] ?? m[2]);
+  if (!s) return false;
+  if (setItemAliases.has(s) || PROTO_DOT_RE.test(s)) return true;
+  const br = s.match(PROTO_BRACKET_RE);
+  if (br && unquoteJsString(br[1]) === "setItem") return true;
+  const am = s.match(
+    /^(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$]\w*)\s*\.\s*setItem$/,
+  );
+  return Boolean(am && aliases.has(am[1]));
 }
 
 function scanStorageWrites({ webFiles, err, metrics }) {
   let writes = 0;
   const R_TOK = "web-no-plaintext-auth-token-storage";
-  const constRe =
-    /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=]+)?=\s*(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n$]*)`)/g;
   const aliasRe =
     /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=]+)?=\s*[^;\n{]*\b(?:localStorage|sessionStorage)\b/g;
 
   for (const f of webFiles) {
     const raw = fs.readFileSync(f.absPath, "utf8");
-    if (!raw.includes("localStorage") && !raw.includes("sessionStorage"))
-      continue;
+    if (!/(?:localStorage|sessionStorage|Storage)/.test(raw)) continue;
     const { stripped, masked } = analyzeJsTsSource(raw, {
       jsx: f.relPath.endsWith(".tsx"),
     });
-    const constMap = new Map();
-    for (const m of stripped.matchAll(constRe)) {
-      if (masked[m.index] === stripped[m.index])
-        constMap.set(m[1], m[2] ?? m[3] ?? m[4]);
+    const constMap = collectConstStringMap(stripped, masked);
+    const constArrayMap = new Map();
+    for (const m of masked.matchAll(
+      /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=]+)?=\s*\[/g,
+    )) {
+      const o = m.index + m[0].length - 1;
+      const c = findBalanced(masked, o, "[", "]");
+      if (c > o) constArrayMap.set(m[1], stripped.slice(o, c + 1));
     }
     const aliases = new Set(["localStorage", "sessionStorage"]);
     for (const m of masked.matchAll(aliasRe)) aliases.add(m[1]);
+    const setItemAliases = new Set();
+    for (const m of stripped.matchAll(PROTO_ALIAS_RE)) {
+      if (masked[m.index] === stripped[m.index]) setItemAliases.add(m[1]);
+    }
+    for (const m of masked.matchAll(PROTO_DESTRUCT_RE)) {
+      setItemAliases.add(m[1] ?? "setItem");
+    }
     const ap = [...aliases].map(escapeRegex).join("|");
     const flag = (expr, idx, kind) => {
       const hit = extractKeyParts(expr, constMap).find(isSensitiveStorageKey);
       if (hit) {
-        const loc = `${f.relPath}:${lineAt(raw, idx)}`;
-        err(R_TOK, loc, `Forbidden ${kind} ${JSON.stringify(hit)} (#2166).`);
+        err(
+          R_TOK,
+          `${f.relPath}:${lineAt(raw, idx)}`,
+          `Forbidden ${kind} ${JSON.stringify(hit)} (#2166).`,
+        );
       }
+    };
+    const callArgs = (open) => {
+      const close = findBalanced(masked, open, "(", ")");
+      return close < 0
+        ? null
+        : splitTopLevelOp(stripped.slice(open + 1, close), ",");
     };
 
     const openRe = new RegExp(
@@ -842,6 +458,7 @@ function scanStorageWrites({ webFiles, err, metrics }) {
         if (args.length >= 2) flag(args[0].trim(), m.index, "setItem");
       }
     }
+
     const propRe = new RegExp(
       `\\b(?:${ap})\\s*\\.\\s*([A-Za-z_$]\\w*)\\s*=(?!=)`,
       "g",
@@ -849,9 +466,77 @@ function scanStorageWrites({ webFiles, err, metrics }) {
     for (const m of masked.matchAll(propRe)) {
       writes += 1;
       if (isSensitiveStorageKey(m[1])) {
-        const loc = `${f.relPath}:${lineAt(raw, m.index)}`;
-        err(R_TOK, loc, `Forbidden property \`${m[1]}\` (#2166).`);
+        err(
+          R_TOK,
+          `${f.relPath}:${lineAt(raw, m.index)}`,
+          `Forbidden property \`${m[1]}\` (#2166).`,
+        );
       }
+    }
+
+    const handleInvoke = (method, openParen, matchIdx, label) => {
+      const args = callArgs(openParen);
+      if (!args) return;
+      writes += 1;
+      if (method === "call" && args.length >= 3) {
+        flag(args[1].trim(), matchIdx, `${label}.call`);
+      } else if (method === "apply" && args.length >= 2) {
+        const keyExpr = extractApplyFirstArg(args[1].trim(), constArrayMap);
+        if (keyExpr) flag(keyExpr, matchIdx, `${label}.apply`);
+      }
+    };
+
+    const fnTargets = [
+      `${PROTO_PREFIX}\\s*\\.\\s*setItem`,
+      `(?:${ap})\\s*\\.\\s*setItem`,
+      ...[...setItemAliases].map(escapeRegex),
+    ].join("|");
+    const protoRe = new RegExp(
+      `\\b(?:${fnTargets})\\s*\\.\\s*(call|apply)\\s*\\(`,
+      "g",
+    );
+    for (const m of masked.matchAll(protoRe)) {
+      const prev = masked.slice(0, m.index).trimEnd();
+      if (
+        prev.endsWith(".") &&
+        !/\b(?:window|globalThis|self)\s*\.$/.test(prev)
+      )
+        continue;
+      handleInvoke(
+        m[1],
+        m.index + m[0].length - 1,
+        m.index,
+        "Storage.prototype.setItem",
+      );
+    }
+
+    for (const m of masked.matchAll(PROTO_BRACKET_START_RE)) {
+      const bOpen = m.index + m[0].length - 1;
+      const bClose = findBalanced(masked, bOpen, "[", "]");
+      if (
+        bClose < 0 ||
+        unquoteJsString(stripped.slice(bOpen + 1, bClose)) !== "setItem"
+      )
+        continue;
+      const tail = masked.slice(bClose + 1).match(/^\s*\.\s*(call|apply)\s*\(/);
+      if (tail)
+        handleInvoke(
+          tail[1],
+          bClose + 1 + tail[0].length - 1,
+          m.index,
+          "Storage.prototype.setItem",
+        );
+    }
+
+    for (const m of masked.matchAll(/\bReflect\s*\.\s*apply\s*\(/g)) {
+      const args = callArgs(m.index + m[0].length - 1);
+      if (!args || args.length < 3) continue;
+      if (!isStorageSetItemFn(args[0].trim(), aliases, setItemAliases))
+        continue;
+      writes += 1;
+      const keyExpr = extractApplyFirstArg(args[2].trim(), constArrayMap);
+      if (keyExpr)
+        flag(keyExpr, m.index, "Reflect.apply(Storage.prototype.setItem)");
     }
   }
   metrics.storageWritesScanned = writes;
@@ -883,6 +568,7 @@ function checkLogoutWiring({ repoRoot, err, metrics }) {
       "clearTeamHubQueries queryClient.clear clearLocalAuthenticatedStorage";
     if (!hasCalls(cst, st)) fail(REL.authState, "State cleanup broken.");
   }
+
   const prefKeys = load(REL.prefKeys);
   if (prefKeys !== null) {
     const ca = fn(prefKeys, "clearAccountPreferenceKeys");
@@ -899,6 +585,7 @@ function checkLogoutWiring({ repoRoot, err, metrics }) {
       /\.removeItem\s*\(/.test(rp.liveCodeBody);
     if (!okCa || !okRp) fail(REL.prefKeys, "Preference-prefix sweep broken.");
   }
+
   const useLogout = load(REL.useLogout);
   if (useLogout !== null) {
     const lg = fn(useLogout, "useLogout");
@@ -906,13 +593,29 @@ function checkLogoutWiring({ repoRoot, err, metrics }) {
       "browserRoomMessageOutbox.clearAccount clearInterruptedPage clearTeamHubQueries queryClient.clear clearLocalAuthenticatedStorage deleteRoomDocumentLocalCopies announceTeamHubAuthenticationRequired";
     const postRe = /client\.api\.POST\s*\(\s*["']\/v0\/auth\/logout["']\s*\)/;
     const impRe = /import\s*\(\s*["']\.\/local-authenticated-state["']\s*\)/;
+    const signOutMatch = lg?.liveCodeBody.match(
+      /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=]+)?=\s*beginTeamHubSignOut\s*\(\s*\)/,
+    );
+    const finallyBlocks = extractFinallyBlocks(lg);
+    const endSignOutRe = signOutMatch
+      ? new RegExp(`\\b${escapeRegex(signOutMatch[1])}\\s*\\(`)
+      : null;
+    const hasFinallyRelease = Boolean(
+      endSignOutRe && finallyBlocks.some((block) => endSignOutRe.test(block)),
+    );
     if (
       !hasLiveRawMatch(lg, postRe) ||
       !hasLiveRawMatch(lg, impRe) ||
-      !hasCalls(lg, calls)
-    )
-      fail(REL.useLogout, "useLogout() detached storage/outbox/doc cleanup.");
+      !hasCalls(lg, calls) ||
+      !hasFinallyRelease
+    ) {
+      fail(
+        REL.useLogout,
+        "useLogout() detached storage/outbox/doc cleanup or finally sign-out release.",
+      );
+    }
   }
+
   const authRt = load(REL.authRuntime);
   if (authRt !== null) {
     const rt = fn(authRt, "startTeamHubAuthenticationRuntime");
