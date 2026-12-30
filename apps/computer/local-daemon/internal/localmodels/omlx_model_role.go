@@ -12,6 +12,8 @@ import (
 // identifiers never alias across roles.
 type LocalModelRole uint8
 
+// LocalModelRole values classify a local model target as unspecified (any role),
+// primary chat/VLM, or auxiliary non-chat.
 const (
 	LocalModelRoleUnspecified LocalModelRole = iota
 	LocalModelRoleChat
