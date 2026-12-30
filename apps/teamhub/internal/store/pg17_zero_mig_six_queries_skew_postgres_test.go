@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -116,8 +117,8 @@ INSERT INTO room_events(event_id,tenant_id,room_id,room_seq,event_type,actor_id,
 SELECT 'ze'||i,'t_a','z'||i,1,'message.created','h_a1','zm'||i,'{}' FROM generate_series(1,%[1]d)i;
 INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,created_at,segments,message_kind,room_seq)
 SELECT 'zm'||i,'t_a','z'||i,'h_a1','hello',timestamptz '2026-12-01T00:00:00Z','[{"type":"text","text":"hello"}]'::jsonb,'conversation',1 FROM generate_series(1,%[1]d)i;
-INSERT INTO work_items(id,tenant_id,number,kind,title,description,priority,state,created_by_actor_id,updated_by_actor_id)
-SELECT 'zw'||i,'t_a',1000+i,'issue','test','','medium','open','h_a1','h_a1' FROM generate_series(1,%[1]d)i;
+INSERT INTO work_items(id,tenant_id,number,kind,title,description,priority,state,created_by_actor_id,updated_by_actor_id,created_at,updated_at)
+SELECT 'zw'||i,'t_a',1000+i,'issue','test','','medium','open','h_a1','h_a1',timestamptz '2026-12-01T00:00:00Z',timestamptz '2026-12-01T00:00:00Z' FROM generate_series(1,%[1]d)i;
 INSERT INTO voice_sessions(id,tenant_id,room_id,created_by_actor_id,status,provider_room_name,participant_identity,created_at,updated_at,closed_at,purpose,live_agent_actor_id)
 SELECT 'zv'||i,'t_a','z'||i,'h_a1','closed','zp'||i,'zi'||i,timestamptz '2026-12-01T00:00:00Z',timestamptz '2026-12-01T00:00:00Z',timestamptz '2026-12-02T00:00:00Z','chat_live','ag_a1' FROM generate_series(1,%[1]d)i;
 INSERT INTO voice_live_tasks(work_item_id,room_id,owner_actor_id,home_room_id,ordinal,voice_session_id,goal,surface)
@@ -552,10 +553,10 @@ SELECT 'wi_' || g, 't_' || ((g - 1) % 5 + 1), g, CASE WHEN g % 3 = 0 THEN 'task'
        'h_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1),
        timestamptz '2026-12-01T00:00:00Z' + (g * interval '30 seconds'), timestamptz '2026-12-01T00:00:00Z' + (g * interval '30 seconds')
 FROM generate_series(1, 8000) g;
-INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id) VALUES
-  ('wi_q1','t_1',90001,'issue','Q1','','medium','open','h_1','h_1'),
-  ('wi_q2','t_1',90002,'issue','Q2','','medium','open','h_1','h_1'),
-  ('wi_q3','t_1',90003,'issue','Q3','','medium','open','h_1','h_1');
+INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id, created_at, updated_at) VALUES
+  ('wi_q1','t_1',90001,'issue','Q1','','medium','open','h_1','h_1',timestamptz '2026-12-04T00:01:00Z',timestamptz '2026-12-04T00:01:00Z'),
+  ('wi_q2','t_1',90002,'issue','Q2','','medium','open','h_1','h_1',timestamptz '2026-12-04T00:02:00Z',timestamptz '2026-12-04T00:02:00Z'),
+  ('wi_q3','t_1',90003,'issue','Q3','','medium','open','h_1','h_1',timestamptz '2026-12-04T00:03:00Z',timestamptz '2026-12-04T00:03:00Z');
 INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id)
 SELECT 'wi_' || g, 't_' || ((g - 1) % 5 + 1), 'origin', 'r_' || ((((g - 1) % 24) * 5) + ((g - 1) % 5) + 1), 'h_' || ((g - 1) % 5 + 1) FROM generate_series(1, 8000) g
 UNION ALL VALUES ('wi_q1','t_1','origin','r_quiet','h_1'),('wi_q2','t_1','origin','r_quiet','h_1'),('wi_q3','t_1','origin','r_quiet','h_1');
@@ -564,8 +565,8 @@ SELECT 'wi_' || g, 't_' || ((g - 1) % 5 + 1),
        CASE WHEN g <= 250 AND (g - 1) % 5 = 0 THEN 'ag_1' ELSE 'ag_' || ((((g - 1) % 20) * 5) + ((g - 1) % 5) + 1) END,
        'h_' || ((g - 1) % 5 + 1) FROM generate_series(1, 4000) g;
 
-INSERT INTO work_items(id,tenant_id,number,kind,title,description,priority,state,created_by_actor_id,updated_by_actor_id)
-SELECT 'zwi'||i,'t_1',100000+i,'issue','test','','medium','open','h_1','h_1' FROM generate_series(1,64000)i;
+INSERT INTO work_items(id,tenant_id,number,kind,title,description,priority,state,created_by_actor_id,updated_by_actor_id,created_at,updated_at)
+SELECT 'zwi'||i,'t_1',100000+i,'issue','test','','medium','open','h_1','h_1',timestamptz '2026-12-20T00:00:00Z'+(i*interval '1 second'),timestamptz '2026-12-20T00:00:00Z'+(i*interval '1 second') FROM generate_series(1,64000)i;
 INSERT INTO work_item_room_links(work_item_id,tenant_id,link_type,room_id,linked_by_actor_id)
 SELECT 'zwi'||i,'t_1','origin','r_1','h_1' FROM generate_series(1,64000)i;
 COMMIT;
@@ -580,6 +581,10 @@ ANALYZE;
 		}
 		defer conn.Release()
 
+		var hotCursorUpdatedAt pgtype.Timestamptz
+		if err := conn.QueryRow(ctx, "SELECT updated_at FROM work_items WHERE id = 'zwi50000'").Scan(&hotCursorUpdatedAt); err != nil {
+			t.Fatalf("load hot_room_cursor updated_at: %v", err)
+		}
 		q := store.New(pool)
 		bt := []string{"text", "boolean", "text", "text", "text", "boolean", "int", "timestamptz", "text", "int"}
 		lt := []string{"text", "boolean", "boolean", "int", "timestamptz", "text", "int", "text", "text", "text"}
@@ -591,7 +596,7 @@ ANALYZE;
 		}{
 			{"hot_room_no_peer", p5{TenantID: "t_1", AccountID: "acct_1", RoomID: "r_1", PageLimit: 25}},
 			{"hot_room_with_peer", p5{TenantID: "t_1", AccountID: "acct_1", RoomID: "r_1", PeerActorID: "ag_1", PageLimit: 25}},
-			{"hot_room_cursor", p5{TenantID: "t_1", AccountID: "acct_1", RoomID: "r_1", HasCursor: true, CursorRank: 2, CursorUpdatedAt: zm6TS("2026-12-30T00:00:00Z"), CursorID: "zwi50000", PageLimit: 25}},
+			{"hot_room_cursor", p5{TenantID: "t_1", AccountID: "acct_1", RoomID: "r_1", HasCursor: true, CursorRank: 2, CursorUpdatedAt: hotCursorUpdatedAt, CursorID: "zwi50000", PageLimit: 25}},
 			{"quiet_room_on_72k", p5{TenantID: "t_1", AccountID: "acct_1", RoomID: "r_quiet", PageLimit: 25}},
 		} {
 			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.ListWorkItemsForRoom(ctx, tc.p) })
@@ -705,7 +710,7 @@ INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, acto
 INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) VALUES
   ('r_p','t_n','h_np','member','h_ng','ep_np_p'),('r_p','t_n','h_npc','member','h_ng','ep_npc_p'),('r_c','t_n','h_npc','member','h_ng','ep_npc_c'),('r_g','t_n','h_ng','owner','h_ng','ep_ng_g');
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_w_' || i, 't_n', 'W ' || i, 'h_ng' FROM generate_series(1, 20000) i;
-INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id) SELECT 'wi_w_' || i, 't_n', i, 'task', 'W ' || i, '', 'medium', 'open', 'h_ng', 'h_ng' FROM generate_series(1, 20000) i;
+INSERT INTO work_items(id, tenant_id, number, kind, title, description, priority, state, created_by_actor_id, updated_by_actor_id, created_at, updated_at) SELECT 'wi_w_' || i, 't_n', i, 'task', 'W ' || i, '', 'medium', 'open', 'h_ng', 'h_ng', timestamptz '2026-12-01T00:00:00Z', timestamptz '2026-12-01T00:00:00Z' FROM generate_series(1, 20000) i;
 INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id) SELECT 'wi_w_' || i, 't_n', 'work', 'r_w_' || i, 'h_ng' FROM generate_series(1, 20000) i;
 INSERT INTO actors(id, tenant_id, kind, display_name, account_id) SELECT 'h_s_' || i, 't_s_' || i, 'human', 'S ' || i, 'acct_s_' || i FROM generate_series(1, 8) i;
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) SELECT 'r_s_' || i, 't_s_' || i, 'S ' || i, 'h_s_' || i FROM generate_series(1, 8) i;
