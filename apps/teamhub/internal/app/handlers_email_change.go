@@ -11,6 +11,9 @@ import (
 )
 
 func (a *App) changeEmail(c *gin.Context) {
+	if !a.requireJSONContentType(c) {
+		return
+	}
 	principal := currentPrincipal(c)
 	var request httpapi.EmailChangeRequest
 	if err := decodeJSON(c, &request); err != nil || request.CurrentPassword == nil || request.NewEmail == "" {

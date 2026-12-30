@@ -413,8 +413,19 @@ func TestDocumentPreviewDedicatedListenerIsolatesOriginAndFailsClosedOnMain(t *t
 		if method == http.MethodGet && string(body) != "<h1>browser-grade preview</h1>" {
 			t.Fatalf("isolated preview body=%q", body)
 		}
-		if got := headers.Get("Content-Security-Policy"); got != "" {
-			t.Fatalf("%s isolated preview unexpectedly set CSP=%q", method, got)
+		csp := headers.Get("Content-Security-Policy")
+		if strings.Contains(csp, "sandbox") {
+			t.Fatalf("%s isolated preview unexpectedly kept sandbox CSP=%q", method, csp)
+		}
+		for _, directive := range []string{
+			"object-src 'none'",
+			"base-uri 'none'",
+			"form-action 'none'",
+			"frame-ancestors http://localhost:3000",
+		} {
+			if !strings.Contains(csp, directive) {
+				t.Fatalf("%s isolated preview CSP missing %q: %q", method, directive, csp)
+			}
 		}
 		if got := headers.Get("Permissions-Policy"); !strings.Contains(got, "camera=()") || !strings.Contains(got, "usb=()") {
 			t.Fatalf("%s isolated preview missing hardened Permissions-Policy=%q", method, got)

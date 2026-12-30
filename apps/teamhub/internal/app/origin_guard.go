@@ -1,0 +1,171 @@
+package app
+
+import (
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+)
+
+// extractSingleOrigin inspects every Origin header line on h. It distinguishes
+// an absent Origin header (present=false) from a single present value (even if
+// blank or whitespace) and duplicate Origin headers (multiple=true, which must
+// fail closed).
+func extractSingleOrigin(h http.Header) (origin string, present bool, multiple bool) {
+	vals := h.Values("Origin")
+	switch len(vals) {
+	case 0:
+		return "", false, false
+	case 1:
+		return vals[0], true, false
+	default:
+		return "", true, true
+	}
+}
+
+func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	rawOrigin, present, multiple := extractSingleOrigin(r.Header)
+	if !present {
+		return true
+	}
+	if multiple {
+		return false
+	}
+	origin := strings.TrimSpace(rawOrigin)
+	if origin == "" || strings.HasSuffix(origin, "/") || config.OriginHostHasTrailingDot(origin) {
+		return false
+	}
+	canonicalOrigin, err := config.ParseOrigin(origin)
+	if err != nil {
+		return false
+	}
+	if a.cfg.HasDistinctDocumentPreviewOrigin() {
+		if blockedPreview, err := config.ParseOrigin(a.cfg.DocumentPreviewPublicOrigin); err == nil && canonicalOrigin == blockedPreview {
+			return false
+		}
+	}
+	if a.originMatchesRequestAuthority(r, canonicalOrigin) {
+		return true
+	}
+	if a.cfg.PublicWebURL != "" {
+		if webOrigin, err := config.ParseOrigin(a.cfg.PublicWebURL); err == nil && canonicalOrigin == webOrigin {
+			return true
+		}
+	}
+	for _, rawAllowed := range a.cfg.CORSAllowedOrigins {
+		allowedOrigins, err := config.ParseCORSAllowedOrigins(rawAllowed)
+		if err != nil {
+			continue
+		}
+		for _, allowedOrigin := range allowedOrigins {
+			if canonicalOrigin == allowedOrigin {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isTrustedProxyRequest reports whether the request's direct TCP peer falls
+// within one of the configured TrustedProxies CIDRs.
+func isTrustedProxyRequest(r *http.Request, trustedCIDRs []string) bool {
+	if r == nil || len(trustedCIDRs) == 0 {
+		return false
+	}
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peer = r.RemoteAddr
+	}
+	peerIP, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(peer), "[]"))
+	if err != nil {
+		return false
+	}
+	unmapped := peerIP.Unmap()
+	for _, value := range trustedCIDRs {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err == nil && (prefix.Contains(peerIP) || prefix.Contains(unmapped)) {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardedProtoTrustedHop returns the rightmost non-empty comma-delimited hop
+// from X-Forwarded-Proto, matching middleware.go's right-to-left trusted-proxy
+// resolution so a client-supplied leading value (e.g. "https, http") cannot
+// spoof HTTPS when a trusted proxy appends the observed client scheme.
+func forwardedProtoTrustedHop(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	values := r.Header.Values("X-Forwarded-Proto")
+	for i := len(values) - 1; i >= 0; i-- {
+		parts := strings.Split(values[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if hop := strings.TrimSpace(parts[j]); hop != "" {
+				return hop
+			}
+		}
+	}
+	return ""
+}
+
+// canonicalOriginHost lowercases host and strips the default port for scheme
+// (:80 for http, :443 for https) so explicit default ports compare equal.
+func canonicalOriginHost(scheme, host string) (string, bool) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return "", false
+	}
+	schemeLower := strings.ToLower(scheme)
+	parsed, err := url.Parse(schemeLower + "://" + trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	hostname := strings.ToLower(parsed.Hostname())
+	if hostname == "" {
+		return "", false
+	}
+	port := parsed.Port()
+	if (schemeLower == "http" && port == "80") || (schemeLower == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(hostname, port), true
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]", true
+	}
+	return hostname, true
+}
+
+// requireJSONContentType enforces a single application/json Content-Type header
+// (with optional parameters such as charset=utf-8) so CORS-safelisted simple
+// POST types (text/plain, application/x-www-form-urlencoded, multipart/form-data)
+// cannot bypass preflight to reach JSON auth mutation endpoints.
+func (a *App) requireJSONContentType(c *gin.Context) bool {
+	if c.Request == nil {
+		a.writeError(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json")
+		return false
+	}
+	values := c.Request.Header.Values("Content-Type")
+	if len(values) != 1 {
+		a.writeError(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json")
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(values[0]))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		a.writeError(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json")
+		return false
+	}
+	return true
+}

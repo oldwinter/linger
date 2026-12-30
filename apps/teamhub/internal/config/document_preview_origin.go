@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/publicsuffix"
 )
@@ -25,12 +26,11 @@ func NormalizeHostname(host string) string {
 }
 
 func normalizeHostnameStrict(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if raw == "" || strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return "", false
 	}
-	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
-		inner, ok := strings.CutPrefix(trimmed, "[")
+	if strings.HasPrefix(raw, "[") || strings.HasSuffix(raw, "]") {
+		inner, ok := strings.CutPrefix(raw, "[")
 		if !ok {
 			return "", false
 		}
@@ -39,21 +39,21 @@ func normalizeHostnameStrict(raw string) (string, bool) {
 			return "", false
 		}
 		addr, err := netip.ParseAddr(inner)
-		if err != nil || !addr.Is6() || addr.Zone() != "" {
+		if err != nil || !addr.Is6() || addr.Zone() != "" || addr.Is4In6() {
 			return "", false
 		}
 		return addr.String(), true
 	}
-	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		if addr.Zone() != "" {
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		if addr.Zone() != "" || addr.Is4In6() {
 			return "", false
 		}
 		return addr.String(), true
 	}
-	if strings.HasSuffix(trimmed, "..") {
+	if strings.HasSuffix(raw, "..") {
 		return "", false
 	}
-	candidate, hadTrailingDot := strings.CutSuffix(trimmed, ".")
+	candidate, _ := strings.CutSuffix(raw, ".")
 	if candidate == "" || strings.HasPrefix(candidate, ".") || strings.Contains(candidate, "..") {
 		return "", false
 	}
@@ -73,13 +73,54 @@ func normalizeHostnameStrict(raw string) (string, bool) {
 		normalized.WriteByte(b)
 	}
 	lower := normalized.String()
-	// Reject IP literals disguised with a trailing DNS root dot (e.g. "127.0.0.1.").
-	if hadTrailingDot {
-		if _, err := netip.ParseAddr(lower); err == nil {
-			return "", false
-		}
+	// Reject WHATWG ends-in-a-number hostnames (octal/hex/shortened/integer IPv4
+	// forms such as 0177.0.0.1, 127.1, 0x7f000001, 2130706433, 0x7f.1, 0177.1,
+	// 127.0.0.01, and trailing-dot IP literals such as 127.0.0.1. or 0177.0.0.1.).
+	if endsInNumberHostname(lower) {
+		return "", false
 	}
 	return lower, true
+}
+
+func endsInNumberHostname(lower string) bool {
+	lastLabel := lower
+	if dot := strings.LastIndexByte(lower, '.'); dot >= 0 {
+		lastLabel = lower[dot+1:]
+	}
+	if lastLabel == "" {
+		return false
+	}
+	if isAllASCIIDigits(lastLabel) {
+		return true
+	}
+	if strings.HasPrefix(lastLabel, "0x") {
+		return isAllASCIIHexDigits(lastLabel[2:])
+	}
+	return false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllASCIIHexDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isDigit := b >= '0' && b <= '9'
+		isHexLower := b >= 'a' && b <= 'f'
+		if !isDigit && !isHexLower {
+			return false
+		}
+	}
+	return true
 }
 
 // OriginHostHasTrailingDot reports whether raw is an HTTP(S) origin whose raw
@@ -89,7 +130,7 @@ func OriginHostHasTrailingDot(raw string) bool {
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	return strings.HasSuffix(strings.TrimSpace(parsed.Hostname()), ".")
+	return strings.HasSuffix(parsed.Hostname(), ".")
 }
 
 func parseOriginURL(raw string) (*url.URL, string, bool) {
@@ -257,6 +298,10 @@ func originsAreIsolated(preview, other *url.URL) bool {
 
 	previewAddr, previewIsIP := parseUnmappedIP(previewHost)
 	otherAddr, otherIsIP := parseUnmappedIP(otherHost)
+
+	if (previewIsIP && previewAddr.IsUnspecified()) || (otherIsIP && otherAddr.IsUnspecified()) {
+		return false
+	}
 
 	if previewIsIP && otherIsIP {
 		// HTTP cookies are scoped by host rather than port; identical IP

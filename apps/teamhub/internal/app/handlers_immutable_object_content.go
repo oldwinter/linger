@@ -47,12 +47,11 @@ func (a *App) writeImmutableObjectContentWithHeaders(
 	content immutableObjectContent,
 	writeHeaders func(*gin.Context, immutableObjectContent),
 ) {
-	writeHeaders(c, content)
 	etag := `"` + content.sha256 + `"`
 	requestedRange := strings.TrimSpace(c.GetHeader("Range"))
 	ifRange := strings.TrimSpace(c.GetHeader("If-Range"))
 	if requestedRange == "" || (ifRange != "" && ifRange != etag) {
-		a.streamFullImmutableObjectContent(c, content)
+		a.streamFullImmutableObjectContent(c, content, writeHeaders)
 		return
 	}
 
@@ -69,6 +68,7 @@ func (a *App) writeImmutableObjectContentWithHeaders(
 		return
 	}
 	defer file.Close()
+	writeHeaders(c, content)
 	c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", interval.start, interval.end, content.sizeBytes))
 	c.Header("Content-Length", strconv.FormatInt(length, 10))
 	c.Status(http.StatusPartialContent)
@@ -77,12 +77,17 @@ func (a *App) writeImmutableObjectContentWithHeaders(
 	}
 }
 
-func (a *App) streamFullImmutableObjectContent(c *gin.Context, content immutableObjectContent) {
+func (a *App) streamFullImmutableObjectContent(
+	c *gin.Context,
+	content immutableObjectContent,
+	writeHeaders func(*gin.Context, immutableObjectContent),
+) {
 	file, err := a.artifacts.Open(c.Request.Context(), content.objectKey)
 	if a.writeArtifactOpenError(c, "open immutable object content", err) {
 		return
 	}
 	defer file.Close()
+	writeHeaders(c, content)
 	c.Header("Content-Length", strconv.FormatInt(content.sizeBytes, 10))
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, file); err != nil && !errors.Is(err, context.Canceled) {

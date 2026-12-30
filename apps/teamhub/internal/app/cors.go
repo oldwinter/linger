@@ -24,9 +24,10 @@ func (a *App) cors() gin.HandlerFunc {
 	// Never grant credentialed CORS access to a dedicated document preview
 	// origin, even if a local or custom allowlist contains it or the preview
 	// origin fails full cross-site isolation. Also block state-changing
-	// cross-origin or opaque-origin (`Origin: null`, emitted by same-site form
-	// POSTs under `Referrer-Policy: no-referrer` or sandboxed frames) requests
-	// carrying the session cookie.
+	// cross-origin, duplicate-Origin, blank-Origin, malformed-Origin, or
+	// opaque-origin (`Origin: null`) requests regardless of whether a session
+	// cookie is present (preventing cookie-less Login CSRF as well as
+	// authenticated CSRF).
 	blockedPreviewOrigin := ""
 	if a.cfg.HasDistinctDocumentPreviewOrigin() {
 		if previewOrigin, err := config.ParseOrigin(a.cfg.DocumentPreviewPublicOrigin); err == nil {
@@ -53,23 +54,26 @@ func (a *App) cors() gin.HandlerFunc {
 		c.Abort()
 	}
 	return func(c *gin.Context) {
-		origin := strings.TrimSpace(c.GetHeader("Origin"))
-		if origin == "" {
+		rawOrigin, originPresent, multipleOrigins := extractSingleOrigin(c.Request.Header)
+		if !originPresent {
 			c.Next()
 			return
 		}
 		isSafeMethod := c.Request.Method == http.MethodGet ||
 			c.Request.Method == http.MethodHead ||
 			c.Request.Method == http.MethodOptions
-		hasSessionCookie := false
-		if a.cfg.CookieName != "" {
-			if value, err := c.Cookie(a.cfg.CookieName); err == nil && value != "" {
-				hasSessionCookie = true
+		if multipleOrigins {
+			if !isSafeMethod {
+				rejectCrossOriginMutation(c)
+				return
 			}
+			c.Next()
+			return
 		}
+		origin := strings.TrimSpace(rawOrigin)
 		canonicalOrigin, err := config.ParseOrigin(origin)
 		if err != nil {
-			if !isSafeMethod && hasSessionCookie {
+			if !isSafeMethod {
 				rejectCrossOriginMutation(c)
 				return
 			}
@@ -85,14 +89,15 @@ func (a *App) cors() gin.HandlerFunc {
 			return
 		}
 		hasTrailingDot := config.OriginHostHasTrailingDot(origin)
-		if !isSafeMethod && hasSessionCookie {
+		hasTrailingSlash := strings.HasSuffix(origin, "/")
+		if !isSafeMethod {
 			_, trusted := trustedMutationOrigins[canonicalOrigin]
-			if hasTrailingDot || (!trusted && !a.originMatchesRequestAuthority(c.Request, canonicalOrigin)) {
+			if hasTrailingDot || hasTrailingSlash || (!trusted && !a.originMatchesRequestAuthority(c.Request, canonicalOrigin)) {
 				rejectCrossOriginMutation(c)
 				return
 			}
 		}
-		if hasTrailingDot || strings.HasSuffix(origin, "/") {
+		if hasTrailingDot || hasTrailingSlash {
 			c.Next()
 			return
 		}
@@ -135,7 +140,7 @@ func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string, trus
 		return false
 	}
 	reqScheme := "http"
-	if r.TLS != nil || (isTrustedProxyRequest(r, trustedProxies) && strings.EqualFold(forwardedProtoFirstHop(r), "https")) {
+	if r.TLS != nil || (isTrustedProxyRequest(r, trustedProxies) && strings.EqualFold(forwardedProtoTrustedHop(r), "https")) {
 		reqScheme = "https"
 	}
 	return strings.EqualFold(parsed.Scheme, reqScheme)

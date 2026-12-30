@@ -12,6 +12,9 @@ import (
 )
 
 func (a *App) changePassword(c *gin.Context) {
+	if !a.requireJSONContentType(c) {
+		return
+	}
 	principal := currentPrincipal(c)
 	var request httpapi.PasswordChangeRequest
 	if err := decodeJSON(c, &request); err != nil || request.CurrentPassword == nil || request.NewPassword == nil {

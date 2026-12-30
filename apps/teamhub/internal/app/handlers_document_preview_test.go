@@ -131,8 +131,19 @@ func TestDocumentPreviewIsolatedHeadersRelaxSandboxAndRetainSafeGuards(t *testin
 	if _, err := response.WriteString("<!doctype html><html><body>ok</body></html>"); err != nil {
 		t.Fatal(err)
 	}
-	if csp := response.Header().Get("Content-Security-Policy"); csp != "" {
-		t.Fatalf("isolated preview must omit sandbox CSP, got %q", csp)
+	csp := response.Header().Get("Content-Security-Policy")
+	if strings.Contains(csp, "sandbox") || strings.Contains(csp, "script-src 'none'") {
+		t.Fatalf("isolated preview must not apply sandbox or script-src 'none', got %q", csp)
+	}
+	for _, directive := range []string{
+		"object-src 'none'",
+		"base-uri 'none'",
+		"form-action 'none'",
+		"frame-ancestors 'none'",
+	} {
+		if !strings.Contains(csp, directive) {
+			t.Fatalf("isolated preview CSP missing %q: %q", directive, csp)
+		}
 	}
 	pp := response.Header().Get("Permissions-Policy")
 	for _, directive := range []string{
@@ -239,16 +250,23 @@ func TestDedicatedListenerIsolatedPreviewHostGuard(t *testing.T) {
 		t.Fatal("unisolated preview origin must fail closed to sandbox")
 	}
 
-	// Trailing-dot and multi-dot Host headers must fail closed to sandbox CSP.
+	// Trailing-dot, multi-dot, whitespace-padded, and control-char Host headers
+	// must all fail closed to sandbox CSP.
 	for _, trailingHost := range []string{
 		"preview.example-usercontent.test.",
 		"preview.example-usercontent.test.:443",
 		"preview.example-usercontent.test..",
+		"preview.example-usercontent.test. :443",
+		"preview.example-usercontent.test . :443",
+		" preview.example-usercontent.test.:443",
+		" preview.example-usercontent.test:443",
+		"preview.example-usercontent.test:443 ",
+		"preview.example-usercontent.test\t:443",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "https://preview.example-usercontent.test/v0/document-previews/tok/index.html", nil)
 		req.Host = trailingHost
 		if remote.dedicatedListenerServesIsolatedPreview(req) {
-			t.Fatalf("dedicated preview listener must fail closed on trailing-dot Host %q", trailingHost)
+			t.Fatalf("dedicated preview listener must fail closed on malformed Host %q", trailingHost)
 		}
 	}
 
@@ -328,6 +346,84 @@ func TestDocumentPreviewRoutesExposeOnlyReadOnlyPreviewAndHealth(t *testing.T) {
 			if body := strings.TrimSpace(rec.Body.String()); body != `{"status":"ok"}` {
 				t.Fatalf("GET /healthz body=%q want=%q", body, `{"status":"ok"}`)
 			}
+		}
+	}
+}
+
+func TestDocumentPreviewCSPEmitsDefenseInDepthAndFrameAncestorsAcrossMediaTypes(t *testing.T) {
+	t.Parallel()
+
+	configuredApp := &App{cfg: config.ForTest(func(c *config.Config) {
+		c.PublicWebURL = "https://app.example.com"
+		c.CORSAllowedOrigins = []string{
+			"https://app.example.com",
+			"https://preview.other-domain.net",
+			"*",
+		}
+		c.DocumentPreviewPublicOrigin = "https://preview.other-domain.net"
+	})}
+
+	mediaCases := []struct {
+		filename  string
+		mediaType string
+	}{
+		{"index.html", "text/html"},
+		{"evil.svg", "image/svg+xml"},
+		{"evil.xhtml", "application/xhtml+xml"},
+		{"evil.xml", "application/xml"},
+		{"evil.htm", "application/octet-stream"},
+	}
+
+	for _, tc := range mediaCases {
+		t.Run("isolated_"+tc.filename, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			configuredApp.writeIsolatedDocumentPreviewHeaders(ctx, immutableObjectContent{
+				filename: tc.filename, mediaType: tc.mediaType, sha256: strings.Repeat("d", 64), sizeBytes: 64,
+			})
+			csp := rec.Header().Get("Content-Security-Policy")
+			want := "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://app.example.com"
+			if csp != want {
+				t.Fatalf("isolated CSP for %s = %q, want %q", tc.filename, csp, want)
+			}
+			if strings.Contains(csp, "preview.other-domain.net") || strings.Contains(csp, "*") || strings.Contains(csp, "script-src 'none'") {
+				t.Fatalf("isolated CSP leaked disallowed token: %q", csp)
+			}
+		})
+
+		t.Run("non_isolated_"+tc.filename, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			configuredApp.writeDocumentPreviewHeaders(ctx, immutableObjectContent{
+				filename: tc.filename, mediaType: tc.mediaType, sha256: strings.Repeat("e", 64), sizeBytes: 64,
+			})
+			csp := rec.Header().Get("Content-Security-Policy")
+			for _, required := range []string{
+				"sandbox allow-scripts;",
+				"object-src 'none';",
+				"base-uri 'none';",
+				"form-action 'none';",
+				"frame-src 'none';",
+				"frame-ancestors https://app.example.com",
+			} {
+				if !strings.Contains(csp, required) {
+					t.Fatalf("non-isolated CSP for %s missing %q: %q", tc.filename, required, csp)
+				}
+			}
+		})
+	}
+
+	// Unconfigured app falls back to frame-ancestors 'none' for both isolated and non-isolated previews.
+	unconfiguredApp := &App{}
+	for _, isolated := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		unconfiguredApp.writeDocumentPreviewHeadersForMode(ctx, immutableObjectContent{
+			filename: "index.html", mediaType: "text/html", sha256: strings.Repeat("f", 64), sizeBytes: 16,
+		}, isolated)
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.HasSuffix(csp, "frame-ancestors 'none'") {
+			t.Fatalf("unconfigured preview (isolated=%v) CSP=%q want suffix frame-ancestors 'none'", isolated, csp)
 		}
 	}
 }

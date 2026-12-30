@@ -1,0 +1,369 @@
+package app
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
+)
+
+func TestCORSRawTCPDuplicateAndBlankOriginHeadersFailClosed(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.ForTest(func(c *config.Config) {
+			c.PublicWebURL = "https://app.example.com"
+			c.DocumentPreviewPublicOrigin = "https://preview.other-domain.net"
+			c.CORSAllowedOrigins = []string{"https://app.example.com"}
+		}),
+		logger: slog.New(slog.DiscardHandler),
+	}
+	var handlerHits atomic.Int32
+	engine := gin.New()
+	engine.Use(a.requestContext(), a.cors())
+	engine.POST("/v0/auth/logout", func(c *gin.Context) {
+		handlerHits.Add(1)
+		c.Status(http.StatusNoContent)
+	})
+	engine.POST("/v0/auth/login", func(c *gin.Context) {
+		handlerHits.Add(1)
+		c.Status(http.StatusOK)
+	})
+	engine.GET("/v0/session", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	srv := httptest.NewServer(engine)
+	defer srv.Close()
+
+	sendRawHTTP := func(rawReq string) *http.Response {
+		t.Helper()
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial test server: %v", err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("write raw request: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read raw response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	originSets := []struct {
+		name  string
+		lines []string
+	}{
+		{"blank_then_preview", []string{"Origin: ", "Origin: https://preview.other-domain.net"}},
+		{"spaces_then_preview", []string{"Origin:    ", "Origin: https://preview.other-domain.net"}},
+		{"blank_then_null", []string{"Origin: ", "Origin: null"}},
+		{"allowed_then_preview", []string{"Origin: https://app.example.com", "Origin: https://preview.other-domain.net"}},
+		{"duplicate_allowed", []string{"Origin: https://app.example.com", "Origin: https://app.example.com"}},
+		{"single_blank", []string{"Origin: "}},
+		{"single_spaces", []string{"Origin:    "}},
+	}
+
+	// Non-safe endpoints (both cookie-authenticated logout and cookie-less login) must 403 without hitting handler.
+	for _, ep := range []struct {
+		path   string
+		cookie bool
+	}{
+		{"/v0/auth/logout", true},
+		{"/v0/auth/login", false},
+	} {
+		for _, os := range originSets {
+			t.Run("raw_POST_"+ep.path+"_"+os.name, func(t *testing.T) {
+				before := handlerHits.Load()
+				var b strings.Builder
+				fmt.Fprintf(&b, "POST %s HTTP/1.1\r\nHost: %s\r\n", ep.path, srv.Listener.Addr().String())
+				if ep.cookie {
+					fmt.Fprintf(&b, "Cookie: %s=session-token\r\n", a.cfg.CookieName)
+				}
+				for _, line := range os.lines {
+					b.WriteString(line + "\r\n")
+				}
+				b.WriteString("Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+				resp := sendRawHTTP(b.String())
+				if resp.StatusCode != http.StatusForbidden {
+					t.Fatalf("POST %s (%s) status=%d, want 403", ep.path, os.name, resp.StatusCode)
+				}
+				if handlerHits.Load() != before {
+					t.Fatalf("POST %s (%s) reached handler despite invalid/duplicate Origin", ep.path, os.name)
+				}
+				for _, h := range []string{
+					"Access-Control-Allow-Origin",
+					"Access-Control-Allow-Credentials",
+					"Access-Control-Allow-Methods",
+					"Access-Control-Allow-Headers",
+				} {
+					if got := resp.Header.Get(h); got != "" {
+						t.Fatalf("POST %s (%s) leaked %s=%q", ep.path, os.name, h, got)
+					}
+				}
+			})
+		}
+	}
+
+	// Safe methods (GET and OPTIONS) must never emit CORS allow headers for blank or duplicate Origin.
+	for _, method := range []string{http.MethodGet, http.MethodOptions} {
+		for _, os := range originSets {
+			t.Run("raw_"+method+"_"+os.name, func(t *testing.T) {
+				var b strings.Builder
+				fmt.Fprintf(&b, "%s /v0/session HTTP/1.1\r\nHost: %s\r\n", method, srv.Listener.Addr().String())
+				for _, line := range os.lines {
+					b.WriteString(line + "\r\n")
+				}
+				if method == http.MethodOptions {
+					b.WriteString("Access-Control-Request-Method: POST\r\n")
+				}
+				b.WriteString("Connection: close\r\n\r\n")
+				resp := sendRawHTTP(b.String())
+				if method == http.MethodOptions && resp.StatusCode == http.StatusNoContent {
+					t.Fatalf("OPTIONS (%s) unexpectedly succeeded with 204", os.name)
+				}
+				for _, h := range []string{
+					"Access-Control-Allow-Origin",
+					"Access-Control-Allow-Credentials",
+					"Access-Control-Allow-Methods",
+					"Access-Control-Allow-Headers",
+				} {
+					if got := resp.Header.Get(h); got != "" {
+						t.Fatalf("%s (%s) leaked %s=%q", method, os.name, h, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAllowHerdrCoreWSOriginDuplicateBlankAndTrustedProxyRightmostHop(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.ForTest(func(c *config.Config) {
+			c.PublicWebURL = "https://app.example.com"
+			c.DocumentPreviewPublicOrigin = "https://preview.other-domain.net"
+			c.CORSAllowedOrigins = []string{"https://app.example.com", "https://preview.other-domain.net"}
+			c.TrustedProxies = []string{"10.0.0.0/8"}
+		}),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		origins []string
+		want    bool
+	}{
+		{"absent_origin_allowed", nil, true},
+		{"single_allowed_origin", []string{"https://app.example.com"}, true},
+		{"single_blank_origin_rejected", []string{""}, false},
+		{"single_whitespace_origin_rejected", []string{"   "}, false},
+		{"dup_blank_then_evil_rejected", []string{"", "https://evil.example.org"}, false},
+		{"dup_allowed_then_evil_rejected", []string{"https://app.example.com", "https://evil.example.org"}, false},
+		{"dup_identical_allowed_rejected", []string{"https://app.example.com", "https://app.example.com"}, false},
+		{"blocked_preview_origin_rejected", []string{"https://preview.other-domain.net"}, false},
+		{"trailing_dot_origin_rejected", []string{"https://app.example.com."}, false},
+		{"non_canonical_ipv4_origin_rejected", []string{"http://0177.0.0.1:3000"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://api.example.com/v0/computers/c1/herdr-core/attach", nil)
+			req.Host = "api.example.com"
+			if tc.origins != nil {
+				req.Header["Origin"] = tc.origins
+			}
+			if got := a.allowHerdrCoreWSOrigin(req); got != tc.want {
+				t.Fatalf("allowHerdrCoreWSOrigin(%q) = %v, want %v", tc.origins, got, tc.want)
+			}
+		})
+	}
+
+	// Verify multi-header and comma-delimited X-Forwarded-Proto right-to-left hop resolution.
+	for _, tc := range []struct {
+		name   string
+		protos []string
+		want   string
+		allow  bool
+	}{
+		{"client_spoof_https_proxy_appends_http", []string{"https, http"}, "http", false},
+		{"client_spoof_http_proxy_appends_https", []string{"http, https"}, "https", true},
+		{"multi_header_https_then_http", []string{"https", "http"}, "http", false},
+		{"multi_header_http_then_https", []string{"http", "https"}, "https", true},
+		{"trailing_empty_comma_keeps_rightmost_nonempty", []string{"https, "}, "https", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://api.example.com/ws", nil)
+			req.Host = "api.example.com"
+			req.RemoteAddr = "10.1.2.3:4567"
+			req.Header.Set("Origin", "https://api.example.com")
+			req.Header["X-Forwarded-Proto"] = tc.protos
+			if got := forwardedProtoTrustedHop(req); got != tc.want {
+				t.Fatalf("forwardedProtoTrustedHop(%q) = %q, want %q", tc.protos, got, tc.want)
+			}
+			if got := a.allowHerdrCoreWSOrigin(req); got != tc.allow {
+				t.Fatalf("allowHerdrCoreWSOrigin(protos=%q) = %v, want %v", tc.protos, got, tc.allow)
+			}
+			if got := a.originMatchesRequestAuthority(req, "https://api.example.com"); got != tc.allow {
+				t.Fatalf("originMatchesRequestAuthority(protos=%q) = %v, want %v", tc.protos, got, tc.allow)
+			}
+		})
+	}
+}
+
+func TestCookielessLoginCSRFBlockedByOriginAndContentTypeGuards(t *testing.T) {
+	t.Parallel()
+
+	a := &App{
+		cfg: config.ForTest(func(c *config.Config) {
+			c.PublicWebURL = "https://app.example.com"
+			c.DocumentPreviewPublicOrigin = "https://preview.other-domain.net"
+			c.CORSAllowedOrigins = []string{"https://app.example.com"}
+			c.LocalIdentityKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
+		}),
+		localSessionNonces: localidentity.NewNonceCache(),
+		logger:             slog.New(slog.DiscardHandler),
+	}
+
+	var stubLoginHits atomic.Int32
+	stubEngine := gin.New()
+	stubEngine.Use(a.requestContext(), a.cors())
+	stubEngine.POST("/v0/auth/login", func(c *gin.Context) {
+		if !a.requireJSONContentType(c) {
+			return
+		}
+		stubLoginHits.Add(1)
+		c.Status(http.StatusOK)
+	})
+
+	// 1. Cookie-less POST /v0/auth/login with adversarial/untrusted Origins + text/plain MUST return 403.
+	badOrigins := []string{
+		"null",
+		"https://preview.example.com..",
+		"https://evil.example.org",
+		"http://127.0.0.1.:41234",
+		"https://app.example.com, https://preview.other-domain.net",
+		"https://user:pass@preview.other-domain.net",
+		"https://preview.other-domain.net/index.html",
+		"https://app.example.com/",
+		"https://app.example.com.",
+		"http://0177.0.0.1:41234",
+		"",
+	}
+	for _, origin := range badOrigins {
+		t.Run("bad_origin_"+origin, func(t *testing.T) {
+			before := stubLoginHits.Load()
+			req := httptest.NewRequest(http.MethodPost, "/v0/auth/login", strings.NewReader(`{"identifier":"a@example.com","password":"pw"}`))
+			req.Host = "api.example.com"
+			req.Header["Origin"] = []string{origin}
+			req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+			rec := httptest.NewRecorder()
+			stubEngine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("Origin=%q status=%d, want 403 (body=%s)", origin, rec.Code, rec.Body.String())
+			}
+			if stubLoginHits.Load() != before {
+				t.Fatalf("Origin=%q reached login handler", origin)
+			}
+		})
+	}
+
+	// 2. Allowed Origin (and absent Origin) with non-JSON Content-Type MUST return 415 on real auth handlers.
+	realEngine := gin.New()
+	realEngine.Use(a.requestContext(), a.cors())
+	realEngine.POST("/v0/auth/login", a.login)
+	realEngine.POST("/v0/account/password", a.changePassword)
+	realEngine.POST("/v0/account/email", a.changeEmail)
+	realEngine.POST("/v0/local/identity", a.proveLocalIdentity)
+	realEngine.POST("/v0/local/session", a.createLocalSession)
+
+	badContentTypes := []struct {
+		name   string
+		values []string
+	}{
+		{"text_plain_utf8", []string{"text/plain; charset=utf-8"}},
+		{"form_urlencoded", []string{"application/x-www-form-urlencoded"}},
+		{"multipart_form", []string{"multipart/form-data; boundary=abc"}},
+		{"missing_content_type", nil},
+		{"blank_content_type", []string{""}},
+		{"duplicate_content_type", []string{"application/json", "text/plain"}},
+	}
+	for _, origin := range []string{"https://app.example.com", ""} {
+		for _, ct := range badContentTypes {
+			for _, ep := range []string{"/v0/auth/login", "/v0/account/password", "/v0/account/email", "/v0/local/identity", "/v0/local/session"} {
+				t.Run("415_"+ep+"_"+ct.name+"_"+origin, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+ep, strings.NewReader(`{}`))
+					req.RemoteAddr = "127.0.0.1:4567"
+					if origin != "" {
+						req.Header.Set("Origin", origin)
+						if strings.HasPrefix(ep, "/v0/local/") {
+							req.Header.Set("Origin", "http://127.0.0.1")
+						}
+					}
+					if ct.values != nil {
+						req.Header["Content-Type"] = ct.values
+					}
+					rec := httptest.NewRecorder()
+					realEngine.ServeHTTP(rec, req)
+					if rec.Code != http.StatusUnsupportedMediaType {
+						t.Fatalf("POST %s origin=%q ct=%q status=%d want 415 (body=%s)", ep, origin, ct.values, rec.Code, rec.Body.String())
+					}
+					var env struct {
+						Error struct {
+							Code string `json:"code"`
+						} `json:"error"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Error.Code != "UNSUPPORTED_MEDIA_TYPE" {
+						t.Fatalf("POST %s unexpected 415 envelope: %s", ep, rec.Body.String())
+					}
+				})
+			}
+		}
+	}
+
+	// 3. Benign compatibility: allowed Origin and absent Origin with application/json (+ charset) succeed.
+	for _, origin := range []string{"https://app.example.com", ""} {
+		for _, ct := range []string{"application/json", "application/json; charset=utf-8", "APPLICATION/JSON; charset=UTF-8"} {
+			t.Run("benign_"+ct+"_"+origin, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/v0/auth/login", strings.NewReader(`{"identifier":"a@example.com","password":"pw"}`))
+				req.Host = "api.example.com"
+				if origin != "" {
+					req.Header.Set("Origin", origin)
+				}
+				req.Header.Set("Content-Type", ct)
+				rec := httptest.NewRecorder()
+				stubEngine.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("benign login origin=%q ct=%q status=%d want 200 (body=%s)", origin, ct, rec.Code, rec.Body.String())
+				}
+
+				// Real a.login accepts application/json and proceeds to request validation (400 on missing password, not 415).
+				realReq := httptest.NewRequest(http.MethodPost, "/v0/auth/login", strings.NewReader(`{}`))
+				realReq.Host = "api.example.com"
+				if origin != "" {
+					realReq.Header.Set("Origin", origin)
+				}
+				realReq.Header.Set("Content-Type", ct)
+				realRec := httptest.NewRecorder()
+				realEngine.ServeHTTP(realRec, realReq)
+				if realRec.Code != http.StatusBadRequest {
+					t.Fatalf("real login with valid ct=%q status=%d want 400 (body=%s)", ct, realRec.Code, realRec.Body.String())
+				}
+			})
+		}
+	}
+}

@@ -138,6 +138,9 @@ func (a *App) startEnterpriseSSOLogin(c *gin.Context) {
 	if !a.requireEnterpriseServiceReady(c) {
 		return
 	}
+	if !a.requireJSONContentType(c) {
+		return
+	}
 	providerKey := strings.TrimSpace(c.Param("providerSlug"))
 	if providerKey == "" {
 		providerKey = strings.TrimSpace(c.Param("providerId"))

@@ -3,6 +3,9 @@ package app
 import (
 	"context"
 	"encoding/hex"
+	"errors"
+	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -441,5 +444,90 @@ func TestASCIIDispositionFallbackEdgeCases(t *testing.T) {
 		if got := asciiDispositionFallback(tc.filename); got != tc.want {
 			t.Fatalf("asciiDispositionFallback(%q)=%q want %q", tc.filename, got, tc.want)
 		}
+	}
+}
+
+type failingOpenArtifactStore struct {
+	artifactstore.ObjectStore
+	err error
+}
+
+func (f failingOpenArtifactStore) Open(context.Context, string) (io.ReadCloser, error) {
+	return nil, f.err
+}
+
+func TestImmutableObjectContentOpenErrorDoesNotLeakContentHeaders(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		openErr    error
+		rangeHdr   string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "full GET invalid object key returns clean 404 JSON",
+			openErr:    artifactstore.ErrInvalidObjectKey,
+			wantStatus: http.StatusNotFound,
+			wantCode:   "NOT_FOUND",
+		},
+		{
+			name:       "full GET storage failure returns clean 500 JSON",
+			openErr:    errors.New("artifact storage unavailable"),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+		{
+			name:       "range GET invalid object key returns clean 404 JSON",
+			openErr:    artifactstore.ErrInvalidObjectKey,
+			rangeHdr:   "bytes=0-15",
+			wantStatus: http.StatusNotFound,
+			wantCode:   "NOT_FOUND",
+		},
+		{
+			name:       "range GET storage failure returns clean 500 JSON",
+			openErr:    errors.New("range read failed"),
+			rangeHdr:   "bytes=0-15",
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "INTERNAL_ERROR",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &App{
+				artifacts: failingOpenArtifactStore{err: tc.openErr},
+				logger:    slog.New(slog.DiscardHandler),
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Set("request_id", "req_open_err")
+			c.Request = httptest.NewRequest(http.MethodGet, "/v0/document-previews/tok/index.html", nil)
+			if tc.rangeHdr != "" {
+				c.Request.Header.Set("Range", tc.rangeHdr)
+			}
+			app.writeImmutableObjectContentWithHeaders(c, immutableObjectContent{
+				filename:  "index.html",
+				mediaType: "text/html",
+				objectKey: "missing-key",
+				sha256:    strings.Repeat("a", 64),
+				sizeBytes: 9999,
+			}, app.writeIsolatedDocumentPreviewHeaders)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json*", got)
+			}
+			if got := rec.Header().Get("Content-Length"); got == "9999" {
+				t.Fatalf("stale Content-Length=%q leaked onto error response", got)
+			}
+			if got := rec.Header().Get("Content-Disposition"); got != "" {
+				t.Fatalf("stale Content-Disposition=%q leaked onto error response", got)
+			}
+			if !strings.Contains(rec.Body.String(), `"`+tc.wantCode+`"`) {
+				t.Fatalf("error body %q missing code %q", rec.Body.String(), tc.wantCode)
+			}
+		})
 	}
 }
