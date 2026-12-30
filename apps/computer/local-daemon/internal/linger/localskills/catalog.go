@@ -716,7 +716,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		var unsafeRelativeErr *catalogError
 		for _, root := range canonicalRoots {
 			if root != "" && isPathInside(root, skillDirPath) {
-				if rel, relErr := filepath.Rel(root, skillDirPath); relErr == nil && (hasWin32TrailingSpaceOrDotInPath(rel) || hasWindowsReservedDeviceNameInPath(rel) || hasWindowsIllegalFilenameCharInRelPath(rel)) {
+				if rel, relErr := filepath.Rel(root, skillDirPath); relErr == nil && hasUnsafeSkillPathInRelPath(rel) {
 					unsafeRelativeErr = &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 					break
 				}

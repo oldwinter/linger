@@ -94,8 +94,9 @@ func harnessSkillRootSpecs(runtimeType, userHome, piAgentDir string) []harnessSk
 
 // DiscoverHarnessSkills reads user-owned Skill trees for a Runtime harness
 // without importing their files. Hidden directories are skipped, symlink
-// escapes outside the allowed Skill roots or non-regular SKILL.md targets are
-// rejected, and valid cross-root links are deduplicated by canonical path.
+// escapes outside the allowed Skill roots or non-regular/hard-linked SKILL.md
+// targets are rejected, and valid cross-root links are deduplicated by
+// canonical path.
 func DiscoverHarnessSkills(runtimeType, userHome, piAgentDir string) ([]HarnessSkill, error) {
 	specs := harnessSkillRootSpecs(runtimeType, userHome, piAgentDir)
 	if len(specs) == 0 {
@@ -248,6 +249,9 @@ func readConfinedSkillManifestChecked(canonicalDir string) ([]byte, bool, error)
 	defer file.Close()
 	statInfo, err := file.Stat()
 	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > 64*1024 || !os.SameFile(info, statInfo) {
+		return nil, false, nil
+	}
+	if err := verifySingleLinkFile(file); err != nil {
 		return nil, false, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 64*1024+1))

@@ -140,9 +140,11 @@ func TestCodexWin32UnsafeEntryNameValidation(t *testing.T) {
 
 	reservedDevices := []string{
 		"CON", "con", "Con", "PRN", "prn", "AUX", "aux", "NUL", "nul",
-		"COM1", "com1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "com9",
-		"LPT1", "lpt1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "lpt9",
+		"CONIN", "conin", "CONOUT", "conout", "CONIN$", "conin$", "CONOUT$", "conout$",
+		"COM0", "com0", "COM1", "com1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "com9",
+		"LPT0", "lpt0", "LPT1", "lpt1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "lpt9",
 		"CON.txt", "con.md", "nul.md", "NUL.a.b", "CON .txt", "PRN  .json", "AUX:stream",
+		"com0.txt", "lpt0.txt", "conin.md", "conout.txt", " CON", " NUL", " COM1",
 	}
 	for _, seg := range reservedDevices {
 		if !isWindowsReservedDeviceName(seg) {
@@ -158,9 +160,9 @@ func TestCodexWin32UnsafeEntryNameValidation(t *testing.T) {
 
 	benignNames := []string{
 		"sub", "review-helper", "console", "console.md", "connect", "connect.txt",
-		"null", "null.json", "com0", "com0.txt", "com10", "com10.txt",
-		"lpt0", "lpt0.txt", "lpt10", "lpt10.txt", "aux_helper", "aux_helper.md",
-		"normal skill", "a.b.txt", ".agents",
+		"null", "null.json", "com10", "com10.txt",
+		"lpt10", "lpt10.txt", "aux_helper", "aux_helper.md",
+		"conin_log", "conout_log", "normal skill", "a.b.txt", ".agents",
 	}
 	for _, seg := range benignNames {
 		if hasWin32TrailingSpaceOrDotSegment(seg) {

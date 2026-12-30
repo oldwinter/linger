@@ -66,12 +66,12 @@ func TestWindowsSkillScanExtendedWin11DOSDeviceNamesZeroLeak(t *testing.T) {
 			createLiteralWin32PrivateFile(t, extRefsDir+`\`+rc.fileName, "literal NTFS Win11 DOS device file\n")
 		}
 
-		benignDir := filepath.Join(root, "conin")
+		benignDir := filepath.Join(root, "conin-log")
 		writePrivateWindowsFile(t, filepath.Join(benignDir, "SKILL.md"),
-			"---\nname: conin\ndescription: Benign conin lookalike Windows skill\n---\n")
-		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "conin.md"), "ok\n")
-		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "conout.txt"), "ok\n")
-		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "com0.txt"), "ok\n")
+			"---\nname: conin-log\ndescription: Benign conin-log lookalike Windows skill\n---\n")
+		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "conin_log.md"), "ok\n")
+		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "conout_log.txt"), "ok\n")
+		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "lpt10.txt"), "ok\n")
 		writePrivateWindowsFile(t, filepath.Join(benignDir, "references", "com10.txt"), "ok\n")
 	}
 
@@ -111,9 +111,9 @@ func TestWindowsSkillScanExtendedWin11DOSDeviceNamesZeroLeak(t *testing.T) {
 			byName[item.Name] = item
 		}
 
-		benign, ok := byName["conin"]
+		benign, ok := byName["conin-log"]
 		if !ok || benign.Importability != "ready" || benign.NativeSource != "user" || benign.NativeEnabled == nil || !*benign.NativeEnabled {
-			t.Fatalf("runtime=%s benign conin = %+v, want ready with intact native metadata", rt, benign)
+			t.Fatalf("runtime=%s benign conin-log = %+v, want ready with intact native metadata", rt, benign)
 		}
 
 		for _, badName := range append(append([]string(nil), extendedDevices...), "has-conin-ref", "has-conout-ref", "has-com1-ref") {
@@ -135,11 +135,11 @@ func TestWindowsSkillScanExtendedWin11DOSDeviceNamesZeroLeak(t *testing.T) {
 			}
 		}
 
-		pkgCmd := testPackageCommand(now, rt, "conin")
+		pkgCmd := testPackageCommand(now, rt, "conin-log")
 		pkgCmd.ExpectedPackageSHA256 = benign.PackageSHA256
 		packaged := handleOutcome[packagedOutcome](t, catalog, pkgCmd)
 		if packaged.Outcome != wire.OutcomeSucceeded || packaged.FileCount != 5 {
-			t.Fatalf("runtime=%s package(conin) = %+v, want succeeded with 5 files", rt, packaged)
+			t.Fatalf("runtime=%s package(conin-log) = %+v, want succeeded with 5 files", rt, packaged)
 		}
 	}
 }

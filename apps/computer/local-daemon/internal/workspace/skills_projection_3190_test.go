@@ -18,10 +18,13 @@ func TestSafeSkillComponentAndWindowsProjectionLinkPathValidation(t *testing.T) 
 		"sub\x00", "sub\n", "sub\t", "sub\x1f", "sub\x7f",
 		"sub ", "sub.", "sub..", "sub . ", "sub. ", "...", ". ", ".. ", " ",
 		"CON", "con", "PRN", "AUX", "NUL",
+		"COM0", "com0", "com0.txt", "LPT0", "lpt0", "lpt0.txt",
 		"COM1", "com9", "LPT1", "lpt9",
+		"CONIN", "conin", "conin.md", "CONOUT", "conout", "conout.txt",
 		"CONIN$", "conin$", "ConIn$",
 		"CONOUT$", "conout$", "ConOut$",
 		"CONIN$.md", "CONOUT$.txt", "CONIN$ .md", "CONOUT$ .", "CONIN$:stream",
+		" CON", " NUL", " COM1",
 		"COM\u00b9", "com\u00b9", "CoM\u00b9",
 		"COM\u00b2", "com\u00b2",
 		"COM\u00b3", "com\u00b3",
@@ -40,10 +43,9 @@ func TestSafeSkillComponentAndWindowsProjectionLinkPathValidation(t *testing.T) 
 	acceptedComponents := []string{
 		"my-skill", "skill_v1.2", "sub",
 		"console", "console.md", "null", "null.md",
-		"com0", "com0.txt", "lpt0", "lpt0.txt",
 		"com10", "com10.txt", "lpt10", "lpt10.txt",
 		"com11", "aux1",
-		"conin", "conin.md", "conout", "conout.txt",
+		"conin_log", "conin_log.md", "conout_log", "conout_log.txt",
 		"normal skill", "com\u00b0", "com\u00b4", "com\u00b90",
 	}
 	for _, value := range acceptedComponents {
@@ -82,8 +84,7 @@ func TestSafeSkillComponentAndWindowsProjectionLinkPathValidation(t *testing.T) 
 
 	benignNames := []string{
 		"console.md", "null.md", "com10.txt", "lpt10.txt",
-		"conin", "conin.md", "conout", "conout.txt",
-		"com0", "com0.txt", "lpt0", "lpt0.txt",
+		"conin_log", "conin_log.md", "conout_log", "conout_log.txt",
 		"com11", "aux1", "conin$x", "conout$1",
 		"com\u00b0", "com\u00b4", "com\u00b90",
 	}
@@ -134,7 +135,7 @@ func TestSafeSkillComponentAndWindowsProjectionLinkPathValidation(t *testing.T) 
 		`.\sub`,
 		`..\sub`,
 		`C:\ws\skills\console.md`,
-		`C:\ws\skills\conin.md`,
+		`C:\ws\skills\conin_log.md`,
 		`C:\ws\skills\com10.txt`,
 	}
 	for _, p := range validWinPaths {
@@ -273,12 +274,13 @@ func TestCodexDiscoveryRejectsWin11ExtendedDOSDeviceNames(t *testing.T) {
 	agentsRoot := filepath.Join(home, ".agents", "skills")
 
 	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "sub"), "sub", "Healthy sibling skill")
-	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "conin"), "conin", "Benign conin skill")
-	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "conout"), "conout", "Benign conout skill")
+	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "conin_log"), "conin_log", "Benign conin_log skill")
+	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "conout_log"), "conout_log", "Benign conout_log skill")
 	writeSyntheticCodexSkill(t, filepath.Join(agentsRoot, "com10"), "com10", "Benign com10 skill")
 
 	const secretCanary = "SECRET_3190_EXTENDED_DOS_DEVICE_CANARY"
 	unsafeDirs := []string{
+		"COM0", "LPT0", "CONIN", "CONOUT",
 		"CONIN$", "CONOUT$", "conin$", "conout$",
 		"CONIN$.md", "CONOUT$.txt",
 		"COM\u00b9", "COM\u00b2", "COM\u00b3",

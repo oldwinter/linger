@@ -16,7 +16,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
@@ -190,21 +189,25 @@ func inspectCandidate(root, source string, currentUID int) (*Candidate, bool) {
 		pathValidated = !irregularSource && rootErr == nil && sourceErr == nil && isPathInside(canonicalRoot, canonicalSource)
 	)
 	if pathValidated {
-		dir, dirErr = openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, currentUID)
-		if dirErr == nil {
-			defer dir.Close()
-			var inspected *InspectedSkill
-			inspected, inspectErr = inspectSkillDir(dir, currentUID)
-			if inspectErr == nil && !matchesPackageLookupName(root, source, canonicalSource, inspected.Name) {
-				inspectErr = &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
-			}
-			if inspectErr == nil {
-				return &Candidate{
-					CandidateRef: candidateRef, Name: inspected.Name, Description: inspected.Description,
-					PackageSHA256: inspected.PackageSHA256, FileCount: len(inspected.Files), SizeBytes: inspected.SizeBytes,
-					Normalizations: append([]string{}, inspected.Normalizations...),
-					RiskFlags:      append([]string{}, inspected.RiskFlags...), Importability: "ready",
-				}, true
+		if isUnsafeSkillPathSegment(filepath.Base(source)) {
+			dirErr = &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
+		} else {
+			dir, dirErr = openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, currentUID)
+			if dirErr == nil {
+				defer dir.Close()
+				var inspected *InspectedSkill
+				inspected, inspectErr = inspectSkillDir(dir, currentUID)
+				if inspectErr == nil && !matchesPackageLookupName(root, source, canonicalSource, inspected.Name) {
+					inspectErr = &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+				}
+				if inspectErr == nil {
+					return &Candidate{
+						CandidateRef: candidateRef, Name: inspected.Name, Description: inspected.Description,
+						PackageSHA256: inspected.PackageSHA256, FileCount: len(inspected.Files), SizeBytes: inspected.SizeBytes,
+						Normalizations: append([]string{}, inspected.Normalizations...),
+						RiskFlags:      append([]string{}, inspected.RiskFlags...), Importability: "ready",
+					}, true
+				}
 			}
 		}
 	}
@@ -271,7 +274,7 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 }
 
 func inspectSkillDir(dir *skillDir, currentUID int) (*InspectedSkill, error) {
-	if base := filepath.Base(dir.path); hasWin32TrailingSpaceOrDotSegment(base) || isWindowsReservedDeviceName(base) || hasWindowsIllegalFilenameChar(base) {
+	if isUnsafeSkillPathSegment(filepath.Base(dir.path)) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	files := make([]SkillFile, 0)
@@ -457,7 +460,7 @@ func openOwnedAndPrivateSkillDir(root, source string, currentUID int) (*skillDir
 	if err != nil {
 		return nil, err
 	}
-	if hasWin32TrailingSpaceOrDotInPath(relative) || hasWindowsReservedDeviceNameInPath(relative) || hasWindowsIllegalFilenameCharInRelPath(relative) {
+	if hasUnsafeSkillPathInRelPath(relative) {
 		return nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	dir, err := openSkillDir(root, currentUID)
@@ -547,7 +550,7 @@ func validateRelativePath(relativePath string) error {
 		}
 	}
 	for _, segment := range segments {
-		if segment == "" || segment == "." || segment == ".." || hasWindowsIllegalFilenameChar(segment) || strings.IndexFunc(segment, unicode.IsControl) >= 0 || hasWin32TrailingSpaceOrDotSegment(segment) || isWindowsReservedDeviceName(segment) {
+		if isUnsafeSkillPathSegment(segment) {
 			unsafe = true
 		}
 	}
