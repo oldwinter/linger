@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -171,6 +172,23 @@ func TestReuseDirectoryHuggingFaceAndMLX(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(snapshot, "config.json"), []byte(`{"model_type":"qwen2"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	size := writeReuseTensor(t, filepath.Join(root, "blob"))
+	if err := os.Symlink("../../blob", filepath.Join(snapshot, "model.safetensors")); err != nil {
+		t.Fatal(err)
+	}
+	view := reuseTestRequest(t, h, reuseRequest{Action: "add", Path: root}, 200)
+	if len(view.Models) != 1 || view.Models[0].Format != "Safetensors" || view.Models[0].Bytes != size {
+		t.Fatal(view)
+	}
+	reuseTestRequest(t, h, reuseRequest{Action: "remove", ID: view.Directories[0].ID}, 200)
+	view = reuseTestRequest(t, h, reuseRequest{Action: "add", Path: snapshot}, 200)
+	if len(view.Models) != 0 {
+		t.Fatal("weight outside selected root was registered")
+	}
+}
+
+func writeReuseTensor(t *testing.T, path string) int64 {
+	t.Helper()
 	var tensor bytes.Buffer
 	metadata := []byte(`{"weight":{"dtype":"U8","shape":[3],"data_offsets":[0,3]}}`)
 	if err := binary.Write(&tensor, binary.LittleEndian, uint64(len(metadata))); err != nil {
@@ -178,19 +196,247 @@ func TestReuseDirectoryHuggingFaceAndMLX(t *testing.T) {
 	}
 	tensor.Write(metadata)
 	tensor.WriteString("abc")
-	if err := os.WriteFile(filepath.Join(root, "blob"), tensor.Bytes(), 0600); err != nil {
+	if err := os.WriteFile(path, tensor.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../../blob", filepath.Join(snapshot, "model.safetensors")); err != nil {
-		t.Fatal(err)
+	return int64(tensor.Len())
+}
+
+// TestReuseControlFreshState reads without creating state and initializes it only on mutation.
+func TestReuseControlFreshState(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "new", "state")
+	lib := New(Options{StateDirectory: state})
+	defer lib.Close()
+	h := NewModelStorageHTTPHandler(ModelStorageOptions{Library: lib})
+	view := reuseTestRequest(t, h, reuseRequest{Action: "list"}, http.StatusOK)
+	if view.Directories == nil || view.Models == nil || len(view.Directories)+len(view.Models) != 0 {
+		t.Fatalf("expected empty arrays: %+v", view)
 	}
-	view := reuseTestRequest(t, h, reuseRequest{Action: "add", Path: root}, 200)
-	if len(view.Models) != 1 || view.Models[0].Format != "Safetensors" || view.Models[0].Bytes != int64(tensor.Len()) {
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatal("list created state", err)
+	}
+	external := t.TempDir()
+	reuseTestWeights(t, external)
+	reuseTestRequest(t, h, reuseRequest{Action: "add", Path: external}, http.StatusOK)
+	if info, err := os.Stat(state); err != nil || !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		t.Fatal("missing or public state directory", err)
+	}
+	view = reuseTestRequest(t, h, reuseRequest{Action: "list"}, http.StatusOK)
+	if len(view.Directories) != 1 || len(view.Models) != 1 {
 		t.Fatal(view)
 	}
-	reuseTestRequest(t, h, reuseRequest{Action: "remove", ID: view.Directories[0].ID}, 200)
-	view = reuseTestRequest(t, h, reuseRequest{Action: "add", Path: snapshot}, 200)
-	if len(view.Models) != 0 {
-		t.Fatal("weight outside selected root was registered")
+}
+
+// TestReuseDirectoryManagedBoundaries protects state, relocated weights and the Kit base in both directions.
+func TestReuseDirectoryManagedBoundaries(t *testing.T) {
+	state, models, base := filepath.Join(t.TempDir(), "state"), filepath.Join(t.TempDir(), "models"), filepath.Join(t.TempDir(), "kit")
+	for _, path := range []string{state, models, base} {
+		if err := os.MkdirAll(filepath.Join(path, "nested"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lib := New(Options{StateDirectory: state, Tool: &Tool{BaseDirectory: base}})
+	defer lib.Close()
+	setModels := func(path string) {
+		lib.mu.Lock()
+		lib.current = &wire.LocalModelsSnapshot{Available: true, Host: &wire.LocalModelHost{ModelsDir: path}}
+		lib.mu.Unlock()
+	}
+	setModels(models)
+	h := NewModelStorageHTTPHandler(ModelStorageOptions{Library: lib})
+	for _, root := range []string{state, models, base} {
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(root, alias); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{root, filepath.Dir(root), filepath.Join(root, "nested"), filepath.Join(alias, "nested")} {
+			reuseTestRequest(t, h, reuseRequest{Action: "add", Path: path}, http.StatusBadRequest)
+		}
+	}
+	ext := t.TempDir()
+	reuseTestWeights(t, ext)
+	setModels(filepath.Join(ext, "future"))
+	reuseTestRequest(t, h, reuseRequest{Action: "add", Path: ext}, http.StatusBadRequest)
+	setModels(models)
+	reuseTestRequest(t, h, reuseRequest{Action: "add", Path: ext}, http.StatusOK)
+	setModels(ext)
+	got := reuseTestRequest(t, h, reuseRequest{Action: "list"}, http.StatusOK)
+	if len(got.Models) != 0 || len(got.Directories) != 1 || !got.Directories[0].Unavailable {
+		t.Fatal("a relocated managed root remained scannable", got)
+	}
+}
+
+// TestReuseDirectoryPartialSiblings verifies that inaccessible or deep branches cannot hide other weights.
+func TestReuseDirectoryPartialSiblings(t *testing.T) {
+	for _, scenario := range []string{"unreadable", "deep"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			// Use the actual directory order, so the failing branch is visited first.
+			for _, name := range []string{"first", "second"} {
+				if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err := os.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			names, err := f.Readdirnames(-1)
+			_ = f.Close()
+			if err != nil || len(names) != 2 {
+				t.Fatal(names, err)
+			}
+			bad, good := filepath.Join(root, names[0]), filepath.Join(root, names[1])
+			if scenario == "deep" {
+				for range 25 {
+					bad = filepath.Join(bad, "child")
+				}
+			}
+			if err := os.MkdirAll(bad, 0700); err != nil {
+				t.Fatal(err)
+			}
+			reuseTestWeights(t, bad)
+			inaccessible := scenario == "deep"
+			if scenario == "unreadable" {
+				if err := os.Chmod(bad, 0000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(bad, 0700) })
+				_, err := os.ReadDir(bad)
+				inaccessible = err != nil
+			}
+			weight, _ := reuseTestWeights(t, good)
+			if err := os.Rename(weight, filepath.Join(good, "visible.gguf")); err != nil {
+				t.Fatal(err)
+			}
+			lib := New(Options{StateDirectory: t.TempDir()})
+			defer lib.Close()
+			h := NewModelStorageHTTPHandler(ModelStorageOptions{Library: lib})
+			view := reuseTestRequest(t, h, reuseRequest{Action: "add", Path: root}, http.StatusOK)
+			if len(view.Directories) != 1 || (inaccessible && (!view.Directories[0].Unavailable || len(view.Models) != 1)) {
+				t.Fatalf("unexpected partial scan: %+v", view)
+			}
+			for _, model := range view.Models {
+				if model.Name == "visible.gguf" {
+					return
+				}
+			}
+			t.Fatal("readable sibling was skipped")
+		})
+	}
+}
+
+// TestReuseControlRemovalBeforeRescan checks that a cancelled refresh cannot resurrect a forgotten reference.
+func TestReuseControlRemovalBeforeRescan(t *testing.T) {
+	lib := New(Options{StateDirectory: t.TempDir()})
+	defer lib.Close()
+	h := &modelStorageHandler{opts: ModelStorageOptions{Library: lib}}
+	first, second := t.TempDir(), t.TempDir()
+	file, original := reuseTestWeights(t, first)
+	reuseTestWeights(t, second)
+	for _, root := range []string{first, second} {
+		if _, err := h.directories(context.Background(), reuseRequest{Action: "add", Path: root}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := h.directories(context.Background(), reuseRequest{Action: "list"})
+	if err != nil || len(view.Directories) != 2 {
+		t.Fatal(view, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	removed, err := h.directories(ctx, reuseRequest{Action: "remove", ID: view.Directories[0].ID})
+	if err != nil || len(removed.Directories) != 1 || removed.Directories[0].ID != view.Directories[1].ID || !removed.Directories[0].Unavailable {
+		t.Fatal(removed, err)
+	}
+	got := reuseTestRequest(t, NewModelStorageHTTPHandler(h.opts), reuseRequest{Action: "list"}, http.StatusOK)
+	if len(got.Directories) != 1 || got.Directories[0].ID != view.Directories[1].ID || len(got.Models) != 1 {
+		t.Fatal(got)
+	}
+	if data, err := os.ReadFile(file); err != nil || !bytes.Equal(original, data) {
+		t.Fatal("original changed", err)
+	}
+}
+
+// TestReuseDirectoryBudgetIsolation reserves both entries and output slots for later roots.
+func TestReuseDirectoryBudgetIsolation(t *testing.T) {
+	state := t.TempDir()
+	large, small := t.TempDir(), t.TempDir()
+	for _, name := range []string{"one.gguf", "two.gguf", "three.gguf", "four.gguf", "five.gguf"} {
+		path, _ := reuseTestWeights(t, large)
+		if err := os.Rename(path, filepath.Join(large, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reuseTestWeights(t, small)
+	var refs []directoryReference
+	for _, root := range []string{large, small} {
+		ref, ok := resolveReference(root, state)
+		if !ok {
+			t.Fatal("failed to resolve test root")
+		}
+		refs = append(refs, ref)
+	}
+	for _, tc := range []struct {
+		name            string
+		entries, models int
+	}{
+		{"entries", 4, 10}, {"output", 12, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := reuseScan{view: emptyReuseView(), seen: map[string]bool{}}
+			s.scanRoots(context.Background(), refs, []string{state}, tc.entries, tc.models)
+			if len(s.view.Directories) != 2 || !s.view.Directories[0].Unavailable || s.view.Directories[1].Unavailable ||
+				len(s.view.Models) != 3 || s.view.Models[2].Source != refs[1].ID {
+				t.Fatalf("first root consumed the second root's share: %+v", s.view)
+			}
+		})
+	}
+}
+
+// TestReuseDirectoryTensorNames accepts base weights and shards only after validating config and headers.
+func TestReuseDirectoryTensorNames(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  int
+	}{
+		{"consolidated", []string{"consolidated.safetensors"}, 1},
+		{"shards", []string{"consolidated-00001-of-00002.safetensors", "consolidated-00002-of-00002.safetensors"}, 2},
+		{"weights", []string{"weights.safetensors", "adapter_model.safetensors", "mmproj-extra.safetensors"}, 1},
+		{"sidecars", []string{"adapter_model-1.safetensors", "mmproj.safetensors"}, 0},
+		{"no-config", []string{"weights.safetensors"}, 0},
+		{"corrupt", []string{"consolidated.safetensors"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			lib := New(Options{StateDirectory: t.TempDir()})
+			defer lib.Close()
+			var size int64
+			for _, name := range tc.files {
+				size = writeReuseTensor(t, filepath.Join(root, name))
+			}
+			if tc.name != "no-config" {
+				if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"model_type":"qwen2"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "corrupt" {
+				if err := os.WriteFile(filepath.Join(root, tc.files[0]), []byte("invalid"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := NewModelStorageHTTPHandler(ModelStorageOptions{Library: lib})
+			got := reuseTestRequest(t, h, reuseRequest{Action: "add", Path: root}, http.StatusOK)
+			if tc.want == 0 {
+				if len(got.Models) != 0 {
+					t.Fatal(got)
+				}
+				return
+			}
+			if len(got.Models) != 1 || got.Models[0].Bytes != int64(tc.want)*size {
+				t.Fatal(got)
+			}
+		})
 	}
 }

@@ -49,13 +49,46 @@ func referenceID(path string, info os.FileInfo) string {
 	return referencePrefix + hex.EncodeToString(key[:16])
 }
 
-func resolveReference(path, stateDir string) (directoryReference, bool) {
+func emptyReuseView() reuseView {
+	return reuseView{Directories: []reuseDirectory{}, Models: []reuseModel{}}
+}
+
+// Keep the full Kit and any relocated weights out of the external index.
+// Resolve even a missing leaf through its nearest existing ancestor.
+func (l *Library) referenceBoundaries(stateDir string) []string {
+	owned := []string{stateDir}
+	for _, dir := range []string{l.ModelsDir(), l.BaseDir()} {
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return nil
+		}
+		owned = append(owned, resolvePhysicalPath(abs))
+	}
+	return owned
+}
+
+func overlapsManagedDirectory(resolved string, boundaries []string) bool {
+	if len(boundaries) == 0 {
+		return true
+	}
+	for _, owned := range boundaries {
+		if pathWithinRoot(resolved, owned) || pathWithinRoot(owned, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveReference(path string, boundaries ...string) (directoryReference, bool) {
 	if !filepath.IsAbs(path) || len(path) > 4096 || strings.ContainsAny(path, "\x00\r\n") ||
 		slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
 		return directoryReference{}, false
 	}
 	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || filepath.Dir(resolved) == resolved || pathWithinRoot(stateDir, resolved) {
+	if err != nil || filepath.Dir(resolved) == resolved || overlapsManagedDirectory(resolved, boundaries) {
 		return directoryReference{}, false
 	}
 	info, err := os.Lstat(resolved)
@@ -71,6 +104,7 @@ type reuseScan struct {
 	// On platforms without dev+ino, SameFile resolves hard links by handle.
 	identities []os.FileInfo
 	remaining  int
+	modelLimit int
 }
 
 func (s *reuseScan) mark(path string, info os.FileInfo) bool {
@@ -90,10 +124,10 @@ func (s *reuseScan) mark(path string, info os.FileInfo) bool {
 	return true
 }
 
-func (l *Library) scanReferences(ctx context.Context, refs []directoryReference) (reuseView, error) {
-	s := reuseScan{view: reuseView{Directories: []reuseDirectory{}, Models: []reuseModel{}}, seen: map[string]bool{}, remaining: 50000}
+func (l *Library) scanReferences(ctx context.Context, refs []directoryReference, owned []string) reuseView {
+	s := reuseScan{view: emptyReuseView(), seen: map[string]bool{}}
 	// Managed rows are already rendered by the main list and win over aliases.
-	if snap := l.Snapshot(); len(refs) > 0 && snap != nil {
+	if snap := l.Snapshot(); ctx.Err() == nil && snap != nil {
 		for _, row := range snap.Models {
 			if row.Storage == nil {
 				continue
@@ -105,7 +139,7 @@ func (l *Library) scanReferences(ctx context.Context, refs []directoryReference)
 				}
 			}
 			for _, path := range paths {
-				if !filepath.IsAbs(path) {
+				if ctx.Err() != nil || !filepath.IsAbs(path) {
 					continue
 				}
 				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
@@ -114,15 +148,25 @@ func (l *Library) scanReferences(ctx context.Context, refs []directoryReference)
 			}
 		}
 	}
-	for _, ref := range refs {
+	s.scanRoots(ctx, refs, owned, 50_000, 1_000)
+	return s.view
+}
+
+// Reserve a share of both hard limits for each remaining root. Unused
+// capacity rolls forward, and a partial scan still reports every reference.
+func (s *reuseScan) scanRoots(ctx context.Context, refs []directoryReference, owned []string, entries, models int) {
+	for i, ref := range refs {
+		rootsLeft := len(refs) - i
+		s.remaining = entries / rootsLeft
+		entries -= s.remaining
+		s.modelLimit = len(s.view.Models) + (models-len(s.view.Models))/rootsLeft
 		dir := reuseDirectory{ID: ref.ID, Name: filepath.Base(ref.Path)}
-		dir.Unavailable = !s.scanRoot(ctx, ref)
+		// A later relocation may have turned a previously external root into
+		// managed storage. Keep the reference removable, but do not scan it.
+		dir.Unavailable = ctx.Err() != nil || overlapsManagedDirectory(ref.Path, owned) || !s.scanRoot(ctx, ref)
 		s.view.Directories = append(s.view.Directories, dir)
-		if err := ctx.Err(); err != nil {
-			return reuseView{}, err
-		}
+		entries += s.remaining
 	}
-	return s.view, nil
 }
 
 func (s *reuseScan) scanRoot(ctx context.Context, ref directoryReference) bool {
@@ -152,29 +196,31 @@ func (s *reuseScan) walk(ctx context.Context, root *os.Root, ref directoryRefere
 	defer f.Close()
 	// Do not materialize an unbounded directory. Bound depth, work and output
 	// independently; never traverse a directory symlink.
+	complete := true
 	var tensors []string
 	for {
 		entries, readErr := f.ReadDir(128)
 		for _, entry := range entries {
-			s.remaining--
-			if ctx.Err() != nil || s.remaining < 0 || len(s.view.Models) >= 1000 {
+			if ctx.Err() != nil || s.remaining == 0 || len(s.view.Models) >= s.modelLimit {
 				return false
 			}
+			s.remaining--
 			name := entry.Name()
 			rel := filepath.Join(dir, name)
 			info, err := root.Lstat(rel)
 			if err != nil {
+				complete = false
 				continue
 			}
 			if info.IsDir() {
 				if depth >= 24 || !s.walk(ctx, root, ref, rel, depth+1) {
-					return false
+					complete = false
 				}
 				continue
 			}
 			lower := strings.ToLower(name)
 			switch {
-			case strings.HasSuffix(lower, ".safetensors") && (lower == "model.safetensors" || strings.HasPrefix(lower, "model-")):
+			case isReuseTensorWeight(lower):
 				tensors = append(tensors, rel)
 			case strings.HasSuffix(lower, ".gguf") || strings.HasPrefix(lower, "sha256-"):
 				s.addWeights(ctx, root, ref, []string{rel}, name, "GGUF")
@@ -187,11 +233,22 @@ func (s *reuseScan) walk(ctx context.Context, root *os.Root, ref directoryRefere
 			return false
 		}
 	}
-	if len(tensors) > 0 && compatibleConfig(root, filepath.Join(dir, "config.json")) {
+	if len(tensors) > 0 && len(s.view.Models) >= s.modelLimit {
+		return false
+	}
+	if len(tensors) > 0 && ctx.Err() == nil && compatibleConfig(root, filepath.Join(dir, "config.json")) {
 		slices.Sort(tensors)
 		s.addWeights(ctx, root, ref, tensors, filepath.Base(filepath.Join(ref.Path, dir)), "Safetensors")
 	}
-	return true
+	return complete && ctx.Err() == nil
+}
+
+// Accept only base model names and their shards, never adapter_model or
+// mmproj sidecars. Both config and tensor validation still apply.
+func isReuseTensorWeight(name string) bool {
+	stem, ok := strings.CutSuffix(name, ".safetensors")
+	return ok && (stem == "model" || stem == "weights" || stem == "consolidated" ||
+		strings.HasPrefix(stem, "model-") || strings.HasPrefix(stem, "consolidated-"))
 }
 
 // os.Root resolves relative links (including Hugging Face snapshot links)

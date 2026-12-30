@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ type reuseRequest struct {
 
 func (h *modelStorageHandler) serveReuse(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeModelStorageError(w, 405, "method_not_allowed", "Only POST is supported.")
+		writeModelStorageError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is supported.")
 		return
 	}
 	var req reuseRequest
@@ -29,7 +30,7 @@ func (h *modelStorageHandler) serveReuse(w http.ResponseWriter, r *http.Request)
 	}
 	lib := h.opts.Library
 	if lib == nil {
-		writeModelStorageError(w, 503, "unavailable", "Local models are unavailable.")
+		writeModelStorageError(w, http.StatusServiceUnavailable, "unavailable", "Local models are unavailable.")
 		return
 	}
 	switch req.Action {
@@ -37,7 +38,7 @@ func (h *modelStorageHandler) serveReuse(w http.ResponseWriter, r *http.Request)
 		writeModelStorageOK(w, reuseView{Pending: lib.visionChoices()})
 	case "confirm", "cancel":
 		if !lib.resolveVisionChoice(r.Context(), req.Token, req.Action == "confirm") {
-			writeModelStorageError(w, 409, "choice_unavailable", "Cannot continue this load safely.")
+			writeModelStorageError(w, http.StatusConflict, "choice_unavailable", "Cannot continue this load safely.")
 			return
 		}
 		writeModelStorageOK(w, reuseView{Pending: lib.visionChoices()})
@@ -46,25 +47,37 @@ func (h *modelStorageHandler) serveReuse(w http.ResponseWriter, r *http.Request)
 		defer cancel()
 		view, err := h.directories(ctx, req)
 		if err != nil {
-			writeModelStorageError(w, 400, "directory_unavailable", "Cannot read the selected models folder.")
+			writeModelStorageError(w, http.StatusBadRequest, "directory_unavailable", "Cannot read the selected models folder.")
 			return
 		}
 		writeModelStorageOK(w, view)
 	default:
-		writeModelStorageError(w, 400, "unknown_action", "Unknown local models operation.")
+		writeModelStorageError(w, http.StatusBadRequest, "unknown_action", "Unknown local models operation.")
 	}
 }
 
 // Only this small file under daemon state is writable. Forgetting a directory
 // works even when its volume is offline and never opens the removed root.
 func (h *modelStorageHandler) directories(ctx context.Context, req reuseRequest) (reuseView, error) {
-	stateDir, err := filepath.EvalSymlinks(h.opts.Library.effectiveStateDir())
-	if err != nil || !filepath.IsAbs(stateDir) {
+	raw := strings.TrimSpace(h.opts.Library.effectiveStateDir())
+	if !filepath.IsAbs(raw) {
 		return reuseView{}, os.ErrInvalid
 	}
-	path := filepath.Join(stateDir, "read-only-model-folders.json")
 	h.referencesMu.Lock()
 	defer h.referencesMu.Unlock()
+	if req.Action == "add" || req.Action == "remove" {
+		if err := os.MkdirAll(raw, 0o700); err != nil {
+			return reuseView{}, err
+		}
+	}
+	stateDir, err := filepath.EvalSymlinks(raw)
+	if req.Action == "list" && errors.Is(err, os.ErrNotExist) {
+		return emptyReuseView(), nil
+	}
+	if err != nil {
+		return reuseView{}, err
+	}
+	path := filepath.Join(stateDir, "read-only-model-folders.json")
 	var refs []directoryReference
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() || info.Size() > 256*1024 {
@@ -77,9 +90,23 @@ func (h *modelStorageHandler) directories(ctx context.Context, req reuseRequest)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return reuseView{}, err
 	}
-	switch req.Action {
-	case "add":
-		ref, ok := resolveReference(req.Path, stateDir)
+	if req.Action == "remove" {
+		idx := slices.IndexFunc(refs, func(item directoryReference) bool { return item.ID == req.ID })
+		if idx < 0 {
+			return reuseView{}, os.ErrInvalid
+		}
+		refs = slices.Delete(refs, idx, idx+1)
+		// The durable edit is independent of volume health and cancellation.
+		if err := saveDirectoryReferences(path, refs); err != nil {
+			return reuseView{}, err
+		}
+	}
+	if len(refs) == 0 && req.Action != "add" {
+		return emptyReuseView(), nil
+	}
+	owned := h.opts.Library.referenceBoundaries(stateDir)
+	if req.Action == "add" {
+		ref, ok := resolveReference(req.Path, owned...)
 		if !ok {
 			return reuseView{}, os.ErrInvalid
 		}
@@ -89,25 +116,26 @@ func (h *modelStorageHandler) directories(ctx context.Context, req reuseRequest)
 			}
 			refs = append(refs, ref)
 		}
-	case "remove":
-		idx := slices.IndexFunc(refs, func(item directoryReference) bool { return item.ID == req.ID })
-		if idx < 0 {
-			return reuseView{}, os.ErrInvalid
-		}
-		refs = slices.Delete(refs, idx, idx+1)
 	}
-	view, err := h.opts.Library.scanReferences(ctx, refs)
-	if err != nil {
+	view := h.opts.Library.scanReferences(ctx, refs, owned)
+	if req.Action == "remove" {
+		return view, nil
+	}
+	if err := ctx.Err(); err != nil {
 		return reuseView{}, err
 	}
-	if req.Action != "list" {
-		data, err := json.Marshal(refs)
-		if err != nil || len(data) > 256*1024 {
-			return reuseView{}, os.ErrInvalid
-		}
-		if err := writeFileAtomically(path, data); err != nil {
+	if req.Action == "add" {
+		if err := saveDirectoryReferences(path, refs); err != nil {
 			return reuseView{}, err
 		}
 	}
 	return view, nil
+}
+
+func saveDirectoryReferences(path string, refs []directoryReference) error {
+	data, err := json.Marshal(refs)
+	if err != nil || len(data) > 256*1024 {
+		return os.ErrInvalid
+	}
+	return writeFileAtomically(path, data)
 }

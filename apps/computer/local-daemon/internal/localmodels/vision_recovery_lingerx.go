@@ -66,7 +66,9 @@ func visionFailureCode(err error) string {
 	return ""
 }
 
-func (l *Library) eligibleVisionBackend(id string, backend LoadableBackend) *OMLXBackend {
+// A new attempt must start idle. In contrast, an in-flight refresh may
+// still report the failed reservation's own load as loading.
+func (l *Library) idleVisionBackend(id string, backend LoadableBackend) *OMLXBackend {
 	b, ok := backend.(*OMLXBackend)
 	if !ok || !b.IsManaged() {
 		return nil
@@ -77,6 +79,20 @@ func (l *Library) eligibleVisionBackend(id string, backend LoadableBackend) *OML
 		return nil
 	}
 	return b
+}
+
+func (l *Library) canDrainVisionFailure(id string, b *OMLXBackend, res *loadReservation) bool {
+	if res == nil || !b.IsManaged() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.loadReservations[id] != res || l.hasActiveLeasesLocked(id) {
+		return false
+	}
+	view := l.eligibilityViewLocked()
+	row, _, _ := evaluateOMLXCatalogEligibility(view, id)
+	return isLocalModelRowVLM(row) && view.backends[id] == b && row.State != "loaded"
 }
 
 // Called inside the same per-model reservation as the real load. A competing
@@ -91,7 +107,7 @@ func (l *Library) admitBackendLoad(ctx context.Context, id string, backend Loada
 	l.mu.Unlock()
 	if retry := opts.visionRetry; retry != nil {
 		if !found || retry.Token != offer.Token || !offer.Released || time.Now().After(offer.expires) ||
-			epoch != offer.unloadEpoch || l.eligibleVisionBackend(id, backend) != offer.backend || !offer.stillIdle(ctx) {
+			epoch != offer.unloadEpoch || l.idleVisionBackend(id, backend) != offer.backend || !offer.stillIdle(ctx) {
 			return nil, &wire.LocalModelActionRefusal{Code: "STALE_VISION_CHOICE"}
 		}
 	}
@@ -99,7 +115,7 @@ func (l *Library) admitBackendLoad(ctx context.Context, id string, backend Loada
 	if refusal != nil && refusal.Code == CodeMemoryArbiterInsufficientHeadroom && !opts.autoRestart && !opts.useExplicitPreset {
 		// A denied admission allocated no process, grant or weights. Never evict
 		// an existing instance to compensate for a request that did not start.
-		if b := l.eligibleVisionBackend(id, backend); b != nil {
+		if b := l.idleVisionBackend(id, backend); b != nil {
 			l.offerTextLoad(id, b, b.CurrentProcessGeneration(), "vision_memory")
 		}
 	}
@@ -110,7 +126,7 @@ func (l *Library) admitBackendLoad(ctx context.Context, id string, backend Loada
 // screen. A stale idle snapshot cannot authorize a second memory allocation.
 func (r visionReceipt) stillIdle(ctx context.Context) bool {
 	b := r.backend
-	if b == nil || !b.IsManaged() || b.CurrentProcessGeneration() != r.generation {
+	if !r.currentBackend() {
 		return false
 	}
 	served, role := b.resolveModelTargetForRole(r.Model, omlxTargetRoleAny)
@@ -142,7 +158,7 @@ func (l *Library) loadWithVisionRecovery(ctx context.Context, id string, backend
 		return nil
 	}
 	code := visionFailureCode(err)
-	if code == "" || slot.done == nil || l.eligibleVisionBackend(id, backend) == nil {
+	if code == "" || slot.done == nil || !l.canDrainVisionFailure(id, b, res) {
 		return err
 	}
 	// Keep both load ownership and the memory admission through the entire
@@ -186,7 +202,25 @@ func (l *Library) releaseVisionLoad(id string, b *OMLXBackend, res *loadReservat
 	return true
 }
 
+// Admission can fail before a preset is applied. Use the current persisted
+// settings at both offer creation and confirmation, outside the library lock.
+func (l *Library) textRecoveryPreset(id string) (*ModelPreset, bool) {
+	preset, caps, err := l.ResolveClampedPresetForModel(id)
+	if err != nil || !caps.SupportsSkipVisionEncoder || (preset != nil && preset.SkipVisionEncoder != nil && *preset.SkipVisionEncoder) {
+		return nil, false
+	}
+	if preset == nil {
+		preset = &ModelPreset{}
+	}
+	skip := true
+	preset.SkipVisionEncoder = &skip
+	return preset, true
+}
+
 func (l *Library) offerTextLoad(id string, b *OMLXBackend, gen uint64, code string) {
+	if _, ok := l.textRecoveryPreset(id); !ok {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed || l.closing.Load() {
@@ -198,12 +232,33 @@ func (l *Library) offerTextLoad(id string, b *OMLXBackend, gen uint64, code stri
 	l.visionOffers[id] = visionReceipt{Model: id, Code: code, Released: true, Token: rand.Text(), backend: b, generation: gen, unloadEpoch: l.unloadEpoch[id], expires: time.Now().Add(5 * time.Minute)}
 }
 
+// Check the managed process and its generation in a single backend snapshot.
+// IsManaged alone also returns true for a closed managed backend.
+func (r visionReceipt) currentBackend() bool {
+	if r.backend == nil {
+		return false
+	}
+	state := r.backend.lifecycleSnapshot()
+	return state.managed && !state.closed && !state.deliberateStop && !state.unexpectedExit && state.processGeneration == r.generation
+}
+
+func (l *Library) discardVisionChoice(id, token string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	choice, found := l.visionOffers[id]
+	if !found || choice.Token != token {
+		return false
+	}
+	delete(l.visionOffers, id)
+	return true
+}
+
 func (l *Library) visionChoices() []visionReceipt {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []visionReceipt
 	for id, choice := range l.visionOffers {
-		if l.closed || l.closing.Load() || time.Now().After(choice.expires) || choice.unloadEpoch != l.unloadEpoch[id] {
+		if l.closed || l.closing.Load() || time.Now().After(choice.expires) || choice.unloadEpoch != l.unloadEpoch[id] || !choice.currentBackend() {
 			delete(l.visionOffers, id)
 			continue
 		}
@@ -223,23 +278,13 @@ func (l *Library) resolveVisionChoice(ctx context.Context, token string, confirm
 		}
 		id := choice.Model
 		if !confirm {
-			l.mu.Lock()
-			defer l.mu.Unlock()
-			if l.visionOffers[id].Token != token {
-				return false
-			}
-			delete(l.visionOffers, id)
-			return true
+			return l.discardVisionChoice(id, token)
 		}
-		preset, caps, err := l.ResolveClampedPresetForModel(id)
-		if err != nil || !caps.SupportsSkipVisionEncoder {
+		preset, ok := l.textRecoveryPreset(id)
+		if !ok {
+			l.discardVisionChoice(id, token)
 			return false
 		}
-		if preset == nil {
-			preset = &ModelPreset{}
-		}
-		skip := true
-		preset.SkipVisionEncoder = &skip
 		refusal, answered := l.runBackendLoadActionWithOptions(ctx, id, choice.backend, EngineOMLX, time.Now().Add(defaultOMLXLoadTimeout), backendLoadOptions{
 			attemptCtx: ctx, visionRetry: &choice, useExplicitPreset: true, explicitPreset: preset,
 		})
