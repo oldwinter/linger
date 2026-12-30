@@ -224,6 +224,10 @@ describe("Guard 72: lexer, shell parser, dead-branch & anti-bypass unit tests", 
       cp.execFile("git-lfs", ["version"]);
       cp.exec("echo '$(git)'");
       cp.spawn("sh", ["-c", "echo '$(git)'"]);
+      const runNode = cp.execFile.bind(null, "node");
+      runNode(["-v"]);
+      const reBind = re.exec.bind(re);
+      reBind("git status");
     `;
     assert.deepEqual(scanJsTsGitSpawns(clean), []);
 
@@ -252,6 +256,14 @@ describe("Guard 72: lexer, shell parser, dead-branch & anti-bypass unit tests", 
       `import { execFile } from "node:child_process"; execFile(...["git", ["status"]]);`,
       `import { spawn } from "node:child_process"; const bin = "git"; spawn(...([bin, ["status"]] as const));`,
       `import { spawn } from "node:child_process"; const flags = ["-c", "git status"]; spawn("sh", [...flags]);`,
+      // R3 P2-1: .bind() stored, pre-bound args, immediate, bracket, chained, and object-wrapped:
+      `import { execFile } from "node:child_process"; const run = execFile.bind(null); run("git", ["status"]);`,
+      `import * as cp from "node:child_process"; const runGit = cp.execFile.bind(null, "git"); runGit(["status"]);`,
+      `import { execFile } from "node:child_process"; execFile.bind(null)("git", ["status"]);`,
+      `import * as cp from "node:child_process"; cp.execFile.bind(null, "git")(["status"]);`,
+      `import { execFile } from "node:child_process"; execFile["bind"](null)("git", ["status"]);`,
+      `import { spawn } from "node:child_process"; const obj = { run: spawn.bind(null, "sh") }; obj.run(["-c", "git status"]);`,
+      `import { execFile } from "node:child_process"; const r = execFile.bind(null).bind(null, "git"); r(["status"]);`,
     ];
     for (const src of evil) {
       const hits = scanJsTsGitSpawns(src);
@@ -272,9 +284,15 @@ describe("Guard 72: lexer, shell parser, dead-branch & anti-bypass unit tests", 
         _ = exec.Command("legit", "run")
         _ = exec.Command("git-lfs", "version")
         _ = exec.Command("sh", "-c", "echo '$(git)'")
+        _, _ = syscall.ForkExec("/bin/ls", []string{"ls"}, nil)
       }
     `;
-    assert.deepEqual(scanGoGitSpawns(clean), []);
+    assert.deepEqual(
+      scanGoGitSpawns(
+        clean.replace('import "os/exec"', 'import ("os/exec"; "syscall")'),
+      ),
+      [],
+    );
 
     const crossFilePkg = collectGoStringBindings([
       `package evil\nvar (\n\tsharedGitBin = "git"\n)`,
@@ -290,9 +308,16 @@ describe("Guard 72: lexer, shell parser, dead-branch & anti-bypass unit tests", 
       `package e\nimport osexec "os/exec"\nfunc f() { _ = &osexec.Cmd{Path: "/usr/bin/git"} }`,
       `package e\nimport "os/exec"\nfunc f() { _ = exec.Command("sh", "-c", "git status") }`,
       `package e\nimport "os/exec"\nfunc f() { _ = exec.CommandContext(ctx, sharedGitBin, "status") }`,
-      // P1-3: All 5 Grok R1 proven Go bypasses:
+      // P1-3 & R3 P1-1: syscall/unix/windows/os process launches, cmd.Path, multi-line & unaliased voicemedia:
       `package e\nimport "syscall"\nfunc f() { _ = syscall.Exec("/usr/bin/git", []string{"git", "status"}, nil) }`,
+      `package e\nimport "syscall"\nfunc f() { _, _, _ = syscall.StartProcess("/usr/bin/git", []string{"git", "status"}, nil) }`,
+      `package e\nimport "syscall"\nfunc f() { _, _ = syscall.ForkExec("/usr/bin/git", []string{"git", "status"}, nil) }`,
+      `package e\nimport "syscall"\nfunc f() { _, _ = syscall.ForkExec("/bin/sh", []string{"sh", "-c", "git status"}, nil) }`,
+      `package e\nimport "syscall"\nfunc f() { fn := syscall.StartProcess; _, _, _ = fn("/usr/bin/git", []string{"git"}, nil) }`,
+      `package e\nimport "syscall"\nfunc f() { _ = syscall.CreateProcess(syscall.UTF16PtrFromString("git.exe"), nil, nil, nil, false, 0, nil, nil, nil, nil) }`,
       `package e\nimport "golang.org/x/sys/unix"\nfunc f() { _ = unix.Exec("/usr/bin/git", []string{"git"}, nil) }`,
+      `package e\nimport "golang.org/x/sys/unix"\nfunc f() { _, _ = unix.ForkExec("/usr/bin/git", []string{"git"}, nil) }`,
+      `package e\nimport "golang.org/x/sys/windows"\nfunc f() { _ = windows.CreateProcess(nil, windows.StringToUTF16Ptr("git status"), nil, nil, false, 0, nil, nil, nil, nil) }`,
       `package e\nimport "os"\nfunc f() { _, _ = os.StartProcess("/usr/bin/git", []string{"git"}, nil) }`,
       `package e\nimport "os/exec"\nfunc f() { cmd := &exec.Cmd{}; cmd.Path = "git"; _ = cmd.Run() }`,
       `package e\nimport ("fmt"; "os/exec")\nfunc f() { bin :=\n\t"git"\n\t_ = exec.Command(fmt.Sprintf("%s", bin), "status") }`,
@@ -438,6 +463,9 @@ describe("Guard 72: hermetic mutation-kill matrix (R1 M1..M22 + R2 M23..M30)", (
           `runner.run("git", ["status"]);`,
           `const args = ["git", ["diff"]];`,
           `cp.execFile(...args);`,
+          `const bound = cp.execFile.bind(null, "git");`,
+          `bound(["log"]);`,
+          `cp.execFile.bind(null)("git", ["status"]);`,
         ].join("\n"),
       );
       const res = checkWave6GitRceSkillsConfinementRatchet(root);
@@ -446,7 +474,7 @@ describe("Guard 72: hermetic mutation-kill matrix (R1 M1..M22 + R2 M23..M30)", (
         res.violations.filter((v) =>
           v.includes("desktop-git-authorized-exec-boundary"),
         ).length,
-        2,
+        4,
       );
     });
   });
@@ -584,6 +612,8 @@ describe("Guard 72: hermetic mutation-kill matrix (R1 M1..M22 + R2 M23..M30)", (
           `)`,
           `func Bad(ctx context.Context) {`,
           `\t_ = syscall.Exec("/usr/bin/git", []string{"git"}, nil)`,
+          `\t_, _, _ = syscall.StartProcess("/usr/bin/git", []string{"git"}, nil)`,
+          `\t_, _ = syscall.ForkExec("/usr/bin/git", []string{"git"}, nil)`,
           `\t_, _ = os.StartProcess("/usr/bin/git", []string{"git"}, nil)`,
           `\tc := &exec.Cmd{}; c.Path = "git"`,
           `\tbin :=`,
@@ -598,7 +628,7 @@ describe("Guard 72: hermetic mutation-kill matrix (R1 M1..M22 + R2 M23..M30)", (
         res.violations.filter((v) =>
           v.includes("teamhub-git-authorized-exec-boundary"),
         ).length,
-        4,
+        6,
       );
     });
   });

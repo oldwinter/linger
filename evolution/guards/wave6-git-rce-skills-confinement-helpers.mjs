@@ -52,88 +52,70 @@ export const isShellBinaryName = (c) =>
 //   wrapper prefixes (exec/env/command/sudo/...).
 export function isGitShellCommand(cmd, depth = 0) {
   if (typeof cmd !== "string" || !cmd.trim() || depth > 4) return false;
-  let i = 0;
-  let atCmd = true;
-  let word = "";
-  let hasWord = false;
+  let [i, atCmd, word, hasWord] = [0, true, "", false];
   const flush = () => {
     if (!hasWord) return false;
     const w = word;
-    word = "";
-    hasWord = false;
-    if (!atCmd) return false;
-    if (/^[A-Za-z_]\w*=/.test(w) || SH_PREFIXES.has(w.toLowerCase())) {
+    [word, hasWord] = ["", false];
+    if (!atCmd || /^[A-Za-z_]\w*=/.test(w) || SH_PREFIXES.has(w.toLowerCase()))
       return false;
-    }
     if (isGitBinaryName(w)) return true;
     atCmd = false;
     return false;
   };
-  const scanCmdSubst = (start) => {
-    let p = start;
-    let par = 1;
-    let sq = false;
-    let dq = false;
+  const scanSubst = (start) => {
+    let [p, par, sq, dq] = [start, 1, false, false];
     while (p < cmd.length && par > 0) {
       const c = cmd[p];
       if (sq) {
         if (c === "'") sq = false;
+      } else if (c === "\\" && p + 1 < cmd.length) {
         p += 1;
-        continue;
-      }
-      if (c === "\\" && p + 1 < cmd.length) {
-        p += 2;
-        continue;
-      }
-      if (dq) {
+      } else if (dq) {
         if (c === '"') dq = false;
         else if (c === "$" && cmd[p + 1] === "(") {
           par += 1;
           p += 1;
         }
-        p += 1;
-        continue;
-      }
-      if (c === "'") sq = true;
+      } else if (c === "'") sq = true;
       else if (c === '"') dq = true;
       else if (c === "(") par += 1;
       else if (c === ")") par -= 1;
       p += 1;
     }
-    const inner = cmd.slice(start, par === 0 ? p - 1 : p);
-    return { next: p, hit: isGitShellCommand(inner, depth + 1) };
+    return {
+      next: p,
+      hit: isGitShellCommand(
+        cmd.slice(start, par === 0 ? p - 1 : p),
+        depth + 1,
+      ),
+    };
   };
-  const scanBacktick = (start) => {
-    let p = start;
-    while (p < cmd.length) {
-      if (cmd[p] === "\\" && p + 1 < cmd.length) {
-        p += 2;
-        continue;
+  const scanTick = (start) => {
+    for (let p = start; p < cmd.length; p += 1) {
+      if (cmd[p] === "\\" && p + 1 < cmd.length) p += 1;
+      else if (cmd[p] === "`") {
+        return {
+          next: p + 1,
+          hit: isGitShellCommand(cmd.slice(start, p), depth + 1),
+        };
       }
-      if (cmd[p] === "`") {
-        const inner = cmd.slice(start, p);
-        return { next: p + 1, hit: isGitShellCommand(inner, depth + 1) };
-      }
-      p += 1;
     }
-    return { next: p, hit: false };
+    return { next: cmd.length, hit: false };
   };
-
+  const runSub = (fn, start) => {
+    const r = fn(start);
+    i = r.next;
+    return r.hit;
+  };
   while (i < cmd.length) {
     const ch = cmd[i];
     if (ch === "'") {
       hasWord = true;
       const close = cmd.indexOf("'", i + 1);
-      if (close < 0) {
-        word += cmd.slice(i + 1);
-        i = cmd.length;
-      } else {
-        word += cmd.slice(i + 1, close);
-        i = close + 1;
-      }
-      continue;
-    }
-    if (ch === '"') {
+      word += close < 0 ? cmd.slice(i + 1) : cmd.slice(i + 1, close);
+      i = close < 0 ? cmd.length : close + 1;
+    } else if (ch === '"') {
       hasWord = true;
       i += 1;
       while (i < cmd.length && cmd[i] !== '"') {
@@ -141,56 +123,38 @@ export function isGitShellCommand(cmd, depth = 0) {
           word += cmd[i + 1];
           i += 2;
         } else if (cmd[i] === "$" && cmd[i + 1] === "(") {
-          const r = scanCmdSubst(i + 2);
-          if (r.hit) return true;
-          i = r.next;
+          if (runSub(scanSubst, i + 2)) return true;
         } else if (cmd[i] === "`") {
-          const r = scanBacktick(i + 1);
-          if (r.hit) return true;
-          i = r.next;
+          if (runSub(scanTick, i + 1)) return true;
         } else {
           word += cmd[i];
           i += 1;
         }
       }
-      if (i < cmd.length && cmd[i] === '"') i += 1;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < cmd.length) {
+      if (cmd[i] === '"') i += 1;
+    } else if (ch === "\\" && i + 1 < cmd.length) {
       hasWord = true;
       word += cmd[i + 1];
       i += 2;
-      continue;
-    }
-    if (ch === "$" && cmd[i + 1] === "(") {
+    } else if (ch === "$" && cmd[i + 1] === "(") {
       hasWord = true;
-      const r = scanCmdSubst(i + 2);
-      if (r.hit) return true;
-      i = r.next;
-      continue;
-    }
-    if (ch === "`") {
+      if (runSub(scanSubst, i + 2)) return true;
+    } else if (ch === "`") {
       hasWord = true;
-      const r = scanBacktick(i + 1);
-      if (r.hit) return true;
-      i = r.next;
-      continue;
-    }
-    if (/\s/.test(ch)) {
+      if (runSub(scanTick, i + 1)) return true;
+    } else if (/\s/.test(ch)) {
       if (flush()) return true;
       if (ch === "\n") atCmd = true;
       i += 1;
-      continue;
-    }
-    if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")") {
+    } else if (";|&()".includes(ch)) {
       if (flush()) return true;
       if (ch !== ")") atCmd = true;
       i += 1;
-      continue;
+    } else {
+      hasWord = true;
+      word += ch;
+      i += 1;
     }
-    hasWord = true;
-    word += ch;
-    i += 1;
   }
   return flush();
 }
@@ -270,106 +234,79 @@ export function hasGuardedReturnBefore(liveCode, ifRe, limitIdx) {
 
 const blankKeepNewlines = (text) => text.replace(/[^\n]/g, " ");
 
+const JS_FALSY = new Set(
+  "0 null undefined NaN \"\" '' `` Boolean(false) Boolean(0)".split(" "),
+);
+
 function evalConstBool(expr, falseIds, trueIds, lang, depth = 0) {
-  if (!expr || depth > 6) return null;
-  const s = unwrapOuterParens(expr);
+  const s = expr && depth <= 6 ? unwrapOuterParens(expr) : "";
   if (!s) return null;
-  const ands = splitTopLevelOp(s, "&&");
-  if (ands.length > 1) {
-    let allTrue = true;
-    for (const p of ands) {
-      const v = evalConstBool(p, falseIds, trueIds, lang, depth + 1);
-      if (v === false) return false;
-      if (v !== true) allTrue = false;
+  for (const [op, shortVal] of [
+    ["&&", false],
+    ["||", true],
+  ]) {
+    const ps = splitTopLevelOp(s, op);
+    if (ps.length > 1) {
+      const vs = ps.map((p) =>
+        evalConstBool(p, falseIds, trueIds, lang, depth + 1),
+      );
+      return vs.includes(shortVal)
+        ? shortVal
+        : vs.every((v) => v === !shortVal)
+          ? !shortVal
+          : null;
     }
-    return allTrue ? true : null;
-  }
-  const ors = splitTopLevelOp(s, "||");
-  if (ors.length > 1) {
-    let allFalse = true;
-    for (const p of ors) {
-      const v = evalConstBool(p, falseIds, trueIds, lang, depth + 1);
-      if (v === true) return true;
-      if (v !== false) allFalse = false;
-    }
-    return allFalse ? false : null;
   }
   if (s.startsWith("!") && !s.startsWith("!=")) {
-    const inner = evalConstBool(s.slice(1), falseIds, trueIds, lang, depth + 1);
-    return inner === null ? null : !inner;
+    const v = evalConstBool(s.slice(1), falseIds, trueIds, lang, depth + 1);
+    return v === null ? null : !v;
   }
-  if (s === "false") return false;
-  if (s === "true") return true;
-  if (lang === "js") {
-    if (
-      s === "0" ||
-      s === "null" ||
-      s === "undefined" ||
-      s === "NaN" ||
-      s === '""' ||
-      s === "''" ||
-      s === "``" ||
-      s === "Boolean(false)" ||
-      s === "Boolean(0)"
-    ) {
-      return false;
-    }
-    if (s === "1" || s === "Boolean(true)") return true;
-  }
-  if (/^[A-Za-z_$]\w*$/.test(s)) {
-    if (falseIds.has(s)) return false;
-    if (trueIds.has(s)) return true;
-  }
-  return null;
+  if (s === "false" || (lang === "js" && JS_FALSY.has(s))) return false;
+  if (s === "true" || (lang === "js" && (s === "1" || s === "Boolean(true)")))
+    return true;
+  return /^[A-Za-z_$]\w*$/.test(s)
+    ? falseIds.has(s)
+      ? false
+      : trueIds.has(s)
+        ? true
+        : null
+    : null;
 }
 
 function collectConstBoolIds(code, masked, lang) {
   const decls = [];
-  const hasLaterWrite = (id, afterIdx) => {
-    const rest = masked.slice(afterIdx);
-    const re =
-      lang === "js"
-        ? new RegExp(
-            `(?<![.\\w$])${escapeRegex(id)}\\s*(?:\\+\\+|--|(?:[+\\-*/%&|^]|&&|\\|\\||\\?\\?)?=(?!=|>))`,
-          )
-        : new RegExp(
-            `(?<![.\\w])${escapeRegex(id)}\\s*(?:\\+\\+|--|[+\\-*/%&|^]?=(?!=))`,
-          );
-    return re.test(rest);
-  };
-  if (lang === "js") {
-    const re =
-      /\b(const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=\n;]+)?=\s*([^;\n{}]+)/g;
-    for (const m of code.matchAll(re)) {
-      if (masked[m.index] !== code[m.index]) continue;
-      if (m[1] === "const" || !hasLaterWrite(m[2], m.index + m[0].length)) {
-        decls.push([m[2], m[3].trim()]);
-      }
-    }
-  } else {
-    const re =
-      /(?:^|[;{\n])[ \t]*(?:(const|var)\s+)?([A-Za-z_]\w*)(?:\s+bool)?\s*(:=|=(?!=))\s*([^;\n{}]+)/g;
-    for (const m of code.matchAll(re)) {
-      if (masked[m.index + m[0].indexOf(m[2])] !== m[2][0]) continue;
-      if (m[1] === "const" || !hasLaterWrite(m[2], m.index + m[0].length)) {
-        decls.push([m[2], m[4].trim()]);
-      }
+  const wTail =
+    lang === "js"
+      ? `(?:\\+\\+|--|(?:[+\\-*/%&|^]|&&|\\|\\||\\?\\?)?=(?!=|>))`
+      : `(?:\\+\\+|--|[+\\-*/%&|^]?=(?!=))`;
+  const hasLaterWrite = (id, after) =>
+    new RegExp(
+      `(?<![.\\w${lang === "js" ? "$" : ""}])${escapeRegex(id)}\\s*${wTail}`,
+    ).test(masked.slice(after));
+  const re =
+    lang === "js"
+      ? /\b(const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=\n;]+)?=\s*([^;\n{}]+)/g
+      : /(?:^|[;{\n])[ \t]*(?:(const|var)\s+)?([A-Za-z_]\w*)(?:\s+bool)?\s*(?::=|=(?!=))\s*([^;\n{}]+)/g;
+  for (const m of code.matchAll(re)) {
+    if (masked[m.index + m[0].indexOf(m[2])] !== m[2][0]) continue;
+    if (m[1] === "const" || !hasLaterWrite(m[2], m.index + m[0].length)) {
+      decls.push([m[2], m[3].trim()]);
     }
   }
   const [falseIds, trueIds] = [new Set(), new Set()];
   for (let pass = 0; pass < 3; pass += 1) {
-    let changed = false;
+    let ch = false;
     for (const [id, rhs] of decls) {
       const v = evalConstBool(rhs, falseIds, trueIds, lang);
       if (v === false && !falseIds.has(id)) {
         falseIds.add(id);
-        changed = true;
+        ch = true;
       } else if (v === true && !trueIds.has(id)) {
         trueIds.add(id);
-        changed = true;
+        ch = true;
       }
     }
-    if (!changed) break;
+    if (!ch) break;
   }
   return { falseIds, trueIds };
 }
@@ -380,14 +317,19 @@ export function stripDeadFalseBranchesStrict(code, lang = "js") {
   for (let round = 0; round < 6; round += 1) {
     const masked = maskFn(out);
     const { falseIds, trueIds } = collectConstBoolIds(out, masked, lang);
-    let changed = false;
-    let next = "";
-    let cursor = 0;
-    const ifRe = lang === "go" ? /\bif\s+/g : /\bif\s*\(/g;
-    for (const m of masked.matchAll(ifRe)) {
-      if (m.index < cursor) continue;
-      const prev = masked.slice(Math.max(0, m.index - 8), m.index).trimEnd();
-      if (prev.endsWith(".")) continue;
+    let [changed, next, cursor] = [false, "", 0];
+    for (const m of masked.matchAll(
+      lang === "go" ? /\bif\s+/g : /\bif\s*\(/g,
+    )) {
+      if (
+        m.index < cursor ||
+        masked
+          .slice(Math.max(0, m.index - 8), m.index)
+          .trimEnd()
+          .endsWith(".")
+      ) {
+        continue;
+      }
       let condRaw;
       let bodyStart = -1;
       if (lang === "js") {
@@ -397,10 +339,8 @@ export function stripDeadFalseBranchesStrict(code, lang = "js") {
         condRaw = out.slice(pOpen + 1, pClose).trim();
         bodyStart = readWhile(masked, pClose + 1, (c) => /\s/.test(c));
       } else {
-        let p = m.index + m[0].length;
-        let d = 0;
-        let semi = -1;
-        while (p < masked.length) {
+        let [p, d, semi] = [m.index + m[0].length, 0, -1];
+        for (; p < masked.length; p += 1) {
           const c = masked[p];
           if (c === "(" || c === "[") d += 1;
           else if ((c === ")" || c === "]") && d > 0) d -= 1;
@@ -409,7 +349,6 @@ export function stripDeadFalseBranchesStrict(code, lang = "js") {
             bodyStart = p;
             break;
           } else if (d === 0 && c === "\n") break;
-          p += 1;
         }
         if (bodyStart < 0) continue;
         condRaw = out
@@ -417,13 +356,12 @@ export function stripDeadFalseBranchesStrict(code, lang = "js") {
           .trim();
       }
       if (evalConstBool(condRaw, falseIds, trueIds, lang) !== false) continue;
-      let bodyEnd = -1;
-      if (masked[bodyStart] === "{") {
-        bodyEnd = findBalanced(masked, bodyStart, "{", "}");
-      } else if (lang === "js") {
-        let p = bodyStart;
-        let d = 0;
-        while (p < masked.length) {
+      let bodyEnd =
+        masked[bodyStart] === "{"
+          ? findBalanced(masked, bodyStart, "{", "}")
+          : -1;
+      if (bodyEnd < 0 && lang === "js") {
+        for (let p = bodyStart, d = 0; p < masked.length; p += 1) {
           const c = masked[p];
           if (c === "(" || c === "[" || c === "{") d += 1;
           else if ((c === ")" || c === "]" || c === "}") && d > 0) d -= 1;
@@ -431,7 +369,6 @@ export function stripDeadFalseBranchesStrict(code, lang = "js") {
             bodyEnd = p;
             break;
           }
-          p += 1;
         }
       }
       if (bodyEnd < 0) continue;
@@ -548,27 +485,45 @@ function readJsRhs(stripped, masked, startIdx) {
   return stripped.slice(start, i).trim();
 }
 
+const mkFn = (kind, boundArgs = []) => ({ kind, boundArgs });
+const putNested = (map, k, sub, v) =>
+  k && sub !== null && sub !== undefined && sub !== "" && v
+    ? (map.get(k) ?? map.set(k, new Map()).get(k)).set(String(sub), v)
+    : null;
+
+function findOpenBack(masked, closeIdx, openCh, closeCh) {
+  for (let i = closeIdx, d = 0; i >= 0; i -= 1) {
+    if (masked[i] === closeCh) d += 1;
+    else if (masked[i] === openCh && --d === 0) return i;
+  }
+  return -1;
+}
+
+function readJsTargetBack(stripped, masked, endIdx) {
+  let i = endIdx - 1;
+  while (i >= 0 && /\s/.test(masked[i])) i -= 1;
+  while (i >= 0) {
+    const ch = masked[i];
+    if (ch === ")" || ch === "]") {
+      const o = findOpenBack(masked, i, ch === ")" ? "(" : "[", ch);
+      if (o < 0) break;
+      i = o - 1;
+    } else if (/[A-Za-z0-9_$.?]/.test(ch)) i -= 1;
+    else break;
+  }
+  return { start: i + 1, expr: stripped.slice(i + 1, endIdx).trim() };
+}
+
 function collectJsCpState(stripped, masked) {
   const cpNs = new Set(["cp", "childProcess", "child_process"]);
-  const [fnKinds, arrMap, objProps, arrFns, assigns] = [
+  const [fnSpecs, arrMap, objProps, arrFns, assigns, propAssigns] = [
     new Map(),
     new Map(),
     new Map(),
     new Map(),
     [],
+    [],
   ];
-  const setProp = (obj, prop, kind) => {
-    if (!obj || !prop || !kind) return;
-    let m = objProps.get(obj);
-    if (!m) objProps.set(obj, (m = new Map()));
-    m.set(prop, kind);
-  };
-  const setElem = (arr, idx, kind) => {
-    if (!arr || !kind) return;
-    let m = arrFns.get(arr);
-    if (!m) arrFns.set(arr, (m = new Map()));
-    m.set(String(idx), kind);
-  };
   const addSpecs = (raw, sep, targetMap) => {
     for (const part of raw.split(",")) {
       const s = part
@@ -577,66 +532,108 @@ function collectJsCpState(stripped, masked) {
         .trim();
       if (!s) continue;
       const [imp, loc] = s.split(sep).map((p) => p.trim());
-      const k = targetMap ? targetMap.get(imp) : SUBPROCS.has(imp) ? imp : null;
-      if (k) fnKinds.set(loc || imp, k);
+      const sp = targetMap
+        ? targetMap.get(imp)
+        : SUBPROCS.has(imp)
+          ? mkFn(imp)
+          : null;
+      if (sp) fnSpecs.set(loc || imp, sp);
     }
   };
   const live = (m) => masked[m.index] === stripped[m.index];
-  const checkPair = (re, sep) => {
+  for (const [re, sep] of [
+    [
+      /\bimport\s+(?:\*\s+as\s+([A-Za-z_$]\w*)|([A-Za-z_$]\w*)|\{([^}]+)\})\s+from\s+["'](?:node:)?child_process["']/g,
+      /\s+as\s+/,
+    ],
+    [
+      /\b(?:const|let|var)\s+(?:([A-Za-z_$]\w*)|()\{([^}]+)\})\s*(?::[^=]+)?=\s*(?:await\s+)?(?:require|import)\s*\(\s*["'](?:node:)?child_process["']\s*\)/g,
+      ":",
+    ],
+  ]) {
     for (const m of stripped.matchAll(re)) {
       if (!live(m)) continue;
       if (m[3]) addSpecs(m[3], sep, null);
       else cpNs.add(m[1] ?? m[2]);
     }
-  };
-  checkPair(
-    /\bimport\s+(?:\*\s+as\s+([A-Za-z_$]\w*)|([A-Za-z_$]\w*)|\{([^}]+)\})\s+from\s+["'](?:node:)?child_process["']/g,
-    /\s+as\s+/,
-  );
-  checkPair(
-    /\b(?:const|let|var)\s+(?:([A-Za-z_$]\w*)|()\{([^}]+)\})\s*(?::[^=]+)?=\s*(?:await\s+)?(?:require|import)\s*\(\s*["'](?:node:)?child_process["']\s*\)/g,
-    ":",
-  );
-  for (const m of masked.matchAll(
+  }
+  for (const re of [
     /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*(?::[^=\n;]+)?=\s*(?!=|>)/g,
-  )) {
-    const rhs = readJsRhs(stripped, masked, m.index + m[0].length);
-    if (rhs) assigns.push([m[1], rhs]);
-  }
-  for (const m of masked.matchAll(
     /(?:^|[;{}\n])\s*([A-Za-z_$]\w*)\s*=\s*(?!=|>)/g,
-  )) {
-    const rhs = readJsRhs(stripped, masked, m.index + m[0].length);
-    if (rhs) assigns.push([m[1], rhs]);
+  ]) {
+    for (const m of masked.matchAll(re)) {
+      const rhs = readJsRhs(stripped, masked, m.index + m[0].length);
+      if (rhs) assigns.push([m[1], rhs]);
+    }
   }
-  const propAssigns = [];
   for (const m of masked.matchAll(
     /(?:^|[;{}\n])\s*([A-Za-z_$]\w*)\s*(?:\.\s*([A-Za-z_$]\w*)|\[\s*([^\]]+)\s*\])\s*=\s*(?!=|>)/g,
   )) {
     const rhs = readJsRhs(stripped, masked, m.index + m[0].length);
     if (rhs) propAssigns.push([m[1], m[2] ?? null, m[3] ?? null, rhs]);
   }
-
   const bindings = propagateBindings(assigns, resolveJsStringCandidates);
   for (const [name, rhs] of assigns) {
     const clean = stripTsPostfix(rhs);
     if (clean.startsWith("[") && clean.endsWith("]")) arrMap.set(name, clean);
   }
-  const resolveFnKind = (rawExpr) => {
-    const s = stripTsPostfix(rawExpr);
+  const resolveFnSpec = (rawExpr, depth = 0) => {
+    const s = depth <= 5 ? stripTsPostfix(rawExpr) : "";
     if (!s) return null;
-    if (SUBPROCS.has(s)) return s;
-    if (fnKinds.has(s)) return fnKinds.get(s);
+    if (SUBPROCS.has(s)) return mkFn(s);
+    if (fnSpecs.has(s)) return fnSpecs.get(s);
     const pr = /^(?:[A-Za-z_$]\w*\s*\.\s*)?promisify\s*\(([\s\S]+)\)$/.exec(s);
-    if (pr) return resolveFnKind(pr[1]);
+    if (pr) return resolveFnSpec(pr[1], depth + 1);
+    const reqM =
+      /^require\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*(?:\.\s*([A-Za-z_$]\w*)|\[\s*([\s\S]+?)\s*\])$/.exec(
+        s,
+      );
+    if (reqM) {
+      const p = reqM[1]
+        ? SUBPROCS.has(reqM[1])
+          ? reqM[1]
+          : null
+        : resolveJsStringCandidates(reqM[2], bindings).find((c) =>
+            SUBPROCS.has(c),
+          );
+      if (p) return mkFn(p);
+    }
+    if (s.endsWith(")")) {
+      const ms = maskJsTsLiterals(s);
+      const open = findOpenBack(ms, ms.length - 1, "(", ")");
+      const before = open > 0 ? ms.slice(0, open).trimEnd() : "";
+      let target = null;
+      if (/\.\s*bind$/.test(before)) {
+        target = s.slice(0, before.replace(/\.\s*bind$/, "").length).trim();
+      } else if (before.endsWith("]")) {
+        const bOpen = findOpenBack(before, before.length - 1, "[", "]");
+        if (
+          bOpen > 0 &&
+          resolveJsStringCandidates(
+            s.slice(bOpen + 1, before.length - 1),
+            bindings,
+          ).includes("bind")
+        ) {
+          target = s.slice(0, bOpen).trim();
+        }
+      }
+      const base = target ? resolveFnSpec(target, depth + 1) : null;
+      if (base) {
+        const rawBind = splitTopLevelOp(s.slice(open + 1, -1), ",");
+        return mkFn(base.kind, [
+          ...base.boundArgs,
+          ...expandJsCallArgs(rawBind, arrMap).slice(1),
+        ]);
+      }
+    }
     const dot = /^([A-Za-z_$]\w*)\s*\.\s*([A-Za-z_$]\w*)$/.exec(s);
     if (dot) {
-      if (objProps.get(dot[1])?.has(dot[2])) {
-        return objProps.get(dot[1]).get(dot[2]);
-      }
-      if (SUBPROCS.has(dot[2]) && (dot[2] !== "exec" || cpNs.has(dot[1]))) {
-        return dot[2];
-      }
+      return (
+        objProps.get(dot[1])?.get(dot[2]) ??
+        (SUBPROCS.has(dot[2]) && (dot[2] !== "exec" || cpNs.has(dot[1]))
+          ? mkFn(dot[2])
+          : null)
+      );
     }
     const br = /^([A-Za-z_$]\w*)\s*\[\s*([\s\S]+?)\s*\]$/.exec(s);
     if (br) {
@@ -645,8 +642,12 @@ function collectJsCpState(stripped, masked) {
         return arrFns.get(br[1]).get(idx);
       }
       for (const c of resolveJsStringCandidates(idx, bindings)) {
-        if (objProps.get(br[1])?.has(c)) return objProps.get(br[1]).get(c);
-        if (SUBPROCS.has(c) && (c !== "exec" || cpNs.has(br[1]))) return c;
+        const hit =
+          objProps.get(br[1])?.get(c) ??
+          (SUBPROCS.has(c) && (c !== "exec" || cpNs.has(br[1]))
+            ? mkFn(c)
+            : null);
+        if (hit) return hit;
       }
     }
     return null;
@@ -654,56 +655,50 @@ function collectJsCpState(stripped, masked) {
   for (let p = 0; p < 3; p += 1) {
     for (const [n, rhs] of assigns) {
       const clean = stripTsPostfix(rhs);
-      const k = resolveFnKind(clean);
-      if (k) fnKinds.set(n, k);
+      const sp = resolveFnSpec(clean);
+      if (sp) fnSpecs.set(n, sp);
       if (/^[A-Za-z_$]\w*$/.test(clean) && objProps.has(clean)) {
         for (const [pr, pk] of objProps.get(clean).entries())
-          setProp(n, pr, pk);
+          putNested(objProps, n, pr, pk);
       }
       if (clean.startsWith("{") && clean.endsWith("}")) {
         for (const entry of splitTopLevelOp(clean.slice(1, -1), ",")) {
           const e = entry.trim();
           if (!e) continue;
-          const m = maskJsTsLiterals(e);
-          const col = m.indexOf(":");
+          const col = maskJsTsLiterals(e).indexOf(":");
           if (col < 0) {
-            const ek = resolveFnKind(e);
-            if (ek && /^[A-Za-z_$]\w*$/.test(e)) setProp(n, e, ek);
+            const ek = resolveFnSpec(e);
+            if (ek && /^[A-Za-z_$]\w*$/.test(e)) putNested(objProps, n, e, ek);
           } else {
-            const rawKey = e.slice(0, col).trim();
-            const valKind = resolveFnKind(e.slice(col + 1).trim());
-            if (!valKind) continue;
-            if (/^[A-Za-z_$]\w*$/.test(rawKey)) setProp(n, rawKey, valKind);
+            const rk = e.slice(0, col).trim();
+            const vs = resolveFnSpec(e.slice(col + 1).trim());
+            if (!vs) continue;
+            if (/^[A-Za-z_$]\w*$/.test(rk)) putNested(objProps, n, rk, vs);
             else {
-              const keyExpr =
-                rawKey.startsWith("[") && rawKey.endsWith("]")
-                  ? rawKey.slice(1, -1)
-                  : rawKey;
-              for (const ck of resolveJsStringCandidates(keyExpr, bindings)) {
-                setProp(n, ck, valKind);
-              }
+              const ke =
+                rk.startsWith("[") && rk.endsWith("]") ? rk.slice(1, -1) : rk;
+              for (const ck of resolveJsStringCandidates(ke, bindings))
+                putNested(objProps, n, ck, vs);
             }
           }
         }
       }
       if (clean.startsWith("[") && clean.endsWith("]")) {
-        const items = splitTopLevelOp(clean.slice(1, -1), ",");
-        for (let idx = 0; idx < items.length; idx += 1) {
-          const ik = resolveFnKind(items[idx].trim());
-          if (ik) setElem(n, idx, ik);
-        }
+        splitTopLevelOp(clean.slice(1, -1), ",").forEach((item, idx) => {
+          const ik = resolveFnSpec(item.trim());
+          if (ik) putNested(arrFns, n, idx, ik);
+        });
       }
     }
-    for (const [obj, dotProp, brProp, rhs] of propAssigns) {
-      const k = resolveFnKind(rhs);
-      if (!k) continue;
-      if (dotProp) setProp(obj, dotProp, k);
-      else if (brProp) {
-        const t = brProp.trim();
-        if (/^\d+$/.test(t)) setElem(obj, t, k);
-        for (const ck of resolveJsStringCandidates(t, bindings)) {
-          setProp(obj, ck, k);
-        }
+    for (const [obj, dp, bp, rhs] of propAssigns) {
+      const sp = resolveFnSpec(rhs);
+      if (!sp) continue;
+      if (dp) putNested(objProps, obj, dp, sp);
+      else if (bp) {
+        const t = bp.trim();
+        if (/^\d+$/.test(t)) putNested(arrFns, obj, t, sp);
+        for (const ck of resolveJsStringCandidates(t, bindings))
+          putNested(objProps, obj, ck, sp);
       }
     }
     for (const m of stripped.matchAll(
@@ -719,13 +714,12 @@ function collectJsCpState(stripped, masked) {
       const am = arrFns.get(m[2]);
       m[1].split(",").forEach((part, idx) => {
         const id = part.split("=")[0].trim();
-        if (/^[A-Za-z_$]\w*$/.test(id) && am.has(String(idx))) {
-          fnKinds.set(id, am.get(String(idx)));
-        }
+        if (/^[A-Za-z_$]\w*$/.test(id) && am.has(String(idx)))
+          fnSpecs.set(id, am.get(String(idx)));
       });
     }
   }
-  return { cpNs, fnKinds, objProps, arrFns, bindings, arrMap, resolveFnKind };
+  return { cpNs, fnSpecs, objProps, arrFns, bindings, arrMap, resolveFnSpec };
 }
 
 function jsArrayItems(expr, arrMap, depth = 0) {
@@ -735,8 +729,11 @@ function jsArrayItems(expr, arrMap, depth = 0) {
   if (!src.startsWith("[")) return null;
   const c = findBalanced(maskJsTsLiterals(src), 0, "[", "]");
   if (c < 0) return null;
-  const raw = splitTopLevelOp(src.slice(1, c), ",");
-  return expandJsCallArgs(raw, arrMap, depth + 1);
+  return expandJsCallArgs(
+    splitTopLevelOp(src.slice(1, c), ","),
+    arrMap,
+    depth + 1,
+  );
 }
 
 function expandJsCallArgs(rawArgs, arrMap, depth = 0) {
@@ -748,9 +745,7 @@ function expandJsCallArgs(rawArgs, arrMap, depth = 0) {
       const expanded = jsArrayItems(t.slice(3).trim(), arrMap, depth + 1);
       if (expanded) out.push(...expanded);
       else out.push(t);
-    } else {
-      out.push(t);
-    }
+    } else out.push(t);
   }
   return out;
 }
@@ -763,13 +758,13 @@ function matchBracket(stripped, masked, bOpen, objName, state) {
   const keyExpr = stripped.slice(bOpen + 1, bClose).trim();
   const idx = keyExpr.trim();
   if (/^\d+$/.test(idx) && state.arrFns.get(objName)?.has(idx)) {
-    return { prop: state.arrFns.get(objName).get(idx), keyExpr, open: after };
+    return { spec: state.arrFns.get(objName).get(idx), keyExpr, open: after };
   }
   for (const c of resolveJsStringCandidates(keyExpr, state.bindings)) {
     if (state.objProps.get(objName)?.has(c)) {
-      return { prop: state.objProps.get(objName).get(c), keyExpr, open: after };
+      return { spec: state.objProps.get(objName).get(c), keyExpr, open: after };
     }
-    if (SUBPROCS.has(c)) return { prop: c, keyExpr, open: after };
+    if (SUBPROCS.has(c)) return { spec: mkFn(c), keyExpr, open: after };
   }
   return null;
 }
@@ -777,7 +772,7 @@ function matchBracket(stripped, masked, bOpen, objName, state) {
 export function scanJsTsGitSpawns(rawSource, { jsx = false } = {}) {
   const { stripped, masked } = analyzeJsTsSource(rawSource, { jsx });
   const state = collectJsCpState(stripped, masked);
-  const { cpNs, fnKinds, objProps, bindings, arrMap, resolveFnKind } = state;
+  const { cpNs, fnSpecs, objProps, bindings, arrMap, resolveFnSpec } = state;
   const hits = [];
   const seen = new Set();
   const checkGit = (kind, callee, a0, a1, open, idx, args) => {
@@ -805,22 +800,23 @@ export function scanJsTsGitSpawns(rawSource, { jsx = false } = {}) {
       matchIndex: idx,
     });
   };
-  const inspect = (kind, callee, open, idx) => {
-    const rawArgs = readArgs(stripped, masked, open);
-    const args = expandJsCallArgs(rawArgs, arrMap);
-    if (args.length) {
-      checkGit(kind, callee, args[0], args[1] ?? "", open, idx, args);
-    }
+  const inspect = (spec, callee, open, idx) => {
+    const args = [
+      ...spec.boundArgs,
+      ...expandJsCallArgs(readArgs(stripped, masked, open), arrMap),
+    ];
+    if (args.length)
+      checkGit(spec.kind, callee, args[0], args[1] ?? "", open, idx, args);
   };
   const sub = "execFile|execFileSync|spawn|spawnSync|exec|execSync";
-  const pat = [...new Set([...SUBPROCS, ...fnKinds.keys()])]
+  const pat = [...new Set([...SUBPROCS, ...fnSpecs.keys()])]
     .map(escapeRegex)
     .join("|");
   for (const m of masked.matchAll(new RegExp(`\\b(${pat})\\s*\\(`, "g"))) {
     const prev = masked.slice(Math.max(0, m.index - 32), m.index).trimEnd();
     if (!/(?:\.|function|class|interface|type)$/.test(prev)) {
       inspect(
-        fnKinds.get(m[1]) ?? m[1],
+        fnSpecs.get(m[1]) ?? mkFn(m[1]),
         m[1],
         m.index + m[0].length - 1,
         m.index,
@@ -830,12 +826,12 @@ export function scanJsTsGitSpawns(rawSource, { jsx = false } = {}) {
   for (const m of masked.matchAll(
     /\b([A-Za-z_$]\w*)\s*\??\.\s*([A-Za-z_$]\w*)\s*\(/g,
   )) {
-    const bound = objProps.get(m[1])?.get(m[2]);
-    if (bound) {
-      inspect(bound, `${m[1]}.${m[2]}`, m.index + m[0].length - 1, m.index);
-    } else if (SUBPROCS.has(m[2]) && (m[2] !== "exec" || cpNs.has(m[1]))) {
-      inspect(m[2], `${m[1]}.${m[2]}`, m.index + m[0].length - 1, m.index);
-    }
+    const sp =
+      objProps.get(m[1])?.get(m[2]) ??
+      (SUBPROCS.has(m[2]) && (m[2] !== "exec" || cpNs.has(m[1]))
+        ? mkFn(m[2])
+        : null);
+    if (sp) inspect(sp, `${m[1]}.${m[2]}`, m.index + m[0].length - 1, m.index);
   }
   for (const m of masked.matchAll(/\b([A-Za-z_$]\w*)\s*\[/g)) {
     const br = matchBracket(
@@ -845,7 +841,7 @@ export function scanJsTsGitSpawns(rawSource, { jsx = false } = {}) {
       m[1],
       state,
     );
-    if (br) inspect(br.prop, `${m[1]}[${br.keyExpr}]`, br.open, m.index);
+    if (br) inspect(br.spec, `${m[1]}[${br.keyExpr}]`, br.open, m.index);
   }
   const reqRe = new RegExp(
     `\\brequire\\s*\\(\\s*["'](?:node:)?child_process["']\\s*\\)\\s*(?:\\.\\s*(${sub})\\s*\\(|\\[)`,
@@ -855,40 +851,67 @@ export function scanJsTsGitSpawns(rawSource, { jsx = false } = {}) {
     if (masked[m.index] !== stripped[m.index]) continue;
     const end = m.index + m[0].length - 1;
     const br = m[1] ? null : matchBracket(stripped, masked, end, "", state);
-    if (m[1]) inspect(m[1], `require("child_process").${m[1]}`, end, m.index);
-    else if (br) {
+    if (m[1])
+      inspect(mkFn(m[1]), `require("child_process").${m[1]}`, end, m.index);
+    else if (br)
       inspect(
-        br.prop,
+        br.spec,
         `require("child_process")[${br.keyExpr}]`,
         br.open,
         m.index,
       );
-    }
   }
-  const checkApplied = (kind, cal, it, open, idx, args) =>
-    checkGit(kind, cal, it[0] ?? "", it[1] ?? "", open, idx, args);
+  for (const m of masked.matchAll(/(?:\.\s*bind|\[\s*[^\]]+\s*\])\s*\(/g)) {
+    if (m[0].startsWith("[")) {
+      const key = stripped
+        .slice(m.index + 1, findBalanced(masked, m.index, "[", "]"))
+        .trim();
+      if (!resolveJsStringCandidates(key, bindings).includes("bind")) continue;
+    }
+    const bOpen = m.index + m[0].length - 1;
+    const bClose = findBalanced(masked, bOpen, "(", ")");
+    const after =
+      bClose < 0 ? -1 : readWhile(masked, bClose + 1, (c) => /\s/.test(c));
+    if (after < 0 || masked[after] !== "(") continue;
+    const { start, expr } = readJsTargetBack(stripped, masked, m.index);
+    const base = resolveFnSpec(expr);
+    if (!base) continue;
+    const bArgs = expandJsCallArgs(
+      readArgs(stripped, masked, bOpen),
+      arrMap,
+    ).slice(1);
+    inspect(
+      mkFn(base.kind, [...base.boundArgs, ...bArgs]),
+      `${expr}.bind(...)()`,
+      after,
+      start,
+    );
+  }
+  const checkApplied = (spec, cal, it, open, idx, args) => {
+    const all = [...spec.boundArgs, ...it];
+    checkGit(spec.kind, cal, all[0] ?? "", all[1] ?? "", open, idx, args);
+  };
   for (const m of masked.matchAll(
     /\b(?:([A-Za-z_$]\w*)\s*\.\s*)?([A-Za-z_$]\w*)\s*\.\s*(call|apply)\s*\(/g,
   )) {
-    const calleeExpr = m[1] ? `${m[1]}.${m[2]}` : m[2];
-    const kind = resolveFnKind(calleeExpr);
-    if (!kind) continue;
+    const cal = m[1] ? `${m[1]}.${m[2]}` : m[2];
+    const spec = resolveFnSpec(cal);
     const open = m.index + m[0].length - 1;
-    const args = readArgs(stripped, masked, open);
+    const args = spec ? readArgs(stripped, masked, open) : null;
     if (!args || args.length < 2) continue;
     const it =
       m[3] === "call"
         ? expandJsCallArgs(args.slice(1), arrMap)
         : (jsArrayItems(args[1], arrMap) ?? []);
-    checkApplied(kind, `${calleeExpr}.${m[3]}`, it, open, m.index, args);
+    checkApplied(spec, `${cal}.${m[3]}`, it, open, m.index, args);
   }
   for (const m of masked.matchAll(/\bReflect\s*\.\s*apply\s*\(/g)) {
     const open = m.index + m[0].length - 1;
     const args = readArgs(stripped, masked, open);
-    const kind = args && args.length >= 3 ? resolveFnKind(args[0]) : null;
-    if (kind) {
+    const spec = args && args.length >= 3 ? resolveFnSpec(args[0]) : null;
+    if (spec) {
       checkApplied(
-        kind,
+        spec,
         `Reflect.apply(${args[0].trim()})`,
         jsArrayItems(args[2], arrMap) ?? [],
         open,
@@ -906,19 +929,19 @@ export function extractJsTsCallableBody(source, fnName) {
   const lead = fnName.startsWith("#") ? "" : "\\b";
   const pats = [
     [
-      "fn",
+      false,
       `\\b(?:export\\s+)?(?:async\\s+)?function\\s+${esc}\\s*(?:<[^>]*>)?\\s*\\(`,
     ],
     [
-      "arrow",
+      true,
       `\\b(?:export\\s+)?(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s*)?\\(`,
     ],
     [
-      "method",
+      false,
       `(?:^|[\\n;{}])[ \\t]*(?:public\\s+|private\\s+|protected\\s+)?(?:static\\s+)?(?:async\\s+)?${lead}${esc}\\s*(?:<[^>]*>)?\\s*\\(`,
     ],
   ];
-  for (const [kind, pat] of pats) {
+  for (const [isArr, pat] of pats) {
     for (const m of masked.matchAll(new RegExp(pat, "g"))) {
       const pClose = findBalanced(
         masked,
@@ -927,17 +950,16 @@ export function extractJsTsCallableBody(source, fnName) {
         ")",
       );
       if (pClose < 0) continue;
-      const isArr = kind === "arrow";
       const [op, cl] = isArr ? ["([{<", ")]}>"] : ["(<", ")>"];
       let [cur, bodyOpen, d] = [pClose + 1, -1, 0];
-      while (cur < masked.length) {
+      for (; cur < masked.length; cur += 1) {
         const ch = masked[cur];
         const gt = isArr && ch === ">" && masked[cur - 1] === "=";
         if (ch && op.includes(ch)) d += 1;
         else if (ch && cl.includes(ch) && d > 0 && !gt) d -= 1;
         else if (isArr && d === 0 && ch === "=" && masked[cur + 1] === ">") {
-          cur = readWhile(masked, cur + 2, (c) => /\s/.test(c));
-          bodyOpen = masked[cur] === "{" ? cur : -1;
+          const nx = readWhile(masked, cur + 2, (c) => /\s/.test(c));
+          bodyOpen = masked[nx] === "{" ? nx : -1;
           break;
         } else if (!isArr && d === 0 && ch === ";") break;
         else if (!isArr && d === 0 && ch === "{") {
@@ -950,17 +972,15 @@ export function extractJsTsCallableBody(source, fnName) {
             break;
           }
         }
-        cur += 1;
       }
       const bodyClose = findBalanced(masked, bodyOpen, "{", "}");
       if (bodyClose < 0) continue;
       const rawBody = stripped.slice(bodyOpen, bodyClose + 1);
       const liveRawBody = stripDeadFalseBranchesStrict(rawBody, "js");
-      const liveCodeBody = maskJsTsLiterals(liveRawBody);
       return {
         rawBody,
         liveRawBody,
-        liveCodeBody,
+        liveCodeBody: maskJsTsLiterals(liveRawBody),
         bodyStart: bodyOpen,
         bodyEnd: bodyClose,
       };

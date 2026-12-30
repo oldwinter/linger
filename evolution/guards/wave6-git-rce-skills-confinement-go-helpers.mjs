@@ -104,6 +104,11 @@ export function resolveGoStringCandidates(expr, bindings, depth = 0) {
   if (direct !== null) return [direct];
   if (/^[A-Za-z_]\w*$/.test(s)) return [...(bindings.get(s) ?? [])];
   const rec = (p) => resolveGoStringCandidates(p, bindings, depth + 1);
+  const utf =
+    /^(?:[A-Za-z_]\w*\s*\.\s*)?(?:UTF16PtrFromString|UTF16FromString|StringToUTF16Ptr|StringToUTF16|BytePtrFromString)\s*\(([\s\S]+)\)$/.exec(
+      s,
+    );
+  if (utf) return rec(utf[1]);
   const plus = splitTopLevelOp(s, "+");
   if (plus.length > 1) return expandConcat(plus, rec);
   const sp = resolveGoSprintf(s, rec);
@@ -276,9 +281,13 @@ function parseGoExecImports(stripped, masked) {
       else execAliases.add(alias || "exec");
     } else if (pkg.endsWith("/internal/voicemedia")) {
       if (alias !== ".") vmAliases.add(alias || "voicemedia");
-    } else if (pkg === "syscall" || pkg === "golang.org/x/sys/unix") {
+    } else if (
+      pkg === "syscall" ||
+      pkg === "golang.org/x/sys/unix" ||
+      pkg === "golang.org/x/sys/windows"
+    ) {
       if (alias === ".") dotSys = true;
-      else sysAliases.add(alias || (pkg === "syscall" ? "syscall" : "unix"));
+      else sysAliases.add(alias || pkg.slice(pkg.lastIndexOf("/") + 1));
     } else if (pkg === "os") {
       if (alias === ".") dotOs = true;
       else osAliases.add(alias || "os");
@@ -377,6 +386,7 @@ export function scanGoGitSpawns(rawSource, pkgBindings = new Map()) {
   }
 
   const fnAliases = new Map();
+  const sysFns = new Set(["Exec", "ForkExec", "StartProcess"]);
   for (const [name, rhs] of localPairs) {
     const clean = unwrapOuterParens(rhs);
     for (const a of execAliases) {
@@ -387,14 +397,18 @@ export function scanGoGitSpawns(rawSource, pkgBindings = new Map()) {
       if (clean === `${vm}.NewCommandContext`) fnAliases.set(name, 1);
     }
     for (const sa of sysAliases) {
-      if (clean === `${sa}.Exec`) fnAliases.set(name, 0);
+      for (const sf of sysFns) {
+        if (clean === `${sa}.${sf}`) fnAliases.set(name, 0);
+      }
+      if (clean === `${sa}.CreateProcess`) fnAliases.set(name, "create");
     }
     for (const oa of osAliases) {
       if (clean === `${oa}.StartProcess`) fnAliases.set(name, 0);
     }
     if (dotExec && clean === "Command") fnAliases.set(name, 0);
     if (dotExec && clean === "CommandContext") fnAliases.set(name, 1);
-    if (dotSys && clean === "Exec") fnAliases.set(name, 0);
+    if (dotSys && sysFns.has(clean)) fnAliases.set(name, 0);
+    if (dotSys && clean === "CreateProcess") fnAliases.set(name, "create");
     if (dotOs && clean === "StartProcess") fnAliases.set(name, 0);
   }
 
@@ -403,7 +417,21 @@ export function scanGoGitSpawns(rawSource, pkgBindings = new Map()) {
       const prev = skipDot ? masked.slice(0, m.index).trimEnd() : "";
       if (skipDot && (prev.endsWith(".") || /\bfunc\s+$/.test(prev))) continue;
       const args = readArgs(stripped, masked, m.index + m[0].length - 1);
-      const idx = idxOf(m);
+      const spec = idxOf(m);
+      if (spec === "create") {
+        if (!args || !args.length) continue;
+        const a0 = args[0]?.trim() ?? "";
+        const a1 = args[1]?.trim() ?? "";
+        const hit0 = resolveGoStringCandidates(a0, bindings).some(
+          isGitBinaryName,
+        );
+        const hit1 = resolveGoStringCandidates(a1, bindings).some(
+          (v) => isGitBinaryName(v) || isGitShellCommand(v),
+        );
+        if (hit0 || hit1) push(m.index, nameOf(m), hit0 ? a0 : a1);
+        continue;
+      }
+      const idx = spec;
       if (!args || args.length <= idx) continue;
       const binRaw = args[idx].trim();
       const cs = resolveGoStringCandidates(binRaw, bindings);
@@ -452,9 +480,12 @@ export function scanGoGitSpawns(rawSource, pkgBindings = new Map()) {
   }
   for (const sa of sysAliases) {
     scanCalls(
-      new RegExp(`\\b${escapeRegex(sa)}\\.Exec\\s*\\(`, "g"),
-      () => `${sa}.Exec`,
-      () => 0,
+      new RegExp(
+        `\\b${escapeRegex(sa)}\\.(Exec|ForkExec|StartProcess|CreateProcess)\\s*\\(`,
+        "g",
+      ),
+      (m) => `${sa}.${m[1]}`,
+      (m) => (m[1] === "CreateProcess" ? "create" : 0),
     );
   }
   for (const oa of osAliases) {
@@ -474,9 +505,9 @@ export function scanGoGitSpawns(rawSource, pkgBindings = new Map()) {
   }
   if (dotSys) {
     scanCalls(
-      /\bExec\s*\(/g,
-      () => "Exec",
-      () => 0,
+      /\b(Exec|ForkExec|StartProcess|CreateProcess)\s*\(/g,
+      (m) => m[1],
+      (m) => (m[1] === "CreateProcess" ? "create" : 0),
       true,
     );
   }
@@ -488,11 +519,11 @@ export function scanGoGitSpawns(rawSource, pkgBindings = new Map()) {
       true,
     );
   }
-  for (const [alias, idx] of fnAliases.entries()) {
+  for (const [alias, spec] of fnAliases.entries()) {
     scanCalls(
       new RegExp(`\\b${escapeRegex(alias)}\\s*\\(`, "g"),
       () => alias,
-      () => idx,
+      () => spec,
       true,
     );
   }
