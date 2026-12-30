@@ -819,35 +819,41 @@ func (s *quietWakeTraceSession) AuthorityChange(target, state string) {
 	s.emit("AuthorityChange", map[string]any{"target": target, "state": state}, "env_change", "env_updated", nil, nil)
 }
 
-func (s *quietWakeTraceSession) RoomStateChange(state string, clearWakes bool) {
-	s.t.Helper()
+func (s *quietWakeTraceSession) roomStateChangeErr(state string, clearWakes bool) error {
 	ctx := s.t.Context()
 	e := s.env
 	switch state {
 	case "active":
 		if _, err := e.obsPool.Exec(ctx,
 			`UPDATE rooms SET archived_at=NULL, archived_by_actor_id=NULL WHERE id=$1`, e.roomID); err != nil {
-			s.t.Fatalf("unarchive room: %v", err)
+			return fmt.Errorf("unarchive room: %w", err)
 		}
 	case "archived":
 		if _, err := e.obsPool.Exec(ctx,
 			`UPDATE rooms SET archived_at=now(), archived_by_actor_id=created_by_actor_id WHERE id=$1`, e.roomID); err != nil {
-			s.t.Fatalf("archive room: %v", err)
+			return fmt.Errorf("archive room: %w", err)
 		}
 	case "deleted":
 		if _, err := e.obsPool.Exec(ctx,
 			`UPDATE rooms SET deletion_started_at=now(), deletion_started_by_actor_id=created_by_actor_id, deleted_at=now(), deleted_by_actor_id=created_by_actor_id WHERE id=$1`, e.roomID); err != nil {
-			s.t.Fatalf("soft-delete room: %v", err)
+			return fmt.Errorf("soft-delete room: %w", err)
 		}
 	default:
-		s.t.Fatalf("unknown room state %q", state)
+		return fmt.Errorf("unknown room state %q", state)
 	}
 	if state != "active" && clearWakes {
 		if err := store.New(e.mainPool).DeleteRoomUndeliveredWakes(ctx, e.roomID); err != nil {
-			s.t.Fatalf("DeleteRoomUndeliveredWakes: %v", err)
+			return fmt.Errorf("DeleteRoomUndeliveredWakes: %w", err)
 		}
 	}
-	s.emit("RoomStateChange", map[string]any{"state": state, "clearWakes": clearWakes}, "env_change", "env_updated", nil, nil)
+	return s.emitErr("RoomStateChange", map[string]any{"state": state, "clearWakes": clearWakes}, "env_change", "env_updated", nil, nil)
+}
+
+func (s *quietWakeTraceSession) RoomStateChange(state string, clearWakes bool) {
+	s.t.Helper()
+	if err := s.roomStateChangeErr(state, clearWakes); err != nil {
+		s.t.Fatalf("%v", err)
+	}
 }
 
 func (s *quietWakeTraceSession) AgentStatusChange(active bool) {

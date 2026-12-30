@@ -3,6 +3,7 @@
 package reminder
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -28,13 +29,25 @@ func waitHookReached(hook *sqlPauseHook, peerDone <-chan struct{}, desc string) 
 
 func (s *quietWakeTraceSession) failOnConcurrentErrors(errs ...error) {
 	s.t.Helper()
-	for _, err := range errs {
-		if err != nil {
-			s.t.Fatalf("%v", err)
+	all := make([]error, 0, len(errs)+1)
+	seen := make(map[string]struct{}, len(errs)+1)
+	add := func(err error) {
+		if err == nil {
+			return
 		}
+		msg := err.Error()
+		if _, ok := seen[msg]; ok {
+			return
+		}
+		seen[msg] = struct{}{}
+		all = append(all, err)
 	}
-	if err := s.sessionErr(); err != nil {
-		s.t.Fatalf("%v", err)
+	for _, err := range errs {
+		add(err)
+	}
+	add(s.sessionErr())
+	if len(all) > 0 {
+		s.t.Fatalf("%v", errors.Join(all...))
 	}
 }
 
@@ -230,6 +243,7 @@ func (s *quietWakeTraceSession) RunConcurrentCloseIdleBlocksSuspendUnavailable(s
 
 	applyDone := make(chan struct{})
 	var applyErr error
+	var delivDone chan struct{}
 	go func() {
 		defer close(applyDone)
 		applyErr = s.runTrackingApplyErr("apply_close_idle", []string{"t1"}, true)
@@ -238,18 +252,22 @@ func (s *quietWakeTraceSession) RunConcurrentCloseIdleBlocksSuspendUnavailable(s
 		releaseItem()
 		releaseRoutine()
 		<-applyDone
+		releaseTCommit()
+		if delivDone != nil {
+			<-delivDone
+		}
 	}()
 
-	var waitErr, delivErr error
-	var delivDone chan struct{}
+	var waitErr, roomStateErr, delivErr error
 	if waitErr = waitHookReached(pauseTAfterItem, applyDone, "CloseIfIdle item lock"); waitErr == nil {
 		releaseItem()
 		waitErr = waitHookReached(pauseTAfterRoutine, applyDone, "CloseIfIdle routine lock")
 	}
 	if waitErr == nil {
 		// Archive room while T holds routine_r1, then start Deliver -> suspendUnavailableWake blocks on LockRoomReminder.
-		s.RoomStateChange("archived", false)
-
+		roomStateErr = s.roomStateChangeErr("archived", false)
+	}
+	if waitErr == nil && roomStateErr == nil {
 		s.setDBeforeEmit(tCommitLogged)
 
 		delivDone = make(chan struct{})
@@ -268,7 +286,7 @@ func (s *quietWakeTraceSession) RunConcurrentCloseIdleBlocksSuspendUnavailable(s
 		<-delivDone
 	}
 
-	s.failOnConcurrentErrors(applyErr, delivErr, waitErr)
+	s.failOnConcurrentErrors(roomStateErr, applyErr, delivErr, waitErr)
 }
 
 // RunConcurrentDoubleDeliverAtMostOnce launches two concurrent top-level Deliver goroutines on the same wake
@@ -294,10 +312,14 @@ func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string
 		}(idx)
 	}
 	wg.Wait()
+	var deliverErrs []error
 	for i, err := range errs {
 		if err != nil {
-			s.t.Fatalf("concurrent Deliver[%d] failed: %v", i, err)
+			deliverErrs = append(deliverErrs, fmt.Errorf("concurrent Deliver[%d] failed: %w", i, err))
 		}
+	}
+	if len(deliverErrs) > 0 {
+		s.t.Fatalf("%v", errors.Join(deliverErrs...))
 	}
 
 	deliveredSeq, _, err := s.snapshotDeliveredBatchErr(beforeMsgs)
