@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,23 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/autoreview"
 )
+
+type stubTypedHTTPStatusError struct {
+	code int
+	msg  string
+	tags []string // intentionally non-comparable to verify unwrap never panics
+}
+
+func (e stubTypedHTTPStatusError) Error() string       { return e.msg }
+func (e stubTypedHTTPStatusError) HTTPStatusCode() int { return e.code }
+
+type stubTypedStatusCodeError struct {
+	code int
+	msg  string
+}
+
+func (e stubTypedStatusCodeError) Error() string   { return e.msg }
+func (e stubTypedStatusCodeError) StatusCode() int { return e.code }
 
 type stubOutboundBreaker struct {
 	allow      bool
@@ -421,6 +439,61 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRecorded: false,
 		},
 		{
+			name:         "callErr_page_error_note_http_429_does_not_trip",
+			callErr:      errors.New("page error: note: HTTP 429"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_page_error_note_http_503_does_not_trip",
+			callErr:      errors.New("page error: note: HTTP 503"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_note_prefix_http_429_does_not_trip",
+			callErr:      errors.New("note: HTTP 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_body_prefix_http_429_does_not_trip",
+			callErr:      errors.New("body: HTTP 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_text_prefix_http_503_does_not_trip",
+			callErr:      errors.New("text: HTTP 503 Service Unavailable"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_page_error_http_429_does_not_trip",
+			callErr:      errors.New("page error: HTTP 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_browser_navigate_note_http_429_does_not_trip",
+			callErr:      errors.New("browser_navigate: note: HTTP 429"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_error_body_http_429_does_not_trip",
+			callErr:      errors.New("Error: body: HTTP 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_expected_label_http_429_does_not_trip",
+			callErr:      errors.New("expected: HTTP 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_wrapped_note_prose_leaf_does_not_trip",
+			callErr:      fmt.Errorf("browser_navigate: %w", errors.New("note: HTTP 429")),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_typed_http_200_error_does_not_trip",
+			callErr:      fmt.Errorf("outer: %w", stubTypedHTTPStatusError{code: 200, msg: "HTTP 429 Too Many Requests", tags: []string{"doc"}}),
+			wantRecorded: false,
+		},
+		{
 			name:         "callErr_assertion_expected_http_429_does_not_trip",
 			callErr:      errors.New("assertion failed: expected HTTP 429 Too Many Requests"),
 			wantRecorded: false,
@@ -544,8 +617,57 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRetryAfter: 0,
 		},
 		{
-			name:           "callErr_possessive_apostrophe_before_wrap_http_429",
-			callErr:        errors.New("the user's Chrome failed: HTTP 429 Too Many Requests (Retry-After: 45)"),
+			name:           "callErr_error_prefix_http_429",
+			callErr:        errors.New("Error: HTTP 429 Too Many Requests"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 0,
+		},
+		{
+			name:           "callErr_native_browser_call_failed_http_429",
+			callErr:        errors.New("native browser call failed: HTTP 429 Too Many Requests\nRetry-After: 45"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 45 * time.Second,
+		},
+		{
+			name:           "callErr_multilevel_go_error_unwrap_http_429",
+			callErr:        fmt.Errorf("outer: %w", fmt.Errorf("wrapper: %w", errors.New("HTTP 429 Too Many Requests"))),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 0,
+		},
+		{
+			name:           "callErr_multilevel_go_error_unwrap_inherits_outer_retry_after",
+			callErr:        fmt.Errorf("outer (Retry-After: 60): %w", fmt.Errorf("wrapper: %w", errors.New("HTTP 429 Too Many Requests"))),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: time.Minute,
+		},
+		{
+			name:           "callErr_joined_go_error_unwrap_http_503",
+			callErr:        errors.Join(errors.New("cleanup failed"), errors.New("HTTP 503 Service Unavailable\nRetry-After: 10")),
+			wantRecorded:   true,
+			wantStatus:     503,
+			wantRetryAfter: 10 * time.Second,
+		},
+		{
+			name:           "callErr_typed_http_status_code_429_non_comparable",
+			callErr:        fmt.Errorf("outer: %w", stubTypedHTTPStatusError{code: 429, msg: "rate limited\nRetry-After: 35", tags: []string{"browser"}}),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 35 * time.Second,
+		},
+		{
+			name:           "callErr_typed_status_code_503",
+			callErr:        fmt.Errorf("outer: %w", stubTypedStatusCodeError{code: 503, msg: "temporarily unavailable\nRetry-After: 8"}),
+			wantRecorded:   true,
+			wantStatus:     503,
+			wantRetryAfter: 8 * time.Second,
+		},
+		{
+			name:           "callErr_wrapped_possessive_apostrophe_http_429",
+			callErr:        fmt.Errorf("the user's Chrome failed: %w", errors.New("HTTP 429 Too Many Requests (Retry-After: 45)")),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 45 * time.Second,
@@ -573,7 +695,7 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 		},
 		{
 			name:           "callErr_statusCode_429",
-			callErr:        errors.New("upstream rejected request: statusCode: 429\nRetry-After: 25"),
+			callErr:        errors.New("http request rejected: statusCode: 429\nRetry-After: 25"),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 25 * time.Second,

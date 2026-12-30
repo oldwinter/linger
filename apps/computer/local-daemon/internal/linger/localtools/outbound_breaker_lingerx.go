@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -21,13 +22,37 @@ type OutboundBreaker interface {
 }
 
 var (
-	browserHTTP429Re   = compileBrowserHTTPStatusRe("429", `too\s+many\s+requests`)
-	browserHTTP401Re   = compileBrowserHTTPStatusRe("401", `unauthorized`)
-	browserHTTP403Re   = compileBrowserHTTPStatusRe("403", `forbidden`)
-	browserHTTP503Re   = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
-	browserHTTP5xxRe   = regexp.MustCompile(`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=)(5[0-9]{2})\b`)
-	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n(,;])\s*"?Retry-After"?\s*[:=]\s*`)
+	browserHTTP429Re               = compileBrowserHTTPStatusRe("429", `too\s+many\s+requests`)
+	browserHTTP401Re               = compileBrowserHTTPStatusRe("401", `unauthorized`)
+	browserHTTP403Re               = compileBrowserHTTPStatusRe("403", `forbidden`)
+	browserHTTP503Re               = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
+	browserHTTP5xxRe               = regexp.MustCompile(`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=)(5[0-9]{2})\b`)
+	retryAfterHeaderRe             = regexp.MustCompile(`(?im)(?:^|[\r\n(,;])\s*"?Retry-After"?\s*[:=]\s*`)
+	browserErrorWrapperIdentRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_./-]{0,63}$`)
+	browserErrorTransportWrapperRe = regexp.MustCompile(`(?i)^(?:live\s+browser|native\s+browser|browser(?:\s+[a-z0-9_-]+)?|mcp(?:\s+[a-z0-9_-]+)?|relay(?:\s+[a-z0-9_-]+)?|http|request|fetch|navigation|navigate|playwright|chromium|cdp)(?:\s+[a-z0-9_.-]+){0,4}\s+(?:failed|error|rejected|aborted)$`)
 )
+
+// nonTransportErrorPrefixLabels lists single-word prose, webpage, and test
+// assertion labels that must never be peeled off as transport error wrappers.
+var nonTransportErrorPrefixLabels = buildStringSet(
+	"actual", "article", "body", "caption", "comment", "content",
+	"description", "detail", "details", "doc", "docs", "document",
+	"example", "excerpt", "expected", "found", "got", "heading",
+	"hint", "html", "info", "label", "log", "markdown", "message",
+	"missing", "note", "notes", "output", "page", "page_text",
+	"page_title", "paragraph", "prose", "quote", "received",
+	"response_body", "sample", "section", "snapshot", "snippet",
+	"stderr", "stdout", "summary", "text", "title", "want", "warn",
+	"warning",
+)
+
+func buildStringSet(items ...string) map[string]struct{} {
+	set := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		set[item] = struct{}{}
+	}
+	return set
+}
 
 func compileBrowserHTTPStatusRe(code, reasonPattern string) *regexp.Regexp {
 	// Strictly anchor every HTTP status pattern to the start of an error-chain
@@ -202,22 +227,120 @@ func extractBrowserOutboundOutcome(result json.RawMessage, callErr error, now ti
 		}
 	}
 
-	var errParts []string
 	if callErr != nil {
-		if msg := strings.TrimSpace(callErr.Error()); msg != "" {
-			errParts = append(errParts, msg)
+		if status, retryAfter, ok := classifyBrowserCallError(callErr, meta.retryAfter, now); ok {
+			return status, retryAfter, true
 		}
 	}
-	if isToolErr && !meta.hasStatus && len(meta.errorTexts) > 0 {
-		errParts = append(errParts, meta.errorTexts...)
-	}
-	for _, errText := range errParts {
-		if status, retryAfter, ok := classifyBrowserErrorOutcome(errText, meta.retryAfter, now); ok {
-			return status, retryAfter, true
+	if isToolErr && !meta.hasStatus {
+		for _, errText := range meta.errorTexts {
+			if status, retryAfter, ok := classifyBrowserErrorOutcome(errText, meta.retryAfter, now); ok {
+				return status, retryAfter, true
+			}
 		}
 	}
 
 	return 0, 0, false
+}
+
+const (
+	maxErrorUnwrapDepth = 16
+	maxErrorUnwrapNodes = 64
+)
+
+type browserHTTPStatusCoder interface {
+	HTTPStatusCode() int
+}
+
+type browserStatusCoder interface {
+	StatusCode() int
+}
+
+func classifyBrowserCallError(callErr error, fallbackRetryAfter time.Duration, now time.Time) (int, time.Duration, bool) {
+	if callErr == nil {
+		return 0, 0, false
+	}
+	chain := collectUnwrappedErrors(callErr)
+	rootMsg := callErr.Error()
+	for _, err := range chain {
+		if code, ok := extractTypedHTTPStatus(err); ok {
+			if !isBreakerHTTPStatus(code) {
+				return 0, 0, false
+			}
+			retryAfter := time.Duration(0)
+			if code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable {
+				retryAfter = fallbackRetryAfter
+				errMsg := err.Error()
+				if retryAfter == 0 {
+					retryAfter = parseRetryAfter(errMsg, now)
+				}
+				if retryAfter == 0 && errMsg != rootMsg {
+					retryAfter = parseRetryAfter(rootMsg, now)
+				}
+			}
+			return code, retryAfter, true
+		}
+	}
+	for _, err := range chain {
+		errMsg := err.Error()
+		trimmed := strings.TrimSpace(errMsg)
+		if trimmed == "" {
+			continue
+		}
+		if status, retryAfter, ok := classifyBrowserErrorOutcome(trimmed, fallbackRetryAfter, now); ok {
+			if retryAfter == 0 && errMsg != rootMsg && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) {
+				retryAfter = parseRetryAfter(rootMsg, now)
+			}
+			return status, retryAfter, true
+		}
+	}
+	return 0, 0, false
+}
+
+// collectUnwrappedErrors returns errors from root's unwrap tree in post-order
+// (deepest leaf errors first, ending with root), supporting both single
+// Unwrap() error and joined Unwrap() []error chains under strict depth and node
+// bounds.
+func collectUnwrappedErrors(root error) []error {
+	if root == nil {
+		return nil
+	}
+	collected := make([]error, 0, 4)
+	visited := 0
+	var walk func(err error, depth int)
+	walk = func(err error, depth int) {
+		if err == nil || depth > maxErrorUnwrapDepth || visited >= maxErrorUnwrapNodes {
+			return
+		}
+		visited++
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				walk(child, depth+1)
+			}
+		} else if child := errors.Unwrap(err); child != nil {
+			walk(child, depth+1)
+		}
+		collected = append(collected, err)
+	}
+	walk(root, 0)
+	return collected
+}
+
+func extractTypedHTTPStatus(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if coded, ok := err.(browserHTTPStatusCoder); ok {
+		if code := coded.HTTPStatusCode(); code >= 100 && code <= 599 {
+			return code, true
+		}
+	}
+	if coded, ok := err.(browserStatusCoder); ok {
+		if code := coded.StatusCode(); code >= 100 && code <= 599 {
+			return code, true
+		}
+	}
+	return 0, false
 }
 
 func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth int) (structuredBrowserHTTPOutcome, bool) {
@@ -441,12 +564,11 @@ func matchBrowserErrorSegmentStatus(segment string) (int, bool) {
 	return 0, false
 }
 
-// splitBrowserErrorSegments splits an error string into trimmed segments at
-// line breaks and unquoted ": " Go error-wrap boundaries. Each line yields its
-// full trimmed text plus the suffix after each unquoted ": " boundary so
-// "status: 401" and wrapped errors like "browser_navigate: HTTP 429 ..." start
-// a segment cleanly while mid-sentence prose never starts a segment with an
-// HTTP status marker.
+// splitBrowserErrorSegments extracts candidate error segments from each
+// non-empty trimmed line: always the full trimmed line, plus at most one
+// stripped suffix after the first unquoted ": " boundary when the prefix is a
+// validated browser/transport/error wrapper (never cascading across multiple
+// ": " delimiters and never peeling prose/content labels like "note" or "page error").
 func splitBrowserErrorSegments(text string) []string {
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
@@ -457,42 +579,66 @@ func splitBrowserErrorSegments(text string) []string {
 			continue
 		}
 		segments = append(segments, line)
-		var quote byte
-		escaped := false
-		for i := 0; i < len(line)-1; i++ {
-			ch := line[i]
-			if quote != 0 {
-				if escaped {
-					escaped = false
-					continue
-				}
-				if ch == '\\' && quote != '`' {
-					escaped = true
-					continue
-				}
-				if ch == quote {
-					quote = 0
-				}
-				continue
-			}
-			switch ch {
-			case '"', '`':
-				quote = ch
-			case '\'':
-				// Ignore apostrophes inside contractions/possessives (e.g. "user's").
-				if i == 0 || !isASCIIWordByte(line[i-1]) {
-					quote = ch
-				}
-			case ':':
-				if line[i+1] == ' ' || line[i+1] == '\t' {
-					if suffix := strings.TrimSpace(line[i+2:]); suffix != "" {
-						segments = append(segments, suffix)
-					}
-				}
-			}
+		colonIdx := findFirstUnquotedColonSpace(line)
+		if colonIdx <= 0 {
+			continue
+		}
+		prefix := strings.TrimSpace(line[:colonIdx])
+		if !isBrowserTransportErrorPrefix(prefix) {
+			continue
+		}
+		if suffix := strings.TrimSpace(line[colonIdx+2:]); suffix != "" {
+			segments = append(segments, suffix)
 		}
 	}
 	return segments
+}
+
+func findFirstUnquotedColonSpace(line string) int {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line)-1; i++ {
+		ch := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' && quote != '`' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '`':
+			quote = ch
+		case '\'':
+			// Ignore apostrophes inside contractions/possessives (e.g. "user's").
+			if i == 0 || !isASCIIWordByte(line[i-1]) {
+				quote = ch
+			}
+		case ':':
+			if line[i+1] == ' ' || line[i+1] == '\t' {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func isBrowserTransportErrorPrefix(prefix string) bool {
+	if prefix == "" || strings.Contains(prefix, ":") {
+		return false
+	}
+	if browserErrorWrapperIdentRe.MatchString(prefix) {
+		_, denied := nonTransportErrorPrefixLabels[strings.ToLower(prefix)]
+		return !denied
+	}
+	return browserErrorTransportWrapperRe.MatchString(prefix)
 }
 
 func isASCIIWordByte(b byte) bool {
