@@ -163,6 +163,34 @@ func (s *AppStore) lookupPausedTargetOutbox(session OutboxSession, itemID int64)
 	return marker, ok
 }
 
+func (s *AppStore) clearPausedTargetOutboxItem(itemID int64) {
+	if itemID <= 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.pausedTargetOutbox, itemID)
+	s.mu.Unlock()
+}
+
+// HasPausedTargetOutboxItem reports whether an in-memory pause marker is active
+// for the given outbox row ID.
+func (s *AppStore) HasPausedTargetOutboxItem(itemID int64) bool {
+	if itemID <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.pausedTargetOutbox[itemID]
+	return ok
+}
+
+// PausedTargetOutboxCount returns the number of active in-memory pause markers.
+func (s *AppStore) PausedTargetOutboxCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.pausedTargetOutbox)
+}
+
 // RefreshLocalComputers fetches GET /v0/tenants/:tenantId/local-computers for
 // the active workspace session and updates the cached computer roster safely.
 func (s *AppStore) RefreshLocalComputers(ctx context.Context) ([]api.LocalComputer, error) {
@@ -566,6 +594,16 @@ func (s *AppStore) RevalidatePausedTargetOutboxForComputer(
 	roomID, matchTargetComputerID string,
 	replacementComputerID *string,
 ) (int, error) {
+	return s.revalidatePausedTargetOutbox(ctx, roomID, matchTargetComputerID, replacementComputerID, nil, false)
+}
+
+func (s *AppStore) revalidatePausedTargetOutbox(
+	ctx context.Context,
+	roomID, matchTargetComputerID string,
+	replacementComputerID *string,
+	freshRoster []api.LocalComputer,
+	requireFreshRoster bool,
+) (int, error) {
 	session := s.SessionFor(ctx)
 	cs := session.Cache
 	if cs == nil || strings.TrimSpace(roomID) == "" {
@@ -583,6 +621,7 @@ func (s *AppStore) RevalidatePausedTargetOutboxForComputer(
 	s.mu.RUnlock()
 
 	var revalidatedIDs []int64
+	var firstRejectErr error
 	updated, updateErr := func() (int, error) {
 		s.cacheWriteMu.Lock()
 		defer s.cacheWriteMu.Unlock()
@@ -614,6 +653,26 @@ func (s *AppStore) RevalidatePausedTargetOutboxForComputer(
 			if replacementComputerID != nil {
 				nextTarget = strings.TrimSpace(*replacementComputerID)
 			}
+			if requireFreshRoster && nextTarget != "" {
+				if freshRoster == nil {
+					if firstRejectErr == nil {
+						firstRejectErr = &TargetComputerError{
+							Code:       api.ErrCodeTargetComputerUnavailable,
+							ComputerID: nextTarget,
+						}
+					}
+					continue
+				}
+				if code, rejected := evaluateTargetComputerInList(nextTarget, freshRoster); rejected {
+					if firstRejectErr == nil {
+						firstRejectErr = &TargetComputerError{
+							Code:       code,
+							ComputerID: nextTarget,
+						}
+					}
+					continue
+				}
+			}
 			needsPersist := strings.TrimSpace(pl.TargetRevalidationCode) != "" || curTarget != nextTarget
 			if needsPersist {
 				pl.TargetComputerID = nextTarget
@@ -641,21 +700,37 @@ func (s *AppStore) RevalidatePausedTargetOutboxForComputer(
 		}
 		s.mu.Unlock()
 	}
-	return updated, updateErr
+	if updateErr != nil {
+		return updated, updateErr
+	}
+	if updated == 0 && firstRejectErr != nil {
+		return 0, firstRejectErr
+	}
+	return updated, nil
 }
 
 // RevalidateAndDrainPausedTargetOutbox atomically unpauses matching target-computer
-// outbox rows and drains the message outbox under messageDrainMu so a concurrent
-// background reconnect drain cannot race between revalidation and replay.
+// outbox rows verified against freshRoster and drains the message outbox under
+// messageDrainMu. Passing a non-nil freshRoster requires every retained non-empty
+// target_computer_id to be online in freshRoster before clearing any pause marker.
 func (s *AppStore) RevalidateAndDrainPausedTargetOutbox(
 	ctx context.Context,
 	roomID, matchTargetComputerID string,
 	replacementComputerID *string,
+	freshRoster []api.LocalComputer,
 ) (int, int, error) {
 	s.messageDrainMu.Lock()
 	defer s.messageDrainMu.Unlock()
 
-	revalidated, err := s.RevalidatePausedTargetOutboxForComputer(ctx, roomID, matchTargetComputerID, replacementComputerID)
+	requireFresh := replacementComputerID == nil || strings.TrimSpace(*replacementComputerID) != ""
+	revalidated, err := s.revalidatePausedTargetOutbox(
+		ctx,
+		roomID,
+		matchTargetComputerID,
+		replacementComputerID,
+		freshRoster,
+		requireFresh,
+	)
 	if err != nil {
 		return revalidated, 0, err
 	}

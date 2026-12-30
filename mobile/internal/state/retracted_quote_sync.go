@@ -499,6 +499,7 @@ func (s *AppStore) scrubOutboxRowsUnderCacheMu(
 					firstErr = ackErr
 				}
 			} else {
+				s.clearPausedTargetOutboxItem(item.ID)
 				outboxDropped++
 			}
 			continue

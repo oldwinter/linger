@@ -679,7 +679,13 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		return true
 	}
 	var firstTargetErr error
-	sent, err := session.Cache.DrainOutboxFiltered(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
+	sent, err := session.Cache.DrainOutboxFiltered(ctx, "message.create", matchTenant, func(dCtx context.Context, item cache.OutboxItem) (cbErr error) {
+		defer func() {
+			if cbErr == nil || errors.Is(cbErr, cache.ErrPermanentOutboxFailure) ||
+				(!errors.Is(cbErr, cache.ErrSkipOutboxItem) && !errors.Is(cbErr, cache.ErrStopOutboxDrain) && item.Attempts+1 >= cache.MaxOutboxAttempts) {
+				s.clearPausedTargetOutboxItem(item.ID)
+			}
+		}()
 		var pl messageOutboxPayload
 		uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl)
 		roomID := item.TargetID
@@ -854,7 +860,6 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 		if sendEntry != nil && sendEntry.retracted.Load() || s.hasAnyRetractedRef(roomID, postRefs) {
 			s.mu.Lock()
 			if s.workspaceGen == session.Generation {
-				delete(s.pausedTargetOutbox, item.ID)
 				catchupCtx := s.connSessionCtx
 				if catchupCtx == nil || catchupCtx.Err() != nil {
 					catchupCtx = s.workspaceCtx
@@ -893,7 +898,6 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 			s.mu.Unlock()
 			return cache.ErrStopOutboxDrain
 		}
-		delete(s.pausedTargetOutbox, item.ID)
 		s.upsertRoomMessageLocked(roomID, msg)
 		s.mu.Unlock()
 		_ = s.writeRoomMessagesToCache(dCtx, session, session.Cache, roomID, []api.Message{msg})

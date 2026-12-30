@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"testing"
 	"time"
 
@@ -399,5 +403,97 @@ func TestOutboxPauseUpdateFailureSurfacesErrorAndPreventsHotRetryLoop(t *testing
 	}
 	if srv.LastCreateMessageTargetID != onlineID {
 		t.Fatalf("expected target_computer_id=%q preserved, got %q", onlineID, srv.LastCreateMessageTargetID)
+	}
+}
+
+func TestRetractionDropAckOutboxClearsPausedTargetOutboxMarker(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID:         "msg_1",
+				TenantID:   "ten_1",
+				RoomID:     "room_general",
+				RawMessage: "Let us verify the build pipeline.",
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dir})
+	t.Cleanup(st.Close)
+	ctx := context.Background()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	hydrateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := st.WaitBackgroundDrains(hydrateCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains: %v", err)
+	}
+
+	// Enqueue a quote-only targeted message while offline referencing live msg_1.
+	quote := InlineQuote{
+		MessageID:  "msg_1",
+		Text:       "> Alice:\n> Let us verify the build pipeline.",
+		SourceText: "> Alice:\n> Let us verify the build pipeline.",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", quote.Text, nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+		InlineQuotes:     []InlineQuote{quote},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	// Pause the outbox row because the target computer went offline.
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+	if sent, drainErr := st.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected paused outbox error, got sent=%d err=%v", sent, drainErr)
+	}
+
+	items, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected 1 paused outbox row, got len=%d err=%v", len(items), err)
+	}
+	pausedID := items[0].ID
+	if !st.HasPausedTargetOutboxItem(pausedID) || st.PausedTargetOutboxCount() != 1 {
+		t.Fatalf("expected pausedTargetOutbox to track item %d (count=%d)", pausedID, st.PausedTargetOutboxCount())
+	}
+
+	// Retract the quoted message so scrubOutboxRowsUnderCacheMu drops and AckOutboxes the row.
+	ev := st.applyRetractionsForSession(ctx, st.OutboxSession(), "room_general", []string{quote.MessageID}, false)
+	if ev.OutboxDroppedCount != 1 {
+		t.Fatalf("expected OutboxDroppedCount=1, got %+v", ev)
+	}
+
+	afterItems, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(afterItems) != 0 {
+		t.Fatalf("expected SQLite outbox row deleted after retraction drop, got len=%d err=%v", len(afterItems), err)
+	}
+	if st.HasPausedTargetOutboxItem(pausedID) || st.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("expected pausedTargetOutbox marker cleared after AckOutbox drop (has=%v count=%d)", st.HasPausedTargetOutboxItem(pausedID), st.PausedTargetOutboxCount())
 	}
 }

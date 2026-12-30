@@ -254,34 +254,41 @@ func (r *Runtime) handleRevalidateTargetComputerOutbox(ctx context.Context, payl
 		}, "", nil
 	}
 
-	computers, loaded := r.store.Computers()
+	explicitAutomaticSwitch := replacementPtr != nil && *replacementPtr == ""
+
+	var computers []api.LocalComputer
+	var freshRoster []api.LocalComputer
+	loaded := false
 	if live, err := r.store.RefreshLocalComputers(ctx); err == nil {
 		computers = live
+		freshRoster = live
 		loaded = true
 		r.coalescer.MarkDirty("live")
 	} else if errors.Is(err, context.Canceled) {
 		return nil, "WORKSPACE_CHANGED", err
-	} else if effectiveTarget != "" && !loaded {
+	} else if !explicitAutomaticSwitch {
 		return nil, api.ErrCodeTargetComputerUnavailable, &state.TargetComputerError{
 			Code:       api.ErrCodeTargetComputerUnavailable,
 			ComputerID: effectiveTarget,
 			Err:        err,
 		}
+	} else {
+		computers, loaded = r.store.Computers()
 	}
 
 	if effectiveTarget != "" {
-		if code, tcErr := validateTargetComputerOnline(effectiveTarget, computers); tcErr != nil {
+		if code, tcErr := validateTargetComputerOnline(effectiveTarget, freshRoster); tcErr != nil {
 			return nil, code, tcErr
 		}
 	}
 
-	revalidated, drained, drainErr := r.store.RevalidateAndDrainPausedTargetOutbox(ctx, roomID, targetID, replacementPtr)
+	revalidated, drained, drainErr := r.store.RevalidateAndDrainPausedTargetOutbox(ctx, roomID, targetID, replacementPtr, freshRoster)
 	r.coalescer.MarkDirty("live")
 	r.coalescer.MarkDirty("room:" + roomID)
 	if drainErr != nil {
 		var tcErr *state.TargetComputerError
 		if errors.As(drainErr, &tcErr) {
-			if effectiveTarget == "" || strings.TrimSpace(tcErr.ComputerID) == effectiveTarget {
+			if revalidated == 0 || (effectiveTarget != "" && strings.TrimSpace(tcErr.ComputerID) == effectiveTarget) {
 				return nil, tcErr.Code, drainErr
 			}
 		} else {

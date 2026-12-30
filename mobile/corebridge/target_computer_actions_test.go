@@ -3,6 +3,12 @@ package corebridge
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,5 +446,225 @@ func TestCoreBridgeRevalidateTargetComputerOutboxOnlineRecoveryAndExplicitReplac
 	}
 	if srv.LastCreateMessageTargetID != onlineID {
 		t.Fatalf("expected explicit replacement target_computer_id=%q, got %q", onlineID, srv.LastCreateMessageTargetID)
+	}
+}
+
+func TestCoreBridgeRevalidateOutboxFailsClosedOnStaleCacheAndRoster503(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+	comp1, comp2 := srv.UseDuplicateNamedComputers()
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+
+	var failRoster atomic.Bool
+	var rosterHits atomic.Int32
+	var postHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/local-computers") {
+			rosterHits.Add(1)
+			if failRoster.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"UPSTREAM_UNAVAILABLE","message":"roster unavailable"}}`))
+				return
+			}
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {
+			postHits.Add(1)
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+
+	host := newFakeHostBridge()
+	dataDir := t.TempDir()
+	cfg, _ := json.Marshal(StartConfig{DataDir: dataDir, CacheDir: dataDir, Platform: "ios", DemoMode: false})
+	rt, err := Start(cfg, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+
+	loginReq, _ := json.Marshal(ActionRequest{
+		ID:   "login",
+		Type: "auth.loginDirect",
+		Payload: mustMarshalJSON(t, map[string]any{
+			"url":              proxy.URL,
+			"email":            "alex@linger.dev",
+			"password":         "linger-pass",
+			"allow_plain_http": true,
+		}),
+	})
+	if raw, err := rt.Dispatch(loginReq); err != nil {
+		t.Fatalf("auth.loginDirect: %v (%s)", err, raw)
+	}
+
+	currentWorkspace := func() (string, uint64) {
+		snapRaw, _ := rt.Snapshot([]byte(`{"scopes":["core"]}`))
+		var snap struct {
+			Data struct {
+				Core CoreScopeDTO `json:"core"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(snapRaw, &snap)
+		return snap.Data.Core.WorkspaceScope, snap.Data.Core.WorkspaceGeneration
+	}
+
+	ctx := context.Background()
+	rt.store.SetCachedComputersForTest([]api.LocalComputer{
+		{ComputerID: comp1, DisplayName: "MacBook Pro", Status: "online"},
+		{ComputerID: comp2, DisplayName: "MacBook Pro", Status: "offline"},
+	}, true)
+	rt.store.SetOnline(false)
+	if _, err := rt.store.SendMessageWithOptions(ctx, "room_general", "Need fresh roster validation", nil, nil, state.SendMessageOptions{
+		TargetComputerID: comp1,
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+	srv.SetComputerStatus(comp1, "offline", false)
+	rt.store.SetOnline(true)
+	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWait()
+	if err := rt.store.WaitBackgroundDrains(waitCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains: %v", err)
+	}
+	if sent, drainErr := rt.store.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected pause on offline comp1, got sent=%d err=%v", sent, drainErr)
+	}
+
+	items, err := rt.store.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected 1 paused outbox item, got len=%d err=%v", len(items), err)
+	}
+	pausedItemID := items[0].ID
+	assertPausedIntact := func(stage string) {
+		t.Helper()
+		rows, lErr := rt.store.Cache().ListOutboxByKind(ctx, "message.create")
+		if lErr != nil || len(rows) != 1 {
+			t.Fatalf("%s: expected 1 SQLite outbox row, got len=%d err=%v", stage, len(rows), lErr)
+		}
+		var pl struct {
+			TargetComputerID       string `json:"target_computer_id"`
+			TargetRevalidationCode string `json:"target_revalidation_code"`
+		}
+		if err := json.Unmarshal([]byte(rows[0].PayloadJSON), &pl); err != nil {
+			t.Fatalf("%s: unmarshal payload: %v", stage, err)
+		}
+		if pl.TargetComputerID != comp1 || pl.TargetRevalidationCode != api.ErrCodeTargetComputerOffline {
+			t.Fatalf("%s: expected SQLite pause code preserved, got %+v", stage, pl)
+		}
+		if !rt.store.HasPausedTargetOutboxItem(pausedItemID) {
+			t.Fatalf("%s: expected in-memory pausedTargetOutbox marker intact for id=%d", stage, pausedItemID)
+		}
+	}
+	assertPausedIntact("initial-pause")
+
+	// Stale cached roster claims comp1 is online while live endpoint returns HTTP 503.
+	rt.store.SetCachedComputersForTest([]api.LocalComputer{
+		{ComputerID: comp1, DisplayName: "MacBook Pro", Status: "online"},
+		{ComputerID: comp2, DisplayName: "MacBook Pro", Status: "offline"},
+	}, true)
+	failRoster.Store(true)
+
+	wsScope, wsGen := currentWorkspace()
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "explicit-target-503", payload: map[string]any{"room_id": "room_general", "target_computer_id": comp1}},
+		{name: "room-scoped-retry-503", payload: map[string]any{"room_id": "room_general"}},
+	} {
+		req, _ := json.Marshal(ActionRequest{
+			Type:                "computers.revalidateOutbox",
+			WorkspaceScope:      wsScope,
+			WorkspaceGeneration: wsGen,
+			Payload:             mustMarshalJSON(t, tc.payload),
+		})
+		raw, _ := rt.Dispatch(req)
+		var resp ActionResponse
+		_ = json.Unmarshal(raw, &resp)
+		if resp.OK || resp.Code != api.ErrCodeTargetComputerUnavailable {
+			t.Fatalf("%s: expected fail-closed TARGET_COMPUTER_UNAVAILABLE, got %s", tc.name, raw)
+		}
+		assertPausedIntact(tc.name)
+	}
+
+	// Subsequent automatic DrainMessageOutbox must skip the paused row with 0 roster and 0 send HTTP calls.
+	rosterBeforeAuto := rosterHits.Load()
+	postsBeforeAuto := postHits.Load()
+	if sent, drainErr := rt.store.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("auto drain after 503: expected paused skip, got sent=%d err=%v", sent, drainErr)
+	}
+	if got := rosterHits.Load() - rosterBeforeAuto; got != 0 {
+		t.Fatalf("auto drain after 503 must make 0 roster HTTP calls, got %d", got)
+	}
+	if got := postHits.Load() - postsBeforeAuto; got != 0 {
+		t.Fatalf("auto drain after 503 must make 0 message POST HTTP calls, got %d", got)
+	}
+	assertPausedIntact("post-auto-drain-503")
+
+	// Fresh-offline test: roster returns 200 with comp1 still offline -> fail closed, markers intact.
+	failRoster.Store(false)
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "fresh-offline-explicit", payload: map[string]any{"room_id": "room_general", "target_computer_id": comp1}},
+		{name: "fresh-offline-room-scoped", payload: map[string]any{"room_id": "room_general"}},
+	} {
+		req, _ := json.Marshal(ActionRequest{
+			Type:                "computers.revalidateOutbox",
+			WorkspaceScope:      wsScope,
+			WorkspaceGeneration: wsGen,
+			Payload:             mustMarshalJSON(t, tc.payload),
+		})
+		raw, _ := rt.Dispatch(req)
+		var resp ActionResponse
+		_ = json.Unmarshal(raw, &resp)
+		if resp.OK || resp.Code != api.ErrCodeTargetComputerOffline {
+			t.Fatalf("%s: expected fail-closed TARGET_COMPUTER_OFFLINE, got %s", tc.name, raw)
+		}
+		assertPausedIntact(tc.name)
+	}
+
+	// Recovery control test: roster returns 200 with comp1 online -> clears pause marker and drains.
+	srv.SetComputerStatus(comp1, "online", false)
+	recoverReq, _ := json.Marshal(ActionRequest{
+		Type:                "computers.revalidateOutbox",
+		WorkspaceScope:      wsScope,
+		WorkspaceGeneration: wsGen,
+		Payload:             mustMarshalJSON(t, map[string]any{"room_id": "room_general", "target_computer_id": comp1}),
+	})
+	recoverRaw, err := rt.Dispatch(recoverReq)
+	if err != nil {
+		t.Fatalf("recover dispatch: %v (%s)", err, recoverRaw)
+	}
+	var recoverResp struct {
+		OK   bool                              `json:"ok"`
+		Data TargetComputerRevalidateOutboxDTO `json:"data"`
+	}
+	if err := json.Unmarshal(recoverRaw, &recoverResp); err != nil || !recoverResp.OK {
+		t.Fatalf("expected recovery ok, got %s (%v)", recoverRaw, err)
+	}
+	if recoverResp.Data.RevalidatedCount != 1 || recoverResp.Data.DrainedCount != 1 {
+		t.Fatalf("expected revalidated=1 drained=1, got %+v", recoverResp.Data)
+	}
+	if srv.LastCreateMessageTargetID != comp1 {
+		t.Fatalf("expected drained message target_computer_id=%q, got %q", comp1, srv.LastCreateMessageTargetID)
+	}
+	if rt.store.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("expected 0 in-memory pausedTargetOutbox markers after recovery, got %d", rt.store.PausedTargetOutboxCount())
+	}
+	remaining, _ := rt.store.Cache().ListOutboxByKind(ctx, "message.create")
+	if len(remaining) != 0 {
+		t.Fatalf("expected outbox empty after recovery, got %d", len(remaining))
 	}
 }
