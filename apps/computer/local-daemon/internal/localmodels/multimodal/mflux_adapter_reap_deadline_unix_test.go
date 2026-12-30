@@ -107,11 +107,12 @@ func TestMultimodalTeardownSharedDeadlineNeverCallsUnboundedLineage(t *testing.T
 			budget: 90 * time.Millisecond,
 			reapPlatform: func(_ *exec.Cmd, pipeDeadline time.Time, clk func() time.Time) procPipeReapReport {
 				return reapProcPipeWriteHolders(procPipeReapOps{
-					procRoot: procRoot,
-					selfPID:  5000,
-					ownUID:   uint32(os.Getuid()),
-					outPipe:  outID,
-					now:      clk,
+					procRoot:      procRoot,
+					selfPID:       5000,
+					ownUID:        uint32(os.Getuid()),
+					rootStartTime: 100,
+					outPipe:       outID,
+					now:           clk,
 					signalKill: func(_ int, _ uint64, _ func() bool) verifiedSignalOutcome {
 						signalAttempts++
 						// Blow past the entire 90ms shared deadline on the very first PID.
@@ -159,9 +160,15 @@ func TestMultimodalIndependentPipeTrackingAndUnconfirmedSurvivorArbiterHold(t *t
 			}
 			return nil, nil, errors.New("simulated EMFILE on lease pipe")
 		})
-		initLinuxProcAndLeasePipe(cmdA, trA, procRoot)
-		if trA.procRoot != procRoot || trA.outR == nil || trA.leaseR != nil {
-			t.Fatalf("Case A unexpected tracker state: procRoot=%q outR=%v leaseR=%v", trA.procRoot, trA.outR, trA.leaseR)
+		if trA.procRoot == "" {
+			initLinuxProcAndLeasePipe(cmdA, trA, procRoot)
+		} else {
+			trA.procRoot = procRoot
+		}
+		trA.rootStartTime = 100
+		if callsA != 2 || trA.procRoot != procRoot || trA.outR == nil || trA.leaseR != nil || len(cmdA.ExtraFiles) != 0 {
+			t.Fatalf("Case A unexpected tracker state: calls=%d procRoot=%q outR=%v leaseR=%v extra=%d",
+				callsA, trA.procRoot, trA.outR, trA.leaseR, len(cmdA.ExtraFiles))
 		}
 		afterStartManagedCommandTracker(cmdA, trA, nil, nil)
 		repA := reapManagedCommandPlatform(cmdA, time.Now().Add(200*time.Millisecond), time.Now)
@@ -180,7 +187,15 @@ func TestMultimodalIndependentPipeTrackingAndUnconfirmedSurvivorArbiterHold(t *t
 			}
 			return os.Pipe()
 		})
-		initLinuxProcAndLeasePipe(cmdB, trB, procRoot)
+		if trB.leaseR == nil {
+			initLinuxProcAndLeasePipe(cmdB, trB, procRoot)
+		} else {
+			trB.procRoot = procRoot
+		}
+		trB.rootStartTime = 100
+		if callsB != 2 || len(cmdB.ExtraFiles) != 1 {
+			t.Fatalf("Case B expected single lease allocation (calls=%d extraLen=%d)", callsB, len(cmdB.ExtraFiles))
+		}
 		afterStartManagedCommandTracker(cmdB, trB, nil, nil)
 		repB := reapManagedCommandPlatform(cmdB, time.Now().Add(200*time.Millisecond), time.Now)
 		releaseManagedCommandTracker(cmdB, 0)
@@ -189,11 +204,21 @@ func TestMultimodalIndependentPipeTrackingAndUnconfirmedSurvivorArbiterHold(t *t
 		}
 
 		// Case C: both pipes fail on Linux -> fails closed as managedReapUnknown.
+		callsC := 0
 		cmdC := exec.Command("true")
 		trC := prepareManagedCommandTrackerWithAlloc(cmdC, func() (*os.File, *os.File, error) {
+			callsC++
 			return nil, nil, errors.New("simulated total EMFILE")
 		})
-		initLinuxProcAndLeasePipe(cmdC, trC, procRoot)
+		if trC.procRoot == "" {
+			initLinuxProcAndLeasePipe(cmdC, trC, procRoot)
+		} else {
+			trC.procRoot = procRoot
+		}
+		trC.rootStartTime = 100
+		if callsC != 2 {
+			t.Fatalf("Case C expected 2 pipe allocation attempts, got %d", callsC)
+		}
 		afterStartManagedCommandTracker(cmdC, trC, nil, nil)
 		repC := reapManagedCommandPlatform(cmdC, time.Now().Add(200*time.Millisecond), time.Now)
 		releaseManagedCommandTracker(cmdC, 0)
@@ -212,10 +237,11 @@ func TestMultimodalIndependentPipeTrackingAndUnconfirmedSurvivorArbiterHold(t *t
 		}()
 		pID, _, _ := extractFilePipeInode(r)
 		repD := reapProcPipeWriteHolders(procPipeReapOps{
-			procRoot: filepath.Join(procRoot, "nonexistent-proc"),
-			selfPID:  os.Getpid(),
-			ownUID:   uint32(os.Getuid()),
-			outPipe:  pID,
+			procRoot:      filepath.Join(procRoot, "nonexistent-proc"),
+			selfPID:       os.Getpid(),
+			ownUID:        uint32(os.Getuid()),
+			rootStartTime: 100,
+			outPipe:       pID,
 		}, time.Now().Add(100*time.Millisecond))
 		if repD.status != managedReapUnknown {
 			t.Fatalf("Case D expected managedReapUnknown on ReadDir error, got %+v", repD)
@@ -285,6 +311,7 @@ func TestMultimodalIndependentPipeTrackingAndUnconfirmedSurvivorArbiterHold(t *t
 
 		mfluxAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
 			tr.procRoot = procRoot
+			tr.rootStartTime = 100
 			tr.leasePipeID = leaseID
 			tr.unconfirmedHold = 2 * time.Second
 			tr.signalKillFn = func(_ int, _ uint64, verify func() bool) verifiedSignalOutcome {
@@ -342,6 +369,7 @@ func TestMultimodalIndependentPipeTrackingAndUnconfirmedSurvivorArbiterHold(t *t
 
 		wanAdapter.testPrepareTracker = func(_ *exec.Cmd, tr *managedCommandTracker) {
 			tr.procRoot = wanProcRoot
+			tr.rootStartTime = 100
 			tr.leasePipeID = wanLeaseID
 			tr.unconfirmedHold = 160 * time.Millisecond
 			tr.signalKillFn = func(_ int, _ uint64, verify func() bool) verifiedSignalOutcome {
@@ -402,20 +430,31 @@ func TestMultimodalTrackerStartPanicRollbackAndSingleOutRCloseOnTimeout(t *testi
 		cmd.ExtraFiles = []*os.File{extraR}
 
 		var captured *managedCommandTracker
+		var capturedHandles []*os.File
+		var extraLenDuringPrep int
 		var recovered any
 		func() {
 			defer func() {
 				recovered = recover()
 			}()
 			_ = startManagedCommand(cmd, &origOut, func(c *exec.Cmd, tr *managedCommandTracker) {
-				initLinuxProcAndLeasePipe(c, tr, t.TempDir())
+				if tr.leaseR == nil {
+					initLinuxProcAndLeasePipe(c, tr, t.TempDir())
+				} else {
+					tr.procRoot = t.TempDir()
+				}
 				captured = tr
+				capturedHandles = []*os.File{tr.outR, tr.outW, tr.leaseR, tr.leaseW}
+				extraLenDuringPrep = len(c.ExtraFiles)
 			}, func(_ *exec.Cmd) error {
 				panic("simulated start panic")
 			})
 		}()
 		if recovered == nil {
 			t.Fatal("expected start panic to propagate after rollback")
+		}
+		if extraLenDuringPrep != 2 {
+			t.Fatalf("expected exactly 2 ExtraFiles entries during prep (1 caller + 1 leaseW), got %d", extraLenDuringPrep)
 		}
 		if _, exists := managedLaunchTrackers.Load(cmd); exists {
 			t.Fatal("expected panic rollback to remove cmd from managedLaunchTrackers")
@@ -425,6 +464,14 @@ func TestMultimodalTrackerStartPanicRollbackAndSingleOutRCloseOnTimeout(t *testi
 		}
 		if captured == nil || captured.outR != nil || captured.outW != nil || captured.leaseR != nil || captured.leaseW != nil {
 			t.Fatalf("expected all tracker pipe descriptors to be closed and nilled on rollback: %+v", captured)
+		}
+		for idx, f := range capturedHandles {
+			if f == nil {
+				t.Fatalf("expected non-nil captured handle[%d] before rollback", idx)
+			}
+			if _, statErr := f.Stat(); statErr == nil {
+				t.Fatalf("expected captured handle[%d] to be closed after rollback", idx)
+			}
 		}
 	})
 
@@ -444,7 +491,7 @@ func TestMultimodalTrackerStartPanicRollbackAndSingleOutRCloseOnTimeout(t *testi
 		outBuf := newBoundedOutputBuffer(1024)
 		afterStartManagedCommandTracker(cmd, tracker, outBuf, nil)
 
-		timedOut := drainAndDetachManagedCommandTracker(cmd, 15*time.Millisecond, 250*time.Millisecond)
+		timedOut := drainAndDetachManagedCommandTracker(cmd, 15*time.Millisecond, time.Now().Add(265*time.Millisecond), time.Now)
 		if timedOut {
 			t.Fatal("expected outR.Close() on drain timeout to wake io.Copy within postCloseJoin")
 		}

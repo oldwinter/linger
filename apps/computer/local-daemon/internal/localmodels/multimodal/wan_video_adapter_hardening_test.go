@@ -115,7 +115,7 @@ func TestWanHardening_DetachedSetsidGrandchildPipeHoldReapedBeforeExclusiveLease
 				"LINGER_TEST_SETSID_PIPE_HOLDER_PID=" + pidFile,
 				"LINGER_TEST_HOLD_FILE=" + holdFile,
 			}),
-			RequestTimeout:      2500 * time.Millisecond,
+			RequestTimeout:      4000 * time.Millisecond,
 			GracefulStopTimeout: 200 * time.Millisecond,
 		})
 		if err != nil {
@@ -132,8 +132,8 @@ func TestWanHardening_DetachedSetsidGrandchildPipeHoldReapedBeforeExclusiveLease
 		if genErr != nil {
 			t.Fatalf("Generate error = %v (elapsed=%v), want nil", genErr, elapsed)
 		}
-		if res.SizeBytes != len(tinyMP4) || elapsed > 1800*time.Millisecond {
-			t.Fatalf("unexpected result size=%d elapsed=%v", res.SizeBytes, elapsed)
+		if res.SizeBytes != len(tinyMP4) || elapsed > 3500*time.Millisecond {
+			t.Fatalf("unexpected result size=%d elapsed=%v (want <= 3.5s, far below 10s grandchild sleep)", res.SizeBytes, elapsed)
 		}
 		grandchildPID := waitForHardeningPIDFile(t, pidFile, time.Second)
 		if supportsProcessAliveProbe && processAlive(grandchildPID) {

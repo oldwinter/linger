@@ -38,6 +38,15 @@ var tinyMP4 = []byte{
 	0x01, 0x02, 0x03, 0x04,
 }
 
+func (a *WanVideoAdapter) runOneShotWorker(
+	ctx context.Context,
+	preset VideoPreset,
+	req VideoGenerateRequest,
+) ([]byte, string, error) {
+	raw, ct, sup, err := a.runOneShotWorkerSupervised(ctx, preset, req)
+	return raw, ct, finalizeDirectOneShotCleanup(ErrWanWorkerFailed, sup, err)
+}
+
 func runMockWanHelperProcess(args []string) {
 	if argsFile := os.Getenv("LINGER_TEST_ARGS_PROBE_FILE"); argsFile != "" {
 		if encoded, err := json.Marshal(args); err == nil {

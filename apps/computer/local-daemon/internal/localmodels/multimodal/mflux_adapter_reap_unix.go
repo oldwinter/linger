@@ -49,6 +49,8 @@ type managedCommandTracker struct {
 	waitRootBeforeReapFn func(pid int) bool
 	processWaitFn        func(cmd *exec.Cmd) error
 	signalKillFn         func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
+	signalCmdFn          func(cmd *exec.Cmd, sig syscall.Signal) error
+	releaseCmdFn         func(cmd *exec.Cmd)
 }
 
 var managedLaunchTrackers sync.Map // *exec.Cmd -> *managedCommandTracker
@@ -138,6 +140,9 @@ func initLinuxProcAndLeasePipe(cmd *exec.Cmd, tracker *managedCommandTracker, pr
 	// Keep procRoot active unconditionally so stdout/stderr pipe write-holder
 	// scanning still runs even when lease-pipe allocation fails (P2-5).
 	tracker.procRoot = procRoot
+	if tracker.leaseR != nil || tracker.leaseW != nil {
+		return
+	}
 	allocPipe := tracker.pipeAllocFn
 	if allocPipe == nil {
 		allocPipe = os.Pipe
@@ -423,18 +428,24 @@ func waitManagedCommand(cmd *exec.Cmd) error {
 	return waitErr
 }
 
-func lookupManagedTrackerBudgets(cmd *exec.Cmd) (time.Duration, bool, time.Duration) {
+func lookupManagedTrackerOverrides(cmd *exec.Cmd) managedTrackerHookOverrides {
 	if cmd == nil {
-		return 0, false, 0
+		return managedTrackerHookOverrides{}
 	}
 	v, ok := managedLaunchTrackers.Load(cmd)
 	if !ok {
-		return 0, false, 0
+		return managedTrackerHookOverrides{}
 	}
 	tracker := v.(*managedCommandTracker)
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
-	return tracker.reapBudget, tracker.hasReapBudget, tracker.unconfirmedHold
+	return managedTrackerHookOverrides{
+		reapBudget:      tracker.reapBudget,
+		hasReapBudget:   tracker.hasReapBudget,
+		unconfirmedHold: tracker.unconfirmedHold,
+		signalCmd:       tracker.signalCmdFn,
+		releaseCmd:      tracker.releaseCmdFn,
+	}
 }
 
 func snapshotManagedTrackerPipeOps(cmd *exec.Cmd, now func() time.Time) procPipeReapOps {
@@ -482,10 +493,14 @@ func retryProcPipeReapOps(ops procPipeReapOps, deadline time.Time) procPipeReapR
 func drainAndDetachManagedCommandTracker(
 	cmd *exec.Cmd,
 	drainWait time.Duration,
-	postCloseJoin time.Duration,
+	deadline time.Time,
+	nowFn func() time.Time,
 ) bool {
 	if cmd == nil {
 		return false
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	v, ok := managedLaunchTrackers.LoadAndDelete(cmd)
 	if !ok {
@@ -505,36 +520,46 @@ func drainAndDetachManagedCommandTracker(
 	closeFileOnce(&tracker.leaseW)
 	tracker.mu.Unlock()
 
+	remainingJoinBudget := func() time.Duration {
+		rem := deadline.Sub(nowFn())
+		if rem <= 0 {
+			return 0
+		}
+		return min(rem, maxPostCloseDrainJoinBound)
+	}
+
 	drainTimedOut := false
 	if outDone != nil {
-		if drainWait > 0 {
-			timer := time.NewTimer(drainWait)
+		effectiveWait := min(max(drainWait, 0), max(time.Duration(0), deadline.Sub(nowFn())))
+		if effectiveWait > 0 {
+			timer := time.NewTimer(effectiveWait)
 			select {
 			case <-outDone:
 				timer.Stop()
 			case <-timer.C:
 				closeFileOnce(&outR)
-				if !awaitChanBounded(outDone, postCloseJoin) {
+				if !awaitChanBounded(outDone, remainingJoinBudget()) {
 					drainTimedOut = true
 				}
 			}
 		} else {
 			closeFileOnce(&outR)
-			if !awaitChanBounded(outDone, postCloseJoin) {
+			if !awaitChanBounded(outDone, remainingJoinBudget()) {
 				drainTimedOut = true
 			}
 		}
 	}
 	closeFileOnce(&outR)
 	closeFileOnce(&leaseR)
-	if leaseDone != nil && !awaitChanBounded(leaseDone, postCloseJoin) {
+	if leaseDone != nil && !awaitChanBounded(leaseDone, remainingJoinBudget()) {
 		drainTimedOut = true
 	}
 	return drainTimedOut
 }
 
 func releaseManagedCommandTracker(cmd *exec.Cmd, drainBudget time.Duration) {
-	_ = drainAndDetachManagedCommandTracker(cmd, max(drainBudget, 0), maxPostCloseDrainJoinBound)
+	grace := max(drainBudget, 0)
+	_ = drainAndDetachManagedCommandTracker(cmd, grace, time.Now().Add(grace+maxPostCloseDrainJoinBound), time.Now)
 }
 
 func reapManagedCommandTree(cmd *exec.Cmd) managedReapResult {

@@ -328,6 +328,7 @@ type MFluxAdapter struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 	inFlightWg  sync.WaitGroup
+	cleanup     supervisedCleanupTracker
 
 	launchMu    sync.Mutex
 	mu          sync.Mutex
@@ -598,7 +599,7 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	} else {
 		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervised(execCtx, resolvedBin, preset, normalized)
 	}
-	leaseTransferred, err = applySupervisedCleanupOutcome(a.closeCtx, &a.mu, &a.closed, &a.inFlightWg, lease, ErrMFluxSidecarFailed, cleanupSup, err)
+	leaseTransferred, err = a.cleanup.handOff(lease, ErrMFluxSidecarFailed, cleanupSup, err)
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
@@ -650,18 +651,7 @@ func (a *MFluxAdapter) Close(ctx context.Context) error {
 		cancel()
 	}
 	stopErr := a.stopProcess(ctx, cmd, exited)
-
-	waitDone := make(chan struct{})
-	go func() {
-		a.inFlightWg.Wait()
-		close(waitDone)
-	}()
-	select {
-	case <-waitDone:
-		return stopErr
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return waitSupervisedAdapterClose(ctx, stopErr, &a.inFlightWg, &a.cleanup)
 }
 
 // ResolveBinaryForPreset locates the executable for presetID (and edit mode).
@@ -724,16 +714,6 @@ func upstreamMFluxBinaryForPreset(presetID string, isEdit bool) string {
 	default:
 		return MFluxFlux2CLI
 	}
-}
-
-func (a *MFluxAdapter) runOneShotCLI(
-	ctx context.Context,
-	bin string,
-	preset ImagePreset,
-	req ImageGenerateRequest,
-) ([]byte, string, error) {
-	raw, ct, sup, err := a.runOneShotCLISupervised(ctx, bin, preset, req)
-	return raw, ct, finalizeDirectOneShotCleanup(ErrMFluxSidecarFailed, sup, err)
 }
 
 func (a *MFluxAdapter) runOneShotCLISupervised(

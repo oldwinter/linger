@@ -339,6 +339,7 @@ type WanVideoAdapter struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 	inFlightWg  sync.WaitGroup
+	cleanup     supervisedCleanupTracker
 
 	launchMu    sync.Mutex
 	mu          sync.Mutex
@@ -572,7 +573,7 @@ func (a *WanVideoAdapter) Generate(ctx context.Context, req VideoGenerateRequest
 
 	startedAt := a.now().UTC()
 	videoBytes, contentType, cleanupSup, err := a.runOneShotWorkerSupervised(execCtx, preset, normalized)
-	leaseTransferred, err = applySupervisedCleanupOutcome(a.closeCtx, &a.mu, &a.closed, &a.inFlightWg, lease, ErrWanWorkerFailed, cleanupSup, err)
+	leaseTransferred, err = a.cleanup.handOff(lease, ErrWanWorkerFailed, cleanupSup, err)
 	if err != nil {
 		return VideoGenerateResult{}, err
 	}
@@ -627,18 +628,7 @@ func (a *WanVideoAdapter) Close(ctx context.Context) error {
 		cancel()
 	}
 	stopErr := a.stopProcess(ctx, cmd, exited)
-
-	waitDone := make(chan struct{})
-	go func() {
-		a.inFlightWg.Wait()
-		close(waitDone)
-	}()
-	select {
-	case <-waitDone:
-		return stopErr
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return waitSupervisedAdapterClose(ctx, stopErr, &a.inFlightWg, &a.cleanup)
 }
 
 // ResolveBinary locates the Wan2.1 MLX CLI executable (`mlx_video.wan_2.generate`
@@ -697,15 +687,6 @@ func (a *WanVideoAdapter) resolveVerifiedModelDir(preset VideoPreset) (string, e
 		}
 	}
 	return preset.UpstreamModel, nil
-}
-
-func (a *WanVideoAdapter) runOneShotWorker(
-	ctx context.Context,
-	preset VideoPreset,
-	req VideoGenerateRequest,
-) ([]byte, string, error) {
-	raw, ct, sup, err := a.runOneShotWorkerSupervised(ctx, preset, req)
-	return raw, ct, finalizeDirectOneShotCleanup(ErrWanWorkerFailed, sup, err)
 }
 
 func (a *WanVideoAdapter) runOneShotWorkerSupervised(

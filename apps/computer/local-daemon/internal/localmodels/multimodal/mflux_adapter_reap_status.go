@@ -2,10 +2,12 @@ package multimodal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,8 +22,9 @@ const (
 	maxTeardownLineageReserve           = 350 * time.Millisecond
 	unconfirmedCleanupPollInterval      = 40 * time.Millisecond
 	unconfirmedCleanupStepBudget        = 30 * time.Millisecond
-	minPostCloseDrainJoinBound          = 15 * time.Millisecond
 	maxPostCloseDrainJoinBound          = 50 * time.Millisecond
+	maxBoundedProcessReleaseWait        = 50 * time.Millisecond
+	minCleanProcessReleaseWait          = 5 * time.Millisecond
 )
 
 type managedReapStatus uint8
@@ -36,8 +39,6 @@ func (s managedReapStatus) String() string {
 	switch s {
 	case managedReapClean:
 		return "clean"
-	case managedReapUnknown:
-		return "unknown"
 	case managedReapTimedOut:
 		return "timed_out"
 	default:
@@ -77,6 +78,14 @@ type procPipeReapReport struct {
 	ops          procPipeReapOps
 }
 
+type managedTrackerHookOverrides struct {
+	reapBudget      time.Duration
+	hasReapBudget   bool
+	unconfirmedHold time.Duration
+	signalCmd       func(cmd *exec.Cmd, sig syscall.Signal) error
+	releaseCmd      func(cmd *exec.Cmd)
+}
+
 type managedReapHooks struct {
 	now             func() time.Time
 	budget          time.Duration
@@ -90,24 +99,155 @@ type managedReapHooks struct {
 	releaseCmd      func(cmd *exec.Cmd)
 }
 
+func callBoundedDuration(budget time.Duration, fn func()) bool {
+	if fn == nil {
+		return true
+	}
+	if budget <= 0 {
+		return false
+	}
+	done := make(chan struct{})
+	go func() {
+		defer func() {
+			_ = recover()
+			close(done)
+		}()
+		fn()
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+type boundedProcessRelease struct {
+	once     sync.Once
+	done     chan struct{}
+	panicked atomic.Bool
+}
+
+func newBoundedProcessRelease() *boundedProcessRelease {
+	return &boundedProcessRelease{done: make(chan struct{})}
+}
+
+func (r *boundedProcessRelease) runBounded(cmd *exec.Cmd, releaseFn func(*exec.Cmd), budget time.Duration) bool {
+	if cmd == nil || releaseFn == nil {
+		return true
+	}
+	r.once.Do(func() {
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					r.panicked.Store(true)
+				}
+				close(r.done)
+			}()
+			releaseFn(cmd)
+		}()
+	})
+	select {
+	case <-r.done:
+		return !r.panicked.Load()
+	default:
+	}
+	if budget <= 0 {
+		return false
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+		return !r.panicked.Load()
+	case <-timer.C:
+		return false
+	}
+}
+
 type unconfirmedCommandCleanup struct {
-	cmd          *exec.Cmd
-	result       managedReapResult
-	pipeOps      procPipeReapOps
-	holdBudget   time.Duration
-	hooks        managedReapHooks
-	finalizeOnce sync.Once
+	mu             sync.Mutex
+	cmd            *exec.Cmd
+	result         managedReapResult
+	pipeOps        procPipeReapOps
+	holdBudget     time.Duration
+	hooks          managedReapHooks
+	releaser       *boundedProcessRelease
+	releasePending bool
+}
+
+func (u *unconfirmedCommandCleanup) snapshotResult() managedReapResult {
+	if u == nil {
+		return managedReapResult{status: managedReapClean}
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.result
+}
+
+func (u *unconfirmedCommandCleanup) formattedErr(sentinel error) error {
+	resErr := u.snapshotResult().err()
+	if resErr == nil {
+		resErr = errors.New("unconfirmed subprocess cleanup (unknown)")
+	}
+	if sentinel == nil {
+		return resErr
+	}
+	return fmt.Errorf("%w: %w", sentinel, resErr)
+}
+
+func (u *unconfirmedCommandCleanup) releaseWaitBudget() time.Duration {
+	if u == nil {
+		return 0
+	}
+	if u.holdBudget > 0 {
+		return min(maxBoundedProcessReleaseWait, max(u.holdBudget, minCleanProcessReleaseWait))
+	}
+	return maxBoundedProcessReleaseWait
+}
+
+func (u *unconfirmedCommandCleanup) finalizeBounded(budget time.Duration) bool {
+	if u == nil {
+		return true
+	}
+	u.mu.Lock()
+	if u.releaser == nil {
+		u.releaser = newBoundedProcessRelease()
+	}
+	rel := u.releaser
+	cmd := u.cmd
+	releaseFn := u.hooks.releaseCmd
+	u.mu.Unlock()
+
+	ok := rel.runBounded(cmd, releaseFn, budget)
+	if ok {
+		u.mu.Lock()
+		u.releasePending = false
+		u.mu.Unlock()
+	}
+	return ok
+}
+
+func (u *unconfirmedCommandCleanup) finalizeAfterHold() bool {
+	if u == nil {
+		return true
+	}
+	u.mu.Lock()
+	alreadyStarted := u.releaser != nil
+	u.mu.Unlock()
+	if alreadyStarted && u.holdBudget > 0 {
+		return u.finalizeBounded(0)
+	}
+	return u.finalizeBounded(u.releaseWaitBudget())
 }
 
 func (u *unconfirmedCommandCleanup) finalize() {
 	if u == nil {
 		return
 	}
-	u.finalizeOnce.Do(func() {
-		if u.cmd != nil && u.hooks.releaseCmd != nil {
-			u.hooks.releaseCmd(u.cmd)
-		}
-	})
+	_ = u.finalizeBounded(u.releaseWaitBudget())
 }
 
 func (u *unconfirmedCommandCleanup) tryConfirmClean(stepBudget time.Duration) bool {
@@ -119,39 +259,70 @@ func (u *unconfirmedCommandCleanup) tryConfirmClean(stepBudget time.Duration) bo
 		nowFn = time.Now
 	}
 	stepDeadline := nowFn().Add(stepBudget)
-	if u.pipeOps.active() {
-		rep := u.hooks.retryPlatform(u.pipeOps, stepDeadline)
+
+	u.mu.Lock()
+	ops := u.pipeOps
+	relPending := u.releasePending
+	rel := u.releaser
+	u.mu.Unlock()
+
+	if ops.active() {
+		rep := u.hooks.retryPlatform(ops, stepDeadline)
+		u.mu.Lock()
+		u.pipeOps = rep.ops
 		if rep.status != managedReapClean {
+			u.result.status = rep.status
+			u.result.liveHolders = rep.liveHolders
+			u.result.unconfirmed = rep.unconfirmed
+			if rep.reason != "" {
+				u.result.reason = rep.reason
+			}
+			u.mu.Unlock()
 			return false
 		}
+		u.mu.Unlock()
 	}
 	if u.cmd != nil {
-		if rem := stepDeadline.Sub(nowFn()); rem > 0 {
-			linRep := u.hooks.reapLineage(u.cmd, rem)
-			if linRep.Remaining > 0 {
-				return false
-			}
-		} else {
+		rem := stepDeadline.Sub(nowFn())
+		if rem <= 0 {
+			return false
+		}
+		linRep := u.hooks.reapLineage(u.cmd, rem)
+		if linRep.Remaining > 0 {
+			u.mu.Lock()
+			u.result.lineageRemain = linRep.Remaining
+			u.result.status = classifyLineageSurvivorStatus(linRep.Survivors)
+			u.result.reason = fmt.Sprintf("launch lineage reported %d unconfirmed survivor(s)", linRep.Remaining)
+			u.mu.Unlock()
 			return false
 		}
 		if !u.hooks.waitEmpty(u.cmd, 0) {
 			return false
 		}
 	}
+	if relPending && rel != nil {
+		rem := max(time.Duration(0), stepDeadline.Sub(nowFn()))
+		if !rel.runBounded(u.cmd, u.hooks.releaseCmd, rem) {
+			return false
+		}
+		u.mu.Lock()
+		u.releasePending = false
+		u.mu.Unlock()
+	}
 	return true
 }
 
-func (u *unconfirmedCommandCleanup) runBoundedHold(closeCtx context.Context) {
+// runBoundedHold enforces the bounded quarantine hold independently of adapter
+// Close cancellation so MemoryArbiter leases stay held during quarantine.
+func (u *unconfirmedCommandCleanup) runBoundedHold() bool {
 	if u == nil {
-		return
+		return true
 	}
 	hold := u.holdBudget
 	if hold <= 0 {
-		return
+		return u.tryConfirmClean(unconfirmedCleanupStepBudget)
 	}
-	if closeCtx == nil {
-		closeCtx = context.Background()
-	}
+	stepBudget := min(unconfirmedCleanupStepBudget, hold)
 	holdTimer := time.NewTimer(hold)
 	defer holdTimer.Stop()
 	ticker := time.NewTicker(min(unconfirmedCleanupPollInterval, hold))
@@ -159,82 +330,153 @@ func (u *unconfirmedCommandCleanup) runBoundedHold(closeCtx context.Context) {
 
 	for {
 		select {
-		case <-closeCtx.Done():
-			_ = u.tryConfirmClean(min(unconfirmedCleanupStepBudget, hold))
-			return
 		case <-holdTimer.C:
-			_ = u.tryConfirmClean(min(unconfirmedCleanupStepBudget, hold))
-			return
+			return u.tryConfirmClean(stepBudget)
 		case <-ticker.C:
-			if u.tryConfirmClean(unconfirmedCleanupStepBudget) {
-				return
+			select {
+			case <-holdTimer.C:
+				return u.tryConfirmClean(stepBudget)
+			default:
+			}
+			if u.tryConfirmClean(stepBudget) {
+				return true
 			}
 		}
 	}
 }
 
-func superviseUnconfirmedCleanup(
-	closeCtx context.Context,
-	mu *sync.Mutex,
-	closed *bool,
-	inFlightWg *sync.WaitGroup,
-	lease *Lease,
-	sup *unconfirmedCommandCleanup,
-) bool {
-	if sup == nil {
-		return false
-	}
-	mu.Lock()
-	if *closed || (closeCtx != nil && closeCtx.Err() != nil) {
-		mu.Unlock()
-		sup.finalize()
-		return false
-	}
-	inFlightWg.Add(1)
-	mu.Unlock()
-
-	go func() {
-		defer inFlightWg.Done()
-		defer func() {
-			sup.finalize()
-			if lease != nil {
-				lease.Release()
-			}
-		}()
-		sup.runBoundedHold(closeCtx)
-	}()
-	return true
+type supervisedCleanupTracker struct {
+	mu            sync.Mutex
+	active        int
+	waitCh        chan struct{}
+	activeErr     error
+	unresolvedErr error
 }
 
-func applySupervisedCleanupOutcome(
-	closeCtx context.Context,
-	mu *sync.Mutex,
-	closed *bool,
-	inFlightWg *sync.WaitGroup,
+func (t *supervisedCleanupTracker) handOff(
 	lease *Lease,
 	sentinel error,
 	sup *unconfirmedCommandCleanup,
-	err error,
+	runErr error,
 ) (bool, error) {
 	if sup == nil {
-		return false, err
+		return false, runErr
 	}
-	transferred := superviseUnconfirmedCleanup(closeCtx, mu, closed, inFlightWg, lease, sup)
-	if err == nil {
-		return transferred, fmt.Errorf("%w: %w", sentinel, sup.result.err())
+	initialErr := sup.formattedErr(sentinel)
+	t.mu.Lock()
+	if t.active == 0 {
+		t.waitCh = make(chan struct{})
+		t.activeErr = nil
 	}
-	return transferred, fmt.Errorf("%w (%w)", err, sup.result.err())
+	t.active++
+	t.activeErr = errors.Join(t.activeErr, initialErr)
+	t.mu.Unlock()
+
+	go func() {
+		unresolved := initialErr
+		defer func() {
+			t.finishOne(unresolved)
+		}()
+		if lease != nil {
+			defer lease.Release()
+		}
+		defer func() {
+			if rec := recover(); rec != nil && unresolved == nil {
+				unresolved = fmt.Errorf("%w: unconfirmed cleanup supervisor panic: %v", sentinel, rec)
+			}
+		}()
+
+		cleanConfirmed := sup.runBoundedHold()
+		releaseOK := sup.finalizeAfterHold()
+		if cleanConfirmed && releaseOK {
+			unresolved = nil
+		} else if cleanConfirmed && !releaseOK {
+			unresolved = fmt.Errorf("%w: %w", sentinel, managedReapResult{
+				status: managedReapTimedOut,
+				reason: "process watcher release timed out",
+			}.err())
+		} else {
+			unresolved = sup.formattedErr(sentinel)
+		}
+	}()
+
+	if runErr == nil {
+		return true, initialErr
+	}
+	return true, fmt.Errorf("%w (%w)", runErr, sup.snapshotResult().err())
 }
 
-func finalizeDirectOneShotCleanup(sentinel error, sup *unconfirmedCommandCleanup, err error) error {
-	if sup == nil {
+func (t *supervisedCleanupTracker) finishOne(unresolved error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if unresolved != nil {
+		t.unresolvedErr = errors.Join(t.unresolvedErr, unresolved)
+	}
+	if t.active > 0 {
+		t.active--
+	}
+	if t.active == 0 && t.waitCh != nil {
+		close(t.waitCh)
+		t.waitCh, t.activeErr = nil, nil
+	}
+}
+
+func (t *supervisedCleanupTracker) wait(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	t.mu.Lock()
+	ch := t.waitCh
+	activeErr := t.activeErr
+	unresolved := t.unresolvedErr
+	t.mu.Unlock()
+
+	if ch == nil {
+		return unresolved
+	}
+	select {
+	case <-ch:
+		t.mu.Lock()
+		err := t.unresolvedErr
+		t.mu.Unlock()
 		return err
+	case <-ctx.Done():
+		if activeErr != nil {
+			return fmt.Errorf("%w: quarantine hold still active (%w)", ctx.Err(), activeErr)
+		}
+		return fmt.Errorf("%w: quarantine hold still active", ctx.Err())
 	}
-	sup.finalize()
-	if err == nil {
-		return fmt.Errorf("%w: %w", sentinel, sup.result.err())
+}
+
+func waitSupervisedAdapterClose(
+	ctx context.Context,
+	stopErr error,
+	inFlightWg *sync.WaitGroup,
+	cleanup *supervisedCleanupTracker,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return fmt.Errorf("%w (%w)", err, sup.result.err())
+	if inFlightWg != nil {
+		waitDone := make(chan struct{})
+		go func() {
+			inFlightWg.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-ctx.Done():
+			if stopErr != nil && errors.Is(stopErr, ctx.Err()) {
+				return stopErr
+			}
+			return errors.Join(stopErr, ctx.Err())
+		}
+	}
+	var cleanupErr error
+	if cleanup != nil {
+		cleanupErr = cleanup.wait(ctx)
+	}
+	return errors.Join(stopErr, cleanupErr)
 }
 
 func reapManagedCommandTreeSupervised(cmd *exec.Cmd) (managedReapResult, *unconfirmedCommandCleanup) {
@@ -245,17 +487,17 @@ func fillManagedReapHooks(cmd *exec.Cmd, hooks managedReapHooks) managedReapHook
 	if hooks.now == nil {
 		hooks.now = time.Now
 	}
-	trBudget, hasTrBudget, trHold := lookupManagedTrackerBudgets(cmd)
+	ov := lookupManagedTrackerOverrides(cmd)
 	if !hooks.hasBudget && hooks.budget == 0 {
-		if hasTrBudget {
-			hooks.budget = trBudget
+		if ov.hasReapBudget {
+			hooks.budget = ov.reapBudget
 		} else {
 			hooks.budget = defaultMultimodalLineageReapBudget
 		}
 	}
 	if hooks.unconfirmedHold == 0 {
-		if trHold != 0 {
-			hooks.unconfirmedHold = trHold
+		if ov.unconfirmedHold != 0 {
+			hooks.unconfirmedHold = ov.unconfirmedHold
 		} else {
 			hooks.unconfirmedHold = defaultUnconfirmedSurvivorLeaseHold
 		}
@@ -270,13 +512,21 @@ func fillManagedReapHooks(cmd *exec.Cmd, hooks managedReapHooks) managedReapHook
 		hooks.waitEmpty = process.WaitEmpty
 	}
 	if hooks.signalCmd == nil {
-		hooks.signalCmd = process.Signal
+		if ov.signalCmd != nil {
+			hooks.signalCmd = ov.signalCmd
+		} else {
+			hooks.signalCmd = process.Signal
+		}
 	}
 	if hooks.reapLineage == nil {
 		hooks.reapLineage = process.ReapLaunchLineage
 	}
 	if hooks.releaseCmd == nil {
-		hooks.releaseCmd = process.Release
+		if ov.releaseCmd != nil {
+			hooks.releaseCmd = ov.releaseCmd
+		} else {
+			hooks.releaseCmd = process.Release
+		}
 	}
 	return hooks
 }
@@ -291,7 +541,7 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 
 	if !nowFn().Before(deadline) {
 		pipeOps := snapshotManagedTrackerPipeOps(cmd, nowFn)
-		_ = drainAndDetachManagedCommandTracker(cmd, 0, minPostCloseDrainJoinBound)
+		_ = drainAndDetachManagedCommandTracker(cmd, 0, deadline, nowFn)
 		res := managedReapResult{
 			status: managedReapTimedOut,
 			reason: "teardown deadline exhausted before reap",
@@ -311,8 +561,17 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	pipeRep := hooks.reapPlatform(cmd, pipeDeadline, nowFn)
 
 	empty := hooks.waitEmpty(cmd, 0)
+	signalTimedOut := false
 	if !empty {
-		_ = hooks.signalCmd(cmd, syscall.SIGKILL)
+		if sigRem := deadline.Sub(nowFn()); sigRem > 0 {
+			if !callBoundedDuration(sigRem, func() {
+				_ = hooks.signalCmd(cmd, syscall.SIGKILL)
+			}) {
+				signalTimedOut = true
+			}
+		} else {
+			signalTimedOut = true
+		}
 	}
 
 	var lineageRep process.ReapReport
@@ -326,6 +585,7 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	if pipeRep.status != managedReapClean && pipeRep.ops.hasPipeSentinel() {
 		if rem = deadline.Sub(nowFn()); rem > 0 {
 			retryRep := hooks.retryPlatform(pipeRep.ops, deadline)
+			pipeRep.ops = retryRep.ops
 			for _, pid := range retryRep.signaledPIDs {
 				if !slices.Contains(pipeRep.signaledPIDs, pid) {
 					pipeRep.signaledPIDs = append(pipeRep.signaledPIDs, pid)
@@ -336,13 +596,20 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 				pipeRep.liveHolders = 0
 				pipeRep.unconfirmed = 0
 				pipeRep.reason = ""
+			} else {
+				pipeRep.status = retryRep.status
+				pipeRep.liveHolders = retryRep.liveHolders
+				pipeRep.unconfirmed = retryRep.unconfirmed
+				if retryRep.reason != "" {
+					pipeRep.reason = retryRep.reason
+				}
 			}
 		}
 	}
 
 	if !empty {
 		empty = hooks.waitEmpty(cmd, 0)
-		if !empty {
+		if !empty && !signalTimedOut {
 			if rem = deadline.Sub(nowFn()); rem > 0 {
 				empty = hooks.waitEmpty(cmd, rem)
 			}
@@ -351,11 +618,11 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 
 	rem = deadline.Sub(nowFn())
 	var graceDrain time.Duration
-	if pipeRep.status == managedReapClean && !lineageSkippedOnDeadline && lineageRep.Remaining == 0 && empty && rem > 0 {
-		graceDrain = min(defaultMultimodalPipeWaitDelay, rem)
+	if pipeRep.status == managedReapClean && !signalTimedOut && !lineageSkippedOnDeadline && lineageRep.Remaining == 0 && empty && rem > 0 {
+		postCloseReserve := min(rem/2, maxPostCloseDrainJoinBound)
+		graceDrain = min(defaultMultimodalPipeWaitDelay, max(time.Duration(0), rem-postCloseReserve))
 	}
-	joinBound := min(max(deadline.Sub(nowFn()), minPostCloseDrainJoinBound), maxPostCloseDrainJoinBound)
-	drainTimedOut := drainAndDetachManagedCommandTracker(cmd, graceDrain, joinBound)
+	drainTimedOut := drainAndDetachManagedCommandTracker(cmd, graceDrain, deadline, nowFn)
 
 	res := managedReapResult{
 		status:       managedReapClean,
@@ -366,6 +633,10 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 		res.liveHolders = pipeRep.liveHolders
 		res.unconfirmed = pipeRep.unconfirmed
 		res.reason = pipeRep.reason
+	}
+	if signalTimedOut && res.status == managedReapClean {
+		res.status = managedReapTimedOut
+		res.reason = "teardown deadline expired while signaling process group"
 	}
 	if lineageSkippedOnDeadline && res.status == managedReapClean {
 		res.status = managedReapTimedOut
@@ -388,8 +659,25 @@ func reapManagedCommandTreeSupervisedWith(cmd *exec.Cmd, rawHooks managedReapHoo
 	}
 
 	if res.clean() {
-		hooks.releaseCmd(cmd)
-		return res, nil
+		rel := newBoundedProcessRelease()
+		relBudget := deadline.Sub(nowFn())
+		if relBudget < minCleanProcessReleaseWait {
+			relBudget = min(maxBoundedProcessReleaseWait, max(hooks.budget, minCleanProcessReleaseWait))
+		}
+		if rel.runBounded(cmd, hooks.releaseCmd, relBudget) {
+			return res, nil
+		}
+		res.status = managedReapTimedOut
+		res.reason = "process watcher release timed out"
+		return res, &unconfirmedCommandCleanup{
+			cmd:            cmd,
+			result:         res,
+			pipeOps:        pipeRep.ops,
+			holdBudget:     hooks.unconfirmedHold,
+			hooks:          hooks,
+			releaser:       rel,
+			releasePending: true,
+		}
 	}
 	return res, &unconfirmedCommandCleanup{
 		cmd:        cmd,

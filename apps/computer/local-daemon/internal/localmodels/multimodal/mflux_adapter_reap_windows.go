@@ -44,8 +44,8 @@ func waitManagedCommand(cmd *exec.Cmd) error {
 	return process.Wait(cmd)
 }
 
-func lookupManagedTrackerBudgets(_ *exec.Cmd) (time.Duration, bool, time.Duration) {
-	return 0, false, 0
+func lookupManagedTrackerOverrides(_ *exec.Cmd) managedTrackerHookOverrides {
+	return managedTrackerHookOverrides{}
 }
 
 func snapshotManagedTrackerPipeOps(_ *exec.Cmd, _ func() time.Time) procPipeReapOps {
@@ -60,6 +60,6 @@ func retryProcPipeReapOps(ops procPipeReapOps, _ time.Time) procPipeReapReport {
 	return procPipeReapReport{status: managedReapClean, ops: ops}
 }
 
-func drainAndDetachManagedCommandTracker(_ *exec.Cmd, _, _ time.Duration) bool {
+func drainAndDetachManagedCommandTracker(_ *exec.Cmd, _ time.Duration, _ time.Time, _ func() time.Time) bool {
 	return false
 }

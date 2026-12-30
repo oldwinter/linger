@@ -42,10 +42,17 @@ func TestMultimodalPGIDKillBeforeReapAndPostReapLatchInvariant(t *testing.T) {
 		process.Prepare(cmd)
 
 		var rawCalls atomic.Int32
+		var postWaitRawCalls atomic.Int32
+		var allowLiveForward atomic.Bool
+		allowLiveForward.Store(true)
+		t.Cleanup(func() { allowLiveForward.Store(false) })
+
+		var capturedTracker *managedCommandTracker
 		if startErr := startManagedCommand(cmd, outputBuf, func(_ *exec.Cmd, tr *managedCommandTracker) {
+			capturedTracker = tr
 			tr.rawGroupSignalFn = func(pgid int, sig syscall.Signal) error {
 				rawCalls.Add(1)
-				if platformSupportsRawPreReapGroupKill() && pgid > 1 {
+				if allowLiveForward.Load() && platformSupportsRawPreReapGroupKill() && pgid > 1 {
 					_ = syscall.Kill(-pgid, sig)
 				}
 				return nil
@@ -76,13 +83,29 @@ func TestMultimodalPGIDKillBeforeReapAndPostReapLatchInvariant(t *testing.T) {
 
 		_ = killSidecarGroup(cmd)
 		_ = waitManagedCommand(cmd)
+		allowLiveForward.Store(false)
 		rawAfterWait := rawCalls.Load()
+
+		// Switch to a strictly record-only hook (zero syscall.Kill in body) BEFORE
+		// exercising any post-wait regression signal paths so a regressed latch can
+		// never signal a recycled PGID.
+		if capturedTracker != nil {
+			capturedTracker.mu.Lock()
+			capturedTracker.rawGroupSignalFn = func(_ int, _ syscall.Signal) error {
+				postWaitRawCalls.Add(1)
+				return nil
+			}
+			capturedTracker.mu.Unlock()
+		}
 
 		// Post-wait signals must never invoke raw -pgid delivery on any OS.
 		signalManagedCommandGroup(cmd, syscall.SIGTERM)
 		signalManagedCommandGroup(cmd, syscall.SIGKILL)
+		if got := postWaitRawCalls.Load(); got != 0 {
+			t.Fatalf("post-wait signalManagedCommandGroup invoked raw -pgid %d times, want 0", got)
+		}
 		if got := rawCalls.Load(); got != rawAfterWait {
-			t.Fatalf("post-wait signalManagedCommandGroup invoked raw -pgid (%d -> %d)", rawAfterWait, got)
+			t.Fatalf("post-wait signalManagedCommandGroup invoked live hook (%d -> %d)", rawAfterWait, got)
 		}
 		if runtime.GOOS != "linux" && rawAfterWait != 0 {
 			t.Fatalf("non-Linux invoked raw -pgid %d times, want 0", rawAfterWait)
@@ -96,6 +119,56 @@ func TestMultimodalPGIDKillBeforeReapAndPostReapLatchInvariant(t *testing.T) {
 			t.Fatal("expected tracker entry to be deleted after reapManagedCommandTree")
 		}
 		assertGrandchildReaped(t, grandchildPID, 2*time.Second)
+	})
+
+	t.Run("PostWaitLatchRegression_StrictlyRecordOnlyHookFromBirth", func(t *testing.T) {
+		outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
+		cmd := exec.Command(exe)
+		cmd.Env = buildTrackedMultimodalCLIEnv(os.Environ(), withFakeGoRaceSlice([]string{
+			"LINGER_TEST_MFLUX_HELPER=1",
+			"--prompt=post-wait-record-only",
+		}), exe, nil)
+		cmd.Args = append(cmd.Args,
+			"--model", "flux2-klein-4b",
+			"--prompt=post-wait-record-only",
+			"--width", "512",
+			"--height", "512",
+			"--steps", "4",
+			"--output", filepath.Join(t.TempDir(), "out.png"),
+		)
+		cmd.WaitDelay = defaultMultimodalPipeWaitDelay
+		cmd.Stdout = outputBuf
+		cmd.Stderr = outputBuf
+		process.Prepare(cmd)
+
+		var preWaitCalls atomic.Int32
+		var postWaitPhase atomic.Bool
+		var postWaitCalls atomic.Int32
+
+		if startErr := startManagedCommand(cmd, outputBuf, func(_ *exec.Cmd, tr *managedCommandTracker) {
+			tr.forceRawPGIDForTest = true
+			tr.rawGroupSignalFn = func(_ int, _ syscall.Signal) error {
+				if postWaitPhase.Load() {
+					postWaitCalls.Add(1)
+				} else {
+					preWaitCalls.Add(1)
+				}
+				return nil
+			}
+		}, process.Start); startErr != nil {
+			t.Fatalf("startManagedCommand: %v", startErr)
+		}
+		t.Cleanup(func() { _ = reapManagedCommandTree(cmd) })
+
+		_ = waitManagedCommand(cmd)
+		postWaitPhase.Store(true)
+
+		signalManagedCommandGroup(cmd, syscall.SIGTERM)
+		signalManagedCommandGroup(cmd, syscall.SIGKILL)
+		_ = killSidecarGroup(cmd)
+		if got := postWaitCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 post-wait raw group signal callbacks, got %d (preWait=%d)", got, preWaitCalls.Load())
+		}
 	})
 
 	t.Run("SynchronizedBarrier_WaitidSuccess_ZeroRawSignalsDuringOrAfterProcessWait", func(t *testing.T) {

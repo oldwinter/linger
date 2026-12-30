@@ -5,6 +5,7 @@ package multimodal
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,8 +37,19 @@ type procPipeReapOps struct {
 	outLink       string
 	leasePipe     pipeInodeID
 	leaseLink     string
+	unconfirmed   map[int]uint64
 	now           func() time.Time
 	signalKill    func(pid int, startTime uint64, verifyLiveHolder func() bool) verifiedSignalOutcome
+}
+
+func (o procPipeReapOps) cloneWithUnconfirmed(src map[int]uint64) procPipeReapOps {
+	out := o
+	if len(src) == 0 {
+		out.unconfirmed = nil
+	} else {
+		out.unconfirmed = maps.Clone(src)
+	}
+	return out
 }
 
 func (o procPipeReapOps) active() bool {
@@ -168,21 +180,36 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	unconfirmed := make(map[int]uint64, len(ops.unconfirmed))
+	maps.Copy(unconfirmed, ops.unconfirmed)
 	if ops.procRoot == "" {
-		return procPipeReapReport{status: managedReapClean, ops: ops}
+		return procPipeReapReport{status: managedReapClean, ops: ops.cloneWithUnconfirmed(nil)}
 	}
 	if !ops.outPipe.valid && !ops.leasePipe.valid {
 		return procPipeReapReport{
-			status: managedReapUnknown,
-			reason: "no valid output or lease pipe sentinel available for proc scan",
-			ops:    ops,
+			status:      managedReapUnknown,
+			liveHolders: len(unconfirmed),
+			unconfirmed: max(len(unconfirmed), 1),
+			reason:      "no valid output or lease pipe sentinel available for proc scan",
+			ops:         ops.cloneWithUnconfirmed(unconfirmed),
+		}
+	}
+	if ops.rootStartTime == 0 {
+		return procPipeReapReport{
+			status:      managedReapUnknown,
+			liveHolders: len(unconfirmed),
+			unconfirmed: max(len(unconfirmed), 1),
+			reason:      "missing root process start time for proc pipe scan",
+			ops:         ops.cloneWithUnconfirmed(unconfirmed),
 		}
 	}
 	if !nowFn().Before(deadline) {
 		return procPipeReapReport{
-			status: managedReapTimedOut,
-			reason: "proc pipe scan deadline expired before scan",
-			ops:    ops,
+			status:      managedReapTimedOut,
+			liveHolders: len(unconfirmed),
+			unconfirmed: len(unconfirmed),
+			reason:      "proc pipe scan deadline expired before scan",
+			ops:         ops.cloneWithUnconfirmed(unconfirmed),
 		}
 	}
 
@@ -282,10 +309,26 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 		if raw.ppid == ops.selfPID {
 			return "", 0, false
 		}
-		if ops.rootStartTime > 0 && raw.startTime < ops.rootStartTime {
+		if ops.rootStartTime == 0 || raw.startTime < ops.rootStartTime {
 			return "", 0, false
 		}
 		return raw.state, raw.startTime, true
+	}
+
+	isConfirmedExitedOrReplaced := func(pid int, savedStartTime uint64) bool {
+		if pid <= 1 {
+			return true
+		}
+		statPath := filepath.Join(ops.procRoot, strconv.Itoa(pid), "stat")
+		statBytes, err := os.ReadFile(statPath)
+		if err != nil {
+			return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+		}
+		stState, _, curStart, parsedOK := parseProcStatInfo(string(statBytes))
+		if !parsedOK {
+			return false
+		}
+		return stState == "X" || stState == "x" || curStart != savedStartTime
 	}
 
 	signalFn := ops.signalKill
@@ -299,7 +342,6 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 	}
 
 	pending := make(map[int]uint64)
-	unconfirmed := make(map[int]uint64)
 	zombieSince := make(map[int]time.Time)
 	signaledSeen := make(map[int]bool)
 	var signaledOrder []int
@@ -354,7 +396,11 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 			case signalOutcomeUnconfirmed:
 				unconfirmed[pid] = startTime
 			case signalOutcomeGone:
-				delete(unconfirmed, pid)
+				if savedTok, exists := unconfirmed[pid]; exists && savedTok == startTime {
+					if isConfirmedExitedOrReplaced(pid, savedTok) {
+						delete(unconfirmed, pid)
+					}
+				}
 			}
 		}
 		return out
@@ -365,36 +411,45 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 			if !nowFn().Before(deadline) {
 				return true
 			}
-			stState, curStart, ok := inspectCandidate(pid)
-			if !ok || curStart != tok || stState == "Z" || stState == "X" || !pidHoldsWritePipe(pid) {
-				if !nowFn().Before(deadline) {
-					return true
-				}
+			if isConfirmedExitedOrReplaced(pid, tok) {
 				delete(unconfirmed, pid)
 			}
 		}
 		return false
 	}
 
+	snapshotUnresolved := func() map[int]uint64 {
+		merged := make(map[int]uint64, len(unconfirmed)+len(pending))
+		maps.Copy(merged, unconfirmed)
+		for pid, tok := range pending {
+			if !isConfirmedExitedOrReplaced(pid, tok) {
+				merged[pid] = tok
+			}
+		}
+		return merged
+	}
+
 	timeoutReport := func(reason string) procPipeReapReport {
+		merged := snapshotUnresolved()
 		return procPipeReapReport{
 			status:       managedReapTimedOut,
 			signaledPIDs: signaledOrder,
-			liveHolders:  len(pending) + len(unconfirmed),
+			liveHolders:  len(merged),
 			unconfirmed:  len(unconfirmed),
 			reason:       reason,
-			ops:          ops,
+			ops:          ops.cloneWithUnconfirmed(merged),
 		}
 	}
 
 	readErrReport := func(err error) procPipeReapReport {
+		merged := snapshotUnresolved()
 		return procPipeReapReport{
 			status:       managedReapUnknown,
 			signaledPIDs: signaledOrder,
-			liveHolders:  len(pending) + len(unconfirmed),
-			unconfirmed:  max(len(unconfirmed), 1),
+			liveHolders:  len(merged),
+			unconfirmed:  max(len(merged), 1),
 			reason:       fmt.Sprintf("read %s: %v", ops.procRoot, err),
-			ops:          ops,
+			ops:          ops.cloneWithUnconfirmed(merged),
 		}
 	}
 
@@ -465,13 +520,13 @@ func reapProcPipeWriteHolders(ops procPipeReapOps, deadline time.Time) procPipeR
 						liveHolders:  len(unconfirmed),
 						unconfirmed:  len(unconfirmed),
 						reason:       fmt.Sprintf("%d detached pipe holder(s) could not be signaled safely", len(unconfirmed)),
-						ops:          ops,
+						ops:          ops.cloneWithUnconfirmed(unconfirmed),
 					}
 				}
 				return procPipeReapReport{
 					status:       managedReapClean,
 					signaledPIDs: signaledOrder,
-					ops:          ops,
+					ops:          ops.cloneWithUnconfirmed(nil),
 				}
 			}
 		}

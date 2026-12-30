@@ -62,7 +62,7 @@ func TestMFluxWanHardeningHelperProcess(_ *testing.T) {
 	mode := os.Getenv("LINGER_TEST_HARDENING_MODE")
 	if mode == "grandchild_sleep" {
 		holdFile := os.Getenv("LINGER_TEST_HOLD_FILE")
-		deadline := time.Now().Add(4 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if holdFile != "" {
 				if _, err := os.Stat(holdFile); os.IsNotExist(err) {
@@ -143,7 +143,7 @@ func TestMFluxWanHardeningHelperProcess(_ *testing.T) {
 			_ = os.WriteFile(readyFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
 		}
 		holdFile := os.Getenv("LINGER_TEST_HOLD_FILE")
-		deadline := time.Now().Add(4 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if holdFile != "" {
 				if _, err := os.Stat(holdFile); os.IsNotExist(err) {
@@ -300,7 +300,7 @@ func TestMFluxHardening_DetachedSetsidGrandchildPipeHoldReapedBeforeLeaseRelease
 				"LINGER_TEST_SETSID_PIPE_HOLDER_PID=" + pidFile,
 				"LINGER_TEST_HOLD_FILE=" + holdFile,
 			}),
-			RequestTimeout:      2500 * time.Millisecond,
+			RequestTimeout:      4000 * time.Millisecond,
 			GracefulStopTimeout: 200 * time.Millisecond,
 		})
 		if err != nil {
@@ -323,8 +323,8 @@ func TestMFluxHardening_DetachedSetsidGrandchildPipeHoldReapedBeforeLeaseRelease
 		if res.SizeBytes != len(tinyPNG) {
 			t.Fatalf("unexpected image size %d", res.SizeBytes)
 		}
-		if elapsed > 1800*time.Millisecond {
-			t.Fatalf("Generate took %v, want <= 1.8s via WaitDelay + lineage reap", elapsed)
+		if elapsed > 3500*time.Millisecond {
+			t.Fatalf("Generate took %v, want <= 3.5s via WaitDelay + lineage reap (far below 10s grandchild sleep)", elapsed)
 		}
 		grandchildPID := waitForHardeningPIDFile(t, pidFile, time.Second)
 		if supportsProcessAliveProbe && processAlive(grandchildPID) {
