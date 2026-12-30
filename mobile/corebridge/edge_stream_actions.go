@@ -366,16 +366,12 @@ func (r *Runtime) closeDemoEdgeStreams() {
 		cancelFn = handle.cancel
 		r.demoEdgeStream = nil
 	}
-	var (
-		pumpDone   chan struct{}
-		inCallback bool
-	)
+	var pumpDone chan struct{}
 	if r.demoEdgePump != nil {
 		r.demoEdgePump.queue = nil
 		r.demoEdgePump.cond.Broadcast()
 		if r.demoEdgePump.started {
 			pumpDone = r.demoEdgePump.done
-			inCallback = r.demoEdgePump.inCallback
 		}
 	}
 	r.demoEdgeStreamMu.Unlock()
@@ -383,7 +379,7 @@ func (r *Runtime) closeDemoEdgeStreams() {
 		cancelFn()
 	}
 	r.demoEdgeProducerWG.Wait()
-	if pumpDone != nil && !inCallback {
+	if pumpDone != nil {
 		<-pumpDone
 	}
 }
