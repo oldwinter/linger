@@ -623,7 +623,7 @@ func (a *App) checkLibraryTrashPurgeTOCTOU(ctx context.Context, req typedcard.Cl
 	}
 	params, _, docIDs, err := decodeLibraryTrashPurgeConfirmParams(req.Params)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrCliActionStateConflict, err)
+		return fmt.Errorf("%w: %w", ErrCliActionStateConflict, err)
 	}
 	svc := a.libraryDocsService()
 	if svc == nil {

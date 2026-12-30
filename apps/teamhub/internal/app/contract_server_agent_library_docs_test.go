@@ -843,7 +843,6 @@ func sampleLibraryDocsRecords() []*fakeLibraryDocRecord {
 
 func newAgentLibraryDocsTestHarness(t *testing.T, svc *fakeAgentLibraryDocsService, authz agentauth.Authorizer) (*App, *gin.Engine, *libraryPurgeCardStore) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	cardStore := newLibraryPurgeCardStore(svc)
 	application := &App{
 		logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
