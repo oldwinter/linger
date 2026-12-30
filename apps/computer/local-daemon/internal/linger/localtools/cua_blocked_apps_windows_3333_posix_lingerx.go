@@ -80,7 +80,25 @@ func analyzePosixHereStringsForCommand(argv []string, hereStrings []string, home
 			out = append(out, extractWindowsCommandArgCandidatesWithFallback(trimmed, true, depth+1, allowTailFallback)...)
 		case "powershell", "pwsh", "windowspowershell":
 			out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(trimmed, depth+1, allowTailFallback)...)
+		case "perl":
+			out = append(out, analyzePosixPerlCode(trimmed, depth+1, allowTailFallback)...)
+		case "awk", "gawk", "mawk", "nawk":
+			out = append(out, analyzePosixAwkProgram(trimmed, depth+1, allowTailFallback)...)
+		case "sed":
+			out = append(out, analyzePosixSedScript(trimmed, depth+1, allowTailFallback)...)
+		case "python", "python2", "python3", "py", "pythonw":
+			out = append(out, analyzePosixPythonCode(trimmed)...)
+		case "node", "nodejs":
+			out = append(out, analyzePosixNodeCode(trimmed)...)
+		case "ruby":
+			out = append(out, analyzePosixRubyCode(trimmed)...)
+		case "php":
+			out = append(out, analyzePosixPHPCode(trimmed)...)
 		default:
+			if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
+				out = append(out, analyzePosixPythonCode(trimmed)...)
+				continue
+			}
 			if subCands, ok := analyzePosixShellCommandStringWithFallback(trimmed, depth+1, allowTailFallback); ok {
 				out = append(out, subCands...)
 			} else {
@@ -172,6 +190,34 @@ func skipPosixExternalWrapperPrefix(argv []string, idx int) (int, bool) {
 			idx++
 		}
 		return idx, true
+	case "nohup":
+		idx++
+		if idx < len(argv) && strings.TrimSpace(argv[idx]) == "--" {
+			idx++
+		}
+		return idx, true
+	case "env":
+		idx++
+		for idx < len(argv) {
+			t := strings.TrimSpace(argv[idx])
+			if t == "--" {
+				idx++
+				break
+			}
+			if t == "-S" || strings.HasPrefix(t, "-S") || strings.HasPrefix(t, "--split-string") {
+				return idx, false
+			}
+			if (t == "-u" || t == "-C" || t == "--unset" || t == "--chdir") && idx+1 < len(argv) {
+				idx += 2
+				continue
+			}
+			if strings.HasPrefix(t, "-") || isPosixEnvAssignment(t) {
+				idx++
+				continue
+			}
+			break
+		}
+		return idx, true
 	default:
 		return idx, false
 	}
@@ -184,17 +230,33 @@ const (
 	posixScriptInterpAwk
 	posixScriptInterpPerl
 	posixScriptInterpSed
+	posixScriptInterpPython
+	posixScriptInterpNode
+	posixScriptInterpRuby
+	posixScriptInterpPHP
 )
 
 func posixScriptInterpreterKindForExe(exe string) posixScriptInterpreterKind {
-	switch normalizeWindowsLauncherBase(exe) {
+	base := normalizeWindowsLauncherBase(exe)
+	switch base {
 	case "awk", "gawk", "mawk", "nawk":
 		return posixScriptInterpAwk
 	case "perl":
 		return posixScriptInterpPerl
 	case "sed":
 		return posixScriptInterpSed
+	case "python", "python2", "python3", "py", "pythonw":
+		return posixScriptInterpPython
+	case "node", "nodejs":
+		return posixScriptInterpNode
+	case "ruby":
+		return posixScriptInterpRuby
+	case "php":
+		return posixScriptInterpPHP
 	default:
+		if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
+			return posixScriptInterpPython
+		}
 		return posixScriptInterpNone
 	}
 }
@@ -252,7 +314,16 @@ func foldSimpleQuotedConcat(raw string, allowDotConcat bool) (string, bool) {
 		for i < n {
 			ch := s[i]
 			if ch == '\\' && i+1 < n {
-				if q == '"' || s[i+1] == '\'' || s[i+1] == '\\' {
+				if q == '"' {
+					dec, nextPos, ok := decodeQuotedEscapeSequence(s, i)
+					if !ok {
+						return "", false
+					}
+					b.WriteString(dec)
+					i = nextPos
+					continue
+				}
+				if s[i+1] == '\'' || s[i+1] == '\\' {
 					b.WriteByte(s[i+1])
 					i += 2
 					continue
@@ -326,6 +397,7 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 	n := len(trimmed)
 	inDQ := false
 	inRegex := false
+	inRegexClass := false
 	prevNonWS := byte(0)
 
 	for i := 0; i < n; i++ {
@@ -344,6 +416,33 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 		if inRegex {
 			if ch == '\\' && i+1 < n {
 				i++
+				continue
+			}
+			if inRegexClass {
+				if ch == '[' && i+1 < n && (trimmed[i+1] == ':' || trimmed[i+1] == '.' || trimmed[i+1] == '=') {
+					delim := trimmed[i+1]
+					i += 2
+					for i+1 < n && !(trimmed[i] == delim && trimmed[i+1] == ']') {
+						i++
+					}
+					if i+1 < n {
+						i++
+					}
+					continue
+				}
+				if ch == ']' {
+					inRegexClass = false
+				}
+				continue
+			}
+			if ch == '[' {
+				inRegexClass = true
+				if i+1 < n && trimmed[i+1] == '^' {
+					i++
+				}
+				if i+1 < n && trimmed[i+1] == ']' {
+					i++
+				}
 				continue
 			}
 			if ch == '/' {
@@ -379,46 +478,28 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 			if afterIdx < n && trimmed[afterIdx] == '&' {
 				afterIdx++
 			}
-			after := strings.TrimSpace(trimmed[afterIdx:])
-			if strings.HasPrefix(after, `"`) {
-				endQ := 1
-				for endQ < len(after) {
-					if after[endQ] == '\\' && endQ+1 < len(after) {
-						endQ += 2
-						continue
-					}
-					if after[endQ] == '"' {
-						break
-					}
-					endQ++
+			afterIdx = skipASCIIHorizSpace(trimmed, afterIdx)
+			rhsExpr, rhsEnd := extractAwkPipeRHSExpr(trimmed, afterIdx)
+			rhsLow := asciiLowerString(rhsExpr)
+			if rhsLow == "getline" || (strings.HasPrefix(rhsLow, "getline") && len(rhsLow) > 7 && !isASCIIIdentChar(rhsLow[7])) {
+				lhsExpr := extractAwkPipeLHSExpr(trimmed, i)
+				if folded, ok := foldSimpleQuotedConcat(lhsExpr, false); ok {
+					out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
+				} else {
+					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX awk getline pipe command execution"))
 				}
-				if endQ < len(after) {
-					if folded, ok := foldSimpleQuotedConcat(after[:endQ+1], false); ok {
-						out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
-						prevNonWS = '|'
-						continue
-					}
-				}
+				i = max(i, rhsEnd-1)
+				prevNonWS = '|'
+				continue
 			}
-			// Check `"cmd" | getline` (quoted string immediately preceding `|`).
-			before := strings.TrimSpace(trimmed[:i])
-			if strings.HasSuffix(before, `"`) {
-				startQ := len(before) - 2
-				for startQ >= 0 {
-					if before[startQ] == '"' && (startQ == 0 || before[startQ-1] != '\\') {
-						break
-					}
-					startQ--
-				}
-				if startQ >= 0 {
-					if folded, ok := foldSimpleQuotedConcat(before[startQ:], false); ok {
-						out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
-						prevNonWS = '|'
-						continue
-					}
-				}
+			if folded, ok := foldSimpleQuotedConcat(rhsExpr, false); ok {
+				out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
+				i = max(i, rhsEnd-1)
+				prevNonWS = '|'
+				continue
 			}
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX awk pipe command execution"))
+			i = max(i, rhsEnd-1)
 			prevNonWS = '|'
 			continue
 		}
@@ -471,9 +552,11 @@ func analyzePosixAwkArgs(args []string, depth int, allowTailFallback bool) []*pe
 					i++
 					programs = append(programs, args[i])
 				}
+			case strings.HasPrefix(tok, "-e") && len(tok) > 2:
+				programs = append(programs, tok[2:])
 			case strings.HasPrefix(tok, "--source="):
 				programs = append(programs, strings.TrimPrefix(tok, "--source="))
-			case tok == "-l" || tok == "--load" || strings.HasPrefix(tok, "--load="):
+			case tok == "-l" || tok == "--load" || strings.HasPrefix(tok, "--load=") || (strings.HasPrefix(tok, "-l") && len(tok) > 2):
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX gawk shared-library extension load"))
 				if (tok == "-l" || tok == "--load") && i+1 < len(args) {
 					i++
@@ -482,12 +565,28 @@ func analyzePosixAwkArgs(args []string, depth int, allowTailFallback bool) []*pe
 				hasFile = true
 				if i+1 < len(args) {
 					i++
-					out = append(out, windowsDesktopCandidatesFromString(args[i], true)...)
+					if isPosixStdinDevicePath(args[i]) {
+						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX awk stdin script execution"))
+					} else {
+						out = append(out, windowsDesktopCandidatesFromString(args[i], true)...)
+					}
+				}
+			case (strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-E")) && len(tok) > 2:
+				hasFile = true
+				val := tok[2:]
+				if isPosixStdinDevicePath(val) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX awk stdin script execution"))
+				} else {
+					out = append(out, windowsDesktopCandidatesFromString(val, true)...)
 				}
 			case strings.HasPrefix(tok, "--file="), strings.HasPrefix(tok, "--exec="):
 				hasFile = true
 				_, val, _ := strings.Cut(tok, "=")
-				out = append(out, windowsDesktopCandidatesFromString(val, true)...)
+				if isPosixStdinDevicePath(val) {
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX awk stdin script execution"))
+				} else {
+					out = append(out, windowsDesktopCandidatesFromString(val, true)...)
+				}
 			case tok == "-F" || tok == "-v" || tok == "-W" || tok == "-i" ||
 				tok == "--field-separator" || tok == "--assign" || tok == "--include":
 				if i+1 < len(args) {
@@ -531,6 +630,14 @@ func analyzePosixScriptInterpreterWithFallback(exe string, args []string, depth 
 		return analyzePosixPerlArgs(args, depth, allowTailFallback), true
 	case posixScriptInterpSed:
 		return analyzePosixSedArgs(args, depth, allowTailFallback), true
+	case posixScriptInterpPython:
+		return analyzePosixPythonArgs(args), true
+	case posixScriptInterpNode:
+		return analyzePosixNodeArgs(args), true
+	case posixScriptInterpRuby:
+		return analyzePosixRubyArgs(args), true
+	case posixScriptInterpPHP:
+		return analyzePosixPHPArgs(args), true
 	default:
 		return nil, false
 	}

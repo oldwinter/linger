@@ -107,6 +107,9 @@ func extractWindowsPowerShellCommandRest(args []string) (rest []string, unresolv
 						return []string{sub}, unresolved, !unresolved
 					}
 					if hasColon {
+						if inlineCmd == "-" {
+							return nil, false, false
+						}
 						if inlineCmd != "" && tail != "" {
 							return []string{inlineCmd + " " + tail}, false, true
 						}
@@ -164,6 +167,9 @@ func extractWindowsPowerShellCommandRest(args []string) (rest []string, unresolv
 				return []string{sub}, unresolved, !unresolved
 			}
 			if hasColon && inlineCmd != "" {
+				if inlineCmd == "-" {
+					return nil, false, false
+				}
 				rest := make([]string, 0, 1+len(args)-idx-1)
 				rest = append(rest, inlineCmd)
 				rest = append(rest, args[idx+1:]...)
@@ -230,21 +236,7 @@ func stripPowerShellInvocationPrefixes(argv []string, quoted []bool) ([]string, 
 }
 
 func unwrapPowerShellScriptBlock(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	for strings.HasPrefix(s, "&") || strings.HasPrefix(s, ".") {
-		rest := strings.TrimSpace(s[1:])
-		if !strings.HasPrefix(rest, "{") {
-			break
-		}
-		s = rest
-	}
-	if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
-		inner := strings.TrimSpace(s[1 : len(s)-1])
-		if inner != "" {
-			return inner, true
-		}
-	}
-	return "", false
+	return peelOuterPowerShellBraceWrappers(raw)
 }
 
 // extractPowerShellEmbeddedScriptBlocks extracts balanced top-level `{ ... }`

@@ -776,14 +776,20 @@ func windowsExtraCandidatesFromStringDepth(raw string, expandCanonical bool, dep
 			out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, expandCanonical)...)
 		}
 	}
-	if strings.ContainsAny(trimmed, " \t") && isWindowsIndirectLauncher(trimmed) {
-		if exePath, rest, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok && rest != "" && isWindowsIndirectLauncher(exePath) {
+	if strings.ContainsAny(trimmed, " \t") && (isWindowsIndirectLauncher(trimmed) || isPosixExternalWrapper(extractWindowsLeadingExeToken(trimmed)) || isPosixScriptInterpreter(extractWindowsLeadingExeToken(trimmed))) {
+		if exePath, rest, ok := splitWindowsLeadingExePathAndArgs(trimmed); ok && rest != "" && (isWindowsIndirectLauncher(exePath) || isPosixExternalWrapper(exePath) || isPosixScriptInterpreter(exePath)) {
 			if subCands, handled := analyzeWindowsCommandInvocation(exePath, []string{rest}, depth+1); handled {
 				out = append(out, subCands...)
 				return out
 			}
 			out = append(out, extractWindowsCommandArgCandidates(rest, true, depth+1)...)
 			return out
+		}
+		if isPosixExternalWrapper(extractWindowsLeadingExeToken(trimmed)) || isPosixScriptInterpreter(extractWindowsLeadingExeToken(trimmed)) {
+			if posixCands, ok := analyzePosixShellCommandStringWithFallback(trimmed, depth+1, true); ok {
+				out = append(out, posixCands...)
+				return out
+			}
 		}
 		out = append(out, extractWindowsCommandArgCandidates(trimmed, true, depth+1)...)
 	}

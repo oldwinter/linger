@@ -62,12 +62,15 @@ func decodePowerShellEncodedCommand(raw string) string {
 			}
 			units[i] = uint16(lo) | uint16(hi)<<8
 		}
-		if zeroHigh >= len(units)/2 {
-			return strings.TrimSpace(string(utf16.Decode(units)))
+		if len(units) > 0 && units[0] == 0xFEFF {
+			units = units[1:]
+		}
+		if len(units) > 0 && zeroHigh >= len(units)/2 {
+			return strings.TrimSpace(strings.TrimLeft(string(utf16.Decode(units)), "\uFEFF"))
 		}
 	}
 	if utf8.Valid(decoded) {
-		return strings.TrimSpace(string(decoded))
+		return strings.TrimSpace(strings.TrimLeft(string(decoded), "\uFEFF"))
 	}
 	return ""
 }
@@ -209,62 +212,76 @@ func extractPowerShellSubexpressions(raw string) []string {
 }
 
 // extractPowerShellConditionParens extracts balanced top-level `(...)`
-// condition expressions following `if`, `elseif`, `while`, `for`, or `switch`.
+// condition expressions following `if`, `elseif`, `while`, `until`, `for`, or
+// `switch` anywhere outside quotes (including `do { ... } while (...)` and
+// `do { ... } until (...)`).
 func extractPowerShellConditionParens(raw string) []string {
 	s := strings.TrimSpace(raw)
+	if !strings.ContainsRune(s, '(') {
+		return nil
+	}
 	low := asciiLowerString(s)
-	matchedKw := ""
-	for _, kw := range []string{"elseif", "switch", "while", "for", "if"} {
-		if strings.HasPrefix(low, kw) {
-			after := len(kw)
-			if after < len(s) && (s[after] == '(' || s[after] == ' ' || s[after] == '\t') {
-				matchedKw = kw
-				break
-			}
-		}
-	}
-	if matchedKw == "" {
-		return nil
-	}
-	pos := len(matchedKw)
-	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
-		pos++
-	}
-	if pos >= len(s) || s[pos] != '(' {
-		return nil
-	}
-	depth := 1
-	start := pos + 1
+	n := len(s)
 	inQuote := byte(0)
-	for j := start; j < len(s); j++ {
-		c := s[j]
+	braceDepth := 0
+	var out []string
+	for i := 0; i < n; i++ {
+		ch := s[i]
 		if inQuote != 0 {
-			if c == inQuote {
-				if j+1 < len(s) && s[j+1] == inQuote {
-					j += 2
+			if ch == '`' && inQuote == '"' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == inQuote {
+				if i+1 < n && s[i+1] == inQuote {
+					i++
 					continue
 				}
 				inQuote = 0
 			}
 			continue
 		}
-		switch c {
+		if ch == '`' && i+1 < n {
+			i++
+			continue
+		}
+		switch ch {
 		case '\'', '"':
-			inQuote = c
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				inner := strings.TrimSpace(s[start:j])
-				if inner != "" {
-					return []string{inner}
+			inQuote = ch
+			continue
+		case '{':
+			braceDepth++
+			continue
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			continue
+		}
+		if braceDepth != 0 || !isASCIIIdentChar(ch) || (i > 0 && isASCIIIdentChar(low[i-1])) {
+			continue
+		}
+		end := i + 1
+		for end < n && isASCIIIdentChar(low[end]) {
+			end++
+		}
+		switch low[i:end] {
+		case "if", "elseif", "while", "until", "for", "switch":
+			pos := skipASCIIHorizSpace(s, end)
+			if pos < n && s[pos] == '(' {
+				closeIdx := findBalancedPowerShellClose(s, pos, '(', ')')
+				if closeIdx > pos+1 {
+					if inner := strings.TrimSpace(s[pos+1 : closeIdx]); inner != "" {
+						out = append(out, inner)
+					}
+					i = closeIdx
+					continue
 				}
-				return nil
 			}
 		}
+		i = end - 1
 	}
-	return nil
+	return out
 }
 
 func isPowerShellVarLHS(tok string) bool {

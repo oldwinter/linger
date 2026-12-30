@@ -15,6 +15,7 @@ type windowsShellSegment struct {
 	argv        []string
 	quoted      []bool
 	rawText     string
+	pipedIn     bool
 	pipedOut    bool
 	hasRedirect bool
 	unsafeMeta  bool
@@ -188,13 +189,16 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 			continue
 		}
 
-		// In cmd.exe outside quotes, `^"` escapes the double quote so it does
-		// not enter quote mode (e.g., `echo ^" & sftp -F "NUL" -D1Password`).
-		if dialect == winShellDialectCmd && ch == '^' && i+1 < n && raw[i+1] == '"' {
+		// In cmd.exe outside double quotes, `^` escapes the next byte (`^"`,
+		// `^&`, `^|`, `a^ssword`, etc.) without entering quote mode or splitting
+		// outer segments on escaped separators.
+		if dialect == winShellDialectCmd && ch == '^' {
 			segUnsafe = true
-			cur.WriteByte('"')
-			hasToken = true
-			i++
+			if i+1 < n {
+				cur.WriteByte(raw[i+1])
+				hasToken = true
+				i++
+			}
 			continue
 		}
 

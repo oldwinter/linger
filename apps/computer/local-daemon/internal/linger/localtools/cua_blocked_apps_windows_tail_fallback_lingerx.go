@@ -370,10 +370,13 @@ func isTailFallbackLauncherOrWrapperToken(cleaned string) bool {
 	if cleaned == "" {
 		return false
 	}
-	return windowsStructuredLauncherKindForExe(cleaned) != winStructuredLauncherNone ||
+	return normalizeWindowsLauncherBase(cleaned) == "forfiles" ||
+		windowsStructuredLauncherKindForExe(cleaned) != winStructuredLauncherNone ||
 		isWindowsPowerShellStartProcessCmdlet(cleaned) ||
 		isWindowsPowerShellIEXCmdlet(cleaned) ||
-		windowsWrapperKindForExe(cleaned) != winWrapperNone
+		windowsWrapperKindForExe(cleaned) != winWrapperNone ||
+		isPosixScriptInterpreter(cleaned) ||
+		isPosixExternalWrapper(cleaned)
 }
 
 func hasRemainingWindowsLauncherOrWrapper(tokens []string) bool {
@@ -418,6 +421,34 @@ func extractWindowsTailSliceFallbackWithBudget(tokens []string, quoted []bool, b
 			nextCleaned = normalizeTailFallbackToken(tail[0])
 		}
 
+		if normalizeWindowsLauncherBase(cleaned) == "forfiles" {
+			if nextCleaned != "" && normalizeWindowsLauncherBase(nextCleaned) == "forfiles" {
+				continue
+			}
+			*budget--
+			out = append(out, analyzeWindowsForfilesArgsWithFallback(tail, 0, false)...)
+			continue
+		}
+		if isPosixScriptInterpreter(cleaned) {
+			if nextCleaned != "" && posixScriptInterpreterKindForExe(nextCleaned) == posixScriptInterpreterKindForExe(cleaned) {
+				continue
+			}
+			*budget--
+			if cands, ok := analyzePosixScriptInterpreterWithFallback(cleaned, tail, 0, false); ok {
+				out = append(out, cands...)
+			}
+			continue
+		}
+		if isPosixExternalWrapper(cleaned) {
+			if nextCleaned != "" && posixExternalWrapperKindForExe(nextCleaned) == posixExternalWrapperKindForExe(cleaned) {
+				continue
+			}
+			*budget--
+			if cands, ok := analyzePosixExternalWrapperWithFallback(cleaned, tail, 0, false); ok {
+				out = append(out, cands...)
+			}
+			continue
+		}
 		if kind := windowsStructuredLauncherKindForExe(cleaned); kind != winStructuredLauncherNone {
 			// Skip adjacent identical structured launcher tokens (e.g. 65x `tar`)
 			// in O(1) without burning inspection budget.
