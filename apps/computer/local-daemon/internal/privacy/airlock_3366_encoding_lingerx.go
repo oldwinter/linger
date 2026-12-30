@@ -1,0 +1,861 @@
+package privacy
+
+import (
+	"bytes"
+	"encoding/base64"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	maxSpaceSplitB64Runs3366 = 64
+	multilinePrefixNone3366  = 0
+	multilinePrefixQuote3366 = 1
+	multilinePrefixDash3366  = 2
+	multilinePrefixStar3366  = 3
+	multilinePrefixSlash3366 = 4
+	multilinePrefixHash3366  = 5
+	multilinePrefixPipe3366  = 6
+)
+
+// stripMultilinePrefix3366 strips common Markdown and code line prefixes
+// (>, - , * , // , #, |) consistently so wrapped Base64 inside quotes, bullet
+// lists, code comments, or single-column Markdown tables is reassembled cleanly
+// without breaking width-1/width-2 Base64 lines ("-", "//"), diff lines
+// ("-oldLine"), or horizontal rules ("---").
+func stripMultilinePrefix3366(rawLine string, activePrefix uint8) (rest string, prefixKind uint8) {
+	leftTrimmed := strings.TrimLeft(strings.TrimRight(rawLine, "\r"), " \t")
+	if leftTrimmed == "" {
+		return "", multilinePrefixNone3366
+	}
+	trimmed := strings.TrimRight(leftTrimmed, " \t")
+	switch leftTrimmed[0] {
+	case '>':
+		i := 0
+		for i < len(trimmed) && (trimmed[i] == '>' || trimmed[i] == ' ' || trimmed[i] == '\t') {
+			i++
+		}
+		return strings.TrimRight(trimmed[i:], " \t"), multilinePrefixQuote3366
+	case '-':
+		if len(leftTrimmed) >= 2 && (leftTrimmed[1] == ' ' || leftTrimmed[1] == '\t') {
+			return strings.Trim(leftTrimmed[2:], " \t"), multilinePrefixDash3366
+		}
+		if trimmed == "-" && activePrefix == multilinePrefixDash3366 {
+			return "", multilinePrefixDash3366
+		}
+		return trimmed, multilinePrefixNone3366
+	case '*':
+		if len(leftTrimmed) >= 2 && (leftTrimmed[1] == ' ' || leftTrimmed[1] == '\t') {
+			return strings.Trim(leftTrimmed[2:], " \t"), multilinePrefixStar3366
+		}
+		if trimmed == "*" {
+			return "", multilinePrefixStar3366
+		}
+		return trimmed, multilinePrefixNone3366
+	case '/':
+		if len(leftTrimmed) >= 2 && leftTrimmed[1] == '/' {
+			i := 2
+			for i < len(leftTrimmed) && leftTrimmed[i] == '/' {
+				i++
+			}
+			if i < len(leftTrimmed) && (leftTrimmed[i] == ' ' || leftTrimmed[i] == '\t') {
+				return strings.Trim(leftTrimmed[i:], " \t"), multilinePrefixSlash3366
+			}
+			if i == len(trimmed) && activePrefix == multilinePrefixSlash3366 {
+				return "", multilinePrefixSlash3366
+			}
+		}
+		return trimmed, multilinePrefixNone3366
+	case '#':
+		i := 1
+		for i < len(trimmed) && trimmed[i] == '#' {
+			i++
+		}
+		for i < len(trimmed) && (trimmed[i] == ' ' || trimmed[i] == '\t') {
+			i++
+		}
+		return strings.TrimRight(trimmed[i:], " \t"), multilinePrefixHash3366
+	case '|':
+		inner := strings.TrimLeft(trimmed[1:], " \t")
+		if strings.HasSuffix(inner, "|") {
+			candidate := strings.TrimRight(inner[:len(inner)-1], " \t")
+			if strings.IndexByte(candidate, '|') < 0 {
+				inner = candidate
+			}
+		} else {
+			inner = strings.TrimRight(inner, " \t")
+		}
+		return inner, multilinePrefixPipe3366
+	default:
+		return trimmed, multilinePrefixNone3366
+	}
+}
+
+// isMultilineRuleSeparator3366 matches Markdown horizontal rules / YAML
+// document dividers (---, ----) so they cleanly flush surrounding multiline
+// runs rather than gluing into Base64URL payloads and corrupting alignment.
+func isMultilineRuleSeparator3366(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// isNarrowBase64Stack3366 extends isNarrowBase64Stack3338 to width-4 vertical
+// stacks (>=8 lines, >=32 chars total) so all-TitleCase 4-char Base64 stacks
+// (such as 20x "Aovz\n") are decoded and evaluated structurally.
+func isNarrowBase64Stack3366(lines []string, totalLen int) bool {
+	if len(lines) < 8 || totalLen < 12 {
+		return false
+	}
+	maxLen := 0
+	for _, ln := range lines {
+		if len(ln) == 0 || len(ln) > 4 {
+			return false
+		}
+		if len(ln) > maxLen {
+			maxLen = len(ln)
+		}
+	}
+	if maxLen == 4 {
+		return totalLen >= 32
+	}
+	return true
+}
+
+// shouldTrustNarrowMultilineBinary3366 extends width 1..3 narrow stack binary
+// detection to width-4 stacks (catching e.g. 20x "Aovz\n" -> 60 B invalid
+// UTF-8 binary) while preserving vertical lists of 4-letter English TitleCase
+// words, 4-digit years, and 4-letter acronyms.
+func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
+	if len(lines) < 8 || len(decoded) < minShortRawURLBinaryAutoBlockBytes {
+		return false
+	}
+	maxLen := 0
+	var hasUpper, hasLower, hasDigitOrSym bool
+	allUpperOnly := true
+	allLowerOnly := true
+	allDigitsOnly := true
+	len3Lines := 0
+	len3StrictVowelLines := 0
+	strictVowelLines := 0
+
+	for _, ln := range lines {
+		if len(ln) == 0 || len(ln) > 4 {
+			return false
+		}
+		if len(ln) > maxLen {
+			maxLen = len(ln)
+		}
+		hasStrictVowel := false
+		for i := 0; i < len(ln); i++ {
+			c := ln[i]
+			switch {
+			case c >= 'A' && c <= 'Z':
+				hasUpper = true
+				allLowerOnly = false
+				allDigitsOnly = false
+			case c >= 'a' && c <= 'z':
+				hasLower = true
+				allUpperOnly = false
+				allDigitsOnly = false
+			case c >= '0' && c <= '9':
+				hasDigitOrSym = true
+				allUpperOnly = false
+				allLowerOnly = false
+			default:
+				hasDigitOrSym = true
+				allUpperOnly = false
+				allLowerOnly = false
+				allDigitsOnly = false
+			}
+			switch c {
+			case 'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U':
+				hasStrictVowel = true
+			}
+		}
+		if hasStrictVowel {
+			strictVowelLines++
+		}
+		if len(ln) == 3 {
+			len3Lines++
+			if hasStrictVowel {
+				len3StrictVowelLines++
+			}
+		}
+	}
+	if allDigitsOnly || allUpperOnly {
+		return false
+	}
+	if maxLen <= 2 {
+		if hasUpper && hasLower {
+			return true
+		}
+		if hasDigitOrSym {
+			return true
+		}
+		return !allLowerOnly || len(decoded) >= midShortRawURLBinaryAutoBlockBytes
+	}
+	if maxLen == 3 {
+		if hasDigitOrSym {
+			return true
+		}
+		if allLowerOnly {
+			return len(decoded) >= midShortRawURLBinaryAutoBlockBytes
+		}
+		if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
+			return true
+		}
+		if len3Lines > 0 && len3StrictVowelLines*2 < len3Lines {
+			return true
+		}
+		invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
+		return invalidUTF8*3 >= len(decoded)*2
+	}
+
+	// Width-4 stacks (including TitleCase [A-Z][a-z]{3}): ordinary 4-letter
+	// English word lists decode to ~35..56% invalid UTF-8 and ~50..73%
+	// non-printable bytes, whereas crafted width-4 TitleCase binary payloads
+	// (e.g. 20x "Aovz\n") reach >=62% invalid UTF-8 and >=85% non-printable.
+	if hasDigitOrSym {
+		return true
+	}
+	if hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
+		return true
+	}
+	if len(decoded) < 24 || utf8.Valid(decoded) {
+		return false
+	}
+	nulCount := 0
+	nonPrintable := 0
+	for _, c := range decoded {
+		if c == 0 {
+			nulCount++
+			nonPrintable++
+			continue
+		}
+		if c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7e) {
+			continue
+		}
+		nonPrintable++
+	}
+	if nulCount >= 4 && nulCount*5 >= len(decoded) {
+		return true
+	}
+	invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
+	if invalidUTF8*50 >= len(decoded)*31 && nonPrintable*20 >= len(decoded)*17 {
+		return true
+	}
+	if len(decoded) >= midShortRawURLBinaryAutoBlockBytes &&
+		invalidUTF8*5 >= len(decoded)*3 && nonPrintable*5 >= len(decoded)*4 {
+		return true
+	}
+	return strictVowelLines*2 < len(lines) && invalidUTF8*2 >= len(decoded)
+}
+
+func isBenignCLIFlagToken3366(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' {
+		return false
+	}
+	start := 1
+	if tok[1] == '-' {
+		start = 2
+	}
+	if start >= len(tok) || tok[start] < 'a' || tok[start] > 'z' {
+		return false
+	}
+	for i := start + 1; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSpaceSplitBenignWordOrIdent3366(tok string) bool {
+	return isOrdinaryProseWord(tok) || isAllUpperASCIIWord(tok) ||
+		isUpperSnakeCaseIdentifier(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) ||
+		isCamelCaseCodeIdentifier(tok) ||
+		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) ||
+		allASCIIBase10(tok) || isUUIDShape(tok) || isPureHexString(tok) ||
+		isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
+		isBenignCLIFlagToken3366(tok)
+}
+
+func isSingleCaseOrTitleAlpha3366(s string) bool {
+	if len(s) == 0 || len(s) > 12 {
+		return false
+	}
+	c0 := s[0]
+	if c0 >= 'a' && c0 <= 'z' {
+		for i := 1; i < len(s); i++ {
+			if s[i] < 'a' || s[i] > 'z' {
+				return false
+			}
+		}
+		return true
+	}
+	if c0 < 'A' || c0 > 'Z' {
+		return false
+	}
+	if len(s) == 1 {
+		return true
+	}
+	if s[1] >= 'A' && s[1] <= 'Z' {
+		for i := 2; i < len(s); i++ {
+			if s[i] < 'A' || s[i] > 'Z' {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isShortVersionSuffix3366(s string) bool {
+	if len(s) == 0 || len(s) > 4 || s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	digits := 0
+	for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+		digits++
+	}
+	if digits == len(s) {
+		return true
+	}
+	return digits <= 2 && len(s) == digits+1 && s[digits] >= 'a' && s[digits] <= 'z'
+}
+
+// isBenignPlusCodeToken3366 structurally recognizes language, version, grade,
+// and increment operator tokens containing '+' (such as C++98, C++23, g++,
+// ++idx, GTK+, or v2+) without word lists while rejecting mixed Base64 tokens.
+func isBenignPlusCodeToken3366(tok string) bool {
+	if len(tok) < 2 || len(tok) > 16 || strings.IndexByte(tok, '+') < 0 || strings.ContainsAny(tok, "/=-_") {
+		return false
+	}
+	if before, after, ok := strings.Cut(tok, "++"); ok {
+		if strings.IndexByte(before, '+') >= 0 || strings.IndexByte(after, '+') >= 0 {
+			return false
+		}
+		if before == "" {
+			return isSingleCaseOrTitleAlpha3366(after)
+		}
+		return isSingleCaseOrTitleAlpha3366(before) && (after == "" || isShortVersionSuffix3366(after))
+	}
+	if tok[len(tok)-1] == '+' {
+		prefix := tok[:len(tok)-1]
+		if strings.IndexByte(prefix, '+') >= 0 {
+			return false
+		}
+		if isSingleCaseOrTitleAlpha3366(prefix) {
+			return true
+		}
+		if len(prefix) <= 4 && allASCIIBase10(prefix) {
+			return true
+		}
+		return len(prefix) >= 2 && len(prefix) <= 3 && (prefix[0] == 'v' || prefix[0] == 'V') && allASCIIBase10(prefix[1:])
+	}
+	return false
+}
+
+func isBenignPlusCodeRun3366(run []string) bool {
+	if len(run) == 0 || strings.HasSuffix(run[len(run)-1], "=") {
+		return false
+	}
+	plusCount := 0
+	for _, tok := range run {
+		if isBenignPlusCodeToken3366(tok) {
+			plusCount++
+			continue
+		}
+		if !isSpaceSplitBenignWordOrIdent3366(tok) {
+			return false
+		}
+	}
+	return plusCount > 0 && plusCount*2 >= len(run)
+}
+
+func isLikelyHorizontalNarrowBinaryProse3366(run []string) bool {
+	if len(run) == 0 {
+		return false
+	}
+	firstLen := len(run[0])
+	uniform := firstLen > 0
+	upperInitial := 0
+	strictVowelTokens := 0
+	for idx, tok := range run {
+		if idx < len(run)-1 && len(tok) != firstLen {
+			uniform = false
+		}
+		if idx == len(run)-1 && len(tok) > firstLen {
+			uniform = false
+		}
+		if len(tok) > 0 && tok[0] >= 'A' && tok[0] <= 'Z' {
+			upperInitial++
+		}
+		hasVowel := false
+		for i := 0; i < len(tok); i++ {
+			switch tok[i] {
+			case 'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U':
+				hasVowel = true
+			}
+		}
+		if hasVowel {
+			strictVowelTokens++
+		}
+	}
+	return uniform || upperInitial >= 2 || strictVowelTokens*2 < len(run)
+}
+
+// isDecodableBase64Slices3366 reports whether concatenating parts can form a
+// syntactically valid RFC 4648 Base64/Base64URL payload with zero allocations.
+func isDecodableBase64Slices3366(parts []string, totalLen int) bool {
+	if totalLen < 2 || totalLen%4 == 1 {
+		return false
+	}
+	var hasStdSym, hasURLSym, sawPad bool
+	padCount := 0
+	for _, part := range parts {
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if c == '=' {
+				sawPad = true
+				padCount++
+				if padCount > 2 {
+					return false
+				}
+				continue
+			}
+			if sawPad {
+				return false
+			}
+			switch c {
+			case '+', '/':
+				hasStdSym = true
+			case '-', '_':
+				hasURLSym = true
+			}
+		}
+	}
+	if hasStdSym && hasURLSym {
+		return false
+	}
+	if sawPad && totalLen%4 != 0 {
+		return false
+	}
+	return true
+}
+
+// decodeBase64SlicesInto3366 concatenates compact Base64/Base64URL slices into
+// rawBuf and decodes them into decBuf, growing each scratch buffer only when
+// its capacity is exceeded so callers reuse one pair of buffers across runs.
+func decodeBase64SlicesInto3366(parts []string, totalLen int, rawBuf, decBuf []byte) ([]byte, []byte, bool) {
+	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
+	if totalLen < 2 || totalLen > maxEncoded || totalLen%4 == 1 {
+		return rawBuf, decBuf[:0], false
+	}
+	if cap(rawBuf) < totalLen {
+		newCap := min(max(cap(rawBuf)*2, totalLen, 256), maxEncoded)
+		rawBuf = make([]byte, 0, newCap)
+	} else {
+		rawBuf = rawBuf[:0]
+	}
+	hasStdSym := false
+	hasURLSym := false
+	hasPad := false
+	for _, part := range parts {
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if base64ValTable3305[c] == -1 {
+				return rawBuf, decBuf[:0], false
+			}
+			switch c {
+			case '+', '/':
+				hasStdSym = true
+			case '-', '_':
+				hasURLSym = true
+			case '=':
+				hasPad = true
+			}
+		}
+		if len(rawBuf)+len(part) > maxEncoded {
+			return rawBuf, decBuf[:0], false
+		}
+		rawBuf = append(rawBuf, part...)
+	}
+	if len(rawBuf) < 2 || len(rawBuf)%4 == 1 || (hasStdSym && hasURLSym) {
+		return rawBuf, decBuf[:0], false
+	}
+	var enc *base64.Encoding
+	switch {
+	case hasURLSym && hasPad:
+		enc = base64.URLEncoding
+	case hasURLSym:
+		enc = base64.RawURLEncoding
+	case hasPad:
+		enc = base64.StdEncoding
+	default:
+		enc = base64.RawStdEncoding
+	}
+	maxDecLen := enc.DecodedLen(len(rawBuf))
+	if cap(decBuf) < maxDecLen {
+		maxCap := base64.StdEncoding.DecodedLen(maxEncoded)
+		newCap := min(max(cap(decBuf)*2, maxDecLen, 192), maxCap)
+		decBuf = make([]byte, maxDecLen, newCap)
+	} else {
+		decBuf = decBuf[:maxDecLen]
+	}
+	n, err := enc.Decode(decBuf, rawBuf)
+	if err != nil || n == 0 || n > maxMultimodalBase64InspectBytes {
+		return rawBuf, decBuf[:0], false
+	}
+	return rawBuf, decBuf[:n], true
+}
+
+func hasPrintableTextRun3366(b []byte) bool {
+	runStart := -1
+	for i := 0; i < len(b); {
+		c := b[i]
+		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
+			if runStart < 0 {
+				runStart = i
+			}
+			i++
+			continue
+		}
+		if c >= 0x80 {
+			r, size := utf8.DecodeRune(b[i:])
+			if r != utf8.RuneError && size > 1 && unicode.IsPrint(r) {
+				if runStart < 0 {
+					runStart = i
+				}
+				i += size
+				continue
+			}
+		}
+		if runStart >= 0 && len(bytes.TrimSpace(b[runStart:i])) >= 8 {
+			return true
+		}
+		runStart = -1
+		i++
+	}
+	return runStart >= 0 && len(bytes.TrimSpace(b[runStart:])) >= 8
+}
+
+func shouldTrustSpaceSplitBinary3366(
+	run []string,
+	decoded []byte,
+	hasPadOrStdSym bool,
+	allWordOrIdent bool,
+	allOrdinaryProse bool,
+) bool {
+	if len(decoded) < 8 || len(run) < 2 {
+		return false
+	}
+	if hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded) {
+		return true
+	}
+	if isBenignPlusCodeRun3366(run) {
+		return false
+	}
+	if (!allOrdinaryProse || isLikelyHorizontalNarrowBinaryProse3366(run)) &&
+		shouldTrustNarrowMultilineBinary3366(run, decoded) {
+		return true
+	}
+	if allWordOrIdent || allOrdinaryProse {
+		return false
+	}
+	if hasPadOrStdSym {
+		proseCount := 0
+		for _, tok := range run {
+			if isBenignCLIFlagToken3366(tok) {
+				return false
+			}
+			if isOrdinaryProseWord(tok) {
+				proseCount++
+			}
+		}
+		if !strings.HasSuffix(run[len(run)-1], "=") && proseCount*2 >= len(run) {
+			return false
+		}
+		return len(decoded) >= minShortRawURLBinaryAutoBlockBytes || (strings.HasSuffix(run[len(run)-1], "=") && len(decoded) >= 8)
+	}
+	if len(run) < 4 || len(decoded) < minShortRawURLBinaryAutoBlockBytes || utf8.Valid(decoded) {
+		return false
+	}
+	// Unpadded single-line space-split binary requires uniform chunk widths
+	// (0..len-2 equal width w, last <= w) and high invalid-UTF-8 density so
+	// ordinary code/CLI sentences never false-positive.
+	firstLen := len(run[0])
+	if firstLen == 0 {
+		return false
+	}
+	for idx, tok := range run {
+		if isBenignCLIFlagToken3366(tok) {
+			return false
+		}
+		if idx < len(run)-1 && len(tok) != firstLen {
+			return false
+		}
+		if idx == len(run)-1 && len(tok) > firstLen {
+			return false
+		}
+	}
+	nonPrintable := 0
+	for _, c := range decoded {
+		if c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7e) {
+			continue
+		}
+		nonPrintable++
+	}
+	invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
+	return invalidUTF8*3 >= len(decoded)*2 && nonPrintable*4 >= len(decoded)*3
+}
+
+func isCodeCommentOrOperatorToken3366(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	c0 := tok[0]
+	if c0 != '/' && c0 != '+' && c0 != '-' && c0 != '=' && c0 != '_' {
+		return false
+	}
+	if len(tok) == 1 {
+		return c0 == '='
+	}
+	for i := 1; i < len(tok); i++ {
+		if tok[i] != c0 {
+			return false
+		}
+	}
+	return true
+}
+
+// appendSpaceSplitBase64Slots3366 reassembles single-line horizontal-space
+// separated Base64 runs inside request bodies (e.g. "QUtJ QTAw MDBU RVNU RkFL
+// RTk5 OTk=" or "gYKD gYKD ..."), bounding decoded runs fail-closed while
+// staying O(N) with zero allocations on ordinary prose and code.
+func appendSpaceSplitBase64Slots3366(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+	if len(raw) < 13 || !strings.ContainsAny(raw, " \t") {
+		return
+	}
+	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
+	var runBacking [16]string
+	run := runBacking[:0]
+	var rawScratch []byte
+	var decodeScratch []byte
+	runBytes := 0
+	runsChecked := 0
+	totalDecoded := 0
+	budgetExhausted := false
+
+	inspectCandidateSlice := func(sub []string, subLen int) {
+		if len(sub) < 2 || subLen < 12 || budgetExhausted {
+			return
+		}
+		allOrdinaryProse := true
+		allWordOrIdent := true
+		hasPadOrStdSym := false
+		for _, tok := range sub {
+			if !isOrdinaryProseWord(tok) {
+				allOrdinaryProse = false
+			}
+			if !isSpaceSplitBenignWordOrIdent3366(tok) {
+				allWordOrIdent = false
+			}
+			if strings.ContainsAny(tok, "+/=") {
+				hasPadOrStdSym = true
+			}
+		}
+		if allOrdinaryProse && !isNarrowBase64Stack3366(sub, subLen) {
+			return
+		}
+		if allWordOrIdent && !hasPadOrStdSym && !isNarrowBase64Stack3366(sub, subLen) {
+			return
+		}
+		if subLen > maxEncoded {
+			budgetExhausted = true
+			if trusted != nil && !allWordOrIdent {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
+			return
+		}
+		if !isDecodableBase64Slices3366(sub, subLen) {
+			return
+		}
+
+		precheckBenign := allOrdinaryProse || isBenignPlusCodeRun3366(sub)
+		if !precheckBenign {
+			if runsChecked >= maxSpaceSplitB64Runs3366 {
+				budgetExhausted = true
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return
+			}
+			runsChecked++
+		}
+
+		var decoded []byte
+		var ok bool
+		rawScratch, decoded, ok = decodeBase64SlicesInto3366(sub, subLen, rawScratch, decodeScratch)
+		decodeScratch = decoded
+		if !ok {
+			return
+		}
+
+		isAuditable := isValidAuditableTextBytes(decoded)
+		isUTF16 := false
+		if !isAuditable {
+			_, isUTF16 = decodeUTF16TextIfLikely(decoded)
+		}
+		isUTF32 := false
+		if !isAuditable && !isUTF16 {
+			_, isUTF32 = decodeUTF32TextIfLikely(decoded)
+		}
+		trustBin := !isAuditable && !isUTF16 && !isUTF32 &&
+			shouldTrustSpaceSplitBinary3366(sub, decoded, hasPadOrStdSym, allWordOrIdent, allOrdinaryProse)
+
+		if precheckBenign {
+			if !isAuditable && !isUTF16 && !isUTF32 && !trustBin && !hasPrintableTextRun3366(decoded) {
+				return
+			}
+			if runsChecked >= maxSpaceSplitB64Runs3366 {
+				budgetExhausted = true
+				if trusted != nil {
+					trusted(strictOversizedBase64RecordKind, "oversized_base64")
+				}
+				return
+			}
+			runsChecked++
+		}
+
+		totalDecoded += len(decoded)
+		if totalDecoded > maxMultimodalBase64InspectBytes {
+			budgetExhausted = true
+			if trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
+			return
+		}
+
+		runTrusted := opaqueTokenChecker(nil)
+		if isAuditable || isUTF16 || isUTF32 || trustBin {
+			runTrusted = trusted
+		}
+		inspectDecodedBase64Bytes(string(rawScratch), decoded, depth, runTrusted, slots)
+	}
+
+	flushRun := func() {
+		if len(run) < 2 || runBytes < 12 {
+			run = run[:0]
+			runBytes = 0
+			return
+		}
+		full := run
+		fullLen := runBytes
+		run = run[:0]
+		runBytes = 0
+		if budgetExhausted {
+			return
+		}
+
+		// Fast-path skip for pure prose sentences without narrow uniform widths.
+		hasNonProse := false
+		allNarrow4 := len(full) >= 8
+		for _, tok := range full {
+			if len(tok) > 4 {
+				allNarrow4 = false
+			}
+			if !isOrdinaryProseWord(tok) {
+				hasNonProse = true
+				break
+			}
+		}
+		if !hasNonProse && !allNarrow4 {
+			return
+		}
+
+		// Trim leading/trailing ordinary prose words to isolate embedded
+		// space-split Base64 inside sentences (e.g. "Key QUtJ QTAw ... OTk=").
+		trimStart := 0
+		for trimStart < len(full) && isSpaceSplitBenignWordOrIdent3366(full[trimStart]) && !strings.ContainsAny(full[trimStart], "+/=") {
+			trimStart++
+		}
+		trimEnd := len(full)
+		if trimEnd > trimStart && !strings.HasSuffix(full[trimEnd-1], "=") {
+			for trimEnd > trimStart && isOrdinaryProseWord(full[trimEnd-1]) {
+				trimEnd--
+			}
+		}
+		if trimStart > 0 || trimEnd < len(full) {
+			if trimEnd-trimStart >= 2 {
+				subLen := 0
+				for _, tok := range full[trimStart:trimEnd] {
+					subLen += len(tok)
+				}
+				inspectCandidateSlice(full[trimStart:trimEnd], subLen)
+			}
+			if !hasNonProse {
+				inspectCandidateSlice(full, fullLen)
+			}
+			return
+		}
+		inspectCandidateSlice(full, fullLen)
+	}
+
+	n := len(raw)
+	for i := 0; i < n; {
+		c := raw[i]
+		if c == ' ' || c == '\t' {
+			i++
+			continue
+		}
+		if c == '\n' || c == '\r' || !isEmbeddedBase64Byte(c) {
+			flushRun()
+			i++
+			continue
+		}
+		start := i
+		for i < n && isEmbeddedBase64Byte(raw[i]) {
+			i++
+		}
+		tok := raw[start:i]
+		if i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+			// Token glued to non-Base64 punctuation: still accept if trailing
+			// sentence punctuation follows a padded Base64 chunk, then flush.
+			if strings.HasSuffix(tok, "=") && isCompactBase64Token(tok) && len(tok) > strings.Count(tok, "=") {
+				run = append(run, tok)
+				runBytes += len(tok)
+			}
+			flushRun()
+			continue
+		}
+		if !isCompactBase64Token(tok) || isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok) {
+			flushRun()
+			continue
+		}
+		if strings.ContainsRune(tok, '/') && (isMediaTypeShape(tok) || looksLikeBenignSlashToken(tok)) {
+			flushRun()
+			continue
+		}
+		run = append(run, tok)
+		runBytes += len(tok)
+		if strings.HasSuffix(tok, "=") {
+			flushRun()
+		}
+	}
+	flushRun()
+}

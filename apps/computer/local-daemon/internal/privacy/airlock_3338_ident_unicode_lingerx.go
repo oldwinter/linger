@@ -1,10 +1,6 @@
 package privacy
 
-import (
-	"bytes"
-	"strings"
-	"unicode/utf8"
-)
+import "unicode/utf8"
 
 const maxProviderIDDelimChecks3338 = 16
 
@@ -55,7 +51,7 @@ func isCamelSecretBoundaryRight3338(s string, pos int) bool {
 
 func isCamelUpperRightBoundary3338(s string, pos int) bool {
 	if pos+1 >= len(s) {
-		return false
+		return true
 	}
 	next := s[pos+1]
 	if (next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') {
@@ -83,139 +79,15 @@ func isCamelUpperRightBoundary3338(s string, pos int) bool {
 // AAA_AAA_... with 68% NUL bytes), while preserving real UPPER_SNAKE_CASE
 // constants whose uppercase letters naturally yield low-rate <0x20 bytes.
 func hasUpperSnakeExplicitBinary3338(decoded []byte) bool {
-	if len(decoded) < minShortRawURLBinaryAutoBlockBytes {
-		return false
-	}
-	if hasBinaryFileMagic(decoded) {
-		return true
-	}
-	nulCount := bytes.Count(decoded, []byte{0})
-	if nulCount >= 4 && nulCount*5 >= len(decoded) {
-		return true
-	}
-	ffCount := bytes.Count(decoded, []byte{0xff})
-	if ffCount >= 4 && ffCount*2 >= len(decoded) {
-		return true
-	}
-	return false
+	return hasUpperSnakeExplicitBinary3366(decoded)
 }
 
-// isNarrowBase64Stack3338 detects narrow vertical Base64 stacks of width 1..3
-// (either uniform or mixed width 1+2 / 1..3, with >=8 lines and >=12 Base64
-// chars total) so allOrdinaryProse never skips decoding mixed 1+2 stacks
-// ("Y\nW\n...\nQu\n...") or width-3 TitleCase stacks ("Gyk\nDgy\nKdg\nYkd\n").
-func isNarrowBase64Stack3338(lines []string, totalLen int) bool {
-	if len(lines) < 8 || totalLen < 12 {
-		return false
-	}
-	for _, ln := range lines {
-		if len(ln) == 0 || len(ln) > 3 {
-			return false
-		}
-	}
-	return true
-}
-
-// shouldTrustNarrowMultilineBinary3338 decides whether a narrow width 1..3
-// (uniform or mixed) vertical Base64 stack decoding to non-UTF-8 binary should
-// arm Strict opaque binary auto-blocking while preserving benign vertical lists
-// of numbers, US state codes, lowercase short words, or month/day abbreviations.
+// shouldTrustNarrowMultilineBinary3338 decides whether a narrow vertical Base64
+// stack decoding to non-UTF-8 binary should arm Strict opaque binary
+// auto-blocking while preserving benign vertical lists of numbers, US state
+// codes, lowercase short words, or month/day abbreviations.
 func shouldTrustNarrowMultilineBinary3338(lines []string, decoded []byte) bool {
-	if len(lines) < 8 || len(decoded) < minShortRawURLBinaryAutoBlockBytes {
-		return false
-	}
-	maxLen := 0
-	var hasUpper, hasLower, hasDigitOrSym bool
-	allUpperOnly := true
-	allLowerOnly := true
-	allDigitsOnly := true
-	len3Lines := 0
-	len3StrictVowelLines := 0
-
-	for _, ln := range lines {
-		if len(ln) == 0 || len(ln) > 3 {
-			return false
-		}
-		if len(ln) > maxLen {
-			maxLen = len(ln)
-		}
-		hasStrictVowel := false
-		for i := 0; i < len(ln); i++ {
-			c := ln[i]
-			switch {
-			case c >= 'A' && c <= 'Z':
-				hasUpper = true
-				allLowerOnly = false
-				allDigitsOnly = false
-			case c >= 'a' && c <= 'z':
-				hasLower = true
-				allUpperOnly = false
-				allDigitsOnly = false
-			case c >= '0' && c <= '9':
-				hasDigitOrSym = true
-				allUpperOnly = false
-				allLowerOnly = false
-			default:
-				hasDigitOrSym = true
-				allUpperOnly = false
-				allLowerOnly = false
-				allDigitsOnly = false
-			}
-			switch c {
-			case 'a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U':
-				hasStrictVowel = true
-			}
-		}
-		if len(ln) == 3 {
-			len3Lines++
-			if hasStrictVowel {
-				len3StrictVowelLines++
-			}
-		}
-	}
-	if allDigitsOnly || allUpperOnly {
-		return false
-	}
-	if maxLen <= 2 {
-		if hasUpper && hasLower {
-			return true
-		}
-		if hasDigitOrSym {
-			return true
-		}
-		return !allLowerOnly || len(decoded) >= midShortRawURLBinaryAutoBlockBytes
-	}
-	// Width 1..3 (including uniform width-3 TitleCase stacks such as
-	// "Gyk\nDgy\nKdg\nYkd\n"): allow real short-word lists like 12 months
-	// ("Jan..Dec": 27 B decoded, 100% strict vowels) while blocking consonant-
-	// heavy or >=40 B binary stacks.
-	if hasDigitOrSym {
-		return true
-	}
-	if allLowerOnly {
-		return len(decoded) >= midShortRawURLBinaryAutoBlockBytes
-	}
-	if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
-		return true
-	}
-	if len3Lines > 0 && len3StrictVowelLines*2 < len3Lines {
-		return true
-	}
-	invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
-	return invalidUTF8*3 >= len(decoded)*2
-}
-
-// stripMarkdownQuotePrefix3338 removes leading Markdown blockquote prefixes
-// (">" / "> " / ">> ") from a line and reports whether a quote prefix was seen.
-func stripMarkdownQuotePrefix3338(trimmed string) (rest string, quoted bool) {
-	if trimmed == "" || trimmed[0] != '>' {
-		return trimmed, false
-	}
-	i := 0
-	for i < len(trimmed) && (trimmed[i] == '>' || trimmed[i] == ' ' || trimmed[i] == '\t') {
-		i++
-	}
-	return strings.TrimRight(trimmed[i:], " \t\r"), true
+	return shouldTrustNarrowMultilineBinary3366(lines, decoded)
 }
 
 // hasProviderIDExplicitBinarySuffix3338 iterates over EVERY '_' and '-'
@@ -224,31 +96,7 @@ func stripMarkdownQuotePrefix3338(trimmed string) (rest string, quoted bool) {
 // so multi-delimiter phase shifts (call_a_<7x..14x gYKD>, resp_a_<12x gYKD>)
 // cannot hide dense invalid-UTF-8 binary behind a 1..2-char segment.
 func hasProviderIDExplicitBinarySuffix3338(compact string) bool {
-	if !isKnownProviderIDPrefixToken(compact) {
-		return false
-	}
-	n := len(compact)
-	checks := 0
-	segStart := 0
-	for i := 0; i <= n && checks < maxProviderIDDelimChecks3338; i++ {
-		if i < n && compact[i] != '_' && compact[i] != '-' {
-			continue
-		}
-		if segStart > 0 && i-segStart >= 12 {
-			checks++
-			if isExplicitBinaryProviderSegment3338(compact[segStart:i]) {
-				return true
-			}
-		}
-		if i < n && n-(i+1) >= 12 {
-			checks++
-			if isExplicitBinaryProviderSegment3338(compact[i+1:]) {
-				return true
-			}
-		}
-		segStart = i + 1
-	}
-	return false
+	return hasProviderIDExplicitBinarySuffix3366(compact)
 }
 
 func isExplicitBinaryProviderSegment3338(cand string) bool {

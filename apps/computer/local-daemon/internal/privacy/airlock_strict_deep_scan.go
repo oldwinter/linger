@@ -272,6 +272,19 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 		segEnds[i] = s.end
 	}
 	appendCompactSecretPrefixTailScans(raw, segStarts, segEnds, emitStructured)
+
+	// For provider-ID tokens (call_*, resp_*, toolu_*, msg_*, etc.), also
+	// probe 1..3-byte modulo-4 shifts after every '_'/'-' delimiter so shifted
+	// Base64 secrets or dense invalid-UTF-8 binary cannot hide in call_id or
+	// previous_response_id fields.
+	if isKnownProviderIDPrefixToken(raw) && !isKnownPureHexProviderID3290(raw) {
+		overflow := visitProviderIDShiftedCandidates3366(raw, func(cand string, _ int) {
+			emitBase64(cand)
+		})
+		if overflow && trusted != nil {
+			trusted(strictOversizedBase64RecordKind, "oversized_base64")
+		}
+	}
 }
 
 // isDatedProtocolTag reports whether s is a lowercase versioned protocol tag
@@ -494,7 +507,7 @@ func collectInlineDataSlots(m map[string]any, key string, trusted opaqueTokenChe
 		case isMediaTypeFieldKey(k):
 			collectMediaTypeFieldSlots(obj, k, trusted, slots)
 		default:
-			appendReadOnlyTextSlot(k, false, slots)
+			appendScalarInspectionSlots(k, 0, trusted, slots)
 			collectDeepPromptStrings(obj[k], 0, trusted, slots)
 		}
 	}

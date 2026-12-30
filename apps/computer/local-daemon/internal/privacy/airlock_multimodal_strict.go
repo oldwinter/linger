@@ -235,7 +235,7 @@ func collectAudioObjectSlots(m map[string]any, key string, trusted opaqueTokenCh
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		appendReadOnlyTextSlot(k, false, slots)
+		appendScalarInspectionSlots(k, 0, trusted, slots)
 		collectStringOrNestedSlots(audioObj, k, false, trusted, slots)
 	}
 }

@@ -527,7 +527,7 @@ func scanBase64DataURIPayloadEnd3338(s string, payloadStart, limit int, closeDel
 		if hasLineBreak {
 			specInvalidLineTokens++
 			if specInvalidLineTokens >= maxSpeculativeInvalidLineTokens3338 {
-				break
+				return wsEnd, true
 			}
 		}
 		j = tokEnd
@@ -614,13 +614,19 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 	emitted := make([]string, 0, 4)
 
 	enqueue := func(nextFrontier *[]string, queued map[string]struct{}, s string) {
-		if s == "" || len(seen)+len(queued) >= maxDecodedTextFixpointStates3338 {
+		if s == "" {
 			return
 		}
 		if _, ok := seen[s]; ok {
 			return
 		}
 		if _, ok := queued[s]; ok {
+			return
+		}
+		if len(seen)+len(queued) >= maxDecodedTextFixpointStates3338 {
+			if trusted != nil {
+				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+			}
 			return
 		}
 		queued[s] = struct{}{}
@@ -638,7 +644,7 @@ func appendDecodedTextFixpointSlots3338(decodedText string, depth int, trusted o
 				seen[cand] = struct{}{}
 				emitted = append(emitted, cand)
 			}
-			if strings.Contains(cand, `\u`) || strings.Contains(cand, `\/`) {
+			if strings.IndexByte(cand, '\\') >= 0 {
 				if u, changed := unescapeJSONSlashAndUnicode3305(cand); changed && u != cand {
 					enqueue(&nextFrontier, queued, u)
 				}
@@ -694,7 +700,7 @@ func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted o
 	var invalidSample string
 	for iter := 0; iter < maxDecodedTextFixpointIters3338; iter++ {
 		advanced := false
-		if strings.Contains(cur, `\u`) || strings.Contains(cur, `\/`) {
+		if strings.IndexByte(cur, '\\') >= 0 {
 			if u, changed := unescapeJSONSlashAndUnicode3305(cur); changed && u != cur {
 				cur = u
 				advanced = true

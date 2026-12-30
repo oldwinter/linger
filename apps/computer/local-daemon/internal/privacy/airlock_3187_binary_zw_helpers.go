@@ -463,16 +463,7 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 }
 
 func isUpperSnakeCaseIdentifier(s string) bool {
-	if len(s) > 128 || strings.IndexByte(s, '_') < 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			return false
-		}
-	}
-	return true
+	return isUpperSnakeCaseIdentifier3366(s)
 }
 
 func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {

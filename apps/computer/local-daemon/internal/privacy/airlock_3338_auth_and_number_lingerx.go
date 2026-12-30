@@ -11,7 +11,7 @@ const (
 	maxAuthSubCandidateProbes3338      = 256
 	maxAuthNonStandardSegments3338     = 64
 	maxAuthNonStandardInspectBytes3338 = 8192
-	maxJSONNumberTrailingZeroProbe3338 = 4
+	maxJSONNumberTrailingZeroProbe3338 = 6
 )
 
 // authTokenInspectSubCandidates3338 extends authTokenInspectSubCandidates3305
@@ -23,11 +23,14 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 	seen := make(map[string]struct{}, 24)
 	probes := 0
 	checkSub := func(sub string, subAllowOpaque bool) bool {
-		if len(sub) < 12 || sub == cand || probes >= maxAuthSubCandidateProbes3338 {
+		if len(sub) < 12 || sub == cand {
 			return false
 		}
 		if _, dup := seen[sub]; dup {
 			return false
+		}
+		if probes >= maxAuthSubCandidateProbes3338 {
+			return true
 		}
 		seen[sub] = struct{}{}
 		probes++
@@ -132,7 +135,6 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 		}
 		segAllowOpaque := allowOpaque && (delim == '-' || delim == '_')
 		segStart := 0
-		suffixProbes := 0
 		for i := 0; i <= n; i++ {
 			if i < n && cand[i] != delim {
 				continue
@@ -141,8 +143,7 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 			if len(seg) >= 12 && checkSubWithMod4Shifts(seg, segAllowOpaque) {
 				return true
 			}
-			if i < n && suffixProbes < authDelimMaxSuffixProbes3305 {
-				suffixProbes++
+			if i < n {
 				suffix := cand[i+1:]
 				if len(suffix) >= 12 && suffix[0] != '-' && suffix[0] != '_' {
 					if checkSubWithMod4Shifts(suffix, segAllowOpaque) {
@@ -264,32 +265,37 @@ func authHeaderInspectNonStandardValue3338(lowerName, trimmed string) bool {
 		return true
 	}
 	if len(trimmed) > maxAuthNonStandardInspectBytes3338 {
-		if exceedsStandaloneBase64InspectBudget(trimmed) {
-			return true
-		}
-		trimmed = trimmed[:maxAuthNonStandardInspectBytes3338]
+		return true
 	}
 
 	seen := make(map[string]struct{}, 16)
 	segments := make([]string, 0, 8)
-	addSeg := func(s string) {
+	addSeg := func(s string) bool {
 		s = strings.TrimSpace(s)
-		if s == "" || len(segments) >= maxAuthNonStandardSegments3338 {
-			return
+		if s == "" {
+			return false
 		}
 		if _, dup := seen[s]; dup {
-			return
+			return false
+		}
+		if len(segments) >= maxAuthNonStandardSegments3338 {
+			return true
 		}
 		seen[s] = struct{}{}
 		segments = append(segments, s)
+		return false
 	}
 
 	if lowerName == "authorization" {
 		if _, rest, ok := strings.Cut(trimmed, " "); ok {
-			addSeg(rest)
+			if addSeg(rest) {
+				return true
+			}
 		}
 	}
-	addSeg(trimmed)
+	if addSeg(trimmed) {
+		return true
+	}
 
 	// Split across comma, semicolon, and ASCII whitespace boundaries so
 	// multi-segment API-key headers ("==MTIzLTQ1LTY3ODk=;", "+MTIz...,x")
@@ -297,9 +303,13 @@ func authHeaderInspectNonStandardValue3338(lowerName, trimmed string) bool {
 	for _, piece := range strings.FieldsFunc(trimmed, func(r rune) bool {
 		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
 	}) {
-		addSeg(piece)
+		if addSeg(piece) {
+			return true
+		}
 		if _, rhs, hasEq := strings.Cut(piece, "="); hasEq {
-			addSeg(strings.Trim(rhs, `"'`))
+			if addSeg(strings.Trim(rhs, `"'`)) {
+				return true
+			}
 		}
 	}
 
@@ -313,43 +323,16 @@ func authHeaderInspectNonStandardValue3338(lowerName, trimmed string) bool {
 
 // authTokenInspectPrintableBytes3338 inspects decoded non-auditable binary
 // bytes for both extracted printable runs (routed through the full
-// authTokenInspectDecodedText3305 pipeline) AND predominantly-printable blobs
-// split by stray control/invalid bytes (e.g. AKIA\x810000TESTFAKE9999).
+// authTokenInspectDecodedText3305 pipeline) AND stripped printable projections
+// split by stray control/invalid bytes (e.g. AKIA\x810000TESTFAKE9999) using
+// deterministic secret/PII detection only (never Shannon high-entropy).
 func authTokenInspectPrintableBytes3338(lowerName string, decoded []byte, depth int) bool {
 	for _, run := range extractPrintableTextRuns(decoded) {
 		if authTokenInspectDecodedText3305(lowerName, run, depth) {
 			return true
 		}
 	}
-	if len(decoded) < 8 || len(decoded) > maxPrintableRunTotalBytes {
-		return false
-	}
-	printableCount := 0
-	for _, c := range decoded {
-		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-			printableCount++
-		}
-	}
-	if printableCount < 8 || printableCount == len(decoded) || printableCount*4 < len(decoded)*3 {
-		return false
-	}
-	var b strings.Builder
-	b.Grow(printableCount)
-	for _, c := range decoded {
-		if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' || c == '\r' {
-			b.WriteByte(c)
-		}
-	}
-	stripped := b.String()
-	if authTokenHasInnerDisallowedSecretOrPII3290(stripped) || containsDataSchemeASCII(stripped) {
-		return true
-	}
-	if strings.IndexByte(stripped, '%') >= 0 || strings.Contains(stripped, `\u`) || strings.Contains(stripped, `\/`) {
-		if authTokenInspectDecodedText3305(lowerName, stripped, depth) {
-			return true
-		}
-	}
-	return false
+	return authTokenInspectStrippedPrintableDeterministic3366(decoded)
 }
 
 // authTokenInspectJWT3338 strictly parses BOTH JWT header (parts[0]) and
@@ -395,30 +378,7 @@ func authTokenInspectJWT3338(lowerName, tok string) bool {
 		}
 	}
 
-	sig := parts[2]
-	if sig == "" || len(sig)%4 == 1 || !isBase64URLStr3290(sig) {
-		return true
-	}
-	dec, err := base64.RawURLEncoding.DecodeString(sig)
-	if err != nil || len(dec) == 0 || len(dec) > maxMultimodalBase64InspectBytes {
-		return true
-	}
-	if authTokenHasDirectUnexemptedSecretOrPII3305(sig) {
-		return true
-	}
-	if hasBinaryFileMagic(dec) {
-		return true
-	}
-	if isValidAuditableTextBytes(dec) && authTokenInspectDecodedText3305(lowerName, string(dec), 1) {
-		return true
-	}
-	if utf16Text, ok16 := decodeUTF16TextIfLikely(dec); ok16 && authTokenInspectDecodedText3305(lowerName, utf16Text, 1) {
-		return true
-	}
-	if utf32Text, ok32 := decodeUTF32TextIfLikely(dec); ok32 && authTokenInspectDecodedText3305(lowerName, utf32Text, 1) {
-		return true
-	}
-	return authTokenInspectPrintableBytes3338(lowerName, dec, 1)
+	return authTokenInspectJWTSignature3366(lowerName, parts[2])
 }
 
 func authTokenInspectJSONValue3338(lowerName string, v any, depth int) bool {
@@ -482,6 +442,24 @@ func unescapeJSONStringEscapes3338(s string) (string, bool) {
 					changed = true
 				}
 				b.WriteByte('/')
+				i += 2
+				continue
+			case 'b':
+				if !changed {
+					b.Grow(n)
+					b.WriteString(s[:i])
+					changed = true
+				}
+				b.WriteByte('\b')
+				i += 2
+				continue
+			case 'f':
+				if !changed {
+					b.Grow(n)
+					b.WriteString(s[:i])
+					changed = true
+				}
+				b.WriteByte('\f')
 				i += 2
 				continue
 			case 'n':
@@ -700,16 +678,17 @@ func streamZeroSeparatedSinglePart3338(part string, emit func(string), emitPII f
 			}
 		}
 		// Only probe zero-extended spans when terminated by a >=6-zero
-		// padding/separator run (never slice prefixes out of normal finite
-		// integers like 13-digit Unix ms timestamps ending in 00000).
-		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= jsonNumberMinChunkDigits && baseLen < 19 {
+		// padding/separator run, while never slicing 11-digit CN mobiles out
+		// of finite 13/16/19-digit Unix epoch timestamps.
+		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 7 && baseLen < 19 {
+			isUnixTS := baseLen >= 2 && isUnixTimestampIntShape3366(part[start], part[start+1], start, endBase, trailingZeros, atEOF)
 			maxZ := min(trailingZeros, maxJSONNumberTrailingZeroProbe3338)
 			if maxZ > 19-baseLen {
 				maxZ = 19 - baseLen
 			}
 			for z := 1; z <= maxZ; z++ {
 				cand := part[start : endBase+z]
-				if isTrailingZeroExtendedNumericPII3338(cand, z) {
+				if isTrailingZeroExtendedNumericPII3338(cand, z, !isUnixTS) {
 					emitPII(cand)
 				}
 			}
@@ -791,14 +770,15 @@ func streamZeroSeparatedDigitChunks3338(partA, partB string, emit func(string), 
 				emit(sliceSpan(emitEnd-jsonNumberMaxChunkLen, emitEnd))
 			}
 		}
-		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= jsonNumberMinChunkDigits && baseLen < 19 {
+		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 7 && baseLen < 19 {
+			isUnixTS := baseLen >= 2 && isUnixTimestampIntShape3366(byteAt(start), byteAt(start+1), start, endBase, trailingZeros, atEOF)
 			maxZ := min(trailingZeros, maxJSONNumberTrailingZeroProbe3338)
 			if maxZ > 19-baseLen {
 				maxZ = 19 - baseLen
 			}
 			for z := 1; z <= maxZ; z++ {
 				cand := sliceSpan(start, endBase+z)
-				if isTrailingZeroExtendedNumericPII3338(cand, z) {
+				if isTrailingZeroExtendedNumericPII3338(cand, z, !isUnixTS) {
 					emitPII(cand)
 				}
 			}
@@ -837,7 +817,7 @@ func streamZeroSeparatedDigitChunks3338(partA, partB string, emit func(string), 
 	}
 }
 
-func isTrailingZeroExtendedNumericPII3338(chunk string, addedZeros int) bool {
+func isTrailingZeroExtendedNumericPII3338(chunk string, addedZeros int, allowCNMobile bool) bool {
 	n := len(chunk)
 	if n < 11 || n > 19 {
 		return false
@@ -848,7 +828,7 @@ func isTrailingZeroExtendedNumericPII3338(chunk string, addedZeros int) bool {
 	if n >= 13 && isValidPaymentCardIIN(chunk) && passesLuhn(chunk) {
 		return true
 	}
-	if addedZeros <= 2 {
+	if allowCNMobile && addedZeros <= 4 {
 		if n == 11 && chunk[0] == '1' && chunk[1] >= '3' && chunk[1] <= '9' {
 			return true
 		}
