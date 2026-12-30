@@ -1626,7 +1626,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     if (!input.force) {
       const statusRes = await this.#runGit(
         matched.path,
-        ["status", "--porcelain=v2", "--", "."],
+        ["status", "--porcelain=v2", "--ignore-submodules=all", "--", "."],
         probeSession,
       );
       if (!statusRes.ok) {

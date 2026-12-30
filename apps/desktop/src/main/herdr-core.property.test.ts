@@ -882,11 +882,15 @@ describe("herdr-core WorktreeService git hardening and file confinement [79e92ce
               expect([
                 "GIT_TERMINAL_PROMPT",
                 "GIT_LITERAL_PATHSPECS",
+                "GIT_NO_LAZY_FETCH",
+                "GIT_ALLOW_PROTOCOL",
               ]).toContain(k);
             }
           }
           expect(out.GIT_TERMINAL_PROMPT).toBe("0");
           expect(out.GIT_LITERAL_PATHSPECS).toBe("1");
+          expect(out.GIT_NO_LAZY_FETCH).toBe("1");
+          expect(out.GIT_ALLOW_PROTOCOL).toBe("");
           expect(out.GCM_INTERACTIVE).toBe("never");
           for (const [k, v] of Object.entries(benignVars)) {
             expect(out[k]).toBe(v);
