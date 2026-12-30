@@ -423,6 +423,16 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRecorded: false,
 		},
 		{
+			name:         "mcp_isError_true_unknown_token_foo_prefix_503_does_not_trip",
+			result:       json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"foo: HTTP 503 Service Unavailable"}]}`),
+			wantRecorded: false,
+		},
+		{
+			name:         "mcp_isError_true_unknown_token_heading_prefix_503_does_not_trip",
+			result:       json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"### Error\nheading: HTTP 503 Service Unavailable"}]}`),
+			wantRecorded: false,
+		},
+		{
 			name:         "mcp_isError_true_timeout_ignores_appended_snapshot_429_prose",
 			result:       json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"### Error\nTimeoutError: locator.click timed out\n### Page\n- Page URL: https://docs.example.com/429\n- Page Title: 429 Too Many Requests\n### Snapshot\n- paragraph \"Retry-After: 86400\""}]}`),
 			wantRecorded: false,
@@ -436,6 +446,21 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			name:         "callErr_ignores_non_error_result_structured_429",
 			result:       json.RawMessage(`{"structuredContent":{"status":429,"headers":{"Retry-After":"86400"}}}`),
 			callErr:      errors.New("browser session close failed"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_unknown_token_result_prefix_http_429_does_not_trip",
+			callErr:      errors.New("result: HTTP 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_unknown_token_bar_prefix_http_429_does_not_trip",
+			callErr:      errors.New("bar: HTTP 429"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_unknown_token_heading_prefix_http_503_does_not_trip",
+			callErr:      errors.New("heading: HTTP 503 Service Unavailable"),
 			wantRecorded: false,
 		},
 		{
@@ -619,6 +644,13 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 		{
 			name:           "callErr_error_prefix_http_429",
 			callErr:        errors.New("Error: HTTP 429 Too Many Requests"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 0,
+		},
+		{
+			name:           "callErr_uppercase_transport_code_prefix_http_429",
+			callErr:        errors.New("BROWSER_ERROR: HTTP 429 Too Many Requests"),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 0,

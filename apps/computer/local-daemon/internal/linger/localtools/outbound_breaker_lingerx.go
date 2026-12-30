@@ -28,22 +28,21 @@ var (
 	browserHTTP503Re               = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
 	browserHTTP5xxRe               = regexp.MustCompile(`(?i)^(?:http(?:/[0-9]+(?:\.[0-9]+)?)?\s+(?:status(?:\s+code)?\s+)?|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)|(?:[a-z_][a-z0-9_.-]*=[^\s,;]+[,\s]+)+(?:http[_-]?)?status(?:[_-]?code)?=)(5[0-9]{2})\b`)
 	retryAfterHeaderRe             = regexp.MustCompile(`(?im)(?:^|[\r\n(,;])\s*"?Retry-After"?\s*[:=]\s*`)
-	browserErrorWrapperIdentRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_./-]{0,63}$`)
+	browserErrorToolPrefixRe       = regexp.MustCompile(`(?i)^(?:browser|mcp)_[a-z0-9_]+$`)
+	browserErrorCodePrefixRe       = regexp.MustCompile(`^(?:BROWSER|HTTP|MCP|NETWORK|UPSTREAM|RELAY|PROXY|PLAYWRIGHT|CDP)_[A-Z0-9_]+$`)
 	browserErrorTransportWrapperRe = regexp.MustCompile(`(?i)^(?:live\s+browser|native\s+browser|browser(?:\s+[a-z0-9_-]+)?|mcp(?:\s+[a-z0-9_-]+)?|relay(?:\s+[a-z0-9_-]+)?|http|request|fetch|navigation|navigate|playwright|chromium|cdp)(?:\s+[a-z0-9_.-]+){0,4}\s+(?:failed|error|rejected|aborted)$`)
 )
 
-// nonTransportErrorPrefixLabels lists single-word prose, webpage, and test
-// assertion labels that must never be peeled off as transport error wrappers.
-var nonTransportErrorPrefixLabels = buildStringSet(
-	"actual", "article", "body", "caption", "comment", "content",
-	"description", "detail", "details", "doc", "docs", "document",
-	"example", "excerpt", "expected", "found", "got", "heading",
-	"hint", "html", "info", "label", "log", "markdown", "message",
-	"missing", "note", "notes", "output", "page", "page_text",
-	"page_title", "paragraph", "prose", "quote", "received",
-	"response_body", "sample", "section", "snapshot", "snippet",
-	"stderr", "stdout", "summary", "text", "title", "want", "warn",
-	"warning",
+// allowedTransportErrorPrefixTokens lists the exact known error, browser, and
+// transport single-token prefixes permitted to peel once before anchored HTTP
+// status matching. All unknown single-token prefixes are denied by default.
+var allowedTransportErrorPrefixTokens = buildStringSet(
+	"error", "typeerror", "rangeerror", "fetcherror", "networkerror",
+	"httperror", "browsererror", "protocolerror", "timeouterror",
+	"aborterror", "domexception", "playwright", "chromium", "cdp",
+	"mcp", "http", "https", "fetch", "network", "transport", "relay",
+	"proxy", "upstream", "browser", "live_browser", "native_browser",
+	"agent_browser",
 )
 
 func buildStringSet(items ...string) map[string]struct{} {
@@ -566,9 +565,9 @@ func matchBrowserErrorSegmentStatus(segment string) (int, bool) {
 
 // splitBrowserErrorSegments extracts candidate error segments from each
 // non-empty trimmed line: always the full trimmed line, plus at most one
-// stripped suffix after the first unquoted ": " boundary when the prefix is a
-// validated browser/transport/error wrapper (never cascading across multiple
-// ": " delimiters and never peeling prose/content labels like "note" or "page error").
+// stripped suffix after the first unquoted ": " boundary when the prefix
+// matches the strict positive transport/error allowlist (never cascading
+// across multiple ": " delimiters and denying all unknown tokens by default).
 func splitBrowserErrorSegments(text string) []string {
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
@@ -634,11 +633,12 @@ func isBrowserTransportErrorPrefix(prefix string) bool {
 	if prefix == "" || strings.Contains(prefix, ":") {
 		return false
 	}
-	if browserErrorWrapperIdentRe.MatchString(prefix) {
-		_, denied := nonTransportErrorPrefixLabels[strings.ToLower(prefix)]
-		return !denied
+	if _, ok := allowedTransportErrorPrefixTokens[strings.ToLower(prefix)]; ok {
+		return true
 	}
-	return browserErrorTransportWrapperRe.MatchString(prefix)
+	return browserErrorToolPrefixRe.MatchString(prefix) ||
+		browserErrorCodePrefixRe.MatchString(prefix) ||
+		browserErrorTransportWrapperRe.MatchString(prefix)
 }
 
 func isASCIIWordByte(b byte) bool {
