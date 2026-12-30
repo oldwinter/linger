@@ -1,6 +1,8 @@
 import { isMainRoomComposerTextarea } from "./composer-live-metrics";
 import {
+  type AttachmentErrorAllocationMode,
   getAppliedPreviewMarginSaved,
+  measureAttachmentErrorOuterHeight,
   measureNaturalPreviewStripHeight,
 } from "./composer-preview-allocation";
 
@@ -19,7 +21,9 @@ export {
   subscribeRoomComposerEditorHeight,
 } from "./composer-live-metrics";
 export {
+  applyAttachmentErrorAllocation,
   applyPreviewStripAllocation,
+  attachmentErrorNeedsAllocationSync,
   getTrackedConstrainedPreviewItemCount,
   previewStripNeedsAllocationSync,
 } from "./composer-preview-allocation";
@@ -35,6 +39,9 @@ const JUMP_TO_LATEST_CLEARANCE_PX = 2;
 const DEFAULT_JUMP_BOTTOM_OFFSET_PX = 12;
 
 export interface ComposerDockAllocation {
+  readonly alertOuterHeight: number;
+  readonly attachmentErrorMaxHeight: number | null;
+  readonly attachmentErrorMode: AttachmentErrorAllocationMode;
   readonly compactDockPadding: boolean;
   readonly dockPaddingSaved: number;
   readonly editorAvailable: number;
@@ -144,6 +151,10 @@ function measureLiveDockVarHeight(
   const dock = textarea.closest<HTMLElement>(".room-composer-dock");
   const box = textarea.closest<HTMLElement>(".message-composer-box");
   const preview = box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+  const alertEl =
+    box?.querySelector<HTMLElement>(
+      '[data-composer-attachment-error="true"]',
+    ) ?? null;
   let previewOuter = 0;
   if (preview && isVisibleInFlow(preview, win)) {
     const style = win?.getComputedStyle(preview);
@@ -152,10 +163,14 @@ function measureLiveDockVarHeight(
       Math.max(0, parsePx(style?.marginTop)) +
       Math.max(0, parsePx(style?.marginBottom));
   }
+  const alertOuter = measureAttachmentErrorOuterHeight(
+    alertEl,
+    win,
+  ).currentOuter;
   const dockPadSaved = dock
     ? (appliedDockPaddingSavedByDock.get(dock) ?? 0)
     : 0;
-  return taHeight + previewOuter - dockPadSaved;
+  return taHeight + previewOuter + alertOuter - dockPadSaved;
 }
 
 export function getComposerSafeSlotCompression(container: HTMLElement): number {
@@ -358,22 +373,29 @@ function measureTimelineAndJumpReserve(
 }
 
 function allocateComposerDockBudget({
+  hasFailedAttachmentChip,
   maxDockPaddingSavings,
   minSingleLineHeight,
+  naturalAlertOuter,
   naturalPreviewHeight,
   naturalPreviewMargin,
   naturalSpace,
 }: {
+  readonly hasFailedAttachmentChip: boolean;
   readonly maxDockPaddingSavings: number;
   readonly minSingleLineHeight: number;
+  readonly naturalAlertOuter: number;
   readonly naturalPreviewHeight: number;
   readonly naturalPreviewMargin: number;
   readonly naturalSpace: number;
 }): ComposerDockAllocation {
   const naturalPreviewOuter = naturalPreviewHeight + naturalPreviewMargin;
-  const rawRemaining = naturalSpace - naturalPreviewOuter;
+  const rawRemaining = naturalSpace - naturalAlertOuter - naturalPreviewOuter;
   if (rawRemaining >= minSingleLineHeight) {
     return {
+      alertOuterHeight: naturalAlertOuter,
+      attachmentErrorMaxHeight: null,
+      attachmentErrorMode: null,
       compactDockPadding: false,
       dockPaddingSaved: 0,
       editorAvailable: Math.floor(rawRemaining),
@@ -386,11 +408,19 @@ function allocateComposerDockBudget({
   const dockPaddingSaved = Math.max(0, maxDockPaddingSavings);
   const compactDockPadding = dockPaddingSaved > 0;
   const spaceAfterDock = naturalSpace + dockPaddingSaved;
-  if (spaceAfterDock - naturalPreviewOuter >= minSingleLineHeight) {
+  if (
+    spaceAfterDock - naturalAlertOuter - naturalPreviewOuter >=
+    minSingleLineHeight
+  ) {
     return {
+      alertOuterHeight: naturalAlertOuter,
+      attachmentErrorMaxHeight: null,
+      attachmentErrorMode: null,
       compactDockPadding,
       dockPaddingSaved,
-      editorAvailable: Math.floor(spaceAfterDock - naturalPreviewOuter),
+      editorAvailable: Math.floor(
+        spaceAfterDock - naturalAlertOuter - naturalPreviewOuter,
+      ),
       previewMarginBottom: null,
       previewMaxHeight: null,
       previewOuterHeight: naturalPreviewOuter,
@@ -404,9 +434,12 @@ function allocateComposerDockBudget({
     previewMarginBottom = COMPACT_PREVIEW_MARGIN_BOTTOM_PX;
   }
   const spaceAfterMargin =
-    spaceAfterDock - (naturalPreviewHeight + previewMargin);
+    spaceAfterDock - naturalAlertOuter - (naturalPreviewHeight + previewMargin);
   if (spaceAfterMargin >= minSingleLineHeight) {
     return {
+      alertOuterHeight: naturalAlertOuter,
+      attachmentErrorMaxHeight: null,
+      attachmentErrorMode: null,
       compactDockPadding,
       dockPaddingSaved,
       editorAvailable: Math.floor(spaceAfterMargin),
@@ -416,10 +449,44 @@ function allocateComposerDockBudget({
     };
   }
 
+  let alertOuterHeight = naturalAlertOuter;
+  let attachmentErrorMode: AttachmentErrorAllocationMode = null;
+  let attachmentErrorMaxHeight: number | null = null;
+  const maxPreviewSavings = Math.max(
+    0,
+    naturalPreviewHeight - MIN_PREVIEW_HEIGHT_PX,
+  );
+  if (
+    naturalAlertOuter > 0 &&
+    spaceAfterMargin + maxPreviewSavings < minSingleLineHeight
+  ) {
+    if (hasFailedAttachmentChip) {
+      attachmentErrorMode = "inline-in-chip";
+      alertOuterHeight = 0;
+    } else {
+      attachmentErrorMode = "compact-bar";
+      const minPreviewOuter =
+        Math.min(naturalPreviewHeight, MIN_PREVIEW_HEIGHT_PX) + previewMargin;
+      const budgetForBar = Math.floor(
+        spaceAfterDock - minPreviewOuter - minSingleLineHeight - 2,
+      );
+      attachmentErrorMaxHeight = Math.max(
+        22,
+        Math.min(Math.max(22, naturalAlertOuter - 8), budgetForBar),
+      );
+      alertOuterHeight = attachmentErrorMaxHeight + 2;
+    }
+  }
+
+  const spaceAfterAlert =
+    spaceAfterDock - alertOuterHeight - (naturalPreviewHeight + previewMargin);
   let previewHeight = naturalPreviewHeight;
   let previewMaxHeight: number | null = null;
-  if (naturalPreviewHeight > MIN_PREVIEW_HEIGHT_PX) {
-    const deficit = minSingleLineHeight - spaceAfterMargin;
+  if (
+    spaceAfterAlert < minSingleLineHeight &&
+    naturalPreviewHeight > MIN_PREVIEW_HEIGHT_PX
+  ) {
+    const deficit = minSingleLineHeight - spaceAfterAlert;
     previewHeight = Math.max(
       MIN_PREVIEW_HEIGHT_PX,
       Math.floor(naturalPreviewHeight - deficit),
@@ -428,11 +495,14 @@ function allocateComposerDockBudget({
   }
   const allocatedPreviewOuter = previewHeight + previewMargin;
   return {
+    alertOuterHeight,
+    attachmentErrorMaxHeight,
+    attachmentErrorMode,
     compactDockPadding,
     dockPaddingSaved,
     editorAvailable: Math.max(
       minSingleLineHeight,
-      Math.floor(spaceAfterDock - allocatedPreviewOuter),
+      Math.floor(spaceAfterDock - alertOuterHeight - allocatedPreviewOuter),
     ),
     previewMarginBottom,
     previewMaxHeight,
@@ -589,6 +659,16 @@ export function computeComposerViewportBudget(
   const box = textarea.closest<HTMLElement>(".message-composer-box");
   const previewStrip =
     box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+  const alertEl =
+    box?.querySelector<HTMLElement>(
+      '[data-composer-attachment-error="true"]',
+    ) ?? null;
+  const { currentOuter: currentAlertOuter, naturalOuter: naturalAlertOuter } =
+    measureAttachmentErrorOuterHeight(alertEl, win);
+  const hasFailedAttachmentChip = Boolean(
+    alertEl?.dataset.attachmentErrorSource !== "validation" &&
+    previewStrip?.querySelector('[data-attachment-failed="true"]'),
+  );
   let currentPreviewOuter = 0;
   let naturalPreviewHeight = 0;
   let naturalPreviewMargin = 0;
@@ -635,7 +715,10 @@ export function computeComposerViewportBudget(
 
   const naturalDockNonTextareaNonPreview = Math.max(
     0,
-    currentDockNonTextareaHeight - currentPreviewOuter + dockPaddingSavedNow,
+    currentDockNonTextareaHeight -
+      currentPreviewOuter -
+      currentAlertOuter +
+      dockPaddingSavedNow,
   );
   const jumpReserve = measureTimelineAndJumpReserve(roomSurface, win);
   const fixedOverhead =
@@ -648,15 +731,19 @@ export function computeComposerViewportBudget(
 
   const minSingleLineHeight = computeMinSingleLineEditorHeight(textarea, win);
   const allocation = allocateComposerDockBudget({
+    hasFailedAttachmentChip,
     maxDockPaddingSavings,
     minSingleLineHeight,
+    naturalAlertOuter,
     naturalPreviewHeight,
     naturalPreviewMargin,
     naturalSpace: naturalSpaceWithSafeSlot,
   });
   const allocationWithoutSafeSlot = allocateComposerDockBudget({
+    hasFailedAttachmentChip,
     maxDockPaddingSavings,
     minSingleLineHeight,
+    naturalAlertOuter,
     naturalPreviewHeight,
     naturalPreviewMargin,
     naturalSpace: naturalSpaceWithoutSafeSlot,
@@ -669,7 +756,9 @@ export function computeComposerViewportBudget(
     availableHeightWithoutSafeSlot: allocationWithoutSafeSlot.editorAvailable,
     minSingleLineHeight,
     rawAvailableHeight: Math.floor(
-      naturalSpaceWithSafeSlot - (naturalPreviewHeight + naturalPreviewMargin),
+      naturalSpaceWithSafeSlot -
+        naturalAlertOuter -
+        (naturalPreviewHeight + naturalPreviewMargin),
     ),
   };
 }

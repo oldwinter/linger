@@ -123,6 +123,7 @@ function createIsolatedBackend() {
   const messagePosts = [];
   const attachmentUploads = [];
   const threadCreations = [];
+  let uploadFailureMessage = null;
   let seqCounter = 100;
   let threadSeq = 0;
 
@@ -194,14 +195,18 @@ function createIsolatedBackend() {
     }
   };
 
-  const pushBurst = (prefix) => {
-    const seqs = [
-      appendAnotherMe(`${prefix}-1`, SYNTH_ARRIVAL_1),
-      appendAnotherMe(`${prefix}-2`, SYNTH_ARRIVAL_2),
-      appendAnotherMe(`${prefix}-3`, SYNTH_ARRIVAL_3),
-    ];
+  const pushArrivals = (prefix, count = 3) => {
+    const texts = [SYNTH_ARRIVAL_1, SYNTH_ARRIVAL_2, SYNTH_ARRIVAL_3].slice(
+      0,
+      count,
+    );
+    const seqs = texts.map((text, idx) =>
+      appendAnotherMe(`${prefix}-${idx + 1}`, text),
+    );
     for (const seq of seqs) emitHint(seq);
   };
+
+  const pushBurst = (prefix) => pushArrivals(prefix, 3);
 
   const resetBaseline = () => {
     const room = hub.rooms.find((r) => r.id === MOCK_ANOTHER_ME_ROOM_ID);
@@ -245,6 +250,20 @@ function createIsolatedBackend() {
         `/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/message-attachment-uploads`
     ) {
       await readBody(req);
+      if (uploadFailureMessage !== null) {
+        res.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+        });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "service_unavailable",
+              message: uploadFailureMessage,
+            },
+          }),
+        );
+        return true;
+      }
       const id = `synth-upload-${attachmentUploads.length + 1}`;
       attachmentUploads.push(id);
       res.writeHead(201, {
@@ -374,8 +393,12 @@ function createIsolatedBackend() {
     getThreadCreations: () => [...threadCreations],
     getUploads: () => [...attachmentUploads],
     handleApi,
+    pushArrivals,
     pushBurst,
     resetBaseline,
+    setUploadFailure: (message) => {
+      uploadFailureMessage = message;
+    },
     resetPosts: () => {
       messagePosts.length = 0;
     },
@@ -3238,5 +3261,463 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
     } finally {
       await context.close();
     }
+  }
+
+  // 13. R11: 503 upload-failure layout & Jump-to-Latest reachability regression.
+  //     Proves in the FAILED state (before retry!) via real filechooser, center
+  //     elementFromPoint, and natural mouse click that Jump-to-Latest never opens
+  //     the sidebar and scrolls to <= 1px from bottom, error details stay
+  //     accessible & keyboard-operable, retry/remove recover cleanly, and 420x340
+  //     + no-notice controls keep standard full alert presentation.
+  const LONG_SYNTH_503_ERROR =
+    "Synthetic offline: upstream attachment object storage gateway timed out while validating multipart payload across multiple lines";
+
+  const probeUploadFailureState = (page) =>
+    page.evaluate(() => {
+      const inspectEl = (el) => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        let left = Math.max(0, r.left);
+        let top = Math.max(0, r.top);
+        let right = Math.min(window.innerWidth, r.right);
+        let bottom = Math.min(window.innerHeight, r.bottom);
+        let cur = el.parentElement;
+        while (cur) {
+          const st = getComputedStyle(cur);
+          if (/(hidden|clip|auto|scroll)/.test(st.overflowX)) {
+            const pr = cur.getBoundingClientRect();
+            left = Math.max(left, pr.left);
+            right = Math.min(right, pr.right);
+          }
+          if (/(hidden|clip|auto|scroll)/.test(st.overflowY)) {
+            const pr = cur.getBoundingClientRect();
+            top = Math.max(top, pr.top);
+            bottom = Math.min(bottom, pr.bottom);
+          }
+          cur = cur.parentElement;
+        }
+        const visW = Math.max(0, right - left);
+        const visH = Math.max(0, bottom - top);
+        const area = Math.max(0, r.width) * Math.max(0, r.height);
+        const cx = Math.round(left + visW / 2);
+        const cy = Math.round(top + visH / 2);
+        const hit =
+          visW > 0 && visH > 0 ? document.elementFromPoint(cx, cy) : null;
+        return {
+          cx,
+          cy,
+          h: Math.round(r.height * 10) / 10,
+          hitLabel:
+            hit?.closest("button")?.getAttribute("aria-label") ??
+            hit?.tagName ??
+            null,
+          hitsSelf: Boolean(hit && (hit === el || el.contains(hit))),
+          top: Math.round(r.top * 10) / 10,
+          visFrac: area > 0 ? Number(((visW * visH) / area).toFixed(4)) : 0,
+        };
+      };
+      const tl = document.querySelector(".room-timeline");
+      const header = document.querySelector(".room-header");
+      const ta = document.querySelector(".room-composer-dock textarea");
+      const taCs = ta ? getComputedStyle(ta) : null;
+      const alertEl = document.querySelector(
+        '.message-composer-box [data-composer-attachment-error="true"]',
+      );
+      const failedChip = document.querySelector(
+        '.message-composer-box [data-attachment-failed="true"]',
+      );
+      const retryBtn = failedChip?.querySelector("button") ?? null;
+      const removeBtn = failedChip
+        ? (Array.from(failedChip.querySelectorAll("button")).at(-1) ?? null)
+        : null;
+      const sidebarOpen = Boolean(
+        document.querySelector(
+          '.panel-sidebar[data-open="true"], .room-list-drawer, [role="dialog"]',
+        ),
+      );
+      return {
+        alertHeight: alertEl
+          ? Math.round(alertEl.getBoundingClientRect().height * 10) / 10
+          : 0,
+        alertMode: alertEl?.getAttribute("data-compact-error-mode") ?? null,
+        alertText: alertEl?.textContent?.trim() ?? null,
+        bannerVisible: Boolean(
+          document.querySelector('[data-testid="another-me-arrived-banner"]'),
+        ),
+        headerBottom: header
+          ? Math.round(header.getBoundingClientRect().bottom * 10) / 10
+          : 0,
+        jump: inspectEl(document.querySelector("button[data-agent-working]")),
+        removeBtn: inspectEl(removeBtn),
+        retryBtn: inspectEl(retryBtn),
+        retryDescribedBy: retryBtn?.getAttribute("aria-describedby") ?? null,
+        retryTitle: retryBtn?.getAttribute("title") ?? null,
+        sidebarOpen,
+        taHeight: ta
+          ? Math.round(ta.getBoundingClientRect().height * 10) / 10
+          : 0,
+        taLineHeight: taCs ? Number.parseFloat(taCs.lineHeight) || 20 : 20,
+        taValue: ta?.value ?? "",
+        timelineDist: tl
+          ? Math.round(
+              Math.abs(tl.scrollHeight - tl.clientHeight - tl.scrollTop),
+            )
+          : 9999,
+        timelineHeight: tl
+          ? Math.round(tl.getBoundingClientRect().height * 10) / 10
+          : 0,
+      };
+    });
+
+  const selectFileViaRealChooser = async (page, interfaceMode, name, buf) => {
+    if (interfaceMode === "simple") {
+      await page
+        .locator('.room-composer-dock button[aria-haspopup="menu"]')
+        .first()
+        .click();
+      await page.waitForTimeout(120);
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        page.locator('[role="menuitem"]').first().click(),
+      ]);
+      await chooser.setFiles({ buffer: buf, mimeType: "image/png", name });
+    } else {
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        page.locator(".composer-attach-button").first().click(),
+      ]);
+      await chooser.setFiles({ buffer: buf, mimeType: "image/png", name });
+    }
+  };
+
+  const runUploadFailureScenario = async ({
+    arrivalCount,
+    desktopChrome = false,
+    errorMessage = "Synthetic offline",
+    expectStandardAlert = false,
+    height = 300,
+    interfaceMode = "simple",
+    label,
+    notificationPosition = "top-right",
+    replaceTwoToOneToTwo = false,
+    verifyRetryAndRemove = false,
+  }) => {
+    backend.resetBaseline();
+    backend.setUploadFailure(null);
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      desktopChrome,
+      interfaceMode,
+      notificationPosition,
+      viewport: { height, width: 420 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill("x");
+
+      if (replaceTwoToOneToTwo) {
+        const fileInput = page
+          .locator('.room-composer-dock input[type="file"]')
+          .first();
+        await fileInput.setInputFiles([
+          {
+            buffer: SYNTH_RECT_PNG_BUFFER,
+            mimeType: "image/png",
+            name: `synth-${label}-keep.png`,
+          },
+          {
+            buffer: SYNTH_RECT_PNG_ALT_BUFFER,
+            mimeType: "image/png",
+            name: `synth-${label}-drop.png`,
+          },
+        ]);
+        await expect(
+          page.locator('.message-composer-box [role="region"] img'),
+        ).toHaveCount(2, { timeout: 10_000 });
+      }
+
+      await page.evaluate(() => {
+        const tl = document.querySelector(".room-timeline");
+        if (tl) {
+          tl.scrollTop = 0;
+          tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      });
+      await expect(page.locator("button[data-agent-working]")).toBeVisible({
+        timeout: 5_000,
+      });
+
+      if (arrivalCount > 0) {
+        backend.pushArrivals(`r11-${label}`, arrivalCount);
+        await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible(
+          { timeout: 10_000 },
+        );
+        await page.waitForTimeout(250);
+      }
+
+      if (replaceTwoToOneToTwo) {
+        const secondItem = page
+          .locator('.message-composer-box [role="region"] > div')
+          .nth(1);
+        await secondItem.hover();
+        await page.waitForTimeout(120);
+        const rmBox = await secondItem.locator("button").last().boundingBox();
+        await page.mouse.click(
+          rmBox.x + rmBox.width / 2,
+          rmBox.y + rmBox.height / 2,
+        );
+        await expect(
+          page.locator('.message-composer-box [role="region"] img'),
+        ).toHaveCount(1, { timeout: 5_000 });
+        await page.waitForTimeout(150);
+      }
+
+      // Trigger real 503 failure via real filechooser!
+      backend.setUploadFailure(errorMessage);
+      await selectFileViaRealChooser(
+        page,
+        interfaceMode,
+        "synth-503.png",
+        SYNTH_RECT_PNG_REPLACEMENT_BUFFER,
+      );
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toBeVisible({ timeout: 10_000 });
+      await page.waitForTimeout(350);
+
+      // Verify FAILED STATE geometry, accessible error, & natural click on Jump-to-Latest BEFORE retry!
+      const failed = await probeUploadFailureState(page);
+      assert.ok(
+        failed.timelineHeight >= 48,
+        `${label}: timeline crushed in 503 failed state (${JSON.stringify(failed)})`,
+      );
+      assert.ok(
+        failed.taHeight >= failed.taLineHeight,
+        `${label}: textarea shorter than one line (${failed.taHeight} < ${failed.taLineHeight})`,
+      );
+      assert.equal(failed.taValue, "x", `${label}: draft text lost`);
+      assert.equal(
+        failed.bannerVisible,
+        arrivalCount > 0,
+        `${label}: notification visibility drifted`,
+      );
+      assert.ok(
+        failed.alertText?.includes(errorMessage),
+        `${label}: full error detail missing from role=alert (${failed.alertText})`,
+      );
+      assert.ok(
+        failed.retryDescribedBy && failed.retryTitle?.includes(errorMessage),
+        `${label}: failed chip missing accessible error linkage`,
+      );
+      assert.equal(
+        failed.retryBtn?.visFrac,
+        1,
+        `${label}: retry button clipped (${JSON.stringify(failed.retryBtn)})`,
+      );
+      assert.equal(
+        failed.retryBtn?.hitsSelf,
+        true,
+        `${label}: retry button occluded`,
+      );
+      assert.equal(
+        failed.removeBtn?.visFrac,
+        1,
+        `${label}: remove button clipped (${JSON.stringify(failed.removeBtn)})`,
+      );
+      assert.equal(
+        failed.removeBtn?.hitsSelf,
+        true,
+        `${label}: remove button occluded`,
+      );
+      if (expectStandardAlert) {
+        assert.equal(
+          failed.alertMode,
+          null,
+          `${label}: normal control should keep standard alert banner (${JSON.stringify(failed)})`,
+        );
+        assert.ok(
+          failed.alertHeight >= 28,
+          `${label}: standard alert height unexpectedly collapsed (${failed.alertHeight})`,
+        );
+      }
+      assert.ok(
+        failed.jump &&
+          failed.jump.visFrac === 1 &&
+          failed.jump.hitsSelf === true &&
+          failed.jump.top >= failed.headerBottom,
+        `${label}: Jump-to-Latest occluded in failed state (${JSON.stringify(failed)})`,
+      );
+
+      // Natural pointer click on Jump-to-Latest center in FAILED state:
+      // MUST NOT open sidebar and MUST jump timeline to <= 1px from bottom!
+      await page.mouse.click(failed.jump.cx, failed.jump.cy);
+      await expect(page.locator("button[data-agent-working]")).toBeHidden({
+        timeout: 5_000,
+      });
+      await expect
+        .poll(async () => (await probeUploadFailureState(page)).timelineDist, {
+          timeout: 5_000,
+        })
+        .toBeLessThanOrEqual(1);
+      assert.equal(
+        (await probeUploadFailureState(page)).sidebarOpen,
+        false,
+        `${label}: Jump-to-Latest click mistakenly opened sidebar!`,
+      );
+
+      // Verify keyboard Retry recovery (503 -> 201) & Remove recovery!
+      if (verifyRetryAndRemove) {
+        backend.setUploadFailure(null);
+        const retryLocator = page
+          .locator(
+            '.message-composer-box [data-attachment-failed="true"] button',
+          )
+          .first();
+        await retryLocator.focus();
+        await page.keyboard.press("Enter");
+        const expectedImgCount = replaceTwoToOneToTwo ? 2 : 1;
+        await expect(
+          page.locator('.message-composer-box [role="region"] img'),
+        ).toHaveCount(expectedImgCount, { timeout: 10_000 });
+        await expect(
+          page.locator(
+            '.message-composer-box [data-composer-attachment-error="true"]',
+          ),
+        ).toHaveCount(0, { timeout: 5_000 });
+
+        // Re-trigger 503 and verify Remove recovers cleanly
+        backend.setUploadFailure(errorMessage);
+        await selectFileViaRealChooser(
+          page,
+          interfaceMode,
+          "synth-503-remove.png",
+          SYNTH_RECT_PNG_BUFFER,
+        );
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toBeVisible({ timeout: 10_000 });
+        const rmState = await probeUploadFailureState(page);
+        assert.equal(
+          rmState.removeBtn?.hitsSelf,
+          true,
+          `${label}: re-failed chip remove button not reachable (${JSON.stringify(rmState.removeBtn)})`,
+        );
+        await page.mouse.click(rmState.removeBtn.cx, rmState.removeBtn.cy);
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toHaveCount(0, { timeout: 5_000 });
+        await expect(
+          page.locator(
+            '.message-composer-box [data-composer-attachment-error="true"]',
+          ),
+        ).toHaveCount(0, { timeout: 5_000 });
+      } else {
+        // Remove failed chip cleanly in every matrix combo
+        const rmState = await probeUploadFailureState(page);
+        assert.equal(
+          rmState.removeBtn?.hitsSelf,
+          true,
+          `${label}: re-failed chip remove button not reachable (${JSON.stringify(rmState.removeBtn)})`,
+        );
+        await page.mouse.click(rmState.removeBtn.cx, rmState.removeBtn.cy);
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toHaveCount(0, { timeout: 5_000 });
+      }
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
+    }
+  };
+
+  for (const scenario of [
+    {
+      arrivalCount: 1,
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-web-top-1alert-short",
+      verifyRetryAndRemove: true,
+    },
+    {
+      arrivalCount: 3,
+      errorMessage: LONG_SYNTH_503_ERROR,
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-web-top-3alerts-long",
+      verifyRetryAndRemove: true,
+    },
+    {
+      arrivalCount: 1,
+      height: 305,
+      interfaceMode: "simple",
+      label: "420x305-simple-web-top-1alert",
+    },
+    {
+      arrivalCount: 1,
+      expectStandardAlert: true,
+      height: 340,
+      interfaceMode: "simple",
+      label: "420x340-simple-web-top-normal-control",
+    },
+    {
+      arrivalCount: 0,
+      expectStandardAlert: true,
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-no-alert-short-control",
+    },
+    {
+      arrivalCount: 0,
+      errorMessage: LONG_SYNTH_503_ERROR,
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-no-alert-long",
+    },
+    {
+      arrivalCount: 3,
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-web-top-2to1to2-fail",
+      replaceTwoToOneToTwo: true,
+      verifyRetryAndRemove: true,
+    },
+    {
+      arrivalCount: 1,
+      height: 300,
+      interfaceMode: "expert",
+      label: "420x300-expert-web-top-1alert",
+    },
+    {
+      arrivalCount: 3,
+      desktopChrome: "inset",
+      height: 300,
+      interfaceMode: "expert",
+      label: "420x300-expert-desktop-bottom-3alerts",
+    },
+    {
+      arrivalCount: 3,
+      height: 300,
+      interfaceMode: "expert",
+      label: "420x300-expert-user-bottom-3alerts",
+      notificationPosition: "bottom",
+    },
+    {
+      arrivalCount: 3,
+      desktopChrome: "inset",
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-desktop-bottom-3alerts",
+    },
+    {
+      arrivalCount: 3,
+      height: 300,
+      interfaceMode: "simple",
+      label: "420x300-simple-user-bottom-3alerts",
+      notificationPosition: "bottom",
+    },
+  ]) {
+    await runUploadFailureScenario(scenario);
   }
 });

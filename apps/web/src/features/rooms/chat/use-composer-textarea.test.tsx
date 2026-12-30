@@ -1324,4 +1324,164 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     expect(handles[0]).toHaveAttribute("aria-valuemax", "220");
     expect(handles[1]).toHaveAttribute("aria-valuemax", "260");
   });
+
+  it("R11: folds failed upload alert into failed chip under tight space, uses compact-bar for standalone validation errors, restores cleanly on expand, and counts alert compression", () => {
+    let surfaceHeight = 300;
+    const renderAlertScene = (source: "failed-upload" | "validation") => (
+      <div className="app-work-surface" data-testid="work-surface">
+        <div className="contents" data-arrival-top-slot="">
+          <aside
+            className="another-me-arrived-safe-slot"
+            data-safe-slot="top"
+            data-testid="another-me-arrived-banner"
+          />
+        </div>
+        <div className="app-page-card">
+          <main className="app-room-surface" data-testid="room-surface">
+            <header className="room-header" data-testid="room-header" />
+            <div className="room-chat-column">
+              <div className="room-timeline" data-testid="room-timeline" />
+              <div className="room-composer-dock" data-testid="composer-dock">
+                <TestComposerHost
+                  body="x"
+                  previewSlot={
+                    <>
+                      <p
+                        data-attachment-error-source={source}
+                        data-composer-attachment-error="true"
+                        data-testid="attachment-alert"
+                        id="err-r11"
+                        role="alert"
+                        style={{ marginBottom: "8px" }}
+                      >
+                        synth-503.png: Synthetic offline
+                      </p>
+                      <div
+                        aria-label="Pending attachments"
+                        data-testid="preview-region"
+                        role="region"
+                        style={{ marginBottom: "8px" }}
+                      >
+                        <div
+                          data-attachment-failed="true"
+                          data-testid="failed-chip"
+                        >
+                          <button aria-describedby="err-r11" type="button">
+                            <span>synth-503.png</span>
+                            <span
+                              data-attachment-inline-error="true"
+                              data-testid="inline-error-text"
+                              style={{ display: "none" }}
+                            >
+                              {" · Synthetic offline"}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  }
+                />
+              </div>
+            </div>
+          </main>
+        </div>
+      </div>
+    );
+
+    const { getByTestId, rerender } = render(renderAlertScene("failed-upload"));
+    const workSurface = getByTestId("work-surface");
+    const safeSlot = getByTestId("another-me-arrived-banner");
+    const roomSurface = getByTestId("room-surface");
+    const header = getByTestId("room-header");
+    const dock = getByTestId("composer-dock");
+    const alertEl = getByTestId("attachment-alert");
+    const previewRegion = getByTestId("preview-region");
+    const failedChip = getByTestId("failed-chip");
+    const inlineErrorText = getByTestId("inline-error-text");
+    const textarea = screen.getByTestId<HTMLTextAreaElement>("composer-ta");
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 26,
+    });
+    vi.spyOn(workSurface, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, surfaceHeight, 420),
+    );
+    vi.spyOn(safeSlot, "getBoundingClientRect").mockReturnValue(
+      rect(0, 45, 420),
+    );
+    vi.spyOn(roomSurface, "getBoundingClientRect").mockImplementation(() =>
+      rect(45, surfaceHeight - 45, 420),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+      rect(45, 56, 420),
+    );
+    vi.spyOn(alertEl, "getBoundingClientRect").mockImplementation(() => {
+      if (alertEl.style.position === "absolute") return rect(0, 1, 1);
+      const mh = Number.parseFloat(alertEl.style.maxHeight);
+      return rect(0, mh > 0 ? mh : 36, 377);
+    });
+    vi.spyOn(previewRegion, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, 28, 377),
+    );
+    vi.spyOn(failedChip, "getBoundingClientRect").mockReturnValue(
+      rect(0, 28, 176),
+    );
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 26;
+      const aH =
+        alertEl.style.position === "absolute"
+          ? 0
+          : (Number.parseFloat(alertEl.style.maxHeight) || 36) +
+            (Number.parseFloat(alertEl.style.marginBottom) || 8);
+      const pMb = previewRegion.style.marginBottom
+        ? Number.parseFloat(previewRegion.style.marginBottom)
+        : 8;
+      const total = 86 + aH + 28 + pMb + taH;
+      return rect(surfaceHeight - total, total, 420);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 26;
+      return rect(0, taH, 377);
+    });
+
+    // At 300px with 45px top safe slot: failed upload folds into failed chip (0px alert footprint),
+    // keeps role="alert" full text accessible, shows inline error span, and records compression deficit!
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBe(
+      "inline-in-chip",
+    );
+    expect(alertEl.style.position).toBe("absolute");
+    expect(alertEl).toHaveTextContent("synth-503.png: Synthetic offline");
+    expect(inlineErrorText.style.display).toBe("inline");
+    expect(failedChip.style.maxWidth).toBe("100%");
+    expect(getComposerSafeSlotCompression(workSurface)).toBeGreaterThanOrEqual(
+      36,
+    );
+
+    // Re-measuring at 300px stays stably in inline-in-chip mode (zero oscillation).
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBe(
+      "inline-in-chip",
+    );
+
+    // Standalone validation error must NEVER be hidden behind an older failed chip:
+    // it compacts to a visible scrollable compact-bar instead.
+    rerender(renderAlertScene("validation"));
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBe("compact-bar");
+    expect(alertEl.style.position).toBe("");
+    expect(alertEl.style.overflowY).toBe("auto");
+    expect(inlineErrorText.style.display).toBe("none");
+
+    // Expanding to 350px restores the full standard alert banner & failed chip cleanly.
+    surfaceHeight = 350;
+    rerender(renderAlertScene("failed-upload"));
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBeNull();
+    expect(alertEl.style.position).toBe("");
+    expect(alertEl.style.maxHeight).toBe("");
+    expect(inlineErrorText.style.display).toBe("none");
+    expect(failedChip.style.maxWidth).toBe("");
+  });
 });

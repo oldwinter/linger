@@ -26,7 +26,9 @@ import {
   readComposerCustomHeight,
 } from "./chat-ux-lingerx/chat-ux-preferences";
 import {
+  applyAttachmentErrorAllocation,
   applyPreviewStripAllocation,
+  attachmentErrorNeedsAllocationSync,
   AUTO_COMPOSER_MAX_HEIGHT_PX,
   clearComposerSafeSlotCompression,
   clearRoomComposerMetrics,
@@ -75,6 +77,7 @@ export function useComposerTextarea({
   submitDraft,
   attachments: {
     addFiles,
+    attachmentError,
     attachmentIntentKeyRef,
     canAcceptFiles,
     replaceAttachment,
@@ -325,9 +328,9 @@ export function useComposerTextarea({
     text: visibleBody,
     textareaRef,
   });
-  const attachmentLayoutKey = selectedFiles
-    .map((item) => `${item.clientId}:${item.status}`)
-    .join("|");
+  const attachmentLayoutKey = `${attachmentError ?? ""}|${selectedFiles
+    .map((item) => `${item.clientId}:${item.status}:${item.error ?? ""}`)
+    .join("|")}`;
   useComposerTextareaLayout(
     body,
     bodyRef,
@@ -416,10 +419,13 @@ function useComposerTextareaLayout(
       const nextInterface = readInterface();
       const nextCssMax = readCssMaxHeight();
       const nextBudget = computeComposerViewportBudget(textarea);
+      const box = textarea.closest<HTMLElement>(".message-composer-box");
       const previewStrip =
-        textarea
-          .closest<HTMLElement>(".message-composer-box")
-          ?.querySelector<HTMLElement>('[role="region"]') ?? null;
+        box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+      const alertEl =
+        box?.querySelector<HTMLElement>(
+          '[data-composer-attachment-error="true"]',
+        ) ?? null;
       if (
         nextWidth === observedWidth &&
         nextInterface === observedInterface &&
@@ -430,6 +436,11 @@ function useComposerTextareaLayout(
         (nextBudget?.rawAvailableHeight ?? null) === observedRawAvailable &&
         !previewStripNeedsAllocationSync(
           previewStrip,
+          nextBudget ? nextBudget.allocation : null,
+        ) &&
+        !attachmentErrorNeedsAllocationSync(
+          box,
+          alertEl,
           nextBudget ? nextBudget.allocation : null,
         )
       ) {
@@ -445,10 +456,13 @@ function useComposerTextareaLayout(
             const nextCssMax = readCssMaxHeight();
             const nextInterface = readInterface();
             const nextBudget = computeComposerViewportBudget(textarea);
+            const box = textarea.closest<HTMLElement>(".message-composer-box");
             const previewStrip =
-              textarea
-                .closest<HTMLElement>(".message-composer-box")
-                ?.querySelector<HTMLElement>('[role="region"]') ?? null;
+              box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+            const alertEl =
+              box?.querySelector<HTMLElement>(
+                '[data-composer-attachment-error="true"]',
+              ) ?? null;
             if (
               entry.contentRect.width === observedWidth &&
               nextCssMax === observedCssMax &&
@@ -460,6 +474,11 @@ function useComposerTextareaLayout(
                 observedRawAvailable &&
               !previewStripNeedsAllocationSync(
                 previewStrip,
+                nextBudget ? nextBudget.allocation : null,
+              ) &&
+              !attachmentErrorNeedsAllocationSync(
+                box,
+                alertEl,
                 nextBudget ? nextBudget.allocation : null,
               )
             ) {
@@ -490,8 +509,13 @@ function useComposerTextareaLayout(
       const box = textarea.closest<HTMLElement>(".message-composer-box");
       const previewStrip =
         box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+      const alertEl =
+        box?.querySelector<HTMLElement>(
+          '[data-composer-attachment-error="true"]',
+        ) ?? null;
       setCompactDockPadding(dock, false);
       applyPreviewStripAllocation(previewStrip, null);
+      applyAttachmentErrorAllocation(box, alertEl, null);
       textarea.style.maxHeight = "";
       textarea.style.minHeight = "";
       setCompactEditorPadding(textarea, highlightContent, false);
@@ -564,6 +588,10 @@ function resizeComposer(
   const isRoomComposer = isMainRoomComposerTextarea(textarea);
   const previewStrip =
     box?.querySelector<HTMLElement>('[role="region"]') ?? null;
+  const alertEl =
+    box?.querySelector<HTMLElement>(
+      '[data-composer-attachment-error="true"]',
+    ) ?? null;
 
   // Snapshot prior visual state before clearing inline caps so an exception
   // during synchronous layout measurement rolls back cleanly instead of
@@ -597,6 +625,11 @@ function resizeComposer(
 
   setCompactDockPadding(dock, Boolean(budget?.allocation.compactDockPadding));
   applyPreviewStripAllocation(previewStrip, budget ? budget.allocation : null);
+  applyAttachmentErrorAllocation(
+    box,
+    alertEl,
+    budget ? budget.allocation : null,
+  );
 
   if (customHeight !== null) {
     const style = getComputedStyle(textarea);
@@ -638,6 +671,7 @@ function resizeComposer(
       recordComposerUncompressedDockVarHeight(
         textarea,
         budget.allocationWithoutSafeSlot.previewOuterHeight +
+          budget.allocationWithoutSafeSlot.alertOuterHeight +
           clampedWithoutSafeSlot -
           budget.allocationWithoutSafeSlot.dockPaddingSaved,
       );
@@ -710,6 +744,7 @@ function resizeComposer(
       recordComposerUncompressedDockVarHeight(
         textarea,
         budget.allocationWithoutSafeSlot.previewOuterHeight +
+          budget.allocationWithoutSafeSlot.alertOuterHeight +
           Math.min(baselineSingle, maximumHeightWithoutSafeSlot) -
           budget.allocationWithoutSafeSlot.dockPaddingSaved,
       );
@@ -779,6 +814,7 @@ function resizeComposer(
     recordComposerUncompressedDockVarHeight(
       textarea,
       budget.allocationWithoutSafeSlot.previewOuterHeight +
+        budget.allocationWithoutSafeSlot.alertOuterHeight +
         resolvedWithoutSafeSlot -
         budget.allocationWithoutSafeSlot.dockPaddingSaved,
     );

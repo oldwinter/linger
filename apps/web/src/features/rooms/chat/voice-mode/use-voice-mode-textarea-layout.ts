@@ -209,6 +209,7 @@ export function useVoiceModeTextareaLayout({
         recordComposerUncompressedDockVarHeight(
           textarea,
           budget.allocationWithoutSafeSlot.previewOuterHeight +
+            budget.allocationWithoutSafeSlot.alertOuterHeight +
             heightWithoutSafeSlot -
             budget.allocationWithoutSafeSlot.dockPaddingSaved,
         );
