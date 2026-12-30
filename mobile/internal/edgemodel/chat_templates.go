@@ -46,8 +46,17 @@ type FormattedChatPrompt struct {
 }
 
 var (
-	angleControlTagRe   = regexp.MustCompile(`(?i)<\s*(/?)\s*(start_of_turn|end_of_turn|bos|eos|think)\s*>`)
-	genericRoleHeaderRe = regexp.MustCompile(`(?im)^(\s*###\s*)(system|user|assistant)\s*:`)
+	chatLineBreakNormalizer = strings.NewReplacer(
+		"\r\n", "\n",
+		"\r", "\n",
+		"\v", "\n",
+		"\f", "\n",
+		"\u0085", "\n",
+		"\u2028", "\n",
+		"\u2029", "\n",
+	)
+	angleControlTagRe   = regexp.MustCompile(`(?i)<[\s\v\p{Zs}]*(/?)[\s\v\p{Zs}]*(start_of_turn|end_of_turn|bos|eos|think)[\s\v\p{Zs}]*>`)
+	genericRoleHeaderRe = regexp.MustCompile(`(?im)^([ \t\p{Zs}]*###[\s\p{Zs}]*)(system|user|assistant)[\s\p{Zs}]*:`)
 	llamaBackendNoiseRe = regexp.MustCompile(`(?i)llama(?:[._-]?cpp)`)
 	qwen3HintRe         = regexp.MustCompile(`(?i)qwen[-_\s]?3(?:\b|[._-]|[0-9])`)
 	closedThinkBlockRe  = regexp.MustCompile(`(?is)^\s*<think>.*?</think>\s*`)
@@ -150,20 +159,38 @@ func StopSequencesForFamily(family ChatTemplateFamily) []string {
 // bytes inside untrusted text so prompt/transcript content cannot spoof role
 // boundaries across Qwen (ChatML), Gemma, Llama 3, Phi, or Generic templates:
 //  1. NUL bytes (\x00) are stripped first so split tokens cannot reassemble.
-//  2. Pipe-delimited special tokens ("<|" and "|>") become "< |" and "| >" in a
-//     single non-collapsible pass (neutralizing <|im_start|>, <|im_end|>,
-//     <|endoftext|>, <|begin_of_text|>, <|start_header_id|>, <|end_header_id|>,
-//     <|eot_id|>, <|end_of_text|>, <|system|>, <|user|>, <|assistant|>, <|end|>).
-//  3. Gemma and reasoning angle-bracket tags (<start_of_turn>, <end_of_turn>,
+//  2. Line terminators (\r\n, bare \r, \v, \f, NEL \u0085, LS \u2028, PS \u2029) are
+//     normalized to \n before line-anchored role-header checks so non-LF line
+//     breaks cannot bypass (?m)^ matching.
+//  3. Pipe-delimited special tokens ("<|" and "|>") become "< |" and "| >"
+//     (neutralizing <|im_start|>, <|im_end|>, <|endoftext|>, <|begin_of_text|>,
+//     <|start_header_id|>, <|end_header_id|>, <|eot_id|>, <|end_of_text|>,
+//     <|system|>, <|user|>, <|assistant|>, <|end|>).
+//  4. Gemma and reasoning angle-bracket tags (<start_of_turn>, <end_of_turn>,
 //     <bos>, <eos>, <think>, </think>) become square-bracketed literals
 //     ([start_of_turn], [end_of_turn], [bos], [eos], [think], [/think]).
-//  4. Line-leading Generic role headers ("### System:", "### User:",
-//     "### Assistant:") become "### [System]:", etc.
+//  5. Line-leading Generic role headers ("### System:", "### User:",
+//     "### Assistant:", with optional horizontal whitespace) become
+//     "### [System]:", etc.
+//  6. Token neutralization repeats to a bounded fixpoint so neutralizing one
+//     marker cannot expose or splice together another boundary marker.
 func SanitizeChatContent(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	s := strings.ReplaceAll(raw, "\x00", "")
+	s = chatLineBreakNormalizer.Replace(s)
+	for range 4 {
+		next := sanitizeChatTokensPass(s)
+		if next == s {
+			return s
+		}
+		s = next
+	}
+	return s
+}
+
+func sanitizeChatTokensPass(s string) string {
 	s = strings.ReplaceAll(s, "<|", "< |")
 	s = strings.ReplaceAll(s, "|>", "| >")
 	s = angleControlTagRe.ReplaceAllStringFunc(s, func(match string) string {

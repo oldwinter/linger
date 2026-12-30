@@ -45,3 +45,48 @@ func (d workspaceDB) Transaction(ctx context.Context, stmts []Statement) error {
 	}
 	return d.DB.Transaction(ctx, stmts)
 }
+
+func (d workspaceDB) runTx(ctx context.Context, fn func(tx txSession) error) error {
+	if !d.current(ctx) {
+		return context.Canceled
+	}
+	runner, ok := d.DB.(txRunner)
+	if !ok {
+		return runBufferedTx(ctx, d, fn)
+	}
+	return runner.runTx(ctx, func(tx txSession) error {
+		if !d.current(ctx) {
+			return context.Canceled
+		}
+		if err := fn(workspaceTx{tx: tx, current: d.current}); err != nil {
+			return err
+		}
+		if !d.current(ctx) {
+			return context.Canceled
+		}
+		return nil
+	})
+}
+
+type workspaceTx struct {
+	tx      txSession
+	current func(context.Context) bool
+}
+
+func (t workspaceTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	if !t.current(ctx) {
+		return Rows{}, context.Canceled
+	}
+	rows, err := t.tx.Query(ctx, sql, args...)
+	if !t.current(ctx) {
+		return Rows{}, context.Canceled
+	}
+	return rows, err
+}
+
+func (t workspaceTx) Execute(ctx context.Context, sql string, args ...any) error {
+	if !t.current(ctx) {
+		return context.Canceled
+	}
+	return t.tx.Execute(ctx, sql, args...)
+}
