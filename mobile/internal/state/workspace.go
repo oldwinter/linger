@@ -184,8 +184,20 @@ func (s *AppStore) openWorkspace(ctx context.Context, scope, tenant string) (*ca
 	if scope == "" {
 		return nil, errors.New("state: workspace owner unavailable")
 	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return nil, context.Canceled
+	}
 	if err := s.waitClosingWorkspaceScope(ctx, scope); err != nil {
 		return nil, err
+	}
+	s.mu.RLock()
+	closed = s.closed
+	s.mu.RUnlock()
+	if closed {
+		return nil, context.Canceled
 	}
 	path := ":memory:"
 	if s.dataDir != "" {
@@ -223,7 +235,25 @@ func (s *AppStore) bindWorkspaceSession(
 	expectedSession OutboxSession,
 ) (OutboxSession, bool, error) {
 	s.workspaceMu.Lock()
-	defer s.workspaceMu.Unlock()
+	session, superseded, postTD, needPrefsFlush, err := s.bindWorkspaceSessionUnderLock(ctx, client, gen, seq, me, tenant, expectedSession)
+	s.workspaceMu.Unlock()
+	if postTD.hasWork() {
+		_ = s.finishWorkspaceTeardown(postTD)
+	}
+	if needPrefsFlush {
+		s.flushConfigPrefsOrDefer()
+	}
+	return session, superseded, err
+}
+
+func (s *AppStore) bindWorkspaceSessionUnderLock(
+	ctx context.Context,
+	client *api.Client,
+	gen, seq uint64,
+	me *api.CurrentIdentity,
+	tenant string,
+	expectedSession OutboxSession,
+) (OutboxSession, bool, workspaceTeardown, bool, error) {
 	var canResumeOffline bool
 	if me == nil {
 		s.mu.RLock()
@@ -238,41 +268,40 @@ func (s *AppStore) bindWorkspaceSession(
 	h, ok := s.cfg.ActiveHost()
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
-		return OutboxSession{}, false, err
+		return OutboxSession{}, false, workspaceTeardown{}, false, err
 	}
-	if !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked {
+	if s.closed || !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked {
 		s.mu.Unlock()
-		return OutboxSession{}, false, context.Canceled
+		return OutboxSession{}, false, workspaceTeardown{}, false, context.Canceled
 	}
 	if seq < s.appliedRefreshSeq {
 		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, gen, client, expectedSession)
 		s.mu.Unlock()
-		return sess, true, supErr
+		return sess, true, workspaceTeardown{}, false, supErr
 	}
 	account := h.AccountID
 	needPrefsFlush := false
 	if me == nil {
 		if !s.selectionCurrentLocked(ctx) || s.phase == PhaseExpired || s.workspaceScope != "" || (!s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) && !canResumeOffline) {
 			s.mu.Unlock()
-			return OutboxSession{}, false, context.Canceled
+			return OutboxSession{}, false, workspaceTeardown{}, false, context.Canceled
 		}
 		tenant = h.TenantID
 	} else {
 		account = strings.TrimSpace(me.Account.ID)
 		if account == "" {
 			s.mu.Unlock()
-			return OutboxSession{}, false, errors.New("state: account identity unavailable")
+			return OutboxSession{}, false, workspaceTeardown{}, false, errors.New("state: account identity unavailable")
 		}
 		if seq < s.observedIdentitySeq && s.observedAccountID != account {
 			s.mu.Unlock()
-			return OutboxSession{}, false, context.Canceled
+			return OutboxSession{}, false, workspaceTeardown{}, false, context.Canceled
 		}
 		current, idChanged := s.cfg.UpdateActiveHostIdentityInMemory(h.ID, account, tenant)
 		if !current {
 			_, td := s.expireWorkspaceDeferredLocked()
 			s.mu.Unlock()
-			_ = s.finishWorkspaceTeardown(td)
-			return OutboxSession{}, false, context.Canceled
+			return OutboxSession{}, false, td, false, context.Canceled
 		}
 		if idChanged {
 			needPrefsFlush = true
@@ -283,10 +312,7 @@ func (s *AppStore) bindWorkspaceSession(
 	scope := config.WorkspaceScope(h, account, tenant)
 	if scope == "" {
 		s.mu.Unlock()
-		if needPrefsFlush {
-			s.flushConfigPrefsOrDefer()
-		}
-		return OutboxSession{}, false, context.Canceled
+		return OutboxSession{}, false, workspaceTeardown{}, needPrefsFlush, context.Canceled
 	}
 	changed := s.workspaceScope != scope
 	var prevTD workspaceTeardown
@@ -348,39 +374,36 @@ func (s *AppStore) bindWorkspaceSession(
 	if changed && prevTD.oldCache != nil {
 		_ = s.finishWorkspaceTeardown(prevTD)
 	}
-	if needPrefsFlush {
-		s.flushConfigPrefsOrDefer()
-	}
 	if !open {
-		return boundSession, false, nil
+		return boundSession, false, workspaceTeardown{}, needPrefsFlush, nil
 	}
 	cs, err := s.openWorkspace(ctx, scope, tenant)
 	if err != nil {
 		if ctx.Err() != nil {
-			return OutboxSession{}, false, ctx.Err()
+			return OutboxSession{}, false, workspaceTeardown{}, needPrefsFlush, ctx.Err()
 		}
 		// Online work remains available without storage; verify this bind
 		// was not superseded while openWorkspace ran.
 		s.mu.RLock()
-		if s.workspaceGen != epoch || s.connGen != gen || s.client != client || ctx.Err() != nil {
+		if s.closed || s.workspaceGen != epoch || s.connGen != gen || s.client != client || ctx.Err() != nil {
 			s.mu.RUnlock()
-			return OutboxSession{}, false, context.Canceled
+			return OutboxSession{}, false, workspaceTeardown{}, needPrefsFlush, context.Canceled
 		}
 		boundSession = s.outboxSessionLocked()
 		s.mu.RUnlock()
-		return boundSession, false, nil
+		return boundSession, false, workspaceTeardown{}, needPrefsFlush, nil
 	}
 	s.mu.Lock()
-	if s.workspaceGen != epoch || s.connGen != gen || ctx.Err() != nil {
+	if s.closed || s.workspaceGen != epoch || s.connGen != gen || ctx.Err() != nil {
 		s.mu.Unlock()
 		_ = cs.Close()
-		return OutboxSession{}, false, context.Canceled
+		return OutboxSession{}, false, workspaceTeardown{}, needPrefsFlush, context.Canceled
 	}
 	s.cacheStore = cs
 	boundSession = s.outboxSessionLocked()
 	s.mu.Unlock()
 	s.hydrateFromCache(ctx, cs, tenant)
-	return boundSession, false, nil
+	return boundSession, false, workspaceTeardown{}, needPrefsFlush, nil
 }
 
 func (s *AppStore) resumeOffline(ctx context.Context, client *api.Client, gen uint64, h config.HostProfile) {
@@ -696,6 +719,7 @@ func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) 
 	streamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.sseStreamGen++
 	s.mu.Unlock()
 	if streamCancel != nil {
 		streamCancel()

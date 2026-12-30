@@ -333,6 +333,7 @@ func (s *AppStore) enqueueMessageOutbox(
 // and never touching cacheWriteMu).
 func (s *AppStore) drainMessageOutboxItems(
 	ctx context.Context,
+	scope string,
 	cs *cache.Store,
 	matchFn func(cache.OutboxItem) bool,
 	sendFn func(context.Context, cache.OutboxItem) error,
@@ -359,7 +360,7 @@ func (s *AppStore) drainMessageOutboxItems(
 		if ctx.Err() != nil {
 			return sent, ctx.Err()
 		}
-		if handled, skip, itemErr, fatalErr := s.resolvePendingOutboxAccounting(cs, item, onAck); handled {
+		if handled, skip, itemErr, fatalErr := s.resolvePendingOutboxAccounting(scope, cs, item, onAck); handled {
 			if fatalErr != nil {
 				return sent, fatalErr
 			}
@@ -395,6 +396,9 @@ func (s *AppStore) drainMessageOutboxItems(
 				}
 				lastErr = sendErr
 				continue
+			}
+			if ctx.Err() != nil && (errors.Is(sendErr, context.Canceled) || errors.Is(sendErr, context.DeadlineExceeded)) {
+				return sent, sendErr
 			}
 			exhausted, _, dbErr := s.recordOutboxTransientFailure(ctx, cs, item, sendErr, onAck)
 			if dbErr != nil {

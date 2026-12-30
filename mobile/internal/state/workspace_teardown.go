@@ -9,6 +9,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
@@ -33,6 +34,15 @@ type workspaceTeardown struct {
 	scope           string
 	closeDone       chan struct{}
 	needsPrefsFlush bool
+}
+
+type pendingSecretOp struct {
+	hostID      string
+	addedAt     time.Time
+	connGen     uint64
+	secret      string
+	noisePriv   []byte
+	updateProof bool
 }
 
 func (t workspaceTeardown) hasWork() bool {
@@ -104,6 +114,24 @@ func (s *AppStore) waitClosingWorkspaceScope(ctx context.Context, scope string) 
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+}
+
+func (s *AppStore) waitAllClosingWorkspaceScopes() {
+	for {
+		s.mu.RLock()
+		var waitCh chan struct{}
+		for _, waiters := range s.closingWorkspaceScopes {
+			if len(waiters) > 0 {
+				waitCh = waiters[0]
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if waitCh == nil {
+			return
+		}
+		<-waitCh
 	}
 }
 
@@ -350,7 +378,7 @@ func (s *AppStore) finishWorkspaceTeardownSync(td workspaceTeardown) error {
 }
 
 func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, shouldNotify bool) (runNow bool) {
-	if s.drainDepth > 0 {
+	if s.drainDepth > 0 && !s.closed {
 		for _, td := range teardowns {
 			if td.oldCache != nil {
 				s.pendingPostDrainTeardowns = append(s.pendingPostDrainTeardowns, td)
@@ -367,14 +395,46 @@ func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, s
 	return true
 }
 
+func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp) (needPrefsFlush bool) {
+	if s.cfg == nil || len(ops) == 0 {
+		return false
+	}
+	for _, op := range ops {
+		saved, ok := s.cfg.Host(op.hostID)
+		if !ok || (!op.addedAt.IsZero() && !saved.AddedAt.Equal(op.addedAt)) {
+			continue
+		}
+		if s.cfg.SaveSecret(op.hostID, op.secret) != nil {
+			continue
+		}
+		if !op.updateProof {
+			continue
+		}
+		s.mu.Lock()
+		active, activeOK := s.cfg.ActiveHost()
+		if !s.closed && activeOK && active.ID == op.hostID &&
+			(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
+			s.connGen == op.connGen && s.identityHostID == op.hostID &&
+			s.phase != PhaseExpired && s.outboxSessionLocked().Verified {
+			s.workspaceKey = config.BindCredentials(op.secret, op.noisePriv)
+			s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
+			needPrefsFlush = true
+		}
+		s.mu.Unlock()
+	}
+	return needPrefsFlush
+}
+
 func (s *AppStore) flushPostDrainEffects() {
 	s.mu.Lock()
-	if s.drainDepth > 0 {
+	if s.drainDepth > 0 && !s.closed {
 		s.mu.Unlock()
 		return
 	}
 	teardowns := s.pendingPostDrainTeardowns
 	s.pendingPostDrainTeardowns = nil
+	secrets := s.pendingPostDrainSecrets
+	s.pendingPostDrainSecrets = nil
 	needFlush := s.pendingPostDrainPrefsFlush
 	needNotify := s.pendingPostDrainNotify
 	s.pendingPostDrainPrefsFlush = false
@@ -392,6 +452,9 @@ func (s *AppStore) flushPostDrainEffects() {
 			needFlush = true
 		}
 	}
+	if s.flushPendingSecretOps(secrets) {
+		needFlush = true
+	}
 	if needFlush && s.cfg != nil {
 		_ = s.cfg.FlushPrefs()
 	}
@@ -400,9 +463,37 @@ func (s *AppStore) flushPostDrainEffects() {
 	}
 }
 
+func (s *AppStore) flushPostDrainEffectsForClose() {
+	s.mu.Lock()
+	teardowns := s.pendingPostDrainTeardowns
+	s.pendingPostDrainTeardowns = nil
+	secrets := s.pendingPostDrainSecrets
+	s.pendingPostDrainSecrets = nil
+	s.pendingPostDrainPrefsFlush = false
+	s.pendingPostDrainNotify = false
+	s.mu.Unlock()
+
+	for _, td := range teardowns {
+		_ = s.finishWorkspaceTeardownSync(td)
+	}
+	s.flushPendingSecretOps(secrets)
+	s.waitAllClosingWorkspaceScopes()
+}
+
+func (s *AppStore) notifyOrDefer() {
+	s.mu.Lock()
+	if s.drainDepth > 0 && !s.closed {
+		s.pendingPostDrainNotify = true
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.notify()
+}
+
 func (s *AppStore) flushConfigPrefsOrDefer() {
 	s.mu.Lock()
-	if s.drainDepth > 0 {
+	if s.drainDepth > 0 && !s.closed {
 		s.pendingPostDrainPrefsFlush = true
 		s.mu.Unlock()
 		return
@@ -486,6 +577,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 					streamCancel = s.streamCancel
 					s.streamCancel = nil
 					s.stream = nil
+					s.sseStreamGen++
 					shouldNotify = true
 				}
 			}
@@ -517,6 +609,7 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 	streamCancel = s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.sseStreamGen++
 	runNow = s.deferOrFinishTeardownsLocked(teardowns, true)
 	s.mu.Unlock()
 	if streamCancel != nil {
@@ -528,4 +621,77 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 		}
 		s.notify()
 	}
+}
+
+// applyRealtimeState updates connection state from an SSE lifecycle transition
+// and emits a UI notify only when visible state actually changed, avoiding
+// redundant full-screen repaints on repeated reconnect backoff ticks.
+func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realtime.StreamState, err error) bool {
+	return s.applyRealtimeStateForStream(ctx, gen, 0, st, err)
+}
+
+func (s *AppStore) applyRealtimeStateForStream(ctx context.Context, gen, streamGen uint64, st realtime.StreamState, err error) bool {
+	s.mu.Lock()
+	if s.connGen != gen || s.phase == PhaseExpired {
+		s.mu.Unlock()
+		return false
+	}
+	if streamGen != 0 && (ctx.Err() != nil || s.sseStreamGen != streamGen) {
+		s.mu.Unlock()
+		return false
+	}
+	prevSSE := s.sseState
+	prevPhase := s.phase
+	prevOffline := s.offlineViewingCache
+	prevErr := s.transientError
+	s.sseState = st
+	if s.online && prevSSE == realtime.StateConnected && !s.recheckIdentity && (st == realtime.StateReconnecting || st == realtime.StatePaused || st == realtime.StateDisconnected) {
+		s.pauseWorkspaceLocked()
+	}
+	needHydrate := false
+	var td workspaceTeardown
+	switch st {
+	case realtime.StateConnected:
+		// Some older hosts omit stream.resync. Catch up once per reconnect here.
+		needHydrate = s.recheckIdentity || s.phase != PhaseConnected || (s.streamSeen && prevSSE != realtime.StateConnected)
+		s.streamSeen = true
+		s.phase = PhaseConnected
+		s.offlineViewingCache = false
+		s.transientError = ""
+	case realtime.StateReconnecting:
+		s.phase = PhaseReconnecting
+		if err != nil {
+			s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
+		}
+	case realtime.StateExpired:
+		s.invalidateRefreshLocked()
+		_, td = s.expireWorkspaceDeferredLocked()
+		s.transientError = i18n.T("state.toast.session_expired")
+	}
+	changed := s.sseState != prevSSE ||
+		s.phase != prevPhase ||
+		s.offlineViewingCache != prevOffline ||
+		s.transientError != prevErr
+	if st == realtime.StateConnected && needHydrate {
+		s.beginBackgroundDrainLocked()
+	}
+	runNow := true
+	if td.hasWork() {
+		runNow = s.deferOrFinishTeardownsLocked([]workspaceTeardown{td}, changed)
+	} else if changed && s.drainDepth > 0 && !s.closed {
+		s.pendingPostDrainNotify = true
+		runNow = false
+	}
+	s.mu.Unlock()
+	if st == realtime.StateConnected && needHydrate {
+		s.scheduleCoalescedRefresh(ctx, gen)
+		s.endBackgroundDrain()
+	}
+	if runNow {
+		_ = s.finishWorkspaceTeardown(td)
+		if changed {
+			s.notify()
+		}
+	}
+	return changed
 }

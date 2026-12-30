@@ -19,12 +19,17 @@ type outboxAttemptAccountedError struct {
 func (e outboxAttemptAccountedError) Error() string { return e.err.Error() }
 func (e outboxAttemptAccountedError) Unwrap() error { return e.err }
 
+type outboxAccountingKey struct {
+	scope  string
+	itemID int64
+}
+
 // pendingOutboxAccounting records a failed SQLite ACK/attempt accounting write
 // for an outbox item after an already-observed server failure (such as a 1-shot
-// ACK DELETE fault). Re-entrant or subsequent drains resolve this barrier first
-// before issuing any network GET preflight or POST for the item.
+// ACK DELETE fault). Keyed by canonical workspaceScope so disconnect + relogin
+// into the same workspace still enforces the barrier before any network GET or
+// POST for the item.
 type pendingOutboxAccounting struct {
-	cache     *cache.Store
 	permanent bool
 	origErr   error
 }
@@ -80,46 +85,59 @@ func (s *AppStore) recordOutboxTransientFailure(
 	return false, false, markErr
 }
 
-func (s *AppStore) recordUnresolvedOutboxAccounting(cs *cache.Store, itemID int64, permanent bool, origErr error) {
-	if cs == nil || itemID <= 0 {
+func (s *AppStore) recordUnresolvedOutboxAccounting(scope string, itemID int64, permanent bool, origErr error) {
+	if scope == "" || itemID <= 0 {
 		return
 	}
 	s.outboxMu.Lock()
 	if s.outboxUnresolvedAccounting == nil {
-		s.outboxUnresolvedAccounting = map[int64]pendingOutboxAccounting{}
+		s.outboxUnresolvedAccounting = map[outboxAccountingKey]pendingOutboxAccounting{}
 	}
-	s.outboxUnresolvedAccounting[itemID] = pendingOutboxAccounting{
-		cache:     cs,
+	s.outboxUnresolvedAccounting[outboxAccountingKey{scope: scope, itemID: itemID}] = pendingOutboxAccounting{
 		permanent: permanent,
 		origErr:   origErr,
 	}
 	s.outboxMu.Unlock()
 }
 
-func (s *AppStore) clearUnresolvedOutboxAccounting(itemID int64) {
-	if itemID <= 0 {
+func (s *AppStore) clearUnresolvedOutboxAccounting(scope string, itemID int64) {
+	if scope == "" || itemID <= 0 {
 		return
 	}
 	s.outboxMu.Lock()
-	delete(s.outboxUnresolvedAccounting, itemID)
+	delete(s.outboxUnresolvedAccounting, outboxAccountingKey{scope: scope, itemID: itemID})
+	s.outboxMu.Unlock()
+}
+
+func (s *AppStore) clearUnresolvedOutboxAccountingForScope(scope string) {
+	if scope == "" {
+		return
+	}
+	s.outboxMu.Lock()
+	for k := range s.outboxUnresolvedAccounting {
+		if k.scope == scope {
+			delete(s.outboxUnresolvedAccounting, k)
+		}
+	}
 	s.outboxMu.Unlock()
 }
 
 // resolvePendingOutboxAccounting completes any unresolved SQLite ACK or attempt
-// accounting barrier for item BEFORE drainMessageOutboxItems issues any network
-// preflight GET or POST. If completion fails again, it fails closed with
-// fatalErr so the item is never replayed or POSTed.
+// accounting barrier for (scope, item.ID) BEFORE drainMessageOutboxItems issues
+// any network preflight GET or POST. If completion fails again, it fails closed
+// with fatalErr so the item is never replayed or POSTed.
 func (s *AppStore) resolvePendingOutboxAccounting(
+	scope string,
 	cs *cache.Store,
 	item cache.OutboxItem,
 	onAck func(cache.OutboxItem),
 ) (handled bool, skip bool, lastItemErr error, fatalErr error) {
-	s.outboxMu.Lock()
-	pending, ok := s.outboxUnresolvedAccounting[item.ID]
-	if ok && pending.cache != cs {
-		delete(s.outboxUnresolvedAccounting, item.ID)
-		ok = false
+	if scope == "" {
+		return false, false, nil, nil
 	}
+	key := outboxAccountingKey{scope: scope, itemID: item.ID}
+	s.outboxMu.Lock()
+	pending, ok := s.outboxUnresolvedAccounting[key]
 	s.outboxMu.Unlock()
 	if !ok {
 		return false, false, nil, nil
@@ -130,14 +148,14 @@ func (s *AppStore) resolvePendingOutboxAccounting(
 		if ackErr := s.ackOutboxItem(accCtx, cs, item, onAck); ackErr != nil {
 			return true, false, nil, ackErr
 		}
-		s.clearUnresolvedOutboxAccounting(item.ID)
+		s.clearUnresolvedOutboxAccounting(scope, item.ID)
 		return true, true, pending.origErr, nil
 	}
 	exhausted, missing, dbErr := s.recordOutboxTransientFailure(accCtx, cs, item, pending.origErr, onAck)
 	if dbErr != nil {
 		return true, false, nil, dbErr
 	}
-	s.clearUnresolvedOutboxAccounting(item.ID)
+	s.clearUnresolvedOutboxAccounting(scope, item.ID)
 	if exhausted || missing {
 		return true, true, pending.origErr, nil
 	}

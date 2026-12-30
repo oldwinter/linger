@@ -479,14 +479,22 @@ func (s *AppStore) closeContext() context.Context {
 }
 
 // Close disconnects the active session, stops background discovery and push bridge,
-// cancels pending sync timers and HTTP requests, and waits for in-flight sidebar
-// organization sync goroutines to exit cleanly.
+// cancels pending sync timers and HTTP requests, steals and flushes any deferred
+// post-drain workspace teardowns, pending secret updates, and config preference
+// mutations, and waits for in-flight background goroutines to exit cleanly.
 func (s *AppStore) Close() {
 	s.mu.Lock()
+	s.closed = true
 	cancel := s.closeCancel
 	s.pausedTargetOutbox = nil
 	s.committedOutboxItems = nil
 	s.committedOutboxOrder = nil
+	stolenTeardowns := s.pendingPostDrainTeardowns
+	s.pendingPostDrainTeardowns = nil
+	s.pendingPostDrainPrefsFlush = false
+	s.pendingPostDrainNotify = false
+	stolenSecrets := s.pendingPostDrainSecrets
+	s.pendingPostDrainSecrets = nil
 	s.mu.Unlock()
 	s.retractedEmitMu.Lock()
 	s.retractedEmitQueue = nil
@@ -498,6 +506,15 @@ func (s *AppStore) Close() {
 	s.StopPushBridge()
 	s.closeEdgeStreams()
 	s.Disconnect()
+	for _, td := range stolenTeardowns {
+		_ = s.finishWorkspaceTeardownSync(td)
+	}
+	s.flushPendingSecretOps(stolenSecrets)
+	s.waitAllClosingWorkspaceScopes()
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()
+	s.flushPostDrainEffectsForClose()
+	if s.cfg != nil {
+		_ = s.cfg.FlushPrefs()
+	}
 }

@@ -355,6 +355,14 @@ func (s *AppStore) preflightOutboxQuotes(
 			interrupted       bool
 		)
 		for idx, targetID := range pendingTargets {
+			if callerErr := callerCtx.Err(); callerErr != nil {
+				firstCheckErr = callerErr
+				break
+			}
+			if dCtx.Err() != nil {
+				stopDrain = true
+				break
+			}
 			checked, checkErr := session.Client.GetMessage(*sendCtx, roomID, targetID)
 			if *sendEntry != nil && (*sendEntry).retracted.Load() {
 				interrupted = true
@@ -397,6 +405,14 @@ func (s *AppStore) preflightOutboxQuotes(
 				if !stillExists {
 					break
 				}
+				if callerErr := callerCtx.Err(); callerErr != nil {
+					firstCheckErr = callerErr
+					break
+				}
+				if dCtx.Err() != nil {
+					stopDrain = true
+					break
+				}
 				if remaining := pendingTargets[idx+1:]; len(remaining) > 0 {
 					id, nextCtx, entry, alreadyRetracted := s.registerInFlightSend(dCtx, roomID, remaining)
 					if alreadyRetracted {
@@ -411,6 +427,8 @@ func (s *AppStore) preflightOutboxQuotes(
 			}
 			checkedOK[targetID] = true
 		}
+		isCallerCancel := firstCheckErr != nil &&
+			(errors.Is(firstCheckErr, context.Canceled) || errors.Is(firstCheckErr, context.DeadlineExceeded))
 		if len(pendingEffects) > 0 {
 			cleanupSend()
 			var (
@@ -440,17 +458,17 @@ func (s *AppStore) preflightOutboxQuotes(
 				}
 			}
 			var accountedErr error
-			if firstCheckErr != nil && !stopDrain {
+			if firstCheckErr != nil && !stopDrain && !isCallerCancel {
 				accCtx := s.closeContext()
 				if errors.Is(firstCheckErr, cache.ErrPermanentOutboxFailure) {
 					if ackErr := s.ackOutboxItem(accCtx, session.Cache, *item, onAck); ackErr != nil {
-						s.recordUnresolvedOutboxAccounting(session.Cache, item.ID, true, firstCheckErr)
+						s.recordUnresolvedOutboxAccounting(session.Scope, item.ID, true, firstCheckErr)
 						accountedErr = wrapOutboxPreflightReadError(ackErr)
 					} else {
 						accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: true}
 					}
 				} else if exhausted, _, accErr := s.recordOutboxTransientFailure(accCtx, session.Cache, *item, firstCheckErr, onAck); accErr != nil {
-					s.recordUnresolvedOutboxAccounting(session.Cache, item.ID, false, firstCheckErr)
+					s.recordUnresolvedOutboxAccounting(session.Scope, item.ID, false, firstCheckErr)
 					accountedErr = wrapOutboxPreflightReadError(accErr)
 				} else {
 					accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: exhausted}
@@ -476,6 +494,9 @@ func (s *AppStore) preflightOutboxQuotes(
 			if accountedErr != nil {
 				return false, accountedErr
 			}
+			if isCallerCancel {
+				return false, wrapOutboxPreflightReadError(firstCheckErr)
+			}
 			if stopDrain || dCtx.Err() != nil || s.OutboxSession() != session {
 				return false, cache.ErrStopOutboxDrain
 			}
@@ -498,6 +519,9 @@ func (s *AppStore) preflightOutboxQuotes(
 			return false, cache.ErrStopOutboxDrain
 		}
 		if firstCheckErr != nil {
+			if isCallerCancel {
+				return false, wrapOutboxPreflightReadError(firstCheckErr)
+			}
 			return false, firstCheckErr
 		}
 		if interrupted {

@@ -319,12 +319,12 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	s.mu.RLock()
 	current := s.selectionCurrentLocked(ctx)
 	s.mu.RUnlock()
+	s.pairingMu.Unlock()
 	if !current {
-		s.pairingMu.Unlock()
 		return context.Canceled
 	}
-	// Run SavePairing strictly outside s.mu (and config.Store.mu) so host
-	// preference bridges can re-enter Snapshot/ReplaySession without deadlock.
+	// Run SavePairing strictly outside pairingMu, s.mu, and config.Store.mu so
+	// host preference/secret bridges can re-enter Snapshot/ReplaySession/etc.
 	err := s.cfg.SavePairing(profile, func() error {
 		if profile.HasRelayConfig() {
 			if _, err := s.cfg.LoadNoisePrivateKey(profile.ID); err != nil {
@@ -341,6 +341,7 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	})
 	// Retire the old session before publishing a new pairing for its ID.
 	// SavePairing can replace the profile even if the credential write fails.
+	s.pairingMu.Lock()
 	s.mu.Lock()
 	if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
 		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
@@ -628,12 +629,13 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 	s.mu.RLock()
 	valid = s.selectionCurrentLocked(ctx)
 	s.mu.RUnlock()
+	active, ok := s.cfg.ActiveHost()
+	s.pairingMu.Unlock()
 	if !valid {
-		s.pairingMu.Unlock()
 		return context.Canceled
 	}
-	active, ok := s.cfg.ActiveHost()
 	err := s.cfg.RemoveHost(hostID)
+	s.pairingMu.Lock()
 	s.mu.Lock()
 	if err == nil {
 		delete(s.hostProbes, hostID)

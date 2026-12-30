@@ -46,6 +46,7 @@ func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
 		streamCancel = s.streamCancel
 		s.streamCancel = nil
 		s.stream = nil
+		s.sseStreamGen++
 	}
 	s.mu.Unlock()
 	_ = s.finishWorkspaceTeardown(td)
@@ -289,6 +290,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		streamCancel := s.streamCancel
 		s.streamCancel = nil
 		s.stream = nil
+		s.sseStreamGen++
 		s.mu.Unlock()
 		_ = s.finishWorkspaceTeardown(td)
 		if streamCancel != nil {

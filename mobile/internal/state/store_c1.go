@@ -677,7 +677,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		s.clearPausedTargetOutboxItem(item.ID)
 		s.clearCommittedOutboxItem(item.ID)
 	}
-	sent, err := s.drainMessageOutboxItems(ctx, session.Cache, matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
+	sent, err := s.drainMessageOutboxItems(ctx, session.Scope, session.Cache, matchTenant, func(dCtx context.Context, item cache.OutboxItem) error {
 		// Always reload the live SQLite outbox row before inspecting or mutating
 		// it so a newer durable scrub performed while an earlier row was in flight
 		// can never be overwritten by a stale drain-start queue snapshot.

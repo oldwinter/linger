@@ -138,6 +138,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.sseStreamGen++
 	prevClient := s.client
 	s.client = nil
 	s.lastCommittedRouteSeq = 0
@@ -277,7 +278,6 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		}
 	}
 
-	s.pairingMu.Lock()
 	s.mu.RLock()
 	stillCurrent := s.connGen == myGen && s.selectionCurrentLocked(connCtx)
 	s.mu.RUnlock()
@@ -287,6 +287,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		err = s.cfg.SetActiveHost(profile.ID)
 	}
 	if err == nil {
+		s.pairingMu.Lock()
 		s.mu.Lock()
 		if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
 			err = context.Canceled
@@ -296,8 +297,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 			}
 		}
 		s.mu.Unlock()
+		s.pairingMu.Unlock()
 	}
-	s.pairingMu.Unlock()
 	if err != nil {
 		_ = client.Close()
 		connCancel()
@@ -631,6 +632,7 @@ func (s *AppStore) setRelayRefreshFailureLocked(err error) (context.CancelFunc, 
 	streamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.sseStreamGen++
 	s.transientError = api.PresentError(err)
 	return streamCancel, td
 }
@@ -654,7 +656,7 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 		}
 	}
 	s.mu.Unlock()
-	s.notify()
+	s.notifyOrDefer()
 }
 
 func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) {
@@ -678,7 +680,7 @@ func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) 
 	if emit && cb != nil {
 		cb(ev)
 	}
-	s.notify()
+	s.notifyOrDefer()
 }
 
 func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
@@ -694,7 +696,7 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 	s.routeDiag.RTTMs = rtt.Milliseconds()
 	s.routeDiag.UpdatedAt = time.Now().UTC()
 	s.mu.Unlock()
-	s.notify()
+	s.notifyOrDefer()
 }
 
 func mergeCumulativeWelcomePins(base, overlay map[string][]string) map[string][]string {
@@ -817,9 +819,15 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 	}
 	if secErr != nil {
 		s.transientError = api.PresentError(secErr)
+		deferNotify := s.drainDepth > 0 && !s.closed
+		if deferNotify {
+			s.pendingPostDrainNotify = true
+		}
 		s.mu.Unlock()
 		s.welcomePersistMu.Unlock()
-		s.notify()
+		if !deferNotify {
+			s.notify()
+		}
 		return secErr
 	}
 	rebindProof := strings.TrimSpace(w.PhoneID) != "" &&
@@ -836,26 +844,61 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 		RebindWorkspaceProof:  rebindProof,
 		WorkspaceKey:          s.workspaceKey,
 	}
-	s.mu.Unlock()
-	_, err := s.cfg.ApplyHostRelayWelcomeUpdate(hostID, welcomeUpdate)
-	s.mu.Lock()
-	if err != nil {
+	_, token, stageErr := s.cfg.StageHostRelayWelcomeUpdate(hostID, welcomeUpdate)
+	if stageErr != nil {
 		if isSupersededByLiveLocked() {
 			s.mu.Unlock()
 			s.welcomePersistMu.Unlock()
 			return nil
 		}
-		s.transientError = api.PresentError(err)
+		s.transientError = api.PresentError(stageErr)
+		deferNotify := s.drainDepth > 0 && !s.closed
+		if deferNotify {
+			s.pendingPostDrainNotify = true
+		}
 		s.mu.Unlock()
 		s.welcomePersistMu.Unlock()
-		s.notify()
+		if !deferNotify {
+			s.notify()
+		}
+		return stageErr
+	}
+	if s.drainDepth > 0 && !s.closed {
+		// Defer prefs flush strictly past messageDrainMu while preserving
+		// serialized RAM merge order under welcomePersistMu.
+		s.pendingPostDrainPrefsFlush = true
+		if s.connGen == connGen && installSeq > s.lastWelcomeInstallSeq {
+			s.lastWelcomeInstallSeq = installSeq
+		}
+		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	s.welcomePersistMu.Unlock()
+
+	err := token.Flush()
+	s.mu.Lock()
+	if err != nil {
+		if isSupersededByLiveLocked() {
+			s.mu.Unlock()
+			return nil
+		}
+		s.transientError = api.PresentError(err)
+		deferNotify := s.drainDepth > 0 && !s.closed
+		if deferNotify {
+			s.pendingPostDrainNotify = true
+		}
+		s.mu.Unlock()
+		if !deferNotify {
+			s.notify()
+		}
 		return err
 	}
 	if s.connGen == connGen && installSeq > s.lastWelcomeInstallSeq {
 		s.lastWelcomeInstallSeq = installSeq
 	}
 	s.mu.Unlock()
-	s.welcomePersistMu.Unlock()
 	return nil
 }
 
@@ -871,22 +914,20 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		}
 	}
 	// Route configuration belongs to the connection, even when /me is
-	// pending. Do not give the caller a workspace session for this operation.
-	s.pairingMu.Lock()
+	// pending. Run config/prefs/secrets I/O strictly outside pairingMu and s.mu.
 	before, exists := s.cfg.Host(hostID)
 	if !exists {
-		s.pairingMu.Unlock()
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	ok, err := s.cfg.UpdateHostRelayConfig(hostID, update)
 	if err != nil || !ok {
-		s.pairingMu.Unlock()
 		if err == nil {
 			return errors.New(i18n.T("state.err.host_not_found"))
 		}
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.pairingMu.Lock()
 	s.mu.Lock()
 	s.transientError = ""
 	s.statusMessage = i18n.T("state.toast.host_updated")
@@ -1017,16 +1058,14 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		ah          config.HostProfile
 		shouldProbe bool
 	)
-	s.pairingMu.Lock()
 	if _, ok := s.cfg.Host(hostID); !ok {
-		s.pairingMu.Unlock()
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	if _, err := s.cfg.UpdateHostRoutePreference(hostID, pref); err != nil {
-		s.pairingMu.Unlock()
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.pairingMu.Lock()
 	s.mu.Lock()
 	s.bumpPreferredRouteSaveSeqLocked(hostID)
 	session = sessionFor(ctx, s.outboxSessionLocked())

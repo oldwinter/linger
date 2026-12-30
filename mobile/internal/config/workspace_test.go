@@ -334,3 +334,269 @@ func TestV2R5F7StoreLoadDuringPrefsDeleteHookNeverResurrectsRevokedProof(t *test
 		t.Fatal("R5 F7 regression: reopened config.Store resurrected revoked proof")
 	}
 }
+
+type blockingSetPrefsBackend struct {
+	inner PreferencesBackend
+	mu    sync.Mutex
+	onSet func(key string, v any, callInner func() error) error
+}
+
+func (b *blockingSetPrefsBackend) Get(key string, v any) bool { return b.inner.Get(key, v) }
+func (b *blockingSetPrefsBackend) Delete(key string) error    { return b.inner.Delete(key) }
+func (b *blockingSetPrefsBackend) Set(key string, v any) error {
+	b.mu.Lock()
+	fn := b.onSet
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(key, v, func() error { return b.inner.Set(key, v) })
+	}
+	return b.inner.Set(key, v)
+}
+
+func TestV2R6P1_3SavePairingDurabilityWhileUpdateHostRTTBlockedAndFails(t *testing.T) {
+	t.Parallel()
+
+	t.Run("replacement_persists_when_blocked_rtt_fails", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		orig := HostProfile{
+			ID:         "host_r6p1_3a",
+			Mode:       HostModeCompanion,
+			PrimaryURL: "https://old.r6p1-3.invalid",
+			AddedAt:    time.Unix(1700001000, 0).UTC(),
+		}
+		if err := s.UpsertHost(orig); err != nil {
+			t.Fatalf("UpsertHost orig: %v", err)
+		}
+
+		rttEntered := make(chan struct{})
+		releaseRTT := make(chan struct{})
+		rttErr := errors.New("simulated rtt disk failure")
+		var blockFirst atomic.Bool
+		blockFirst.Store(true)
+		var armed atomic.Bool
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if armed.Load() && key == prefsHostsKey && blockFirst.CompareAndSwap(true, false) {
+				close(rttEntered)
+				<-releaseRTT
+				return rttErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		armed.Store(true)
+		rttDone := make(chan error, 1)
+		go func() {
+			_, err := s.UpdateHostRTT(orig.ID, 42)
+			rttDone <- err
+		}()
+
+		select {
+		case <-rttEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for UpdateHostRTT to enter prefs.Set")
+		}
+
+		// SavePairing MUST NOT skip FlushPrefs() while UpdateHostRTT is blocked.
+		replacement := orig
+		replacement.PrimaryURL = "https://new.r6p1-3.invalid"
+		replacement.AddedAt = orig.AddedAt.Add(time.Minute)
+		credSaved := false
+		if err := s.SavePairing(replacement, func() error {
+			credSaved = true
+			return s.SaveSecret(replacement.ID, "fresh-cred")
+		}); err != nil {
+			t.Fatalf("SavePairing while UpdateHostRTT blocked: %v", err)
+		}
+		if !credSaved {
+			t.Fatal("expected SavePairing credential callback to run")
+		}
+
+		// Now fail the blocked UpdateHostRTT write: must NOT roll back SavePairing.
+		close(releaseRTT)
+		if gotErr := <-rttDone; !errors.Is(gotErr, rttErr) {
+			t.Fatalf("UpdateHostRTT err = %v, want %v", gotErr, rttErr)
+		}
+		armed.Store(false)
+
+		live, ok := s.Host(orig.ID)
+		if !ok || live.PrimaryURL != replacement.PrimaryURL {
+			t.Fatalf("R6 P1 #3 regression: live host clobbered after RTT failure: %+v", live)
+		}
+		reloaded := NewStore(prefs.inner, secrets)
+		disk, ok := reloaded.Host(orig.ID)
+		if !ok || disk.PrimaryURL != replacement.PrimaryURL {
+			t.Fatalf("R6 P1 #3 regression: reopened host lost SavePairing replacement: %+v", disk)
+		}
+	})
+
+	t.Run("save_pairing_returns_error_and_skips_callback_when_own_write_fails", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		orig := HostProfile{
+			ID:         "host_r6p1_3b",
+			Mode:       HostModeCompanion,
+			PrimaryURL: "https://old.r6p1-3b.invalid",
+			AddedAt:    time.Unix(1700001100, 0).UTC(),
+		}
+		if err := s.UpsertHost(orig); err != nil {
+			t.Fatalf("UpsertHost orig: %v", err)
+		}
+
+		rttEntered := make(chan struct{})
+		releaseRTT := make(chan struct{})
+		writeErr := errors.New("simulated hosts write failure")
+		var blockFirst atomic.Bool
+		blockFirst.Store(true)
+		var armed atomic.Bool
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if armed.Load() && key == prefsHostsKey {
+				if blockFirst.CompareAndSwap(true, false) {
+					close(rttEntered)
+					<-releaseRTT
+					return writeErr
+				}
+				return writeErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		armed.Store(true)
+		rttDone := make(chan error, 1)
+		go func() {
+			_, err := s.UpdateHostRTT(orig.ID, 55)
+			rttDone <- err
+		}()
+		select {
+		case <-rttEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for UpdateHostRTT")
+		}
+
+		replacement := orig
+		replacement.PrimaryURL = "https://fail.r6p1-3b.invalid"
+		credCalled := false
+		saveErr := s.SavePairing(replacement, func() error {
+			credCalled = true
+			return nil
+		})
+		close(releaseRTT)
+		<-rttDone
+		armed.Store(false)
+
+		if !errors.Is(saveErr, writeErr) {
+			t.Fatalf("R6 P1 #3 regression: SavePairing err = %v, want %v", saveErr, writeErr)
+		}
+		if credCalled {
+			t.Fatal("R6 P1 #3 regression: SavePairing invoked credential callback despite hosts write failure")
+		}
+	})
+}
+
+func TestV2R6P2_4PanicBeforeHostsSetDuringProofClearPreservesPendingDurability(t *testing.T) {
+	t.Parallel()
+
+	prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+	secrets := NewMemorySecretsBackend()
+	s := NewStore(prefs, secrets)
+
+	h := HostProfile{
+		ID:         "host_r6p2_4",
+		Mode:       HostModeDirect,
+		AccountID:  "acct_1",
+		TenantID:   "ten_1",
+		PrimaryURL: "https://r6p2-4.invalid",
+		AddedAt:    time.Unix(1700001200, 0).UTC(),
+	}
+	if err := s.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	key := BindCredentials("tok-r6p2-4", nil)
+	if err := s.RememberWorkspace(h, key); err != nil {
+		t.Fatal(err)
+	}
+	proof, ok := s.WorkspaceProofFor(h.ID, h.AddedAt, key)
+	if !ok || len(proof) == 0 {
+		t.Fatal("expected initial workspace proof")
+	}
+
+	var panicOnce atomic.Bool
+	panicOnce.Store(true)
+	prefs.mu.Lock()
+	prefs.onSet = func(k string, v any, callInner func() error) error {
+		if k == prefsHostsKey && panicOnce.CompareAndSwap(true, false) {
+			panic("simulated host bridge panic before hosts Set")
+		}
+		return callInner()
+	}
+	prefs.mu.Unlock()
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = s.ForgetWorkspaceProofIfMatches(h.ID, proof)
+	}()
+	if !panicked {
+		t.Fatal("expected simulated panic before hosts Set")
+	}
+
+	// Retry FlushPrefs() MUST persist the preserved dirty proof clear cleanly.
+	if err := s.FlushPrefs(); err != nil {
+		t.Fatalf("FlushPrefs retry after panic: %v", err)
+	}
+	if s.CanResumeWorkspace(h, key) {
+		t.Fatal("R6 P2 #4 regression: live store still accepted revoked proof after retry FlushPrefs")
+	}
+	reloaded := NewStore(prefs.inner, secrets)
+	if reloaded.CanResumeWorkspace(h, key) {
+		t.Fatal("R6 P2 #4 regression: reopened store still accepted revoked proof after panic + retry FlushPrefs")
+	}
+}
+
+func TestV2R6P2_10UpdateWorldRadioPreferencesPanicUnlocksStoreMu(t *testing.T) {
+	t.Parallel()
+
+	s := NewStore(NewMemoryPreferencesBackend(), NewMemorySecretsBackend())
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _ = s.UpdateWorldRadioPreferences(func(*WorldRadioPreferences) error {
+			panic("simulated mutate panic")
+		})
+	}()
+	if !panicked {
+		t.Fatal("expected mutate panic to propagate")
+	}
+	if !s.mu.TryLock() {
+		t.Fatal("R6 P2 #10 regression: config.Store.mu remained locked after mutate panic")
+	}
+	s.mu.Unlock()
+
+	updated, err := s.UpdateWorldRadioPreferences(func(p *WorldRadioPreferences) error {
+		p.AutoRoamMinutes = 15
+		return nil
+	})
+	if err != nil || updated.AutoRoamMinutes != 15 {
+		t.Fatalf("expected subsequent UpdateWorldRadioPreferences to succeed, got updated=%+v err=%v", updated, err)
+	}
+}

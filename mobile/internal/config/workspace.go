@@ -75,20 +75,15 @@ func (s *Store) CanResumeWorkspace(h HostProfile, key CredentialBinding) bool {
 		return false
 	}
 	s.mu.RLock()
-	var embedded []byte
+	defer s.mu.RUnlock()
 	if proof := s.workspaceProofs[h.ID]; len(proof) > 0 {
-		embedded = append([]byte(nil), proof...)
+		return hmac.Equal(want, proof)
 	}
-	migrated := s.workspaceProofMigrated[h.ID]
-	s.mu.RUnlock()
-	if len(embedded) > 0 {
-		return hmac.Equal(want, embedded)
-	}
-	if migrated {
+	if s.workspaceProofMigrated[h.ID] {
 		return false
 	}
-	var saved []byte
-	return s.prefs.Get(workspaceProofKey(h.ID), &saved) && hmac.Equal(want, saved)
+	legacy := s.legacyWorkspaceProofs[h.ID]
+	return len(legacy) > 0 && hmac.Equal(want, legacy)
 }
 
 // HasEmbeddedWorkspaceProof reports whether an in-memory embedded workspace
@@ -114,6 +109,7 @@ func (s *Store) RememberWorkspaceInMemory(h HostProfile, key CredentialBinding) 
 	for i := range s.hosts {
 		if s.hosts[i].ID == h.ID {
 			s.workspaceProofMigrated[h.ID] = true
+			delete(s.legacyWorkspaceProofs, h.ID)
 			if len(proof) > 0 {
 				s.workspaceProofs[h.ID] = append([]byte(nil), proof...)
 			} else {
@@ -126,11 +122,15 @@ func (s *Store) RememberWorkspaceInMemory(h HostProfile, key CredentialBinding) 
 		}
 	}
 	legacyKey := workspaceProofKey(h.ID)
-	s.removePendingPrefDeleteLocked(legacyKey)
-	s.pendingLegacySets = append(s.pendingLegacySets, legacyProofSet{
-		key:   legacyKey,
-		proof: append([]byte(nil), proof...),
-	})
+	if s.legacyWorkspaceProofs == nil {
+		s.legacyWorkspaceProofs = map[string][]byte{}
+	}
+	if len(proof) > 0 {
+		s.legacyWorkspaceProofs[h.ID] = append([]byte(nil), proof...)
+	} else {
+		delete(s.legacyWorkspaceProofs, h.ID)
+	}
+	s.setPendingLegacyProofLocked(legacyKey, proof)
 	s.hostsRev++
 }
 
@@ -214,6 +214,7 @@ func (s *Store) forgetWorkspaceProofLocked(id string, expectedProof []byte, lega
 		if len(cur) > 0 || migrated {
 			return false
 		}
+		delete(s.legacyWorkspaceProofs, id)
 		s.appendPendingPrefDeleteLocked(workspaceProofKey(id))
 		s.hostsRev++
 		return true
@@ -223,6 +224,7 @@ func (s *Store) forgetWorkspaceProofLocked(id string, expectedProof []byte, lega
 	}
 	if len(cur) > 0 {
 		delete(s.workspaceProofs, id)
+		delete(s.legacyWorkspaceProofs, id)
 		s.workspaceProofMigrated[id] = true
 		s.hostsDirty = true
 		s.appendPendingPrefDeleteLocked(workspaceProofKey(id))
@@ -230,15 +232,16 @@ func (s *Store) forgetWorkspaceProofLocked(id string, expectedProof []byte, lega
 		return true
 	}
 	if len(expectedProof) == 0 {
+		delete(s.legacyWorkspaceProofs, id)
 		s.appendPendingPrefDeleteLocked(workspaceProofKey(id))
 		s.hostsRev++
 		return true
 	}
 	if !migrated {
-		s.pendingCondDeletes = append(s.pendingCondDeletes, conditionalLegacyDelete{
-			key:           workspaceProofKey(id),
-			expectedProof: append([]byte(nil), expectedProof...),
-		})
+		if legacy := s.legacyWorkspaceProofs[id]; len(legacy) > 0 && hmac.Equal(legacy, expectedProof) {
+			delete(s.legacyWorkspaceProofs, id)
+		}
+		s.appendPendingCondDeleteLocked(workspaceProofKey(id), expectedProof)
 		s.hostsRev++
 		return true
 	}
@@ -249,6 +252,7 @@ func (s *Store) forgetWorkspaceProof(id string, expectedProof []byte, legacyOnly
 	s.mu.Lock()
 	prevProof := append([]byte(nil), s.workspaceProofs[id]...)
 	prevMigrated := s.workspaceProofMigrated[id]
+	prevLegacy := append([]byte(nil), s.legacyWorkspaceProofs[id]...)
 	prevDirty := s.hostsDirty
 	hadEmbedded := len(prevProof) > 0
 	changed := s.forgetWorkspaceProofLocked(id, expectedProof, legacyOnly)
@@ -266,6 +270,11 @@ func (s *Store) forgetWorkspaceProof(id string, expectedProof []byte, legacyOnly
 				s.workspaceProofMigrated[id] = true
 			} else {
 				delete(s.workspaceProofMigrated, id)
+			}
+			if len(prevLegacy) > 0 {
+				s.legacyWorkspaceProofs[id] = prevLegacy
+			} else {
+				delete(s.legacyWorkspaceProofs, id)
 			}
 			s.hostsDirty = prevDirty
 			s.removePendingPrefDeleteLocked(workspaceProofKey(id))

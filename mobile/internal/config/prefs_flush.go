@@ -12,23 +12,18 @@ import (
 type conditionalLegacyDelete struct {
 	key           string
 	expectedProof []byte
+	seq           uint64
 }
 
 type legacyProofSet struct {
 	key   string
 	proof []byte
+	seq   uint64
 }
 
-type pendingPrefsBatch struct {
-	writeHosts    bool
-	hostsRecords  []storedHostProfile
-	writeApp      bool
-	appVal        storedPreferences
-	writeRoomOrgs bool
-	roomOrgsVal   map[string]RoomSidebarOrganization
-	legacySets    []legacyProofSet
-	legacyDeletes []string
-	condDeletes   []conditionalLegacyDelete
+type prefDeleteEntry struct {
+	key string
+	seq uint64
 }
 
 func buildStoredHostRecords(hosts []HostProfile, proofs map[string][]byte, migrated map[string]bool) []storedHostProfile {
@@ -70,145 +65,85 @@ func (s *Store) appendPendingPrefDeleteLocked(key string) {
 	if key == "" {
 		return
 	}
-	if !slices.Contains(s.pendingPrefDeletes, key) {
-		s.pendingPrefDeletes = append(s.pendingPrefDeletes, key)
+	s.prefOpSeq++
+	if s.pendingPrefDeletes == nil {
+		s.pendingPrefDeletes = map[string]uint64{}
 	}
+	s.pendingPrefDeletes[key] = s.prefOpSeq
+	delete(s.pendingLegacySets, key)
 }
 
 func (s *Store) removePendingPrefDeleteLocked(key string) {
 	if key == "" {
 		return
 	}
-	s.pendingPrefDeletes = slices.DeleteFunc(s.pendingPrefDeletes, func(k string) bool { return k == key })
+	delete(s.pendingPrefDeletes, key)
 	s.pendingCondDeletes = slices.DeleteFunc(s.pendingCondDeletes, func(cd conditionalLegacyDelete) bool { return cd.key == key })
 }
 
-func (s *Store) stealPendingPrefsBatchLocked() pendingPrefsBatch {
-	var batch pendingPrefsBatch
-	if s.hostsDirty {
-		batch.writeHosts = true
-		batch.hostsRecords = buildStoredHostRecords(s.hosts, s.workspaceProofs, s.workspaceProofMigrated)
-		s.hostsDirty = false
+func (s *Store) setPendingLegacyProofLocked(key string, proof []byte) {
+	if key == "" {
+		return
 	}
-	if s.appDirty {
-		batch.writeApp = true
-		batch.appVal = storedPreferences{AppPreferences: s.app.Clone(), SelectedHostID: s.app.ActiveHostID}
-		s.appDirty = false
+	s.prefOpSeq++
+	delete(s.pendingPrefDeletes, key)
+	s.pendingCondDeletes = slices.DeleteFunc(s.pendingCondDeletes, func(cd conditionalLegacyDelete) bool { return cd.key == key })
+	if s.pendingLegacySets == nil {
+		s.pendingLegacySets = map[string]legacyProofSet{}
 	}
-	if s.roomOrgsDirty {
-		batch.writeRoomOrgs = true
-		batch.roomOrgsVal = cloneRoomOrgsMap(s.roomOrgs)
-		s.roomOrgsDirty = false
-	}
-	if len(s.pendingLegacySets) > 0 {
-		batch.legacySets = s.pendingLegacySets
-		s.pendingLegacySets = nil
-	}
-	if len(s.pendingPrefDeletes) > 0 {
-		batch.legacyDeletes = s.pendingPrefDeletes
-		s.pendingPrefDeletes = nil
-	}
-	if len(s.pendingCondDeletes) > 0 {
-		batch.condDeletes = s.pendingCondDeletes
-		s.pendingCondDeletes = nil
-	}
-	return batch
-}
-
-func (s *Store) requeueFailedPrefsBatchLocked(batch pendingPrefsBatch) {
-	if batch.writeHosts {
-		s.hostsDirty = true
-	}
-	if batch.writeApp {
-		s.appDirty = true
-	}
-	if batch.writeRoomOrgs {
-		s.roomOrgsDirty = true
-	}
-	if len(batch.legacySets) > 0 {
-		s.pendingLegacySets = append(batch.legacySets, s.pendingLegacySets...)
-	}
-	if len(batch.legacyDeletes) > 0 {
-		for _, k := range batch.legacyDeletes {
-			s.appendPendingPrefDeleteLocked(k)
-		}
-	}
-	if len(batch.condDeletes) > 0 {
-		s.pendingCondDeletes = append(batch.condDeletes, s.pendingCondDeletes...)
+	s.pendingLegacySets[key] = legacyProofSet{
+		key:   key,
+		proof: append([]byte(nil), proof...),
+		seq:   s.prefOpSeq,
 	}
 }
 
-// executePrefsBatch writes pending preference state strictly outside s.mu.
-// CRITICAL ORDER: linger.hosts.v1 is persisted FIRST before deleting any
-// legacy workspace proof keys so a concurrent Store.Load() or reopen can never
-// resurrect a revoked proof from stale hosts JSON.
-func (s *Store) executePrefsBatch(batch *pendingPrefsBatch) error {
-	if batch.writeHosts {
-		if err := s.prefs.Set(prefsHostsKey, batch.hostsRecords); err != nil {
-			return err
-		}
-		batch.writeHosts = false
+func (s *Store) appendPendingCondDeleteLocked(key string, expectedProof []byte) {
+	if key == "" {
+		return
 	}
-	if batch.writeApp {
-		if err := s.prefs.Set(prefsAppKey, batch.appVal); err != nil {
-			return err
-		}
-		batch.writeApp = false
-	}
-	if batch.writeRoomOrgs {
-		if len(batch.roomOrgsVal) == 0 {
-			if err := s.prefs.Delete(prefsRoomOrgsKey); err != nil {
-				return err
-			}
-		} else {
-			if err := s.prefs.Set(prefsRoomOrgsKey, batch.roomOrgsVal); err != nil {
-				return err
-			}
-		}
-		batch.writeRoomOrgs = false
-	}
-	for len(batch.legacySets) > 0 {
-		ls := batch.legacySets[0]
-		if err := s.prefs.Set(ls.key, ls.proof); err != nil {
-			return err
-		}
-		batch.legacySets = batch.legacySets[1:]
-	}
-	for len(batch.legacyDeletes) > 0 {
-		key := batch.legacyDeletes[0]
-		if err := s.prefs.Delete(key); err != nil {
-			return err
-		}
-		batch.legacyDeletes = batch.legacyDeletes[1:]
-	}
-	for len(batch.condDeletes) > 0 {
-		cd := batch.condDeletes[0]
-		var saved []byte
-		if s.prefs.Get(cd.key, &saved) && hmac.Equal(saved, cd.expectedProof) {
-			if err := s.prefs.Delete(cd.key); err != nil {
-				return err
-			}
-		}
-		batch.condDeletes = batch.condDeletes[1:]
-	}
-	return nil
+	s.prefOpSeq++
+	s.pendingCondDeletes = append(s.pendingCondDeletes, conditionalLegacyDelete{
+		key:           key,
+		expectedProof: append([]byte(nil), expectedProof...),
+		seq:           s.prefOpSeq,
+	})
 }
 
 type hostMutationSnapshot struct {
 	hosts        []HostProfile
 	proofs       map[string][]byte
 	migrated     map[string]bool
+	legacyProofs map[string][]byte
 	prevDirty    bool
 	myRev        uint64
 	addedDeletes []string
 }
 
+// HostWriteToken flushes a staged in-memory host profile mutation to
+// PreferencesBackend strictly outside all locks, rolling back RAM if the
+// linger.hosts.v1 write fails and no newer writer superseded the revision.
+type HostWriteToken struct {
+	store *Store
+	snap  hostMutationSnapshot
+	valid bool
+}
+
+// Flush persists the staged host mutation outside all locks.
+func (t HostWriteToken) Flush() error {
+	if !t.valid || t.store == nil {
+		return nil
+	}
+	return t.store.flushHostRollback(t.snap)
+}
+
 func (s *Store) captureHostRollbackLocked() hostMutationSnapshot {
 	return hostMutationSnapshot{
-		hosts:     slices.Clone(s.hosts),
-		proofs:    cloneWorkspaceProofs(s.workspaceProofs),
-		migrated:  cloneWorkspaceProofMigrated(s.workspaceProofMigrated),
-		prevDirty: s.hostsDirty,
+		hosts:        slices.Clone(s.hosts),
+		proofs:       cloneWorkspaceProofs(s.workspaceProofs),
+		migrated:     cloneWorkspaceProofMigrated(s.workspaceProofMigrated),
+		legacyProofs: cloneWorkspaceProofs(s.legacyWorkspaceProofs),
+		prevDirty:    s.hostsDirty,
 	}
 }
 
@@ -220,6 +155,7 @@ func (s *Store) flushHostRollback(snap hostMutationSnapshot) error {
 			s.hosts = snap.hosts
 			s.workspaceProofs = snap.proofs
 			s.workspaceProofMigrated = snap.migrated
+			s.legacyWorkspaceProofs = snap.legacyProofs
 			s.hostsDirty = snap.prevDirty
 			for _, k := range snap.addedDeletes {
 				s.removePendingPrefDeleteLocked(k)
@@ -231,17 +167,12 @@ func (s *Store) flushHostRollback(snap hostMutationSnapshot) error {
 	return err
 }
 
-func (s *Store) executePrefsBatchSafe(batch *pendingPrefsBatch) {
-	defer func() {
-		_ = recover()
-	}()
-	_ = s.executePrefsBatch(batch)
-}
-
-// FlushPrefs drains all dirty in-memory config mutations to PreferencesBackend
-// through a single lock-free drainer loop with unlimited convergence to the
-// latest hostsRev. Never holds s.mu across prefs.Get/Set/Delete so host
-// preference bridges can safely re-enter Store getters and mutators.
+// FlushPrefs drains all dirty in-memory config mutations directly to
+// PreferencesBackend with zero locks held across prefs I/O and unlimited
+// convergence to the latest revision. Dirty flags and pending deletes are
+// cleared only AFTER their corresponding prefs calls succeed, so concurrent
+// callers never skip persistence and panics or transient errors never lose
+// pending durability.
 func (s *Store) FlushPrefs() error {
 	err, _ := s.flushPrefsDetailed()
 	return err
@@ -249,61 +180,157 @@ func (s *Store) FlushPrefs() error {
 
 func (s *Store) flushPrefsDetailed() (err error, hostsWriteFailed bool) {
 	s.mu.Lock()
-	if s.prefsFlushing || !s.hasPendingPrefsLocked() {
+	if !s.hasPendingPrefsLocked() {
 		s.mu.Unlock()
 		return nil, false
 	}
-	s.prefsFlushing = true
+	s.inFlightPrefsOps++
 	s.mu.Unlock()
 
-	active := true
 	defer func() {
-		if active {
-			s.mu.Lock()
-			s.prefsFlushing = false
-			s.mu.Unlock()
-		}
-	}()
-	// Panic-unwind defer: finish flushing any remaining dirty state safely
-	// (isolating secondary panics) and clear prefsFlushing atomically so the
-	// drainer can never remain stuck after a host prefs hook panics.
-	defer func() {
-		if !active {
-			return
-		}
-		for {
-			s.mu.Lock()
-			if !s.hasPendingPrefsLocked() {
-				s.prefsFlushing = false
-				active = false
-				s.mu.Unlock()
-				return
-			}
-			batch := s.stealPendingPrefsBatchLocked()
-			s.mu.Unlock()
-			s.executePrefsBatchSafe(&batch)
-		}
+		s.mu.Lock()
+		s.inFlightPrefsOps--
+		s.mu.Unlock()
 	}()
 
 	for {
 		s.mu.Lock()
 		if !s.hasPendingPrefsLocked() {
-			s.prefsFlushing = false
-			active = false
 			s.mu.Unlock()
 			return nil, false
 		}
-		batch := s.stealPendingPrefsBatchLocked()
+		hostsRev := s.hostsRev
+		hostsDirty := s.hostsDirty
+		var hostsRecords []storedHostProfile
+		if hostsDirty {
+			hostsRecords = buildStoredHostRecords(s.hosts, s.workspaceProofs, s.workspaceProofMigrated)
+		}
+		prefsRev := s.prefsRev
+		appDirty := s.appDirty
+		var appVal storedPreferences
+		if appDirty {
+			appVal = storedPreferences{AppPreferences: s.app.Clone(), SelectedHostID: s.app.ActiveHostID}
+		}
+		roomOrgsRev := s.roomOrgsRev
+		roomOrgsDirty := s.roomOrgsDirty
+		var roomOrgsVal map[string]RoomSidebarOrganization
+		if roomOrgsDirty {
+			roomOrgsVal = cloneRoomOrgsMap(s.roomOrgs)
+		}
+		var legacySets []legacyProofSet
+		if len(s.pendingLegacySets) > 0 {
+			legacySets = make([]legacyProofSet, 0, len(s.pendingLegacySets))
+			for _, ls := range s.pendingLegacySets {
+				legacySets = append(legacySets, legacyProofSet{
+					key:   ls.key,
+					proof: append([]byte(nil), ls.proof...),
+					seq:   ls.seq,
+				})
+			}
+		}
+		var deletes []prefDeleteEntry
+		if len(s.pendingPrefDeletes) > 0 {
+			deletes = make([]prefDeleteEntry, 0, len(s.pendingPrefDeletes))
+			for k, seq := range s.pendingPrefDeletes {
+				deletes = append(deletes, prefDeleteEntry{key: k, seq: seq})
+			}
+		}
+		var condDeletes []conditionalLegacyDelete
+		if len(s.pendingCondDeletes) > 0 {
+			condDeletes = make([]conditionalLegacyDelete, len(s.pendingCondDeletes))
+			copy(condDeletes, s.pendingCondDeletes)
+		}
 		s.mu.Unlock()
 
-		if execErr := s.executePrefsBatch(&batch); execErr != nil {
-			hostsFailed := batch.writeHosts
+		// CRITICAL ORDER: persist linger.hosts.v1 FIRST before deleting any
+		// legacy workspace proof keys so a concurrent Store.Load() or reopen
+		// never resurrects a revoked proof from stale hosts JSON.
+		if hostsDirty {
+			if err := s.prefs.Set(prefsHostsKey, hostsRecords); err != nil {
+				return err, true
+			}
 			s.mu.Lock()
-			s.requeueFailedPrefsBatchLocked(batch)
-			s.prefsFlushing = false
-			active = false
+			if s.hostsRev == hostsRev {
+				s.hostsDirty = false
+			} else {
+				// Re-dirty in case an older out-of-order write overwrote a
+				// newer flushed revision on disk.
+				s.hostsDirty = true
+			}
 			s.mu.Unlock()
-			return execErr, hostsFailed
+		}
+		if appDirty {
+			if err := s.prefs.Set(prefsAppKey, appVal); err != nil {
+				return err, false
+			}
+			s.mu.Lock()
+			if s.prefsRev == prefsRev {
+				s.appDirty = false
+			} else {
+				s.appDirty = true
+			}
+			s.mu.Unlock()
+		}
+		if roomOrgsDirty {
+			var orgErr error
+			if len(roomOrgsVal) == 0 {
+				orgErr = s.prefs.Delete(prefsRoomOrgsKey)
+			} else {
+				orgErr = s.prefs.Set(prefsRoomOrgsKey, roomOrgsVal)
+			}
+			if orgErr != nil {
+				return orgErr, false
+			}
+			s.mu.Lock()
+			if s.roomOrgsRev == roomOrgsRev {
+				s.roomOrgsDirty = false
+			} else {
+				s.roomOrgsDirty = true
+			}
+			s.mu.Unlock()
+		}
+		for _, ls := range legacySets {
+			if err := s.prefs.Set(ls.key, ls.proof); err != nil {
+				return err, false
+			}
+			s.mu.Lock()
+			if cur, ok := s.pendingLegacySets[ls.key]; ok && cur.seq == ls.seq {
+				delete(s.pendingLegacySets, ls.key)
+			}
+			s.mu.Unlock()
+		}
+		for _, d := range deletes {
+			if err := s.prefs.Delete(d.key); err != nil {
+				return err, false
+			}
+			s.mu.Lock()
+			if curSeq, ok := s.pendingPrefDeletes[d.key]; ok && curSeq == d.seq {
+				delete(s.pendingPrefDeletes, d.key)
+			}
+			s.mu.Unlock()
+		}
+		for _, cd := range condDeletes {
+			var saved []byte
+			if s.prefs.Get(cd.key, &saved) && hmac.Equal(saved, cd.expectedProof) {
+				if err := s.prefs.Delete(cd.key); err != nil {
+					return err, false
+				}
+			}
+			s.mu.Lock()
+			s.pendingCondDeletes = slices.DeleteFunc(s.pendingCondDeletes, func(e conditionalLegacyDelete) bool {
+				return e.seq == cd.seq
+			})
+			s.mu.Unlock()
+		}
+
+		s.mu.Lock()
+		converged := s.hostsRev == hostsRev &&
+			s.prefsRev == prefsRev &&
+			s.roomOrgsRev == roomOrgsRev &&
+			!s.hasPendingPrefsLocked()
+		s.mu.Unlock()
+		if converged {
+			return nil, false
 		}
 	}
 }
@@ -421,7 +448,7 @@ func (s *Store) SetActiveHostInMemory(id string) error {
 	}
 	s.app.ActiveHostID = id
 	s.appDirty = true
-	s.hostsRev++
+	s.prefsRev++
 	return nil
 }
 
@@ -445,15 +472,15 @@ func (s *Store) SetActiveHost(id string) error {
 	prevDirty := s.appDirty
 	s.app.ActiveHostID = id
 	s.appDirty = true
-	s.hostsRev++
-	myRev := s.hostsRev
+	s.prefsRev++
+	myRev := s.prefsRev
 	s.mu.Unlock()
 	if err := s.FlushPrefs(); err != nil {
 		s.mu.Lock()
-		if s.hostsRev == myRev {
+		if s.prefsRev == myRev {
 			s.app = prevApp
 			s.appDirty = prevDirty
-			s.hostsRev++
+			s.prefsRev++
 		}
 		s.mu.Unlock()
 		return err
@@ -495,7 +522,7 @@ func (s *Store) SetRoomSidebarOrganizationInMemory(scopeKey string, org RoomSide
 		s.roomOrgs[key] = norm
 	}
 	s.roomOrgsDirty = true
-	s.hostsRev++
+	s.roomOrgsRev++
 	s.mu.Unlock()
 	return nil
 }
@@ -522,7 +549,7 @@ func (s *Store) DeleteRoomSidebarOrganization(scopeKey string) error {
 	}
 	delete(s.roomOrgs, key)
 	s.roomOrgsDirty = true
-	s.hostsRev++
+	s.roomOrgsRev++
 	s.mu.Unlock()
 	return s.FlushPrefs()
 }

@@ -474,14 +474,18 @@ type Store struct {
 	hosts                  []HostProfile
 	workspaceProofs        map[string][]byte
 	workspaceProofMigrated map[string]bool
+	legacyWorkspaceProofs  map[string][]byte
 	hostsRev               uint64
+	prefsRev               uint64
+	roomOrgsRev            uint64
+	prefOpSeq              uint64
 	hostsDirty             bool
 	appDirty               bool
 	roomOrgsDirty          bool
-	pendingLegacySets      []legacyProofSet
-	pendingPrefDeletes     []string
+	pendingLegacySets      map[string]legacyProofSet
+	pendingPrefDeletes     map[string]uint64
 	pendingCondDeletes     []conditionalLegacyDelete
-	prefsFlushing          bool
+	inFlightPrefsOps       int
 	app                    AppPreferences
 	roomOrgs               map[string]RoomSidebarOrganization
 }
@@ -499,6 +503,7 @@ func NewStore(prefs PreferencesBackend, secrets SecretsBackend) *Store {
 		secrets:                secrets,
 		workspaceProofs:        map[string][]byte{},
 		workspaceProofMigrated: map[string]bool{},
+		legacyWorkspaceProofs:  map[string][]byte{},
 		app:                    AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
 		roomOrgs:               map[string]RoomSidebarOrganization{},
 	}
@@ -532,15 +537,28 @@ func cloneWorkspaceProofMigrated(in map[string]bool) map[string]bool {
 // Load discards the stale disk snapshot so authoritative RAM state is preserved.
 func (s *Store) Load() {
 	s.mu.RLock()
-	if s.prefsFlushing || s.hasPendingPrefsLocked() {
+	if s.inFlightPrefsOps > 0 || s.hasPendingPrefsLocked() {
 		s.mu.RUnlock()
 		return
 	}
 	startRev := s.hostsRev
+	startPrefsRev := s.prefsRev
+	startOrgsRev := s.roomOrgsRev
 	s.mu.RUnlock()
 
 	var stored []storedHostProfile
 	hasHosts := s.prefs.Get(prefsHostsKey, &stored)
+	legacyProofs := map[string][]byte{}
+	if hasHosts {
+		for i := range stored {
+			if len(stored[i].WorkspaceProof) == 0 && !stored[i].WorkspaceProofMigrated {
+				var savedProof []byte
+				if s.prefs.Get(workspaceProofKey(stored[i].ID), &savedProof) && len(savedProof) > 0 {
+					legacyProofs[stored[i].ID] = append([]byte(nil), savedProof...)
+				}
+			}
+		}
+	}
 	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
 	found := s.prefs.Get(prefsAppKey, &saved)
 	app := saved.AppPreferences
@@ -577,7 +595,8 @@ func (s *Store) Load() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.prefsFlushing || s.hasPendingPrefsLocked() || s.hostsRev != startRev {
+	if s.inFlightPrefsOps > 0 || s.hasPendingPrefsLocked() ||
+		s.hostsRev != startRev || s.prefsRev != startPrefsRev || s.roomOrgsRev != startOrgsRev {
 		return
 	}
 	if hasHosts {
@@ -598,14 +617,18 @@ func (s *Store) Load() {
 		s.hosts = hosts
 		s.workspaceProofs = proofs
 		s.workspaceProofMigrated = migrated
+		s.legacyWorkspaceProofs = legacyProofs
 	} else {
 		s.hosts = nil
 		s.workspaceProofs = map[string][]byte{}
 		s.workspaceProofMigrated = map[string]bool{}
+		s.legacyWorkspaceProofs = map[string][]byte{}
 	}
 	s.app = app.Clone()
 	s.roomOrgs = orgs
 	s.hostsRev++
+	s.prefsRev++
+	s.roomOrgsRev++
 }
 
 func normalizeLoadedHostRelayMaps(h *HostProfile) {
@@ -731,6 +754,7 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	hosts := slices.Clone(s.hosts)
 	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+	nextLegacy := cloneWorkspaceProofs(s.legacyWorkspaceProofs)
 	updated := false
 	for i := range hosts {
 		if s.hosts[i].ID == profile.ID {
@@ -739,6 +763,7 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 			}
 			if workspaceBindingChanged(s.hosts[i], profile) {
 				delete(nextProofs, profile.ID)
+				delete(nextLegacy, profile.ID)
 				nextMigrated[profile.ID] = true
 			}
 			hosts[i] = cloneHostProfile(profile)
@@ -755,6 +780,7 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	s.hosts = hosts
 	s.workspaceProofs = nextProofs
 	s.workspaceProofMigrated = nextMigrated
+	s.legacyWorkspaceProofs = nextLegacy
 	s.hostsDirty = true
 	s.hostsRev++
 	snap.myRev = s.hostsRev
@@ -857,6 +883,7 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		snap := s.captureHostRollbackLocked()
 		nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 		nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+		nextLegacy := cloneWorkspaceProofs(s.legacyWorkspaceProofs)
 		if update.HostPublicKey != nil {
 			if h.HostPublicKey != publicKey {
 				// A different computer cannot inherit the old pairing proof.
@@ -864,6 +891,7 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 				s.appendPendingPrefDeleteLocked(workspaceProofKey(id))
 				snap.addedDeletes = append(snap.addedDeletes, workspaceProofKey(id))
 				delete(nextProofs, id)
+				delete(nextLegacy, id)
 				nextMigrated[id] = true
 				h.AddedAt = time.Now().UTC()
 				h.PhoneID, h.AccountID, h.AccountEmail, h.TenantID = "", "", "", ""
@@ -876,6 +904,7 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		s.hosts[i] = h
 		s.workspaceProofs = nextProofs
 		s.workspaceProofMigrated = nextMigrated
+		s.legacyWorkspaceProofs = nextLegacy
 		s.hostsDirty = true
 		s.hostsRev++
 		snap.myRev = s.hostsRev
@@ -1007,11 +1036,10 @@ func mergeHostRelayStaticPublicKeys(h *HostProfile, normalized map[string]string
 	}
 }
 
-// ApplyHostRelayWelcomeUpdate applies all Welcome-advertised host updates
-// (SPKI pins, Noise static public keys, discovery URLs, PhoneID, and VPN Noise
-// URLs) onto a cloned profile and persists them in a single PreferencesBackend
-// write. In-memory state is swapped only after persistence succeeds.
-func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUpdate) (bool, error) {
+// StageHostRelayWelcomeUpdate applies all Welcome-advertised host updates in
+// RAM without performing prefs I/O and returns a HostWriteToken that callers
+// flush strictly outside all locks.
+func (s *Store) StageHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUpdate) (bool, HostWriteToken, error) {
 	var (
 		normalizedPins map[string][]string
 		normalizedKeys map[string]string
@@ -1020,13 +1048,13 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 	if len(update.RelaySPKIPins) > 0 {
 		normalizedPins, err = relaytransport.NormalizeRelaySPKIPinsMap(update.RelaySPKIPins)
 		if err != nil {
-			return false, err
+			return false, HostWriteToken{}, err
 		}
 	}
 	if len(update.RelayStaticPublicKeys) > 0 {
 		normalizedKeys, err = relaytransport.NormalizeRelayStaticPublicKeysMap(update.RelayStaticPublicKeys)
 		if err != nil {
-			return false, err
+			return false, HostWriteToken{}, err
 		}
 	}
 	var normalizedVPN []string
@@ -1035,6 +1063,7 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
 			prevPhoneID := s.hosts[i].PhoneID
@@ -1056,8 +1085,10 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 			}
 			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 			nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+			nextLegacy := cloneWorkspaceProofs(s.legacyWorkspaceProofs)
 			if candidate.PhoneID != prevPhoneID {
 				nextMigrated[id] = true
+				delete(nextLegacy, id)
 				if update.RebindWorkspaceProof {
 					if proof := update.WorkspaceKey.proof(candidate); len(proof) > 0 {
 						nextProofs[id] = proof
@@ -1069,15 +1100,26 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 				}
 			}
 			snap := s.stageHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated)
-			s.mu.Unlock()
-			if err := s.flushHostRollback(snap); err != nil {
-				return false, err
-			}
-			return true, nil
+			s.legacyWorkspaceProofs = nextLegacy
+			return true, HostWriteToken{store: s, snap: snap, valid: true}, nil
 		}
 	}
-	s.mu.Unlock()
-	return false, nil
+	return false, HostWriteToken{}, nil
+}
+
+// ApplyHostRelayWelcomeUpdate applies all Welcome-advertised host updates
+// (SPKI pins, Noise static public keys, discovery URLs, PhoneID, and VPN Noise
+// URLs) onto a cloned profile and persists them in a single PreferencesBackend
+// write. In-memory state is rolled back on persistence failure if uncontended.
+func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUpdate) (bool, error) {
+	ok, token, err := s.StageHostRelayWelcomeUpdate(id, update)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if err := token.Flush(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // UpdateHostRelayDiscovery updates dynamically advertised LAN Noise URLs, Relay
@@ -1100,11 +1142,14 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 			}
 			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 			nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+			nextLegacy := cloneWorkspaceProofs(s.legacyWorkspaceProofs)
 			if candidate.PhoneID != prevPhoneID {
 				delete(nextProofs, id)
+				delete(nextLegacy, id)
 				nextMigrated[id] = true
 			}
 			snap := s.stageHostAndProofMutationLocked(i, candidate, nextProofs, nextMigrated)
+			s.legacyWorkspaceProofs = nextLegacy
 			s.mu.Unlock()
 			if err := s.flushHostRollback(snap); err != nil {
 				return false, err
@@ -1287,15 +1332,19 @@ func (s *Store) RemoveHost(id string) error {
 	delete(nextProofs, id)
 	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
 	delete(nextMigrated, id)
+	nextLegacy := cloneWorkspaceProofs(s.legacyWorkspaceProofs)
+	delete(nextLegacy, id)
 	s.hosts = filtered
 	s.workspaceProofs = nextProofs
 	s.workspaceProofMigrated = nextMigrated
+	s.legacyWorkspaceProofs = nextLegacy
 	s.hostsDirty = true
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
 	for key := range s.roomOrgs {
 		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
 			delete(s.roomOrgs, key)
 			s.roomOrgsDirty = true
+			s.roomOrgsRev++
 		}
 	}
 	s.hostsRev++
@@ -1342,15 +1391,15 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 	cloned.ActiveHostID = s.app.ActiveHostID
 	s.app = cloned
 	s.appDirty = true
-	s.hostsRev++
-	myRev := s.hostsRev
+	s.prefsRev++
+	myRev := s.prefsRev
 	s.mu.Unlock()
 	if err := s.FlushPrefs(); err != nil {
 		s.mu.Lock()
-		if s.hostsRev == myRev {
+		if s.prefsRev == myRev {
 			s.app = prevApp
 			s.appDirty = prevDirty
-			s.hostsRev++
+			s.prefsRev++
 		}
 		s.mu.Unlock()
 		return err
@@ -1369,28 +1418,40 @@ func (s *Store) WorldRadioPreferences() WorldRadioPreferences {
 // UpdateWorldRadioPreferences atomically mutates, normalizes, and persists World Radio
 // preferences without clobbering concurrent mutations to other AppPreferences fields.
 func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) error) (WorldRadioPreferences, error) {
-	s.mu.Lock()
-	current := NormalizeWorldRadioPreferences(s.app.WorldRadio)
-	if mutate != nil {
-		if err := mutate(&current); err != nil {
-			s.mu.Unlock()
-			return WorldRadioPreferences{}, err
+	var (
+		normalized WorldRadioPreferences
+		prev       WorldRadioPreferences
+		prevDirty  bool
+		myRev      uint64
+		mutErr     error
+	)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current := NormalizeWorldRadioPreferences(s.app.WorldRadio)
+		if mutate != nil {
+			if err := mutate(&current); err != nil {
+				mutErr = err
+				return
+			}
 		}
+		normalized = NormalizeWorldRadioPreferences(current)
+		prev = s.app.WorldRadio
+		prevDirty = s.appDirty
+		s.app.WorldRadio = normalized.Clone()
+		s.appDirty = true
+		s.prefsRev++
+		myRev = s.prefsRev
+	}()
+	if mutErr != nil {
+		return WorldRadioPreferences{}, mutErr
 	}
-	normalized := NormalizeWorldRadioPreferences(current)
-	prev := s.app.WorldRadio
-	prevDirty := s.appDirty
-	s.app.WorldRadio = normalized.Clone()
-	s.appDirty = true
-	s.hostsRev++
-	myRev := s.hostsRev
-	s.mu.Unlock()
 	if err := s.FlushPrefs(); err != nil {
 		s.mu.Lock()
-		if s.hostsRev == myRev {
+		if s.prefsRev == myRev {
 			s.app.WorldRadio = prev
 			s.appDirty = prevDirty
-			s.hostsRev++
+			s.prefsRev++
 		}
 		s.mu.Unlock()
 		return WorldRadioPreferences{}, err

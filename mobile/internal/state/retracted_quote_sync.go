@@ -858,12 +858,6 @@ func (s *AppStore) collectReferencedQuoteIDs(ctx context.Context, session Outbox
 	if cs == nil {
 		cs = s.cacheStore
 	}
-	if cs != nil {
-		// Track in-flight Phase 2 scrubs separately from failed pendingCacheScrubs
-		// so SSE expiry between Phase 1 and Phase 2 flushes SQLite cleanup before
-		// closing old cache without causing online rejects to stall on cacheWriteMu.
-		s.addInFlightPhase2ScrubLocked(rid, ids)
-	}
 	tenantID := session.TenantID
 	if tenantID == "" {
 		tenantID = s.tenantID

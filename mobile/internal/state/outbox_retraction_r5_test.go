@@ -31,10 +31,14 @@ type sqlFaultStateDB struct {
 	persistent atomic.Bool
 	faultErr   error
 	failCount  atomic.Int32
+	onExecute  func(sql string)
 }
 
 func (w *sqlFaultStateDB) Execute(ctx context.Context, sql string, args ...any) error {
-	if strings.Contains(sql, w.substr) {
+	if w.onExecute != nil {
+		w.onExecute(sql)
+	}
+	if w.substr != "" && strings.Contains(sql, w.substr) {
 		if w.persistent.Load() {
 			w.failCount.Add(1)
 			return w.faultErr
@@ -810,12 +814,6 @@ func TestV2R5F4CallerCancelOrAckDeleteFailureAfterPhase1BlocksReentrantReplayPos
 					} else {
 						_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"simulated 503"}}`))
 					}
-					if fl, ok := w.(http.Flusher); ok {
-						fl.Flush()
-					}
-					// Cancel outer caller context right as GET B finishes responding
-					// so dCtx is canceled before preflight accounting runs.
-					cancelDrain()
 					return
 				}
 				_ = json.NewEncoder(w).Encode(api.Message{
@@ -837,6 +835,25 @@ func TestV2R5F4CallerCancelOrAckDeleteFailureAfterPhase1BlocksReentrantReplayPos
 		cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 		st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
 		t.Cleanup(st.Close)
+		var cancelOnce sync.Once
+		baseOpener := cache.NewFastTestOpener()
+		st.cacheOpener = func(c context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+			raw, oErr := baseOpener(c, path, busyTimeout)
+			if oErr != nil {
+				return nil, oErr
+			}
+			return &sqlFaultStateDB{
+				DB: raw,
+				onExecute: func(query string) {
+					if getBCount.Load() >= 1 && strings.Contains(query, "outbox_queue") {
+						// Cancel outer caller context deterministically after GET B's
+						// 503/400 response is parsed and right as preflight accounting
+						// runs so accounting must rely on s.closeContext().
+						cancelOnce.Do(cancelDrain)
+					}
+				},
+			}, nil
+		}
 
 		if _, err := st.LoginDirect(bgCtx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
 			t.Fatalf("LoginDirect: %v", err)

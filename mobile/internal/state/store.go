@@ -183,7 +183,7 @@ type AppStore struct {
 	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
 	cacheWriteMu                    sync.RWMutex
 	outboxMu                        sync.RWMutex
-	outboxUnresolvedAccounting      map[int64]pendingOutboxAccounting
+	outboxUnresolvedAccounting      map[outboxAccountingKey]pendingOutboxAccounting
 	pairingMu                       sync.Mutex
 	retractedEmitMu                 sync.Mutex
 	retractedEmitQueue              []pendingRetractedEmit
@@ -191,14 +191,17 @@ type AppStore struct {
 	sessionTheme                    *config.ThemePreference
 	sessionLang                     *config.LanguagePreference
 	connGen                         uint64
+	sseStreamGen                    uint64
 	selection                       uint64
 	workspaceMu                     sync.Mutex
 	workspaceScope                  string
 	profileAddedAt                  time.Time
 	workspaceGen                    uint64
 	lastExpiredFromGen              uint64
+	closed                          bool
 	drainDepth                      int
 	pendingPostDrainTeardowns       []workspaceTeardown
+	pendingPostDrainSecrets         []pendingSecretOp
 	pendingPostDrainPrefsFlush      bool
 	pendingPostDrainNotify          bool
 	closingWorkspaceScopes          map[string][]chan struct{}
@@ -886,7 +889,8 @@ func (s *AppStore) Cache() *cache.Store {
 // ClearCache wipes cached tables in the active host's SQLite store and refreshes CacheStats.
 func (s *AppStore) ClearCache(ctx context.Context) error {
 	s.mu.RLock()
-	cs, session := sessionFor(ctx, s.outboxSessionLocked()).Cache, s.routineSession
+	outboxSess := sessionFor(ctx, s.outboxSessionLocked())
+	cs, session := outboxSess.Cache, s.routineSession
 	s.mu.RUnlock()
 	if cs == nil {
 		return nil
@@ -898,6 +902,7 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 	if err := cs.Clear(ctx); err != nil {
 		return err
 	}
+	s.clearUnresolvedOutboxAccountingForScope(outboxSess.Scope)
 	st, _ := cs.Stats(ctx)
 	s.mu.Lock()
 	if s.cacheStore == cs && s.routineSession == session {
@@ -1578,6 +1583,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.sseStreamGen++
 	prevClient := s.client
 	s.client = nil
 	s.pendingRoutines = nil
@@ -1593,12 +1599,6 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.lastWelcomeInstallSeq = 0
 	s.mu.Unlock()
 
-	if err := s.cfg.FlushPrefs(); err != nil {
-		connCancel()
-		sessCancel()
-		_ = s.finishWorkspaceTeardown(prevTD)
-		return err
-	}
 	invokeCancelFuncs(orgCancels)
 	if prevConnectCancel != nil {
 		prevConnectCancel()
@@ -1613,6 +1613,26 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		_ = prevClient.Close()
 	}
 	_ = s.finishWorkspaceTeardown(prevTD)
+
+	if err := s.cfg.FlushPrefs(); err != nil {
+		connCancel()
+		sessCancel()
+		s.mu.Lock()
+		if s.connGen == myGen {
+			s.connectCancel = nil
+			s.connSessionCancel = nil
+			s.connSessionCtx = nil
+			s.identityHostID = ""
+			s.workspaceKey = config.CredentialBinding{}
+			s.phase = PhaseDisconnected
+			s.sseState = realtime.StateDisconnected
+			s.transientError = api.PresentError(err)
+		}
+		s.mu.Unlock()
+		s.notifyHTTPClientReady(nil)
+		s.notify()
+		return err
+	}
 
 	s.notify()
 
@@ -1647,13 +1667,31 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		TLSFingerprint:        profile.TLSFingerprint,
 		AllowPlainHTTP:        profile.AllowPlainHTTP,
 		OnTokenChanged: func(newToken string) {
-			s.mu.RLock()
+			s.mu.Lock()
 			active, ok := s.cfg.ActiveHost()
 			eligible := ok && active.ID == hostID && active.AddedAt.Equal(profile.AddedAt) && myGen == s.connGen && s.identityHostID == hostID
-			s.mu.RUnlock()
 			if !eligible {
+				s.mu.Unlock()
 				return
 			}
+			if s.drainDepth > 0 && !s.closed {
+				// Defer SecretsBackend.Set, workspaceKey rotation, and workspace
+				// proof persistence past messageDrainMu so host secret/prefs
+				// bridges can safely re-enter DrainMessageOutbox and Snapshot
+				// without deadlock, and so a subsequent 401 on the same drain
+				// still matches and revokes the previously persisted proof.
+				s.pendingPostDrainSecrets = append(s.pendingPostDrainSecrets, pendingSecretOp{
+					hostID:      hostID,
+					addedAt:     profile.AddedAt,
+					connGen:     myGen,
+					secret:      newToken,
+					noisePriv:   append([]byte(nil), noisePriv...),
+					updateProof: s.outboxSessionLocked().Verified,
+				})
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
 			if s.cfg.SaveSecret(hostID, newToken) != nil {
 				return
 			}
@@ -1664,7 +1702,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.workspaceKey = config.BindCredentials(newToken, noisePriv)
 				if s.outboxSessionLocked().Verified {
 					s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
-					if s.drainDepth > 0 {
+					if s.drainDepth > 0 && !s.closed {
 						s.pendingPostDrainPrefsFlush = true
 					} else {
 						needFlush = true
@@ -1852,6 +1890,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 						streamCancel = s.streamCancel
 						s.streamCancel = nil
 						s.stream = nil
+						s.sseStreamGen++
 					}
 					s.mu.Unlock()
 					_ = s.finishWorkspaceTeardown(td)
@@ -2044,6 +2083,7 @@ func (s *AppStore) disconnectLocked() {
 	cancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.sseStreamGen++
 	client := s.client
 	s.client = nil
 	prevTD := s.takeWorkspaceCacheTeardownLocked()
@@ -2154,12 +2194,16 @@ func (s *AppStore) DiagnosticsText() string {
 
 func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	ctx, cancel := context.WithCancel(context.Background())
+	var streamGen atomic.Uint64
 	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
 		OnState: func(st realtime.StreamState, err error) {
+			sg := streamGen.Load()
 			if ctx.Err() != nil {
 				return
 			}
-			s.applyRealtimeState(ctx, gen, st, err)
+			if !s.applyRealtimeStateForStream(ctx, gen, sg, st, err) {
+				return
+			}
 			if st == realtime.StateConnected && s.OutboxSession().Verified {
 				s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{})
 			}
@@ -2180,7 +2224,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 				_ = tracker.HandleRoomEvent(bound, ev)
 				release()
 			}
-			s.notify()
+			s.notifyOrDefer()
 		},
 		OnInvalidated: func(inv realtime.ResourceInvalidation) {
 			targets := routineRooms{}
@@ -2213,8 +2257,9 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			s.mu.Unlock()
 		},
 		OnSessionExpired: func(_, message string) {
+			sg := streamGen.Load()
 			s.mu.Lock()
-			if s.connGen != gen {
+			if s.connGen != gen || (sg != 0 && (ctx.Err() != nil || s.sseStreamGen != sg)) {
 				s.mu.Unlock()
 				return
 			}
@@ -2222,6 +2267,9 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			_, td := s.expireWorkspaceDeferredLocked()
 			s.sseState = realtime.StateExpired
 			s.transientError = i18n.Tf("state.toast.session_expired_err", map[string]any{"err": message})
+			s.streamCancel = nil
+			s.stream = nil
+			s.sseStreamGen++
 			runNow := s.deferOrFinishTeardownsLocked([]workspaceTeardown{td}, true)
 			s.mu.Unlock()
 			if runNow {
@@ -2232,7 +2280,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	}, realtime.StreamOptions{})
 
 	s.mu.Lock()
-	if s.connGen != gen || s.client != client || s.phase == PhaseExpired {
+	if s.closed || s.connGen != gen || s.client != client || s.phase == PhaseExpired {
 		s.mu.Unlock()
 		cancel()
 		return
@@ -2249,6 +2297,8 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 		mgr.SetRoomCursor(id, s.roomBodies.applied[id])
 	}
 	online := s.online
+	s.sseStreamGen++
+	streamGen.Store(s.sseStreamGen)
 	s.stream = mgr
 	s.streamCancel = cancel
 	s.suspendSeq++
@@ -2262,68 +2312,6 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	s.bgWG.Go(func() {
 		_ = mgr.Run(ctx)
 	})
-}
-
-// applyRealtimeState updates connection state from an SSE lifecycle transition
-// and emits a UI notify only when visible state actually changed, avoiding
-// redundant full-screen repaints on repeated reconnect backoff ticks.
-func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realtime.StreamState, err error) bool {
-	s.mu.Lock()
-	if s.connGen != gen || s.phase == PhaseExpired {
-		s.mu.Unlock()
-		return false
-	}
-	prevSSE := s.sseState
-	prevPhase := s.phase
-	prevOffline := s.offlineViewingCache
-	prevErr := s.transientError
-	s.sseState = st
-	if s.online && prevSSE == realtime.StateConnected && !s.recheckIdentity && (st == realtime.StateReconnecting || st == realtime.StatePaused || st == realtime.StateDisconnected) {
-		s.pauseWorkspaceLocked()
-	}
-	needHydrate := false
-	var td workspaceTeardown
-	switch st {
-	case realtime.StateConnected:
-		// Some older hosts omit stream.resync. Catch up once per reconnect here.
-		needHydrate = s.recheckIdentity || s.phase != PhaseConnected || (s.streamSeen && prevSSE != realtime.StateConnected)
-		s.streamSeen = true
-		s.phase = PhaseConnected
-		s.offlineViewingCache = false
-		s.transientError = ""
-	case realtime.StateReconnecting:
-		s.phase = PhaseReconnecting
-		if err != nil {
-			s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
-		}
-	case realtime.StateExpired:
-		s.invalidateRefreshLocked()
-		_, td = s.expireWorkspaceDeferredLocked()
-		s.transientError = i18n.T("state.toast.session_expired")
-	}
-	changed := s.sseState != prevSSE ||
-		s.phase != prevPhase ||
-		s.offlineViewingCache != prevOffline ||
-		s.transientError != prevErr
-	if st == realtime.StateConnected && needHydrate {
-		s.beginBackgroundDrainLocked()
-	}
-	runNow := true
-	if td.hasWork() {
-		runNow = s.deferOrFinishTeardownsLocked([]workspaceTeardown{td}, changed)
-	}
-	s.mu.Unlock()
-	if st == realtime.StateConnected && needHydrate {
-		s.scheduleCoalescedRefresh(ctx, gen)
-		s.endBackgroundDrain()
-	}
-	if runNow {
-		_ = s.finishWorkspaceTeardown(td)
-		if changed {
-			s.notify()
-		}
-	}
-	return changed
 }
 
 func (s *AppStore) emitNavigate(tab int, path string) {
