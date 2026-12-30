@@ -42,6 +42,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each(["upgrading_v2", "constructor", { id: "ready" }])(
+  "falls back to the unknown runtime label online and offline for %j",
+  (status) => {
+    const computer: TeamHubLocalComputerPage["items"][number] = {
+      computer_id: "studio",
+      display_name: "Studio",
+      status: "offline",
+      active_operations: 0,
+      upgrade_required: false,
+      workspace_grants: [],
+      runtimes: [{ type: "codex", status: status as "unknown", models: [] }],
+    };
+    const props = { agents: [], tenantId: "tenant-1", onRemove: vi.fn() };
+    const { rerender } = render(
+      <ComputerDetail {...props} computer={computer} />,
+    );
+    expect(screen.getByText("Not checked yet")).toBeVisible();
+    rerender(
+      <ComputerDetail
+        {...props}
+        computer={{ ...computer, status: "online" }}
+      />,
+    );
+    expect(screen.getByText("Couldn't check")).toBeVisible();
+  },
+);
+
 it("uses the target Computer platform for the required update", async () => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   const computer: TeamHubLocalComputerPage["items"][number] = {

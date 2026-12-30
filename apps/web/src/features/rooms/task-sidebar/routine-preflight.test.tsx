@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -16,7 +17,9 @@ import {
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 
+import { emptyRoutineDraft, type RoutineDraft } from "./routine-cadence";
 import RoutineDialogContent from "./routine-dialog-content";
+import { useRoutinePreflight } from "./routine-preflight";
 import { readRoutineDraft, routineDraftKey } from "./routine-local-draft";
 import {
   installRoutineComputer,
@@ -190,6 +193,124 @@ afterEach(() => {
 });
 
 describe("Automation editor preflight", () => {
+  it.each(["initial load", "submit"])(
+    "keeps draft saving available when the connections body is null on %s",
+    async (phase) => {
+      const test = setup();
+      test.app.status = "active";
+      test.computer.status = "online";
+      if (phase === "initial load")
+        test.runtime.server.on("GET", appsPath, () => null);
+      test.open(true);
+      if (phase === "submit") {
+        await waitFor(() => expect(button("Create")).toBeEnabled());
+        test.runtime.server.on("GET", appsPath, () => null);
+        fireEvent.click(button("Create"));
+      }
+      expect(await missingApps()).toHaveTextContent(
+        "Slack · Status unavailable",
+      );
+      expect(button("Create")).toBeDisabled();
+      expect(button("Save local draft")).toBeEnabled();
+      await test.saveLocal();
+    },
+  );
+
+  it.each([
+    {
+      response: "null body",
+      app: "Status unavailable",
+      computer: "Status unavailable",
+    },
+    {
+      response: "null slices",
+      app: "Not connected",
+      computer: "No computer connected",
+    },
+    {
+      response: "invalid rows",
+      app: "Not connected",
+      computer: "No computer connected",
+    },
+  ])(
+    "distinguishes $response on render and recheck",
+    async ({ response, app, computer }) => {
+      const { runtime } = setup();
+      const data = (field: string) =>
+        response === "null body"
+          ? null
+          : {
+              [field]: response === "null slices" ? null : [null, false],
+            };
+      runtime.server
+        .on("GET", appsPath, () => data("connections"))
+        .on("GET", channelsPath, () => data("bindings"))
+        .on("GET", agentBindingsPath, () => data("items"))
+        .on("GET", "/v0/tenants/{tenantId}/webhooks", () => data("items"))
+        .on("GET", "/v0/tenants/{tenantId}/agents", () => data("items"))
+        .on("GET", availabilityPath, () => data("items"))
+        .on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+          data("items"),
+        );
+      const draft: RoutineDraft = {
+        ...emptyRoutineDraft(),
+        mode: "event_listener",
+        eventRules: [
+          { source: "github", event: "ci_failed" },
+          { source: "webhook", event: "call", webhook_id: "wh_test" },
+        ],
+        resultsToMode: "external_channel",
+        resultsToTarget: "C0123456",
+      };
+      const client = new QueryClient();
+      const { result } = renderHook(
+        () =>
+          useRoutinePreflight(runtime.client, "tenant", agent.id, draft, false),
+        {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={client}>
+              {children}
+            </QueryClientProvider>
+          ),
+        },
+      );
+      await waitFor(() => expect(result.current.checking).toBe(false));
+      const expected = {
+        blocked: true,
+        missingApps: [{ reason: app }, { reason: app }, { reason: app }],
+        missingComputers: [{ reason: computer }],
+      };
+      expect(result.current).toMatchObject({
+        ...expected,
+        connections: [],
+        webhooks: [],
+      });
+      await expect(result.current.recheck()).resolves.toMatchObject(expected);
+      expect(
+        client.getQueryState([
+          "teamhub",
+          "tenant",
+          "webhooks",
+          "routine-trigger-options",
+        ])?.status,
+      ).toBe("success");
+    },
+  );
+
+  it("reports an unavailable inventory when only the computer response is null", async () => {
+    const test = setup(existing);
+    test.runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers",
+      () => null,
+    );
+    test.open();
+    expect(
+      await screen.findByRole("region", { name: "Missing computers" }),
+    ).toHaveTextContent("Status unavailable");
+    expect(button("Save local draft")).toBeEnabled();
+  });
+
   it("separates a disconnected app and the assigned offline computer and saves only a disabled local draft", async () => {
     const test = setup();
     const view = test.open(true);
