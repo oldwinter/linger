@@ -19,6 +19,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ContextType,
   type ReactNode,
 } from "react";
 import {
@@ -1475,62 +1476,85 @@ function RoomShellContent({
     </ActorAvatarImageProvider>
   );
   const activeRoomItem = rooms.find((room) => room.id === activeRoom);
+  const busy =
+    inert ||
+    changingPage ||
+    Boolean(onConnectComputer || logout.error) ||
+    actionCenterOpen ||
+    needsYouCount > 0 ||
+    createRoomOpen ||
+    Boolean(activeCrew) ||
+    shellHelpers.busy ||
+    searchOpen ||
+    accountMenuOpen ||
+    rightPanelOpen;
+  const interfaceValue = useMemo<ContextType<typeof InterfaceContext>>(
+    () => ({
+      ...preferences,
+      explore: exploreWorkspace,
+      returnToChat,
+      ComposerTools,
+      anotherMeRoomId,
+      openCrewOrganizer,
+      renderCrewProactiveCard:
+        anotherMeRoomId &&
+        activeRoom === anotherMeRoomId &&
+        activeRoomItem?.kind === "direct" &&
+        !activeRoomItem.channel &&
+        !activeRoomItem.archived_at &&
+        !activeRoomItem.direct_peer_archived
+          ? (cardBusy) => (
+              <Suspense fallback={null}>
+                <LazyCrewHost
+                  accountId={safeIdentity.account.id}
+                  activeRoom={activeRoomItem}
+                  anotherMeRoomId={anotherMeRoomId}
+                  busy={cardBusy}
+                  mode="proactive"
+                  onOpenOrganizer={openCrewOrganizer}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            )
+          : undefined,
+      inChat,
+      direct: activeRoomItem?.kind === "direct",
+      openSearch: openGlobalSearch,
+      openActions: () =>
+        onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
+      openSettings: () => void navigate(`/t/${tenantId}/settings/general`),
+      createRoom: () => setCreateRoomOpen(true),
+      createHelper: openCreateHelper,
+      openArchivedHelpers: shellHelpers.openArchivedHelpers,
+      archivedHelpersCount: shellHelpers.archivedHelpersCount,
+      busy,
+      rooms,
+      pending: needsYouCount,
+    }),
+    [
+      activeRoom,
+      activeRoomItem,
+      anotherMeRoomId,
+      busy,
+      exploreWorkspace,
+      inChat,
+      navigate,
+      needsYouCount,
+      onOpenActionCenter,
+      openCreateHelper,
+      openCrewOrganizer,
+      openGlobalSearch,
+      preferences,
+      returnToChat,
+      rooms,
+      safeIdentity.account.id,
+      shellHelpers.archivedHelpersCount,
+      shellHelpers.openArchivedHelpers,
+      tenantId,
+    ],
+  );
   return (
-    <InterfaceContext
-      value={{
-        ...preferences,
-        explore: exploreWorkspace,
-        returnToChat,
-        ComposerTools,
-        anotherMeRoomId,
-        openCrewOrganizer,
-        renderCrewProactiveCard:
-          anotherMeRoomId &&
-          activeRoom === anotherMeRoomId &&
-          activeRoomItem?.kind === "direct" &&
-          !activeRoomItem.channel &&
-          !activeRoomItem.archived_at &&
-          !activeRoomItem.direct_peer_archived
-            ? (cardBusy) => (
-                <Suspense fallback={null}>
-                  <LazyCrewHost
-                    accountId={safeIdentity.account.id}
-                    activeRoom={activeRoomItem}
-                    anotherMeRoomId={anotherMeRoomId}
-                    busy={cardBusy}
-                    mode="proactive"
-                    onOpenOrganizer={openCrewOrganizer}
-                    tenantId={tenantId}
-                  />
-                </Suspense>
-              )
-            : undefined,
-        inChat,
-        direct: activeRoomItem?.kind === "direct",
-        openSearch: openGlobalSearch,
-        openActions: () =>
-          onOpenActionCenter(needsYouCount ? "needs-you" : undefined),
-        openSettings: () => void navigate(`/t/${tenantId}/settings/general`),
-        createRoom: () => setCreateRoomOpen(true),
-        createHelper: shellHelpers.openCreateHelper,
-        openArchivedHelpers: shellHelpers.openArchivedHelpers,
-        archivedHelpersCount: shellHelpers.archivedHelpersCount,
-        busy:
-          inert ||
-          changingPage ||
-          Boolean(onConnectComputer || logout.error) ||
-          actionCenterOpen ||
-          needsYouCount > 0 ||
-          createRoomOpen ||
-          Boolean(activeCrew) ||
-          shellHelpers.busy ||
-          searchOpen ||
-          accountMenuOpen ||
-          rightPanelOpen,
-        rooms,
-        pending: needsYouCount,
-      }}
-    >
+    <InterfaceContext value={interfaceValue}>
       <ExperimentalFeaturesProvider accountId={safeIdentity.account.id}>
         <OnboardingLxProvider
           accountId={safeIdentity.account.id}

@@ -1171,7 +1171,7 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
     const task = makeSnapshot().tasks[0]!;
     const snapshot = makeSnapshot({
       models: [],
-      tasks: [uuid, "", "Release Assistant"].map((agentId, index) => ({
+      tasks: [uuid, "codex", "Release Assistant"].map((agentId, index) => ({
         ...task,
         operationId: String(index),
         agentId,

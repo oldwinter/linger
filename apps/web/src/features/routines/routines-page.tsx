@@ -1386,7 +1386,7 @@ function RoutineRoomGroupSection({
       data-testid={`routines-group-${group.roomId}`}
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex min-w-0 max-w-full flex-1 items-center gap-2.5">
+        <div className="flex min-w-0 max-w-full items-center gap-2.5">
           {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
             <h2

@@ -765,8 +765,12 @@ describe("Pillar 3: Empty-composer 1–4 / Enter fast keyboard approval & all 8 
         .length;
     const frame = vi.spyOn(window, "requestAnimationFrame");
     const cancel = vi.spyOn(window, "cancelAnimationFrame");
-    for (let i = 0; i < 10; ++i)
+    container.append("streamed text");
+    await Promise.resolve();
+    expect(frame).not.toHaveBeenCalled();
+    for (let i = 0; i < 10; ++i) {
       container.append(document.createElement("span"));
+    }
     await Promise.resolve();
     container.append(document.createElement("div"));
     await Promise.resolve();
@@ -848,17 +852,14 @@ describe("Pillar 3: Empty-composer 1–4 / Enter fast keyboard approval & all 8 
     modal.setAttribute("role", "dialog");
     modal.setAttribute("aria-modal", "true");
     document.body.appendChild(modal);
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(screen.queryByTestId("approval-kbd-1")).toBeNull();
+    // Keydown must check the live overlay before the next frame updates the hints.
     fireEvent.keyDown(composer, { key: "1" });
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(onDecision).not.toHaveBeenCalled();
+    await flushTimers(17);
+    expect(screen.queryByTestId("approval-kbd-1")).toBeNull();
     modal.remove();
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await flushTimers(17);
     expect(screen.getByTestId("approval-kbd-1")).toBeInTheDocument();
 
     // Guardrail 5: Non-empty composer draft blocks shortcuts and hides kbd hints.

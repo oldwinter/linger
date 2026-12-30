@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { render, waitFor } from "@testing-library/react";
-import { type ComponentProps, useContext } from "react";
+import { type ComponentProps, type ContextType, useContext } from "react";
 import { MemoryRouter } from "react-router";
 import { expect, it, vi } from "vitest";
 
@@ -20,10 +20,18 @@ import {
 } from "./room-chat.fixtures";
 import { ThreadPanel } from "./thread-panel";
 
-const observe = vi.fn();
+type RowProps = ComponentProps<typeof MessageRow>;
+const rows = new Map<
+  string,
+  { props: RowProps; context: ContextType<typeof AgentAvatarStatusContext> }
+>();
+
 vi.mock("./message-row", () => ({
-  MessageRow(props: ComponentProps<typeof MessageRow>) {
-    observe(props, useContext(AgentAvatarStatusContext));
+  MessageRow(props: RowProps) {
+    rows.set(props.message.id, {
+      props,
+      context: useContext(AgentAvatarStatusContext),
+    });
     return null;
   },
 }));
@@ -38,9 +46,7 @@ it("keeps the local metrics target for previous replies when the timeline grows"
   };
   const queryClient = testQueryClient();
   await renderRoomChat(runtime, queryClient);
-  const target = (id: string) =>
-    observe.mock.calls.findLast(([props]) => props.message.id === id)?.[0]
-      .localModelMetricsTarget;
+  const target = (id: string) => rows.get(id)?.props.localModelMetricsTarget;
   await waitFor(() =>
     expect(target("message-2")?.agentActorId).toBe(agent.actor.id),
   );
@@ -73,16 +79,15 @@ it("keeps the thread avatar context and mention action across unrelated rerender
     </QueryClientProvider>
   );
   const { rerender } = render(panel(1));
-  const row = () =>
-    observe.mock.calls.findLast(([props]) => props.message.id === root.id);
+  const row = () => rows.get(root.id)!;
   await waitFor(() =>
-    expect(row()?.[0].actorDisplayNames["actor-codex"]).toBe("Codex"),
+    expect(row().props.actorDisplayNames["actor-codex"]).toBe("Codex"),
   );
-  const [props, context] = row()!;
+  const { props, context } = row();
   expect(props.onMentionAuthor).toBeTypeOf("function");
-  expect(context.onOpenActivityLog).toBeTypeOf("function");
-  observe.mockClear();
+  expect(context?.onOpenActivityLog).toBeTypeOf("function");
+  rows.clear();
   rerender(panel(2));
-  expect.soft(row()![1]).toBe(context);
-  expect(row()![0].onMentionAuthor).toBe(props.onMentionAuthor);
+  expect.soft(row().context).toBe(context);
+  expect(row().props.onMentionAuthor).toBe(props.onMentionAuthor);
 });
