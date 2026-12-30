@@ -367,6 +367,95 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     expect(recovered[2]!.textContent).toContain("1440 × 900");
   });
 
+  it("requires strict boolean primary and drops stale unavailable unless a fixed choice is genuinely missing", () => {
+    const f = mountQuickNote({ language: "en" });
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "cursor",
+        displays: [
+          { id: 2, label: "Left", primary: "false" },
+          { id: 3, label: "Right", primary: true },
+        ],
+        unavailable: { label: { toString: null }, index: 0 },
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+
+    trigger.click();
+    const items = [
+      ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'),
+    ];
+    expect(items).toHaveLength(4);
+    const primaryItems = items.filter((item) =>
+      item.textContent?.includes(placementLabels.en.primary),
+    );
+    expect(primaryItems).toHaveLength(1);
+    expect(primaryItems[0]).toBe(items[3]);
+    expect(items[2]!.textContent).not.toContain(placementLabels.en.primary);
+    expect(trigger.dataset.fallback).toBe("false");
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+    expect(trigger.title).toBe(
+      `${placementLabels.en.title} · ${placementLabels.en.cursor}`,
+    );
+    const checked = items.filter(
+      (item) => item.getAttribute("aria-checked") === "true",
+    );
+    expect(checked).toHaveLength(1);
+    expect(checked[0]!.textContent).toBe(placementLabels.en.cursor);
+    expect(trigger.title).toContain(checked[0]!.textContent);
+
+    // Present fixed display also drops stale unavailable metadata.
+    f.pushPlacement({
+      choice: 3,
+      displays: [
+        { id: 2, label: "Left", width: 1440, height: 900, primary: false },
+        { id: 3, label: "Right", width: 2560, height: 1440, primary: true },
+      ],
+      unavailable: { label: "Stale", index: 1 },
+    });
+    expect(trigger.dataset.fallback).toBe("false");
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+
+    // Genuinely missing fixed choice with omitted label and index renders disconnected fallback cleanly.
+    f.pushPlacement({
+      choice: 99,
+      displays: [
+        { id: 2, label: "Left", width: 1440, height: 900, primary: false },
+        { id: 3, label: "Right", width: 2560, height: 1440, primary: true },
+      ],
+      unavailable: {},
+    });
+    expect(trigger.dataset.fallback).toBe("true");
+    const status = document.querySelector('#display-menu [role="status"]')!;
+    expect(status).not.toBeNull();
+    expect(status.textContent).toBe(
+      `${placementLabels.en.fixed} · ${placementLabels.en.offline} · ${placementLabels.en.fallback}`,
+    );
+    expect(trigger.title).toBe(
+      `${placementLabels.en.title} · ${placementLabels.en.fixed} · ${placementLabels.en.offline}`,
+    );
+
+    // Genuinely missing fixed choice with hostile unavailable fields sanitizes safely without throwing.
+    expect(() =>
+      f.pushPlacement({
+        choice: 99,
+        displays: [
+          { id: 2, label: "Left", width: 1440, height: 900, primary: false },
+          { id: 3, label: "Right", width: 2560, height: 1440, primary: true },
+        ],
+        unavailable: { label: { toString: null }, index: 0 },
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(trigger.dataset.fallback).toBe("true");
+    expect(
+      document.querySelector('#display-menu [role="status"]')!.textContent,
+    ).toBe(
+      `${placementLabels.en.fixed} · ${placementLabels.en.offline} · ${placementLabels.en.fallback}`,
+    );
+  });
+
   it("shows OS-aware shortcut hints, persists drafts across Esc/Cancel, and allows clearing restored drafts", () => {
     const first = mountQuickNote({ platform: "darwin" });
     expect(document.getElementById("shortcut-hint")?.textContent).toBe(

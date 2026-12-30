@@ -1278,6 +1278,279 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(guardBanner.hidden).toBe(false);
   });
 
+  it("synchronously disables region, repoint, send, quick-action submit, and overflow repoint controls while submit is pending", async () => {
+    let update!: (state: object) => void;
+    const submitQueue: {
+      resolve: (value: { ok: boolean; error?: string }) => void;
+    }[] = [];
+    const submit = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; error?: string }>((resolve) => {
+          submitQueue.push({ resolve });
+        }),
+    );
+    const recaptureRegion = vi.fn();
+    const discardRecapture = vi.fn();
+    const repoint = vi.fn();
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        submit,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: () => () => undefined,
+      },
+    });
+    mountShellHtml(rawCard);
+
+    const previewSection = document.getElementById("region-preview")!;
+    const recaptureBtn =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discardBtn =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const repointBtn =
+      document.querySelector<HTMLButtonElement>("#btn-repoint")!;
+    const sendBtn = document.querySelector<HTMLButtonElement>("#btn-send")!;
+    const promptInput =
+      document.querySelector<HTMLTextAreaElement>("#prompt-input")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    const submitActionIds = ["explain", "summarize", "translate", "fix"];
+    const getSubmitQuickActions = () =>
+      submitActionIds.map(
+        (id) =>
+          document.querySelector<HTMLButtonElement>(
+            `.quick-chip[data-action-id="${id}"]`,
+          )!,
+      );
+    const baseState = {
+      stage: "composer",
+      connected: true,
+      signedIn: true,
+      pendingTurnCapture: true,
+      includeScreenshot: true,
+      agents: [
+        {
+          actorId: "agent-vision",
+          displayName: "Another Me",
+          isAnotherMe: true,
+          modelLabel: "Vision",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-vision",
+      capture: {
+        captureId: "cap-sub-1",
+        mode: "region",
+        screenshotDataUrl,
+        text: "Selected region text",
+      },
+      regionPreview: { busy: false, beforeDataUrl },
+      quickActions: [
+        ...submitActionIds.map((id) => ({
+          id,
+          kind: "prompt",
+          label: "",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: true,
+          submitMode: "send",
+        })),
+        {
+          id: "fill_custom",
+          kind: "prompt",
+          label: "Insert note",
+          icon: "sparkles",
+          enabled: true,
+          prompt: "Check this",
+          submitMode: "fill",
+        },
+        {
+          id: "copy_capture",
+          kind: "local_copy",
+          label: "",
+          icon: "copy",
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: "save_note",
+          kind: "local_note",
+          label: "",
+          icon: "note",
+          enabled: true,
+          builtIn: true,
+        },
+      ],
+    };
+
+    // Composer stage with active region preview: clicking Send immediately disables
+    // region, repoint, send, quick-action submit, and overflow repoint before any state push.
+    update(baseState);
+    promptInput.value = "Check layout";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(repointBtn.disabled).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(discardBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    expect(previewSection.getAttribute("aria-busy")).toBe("true");
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    // Fill, local copy, and save-note still follow their own rules.
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill_custom"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="copy_capture"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="save_note"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-composer-more")!.click();
+    const composerMoreRepoint = document.querySelector<HTMLButtonElement>(
+      '#more-popover [role="menuitem"]',
+    )!;
+    expect(composerMoreRepoint.disabled).toBe(true);
+    composerMoreRepoint.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).not.toHaveBeenCalled();
+
+    // Settling restores every disabled control cleanly.
+    submitQueue.shift()!.resolve({ ok: false, error: "Temporary failure" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(previewSection.getAttribute("aria-busy")).toBe("false");
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-composer-more")!.click();
+
+    // Chat stage with active region preview: clicking Send disables controls immediately.
+    update({
+      ...baseState,
+      stage: "chat",
+      sideChatId: "sc-sub-1",
+    });
+    promptInput.value = "Follow-up with preview";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(repointBtn.disabled).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(discardBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    document.getElementById("btn-more")!.click();
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(true);
+    repointBtn.click();
+    recaptureBtn.click();
+    discardBtn.click();
+    expect(repoint).not.toHaveBeenCalled();
+    expect(recaptureRegion).not.toHaveBeenCalled();
+    expect(discardRecapture).not.toHaveBeenCalled();
+
+    submitQueue.shift()!.resolve({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-more")!.click();
+
+    // Chat stage with regionPreview: null: clicking Send disables #btn-repoint and overflow repoint immediately.
+    update({
+      ...baseState,
+      stage: "chat",
+      sideChatId: "sc-sub-2",
+      capture: {
+        captureId: "cap-sub-2",
+        mode: "element",
+        text: "Button",
+      },
+      regionPreview: null,
+    });
+    promptInput.value = "Follow-up without preview";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(repointBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    document.getElementById("btn-more")!.click();
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(true);
+    repointBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).not.toHaveBeenCalled();
+
+    submitQueue.shift()!.resolve({ ok: false, error: "Retry" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+  });
+
   it("handles Stage 1 composer guards, Stage 2 safe Markdown + privacy badges, and 16kHz PCM16 WAV voice capture", async () => {
     let stateCb: ((next: unknown) => void) | undefined;
     const selectAgent = vi.fn();

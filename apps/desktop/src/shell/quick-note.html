@@ -2564,21 +2564,24 @@
               height: isPositiveDimension(entry.height)
                 ? entry.height
                 : undefined,
-              primary: Boolean(entry.primary),
+              primary: entry.primary === true,
             });
           }
         }
-        const unavailable = isDisplayRecord(raw.unavailable)
-          ? {
-              label:
-                typeof raw.unavailable.label === "string"
-                  ? raw.unavailable.label.trim()
-                  : "",
-              index: isPositiveInteger(raw.unavailable.index)
-                ? raw.unavailable.index
-                : undefined,
-            }
-          : null;
+        const unavailable =
+          typeof choice === "number" &&
+          !seenIds.has(choice) &&
+          isDisplayRecord(raw.unavailable)
+            ? {
+                label:
+                  typeof raw.unavailable.label === "string"
+                    ? raw.unavailable.label.trim()
+                    : "",
+                index: isPositiveInteger(raw.unavailable.index)
+                  ? raw.unavailable.index
+                  : undefined,
+              }
+            : null;
         return { choice, displays, unavailable };
       };
       const renderDisplays = () => {
