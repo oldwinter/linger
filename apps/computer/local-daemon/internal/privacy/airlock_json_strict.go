@@ -249,7 +249,9 @@ func harvestAllJSONStrings(v any, jsonDepth int, emit func(string)) {
 			harvestEmbeddedStringSecrets(typed, jsonDepth+1, emit)
 		}
 	case json.Number:
-		emitJSONNumberInspectionStrings3290(typed.String(), emit)
+		if emitJSONNumberInspectionStringsWithOverflow3378(typed.String(), emit) {
+			emit(strictJSONNumberCapOverflowMarker3386)
+		}
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -513,6 +515,12 @@ func appendNestedJSONReadOnlySlots(raw string, depth int, trusted opaqueTokenChe
 		return
 	}
 	harvestEmbeddedStringSecrets(raw, depth+1, func(s string) {
+		if s == strictJSONNumberCapOverflowMarker3386 {
+			if trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
+			return
+		}
 		appendReadOnlyTextSlot(s, false, slots)
 		appendStringEncodedInspectionSlots(s, trusted, slots)
 	})
@@ -616,21 +624,31 @@ func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot, trustedOp
 	if len(trustedOpt) > 0 {
 		trusted = trustedOpt[0]
 	}
+	var shadowedSet func(string)
+	if trusted == nil || !trusted(strictModeQueryKind3386, "") {
+		shadowedSet = func(string) {}
+	}
 	startIdx := len(*slots)
 	for _, s := range values {
 		if s == "" {
 			continue
 		}
+		if s == strictJSONNumberCapOverflowMarker3386 {
+			if trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
+			continue
+		}
 		text := s
 		*slots = append(*slots, textSlot{
 			get: func() string { return text },
-			set: func(string) {},
+			set: shadowedSet,
 		})
 		if unescaped, changed := unescapeJSONUnicodeEscapes(text); changed {
 			u := unescaped
 			*slots = append(*slots, textSlot{
 				get: func() string { return u },
-				set: func(string) {},
+				set: shadowedSet,
 			})
 			appendStringEncodedInspectionSlots(u, trusted, slots)
 		}

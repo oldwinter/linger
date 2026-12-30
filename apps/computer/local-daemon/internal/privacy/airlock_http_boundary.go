@@ -793,7 +793,7 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 			totalBytes += int64(len(name))
 			appendReadOnlyTextSlot(name, true, &slots)
 			appendCompactTokenSubScans(name, strictTracker, &slots)
-			appendCompactShiftedBase64Slots3378(name, &slots)
+			appendCompactShiftedBase64Slots3378(name, strictTracker, &slots)
 		}
 		for idx, val := range vals {
 			trimmed := strings.TrimSpace(val)
@@ -858,7 +858,7 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 			structuredOnly := lowerName == "if-none-match" && isBenignETagValue(trimmed)
 			appendReadOnlyTextSlot(trimmed, structuredOnly, &slots)
 			appendCompactTokenSubScans(trimmed, strictTracker, &slots)
-			appendCompactShiftedBase64Slots3378(trimmed, &slots)
+			appendCompactShiftedBase64Slots3378(trimmed, strictTracker, &slots)
 			appendStringEncodedInspectionSlots(trimmed, strictTracker, &slots)
 			appendBoundedPercentDecodedSlots(trimmed, structuredOnly, strictTracker, &slots)
 		}

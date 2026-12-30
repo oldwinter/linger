@@ -58,7 +58,7 @@ func findEmbeddedCamelCaseKnownSecret3305(atom string) (relStart, relEnd int, ca
 			}
 		}
 	}
-	return 0, 0, "", "", "", false
+	return findGluedKnownSecret3386(atom)
 }
 
 func hasUpperAlpha3305(s string) bool {
@@ -245,6 +245,7 @@ func isZeroWidthFormatRune3305(r rune) bool {
 		r == 0xFFA0 ||
 		(r >= 0xFE00 && r <= 0xFE0F) ||
 		(r >= 0xFFF0 && r <= 0xFFF8) ||
+		r == 0xFFFC ||
 		(r >= 0xE0000 && r <= 0xE0FFF) {
 		return true
 	}

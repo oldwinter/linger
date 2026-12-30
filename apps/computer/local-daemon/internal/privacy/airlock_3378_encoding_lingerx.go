@@ -7,10 +7,9 @@ import (
 )
 
 const (
-	maxSlashProbesLeft3378       = 8
-	maxSlashProbesRight3378      = 16
-	maxNonBenignSlashCount3378   = maxSlashProbesLeft3378 + maxSlashProbesRight3378
-	maxMultilinePrefixRounds3378 = 3
+	maxSlashProbesLeft3378     = 8
+	maxSlashProbesRight3378    = 16
+	maxNonBenignSlashCount3378 = maxSlashProbesLeft3378 + maxSlashProbesRight3378
 
 	multilinePrefixNone3378  uint16 = 0
 	multilinePrefixQuote3378 uint16 = 1
@@ -65,118 +64,14 @@ func isSyntacticallyDecodableBase643378(s string) bool {
 // token end and any '=' run end) and fail closed in Strict mode if the slash
 // probe bound is exceeded.
 func probeEmbeddedSlashBase643378(tok string, wholeDecoded bool, tryCandidate func(string) bool, trusted opaqueTokenChecker) {
-	var slashPosBuf [maxNonBenignSlashCount3378 + 1]int
-	slashPos := slashPosBuf[:0]
-	slashCount := 0
-	segStart := 0
-
-	for j := 0; j <= len(tok); j++ {
-		if j < len(tok) && tok[j] != '/' {
-			continue
-		}
-		seg := tok[segStart:j]
-		if len(seg) >= 12 && seg != tok {
-			tryCandidate(seg)
-		}
-		if j < len(tok) {
-			if len(slashPos) < cap(slashPos) {
-				slashPos = append(slashPos, j)
-			}
-			slashCount++
-		}
-		segStart = j + 1
-	}
-	if slashCount == 0 {
-		return
-	}
-
-	benignPath := !strings.ContainsAny(tok, "+=") && looksLikeBenignSlashToken(tok)
-	if benignPath {
-		if wholeDecoded {
-			return
-		}
-		limit := min(len(slashPos), maxSlashProbesLeft3378)
-		for _, j := range slashPos[:limit] {
-			if suffix := tok[j+1:]; len(suffix) >= 12 && suffix != tok && !strings.HasPrefix(suffix, "/") {
-				if isSyntacticallyDecodableBase643378(suffix) && tryCandidate(suffix) {
-					return
-				}
-			}
-		}
-		return
-	}
-
-	// Collect candidate end boundaries: always len(tok), plus up to 4 mid-token
-	// '=' / '==' run ends for padded Base64 followed by trailing path segments.
-	var endBoundsBuf [5]int
-	endBounds := append(endBoundsBuf[:0], len(tok))
-	if strings.IndexByte(tok, '=') >= 0 {
-		for i := 0; i < len(tok) && len(endBounds) < cap(endBounds); {
-			if tok[i] != '=' {
-				i++
-				continue
-			}
-			e := i
-			for e < len(tok) && tok[e] == '=' {
-				e++
-			}
-			if e-i <= 2 && e < len(tok) && e >= 12 {
-				endBounds = append(endBounds, e)
-			}
-			i = e
-		}
-	}
-
-	seenSpan := make(map[uint64]struct{}, 16)
-	probeSpan := func(start, end int) {
-		if end-start < 12 || (start == 0 && end == len(tok)) {
-			return
-		}
-		cand := tok[start:end]
-		if strings.HasPrefix(cand, "/") || !isSyntacticallyDecodableBase643378(cand) {
-			return
-		}
-		key := (uint64(start) << 32) | uint64(end)
-		if _, dup := seenSpan[key]; dup {
-			return
-		}
-		seenSpan[key] = struct{}{}
-		tryCandidate(cand)
-	}
-
-	// 1. Left-to-right from the first maxSlashProbesLeft3378 slashes.
-	leftLimit := min(len(slashPos), maxSlashProbesLeft3378)
-	for _, j := range slashPos[:leftLimit] {
-		start := j + 1
-		for _, end := range endBounds {
-			probeSpan(start, end)
-		}
-	}
-
-	// 2. Right-to-left from the last maxSlashProbesRight3378 slashes before
-	// each candidate end boundary (token end and any mid-token '=' run end).
-	for _, end := range endBounds {
-		found := 0
-		for j := end - 1; j >= 0 && found < maxSlashProbesRight3378; j-- {
-			if tok[j] == '/' {
-				probeSpan(j+1, end)
-				found++
-			}
-		}
-	}
-
-	// 4. Fail closed in Strict mode if a non-benign slash token exceeded the
-	// combined left+right probe coverage so no middle slash can be silently skipped.
-	if slashCount > maxNonBenignSlashCount3378 && trusted != nil {
-		trusted(strictOversizedBase64RecordKind, "oversized_base64")
-	}
+	probeEmbeddedSlashBase643386(tok, wholeDecoded, tryCandidate, trusted)
 }
 
 // appendStrippedPrintableBase64Slot3378 emits a deterministic-only
 // (structuredOnly: true) stripped-printable projection for decoded non-auditable
 // Base64 bytes with >= 11 printable ASCII bytes (zero allocations when < 11).
 func appendStrippedPrintableBase64Slot3378(decoded []byte, depth int, slots *[]textSlot) {
-	if len(decoded) < 11 || len(decoded) > maxPrintableRunTotalBytes {
+	if len(decoded) < 6 || len(decoded) > maxPrintableRunTotalBytes {
 		return
 	}
 	printableCount := 0
@@ -185,7 +80,7 @@ func appendStrippedPrintableBase64Slot3378(decoded []byte, depth int, slots *[]t
 			printableCount++
 		}
 	}
-	if printableCount < 11 || printableCount == len(decoded) {
+	if printableCount == len(decoded) || !allowStrippedPrintableCount3386(decoded, printableCount) {
 		return
 	}
 	var b strings.Builder
@@ -196,7 +91,7 @@ func appendStrippedPrintableBase64Slot3378(decoded []byte, depth int, slots *[]t
 		}
 	}
 	stripped := b.String()
-	if printableCount*2 < len(decoded) {
+	if printableCount*4 < len(decoded)*3 {
 		if !authTokenInspectStrippedTextDeterministicMode3378(stripped, depth, true) {
 			return
 		}
@@ -213,7 +108,9 @@ func appendStrippedPrintableBase64Slot3378(decoded []byte, depth int, slots *[]t
 			appendStandaloneBase64InspectionSlotsDepth(stripped, depth+1, nil, slots)
 		}
 		appendEmbeddedBase64InspectionSlots(stripped, depth+1, nil, slots)
+		appendMultilineWrappedBase64Slots(stripped, depth+1, nil, slots)
 		appendSpaceSplitBase64Slots3366(stripped, depth+1, nil, slots)
+		appendDelimitedOrQuotedBase64Slots3378(stripped, depth+1, nil, slots)
 	}
 }
 
@@ -312,65 +209,6 @@ func stripSingleMultilinePrefix3378(leftTrimmed string, activeKind uint16) (rest
 	default:
 		return trimmed, multilinePrefixNone3378
 	}
-}
-
-// stripMultilinePrefix3378 strips up to 3 layered Markdown/code prefixes (such
-// as "> - ", "> 1. ", "** ", "+ ", and mixed "- " / "* " / "1. ") and encodes
-// the stripped prefix sequence in a uint16 signature so mixed list bullets and
-// compound prefixes reassemble cleanly without breaking diff lines or width-1
-// Base64 payloads.
-func stripMultilinePrefix3378(rawLine string, activeSig uint16) (rest string, sig uint16) {
-	cur := strings.TrimLeft(strings.TrimRight(rawLine, "\r"), " \t")
-	if cur == "" {
-		return "", multilinePrefixNone3378
-	}
-	var outSig uint16
-	for round := 0; round < maxMultilinePrefixRounds3378 && cur != ""; round++ {
-		expectedKind := (activeSig >> (round * 4)) & 0x0f
-		next, kind := stripSingleMultilinePrefix3378(cur, expectedKind)
-		if kind == multilinePrefixNone3378 {
-			break
-		}
-		outSig |= kind << (round * 4)
-		cur = strings.TrimLeft(next, " \t")
-	}
-	return strings.TrimRight(cur, " \t"), outSig
-}
-
-// isNarrowBase64Stack3378 extends isNarrowBase64Stack3366 (width 1..4) to
-// uniform width 5..8 stacks (>=8 lines/tokens, >=60 total chars) so crafted
-// width 5..8 TitleCase binary stacks (e.g. 20x "Aovza", 15x "Aovzab", 10x
-// "Aovzabcd") are evaluated structurally while non-uniform prose lists stay
-// fast-path skipped.
-func isNarrowBase64Stack3378(lines []string, totalLen int) bool {
-	if len(lines) < 8 || totalLen < 12 {
-		return false
-	}
-	maxLen := 0
-	firstLen := len(lines[0])
-	uniform := firstLen > 0
-	for idx, ln := range lines {
-		l := len(ln)
-		if l == 0 || l > 8 {
-			return false
-		}
-		if l > maxLen {
-			maxLen = l
-		}
-		if idx < len(lines)-1 && l != firstLen {
-			uniform = false
-		}
-		if idx == len(lines)-1 && l > firstLen {
-			uniform = false
-		}
-	}
-	if maxLen <= 3 {
-		return true
-	}
-	if maxLen == 4 {
-		return totalLen >= 32
-	}
-	return uniform && totalLen >= 60
 }
 
 // shouldTrustNarrowMultilineBinary3378 extends width 1..4 narrow binary
@@ -636,7 +474,7 @@ func matchSingleLineDelim3378(raw string, pos int, delim byte, allowWS, symWS bo
 // contractions/possessives zero-FP and incurring zero allocations when none of
 // those delimiters appear.
 func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || !strings.ContainsAny(raw, ",;|.`\"'") {
+	if len(raw) < 13 || (!strings.ContainsAny(raw, ",;|.`\"':\\=([<*{~") && !strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018")) {
 		return
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
@@ -680,11 +518,11 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				hasPadOrStdSym = true
 			}
 		}
-		narrow := isNarrowBase64Stack3378(sub, subLen)
+		narrow := isNarrowBase64Stack3386(sub, subLen)
 		if allOrdinaryProse && !narrow {
 			return
 		}
-		if allWordOrIdent && !hasPadOrStdSym && !narrow {
+		if allWordOrIdent && !hasPadOrStdSym && !narrow && !shouldPrecheckWordOrIdentRun3386(sub) {
 			return
 		}
 		if subLen > maxEncoded {
@@ -699,7 +537,8 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 		benignStructuredRun := !hasPadOrStdSym && !narrow &&
 			(allSingleCaseOrBenign || (allBenignOrSimpleIdent && wordOrIdentCount > 0))
-		precheckBenign := allOrdinaryProse || benignStructuredRun || isBenignPlusCodeRun3366(sub)
+		precheckBenign := allOrdinaryProse || benignStructuredRun || isBenignPlusCodeRun3366(sub) ||
+			(allWordOrIdent && !hasPadOrStdSym && !narrow)
 		if !precheckBenign && !runCharged {
 			if runsChecked >= maxSpaceSplitB64Runs3366 {
 				budgetExhausted = true
@@ -781,6 +620,19 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 		if trimStartExt == len(full) {
 			inspectRun(full, fullLen)
+			if !budgetExhausted {
+				if pStart, pEnd, ok := findProseTrimBounds3386(full); ok {
+					spans, nSpans := buildTrimmedSubSliceSpans3386(full, pStart, pStart, pStart, pEnd)
+					for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
+						sub := full[spans[idx].start:spans[idx].end]
+						subLen := 0
+						for _, tok := range sub {
+							subLen += len(tok)
+						}
+						inspectRun(sub, subLen)
+					}
+				}
+			}
 			return
 		}
 		trimStartAfterWord := trimStartExt
@@ -791,53 +643,19 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 		trimEnd := len(full)
 		if trimEnd > trimStart && !strings.HasSuffix(full[trimEnd-1], "=") {
-			for trimEnd > trimStart && isOrdinaryProseWord(full[trimEnd-1]) {
+			for trimEnd > trimStart && isSpaceSplitBenignWordOrIdent3366(full[trimEnd-1]) && !strings.ContainsAny(full[trimEnd-1], "+/=") {
 				trimEnd--
 			}
 		}
 		if trimStart > 0 || trimStartExt > 0 || trimEnd < len(full) {
-			var tried [8]uint64
-			triedCount := 0
-			trySub := func(s, e int) {
-				if e-s < 2 || budgetExhausted {
-					return
-				}
-				key := (uint64(s) << 32) | uint64(e)
-				for idx := 0; idx < triedCount; idx++ {
-					if tried[idx] == key {
-						return
-					}
-				}
-				if triedCount < len(tried) {
-					tried[triedCount] = key
-					triedCount++
-				}
+			spans, nSpans := buildTrimmedSubSliceSpans3386(full, trimStart, trimStartAfterWord, trimStartExt, trimEnd)
+			for idx := 0; idx < nSpans && !budgetExhausted; idx++ {
+				sub := full[spans[idx].start:spans[idx].end]
 				subLen := 0
-				for _, tok := range full[s:e] {
+				for _, tok := range sub {
 					subLen += len(tok)
 				}
-				inspectRun(full[s:e], subLen)
-			}
-			trySub(trimStart, trimEnd)
-			if trimStartAfterWord > trimStart {
-				trySub(trimStartAfterWord, trimEnd)
-			}
-			if trimStartExt > trimStartAfterWord {
-				trySub(trimStartExt, trimEnd)
-			}
-			if trimEnd < len(full) {
-				if trimStart > 0 {
-					trySub(trimStart, len(full))
-				}
-				if trimStartAfterWord > trimStart {
-					trySub(trimStartAfterWord, len(full))
-				}
-				if trimStartExt > trimStartAfterWord {
-					trySub(trimStartExt, len(full))
-				}
-			}
-			if trimStartExt > 0 && trimEnd-trimStartExt >= 1 && len(full[trimStartExt-1]) <= 3 && !(trimStartExt == 1 && trimEnd == len(full)) {
-				trySub(trimStartExt-1, trimEnd)
+				inspectRun(sub, subLen)
 			}
 			inspectRun(full, fullLen)
 			return
@@ -990,4 +808,5 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			flushWithTrim(run, runBytes)
 		}
 	}
+	appendExtraDelimitedAndWrappedBase64Slots3386(raw, &budgetExhausted, flushWithTrim)
 }

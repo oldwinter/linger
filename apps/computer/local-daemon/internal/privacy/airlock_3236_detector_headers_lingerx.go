@@ -170,6 +170,20 @@ func detectDotDelimitedTokenSecrets(
 				}
 			}
 		}
+		if len(findings) == 0 {
+			if relStart, relEnd, cat, label, risk, ok := findGluedKnownSecret3386(atom); ok {
+				findings = append(findings, Finding{
+					Start:      start + relStart,
+					End:        start + relEnd,
+					Category:   cat,
+					Label:      label,
+					Value:      atom[relStart:relEnd],
+					Risk:       risk,
+					Confidence: 1.0,
+					Source:     SourceDeterministic,
+				})
+			}
+		}
 	}
 	return findings
 }

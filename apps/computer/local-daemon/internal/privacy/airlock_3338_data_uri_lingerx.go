@@ -879,6 +879,12 @@ func appendLargeDecodedTextFixpoint3338(decodedText string, depth int, trusted o
 			}
 		}
 	}
+	if invalidSample != "" && trusted != nil && hasMalformedPercentAlnum3386(invalidSample) {
+		failClosedLargeDepth()
+		if trusted(strictDoSAbortedQueryKind, "") {
+			return
+		}
+	}
 	for _, mid := range intermediates {
 		if mid != decodedText && mid != cur {
 			appendReadOnlyTextSlot(mid, true, slots)

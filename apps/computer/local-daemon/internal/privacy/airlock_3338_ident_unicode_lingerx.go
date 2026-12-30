@@ -90,7 +90,7 @@ func hasUpperSnakeExplicitBinary3338(decoded []byte) bool {
 // auto-blocking while preserving benign vertical lists of numbers, US state
 // codes, lowercase short words, or month/day abbreviations.
 func shouldTrustNarrowMultilineBinary3338(lines []string, decoded []byte) bool {
-	return shouldTrustNarrowMultilineBinary3378(lines, decoded)
+	return shouldTrustNarrowMultilineBinary3386(lines, decoded)
 }
 
 // hasProviderIDExplicitBinarySuffix3338 iterates over EVERY '_' and '-'

@@ -11,7 +11,7 @@ const (
 	maxAuthSubCandidateProbes3338      = 256
 	maxAuthNonStandardSegments3338     = 64
 	maxAuthNonStandardInspectBytes3338 = 8192
-	maxJSONNumberTrailingZeroProbe3338 = 12
+	maxJSONNumberTrailingZeroProbe3338 = 17
 )
 
 // authTokenInspectSubCandidates3338 extends authTokenInspectSubCandidates3305
@@ -22,6 +22,10 @@ const (
 func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool) bool {
 	seen := make(map[string]struct{}, 24)
 	probes := 0
+	maxProbes := maxAuthSubCandidateProbes3338
+	if allowOpaque {
+		maxProbes = maxAuthSubCandidateProbes3338 * 4
+	}
 	checkSub := func(sub string, subAllowOpaque bool) bool {
 		if len(sub) < 12 || sub == cand {
 			return false
@@ -29,7 +33,7 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 		if _, dup := seen[sub]; dup {
 			return false
 		}
-		if probes >= maxAuthSubCandidateProbes3338 {
+		if probes >= maxProbes {
 			return true
 		}
 		seen[sub] = struct{}{}
@@ -40,44 +44,9 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 		return authTokenCheckBase64Layers3265(lowerName, sub, subAllowOpaque, 0)
 	}
 	checkSubWithMod4Shifts := func(seg string, segAllowOpaque bool) bool {
-		if checkSub(seg, segAllowOpaque) {
-			return true
-		}
-		m := len(seg)
-		for offset := 1; offset <= 3 && m-offset >= 12; offset++ {
-			sub := seg[offset:]
-			if sub[0] == '-' || sub[0] == '_' {
-				continue
-			}
-			if checkSub(sub, segAllowOpaque) {
-				return true
-			}
-			if len(sub) >= 13 && len(sub)%4 == 1 {
-				trimmed := sub[:len(sub)-1]
-				if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-					if checkSub(trimmed, segAllowOpaque) {
-						return true
-					}
-				}
-				if len(sub) >= 14 {
-					trimmed2 := sub[:len(sub)-2]
-					if last := trimmed2[len(trimmed2)-1]; last != '-' && last != '_' {
-						if checkSub(trimmed2, segAllowOpaque) {
-							return true
-						}
-					}
-				}
-			}
-		}
-		if m >= 13 && m%4 == 1 {
-			trimmed := seg[:m-1]
-			if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-				if checkSub(trimmed, segAllowOpaque) {
-					return true
-				}
-			}
-		}
-		return false
+		return visitMod4ShiftTrims3386(seg, true, true, func(sub string, _ int) bool {
+			return checkSub(sub, segAllowOpaque)
+		})
 	}
 
 	// 1. Trim leading RFC-6750 / Base64 delimiter prefixes (-, _, +, /, =, :, .).
@@ -163,25 +132,10 @@ func authTokenInspectSubCandidates3338(lowerName, cand string, allowOpaque bool)
 		}
 	}
 
-	// 4. Outer modulo-4 alignment shifts (1..3 byte prefix) and len%4==1 trim.
-	for offset := 1; offset <= 3 && n-offset >= 12; offset++ {
-		sub := cand[offset:]
-		if sub[0] == '-' || sub[0] == '_' {
-			continue
-		}
-		if checkSub(sub, allowOpaque) {
-			return true
-		}
-	}
-	if n >= 13 && n%4 == 1 {
-		sub := cand[:n-1]
-		if last := sub[len(sub)-1]; last != '-' && last != '_' {
-			if checkSub(sub, allowOpaque) {
-				return true
-			}
-		}
-	}
-	return false
+	// 4. Outer modulo-4 alignment shifts (0..3 prefix, 0..3 tail trim).
+	return visitMod4ShiftTrims3386(cand, false, true, func(sub string, _ int) bool {
+		return checkSub(sub, allowOpaque)
+	})
 }
 
 // authTokenInspectSingleValueLayers3338 runs the full percent-decode + Base64
@@ -374,7 +328,7 @@ func authTokenInspectJWT3338(lowerName, tok string) bool {
 			return true
 		}
 		for _, shadowed := range meta.shadowedStrings {
-			if authTokenInspectDecodedText3305(lowerName, shadowed, 1) {
+			if shadowed == strictJSONNumberCapOverflowMarker3386 || authTokenInspectDecodedText3305(lowerName, shadowed, 1) {
 				return true
 			}
 		}
@@ -559,15 +513,12 @@ func authTokenNormalizeWhitespaceToSpace3338(s string) (string, bool) {
 	return b.String(), true
 }
 
-// emitJSONNumberInspectionStrings3338 preserves meaningful trailing '0' digits
-// on large (>128-char) json.Number mantissa and exponent chunks (both at EOF
-// and immediately before >=6-zero separator runs) so valid Visa/Mastercard
-// numbers, CN mobile numbers, and CN resident IDs ending in '0' (or '00'..'0000')
-// are never truncated while maintaining O(N) time and O(1) extra memory.
-func emitJSONNumberInspectionStrings3338(raw string, emit func(string)) {
-	emitJSONNumberInspectionStringsWithOverflow3378(raw, emit)
-}
-
+// emitJSONNumberInspectionStringsWithOverflow3378 preserves meaningful
+// trailing '0' digits on large (>128-char) json.Number mantissa and exponent
+// chunks (both at EOF and immediately before >=6-zero separator runs) so valid
+// Visa/Mastercard numbers, CN mobile numbers, and CN resident IDs ending in
+// '0' (or '00'..'0000') are never truncated while maintaining O(N) time and
+// O(1) extra memory.
 func emitJSONNumberInspectionStringsWithOverflow3378(raw string, emit func(string)) (piiCapExceeded bool) {
 	if raw == "" {
 		return false
@@ -694,12 +645,12 @@ func streamZeroSeparatedSinglePart3338(part string, emit func(string), emitPII f
 		// Only probe zero-extended spans when terminated by a >=6-zero
 		// padding/separator run, while never slicing 11-digit CN mobiles out
 		// of finite 13/16/19-digit Unix epoch timestamps.
-		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 4 && baseLen < 19 {
-			isUnixTS := baseLen >= 2 && isUnixTimestampIntShape3366(part[start], part[start+1], start, endBase, trailingZeros, atEOF)
+		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 2 && baseLen < 19 {
+			isUnixTS := isUnixTimestampIntShape3366(part[start], part[start+1], start, endBase, trailingZeros, atEOF)
 			maxCNMobileZeros := 0
 			if !isUnixTS {
 				if start > 0 || !atEOF {
-					maxCNMobileZeros = 7
+					maxCNMobileZeros = 8
 				} else {
 					maxCNMobileZeros = 4
 				}
@@ -792,12 +743,12 @@ func streamZeroSeparatedDigitChunks3338(partA, partB string, emit func(string), 
 				emit(sliceSpan(emitEnd-jsonNumberMaxChunkLen, emitEnd))
 			}
 		}
-		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 4 && baseLen < 19 {
-			isUnixTS := baseLen >= 2 && isUnixTimestampIntShape3366(byteAt(start), byteAt(start+1), start, endBase, trailingZeros, atEOF)
+		if trailingZeros >= jsonNumberMinZeroGapSplit && baseLen >= 2 && baseLen < 19 {
+			isUnixTS := isUnixTimestampIntShape3366(byteAt(start), byteAt(start+1), start, endBase, trailingZeros, atEOF)
 			maxCNMobileZeros := 0
 			if !isUnixTS {
 				if start > 0 || !atEOF {
-					maxCNMobileZeros = 7
+					maxCNMobileZeros = 8
 				} else {
 					maxCNMobileZeros = 4
 				}

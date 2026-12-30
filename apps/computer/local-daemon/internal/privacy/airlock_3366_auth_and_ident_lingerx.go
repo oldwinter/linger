@@ -72,39 +72,9 @@ func authTokenInspectJWTSignature3366(lowerName, sig string) bool {
 		return authTokenInspectStrippedPrintableOnly3378(sdec, 0)
 	}
 
-	n := len(sig)
-	for offset := 1; offset <= 3 && n-offset >= 12; offset++ {
-		sub := sig[offset:]
-		if len(sub)%4 == 1 {
-			if len(sub) >= 13 && inspectShiftedBytes(sub[:len(sub)-1]) {
-				return true
-			}
-			if len(sub) >= 14 && inspectShiftedBytes(sub[:len(sub)-2]) {
-				return true
-			}
-			if len(sub) >= 15 && inspectShiftedBytes(sub[:len(sub)-3]) {
-				return true
-			}
-			continue
-		}
-		if inspectShiftedBytes(sub) {
-			return true
-		}
-		if len(sub) >= 16 && len(sub)%4 == 0 {
-			if inspectShiftedBytes(sub[:len(sub)-1]) {
-				return true
-			}
-			if inspectShiftedBytes(sub[:len(sub)-2]) {
-				return true
-			}
-		}
-		if len(sub) >= 15 && len(sub)%4 == 2 {
-			if inspectShiftedBytes(sub[:len(sub)-3]) {
-				return true
-			}
-		}
-	}
-	return false
+	return visitMod4ShiftTrims3386(sig, false, false, func(cand string, _ int) bool {
+		return inspectShiftedBytes(cand)
+	})
 }
 
 // authTokenInspectPrintableBytesDeterministic3366 inspects decoded binary bytes
@@ -150,7 +120,10 @@ func authTokenInspectDecodedTextDeterministic3366(lowerName, text string, depth 
 		if authTokenCheckEmbeddedBase64Deterministic3366(lowerName, candidate, trimmed, depth) {
 			return true
 		}
-		return authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate, depth)
+		if authTokenCheckSpaceSplitBase64Deterministic3366(lowerName, candidate, depth) {
+			return true
+		}
+		return authTokenCheckDelimitedAndMultilineBase643386(lowerName, candidate, depth, true, false)
 	}
 
 	stateOverflow := false
@@ -413,39 +386,9 @@ func hasProviderIDExplicitBinarySuffix3366(compact string) bool {
 		return false
 	}
 	checkWithShifts := func(seg string) bool {
-		if isExplicitBinaryProviderSegment3338(seg) {
-			return true
-		}
-		m := len(seg)
-		for offset := 1; offset <= 3 && m-offset >= 12; offset++ {
-			sub := seg[offset:]
-			if sub[0] == '-' || sub[0] == '_' {
-				continue
-			}
-			if len(sub)%4 == 1 {
-				if len(sub) >= 13 {
-					trimmed := sub[:len(sub)-1]
-					if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-						if isExplicitBinaryProviderSegment3338(trimmed) {
-							return true
-						}
-					}
-				}
-				continue
-			}
-			if isExplicitBinaryProviderSegment3338(sub) {
-				return true
-			}
-		}
-		if m >= 13 && m%4 == 1 {
-			trimmed := seg[:m-1]
-			if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-				if isExplicitBinaryProviderSegment3338(trimmed) {
-					return true
-				}
-			}
-		}
-		return false
+		return visitMod4ShiftTrims3386(seg, true, true, func(cand string, _ int) bool {
+			return isExplicitBinaryProviderSegment3338(cand)
+		})
 	}
 
 	n := len(compact)
@@ -484,48 +427,10 @@ func hasProviderIDExplicitBinarySuffix3366(compact string) bool {
 // exceed maxProviderIDDelimChecks3338 so Strict callers fail closed.
 func visitProviderIDShiftedCandidates3366(tok string, visit func(cand string, offset int)) (overflow bool) {
 	emitShifts := func(seg string) {
-		visit(seg, 0)
-		m := len(seg)
-		for offset := 1; offset <= 3 && m-offset >= 12; offset++ {
-			sub := seg[offset:]
-			if sub[0] == '-' || sub[0] == '_' {
-				continue
-			}
-			if len(sub)%4 == 1 {
-				if len(sub) >= 13 {
-					trimmed := sub[:len(sub)-1]
-					if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-						visit(trimmed, offset)
-					}
-				}
-				if len(sub) >= 14 {
-					trimmed2 := sub[:len(sub)-2]
-					if last := trimmed2[len(trimmed2)-1]; last != '-' && last != '_' {
-						visit(trimmed2, offset)
-					}
-				}
-				continue
-			}
-			visit(sub, offset)
-			if len(sub) >= 16 && len(sub)%4 == 0 {
-				trimmed := sub[:len(sub)-1]
-				if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-					visit(trimmed, offset)
-				}
-			}
-		}
-		if m >= 13 && m%4 == 1 {
-			trimmed := seg[:m-1]
-			if last := trimmed[len(trimmed)-1]; last != '-' && last != '_' {
-				visit(trimmed, 0)
-			}
-		}
-		if m >= 14 && m%4 == 1 {
-			trimmed2 := seg[:m-2]
-			if last := trimmed2[len(trimmed2)-1]; last != '-' && last != '_' {
-				visit(trimmed2, 0)
-			}
-		}
+		visitMod4ShiftTrims3386(seg, true, true, func(cand string, offset int) bool {
+			visit(cand, offset)
+			return false
+		})
 	}
 
 	n := len(tok)
@@ -600,6 +505,7 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 		vowelSegsGE3         int
 		singleCharSegs       int
 		mixedAlphaDigitSegs  int
+		interiorDigitSegs    int
 		curDigitRun          int
 		maxDigitRun          int
 		hasAnyVowel          bool
@@ -668,6 +574,9 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 		}
 		if segAlpha > 0 && segHasDigit {
 			mixedAlphaDigitSegs++
+			if hasInteriorDigitAlphaSeg3386(seg) {
+				interiorDigitSegs++
+			}
 		}
 		if len(seg) >= 16 && segAlpha > 0 && segHasDigit {
 			return false
@@ -694,7 +603,7 @@ func isUpperSnakeCaseIdentifier3366(s string) bool {
 	if singleCharSegs*2 > segCount {
 		return false
 	}
-	if segCount >= 6 && mixedAlphaDigitSegs*2 >= segCount {
+	if interiorDigitSegs >= 3 || (segCount >= 6 && (mixedAlphaDigitSegs*3 >= segCount || interiorDigitSegs >= 2)) {
 		return false
 	}
 	if cn >= 24 && segCount >= 6 && maxSameSeg*2 >= segCount {
@@ -738,7 +647,7 @@ func hasUpperSnakeExplicitBinary3366(decoded []byte) bool {
 			nonPrintable++
 		}
 		invalidUTF8 := countInvalidUTF8Bytes3265(decoded)
-		if invalidUTF8*3 >= len(decoded)*2 && nonPrintable*10 >= len(decoded)*9 {
+		if invalidUTF8*3 >= len(decoded)*2 && nonPrintable*5 >= len(decoded)*4 {
 			return true
 		}
 	}

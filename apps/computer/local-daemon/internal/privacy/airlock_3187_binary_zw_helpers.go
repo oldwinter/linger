@@ -215,37 +215,7 @@ func isKnownBenignFileExt(word string) bool {
 }
 
 func isBenignPathSegmentToken(seg string) bool {
-	if seg == "" {
-		return true
-	}
-	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) || isHexDigestToken(seg) ||
-		isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) || isLowercaseBenignPathSlug(seg) {
-		return true
-	}
-	if allASCIIBase10(seg) && len(seg) <= 10 {
-		return true
-	}
-	if len(seg) < 16 {
-		var hasUpper, hasLower, hasDigit bool
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
-			switch {
-			case c >= 'A' && c <= 'Z':
-				hasUpper = true
-			case c >= 'a' && c <= 'z':
-				hasLower = true
-			case c >= '0' && c <= '9':
-				hasDigit = true
-			case c == '-' || c == '_' || c == '.':
-			default:
-				return false
-			}
-		}
-		if !(hasUpper && hasLower && hasDigit) {
-			return true
-		}
-	}
-	return false
+	return isBenignPathSegmentToken3386(seg)
 }
 
 func isBenignSlashPath(input string, start, end int, raw string) bool {
