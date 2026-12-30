@@ -140,6 +140,19 @@ func TestResolveSponsorAgentForMemoryEffectiveOwner3251(t *testing.T) {
 				VisibilityScope:   "sponsor",
 				CreatedByActorID:  "actor_admin",
 			},
+			// Malformed valid-empty user_artifact_owner_actor_id must fail closed
+			// matching SQL COALESCE rather than falling through to created_by_actor_id.
+			"agent_valid_empty_owner": {
+				ActorID:                  "agent_valid_empty_owner",
+				TenantID:                 "ten_1",
+				AgentManagementID:        pgtype.Text{String: "am_valid_empty_3251", Valid: true},
+				Status:                   "active",
+				AgentType:                "anotherme",
+				VisibilityScope:          "sponsor",
+				CreatedByActorID:         "actor_admin",
+				RepresentedHumanActorID:  pgtype.Text{String: "actor_alice", Valid: true},
+				UserArtifactOwnerActorID: pgtype.Text{String: "", Valid: true},
+			},
 		},
 	}
 	q := store.New(db)
@@ -165,6 +178,12 @@ func TestResolveSponsorAgentForMemoryEffectiveOwner3251(t *testing.T) {
 	}
 	if _, err := resolveSponsorAgentForMemory(ctx, q, "acc_alice", "ten_1", "agent_admin_gen", false); !errors.Is(err, ErrMemoryForbidden) {
 		t.Fatalf("Alice resolveSponsorAgentForMemory(agent_admin_gen) err = %v, want ErrMemoryForbidden", err)
+	}
+	// Valid-empty owner matches SQL COALESCE("") and denies both Admin and Alice (fail closed).
+	for _, acc := range []string{"acc_admin", "acc_alice"} {
+		if _, err := resolveSponsorAgentForMemory(ctx, q, acc, "ten_1", "agent_valid_empty_owner", false); !errors.Is(err, ErrMemoryForbidden) {
+			t.Fatalf("%s resolveSponsorAgentForMemory(agent_valid_empty_owner) err = %v, want ErrMemoryForbidden", acc, err)
+		}
 	}
 }
 

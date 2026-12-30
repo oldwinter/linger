@@ -48,6 +48,41 @@ func TestEffectiveRegistrationOwnerPrecedence3251(t *testing.T) {
 			createdBy:        "actor_admin",
 			want:             "actor_alice",
 		},
+		{
+			name:             "valid empty artifact owner matches SQL COALESCE without falling through",
+			artifactOwner:    pgtype.Text{String: "", Valid: true},
+			representedHuman: pgtype.Text{String: "actor_alice", Valid: true},
+			createdBy:        "actor_admin",
+			want:             "",
+		},
+		{
+			name:             "valid empty represented human matches SQL COALESCE without falling through",
+			artifactOwner:    pgtype.Text{},
+			representedHuman: pgtype.Text{String: "", Valid: true},
+			createdBy:        "actor_admin",
+			want:             "",
+		},
+		{
+			name:             "whitespace artifact owner matches SQL COALESCE verbatim",
+			artifactOwner:    pgtype.Text{String: "   ", Valid: true},
+			representedHuman: pgtype.Text{String: "actor_alice", Valid: true},
+			createdBy:        "actor_admin",
+			want:             "   ",
+		},
+		{
+			name:             "whitespace represented human matches SQL COALESCE verbatim",
+			artifactOwner:    pgtype.Text{},
+			representedHuman: pgtype.Text{String: " \t ", Valid: true},
+			createdBy:        "actor_admin",
+			want:             " \t ",
+		},
+		{
+			name:             "invalid non-empty text treated as NULL and falls through",
+			artifactOwner:    pgtype.Text{String: "ignored_when_null", Valid: false},
+			representedHuman: pgtype.Text{String: "also_ignored", Valid: false},
+			createdBy:        "actor_admin",
+			want:             "actor_admin",
+		},
 	}
 
 	for _, tc := range cases {

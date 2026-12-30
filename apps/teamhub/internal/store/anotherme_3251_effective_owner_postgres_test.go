@@ -746,4 +746,39 @@ INSERT INTO agent_registrations(
 			t.Fatalf("Bob GetActorForTenantAccount(Bob AnotherMe) = %+v err=%v", got, err)
 		}
 	})
+
+	t.Run("effective_owner_go_sql_coalesce_parity", func(t *testing.T) {
+		nullableVals := []pgtype.Text{
+			{Valid: false},
+			{String: "", Valid: true},
+			{String: "   ", Valid: true},
+			{String: "actor_alice", Valid: true},
+		}
+		repVals := []pgtype.Text{
+			{Valid: false},
+			{String: "", Valid: true},
+			{String: " \t ", Valid: true},
+			{String: "actor_bob", Valid: true},
+		}
+		createdVals := []string{"", "   ", "actor_admin"}
+		for _, artifactOwner := range nullableVals {
+			for _, representedHuman := range repVals {
+				for _, createdBy := range createdVals {
+					var sqlResult string
+					if err := pool.QueryRow(
+						ctx,
+						`SELECT COALESCE($1::text, $2::text, $3::text)`,
+						artifactOwner, representedHuman, createdBy,
+					).Scan(&sqlResult); err != nil {
+						t.Fatalf("SELECT COALESCE(%+v, %+v, %q): %v", artifactOwner, representedHuman, createdBy, err)
+					}
+					goResult := store.EffectiveRegistrationOwner(artifactOwner, representedHuman, createdBy)
+					if goResult != sqlResult {
+						t.Fatalf("Go/SQL COALESCE mismatch for (%+v, %+v, %q): go=%q sql=%q",
+							artifactOwner, representedHuman, createdBy, goResult, sqlResult)
+					}
+				}
+			}
+		}
+	})
 }
