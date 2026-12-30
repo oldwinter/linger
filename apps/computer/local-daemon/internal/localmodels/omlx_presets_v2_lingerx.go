@@ -2297,16 +2297,7 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 			incoming.MaxTokens = &v
 		}
 	}
-	if hasKey(nested, "idle_ttl_seconds") || hasKey(top, "idle_ttl_seconds") {
-		presence.IdleTTLSeconds = true
-		if req.Preset != nil && req.Preset.IdleTTLSeconds != nil {
-			v := *req.Preset.IdleTTLSeconds
-			incoming.IdleTTLSeconds = &v
-		} else if req.IdleTTLSeconds != nil {
-			v := *req.IdleTTLSeconds
-			incoming.IdleTTLSeconds = &v
-		}
-	}
+	parseIdleTTLSecondsPatch(nested, top, req, &incoming, &presence)
 	if hasKey(nested, "memory_guard_gb") {
 		presence.MemoryGuardGB = true
 		if req.Preset != nil && req.Preset.MemoryGuardGB != nil {

@@ -38,3 +38,17 @@ func (l *Library) idleSweepTick() time.Duration {
 	}
 	return interval
 }
+
+func (l *Library) idleHealthCheckDue(last time.Time) (bool, time.Time) {
+	now := time.Now()
+	if last.IsZero() {
+		return true, now
+	}
+	l.mu.Lock()
+	interval := l.idleSweepInterval
+	l.mu.Unlock()
+	if interval <= 0 {
+		interval = defaultIdleSweepInterval
+	}
+	return now.Sub(last) >= interval, now
+}

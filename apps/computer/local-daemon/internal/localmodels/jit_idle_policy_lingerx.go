@@ -177,29 +177,33 @@ func (l *Library) unloadJITReplacementModels(ctx context.Context, ids []string) 
 			l.mu.Unlock()
 			continue
 		}
-		_, warmupCancels := l.cancelPrefixWarmupLocked(id)
-		logs := l.crashAutoRestartDisarmModelLocked(id, "lru_eviction")
 		release, err := l.tryReserveUnloadLocked([]string{id}, false)
 		if err != nil {
 			l.mu.Unlock()
 			continue
 		}
+		invalidated, warmupCancels := l.cancelPrefixWarmupLocked(id)
+		logs := l.crashAutoRestartDisarmModelLocked(id, "lru_eviction")
 		target := *row
 		epoch := l.loadCommitEpoch[id]
 		l.mu.Unlock()
 		invokeCancelFuncs(warmupCancels)
 		emitCrashLogEntries(logs)
 		l.notifyBeforeModelTeardown()
+		l.notifyPrefixWarmupInvalidatedModels(invalidated)
 		backend := l.idleUnloadBackendFor(target)
 		if backend == nil {
 			release()
 			continue
 		}
 		if err := backend.UnloadModel(ctx, id); err != nil {
+			l.Refresh(ctx)
 			release()
 			return err
 		}
 		l.finalizeUnloadedModelsWithLoadEpoch(map[string]uint64{id: epoch})
+		l.Refresh(ctx)
+		l.runtimeChanged()
 		release()
 	}
 	return nil

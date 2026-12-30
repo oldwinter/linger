@@ -375,6 +375,7 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 	copy(out, items)
 	keptTotal := 0
 	headTotal := 0
+	seenTruncation := false
 	changed := false
 	lastTextIdx := textIndices[len(textIndices)-1]
 
@@ -385,7 +386,7 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 			cloned[k] = v
 		}
 		text := origObj["text"].(string)
-		if idxPos > 0 {
+		if !seenTruncation && idxPos > 0 {
 			headTotal += 2
 		}
 		budget := budgets[idxPos]
@@ -394,8 +395,9 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 			var headBytes int
 			kept, headBytes = mcpproxy.HeadTailExcerptWithHeadBytes(text, budget)
 			headTotal += headBytes
+			seenTruncation = true
 			changed = true
-		} else {
+		} else if !seenTruncation {
 			headTotal += len(kept)
 		}
 		keptTotal += len(kept)
@@ -435,17 +437,29 @@ func maskStructuredContent(obj map[string]any, limitBytes int, spillPath string)
 	changed := false
 	keptTotal := 0
 	headTotal := 0
+	seenTruncation := false
 	lastTruncatedKey := ""
 	for i, key := range presentKeys {
 		text := obj[key].(string)
 		budget := budgets[i]
 		if len(text) <= budget {
 			keptTotal += len(text)
-			headTotal += len(text)
+			if !seenTruncation {
+				if i > 0 {
+					headTotal += 2
+				}
+				headTotal += len(text)
+			}
 			continue
 		}
 		excerpt, headBytes := mcpproxy.HeadTailExcerptWithHeadBytes(text, budget)
-		headTotal += headBytes
+		if !seenTruncation {
+			if i > 0 {
+				headTotal += 2
+			}
+			headTotal += headBytes
+			seenTruncation = true
+		}
 		cloned[key] = excerpt
 		keptTotal += len(excerpt)
 		changed = true

@@ -6250,11 +6250,9 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
-		l.mu.Lock()
 		if row := l.rowByIDLocked(action.Model); row != nil && row.State == "loaded" {
 			l.setJITModelOriginLocked(action.Model, opts.ensureOrigin)
 		}
-		l.mu.Unlock()
 		delete(l.piInstances, action.Model)
 		l.touchActivityLocked(action.Model)
 		l.bumpLoadCommitEpochLocked(action.Model)
@@ -7331,7 +7329,9 @@ func (l *Library) loadWithMode(ctx context.Context, id, state string, skipPreloa
 		// use real elapsed deadlines for I/O waits (the injected clock is
 		// policy time only and must never feed time.Until).
 		if skipPreloadRefresh {
-			refusal, answered = l.startLoadWithOptions(budget, Action{Name: ActionLoad, Model: id}, time.Now().Add(l.actionTimeout), startLoadOptions{skipPreloadRefresh: true, ensureOrigin: true})
+			action, replacement := l.prepareJITLoadAction(Action{Name: ActionLoad, Model: id}, true)
+			action.UnloadFirst = replacement
+			refusal, answered = l.startLoadWithOptions(budget, action, time.Now().Add(l.actionTimeout), startLoadOptions{skipPreloadRefresh: true, ensureOrigin: true})
 		} else {
 			refusal, answered = l.actWithOrigin(budget, Action{Name: ActionLoad, Model: id}, time.Now().Add(l.actionTimeout), true)
 		}
@@ -8010,6 +8010,7 @@ func (l *Library) syncLoadedActivityLocked(snapshot wire.LocalModelsSnapshot) {
 }
 
 func (l *Library) runIdleSweeper() {
+	var lastHealthCheck time.Time
 	for {
 		interval := l.idleSweepTick()
 		timer := time.NewTimer(interval)
@@ -8019,7 +8020,10 @@ func (l *Library) runIdleSweeper() {
 			return
 		case <-timer.C:
 			l.sweepIdleModels()
-			l.checkLoadedModelsHealthForAutoRestart()
+			if due, now := l.idleHealthCheckDue(lastHealthCheck); due {
+				lastHealthCheck = now
+				l.checkLoadedModelsHealthForAutoRestart()
+			}
 		}
 	}
 }

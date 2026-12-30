@@ -31,7 +31,27 @@ func TestE01ModelPresetIdleTTLPresentModifyAndClear(t *testing.T) {
 	if merged.IdleTTLSeconds != nil {
 		t.Fatal("explicit null did not clear idle ttl")
 	}
+	for _, test := range []struct {
+		body string
+		want *int64
+	}{
+		{body: `{"preset":{"idle_ttl_seconds":null},"idle_ttl_seconds":30}`},
+		{body: `{"preset":{"idle_ttl_seconds":30}}`, want: ptrInt64(30)},
+		{body: `{"idle_ttl_seconds":30}`, want: ptrInt64(30)},
+		{body: `{"idle_ttl_seconds":null}`},
+	} {
+		var request putModelPresetRequest
+		if err := json.Unmarshal([]byte(test.body), &request); err != nil {
+			t.Fatal(err)
+		}
+		got, gotPresence, _, err := parsePutModelPresetPatch([]byte(test.body), request)
+		if err != nil || !gotPresence.IdleTTLSeconds || !equalInt64Ptr(got.IdleTTLSeconds, test.want) {
+			t.Fatalf("body=%s got=%v presence=%v err=%v", test.body, got.IdleTTLSeconds, gotPresence, err)
+		}
+	}
 }
+
+func ptrInt64(value int64) *int64 { return &value }
 
 func TestE01IndependentIdleTTLByModelAndOrigin(t *testing.T) {
 	clock := time.Unix(1_000, 0)

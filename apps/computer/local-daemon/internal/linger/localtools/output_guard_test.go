@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -15,6 +16,51 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
+
+func TestOutputGuardMultiSegmentContinuationStartsAtFirstTruncation(t *testing.T) {
+	guard := newToolOutputGuardWithScope(provider.OperationSpec{ContextWindow: 8 * 1024}, t.TempDir(), "scope")
+	defer guard.Close()
+	first := "short segment"
+	second := strings.Repeat("long segment ", 2_000)
+	full := first + "\n\n" + second
+	path := guard.writeSpillFile("multi", full)
+	items := []any{map[string]any{"type": "text", "text": first}, map[string]any{"type": "text", "text": second}}
+	masked, _, changed := maskContentItems(items, 512, len(full), path)
+	if !changed {
+		t.Fatal("expected multi-segment masking")
+	}
+	notice := masked[1].(map[string]any)["text"].(string)
+	marker := "next_offset="
+	start := strings.Index(notice, marker)
+	if start < 0 {
+		t.Fatal("missing continuation offset")
+	}
+	start += len(marker)
+	end := strings.IndexByte(notice[start:], '.')
+	if end < 0 {
+		t.Fatal("malformed continuation offset")
+	}
+	offset, err := strconv.Atoi(notice[start : start+end])
+	if err != nil || offset <= len(first) {
+		t.Fatalf("offset=%d err=%v did not include intact first segment", offset, err)
+	}
+	continuationOffset := offset
+	var continuation strings.Builder
+	for {
+		page, err := guard.ReadSpill(filepath.Base(path), offset, len(full))
+		if err != nil {
+			t.Fatalf("continuation read failed: %v", err)
+		}
+		continuation.Write(page.Data)
+		if page.EOF {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if continuation.String() != full[continuationOffset:] {
+		t.Fatalf("continuation mismatch")
+	}
+}
 
 func TestToolOutputGuardMasksOversizedAndSpillsAcrossAllRuntimes(t *testing.T) {
 	t.Parallel()

@@ -288,6 +288,13 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 	// agent tool layer. It intentionally stays out of upstream tools/list and
 	// shares the tools/call BeforeRequest and BeforeToolCall boundary.
 	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
+		readCtx, cancel := context.WithCancel(request.Context())
+		stopOnClose := context.AfterFunc(p.ctx, cancel)
+		defer func() { stopOnClose(); cancel() }()
+		if err := readCtx.Err(); err != nil {
+			writeRPCError(writer, rpc.ID, "Operation is no longer active")
+			return
+		}
 		if p.operation.BeforeToolCall != nil {
 			if err := p.operation.BeforeToolCall(); err != nil {
 				writeRPCError(writer, rpc.ID, err.Error())
@@ -295,7 +302,7 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			}
 		}
 		if p.operation.BeforeRequest != nil {
-			if err := p.operation.BeforeRequest(request.Context()); err != nil {
+			if err := p.operation.BeforeRequest(readCtx); err != nil {
 				writeRPCError(writer, rpc.ID, err.Error())
 				return
 			}

@@ -240,6 +240,7 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 	remaining := limit
 	keptTotal := 0
 	headTotal := 0
+	seenTruncation := false
 	lastIdx := textIndices[len(textIndices)-1]
 	for pos, idx := range textIndices {
 		orig := items[idx].(map[string]any)
@@ -248,7 +249,7 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 			cloned[k] = v
 		}
 		text := orig["text"].(string)
-		if pos > 0 {
+		if !seenTruncation && pos > 0 {
 			headTotal += 2
 		}
 		share := remaining / (len(textIndices) - pos)
@@ -260,7 +261,8 @@ func (g *proxyOutputGuard) maskRPCResponse(serverName string, body []byte) ([]by
 			var headBytes int
 			kept, headBytes = HeadTailExcerptWithHeadBytes(text, share)
 			headTotal += headBytes
-		} else {
+			seenTruncation = true
+		} else if !seenTruncation {
 			headTotal += len(kept)
 		}
 		remaining -= len(kept)
