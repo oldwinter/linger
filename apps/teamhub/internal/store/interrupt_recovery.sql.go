@@ -119,15 +119,35 @@ func (q *Queries) ExpireShutdownHints(ctx context.Context, quitLifetime pgtype.I
 }
 
 const getInterruptionEpochStart = `-- name: GetInterruptionEpochStart :one
-SELECT min(started_at)::timestamptz AS started_at FROM agent_service_epochs
+WITH current_epoch AS (
+    SELECT epoch
+    FROM agent_service_epochs
+), replaced AS (
+    DELETE FROM agent_service_epochs
+    WHERE epoch IS DISTINCT FROM $1::text
+    RETURNING started_at
+)
+SELECT
+    EXISTS (
+        SELECT 1 FROM current_epoch WHERE epoch = $1::text
+    )::boolean AS already_active,
+    (SELECT min(started_at) FROM replaced)::timestamptz AS started_at
 `
 
-// The epoch row is replaced before the interrupted Runs are classified.
-func (q *Queries) GetInterruptionEpochStart(ctx context.Context) (pgtype.Timestamptz, error) {
-	row := q.db.QueryRow(ctx, getInterruptionEpochStart)
-	var started_at pgtype.Timestamptz
-	err := row.Scan(&started_at)
-	return started_at, err
+type GetInterruptionEpochStartRow struct {
+	AlreadyActive bool               `json:"already_active"`
+	StartedAt     pgtype.Timestamptz `json:"started_at"`
+}
+
+// Under the epoch-transition advisory lock, report whether the requested epoch
+// is already active and otherwise delete the prior row while returning its
+// start timestamp. Deleting the prior row waits for every Runtime write still
+// holding FOR KEY SHARE on it.
+func (q *Queries) GetInterruptionEpochStart(ctx context.Context, epoch string) (GetInterruptionEpochStartRow, error) {
+	row := q.db.QueryRow(ctx, getInterruptionEpochStart, epoch)
+	var i GetInterruptionEpochStartRow
+	err := row.Scan(&i.AlreadyActive, &i.StartedAt)
+	return i, err
 }
 
 const insertInterruptedRecoveries = `-- name: InsertInterruptedRecoveries :many
