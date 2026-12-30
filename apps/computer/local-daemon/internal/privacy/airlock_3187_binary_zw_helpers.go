@@ -606,6 +606,9 @@ func (d *HybridDetector) detectZeroWidthStripped(
 }
 
 func hasCreditCardDigitRun(s string) bool {
+	if len(s) >= simdDigitCountMinBytes3338 && !hasAtLeastASCIIDigitsSIMD3338(s, 13) {
+		return false
+	}
 	digits := 0
 	n := len(s)
 	for i := 0; i < n; {
@@ -637,6 +640,9 @@ func hasCreditCardDigitRun(s string) bool {
 }
 
 func hasPhoneDigitRun(s string) bool {
+	if len(s) >= simdDigitCountMinBytes3338 && !hasAtLeastASCIIDigitsSIMD3338(s, 10) {
+		return false
+	}
 	digits := 0
 	n := len(s)
 	for i := 0; i < n; {

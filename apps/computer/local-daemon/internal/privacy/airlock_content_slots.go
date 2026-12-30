@@ -152,6 +152,9 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		walkContent(doc, "messages")
 	}
 	collectTopLevelProtocolSlots(doc, handledTopLevel, trusted, &slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return nil
+	}
 	recordStrictOpaqueDataURIs(slots, trusted)
 	return slots
 }

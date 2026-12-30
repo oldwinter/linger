@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -384,15 +385,18 @@ func TestAirlockIssue3305LinearCPUBudgetStress(t *testing.T) {
 		{"large_combining_mark_unicode", bigUnicodeBody, http.StatusOK},
 	}
 	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		start := time.Now()
-		handler.ServeHTTP(rec, req)
-		elapsed := time.Since(start)
-		t.Logf("%s: status=%d elapsed=%v", tc.name, rec.Code, elapsed)
-		if rec.Code != tc.want || elapsed > 500*time.Millisecond {
-			t.Fatalf("%s: status=%d elapsed=%v, want %d/<=500ms", tc.name, rec.Code, elapsed, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			handler.ServeHTTP(rec, req)
+			elapsed := time.Since(start)
+			t.Logf("%s: status=%d elapsed=%v", tc.name, rec.Code, elapsed)
+			if rec.Code != tc.want || elapsed > 150*time.Millisecond {
+				t.Fatalf("%s: status=%d elapsed=%v, want %d/<=150ms", tc.name, rec.Code, elapsed, tc.want)
+			}
+		})
 	}
 }

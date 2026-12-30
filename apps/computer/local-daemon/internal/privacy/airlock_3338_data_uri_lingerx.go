@@ -21,11 +21,30 @@ const (
 	// invalid-UTF-8 prose lookahead after a clean complete base64 chunk.
 	maxSpeculativeInvalidLineTokens3338 = 1024
 
+	strictFastAbortEligibleQueryKind opaqueTokenKind = "strict_fast_abort_eligible_query"
+	strictDoSAbortedRecordKind       opaqueTokenKind = "strict_dos_aborted_record"
+	strictDoSAbortedQueryKind        opaqueTokenKind = "strict_dos_aborted_query"
+
 	maxDecodedTextFixpointIters3338       = 4
 	maxDecodedTextFixpointStates3338      = 32
 	largeDecodedPercentFixpointThresh3338 = 8192
 	maxDoublePercentAmplifyEscapes3338    = 4096
 )
+
+// canStrictFastAbortDoS3338 reports whether an airlockCore may short-circuit
+// full Detector.Detect scanning once a Strict-mode DoS cap (>256 data: URIs,
+// >16384 unwrapped base64 tokens, or >4096 double-percent escapes) trips,
+// while leaving Standard/Permissive modes, DecisionResolver flows, and live
+// LocalClassifier hooks (including formal trace verification) untouched.
+func canStrictFastAbortDoS3338(c *airlockCore) bool {
+	if c == nil || c.policy == nil || c.policy.Config().Mode != PolicyModeStrict {
+		return false
+	}
+	if c.decisionResolver != nil {
+		return false
+	}
+	return c.detector == nil || c.detector.LocalClassifier() == nil
+}
 
 // exceedsDoublePercentAmplification3338 reports in O(cap) time and zero heap
 // allocations whether a large data: URI payload contains more than
@@ -42,9 +61,14 @@ func exceedsDoublePercentAmplification3338(raw string) bool {
 	}
 	payload := raw[comma+1:]
 	count := 0
-	for i := 0; i+4 < len(payload); i++ {
-		if payload[i] != '%' {
-			continue
+	for i := 0; i+4 < len(payload); {
+		rel := strings.IndexByte(payload[i:], '%')
+		if rel < 0 {
+			break
+		}
+		i += rel
+		if i+4 >= len(payload) {
+			break
 		}
 		if payload[i+1] == '2' && payload[i+2] == '5' {
 			if _, ok := decodePercentOctet("%"+payload[i+3:i+5], 0); ok {
@@ -52,7 +76,7 @@ func exceedsDoublePercentAmplification3338(raw string) bool {
 				if count > maxDoublePercentAmplifyEscapes3338 {
 					return true
 				}
-				i += 4
+				i += 5
 				continue
 			}
 			if payload[i+3] == '2' && payload[i+4] == '5' {
@@ -60,10 +84,11 @@ func exceedsDoublePercentAmplification3338(raw string) bool {
 				if count > maxDoublePercentAmplifyEscapes3338 {
 					return true
 				}
-				i += 4
+				i += 5
 				continue
 			}
 		}
+		i++
 	}
 	return false
 }

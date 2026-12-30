@@ -233,17 +233,20 @@ func mayContainDataSchemeAfterNormalize3305(s string) bool {
 // digit triples (required by every IPv4 literal), avoiding regexp NFA scans on
 // large dot-bearing payloads that have no dotted numeric quad.
 func hasIPv4DotTriple(s string) bool {
-	if strings.IndexByte(s, '.') < 0 {
-		return false
-	}
 	dots := 0
-	for i := 1; i+1 < len(s); i++ {
-		if s[i] == '.' && s[i-1] >= '0' && s[i-1] <= '9' && s[i+1] >= '0' && s[i+1] <= '9' {
+	for i := 1; i+1 < len(s); {
+		rel := strings.IndexByte(s[i:len(s)-1], '.')
+		if rel < 0 {
+			return false
+		}
+		i += rel
+		if s[i-1] >= '0' && s[i-1] <= '9' && s[i+1] >= '0' && s[i+1] <= '9' {
 			dots++
 			if dots >= 3 {
 				return true
 			}
 		}
+		i++
 	}
 	return false
 }

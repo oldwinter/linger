@@ -291,6 +291,9 @@ func isExplicitBinaryProviderSegment3338(cand string) bool {
 // digit run ([0-9]{17}[0-9Xx]) not embedded in a longer alphanumeric run,
 // avoiding RE2 scans over 200 KiB uninterrupted digit runs.
 func hasCNResidentIDDigitCandidate3338(s string) bool {
+	if len(s) >= simdDigitCountMinBytes3338 && !hasAtLeastASCIIDigitsSIMD3338(s, 17) {
+		return false
+	}
 	n := len(s)
 	for i := 0; i < n; {
 		if s[i] < '0' || s[i] > '9' {

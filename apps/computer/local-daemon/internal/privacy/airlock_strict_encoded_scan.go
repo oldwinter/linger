@@ -26,7 +26,7 @@ func appendStringEncodedInspectionSlots(raw string, trusted opaqueTokenChecker, 
 }
 
 func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if raw == "" {
+	if raw == "" || (trusted != nil && trusted(strictDoSAbortedQueryKind, "")) {
 		return
 	}
 	if depth <= maxBase64DecodeDepth && hasZeroWidthFormatRune(raw) {
@@ -41,15 +41,21 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 }
 
 func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if containsDataSchemeASCII(raw) {
+	if findNextDataSchemeASCII3338(raw, 0) >= 0 {
 		cands := findInspectionDataURICandidates(raw)
 		if trusted != nil && len(cands) > 0 && cands[len(cands)-1].oversizedBase64 {
 			trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			if trusted(strictFastAbortEligibleQueryKind, "") {
+				trusted(strictDoSAbortedRecordKind, "oversized_base64")
+			}
 			return
 		}
 		for _, cand := range cands {
 			if trusted != nil && exceedsDoublePercentAmplification3338(cand.raw) {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+				if trusted(strictFastAbortEligibleQueryKind, "") {
+					trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
+				}
 				return
 			}
 			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
@@ -447,10 +453,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 	var out []inspectionDataURICandidate
 	n := len(s)
 	for i := 0; i+5 < n; {
-		if (s[i] != 'd' && s[i] != 'D') || !equalFoldASCII(s[i:i+5], "data:") {
-			i++
-			continue
+		next := findNextDataSchemeASCII3338(s, i)
+		if next < 0 || next+5 >= n {
+			break
 		}
+		i = next
 		if i > 0 && isAlphaNum(s[i-1]) {
 			i++
 			continue
@@ -539,20 +546,27 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			continue
 		}
 		commaIdx := -1
-		for j < n && !isASCIIWhitespace(s[j]) {
-			if closeRune != 0 && s[j] >= 0x80 {
-				if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
-					strictWrap = 1
+		if closeRune == 0 && prev != '=' {
+			j = findFirstASCIIWhitespaceSIMD3338(s, j)
+			if rel := strings.IndexByte(s[i+5:j], ','); rel >= 0 {
+				commaIdx = i + 5 + rel
+			}
+		} else {
+			for j < n && !isASCIIWhitespace(s[j]) {
+				if closeRune != 0 && s[j] >= 0x80 {
+					if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
+						strictWrap = 1
+						break
+					}
+				}
+				if s[j] == ',' && commaIdx < 0 {
+					commaIdx = j
+				}
+				if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
 					break
 				}
+				j++
 			}
-			if s[j] == ',' && commaIdx < 0 {
-				commaIdx = j
-			}
-			if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
-				break
-			}
-			j++
 		}
 		if commaIdx >= 0 && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
 			j, oversized = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)

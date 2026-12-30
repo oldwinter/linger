@@ -672,6 +672,9 @@ func streamZeroSeparatedSinglePart3338(part string, emit func(string), emitPII f
 	if n < jsonNumberMinChunkDigits {
 		return
 	}
+	if n >= simdDigitCountMinBytes3338 && strings.Count(part[1:], "0") == n-1 {
+		return
+	}
 	record := func(start, lastNZ, trailingZeros int, atEOF bool) {
 		endBase := lastNZ + 1
 		for start < endBase && part[start] == '0' {

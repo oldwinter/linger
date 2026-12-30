@@ -473,19 +473,7 @@ func normalizeInvisibleAndFullwidthWithMap3305(s string) (normalized string, ori
 // "QUtJQTAwMDBU\u2028RVNURkFLRTk5\u2028OTk=") are reassembled cleanly by
 // standalone and multiline Base64 scanners.
 func normalizeUnicodeLineSeparatorsToNewline3305(s string) (string, bool) {
-	hasLineSep := false
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x80 {
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if isUnicodeLineSeparatorRune3305(r) {
-			hasLineSep = true
-			break
-		}
-		i += size - 1
-	}
-	if !hasLineSep {
+	if !strings.Contains(s, "\xc2\x85") && !strings.Contains(s, "\xe2\x80\xa8") && !strings.Contains(s, "\xe2\x80\xa9") {
 		return "", false
 	}
 	var b strings.Builder

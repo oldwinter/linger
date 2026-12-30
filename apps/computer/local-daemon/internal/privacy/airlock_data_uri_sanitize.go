@@ -356,12 +356,7 @@ func sanitizeDataURIsInString(raw string) (string, bool) {
 }
 
 func containsDataSchemeASCII(s string) bool {
-	for i := 0; i+5 < len(s); i++ {
-		if (s[i] == 'd' || s[i] == 'D') && equalFoldASCII(s[i:i+5], "data:") {
-			return true
-		}
-	}
-	return false
+	return findNextDataSchemeASCII3338(s, 0) >= 0
 }
 
 func matchingClosingWrapper(open byte) byte {

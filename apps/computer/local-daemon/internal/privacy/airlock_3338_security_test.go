@@ -3,11 +3,13 @@ package privacy
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -365,8 +367,11 @@ func TestAirlockIssue3338P12P13DataURIFanoutAndDoublePercentCPUBudget(t *testing
 	}))
 	doublePct1MiB, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{
 		"role":    "user",
-		"content": "data:text/plain," + strings.Repeat("%2531", 200000),
+		"content": "data:text/plain," + strings.Repeat("%2531", 210000),
 	}))
+	if len(doublePct1MiB) < 1<<20 {
+		t.Fatalf("doublePct1MiB size = %d, want >= %d (1 MiB)", len(doublePct1MiB), 1<<20)
+	}
 	data960KiB, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{
 		"role":    "user",
 		"content": "data:text/plain;base64,Imlm " + strings.Repeat("Im lm ", 160000) + "done.",
@@ -388,16 +393,156 @@ func TestAirlockIssue3338P12P13DataURIFanoutAndDoublePercentCPUBudget(t *testing
 		{"1mib_data_uri_ampq_lookahead", ampq1MiB, http.StatusForbidden},
 	}
 	for _, tc := range cases {
-		runtime.GC()
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		start := time.Now()
-		handler.ServeHTTP(rec, req)
-		elapsed := time.Since(start)
-		t.Logf("%s: status=%d elapsed=%v", tc.name, rec.Code, elapsed)
-		if rec.Code != tc.want || elapsed > 200*time.Millisecond {
-			t.Fatalf("%s: status=%d elapsed=%v, want %d/<=200ms", tc.name, rec.Code, elapsed, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			handler.ServeHTTP(rec, req)
+			elapsed := time.Since(start)
+			t.Logf("%s: status=%d elapsed=%v", tc.name, rec.Code, elapsed)
+			if rec.Code != tc.want || elapsed > 200*time.Millisecond {
+				t.Fatalf("%s: status=%d elapsed=%v, want %d/<=200ms", tc.name, rec.Code, elapsed, tc.want)
+			}
+		})
+	}
+}
+
+func TestAirlockIssue3338FastStrictJSONParity(t *testing.T) {
+	t.Parallel()
+
+	refDecode := func(raw []byte) (map[string]any, strictJSONMeta, error) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, strictJSONMeta{}, err
 		}
+		if d, ok := tok.(json.Delim); !ok || d != '{' {
+			return nil, strictJSONMeta{}, fmt.Errorf("not object")
+		}
+		var meta strictJSONMeta
+		doc, err := decodeStrictJSONObjectBody(dec, 1, &meta)
+		if err != nil {
+			return nil, strictJSONMeta{}, err
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return nil, strictJSONMeta{}, fmt.Errorf("trailing")
+		}
+		return doc, meta, nil
+	}
+	refEncode := func(v any) ([]byte, error) {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			return nil, err
+		}
+		return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+	}
+
+	validPayloads := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty_object", []byte(`{}`)},
+		{"mixed_scalars_and_empty_containers", []byte(`{"a":true,"b":false,"c":null,"d":[],"e":{},"f":-0,"g":1.25e-10,"h":0.5}`)},
+		{"duplicate_keys_shadowed", []byte(`{"k":"first","k":"second","nested":{"x":"v1","x":"v2"}}`)},
+		{"escapes_surrogates_html_linesep", []byte(`{"s":"a\"b\\c\/d\be\ff\ng\rh\ti\u0001\uD83D\uDE80\uD800\u2028\u2029<> &"}`)},
+		{"raw_invalid_utf8_and_del", []byte("{\"bad\":\"ok\xff\xfe\x7f\"}")},
+		{"large_clean_ascii_and_number", []byte(`{"pad":"` + strings.Repeat("hello_world_0123 ", 300) + `","num":1` + strings.Repeat("0", 5000) + `,"neg":-1234567890.0001e+42}`)},
+		{"large_unicode_string", []byte(`{"u":"` + strings.Repeat("cafe\u0301\u0483 ", 600) + `"}`)},
+		{"exact_max_depth_512", []byte(strings.Repeat(`{"a":`, 511) + `{}` + strings.Repeat(`}`, 511))},
+	}
+	for _, tc := range validPayloads {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			wantDoc, wantMeta, wantErr := refDecode(tc.raw)
+			gotDoc, gotMeta, gotErr := decodeStrictJSONObjectFast3338(tc.raw)
+			if wantErr != nil || gotErr != nil {
+				t.Fatalf("decode err mismatch: want=%v got=%v", wantErr, gotErr)
+			}
+			if !reflect.DeepEqual(gotDoc, wantDoc) {
+				t.Fatalf("doc mismatch:\ngot = %#v\nwant= %#v", gotDoc, wantDoc)
+			}
+			if gotMeta.hasDuplicateKeys != wantMeta.hasDuplicateKeys || !reflect.DeepEqual(gotMeta.shadowedStrings, wantMeta.shadowedStrings) {
+				t.Fatalf("meta mismatch: got=(%v,%v) want=(%v,%v)", gotMeta.hasDuplicateKeys, gotMeta.shadowedStrings, wantMeta.hasDuplicateKeys, wantMeta.shadowedStrings)
+			}
+			wantEnc, err := refEncode(gotDoc)
+			if err != nil {
+				t.Fatalf("refEncode: %v", err)
+			}
+			gotEnc, ok, err := encodeCanonicalJSONFast3338(gotDoc)
+			if err != nil || !ok {
+				t.Fatalf("encodeCanonicalJSONFast3338: ok=%v err=%v", ok, err)
+			}
+			if !bytes.Equal(gotEnc, wantEnc) {
+				t.Fatalf("canonical JSON mismatch:\ngot = %q\nwant= %q", gotEnc, wantEnc)
+			}
+		})
+	}
+
+	t.Run("encode_all_ascii_0x00_to_0x7f", func(t *testing.T) {
+		t.Parallel()
+		var allASCII [128]byte
+		for i := range allASCII {
+			allASCII[i] = byte(i)
+		}
+		doc := map[string]any{
+			"ascii":    string(allASCII[:]),
+			"nilSlice": []any(nil),
+			"nilMap":   map[string]any(nil),
+			"emptyNum": json.Number(""),
+		}
+		wantEnc, err := refEncode(doc)
+		if err != nil {
+			t.Fatalf("refEncode: %v", err)
+		}
+		gotEnc, ok, err := encodeCanonicalJSONFast3338(doc)
+		if err != nil || !ok {
+			t.Fatalf("encodeCanonicalJSONFast3338: ok=%v err=%v", ok, err)
+		}
+		if !bytes.Equal(gotEnc, wantEnc) {
+			t.Fatalf("all-ASCII canonical JSON mismatch:\ngot = %q\nwant= %q", gotEnc, wantEnc)
+		}
+	})
+
+	invalidPayloads := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", []byte(``)},
+		{"array_top", []byte(`[1,2]`)},
+		{"trailing_obj", []byte(`{"a":1}{"b":2}`)},
+		{"trailing_garbage", []byte(`{"a":1}x`)},
+		{"trailing_comma_obj", []byte(`{"a":1,}`)},
+		{"trailing_comma_arr", []byte(`{"a":[1,]}`)},
+		{"raw_ctrl_in_str", []byte("{\"a\":\"hi\x01there\"}")},
+		{"bad_escape", []byte(`{"a":"\x41"}`)},
+		{"bad_unicode_escape", []byte(`{"a":"\u123g"}`)},
+		{"unterminated_str", []byte(`{"a":"abc`)},
+		{"leading_zero_num", []byte(`{"n":01}`)},
+		{"leading_zero_neg", []byte(`{"n":-01}`)},
+		{"bare_minus", []byte(`{"n":-}`)},
+		{"trailing_dot", []byte(`{"n":1.}`)},
+		{"leading_dot", []byte(`{"n":.5}`)},
+		{"plus_num", []byte(`{"n":+1}`)},
+		{"bare_exp", []byte(`{"n":1e}`)},
+		{"bare_exp_sign", []byte(`{"n":1e+}`)},
+		{"num_trailing_alpha", []byte(`{"n":123abc}`)},
+		{"large_bad_num", []byte(`{"n":1` + strings.Repeat("0", 5000) + `x}`)},
+		{"over_max_depth_513", []byte(strings.Repeat(`{"a":`, 512) + `{}` + strings.Repeat(`}`, 512))},
+	}
+	for _, tc := range invalidPayloads {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, _, err := refDecode(tc.raw); err == nil {
+				t.Fatalf("expected refDecode to reject %q", tc.name)
+			}
+			if _, _, err := decodeStrictJSONObjectFast3338(tc.raw); err == nil {
+				t.Fatalf("expected decodeStrictJSONObjectFast3338 to reject %q", tc.name)
+			}
+		})
 	}
 }
