@@ -67,7 +67,7 @@ describe("LibraryTrashDrawer mutation races", () => {
   it("sends one restore for a same-tick double click and retries after failure", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", trashPage);
-    let release: ((response: Response | undefined) => void) | undefined;
+    let release: (() => void) | undefined;
     let calls = 0;
     runtime.server.on("POST", "/v0/documents/{documentId}/restore", () => {
       calls += 1;
@@ -91,7 +91,7 @@ describe("LibraryTrashDrawer mutation races", () => {
     fireEvent.click(restore);
     await waitFor(() => expect(calls).toBe(1));
 
-    release?.(teamHubErrorResponse(500, "INTERNAL", "restore failed upstream"));
+    release?.();
     const alert = await within(drawer).findByRole("alert");
     expect(alert).not.toHaveTextContent("TypeError");
     expect(alert).not.toHaveTextContent("Cannot read properties of null");
@@ -161,6 +161,59 @@ describe("LibraryTrashDrawer mutation races", () => {
       within(retryConfirm).getByRole("button", { name: "Delete permanently" }),
     );
     await waitFor(() => expect(calls).toBe(2));
+  });
+
+  it("does not open purge confirmation on a same-tick click after restore", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", () => ({
+      ...trashPage(),
+      items: [trashItem, { ...trashItem, id: "doc-old", title: "Old Export" }],
+      total_count: 2,
+    }));
+    let restoreCalls = 0;
+    let purgeCalls = 0;
+    runtime.server.on("POST", "/v0/documents/{documentId}/restore", () => {
+      restoreCalls += 1;
+      return new Promise<undefined>(() => undefined);
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/trash/purge",
+      () => {
+        purgeCalls += 1;
+        return { freed_bytes: 0, purged_documents: 0, skipped_documents: 0 };
+      },
+    );
+    renderDrawer(runtime);
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    await within(drawer).findByText("Old Export");
+    fireEvent.click(
+      within(drawer).getByRole("checkbox", { name: "Select all" }),
+    );
+    const restore = within(drawer).getByRole("button", {
+      name: "Restore Old Export",
+    });
+    const purgeSelected = within(drawer).getByRole("button", {
+      name: "Delete permanently (2)",
+    });
+    const emptyTrash = within(drawer).getByRole("button", {
+      name: /Empty Trash/i,
+    });
+
+    fireEvent.click(restore);
+    fireEvent.click(emptyTrash);
+    fireEvent.click(purgeSelected);
+
+    expect(
+      screen.queryByRole("dialog", { name: "Empty Trash permanently?" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("dialog", {
+        name: "Delete selected files permanently?",
+      }),
+    ).toBeNull();
+    await waitFor(() => expect(restoreCalls).toBe(1));
+    expect(purgeCalls).toBe(0);
   });
 
   it("blocks Empty Trash while a restore is still in flight", async () => {

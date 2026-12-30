@@ -437,4 +437,41 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
       await screen.findByRole("option", { name: /Second Computer/ }),
     ).toBeVisible();
   });
+
+  it("skips a nested array computer and still renders the valid computer", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const page =
+      await runtime.client.listTenantLocalComputers("tenant-northstar");
+    const valid = page.items[0]!;
+    runtime.server.allowUnhandledRoutes();
+    vi.spyOn(runtime.client, "listTenantLocalComputers").mockResolvedValue({
+      ...page,
+      items: [
+        [] as never,
+        { ...valid, computer_id: "comp-valid", display_name: "Valid Computer" },
+        {
+          ...valid,
+          computer_id: "comp-second",
+          display_name: "Second Computer",
+          status: "offline",
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={makeQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <HerdrCoreRoomPanel tenantId="tenant-northstar" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Valid Computer")).toBeVisible();
+    fireEvent.click(screen.getByRole("combobox", { name: "Select computer" }));
+    expect(
+      await screen.findByRole("option", { name: /Second Computer/ }),
+    ).toBeVisible();
+  });
 });

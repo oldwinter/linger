@@ -463,7 +463,6 @@ export function LibraryTrashDrawer({
     } catch (cause) {
       failureCause = cause;
     } finally {
-      mutationInFlightRef.current = false;
       if (mountedRef.current) {
         setConfirmState(null);
         setSelectedById(new Map());
@@ -477,6 +476,7 @@ export function LibraryTrashDrawer({
       } catch {
         refreshFailed = true;
       }
+      mutationInFlightRef.current = false;
       if (mountedRef.current) setBulkBusy(false);
     }
 
@@ -590,7 +590,8 @@ export function LibraryTrashDrawer({
                   <Button
                     data-voice-risk="never"
                     disabled={busy}
-                    onClick={() =>
+                    onClick={() => {
+                      if (mutationInFlightRef.current || busy) return;
                       setConfirmState({
                         kind: "selected",
                         targets: selectedItems.map((item) => ({
@@ -598,8 +599,8 @@ export function LibraryTrashDrawer({
                           trashedAt:
                             selectedById.get(item.id) ?? item.trashed_at,
                         })),
-                      })
-                    }
+                      });
+                    }}
                     size="compact"
                     tone="danger"
                   >
@@ -614,14 +615,15 @@ export function LibraryTrashDrawer({
                 <Button
                   data-voice-risk="never"
                   disabled={busy || !snapshotToken || trash.isFetching}
-                  onClick={() =>
+                  onClick={() => {
+                    if (mutationInFlightRef.current || busy) return;
                     setConfirmState({
                       kind: "all",
                       snapshotToken,
                       totalCount,
                       totalSizeBytes,
-                    })
-                  }
+                    });
+                  }}
                   tone="danger"
                 >
                   <Icon icon={Delete02Icon} size={14} />

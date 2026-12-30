@@ -221,6 +221,46 @@ describe("AccountMoreDialog", () => {
     ).toBeVisible();
     expect(within(dialog).queryByText("broken")).toBeNull();
   });
+
+  it("renders valid entries when connections and apps are not arrays or contain nested arrays", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const listed = await runtime.client.listExternalConnections();
+    const valid = listed.connections[0]!;
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: {} as never,
+    });
+    const apps = await runtime.client.listExternalApps();
+    const validApp =
+      apps.apps.find((app) => app.key === "notion") ?? apps.apps[0]!;
+    vi.spyOn(runtime.client, "listExternalApps")
+      .mockResolvedValueOnce({ ...apps, apps: "bad" as never })
+      .mockResolvedValue({
+        ...apps,
+        apps: [[] as never, validApp],
+      });
+
+    const { unmount } = renderDialog(runtime);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(
+      await within(dialog).findByText(
+        "Profile apps are unavailable right now.",
+      ),
+    ).toBeVisible();
+    unmount();
+
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [[] as never, valid],
+    });
+    renderDialog(runtime);
+    const recovered = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    expect(
+      await within(recovered).findByText(validApp.display_name),
+    ).toBeVisible();
+  });
 });
 
 function installDesktopOAuth() {

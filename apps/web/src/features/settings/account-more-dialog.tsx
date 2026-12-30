@@ -1029,8 +1029,10 @@ function AppConnectRow({
 }
 
 function objectEntries<T>(entries: readonly T[] | null | undefined): T[] {
-  return (entries ?? []).filter(
-    (entry): entry is T => Boolean(entry) && typeof entry === "object",
+  if (!Array.isArray(entries)) return [];
+  return entries.filter(
+    (entry): entry is T =>
+      Boolean(entry) && typeof entry === "object" && !Array.isArray(entry),
   );
 }
 
