@@ -98,6 +98,7 @@ var bannedGitLongFlags = []string{
 	"--recurse-submodules",
 	"--submodule",
 	"--ignore-submodules",
+	"--no-ignore-submodules",
 	"--with-tree",
 	"--untracked",
 	"--no-exclude-standard",
@@ -116,6 +117,9 @@ var bannedGitLongFlags = []string{
 	"--remerge-diff",
 	"--diff-merges",
 	"--alternate-refs",
+	"--reflog",
+	"--walk-reflogs",
+	"--default",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -287,18 +291,18 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	}
 	switch subcommand {
 	case "status":
-		if hasBundledShortFlag(arg, 'v', "u") {
+		if hasBundledShortFlag(arg, 'v', "u") || hasBundledShortFlag(arg, 'g', "u") {
 			return true
 		}
 	case "grep":
-		if hasBundledShortFlag(arg, 'O', "efABCm") || hasBundledShortFlag(arg, 'f', "eOABCm") {
+		if hasBundledShortFlag(arg, 'O', "efABCm") ||
+			hasBundledShortFlag(arg, 'f', "eOABCm") ||
+			hasBundledShortFlag(arg, 'g', "efABCm") {
 			return true
 		}
 	case "diff", "log", "show", "rev-list", "shortlog":
-		if hasBundledShortFlag(arg, 'O', "SGILCMUln") {
-			return true
-		}
-		if subcommand == "show" && hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") {
+		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") {
 			return true
 		}
 	case "blame":
@@ -309,7 +313,11 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 			return true
 		}
 	case "ls-files":
-		if hasBundledShortFlag(arg, 'X', "x") {
+		if hasBundledShortFlag(arg, 'X', "x") || hasBundledShortFlag(arg, 'g', "xX") {
+			return true
+		}
+	default:
+		if hasBundledShortFlag(arg, 'g', "") {
 			return true
 		}
 	}
