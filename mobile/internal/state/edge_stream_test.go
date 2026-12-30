@@ -514,3 +514,161 @@ func TestEdgeOfflineEmergencyStreamSupersessionWorkspaceResetAndErrors(t *testin
 		t.Fatalf("expected ReservedMemoryBytes == 0 after Disconnect, got %d", got)
 	}
 }
+
+func TestEdgeOfflineEmergencyStreamSupersessionSerializesCallbackDelivery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fakeHub, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	fakeHub.SeedAllFixtures()
+	defer fakeHub.Close()
+
+	var (
+		reqMu  sync.Mutex
+		reqNum int
+	)
+	bridgeSrv := newLoopbackSSEBridgeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		reqMu.Lock()
+		reqNum++
+		cur := reqNum
+		reqMu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+
+		switch cur {
+		case 1:
+			for _, tok := range []string{"A_FIRST ", "A_SECOND_STALE"} {
+				chunk, _ := json.Marshal(map[string]any{
+					"model":   "qwen2.5-1.5b-instruct",
+					"choices": []map[string]any{{"delta": map[string]any{"content": tok}}},
+				})
+				fmt.Fprintf(w, "data: %s\n\n", chunk)
+				flusher.Flush()
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+		default:
+			chunk, _ := json.Marshal(map[string]any{
+				"model":   "qwen2.5-1.5b-instruct",
+				"choices": []map[string]any{{"delta": map[string]any{"content": "B_FRESH"}}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			flusher.Flush()
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+		}
+	})
+
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer store.Close()
+
+	if err := store.ConfigurePreviewHost(ctx, fakeHub.URL, fakeHub.ValidToken, fakeHub.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	seedOfflineCacheForEdgeStream(t, store, "ten_1")
+	configureStoreForLoopbackBridge(t, store, bridgeSrv.URL)
+
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	var enterOnce sync.Once
+
+	var (
+		mu             sync.Mutex
+		streamBActive  bool
+		streamBID      string
+		postBStreamAEv []state.EdgeStreamEvent
+		allEvents      []state.EdgeStreamEvent
+	)
+	store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+		if ev.Phase == state.EdgeStreamPhaseDelta && ev.Delta == "A_FIRST " {
+			enterOnce.Do(func() { close(enteredA) })
+			<-releaseA
+		}
+		mu.Lock()
+		allEvents = append(allEvents, ev)
+		if streamBActive && ev.StreamID != streamBID {
+			postBStreamAEv = append(postBStreamAEv, ev)
+		}
+		mu.Unlock()
+	})
+
+	resA, err := store.StartEdgeOfflineEmergencyStream(ctx, "Question A", "memory")
+	if err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+	select {
+	case <-enteredA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream A callback barrier")
+	}
+
+	// Start Stream B concurrently while Stream A is paused inside its delivery callback.
+	startBDone := make(chan state.EdgeStreamStartResult, 1)
+	startBErr := make(chan error, 1)
+	go func() {
+		resB, bErr := store.StartEdgeOfflineEmergencyStream(ctx, "Question B", "memory")
+		if bErr != nil {
+			startBErr <- bErr
+			return
+		}
+		mu.Lock()
+		streamBID = resB.StreamID
+		streamBActive = true
+		mu.Unlock()
+		startBDone <- resB
+	}()
+
+	// Stream B must block on edgeEmitMu until Stream A's in-flight callback exits.
+	select {
+	case resB := <-startBDone:
+		t.Fatalf("Stream B activated before Stream A's in-flight callback completed: %+v", resB)
+	case bErr := <-startBErr:
+		t.Fatalf("Stream B returned unexpected error before release: %v", bErr)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseA)
+
+	var resB state.EdgeStreamStartResult
+	select {
+	case resB = <-startBDone:
+	case bErr := <-startBErr:
+		t.Fatalf("start B: %v", bErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream B start after releasing A")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := store.WaitEdgeStreams(waitCtx); err != nil {
+		t.Fatalf("WaitEdgeStreams: %v", err)
+	}
+	if got := store.EdgeModel().ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("expected ReservedMemoryBytes == 0, got %d", got)
+	}
+
+	mu.Lock()
+	leaked := append([]state.EdgeStreamEvent(nil), postBStreamAEv...)
+	gotAll := append([]state.EdgeStreamEvent(nil), allEvents...)
+	mu.Unlock()
+
+	if len(leaked) != 0 {
+		t.Fatalf("stream A delivered %d event(s) after stream B became active: %+v", len(leaked), leaked)
+	}
+	sawBCompleted := false
+	for _, ev := range gotAll {
+		if ev.StreamID == resA.StreamID && ev.Delta == "A_SECOND_STALE" {
+			t.Fatalf("superseded stream A delivered second delta: %+v", ev)
+		}
+		if ev.StreamID == resB.StreamID && ev.Phase == state.EdgeStreamPhaseCompleted {
+			sawBCompleted = true
+		}
+	}
+	if !sawBCompleted {
+		t.Fatalf("expected stream B to complete cleanly, got events=%+v", gotAll)
+	}
+}

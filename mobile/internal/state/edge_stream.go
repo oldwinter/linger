@@ -83,6 +83,7 @@ type activeEdgeStream struct {
 	id             string
 	workspaceScope string
 	workspaceGen   uint64
+	fence          uint64
 	cancel         context.CancelFunc
 
 	// Protected by AppStore.edgeStreamMu.
@@ -103,9 +104,11 @@ func (s *AppStore) SetOnEdgeStreamEvent(fn func(EdgeStreamEvent)) {
 	if s == nil {
 		return
 	}
+	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	s.onEdgeStreamEvent = fn
 	s.edgeStreamMu.Unlock()
+	s.edgeEmitMu.Unlock()
 }
 
 // StreamEdgeOfflineEmergency runs synchronous streaming offline emergency
@@ -164,7 +167,9 @@ func (s *AppStore) StartEdgeOfflineEmergencyStream(
 	normHint := strings.ToLower(strings.TrimSpace(sourceHint))
 	closeCtx := s.closeContext()
 
-	// Lock ordering: s.mu -> s.edgeStreamMu (same as advanceWorkspaceLocked).
+	// Lock ordering: s.mu -> s.edgeEmitMu -> s.edgeStreamMu.
+	// Holding edgeEmitMu across supersession guarantees any in-flight callback of the
+	// previous stream completes before the replacement stream becomes active.
 	s.mu.RLock()
 	currentSession := s.outboxSessionLocked()
 	session := sessionFor(ctx, currentSession)
@@ -174,9 +179,14 @@ func (s *AppStore) StartEdgeOfflineEmergencyStream(
 		return EdgeStreamStartResult{}, context.Canceled
 	}
 
+	// Bump fence before blocking on edgeEmitMu so a currently emitting stream cannot
+	// squeeze another delta in before this superseding start acquires edgeEmitMu.
+	s.edgeFenceGen.Add(1)
+	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	if s.edgeStreamClosed {
 		s.edgeStreamMu.Unlock()
+		s.edgeEmitMu.Unlock()
 		s.mu.RUnlock()
 		return EdgeStreamStartResult{}, ErrEdgeStreamUnavailable
 	}
@@ -196,11 +206,13 @@ func (s *AppStore) StartEdgeOfflineEmergencyStream(
 		id:             streamID,
 		workspaceScope: session.Scope,
 		workspaceGen:   session.Generation,
+		fence:          s.edgeFenceGen.Add(1),
 		cancel:         streamCancel,
 	}
 	s.activeEdgeStream = handle
 	s.edgeStreamWG.Add(1)
 	s.edgeStreamMu.Unlock()
+	s.edgeEmitMu.Unlock()
 	s.mu.RUnlock()
 
 	if prevCancel != nil {
@@ -273,9 +285,12 @@ func (s *AppStore) WaitEdgeStreams(ctx context.Context) error {
 	}
 }
 
-// cancelActiveEdgeStreamForReset immediately supersedes and cancels any active
-// edge stream on workspace switch, disconnect, or biometric lock. Caller holds s.mu.
+// cancelActiveEdgeStreamForReset supersedes and cancels any active edge stream
+// on workspace switch, disconnect, or biometric lock. Caller holds s.mu.
+// Lock ordering: s.mu -> s.edgeEmitMu -> s.edgeStreamMu.
 func (s *AppStore) cancelActiveEdgeStreamForReset() {
+	s.edgeFenceGen.Add(1)
+	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	var cancelFn context.CancelFunc
 	if handle := s.activeEdgeStream; handle != nil {
@@ -284,12 +299,15 @@ func (s *AppStore) cancelActiveEdgeStreamForReset() {
 		s.activeEdgeStream = nil
 	}
 	s.edgeStreamMu.Unlock()
+	s.edgeEmitMu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
 }
 
 func (s *AppStore) closeEdgeStreams() {
+	s.edgeFenceGen.Add(1)
+	s.edgeEmitMu.Lock()
 	s.edgeStreamMu.Lock()
 	s.edgeStreamClosed = true
 	var cancelFn context.CancelFunc
@@ -299,6 +317,7 @@ func (s *AppStore) closeEdgeStreams() {
 		s.activeEdgeStream = nil
 	}
 	s.edgeStreamMu.Unlock()
+	s.edgeEmitMu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
@@ -520,7 +539,7 @@ func (s *AppStore) emitEdgeStreamEvent(handle *activeEdgeStream, ev EdgeStreamEv
 	defer s.edgeEmitMu.Unlock()
 
 	s.edgeStreamMu.Lock()
-	if s.edgeStreamClosed || handle.superseded || handle.terminated {
+	if s.edgeStreamClosed || handle.superseded || handle.terminated || s.edgeFenceGen.Load() != handle.fence {
 		s.edgeStreamMu.Unlock()
 		return false
 	}

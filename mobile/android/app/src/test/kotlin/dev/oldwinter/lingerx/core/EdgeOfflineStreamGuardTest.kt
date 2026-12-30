@@ -420,6 +420,194 @@ class EdgeOfflineStreamGuardTest {
     }
 
     @Test
+    fun stopWhileStartingNeverDispatchesWildcardCancelAndPreservesSubsequentStreamB() {
+        val ioQueue = ManualQueueDispatcher()
+        val mainQueue = ManualQueueDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+        try {
+            val ws = EdgeStreamWorkspaceContext(scope = "ws_1", generation = 2uL, isDemoMode = false)
+            val gateway = RecordingGateway { type, payload ->
+                when (type) {
+                    "edge.streamOfflineEmergency" -> {
+                        val q = (payload as? JsonObject)?.get("question")?.jsonPrimitive?.content.orEmpty()
+                        val id = if (q == "Prompt A") "id_A" else "id_B"
+                        val dto = EdgeStreamStartDto(
+                            streamId = id,
+                            accepted = true,
+                            workspaceScope = "ws_1",
+                            workspaceGeneration = 2uL,
+                        )
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(CoreBridgeJson.encodeToString(dto)),
+                        )
+                    }
+
+                    "edge.cancelOfflineEmergencyStream" -> {
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                CoreBridgeJson.encodeToString(EdgeStreamCancelDto(canceled = true)),
+                            ),
+                        )
+                    }
+
+                    else -> ActionResponseDto(ok = false, code = "UNKNOWN_ACTION")
+                }
+            }
+
+            val controller = EdgeOfflineStreamController(
+                scope = scope,
+                gateway = gateway,
+                workspaceProvider = { ws },
+                ioDispatcher = ioQueue,
+                mainDispatcher = mainQueue,
+            )
+
+            // 1. Start A (in STARTING; IO call runs, main settlement is held).
+            controller.startStream("Prompt A")
+            assertEquals(EdgeOfflineStreamStatus.STARTING, controller.state.value.status)
+            ioQueue.drainAll() // dispatches start("Prompt A") -> returns id_A, queued on mainQueue
+
+            // 2. Stop A while still STARTING -> ZERO cancel calls may be dispatched yet.
+            controller.stopStream()
+            assertEquals(EdgeOfflineStreamStatus.CANCELED, controller.state.value.status)
+            ioQueue.drainAll()
+            assertTrue(gateway.calls.none { it.first == "edge.cancelOfflineEmergencyStream" })
+
+            // 3. Start B -> IO runs and main settles B immediately (actually drain both: A orphan + B active).
+            controller.startStream("Prompt B")
+            ioQueue.drainAll() // dispatches start("Prompt B") -> returns id_B, queued on mainQueue
+            mainQueue.drainAll() // A settles as stale -> queues cancel(id_A); B settles as STREAMING(id_B)
+            ioQueue.drainAll() // executes cancel(id_A)
+
+            assertEquals("id_B", controller.state.value.streamId)
+            assertEquals(EdgeOfflineStreamStatus.STREAMING, controller.state.value.status)
+
+            val cancelCalls = gateway.calls.filter { it.first == "edge.cancelOfflineEmergencyStream" }
+            assertEquals(1, cancelCalls.size)
+            assertEquals("id_A", (cancelCalls[0].second as? JsonObject)?.get("stream_id")?.jsonPrimitive?.content)
+
+            // 4. Stream B receives its deltas cleanly and completes.
+            controller.handleStreamEvent(deltaEvent("id_B", 1L, "Stream B ", scope = "ws_1", gen = 2uL))
+            controller.handleStreamEvent(deltaEvent("id_B", 2L, "healthy.", scope = "ws_1", gen = 2uL))
+            assertEquals("Stream B healthy.", controller.state.value.text)
+            assertEquals(EdgeOfflineStreamStatus.STREAMING, controller.state.value.status)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun preAckBufferEnforces256KiBByteBudgetAndUtf8SafeFieldCaps() {
+        var st = EdgeOfflineStreamGuard.beginStart(
+            current = EdgeOfflineStreamState(),
+            question = "Stress pre-ack buffer",
+            sourceHint = "memory",
+            workspaceScope = "ws_cap",
+            workspaceGeneration = 5uL,
+            isDemoMode = false,
+        ).state
+
+        // 4-byte UTF-8 rocket emoji repeated past 16 KiB to verify surrogate-pair-safe truncation.
+        val oversizedEmojiDelta = "A".repeat(16 * 1024 - 2) + "\uD83D\uDE80".repeat(200)
+        for (seq in 1L..64L) {
+            st = EdgeOfflineStreamGuard.applyEvent(
+                current = st,
+                event = deltaEvent(
+                    streamId = "s_cap",
+                    seq = seq,
+                    delta = oversizedEmojiDelta,
+                    scope = "ws_cap",
+                    gen = 5uL,
+                ),
+                currentScope = "ws_cap",
+                currentGeneration = 5uL,
+                isDemoMode = false,
+            )
+            assertTrue(
+                "pending bytes ${EdgeOfflineStreamGuard.pendingBufferBytes(st)} exceeded 256 KiB at seq $seq",
+                EdgeOfflineStreamGuard.pendingBufferBytes(st) <= EdgeOfflineStreamGuard.MAX_PENDING_BYTES,
+            )
+            assertTrue(EdgeOfflineStreamGuard.pendingBufferCount(st) <= EdgeOfflineStreamGuard.MAX_PENDING_EVENTS)
+        }
+
+        // Terminal event with oversized errorMessage, 32 citations (2 KiB fields), and 32 KiB handoff.
+        val oversizedField = "X".repeat(2048) + "\uD83D\uDE80".repeat(50)
+        val manyCitations = (1..32).map { i ->
+            GroundingItemDto(
+                sourceType = "memory",
+                sourceId = "id_$i",
+                title = oversizedField,
+                snippet = oversizedField,
+                score = 0.9,
+                updatedAt = "2026-12-30T00:00:00Z",
+            )
+        }
+        st = EdgeOfflineStreamGuard.applyEvent(
+            current = st,
+            event = EdgeStreamEventDto(
+                streamId = "s_cap",
+                workspaceScope = "ws_cap",
+                workspaceGeneration = 5uL,
+                seq = 65L,
+                phase = "completed",
+                done = true,
+                engineKind = "llama_cpp",
+                provider = "llama_cpp",
+                modelId = "qwen2.5-1.5b-instruct",
+                grounded = true,
+                citations = manyCitations,
+                handoffMarkdown = "H".repeat(32 * 1024),
+                errorMessage = "E".repeat(4096),
+                latencyMs = 200L,
+            ),
+            currentScope = "ws_cap",
+            currentGeneration = 5uL,
+            isDemoMode = false,
+        )
+        assertTrue(EdgeOfflineStreamGuard.pendingBufferBytes(st) <= EdgeOfflineStreamGuard.MAX_PENDING_BYTES)
+        assertTrue(EdgeOfflineStreamGuard.pendingBufferCount(st) <= EdgeOfflineStreamGuard.MAX_PENDING_EVENTS)
+
+        // Verify direct clampEvent caps on errorMessage + UTF-8/surrogate integrity.
+        val clampedFail = EdgeOfflineStreamGuard.clampEvent(
+            EdgeStreamEventDto(
+                streamId = "s_cap",
+                seq = 66L,
+                phase = "failed",
+                delta = oversizedEmojiDelta,
+                errorMessage = "E".repeat(1022) + "\uD83D\uDE80".repeat(20),
+                citations = manyCitations,
+                handoffMarkdown = "H".repeat(32 * 1024),
+            ),
+        )
+        assertTrue(clampedFail.delta.toByteArray(Charsets.UTF_8).size <= EdgeOfflineStreamGuard.MAX_DELTA_BYTES)
+        assertFalse(Character.isHighSurrogate(clampedFail.delta.last()))
+        assertTrue(clampedFail.errorMessage.toByteArray(Charsets.UTF_8).size <= EdgeOfflineStreamGuard.MAX_ERROR_MESSAGE_BYTES)
+        assertFalse(Character.isHighSurrogate(clampedFail.errorMessage.last()))
+        assertEquals(EdgeOfflineStreamGuard.MAX_CITATIONS, clampedFail.citations.size)
+        for (c in clampedFail.citations) {
+            assertTrue(c.title.toByteArray(Charsets.UTF_8).size <= EdgeOfflineStreamGuard.MAX_CITATION_FIELD_BYTES)
+            assertTrue(c.snippet.toByteArray(Charsets.UTF_8).size <= EdgeOfflineStreamGuard.MAX_CITATION_FIELD_BYTES)
+        }
+        assertTrue(clampedFail.handoffMarkdown.toByteArray(Charsets.UTF_8).size <= EdgeOfflineStreamGuard.MAX_HANDOFF_BYTES)
+
+        val accepted = EdgeOfflineStreamGuard.acceptStart(
+            st,
+            EdgeStreamStartDto(
+                streamId = "s_cap",
+                accepted = true,
+                workspaceScope = "ws_cap",
+                workspaceGeneration = 5uL,
+            ),
+        )
+        assertEquals(EdgeOfflineStreamStatus.COMPLETED, accepted.state.status)
+        assertEquals(0, EdgeOfflineStreamGuard.pendingBufferBytes(accepted.state))
+        assertEquals(EdgeOfflineStreamGuard.MAX_CITATIONS, accepted.state.citations.size)
+        assertTrue(accepted.state.handoffMarkdown.toByteArray(Charsets.UTF_8).size <= EdgeOfflineStreamGuard.MAX_HANDOFF_BYTES)
+    }
+
+    @Test
     fun offlineAuthenticatedPartitionAllowsEdgeStreamActions() {
         val offlineState = LingerUiState(
             nativeCoreActive = true,

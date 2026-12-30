@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -73,6 +74,8 @@ type Runtime struct {
 	handoffAttempts      map[string]*pendingGoalHandoffAttempt
 	activeVoice          *activeVoiceLease
 	nextVoiceLeaseID     uint64
+	demoEdgeFenceGen     atomic.Uint64
+	demoEdgeEmitMu       sync.Mutex
 	demoEdgeStreamMu     sync.Mutex
 	demoEdgeStream       *demoEdgeStreamHandle
 	nextDemoEdgeStreamID uint64
@@ -739,10 +742,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"demo_mode": true}, "", nil
 
 	case "demo.disable":
-		r.cancelDemoEdgeStream(true)
-		r.mu.Lock()
-		r.demo = nil
-		r.mu.Unlock()
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"demo_mode": false}, "", nil
 
@@ -1076,6 +1076,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"connected": true}, "", nil
 
 	case "host.disconnect":
+		r.cancelDemoEdgeStream(true)
 		r.store.Disconnect()
 		r.mu.Lock()
 		r.httpClient = nil
@@ -2418,11 +2419,28 @@ func (r *Runtime) demoRef() *demoState {
 	return d
 }
 
+// disableDemoIfActive atomically clears demo mode and supersedes any active demo
+// edge stream under demoEdgeEmitMu -> r.mu / demoEdgeStreamMu so no demo events
+// can emit after transitioning to a real workspace.
 func (r *Runtime) disableDemoIfActive() {
+	r.demoEdgeFenceGen.Add(1)
+	r.demoEdgeEmitMu.Lock()
 	r.mu.Lock()
 	r.demo = nil
 	r.createAttempts, r.handoffAttempts = nil, nil
 	r.mu.Unlock()
+	var cancelFn context.CancelFunc
+	r.demoEdgeStreamMu.Lock()
+	if handle := r.demoEdgeStream; handle != nil {
+		handle.superseded = true
+		cancelFn = handle.cancel
+		r.demoEdgeStream = nil
+	}
+	r.demoEdgeStreamMu.Unlock()
+	r.demoEdgeEmitMu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
 }
 
 func (r *Runtime) demoSendMessage(roomID, text string) (api.Message, bool, error) {

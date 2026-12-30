@@ -142,7 +142,11 @@ public final class EdgeOfflineStreamController {
         requestSeq &+= 1
         let stopTx = EdgeOfflineStreamGuard.requestStop(current: state)
         state = stopTx.state
-        await dispatchCancel(streamId: stopTx.streamIdToCancel)
+        // Never dispatch a wildcard cancel while STARTING; the requestSeq bump guarantees
+        // any delayed start response cancels its exact orphan stream_id once returned.
+        if let id = stopTx.streamIdToCancel, !id.isEmpty {
+            await dispatchCancel(streamId: id)
+        }
     }
 
     public func retryLastPrompt() async {
@@ -204,18 +208,14 @@ public final class EdgeOfflineStreamController {
         )
     }
 
-    private func dispatchCancel(streamId: String?) async {
+    private func dispatchCancel(streamId: String) async {
+        let cleanId = streamId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
         let lease = activeLease ?? workspaceProvider()
         guard let lease, lease.isCurrent else { return }
-        let payload: JSONValue?
-        if let id = streamId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
-            payload = .object(["stream_id": .string(id)])
-        } else {
-            payload = nil
-        }
         _ = await bridge.dispatch(
             type: "edge.cancelOfflineEmergencyStream",
-            payload: payload,
+            payload: .object(["stream_id": .string(cleanId)]),
             workspace: lease
         )
     }

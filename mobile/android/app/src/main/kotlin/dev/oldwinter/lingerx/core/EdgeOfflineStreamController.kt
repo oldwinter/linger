@@ -151,7 +151,9 @@ class EdgeOfflineStreamController(
             _state.value = transition.state
             idToCancel = transition.streamIdToCancel
         }
-        if (gateway.isActive) {
+        // Only cancel on Go when a concrete stream_id exists; if still STARTING,
+        // the epoch bump ensures any delayed start response cancels its own orphan stream_id.
+        if (!idToCancel.isNullOrBlank() && gateway.isActive) {
             dispatchCancelAsync(idToCancel)
         }
     }
@@ -213,16 +215,15 @@ class EdgeOfflineStreamController(
         }
     }
 
-    private fun dispatchCancelAsync(streamId: String?) {
+    private fun dispatchCancelAsync(streamId: String) {
         if (!gateway.isActive) return
-        val cleanId = streamId?.trim().orEmpty()
+        val cleanId = streamId.trim()
+        if (cleanId.isEmpty()) return
         scope.launch(ioDispatcher) {
-            val payload = if (cleanId.isNotEmpty()) {
-                buildJsonObject { put("stream_id", cleanId) }
-            } else {
-                null
-            }
-            gateway.dispatch("edge.cancelOfflineEmergencyStream", payload)
+            gateway.dispatch(
+                "edge.cancelOfflineEmergencyStream",
+                buildJsonObject { put("stream_id", cleanId) },
+            )
         }
     }
 }

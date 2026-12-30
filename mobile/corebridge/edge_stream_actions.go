@@ -37,6 +37,7 @@ type EdgeStreamCancelDTO struct {
 
 type demoEdgeStreamHandle struct {
 	id           string
+	fence        uint64
 	cancel       context.CancelFunc
 	superseded   bool
 	userCanceled bool
@@ -116,15 +117,18 @@ func (r *Runtime) handleEdgeCancelOfflineEmergencyStream(
 	payload json.RawMessage,
 ) (any, string, error) {
 	var p struct {
-		StreamID string `json:"stream_id,omitempty"`
+		StreamID string `json:"stream_id"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	if strings.ContainsRune(p.StreamID, '\x00') {
-		return nil, "INVALID_PAYLOAD", errors.New("corebridge: stream_id must not contain NUL bytes")
+		return nil, "INVALID_INPUT", errors.New("corebridge: stream_id must not contain NUL bytes")
 	}
 	streamID := strings.TrimSpace(p.StreamID)
+	if streamID == "" {
+		return nil, "INVALID_INPUT", errors.New("corebridge: edge.cancelOfflineEmergencyStream requires non-empty stream_id")
+	}
 
 	if r.hasDemo() {
 		canceledID, canceled := r.cancelDemoEdgeStreamByID(streamID)
@@ -187,6 +191,14 @@ func (r *Runtime) startDemoEdgeStream(question, sourceHint string) (EdgeStreamSt
 		return EdgeStreamStartDTO{}, "STOPPED", errors.New("corebridge: runtime is stopped")
 	}
 
+	// Lock ordering: demoEdgeEmitMu -> r.mu / demoEdgeStreamMu.
+	r.demoEdgeFenceGen.Add(1)
+	r.demoEdgeEmitMu.Lock()
+	if !r.hasDemo() {
+		r.demoEdgeEmitMu.Unlock()
+		r.inflight.Done()
+		return EdgeStreamStartDTO{}, "WORKSPACE_CHANGED", context.Canceled
+	}
 	r.demoEdgeStreamMu.Lock()
 	var prevCancel context.CancelFunc
 	if prev := r.demoEdgeStream; prev != nil {
@@ -197,10 +209,12 @@ func (r *Runtime) startDemoEdgeStream(question, sourceHint string) (EdgeStreamSt
 	r.nextDemoEdgeStreamID++
 	handle := &demoEdgeStreamHandle{
 		id:     fmt.Sprintf("demo_edge_stream_%d", r.nextDemoEdgeStreamID),
+		fence:  r.demoEdgeFenceGen.Add(1),
 		cancel: cancel,
 	}
 	r.demoEdgeStream = handle
 	r.demoEdgeStreamMu.Unlock()
+	r.demoEdgeEmitMu.Unlock()
 
 	if prevCancel != nil {
 		prevCancel()
@@ -220,13 +234,12 @@ func (r *Runtime) startDemoEdgeStream(question, sourceHint string) (EdgeStreamSt
 }
 
 func (r *Runtime) cancelDemoEdgeStreamByID(streamID string) (string, bool) {
+	if streamID == "" {
+		return "", false
+	}
 	r.demoEdgeStreamMu.Lock()
 	handle := r.demoEdgeStream
-	if handle == nil || handle.superseded || handle.terminated {
-		r.demoEdgeStreamMu.Unlock()
-		return streamID, false
-	}
-	if streamID != "" && handle.id != streamID {
+	if handle == nil || handle.superseded || handle.terminated || handle.id != streamID {
 		r.demoEdgeStreamMu.Unlock()
 		return streamID, false
 	}
@@ -242,6 +255,10 @@ func (r *Runtime) cancelDemoEdgeStreamByID(streamID string) (string, bool) {
 }
 
 func (r *Runtime) cancelDemoEdgeStream(supersede bool) {
+	if supersede {
+		r.demoEdgeFenceGen.Add(1)
+	}
+	r.demoEdgeEmitMu.Lock()
 	r.demoEdgeStreamMu.Lock()
 	var cancelFn context.CancelFunc
 	if handle := r.demoEdgeStream; handle != nil {
@@ -254,6 +271,7 @@ func (r *Runtime) cancelDemoEdgeStream(supersede bool) {
 		r.demoEdgeStream = nil
 	}
 	r.demoEdgeStreamMu.Unlock()
+	r.demoEdgeEmitMu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
 	}
@@ -357,8 +375,11 @@ func (r *Runtime) emitDemoTerminalCancel(handle *demoEdgeStreamHandle, accumulat
 }
 
 func (r *Runtime) emitDemoEdgeEvent(handle *demoEdgeStreamHandle, ev state.EdgeStreamEvent) bool {
+	r.demoEdgeEmitMu.Lock()
+	defer r.demoEdgeEmitMu.Unlock()
+
 	r.demoEdgeStreamMu.Lock()
-	if handle.superseded || handle.terminated {
+	if handle.superseded || handle.terminated || r.demoEdgeFenceGen.Load() != handle.fence {
 		r.demoEdgeStreamMu.Unlock()
 		return false
 	}

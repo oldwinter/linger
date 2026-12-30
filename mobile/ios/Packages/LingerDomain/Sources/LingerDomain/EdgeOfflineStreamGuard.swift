@@ -113,7 +113,161 @@ public struct EdgeStreamTransition: Sendable, Equatable {
 /// emergency streaming across workspace lease isolation, strict monotonic `seq`
 /// ordering, superseded stream dropping, and partial-response preservation on Stop.
 public enum EdgeOfflineStreamGuard: Sendable {
-    private static let maxPendingPreAckEvents = 64
+    public static let maxPendingEvents = 64
+    public static let maxPendingBytes = 256 * 1024
+    public static let maxDeltaBytes = 16 * 1024
+    public static let maxErrorMessageBytes = 1024
+    public static let maxCitations = 16
+    public static let maxCitationFieldBytes = 512
+    public static let maxHandoffBytes = 8 * 1024
+    public static let maxMetaFieldBytes = 256
+
+    public static func pendingBufferBytes(_ state: EdgeOfflineStreamState) -> Int {
+        state.pendingEventsByStreamId.values.reduce(0) { sum, list in
+            sum + list.reduce(0) { $0 + estimateEventUTF8Bytes($1) }
+        }
+    }
+
+    public static func pendingBufferCount(_ state: EdgeOfflineStreamState) -> Int {
+        state.pendingEventsByStreamId.values.reduce(0) { $0 + $1.count }
+    }
+
+    public static func truncateUTF8Bytes(_ input: String, maxBytes: Int) -> String {
+        guard maxBytes > 0, !input.isEmpty else { return "" }
+        if input.utf8.count <= maxBytes { return input }
+        var usedBytes = 0
+        var out = String.UnicodeScalarView()
+        for scalar in input.unicodeScalars {
+            let scalarBytes = scalar.utf8.count
+            if usedBytes + scalarBytes > maxBytes { break }
+            out.append(scalar)
+            usedBytes += scalarBytes
+        }
+        return String(out)
+    }
+
+    public static func clampEvent(_ event: EdgeStreamEventDTO) -> EdgeStreamEventDTO {
+        let clampedCitations = event.citations.prefix(maxCitations).map { item in
+            GroundingItemDTO(
+                sourceType: truncateUTF8Bytes(item.sourceType, maxBytes: maxCitationFieldBytes),
+                sourceId: truncateUTF8Bytes(item.sourceId, maxBytes: maxCitationFieldBytes),
+                title: truncateUTF8Bytes(item.title, maxBytes: maxCitationFieldBytes),
+                snippet: truncateUTF8Bytes(item.snippet, maxBytes: maxCitationFieldBytes),
+                score: item.score,
+                updatedAt: truncateUTF8Bytes(item.updatedAt, maxBytes: maxCitationFieldBytes)
+            )
+        }
+        return EdgeStreamEventDTO(
+            streamId: truncateUTF8Bytes(event.streamId, maxBytes: maxMetaFieldBytes),
+            workspaceScope: truncateUTF8Bytes(event.workspaceScope, maxBytes: maxMetaFieldBytes),
+            workspaceGeneration: event.workspaceGeneration,
+            seq: event.seq,
+            phase: truncateUTF8Bytes(event.phase, maxBytes: maxMetaFieldBytes),
+            delta: truncateUTF8Bytes(event.delta, maxBytes: maxDeltaBytes),
+            accumulatedChars: event.accumulatedChars,
+            done: event.done,
+            engineKind: truncateUTF8Bytes(event.engineKind, maxBytes: maxMetaFieldBytes),
+            provider: truncateUTF8Bytes(event.provider, maxBytes: maxMetaFieldBytes),
+            modelId: truncateUTF8Bytes(event.modelId, maxBytes: maxMetaFieldBytes),
+            fallbackUsed: event.fallbackUsed,
+            grounded: event.grounded,
+            citations: clampedCitations,
+            handoffMarkdown: truncateUTF8Bytes(event.handoffMarkdown, maxBytes: maxHandoffBytes),
+            latencyMs: event.latencyMs,
+            errorCode: truncateUTF8Bytes(event.errorCode, maxBytes: maxMetaFieldBytes),
+            errorMessage: truncateUTF8Bytes(event.errorMessage, maxBytes: maxErrorMessageBytes)
+        )
+    }
+
+    public static func estimateEventUTF8Bytes(_ event: EdgeStreamEventDTO) -> Int {
+        var total = event.streamId.utf8.count
+            + event.workspaceScope.utf8.count
+            + event.phase.utf8.count
+            + event.delta.utf8.count
+            + event.engineKind.utf8.count
+            + event.provider.utf8.count
+            + event.modelId.utf8.count
+            + event.handoffMarkdown.utf8.count
+            + event.errorCode.utf8.count
+            + event.errorMessage.utf8.count
+        for cite in event.citations {
+            total += cite.sourceType.utf8.count
+                + cite.sourceId.utf8.count
+                + cite.title.utf8.count
+                + cite.snippet.utf8.count
+                + cite.updatedAt.utf8.count
+        }
+        return total
+    }
+
+    private static func isTerminalPhase(_ phase: String) -> Bool {
+        switch phase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "completed", "canceled", "failed":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func enqueuePendingEvent(
+        pending: [String: [EdgeStreamEventDTO]],
+        streamId: String,
+        event: EdgeStreamEventDTO
+    ) -> [String: [EdgeStreamEventDTO]] {
+        let incomingBytes = estimateEventUTF8Bytes(event)
+        guard incomingBytes <= maxPendingBytes else {
+            return pending
+        }
+        var buckets = pending
+        var totalCount = buckets.values.reduce(0) { $0 + $1.count }
+        var totalBytes = buckets.values.reduce(0) { sum, list in
+            sum + list.reduce(0) { $0 + estimateEventUTF8Bytes($1) }
+        }
+        let incomingTerminal = isTerminalPhase(event.phase)
+
+        while totalCount >= maxPendingEvents || totalBytes + incomingBytes > maxPendingBytes {
+            var evicted = false
+            for key in buckets.keys.sorted() {
+                guard var list = buckets[key] else { continue }
+                if let idx = list.firstIndex(where: { !isTerminalPhase($0.phase) }) {
+                    let removed = list.remove(at: idx)
+                    totalCount -= 1
+                    totalBytes -= estimateEventUTF8Bytes(removed)
+                    if list.isEmpty {
+                        buckets.removeValue(forKey: key)
+                    } else {
+                        buckets[key] = list
+                    }
+                    evicted = true
+                    break
+                }
+            }
+            if !evicted {
+                guard incomingTerminal else {
+                    return pending
+                }
+                guard let firstKey = buckets.keys.sorted().first, var list = buckets[firstKey], !list.isEmpty else {
+                    break
+                }
+                let removed = list.removeFirst()
+                totalCount -= 1
+                totalBytes -= estimateEventUTF8Bytes(removed)
+                if list.isEmpty {
+                    buckets.removeValue(forKey: firstKey)
+                } else {
+                    buckets[firstKey] = list
+                }
+            }
+        }
+
+        guard totalCount < maxPendingEvents && totalBytes + incomingBytes <= maxPendingBytes else {
+            return pending
+        }
+        var list = buckets[streamId] ?? []
+        list.append(event)
+        buckets[streamId] = list
+        return buckets
+    }
 
     public static func matchesWorkspace(
         event: EdgeStreamEventDTO,
@@ -253,8 +407,8 @@ public enum EdgeOfflineStreamGuard: Sendable {
         currentEpoch: UInt64,
         isDemoMode: Bool
     ) -> EdgeOfflineStreamState {
-        let evStreamId = event.streamId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !evStreamId.isEmpty, event.seq > 0 else {
+        let rawStreamId = event.streamId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawStreamId.isEmpty, event.seq > 0 else {
             return current
         }
         guard current.workspaceEpoch == currentEpoch else {
@@ -268,15 +422,15 @@ public enum EdgeOfflineStreamGuard: Sendable {
         ) else {
             return current
         }
+        let clamped = clampEvent(event)
+        let evStreamId = clamped.streamId.trimmingCharacters(in: .whitespacesAndNewlines)
         if current.status == .starting && current.streamId == nil {
-            let bufferedCount = current.pendingEventsByStreamId.values.reduce(0) { $0 + $1.count }
-            guard bufferedCount < maxPendingPreAckEvents else {
-                return current
-            }
             var next = current
-            var list = next.pendingEventsByStreamId[evStreamId] ?? []
-            list.append(event)
-            next.pendingEventsByStreamId[evStreamId] = list
+            next.pendingEventsByStreamId = enqueuePendingEvent(
+                pending: current.pendingEventsByStreamId,
+                streamId: evStreamId,
+                event: clamped
+            )
             return next
         }
         guard current.streamId == evStreamId else {
@@ -285,45 +439,45 @@ public enum EdgeOfflineStreamGuard: Sendable {
         guard !current.isTerminal else {
             return current
         }
-        guard event.seq > current.lastSeq else {
+        guard clamped.seq > current.lastSeq else {
             return current
         }
 
-        let nextEngineKind = event.engineKind.isEmpty ? current.engineKind : event.engineKind
+        let nextEngineKind = clamped.engineKind.isEmpty ? current.engineKind : clamped.engineKind
         let nextProvider: String
-        if !event.provider.isEmpty {
-            nextProvider = event.provider
+        if !clamped.provider.isEmpty {
+            nextProvider = clamped.provider
         } else if !current.provider.isEmpty {
             nextProvider = current.provider
         } else {
             nextProvider = nextEngineKind
         }
-        let nextModelId = event.modelId.isEmpty ? current.modelId : event.modelId
-        let nextFallback = event.fallbackUsed || nextEngineKind.lowercased() == "builtin"
+        let nextModelId = clamped.modelId.isEmpty ? current.modelId : clamped.modelId
+        let nextFallback = clamped.fallbackUsed || nextEngineKind.lowercased() == "builtin"
 
         var next = current
-        next.lastSeq = event.seq
+        next.lastSeq = clamped.seq
         next.engineKind = nextEngineKind
         next.provider = nextProvider
         next.modelId = nextModelId
         next.usedFallback = nextFallback
 
-        switch event.phase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch clamped.phase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "delta":
             next.status = .streaming
-            next.text += event.delta
-            next.accumulatedChars = max(event.accumulatedChars, next.text.count)
+            next.text += clamped.delta
+            next.accumulatedChars = max(clamped.accumulatedChars, next.text.count)
             next.errorCode = nil
             next.errorMessage = nil
             return next
 
         case "completed":
             next.status = .completed
-            next.accumulatedChars = max(event.accumulatedChars, next.text.count)
-            next.grounded = event.grounded
-            next.citations = event.citations
-            next.handoffMarkdown = event.handoffMarkdown
-            next.latencyMs = event.latencyMs
+            next.accumulatedChars = max(clamped.accumulatedChars, next.text.count)
+            next.grounded = clamped.grounded
+            next.citations = clamped.citations
+            next.handoffMarkdown = clamped.handoffMarkdown
+            next.latencyMs = clamped.latencyMs
             next.errorCode = nil
             next.errorMessage = nil
             next.pendingEventsByStreamId = [:]
@@ -331,8 +485,8 @@ public enum EdgeOfflineStreamGuard: Sendable {
 
         case "canceled":
             next.status = .canceled
-            next.accumulatedChars = max(event.accumulatedChars, next.text.count)
-            next.latencyMs = event.latencyMs
+            next.accumulatedChars = max(clamped.accumulatedChars, next.text.count)
+            next.latencyMs = clamped.latencyMs
             next.errorCode = nil
             next.errorMessage = nil
             next.pendingEventsByStreamId = [:]
@@ -340,10 +494,10 @@ public enum EdgeOfflineStreamGuard: Sendable {
 
         case "failed":
             next.status = .failed
-            next.accumulatedChars = max(event.accumulatedChars, next.text.count)
-            next.latencyMs = event.latencyMs
-            let cleanCode = event.errorCode.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanMessage = event.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.accumulatedChars = max(clamped.accumulatedChars, next.text.count)
+            next.latencyMs = clamped.latencyMs
+            let cleanCode = clamped.errorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanMessage = clamped.errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             next.errorCode = cleanCode.isEmpty ? "EDGE_STREAM_FAILED" : cleanCode
             next.errorMessage = cleanMessage.isEmpty ? nil : cleanMessage
             next.pendingEventsByStreamId = [:]

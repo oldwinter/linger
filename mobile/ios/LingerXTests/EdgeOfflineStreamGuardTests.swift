@@ -10,9 +10,39 @@ private actor EdgeStreamStubBridge: CoreBridgeClient {
     private var startErrorCode: String?
     private var dispatchedTypes: [String] = []
     private var cancelPayloads: [[String: JSONValue]] = []
+    private var cancelCallCount = 0
+    private var holdQuestion: String?
+    private var heldStartContinuation: CheckedContinuation<ActionResponseDTO, Never>?
+    private var heldStartWaiter: CheckedContinuation<Void, Never>?
 
     func setStartErrorCode(_ code: String?) {
         startErrorCode = code
+    }
+
+    func holdStart(forQuestion question: String?) {
+        holdQuestion = question
+    }
+
+    func waitUntilStartHeld() async {
+        if heldStartContinuation != nil { return }
+        await withCheckedContinuation { cont in
+            heldStartWaiter = cont
+        }
+    }
+
+    func releaseHeldStart(streamId: String, scope: String = "ws_1", generation: UInt64 = 2) {
+        guard let cont = heldStartContinuation else { return }
+        heldStartContinuation = nil
+        let dto = EdgeStreamStartDTO(
+            streamId: streamId,
+            accepted: true,
+            workspaceScope: scope,
+            workspaceGeneration: generation,
+            demo: false
+        )
+        let encoded = try? CoreBridgeCodec.encoder.encode(dto)
+        let data = encoded.flatMap { try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: $0) }
+        cont.resume(returning: ActionResponseDTO(ok: true, rev: 1, data: data))
     }
 
     func recordedDispatches() -> [String] {
@@ -21,6 +51,10 @@ private actor EdgeStreamStubBridge: CoreBridgeClient {
 
     func recordedCancelPayloads() -> [[String: JSONValue]] {
         cancelPayloads
+    }
+
+    func recordedCancelCount() -> Int {
+        cancelCallCount
     }
 
     func start(config: StartConfigDTO) async throws {
@@ -42,6 +76,16 @@ private actor EdgeStreamStubBridge: CoreBridgeClient {
     ) async -> ActionResponseDTO {
         dispatchedTypes.append(type)
         if type == "edge.streamOfflineEmergency" {
+            if let holdQ = holdQuestion, payload?.objectValue?["question"]?.stringValue == holdQ {
+                holdQuestion = nil
+                return await withCheckedContinuation { cont in
+                    heldStartContinuation = cont
+                    if let waiter = heldStartWaiter {
+                        heldStartWaiter = nil
+                        waiter.resume()
+                    }
+                }
+            }
             if let startErrorCode {
                 return ActionResponseDTO(ok: false, rev: 1, code: startErrorCode, message: "start rejected")
             }
@@ -58,6 +102,7 @@ private actor EdgeStreamStubBridge: CoreBridgeClient {
             return ActionResponseDTO(ok: true, rev: UInt64(nextStreamSeq), data: data)
         }
         if type == "edge.cancelOfflineEmergencyStream" {
+            cancelCallCount += 1
             if let obj = payload?.objectValue {
                 cancelPayloads.append(obj)
             }
@@ -376,5 +421,172 @@ final class EdgeOfflineStreamGuardTests: XCTestCase {
         let cancels = await stub.recordedCancelPayloads()
         let canceledIds = cancels.compactMap { $0["stream_id"]?.stringValue }
         XCTAssertTrue(canceledIds.contains("ios_stream_3"))
+    }
+
+    @MainActor
+    func testStopWhileStartingNeverDispatchesWildcardCancelAndPreservesStreamB() async throws {
+        let stub = EdgeStreamStubBridge()
+        await stub.holdStart(forQuestion: "Prompt A")
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_1", generation: 2))
+        let leaseBox = EdgeStreamLeaseBox(lease: lease, epoch: 1)
+
+        let controller = EdgeOfflineStreamController(
+            bridge: stub,
+            workspaceProvider: { leaseBox.lease },
+            epochProvider: { leaseBox.epoch },
+            isDemoMode: { false }
+        )
+
+        let taskA = Task { @MainActor in
+            await controller.startStream(question: "Prompt A")
+        }
+        await stub.waitUntilStartHeld()
+        XCTAssertEqual(controller.state.status, .starting)
+
+        // Stop A while still STARTING: MUST NOT dispatch a wildcard/empty cancel.
+        await controller.stopStream()
+        XCTAssertEqual(controller.state.status, .canceled)
+        let cancelCountWhileStarting = await stub.recordedCancelCount()
+        XCTAssertEqual(cancelCountWhileStarting, 0)
+
+        // Start Stream B -> accepted immediately as ios_stream_1.
+        await controller.startStream(question: "Prompt B")
+        XCTAssertEqual(controller.state.status, .streaming)
+        XCTAssertEqual(controller.state.streamId, "ios_stream_1")
+
+        // Release delayed Stream A response -> must cancel ONLY id_A, leaving Stream B untouched.
+        await stub.releaseHeldStart(streamId: "id_A", scope: "ws_1", generation: 2)
+        await taskA.value
+
+        let cancelCountAfterRelease = await stub.recordedCancelCount()
+        let cancelPayloads = await stub.recordedCancelPayloads()
+        let canceledIds = cancelPayloads.compactMap { $0["stream_id"]?.stringValue }
+        XCTAssertEqual(cancelCountAfterRelease, 1)
+        XCTAssertEqual(canceledIds, ["id_A"])
+
+        // Stream B remains active and receives all deltas cleanly.
+        controller.handleStreamEvent(
+            makeDelta(streamId: "ios_stream_1", seq: 1, delta: "Stream B ", scope: "ws_1", gen: 2)
+        )
+        controller.handleStreamEvent(
+            makeDelta(streamId: "ios_stream_1", seq: 2, delta: "alive.", scope: "ws_1", gen: 2)
+        )
+        XCTAssertEqual(controller.state.status, .streaming)
+        XCTAssertEqual(controller.state.text, "Stream B alive.")
+    }
+
+    func testPreAckBufferEnforces256KiBByteBudgetAndUTF8SafeFieldCaps() {
+        var st = EdgeOfflineStreamGuard.beginStart(
+            current: EdgeOfflineStreamState(),
+            question: "Stress pre-ack buffer",
+            sourceHint: "memory",
+            workspaceScope: "ws_cap",
+            workspaceGeneration: 5,
+            workspaceEpoch: 1,
+            isDemoMode: false
+        ).state
+
+        let oversizedEmojiDelta = String(repeating: "A", count: 16 * 1024 - 2) + String(repeating: "\u{1F680}", count: 200)
+        for seq in UInt64(1)...UInt64(64) {
+            st = EdgeOfflineStreamGuard.applyEvent(
+                current: st,
+                event: makeDelta(
+                    streamId: "s_cap",
+                    seq: seq,
+                    delta: oversizedEmojiDelta,
+                    scope: "ws_cap",
+                    gen: 5
+                ),
+                currentScope: "ws_cap",
+                currentGeneration: 5,
+                currentEpoch: 1,
+                isDemoMode: false
+            )
+            XCTAssertLessThanOrEqual(
+                EdgeOfflineStreamGuard.pendingBufferBytes(st),
+                EdgeOfflineStreamGuard.maxPendingBytes
+            )
+            XCTAssertLessThanOrEqual(
+                EdgeOfflineStreamGuard.pendingBufferCount(st),
+                EdgeOfflineStreamGuard.maxPendingEvents
+            )
+        }
+
+        let oversizedField = String(repeating: "X", count: 2048) + String(repeating: "\u{1F680}", count: 50)
+        let manyCitations = (1...32).map { i in
+            GroundingItemDTO(
+                sourceType: "memory",
+                sourceId: "id_\(i)",
+                title: oversizedField,
+                snippet: oversizedField,
+                score: 0.9,
+                updatedAt: "2026-12-30T00:00:00Z"
+            )
+        }
+        st = EdgeOfflineStreamGuard.applyEvent(
+            current: st,
+            event: EdgeStreamEventDTO(
+                streamId: "s_cap",
+                workspaceScope: "ws_cap",
+                workspaceGeneration: 5,
+                seq: 65,
+                phase: "completed",
+                done: true,
+                engineKind: "apple_fm",
+                provider: "apple_fm",
+                modelId: "qwen2.5-1.5b-instruct",
+                grounded: true,
+                citations: manyCitations,
+                handoffMarkdown: String(repeating: "H", count: 32 * 1024),
+                errorMessage: String(repeating: "E", count: 4096),
+                latencyMs: 200
+            ),
+            currentScope: "ws_cap",
+            currentGeneration: 5,
+            currentEpoch: 1,
+            isDemoMode: false
+        )
+        XCTAssertLessThanOrEqual(
+            EdgeOfflineStreamGuard.pendingBufferBytes(st),
+            EdgeOfflineStreamGuard.maxPendingBytes
+        )
+        XCTAssertLessThanOrEqual(
+            EdgeOfflineStreamGuard.pendingBufferCount(st),
+            EdgeOfflineStreamGuard.maxPendingEvents
+        )
+
+        let clampedFail = EdgeOfflineStreamGuard.clampEvent(
+            EdgeStreamEventDTO(
+                streamId: "s_cap",
+                seq: 66,
+                phase: "failed",
+                delta: oversizedEmojiDelta,
+                citations: manyCitations,
+                handoffMarkdown: String(repeating: "H", count: 32 * 1024),
+                errorMessage: String(repeating: "E", count: 1022) + String(repeating: "\u{1F680}", count: 20)
+            )
+        )
+        XCTAssertLessThanOrEqual(clampedFail.delta.utf8.count, EdgeOfflineStreamGuard.maxDeltaBytes)
+        XCTAssertLessThanOrEqual(clampedFail.errorMessage.utf8.count, EdgeOfflineStreamGuard.maxErrorMessageBytes)
+        XCTAssertEqual(clampedFail.citations.count, EdgeOfflineStreamGuard.maxCitations)
+        for cite in clampedFail.citations {
+            XCTAssertLessThanOrEqual(cite.title.utf8.count, EdgeOfflineStreamGuard.maxCitationFieldBytes)
+            XCTAssertLessThanOrEqual(cite.snippet.utf8.count, EdgeOfflineStreamGuard.maxCitationFieldBytes)
+        }
+        XCTAssertLessThanOrEqual(clampedFail.handoffMarkdown.utf8.count, EdgeOfflineStreamGuard.maxHandoffBytes)
+
+        let accepted = EdgeOfflineStreamGuard.acceptStart(
+            current: st,
+            start: EdgeStreamStartDTO(
+                streamId: "s_cap",
+                accepted: true,
+                workspaceScope: "ws_cap",
+                workspaceGeneration: 5
+            )
+        )
+        XCTAssertEqual(accepted.state.status, .completed)
+        XCTAssertEqual(EdgeOfflineStreamGuard.pendingBufferBytes(accepted.state), 0)
+        XCTAssertEqual(accepted.state.citations.count, EdgeOfflineStreamGuard.maxCitations)
+        XCTAssertLessThanOrEqual(accepted.state.handoffMarkdown.utf8.count, EdgeOfflineStreamGuard.maxHandoffBytes)
     }
 }

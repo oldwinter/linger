@@ -113,7 +113,153 @@ data class EdgeStreamTransition(
  * superseded stream dropping, and partial-response preservation on Stop.
  */
 object EdgeOfflineStreamGuard {
-    private const val MAX_PENDING_PRE_ACK_EVENTS = 64
+    const val MAX_PENDING_EVENTS = 64
+    const val MAX_PENDING_BYTES = 256 * 1024
+    const val MAX_DELTA_BYTES = 16 * 1024
+    const val MAX_ERROR_MESSAGE_BYTES = 1024
+    const val MAX_CITATIONS = 16
+    const val MAX_CITATION_FIELD_BYTES = 512
+    const val MAX_HANDOFF_BYTES = 8 * 1024
+    const val MAX_META_FIELD_BYTES = 256
+
+    fun pendingBufferBytes(state: EdgeOfflineStreamState): Int =
+        state.pendingEventsByStreamId.values.sumOf { list ->
+            list.sumOf { estimateEventUtf8Bytes(it) }
+        }
+
+    fun pendingBufferCount(state: EdgeOfflineStreamState): Int =
+        state.pendingEventsByStreamId.values.sumOf { it.size }
+
+    fun truncateUtf8Bytes(input: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || input.isEmpty()) return ""
+        var usedBytes = 0
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val cpBytes = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (usedBytes + cpBytes > maxBytes) break
+            usedBytes += cpBytes
+            i += charCount
+        }
+        return if (i == input.length) input else input.substring(0, i)
+    }
+
+    fun clampEvent(event: EdgeStreamEventDto): EdgeStreamEventDto {
+        val clampedCitations = event.citations.take(MAX_CITATIONS).map { item ->
+            item.copy(
+                sourceType = truncateUtf8Bytes(item.sourceType, MAX_CITATION_FIELD_BYTES),
+                sourceId = truncateUtf8Bytes(item.sourceId, MAX_CITATION_FIELD_BYTES),
+                title = truncateUtf8Bytes(item.title, MAX_CITATION_FIELD_BYTES),
+                snippet = truncateUtf8Bytes(item.snippet, MAX_CITATION_FIELD_BYTES),
+                updatedAt = truncateUtf8Bytes(item.updatedAt, MAX_CITATION_FIELD_BYTES),
+            )
+        }
+        return event.copy(
+            streamId = truncateUtf8Bytes(event.streamId, MAX_META_FIELD_BYTES),
+            workspaceScope = truncateUtf8Bytes(event.workspaceScope, MAX_META_FIELD_BYTES),
+            phase = truncateUtf8Bytes(event.phase, MAX_META_FIELD_BYTES),
+            delta = truncateUtf8Bytes(event.delta, MAX_DELTA_BYTES),
+            engineKind = truncateUtf8Bytes(event.engineKind, MAX_META_FIELD_BYTES),
+            provider = truncateUtf8Bytes(event.provider, MAX_META_FIELD_BYTES),
+            modelId = truncateUtf8Bytes(event.modelId, MAX_META_FIELD_BYTES),
+            citations = clampedCitations,
+            handoffMarkdown = truncateUtf8Bytes(event.handoffMarkdown, MAX_HANDOFF_BYTES),
+            errorCode = truncateUtf8Bytes(event.errorCode, MAX_META_FIELD_BYTES),
+            errorMessage = truncateUtf8Bytes(event.errorMessage, MAX_ERROR_MESSAGE_BYTES),
+        )
+    }
+
+    fun estimateEventUtf8Bytes(event: EdgeStreamEventDto): Int {
+        var total = utf8Size(event.streamId) +
+            utf8Size(event.workspaceScope) +
+            utf8Size(event.phase) +
+            utf8Size(event.delta) +
+            utf8Size(event.engineKind) +
+            utf8Size(event.provider) +
+            utf8Size(event.modelId) +
+            utf8Size(event.handoffMarkdown) +
+            utf8Size(event.errorCode) +
+            utf8Size(event.errorMessage)
+        for (cite in event.citations) {
+            total += utf8Size(cite.sourceType) +
+                utf8Size(cite.sourceId) +
+                utf8Size(cite.title) +
+                utf8Size(cite.snippet) +
+                utf8Size(cite.updatedAt)
+        }
+        return total
+    }
+
+    private fun utf8Size(s: String): Int = s.toByteArray(Charsets.UTF_8).size
+
+    private fun isTerminalPhase(phase: String): Boolean = when (phase.trim().lowercase()) {
+        "completed", "canceled", "failed" -> true
+        else -> false
+    }
+
+    private fun enqueuePendingEvent(
+        pending: Map<String, List<EdgeStreamEventDto>>,
+        streamId: String,
+        event: EdgeStreamEventDto,
+    ): Map<String, List<EdgeStreamEventDto>> {
+        val incomingBytes = estimateEventUtf8Bytes(event)
+        if (incomingBytes > MAX_PENDING_BYTES) {
+            return pending
+        }
+        val buckets = LinkedHashMap<String, MutableList<EdgeStreamEventDto>>(pending.size + 1)
+        var totalCount = 0
+        var totalBytes = 0
+        for ((key, list) in pending) {
+            val copy = list.toMutableList()
+            buckets[key] = copy
+            totalCount += copy.size
+            for (item in copy) {
+                totalBytes += estimateEventUtf8Bytes(item)
+            }
+        }
+        val incomingTerminal = isTerminalPhase(event.phase)
+
+        while (totalCount >= MAX_PENDING_EVENTS || totalBytes + incomingBytes > MAX_PENDING_BYTES) {
+            var evicted = false
+            val iter = buckets.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val idx = entry.value.indexOfFirst { !isTerminalPhase(it.phase) }
+                if (idx >= 0) {
+                    val removed = entry.value.removeAt(idx)
+                    totalCount--
+                    totalBytes -= estimateEventUtf8Bytes(removed)
+                    if (entry.value.isEmpty()) iter.remove()
+                    evicted = true
+                    break
+                }
+            }
+            if (!evicted) {
+                if (!incomingTerminal) {
+                    return pending
+                }
+                val firstEntry = buckets.entries.firstOrNull() ?: break
+                val removed = firstEntry.value.removeAt(0)
+                totalCount--
+                totalBytes -= estimateEventUtf8Bytes(removed)
+                if (firstEntry.value.isEmpty()) {
+                    buckets.remove(firstEntry.key)
+                }
+            }
+        }
+
+        if (totalCount >= MAX_PENDING_EVENTS || totalBytes + incomingBytes > MAX_PENDING_BYTES) {
+            return pending
+        }
+        buckets.getOrPut(streamId) { mutableListOf() }.add(event)
+        return buckets.mapValues { (_, list) -> list.toList() }
+    }
 
     fun matchesWorkspace(
         event: EdgeStreamEventDto,
@@ -248,21 +394,22 @@ object EdgeOfflineStreamGuard {
         currentGeneration: ULong?,
         isDemoMode: Boolean,
     ): EdgeOfflineStreamState {
-        val evStreamId = event.streamId.trim()
-        if (evStreamId.isEmpty() || event.seq <= 0L) {
+        val rawStreamId = event.streamId.trim()
+        if (rawStreamId.isEmpty() || event.seq <= 0L) {
             return current
         }
         if (!matchesWorkspace(event, currentScope, currentGeneration, isDemoMode)) {
             return current
         }
+        val clamped = clampEvent(event)
+        val evStreamId = clamped.streamId.trim()
         if (current.status == EdgeOfflineStreamStatus.STARTING && current.streamId == null) {
-            val totalBuffered = current.pendingEventsByStreamId.values.sumOf { it.size }
-            if (totalBuffered >= MAX_PENDING_PRE_ACK_EVENTS) {
-                return current
-            }
-            val updatedList = current.pendingEventsByStreamId[evStreamId].orEmpty() + event
             return current.copy(
-                pendingEventsByStreamId = current.pendingEventsByStreamId + (evStreamId to updatedList),
+                pendingEventsByStreamId = enqueuePendingEvent(
+                    pending = current.pendingEventsByStreamId,
+                    streamId = evStreamId,
+                    event = clamped,
+                ),
             )
         }
         if (current.streamId != evStreamId) {
@@ -271,22 +418,22 @@ object EdgeOfflineStreamGuard {
         if (current.isTerminal) {
             return current
         }
-        if (event.seq <= current.lastSeq) {
+        if (clamped.seq <= current.lastSeq) {
             return current
         }
 
-        val nextEngineKind = event.engineKind.ifBlank { current.engineKind }
-        val nextProvider = event.provider.ifBlank { current.provider.ifBlank { nextEngineKind } }
-        val nextModelId = event.modelId.ifBlank { current.modelId }
-        val nextFallback = event.fallbackUsed || nextEngineKind.equals("builtin", ignoreCase = true)
+        val nextEngineKind = clamped.engineKind.ifBlank { current.engineKind }
+        val nextProvider = clamped.provider.ifBlank { current.provider.ifBlank { nextEngineKind } }
+        val nextModelId = clamped.modelId.ifBlank { current.modelId }
+        val nextFallback = clamped.fallbackUsed || nextEngineKind.equals("builtin", ignoreCase = true)
 
-        return when (event.phase.trim().lowercase()) {
+        return when (clamped.phase.trim().lowercase()) {
             "delta" -> {
-                val nextText = current.text + event.delta
-                val nextChars = maxOf(event.accumulatedChars, nextText.length)
+                val nextText = current.text + clamped.delta
+                val nextChars = maxOf(clamped.accumulatedChars, nextText.length)
                 current.copy(
                     status = EdgeOfflineStreamStatus.STREAMING,
-                    lastSeq = event.seq,
+                    lastSeq = clamped.seq,
                     text = nextText,
                     accumulatedChars = nextChars,
                     engineKind = nextEngineKind,
@@ -300,16 +447,16 @@ object EdgeOfflineStreamGuard {
 
             "completed" -> current.copy(
                 status = EdgeOfflineStreamStatus.COMPLETED,
-                lastSeq = event.seq,
-                accumulatedChars = maxOf(event.accumulatedChars, current.text.length),
+                lastSeq = clamped.seq,
+                accumulatedChars = maxOf(clamped.accumulatedChars, current.text.length),
                 engineKind = nextEngineKind,
                 provider = nextProvider,
                 modelId = nextModelId,
                 usedFallback = nextFallback,
-                grounded = event.grounded,
-                citations = event.citations,
-                handoffMarkdown = event.handoffMarkdown,
-                latencyMs = event.latencyMs,
+                grounded = clamped.grounded,
+                citations = clamped.citations,
+                handoffMarkdown = clamped.handoffMarkdown,
+                latencyMs = clamped.latencyMs,
                 errorCode = null,
                 errorMessage = null,
                 pendingEventsByStreamId = emptyMap(),
@@ -317,13 +464,13 @@ object EdgeOfflineStreamGuard {
 
             "canceled" -> current.copy(
                 status = EdgeOfflineStreamStatus.CANCELED,
-                lastSeq = event.seq,
-                accumulatedChars = maxOf(event.accumulatedChars, current.text.length),
+                lastSeq = clamped.seq,
+                accumulatedChars = maxOf(clamped.accumulatedChars, current.text.length),
                 engineKind = nextEngineKind,
                 provider = nextProvider,
                 modelId = nextModelId,
                 usedFallback = nextFallback,
-                latencyMs = event.latencyMs,
+                latencyMs = clamped.latencyMs,
                 errorCode = null,
                 errorMessage = null,
                 pendingEventsByStreamId = emptyMap(),
@@ -331,15 +478,15 @@ object EdgeOfflineStreamGuard {
 
             "failed" -> current.copy(
                 status = EdgeOfflineStreamStatus.FAILED,
-                lastSeq = event.seq,
-                accumulatedChars = maxOf(event.accumulatedChars, current.text.length),
+                lastSeq = clamped.seq,
+                accumulatedChars = maxOf(clamped.accumulatedChars, current.text.length),
                 engineKind = nextEngineKind,
                 provider = nextProvider,
                 modelId = nextModelId,
                 usedFallback = nextFallback,
-                latencyMs = event.latencyMs,
-                errorCode = event.errorCode.trim().takeIf { it.isNotEmpty() } ?: "EDGE_STREAM_FAILED",
-                errorMessage = event.errorMessage.trim().takeIf { it.isNotEmpty() },
+                latencyMs = clamped.latencyMs,
+                errorCode = clamped.errorCode.trim().takeIf { it.isNotEmpty() } ?: "EDGE_STREAM_FAILED",
+                errorMessage = clamped.errorMessage.trim().takeIf { it.isNotEmpty() },
                 pendingEventsByStreamId = emptyMap(),
             )
 

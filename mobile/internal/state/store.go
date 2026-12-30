@@ -336,6 +336,7 @@ type AppStore struct {
 	companionHealth      *api.CompanionHealth
 	companionDevices     []api.CompanionDevice
 	edgeModel            *edgemodel.EdgeModel
+	edgeFenceGen         atomic.Uint64
 	edgeEmitMu           sync.Mutex
 	edgeStreamMu         sync.Mutex
 	edgeStreamClosed     bool
