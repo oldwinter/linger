@@ -127,7 +127,7 @@ func (s *AppStore) ClearDraftIfSeq(roomID string, seq uint64) {
 	}
 	s.mu.Unlock()
 	if cleared {
-		s.writeRoomDraftToCache(context.Background(), session, cs, roomID, "", RoomDraftMeta{})
+		s.writeRoomDraftToCache(s.closeContext(), session, cs, roomID, "", RoomDraftMeta{})
 	}
 }
 
@@ -578,7 +578,7 @@ func (s *AppStore) sendMessageInternal(ctx context.Context, roomID, text string,
 	s.mu.Unlock()
 
 	if cleared {
-		s.writeRoomDraftToCache(ctx, session, cs, roomID, "", RoomDraftMeta{})
+		s.writeRoomDraftToCache(s.closeContext(), session, cs, roomID, "", RoomDraftMeta{})
 	}
 	if cs != nil {
 		_ = s.writeRoomMessagesToCache(ctx, session, cs, roomID, []api.Message{msg})
@@ -750,7 +750,11 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 		if pl.DirectPeerID != "" {
 			room, err := session.Client.OpenDirectRoom(dCtx, session.TenantID, pl.DirectPeerID)
-			if !s.acceptReplayResult(session, err) || s.OutboxSession() != session {
+			accepted, needsNotify := s.acceptReplayResultNoNotify(session, err)
+			if needsNotify {
+				pendingNotify = true
+			}
+			if !accepted || s.OutboxSession() != session {
 				return cache.ErrStopOutboxDrain
 			}
 			if err != nil {
@@ -775,7 +779,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 
 		if roomID != "" {
 			alreadyCommitted, pfErr := s.preflightOutboxQuotes(
-				dCtx, callerCtx, session, item, roomID, &pl,
+				dCtx, callerCtx, session, &item, roomID, &pl,
 				&sendID, &sendCtx, &sendEntry, cleanupSend,
 				unlockDrain, relockDrain, &pendingNotify,
 			)
@@ -788,7 +792,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		}
 
 		if strings.TrimSpace(pl.TargetComputerID) != "" {
-			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr); skipErr != nil {
+			if skipErr := s.preflightOutboxTargetComputer(dCtx, session, item, roomID, &pl, &firstTargetErr, &pendingNotify); skipErr != nil {
 				return skipErr
 			}
 			if roomID != "" {
@@ -813,7 +817,11 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		if errors.As(sendErr, &preflightErr) {
 			return sendErr
 		}
-		if !s.acceptReplayResult(session, sendErr) {
+		accepted, needsNotify := s.acceptReplayResultNoNotify(session, sendErr)
+		if needsNotify {
+			pendingNotify = true
+		}
+		if !accepted {
 			return cache.ErrStopOutboxDrain
 		}
 		if sendErr != nil {

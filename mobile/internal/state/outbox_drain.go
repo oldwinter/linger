@@ -316,10 +316,10 @@ func (s *AppStore) enqueueMessageOutbox(
 		return api.Message{}, context.Canceled
 	}
 	// Finish syncing the cleared composer draft to SQLite strictly BEFORE
-	// launching a late recovery drain so a fast pause-and-restore cannot race
-	// with a delayed SQLite delete.
+	// launching a late recovery drain using store-scoped closeContext so
+	// post-commit caller cancellation never abandons a stale disk-only draft.
 	if cleared {
-		s.writeRoomDraftToCache(dbCtx, curSession, cs, roomID, "", RoomDraftMeta{})
+		s.writeRoomDraftToCache(s.closeContext(), curSession, cs, roomID, "", RoomDraftMeta{})
 	}
 	s.RefreshCacheStats(dbCtx, curSession)
 	s.setStatusMessageForSession(curSession, i18n.T("state.toast.offline_queued_outbox"))
@@ -379,15 +379,41 @@ func (s *AppStore) drainMessageOutboxItems(
 			if errors.As(sendErr, &preflightErr) {
 				return sent, preflightErr.err
 			}
-			exhausted := item.Attempts+1 >= cache.MaxOutboxAttempts
-			if errors.Is(sendErr, cache.ErrPermanentOutboxFailure) || exhausted {
+			if errors.Is(sendErr, cache.ErrPermanentOutboxFailure) {
 				if ackErr := ackItem(item); ackErr != nil {
 					return sent, ackErr
 				}
 				lastErr = sendErr
 				continue
 			}
+			// Read the authoritative live SQLite Attempts count under outboxMu.Lock()
+			// so re-entrant drains that already incremented Attempts never miss
+			// exhaustion at MaxOutboxAttempts.
 			s.outboxMu.Lock()
+			liveItem, exists, getErr := cs.GetOutboxItem(ctx, item.ID)
+			if getErr != nil {
+				s.outboxMu.Unlock()
+				return sent, getErr
+			}
+			if !exists {
+				if onAck != nil {
+					onAck(item)
+				}
+				s.outboxMu.Unlock()
+				return sent, sendErr
+			}
+			if liveItem.Attempts+1 >= cache.MaxOutboxAttempts {
+				ackErr := cs.AckOutbox(ctx, item.ID)
+				if ackErr == nil && onAck != nil {
+					onAck(liveItem)
+				}
+				s.outboxMu.Unlock()
+				if ackErr != nil {
+					return sent, ackErr
+				}
+				lastErr = sendErr
+				continue
+			}
 			markErr := cs.MarkOutboxAttempt(ctx, item.ID, sendErr.Error())
 			s.outboxMu.Unlock()
 			if markErr != nil {
@@ -796,19 +822,26 @@ func (s *AppStore) writeRoomsToCache(ctx context.Context, session OutboxSession,
 	}
 	s.maybeFlushPendingCacheScrubs(ctx, session, cs)
 
-	// Step 1: Immediate pure-SQLite upsert under cacheWriteMu.RLock (zero HTTP).
-	s.cacheWriteMu.RLock()
+	// Step 1: Immediate pure-SQLite upsert under cacheWriteMu.Lock() (zero HTTP),
+	// reconciling strictly from live RAM s.rooms under cacheWriteMu -> s.mu.RLock()
+	// so a stale pre-callback refresh slice can never resurrect a retracted preview
+	// even after its ID aged out of the 512-entry tombstone FIFO.
+	s.cacheWriteMu.Lock()
 	s.mu.RLock()
-	if s.biometricLocked || s.cacheStore != cs ||
-		(s.workspaceGen != 0 && (s.workspaceGen != session.Generation || s.workspaceScope != session.Scope)) {
+	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) ||
+		(s.workspaceGen != 0 && s.workspaceGen != session.Generation) {
 		s.mu.RUnlock()
-		s.cacheWriteMu.RUnlock()
+		s.cacheWriteMu.Unlock()
 		return context.Canceled
 	}
-	scrubbed := s.scrubRoomsForCacheLocked(rooms)
+	scrubbed := s.reconcileRoomsForCacheLocked(rooms)
 	s.mu.RUnlock()
+	if len(scrubbed) == 0 {
+		s.cacheWriteMu.Unlock()
+		return nil
+	}
 	upsertErr := cs.UpsertRoomsWithoutEmbedding(ctx, scrubbed)
-	s.cacheWriteMu.RUnlock()
+	s.cacheWriteMu.Unlock()
 	if upsertErr != nil {
 		return upsertErr
 	}

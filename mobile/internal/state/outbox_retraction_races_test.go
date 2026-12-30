@@ -1212,7 +1212,7 @@ func TestPreflightAndPauseFailClosedOnGetOutboxItemErrorAfterTombstoneEviction(t
 		TargetRevalidationCode: api.ErrCodeTargetComputerOffline,
 	}
 	dbWrapper.failGet.Store(true)
-	pfErr := st.preflightOutboxTargetComputer(ctx, st.OutboxSession(), cache.OutboxItem{ID: 999}, "room_general", &pl, &firstTargetErr)
+	pfErr := st.preflightOutboxTargetComputer(ctx, st.OutboxSession(), cache.OutboxItem{ID: 999}, "room_general", &pl, &firstTargetErr, nil)
 	dbWrapper.failGet.Store(false)
 	if !errors.Is(pfErr, injectedReadErr) {
 		t.Fatalf("expected preflightOutboxTargetComputer to fail closed with injectedReadErr, got %v", pfErr)
@@ -1465,7 +1465,7 @@ func TestRevalidatePausedTargetOutboxSerializesWithDrainAndRechecksLiveCode(t *t
 		// Feed the stale paused snapshot into preflightOutboxTargetComputer; it must
 		// re-read the live SQLite row, see TargetRevalidationCode == "", and NOT re-add a marker.
 		var firstTargetErr error
-		if err := st.preflightOutboxTargetComputer(ctx, st.OutboxSession(), staleItem, "room_general", &stalePl, &firstTargetErr); err != nil {
+		if err := st.preflightOutboxTargetComputer(ctx, st.OutboxSession(), staleItem, "room_general", &stalePl, &firstTargetErr, nil); err != nil {
 			t.Fatalf("expected preflightOutboxTargetComputer to honor live cleared code, got %v", err)
 		}
 		if firstTargetErr != nil || stalePl.TargetRevalidationCode != "" {
@@ -4553,6 +4553,9 @@ func TestEmbedder3StepInversionNeverResurrectsAfter512EvictionsOrOverwritesNewer
 		newRoom := oldRoom
 		newRoom.Name = "NEW_ROOM_TITLE"
 
+		st.mu.Lock()
+		st.rooms = []api.RoomListItem{oldRoom}
+		st.mu.Unlock()
 		oldRoomDone := make(chan error, 1)
 		go func() {
 			oldRoomDone <- st.writeRoomsToCache(ctx, session, cs, []api.RoomListItem{oldRoom})
@@ -4565,6 +4568,9 @@ func TestEmbedder3StepInversionNeverResurrectsAfter512EvictionsOrOverwritesNewer
 			t.Fatal("timed out waiting for old room embedding pause")
 		}
 
+		st.mu.Lock()
+		st.rooms = []api.RoomListItem{newRoom}
+		st.mu.Unlock()
 		if err := st.writeRoomsToCache(ctx, session, cs, []api.RoomListItem{newRoom}); err != nil {
 			t.Fatalf("newer writeRoomsToCache: %v", err)
 		}
@@ -4964,6 +4970,9 @@ func TestEmbedderR7Step1DeletesStaleVectorWhenStep2Canceled(t *testing.T) {
 	if err := st.writeRoomMessagesToCache(ctx, session, cs, "room_general", []api.Message{oldMsg}); err != nil {
 		t.Fatalf("seed old message: %v", err)
 	}
+	st.mu.Lock()
+	st.rooms = []api.RoomListItem{oldRoom}
+	st.mu.Unlock()
 	if err := st.writeRoomsToCache(ctx, session, cs, []api.RoomListItem{oldRoom}); err != nil {
 		t.Fatalf("seed old room: %v", err)
 	}
@@ -5010,6 +5019,9 @@ func TestEmbedderR7Step1DeletesStaleVectorWhenStep2Canceled(t *testing.T) {
 	// 3. Write NEW_F4A_ROOM, cancel during Step 2 embedding, release Step 2.
 	newRoom := oldRoom
 	newRoom.Name = "NEW_F4A_ROOM"
+	st.mu.Lock()
+	st.rooms = []api.RoomListItem{newRoom}
+	st.mu.Unlock()
 	roomCtx, cancelRoom := context.WithCancel(ctx)
 	roomDone := make(chan error, 1)
 	go func() {
@@ -6691,4 +6703,632 @@ func TestV2R2F8DrainReleasesMessageDrainMuAroundOnRetractedAndEmbedder(t *testin
 			t.Fatalf("expected empty outbox after reentrant drain, got rows=%+v err=%v", rows, err)
 		}
 	})
+}
+
+func TestV2R3F1StaleRefreshRoomsSliceNeverResurrectsRetractedPreviewAfterFIFOEviction(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	now := time.Now().UTC()
+	var serveRefreshRooms atomic.Bool
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/ten_1/rooms" && serveRefreshRooms.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []api.RoomListItem{
+					{
+						ID:            "room_r_r3f1",
+						TenantID:      "ten_1",
+						Name:          "Room R",
+						Kind:          "group",
+						LatestRoomSeq: 1,
+						UpdatedAt:     now.Add(2 * time.Second),
+						LatestMessage: &api.LatestMessageSummary{
+							ID:         "msg_x_r3f1",
+							RoomSeq:    1,
+							RawMessage: "SECRET_X_R3F1",
+							Author:     api.ActorRef{ID: "u_alice", DisplayName: "Alice"},
+							CreatedAt:  now,
+						},
+					},
+					{
+						ID:            "room_s_r3f1",
+						TenantID:      "ten_1",
+						Name:          "Room S",
+						Kind:          "group",
+						LatestRoomSeq: 2,
+						UpdatedAt:     now.Add(2 * time.Second),
+						LatestMessage: &api.LatestMessageSummary{
+							ID:          "msg_w_r3f1",
+							RoomSeq:     2,
+							MessageKind: "withdrawn",
+							RawMessage:  "",
+							Author:      api.ActorRef{ID: "u_bob", DisplayName: "Bob"},
+							CreatedAt:   now.Add(time.Second),
+						},
+					},
+				},
+				"page": api.PageMeta{HasMore: false},
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	var (
+		retractOnce sync.Once
+		cbRan       atomic.Bool
+	)
+	st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+		if ev.RoomID == "room_s_r3f1" {
+			retractOnce.Do(func() {
+				cbRan.Store(true)
+				batch := make([]string, 0, maxRetractedPerRoom+1)
+				batch = append(batch, "msg_x_r3f1")
+				for i := 2; i <= maxRetractedPerRoom+1; i++ {
+					batch = append(batch, fmt.Sprintf("msg_fill_r3f1_%03d", i))
+				}
+				st.RetractRoomMessages(ctx, "room_r_r3f1", batch)
+			})
+		}
+	})
+
+	serveRefreshRooms.Store(true)
+	if err := st.RefreshActiveHost(ctx); err != nil {
+		t.Fatalf("RefreshActiveHost: %v", err)
+	}
+	if !cbRan.Load() {
+		t.Fatal("expected onRetracted callback for room_s_r3f1 to execute")
+	}
+	if slices.Contains(st.RetractedMessageIDs("room_r_r3f1"), "msg_x_r3f1") {
+		t.Fatal("expected msg_x_r3f1 evicted from 512-entry FIFO before writeRoomsToCache")
+	}
+
+	snap := st.Snapshot()
+	for _, rm := range snap.Rooms {
+		if rm.ID == "room_r_r3f1" && rm.LatestMessage != nil && strings.Contains(rm.LatestMessage.RawMessage, "SECRET_X_R3F1") {
+			t.Fatalf("R3 F1 regression: RAM room_r_r3f1 retained retracted preview: %+v", rm.LatestMessage)
+		}
+	}
+	sqlRooms, err := st.Cache().ListRooms(ctx, st.OutboxSession().TenantID)
+	if err != nil {
+		t.Fatalf("ListRooms: %v", err)
+	}
+	foundR := false
+	for _, rm := range sqlRooms {
+		if rm.ID == "room_r_r3f1" {
+			foundR = true
+			if rm.LatestMessage != nil && (rm.LatestMessage.ID == "msg_x_r3f1" || strings.Contains(rm.LatestMessage.RawMessage, "SECRET_X_R3F1")) {
+				t.Fatalf("R3 F1 regression: stale refresh slice resurrected retracted preview X in SQLite: %+v", rm.LatestMessage)
+			}
+		}
+	}
+	if !foundR {
+		t.Fatalf("expected room_r_r3f1 persisted in SQLite rooms, got %+v", sqlRooms)
+	}
+}
+
+func TestV2R3F2ConfirmedWithdrawnQuoteCommittedBeforeLaterQuote503Error(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	var postCount atomic.Int32
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_r3f2":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID: "msg_a_r3f2", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
+			})
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_b_r3f2":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"temporary 503"}}`))
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages":
+			postCount.Add(1)
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	qA := InlineQuote{MessageID: "msg_a_r3f2", Text: "> Alice:\n> SECRET_A_R3F2", SourceText: "> Alice:\n> SECRET_A_R3F2"}
+	qB := InlineQuote{MessageID: "msg_b_r3f2", Text: "> Bob:\n> KEEP_B_R3F2", SourceText: "> Bob:\n> KEEP_B_R3F2"}
+	st.SetDraftWithMetaFor(ctx, "room_general", qA.Text+"\n\nkeep draft r3f2", "msg_a_r3f2", []InlineQuote{qA})
+
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\n"+qB.Text+"\n\nkeep outbox r3f2", nil, nil, SendMessageOptions{
+		PreserveDraft: true,
+		InlineQuotes:  []InlineQuote{qA, qB},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	sent, drainErr := st.DrainMessageOutbox(ctx)
+	if sent != 0 || drainErr == nil {
+		t.Fatalf("expected transient 503 error with sent=0, got sent=%d err=%v", sent, drainErr)
+	}
+	if got := postCount.Load(); got != 0 {
+		t.Fatalf("expected 0 POSTs on GET B 503, got %d", got)
+	}
+	if !slices.Contains(st.RetractedMessageIDs("room_general"), "msg_a_r3f2") {
+		t.Fatalf("R3 F2 regression: confirmed withdrawal msg_a_r3f2 was discarded on GET B 503, tombstones=%v", st.RetractedMessageIDs("room_general"))
+	}
+	rows, err := st.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected 1 outbox row remaining for retry, got rows=%+v err=%v", rows, err)
+	}
+	if strings.Contains(rows[0].PayloadJSON, "SECRET_A_R3F2") || strings.Contains(rows[0].PayloadJSON, "msg_a_r3f2") || !strings.Contains(rows[0].PayloadJSON, "keep outbox r3f2") {
+		t.Fatalf("R3 F2 regression: durable outbox row still retained confirmed withdrawn quote A: %s", rows[0].PayloadJSON)
+	}
+	if got := st.GetDraft("room_general"); got != "keep draft r3f2" || strings.Contains(got, "SECRET_A_R3F2") {
+		t.Fatalf("R3 F2 regression: RAM draft still retained confirmed withdrawn quote A: %q", got)
+	}
+	if meta := st.GetDraftMeta("room_general"); meta.ReplyToID != "" || len(meta.InlineQuotes) != 0 {
+		t.Fatalf("R3 F2 regression: RAM draft meta retained withdrawn quote A: %+v", meta)
+	}
+	drafts, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || strings.Contains(drafts["room_general"], "SECRET_A_R3F2") || strings.Contains(drafts["room_general"], "msg_a_r3f2") {
+		t.Fatalf("R3 F2 regression: SQLite room_draft_meta retained withdrawn quote A: %+v err=%v", drafts, err)
+	}
+}
+
+func TestV2R3F3QuoteGet401NotifierSeesFreeMessageDrainMuAndReentersWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_r3f3" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"token expired"}}`))
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	qA := InlineQuote{MessageID: "msg_a_r3f3", Text: "> Alice:\n> quote 401", SourceText: "> Alice:\n> quote 401"}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\nkeep r3f3", nil, nil, SendMessageOptions{
+		InlineQuotes: []InlineQuote{qA},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	var (
+		armed          atomic.Bool
+		notifierCalled atomic.Bool
+		tryLockOK      atomic.Bool
+		reenterDone    atomic.Bool
+		reenterOnce    sync.Once
+	)
+	st.SetNotifier(func() {
+		if !armed.Load() {
+			return
+		}
+		notifierCalled.Store(true)
+		if st.messageDrainMu.TryLock() {
+			tryLockOK.Store(true)
+			st.messageDrainMu.Unlock()
+		}
+		reenterOnce.Do(func() {
+			_, _ = st.DrainMessageOutbox(ctx)
+			reenterDone.Store(true)
+		})
+	})
+	t.Cleanup(func() { st.SetNotifier(nil) })
+
+	armed.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, dErr := st.DrainMessageOutbox(ctx)
+		done <- dErr
+	}()
+
+	select {
+	case dErr := <-done:
+		if dErr != nil {
+			t.Fatalf("expected clean stop on 401 expiry, got err=%v", dErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("R3 F3 regression: SetNotifier deadlocked on messageDrainMu during 401 quote GET")
+	}
+	if !notifierCalled.Load() || !tryLockOK.Load() || !reenterDone.Load() {
+		t.Fatalf("R3 F3 regression: expected notifier called with free messageDrainMu and clean reentry, got called=%v tryLockOK=%v reenterDone=%v",
+			notifierCalled.Load(), tryLockOK.Load(), reenterDone.Load())
+	}
+	if snap := st.Snapshot(); snap.Phase != PhaseExpired {
+		t.Fatalf("expected PhaseExpired after 401, got %v", snap.Phase)
+	}
+}
+
+func TestV2R3F4ReentryDrainAttemptsNeverSkipExhaustionAtMaxAttempts(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	var postCount atomic.Int32
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_a_r3f4":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID: "msg_a_r3f4", TenantID: "ten_1", RoomID: "room_general", MessageKind: "withdrawn",
+			})
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages":
+			postCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"simulated 503"}}`))
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	qA := InlineQuote{MessageID: "msg_a_r3f4", Text: "> Alice:\n> SECRET_A_R3F4", SourceText: "> Alice:\n> SECRET_A_R3F4"}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", qA.Text+"\n\nkeep r3f4", nil, nil, SendMessageOptions{
+		InlineQuotes: []InlineQuote{qA},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+	rows, err := st.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected 1 queued row, got rows=%+v err=%v", rows, err)
+	}
+	// Seed 3 prior attempts (out of MaxOutboxAttempts == 5).
+	for i := 0; i < 3; i++ {
+		if err := st.Cache().MarkOutboxAttempt(ctx, rows[0].ID, "prior 503"); err != nil {
+			t.Fatalf("MarkOutboxAttempt %d: %v", i, err)
+		}
+	}
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	var (
+		reenterOnce sync.Once
+		innerRan    atomic.Bool
+		innerErr    error
+	)
+	st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+		reenterOnce.Do(func() {
+			innerRan.Store(true)
+			_, innerErr = st.DrainMessageOutbox(ctx)
+		})
+	})
+
+	sent, outerErr := st.DrainMessageOutbox(ctx)
+	if !innerRan.Load() || innerErr == nil {
+		t.Fatalf("expected inner reentry drain to fail with 503, got ran=%v err=%v", innerRan.Load(), innerErr)
+	}
+	if sent != 0 || outerErr == nil {
+		t.Fatalf("expected outer drain to fail & exhaust row at 5/5, got sent=%d err=%v", sent, outerErr)
+	}
+	if got := postCount.Load(); got != 2 {
+		t.Fatalf("expected 2 POST attempts (4th inner + 5th outer), got %d", got)
+	}
+	rowsAfter, err := st.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(rowsAfter) != 0 {
+		t.Fatalf("R3 F4 regression: row was not exhausted/dropped at 5/5 after reentrant drain: rows=%+v err=%v", rowsAfter, err)
+	}
+	// Subsequent drain must NOT execute attempt 6.
+	sentNext, errNext := st.DrainMessageOutbox(ctx)
+	if sentNext != 0 || errNext != nil || postCount.Load() != 2 {
+		t.Fatalf("R3 F4 regression: attempt 6 ran on subsequent drain: sent=%d err=%v posts=%d", sentNext, errNext, postCount.Load())
+	}
+}
+
+func TestV2R3F5PostCommitCallerCancelStillClearsSQLiteRoomDraftMeta(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	const draftText = "post commit caller cancel draft r3f5"
+	st.SetDraftFor(ctx, "room_general", draftText)
+	draftsBefore, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || !strings.Contains(draftsBefore["room_general"], draftText) {
+		t.Fatalf("expected seeded SQLite draft, got %+v err=%v", draftsBefore, err)
+	}
+	seqBefore := st.DraftSeq("room_general")
+
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+
+	// Hold cacheWriteMu while offline SendMessage commits outbox row + clears RAM draft.
+	st.cacheWriteMu.Lock()
+	sendCtx, cancelSend := context.WithCancel(ctx)
+	sendErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := st.SendMessage(sendCtx, "room_general", draftText, nil, nil)
+		sendErrCh <- sErr
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows, _ := st.Cache().ListOutboxByKind(ctx, "message.create")
+		if len(rows) == 1 && st.DraftSeq("room_general") > seqBefore && st.GetDraft("room_general") == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancelSend()
+			st.cacheWriteMu.Unlock()
+			<-sendErrCh
+			t.Fatal("timed out waiting for outbox commit + RAM draft clear")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cancel caller ctx AFTER commit, then release cacheWriteMu.
+	cancelSend()
+	st.cacheWriteMu.Unlock()
+
+	if sErr := <-sendErrCh; sErr != nil {
+		t.Fatalf("expected committed SendMessage to return nil, got %v", sErr)
+	}
+	if got := st.GetDraft("room_general"); got != "" {
+		t.Fatalf("expected empty RAM draft, got %q", got)
+	}
+	draftsAfter, err := st.Cache().ListRoomDraftMeta(ctx)
+	if err != nil || draftsAfter["room_general"] != "" {
+		t.Fatalf("R3 F5 regression: post-commit caller cancel left stale SQLite room_draft_meta: %+v err=%v", draftsAfter, err)
+	}
+}
+
+func TestV2R3F6PanicInsideRetractionCallbackDrainsRemainingQueuedCallbacksAndResetsActive(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	var (
+		mu        sync.Mutex
+		delivered []string
+	)
+	st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+		mu.Lock()
+		delivered = append(delivered, ev.MessageIDs...)
+		mu.Unlock()
+		if len(ev.MessageIDs) == 1 && ev.MessageIDs[0] == "msg_a_r3f6" {
+			st.RetractRoomMessage(ctx, "room_general", "msg_b_r3f6")
+			panic("boom-callback-a-r3f6")
+		}
+	})
+
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		st.RetractRoomMessage(ctx, "room_general", "msg_a_r3f6")
+	}()
+
+	if recovered != "boom-callback-a-r3f6" {
+		t.Fatalf("R3 F6 regression: expected original panic value preserved, got %v", recovered)
+	}
+	mu.Lock()
+	got := append([]string(nil), delivered...)
+	mu.Unlock()
+	if !slices.Equal(got, []string{"msg_a_r3f6", "msg_b_r3f6"}) {
+		t.Fatalf("R3 F6 regression: queued callback B was stranded after callback A panicked, delivered=%v", got)
+	}
+	st.retractedEmitMu.Lock()
+	qLen := len(st.retractedEmitQueue)
+	active := st.retractedEmitActive
+	st.retractedEmitMu.Unlock()
+	if qLen != 0 || active {
+		t.Fatalf("R3 F6 regression: emit queue not clean after panic unwind: len=%d active=%v", qLen, active)
+	}
+
+	// Verify subsequent retractions still deliver normally.
+	st.RetractRoomMessage(ctx, "room_general", "msg_c_r3f6")
+	mu.Lock()
+	gotAfter := append([]string(nil), delivered...)
+	mu.Unlock()
+	if !slices.Equal(gotAfter, []string{"msg_a_r3f6", "msg_b_r3f6", "msg_c_r3f6"}) {
+		t.Fatalf("expected subsequent retraction C delivered cleanly, got %v", gotAfter)
+	}
+}
+
+func TestV2R3F7NotifierSynchronousRetractionPreservesStrictABEventOrder(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	var (
+		mu        sync.Mutex
+		delivered []string
+		armNotify atomic.Bool
+	)
+	st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+		mu.Lock()
+		delivered = append(delivered, ev.MessageIDs...)
+		mu.Unlock()
+	})
+	st.SetNotifier(func() {
+		if armNotify.CompareAndSwap(true, false) {
+			st.RetractRoomMessage(ctx, "room_general", "msg_b_r3f7")
+		}
+	})
+	t.Cleanup(func() { st.SetNotifier(nil) })
+
+	armNotify.Store(true)
+	st.RetractRoomMessage(ctx, "room_general", "msg_a_r3f7")
+
+	mu.Lock()
+	got := append([]string(nil), delivered...)
+	mu.Unlock()
+	if !slices.Equal(got, []string{"msg_a_r3f7", "msg_b_r3f7"}) {
+		t.Fatalf("R3 F7 regression: notifier synchronous retraction delivered out of order: got %v want [msg_a_r3f7 msg_b_r3f7]", got)
+	}
+}
+
+func TestV2R3F8QueuedRetractedEventMessageIDsDoesNotAliasReturnedEvent(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, ctx, st)
+
+	var (
+		mu        sync.Mutex
+		delivered [][]string
+	)
+	st.SetOnMessageRetracted(func(ev RetractedMessageEvent) {
+		mu.Lock()
+		delivered = append(delivered, append([]string(nil), ev.MessageIDs...))
+		mu.Unlock()
+		if len(ev.MessageIDs) == 1 && ev.MessageIDs[0] == "msg_a_r3f8" {
+			evB := st.RetractRoomMessage(ctx, "room_general", "msg_b_r3f8")
+			if len(evB.MessageIDs) != 1 || evB.MessageIDs[0] != "msg_b_r3f8" {
+				t.Errorf("unexpected returned evB.MessageIDs: %v", evB.MessageIDs)
+				return
+			}
+			// Mutate returned slice in place; queued callback B must not observe it.
+			evB.MessageIDs[0] = "MUTATED_ALIAS_CORRUPTION"
+		}
+	})
+
+	st.RetractRoomMessage(ctx, "room_general", "msg_a_r3f8")
+
+	mu.Lock()
+	got := append([][]string(nil), delivered...)
+	mu.Unlock()
+	if len(got) != 2 || !slices.Equal(got[0], []string{"msg_a_r3f8"}) || !slices.Equal(got[1], []string{"msg_b_r3f8"}) {
+		t.Fatalf("R3 F8 regression: queued callback B aliased mutated returned MessageIDs slice: got %+v", got)
+	}
 }

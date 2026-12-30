@@ -353,6 +353,7 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	roomID string,
 	pl *messageOutboxPayload,
 	firstTargetErr *error,
+	pendingNotify *bool,
 ) error {
 	targetID := strings.TrimSpace(pl.TargetComputerID)
 	if targetID == "" {
@@ -543,7 +544,11 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	// offline/revoked target computer never triggers silent fallback or blind replay.
 	if session.Client != nil && strings.TrimSpace(session.TenantID) != "" {
 		liveComputers, listErr := session.Client.ListLocalComputers(dCtx, session.TenantID)
-		if !s.acceptReplayResult(session, listErr) || s.OutboxSession() != session {
+		accepted, needsNotify := s.acceptReplayResultNoNotify(session, listErr)
+		if needsNotify && pendingNotify != nil {
+			*pendingNotify = true
+		}
+		if !accepted || s.OutboxSession() != session {
 			return cache.ErrStopOutboxDrain
 		}
 		if listErr != nil {

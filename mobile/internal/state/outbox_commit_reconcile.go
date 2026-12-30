@@ -167,52 +167,6 @@ func (s *AppStore) hasAnyRetractedRef(roomID string, refIDs []string) bool {
 	return false
 }
 
-func (s *AppStore) collectOutboxInlineQuoteTargetIDs(pl messageOutboxPayload) []string {
-	seen := make(map[string]bool)
-	var ids []string
-	for _, q := range pl.InlineQuotes {
-		id := strings.TrimSpace(q.MessageID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	if _, _, hasBlock := extractLeadingBlockquote(normalizeQuoteNewlines(pl.RawMessage)); hasBlock {
-		for _, cid := range pl.ContextMessageIDs {
-			cid = strings.TrimSpace(cid)
-			if cid == "" || seen[cid] {
-				continue
-			}
-			seen[cid] = true
-			ids = append(ids, cid)
-		}
-	}
-	return ids
-}
-
-func collectAllPayloadRefIDs(contextIDs []string, quotes []InlineQuote) []string {
-	seen := make(map[string]bool)
-	var ids []string
-	for _, cid := range contextIDs {
-		cid = strings.TrimSpace(cid)
-		if cid == "" || seen[cid] {
-			continue
-		}
-		seen[cid] = true
-		ids = append(ids, cid)
-	}
-	for _, q := range quotes {
-		id := strings.TrimSpace(q.MessageID)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	return ids
-}
-
 // scrubOutboxRowsUnderOutboxMu scrubs withdrawn quote references from queued
 // message.create rows while the caller holds s.outboxMu.Lock() (obeying lock
 // order outboxMu -> s.mu). Every row verifies workspace ownership so a paused
@@ -311,12 +265,13 @@ func (s *AppStore) scrubOutboxRowsUnderOutboxMu(
 func (s *AppStore) scrubOutboxPayloadBeforeSend(
 	dCtx context.Context,
 	session OutboxSession,
-	itemID int64,
+	item *cache.OutboxItem,
 	roomID string,
 	pl *messageOutboxPayload,
 	notifyCleared bool,
 	statusChanged *bool,
 ) (alreadyCommitted bool, err error) {
+	itemID := item.ID
 	markStatus := func(msg string) {
 		if s.setStatusMessageNoNotifyForSession(session, msg) && statusChanged != nil {
 			*statusChanged = true
@@ -354,6 +309,7 @@ func (s *AppStore) scrubOutboxPayloadBeforeSend(
 		s.outboxMu.Unlock()
 		return false, cache.ErrStopOutboxDrain
 	}
+	*item = liveItem
 	livePl := *pl
 	if liveItem.PayloadJSON != "" {
 		var reloaded messageOutboxPayload
@@ -397,12 +353,13 @@ func (s *AppStore) scrubOutboxPayloadBeforeSend(
 // remote retraction, it reloads and scrubs the live row from SQLite, releases
 // messageDrainMu around host callbacks and scrubbed-message embedding, and
 // continues validating every remaining surviving quote target until all are
-// verified or the bounded churn cap fails closed.
+// verified or the bounded churn cap fails closed. Confirmed withdrawals are
+// always applied before returning on any subsequent target error.
 func (s *AppStore) preflightOutboxQuotes(
 	dCtx context.Context,
 	callerCtx context.Context,
 	session OutboxSession,
-	item cache.OutboxItem,
+	item *cache.OutboxItem,
 	roomID string,
 	pl *messageOutboxPayload,
 	sendID *uint64,
@@ -419,7 +376,7 @@ func (s *AppStore) preflightOutboxQuotes(
 		if round >= maxRounds {
 			return false, cache.ErrSkipOutboxItem
 		}
-		committed, scrubErr := s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, pl, true, pendingNotify)
+		committed, scrubErr := s.scrubOutboxPayloadBeforeSend(dCtx, session, item, roomID, pl, true, pendingNotify)
 		if scrubErr != nil {
 			return false, scrubErr
 		}
@@ -448,23 +405,33 @@ func (s *AppStore) preflightOutboxQuotes(
 			return false, nil
 		}
 
-		var confirmedWithdrawn []string
-		interrupted := false
+		var (
+			confirmedWithdrawn []string
+			firstCheckErr      error
+			stopDrain          bool
+			interrupted        bool
+		)
 		for _, targetID := range pendingTargets {
 			checked, checkErr := session.Client.GetMessage(*sendCtx, roomID, targetID)
 			if *sendEntry != nil && (*sendEntry).retracted.Load() {
 				interrupted = true
 				break
 			}
-			if !s.acceptReplayResult(session, checkErr) || s.OutboxSession() != session {
-				return false, cache.ErrStopOutboxDrain
+			accepted, needsNotify := s.acceptReplayResultNoNotify(session, checkErr)
+			if needsNotify && pendingNotify != nil {
+				*pendingNotify = true
+			}
+			if !accepted || s.OutboxSession() != session {
+				stopDrain = true
+				break
 			}
 			if checkErr != nil {
 				if isMessageUnavailableError(checkErr) {
 					confirmedWithdrawn = append(confirmedWithdrawn, targetID)
 					continue
 				}
-				return false, classifyOutboxSendError(checkErr)
+				firstCheckErr = classifyOutboxSendError(checkErr)
+				break
 			}
 			if checked.IsRetracted() {
 				confirmedWithdrawn = append(confirmedWithdrawn, targetID)
@@ -478,15 +445,24 @@ func (s *AppStore) preflightOutboxQuotes(
 			unlockDrain()
 			s.runRetractionPostLockEffects(effects)
 			relockDrain()
-			if dCtx.Err() != nil || s.OutboxSession() != session {
+			if stopDrain || dCtx.Err() != nil || s.OutboxSession() != session {
 				return false, cache.ErrStopOutboxDrain
 			}
+			if firstCheckErr != nil {
+				return false, firstCheckErr
+			}
 			continue
+		}
+		if stopDrain {
+			return false, cache.ErrStopOutboxDrain
+		}
+		if firstCheckErr != nil {
+			return false, firstCheckErr
 		}
 		if interrupted {
 			continue
 		}
-		committed, scrubErr = s.scrubOutboxPayloadBeforeSend(dCtx, session, item.ID, roomID, pl, true, pendingNotify)
+		committed, scrubErr = s.scrubOutboxPayloadBeforeSend(dCtx, session, item, roomID, pl, true, pendingNotify)
 		if scrubErr != nil {
 			return false, scrubErr
 		}

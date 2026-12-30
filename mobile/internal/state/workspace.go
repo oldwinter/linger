@@ -640,14 +640,22 @@ func (s *AppStore) clearWorkspaceLocked() {
 // pending item. An authentication or phone revocation failure revokes replay
 // for the whole batch and clears workspace proof immediately.
 func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
+	accepted, needsNotify := s.acceptReplayResultNoNotify(session, err)
+	if needsNotify {
+		s.notify()
+	}
+	return accepted
+}
+
+func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) (accepted bool, needsNotify bool) {
 	s.mu.Lock()
 	if s.workspaceGen != session.Generation || s.connGen != session.connGen {
 		s.mu.Unlock()
-		return false
+		return false, false
 	}
 	if !errors.Is(err, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(err) {
 		s.mu.Unlock()
-		return true
+		return true, false
 	}
 	s.invalidateRefreshLocked()
 	s.expireWorkspaceLocked()
@@ -662,8 +670,7 @@ func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 	if streamCancel != nil {
 		streamCancel()
 	}
-	s.notify()
-	return false
+	return false, true
 }
 
 func (s *AppStore) invalidateRefreshLocked() {

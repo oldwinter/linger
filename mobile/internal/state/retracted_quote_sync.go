@@ -81,6 +81,31 @@ func (s *AppStore) scrubRoomsForCacheLocked(rooms []api.RoomListItem) []api.Room
 	return scrubbed
 }
 
+// reconcileRoomsForCacheLocked resolves rooms strictly from live RAM s.rooms
+// while also applying live tombstones so a stale pre-callback refresh slice
+// can never resurrect a retracted preview in SQLite after 512-FIFO eviction.
+func (s *AppStore) reconcileRoomsForCacheLocked(rooms []api.RoomListItem) []api.RoomListItem {
+	liveByID := make(map[string]api.RoomListItem, len(s.rooms))
+	for _, live := range s.rooms {
+		liveByID[live.ID] = live
+	}
+	reconciled := make([]api.RoomListItem, 0, len(rooms))
+	for _, rm := range rooms {
+		live, ok := liveByID[rm.ID]
+		if !ok {
+			continue
+		}
+		if live.LatestMessage != nil {
+			tombstones := s.retractedSetForRoomLocked(live.ID)
+			if isRetractedMessageKind(live.LatestMessage.MessageKind) || tombstones[strings.TrimSpace(live.LatestMessage.ID)] {
+				live.LatestMessage = s.latestCleanRoomMessageSummaryLocked(live.ID, tombstones)
+			}
+		}
+		reconciled = append(reconciled, live)
+	}
+	return reconciled
+}
+
 func (s *AppStore) liveScrubbedRoomCopyLocked(roomID string, withdrawn map[string]bool) *api.RoomListItem {
 	for i := range s.rooms {
 		if s.rooms[i].ID != roomID {
@@ -701,7 +726,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 	}
 
 	return retractionPostLockEffects{
-		ev:           ev,
+		ev:           cloneRetractedMessageEvent(ev),
 		shouldNotify: true,
 		hasEmit:      true,
 		emitItem: pendingRetractedEmit{
@@ -714,7 +739,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 			fallbackDraft:          fallbackDraft,
 			fallbackMeta:           fallbackMeta,
 			batchWithdrawn:         withdrawn,
-			ev:                     ev,
+			ev:                     cloneRetractedMessageEvent(ev),
 		},
 		scope:                  scope,
 		tenantID:               tenantID,
@@ -737,6 +762,52 @@ func (s *AppStore) workspaceMatches(scope string, gen uint64) bool {
 		return false
 	}
 	return s.workspaceScope == scope && s.workspaceGen == gen
+}
+
+func (s *AppStore) collectOutboxInlineQuoteTargetIDs(pl messageOutboxPayload) []string {
+	seen := make(map[string]bool)
+	var ids []string
+	for _, q := range pl.InlineQuotes {
+		id := strings.TrimSpace(q.MessageID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if _, _, hasBlock := extractLeadingBlockquote(normalizeQuoteNewlines(pl.RawMessage)); hasBlock {
+		for _, cid := range pl.ContextMessageIDs {
+			cid = strings.TrimSpace(cid)
+			if cid == "" || seen[cid] {
+				continue
+			}
+			seen[cid] = true
+			ids = append(ids, cid)
+		}
+	}
+	return ids
+}
+
+func collectAllPayloadRefIDs(contextIDs []string, quotes []InlineQuote) []string {
+	seen := make(map[string]bool)
+	var ids []string
+	for _, cid := range contextIDs {
+		cid = strings.TrimSpace(cid)
+		if cid == "" || seen[cid] {
+			continue
+		}
+		seen[cid] = true
+		ids = append(ids, cid)
+	}
+	for _, q := range quotes {
+		id := strings.TrimSpace(q.MessageID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (s *AppStore) collectReferencedQuoteIDs(ctx context.Context, session OutboxSession, roomID string) []string {

@@ -38,6 +38,13 @@ type retractionPostLockEffects struct {
 	scrubbedSurviving      []api.Message
 }
 
+func cloneRetractedMessageEvent(ev RetractedMessageEvent) RetractedMessageEvent {
+	if ev.MessageIDs != nil {
+		ev.MessageIDs = append([]string(nil), ev.MessageIDs...)
+	}
+	return ev
+}
+
 func (s *AppStore) snapshotLiveEventDraftLocked(
 	rid string,
 	unhydratedDraftCleared bool,
@@ -68,14 +75,54 @@ func (s *AppStore) snapshotLiveEventDraftLocked(
 }
 
 func (s *AppStore) enqueueRetractedEmit(item pendingRetractedEmit) {
+	item.ev = cloneRetractedMessageEvent(item.ev)
 	s.retractedEmitMu.Lock()
 	s.retractedEmitQueue = append(s.retractedEmitQueue, item)
 	s.retractedEmitMu.Unlock()
 }
 
+func (s *AppStore) popNextRetractedEmitLocked() (pendingRetractedEmit, bool) {
+	if len(s.retractedEmitQueue) == 0 {
+		return pendingRetractedEmit{}, false
+	}
+	item := s.retractedEmitQueue[0]
+	s.retractedEmitQueue[0] = pendingRetractedEmit{}
+	s.retractedEmitQueue = s.retractedEmitQueue[1:]
+	if len(s.retractedEmitQueue) == 0 {
+		s.retractedEmitQueue = nil
+	}
+	return item, true
+}
+
+func (s *AppStore) deliverRetractedEmitItem(item pendingRetractedEmit) {
+	s.mu.RLock()
+	emitSame := s.sameWorkspaceCacheLocked(item.scope, item.tenantID, item.cache, item.gen)
+	cb := s.onMessageRetracted
+	ev := cloneRetractedMessageEvent(item.ev)
+	if emitSame {
+		ev.WorkspaceGeneration = s.workspaceGen
+		liveDraft, liveMeta := s.snapshotLiveEventDraftLocked(
+			item.roomID,
+			item.unhydratedDraftCleared,
+			item.fallbackDraft,
+			item.fallbackMeta,
+			item.batchWithdrawn,
+		)
+		ev.DraftText = liveDraft
+		ev.DraftReplyToID = liveMeta.ReplyToID
+	}
+	s.mu.RUnlock()
+	if emitSame && cb != nil {
+		cb(ev)
+	}
+}
+
 // drainRetractedEmitQueue delivers queued RetractedMessageEvents strictly in
 // FIFO order with ZERO locks held across the callback so same-goroutine or
-// cross-goroutine re-entry from HostBridge.OnEvent never deadlocks.
+// cross-goroutine re-entry from HostBridge.OnEvent never deadlocks. If a
+// callback panics while subsequent events are queued, remaining queued events
+// are drained cleanly before the original panic unwinds, and
+// retractedEmitActive is always reset to false.
 func (s *AppStore) drainRetractedEmitQueue() {
 	s.retractedEmitMu.Lock()
 	if s.retractedEmitActive || len(s.retractedEmitQueue) == 0 {
@@ -86,6 +133,8 @@ func (s *AppStore) drainRetractedEmitQueue() {
 	s.retractedEmitMu.Unlock()
 
 	active := true
+	// Outermost defer guarantees retractedEmitActive resets even if a secondary
+	// callback panics during unwind draining.
 	defer func() {
 		if active {
 			s.retractedEmitMu.Lock()
@@ -93,47 +142,48 @@ func (s *AppStore) drainRetractedEmitQueue() {
 			s.retractedEmitMu.Unlock()
 		}
 	}()
+	// Inner defer runs first on panic unwind: drains any remaining queued items
+	// while keeping retractedEmitActive=true, then lets the original panic keep
+	// unwinding to the caller's recover().
+	defer func() {
+		if !active {
+			return
+		}
+		for {
+			s.retractedEmitMu.Lock()
+			item, ok := s.popNextRetractedEmitLocked()
+			if !ok {
+				s.retractedEmitActive = false
+				active = false
+				s.retractedEmitMu.Unlock()
+				return
+			}
+			s.retractedEmitMu.Unlock()
+			s.deliverRetractedEmitItem(item)
+		}
+	}()
 
 	for {
 		s.retractedEmitMu.Lock()
-		if len(s.retractedEmitQueue) == 0 {
+		item, ok := s.popNextRetractedEmitLocked()
+		if !ok {
 			s.retractedEmitActive = false
 			active = false
 			s.retractedEmitMu.Unlock()
 			return
 		}
-		item := s.retractedEmitQueue[0]
-		s.retractedEmitQueue[0] = pendingRetractedEmit{}
-		s.retractedEmitQueue = s.retractedEmitQueue[1:]
-		if len(s.retractedEmitQueue) == 0 {
-			s.retractedEmitQueue = nil
-		}
 		s.retractedEmitMu.Unlock()
-
-		s.mu.RLock()
-		emitSame := s.sameWorkspaceCacheLocked(item.scope, item.tenantID, item.cache, item.gen)
-		cb := s.onMessageRetracted
-		ev := item.ev
-		if emitSame {
-			ev.WorkspaceGeneration = s.workspaceGen
-			liveDraft, liveMeta := s.snapshotLiveEventDraftLocked(
-				item.roomID,
-				item.unhydratedDraftCleared,
-				item.fallbackDraft,
-				item.fallbackMeta,
-				item.batchWithdrawn,
-			)
-			ev.DraftText = liveDraft
-			ev.DraftReplyToID = liveMeta.ReplyToID
-		}
-		s.mu.RUnlock()
-		if emitSame && cb != nil {
-			cb(ev)
-		}
+		s.deliverRetractedEmitItem(item)
 	}
 }
 
 func (s *AppStore) runRetractionPostLockEffects(eff retractionPostLockEffects) RetractedMessageEvent {
+	if eff.hasEmit {
+		// Enqueue strictly BEFORE s.notify() and external embedding (and strictly
+		// AFTER any messageDrainMu release) so synchronous retractions invoked
+		// inside SetNotifier always enqueue behind this event ([A, B]).
+		s.enqueueRetractedEmit(eff.emitItem)
+	}
 	if len(eff.scrubbedSurviving) > 0 {
 		s.refreshScrubbedMessageEmbeddings(eff.scrubCtx, eff.scope, eff.tenantID, eff.cache, eff.gen, eff.scrubbedSurviving)
 	}
@@ -141,7 +191,6 @@ func (s *AppStore) runRetractionPostLockEffects(eff retractionPostLockEffects) R
 		s.notify()
 	}
 	if eff.hasEmit {
-		s.enqueueRetractedEmit(eff.emitItem)
 		s.drainRetractedEmitQueue()
 		s.mu.RLock()
 		if s.sameWorkspaceCacheLocked(eff.scope, eff.tenantID, eff.cache, eff.gen) {
@@ -158,5 +207,5 @@ func (s *AppStore) runRetractionPostLockEffects(eff retractionPostLockEffects) R
 		}
 		s.mu.RUnlock()
 	}
-	return eff.ev
+	return cloneRetractedMessageEvent(eff.ev)
 }
