@@ -149,6 +149,10 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.optionalPacksInstall, { packId, confirmed }),
     cancel: (packId) => ipcRenderer.invoke(IPC.optionalPacksCancel, packId),
   },
+  intranetTunnel: {
+    get: () => ipcRenderer.invoke(IPC.intranetTunnelGet),
+    set: (settings) => ipcRenderer.invoke(IPC.intranetTunnelSet, settings),
+  },
   localServer: {
     owned: () => ipcRenderer.invoke(IPC.localServerOwned),
   },

@@ -75,19 +75,20 @@ type Scope struct {
 }
 
 type Event struct {
-	ID        string `json:"id"`
-	At        int64  `json:"at"`
-	Source    string `json:"source"`
-	Kind      string `json:"kind"`
-	Target    string `json:"target"`
-	Boundary  string `json:"boundary"`
-	Sent      int64  `json:"sent"`
-	Received  int64  `json:"received"`
-	Estimated bool   `json:"estimated"`
-	State     string `json:"state"`
-	Reason    string `json:"reason,omitempty"`
-	Room      string `json:"room,omitempty"`
-	Turn      string `json:"turn,omitempty"`
+	Tunnel    *TunnelActivity `json:"-"`
+	ID        string          `json:"id"`
+	At        int64           `json:"at"`
+	Source    string          `json:"source"`
+	Kind      string          `json:"kind"`
+	Target    string          `json:"target"`
+	Boundary  string          `json:"boundary"`
+	Sent      int64           `json:"sent"`
+	Received  int64           `json:"received"`
+	Estimated bool            `json:"estimated"`
+	State     string          `json:"state"`
+	Reason    string          `json:"reason,omitempty"`
+	Room      string          `json:"room,omitempty"`
+	Turn      string          `json:"turn,omitempty"`
 	owner     string
 }
 

@@ -59,8 +59,10 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		return
 	}
 	manualHostsPath := ""
+	tunnelPath := ""
 	if strings.TrimSpace(a.cfg.AirgapHome) != "" {
 		manualHostsPath = filepath.Join(strings.TrimSpace(a.cfg.AirgapHome), "mobile-virtual-net-hosts.json")
+		tunnelPath = filepath.Join(strings.TrimSpace(a.cfg.AirgapHome), "mobile-intranet-tunnel.json")
 	}
 	a.mobileGateway = mobilegateway.New(mobilegateway.Config{
 		Key:                       key,
@@ -70,6 +72,8 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 		VoiceBridgeToken:          a.cfg.NodeServicesInternalToken,
 		ActivityLedger:            &a.activity.ledger,
 		ManualVirtualNetHostsPath: manualHostsPath,
+		TunnelSettingsPath:        tunnelPath,
+		TunnelOwner:               a.intranetTunnelOwner,
 		AirGapped: func() bool {
 			return airgap.Enabled() || a.isCompanionAirGapped(context.Background())
 		},

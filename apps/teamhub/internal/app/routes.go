@@ -81,6 +81,7 @@ func (a *App) routeGroups() []routeGroup {
 // credential middleware and the operation's own handlers.
 func (a *App) registerContractRoutes(engine *gin.Engine) {
 	engine.Use(a.rejectURLNULMiddleware())
+	a.registerIntranetTunnelControl(engine)
 	for _, group := range a.routeGroups() {
 		mountRouteGroup(engine, group)
 	}

@@ -855,6 +855,7 @@ export interface DesktopAgentPackagesApi {
 }
 
 export interface LingerDesktopApi {
+  readonly intranetTunnel?: import("@linger/service-kit/intranet-tunnel").IntranetTunnelBridge;
   readonly version: string;
   readonly platform: "darwin" | "win32" | "linux";
   readonly computer: {
@@ -1471,6 +1472,8 @@ export function framelessVoiceIslandInset(platform: string): number {
 }
 
 export const IPC = {
+  intranetTunnelGet: "intranet-tunnel.get",
+  intranetTunnelSet: "intranet-tunnel.set",
   computerStatus: "computer.status",
   computerStatusEvent: "computer.status.event",
   computerEnroll: "computer.enroll",

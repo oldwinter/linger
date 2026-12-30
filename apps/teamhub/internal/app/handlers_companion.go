@@ -565,33 +565,36 @@ func (a *App) writeCompanionError(c *gin.Context, action string, err error) bool
 	return true
 }
 
-func (a *App) toCompanionStatusResponseForRequest(r *http.Request, s companionclient.StatusView) httpapi.CompanionStatusResponse {
+func (a *App) toCompanionStatusResponseForRequest(r *http.Request, s companionclient.StatusView) companionTunnelStatus {
 	gardens := make([]httpapi.CompanionGardenDeployment, 0, len(s.Gardens))
 	for _, g := range s.Gardens {
 		gardens = append(gardens, toCompanionGardenDeployment(g))
 	}
-	return httpapi.CompanionStatusResponse{
-		Mode:                       httpapi.CompanionMode(s.Mode),
-		EndpointUrl:                s.EndpointURL,
-		VaultId:                    s.VaultID,
-		DeviceId:                   s.DeviceID,
-		DeviceName:                 s.DeviceName,
-		Configured:                 s.Configured,
-		Authenticated:              s.Authenticated,
-		VaultUnlocked:              s.VaultUnlocked,
-		SyncEnabled:                s.SyncEnabled,
-		RelayEnabled:               s.RelayEnabled,
-		AirGapped:                  s.AirGapped,
-		AirGappedByEnv:             s.AirGappedByEnv,
-		CustomEntitlementPublicKey: s.CustomEntitlementPublicKey,
-		LastHeadCommitId:           s.LastHeadCommitID,
-		LastServerSeq:              s.LastServerSeq,
-		LastSyncedAt:               s.LastSyncedAt,
-		LastSyncError:              s.LastSyncError,
-		OpenConflictCount:          s.OpenConflictCount,
-		Entitlement:                toCompanionEntitlementResponse(s.Entitlement),
-		Relay:                      a.toCompanionRelayStatusResponseForRequest(r, s.Relay),
-		Gardens:                    gardens,
+	return companionTunnelStatus{
+		IntranetTunnelEnabled: a.mobileGateway != nil && a.mobileGateway.IntranetTunnel().Enabled,
+		CompanionStatusResponse: httpapi.CompanionStatusResponse{
+			Mode:                       httpapi.CompanionMode(s.Mode),
+			EndpointUrl:                s.EndpointURL,
+			VaultId:                    s.VaultID,
+			DeviceId:                   s.DeviceID,
+			DeviceName:                 s.DeviceName,
+			Configured:                 s.Configured,
+			Authenticated:              s.Authenticated,
+			VaultUnlocked:              s.VaultUnlocked,
+			SyncEnabled:                s.SyncEnabled,
+			RelayEnabled:               s.RelayEnabled,
+			AirGapped:                  s.AirGapped,
+			AirGappedByEnv:             s.AirGappedByEnv,
+			CustomEntitlementPublicKey: s.CustomEntitlementPublicKey,
+			LastHeadCommitId:           s.LastHeadCommitID,
+			LastServerSeq:              s.LastServerSeq,
+			LastSyncedAt:               s.LastSyncedAt,
+			LastSyncError:              s.LastSyncError,
+			OpenConflictCount:          s.OpenConflictCount,
+			Entitlement:                toCompanionEntitlementResponse(s.Entitlement),
+			Relay:                      a.toCompanionRelayStatusResponseForRequest(r, s.Relay),
+			Gardens:                    gardens,
+		},
 	}
 }
 

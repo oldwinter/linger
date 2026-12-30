@@ -95,8 +95,11 @@ type relayLink struct {
 
 // Config is everything the Gateway needs; the app builds it from config.
 type Config struct {
-	Key          StaticKey
-	ComputerName string
+	// TunnelOwner resolves the deployment owner only for a live device Session.
+	TunnelOwner        func(context.Context, Phone) string
+	TunnelSettingsPath string
+	Key                StaticKey
+	ComputerName       string
 	// LANAddress is where the LAN listener binds; empty turns it off.
 	LANAddress string
 	// Relays are the nodes to link to from the start; SetRelays replaces them.
@@ -123,6 +126,7 @@ type Config struct {
 
 // Gateway owns every live phone session.
 type Gateway struct {
+	tunnels          *tunnelManager
 	key              StaticKey
 	computerName     string
 	lanAddress       string
@@ -177,7 +181,8 @@ func cloneRelays(src []Relay) []Relay {
 func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *Gateway {
 	manualHosts := loadManualVirtualNetHostsFile(cfg.ManualVirtualNetHostsPath)
 	return &Gateway{
-		key: cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
+		tunnels: newTunnelManager(cfg),
+		key:     cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
 		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
 		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
 		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
@@ -210,6 +215,9 @@ func (g *Gateway) IsAirGapped() bool {
 // configured Relay list for seamless recovery when Air-Gapped turns off.
 func (g *Gateway) SetAirGapped(blocked bool) {
 	g.airGapped.Store(blocked)
+	if blocked {
+		g.tunnels.stop("")
+	}
 	g.mu.Lock()
 	var hooks []func()
 	if blocked && len(g.airgapHooks) > 0 {
@@ -334,7 +342,10 @@ func (g *Gateway) Run(ctx context.Context) {
 	g.runCtx = ctx
 	g.reconcileRelaysLocked()
 	g.mu.Unlock()
-	unsubAirgap := airgap.OnChange(func(_ bool) {
+	unsubAirgap := airgap.OnChange(func(enabled bool) {
+		if enabled {
+			g.tunnels.stop("")
+		}
 		g.mu.Lock()
 		g.reconcileRelaysLocked()
 		g.mu.Unlock()
@@ -382,6 +393,7 @@ func (g *Gateway) Approve(phoneID string, digest []byte) {
 // removed. Its device Session is already revoked, so a session that races
 // this call still cannot reach TeamHub.
 func (g *Gateway) Disconnect(phoneID string) {
+	g.tunnels.stop(phoneID)
 	g.mu.Lock()
 	var matched []*session
 	for s := range g.sessions {
@@ -392,6 +404,8 @@ func (g *Gateway) Disconnect(phoneID string) {
 	g.mu.Unlock()
 	for _, s := range matched {
 		s.shutdown(ErrPhoneRevoked)
+	}
+	for _, s := range matched {
 		s.wire.Close(closeRefused, "PHONE_REMOVED")
 	}
 }
