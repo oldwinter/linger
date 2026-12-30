@@ -783,6 +783,30 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
         "read ../secrets/vault.db",
         "open \\Users\\alice\\private",
         "WSAECONNRESET",
+        "readFile /sandbox",
+        "statSync /scratch",
+        "openat2 /test",
+        "/scratch",
+        "on disk logs/user/vault.db",
+        "open vault/private.json",
+        "read .lingerx/config.json",
+        "write settings\\secrets.db",
+        "rename db/current to db/old",
+        "EASYNC",
+        "ECAPMODE",
+        "ENOTCAPABLE",
+        "UV_EACCES",
+        "UV_ENOENT",
+        "0x80070005",
+        "STATUS_ACCESS_VIOLATION",
+        "WinError 5",
+        "Win32 error 2",
+        "E_ACCESSDENIED",
+        "Cannot assign to read only property 'name' of object '#<Object>'",
+        "Cannot read private member #secret from an object whose class did not declare it",
+        "Cannot mix BigInt and other types, use explicit conversions",
+        "Invalid array length",
+        "Cannot use 'in' operator to search for 'x' in null",
       ] as const;
 
       for (const payload of unsafePayloads) {
@@ -864,10 +888,16 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
       // slash-separated prose like "read / write") still pass through intact.
       const businessMessages =
         language === "zh-CN"
-          ? [zhCN.secureForm.expiredReceipt]
+          ? [
+              zhCN.secureForm.expiredReceipt,
+              "\u8bf7\u9009\u62e9\u5141\u8bb8/\u62d2\u7edd/\u7a0d\u540e\u518d\u8bf4",
+            ]
           : [
               "Only the decision owner can answer ERP Production requests.",
               "Cannot read / write this EUR transfer before ETA.",
+              "END of session reached; EDIT or EMAIL support.",
+              "ERROR handling EVENT failed cleanly.",
+              "\u8bf7\u9009\u62e9\u5141\u8bb8/\u62d2\u7edd/\u7a0d\u540e\u518d\u8bf4",
             ];
       for (const businessMessage of businessMessages) {
         const businessErr = await readTeamHubError(

@@ -16,12 +16,17 @@ import {
   DEFAULT_RATE_LIMIT_PER_HOUR,
   isHeaderFilterPath,
   isValidFilterPath,
+  isValidWhereScalar,
+  MAX_PICK_PATHS,
   MAX_RATE_LIMIT_PER_HOUR,
+  MAX_WHERE_RULES,
+  MAX_WHERE_VALUES_LEN,
   MIN_RATE_LIMIT_PER_HOUR,
   normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
   normalizeWebhookWherePath,
   parseFilterScalarForPath,
+  parseScalarInput,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   WEBHOOK_ADAPTERS,
@@ -46,6 +51,16 @@ interface PreservedWhereOperand {
   readonly isHeaderPath: boolean;
   readonly value?: WebhookWhereRule["value"];
   readonly values?: WebhookWhereRule["values"];
+}
+
+function adaptPreservedScalarForPath(
+  item: unknown,
+  targetIsHeader: boolean,
+): unknown {
+  if (!isValidWhereScalar(item)) return item;
+  if (targetIsHeader) return String(item);
+  if (typeof item !== "string" || item.trim().length === 0) return item;
+  return parseScalarInput(item);
 }
 
 interface EditableWhereRuleDraft extends WhereRuleDraft {
@@ -348,6 +363,11 @@ export function WebhookFormDialog({
       return;
     }
 
+    if (whereRules.length > MAX_WHERE_RULES) {
+      setValidationError(t(m.actionFailed));
+      return;
+    }
+
     const normalizedWhere: WebhookWhereRule[] = [];
     for (const draft of whereRules) {
       const path = normalizeWebhookWherePath(draft.path);
@@ -360,47 +380,57 @@ export function WebhookFormDialog({
         continue;
       }
       const preserved = draft.preservedOperand;
-      const canReusePreserved =
-        preserved !== undefined &&
-        preserved.op === draft.op &&
-        preserved.isHeaderPath === isHeaderFilterPath(path);
+      const targetIsHeader = isHeaderFilterPath(path);
+      const hasPreservedForOp =
+        preserved !== undefined && preserved.op === draft.op;
       if (draft.op === "in") {
-        if (canReusePreserved && Array.isArray(preserved.values)) {
-          normalizedWhere.push({
-            op: draft.op,
-            path,
-            values: [...preserved.values],
-          });
-          continue;
+        let items: unknown[];
+        if (hasPreservedForOp && Array.isArray(preserved.values)) {
+          items =
+            preserved.isHeaderPath === targetIsHeader
+              ? [...preserved.values]
+              : preserved.values.map((item) =>
+                  adaptPreservedScalarForPath(item, targetIsHeader),
+                );
+        } else {
+          items = draft.valueText
+            .split(",")
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0)
+            .map((item) => parseFilterScalarForPath(path, item));
         }
-        const items = draft.valueText
-          .split(",")
-          .map((item) => item.trim())
-          .filter((item) => item.length > 0)
-          .map((item) => parseFilterScalarForPath(path, item));
-        if (items.length === 0) {
+        if (
+          items.length === 0 ||
+          items.length > MAX_WHERE_VALUES_LEN ||
+          !items.every(isValidWhereScalar)
+        ) {
           setValidationError(t(m.errorFilterValuesRequired, { path }));
           return;
         }
         normalizedWhere.push({ op: draft.op, path, values: items });
       } else {
-        if (canReusePreserved && preserved.value !== undefined) {
-          normalizedWhere.push({
-            op: draft.op,
-            path,
-            value: preserved.value,
-          });
-          continue;
+        let scalar: unknown;
+        if (hasPreservedForOp && preserved.value !== undefined) {
+          scalar =
+            preserved.isHeaderPath === targetIsHeader
+              ? preserved.value
+              : adaptPreservedScalarForPath(preserved.value, targetIsHeader);
+        } else {
+          const valueRaw = draft.valueText.trim();
+          if (!valueRaw) {
+            setValidationError(t(m.errorFilterValueRequired, { path }));
+            return;
+          }
+          scalar = parseFilterScalarForPath(path, valueRaw);
         }
-        const valueRaw = draft.valueText.trim();
-        if (!valueRaw) {
+        if (!isValidWhereScalar(scalar)) {
           setValidationError(t(m.errorFilterValueRequired, { path }));
           return;
         }
         normalizedWhere.push({
           op: draft.op,
           path,
-          value: parseFilterScalarForPath(path, valueRaw),
+          value: scalar,
         });
       }
     }
@@ -409,6 +439,12 @@ export function WebhookFormDialog({
       .split(",")
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
+    if (pickPaths.length > MAX_PICK_PATHS) {
+      setValidationError(
+        t(m.errorPickPathInvalid, { path: pickPaths[MAX_PICK_PATHS]! }),
+      );
+      return;
+    }
     for (const pickPath of pickPaths) {
       if (!isValidFilterPath(pickPath)) {
         setValidationError(t(m.errorPickPathInvalid, { path: pickPath }));
@@ -425,6 +461,10 @@ export function WebhookFormDialog({
     }
 
     const trimmedContains = containsText.trim();
+    if (trimmedContains && !isValidWhereScalar(trimmedContains)) {
+      setValidationError(t(m.actionFailed));
+      return;
+    }
 
     const filters: WebhookFilters = {
       ...(normalizedWhere.length > 0 ? { where: normalizedWhere } : {}),

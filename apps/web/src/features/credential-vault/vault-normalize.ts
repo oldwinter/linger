@@ -13,6 +13,12 @@ import type {
 const bridgeKeys = new WeakMap<DesktopCredentialVaultBridge, number>();
 let nextBridgeKey = 1;
 
+// Mirrors apps/computer/local-daemon/internal/credentialvault/store.go.
+const CONTACT_FIELD_KEY_RE = /^[a-z0-9_]{1,48}$/u;
+const MAX_CONTACT_FIELDS = 20;
+const MAX_FIELD_VALUE_CHARS = 4096;
+const MAX_NOTES_CHARS = 2048;
+
 // Preserves the raw un-scrubbed `available_fields` value from `bridge.list()`
 // so downstream reveal/edit validation can detect absent, empty, or malformed
 // field declarations without losing type-safe `string[]` access on entries.
@@ -115,6 +121,39 @@ function isOptionalNonNegativeNumber(
 
 function hasNonEmptyTrimmedString(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidContactFieldKey(key: string): boolean {
+  return CONTACT_FIELD_KEY_RE.test(key);
+}
+
+function hasDisallowedMultilineControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x0a && code !== 0x09) || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Filters listed vault entries by kind and search query. */
+export function filterVaultEntries(
+  entries: readonly CredentialVaultEntrySummary[],
+  kindFilter: CredentialVaultKind | "all",
+  searchQuery: string,
+): readonly CredentialVaultEntrySummary[] {
+  const q = searchQuery.trim().toLowerCase();
+  return entries.filter((entry) => {
+    if (kindFilter !== "all" && entry.kind !== kindFilter) return false;
+    if (!q) return true;
+    return (
+      entry.title.toLowerCase().includes(q) ||
+      entry.vault_ref.toLowerCase().includes(q) ||
+      entry.domains.some((d) => d.toLowerCase().includes(q)) ||
+      (entry.tags?.some((tag) => tag.toLowerCase().includes(q)) ?? false)
+    );
+  });
 }
 
 /**
@@ -247,11 +286,13 @@ function hasSufficientRevealedData(
     return true;
   }
   if (!contactFields || declaredFields.length === 0) return false;
+  if (declaredFields.length > MAX_CONTACT_FIELDS) return false;
   const hasAnyContactValue = Object.values(contactFields).some(
     (value) => value.trim().length > 0,
   );
   if (!hasAnyContactValue) return false;
   for (const field of declaredFields) {
+    if (!isValidContactFieldKey(field)) return false;
     if (!hasNonEmptyTrimmedString(contactFields[field])) return false;
   }
   return true;
@@ -289,6 +330,13 @@ export function normalizeRevealedSecret(
   ) {
     return null;
   }
+  if (
+    typeof record.notes === "string" &&
+    (record.notes.length > MAX_NOTES_CHARS ||
+      hasDisallowedMultilineControlChars(record.notes))
+  ) {
+    return null;
+  }
   let contactFields: Record<string, string> | undefined;
   if (record.contact_fields !== undefined) {
     if (
@@ -301,8 +349,22 @@ export function normalizeRevealedSecret(
     const entries = Object.entries(
       record.contact_fields as Record<string, unknown>,
     );
-    if (entries.some(([, value]) => typeof value !== "string")) {
+    if (
+      record.kind === "contact" &&
+      (entries.length === 0 || entries.length > MAX_CONTACT_FIELDS)
+    ) {
       return null;
+    }
+    for (const [key, value] of entries) {
+      if (typeof value !== "string") return null;
+      if (
+        record.kind === "contact" &&
+        (!isValidContactFieldKey(key) ||
+          value.length > MAX_FIELD_VALUE_CHARS ||
+          hasDisallowedMultilineControlChars(value))
+      ) {
+        return null;
+      }
     }
     contactFields = Object.fromEntries(entries as [string, string][]);
   }
@@ -353,6 +415,57 @@ export function normalizeRevealedSecret(
     ...(contactFields ? { contact_fields: contactFields } : {}),
     ...(typeof record.notes === "string" ? { notes: record.notes } : {}),
   };
+}
+
+/** Tracks per-entry and global reveal invalidation epochs across mutations. */
+export interface RevealEpochTracker {
+  readonly snapshot: (vaultRef: string) => {
+    readonly all: number;
+    readonly ref: number;
+  };
+  readonly isCurrent: (
+    vaultRef: string,
+    snap: { readonly all: number; readonly ref: number },
+  ) => boolean;
+  readonly invalidate: (vaultRef?: string) => void;
+}
+
+export function createRevealEpochTracker(): RevealEpochTracker {
+  let all = 0;
+  const byRef = new Map<string, number>();
+  return {
+    snapshot: (vaultRef) => ({ all, ref: byRef.get(vaultRef) ?? 0 }),
+    isCurrent: (vaultRef, snap) =>
+      all === snap.all && (byRef.get(vaultRef) ?? 0) === snap.ref,
+    invalidate: (vaultRef) => {
+      if (vaultRef === undefined) {
+        all += 1;
+        return;
+      }
+      byRef.set(vaultRef, (byRef.get(vaultRef) ?? 0) + 1);
+    },
+  };
+}
+
+/** Computes remaining TOTP seconds for a revealed secret at the given timestamp. */
+export function liveTotpRemainingSeconds(
+  secret: CredentialVaultRevealedSecret | undefined,
+  revealedAt: number | undefined,
+  nowMs: number,
+): number | null {
+  if (
+    secret?.kind !== "totp" ||
+    typeof secret.totp_remaining_seconds !== "number" ||
+    revealedAt === undefined
+  ) {
+    return null;
+  }
+  return Math.max(
+    0,
+    Math.ceil(
+      secret.totp_remaining_seconds - Math.max(0, nowMs - revealedAt) / 1000,
+    ),
+  );
 }
 
 /** Checks whether a Desktop delete/clear bridge response explicitly refused the action. */

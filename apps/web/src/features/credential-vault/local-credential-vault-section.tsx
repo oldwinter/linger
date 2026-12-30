@@ -41,12 +41,16 @@ import {
 import { vaultErrorMessage } from "./vault-error";
 import {
   bridgeInstanceKey,
+  createRevealEpochTracker,
+  filterVaultEntries,
   isBridgeActionRefused,
   isValidSavedVaultEntry,
+  liveTotpRemainingSeconds,
   normalizeRevealedSecret,
   normalizeVaultEntries,
   normalizeVaultStatus,
   rawEntryAvailableFields,
+  type RevealEpochTracker,
   vaultBackendLabelMessage,
   vaultContactFieldLabel,
   vaultKindMessage,
@@ -138,10 +142,15 @@ function LocalCredentialVaultSectionBody({
   const loadSeqRef = useRef(0);
   const dialogSessionRef = useRef(0);
   const editIntentRef = useRef(0);
-  const revealEpochRef = useRef(0);
+  const revealEpochsRef = useRef<RevealEpochTracker | null>(null);
   const revealingIdsRef = useRef<Set<string>>(new Set());
   const openingEditRef = useRef<number | null>(null);
   const mutatingRef = useRef(false);
+
+  function revealEpochs(): RevealEpochTracker {
+    revealEpochsRef.current ??= createRevealEpochTracker();
+    return revealEpochsRef.current;
+  }
 
   const loadVault = useCallback(
     async (options?: { readonly force?: boolean }) => {
@@ -228,19 +237,10 @@ function LocalCredentialVaultSectionBody({
     };
   }, []);
 
-  const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (kindFilter !== "all" && entry.kind !== kindFilter) return false;
-      if (!q) return true;
-      return (
-        entry.title.toLowerCase().includes(q) ||
-        entry.vault_ref.toLowerCase().includes(q) ||
-        entry.domains.some((d) => d.toLowerCase().includes(q)) ||
-        (entry.tags?.some((tag) => tag.toLowerCase().includes(q)) ?? false)
-      );
-    });
-  }, [entries, kindFilter, searchQuery]);
+  const filteredEntries = useMemo(
+    () => filterVaultEntries(entries, kindFilter, searchQuery),
+    [entries, kindFilter, searchQuery],
+  );
 
   async function handleToggleReveal(entry: CredentialVaultEntrySummary) {
     const vaultRef = entry.vault_ref;
@@ -254,12 +254,17 @@ function LocalCredentialVaultSectionBody({
       return;
     }
     revealingIdsRef.current.add(vaultRef);
-    const revealEpoch = revealEpochRef.current;
+    const revealEpoch = revealEpochs().snapshot(vaultRef);
     setRevealingRef(vaultRef);
     setError(null);
     try {
       const rawSecret: unknown = await bridge.reveal(vaultRef);
-      if (!mountedRef.current || revealEpochRef.current !== revealEpoch) return;
+      if (
+        !mountedRef.current ||
+        !revealEpochs().isCurrent(vaultRef, revealEpoch)
+      ) {
+        return;
+      }
       const secret = normalizeRevealedSecret(rawSecret, {
         vaultRef,
         kind: entry.kind,
@@ -276,7 +281,10 @@ function LocalCredentialVaultSectionBody({
         setError(vaultErrorMessage(rawSecret, m.actionError));
       }
     } catch (cause) {
-      if (mountedRef.current && revealEpochRef.current === revealEpoch) {
+      if (
+        mountedRef.current &&
+        revealEpochs().isCurrent(vaultRef, revealEpoch)
+      ) {
         setError(vaultErrorMessage(cause));
       }
     } finally {
@@ -332,6 +340,11 @@ function LocalCredentialVaultSectionBody({
 
   async function handleSaveEntry(input: CredentialVaultSaveInput) {
     if (!bridge) throw new Error(t(m.serviceUnavailable));
+    const inputRef =
+      typeof input.vault_ref === "string" ? input.vault_ref.trim() : "";
+    if (inputRef.length > 0) {
+      revealEpochs().invalidate(inputRef);
+    }
     let saved: CredentialVaultEntrySummary;
     try {
       const candidate: unknown = await bridge.save(input);
@@ -349,6 +362,7 @@ function LocalCredentialVaultSectionBody({
     }
     if (!mountedRef.current) return saved;
     const savedRef = saved.vault_ref;
+    revealEpochs().invalidate(savedRef);
     setRevealed((prev) => {
       if (!prev[savedRef]) return prev;
       const next = { ...prev };
@@ -362,7 +376,7 @@ function LocalCredentialVaultSectionBody({
   function invalidatePendingEdits(targetVaultRef?: string) {
     editIntentRef.current += 1;
     openingEditRef.current = null;
-    revealEpochRef.current += 1;
+    revealEpochs().invalidate(targetVaultRef);
     const shouldClose =
       dialogOpen &&
       editingEntry !== null &&
@@ -679,19 +693,11 @@ function LocalCredentialVaultSectionBody({
                 const isRevealed = Boolean(secret);
                 const isConfirmingDelete = confirmDeleteRef === entry.vault_ref;
                 const entryTitle = compactAriaTarget(entry.title);
-                const liveTotpRemaining =
-                  secret?.kind === "totp" &&
-                  typeof secret.totp_remaining_seconds === "number" &&
-                  revealedRecord
-                    ? Math.max(
-                        0,
-                        Math.ceil(
-                          secret.totp_remaining_seconds -
-                            Math.max(0, totpNowMs - revealedRecord.revealedAt) /
-                              1000,
-                        ),
-                      )
-                    : null;
+                const liveTotpRemaining = liveTotpRemainingSeconds(
+                  secret,
+                  revealedRecord?.revealedAt,
+                  totpNowMs,
+                );
 
                 return (
                   <li

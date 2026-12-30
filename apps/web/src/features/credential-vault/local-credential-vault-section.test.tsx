@@ -1445,4 +1445,198 @@ describe("LocalCredentialVaultSection", () => {
     const editDialog = within(await screen.findByRole("dialog"));
     expect(editDialog.getByLabelText("Phone")).toHaveValue("+1-555-0100");
   });
+
+  it("ignores a stale in-flight Reveal resolving after Save without cancelling an unrelated entry Reveal on Delete", async () => {
+    let resolveStaleReveal!: (secret: CredentialVaultRevealedSecret) => void;
+    const bridge = makeBridge();
+    vi.mocked(bridge.reveal)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStaleReveal = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        vault_ref: "vault_erp_prod",
+        kind: "login",
+        username: "alice@acme.com",
+        password: "OldStalePassword!11",
+        notes: "Initial ERP note",
+      });
+    vi.mocked(bridge.save).mockResolvedValueOnce(makeEntries()[0]!);
+
+    const view1 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridge} />,
+    );
+    await screen.findByText("ERP Production");
+
+    // 1. Start Reveal on ERP Production and hold its promise.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+
+    // 2. While Reveal is still pending, open Edit, update password, and Save.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    const editDialog = within(await screen.findByRole("dialog"));
+    fireEvent.change(editDialog.getByLabelText("Password"), {
+      target: { value: "NewRotatedPassword!99" },
+    });
+    fireEvent.click(editDialog.getByRole("button", { name: "Save encrypted" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(bridge.save).toHaveBeenCalledTimes(1);
+
+    // 3. Now resolve the earlier in-flight Reveal with the stale password.
+    resolveStaleReveal({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "OldStalePassword!11",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("OldStalePassword!11")).toBeNull();
+    view1.unmount();
+
+    // 4. Deleting an unrelated entry must NOT invalidate an in-flight Reveal for ERP Production.
+    let resolveErpReveal!: (secret: CredentialVaultRevealedSecret) => void;
+    const bridge2 = makeBridge();
+    vi.mocked(bridge2.reveal).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveErpReveal = resolve;
+        }),
+    );
+    vi.mocked(bridge2.list)
+      .mockResolvedValueOnce(makeEntries())
+      .mockResolvedValueOnce(
+        makeEntries().filter((e) => e.vault_ref !== "vault_github_2fa"),
+      );
+
+    const view2 = render(
+      <LocalCredentialVaultSection bridgeOverride={bridge2} />,
+    );
+    await screen.findByText("ERP Production");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    await waitFor(() => expect(bridge2.reveal).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete GitHub Authenticator" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Confirm delete GitHub Authenticator",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("GitHub Authenticator")).toBeNull(),
+    );
+
+    resolveErpReveal({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "StillValidReveal!77",
+    });
+    expect(await screen.findByText("StillValidReveal!77")).toBeVisible();
+    view2.unmount();
+  });
+
+  it("rejects contact entries with illegal Go contact keys while permitting valid custom snake_case keys", async () => {
+    const baseContact = makeEntries()[2]!;
+    const illegalKey49 = "x".repeat(49);
+    const illegalCases = [
+      {
+        vaultRef: "vault_contact_bad_hyphen",
+        title: "Illegal Hyphen Contact",
+        key: "bad-field",
+      },
+      {
+        vaultRef: "vault_contact_bad_len49",
+        title: "Illegal Long Key Contact",
+        key: illegalKey49,
+      },
+    ] as const;
+    const validCustomContact: CredentialVaultEntrySummary = {
+      ...baseContact,
+      vault_ref: "vault_contact_tax_id",
+      title: "Valid Custom Key Contact",
+      available_fields: ["email", "tax_id"],
+    };
+    const entries: CredentialVaultEntrySummary[] = [
+      ...illegalCases.map((item) => ({
+        ...baseContact,
+        vault_ref: item.vaultRef,
+        title: item.title,
+        available_fields: ["email", item.key],
+      })),
+      validCustomContact,
+    ];
+    const bridge = makeBridge(entries);
+    vi.mocked(bridge.reveal).mockImplementation(
+      async (vaultRef): Promise<CredentialVaultRevealedSecret> => {
+        const illegal = illegalCases.find((item) => item.vaultRef === vaultRef);
+        if (illegal) {
+          return {
+            vault_ref: vaultRef,
+            kind: "contact",
+            contact_fields: {
+              email: "contact@example.org",
+              [illegal.key]: "illegal-val",
+            },
+          };
+        }
+        return {
+          vault_ref: vaultRef,
+          kind: "contact",
+          contact_fields: {
+            email: "tax@example.org",
+            tax_id: "TX-998877",
+          },
+          notes: "Valid custom note",
+        };
+      },
+    );
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("Valid Custom Key Contact");
+
+    let revealCount = 0;
+    for (const item of illegalCases) {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Reveal ${item.title}` }),
+      );
+      revealCount += 1;
+      await waitFor(() =>
+        expect(bridge.reveal).toHaveBeenCalledTimes(revealCount),
+      );
+      expect(screen.queryByText("illegal-val")).toBeNull();
+      expect(screen.queryByText("contact@example.org")).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: `Edit ${item.title}` }),
+      );
+      revealCount += 1;
+      await waitFor(() =>
+        expect(bridge.reveal).toHaveBeenCalledTimes(revealCount),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    expect(bridge.save).not.toHaveBeenCalled();
+
+    // Valid custom key `tax_id` (matches ^[a-z0-9_]{1,48}$) still works end-to-end.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal Valid Custom Key Contact" }),
+    );
+    expect(await screen.findByText("TX-998877")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit Valid Custom Key Contact" }),
+    );
+    const editDialog = within(await screen.findByRole("dialog"));
+    expect(editDialog.getByLabelText("Email")).toHaveValue("tax@example.org");
+  });
 });

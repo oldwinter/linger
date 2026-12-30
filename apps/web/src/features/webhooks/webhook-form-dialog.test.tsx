@@ -20,6 +20,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { WebhookFormDialog } from "./webhook-form-dialog";
 import {
   buildWebhookFilterPatch,
+  normalizeEditableWebhookWhereRules,
   whereRulesToDrafts,
   type WebhookEndpoint,
   type WebhookWhereRule,
@@ -742,4 +743,378 @@ it("drops TeamHub-rejected rules (embedded NUL, >512 runes, >64 in-values, neste
     });
     view.unmount();
   }
+});
+
+it("blocks invalid user-edited or created webhook rules with a validation error instead of silently dropping them or dispatching server-invalid payloads", async () => {
+  const invalidEdits: readonly {
+    readonly label: string;
+    readonly rule: WebhookWhereRule;
+    readonly nextValue: string;
+  }[] = [
+    {
+      label: "long scalar",
+      rule: { op: "eq", path: "action", value: "opened" },
+      nextValue: "x".repeat(513),
+    },
+    {
+      label: "NUL",
+      rule: { op: "eq", path: "action", value: "opened" },
+      nextValue: "a\0b",
+    },
+    {
+      label: "long emoji",
+      rule: { op: "eq", path: "action", value: "opened" },
+      nextValue: "\u{1F600}".repeat(513),
+    },
+    {
+      label: "lone surrogate",
+      rule: { op: "eq", path: "action", value: "opened" },
+      nextValue: "x\uD800",
+    },
+    {
+      label: "65 in values",
+      rule: { op: "in", path: "code", values: ["a", "b"] },
+      nextValue: Array.from({ length: 65 }, (_, i) => `v${i}`).join(", "),
+    },
+  ];
+
+  // 1. Sole rule AND two-rule Edit must never emit PATCH or clear rules on invalid user edits.
+  for (const [idx, scenario] of invalidEdits.entries()) {
+    for (const withSibling of [false, true]) {
+      const runtime = createTestTeamHubRuntime();
+      const tenantId = runtime.seed.tenant.id;
+      const endpoint: WebhookEndpoint = {
+        id: `wh_invalid_edit_${idx}_${withSibling ? "pair" : "sole"}`,
+        tenant_id: tenantId,
+        name: `Edit Guard ${idx}`,
+        owner_actor_id: "actor-1",
+        adapter: "github",
+        enabled: true,
+        filters: {
+          where: withSibling
+            ? [scenario.rule, { op: "exists", path: "sender" }]
+            : [scenario.rule],
+        },
+        secret_epoch: 1,
+        rate_limit_per_hour: 200,
+        created_by_actor_id: "actor-1",
+        created_at: "2026-12-04T10:00:00Z",
+        updated_at: "2026-12-04T11:00:00Z",
+        ingest_path: `/hooks/v1/wh_invalid_edit_${idx}`,
+      };
+      const patches: Record<string, unknown>[] = [];
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+        items: [endpoint],
+      }));
+      runtime.server.on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/webhooks/{hookId}",
+        ({ body }) => {
+          patches.push(body as Record<string, unknown>);
+          return endpoint;
+        },
+      );
+
+      const view = render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <AutomationsWebhooksTab tenantId={tenantId} />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText(`Edit Guard ${idx}`)).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: `Edit Edit Guard ${idx}` }),
+      );
+      const dialog = within(
+        await screen.findByRole("dialog", { name: "Edit webhook" }),
+      );
+      const valueInput = dialog.getByLabelText("Value");
+      fireEvent.change(valueInput, { target: { value: scenario.nextValue } });
+      fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+
+      expect(await dialog.findByRole("alert")).toBeVisible();
+      expect(patches).toHaveLength(0);
+      expect(valueInput).toBeVisible();
+      view.unmount();
+    }
+  }
+
+  // 2. Invalid Create (513 chars, embedded NUL, lone surrogate) must not dispatch onCreate.
+  for (const badValue of ["x".repeat(513), "a\0b", "x\uD800"]) {
+    const runtime = createTestTeamHubRuntime();
+    const onCreate = vi.fn();
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <WebhookFormDialog
+          agents={[]}
+          api={runtime.client.api}
+          onClose={vi.fn()}
+          onCreate={onCreate}
+          rooms={[]}
+          tenantId={runtime.seed.tenant.id}
+        />
+      </QueryClientProvider>,
+    );
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Create inbound webhook" }),
+    );
+    fireEvent.change(dialog.getByLabelText("Endpoint name"), {
+      target: { value: "Invalid Create Hook" },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Add rule" }));
+    fireEvent.change(dialog.getByLabelText("JSON path"), {
+      target: { value: "code" },
+    });
+    fireEvent.change(dialog.getByLabelText("Value"), {
+      target: { value: badValue },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+
+    expect(await dialog.findByRole("alert")).toBeVisible();
+    expect(onCreate).not.toHaveBeenCalled();
+    view.unmount();
+  }
+
+  // 3. Adding a 33rd where rule must block Save instead of dispatching a server-invalid payload.
+  const runtime33 = createTestTeamHubRuntime();
+  const tenantId33 = runtime33.seed.tenant.id;
+  const thirtyTwoRules: WebhookWhereRule[] = Array.from(
+    { length: 32 },
+    (_, i) => ({ op: "exists", path: `field_${i}` }),
+  );
+  const endpoint33: WebhookEndpoint = {
+    id: "wh_33_rules",
+    tenant_id: tenantId33,
+    name: "Max Rules Hook",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: true,
+    filters: { where: thirtyTwoRules },
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_33_rules",
+  };
+  const onUpdate33 = vi.fn();
+  const view33 = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <WebhookFormDialog
+        agents={[]}
+        api={runtime33.client.api}
+        editing={endpoint33}
+        onClose={vi.fn()}
+        onUpdate={onUpdate33}
+        rooms={[]}
+        tenantId={tenantId33}
+      />
+    </QueryClientProvider>,
+  );
+  const dialog33 = within(
+    await screen.findByRole("dialog", { name: "Edit webhook" }),
+  );
+  fireEvent.click(dialog33.getByRole("button", { name: "Add rule" }));
+  const allPaths = dialog33.getAllByLabelText("JSON path");
+  fireEvent.change(allPaths[32]!, { target: { value: "extra_rule" } });
+  const allValues = dialog33.getAllByLabelText("Value");
+  fireEvent.change(allValues[allValues.length - 1]!, {
+    target: { value: "ok" },
+  });
+  fireEvent.click(dialog33.getByRole("button", { name: "Save changes" }));
+  expect(await dialog33.findByRole("alert")).toBeVisible();
+  expect(onUpdate33).not.toHaveBeenCalled();
+  view33.unmount();
+});
+
+it("retains distinct operands across header/body path crossings, preserves tiny decimals, normalizes op aliases, and omits invalid-path chips", async () => {
+  // 1. Operator aliases match TeamHub normalizeWhereOp.
+  expect(
+    normalizeEditableWebhookWhereRules([
+      { op: "=", path: "action", value: "opened" },
+      { op: "!=", path: "state", value: "closed" },
+      { op: " EQ ", path: "code", value: 1 },
+      { op: "!exists", path: "sender" },
+    ]),
+  ).toEqual([
+    { op: "eq", path: "action", value: "opened" },
+    { op: "neq", path: "state", value: "closed" },
+    { op: "eq", path: "code", value: 1 },
+    { op: "not_exists", path: "sender" },
+  ]);
+
+  // 2. Header <-> body path crossing retains distinct comma/blank operands.
+  const crossings: readonly {
+    readonly fromRule: WebhookWhereRule;
+    readonly nextPath: string;
+    readonly expectedValues: readonly (string | number | boolean)[];
+  }[] = [
+    {
+      fromRule: {
+        op: "in",
+        path: "list",
+        values: ["a,b", "c", false, true, 0, 1.25, "true"],
+      },
+      nextPath: "headers.x-list",
+      expectedValues: ["a,b", "c", "false", "true", "0", "1.25", "true"],
+    },
+    {
+      fromRule: {
+        op: "in",
+        path: "headers.x-list",
+        values: ["a,b", "true", "1"],
+      },
+      nextPath: "list",
+      expectedValues: ["a,b", true, 1],
+    },
+    {
+      fromRule: { op: "in", path: "code", values: ["", 1, false] },
+      nextPath: "headers.x-code",
+      expectedValues: ["", "1", "false"],
+    },
+  ];
+  for (const [idx, crossing] of crossings.entries()) {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const endpoint: WebhookEndpoint = {
+      id: `wh_cross_${idx}`,
+      tenant_id: tenantId,
+      name: `Cross ${idx}`,
+      owner_actor_id: "actor-1",
+      adapter: "github",
+      enabled: true,
+      filters: { where: [crossing.fromRule] },
+      secret_epoch: 1,
+      rate_limit_per_hour: 200,
+      created_by_actor_id: "actor-1",
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T11:00:00Z",
+      ingest_path: `/hooks/v1/wh_cross_${idx}`,
+    };
+    const onUpdate = vi.fn();
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <WebhookFormDialog
+          agents={[]}
+          api={runtime.client.api}
+          editing={endpoint}
+          onClose={vi.fn()}
+          onUpdate={onUpdate}
+          rooms={[]}
+          tenantId={tenantId}
+        />
+      </QueryClientProvider>,
+    );
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Edit webhook" }),
+    );
+    fireEvent.change(dialog.getByLabelText("JSON path"), {
+      target: { value: crossing.nextPath },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(onUpdate.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({
+        filter_patch: {
+          where: [
+            {
+              op: "in",
+              path: crossing.nextPath,
+              values: crossing.expectedValues,
+            },
+          ],
+        },
+      }),
+    );
+    view.unmount();
+  }
+
+  // 3. Server-valid tiny decimal (0.1e-308 -> 1e-309 in JS) survives quick removal,
+  // and malformed non-empty path `invalid..path` renders no removal chip.
+  const runtimeCard = createTestTeamHubRuntime();
+  const tenantIdCard = runtimeCard.seed.tenant.id;
+  const tinyRule: WebhookWhereRule = { op: "eq", path: "code", value: 1e-309 };
+  const endpointCard: WebhookEndpoint = {
+    id: "wh_tiny_and_bad_path",
+    tenant_id: tenantIdCard,
+    name: "Tiny Decimal Hook",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: true,
+    filters: {
+      where: [
+        { op: "eq", path: "action", value: "opened" },
+        tinyRule,
+        { op: "eq", path: "invalid..path", value: "x" },
+      ],
+    },
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_tiny_and_bad_path",
+  };
+  const patches: Record<string, unknown>[] = [];
+  runtimeCard.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [endpointCard],
+  }));
+  runtimeCard.server.on(
+    "PATCH",
+    "/v0/tenants/{tenantId}/webhooks/{hookId}",
+    ({ body }) => {
+      patches.push(body as Record<string, unknown>);
+      return { ...endpointCard, filters: { where: [tinyRule] } };
+    },
+  );
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtimeCard}>
+        <MemoryRouter>
+          <AutomationsWebhooksTab tenantId={tenantIdCard} />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText("Tiny Decimal Hook")).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Remove rule invalid..path" }),
+  ).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Remove rule action" }));
+  const confirmDialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(confirmDialog.getByRole("button", { name: "Remove rule" }));
+
+  await waitFor(() => expect(patches).toHaveLength(1));
+  expect(patches[0]).toEqual({
+    filter_patch: {
+      where: [tinyRule],
+    },
+  });
 });

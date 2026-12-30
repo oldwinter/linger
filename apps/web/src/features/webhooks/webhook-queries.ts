@@ -76,9 +76,10 @@ export const MAX_RATE_LIMIT_PER_HOUR = 10_000;
 const PATH_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
 const MAX_PATH_DEPTH = 8;
 const MAX_PATH_LENGTH = 128;
-const MAX_WHERE_VALUES_LEN = 64;
+export const MAX_WHERE_RULES = 32;
+export const MAX_PICK_PATHS = 64;
+export const MAX_WHERE_VALUES_LEN = 64;
 const MAX_WHERE_VALUE_RUNES = 512;
-const MAX_EXACT_DECIMAL_EXPONENT = 308;
 
 export function webhooksQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "webhooks"] as const;
@@ -244,21 +245,28 @@ function isValidWhereString(value: string): boolean {
   return true;
 }
 
-function isSafeWebhookNumber(value: number): boolean {
-  if (!Number.isFinite(value)) return false;
-  const literal = String(value);
-  const expIdx = literal.search(/[eE]/u);
-  if (expIdx >= 0) {
-    const exp = Number.parseInt(literal.slice(expIdx + 1), 10);
-    if (
-      !Number.isFinite(exp) ||
-      exp < -MAX_EXACT_DECIMAL_EXPONENT ||
-      exp > MAX_EXACT_DECIMAL_EXPONENT
-    ) {
-      return false;
-    }
+/** Validates and canonicalizes a `where` operator matching TeamHub's `normalizeWhereOp`. */
+export function normalizeWebhookWhereOp(raw: unknown): WebhookWhereOp | null {
+  if (typeof raw !== "string") return null;
+  switch (raw.trim().toLowerCase()) {
+    case "eq":
+    case "=":
+      return "eq";
+    case "neq":
+    case "!=":
+      return "neq";
+    case "in":
+      return "in";
+    case "contains":
+      return "contains";
+    case "exists":
+      return "exists";
+    case "not_exists":
+    case "!exists":
+      return "not_exists";
+    default:
+      return null;
   }
-  return true;
 }
 
 /** Validates a webhook `where` scalar matching TeamHub's `validWhereScalar`. */
@@ -266,7 +274,7 @@ export function isValidWhereScalar(
   value: unknown,
 ): value is string | number | boolean {
   if (typeof value === "boolean") return true;
-  if (typeof value === "number") return isSafeWebhookNumber(value);
+  if (typeof value === "number") return Number.isFinite(value);
   if (typeof value === "string") return isValidWhereString(value);
   return false;
 }
@@ -287,25 +295,22 @@ function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
     readonly value?: unknown;
     readonly values?: unknown;
   };
-  if (typeof record.path !== "string" || typeof record.op !== "string") {
-    return false;
-  }
+  if (typeof record.path !== "string") return false;
   if (
-    isHeaderFilterPath(record.path) &&
+    record.path.trim().length > 0 &&
     normalizeWebhookWherePath(record.path) === null
   ) {
     return false;
   }
-  if (!(WEBHOOK_WHERE_OPS as readonly string[]).includes(record.op)) {
-    return false;
-  }
-  if (record.op === "exists" || record.op === "not_exists") {
+  const op = normalizeWebhookWhereOp(record.op);
+  if (!op) return false;
+  if (op === "exists" || op === "not_exists") {
     return (
       (record.value === undefined || record.value === null) &&
       hasNoWhereValues(record.values)
     );
   }
-  if (record.op === "in") {
+  if (op === "in") {
     return (
       (record.value === undefined || record.value === null) &&
       Array.isArray(record.values) &&
@@ -320,7 +325,21 @@ function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
 /** Drops null, unknown-operator, or server-invalid where-filter entries. */
 export function normalizeWebhookWhereRules(rules: unknown): WebhookWhereRule[] {
   if (!Array.isArray(rules)) return [];
-  return rules.filter(isValidWebhookWhereRule);
+  const normalized: WebhookWhereRule[] = [];
+  for (const rule of rules) {
+    if (!isValidWebhookWhereRule(rule)) continue;
+    const op = normalizeWebhookWhereOp(rule.op);
+    if (!op) continue;
+    const canonicalPath =
+      rule.path.trim().length > 0
+        ? normalizeWebhookWherePath(rule.path)
+        : rule.path;
+    if (canonicalPath === null) continue;
+    normalized.push(
+      canonicalizeWhereRule({ ...rule, op, path: canonicalPath }),
+    );
+  }
+  return normalized;
 }
 
 /** Drops invalid-path entries as well and returns canonical rules for Edit/PATCH. */
@@ -331,9 +350,13 @@ export function normalizeEditableWebhookWhereRules(
   const normalized: WebhookWhereRule[] = [];
   for (const rule of rules) {
     if (!isValidWebhookWhereRule(rule)) continue;
+    const op = normalizeWebhookWhereOp(rule.op);
+    if (!op) continue;
     const canonicalPath = normalizeWebhookWherePath(rule.path);
     if (!canonicalPath) continue;
-    normalized.push(canonicalizeWhereRule({ ...rule, path: canonicalPath }));
+    normalized.push(
+      canonicalizeWhereRule({ ...rule, op, path: canonicalPath }),
+    );
   }
   return normalized;
 }
@@ -345,22 +368,25 @@ export function normalizeWebhookPickFields(pick: unknown): string[] {
 }
 
 function canonicalizeWhereRule(rule: WebhookWhereRule): WebhookWhereRule {
+  const op = normalizeWebhookWhereOp(rule.op) ?? rule.op;
   const path =
     typeof rule.path === "string"
-      ? (normalizeWebhookWherePath(rule.path) ?? rule.path.trim())
+      ? rule.path.trim().length > 0
+        ? (normalizeWebhookWherePath(rule.path) ?? rule.path.trim())
+        : rule.path
       : "";
-  if (rule.op === "exists" || rule.op === "not_exists") {
-    return { op: rule.op, path };
+  if (op === "exists" || op === "not_exists") {
+    return { op, path };
   }
-  if (rule.op === "in") {
+  if (op === "in") {
     return {
-      op: rule.op,
+      op,
       path,
       values: Array.isArray(rule.values) ? [...rule.values] : [],
     };
   }
   return {
-    op: rule.op,
+    op,
     path,
     value: rule.value,
   };
