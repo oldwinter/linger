@@ -331,6 +331,9 @@ export function createHybridRouterApp(
     }
   });
 
+  // Authoritative host runtime control plane (strictly gated by the
+  // node-services-internal bearer credential in mountLocalAiLabRoutes).
+  // Trusted host callers may update availability and explicit privacy settings.
   app.put(`${prefix}/availability`, async (context) => {
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
@@ -434,6 +437,9 @@ export function createHybridRouterApp(
     }
   });
 
+  // Seam 4B availability/arbiter push telemetry channel (loopback + optional
+  // bearer token). Host security posture is floored monotonically inside
+  // publishAvailabilityEvent so pushed events can never weaken airgap/strict.
   app.post(`${prefix}/availability-events`, async (context) => {
     const auth = authorizeAvailabilityEventRequest(context.req.raw, {
       ...(services.availabilityEventToken !== undefined

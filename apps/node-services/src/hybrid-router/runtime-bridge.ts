@@ -379,7 +379,11 @@ export class HybridRouterRuntimeBridge {
     this.#suppressDirectOrderingHook = true;
     let snapshot: LocalRuntimeAvailabilitySnapshot;
     try {
-      snapshot = this.updateAvailability(eventToAvailabilityPatch(event));
+      // Push telemetry events enforce a monotonic host security floor: they may
+      // tighten posture, never weaken host airGapped or privacyAirlockMode.
+      snapshot = this.updateAvailability(
+        eventToAvailabilityPatch(event, this.getPrivacyPosture()),
+      );
     } finally {
       this.#suppressDirectOrderingHook = false;
     }

@@ -257,9 +257,28 @@ export function resolvePrivacyModePair(
   return { enabled: currentEnabled, mode: currentMode };
 }
 
+/**
+ * Maps a validated push availability event to a runtime availability patch.
+ * When `hostPosture` is provided, privacy posture fields are clamped via
+ * `enforceMonotonicPrivacyPosture` so pushed availability telemetry can tighten
+ * but never weaken the host's security floor.
+ */
 export function eventToAvailabilityPatch(
   event: ValidatedAvailabilityPushEvent,
+  hostPosture?: {
+    readonly airGapped: boolean;
+    readonly privacyAirlockMode: PrivacyAirlockRoutingMode;
+    readonly privacyAirlockEnabled: boolean;
+  },
 ): LocalRuntimeAvailabilityPatch {
+  const hasPrivacyField =
+    event.privacyAirlockEnabled !== undefined ||
+    event.privacyAirlockMode !== undefined ||
+    event.airGapped !== undefined;
+  const effectivePrivacy =
+    hasPrivacyField && hostPosture !== undefined
+      ? enforceMonotonicPrivacyPosture(hostPosture, event)
+      : undefined;
   return {
     ...(event.localModelAvailable !== undefined
       ? { localModelAvailable: event.localModelAvailable }
@@ -267,13 +286,23 @@ export function eventToAvailabilityPatch(
     ...(event.memoryArbiterYielded !== undefined
       ? { memoryArbiterYielded: event.memoryArbiterYielded }
       : {}),
-    ...(event.privacyAirlockEnabled !== undefined
-      ? { privacyAirlockEnabled: event.privacyAirlockEnabled }
-      : {}),
-    ...(event.privacyAirlockMode !== undefined
-      ? { privacyAirlockMode: event.privacyAirlockMode }
-      : {}),
-    ...(event.airGapped !== undefined ? { airGapped: event.airGapped } : {}),
+    ...(effectivePrivacy !== undefined
+      ? {
+          privacyAirlockEnabled: effectivePrivacy.privacyAirlockEnabled,
+          privacyAirlockMode: effectivePrivacy.privacyAirlockMode,
+          airGapped: effectivePrivacy.airGapped,
+        }
+      : {
+          ...(event.privacyAirlockEnabled !== undefined
+            ? { privacyAirlockEnabled: event.privacyAirlockEnabled }
+            : {}),
+          ...(event.privacyAirlockMode !== undefined
+            ? { privacyAirlockMode: event.privacyAirlockMode }
+            : {}),
+          ...(event.airGapped !== undefined
+            ? { airGapped: event.airGapped }
+            : {}),
+        }),
     ...(event.activeLocalModelId !== undefined
       ? { activeLocalModelId: event.activeLocalModelId }
       : {}),
@@ -626,7 +655,18 @@ export class AvailabilityOrderingGuard {
       (this.#pushedGeneration === null ||
         event.generation > this.#pushedGeneration);
 
-    if (!restartedEpoch) {
+    if (restartedEpoch) {
+      if (this.#lastEventSeq !== null && event.eventSeq === undefined) {
+        return { accept: false, staleReason: "unsequenced_event" };
+      }
+      if (
+        (this.#pushedGeneration !== null || this.#hasExplicitTimestamp) &&
+        event.eventSeq === undefined &&
+        event.updatedAtMs === undefined
+      ) {
+        return { accept: false, staleReason: "unsequenced_event" };
+      }
+    } else {
       if (event.eventSeq !== undefined) {
         if (
           this.#lastEventSeq !== null &&
