@@ -3632,14 +3632,173 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
     }
   };
 
-  for (const scenario of [
+  // Full 24-combination matrix ({300, 305} x {1, 3} x {simple, expert} x {web-top, desktop-bottom, user-bottom})
+  // in 6 fast browser contexts, proving >= 50px timeline, failed-state Jump-to-Latest <= 1px without opening sidebar,
+  // draft preservation, Retry recovery (503 -> 201), Remove recovery, and Send recovery (POST /messages).
+  for (const combo of [
     {
-      arrivalCount: 1,
-      height: 300,
+      desktopChrome: false,
       interfaceMode: "simple",
-      label: "420x300-simple-web-top-1alert-short",
-      verifyRetryAndRemove: true,
+      label: "simple-web-top",
+      notificationPosition: "top-right",
     },
+    {
+      desktopChrome: "inset",
+      interfaceMode: "simple",
+      label: "simple-desktop-bottom",
+      notificationPosition: "top-right",
+    },
+    {
+      desktopChrome: false,
+      interfaceMode: "simple",
+      label: "simple-user-bottom",
+      notificationPosition: "bottom",
+    },
+    {
+      desktopChrome: false,
+      interfaceMode: "expert",
+      label: "expert-web-top",
+      notificationPosition: "top-right",
+    },
+    {
+      desktopChrome: "inset",
+      interfaceMode: "expert",
+      label: "expert-desktop-bottom",
+      notificationPosition: "top-right",
+    },
+    {
+      desktopChrome: false,
+      interfaceMode: "expert",
+      label: "expert-user-bottom",
+      notificationPosition: "bottom",
+    },
+  ]) {
+    backend.resetBaseline();
+    backend.resetPosts();
+    backend.setUploadFailure(null);
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      desktopChrome: combo.desktopChrome,
+      interfaceMode: combo.interfaceMode,
+      notificationPosition: combo.notificationPosition,
+      viewport: { height: 300, width: 420 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill("x");
+      backend.pushArrivals(`r12-24-${combo.label}-1`, 1);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      backend.setUploadFailure("Synthetic offline");
+      await selectFileViaRealChooser(
+        page,
+        combo.interfaceMode,
+        "synth-503.png",
+        SYNTH_RECT_PNG_REPLACEMENT_BUFFER,
+      );
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(1, { timeout: 10_000 });
+
+      for (const alertPhase of [1, 3]) {
+        if (alertPhase === 3) {
+          backend.pushArrivals(`r12-24-${combo.label}-extra`, 2);
+          await page.waitForTimeout(250);
+        }
+        for (const h of [300, 305]) {
+          await page.setViewportSize({ height: h, width: 420 });
+          await page.evaluate(() => {
+            const tl = document.querySelector(".room-timeline");
+            if (tl) {
+              tl.scrollTop = 0;
+              tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+            }
+          });
+          await expect(page.locator("button[data-agent-working]")).toBeVisible({
+            timeout: 5_000,
+          });
+          await page.waitForTimeout(200);
+          const tag = `${combo.label}-${h}-${alertPhase}alerts`;
+          const failed = await probeUploadFailureState(page);
+          assert.ok(
+            failed.timelineHeight >= 50,
+            `${tag}: timeline < 50px (${JSON.stringify(failed)})`,
+          );
+          assert.ok(
+            failed.taHeight >= failed.taLineHeight && failed.taValue === "x",
+            `${tag}: textarea/draft regressed (${JSON.stringify(failed)})`,
+          );
+          assert.ok(
+            failed.jump &&
+              failed.jump.visFrac === 1 &&
+              failed.jump.hitsSelf === true &&
+              failed.jump.top >= failed.headerBottom,
+            `${tag}: Jump-to-Latest occluded (${JSON.stringify(failed)})`,
+          );
+          await page.mouse.click(failed.jump.cx, failed.jump.cy);
+          await expect(page.locator("button[data-agent-working]")).toBeHidden({
+            timeout: 5_000,
+          });
+          await expect
+            .poll(
+              async () => (await probeUploadFailureState(page)).timelineDist,
+              { timeout: 5_000 },
+            )
+            .toBeLessThanOrEqual(1);
+          assert.equal(
+            (await probeUploadFailureState(page)).sidebarOpen,
+            false,
+            `${tag}: Jump-to-Latest click opened sidebar`,
+          );
+        }
+      }
+
+      // Keyboard Retry recovery (503 -> 201), Remove recovery, and real Send recovery (POST /messages)
+      backend.setUploadFailure(null);
+      const retryBtn = page
+        .locator('.message-composer-box [data-attachment-failed="true"] button')
+        .first();
+      await retryBtn.focus();
+      await page.keyboard.press("Enter");
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toHaveCount(1, { timeout: 10_000 });
+      await expect(
+        page.locator(
+          '.message-composer-box [data-composer-attachment-error="true"]',
+        ),
+      ).toHaveCount(0, { timeout: 5_000 });
+
+      // Remove attachment cleanly via hover + natural click and send draft "x" to prove Send recovers
+      const imgItem = page
+        .locator('.message-composer-box [role="region"] > div')
+        .first();
+      await imgItem.hover();
+      await page.waitForTimeout(120);
+      const rmBox = await imgItem.locator("button").last().boundingBox();
+      await page.mouse.click(
+        rmBox.x + rmBox.width / 2,
+        rmBox.y + rmBox.height / 2,
+      );
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toHaveCount(0, { timeout: 5_000 });
+      const postsBefore = backend.getPosts().length;
+      const sendBtn = page.getByTestId("composer-send-button");
+      await expect(sendBtn).toBeEnabled({ timeout: 5_000 });
+      await sendBtn.click();
+      await expect
+        .poll(() => backend.getPosts().length, { timeout: 5_000 })
+        .toBe(postsBefore + 1);
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
+    }
+  }
+
+  for (const scenario of [
     {
       arrivalCount: 3,
       errorMessage: LONG_SYNTH_503_ERROR,
@@ -3647,12 +3806,6 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
       interfaceMode: "simple",
       label: "420x300-simple-web-top-3alerts-long",
       verifyRetryAndRemove: true,
-    },
-    {
-      arrivalCount: 1,
-      height: 305,
-      interfaceMode: "simple",
-      label: "420x305-simple-web-top-1alert",
     },
     {
       arrivalCount: 1,
@@ -3683,41 +3836,615 @@ test("420x300 safe-slot keeps Send, Attach, header, scroll, keyboard send, and p
       replaceTwoToOneToTwo: true,
       verifyRetryAndRemove: true,
     },
-    {
-      arrivalCount: 1,
-      height: 300,
-      interfaceMode: "expert",
-      label: "420x300-expert-web-top-1alert",
-    },
-    {
-      arrivalCount: 3,
-      desktopChrome: "inset",
-      height: 300,
-      interfaceMode: "expert",
-      label: "420x300-expert-desktop-bottom-3alerts",
-    },
-    {
-      arrivalCount: 3,
-      height: 300,
-      interfaceMode: "expert",
-      label: "420x300-expert-user-bottom-3alerts",
-      notificationPosition: "bottom",
-    },
-    {
-      arrivalCount: 3,
-      desktopChrome: "inset",
-      height: 300,
-      interfaceMode: "simple",
-      label: "420x300-simple-desktop-bottom-3alerts",
-    },
-    {
-      arrivalCount: 3,
-      height: 300,
-      interfaceMode: "simple",
-      label: "420x300-simple-user-bottom-3alerts",
-      notificationPosition: "bottom",
-    },
   ]) {
     await runUploadFailureScenario(scenario);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 14. R12 Regressions: Per-item AX descriptions, multi-failure width & focus
+  //     horizontal reveal, and alert natural-height re-measurement on text/width
+  // ---------------------------------------------------------------------------
+  const ZH_RETRY_PREFIX = "\u91cd\u65b0\u4e0a\u4f20";
+  const ZH_REMOVE_PREFIX = "\u79fb\u9664";
+  const ZH_COLON = "\uff1a";
+
+  const getAxRetryButtons = async (page) => {
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+      return nodes
+        .filter(
+          (n) =>
+            n.role?.value === "button" &&
+            typeof n.name?.value === "string" &&
+            n.name.value.startsWith(ZH_RETRY_PREFIX),
+        )
+        .map((n) => ({
+          description: n.description?.value ?? null,
+          name: n.name?.value ?? null,
+        }));
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  };
+
+  const inspectStripControls = (page) =>
+    page.evaluate(() => {
+      const region = document.querySelector(
+        '.message-composer-box [role="region"]',
+      );
+      const rRect = region?.getBoundingClientRect();
+      const inspect = (el) => {
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        let left = Math.max(0, b.left);
+        let top = Math.max(0, b.top);
+        let right = Math.min(window.innerWidth, b.right);
+        let bottom = Math.min(window.innerHeight, b.bottom);
+        if (rRect && region?.contains(el)) {
+          left = Math.max(left, rRect.left);
+          top = Math.max(top, rRect.top);
+          right = Math.min(right, rRect.right);
+          bottom = Math.min(bottom, rRect.bottom);
+        }
+        const visW = Math.max(0, right - left);
+        const visH = Math.max(0, bottom - top);
+        const area = Math.max(1, b.width * b.height);
+        const cx = Math.round(b.left + b.width / 2);
+        const cy = Math.round(b.top + b.height / 2);
+        const hit =
+          cx >= 0 &&
+          cy >= 0 &&
+          cx < window.innerWidth &&
+          cy < window.innerHeight
+            ? document.elementFromPoint(cx, cy)
+            : null;
+        return {
+          ariaLabel: el.getAttribute("aria-label"),
+          cx,
+          cy,
+          hitsSelf: Boolean(hit && (hit === el || el.contains(hit))),
+          visFrac: Math.round(((visW * visH) / area) * 10000) / 10000,
+        };
+      };
+      const tl = document.querySelector(".room-timeline");
+      return {
+        active:
+          document.activeElement instanceof HTMLElement
+            ? inspect(document.activeElement)
+            : null,
+        buttons: region
+          ? Array.from(region.querySelectorAll("button")).map(inspect)
+          : [],
+        regionClientWidth: region ? Math.round(region.clientWidth) : 0,
+        regionScrollLeft: region ? Math.round(region.scrollLeft) : 0,
+        regionScrollWidth: region ? Math.round(region.scrollWidth) : 0,
+        timelineScrollTop: tl ? Math.round(tl.scrollTop) : 0,
+        windowScrollY: Math.round(window.scrollY),
+      };
+    });
+
+  // R12-1 (P2-1): Distinct AX descriptions per failed upload, cleared on retry/remove/replace
+  {
+    backend.resetBaseline();
+    backend.setUploadFailure(null);
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      interfaceMode: "simple",
+      viewport: { height: 300, width: 420 },
+    });
+    try {
+      await page.locator(".room-composer-dock textarea").first().fill("x");
+      backend.pushArrivals("r12-ax", 1);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      backend.setUploadFailure("Offline A");
+      await selectFileViaRealChooser(
+        page,
+        "simple",
+        "r1.png",
+        SYNTH_RECT_PNG_BUFFER,
+      );
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(1, { timeout: 10_000 });
+
+      backend.setUploadFailure("Quota B");
+      await selectFileViaRealChooser(
+        page,
+        "simple",
+        "r2.png",
+        SYNTH_RECT_PNG_ALT_BUFFER,
+      );
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(2, { timeout: 10_000 });
+      await page.waitForTimeout(250);
+
+      const ax = await getAxRetryButtons(page);
+      assert.deepEqual(ax, [
+        {
+          description: `r1.png${ZH_COLON}Offline A`,
+          name: `${ZH_RETRY_PREFIX} r1.png`,
+        },
+        {
+          description: `r2.png${ZH_COLON}Quota B`,
+          name: `${ZH_RETRY_PREFIX} r2.png`,
+        },
+      ]);
+      const globalAlert = page.locator(
+        '.message-composer-box [data-composer-attachment-error="true"]',
+      );
+      await expect(globalAlert).toHaveText(`r1.png${ZH_COLON}Offline A`);
+
+      // Retry r1.png to success -> r1 loses failed description, r2 retains Quota B
+      backend.setUploadFailure(null);
+      await page
+        .locator(
+          `.message-composer-box button[aria-label="${ZH_RETRY_PREFIX} r1.png"]`,
+        )
+        .click();
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toHaveCount(1, { timeout: 10_000 });
+      assert.deepEqual(await getAxRetryButtons(page), [
+        {
+          description: `r2.png${ZH_COLON}Quota B`,
+          name: `${ZH_RETRY_PREFIX} r2.png`,
+        },
+      ]);
+      await expect(globalAlert).toHaveText(`r2.png${ZH_COLON}Quota B`);
+
+      // Remove r2.png -> zero failed AX descriptions and zero global alert
+      await page
+        .locator(
+          `.message-composer-box button[aria-label="${ZH_REMOVE_PREFIX} r2.png"]`,
+        )
+        .click();
+      assert.deepEqual(await getAxRetryButtons(page), []);
+      await expect(globalAlert).toHaveCount(0, { timeout: 5_000 });
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
+    }
+  }
+
+  // R12-2 (P2-2): Two ~260-char failures (420x300 Simple & 420x305 Expert) + 2 OK + 1 fail + 3 long failures
+  const ERR_260_A =
+    "Upload gateway 503 for r1: upstream attachment object storage timed out while verifying multipart checksum across edge relay node alpha-01; retry after transient saturation clears or remove this image to continue drafting immediately without blocking room timeline controls.";
+  const ERR_260_B =
+    "Upload quota 503 for r2: workspace attachment staging bucket reached burst concurrency limit on edge relay node beta-02; retry once pending multipart chunks settle or remove this attachment to keep keyboard navigation and jump-to-latest operable inside tight viewports.";
+  const ERR_260_C =
+    "Upload throttled 503 for r3: edge staging node gamma-03 rejected multipart upload due to burst cap; retry after backoff or remove this failed attachment while keeping previous attachments and jump-to-latest reachable without horizontal clipping or focus jumps.";
+
+  for (const cfg of [
+    { h: 300, im: "simple", label: "r12-2a-simple-420x300-2long" },
+    { h: 305, im: "expert", label: "r12-2b-expert-420x305-2long" },
+  ]) {
+    backend.resetBaseline();
+    backend.setUploadFailure(null);
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      interfaceMode: cfg.im,
+      viewport: { height: cfg.h, width: 420 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill("x");
+      await page.evaluate(() => {
+        const tl = document.querySelector(".room-timeline");
+        if (tl) {
+          tl.scrollTop = 0;
+          tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      });
+      backend.pushArrivals(cfg.label, 3);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      backend.setUploadFailure(ERR_260_A);
+      await selectFileViaRealChooser(
+        page,
+        cfg.im,
+        "r1.png",
+        SYNTH_RECT_PNG_BUFFER,
+      );
+      backend.setUploadFailure(ERR_260_B);
+      await selectFileViaRealChooser(
+        page,
+        cfg.im,
+        "r2.png",
+        SYNTH_RECT_PNG_ALT_BUFFER,
+      );
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(2, { timeout: 10_000 });
+      await page.waitForTimeout(250);
+
+      const initial = await inspectStripControls(page);
+      assert.ok(
+        initial.regionScrollWidth <= initial.regionClientWidth,
+        `${cfg.label}: 2 failed chips overflowed strip (${initial.regionScrollWidth}/${initial.regionClientWidth})`,
+      );
+      for (const btn of initial.buttons) {
+        assert.equal(
+          btn.visFrac,
+          1,
+          `${cfg.label}: button clipped (${JSON.stringify(btn)})`,
+        );
+        assert.equal(
+          btn.hitsSelf,
+          true,
+          `${cfg.label}: button occluded (${JSON.stringify(btn)})`,
+        );
+      }
+
+      // Real Shift+Tab x4 from textarea to r1 Retry & Tab x4 forward -> every control 100% visible, 0 outer scroll
+      await ta.focus();
+      for (let i = 0; i < 4; i += 1) {
+        await page.keyboard.press("Shift+Tab");
+        await page.waitForTimeout(60);
+        const st = await inspectStripControls(page);
+        assert.equal(
+          st.active?.visFrac,
+          1,
+          `${cfg.label}: Shift+Tab #${i + 1} clipped (${JSON.stringify(st.active)})`,
+        );
+        assert.equal(
+          st.active?.hitsSelf,
+          true,
+          `${cfg.label}: Shift+Tab #${i + 1} occluded (${JSON.stringify(st.active)})`,
+        );
+        assert.equal(st.timelineScrollTop, initial.timelineScrollTop);
+        assert.equal(st.windowScrollY, 0);
+      }
+      assert.equal(
+        (await inspectStripControls(page)).active?.ariaLabel,
+        `${ZH_RETRY_PREFIX} r1.png`,
+      );
+
+      // Space activates focused r1 Retry (503 -> 201), natural click removes r2
+      backend.setUploadFailure(null);
+      await page.keyboard.press("Space");
+      await expect(
+        page.locator('.message-composer-box [role="region"] img'),
+      ).toHaveCount(1, { timeout: 10_000 });
+      const afterRetry = await inspectStripControls(page);
+      const r2Rm = afterRetry.buttons.find(
+        (b) => b.ariaLabel === `${ZH_REMOVE_PREFIX} r2.png`,
+      );
+      assert.equal(r2Rm?.visFrac, 1);
+      assert.equal(r2Rm?.hitsSelf, true);
+      await page.mouse.click(r2Rm.cx, r2Rm.cy);
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(0, { timeout: 5_000 });
+
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
+    }
+  }
+
+  // R12-2C/2D: Overflowing strips (2 OK + 1 fail AND 3 long failures) -> Shift+Tab & Tab reveal EVERY item cleanly
+  for (const overflowKind of ["2ok-1fail", "3long-fail"]) {
+    backend.resetBaseline();
+    backend.setUploadFailure(null);
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      interfaceMode: "simple",
+      viewport: { height: 300, width: 420 },
+    });
+    try {
+      const ta = page.locator(".room-composer-dock textarea").first();
+      await ta.fill("x");
+      await page.evaluate(() => {
+        const tl = document.querySelector(".room-timeline");
+        if (tl) {
+          tl.scrollTop = 0;
+          tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      });
+      backend.pushArrivals(`r12-${overflowKind}`, 3);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      if (overflowKind === "2ok-1fail") {
+        backend.setUploadFailure(null);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "ok1.png",
+          SYNTH_RECT_PNG_BUFFER,
+        );
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "ok2.png",
+          SYNTH_RECT_PNG_ALT_BUFFER,
+        );
+        await expect(
+          page.locator('.message-composer-box [role="region"] img'),
+        ).toHaveCount(2, { timeout: 10_000 });
+        backend.setUploadFailure(ERR_260_B);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "fail3.png",
+          SYNTH_RECT_PNG_REPLACEMENT_BUFFER,
+        );
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toHaveCount(1, { timeout: 10_000 });
+      } else {
+        backend.setUploadFailure(ERR_260_A);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "r1.png",
+          SYNTH_RECT_PNG_BUFFER,
+        );
+        backend.setUploadFailure(ERR_260_B);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "r2.png",
+          SYNTH_RECT_PNG_ALT_BUFFER,
+        );
+        backend.setUploadFailure(ERR_260_C);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "r3.png",
+          SYNTH_RECT_PNG_REPLACEMENT_BUFFER,
+        );
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toHaveCount(3, { timeout: 10_000 });
+      }
+      await page.waitForTimeout(250);
+
+      const snap = await inspectStripControls(page);
+      assert.ok(
+        snap.regionScrollWidth > snap.regionClientWidth,
+        `${overflowKind}: expected real horizontal overflow`,
+      );
+      const totalButtons = snap.buttons.length;
+      await ta.focus();
+      for (let step = 1; step <= totalButtons; step += 1) {
+        await page.keyboard.press("Shift+Tab");
+        await page.waitForTimeout(60);
+        const st = await inspectStripControls(page);
+        assert.equal(
+          st.active?.visFrac,
+          1,
+          `${overflowKind}: Shift+Tab #${step} clipped (${JSON.stringify(st.active)})`,
+        );
+        assert.equal(
+          st.active?.hitsSelf,
+          true,
+          `${overflowKind}: Shift+Tab #${step} occluded (${JSON.stringify(st.active)})`,
+        );
+        assert.equal(st.timelineScrollTop, snap.timelineScrollTop);
+        assert.equal(st.windowScrollY, 0);
+      }
+      for (let step = 1; step < totalButtons; step += 1) {
+        await page.keyboard.press("Tab");
+        await page.waitForTimeout(60);
+        const st = await inspectStripControls(page);
+        assert.equal(
+          st.active?.visFrac,
+          1,
+          `${overflowKind}: Tab #${step} clipped (${JSON.stringify(st.active)})`,
+        );
+        assert.equal(
+          st.active?.hitsSelf,
+          true,
+          `${overflowKind}: Tab #${step} occluded (${JSON.stringify(st.active)})`,
+        );
+        assert.equal(st.timelineScrollTop, snap.timelineScrollTop);
+        assert.equal(st.windowScrollY, 0);
+      }
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
+    }
+  }
+
+  // R12-3 (P2-3): Error text change + resize 420x300 -> 420x340 restores 36px banner;
+  // 2083-char & unbroken token narrow -> 1280x800 matches direct 1280x800 and shrinks back cleanly.
+  {
+    backend.resetBaseline();
+    backend.setUploadFailure(null);
+    const { blockedOutbound, context, page, pageErrors } = await openRoom({
+      interfaceMode: "simple",
+      viewport: { height: 300, width: 420 },
+    });
+    try {
+      await page.locator(".room-composer-dock textarea").first().fill("x");
+      await page.evaluate(() => {
+        const tl = document.querySelector(".room-timeline");
+        if (tl) {
+          tl.scrollTop = 0;
+          tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      });
+      backend.pushArrivals("r12-3a", 3);
+      await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+
+      backend.setUploadFailure(`${"Transient server failure. ".repeat(9)}END`);
+      await selectFileViaRealChooser(
+        page,
+        "simple",
+        "r1.png",
+        SYNTH_RECT_PNG_BUFFER,
+      );
+      backend.setUploadFailure("Synthetic offline");
+      await selectFileViaRealChooser(
+        page,
+        "simple",
+        "r2.png",
+        SYNTH_RECT_PNG_ALT_BUFFER,
+      );
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(2, { timeout: 10_000 });
+
+      // Keyboard delete r1.png, then expand to 420x340 -> must restore standard 36px alert banner!
+      await page
+        .locator(
+          `.message-composer-box button[aria-label="${ZH_REMOVE_PREFIX} r1.png"]`,
+        )
+        .focus();
+      await page.keyboard.press("Enter");
+      await expect(
+        page.locator('.message-composer-box [data-attachment-failed="true"]'),
+      ).toHaveCount(1, { timeout: 5_000 });
+
+      await page.setViewportSize({ height: 340, width: 420 });
+      await page.waitForTimeout(350);
+      const restored = await probeUploadFailureState(page);
+      assert.equal(
+        restored.alertMode,
+        null,
+        `r12-3a: standard banner not restored after deleting r1 and resizing to 420x340 (${JSON.stringify(restored)})`,
+      );
+      assert.ok(
+        restored.alertHeight >= 34 && restored.alertHeight <= 40,
+        `r12-3a: expected ~36px banner, got ${restored.alertHeight}`,
+      );
+      assert.ok(restored.timelineHeight >= 50);
+      assert.equal(restored.jump?.hitsSelf, true);
+      assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+      assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+    } finally {
+      backend.setUploadFailure(null);
+      await context.close();
+    }
+  }
+
+  const ERR_2083 =
+    `${"Long diagnostic upload payload line explaining upstream gateway saturation and multipart chunk validation failure across relay nodes. ".repeat(16)}TAIL_2083_END`.slice(
+      0,
+      2083,
+    );
+  const ERR_UNBROKEN = `UNBROKEN_TOKEN_${"X".repeat(240)}_END`;
+  for (const longSpec of [
+    { err: ERR_2083, label: "r12-3b-2083chars" },
+    { err: ERR_UNBROKEN, label: "r12-3c-unbroken" },
+  ]) {
+    // Direct 1280x800 baseline
+    backend.resetBaseline();
+    let directAlertHeight;
+    {
+      const { context, page, pageErrors } = await openRoom({
+        interfaceMode: "simple",
+        viewport: { height: 800, width: 1280 },
+      });
+      try {
+        await page.locator(".room-composer-dock textarea").first().fill("x");
+        backend.setUploadFailure(longSpec.err);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "long.png",
+          SYNTH_RECT_PNG_BUFFER,
+        );
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toHaveCount(1, { timeout: 10_000 });
+        await page.waitForTimeout(250);
+        const st = await probeUploadFailureState(page);
+        assert.equal(st.alertMode, null);
+        directAlertHeight = st.alertHeight;
+        const overflowX = await page.evaluate(() => {
+          const el = document.querySelector(
+            '.message-composer-box [data-composer-attachment-error="true"]',
+          );
+          return el ? el.scrollWidth > el.clientWidth + 1 : false;
+        });
+        assert.equal(
+          overflowX,
+          false,
+          `${longSpec.label}: direct 1280x800 alert overflowed horizontally`,
+        );
+        assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+      } finally {
+        backend.setUploadFailure(null);
+        await context.close();
+      }
+    }
+
+    // Start 420x300 (3 alerts) -> expand 1280x800 -> shrink back 420x300
+    backend.resetBaseline();
+    {
+      const { blockedOutbound, context, page, pageErrors } = await openRoom({
+        interfaceMode: "simple",
+        viewport: { height: 300, width: 420 },
+      });
+      try {
+        await page.locator(".room-composer-dock textarea").first().fill("x");
+        await page.evaluate(() => {
+          const tl = document.querySelector(".room-timeline");
+          if (tl) {
+            tl.scrollTop = 0;
+            tl.dispatchEvent(new Event("scroll", { bubbles: true }));
+          }
+        });
+        backend.pushArrivals(longSpec.label, 3);
+        await expect(page.getByTestId("another-me-arrived-banner")).toBeVisible(
+          { timeout: 10_000 },
+        );
+        backend.setUploadFailure(longSpec.err);
+        await selectFileViaRealChooser(
+          page,
+          "simple",
+          "long.png",
+          SYNTH_RECT_PNG_BUFFER,
+        );
+        await expect(
+          page.locator('.message-composer-box [data-attachment-failed="true"]'),
+        ).toHaveCount(1, { timeout: 10_000 });
+        await page.waitForTimeout(250);
+        const narrow = await probeUploadFailureState(page);
+        assert.equal(narrow.alertMode, "inline-in-chip");
+        assert.ok(narrow.timelineHeight >= 50);
+        assert.equal(narrow.jump?.hitsSelf, true);
+
+        await page.setViewportSize({ height: 800, width: 1280 });
+        await page.waitForTimeout(350);
+        const wide = await probeUploadFailureState(page);
+        assert.equal(
+          wide.alertMode,
+          null,
+          `${longSpec.label}: stuck in compact mode after expanding to 1280x800`,
+        );
+        assert.ok(
+          Math.abs(wide.alertHeight - directAlertHeight) <= 1,
+          `${longSpec.label}: expanded 1280x800 height ${wide.alertHeight} !== direct ${directAlertHeight}`,
+        );
+
+        await page.setViewportSize({ height: 300, width: 420 });
+        await page.waitForTimeout(350);
+        const shrunk = await probeUploadFailureState(page);
+        assert.equal(shrunk.alertMode, "inline-in-chip");
+        assert.ok(shrunk.timelineHeight >= 50);
+        assert.equal(shrunk.jump?.hitsSelf, true);
+        assert.deepEqual(blockedOutbound, [], "Zero outbound network requests");
+        assert.deepEqual(pageErrors, [], "Zero uncaught page errors");
+      } finally {
+        backend.setUploadFailure(null);
+        await context.close();
+      }
+    }
   }
 });

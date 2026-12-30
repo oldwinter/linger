@@ -1484,4 +1484,246 @@ describe("useComposerTextarea vertical viewport resize sync (R5 P1-1)", () => {
     expect(inlineErrorText.style.display).toBe("none");
     expect(failedChip.style.maxWidth).toBe("");
   });
+
+  it("R12: allocates real strip width across failed chips, reveals focused overflow controls horizontally without outer scroll, and re-measures alert height on text or width change", () => {
+    let surfaceHeight = 300;
+    let boxWidth = 377;
+    let alertNaturalHeight = 144;
+    let alertMessage = `r1.png: ${"Transient server failure. ".repeat(9)}END`;
+    let chipCount = 2;
+
+    function MultiAlertHarness({
+      errorText,
+      failedCount,
+    }: {
+      errorText: string;
+      failedCount: number;
+    }) {
+      return (
+        <div className="app-shell" data-interface="simple">
+          <div className="app-work-surface" data-testid="r12-work">
+            <aside
+              className="another-me-arrived-safe-slot"
+              data-testid="r12-slot"
+            />
+            <div className="app-room-surface" data-testid="r12-room">
+              <header className="room-header" data-testid="r12-header" />
+              <div className="room-timeline" data-testid="r12-timeline" />
+              <div className="room-composer-dock" data-testid="r12-dock">
+                <TestComposerHost
+                  body="x"
+                  previewSlot={
+                    <>
+                      <p
+                        data-attachment-error-source="failed-upload"
+                        data-composer-attachment-error="true"
+                        data-testid="r12-alert"
+                        role="alert"
+                        style={{ marginBottom: "8px" }}
+                      >
+                        {errorText}
+                      </p>
+                      <div
+                        data-testid="r12-region"
+                        role="region"
+                        style={{
+                          columnGap: "8px",
+                          paddingLeft: "4px",
+                          paddingRight: "4px",
+                        }}
+                      >
+                        {Array.from({ length: failedCount }, (_, idx) => (
+                          <div
+                            data-attachment-failed="true"
+                            data-testid={`r12-chip-${idx}`}
+                            key={idx}
+                          >
+                            <button
+                              data-testid={`r12-retry-${idx}`}
+                              type="button"
+                            >
+                              <span>{`r${idx + 1}.png`}</span>
+                              <span
+                                data-attachment-inline-error="true"
+                                style={{ display: "none" }}
+                              >
+                                {" · error"}
+                              </span>
+                            </button>
+                            <button data-testid={`r12-rm-${idx}`} type="button">
+                              x
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const { getByTestId, rerender } = render(
+      <MultiAlertHarness errorText={alertMessage} failedCount={chipCount} />,
+    );
+    const work = getByTestId("r12-work");
+    const slot = getByTestId("r12-slot");
+    const room = getByTestId("r12-room");
+    const header = getByTestId("r12-header");
+    const timeline = getByTestId("r12-timeline");
+    const dock = getByTestId("r12-dock");
+    const alertEl = getByTestId("r12-alert");
+    const box = alertEl.closest<HTMLElement>(".message-composer-box")!;
+    const region = getByTestId("r12-region");
+    const textarea = screen.getByTestId<HTMLTextAreaElement>("composer-ta");
+
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      value: 26,
+    });
+    Object.defineProperty(region, "clientWidth", {
+      configurable: true,
+      get: () => boxWidth,
+    });
+    Object.defineProperty(region, "scrollWidth", {
+      configurable: true,
+      get: () => (chipCount >= 3 ? 528 : boxWidth),
+    });
+    vi.spyOn(work, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, surfaceHeight, boxWidth + 43),
+    );
+    vi.spyOn(slot, "getBoundingClientRect").mockReturnValue(rect(0, 45, 420));
+    vi.spyOn(room, "getBoundingClientRect").mockImplementation(() =>
+      rect(45, surfaceHeight - 45, boxWidth + 43),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockReturnValue(
+      rect(45, 56, 420),
+    );
+    vi.spyOn(box, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, 140, boxWidth),
+    );
+    vi.spyOn(region, "getBoundingClientRect").mockImplementation(() => ({
+      bottom: 195,
+      height: 35,
+      left: 21,
+      right: 21 + boxWidth,
+      toJSON: () => ({}),
+      top: 160,
+      width: boxWidth,
+      x: 21,
+      y: 160,
+    }));
+    vi.spyOn(alertEl, "getBoundingClientRect").mockImplementation(() => {
+      if (
+        alertEl.style.position === "absolute" &&
+        alertEl.style.height === "1px"
+      ) {
+        return rect(0, 1, 1);
+      }
+      // Natural in-flow OR out-of-flow probe (style.height === "auto")
+      return rect(0, alertNaturalHeight, boxWidth);
+    });
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 26;
+      const aH =
+        alertEl.style.position === "absolute" ? 0 : alertNaturalHeight + 8;
+      const pMb = region.style.marginBottom
+        ? Number.parseFloat(region.style.marginBottom)
+        : 8;
+      const total = 86 + aH + 35 + pMb + taH;
+      return rect(surfaceHeight - total, total, boxWidth + 43);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 26;
+      return rect(0, taH, boxWidth);
+    });
+
+    // 1) Two failed chips at 420x300 (377px strip) share width cleanly: floor((369 - 8)/2) = 180px each!
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBe(
+      "inline-in-chip",
+    );
+    expect(getByTestId("r12-chip-0").style.maxWidth).toBe("180px");
+    expect(getByTestId("r12-chip-1").style.maxWidth).toBe("180px");
+
+    // 2) Three failed chips overflow horizontally (168px floor); focusing a clipped left chip scrolls ONLY region.scrollLeft!
+    chipCount = 3;
+    rerender(
+      <MultiAlertHarness errorText={alertMessage} failedCount={chipCount} />,
+    );
+    fireEvent(window, new Event("resize"));
+    expect(getByTestId("r12-chip-0").style.maxWidth).toBe("168px");
+    region.scrollLeft = 150;
+    timeline.scrollTop = 120;
+    const chip0 = getByTestId("r12-chip-0");
+    const retry0 = getByTestId("r12-retry-0");
+    vi.spyOn(chip0, "getBoundingClientRect").mockImplementation(() => ({
+      bottom: 195,
+      height: 35,
+      left: 25 - region.scrollLeft,
+      right: 193 - region.scrollLeft,
+      toJSON: () => ({}),
+      top: 160,
+      width: 168,
+      x: 25 - region.scrollLeft,
+      y: 160,
+    }));
+    vi.spyOn(retry0, "getBoundingClientRect").mockImplementation(() => ({
+      bottom: 195,
+      height: 35,
+      left: 47 - region.scrollLeft,
+      right: 161 - region.scrollLeft,
+      toJSON: () => ({}),
+      top: 160,
+      width: 114,
+      x: 47 - region.scrollLeft,
+      y: 160,
+    }));
+    fireEvent.focusIn(retry0);
+    expect(region.scrollLeft).toBe(0);
+    expect(timeline.scrollTop).toBe(120);
+
+    // 3) Deleting first chip shrinks alert text to short 36px error; resizing 420x340 MUST re-measure and restore standard banner!
+    chipCount = 1;
+    alertMessage = "r2.png: Synthetic offline";
+    alertNaturalHeight = 36;
+    surfaceHeight = 340;
+    rerender(
+      <MultiAlertHarness errorText={alertMessage} failedCount={chipCount} />,
+    );
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBeNull();
+    expect(alertEl.style.position).toBe("");
+
+    // 4) Re-enter tight 420x300 with huge 2083-char error (640px narrow), then widen to 1280x800 (750px wide -> 324px tall):
+    // MUST re-measure for width change and restore standard banner, then re-compact on shrink back!
+    alertMessage = "long.png: 2083-char error";
+    alertNaturalHeight = 640;
+    surfaceHeight = 300;
+    boxWidth = 377;
+    rerender(
+      <MultiAlertHarness errorText={alertMessage} failedCount={chipCount} />,
+    );
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBe(
+      "inline-in-chip",
+    );
+
+    boxWidth = 750;
+    surfaceHeight = 800;
+    alertNaturalHeight = 324;
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBeNull();
+
+    boxWidth = 377;
+    surfaceHeight = 300;
+    alertNaturalHeight = 640;
+    fireEvent(window, new Event("resize"));
+    expect(alertEl.getAttribute("data-compact-error-mode")).toBe(
+      "inline-in-chip",
+    );
+  });
 });

@@ -1102,7 +1102,6 @@ function MessageComposerView({
         onRemove: controller.rearviewComposer.removeAttachedEntry,
       }
     : undefined;
-  const attachmentErrorId = useId();
   const effectiveAttachmentError =
     attachmentError ?? failedUploadMessage(selectedFiles, t);
   const compact =
@@ -1225,13 +1224,11 @@ function MessageComposerView({
           }
         />
         <AttachmentError
-          id={attachmentErrorId}
           message={effectiveAttachmentError}
           source={attachmentError ? "validation" : "failed-upload"}
         />
         <AttachmentPreviews
           attachments={selectedFiles}
-          errorId={effectiveAttachmentError ? attachmentErrorId : undefined}
           onRemove={removeAttachment}
           onRetry={retryAttachment}
         />
@@ -2366,21 +2363,18 @@ function failedUploadMessage(
 }
 
 function AttachmentError({
-  id,
   message,
   source = "failed-upload",
 }: {
-  id?: string;
   message: string | null;
   source?: "failed-upload" | "validation";
 }) {
   if (!message) return null;
   return (
     <p
-      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [border-radius:var(--app-control-radius-large)]"
+      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [overflow-wrap:anywhere] [border-radius:var(--app-control-radius-large)]"
       data-attachment-error-source={source}
       data-composer-attachment-error="true"
-      id={id}
       role="alert"
     >
       {message}
@@ -2552,12 +2546,10 @@ function ComposerToolbar({
 
 function AttachmentPreviews({
   attachments,
-  errorId,
   onRemove,
   onRetry,
 }: {
   attachments: ComposerAttachment[];
-  errorId?: string;
   onRemove: (attachment: ComposerAttachment) => void;
   onRetry: (attachment: ComposerAttachment) => void;
 }) {
@@ -2575,7 +2567,6 @@ function AttachmentPreviews({
       {attachments.map((attachment) => (
         <AttachmentPreview
           attachment={attachment}
-          errorId={errorId}
           key={attachment.clientId}
           onRemove={() => onRemove(attachment)}
           onRetry={() => onRetry(attachment)}
@@ -2587,18 +2578,24 @@ function AttachmentPreviews({
 
 function AttachmentPreview({
   attachment,
-  errorId,
   onRemove,
   onRetry,
 }: {
   attachment: ComposerAttachment;
-  errorId?: string;
   onRemove: () => void;
   onRetry: () => void;
 }) {
   const t = useT();
+  const failedErrorId = useId();
   const mediaAnnotation = useOptionalMediaAnnotationHost();
   const { file } = attachment;
+  const failedErrorText =
+    attachment.status === "failed"
+      ? t(composerMessages.fileError, {
+          error: attachment.error ?? t(composerMessages.uploadFailed),
+          name: file.name,
+        })
+      : undefined;
   const [previewOpen, setPreviewOpen] = useState(false);
   const [objectUrl, setObjectUrl] = useState<string>();
   const isImage = file.type.startsWith("image/");
@@ -2735,22 +2732,27 @@ function AttachmentPreview({
           </span>
         </div>
       ) : attachment.status === "failed" ? (
-        <button
-          aria-describedby={errorId}
-          aria-label={t(composerMessages.retryUpload, { name: file.name })}
-          className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
-          onClick={onRetry}
-          title={t(composerMessages.fileError, {
-            error: attachment.error ?? t(composerMessages.uploadFailed),
-            name: file.name,
-          })}
-          type="button"
-        >
-          <span>{file.name}</span>
-          <span data-attachment-inline-error="true" style={{ display: "none" }}>
-            {` · ${attachment.error ?? t(composerMessages.uploadFailed)}`}
+        <>
+          <button
+            aria-describedby={failedErrorId}
+            aria-label={t(composerMessages.retryUpload, { name: file.name })}
+            className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
+            onClick={onRetry}
+            title={failedErrorText}
+            type="button"
+          >
+            <span>{file.name}</span>
+            <span
+              data-attachment-inline-error="true"
+              style={{ display: "none" }}
+            >
+              {` · ${attachment.error ?? t(composerMessages.uploadFailed)}`}
+            </span>
+          </button>
+          <span className="sr-only" id={failedErrorId}>
+            {failedErrorText}
           </span>
-        </button>
+        </>
       ) : (
         <button
           aria-label={t(composerMessages.downloadFile, { name: file.name })}

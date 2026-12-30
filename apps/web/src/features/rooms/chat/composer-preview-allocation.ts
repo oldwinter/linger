@@ -13,6 +13,8 @@ export interface AttachmentErrorAllocationTarget {
   readonly attachmentErrorMode: AttachmentErrorAllocationMode;
 }
 
+const MIN_COMPACT_FAILED_CHIP_WIDTH_PX = 168;
+
 const appliedPreviewMarginSavedByStrip = new WeakMap<HTMLElement, number>();
 const naturalPreviewHeightByStrip = new WeakMap<HTMLElement, number>();
 const naturalHeightByPreviewItem = new WeakMap<HTMLElement, number>();
@@ -20,11 +22,216 @@ const constrainedPreviewItemsByStrip = new WeakMap<
   HTMLElement,
   Set<HTMLElement>
 >();
+const focusRevealCleanupByStrip = new WeakMap<HTMLElement, () => void>();
 const naturalAlertOuterByEl = new WeakMap<
   HTMLElement,
-  { readonly height: number; readonly text: string }
+  { readonly height: number; readonly text: string; readonly width: number }
 >();
 const compactedFailedChipsByBox = new WeakMap<HTMLElement, Set<HTMLElement>>();
+
+function revealHorizontallyInStrip(
+  region: HTMLElement,
+  target: HTMLElement,
+): void {
+  if (region.scrollWidth <= region.clientWidth) return;
+  const regionRect = region.getBoundingClientRect();
+  if (regionRect.width <= 0) return;
+  const pad = 4;
+  const visibleLeft = regionRect.left + pad;
+  const visibleRight = regionRect.right - pad;
+  const targetRect = target.getBoundingClientRect();
+  if (targetRect.width <= 0) return;
+  let owner: HTMLElement | null = target;
+  while (owner && owner.parentElement !== region) {
+    owner = owner.parentElement;
+  }
+  const ownerRect = owner ? owner.getBoundingClientRect() : null;
+  const revealRect =
+    ownerRect &&
+    ownerRect.width > 0 &&
+    ownerRect.width <= Math.max(0, visibleRight - visibleLeft)
+      ? ownerRect
+      : targetRect;
+  let delta = 0;
+  if (revealRect.left < visibleLeft) {
+    delta = Math.floor(revealRect.left - visibleLeft);
+  } else if (revealRect.right > visibleRight) {
+    delta = Math.ceil(revealRect.right - visibleRight);
+  }
+  if (delta !== 0) {
+    const maxScrollLeft = Math.max(0, region.scrollWidth - region.clientWidth);
+    const nextScrollLeft = Math.max(
+      0,
+      Math.min(maxScrollLeft, region.scrollLeft + delta),
+    );
+    if (nextScrollLeft !== region.scrollLeft) {
+      region.scrollLeft = nextScrollLeft;
+    }
+  }
+}
+
+function bindPreviewStripFocusReveal(previewStrip: HTMLElement): void {
+  if (focusRevealCleanupByStrip.has(previewStrip)) return;
+  const onFocusIn = (event: FocusEvent) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !previewStrip.contains(target)) {
+      return;
+    }
+    revealHorizontallyInStrip(previewStrip, target);
+  };
+  previewStrip.addEventListener("focusin", onFocusIn);
+  focusRevealCleanupByStrip.set(previewStrip, () => {
+    previewStrip.removeEventListener("focusin", onFocusIn);
+  });
+}
+
+function unbindPreviewStripFocusReveal(previewStrip: HTMLElement): void {
+  const cleanup = focusRevealCleanupByStrip.get(previewStrip);
+  if (!cleanup) return;
+  cleanup();
+  focusRevealCleanupByStrip.delete(previewStrip);
+}
+
+function computeFailedChipLayout(
+  region: HTMLElement | null,
+  liveChips: ReadonlySet<HTMLElement>,
+  win: Window | null,
+): { readonly flexShrink: string; readonly maxWidth: string } {
+  const failedCount = liveChips.size;
+  if (!region || failedCount <= 0) {
+    return {
+      flexShrink: failedCount <= 1 ? "1" : "",
+      maxWidth:
+        failedCount <= 1 ? "100%" : `${MIN_COMPACT_FAILED_CHIP_WIDTH_PX}px`,
+    };
+  }
+  const style = win?.getComputedStyle(region);
+  const padX = parsePx(style?.paddingLeft) + parsePx(style?.paddingRight);
+  const gapX = parsePx(style?.columnGap || style?.gap);
+  const innerWidth = Math.max(0, Math.floor(region.clientWidth - padX));
+  let totalChildren = 0;
+  let otherWidth = 0;
+  for (const child of Array.from(region.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    totalChildren += 1;
+    if (!liveChips.has(child)) {
+      otherWidth += Math.ceil(child.getBoundingClientRect().width);
+    }
+  }
+  if (failedCount === 1 && otherWidth === 0) {
+    return { flexShrink: "1", maxWidth: "100%" };
+  }
+  if (innerWidth <= 0) {
+    return {
+      flexShrink: failedCount <= 1 ? "1" : "",
+      maxWidth:
+        failedCount <= 1 ? "100%" : `${MIN_COMPACT_FAILED_CHIP_WIDTH_PX}px`,
+    };
+  }
+  const totalGaps = Math.max(0, totalChildren - 1) * gapX;
+  const remaining = innerWidth - otherWidth - totalGaps;
+  const fitsWithinStrip =
+    remaining >= MIN_COMPACT_FAILED_CHIP_WIDTH_PX * failedCount;
+  const perChip = Math.max(
+    MIN_COMPACT_FAILED_CHIP_WIDTH_PX,
+    Math.floor(remaining / failedCount),
+  );
+  return {
+    // Allow flexbox to absorb async sibling image decode growth smoothly when
+    // all items fit; keep shrink-0 when intentionally overflowing at the floor.
+    flexShrink: fitsWithinStrip ? "1" : "",
+    maxWidth: `${Math.min(innerWidth, perChip)}px`,
+  };
+}
+
+function measureAlertAvailableWidth(
+  alertEl: HTMLElement,
+  win: Window | null,
+): number {
+  const parent = alertEl.parentElement;
+  if (!parent) return 0;
+  const parentRect = parent.getBoundingClientRect();
+  if (parentRect.width <= 0) return 0;
+  const parentStyle = win?.getComputedStyle(parent);
+  const padAndBorderX =
+    parsePx(parentStyle?.paddingLeft) +
+    parsePx(parentStyle?.paddingRight) +
+    parsePx(parentStyle?.borderLeftWidth) +
+    parsePx(parentStyle?.borderRightWidth);
+  return Math.max(0, Math.round(parentRect.width - padAndBorderX));
+}
+
+function probeNaturalAlertOuterHeight(
+  alertEl: HTMLElement,
+  availableWidth: number,
+  win: Window | null,
+): number | null {
+  if (availableWidth <= 0) return null;
+  const prev = {
+    border: alertEl.style.border,
+    clipPath: alertEl.style.clipPath,
+    height: alertEl.style.height,
+    left: alertEl.style.left,
+    lineHeight: alertEl.style.lineHeight,
+    margin: alertEl.style.margin,
+    marginBottom: alertEl.style.marginBottom,
+    maxHeight: alertEl.style.maxHeight,
+    overflow: alertEl.style.overflow,
+    overflowY: alertEl.style.overflowY,
+    padding: alertEl.style.padding,
+    pointerEvents: alertEl.style.pointerEvents,
+    position: alertEl.style.position,
+    top: alertEl.style.top,
+    visibility: alertEl.style.visibility,
+    whiteSpace: alertEl.style.whiteSpace,
+    width: alertEl.style.width,
+  };
+  try {
+    // Keep position: absolute + visibility: hidden so probing never perturbs
+    // normal flow, triggers childList mutations, or paints an intermediate frame.
+    alertEl.style.position = "absolute";
+    alertEl.style.visibility = "hidden";
+    alertEl.style.pointerEvents = "none";
+    alertEl.style.left = "0";
+    alertEl.style.top = "0";
+    alertEl.style.width = `${availableWidth}px`;
+    alertEl.style.height = "auto";
+    alertEl.style.maxHeight = "none";
+    alertEl.style.padding = "";
+    alertEl.style.margin = "";
+    alertEl.style.marginBottom = "";
+    alertEl.style.overflow = "visible";
+    alertEl.style.overflowY = "";
+    alertEl.style.clipPath = "none";
+    alertEl.style.whiteSpace = "";
+    alertEl.style.border = "";
+    alertEl.style.lineHeight = "";
+    const rect = alertEl.getBoundingClientRect();
+    if (rect.height <= 1) return null;
+    const cs = win?.getComputedStyle(alertEl);
+    const marginTop = Math.max(0, parsePx(cs?.marginTop));
+    const marginBottom = Math.max(0, parsePx(cs?.marginBottom));
+    return Math.ceil(rect.height + marginTop + marginBottom);
+  } finally {
+    alertEl.style.position = prev.position;
+    alertEl.style.visibility = prev.visibility;
+    alertEl.style.pointerEvents = prev.pointerEvents;
+    alertEl.style.left = prev.left;
+    alertEl.style.top = prev.top;
+    alertEl.style.width = prev.width;
+    alertEl.style.height = prev.height;
+    alertEl.style.maxHeight = prev.maxHeight;
+    alertEl.style.padding = prev.padding;
+    alertEl.style.margin = prev.margin;
+    alertEl.style.marginBottom = prev.marginBottom;
+    alertEl.style.overflow = prev.overflow;
+    alertEl.style.overflowY = prev.overflowY;
+    alertEl.style.clipPath = prev.clipPath;
+    alertEl.style.whiteSpace = prev.whiteSpace;
+    alertEl.style.border = prev.border;
+    alertEl.style.lineHeight = prev.lineHeight;
+  }
+}
 
 function parsePx(value: string | null | undefined): number {
   if (!value) return 0;
@@ -182,6 +389,7 @@ export function applyPreviewStripAllocation(
   if (!previewStrip) return;
   const win = previewStrip.ownerDocument.defaultView;
   if (!allocation) {
+    unbindPreviewStripFocusReveal(previewStrip);
     if (previewStrip.style.maxHeight) {
       previewStrip.style.maxHeight = "";
       previewStrip.style.overflowY = "";
@@ -193,6 +401,8 @@ export function applyPreviewStripAllocation(
     }
     return;
   }
+
+  bindPreviewStripFocusReveal(previewStrip);
 
   if (allocation.previewMarginBottom !== null) {
     if (!appliedPreviewMarginSavedByStrip.has(previewStrip)) {
@@ -295,6 +505,7 @@ export function applyPreviewStripAllocation(
 
 function restoreFailedChipStyle(chip: HTMLElement): void {
   if (chip.style.maxWidth) chip.style.maxWidth = "";
+  if (chip.style.flexShrink) chip.style.flexShrink = "";
   const inlineError = chip.querySelector<HTMLElement>(
     '[data-attachment-inline-error="true"]',
   );
@@ -351,11 +562,26 @@ export function measureAttachmentErrorOuterHeight(
   }
   const text = alertEl.textContent ?? "";
   const mode = alertEl.getAttribute("data-compact-error-mode");
+  const availableWidth = measureAlertAvailableWidth(alertEl, win);
   const cached = naturalAlertOuterByEl.get(alertEl);
+  const cacheMatches =
+    cached !== undefined &&
+    cached.text === text &&
+    (availableWidth <= 0 || Math.abs(cached.width - availableWidth) <= 1);
   if (mode === "inline-in-chip") {
-    const naturalOuter =
-      cached && cached.text === text ? cached.height : (cached?.height ?? 44);
-    return { currentOuter: 0, naturalOuter };
+    if (cacheMatches) {
+      return { currentOuter: 0, naturalOuter: cached.height };
+    }
+    const probed = probeNaturalAlertOuterHeight(alertEl, availableWidth, win);
+    if (probed !== null) {
+      naturalAlertOuterByEl.set(alertEl, {
+        height: probed,
+        text,
+        width: availableWidth,
+      });
+      return { currentOuter: 0, naturalOuter: probed };
+    }
+    return { currentOuter: 0, naturalOuter: cached?.height ?? 44 };
   }
   const style = win?.getComputedStyle(alertEl);
   if (
@@ -376,13 +602,34 @@ export function measureAttachmentErrorOuterHeight(
       Math.max(0, parsePx(style?.marginBottom)),
   );
   if (mode === "compact-bar") {
-    const naturalOuter =
-      cached && cached.text === text
-        ? Math.max(cached.height, currentOuter)
-        : Math.max(cached?.height ?? 44, currentOuter);
-    return { currentOuter, naturalOuter };
+    if (cacheMatches) {
+      return {
+        currentOuter,
+        naturalOuter: Math.max(cached.height, currentOuter),
+      };
+    }
+    const probed = probeNaturalAlertOuterHeight(alertEl, availableWidth, win);
+    if (probed !== null) {
+      const naturalOuter = Math.max(probed, currentOuter);
+      naturalAlertOuterByEl.set(alertEl, {
+        height: naturalOuter,
+        text,
+        width: availableWidth,
+      });
+      return { currentOuter, naturalOuter };
+    }
+    return {
+      currentOuter,
+      naturalOuter: Math.max(cached?.height ?? 44, currentOuter),
+    };
   }
-  naturalAlertOuterByEl.set(alertEl, { height: currentOuter, text });
+  const measuredWidth =
+    availableWidth > 0 ? availableWidth : Math.round(rect.width);
+  naturalAlertOuterByEl.set(alertEl, {
+    height: currentOuter,
+    text,
+    width: measuredWidth,
+  });
   return { currentOuter, naturalOuter: currentOuter };
 }
 
@@ -421,10 +668,14 @@ export function attachmentErrorNeedsAllocationSync(
     }
   }
   const region = box.querySelector<HTMLElement>('[role="region"]');
-  const chipCount = region?.childElementCount ?? liveChips.size;
-  const expectedMaxW = chipCount <= 1 ? "100%" : "min(100%, 250px)";
+  const win = box.ownerDocument.defaultView;
+  const expectedLayout = computeFailedChipLayout(region, liveChips, win);
   for (const chip of liveChips) {
-    if (!tracked?.has(chip) || chip.style.maxWidth !== expectedMaxW) {
+    if (
+      !tracked?.has(chip) ||
+      chip.style.maxWidth !== expectedLayout.maxWidth ||
+      chip.style.flexShrink !== expectedLayout.flexShrink
+    ) {
       return true;
     }
     const inlineErr = chip.querySelector<HTMLElement>(
@@ -438,8 +689,8 @@ export function attachmentErrorNeedsAllocationSync(
 /**
  * Applies or clears compact error presentation:
  * - `"inline-in-chip"`: keeps full `role="alert"` accessible via sr-only styles
- *   (0px layout height) while expanding and revealing the inline error text
- *   inside the failed attachment chip alongside its Retry and Remove controls.
+ *   (0px layout height) while allocating available strip width across failed
+ *   chips and revealing their inline error text alongside Retry and Remove.
  * - `"compact-bar"`: constrains standalone validation errors (when no failed
  *   chip exists) to a compact scrollable alert strip.
  * - `null`: restores full standard `<AttachmentError>` and chip styles cleanly.
@@ -491,16 +742,21 @@ export function applyAttachmentErrorAllocation(
       }
     }
     const region = box.querySelector<HTMLElement>('[role="region"]');
-    const chipCount = region?.childElementCount ?? liveChips.size;
-    const targetMaxWidth = chipCount <= 1 ? "100%" : "min(100%, 250px)";
+    if (region) bindPreviewStripFocusReveal(region);
+    const win = box.ownerDocument.defaultView;
+    const targetLayout = computeFailedChipLayout(region, liveChips, win);
+    const newlyTracked: HTMLElement[] = [];
     for (const chip of liveChips) {
       const wasTracked = Boolean(tracked?.has(chip));
       if (!tracked) {
         tracked = new Set<HTMLElement>();
         compactedFailedChipsByBox.set(box, tracked);
       }
-      if (chip.style.maxWidth !== targetMaxWidth) {
-        chip.style.maxWidth = targetMaxWidth;
+      if (chip.style.maxWidth !== targetLayout.maxWidth) {
+        chip.style.maxWidth = targetLayout.maxWidth;
+      }
+      if (chip.style.flexShrink !== targetLayout.flexShrink) {
+        chip.style.flexShrink = targetLayout.flexShrink;
       }
       const inlineErr = chip.querySelector<HTMLElement>(
         '[data-attachment-inline-error="true"]',
@@ -509,15 +765,17 @@ export function applyAttachmentErrorAllocation(
         inlineErr.style.display = "inline";
       }
       tracked.add(chip);
-      if (!wasTracked && region && region.scrollWidth > region.clientWidth) {
-        const regionRect = region.getBoundingClientRect();
-        const chipRect = chip.getBoundingClientRect();
-        if (chipRect.right > regionRect.right) {
-          region.scrollLeft += Math.ceil(chipRect.right - regionRect.right);
-        } else if (chipRect.left < regionRect.left) {
-          region.scrollLeft -= Math.ceil(regionRect.left - chipRect.left);
-        }
-      }
+      if (!wasTracked) newlyTracked.push(chip);
+    }
+    // Reveal newly failed chip once horizontally only after all chips adopt
+    // their updated widths and only when focus is not already inside the strip.
+    if (
+      newlyTracked.length > 0 &&
+      region &&
+      region.scrollWidth > region.clientWidth &&
+      !region.contains(box.ownerDocument.activeElement)
+    ) {
+      revealHorizontallyInStrip(region, newlyTracked[newlyTracked.length - 1]!);
     }
     return;
   }
