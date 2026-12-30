@@ -4,6 +4,7 @@ import {
   type BrowserContext,
   type Locator,
   type Page,
+  type Response,
 } from "@playwright/test";
 
 import { type RoomDocumentE2EFixture } from "./room-document-e2e-harness-client";
@@ -12,25 +13,180 @@ const liveWebUrl = `http://127.0.0.1:${process.env.PLAYWRIGHT_ROOM_DOCUMENT_WEB_
 const teamHubUrl = `http://127.0.0.1:${process.env.PLAYWRIGHT_ROOM_DOCUMENT_TEAMHUB_PORT ?? "8089"}`;
 const externalFontUrl = /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\//;
 
+export interface CreatedRoomIdentity {
+  id: string;
+  name: string;
+  tenant_id: string;
+}
+
+export interface RoomCreationAttempt {
+  errorCode?: string;
+  name?: string;
+  room?: CreatedRoomIdentity;
+  status: number;
+}
+
+export interface CreatedRoomResult {
+  attempts: RoomCreationAttempt[];
+  room: CreatedRoomIdentity;
+}
+
 export async function blockExternalFonts(page: Pick<Page, "route">) {
   await page.route(externalFontUrl, (route) => route.abort("blockedbyclient"));
 }
 
-export async function renameCreatedRoom(page: Page, name: string) {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function roomChatPathPattern(room: CreatedRoomIdentity): RegExp {
+  return new RegExp(
+    `/t/${escapeRegExp(room.tenant_id)}/rooms/${escapeRegExp(room.id)}/chat$`,
+  );
+}
+
+function isCreatedRoomRecord(value: unknown): value is CreatedRoomIdentity {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.id === "string" &&
+    candidate.id.length > 0 &&
+    typeof candidate.name === "string" &&
+    candidate.name.length > 0 &&
+    typeof candidate.tenant_id === "string" &&
+    candidate.tenant_id.length > 0
+  );
+}
+
+export async function createRoomFromNavigation(
+  page: Page,
+  tenantId: string,
+): Promise<CreatedRoomResult> {
+  const createPath = `/v0/tenants/${tenantId}/rooms`;
+  const attempts: RoomCreationAttempt[] = [];
+  const attemptParses: Array<Promise<void>> = [];
+  const isCreateRoomResponse = (response: Response): boolean =>
+    response.request().method() === "POST" &&
+    new URL(response.url()).pathname === createPath;
+  const onResponse = (response: Response) => {
+    if (!isCreateRoomResponse(response)) return;
+    let requestedName: string | undefined;
+    try {
+      const payload = response.request().postDataJSON() as {
+        name?: unknown;
+      } | null;
+      if (typeof payload?.name === "string") {
+        requestedName = payload.name;
+      }
+    } catch {
+      requestedName = undefined;
+    }
+    const attempt: RoomCreationAttempt = {
+      ...(requestedName === undefined ? {} : { name: requestedName }),
+      status: response.status(),
+    };
+    attempts.push(attempt);
+    attemptParses.push(
+      response
+        .json()
+        .then((body: unknown) => {
+          if (response.status() === 201 && isCreatedRoomRecord(body)) {
+            attempt.room = {
+              id: body.id,
+              name: body.name,
+              tenant_id: body.tenant_id,
+            };
+            return;
+          }
+          if (typeof body === "object" && body !== null && "error" in body) {
+            const errorBody = (body as { error?: { code?: unknown } }).error;
+            if (typeof errorBody?.code === "string") {
+              attempt.errorCode = errorBody.code;
+            }
+          }
+        })
+        .catch(() => undefined),
+    );
+  };
+  page.on("response", onResponse);
+  const createdResponse = page.waitForResponse(
+    (response) => isCreateRoomResponse(response) && response.status() === 201,
+  );
+  void createdResponse.catch(() => undefined);
+  try {
+    await page
+      .getByRole("navigation", { name: "Room navigation", exact: true })
+      .getByRole("button", { name: "Create chat", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "Create Room", exact: true })
+      .click();
+    const response = await createdResponse;
+    await Promise.all(attemptParses);
+    const body = (await response.json()) as unknown;
+    expect(isCreatedRoomRecord(body)).toBe(true);
+    const record = body as CreatedRoomIdentity;
+    expect(record.tenant_id).toBe(tenantId);
+    const room: CreatedRoomIdentity = {
+      id: record.id,
+      name: record.name,
+      tenant_id: record.tenant_id,
+    };
+    await expect(page).toHaveURL(roomChatPathPattern(room));
+    return { attempts, room };
+  } finally {
+    page.off("response", onResponse);
+  }
+}
+
+export async function renameCreatedRoom(
+  page: Page,
+  name: string,
+  createdRoom: CreatedRoomIdentity,
+) {
+  await expect(page).toHaveURL(roomChatPathPattern(createdRoom));
+  await expect(
+    page.getByRole("main", {
+      name: `Room ${createdRoom.name}`,
+      exact: true,
+    }),
+  ).toBeVisible();
   await page
-    .getByRole("button", { name: "Open New Room details", exact: true })
+    .getByRole("button", {
+      name: `Open ${createdRoom.name} details`,
+      exact: true,
+    })
     .click();
   const panel = page.getByTestId("panel-room-settings");
+  await expect(panel).toBeVisible();
   await panel
-    .getByRole("button", { name: "Rename New Room", exact: true })
+    .getByRole("button", {
+      name: `Rename ${createdRoom.name}`,
+      exact: true,
+    })
     .click();
   const input = panel.getByRole("textbox", { name: "Name", exact: true });
   await expect(input).toHaveCount(1);
+  await expect(input).toHaveValue(createdRoom.name);
+  const renamed = page.waitForResponse(
+    (response) =>
+      response.request().method() === "PATCH" &&
+      new URL(response.url()).pathname === `/v0/rooms/${createdRoom.id}`,
+  );
+  void renamed.catch(() => undefined);
   await input.fill(name);
   await input.press("Enter");
+  const renameResponse = await renamed;
+  expect(renameResponse.status()).toBe(200);
+  const updatedRoom =
+    (await renameResponse.json()) as Partial<CreatedRoomIdentity>;
+  expect(updatedRoom.id).toBe(createdRoom.id);
+  expect(updatedRoom.tenant_id).toBe(createdRoom.tenant_id);
+  expect(updatedRoom.name).toBe(name);
   await expect(
     page.getByRole("button", { name: `Close ${name} details`, exact: true }),
   ).toBeVisible();
+  await expect(page).toHaveURL(roomChatPathPattern(createdRoom));
   return panel;
 }
 

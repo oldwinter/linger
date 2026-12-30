@@ -29,6 +29,104 @@ export function cleanupPartialRoomDocumentE2ERoom(
   return cleanupRoom(context, roomId);
 }
 
+const roomScopedReferenceColumns = [
+  "room_id",
+  "origin_room_id",
+  "home_room_id",
+  "source_room_id",
+  "target_room_id",
+] as const;
+
+type RoomScopedReferenceColumn = (typeof roomScopedReferenceColumns)[number];
+
+// Removes any non-baseline Rooms created by a browser journey inside the
+// isolated test tenant so repeated or failed tests never leak Rooms (such as
+// "New Room" or renamed Rooms) into subsequent tests.
+export async function cleanupTestCreatedTenantRooms(
+  context: CleanupContext,
+  tenantId: string,
+  baselineRoomIds: readonly string[],
+): Promise<void> {
+  const objectKeys = await context.sql.begin(async (transaction) => {
+    const sentinelTable = await transaction<Array<{ regclass: string | null }>>`
+      SELECT to_regclass('public.teamhub_test_sentinel')::text AS regclass
+    `;
+    if (!sentinelTable[0]?.regclass) {
+      throw new Error(
+        "Refusing to clean test-created Rooms outside an isolated E2E test database",
+      );
+    }
+    const sentinelRows = await transaction<Array<{ run_token: string }>>`
+      SELECT run_token FROM teamhub_test_sentinel LIMIT 1
+    `;
+    if (sentinelRows.length !== 1) {
+      throw new Error(
+        "Refusing to clean test-created Rooms without an isolated E2E sentinel token",
+      );
+    }
+
+    const extraRooms =
+      baselineRoomIds.length === 0
+        ? await transaction<Array<{ id: string }>>`
+            SELECT id FROM rooms
+            WHERE tenant_id = ${tenantId}
+            ORDER BY id
+            FOR UPDATE
+          `
+        : await transaction<Array<{ id: string }>>`
+            SELECT id FROM rooms
+            WHERE tenant_id = ${tenantId}
+              AND NOT (id = ANY(${[...baselineRoomIds]}))
+            ORDER BY id
+            FOR UPDATE
+          `;
+    if (extraRooms.length === 0) {
+      return [];
+    }
+    const roomIds = extraRooms.map((room) => room.id);
+    const scope = await loadRoomsDocumentScope(transaction, roomIds);
+    await transaction.unsafe("SET LOCAL session_replication_role = replica");
+
+    await deleteRowsByScopedColumn(
+      transaction,
+      "document_id",
+      scope.documentIds,
+      new Set(["documents"]),
+    );
+    for (const columnName of roomScopedReferenceColumns) {
+      await deleteRowsByScopedColumn(
+        transaction,
+        columnName,
+        roomIds,
+        new Set(["rooms"]),
+      );
+    }
+    await transaction`
+      DELETE FROM command_replays
+      WHERE resource_id = ANY(${roomIds})
+         OR resource_id = ANY(${scope.documentIds})
+    `;
+    await transaction`DELETE FROM documents WHERE id = ANY(${scope.documentIds})`;
+    await transaction`DELETE FROM rooms WHERE id = ANY(${roomIds})`;
+
+    const remaining = await transaction<{ count: number }[]>`
+      SELECT count(*)::integer AS count FROM rooms WHERE id = ANY(${roomIds})
+    `;
+    if (remaining[0]?.count !== 0) {
+      throw new Error(
+        "Room Document E2E cleanup did not delete test-created Rooms",
+      );
+    }
+    return scope.objectKeys;
+  });
+
+  await Promise.all(
+    objectKeys.map((key) =>
+      rm(join(context.artifactRoot, key), { force: true }),
+    ),
+  );
+}
+
 async function cleanupRoom(
   context: CleanupContext,
   roomId: string,
@@ -76,7 +174,7 @@ async function cleanupRoom(
 
 async function deleteRowsByScopedColumn(
   transaction: TransactionSql,
-  columnName: "document_id" | "room_id",
+  columnName: "document_id" | RoomScopedReferenceColumn,
   ids: string[],
   excludedTables: Set<string>,
 ): Promise<void> {
@@ -125,6 +223,20 @@ async function loadCleanupScope(
     throw new Error("Refusing to clean a Room outside the E2E namespace");
   }
 
+  const scope = await loadRoomsDocumentScope(sql, [roomId]);
+  if (
+    expectedFixture !== undefined &&
+    !scope.documentIds.includes(expectedFixture.document_id)
+  ) {
+    throw new Error("Room Document E2E fixture identity no longer matches");
+  }
+  return scope;
+}
+
+async function loadRoomsDocumentScope(
+  sql: TransactionSql,
+  roomIds: string[],
+): Promise<CleanupScope> {
   const documents = await sql<Array<{ id: string }>>`
     SELECT document.id
     FROM documents document
@@ -132,16 +244,10 @@ async function loadCleanupScope(
       ON binding.document_id=document.id
      AND binding.tenant_id=document.tenant_id
      AND binding.binding_kind='room'
-     AND binding.room_id=${roomId}
+     AND binding.room_id = ANY(${roomIds})
     ORDER BY document.id
     FOR UPDATE OF document
   `;
-  if (
-    expectedFixture !== undefined &&
-    !documents.some((document) => document.id === expectedFixture.document_id)
-  ) {
-    throw new Error("Room Document E2E fixture identity no longer matches");
-  }
   const documentIds = documents.map((document) => document.id);
   const objects =
     documentIds.length === 0

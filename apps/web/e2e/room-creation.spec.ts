@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import {
   blockExternalFonts,
+  createRoomFromNavigation,
   openRoomChat,
   renameCreatedRoom,
 } from "./room-document-collaboration-test-support";
@@ -20,22 +21,16 @@ test("creates the Room before optional membership and persists the second step",
   await harness.connectOwnerComputer();
   const alice = await openRoomChat(browser, fixture);
   try {
-    const navigation = alice.page.getByRole("navigation", {
-      name: "Room navigation",
-      exact: true,
-    });
-    await navigation
-      .getByRole("button", { name: "Create chat", exact: true })
-      .click();
-    await alice.page
-      .getByRole("menuitem", { name: "Create Room", exact: true })
-      .click();
+    const created = await createRoomFromNavigation(
+      alice.page,
+      fixture.tenant_id,
+    );
     const members = alice.page.getByRole("dialog", {
       name: "Add Room members",
     });
     await expect(members).toBeVisible();
-    await expect(alice.page).toHaveURL(/\/rooms\/[^/]+\/chat$/);
-    const roomId = new URL(alice.page.url()).pathname.split("/").at(-2)!;
+    const roomId = created.room.id;
+    expect(roomId).not.toBe(fixture.room_id);
     const getMembers = () =>
       alice.context.request
         .get(new URL(`/v0/rooms/${roomId}/members`, alice.page.url()).href)
@@ -68,7 +63,7 @@ test("creates the Room before optional membership and persists the second step",
         ),
       )
       .toContain("actor_acme_official");
-    await renameCreatedRoom(alice.page, "Two step durable proof");
+    await renameCreatedRoom(alice.page, "Two step durable proof", created.room);
     await alice.page.reload();
     await expect(
       alice.page.getByRole("heading", {
@@ -421,12 +416,10 @@ test("deletes a Room through Room settings after a single confirmation dialog", 
       name: "Room navigation",
       exact: true,
     });
-    await navigation
-      .getByRole("button", { name: "Create chat", exact: true })
-      .click();
-    await alice.page
-      .getByRole("menuitem", { name: "Create Room", exact: true })
-      .click();
+    const created = await createRoomFromNavigation(
+      alice.page,
+      fixture.tenant_id,
+    );
     const members = alice.page.getByRole("dialog", {
       name: "Add Room members",
     });
@@ -436,15 +429,15 @@ test("deletes a Room through Room settings after a single confirmation dialog", 
       .getByRole("button", { name: "Skip for now", exact: true })
       .click();
     await expect(members).toHaveCount(0);
-    await expect(alice.page).toHaveURL(/\/rooms\/[^/]+\/chat$/);
 
     const deletedRoomUrl = alice.page.url();
-    const deletedRoomId = new URL(deletedRoomUrl).pathname.split("/").at(-2)!;
+    const deletedRoomId = created.room.id;
     expect(deletedRoomId).not.toBe(fixture.room_id);
 
     const panel = await renameCreatedRoom(
       alice.page,
       "Delete confirmation proof",
+      created.room,
     );
     await expect(panel).toBeVisible();
     await panel
