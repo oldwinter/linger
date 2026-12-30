@@ -325,6 +325,56 @@
         "LkgRestartReload",
         "Quiescent"
       ]
+    },
+    {
+      "id": "quiet-wake-delivery",
+      "skill": ".agents/skills/quiet-wake-delivery",
+      "script": ".agents/skills/quiet-wake-delivery/scripts/check.mjs",
+      "config": ".agents/skills/quiet-wake-delivery/QuietWakeDelivery.cfg",
+      "mutations": ".agents/skills/quiet-wake-delivery/mutations.json",
+      "runMutationsInDefaultGate": true,
+      "crosscheck": {
+        "script": ".agents/skills/quiet-wake-delivery/crosscheck/replay.mjs",
+        "manifest": ".agents/skills/quiet-wake-delivery/crosscheck/manifest.json",
+        "minTraces": 50
+      },
+      "expectedChecks": [
+        "NoDeadlock",
+        "TypeOK",
+        "LockGraphAcyclic",
+        "WakeDeliveredAtMostOnce",
+        "LockOrderPreserved",
+        "NoGhostDeliveryAfterClosureOrRevoke",
+        "QuietWindowAndUrgentPriority",
+        "SuspendedRoutineNoAutoReplay"
+      ],
+      "expectedActions": [
+        "Init",
+        "EnqueueWake",
+        "EnqueueRejectInvalid",
+        "DeliverStart",
+        "DeliverLockItem",
+        "DeliverLockRoutine",
+        "DeliverLockRoom",
+        "DeliverRecheckUnavailable",
+        "DeliverRecheckSnooze",
+        "DeliverRecheckLocksChanged",
+        "DeliverCommit",
+        "DeliverSuspendUnavailable",
+        "TrackingStartApply",
+        "TrackingStartDone",
+        "TrackingLockItem",
+        "TrackingLockRoutine",
+        "TrackingLockRoom",
+        "TrackingCommit",
+        "RoomQuietChange",
+        "MorningArrives",
+        "AuthorityChange",
+        "RoomArchiveChange",
+        "AgentStatusChange",
+        "ResumeRoutine",
+        "Quiescent"
+      ]
     }
   ]
 }
