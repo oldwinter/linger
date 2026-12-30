@@ -10659,6 +10659,302 @@ it("preserves fail-closed BROWSER_DISCONNECTED across the in-process toImpl disp
   );
 });
 
+it("attaches recovery viewport snapshot and occluder refs under a dedicated Phase 2 budget while preserving modal preemption, close disposal, and utility helper caching", async () => {
+  interface OccludedPreClickError extends Error {
+    structuredContent?: {
+      outcome?: string;
+      code?: string;
+      snapshot?: string;
+      occluder?: {
+        role?: string;
+        name?: string;
+        ref?: string;
+        actions?: Array<{ role?: string; name?: string; ref?: string }>;
+      };
+    };
+  }
+  interface PatchedTabLike {
+    context: { redactSecrets: (text: string) => string };
+    page: {
+      isClosed: () => boolean;
+      url: () => string;
+      title: () => Promise<string>;
+      _connection: { toImpl: (target: unknown) => unknown };
+      _ariaSnapshotWithScope: (options?: {
+        mode?: string;
+        scope?: string;
+        timeout?: number;
+      }) => Promise<{
+        snapshot: string;
+        viewportScope?: {
+          mode: string;
+          pruned: boolean;
+          omitted: number;
+          above: number;
+          below: number;
+        };
+      }>;
+    };
+    _initializedPromise: Promise<void>;
+    modalStates: () => unknown[];
+    _raceAgainstModalStates: (
+      action: () => Promise<void>,
+    ) => Promise<unknown[]>;
+    inspectFrameChainOcclusion: (
+      progress: unknown,
+      handle: unknown,
+      point: { x: number; y: number },
+    ) => Promise<Record<string, unknown>>;
+    ensureLabelRecipientHelper: (handle: unknown) => Promise<unknown>;
+    checkClickTargetActionable: (
+      locator: { selectorForQuery: () => string },
+      rawTarget: string,
+      budgetMs?: number,
+    ) => Promise<{ associatedLabelClick: boolean }>;
+  }
+
+  const mcpPkgPath = fileURLToPath(
+    new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+  );
+  const req = createRequire(await realpath(mcpPkgPath));
+  const { tools } = req("playwright-core/lib/coreBundle") as {
+    tools: {
+      Tab: { prototype: PatchedTabLike };
+    };
+  };
+
+  const locator = { selectorForQuery: () => "internal:ref=e1" };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  // 1. Phase 1 consumes ~160ms of a 220ms budget confirming occlusion, then
+  //    Phase 2 snapshot capture takes 140ms (total > 220ms). Dedicated Phase 2
+  //    budget must preserve structuredContent.snapshot and live occluder refs.
+  let disposed1 = 0;
+  let capturedOpts:
+    | { mode?: string; scope?: string; timeout?: number }
+    | undefined;
+  const tab1 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+  tab1.context = { redactSecrets: (text) => text };
+  tab1._initializedPromise = Promise.resolve();
+  tab1.modalStates = () => [];
+  tab1._raceAgainstModalStates = async (action) => {
+    await action();
+    return [];
+  };
+  tab1.page = {
+    isClosed: () => false,
+    url: () => "http://127.0.0.1:9999/occluded-long",
+    title: async () => "Occluded Long Page",
+    _connection: {
+      toImpl: () => ({
+        isClosedOrClosingOrCrashed: () => false,
+        mainFrame: () => ({
+          selectors: {
+            query: async () => ({
+              _frame: { parentFrame: () => null },
+              evaluateInUtility: async () => {
+                await sleep(25);
+                return { status: "ok" };
+              },
+              _scrollRectIntoViewIfNeeded: async () => "done",
+              _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+              dispose: () => {
+                disposed1 += 1;
+              },
+            }),
+          },
+        }),
+      }),
+    },
+    _ariaSnapshotWithScope: async (options) => {
+      capturedOpts = options;
+      await sleep(140);
+      return {
+        snapshot:
+          '- dialog "Blocking Notice" [ref=e2]:\n  - button "Dismiss Blocking Modal" [ref=e3]',
+        viewportScope: {
+          mode: "viewport",
+          pruned: true,
+          omitted: 2180,
+          above: 0,
+          below: 2180,
+        },
+      };
+    },
+  };
+  tab1.inspectFrameChainOcclusion = async () => ({
+    status: "occluded",
+    reason: "occluded",
+    occluder: {
+      role: "dialog",
+      name: "Blocking Notice",
+      ref: "e2",
+      actions: [{ role: "button", name: "Dismiss Blocking Modal", ref: "e3" }],
+    },
+  });
+
+  let occErr: OccludedPreClickError | undefined;
+  try {
+    await tab1.checkClickTargetActionable(locator, "e1", 220);
+  } catch (err) {
+    occErr = err as OccludedPreClickError;
+  }
+  expect(disposed1).toBe(1);
+  expect(capturedOpts).toEqual({
+    mode: "ai",
+    scope: "viewport",
+    timeout: 5000,
+  });
+  expect(occErr?.structuredContent?.outcome).toBe("not_dispatched");
+  expect(occErr?.structuredContent?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+  expect(occErr?.structuredContent?.occluder?.ref).toBe("e2");
+  expect(occErr?.structuredContent?.occluder?.actions).toEqual([
+    { role: "button", name: "Dismiss Blocking Modal", ref: "e3" },
+  ]);
+  expect(occErr?.structuredContent?.snapshot ?? "").toContain(
+    "Dismiss Blocking Modal",
+  );
+  expect(occErr?.structuredContent?.snapshot ?? "").toContain(
+    "- Viewport: 2180 off-viewport nodes omitted",
+  );
+
+  // 2. Modal dialog preempting Phase 2 returns alertdialog preemption and
+  //    disposes the element handle cleanly.
+  let disposed2 = 0;
+  let raceCalls = 0;
+  const tab2 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+  tab2.context = { redactSecrets: (text) => text };
+  tab2._initializedPromise = Promise.resolve();
+  tab2.modalStates = () => [];
+  tab2._raceAgainstModalStates = async (action) => {
+    raceCalls += 1;
+    if (raceCalls === 2) {
+      void action();
+      return [{ type: "dialog", description: '"alert" dialog' }];
+    }
+    await action();
+    return [];
+  };
+  tab2.page = {
+    isClosed: () => false,
+    url: () => "http://127.0.0.1:9999/occluded-long",
+    title: async () => "Occluded Long Page",
+    _connection: {
+      toImpl: () => ({
+        isClosedOrClosingOrCrashed: () => false,
+        mainFrame: () => ({
+          selectors: {
+            query: async () => ({
+              _frame: { parentFrame: () => null },
+              evaluateInUtility: async () => ({ status: "ok" }),
+              _scrollRectIntoViewIfNeeded: async () => "done",
+              _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+              dispose: () => {
+                disposed2 += 1;
+              },
+            }),
+          },
+        }),
+      }),
+    },
+    _ariaSnapshotWithScope: () => new Promise(() => {}),
+  };
+  tab2.inspectFrameChainOcclusion = async () => ({
+    status: "occluded",
+    reason: "occluded",
+    occluder: { role: "dialog", name: "Blocking Notice" },
+  });
+  let modalErr: OccludedPreClickError | undefined;
+  try {
+    await tab2.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    modalErr = err as OccludedPreClickError;
+  }
+  expect(disposed2).toBe(1);
+  expect(modalErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "COMPUTER_TARGET_OCCLUDED",
+    occluder: { role: "alertdialog", name: "'alert' dialog" },
+  });
+
+  // 3. Server page closing during Phase 2 fails closed with BROWSER_DISCONNECTED
+  //    and disposes the element handle cleanly.
+  let disposed3 = 0;
+  let closedInPhase2 = false;
+  const tab3 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+  tab3.context = { redactSecrets: (text) => text };
+  tab3._initializedPromise = Promise.resolve();
+  tab3.modalStates = () => [];
+  tab3._raceAgainstModalStates = async (action) => {
+    await action();
+    return [];
+  };
+  tab3.page = {
+    isClosed: () => false,
+    url: () => "http://127.0.0.1:9999/occluded-long",
+    title: async () => "Occluded Long Page",
+    _connection: {
+      toImpl: () => ({
+        isClosedOrClosingOrCrashed: () => closedInPhase2,
+        mainFrame: () => ({
+          selectors: {
+            query: async () => ({
+              _frame: { parentFrame: () => null },
+              evaluateInUtility: async () => ({ status: "ok" }),
+              _scrollRectIntoViewIfNeeded: async () => "done",
+              _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+              dispose: () => {
+                disposed3 += 1;
+              },
+            }),
+          },
+        }),
+      }),
+    },
+    _ariaSnapshotWithScope: async () => {
+      closedInPhase2 = true;
+      throw new Error("Target page, context or browser has been closed");
+    },
+  };
+  tab3.inspectFrameChainOcclusion = async () => ({
+    status: "occluded",
+    reason: "occluded",
+    occluder: { role: "dialog", name: "Blocking Notice" },
+  });
+  let closeErr: OccludedPreClickError | undefined;
+  try {
+    await tab3.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    closeErr = err as OccludedPreClickError;
+  }
+  expect(disposed3).toBe(1);
+  expect(closeErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "BROWSER_DISCONNECTED",
+  });
+
+  // 4. ensureLabelRecipientHelper caches per utility execution context and
+  //    re-installs automatically when a frame navigates to a new context.
+  let helperEvals = 0;
+  let currentUtilityCtx: Record<string, never> = {};
+  const makeUtilityHandle = () => ({
+    _frame: {
+      _contextData: new Map([["utility", { context: currentUtilityCtx }]]),
+    },
+    evaluateInUtility: async () => {
+      helperEvals += 1;
+      return true;
+    },
+  });
+  const tab4 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+  expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(true);
+  expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(true);
+  expect(helperEvals).toBe(1);
+  currentUtilityCtx = {};
+  expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(true);
+  expect(helperEvals).toBe(2);
+});
+
 it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
   const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
   let srv: Server | null = null;
