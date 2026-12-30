@@ -20,3 +20,4 @@ This directory contains LingerX-native formal verification scripts and rubrics w
 
 - **TLC (`tlaplus/tlaplus`, MIT License)**: `tla2tools.jar` v1.7.4 is downloaded on demand into `~/.cache/linger-formal-verification/`, verified against its pinned SHA-256 digest before execution, and invoked strictly out-of-process via the JVM.
 - **TLA-ts (`tla`, npm devDependency)**: Pinned at version `0.0.22` in the root workspace and invoked out-of-process by [formal-gate.mjs](./formal-gate.mjs).
+- **Gobra (`viperproject/gobra`, MPL-2.0 License) & Z3 (`Z3Prover/z3`, MIT License)**: `server.jar` (Gobra `v26.09`, packaged in `viperproject/gobra-ide` `v2.0.5`) and `z3` (`4.14.1`) are downloaded on demand into `~/.cache/linger-formal-verification/`, verified against pinned SHA-256 digests before execution, and invoked strictly out-of-process by [gobra-trust-gate.mjs](./gobra-trust-gate.mjs). No MPL-2.0 source code or binary artifact is vendored into this repository.

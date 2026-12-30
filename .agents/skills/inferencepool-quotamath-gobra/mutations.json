@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "mutations": [
+    {
+      "id": "overflow_daily_token_add",
+      "description": "Reintroduce the real int64 overflow bug (used+estimated > limit) in ExceedsTokenLimit.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Expression may cause integer overflow.",
+      "replacements": [
+        {
+          "find": "\tif estimated > 0 && estimated > limit-used {",
+          "replace": "\tif estimated > 0 && used+estimated > limit {"
+        }
+      ]
+    },
+    {
+      "id": "overflow_request_inc",
+      "description": "Reintroduce the real int64 overflow bug (used+1 > limit) in ExceedsRequestLimit.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Expression may cause integer overflow.",
+      "replacements": [
+        {
+          "find": "\treturn used >= limit",
+          "replace": "\treturn used+1 > limit"
+        }
+      ]
+    },
+    {
+      "id": "overflow_saturating_add",
+      "description": "Remove the MaxInt64 saturation guard in SaturatingAddNonNegative.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Expression may cause integer overflow.",
+      "replacements": [
+        {
+          "find": "\tif b > MaxInt64-a {\n\t\treturn MaxInt64\n\t}\n\treturn a + b",
+          "replace": "\treturn a + b"
+        }
+      ]
+    },
+    {
+      "id": "underflow_saturating_sub",
+      "description": "Drop the underflow floor guard in SaturatingSubNonNegative so a-b can go negative.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\tif b >= a {\n\t\treturn 0\n\t}\n\treturn a - b",
+          "replace": "\treturn a - b"
+        }
+      ]
+    },
+    {
+      "id": "offbyone_token_limit_ge",
+      "description": "Reject exact boundary fit by tightening estimated > limit-used to >=.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\tif estimated > 0 && estimated > limit-used {",
+          "replace": "\tif estimated > 0 && estimated >= limit-used {"
+        }
+      ]
+    },
+    {
+      "id": "offbyone_request_limit_gt",
+      "description": "Allow limit+1 requests by loosening used >= limit to used > limit.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\treturn used >= limit",
+          "replace": "\treturn used > limit"
+        }
+      ]
+    },
+    {
+      "id": "precedence_invert_account_role",
+      "description": "Invert account > role precedence in ResolveEffective so role overrides account.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\tif hasRole {\n\t\tres = ApplyRule(res, roleRule)\n\t}\n\tif hasAccount {\n\t\tres = ApplyRule(res, accountRule)\n\t}",
+          "replace": "\tif hasAccount {\n\t\tres = ApplyRule(res, accountRule)\n\t}\n\tif hasRole {\n\t\tres = ApplyRule(res, roleRule)\n\t}"
+        }
+      ]
+    },
+    {
+      "id": "concurrency_allow_zero",
+      "description": "Allow MaxConcurrency == 0 by changing limit > 0 to limit >= 0 in NormalizeMaxConcurrency.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "func NormalizeMaxConcurrency(limit int) (res int) {\n\tif limit > 0 {\n\t\treturn limit\n\t}\n\treturn DefaultMemberMaxConcurrency\n}",
+          "replace": "func NormalizeMaxConcurrency(limit int) (res int) {\n\tif limit >= 0 {\n\t\treturn limit\n\t}\n\treturn DefaultMemberMaxConcurrency\n}"
+        }
+      ]
+    },
+    {
+      "id": "concurrency_slot_le",
+      "description": "Off-by-one concurrency admission allowing active == capLimit.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\treturn active < capLimit",
+          "replace": "\treturn active <= capLimit"
+        }
+      ]
+    },
+    {
+      "id": "priority_fallback_invalid",
+      "description": "Return unknown priority tier values unnormalized instead of PriorityNormal.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\tif p == PriorityHigh || p == PriorityNormal || p == PriorityLow {\n\t\treturn p\n\t}\n\treturn PriorityNormal",
+          "replace": "\treturn p"
+        }
+      ]
+    },
+    {
+      "id": "commit_drop_refund_sub",
+      "description": "Skip token refund subtraction in CommitTokenCounter when actual < reserved.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\trefund := reserved - actual\n\treturn SaturatingSubNonNegative(currentTokens, refund)",
+          "replace": "\treturn currentTokens"
+        }
+      ]
+    },
+    {
+      "id": "deny_mutates_counter",
+      "description": "Mutate DailyRequests before denying on LimitScopeDailyTokens (violating denial frame condition).",
+      "targetFile": "quotamath.go",
+      "expectedError": "Postcondition might not hold.",
+      "replacements": [
+        {
+          "find": "\tif ExceedsTokenLimit(counters.DailyTokens, est, quota.DailyTokenLimit) {\n\t\treturn counters, 0, LimitScopeDailyTokens\n\t}",
+          "replace": "\tif ExceedsTokenLimit(counters.DailyTokens, est, quota.DailyTokenLimit) {\n\t\tcounters.DailyRequests = SaturatingAddNonNegative(counters.DailyRequests, 1)\n\t\treturn counters, 0, LimitScopeDailyTokens\n\t}"
+        }
+      ]
+    },
+    {
+      "id": "spec_weaken_exceeds_token_postcondition",
+      "description": "Weaken ExceedsTokenLimit postcondition by dropping the subtraction check; SPOT SpotExactTokenBoundary must catch the weakened contract.",
+      "targetFile": "quotamath.go",
+      "expectedError": "Assert might fail.",
+      "replacements": [
+        {
+          "find": "ensures limit > 0 ==> exceeded == (used >= limit || (estimated > 0 && estimated > limit - used))\nensures (limit > 0 && !exceeded) ==> (used < limit && estimated <= limit - used)",
+          "replace": "ensures (limit > 0 && used >= limit) ==> exceeded"
+        }
+      ]
+    }
+  ]
+}

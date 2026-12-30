@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool/quotamath"
 )
 
 type slotLease struct {
@@ -33,9 +35,7 @@ type queueWaiter struct {
 const maxNormalizedLatencySeconds = 5.0
 
 func (p *Pool) acquireSlot(ctx context.Context, accountID, model string, memberLimit int, priority PriorityTier, excluded map[string]bool) (*slotLease, error) {
-	if memberLimit <= 0 {
-		memberLimit = defaultMemberMaxConcurrency
-	}
+	memberLimit = quotamath.NormalizeMaxConcurrency(memberLimit)
 	priority = NormalizePriority(priority)
 
 	p.mu.Lock()
@@ -174,7 +174,7 @@ func (p *Pool) decrementMemberLocked(accountID string) {
 }
 
 func (p *Pool) canGrantImmediatelyLocked(accountID, model string, memberLimit int, priority PriorityTier, excluded map[string]bool, now time.Time) bool {
-	if p.memberActive[accountID] >= memberLimit {
+	if !quotamath.CanAcquireConcurrencySlot(p.memberActive[accountID], memberLimit) {
 		return false
 	}
 	if p.pickBestFreeNodeLocked(model, excluded, now) == nil {
@@ -239,7 +239,7 @@ func (p *Pool) dispatchWaitersLocked() {
 		if w.done {
 			continue
 		}
-		if p.memberActive[w.accountID] >= w.memberLimit {
+		if !quotamath.CanAcquireConcurrencySlot(p.memberActive[w.accountID], w.memberLimit) {
 			remaining = append(remaining, w)
 			continue
 		}
