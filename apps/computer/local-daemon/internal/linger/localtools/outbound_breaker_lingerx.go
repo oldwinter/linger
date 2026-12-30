@@ -21,12 +21,25 @@ type OutboundBreaker interface {
 }
 
 var (
-	browserHTTP429Re   = regexp.MustCompile(`(?i)\b(?:status"?\s*[:=]\s*429|status\s+429|http(?:/[0-9.]+)?\s+429|too\s+many\s+requests)\b`)
-	browserHTTP401Re   = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*(?:status[:\s=]+401|http(?:/[0-9.]+)?\s+401|401\s+unauthorized)\b`)
-	browserHTTP403Re   = regexp.MustCompile(`(?i)\b(?:status"?\s*[:=]\s*403|status\s+403|http(?:/[0-9.]+)?\s+403|403\s+forbidden)\b`)
-	browserHTTP503Re   = regexp.MustCompile(`(?i)\b(?:status"?\s*[:=]\s*503|status\s+503|http(?:/[0-9.]+)?\s+503|503\s+(?:service\s+)?unavailable)\b`)
+	browserHTTP429Re   = compileBrowserHTTPStatusRe("429", `too\s+many\s+requests`)
+	browserHTTP401Re   = compileBrowserHTTPStatusRe("401", `unauthorized`)
+	browserHTTP403Re   = compileBrowserHTTPStatusRe("403", `forbidden`)
+	browserHTTP503Re   = compileBrowserHTTPStatusRe("503", `(?:service\s+)?unavailable`)
 	retryAfterHeaderRe = regexp.MustCompile(`(?im)(?:^|[\r\n])\s*"?Retry-After"?\s*[:=]\s*`)
 )
+
+func compileBrowserHTTPStatusRe(code, reasonPattern string) *regexp.Regexp {
+	// Require an explicit HTTP protocol marker ("HTTP 429", "HTTP/1.1 429"),
+	// structured status label ("status=429", "status_code: 429", "statusCode 429"),
+	// JSON status field ("status":429), or an anchored "<code > <reason>" at
+	// line start / immediately after an error prefix colon. Never match bare
+	// prose phrases such as "Too Many Requests" or mid-sentence quoted text.
+	return regexp.MustCompile(fmt.Sprintf(
+		`(?im)(?:(?:^|[\r\n(\s:=,])(?:http(?:/[0-9.]+)?\s+%[1]s|(?:http[_-]?)?status(?:[\s_-]?code)?\s*(?:[:=]\s*|\s+)%[1]s)\b|(?:^|[\r\n{,\s])"(?:http[_-]?)?status(?:[_-]?code)?"\s*:\s*(?:%[1]s\b|"%[1]s")|(?:(?:^|[\r\n])\s*|:\s+)%[1]s\s+%[2]s\b)`,
+		code,
+		reasonPattern,
+	))
+}
 
 // SetOutboundBreaker attaches an OutboundBreaker to Manager.
 func (m *Manager) SetOutboundBreaker(breaker OutboundBreaker) {
@@ -91,9 +104,14 @@ func (op *operation) checkOutboundBreaker(name string, args json.RawMessage, req
 }
 
 // observeOutboundBrowserOutcome records HTTP 429 / 401 / 403 / 503 signals
-// observed from structured HTTP metadata or actual browser tool errors so
-// consecutive rejections trip exponential backoff without scanning benign
-// webpage prose.
+// observed from actual browser tool errors so consecutive rejections trip
+// exponential backoff without false positives on successful tool results.
+//
+// Localtools MCP contract: nativeBrowserCallUnchecked returns an MCP
+// CallToolResult plus an optional Go error. Production browser tools never
+// signal an outbound HTTP failure on a successful (callErr == nil and
+// isError != true) result; failures are carried by callErr != nil or an MCP
+// error envelope with "isError": true (matching toolResultError and failed).
 func (op *operation) observeOutboundBrowserOutcome(targetURL string, result json.RawMessage, callErr error) {
 	if op == nil || op.manager == nil || strings.TrimSpace(targetURL) == "" {
 		return
@@ -139,31 +157,46 @@ type browserOutcomeEnvelope struct {
 }
 
 type structuredBrowserHTTPOutcome struct {
-	statusCode       int
-	hasStatus        bool
-	retryAfter       time.Duration
-	isError          *bool
-	errorTexts       []string
-	hasExplicitError bool
+	statusCode int
+	hasStatus  bool
+	retryAfter time.Duration
+	errorTexts []string
+}
+
+func isToolResultError(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var flag struct {
+		IsError bool `json:"isError"`
+	}
+	return json.Unmarshal(trimmed, &flag) == nil && flag.IsError
 }
 
 func extractBrowserOutboundOutcome(result json.RawMessage, callErr error, now time.Time) (int, time.Duration, bool) {
-	meta := inspectStructuredBrowserOutcome(result, now, 0, false)
-	isToolErr := meta.isError != nil && *meta.isError
+	isToolErr := isToolResultError(result)
+	if callErr == nil && !isToolErr {
+		return http.StatusOK, 0, true
+	}
 
-	if meta.hasStatus {
-		retryAfter := time.Duration(0)
-		if meta.statusCode == http.StatusTooManyRequests || meta.statusCode == http.StatusServiceUnavailable {
-			retryAfter = meta.retryAfter
-			if retryAfter == 0 && callErr != nil {
-				retryAfter = parseRetryAfter(callErr.Error(), now)
+	var meta structuredBrowserHTTPOutcome
+	if isToolErr {
+		meta, _ = inspectStructuredBrowserOutcome(result, now, 0)
+		if meta.hasStatus {
+			if isBreakerHTTPStatus(meta.statusCode) {
+				retryAfter := time.Duration(0)
+				if meta.statusCode == http.StatusTooManyRequests || meta.statusCode == http.StatusServiceUnavailable {
+					retryAfter = meta.retryAfter
+					if retryAfter == 0 && callErr != nil {
+						retryAfter = parseRetryAfter(callErr.Error(), now)
+					}
+				}
+				return meta.statusCode, retryAfter, true
 			}
-		}
-		if isBreakerHTTPStatus(meta.statusCode) {
-			return meta.statusCode, retryAfter, true
-		}
-		if callErr == nil && !isToolErr {
-			return meta.statusCode, 0, true
+			if callErr == nil {
+				return 0, 0, false
+			}
 		}
 	}
 
@@ -173,7 +206,7 @@ func extractBrowserOutboundOutcome(result json.RawMessage, callErr error, now ti
 			errParts = append(errParts, msg)
 		}
 	}
-	if len(meta.errorTexts) > 0 {
+	if isToolErr && !meta.hasStatus && len(meta.errorTexts) > 0 {
 		errParts = append(errParts, meta.errorTexts...)
 	}
 	for _, errText := range errParts {
@@ -182,26 +215,22 @@ func extractBrowserOutboundOutcome(result json.RawMessage, callErr error, now ti
 		}
 	}
 
-	if callErr == nil && !isToolErr && !meta.hasExplicitError {
-		return http.StatusOK, 0, true
-	}
 	return 0, 0, false
 }
 
-func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth int, insideError bool) structuredBrowserHTTPOutcome {
+func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth int) (structuredBrowserHTTPOutcome, bool) {
 	var out structuredBrowserHTTPOutcome
 	if depth > maxStructuredOutcomeDepth {
-		return out
+		return out, false
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return out
+		return out, false
 	}
 	var env browserOutcomeEnvelope
 	if json.Unmarshal(trimmed, &env) != nil {
-		return out
+		return out, false
 	}
-	out.isError = env.IsError
 	explicitlyNotError := env.IsError != nil && !*env.IsError
 
 	for _, candidate := range []json.RawMessage{
@@ -244,14 +273,14 @@ func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth i
 	if errField := bytes.TrimSpace(env.Error); len(errField) > 0 && !bytes.Equal(errField, []byte("null")) {
 		switch errField[0] {
 		case '{':
-			child := inspectStructuredBrowserOutcome(errField, now, depth+1, true)
-			mergeStructuredBrowserOutcome(&out, child, !explicitlyNotError)
+			if child, ok := inspectStructuredBrowserOutcome(errField, now, depth+1); ok {
+				mergeStructuredBrowserOutcome(&out, child, !explicitlyNotError)
+			}
 		case '"':
 			if !explicitlyNotError {
 				var errStr string
 				if json.Unmarshal(errField, &errStr) == nil {
 					if errStr = strings.TrimSpace(errStr); errStr != "" {
-						out.hasExplicitError = true
 						out.errorTexts = append(out.errorTexts, errStr)
 					}
 				}
@@ -259,12 +288,11 @@ func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth i
 		}
 	}
 
-	if insideError {
+	if !explicitlyNotError {
 		if msgField := bytes.TrimSpace(env.Message); len(msgField) > 0 && msgField[0] == '"' {
 			var msgStr string
 			if json.Unmarshal(msgField, &msgStr) == nil {
 				if msgStr = strings.TrimSpace(msgStr); msgStr != "" {
-					out.hasExplicitError = true
 					out.errorTexts = append(out.errorTexts, msgStr)
 				}
 			}
@@ -283,8 +311,9 @@ func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth i
 		if len(childRaw) == 0 || childRaw[0] != '{' {
 			continue
 		}
-		child := inspectStructuredBrowserOutcome(childRaw, now, depth+1, insideError)
-		mergeStructuredBrowserOutcome(&out, child, !explicitlyNotError)
+		if child, ok := inspectStructuredBrowserOutcome(childRaw, now, depth+1); ok {
+			mergeStructuredBrowserOutcome(&out, child, !explicitlyNotError)
+		}
 	}
 
 	if depth == 0 && env.IsError != nil && *env.IsError {
@@ -306,7 +335,7 @@ func inspectStructuredBrowserOutcome(raw json.RawMessage, now time.Time, depth i
 		}
 	}
 
-	return out
+	return out, true
 }
 
 func mergeStructuredBrowserOutcome(dst *structuredBrowserHTTPOutcome, src structuredBrowserHTTPOutcome, includeErrors bool) {
@@ -317,13 +346,8 @@ func mergeStructuredBrowserOutcome(dst *structuredBrowserHTTPOutcome, src struct
 	if dst.retryAfter == 0 && src.retryAfter > 0 {
 		dst.retryAfter = src.retryAfter
 	}
-	if includeErrors {
-		if src.hasExplicitError {
-			dst.hasExplicitError = true
-		}
-		if len(src.errorTexts) > 0 {
-			dst.errorTexts = append(dst.errorTexts, src.errorTexts...)
-		}
+	if includeErrors && len(src.errorTexts) > 0 {
+		dst.errorTexts = append(dst.errorTexts, src.errorTexts...)
 	}
 }
 
@@ -333,21 +357,36 @@ func classifyBrowserErrorOutcome(errText string, fallbackRetryAfter time.Duratio
 		return 0, 0, false
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		errMeta := inspectStructuredBrowserOutcome(json.RawMessage(trimmed), now, 0, true)
-		if errMeta.hasStatus {
-			if !isBreakerHTTPStatus(errMeta.statusCode) {
-				return 0, 0, false
+		if errMeta, ok := inspectStructuredBrowserOutcome(json.RawMessage(trimmed), now, 0); ok {
+			if errMeta.hasStatus {
+				if !isBreakerHTTPStatus(errMeta.statusCode) {
+					return 0, 0, false
+				}
+				retryAfter := time.Duration(0)
+				if errMeta.statusCode == http.StatusTooManyRequests || errMeta.statusCode == http.StatusServiceUnavailable {
+					retryAfter = errMeta.retryAfter
+					if retryAfter == 0 {
+						retryAfter = fallbackRetryAfter
+					}
+				}
+				return errMeta.statusCode, retryAfter, true
 			}
-			retryAfter := time.Duration(0)
-			if errMeta.statusCode == http.StatusTooManyRequests || errMeta.statusCode == http.StatusServiceUnavailable {
-				retryAfter = errMeta.retryAfter
-				if retryAfter == 0 {
-					retryAfter = fallbackRetryAfter
+			effectiveRetry := errMeta.retryAfter
+			if effectiveRetry == 0 {
+				effectiveRetry = fallbackRetryAfter
+			}
+			for _, nestedErr := range errMeta.errorTexts {
+				if status, retryAfter, matched := classifyBrowserErrorText(nestedErr, effectiveRetry, now); matched {
+					return status, retryAfter, true
 				}
 			}
-			return errMeta.statusCode, retryAfter, true
+			return 0, 0, false
 		}
 	}
+	return classifyBrowserErrorText(trimmed, fallbackRetryAfter, now)
+}
+
+func classifyBrowserErrorText(trimmed string, fallbackRetryAfter time.Duration, now time.Time) (int, time.Duration, bool) {
 	retryFor := func() time.Duration {
 		if fallbackRetryAfter > 0 {
 			return fallbackRetryAfter

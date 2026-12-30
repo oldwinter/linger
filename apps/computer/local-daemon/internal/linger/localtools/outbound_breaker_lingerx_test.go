@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,9 +57,9 @@ func TestBrowserOutboundBreakerBlocksAndRecords429(t *testing.T) {
 		t.Fatalf("expected errNotSent with OUTBOUND_CIRCUIT_OPEN, got %v", err)
 	}
 
-	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"status":429,"headers":{"Retry-After":"45"}}`), nil)
-	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"status":403}`), nil)
-	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"status":503,"headers":{"Retry-After":2}}`), nil)
+	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"isError":true,"structuredContent":{"status":429,"headers":{"Retry-After":"45"}}}`), nil)
+	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"isError":true,"structuredContent":{"status":403}}`), nil)
+	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"isError":true,"structuredContent":{"status":503,"headers":{"Retry-After":2}}}`), nil)
 	op.observeOutboundBrowserOutcome("https://resy.com/cities/ny", json.RawMessage(`{"text":"ok"}`), nil)
 	if len(breaker.statuses) != 4 || breaker.statuses[0] != 429 || breaker.statuses[1] != 403 || breaker.statuses[2] != 503 || breaker.statuses[3] != 200 {
 		t.Fatalf("unexpected recorded statuses: %v", breaker.statuses)
@@ -69,7 +70,7 @@ func TestBrowserOutboundBreakerBlocksAndRecords429(t *testing.T) {
 }
 
 func TestBrowserOutboundBreakerForwardsRetryAfterIntoGateStatus(t *testing.T) {
-	t.Run("structured_http_429_result", func(t *testing.T) {
+	t.Run("isError_structured_http_429_result", func(t *testing.T) {
 		gate := autoreview.NewGate(autoreview.GateOptions{StateDir: t.TempDir()})
 		manager := &Manager{}
 		manager.SetOutboundBreaker(gateOutboundBreaker{gate: gate})
@@ -77,7 +78,7 @@ func TestBrowserOutboundBreakerForwardsRetryAfterIntoGateStatus(t *testing.T) {
 
 		op.observeOutboundBrowserOutcome(
 			"https://api.northstar.example/docs",
-			json.RawMessage(`{"status":429,"headers":{"Retry-After":"45"}}`),
+			json.RawMessage(`{"isError":true,"structuredContent":{"status":429,"headers":{"Retry-After":"45"}}}`),
 			nil,
 		)
 		alerts := gate.Status(context.Background()).CircuitBreakerAlerts
@@ -192,7 +193,7 @@ func TestParseRetryAfterSupportsSecondsDateAndBounds(t *testing.T) {
 	}
 }
 
-func TestBrowserOutboundBreakerIgnoresBenignWebpageProse(t *testing.T) {
+func TestBrowserOutboundBreakerIgnoresSuccessfulResultsAndBenignProse(t *testing.T) {
 	cases := []struct {
 		name   string
 		result json.RawMessage
@@ -214,8 +215,40 @@ func TestBrowserOutboundBreakerIgnoresBenignWebpageProse(t *testing.T) {
 			result: json.RawMessage(`{"title":"429 Too Many Requests","body":"HTTP/1.1 429 Too Many Requests\nRetry-After: 86400","html":"<h1>403 Forbidden</h1>","markdown":"503 Service Unavailable\nRetry-After: 300","snapshot":"401 Unauthorized"}`),
 		},
 		{
-			name:   "explicit_isError_false_with_429_prose_and_error_field",
-			result: json.RawMessage(`{"isError":false,"error":"HTTP 429 Too Many Requests\nRetry-After: 86400","content":[{"type":"text","text":"HTTP 429 Too Many Requests\nRetry-After: 86400"}]}`),
+			name:   "structuredContent_status_429_without_isError",
+			result: json.RawMessage(`{"structuredContent":{"status":429,"headers":{"Retry-After":"86400"}}}`),
+		},
+		{
+			name:   "structuredContent_status_429_minimal_without_isError",
+			result: json.RawMessage(`{"structuredContent":{"status":429}}`),
+		},
+		{
+			name:   "response_status_429_with_retry_after_without_isError",
+			result: json.RawMessage(`{"response":{"status":429,"headers":{"Retry-After":"86400"}}}`),
+		},
+		{
+			name:   "response_status_429_minimal_without_isError",
+			result: json.RawMessage(`{"response":{"status":429}}`),
+		},
+		{
+			name:   "structuredContent_nested_response_status_429_without_isError",
+			result: json.RawMessage(`{"structuredContent":{"response":{"status":429,"headers":{"Retry-After":"86400"}}}}`),
+		},
+		{
+			name:   "top_level_status_429_without_isError",
+			result: json.RawMessage(`{"status":429,"headers":{"Retry-After":"86400"}}`),
+		},
+		{
+			name:   "meta_httpStatus_503_without_isError",
+			result: json.RawMessage(`{"_meta":{"httpStatus":503,"retry_after":"86400"}}`),
+		},
+		{
+			name:   "error_object_without_isError",
+			result: json.RawMessage(`{"error":{"status":429,"message":"HTTP 429 Too Many Requests\nRetry-After: 86400"}}`),
+		},
+		{
+			name:   "explicit_isError_false_with_structured_429_and_error_field",
+			result: json.RawMessage(`{"isError":false,"status":429,"structuredContent":{"status":429,"headers":{"Retry-After":"86400"}},"error":"HTTP 429 Too Many Requests\nRetry-After: 86400","content":[{"type":"text","text":"HTTP 429 Too Many Requests\nRetry-After: 86400"}]}`),
 		},
 		{
 			name:   "structured_200_with_429_prose_in_body",
@@ -241,7 +274,7 @@ func TestBrowserOutboundBreakerIgnoresBenignWebpageProse(t *testing.T) {
 
 			op.observeOutboundBrowserOutcome("https://docs.example.com/http/429", tc.result, nil)
 			if len(breaker.statuses) != 1 || breaker.statuses[0] != 200 || breaker.retryAfter[0] != 0 {
-				t.Fatalf("benign webpage prose recorded status=%v retryAfter=%v, want [200] [0s]", breaker.statuses, breaker.retryAfter)
+				t.Fatalf("successful result recorded status=%v retryAfter=%v, want [200] [0s]", breaker.statuses, breaker.retryAfter)
 			}
 
 			gateManager := &Manager{}
@@ -249,13 +282,14 @@ func TestBrowserOutboundBreakerIgnoresBenignWebpageProse(t *testing.T) {
 			gateOp := &operation{manager: gateManager}
 			gateOp.observeOutboundBrowserOutcome("https://docs.example.com/http/429", tc.result, nil)
 			if alerts := gate.Status(context.Background()).CircuitBreakerAlerts; len(alerts) != 0 {
-				t.Fatalf("benign webpage prose falsely tripped outbound breaker: %+v", alerts)
+				t.Fatalf("successful result falsely tripped outbound breaker: %+v", alerts)
 			}
 		})
 	}
 }
 
 func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
+	largePadding := strings.Repeat("x", 12*1024)
 	cases := []struct {
 		name           string
 		result         json.RawMessage
@@ -265,67 +299,93 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 		wantRetryAfter time.Duration
 	}{
 		{
-			name:           "structured_top_level_429_with_header_string",
-			result:         json.RawMessage(`{"status":429,"headers":{"Retry-After":"45"}}`),
+			name:           "isError_top_level_429_with_header_string",
+			result:         json.RawMessage(`{"isError":true,"status":429,"headers":{"Retry-After":"45"}}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 45 * time.Second,
 		},
 		{
-			name:           "structured_statusCode_429_with_retryAfter_int_and_cap",
-			result:         json.RawMessage(`{"statusCode":429,"retryAfter":172800}`),
+			name:           "isError_statusCode_429_with_retryAfter_int_and_cap",
+			result:         json.RawMessage(`{"isError":true,"statusCode":429,"retryAfter":172800}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: maxBrowserRetryAfter,
 		},
 		{
-			name:           "structured_status_429_ignores_body_retry_after_prose",
-			result:         json.RawMessage(`{"status":429,"body":"Retry-After: 86400","text":"Retry-After: 86400"}`),
+			name:           "isError_status_429_ignores_body_retry_after_prose",
+			result:         json.RawMessage(`{"isError":true,"status":429,"body":"Retry-After: 86400","text":"Retry-After: 86400"}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 0,
 		},
 		{
-			name:           "structured_429_rejects_leading_plus_retry_after",
-			result:         json.RawMessage(`{"status":429,"headers":{"Retry-After":"+86400"}}`),
+			name:           "isError_429_rejects_leading_plus_retry_after",
+			result:         json.RawMessage(`{"isError":true,"status":429,"headers":{"Retry-After":"+86400"}}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 0,
 		},
 		{
-			name:           "structured_429_header_slice_lowercase_key",
-			result:         json.RawMessage(`{"http_status":"429","response_headers":{"retry-after":["30"]}}`),
+			name:           "isError_429_header_slice_lowercase_key",
+			result:         json.RawMessage(`{"isError":true,"http_status":"429","response_headers":{"retry-after":["30"]}}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 30 * time.Second,
 		},
 		{
-			name:           "structured_content_nested_429",
+			name:           "isError_structuredContent_nested_429",
 			result:         json.RawMessage(`{"isError":true,"structuredContent":{"status_code":429,"headers":{"Retry-After":"60"}},"content":[{"type":"text","text":"rate limited"}]}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: time.Minute,
 		},
 		{
-			name:           "meta_nested_503_with_retry_after",
-			result:         json.RawMessage(`{"_meta":{"httpStatus":503,"retry_after":"15"}}`),
+			name:           "isError_over_8KiB_json_trailing_structured_429",
+			result:         json.RawMessage(`{"content":[{"type":"text","text":"` + largePadding + `"}],"isError":true,"structuredContent":{"status":429,"headers":{"Retry-After":"45"}}}`),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 45 * time.Second,
+		},
+		{
+			name:         "isError_deep_nested_beyond_depth_cap_is_ignored",
+			result:       json.RawMessage(`{"isError":true,"structuredContent":{"response":{"http":{"response":{"status":429,"headers":{"Retry-After":"45"}}}}}}`),
+			wantRecorded: false,
+		},
+		{
+			name:           "isError_meta_nested_503_with_retry_after",
+			result:         json.RawMessage(`{"isError":true,"_meta":{"httpStatus":503,"retry_after":"15"}}`),
 			wantRecorded:   true,
 			wantStatus:     503,
 			wantRetryAfter: 15 * time.Second,
 		},
 		{
-			name:           "response_nested_403_ignores_retry_after",
-			result:         json.RawMessage(`{"response":{"status":403,"headers":{"Retry-After":"60"}}}`),
+			name:           "isError_response_nested_403_ignores_retry_after",
+			result:         json.RawMessage(`{"isError":true,"response":{"status":403,"headers":{"Retry-After":"60"}}}`),
 			wantRecorded:   true,
 			wantStatus:     403,
 			wantRetryAfter: 0,
 		},
 		{
-			name:           "error_object_nested_401",
-			result:         json.RawMessage(`{"error":{"status":401}}`),
+			name:           "isError_error_object_nested_401",
+			result:         json.RawMessage(`{"isError":true,"error":{"status":401}}`),
 			wantRecorded:   true,
 			wantStatus:     401,
 			wantRetryAfter: 0,
+		},
+		{
+			name:           "isError_error_object_message_429",
+			result:         json.RawMessage(`{"isError":true,"error":{"message":"HTTP 429 Too Many Requests\nRetry-After: 35"}}`),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 35 * time.Second,
+		},
+		{
+			name:           "isError_top_level_error_string_429",
+			result:         json.RawMessage(`{"isError":true,"error":"HTTP/1.1 429 Too Many Requests\nRetry-After: 20"}`),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 20 * time.Second,
 		},
 		{
 			name:           "mcp_isError_true_http_429_content",
@@ -333,6 +393,11 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 45 * time.Second,
+		},
+		{
+			name:         "mcp_isError_true_embedded_too_many_requests_prose",
+			result:       json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"### Error\nnavigation failed while page text said Too Many Requests"}]}`),
+			wantRecorded: false,
 		},
 		{
 			name:         "mcp_isError_true_timeout_ignores_appended_snapshot_429_prose",
@@ -345,18 +410,50 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRecorded: false,
 		},
 		{
-			name:           "error_object_message_429",
-			result:         json.RawMessage(`{"error":{"message":"HTTP 429 Too Many Requests\nRetry-After: 35"}}`),
-			wantRecorded:   true,
-			wantStatus:     429,
-			wantRetryAfter: 35 * time.Second,
+			name:         "callErr_ignores_non_error_result_structured_429",
+			result:       json.RawMessage(`{"structuredContent":{"status":429,"headers":{"Retry-After":"86400"}}}`),
+			callErr:      errors.New("browser session close failed"),
+			wantRecorded: false,
 		},
 		{
-			name:           "top_level_error_string_429",
-			result:         json.RawMessage(`{"error":"HTTP/1.1 429 Too Many Requests\nRetry-After: 20"}`),
-			wantRecorded:   true,
-			wantStatus:     429,
-			wantRetryAfter: 20 * time.Second,
+			name:         "callErr_embedded_too_many_requests_prose_does_not_trip",
+			callErr:      errors.New("navigation failed while page text said Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_selector_rate_limit_prose_does_not_trip",
+			callErr:      errors.New("selector failed: text 'Rate limit exceeded' not found"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_embedded_unanchored_429_prose_does_not_trip",
+			callErr:      errors.New("navigation failed while page text said 429 Too Many Requests"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_quoted_429_selector_text_does_not_trip",
+			callErr:      errors.New("selector failed: text '429 Too Many Requests' not found"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_quoted_http_429_locator_text_does_not_trip",
+			callErr:      errors.New("locator.click: waiting for getByText('HTTP 429') timed out"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_quoted_403_selector_text_does_not_trip",
+			callErr:      errors.New(`selector failed: text "403 Forbidden" not found`),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_embedded_unanchored_503_prose_does_not_trip",
+			callErr:      errors.New("navigation failed while page text said 503 Service Unavailable"),
+			wantRecorded: false,
+		},
+		{
+			name:         "callErr_json_body_only_does_not_trip",
+			callErr:      errors.New(`{"body":"HTTP 429 Too Many Requests\nRetry-After: 86400","code":"TIMEOUT"}`),
+			wantRecorded: false,
 		},
 		{
 			name:           "callErr_plain_http_429",
@@ -366,11 +463,60 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 			wantRetryAfter: 45 * time.Second,
 		},
 		{
+			name:           "callErr_http2_429",
+			callErr:        errors.New("request rejected: HTTP/2 429\nRetry-After: 30"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 30 * time.Second,
+		},
+		{
+			name:           "callErr_status_429_variants",
+			callErr:        errors.New("browser navigation failed: status_code=429\nRetry-After: 172800"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: maxBrowserRetryAfter,
+		},
+		{
+			name:           "callErr_statusCode_429",
+			callErr:        errors.New("upstream rejected request with statusCode: 429\nRetry-After: 25"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 25 * time.Second,
+		},
+		{
+			name:           "callErr_status_space_429",
+			callErr:        errors.New("upstream returned status 429\nRetry-After: 12"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 12 * time.Second,
+		},
+		{
+			name:           "callErr_prefixed_429_too_many_requests",
+			callErr:        errors.New("browser_navigate: 429 Too Many Requests\nRetry-After: 40"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 40 * time.Second,
+		},
+		{
+			name:           "callErr_bare_line_429_too_many_requests",
+			callErr:        errors.New("429 Too Many Requests\nRetry-After: 15"),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 15 * time.Second,
+		},
+		{
 			name:           "callErr_json_structured_429",
 			callErr:        errors.New(`{"status":429,"headers":{"Retry-After":45}}`),
 			wantRecorded:   true,
 			wantStatus:     429,
 			wantRetryAfter: 45 * time.Second,
+		},
+		{
+			name:           "callErr_json_error_string_429",
+			callErr:        errors.New(`{"error":"HTTP 429 Too Many Requests\nRetry-After: 20"}`),
+			wantRecorded:   true,
+			wantStatus:     429,
+			wantRetryAfter: 20 * time.Second,
 		},
 		{
 			name:         "callErr_json_structured_200_ignores_body_429",
@@ -416,6 +562,45 @@ func TestBrowserOutboundBreakerStructuredAndErrorOutcomes(t *testing.T) {
 				t.Fatalf("recorded status=%v retryAfter=%v, want [%d] [%s]", breaker.statuses, breaker.retryAfter, tc.wantStatus, tc.wantRetryAfter)
 			}
 		})
+	}
+}
+
+func TestBrowserOutboundBreakerConcurrentObserveAndSwap(t *testing.T) {
+	gate := autoreview.NewGate(autoreview.GateOptions{StateDir: t.TempDir()})
+	m := &Manager{}
+	m.SetOutboundBreaker(gateOutboundBreaker{gate: gate})
+	op := &operation{manager: m}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range 25 {
+				if j%5 == 0 {
+					m.SetOutboundBreaker(gateOutboundBreaker{gate: gate})
+				}
+				_, _ = op.checkOutboundBreaker("browser_snapshot", json.RawMessage(`{"url":"https://docs.example.com/429"}`), "")
+				if worker%2 == 0 {
+					op.observeOutboundBrowserOutcome(
+						"https://docs.example.com/429",
+						json.RawMessage(`{"structuredContent":{"status":429,"headers":{"Retry-After":"86400"}}}`),
+						nil,
+					)
+				} else {
+					op.observeOutboundBrowserOutcome(
+						"https://docs.example.com/429",
+						nil,
+						errors.New("navigation failed while page text said Too Many Requests"),
+					)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if alerts := gate.Status(context.Background()).CircuitBreakerAlerts; len(alerts) != 0 {
+		t.Fatalf("concurrent benign outcomes falsely tripped outbound breaker: %+v", alerts)
 	}
 }
 
