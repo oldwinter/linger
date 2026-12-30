@@ -662,17 +662,41 @@ func TestProactiveSubscriptionsDropPermissionsAndIsolation(t *testing.T) {
 		t.Fatalf("delegate github task status=%d body=%s", code, raw)
 	}
 
-	// Peer human in the same Tenant never sees Alice's subscriptions and is
-	// rejected with 403 when attempting to drop one.
-	status, bobSubs := f.listPublicSubscriptions(t, bob, mailAct.WorkItemID)
-	if status != http.StatusOK || len(bobSubs) != 0 {
-		t.Fatalf("peer human list status=%d subs=%+v want=200/empty", status, bobSubs)
+	// Peer human in the same Tenant without visibility to Alice's private
+	// delegated Task receives uniform 404 on both list and drop (zero existence
+	// oracle). Once granted task visibility (e.g. via assignment), Bob still
+	// never sees Alice's subscriptions (200/empty) and is rejected with 403 on
+	// drop.
+	status, _ := f.listPublicSubscriptions(t, bob, mailAct.WorkItemID)
+	if status != http.StatusNotFound {
+		t.Fatalf("peer human list on private task status=%d want=404", status)
 	}
 	status, _, dropBody := f.env.request(bob, http.MethodPost,
 		"/v0/work-items/"+mailAct.WorkItemID+"/subscriptions/"+mailAct.SubscriptionID+"/drop",
 		map[string]string{"reason": "unauthorized"}, "")
+	if status != http.StatusNotFound {
+		t.Fatalf("peer human drop on private task status=%d want=404 body=%s", status, dropBody)
+	}
+	if _, err := f.env.pool.Exec(t.Context(), `
+		INSERT INTO work_item_assignments(work_item_id, tenant_id, actor_id, assigned_by_actor_id)
+		VALUES ($1, $2, 'actor_acme_bob', 'actor_acme_alice')
+	`, mailAct.WorkItemID, acmeTenant); err != nil {
+		t.Fatalf("assign bob to mail task for shared-item drop check: %v", err)
+	}
+	status, bobSubs := f.listPublicSubscriptions(t, bob, mailAct.WorkItemID)
+	if status != http.StatusOK || len(bobSubs) != 0 {
+		t.Fatalf("peer human list on visible task status=%d subs=%+v want=200/empty", status, bobSubs)
+	}
+	status, _, dropBody = f.env.request(bob, http.MethodPost,
+		"/v0/work-items/"+mailAct.WorkItemID+"/subscriptions/"+mailAct.SubscriptionID+"/drop",
+		map[string]string{"reason": "unauthorized"}, "")
 	if status != http.StatusForbidden {
-		t.Fatalf("peer human drop status=%d want=403 body=%s", status, dropBody)
+		t.Fatalf("peer human drop on visible task status=%d want=403 body=%s", status, dropBody)
+	}
+	if _, err := f.env.pool.Exec(t.Context(), `
+		DELETE FROM work_item_assignments WHERE work_item_id=$1 AND tenant_id=$2 AND actor_id='actor_acme_bob'
+	`, mailAct.WorkItemID, acmeTenant); err != nil {
+		t.Fatalf("remove temporary bob assignment: %v", err)
 	}
 
 	// Owner (Alice) drops the Mail subscription; the operation is durable,

@@ -450,11 +450,69 @@ JOIN actors caller
   ON caller.tenant_id = wi.tenant_id
  AND caller.account_id = $1::text
  AND caller.kind = 'human'
+ AND NOT EXISTS (
+     SELECT 1
+     FROM enterprise_memberships em
+     WHERE em.tenant_id = caller.tenant_id
+       AND (em.actor_id = caller.id OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id))
+       AND em.status IN ('suspended', 'offboarded')
+ )
 LEFT JOIN work_item_room_links origin
   ON origin.work_item_id = wi.id
  AND origin.tenant_id = wi.tenant_id
  AND origin.link_type = 'origin'
 WHERE wi.id = $2::text
+  AND (
+      wi.kind <> 'task'
+      OR wi.created_by_actor_id = caller.id
+      OR EXISTS (
+          SELECT 1 FROM work_item_assignments task_assignment
+          WHERE task_assignment.work_item_id = wi.id
+            AND task_assignment.tenant_id = wi.tenant_id
+            AND task_assignment.actor_id = caller.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_room_links task_link
+          JOIN rooms task_room
+            ON task_room.id = task_link.room_id
+           AND task_room.tenant_id = wi.tenant_id
+           AND task_room.deleted_at IS NULL
+           AND task_room.deletion_started_at IS NULL
+           AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id = caller.id)
+          JOIN rooms task_access_room
+            ON task_access_room.id = COALESCE(task_room.parent_room_id, task_room.id)
+           AND task_access_room.tenant_id = wi.tenant_id
+           AND task_access_room.deleted_at IS NULL
+           AND task_access_room.deletion_started_at IS NULL
+           AND task_access_room.parent_room_id IS NULL
+          JOIN active_room_members task_membership
+            ON task_membership.room_id = task_access_room.id
+           AND task_membership.tenant_id = wi.tenant_id
+           AND task_membership.actor_id = caller.id
+          WHERE task_link.work_item_id = wi.id
+            AND task_link.tenant_id = wi.tenant_id
+            AND task_link.link_type IN ('origin', 'work')
+            AND room_actor_participating(task_access_room.id, caller.id)
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM agent_registrations task_registration
+          WHERE task_registration.actor_id = wi.created_by_actor_id
+            AND task_registration.tenant_id = wi.tenant_id
+            AND COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id) = caller.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_assignments task_sponsored_assignment
+          JOIN agent_registrations task_registration
+            ON task_registration.actor_id = task_sponsored_assignment.actor_id
+           AND task_registration.tenant_id = wi.tenant_id
+          WHERE task_sponsored_assignment.work_item_id = wi.id
+            AND task_sponsored_assignment.tenant_id = wi.tenant_id
+            AND COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id) = caller.id
+      )
+  )
 `
 
 type GetWorkItemSubscriptionContextForHumanParams struct {
@@ -471,7 +529,7 @@ type GetWorkItemSubscriptionContextForHumanRow struct {
 	OriginRoomID pgtype.Text `json:"origin_room_id"`
 }
 
-// Resolves a Tenant-visible Work Item together with the signed-in Human's Actor
+// Resolves a caller-visible Work Item together with the signed-in Human's Actor
 // ID in that Tenant and the Work Item's origin Room for event fanout.
 func (q *Queries) GetWorkItemSubscriptionContextForHuman(ctx context.Context, arg GetWorkItemSubscriptionContextForHumanParams) (GetWorkItemSubscriptionContextForHumanRow, error) {
 	row := q.db.QueryRow(ctx, getWorkItemSubscriptionContextForHuman, arg.AccountID, arg.WorkItemID)

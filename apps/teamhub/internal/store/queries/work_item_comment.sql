@@ -91,7 +91,45 @@ FROM work_items wi
 WHERE wi.tenant_id=sqlc.arg(tenant_id)::text
   AND (sqlc.arg(kind_filter)::text = '' OR wi.kind=sqlc.arg(kind_filter)::text)
   AND (sqlc.arg(state_filter)::text = '' OR wi.state=sqlc.arg(state_filter)::text)
-  AND (sqlc.arg(parent_work_item_id_filter)::text = '' OR wi.parent_work_item_id=sqlc.arg(parent_work_item_id_filter)::text)
+  AND (
+      sqlc.arg(parent_work_item_id_filter)::text = ''
+      OR (
+          wi.parent_work_item_id = sqlc.arg(parent_work_item_id_filter)::text
+          AND EXISTS (
+              SELECT 1
+              FROM work_items parent_wi
+              WHERE parent_wi.id = sqlc.arg(parent_work_item_id_filter)::text
+                AND parent_wi.tenant_id = wi.tenant_id
+                AND (
+                    parent_wi.created_by_actor_id = sqlc.arg(agent_actor_id)::text
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_assignments pa
+                        WHERE pa.work_item_id = parent_wi.id
+                          AND pa.tenant_id = parent_wi.tenant_id
+                          AND pa.actor_id = sqlc.arg(agent_actor_id)::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_description_references pr
+                        WHERE pr.work_item_id = parent_wi.id
+                          AND pr.tenant_id = parent_wi.tenant_id
+                          AND pr.actor_id = sqlc.arg(agent_actor_id)::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_comment_references pr
+                        WHERE pr.work_item_id = parent_wi.id
+                          AND pr.tenant_id = parent_wi.tenant_id
+                          AND pr.actor_id = sqlc.arg(agent_actor_id)::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_access_grants pg
+                        WHERE pg.work_item_id = parent_wi.id
+                          AND pg.tenant_id = parent_wi.tenant_id
+                          AND pg.actor_id = sqlc.arg(agent_actor_id)::text
+                    )
+                )
+          )
+      )
+  )
   AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
   AND (
       sqlc.arg(work_room_id)::text = '' OR EXISTS (

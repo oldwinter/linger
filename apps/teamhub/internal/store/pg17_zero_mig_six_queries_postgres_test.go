@@ -784,7 +784,8 @@ SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'Room ' || g, 'h_' || ((g - 1) % 5 
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_quiet', 't_1', 'Quiet Room', 'h_1');
 INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
 SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1), 'owner', 'h_' || ((g - 1) % 5 + 1), 'ep_h_' || g FROM generate_series(1, 120) g
-UNION ALL SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'ag_' || ((g - 1) % 5 + 1), 'member', 'h_' || ((g - 1) % 5 + 1), 'ep_ag_' || g FROM generate_series(1, 120) g;
+UNION ALL SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'ag_' || ((g - 1) % 5 + 1), 'member', 'h_' || ((g - 1) % 5 + 1), 'ep_ag_' || g FROM generate_series(1, 120) g
+UNION ALL VALUES ('r_quiet', 't_1', 'h_1', 'owner', 'h_1', 'ep_h_quiet');
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
 SELECT 'm_' || g, 't_' || (((g - 1) % 160) % 5 + 1), 'r_' || ((g - 1) % 160 + 1), 'h_' || (((g - 1) % 160) % 5 + 1),
        CASE WHEN g % 7 = 0 THEN 'commonword status update ' || g ELSE 'routine chat message ' || g END,

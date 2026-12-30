@@ -192,6 +192,69 @@ func (q *Queries) CreateWorkItemRoomLink(ctx context.Context, arg CreateWorkItem
 	return i, err
 }
 
+const getParticipatingRoomForWorkItems = `-- name: GetParticipatingRoomForWorkItems :one
+SELECT r.id,
+       r.tenant_id,
+       r.direct_human_actor_id,
+       r.direct_agent_actor_id,
+       caller.id AS caller_actor_id
+FROM rooms r
+JOIN actors caller
+  ON caller.tenant_id = r.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+ AND NOT EXISTS (
+     SELECT 1
+     FROM enterprise_memberships em
+     WHERE em.tenant_id = caller.tenant_id
+       AND (em.actor_id = caller.id OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id))
+       AND em.status IN ('suspended', 'offboarded')
+ )
+JOIN rooms access_room
+  ON access_room.id = COALESCE(r.parent_room_id, r.id)
+ AND access_room.tenant_id = r.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.parent_room_id IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = r.tenant_id
+ AND membership.actor_id = caller.id
+WHERE r.id = $2::text
+  AND r.deleted_at IS NULL
+  AND r.deletion_started_at IS NULL
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
+  AND room_actor_participating(access_room.id, caller.id)
+`
+
+type GetParticipatingRoomForWorkItemsParams struct {
+	AccountID string `json:"account_id"`
+	RoomID    string `json:"room_id"`
+}
+
+type GetParticipatingRoomForWorkItemsRow struct {
+	ID                 string      `json:"id"`
+	TenantID           string      `json:"tenant_id"`
+	DirectHumanActorID pgtype.Text `json:"direct_human_actor_id"`
+	DirectAgentActorID pgtype.Text `json:"direct_agent_actor_id"`
+	CallerActorID      string      `json:"caller_actor_id"`
+}
+
+// Resolves a live, non-deleting Room (or Thread whose root Room is live and
+// non-deleting) in which the signed-in Human actively participates.
+func (q *Queries) GetParticipatingRoomForWorkItems(ctx context.Context, arg GetParticipatingRoomForWorkItemsParams) (GetParticipatingRoomForWorkItemsRow, error) {
+	row := q.db.QueryRow(ctx, getParticipatingRoomForWorkItems, arg.AccountID, arg.RoomID)
+	var i GetParticipatingRoomForWorkItemsRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.DirectHumanActorID,
+		&i.DirectAgentActorID,
+		&i.CallerActorID,
+	)
+	return i, err
+}
+
 const getWorkItemForRouting = `-- name: GetWorkItemForRouting :one
 SELECT id, tenant_id, kind, title, archived_at
 FROM work_items

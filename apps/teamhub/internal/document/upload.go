@@ -507,8 +507,10 @@ func resolveUploadOwner(
 			FROM work_items item
 			JOIN actors actor ON actor.tenant_id=item.tenant_id
 			 AND actor.account_id=$2 AND actor.kind='human'
-				WHERE item.id=$1 AND item.archived_at IS NULL AND item.state<>'resolved'
-				FOR KEY SHARE OF item`, target.ContextID, accountID).Scan(&tenantID, &actorID, &contextID)
+			 AND `+humanEnterpriseMembershipActiveSQL("actor")+`
+			WHERE item.id=$1 AND item.archived_at IS NULL AND item.state<>'resolved'
+			  AND `+humanVisibleWorkItemSQL("actor.id")+`
+			FOR KEY SHARE OF item`, target.ContextID, accountID).Scan(&tenantID, &actorID, &contextID)
 	case uploadDocumentContextWiki:
 		// The Human's Wiki is implied by the tenant, so the request hash does
 		// not depend on whether its root exists; the upload transaction
