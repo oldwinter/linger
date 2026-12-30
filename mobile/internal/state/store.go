@@ -336,6 +336,13 @@ type AppStore struct {
 	companionHealth      *api.CompanionHealth
 	companionDevices     []api.CompanionDevice
 	edgeModel            *edgemodel.EdgeModel
+	edgeEmitMu           sync.Mutex
+	edgeStreamMu         sync.Mutex
+	edgeStreamClosed     bool
+	nextEdgeStreamNum    uint64
+	activeEdgeStream     *activeEdgeStream
+	onEdgeStreamEvent    func(EdgeStreamEvent)
+	edgeStreamWG         sync.WaitGroup
 	pendingHandoffs      int
 	memHandoffs          []edgeHandoffJob
 	updaterMgr           *updater.Manager

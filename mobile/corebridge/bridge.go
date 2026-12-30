@@ -73,6 +73,9 @@ type Runtime struct {
 	handoffAttempts      map[string]*pendingGoalHandoffAttempt
 	activeVoice          *activeVoiceLease
 	nextVoiceLeaseID     uint64
+	demoEdgeStreamMu     sync.Mutex
+	demoEdgeStream       *demoEdgeStreamHandle
+	nextDemoEdgeStreamID uint64
 	stopOnce             sync.Once
 }
 
@@ -252,6 +255,9 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 			Data:  toRetractedMessageEventDTO(ev),
 		})
 	})
+	rt.store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+		rt.emitEdgeStreamEvent(ev)
+	})
 
 	if cfg.StartDiscovery && !cfg.DemoMode {
 		rt.store.StartDiscovery(baseCtx)
@@ -302,6 +308,7 @@ func (r *Runtime) Stop() error {
 		if prevLeaseCancel != nil {
 			prevLeaseCancel()
 		}
+		r.cancelDemoEdgeStream(true)
 
 		r.baseCancel()
 		r.inflight.Wait()
@@ -732,6 +739,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"demo_mode": true}, "", nil
 
 	case "demo.disable":
+		r.cancelDemoEdgeStream(true)
 		r.mu.Lock()
 		r.demo = nil
 		r.mu.Unlock()
@@ -2092,6 +2100,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			return data, code, err
 		}
 		if data, code, handled, err := r.dispatchVoiceVocabularyAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchEdgeStreamAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)

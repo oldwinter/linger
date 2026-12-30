@@ -60,7 +60,8 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
         "snapshot", "rooms.loadMessages", "rooms.setDraft", "rooms.setDraftMeta",
         "rooms.getDraftMeta", "rooms.sendMessage", "rooms.retractMessage",
         "computers.list", "computers.revalidateOutbox", "search.query", "media.fetch",
-        "decisions.screenshot" -> true
+        "decisions.screenshot",
+        "edge.streamOfflineEmergency", "edge.cancelOfflineEmergencyStream" -> true
         else -> false
     }
 }

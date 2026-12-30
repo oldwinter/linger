@@ -24,6 +24,7 @@ func (s *AppStore) advanceWorkspaceLocked() {
 	s.presentation = nil
 	s.workspaceGen++
 	s.workspaceCtx, s.workspaceCancel = context.WithCancel(context.Background())
+	s.cancelActiveEdgeStreamForReset()
 	if s.pushMgr != nil {
 		s.pushMgr.FenceWorkspace(s.workspaceGen)
 	}

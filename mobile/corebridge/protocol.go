@@ -235,6 +235,29 @@ type RetractedMessageEventDTO struct {
 	CacheScrubError      string   `json:"cache_scrub_error,omitempty"`
 }
 
+// EdgeStreamEventDTO is emitted via EventEnvelope ("edge.stream") during
+// incremental on-device offline emergency streaming.
+type EdgeStreamEventDTO struct {
+	StreamID            string                    `json:"stream_id"`
+	WorkspaceScope      string                    `json:"workspace_scope,omitempty"`
+	WorkspaceGeneration uint64                    `json:"workspace_generation"`
+	Seq                 uint64                    `json:"seq"`
+	Phase               state.EdgeStreamPhase     `json:"phase"`
+	Delta               string                    `json:"delta,omitempty"`
+	AccumulatedChars    int                       `json:"accumulated_chars"`
+	Done                bool                      `json:"done"`
+	EngineKind          edgemodel.BackendKind     `json:"engine_kind,omitempty"`
+	Provider            string                    `json:"provider,omitempty"`
+	ModelID             string                    `json:"model_id,omitempty"`
+	FallbackUsed        bool                      `json:"fallback_used"`
+	Grounded            bool                      `json:"grounded,omitempty"`
+	Citations           []edgemodel.GroundingItem `json:"citations,omitempty"`
+	HandoffMarkdown     string                    `json:"handoff_markdown,omitempty"`
+	LatencyMs           int64                     `json:"latency_ms,omitempty"`
+	ErrorCode           string                    `json:"error_code,omitempty"`
+	ErrorMessage        string                    `json:"error_message,omitempty"`
+}
+
 // RunScopeDTO is returned for scope "run:<id>" or "run".
 type RunScopeDTO struct {
 	RunID  string                        `json:"run_id"`
