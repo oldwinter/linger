@@ -3871,14 +3871,15 @@ const openProcessHarness = async (
   const waitOnline = async (target: RunnerGateway) => {
     await vi.waitFor(
       () => {
-        if (errors.length)
-          throw new Error(`${errors.map(String).join(",")}; ${daemonStderr}`);
+        if (errors.length) return;
         expect(connectedComputers(target, computerId)[0]?.status).toBe(
           "online",
         );
       },
       { timeout: 60_000 },
     );
+    if (errors.length)
+      throw new Error(`${errors.map(String).join(",")}; ${daemonStderr}`);
   };
   const startDaemonProcess = (): void => {
     child = startDaemon(binary, config, root, (value) => {
