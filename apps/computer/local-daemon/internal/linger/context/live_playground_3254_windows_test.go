@@ -19,12 +19,21 @@ func TestWindowsPlayground3254RejectsNTFSHardLink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	alter := applyScoped(t, fixture.store, scopedView("alter-win-3254", testAlterKey, alterScope("task-3254", "room-1")))
+	const task3254Key = `["alter_ego","agent-1","task-3254"]`
+	alter := applyScoped(t, fixture.store, scopedView("alter-win-3254", task3254Key, alterScope("task-3254", "room-1")))
 	taskDir := filepath.Join(alter.WorkspacePath, "playground", "task-3254")
 
 	outsideSecret := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(outsideSecret, []byte("win-outside-secret"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "junc-secret.txt"), []byte("win-junc-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roomJunction := filepath.Join(roomDir, "junction-dir")
+	if err := createTestDirectoryLink(outsideDir, roomJunction); err != nil {
+		t.Fatalf("createTestDirectoryLink(%s, %s): %v", outsideDir, roomJunction, err)
 	}
 
 	roomNormal := filepath.Join(roomDir, "allowed.txt")
@@ -127,6 +136,50 @@ func TestWindowsPlayground3254RejectsNTFSHardLink(t *testing.T) {
 		}
 	}
 
+	// ListPlayground must omit NTFS hard links and directory junctions from
+	// both files and total across room root, nested dir, and task folder,
+	// while keeping normal single-link files and real directories.
+	listedRoom, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "")
+	if err != nil {
+		t.Fatalf("ListPlayground(room root): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedRoom, 2, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"allowed.txt": {dir: false, size: int64(len("room-single-link"))},
+		"nested":      {dir: true},
+	})
+
+	listedNested, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "nested")
+	if err != nil {
+		t.Fatalf("ListPlayground(room nested): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedNested, 1, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"allowed.txt": {dir: false, size: int64(len("nested-single-link"))},
+	})
+
+	listedTask, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", taskFolder, "")
+	if err != nil {
+		t.Fatalf("ListPlayground(task root): %v", err)
+	}
+	assertPlaygroundListMatches(t, listedTask, 1, map[string]struct {
+		dir  bool
+		size int64
+	}{
+		"task-allowed.txt": {dir: false, size: int64(len("task-single-link"))},
+	})
+
+	if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "junction-dir"); !errors.Is(err, ErrPlaygroundPath) {
+		t.Fatalf("ListPlayground(junction-dir) = %v, want ErrPlaygroundPath", err)
+	}
+	if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "junction-dir/junc-secret.txt", 0, 64); !errors.Is(err, ErrPlaygroundPath) {
+		t.Fatalf("ReadPlayground(junction-dir/junc-secret.txt) = %v, want ErrPlaygroundPath", err)
+	}
+
 	// Directories have NumberOfLinks == 1 on NTFS but must still be rejected by singleLinkFile.
 	dirHandle, err := os.Open(roomDir)
 	if err != nil {
@@ -136,6 +189,97 @@ func TestWindowsPlayground3254RejectsNTFSHardLink(t *testing.T) {
 	_ = dirHandle.Close()
 	if dirAccepted {
 		t.Fatal("singleLinkFile accepted Windows directory handle")
+	}
+
+	// Repeated ListPlayground calls must leak 0 Win32 handles: NTFS refuses
+	// os.Remove on any file or junction that still has an open handle.
+	for i := 0; i < 32; i++ {
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, ""); err != nil {
+			t.Fatalf("repeat ListPlayground(room, iter=%d): %v", i, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", roomFolder, "nested"); err != nil {
+			t.Fatalf("repeat ListPlayground(nested, iter=%d): %v", i, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", taskFolder, ""); err != nil {
+			t.Fatalf("repeat ListPlayground(task, iter=%d): %v", i, err)
+		}
+	}
+	for _, removable := range []string{
+		roomHardSecret,
+		roomNestedHardSecret,
+		taskHardSecret,
+		roomNormal,
+		roomNestedNormal,
+		taskNormal,
+		roomJunction,
+	} {
+		if err := os.Remove(removable); err != nil {
+			t.Fatalf("os.Remove(%s) failed after ListPlayground (possible Win32 handle leak): %v", removable, err)
+		}
+	}
+}
+
+func TestWindowsPlayground3319RejectsReservedDeviceNames(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-win-3319-dos", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+	if err := os.MkdirAll(filepath.Join(roomDir, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	folder := PlaygroundFolder{RoomID: "room-1"}
+
+	for _, bad := range []string{
+		"con .txt",
+		"nul .txt",
+		"aux .txt",
+		"prn .txt",
+		"com0 .txt",
+		"com1 .txt",
+		"lpt0 .txt",
+		"lpt1 .txt",
+		"CONIN",
+		"CONOUT",
+		"CONIN$",
+		"CONOUT$",
+		"COM0",
+		"LPT0",
+		"COM\u00b9.txt",
+		"LPT\u00b3 .txt",
+		"con ",
+		"foo.",
+		"nested/con .txt",
+	} {
+		if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, bad, 0, 32); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ReadPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ListPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if f, _, err := fixture.store.OpenPlaygroundFile(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenPlaygroundFile(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("PlaygroundFilePath(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+	}
+
+	for _, allowed := range []string{
+		"console.txt",
+		"config.yaml",
+		"community.md",
+		"aux_notes.txt",
+		"normal.txt",
+	} {
+		body := "allowed:" + allowed
+		if err := os.WriteFile(filepath.Join(roomDir, allowed), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := readWholePlaygroundFile(t, fixture.store, folder, allowed); string(got) != body {
+			t.Fatalf("ReadPlayground(%q) = %q, want %q", allowed, got, body)
+		}
 	}
 }
 

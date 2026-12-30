@@ -9,7 +9,6 @@ import (
 	"path"
 	"strings"
 	"time"
-	"unicode"
 
 	"golang.org/x/sys/windows"
 )
@@ -17,16 +16,7 @@ import (
 const contextFileOpenFlags = os.O_RDONLY
 
 func validatePlatformRelativePath(relative string) error {
-	for _, segment := range strings.Split(relative, "/") {
-		if segment == "" || segment == "." || segment == ".." || strings.TrimRight(segment, ". ") != segment || strings.ContainsAny(segment, `<>:"\|?*`) || strings.IndexFunc(segment, func(r rune) bool { return unicode.IsControl(r) }) >= 0 {
-			return errors.New("Context path is not representable on Windows")
-		}
-		stem := strings.ToUpper(strings.SplitN(segment, ".", 2)[0])
-		if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" || ((strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && strings.Contains("123456789¹²³", strings.TrimPrefix(strings.TrimPrefix(stem, "COM"), "LPT")) && len([]rune(stem)) == 4) {
-			return errors.New("Context path uses a reserved Windows name")
-		}
-	}
-	return nil
+	return validateWindowsRelativePath(relative)
 }
 func validatePlatformMappings(mappings []Mapping) error {
 	spellings := map[string]string{}
