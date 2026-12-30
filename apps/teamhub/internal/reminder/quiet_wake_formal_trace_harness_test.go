@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,6 +56,7 @@ type quietWakeTraceSession struct {
 	steps []map[string]any
 
 	mu                   sync.Mutex
+	firstErr             error
 	dPID                 uint32
 	tPID                 uint32
 	dObservedLocks       []string
@@ -123,30 +125,65 @@ func openItemsFromLocks(dLocks []string) []string {
 	return out
 }
 
+func (s *quietWakeTraceSession) recordErrLocked(err error) {
+	if err != nil && s.firstErr == nil {
+		s.firstErr = err
+	}
+}
+
+func (s *quietWakeTraceSession) sessionErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstErr
+}
+
+func (s *quietWakeTraceSession) setDBeforeEmit(ch chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dBeforeEmit = ch
+}
+
+func (s *quietWakeTraceSession) setTBeforeEmit(ch chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tBeforeEmit = ch
+}
+
+func (s *quietWakeTraceSession) getDBeforeEmit() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dBeforeEmit
+}
+
+func (s *quietWakeTraceSession) getTBeforeEmit() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tBeforeEmit
+}
+
 // reconcileObservedLocksLocked builds the true chronological lock acquisition sequence across consecutive
 // SQL callbacks without any rank sorting or silent deduplication:
-//   - Fails closed if an inactive transaction (pid == 0) has any live OR prior held locks.
-//   - Fails closed if PostgreSQL reports duplicate lock names or a previously acquired lock vanishes mid-tx.
+//   - Returns an error if an inactive transaction (pid == 0) has any live OR prior held locks.
+//   - Returns an error if PostgreSQL reports duplicate lock names or a previously acquired lock vanishes mid-tx.
 //   - Appends newly acquired live pg_locks entries in exact callback arrival order.
-func (s *quietWakeTraceSession) reconcileObservedLocksLocked(actor string, pid uint32, prev []string, live []string) []string {
-	s.t.Helper()
+func (s *quietWakeTraceSession) reconcileObservedLocksLocked(actor string, pid uint32, prev []string, live []string) ([]string, error) {
 	if pid == 0 {
 		if len(live) != 0 || len(prev) != 0 {
-			s.t.Fatalf("fail-closed: inactive %s (pid=0) has non-empty locks (prev=%v live=%v)", actor, prev, live)
+			return nil, fmt.Errorf("fail-closed: inactive %s (pid=0) has non-empty locks (prev=%v live=%v)", actor, prev, live)
 		}
-		return []string{}
+		return []string{}, nil
 	}
 	liveSet := make(map[string]bool, len(live))
 	for _, l := range live {
 		if liveSet[l] {
-			s.t.Fatalf("fail-closed: duplicate live lock %q for %s (pid=%d): %v", l, actor, pid, live)
+			return nil, fmt.Errorf("fail-closed: duplicate live lock %q for %s (pid=%d): %v", l, actor, pid, live)
 		}
 		liveSet[l] = true
 	}
 	prevSet := make(map[string]bool, len(prev))
 	for _, l := range prev {
 		if !liveSet[l] {
-			s.t.Fatalf("fail-closed: %s (pid=%d) lock %q disappeared mid-tx (prev=%v live=%v)", actor, pid, l, prev, live)
+			return nil, fmt.Errorf("fail-closed: %s (pid=%d) lock %q disappeared mid-tx (prev=%v live=%v)", actor, pid, l, prev, live)
 		}
 		prevSet[l] = true
 	}
@@ -156,14 +193,23 @@ func (s *quietWakeTraceSession) reconcileObservedLocksLocked(actor string, pid u
 			next = append(next, l)
 		}
 	}
-	return nonNilSlice(next)
+	return nonNilSlice(next), nil
+}
+
+func (s *quietWakeTraceSession) emitErr(action string, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.emitLocked(action, extra, lastAct, lastRes, deliveredSeq, planItems); err != nil {
+		return err
+	}
+	return s.firstErr
 }
 
 func (s *quietWakeTraceSession) emit(action string, extra map[string]any, lastAct, lastRes string, deliveredSeq, planItems []string) {
 	s.t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.emitLocked(action, extra, lastAct, lastRes, deliveredSeq, planItems)
+	if err := s.emitErr(action, extra, lastAct, lastRes, deliveredSeq, planItems); err != nil {
+		s.t.Fatalf("%v", err)
+	}
 }
 
 func (s *quietWakeTraceSession) emitLocked(
@@ -171,23 +217,40 @@ func (s *quietWakeTraceSession) emitLocked(
 	extra map[string]any,
 	lastAct, lastRes string,
 	deliveredSeq, planItems []string,
-) {
-	s.t.Helper()
-	db := s.env.readLiveDBState()
-	liveD, liveT := s.env.observeLiveLocks(s.dPID, s.tPID)
+) error {
+	db, err := s.env.readLiveDBStateErr()
+	if err != nil {
+		s.recordErrLocked(err)
+		return err
+	}
+	liveD, liveT, err := s.env.observeLiveLocks(s.dPID, s.tPID)
+	if err != nil {
+		s.recordErrLocked(err)
+		return err
+	}
 	var dLocks, tLocks []string
 	if s.peerDLocksAtTClose != nil {
 		dLocks = s.peerDLocksAtTClose
 		s.peerDLocksAtTClose = nil
 	} else {
-		s.dObservedLocks = s.reconcileObservedLocksLocked("D", s.dPID, s.dObservedLocks, liveD)
+		nextD, err := s.reconcileObservedLocksLocked("D", s.dPID, s.dObservedLocks, liveD)
+		if err != nil {
+			s.recordErrLocked(err)
+			return err
+		}
+		s.dObservedLocks = nextD
 		dLocks = nonNilSlice(s.dObservedLocks)
 	}
 	if s.peerTLocksAtDClose != nil {
 		tLocks = s.peerTLocksAtDClose
 		s.peerTLocksAtDClose = nil
 	} else {
-		s.tObservedLocks = s.reconcileObservedLocksLocked("T", s.tPID, s.tObservedLocks, liveT)
+		nextT, err := s.reconcileObservedLocksLocked("T", s.tPID, s.tObservedLocks, liveT)
+		if err != nil {
+			s.recordErrLocked(err)
+			return err
+		}
+		s.tObservedLocks = nextT
 		tLocks = nonNilSlice(s.tObservedLocks)
 	}
 	dOpen := openItemsFromLocks(dLocks)
@@ -240,12 +303,24 @@ func (s *quietWakeTraceSession) emitLocked(
 		step[k] = v
 	}
 	s.steps = append(s.steps, step)
+	return nil
+}
+
+func (s *quietWakeTraceSession) snapshotStepsForWrite() ([]map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.firstErr != nil {
+		return nil, s.firstErr
+	}
+	return slices.Clone(s.steps), nil
 }
 
 func (s *quietWakeTraceSession) writeJSONL(path string) {
 	s.t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	steps, sessErr := s.snapshotStepsForWrite()
+	if sessErr != nil {
+		s.t.Fatalf("formal trace session error: %v", sessErr)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		s.t.Fatalf("mkdir %s: %v", path, err)
 	}
@@ -255,7 +330,7 @@ func (s *quietWakeTraceSession) writeJSONL(path string) {
 	}
 	defer func() { _ = f.Close() }()
 	w := bufio.NewWriter(f)
-	for _, step := range s.steps {
+	for _, step := range steps {
 		raw, err := json.Marshal(step)
 		if err != nil {
 			s.t.Fatalf("marshal step: %v", err)
@@ -272,10 +347,11 @@ func (s *quietWakeTraceSession) writeJSONL(path string) {
 	}
 }
 
-func (s *quietWakeTraceSession) resetDeliverStateLocked() {
-	s.t.Helper()
+func (s *quietWakeTraceSession) resetDeliverStateLocked() error {
 	if s.dPID != 0 || len(s.dObservedLocks) != 0 {
-		s.t.Fatalf("fail-closed: resetDeliverStateLocked called while D still active (pid=%d locks=%v)", s.dPID, s.dObservedLocks)
+		err := fmt.Errorf("fail-closed: resetDeliverStateLocked called while D still active (pid=%d locks=%v)", s.dPID, s.dObservedLocks)
+		s.recordErrLocked(err)
+		return err
 	}
 	s.dPendingStart = nil
 	s.dState = deliverStateSnap{
@@ -285,12 +361,14 @@ func (s *quietWakeTraceSession) resetDeliverStateLocked() {
 		wantRebuildOwners: []string{},
 		checkedItems:      []string{},
 	}
+	return nil
 }
 
-func (s *quietWakeTraceSession) resetTrackingStateLocked() {
-	s.t.Helper()
+func (s *quietWakeTraceSession) resetTrackingStateLocked() error {
 	if s.tPID != 0 || len(s.tObservedLocks) != 0 {
-		s.t.Fatalf("fail-closed: resetTrackingStateLocked called while T still active (pid=%d locks=%v)", s.tPID, s.tObservedLocks)
+		err := fmt.Errorf("fail-closed: resetTrackingStateLocked called while T still active (pid=%d locks=%v)", s.tPID, s.tObservedLocks)
+		s.recordErrLocked(err)
+		return err
 	}
 	s.tState = trackingStateSnap{
 		phase:         "idle",
@@ -299,6 +377,7 @@ func (s *quietWakeTraceSession) resetTrackingStateLocked() {
 		checkedItems:  []string{},
 		expectedRevOK: true,
 	}
+	return nil
 }
 
 func (s *quietWakeTraceSession) ensureItemTimestampsBeforeWakes() {

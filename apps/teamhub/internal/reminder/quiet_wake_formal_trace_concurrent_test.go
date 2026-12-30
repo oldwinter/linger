@@ -3,66 +3,97 @@
 package reminder
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
 
+func closeGateOnce(ch chan struct{}) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(ch) })
+	}
+}
+
+func waitHookReached(hook *sqlPauseHook, peerDone <-chan struct{}, desc string) error {
+	select {
+	case <-hook.reached:
+		return nil
+	case <-peerDone:
+		return fmt.Errorf("peer goroutine exited before reaching %s", desc)
+	case <-time.After(15 * time.Second):
+		return fmt.Errorf("timed out waiting for %s", desc)
+	}
+}
+
+func (s *quietWakeTraceSession) failOnConcurrentErrors(errs ...error) {
+	s.t.Helper()
+	for _, err := range errs {
+		if err != nil {
+			s.t.Fatalf("%v", err)
+		}
+	}
+	if err := s.sessionErr(); err != nil {
+		s.t.Fatalf("%v", err)
+	}
+}
+
 // RunConcurrentApplyBlocksDeliverExact runs real concurrent Apply({t1,t2}->done) vs RunDeliver(w1).
 // Every trace step emits strictly inside live pgx.QueryTracer callbacks reading live pg_locks + xmax,
-// NEVER ahead of a blocked PostgreSQL query.
+// NEVER ahead of a blocked PostgreSQL query. All peer errors propagate back to the test goroutine.
 func (s *quietWakeTraceSession) RunConcurrentApplyBlocksDeliverExact(slot string) {
 	s.t.Helper()
 	e := s.env
 	e.tracer.ClearHooks()
+	defer e.tracer.ClearHooks()
 
 	pauseTAfterItems := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
 	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
+	releaseItems := closeGateOnce(pauseTAfterItems.release)
+	releaseRoutine := closeGateOnce(pauseTAfterRoutine.release)
+	tCommitLogged := make(chan struct{})
+	releaseTCommit := closeGateOnce(tCommitLogged)
+
+	defer releaseItems()
+	defer releaseRoutine()
+	defer releaseTCommit()
+	defer s.setDBeforeEmit(nil)
 
 	applyDone := make(chan struct{})
+	var applyErr error
 	go func() {
 		defer close(applyDone)
-		s.RunTrackingApply("apply_update_done", []string{"t1", "t2"}, true)
+		applyErr = s.runTrackingApplyErr("apply_update_done", []string{"t1", "t2"}, true)
 	}()
 
-	select {
-	case <-pauseTAfterItems.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for Apply FOR NO KEY UPDATE")
+	var waitErr, delivErr error
+	var delivDone chan struct{}
+	if waitErr = waitHookReached(pauseTAfterItems, applyDone, "Apply FOR NO KEY UPDATE"); waitErr == nil {
+		// Gate D's Pass 2 LockDeliveryTrackingItems emission until T's commit step is logged after T commits.
+		s.setDBeforeEmit(tCommitLogged)
+
+		delivDone = make(chan struct{})
+		go func() {
+			defer close(delivDone)
+			delivErr = s.runDeliverErr(slot, nil)
+		}()
+
+		// Prove via live pg_blocking_pids(dPID) that D's Pass 2 is genuinely blocked by T's backend PID
+		// (by this point D's Pass 1 DeliverLockRoom and DeliverRecheckLocksChanged already fired live!).
+		waitErr = s.waitForBlockedByPIDErr("D", "T", "LockDeliveryTrackingItems", delivDone, applyDone)
 	}
-
-	// Gate D's Pass 2 LockDeliveryTrackingItems emission until T's commit step is logged after T commits.
-	tCommitLogged := make(chan struct{})
-	s.mu.Lock()
-	s.dBeforeEmit = tCommitLogged
-	s.mu.Unlock()
-
-	delivDone := make(chan struct{})
-	go func() {
-		defer close(delivDone)
-		s.RunDeliver(slot, nil)
-	}()
-
-	// Prove via live pg_blocking_pids(dPID) that D's Pass 2 is genuinely blocked by T's backend PID
-	// (by this point D's Pass 1 DeliverLockRoom and DeliverRecheckLocksChanged already fired live!).
-	s.waitForBlockedByPID("D", "T", "LockDeliveryTrackingItems")
-
-	// Advance T to RoutineLock while still uncommitted, then release T to commit.
-	close(pauseTAfterItems.release)
-	select {
-	case <-pauseTAfterRoutine.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for Apply routine lock")
+	releaseItems()
+	if waitErr == nil {
+		waitErr = waitHookReached(pauseTAfterRoutine, applyDone, "Apply routine lock")
 	}
-
-	close(pauseTAfterRoutine.release)
+	releaseRoutine()
 	<-applyDone
-	close(tCommitLogged)
+	releaseTCommit()
+	if delivDone != nil {
+		<-delivDone
+	}
 
-	<-delivDone
-	s.mu.Lock()
-	s.dBeforeEmit = nil
-	s.mu.Unlock()
-	e.tracer.ClearHooks()
+	s.failOnConcurrentErrors(applyErr, delivErr, waitErr)
 }
 
 // RunConcurrentDoneBlocksRoutineDeliver executes real concurrent TrackingService.Done(t1) vs RunDeliver(routine_t1)
@@ -71,62 +102,62 @@ func (s *quietWakeTraceSession) RunConcurrentDoneBlocksRoutineDeliver(slot strin
 	s.t.Helper()
 	e := s.env
 	e.tracer.ClearHooks()
+	defer e.tracer.ClearHooks()
 
 	pauseTAfterItem := e.tracer.AddPauseAfter("T", "CompleteTrackingItem")
 	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "LockTrackingItemRoomRemindersForDelete")
 	pauseTAfterRoom := e.tracer.AddPauseAfter("T", "LockRoomPendingWakes")
+	releaseItem := closeGateOnce(pauseTAfterItem.release)
+	releaseRoutine := closeGateOnce(pauseTAfterRoutine.release)
+	releaseRoom := closeGateOnce(pauseTAfterRoom.release)
+	tCommitLogged := make(chan struct{})
+	releaseTCommit := closeGateOnce(tCommitLogged)
+
+	defer releaseItem()
+	defer releaseRoutine()
+	defer releaseRoom()
+	defer releaseTCommit()
+	defer s.setDBeforeEmit(nil)
 
 	doneFinished := make(chan struct{})
+	var doneErr error
 	go func() {
 		defer close(doneFinished)
-		s.RunTrackingDone("t1", true)
+		doneErr = s.runTrackingDoneErr("t1", true)
 	}()
 
-	select {
-	case <-pauseTAfterItem.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for Done CompleteTrackingItem")
+	var waitErr, delivErr error
+	var delivDone chan struct{}
+	if waitErr = waitHookReached(pauseTAfterItem, doneFinished, "Done CompleteTrackingItem"); waitErr == nil {
+		releaseItem()
+		waitErr = waitHookReached(pauseTAfterRoutine, doneFinished, "Done routine lock")
 	}
-	close(pauseTAfterItem.release)
+	if waitErr == nil {
+		// Gate D's Pass 2 LockDeliveryTrackingItems emission until T logs TrackingCommit.
+		s.setDBeforeEmit(tCommitLogged)
 
-	select {
-	case <-pauseTAfterRoutine.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for Done routine lock")
+		delivDone = make(chan struct{})
+		go func() {
+			defer close(delivDone)
+			delivErr = s.runDeliverErr(slot, nil)
+		}()
+
+		// Prove D Pass 1 already completed and Pass 2 is now live-blocked by T on LockDeliveryTrackingItems.
+		waitErr = s.waitForBlockedByPIDErr("D", "T", "LockDeliveryTrackingItems", delivDone, doneFinished)
 	}
-
-	// Gate D's Pass 2 LockDeliveryTrackingItems emission until T logs TrackingCommit.
-	tCommitLogged := make(chan struct{})
-	s.mu.Lock()
-	s.dBeforeEmit = tCommitLogged
-	s.mu.Unlock()
-
-	delivDone := make(chan struct{})
-	go func() {
-		defer close(delivDone)
-		s.RunDeliver(slot, nil)
-	}()
-
-	// Prove D Pass 1 already completed and Pass 2 is now live-blocked by T on LockDeliveryTrackingItems.
-	s.waitForBlockedByPID("D", "T", "LockDeliveryTrackingItems")
-
-	// Advance Done to LockRoomPendingWakes, then commit; D Pass 2 unblocks in PostgreSQL only after Done commits.
-	close(pauseTAfterRoutine.release)
-	select {
-	case <-pauseTAfterRoom.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for Done LockRoomPendingWakes")
+	releaseItem()
+	releaseRoutine()
+	if waitErr == nil {
+		waitErr = waitHookReached(pauseTAfterRoom, doneFinished, "Done LockRoomPendingWakes")
 	}
-
-	close(pauseTAfterRoom.release)
+	releaseRoom()
 	<-doneFinished
-	close(tCommitLogged)
+	releaseTCommit()
+	if delivDone != nil {
+		<-delivDone
+	}
 
-	<-delivDone
-	s.mu.Lock()
-	s.dBeforeEmit = nil
-	s.mu.Unlock()
-	e.tracer.ClearHooks()
+	s.failOnConcurrentErrors(doneErr, delivErr, waitErr)
 }
 
 // RunConcurrentDeliverShareBlocksApply proves FOR SHARE held by Deliver blocks Apply's FOR NO KEY UPDATE cleanly.
@@ -134,46 +165,47 @@ func (s *quietWakeTraceSession) RunConcurrentDeliverShareBlocksApply(slot string
 	s.t.Helper()
 	e := s.env
 	e.tracer.ClearHooks()
+	defer e.tracer.ClearHooks()
 
 	pauseDAfterShare := e.tracer.AddPauseAfter("D", "LockDeliveryTrackingItems")
+	releaseShare := closeGateOnce(pauseDAfterShare.release)
+	dCommitLogged := make(chan struct{})
+	releaseDCommit := closeGateOnce(dCommitLogged)
+
+	defer releaseShare()
+	defer releaseDCommit()
+	defer s.setTBeforeEmit(nil)
 
 	delivDone := make(chan struct{})
+	var delivErr error
 	go func() {
 		defer close(delivDone)
-		s.RunDeliver(slot, nil)
+		delivErr = s.runDeliverErr(slot, nil)
 	}()
 
-	select {
-	case <-pauseDAfterShare.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for Deliver Pass 2 LockDeliveryTrackingItems")
+	var waitErr, applyErr error
+	var applyDone chan struct{}
+	if waitErr = waitHookReached(pauseDAfterShare, delivDone, "Deliver Pass 2 LockDeliveryTrackingItems"); waitErr == nil {
+		// Gate T's post-unblock TrackingLockItems emission until D logs DeliverCommit.
+		s.setTBeforeEmit(dCommitLogged)
+
+		applyDone = make(chan struct{})
+		go func() {
+			defer close(applyDone)
+			applyErr = s.runTrackingApplyErr("apply_update_done", []string{"t1", "t2"}, true)
+		}()
+
+		// Prove T acquired owner_adv (TrackingStartApply already fired live) and is now live-blocked by D on FOR NO KEY UPDATE.
+		waitErr = s.waitForBlockedByPIDErr("T", "D", "FOR NO KEY UPDATE", applyDone, delivDone)
+	}
+	releaseShare()
+	<-delivDone
+	releaseDCommit()
+	if applyDone != nil {
+		<-applyDone
 	}
 
-	// Gate T's post-unblock TrackingLockItem emission until D logs DeliverCommit.
-	dCommitLogged := make(chan struct{})
-	s.mu.Lock()
-	s.tBeforeEmit = dCommitLogged
-	s.mu.Unlock()
-
-	applyDone := make(chan struct{})
-	go func() {
-		defer close(applyDone)
-		s.RunTrackingApply("apply_update_done", []string{"t1", "t2"}, true)
-	}()
-
-	// Prove T acquired owner_adv (TrackingStartApply already fired live) and is now live-blocked by D on FOR NO KEY UPDATE.
-	s.waitForBlockedByPID("T", "D", "FOR NO KEY UPDATE")
-
-	// Release D to lock room and commit; T unblocks in PostgreSQL only after D commits.
-	close(pauseDAfterShare.release)
-	<-delivDone
-	close(dCommitLogged)
-
-	<-applyDone
-	s.mu.Lock()
-	s.tBeforeEmit = nil
-	s.mu.Unlock()
-	e.tracer.ClearHooks()
+	s.failOnConcurrentErrors(delivErr, applyErr, waitErr)
 }
 
 // RunConcurrentCloseIdleBlocksSuspendUnavailable proves CloseIfIdle holding routine_r1 blocks
@@ -182,55 +214,61 @@ func (s *quietWakeTraceSession) RunConcurrentCloseIdleBlocksSuspendUnavailable(s
 	s.t.Helper()
 	e := s.env
 	e.tracer.ClearHooks()
+	defer e.tracer.ClearHooks()
 
 	pauseTAfterItem := e.tracer.AddPauseAfter("T", "ORDER BY id FOR NO KEY UPDATE")
 	pauseTAfterRoutine := e.tracer.AddPauseAfter("T", "FOR UPDATE OF r")
+	releaseItem := closeGateOnce(pauseTAfterItem.release)
+	releaseRoutine := closeGateOnce(pauseTAfterRoutine.release)
+	tCommitLogged := make(chan struct{})
+	releaseTCommit := closeGateOnce(tCommitLogged)
+
+	defer releaseItem()
+	defer releaseRoutine()
+	defer releaseTCommit()
+	defer s.setDBeforeEmit(nil)
 
 	applyDone := make(chan struct{})
+	var applyErr error
 	go func() {
 		defer close(applyDone)
-		s.RunTrackingApply("apply_close_idle", []string{"t1"}, true)
+		applyErr = s.runTrackingApplyErr("apply_close_idle", []string{"t1"}, true)
+	}()
+	defer func() {
+		releaseItem()
+		releaseRoutine()
+		<-applyDone
 	}()
 
-	select {
-	case <-pauseTAfterItem.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for CloseIfIdle item lock")
+	var waitErr, delivErr error
+	var delivDone chan struct{}
+	if waitErr = waitHookReached(pauseTAfterItem, applyDone, "CloseIfIdle item lock"); waitErr == nil {
+		releaseItem()
+		waitErr = waitHookReached(pauseTAfterRoutine, applyDone, "CloseIfIdle routine lock")
 	}
-	close(pauseTAfterItem.release)
+	if waitErr == nil {
+		// Archive room while T holds routine_r1, then start Deliver -> suspendUnavailableWake blocks on LockRoomReminder.
+		s.RoomStateChange("archived", false)
 
-	select {
-	case <-pauseTAfterRoutine.reached:
-	case <-time.After(15 * time.Second):
-		s.t.Fatal("timed out waiting for CloseIfIdle routine lock")
+		s.setDBeforeEmit(tCommitLogged)
+
+		delivDone = make(chan struct{})
+		go func() {
+			defer close(delivDone)
+			delivErr = s.runDeliverErr(slot, nil)
+		}()
+
+		waitErr = s.waitForBlockedByPIDErr("D", "T", "LockRoomReminder", delivDone, applyDone)
 	}
-
-	// Archive room while T holds routine_r1, then start Deliver -> suspendUnavailableWake blocks on LockRoomReminder.
-	s.RoomStateChange("archived", false)
-
-	tCommitLogged := make(chan struct{})
-	s.mu.Lock()
-	s.dBeforeEmit = tCommitLogged
-	s.mu.Unlock()
-
-	delivDone := make(chan struct{})
-	go func() {
-		defer close(delivDone)
-		s.RunDeliver(slot, nil)
-	}()
-
-	s.waitForBlockedByPID("D", "T", "LockRoomReminder")
-
-	// Release CloseIfIdle: blocked by enabled r1 -> idle_blocked, commits, unblocking suspendUnavailableWake.
-	close(pauseTAfterRoutine.release)
+	releaseItem()
+	releaseRoutine()
 	<-applyDone
-	close(tCommitLogged)
+	releaseTCommit()
+	if delivDone != nil {
+		<-delivDone
+	}
 
-	<-delivDone
-	s.mu.Lock()
-	s.dBeforeEmit = nil
-	s.mu.Unlock()
-	e.tracer.ClearHooks()
+	s.failOnConcurrentErrors(applyErr, delivErr, waitErr)
 }
 
 // RunConcurrentDoubleDeliverAtMostOnce launches two concurrent top-level Deliver goroutines on the same wake
@@ -240,7 +278,10 @@ func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string
 	e := s.env
 	wakeID := e.getWakeID(slot)
 	now := e.getNow()
-	beforeMsgs := s.existingDeliveredMessageIDs()
+	beforeMsgs, err := s.existingDeliveredMessageIDsErr()
+	if err != nil {
+		s.t.Fatalf("%v", err)
+	}
 
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
@@ -259,7 +300,10 @@ func (s *quietWakeTraceSession) RunConcurrentDoubleDeliverAtMostOnce(slot string
 		}
 	}
 
-	deliveredSeq, _ := s.snapshotDeliveredBatch(beforeMsgs)
+	deliveredSeq, _, err := s.snapshotDeliveredBatchErr(beforeMsgs)
+	if err != nil {
+		s.t.Fatalf("%v", err)
+	}
 	if len(deliveredSeq) != 1 || deliveredSeq[0] != slot {
 		s.t.Fatalf("concurrent double Deliver violated at-most-once: delivered=%v", deliveredSeq)
 	}

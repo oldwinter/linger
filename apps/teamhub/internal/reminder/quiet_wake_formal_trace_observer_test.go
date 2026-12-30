@@ -4,6 +4,7 @@ package reminder
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -13,35 +14,35 @@ import (
 // observeLiveLocks queries PostgreSQL pg_locks + tuple xmax for exact live advisory and row locks
 // currently held by backend PIDs dPID (Deliver) and tPID (TrackingService).
 // Returns raw live lock observations with ZERO rank sorting and ZERO silent deduplication
-// (fails closed if PostgreSQL ever reports a duplicate lock name for the same transaction).
-func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []string) {
-	e.t.Helper()
+// (returns an error if PostgreSQL ever reports a duplicate lock name for the same transaction).
+func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []string, error) {
 	if dPID == 0 && tPID == 0 {
-		return []string{}, []string{}
+		return []string{}, []string{}, nil
 	}
 	ctx := e.t.Context()
 	dLocks := []string{}
 	tLocks := []string{}
 	seenD := map[string]bool{}
 	seenT := map[string]bool{}
-	recordLock := func(pid uint32, name string) {
+	recordLock := func(pid uint32, name string) error {
 		if name == "" {
-			return
+			return nil
 		}
 		if pid == dPID {
 			if seenD[name] {
-				e.t.Fatalf("fail-closed: duplicate live pg_locks entry %q for D pid=%d", name, dPID)
+				return fmt.Errorf("fail-closed: duplicate live pg_locks entry %q for D pid=%d", name, dPID)
 			}
 			seenD[name] = true
 			dLocks = append(dLocks, name)
 		}
 		if pid == tPID {
 			if seenT[name] {
-				e.t.Fatalf("fail-closed: duplicate live pg_locks entry %q for T pid=%d", name, tPID)
+				return fmt.Errorf("fail-closed: duplicate live pg_locks entry %q for T pid=%d", name, tPID)
 			}
 			seenT[name] = true
 			tLocks = append(tLocks, name)
 		}
+		return nil
 	}
 
 	rows, err := e.obsPool.Query(ctx, `
@@ -67,20 +68,23 @@ func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []str
 		  AND l.objsubid = 1
 		  AND l.granted = true`, int32(dPID), int32(tPID), e.tenantID, e.humanID, e.roomID)
 	if err != nil {
-		e.t.Fatalf("observeLiveLocks advisory query: %v", err)
+		return nil, nil, fmt.Errorf("observeLiveLocks advisory query: %w", err)
 	}
 	for rows.Next() {
 		var pid int32
 		var name string
 		if err := rows.Scan(&pid, &name); err != nil {
 			rows.Close()
-			e.t.Fatalf("observeLiveLocks advisory scan: %v", err)
+			return nil, nil, fmt.Errorf("observeLiveLocks advisory scan: %w", err)
 		}
-		recordLock(uint32(pid), name)
+		if err := recordLock(uint32(pid), name); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		e.t.Fatalf("observeLiveLocks advisory rows err: %v", err)
+		return nil, nil, fmt.Errorf("observeLiveLocks advisory rows err: %w", err)
 	}
 
 	// Row-level locks: join active transactionid locks in pg_locks against live xmax on tracking_items
@@ -109,23 +113,26 @@ func (e *quietWakeTraceEnv) observeLiveLocks(dPID, tPID uint32) ([]string, []str
 		WHERE r.id = $5 AND r.tenant_id = $6`,
 		int32(dPID), int32(tPID), e.t1ID, e.t2ID, e.r1ID, e.tenantID)
 	if err != nil {
-		e.t.Fatalf("observeLiveLocks row xmax query: %v", err)
+		return nil, nil, fmt.Errorf("observeLiveLocks row xmax query: %w", err)
 	}
 	for rowLocks.Next() {
 		var pid int32
 		var name string
 		if err := rowLocks.Scan(&pid, &name); err != nil {
 			rowLocks.Close()
-			e.t.Fatalf("observeLiveLocks row xmax scan: %v", err)
+			return nil, nil, fmt.Errorf("observeLiveLocks row xmax scan: %w", err)
 		}
-		recordLock(uint32(pid), name)
+		if err := recordLock(uint32(pid), name); err != nil {
+			rowLocks.Close()
+			return nil, nil, err
+		}
 	}
 	rowLocks.Close()
 	if err := rowLocks.Err(); err != nil {
-		e.t.Fatalf("observeLiveLocks row xmax rows err: %v", err)
+		return nil, nil, fmt.Errorf("observeLiveLocks row xmax rows err: %w", err)
 	}
 
-	return dLocks, tLocks
+	return dLocks, tLocks, nil
 }
 
 type liveDBState struct {
@@ -165,53 +172,60 @@ func (e *quietWakeTraceEnv) classifyWakeRow(
 	routineRunID pgtype.Text,
 	trackingItemID pgtype.Text,
 	planItemIDs []string,
-) string {
+) (string, error) {
 	switch source {
 	case SourceReview:
-		return "review"
+		return "review", nil
 	case SourceEvent:
 		if localCompID.Valid && localCompID.String != "" {
-			return "event_computer"
+			return "event_computer", nil
 		}
 		if webhookID.Valid && webhookID.String != "" {
-			return "event_webhook"
+			return "event_webhook", nil
 		}
 		if urgent {
-			return "event_urgent"
+			return "event_urgent", nil
 		}
 		if deliverAt.Valid {
-			return "event_deferred"
+			return "event_deferred", nil
 		}
-		return "event_urgent"
+		return "event_urgent", nil
 	case SourceRoutine:
 		if firedRoutineID.Valid && firedRoutineID.String != "" {
 			if routineRunID.Valid && routineRunID.String != "" {
-				return "routine_t1"
+				return "routine_t1", nil
 			}
-			return "routine_legacy"
+			return "routine_legacy", nil
 		}
 		if trackingItemID.Valid && trackingItemID.String == e.t2ID {
-			return "tracking_t2"
+			return "tracking_t2", nil
 		}
-		return "routine_legacy"
+		return "routine_legacy", nil
 	case SourcePlan:
 		if len(planItemIDs) > 0 {
-			return "plan_both"
+			return "plan_both", nil
 		}
-		return "plan_legacy"
+		return "plan_legacy", nil
 	default:
-		e.t.Fatalf("unexpected wake source in DB: %q", source)
-		return "none"
+		return "", fmt.Errorf("unexpected wake source in DB: %q", source)
 	}
 }
 
 func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 	e.t.Helper()
+	db, err := e.readLiveDBStateErr()
+	if err != nil {
+		e.t.Fatalf("%v", err)
+	}
+	return db
+}
+
+func (e *quietWakeTraceEnv) readLiveDBStateErr() (liveDBState, error) {
 	ctx := e.t.Context()
 	now, wakeIDs, wakeRunIDs := e.snapshotWakeMeta()
 	q := store.New(e.obsPool)
 
-	readItem := func(id string) (string, int, int64) {
+	readItem := func(id string) (string, int, int64, error) {
 		var status string
 		var rev int64
 		var futureDue bool
@@ -224,37 +238,42 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 			FROM memory_index.tracking_items
 			WHERE id=$1 AND tenant_id=$2`, id, e.tenantID).Scan(&status, &rev, &futureDue, &expired)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "deleted", 0, 0
+			return "deleted", 0, 0, nil
 		}
 		if err != nil {
-			e.t.Fatalf("read tracking item %s: %v", id, err)
+			return "", 0, 0, fmt.Errorf("read tracking item %s: %w", id, err)
 		}
 		modelRev := int(rev - e.revBase)
 		if modelRev < 1 {
-			e.t.Fatalf("tracking item %s revision %d <= revBase %d", id, rev, e.revBase)
+			return "", 0, 0, fmt.Errorf("tracking item %s revision %d <= revBase %d", id, rev, e.revBase)
 		}
 		switch status {
 		case "open":
 			if futureDue {
-				return "open_future", modelRev, rev
+				return "open_future", modelRev, rev, nil
 			}
-			return "open", modelRev, rev
+			return "open", modelRev, rev, nil
 		case "done":
 			if expired {
-				return "done_expired", modelRev, rev
+				return "done_expired", modelRev, rev, nil
 			}
-			return "done_recent", modelRev, rev
+			return "done_recent", modelRev, rev, nil
 		default:
-			e.t.Fatalf("unexpected tracking item status %q", status)
-			return "", 0, 0
+			return "", 0, 0, fmt.Errorf("unexpected tracking item status %q", status)
 		}
 	}
-	st1, rev1, rawRev1 := readItem(e.t1ID)
-	st2, rev2, rawRev2 := readItem(e.t2ID)
+	st1, rev1, rawRev1, err := readItem(e.t1ID)
+	if err != nil {
+		return liveDBState{}, err
+	}
+	st2, rev2, rawRev2, err := readItem(e.t2ID)
+	if err != nil {
+		return liveDBState{}, err
+	}
 
 	var lastSeqVal int64
 	if err := e.obsPool.QueryRow(ctx, `SELECT last_value FROM memory_index.tracking_item_revision_seq`).Scan(&lastSeqVal); err != nil {
-		e.t.Fatalf("read tracking_item_revision_seq: %v", err)
+		return liveDBState{}, fmt.Errorf("read tracking_item_revision_seq: %w", err)
 	}
 	revSeq := int(lastSeqVal - e.revBase)
 
@@ -274,12 +293,12 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 				routineState = "enabled"
 			}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			e.t.Fatalf("read routine %s: %v", e.r1ID, err)
+			return liveDBState{}, fmt.Errorf("read routine %s: %w", e.r1ID, err)
 		}
 	}
 
 	var observedDeferredAt pgtype.Timestamptz
-	readProvenance := func(wID string) (string, pgtype.Timestamptz, pgtype.Text) {
+	readProvenance := func(wID string) (string, pgtype.Timestamptz, pgtype.Text, error) {
 		var source string
 		var urgent bool
 		var deliverAt pgtype.Timestamptz
@@ -294,16 +313,19 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 			&firedRoutineID, &routineRunID, &trackingItemID, &planItemIDs, &msgID,
 		)
 		if err != nil {
-			e.t.Fatalf("fail-closed: wake %s missing from PostgreSQL _formal_trace_wake_provenance: %v", wID, err)
+			return "", pgtype.Timestamptz{}, pgtype.Text{}, fmt.Errorf("fail-closed: wake %s missing from PostgreSQL _formal_trace_wake_provenance: %w", wID, err)
 		}
-		kind := e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
-		return kind, deliverAt, msgID
+		kind, err := e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
+		if err != nil {
+			return "", pgtype.Timestamptz{}, pgtype.Text{}, err
+		}
+		return kind, deliverAt, msgID, nil
 	}
 
-	readWake := func(slot string) (string, string, string, int) {
+	readWake := func(slot string) (string, string, string, int, error) {
 		wID := wakeIDs[slot]
 		if wID == "" {
-			return "absent", "none", "none", 0
+			return "absent", "none", "none", 0, nil
 		}
 		var source string
 		var urgent bool
@@ -325,11 +347,18 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		switch {
 		case err == nil && !deliveredAt.Valid:
 			wState = "pending"
-			wKind = e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
+			k, cErr := e.classifyWakeRow(source, urgent, deliverAt, localCompID, webhookID, firedRoutineID, routineRunID, trackingItemID, planItemIDs)
+			if cErr != nil {
+				return "", "", "", 0, cErr
+			}
+			wKind = k
 			wakeDeliverAt = deliverAt
 		case err == nil && deliveredAt.Valid:
 			wState = "delivered"
-			pKind, pDeliverAt, pMsgID := readProvenance(wID)
+			pKind, pDeliverAt, pMsgID, pErr := readProvenance(wID)
+			if pErr != nil {
+				return "", "", "", 0, pErr
+			}
 			wKind = pKind
 			wakeDeliverAt = pDeliverAt
 			if msgID.Valid && msgID.String != "" {
@@ -339,14 +368,17 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 			}
 		case errors.Is(err, pgx.ErrNoRows):
 			wState = "deleted"
-			pKind, pDeliverAt, pMsgID := readProvenance(wID)
+			pKind, pDeliverAt, pMsgID, pErr := readProvenance(wID)
+			if pErr != nil {
+				return "", "", "", 0, pErr
+			}
 			wKind = pKind
 			wakeDeliverAt = pDeliverAt
 			if pMsgID.Valid && pMsgID.String != "" {
 				recordedMsgID = pMsgID.String
 			}
 		default:
-			e.t.Fatalf("read wake %s: %v", wID, err)
+			return "", "", "", 0, fmt.Errorf("read wake %s: %w", wID, err)
 		}
 		if wakeDeliverAt.Valid && (!observedDeferredAt.Valid || wakeDeliverAt.Time.Before(observedDeferredAt.Time)) {
 			observedDeferredAt = wakeDeliverAt
@@ -362,7 +394,7 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 			if errors.Is(err, pgx.ErrNoRows) {
 				rState = "deleted"
 			} else if err != nil {
-				e.t.Fatalf("read routine_run %s: %v", runID, err)
+				return "", "", "", 0, fmt.Errorf("read routine_run %s: %w", runID, err)
 			} else if status == RunStatusRunning && runMsgID.Valid && runMsgID.String != "" {
 				rState = "delivered"
 			} else {
@@ -376,14 +408,20 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 			if err := e.obsPool.QueryRow(ctx,
 				`SELECT count(*) FROM messages WHERE id=$1 AND tenant_id=$2`,
 				recordedMsgID, e.tenantID).Scan(&cnt); err != nil {
-				e.t.Fatalf("count delivered messages for %s: %v", slot, err)
+				return "", "", "", 0, fmt.Errorf("count delivered messages for %s: %w", slot, err)
 			}
 			dCount = cnt
 		}
-		return wState, wKind, rState, dCount
+		return wState, wKind, rState, dCount, nil
 	}
-	ws1, wk1, rs1, dc1 := readWake("w1")
-	ws2, wk2, rs2, dc2 := readWake("w2")
+	ws1, wk1, rs1, dc1, err := readWake("w1")
+	if err != nil {
+		return liveDBState{}, err
+	}
+	ws2, wk2, rs2, dc2, err := readWake("w2")
+	if err != nil {
+		return liveDBState{}, err
+	}
 
 	// Read live pending queue order strictly from PostgreSQL ORDER BY created_at, id.
 	pendingOrder := []string{}
@@ -392,13 +430,13 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		WHERE room_id=$1 AND delivered_at IS NULL
 		ORDER BY created_at ASC, id ASC`, e.roomID)
 	if err != nil {
-		e.t.Fatalf("read pendingOrder: %v", err)
+		return liveDBState{}, fmt.Errorf("read pendingOrder: %w", err)
 	}
 	for poRows.Next() {
 		var wID string
 		if err := poRows.Scan(&wID); err != nil {
 			poRows.Close()
-			e.t.Fatalf("scan pendingOrder: %v", err)
+			return liveDBState{}, fmt.Errorf("scan pendingOrder: %w", err)
 		}
 		slot := ""
 		for _, cand := range []string{"w1", "w2"} {
@@ -409,20 +447,20 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		}
 		if slot == "" {
 			poRows.Close()
-			e.t.Fatalf("pendingOrder found untracked wake ID %s", wID)
+			return liveDBState{}, fmt.Errorf("pendingOrder found untracked wake ID %s", wID)
 		}
 		pendingOrder = append(pendingOrder, slot)
 	}
 	poRows.Close()
 	if err := poRows.Err(); err != nil {
-		e.t.Fatalf("iterate pendingOrder: %v", err)
+		return liveDBState{}, fmt.Errorf("iterate pendingOrder: %w", err)
 	}
 
 	deferredDue := observedDeferredAt.Valid && !observedDeferredAt.Time.After(now)
 
 	var archivedAt, deletedAt pgtype.Timestamptz
 	if err := e.obsPool.QueryRow(ctx, `SELECT archived_at, deleted_at FROM rooms WHERE id=$1`, e.roomID).Scan(&archivedAt, &deletedAt); err != nil {
-		e.t.Fatalf("read room state: %v", err)
+		return liveDBState{}, fmt.Errorf("read room state: %w", err)
 	}
 	roomState := "active"
 	if deletedAt.Valid {
@@ -433,7 +471,7 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 
 	var agentStatus string
 	if err := e.obsPool.QueryRow(ctx, `SELECT status FROM agent_registrations WHERE actor_id=$1`, e.agentID).Scan(&agentStatus); err != nil {
-		e.t.Fatalf("read agent status: %v", err)
+		return liveDBState{}, fmt.Errorf("read agent status: %w", err)
 	}
 
 	var grantStatus string
@@ -444,7 +482,7 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		FROM external_connection_agent_grants g
 		JOIN external_connections c ON c.id = g.connection_id
 		WHERE g.id = $1`, e.grant.ID).Scan(&grantStatus, &grantRev, &connAccountID); err != nil {
-		e.t.Fatalf("read grant auth state: %v", err)
+		return liveDBState{}, fmt.Errorf("read grant auth state: %w", err)
 	}
 	grantAuth := "active"
 	if grantStatus != "active" {
@@ -460,19 +498,19 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		SELECT (removed_at IS NULL AND owner_tenant_id = $2 AND owner_actor_id = $3)
 		FROM runtime_local_computers WHERE computer_id = $1`,
 		e.compID, e.tenantID, e.humanID).Scan(&computerActive); err != nil {
-		e.t.Fatalf("read computerActive: %v", err)
+		return liveDBState{}, fmt.Errorf("read computerActive: %w", err)
 	}
 
 	var webhookActive bool
 	if err := e.obsPool.QueryRow(ctx, `
 		SELECT enabled FROM webhook_endpoints WHERE id = $1 AND tenant_id = $2 AND owner_actor_id = $3`,
 		e.webhookID, e.tenantID, e.humanID).Scan(&webhookActive); err != nil {
-		e.t.Fatalf("read webhookActive: %v", err)
+		return liveDBState{}, fmt.Errorf("read webhookActive: %w", err)
 	}
 
 	lastConv, err := q.GetRoomLastConversationAt(ctx, e.roomID)
 	if err != nil {
-		e.t.Fatalf("GetRoomLastConversationAt: %v", err)
+		return liveDBState{}, fmt.Errorf("GetRoomLastConversationAt: %w", err)
 	}
 	roomQuiet := Wait(lastConv, now, Window) == 0
 
@@ -501,5 +539,5 @@ func (e *quietWakeTraceEnv) readLiveDBState() liveDBState {
 		webhookActive:  webhookActive,
 		roomState:      roomState,
 		agentActive:    agentStatus == "active",
-	}
+	}, nil
 }
