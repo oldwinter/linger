@@ -48,20 +48,27 @@ func classifySingleAuthHeaderValue(lowerName, trimmed string) (benign bool, forc
 		return false, true
 	}
 	if strings.IndexByte(tok, '%') >= 0 {
-		if broken, changed := lenientPercentDecodeBreakInvalid(tok, false); changed && broken != tok {
-			if inspectLayer(broken) {
-				return false, true
+		brokenHit := false
+		emitInvalidPercentBreakVariants3290(tok, false, func(broken string) {
+			if !brokenHit && broken != tok && inspectLayer(broken) {
+				brokenHit = true
 			}
+		})
+		if brokenHit {
+			return false, true
 		}
 		cur := tok
 		for range maxPercentDecodeLayers {
 			if strings.IndexByte(cur, '%') < 0 {
 				break
 			}
-			if broken, bChanged := lenientPercentDecodeBreakInvalid(cur, false); bChanged && broken != cur {
-				if inspectLayer(broken) {
-					return false, true
+			emitInvalidPercentBreakVariants3290(cur, false, func(broken string) {
+				if !brokenHit && broken != cur && inspectLayer(broken) {
+					brokenHit = true
 				}
+			})
+			if brokenHit {
+				return false, true
 			}
 			dec, pctChanged, _ := lenientPercentDecode(cur, false)
 			if !pctChanged || dec == cur {
@@ -76,10 +83,21 @@ func classifySingleAuthHeaderValue(lowerName, trimmed string) (benign bool, forc
 			cur = dec
 		}
 		if strings.IndexByte(cur, '%') >= 0 {
+			emitInvalidPercentBreakVariants3290(cur, false, func(broken string) {
+				if !brokenHit && broken != cur && inspectLayer(broken) {
+					brokenHit = true
+				}
+			})
+			if brokenHit {
+				return false, true
+			}
 			if _, pctChanged, _ := lenientPercentDecode(cur, false); pctChanged {
 				return false, true
 			}
 		}
+	}
+	if !isStrictBenignAuthTokenCharset3290(tok) {
+		return false, false
 	}
 	return true, false
 }
@@ -110,7 +128,11 @@ func authTokenInspectCandidate3265(lowerName, cand string) bool {
 	}
 
 	// Inspect every compact sub-slot with the full detector set AND bounded
-	// multi-layer Base64 decoding (covers prefixed/delimited payloads).
+	// multi-layer Base64 decoding (covers prefixed/delimited payloads). Never
+	// pass synthetic whitespace-substituted sub-slots into Base64 decoding:
+	// decodeBoundedBase64 strips whitespace and would re-glue benign hyphenated
+	// slugs (e.g. magpie-lingerx-dsh-3265-verify) into false-positive RawURL
+	// binary blobs.
 	var subSlots []textSlot
 	appendCompactTokenSubScans(cand, nil, &subSlots)
 	for _, sl := range subSlots {
@@ -121,9 +143,17 @@ func authTokenInspectCandidate3265(lowerName, cand string) bool {
 		if authTokenHasDirectDisallowedSecretOrPII3265(lowerName, sub) {
 			return true
 		}
-		if len(sub) >= 12 && authTokenCheckBase64Layers3265(lowerName, sub, false, 0) {
+		if !strings.ContainsAny(sub, " \t\r\n") && len(sub) >= 12 &&
+			authTokenCheckBase64Layers3265(lowerName, sub, false, 0) {
 			return true
 		}
+	}
+
+	// Scan embedded contiguous Base64/RawURL runs across any non-Base64
+	// punctuation (such as ~, !, $, %, *, ^, |, ?, #) so punctuation prefixes
+	// cannot hide encoded secrets or opaque binary.
+	if authTokenScanEmbeddedBase64Runs3290(lowerName, cand) {
+		return true
 	}
 
 	// Explicitly inspect suffixes after provider key prefixes (sk-, sk-proj-,
@@ -213,6 +243,11 @@ func authTokenInspectJWT3265(lowerName, tok string) bool {
 		if utf32Text, ok32 := decodeUTF32TextIfLikely(dec); ok32 && authTokenInspectDecodedText3265(lowerName, utf32Text, 1) {
 			return true
 		}
+		for _, run := range extractPrintableTextRuns(dec) {
+			if authTokenInspectDecodedText3265(lowerName, run, 1) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -254,12 +289,7 @@ func authTokenCheckBase64Layers3265(lowerName, raw string, allowOpaqueProviderKe
 		return false
 	}
 	if depth >= maxBase64DecodeDepth {
-		if dec, ok := decodeBoundedBase64(raw); ok {
-			if hasBinaryFileMagic(dec) || isValidAuditableTextBytes(dec) {
-				return true
-			}
-		}
-		return false
+		return authTokenCheckBase64AtDepthLimit3290(raw)
 	}
 	decoded, ok := decodeBoundedBase64(raw)
 	if !ok {
@@ -282,7 +312,7 @@ func authTokenCheckBase64Layers3265(lowerName, raw string, allowOpaqueProviderKe
 		}
 	}
 	for _, run := range extractPrintableTextRuns(decoded) {
-		if authTokenHasDirectDisallowedSecretOrPII3265(lowerName, run) {
+		if authTokenHasInnerDisallowedSecretOrPII3290(run) {
 			return true
 		}
 	}
@@ -298,84 +328,7 @@ func authTokenCheckBase64Layers3265(lowerName, raw string, allowOpaqueProviderKe
 }
 
 func authTokenInspectDecodedText3265(lowerName, text string, depth int) bool {
-	if text == "" {
-		return false
-	}
-	if containsDataSchemeASCII(text) {
-		return true
-	}
-	if authTokenHasDirectDisallowedSecretOrPII3265(lowerName, text) {
-		return true
-	}
-	checkText := func(candidate string) bool {
-		if candidate == "" {
-			return false
-		}
-		if containsDataSchemeASCII(candidate) {
-			return true
-		}
-		if authTokenHasDirectDisallowedSecretOrPII3265(lowerName, candidate) {
-			return true
-		}
-		trimmed := strings.TrimSpace(candidate)
-		if len(trimmed) >= 12 && looksLikeStandaloneBase64(trimmed) {
-			if authTokenCheckBase64Layers3265(lowerName, trimmed, false, depth) {
-				return true
-			}
-		}
-		// Inspect embedded base64 runs inside decoded JSON/text (e.g. JWT claim values).
-		for i := 0; i < len(candidate); {
-			if !isEmbeddedBase64Byte(candidate[i]) {
-				i++
-				continue
-			}
-			start := i
-			for i < len(candidate) && isEmbeddedBase64Byte(candidate[i]) {
-				i++
-			}
-			tok := candidate[start:i]
-			if len(tok) < 12 || tok == trimmed {
-				continue
-			}
-			if isOrdinaryProseWord(tok) || isUUIDShape(tok) || isGitSHAShape(tok) ||
-				isPureHexString(tok) || isBenignModelPathSegment(tok) || isDatedProtocolTag(tok) ||
-				isCamelCaseCodeIdentifier(tok) {
-				continue
-			}
-			if authTokenCheckBase64Layers3265(lowerName, tok, false, depth) {
-				return true
-			}
-		}
-		return false
-	}
-	if checkText(text) {
-		return true
-	}
-	if needsInvisibleOrFullwidthNormalize(text) {
-		if norm := normalizeInvisibleAndFullwidth(text); norm != "" && norm != text {
-			if checkText(norm) {
-				return true
-			}
-		}
-	}
-	if unescaped, changed := unescapeJSONUnicodeEscapes(text); changed && unescaped != text {
-		if checkText(unescaped) {
-			return true
-		}
-	}
-	if strings.IndexByte(text, '%') >= 0 {
-		if broken, bChanged := lenientPercentDecodeBreakInvalid(text, false); bChanged && broken != text {
-			if checkText(broken) {
-				return true
-			}
-		}
-		if dec, pctChanged, _ := lenientPercentDecode(text, false); pctChanged && dec != text {
-			if checkText(dec) {
-				return true
-			}
-		}
-	}
-	return false
+	return authTokenInspectDecodedText3290(lowerName, text, depth)
 }
 
 // checkComputerCallOutputValueOpaque3265 recursively inspects OpenAI Responses
@@ -413,51 +366,6 @@ func checkComputerCallOutputValueOpaque3265(val any, prefix string, depth int) (
 		}
 	}
 	return "", false
-}
-
-// extractSignificantFractionalTail3265 linearly strips leading and trailing
-// zeros from the fractional part of a json.Number in O(n) without regex so
-// zero-padded fractional PII/card payloads (including >128-char, 100 KiB, or
-// 1 MiB numbers such as 1.000...(120)...4532015112830366) expose their bounded
-// significant digit tail for deterministic scanning with zero ReDoS risk.
-func extractSignificantFractionalTail3265(raw string) (string, bool) {
-	dotIdx := strings.IndexByte(raw, '.')
-	if dotIdx < 0 {
-		return "", false
-	}
-	fracEnd := len(raw)
-	if eIdx := strings.IndexAny(raw[dotIdx+1:], "eE"); eIdx >= 0 {
-		fracEnd = dotIdx + 1 + eIdx
-	}
-	frac := raw[dotIdx+1 : fracEnd]
-	if len(frac) < minFractionalNumberDigits {
-		return "", false
-	}
-	first := 0
-	for first < len(frac) && frac[first] == '0' {
-		first++
-	}
-	if first >= len(frac) {
-		return "", false
-	}
-	last := len(frac) - 1
-	for last > first && frac[last] == '0' {
-		last--
-	}
-	// If raw is <= 128 bytes and had neither leading nor trailing fractional
-	// zeros, the raw number slot already exposes the fractional digits cleanly
-	// after '.' without needing an extra slot.
-	if len(raw) <= maxRawJSONNumberScanLen && first == 0 && last == len(frac)-1 {
-		return "", false
-	}
-	sig := frac[first : last+1]
-	if len(sig) < minFractionalNumberDigits || len(sig) > maxRawJSONNumberScanLen {
-		return "", false
-	}
-	if !allASCIIBase10(sig) {
-		return "", false
-	}
-	return sig, true
 }
 
 // hasExplicitControlHeavyBinary3265 reports whether decoded bytes contain an

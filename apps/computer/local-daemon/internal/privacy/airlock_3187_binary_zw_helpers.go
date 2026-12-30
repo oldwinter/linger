@@ -448,8 +448,11 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
-	if len(compact) <= 96 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
-		return hasProviderIDExplicitBinarySuffix3265(compact)
+	if !hasMagic && isKnownPureHexProviderID3290(compact) {
+		return false
+	}
+	if len(compact) <= 64 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
+		return hasProviderIDExplicitBinarySuffix3290(compact)
 	}
 	if strings.ContainsRune(compact, '/') && !hasMagic && looksLikeBenignSlashToken(compact) {
 		return false

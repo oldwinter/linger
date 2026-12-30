@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -84,6 +85,12 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		}
 		unescaped := decodePercentBestEffort(payload)
 		appendStandaloneBase64InspectionSlotsDepth(unescaped, depth+1, trusted, slots)
+		emitInvalidPercentBreakVariants3290(payload, false, func(broken string) {
+			if broken != unescaped {
+				appendStandaloneBase64InspectionSlotsDepth(broken, depth+1, trusted, slots)
+				appendEmbeddedBase64InspectionSlots(broken, depth+1, trusted, slots)
+			}
+		})
 		return
 	}
 	unescaped := decodePercentBestEffort(payload)
@@ -91,6 +98,12 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		appendReadOnlyTextSlot(unescaped, false, slots)
 		appendDecodedTextInspectionSlots(unescaped, depth+1, trusted, slots)
 	}
+	emitInvalidPercentBreakVariants3290(payload, false, func(broken string) {
+		if broken != payload && broken != unescaped {
+			appendReadOnlyTextSlot(broken, false, slots)
+			appendDecodedTextInspectionSlots(broken, depth+1, trusted, slots)
+		}
+	})
 	appendStandaloneBase64InspectionSlotsDepth(unescaped, depth+1, trusted, slots)
 }
 
@@ -203,13 +216,13 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 	candidates := 0
 	budgetExhausted := false
 
-	tryCandidate := func(cand string) bool {
+	tryCandidateWithTracker := func(cand string, candTrusted opaqueTokenChecker) bool {
 		if len(cand) < 12 {
 			return false
 		}
 		if len(cand) > maxEncoded {
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			if candTrusted != nil {
+				candTrusted(strictOversizedBase64RecordKind, "oversized_base64")
 			}
 			return false
 		}
@@ -217,7 +230,8 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			return false
 		}
 		if isOrdinaryProseWord(cand) || isUUIDShape(cand) || isGitSHAShape(cand) ||
-			isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) {
+			isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) ||
+			isCamelCaseCodeIdentifier(cand) {
 			return false
 		}
 		candidates++
@@ -240,8 +254,11 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			}
 			return false
 		}
-		inspectDecodedBase64Bytes(cand, decoded, depth, trusted, slots)
+		inspectDecodedBase64Bytes(cand, decoded, depth, candTrusted, slots)
 		return true
+	}
+	tryCandidate := func(cand string) bool {
+		return tryCandidateWithTracker(cand, trusted)
 	}
 
 	for i := 0; i < len(raw); {
@@ -267,12 +284,22 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			continue
 		}
 		hasSlash := strings.IndexByte(tok, '/') >= 0
-		if len(tok) == len(raw) && !hasSlash {
+		if len(tok) == len(raw) && !hasSlash && !isKnownProviderIDPrefixToken(tok) {
 			continue
 		}
 		wholeDecoded := false
 		if len(tok) != len(raw) {
 			wholeDecoded = tryCandidate(tok)
+		}
+		if isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
+			if sep := strings.IndexAny(tok, "_-"); sep > 0 && len(tok)-sep-1 >= 12 {
+				suffix := tok[sep+1:]
+				suffixTrusted := trusted
+				if len(tok) <= 64 && !strings.ContainsAny(tok, "+/=") && !hasProviderIDExplicitBinarySuffix3290(tok) {
+					suffixTrusted = nil
+				}
+				tryCandidateWithTracker(suffix, suffixTrusted)
+			}
 		}
 		if !hasSlash {
 			continue
@@ -398,8 +425,14 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			continue
 		}
 		var prev byte
+		var prevRune rune
 		if i > 0 {
 			prev = s[i-1]
+			if prev < 0x80 {
+				prevRune = rune(prev)
+			} else {
+				prevRune, _ = utf8.DecodeLastRuneInString(s[:i])
+			}
 		}
 		closeDelim := matchingClosingWrapper(prev)
 		switch prev {
@@ -407,6 +440,12 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			closeDelim = ']'
 		case '{':
 			closeDelim = '}'
+		case '|':
+			closeDelim = '|'
+		}
+		closeRune := rune(0)
+		if closeDelim == 0 && prevRune >= 0x80 {
+			closeRune = matchingClosingUnicodeWrapper3290(prevRune)
 		}
 		j := i + 5
 		strictWrap := byte(0)
@@ -438,7 +477,7 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 						j++
 						continue
 					}
-					if prev == '[' || prev == '{' || prev == '`' {
+					if prev == '[' || prev == '{' || prev == '`' || prev == '|' {
 						strictWrap = prev
 					}
 					break
@@ -447,11 +486,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			}
 			if seenComma && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
 				j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, closeDelim, prev)
-				if (prev == '[' || prev == '{' || prev == '`') && j < n && s[j] == closeDelim {
+				if (prev == '[' || prev == '{' || prev == '`' || prev == '|') && j < n && s[j] == closeDelim {
 					strictWrap = prev
 				}
 			}
-			cand := strings.TrimRight(s[i:j], `'"<>)]}`+"`")
+			cand := trimRightDataURIWrapperRunes3290(s[i:j], false)
 			if len(cand) > 5 {
 				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})
 			}
@@ -463,6 +502,12 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 		}
 		commaIdx := -1
 		for j < n && !isASCIIWhitespace(s[j]) {
+			if closeRune != 0 && s[j] >= 0x80 {
+				if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
+					strictWrap = 1
+					break
+				}
+			}
 			if s[j] == ',' && commaIdx < 0 {
 				commaIdx = j
 			}
@@ -475,16 +520,25 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			j = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)
 		}
 		cand := s[i:j]
-		if isStrictDataURIDelimiterPrefix(prev) {
-			strictWrap = prev
+		if isStrictDataURIDelimiterPrefixRune3290(prevRune) {
+			if prev != 0 && prev < 0x80 {
+				strictWrap = prev
+			} else {
+				strictWrap = 1
+			}
 		}
 		if prev != '=' {
-			cand = strings.TrimRight(cand, `'"<>)]}`+"`")
+			cand = trimRightDataURIWrapperRunes3290(cand, false)
 		}
 		if len(cand) > 5 {
 			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap})
 		}
 		i = j
+		if closeRune != 0 && i < n && s[i] >= 0x80 {
+			if r, size := utf8.DecodeRuneInString(s[i:]); r == closeRune {
+				i += size
+			}
+		}
 	}
 	return out
 }

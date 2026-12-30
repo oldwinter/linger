@@ -10,8 +10,6 @@ import (
 )
 
 const (
-	maxLenientUnwrappedLookaheadTokens = 16
-	maxLenientUnwrappedLookaheadBytes  = 256
 	minShortRawURLBinaryAutoBlockBytes = 16
 	midShortRawURLBinaryAutoBlockBytes = 40
 )
@@ -85,21 +83,15 @@ func appendBoundedPercentDecodedSlotsLenient(
 		appendStringEncodedInspectionSlots(s, strictTracker, slots)
 	}
 
-	if broken, changed := lenientPercentDecodeBreakInvalid(raw, false); changed && broken != raw {
-		emitDecoded(broken)
-	}
-	if brokenQ, changed := lenientPercentDecodeBreakInvalid(raw, true); changed && brokenQ != raw {
-		emitDecoded(brokenQ)
-	}
+	emitInvalidPercentBreakVariants3290(raw, false, emitDecoded)
+	emitInvalidPercentBreakVariants3290(raw, true, emitDecoded)
 
 	curPath := raw
 	curQuery := raw
 	for range maxPercentDecodeLayers {
 		advanced := false
 		if curPath != "" && strings.IndexByte(curPath, '%') >= 0 {
-			if broken, changed := lenientPercentDecodeBreakInvalid(curPath, false); changed && broken != curPath {
-				emitDecoded(broken)
-			}
+			emitInvalidPercentBreakVariants3290(curPath, false, emitDecoded)
 			if nextPath, pctChanged, _ := lenientPercentDecode(curPath, false); pctChanged && nextPath != curPath {
 				emitDecoded(nextPath)
 				curPath = nextPath
@@ -111,9 +103,7 @@ func appendBoundedPercentDecodedSlotsLenient(
 			curPath = ""
 		}
 		if curQuery != "" && strings.IndexByte(curQuery, '%') >= 0 {
-			if broken, changed := lenientPercentDecodeBreakInvalid(curQuery, true); changed && broken != curQuery {
-				emitDecoded(broken)
-			}
+			emitInvalidPercentBreakVariants3290(curQuery, true, emitDecoded)
 			if nextQuery, pctChanged, anyChanged := lenientPercentDecode(curQuery, true); anyChanged && nextQuery != curQuery {
 				emitDecoded(nextQuery)
 				if pctChanged {
@@ -133,6 +123,12 @@ func appendBoundedPercentDecodedSlotsLenient(
 		}
 	}
 
+	if curPath != "" && strings.IndexByte(curPath, '%') >= 0 {
+		emitInvalidPercentBreakVariants3290(curPath, false, emitDecoded)
+	}
+	if curQuery != "" && strings.IndexByte(curQuery, '%') >= 0 {
+		emitInvalidPercentBreakVariants3290(curQuery, true, emitDecoded)
+	}
 	if strictTracker == nil {
 		return
 	}
@@ -150,20 +146,14 @@ func appendBoundedPercentDecodedSlotsLenient(
 }
 
 func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded *bool) {
-	if broken, changed := lenientPercentDecodeBreakInvalid(s, false); changed && broken != s {
-		emit(broken)
-	}
-	if brokenQ, changed := lenientPercentDecodeBreakInvalid(s, true); changed && brokenQ != s {
-		emit(brokenQ)
-	}
+	emitInvalidPercentBreakVariants3290(s, false, emit)
+	emitInvalidPercentBreakVariants3290(s, true, emit)
 	curPath := s
 	curQuery := s
 	for range 2 {
 		advanced := false
 		if curPath != "" && strings.IndexByte(curPath, '%') >= 0 {
-			if broken, changed := lenientPercentDecodeBreakInvalid(curPath, false); changed && broken != curPath {
-				emit(broken)
-			}
+			emitInvalidPercentBreakVariants3290(curPath, false, emit)
 			if nextPath, pctChanged, _ := lenientPercentDecode(curPath, false); pctChanged && nextPath != curPath {
 				emit(nextPath)
 				curPath = nextPath
@@ -175,9 +165,7 @@ func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded 
 			curPath = ""
 		}
 		if curQuery != "" && strings.IndexByte(curQuery, '%') >= 0 {
-			if broken, changed := lenientPercentDecodeBreakInvalid(curQuery, true); changed && broken != curQuery {
-				emit(broken)
-			}
+			emitInvalidPercentBreakVariants3290(curQuery, true, emit)
 			if nextQuery, pctChanged, anyChanged := lenientPercentDecode(curQuery, true); anyChanged && nextQuery != curQuery {
 				emit(nextQuery)
 				if pctChanged {
@@ -197,12 +185,14 @@ func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded 
 		}
 	}
 	if curPath != "" && strings.IndexByte(curPath, '%') >= 0 {
+		emitInvalidPercentBreakVariants3290(curPath, false, emit)
 		if _, pctChanged, _ := lenientPercentDecode(curPath, false); pctChanged {
 			*depthExceeded = true
 			return
 		}
 	}
 	if curQuery != "" && strings.IndexByte(curQuery, '%') >= 0 {
+		emitInvalidPercentBreakVariants3290(curQuery, true, emit)
 		if _, pctChanged, _ := lenientPercentDecode(curQuery, true); pctChanged {
 			*depthExceeded = true
 		}
@@ -210,17 +200,13 @@ func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded 
 }
 
 func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *bool) {
-	if broken, changed := lenientPercentDecodeBreakInvalid(s, false); changed && broken != s {
-		emit(broken)
-	}
+	emitInvalidPercentBreakVariants3290(s, false, emit)
 	cur := s
 	for range 2 {
 		if strings.IndexByte(cur, '%') < 0 {
 			return
 		}
-		if broken, changed := lenientPercentDecodeBreakInvalid(cur, false); changed && broken != cur {
-			emit(broken)
-		}
+		emitInvalidPercentBreakVariants3290(cur, false, emit)
 		next, pctChanged, _ := lenientPercentDecode(cur, false)
 		if !pctChanged || next == cur {
 			return
@@ -229,6 +215,7 @@ func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *
 		cur = next
 	}
 	if strings.IndexByte(cur, '%') >= 0 {
+		emitInvalidPercentBreakVariants3290(cur, false, emit)
 		if _, pctChanged, _ := lenientPercentDecode(cur, false); pctChanged {
 			*depthExceeded = true
 		}
@@ -328,16 +315,6 @@ func normalizeInvisibleAndFullwidthWithMap(s string) (normalized string, origSta
 	return b.String(), origStart, origEnd
 }
 
-// isStrictDataURIDelimiterPrefix reports whether prev is a non-alphanumeric
-// ASCII separator prefix immediately before "data:" whose covert parameters
-// must still be inspected in Strict mode (including ',', ';', '|', '/', '=', ':').
-func isStrictDataURIDelimiterPrefix(prev byte) bool {
-	if prev == 0 || isASCIIWhitespace(prev) || isAlphaNum(prev) {
-		return false
-	}
-	return prev < 0x80
-}
-
 func isRFCSanitizePrefixBeforeDataURI(prev byte) bool {
 	switch prev {
 	case ':', ',', ';', '|', '/':
@@ -369,7 +346,7 @@ func peekUnwrappedBase64RunToken(s string, pos, limit int, prev byte) (tok strin
 		tokEnd++
 	}
 	rawTok := s[wsEnd:tokEnd]
-	clean := strings.TrimRight(rawTok, `'"<>)]}.!?;,:`)
+	clean := trimRightDataURIWrapperRunes3290(rawTok, true)
 	if clean == "" || !isBase64OrPercentToken(clean) {
 		return "", pos, false, false
 	}
@@ -630,7 +607,7 @@ func compactSubScanBase64Tracker(raw string, trusted opaqueTokenChecker) opaqueT
 	if trusted == nil || len(raw) > 56 || !isKnownProviderIDPrefixToken(raw) {
 		return trusted
 	}
-	if strings.ContainsAny(raw, "+/=") {
+	if strings.ContainsAny(raw, "+/=") || hasProviderIDExplicitBinarySuffix3290(raw) {
 		return trusted
 	}
 	return func(kind opaqueTokenKind, value string) bool {
@@ -710,7 +687,10 @@ func looksLikeStandaloneBase643236(raw string) bool {
 		if !isOrdinaryProseWord(line) {
 			allOrdinaryProse = false
 		}
-		if !isPureASCIIWord(line) && !isUpperSnakeCaseIdentifier(line) && !isLowercaseBenignPathSlug(line) {
+		if !isOrdinaryProseWord(line) && !isAllUpperASCIIWord(line) &&
+			!isUpperSnakeCaseIdentifier(line) &&
+			!(isLowercaseBenignPathSlug(line) && !hasEdgeOrConsecutiveSlugSep(line)) &&
+			!isCamelCaseCodeIdentifier(line) {
 			allWordOrIdent = false
 		}
 		lineCount++
@@ -750,21 +730,18 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 		allOrdinaryProse := true
 		allWordOrSnake := true
 		hasPadOrStdSym := false
-		uniformWrap := (len(lines[0]) >= 16 && len(lines) >= 2) || (len(lines[0]) >= 8 && len(lines) >= 3)
-		for idx, ln := range lines {
+		for _, ln := range lines {
 			if !isOrdinaryProseWord(ln) {
 				allOrdinaryProse = false
 			}
-			if !isPureASCIIWord(ln) && !isUpperSnakeCaseIdentifier(ln) && !isLowercaseBenignPathSlug(ln) && !isCamelCaseCodeIdentifier(ln) {
+			if !isOrdinaryProseWord(ln) && !isAllUpperASCIIWord(ln) &&
+				!isUpperSnakeCaseIdentifier(ln) &&
+				!(isLowercaseBenignPathSlug(ln) && !hasEdgeOrConsecutiveSlugSep(ln)) &&
+				!isCamelCaseCodeIdentifier(ln) {
 				allWordOrSnake = false
 			}
 			if strings.ContainsAny(ln, "+/=") {
 				hasPadOrStdSym = true
-			}
-			if idx < len(lines)-1 && len(ln) != len(lines[0]) {
-				uniformWrap = false
-			} else if idx == len(lines)-1 && len(ln) > len(lines[0]) {
-				uniformWrap = false
 			}
 		}
 		if allOrdinaryProse {
@@ -797,12 +774,12 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
 			return
 		}
-		// For non-text binary decoded from a multi-line run, only pass the
-		// Strict auto-block tracker when the run has genuine wrapped-base64
-		// structure, preventing false positives on stacked code identifiers.
+		// For non-text binary decoded from a multi-line run, arm the Strict
+		// auto-block tracker when the run has wrapped-base64 structure
+		// (including narrow uniform line widths 2/3/4/6 and uneven >=40B wraps)
+		// while preserving stacked benign code identifiers.
 		runTrusted := opaqueTokenChecker(nil)
-		if hasPadOrStdSym || hasBinaryFileMagic(decoded) || (uniformWrap && !allWordOrSnake) ||
-			(len(decoded) >= minBinaryBase64AutoBlockBytes && !allWordOrSnake) {
+		if shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) {
 			runTrusted = trusted
 		}
 		inspectDecodedBase64Bytes(joined, decoded, depth, runTrusted, slots)
