@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -860,4 +862,132 @@ func assertJSONRPCErrorEnvelope(t *testing.T, label string, body []byte, wantCod
 	if env.JSONRPC != "2.0" || env.Error == nil || env.Error.Code != wantCode || env.Error.Message == "" {
 		t.Fatalf("%s: unexpected JSON-RPC error envelope: %s", label, body)
 	}
+}
+
+func TestIssue3311R2FakeCursorRemovalBlockedAndPaginationProvenancePersisted(t *testing.T) {
+	t.Parallel()
+
+	p1TwoNoCursor := mustParseToolsSnapshot(t, `{"tools":[{"name":"p1_a","description":"A","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"p1_b","description":"B","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}`)
+	p1TwoCursor := mustParseToolsSnapshot(t, `{"tools":[{"name":"p1_a","description":"A","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"p1_b","description":"B","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}],"nextCursor":"c2"}`)
+	p1ReducedFake := mustParseToolsSnapshot(t, `{"tools":[{"name":"p1_a","description":"A","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}],"nextCursor":"fake"}`)
+	p1ReducedC2 := mustParseToolsSnapshot(t, `{"tools":[{"name":"p1_a","description":"A","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}],"nextCursor":"c2"}`)
+	p2Only := mustParseToolsSnapshot(t, `{"tools":[{"name":"p2_a","description":"P2","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}`)
+	makeIdent := func(id, rawURL string) ToolBaselineServerIdentity {
+		return ToolBaselineServerIdentity{
+			ServerID: id, DisplayName: id, Transport: "streamable_http",
+			EndpointFingerprint: ComputeEndpointFingerprint(rawURL), OwnerConfigured: true,
+		}
+	}
+
+	t.Run("non_paginated_server_cannot_hide_removal_with_fake_cursor", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewToolBaselineStore(dir)
+		ident := makeIdent("mcp_nonpaged_r2", "https://nonpaged.example/mcp")
+		key := ident.ServerKey()
+		if eval := store.EvaluateToolsList(ident, p1TwoNoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("initial baseline failed: %+v", eval)
+		}
+		if entry, ok := store.ApprovedFor(key); !ok || entry.Paginated || entry.Page1Digest != "" {
+			t.Fatalf("non-paginated baseline should have Paginated=false Page1Digest='': %+v", entry)
+		}
+		evalFake := store.EvaluateToolsList(ident, p1ReducedFake)
+		if evalFake.Decision != BaselineDecisionBlocked || evalFake.Pending == nil ||
+			len(evalFake.Pending.Diff.Removed) != 1 || evalFake.Pending.Diff.Removed[0].Name != "p1_b" {
+			t.Fatalf("fake nextCursor removal must block with removed=[p1_b], got %+v", evalFake)
+		}
+		if err := store.CheckCallAllowed(key, "p1_a"); !errors.Is(err, ErrToolsBaselineBlocked) {
+			t.Fatalf("CheckCallAllowed after fake cursor = %v, want ErrToolsBaselineBlocked", err)
+		}
+		if evalReload := NewToolBaselineStore(dir).EvaluateToolsList(ident, p1ReducedFake); evalReload.Decision != BaselineDecisionBlocked {
+			t.Fatalf("reloaded non-paginated store allowed fake nextCursor removal: %+v", evalReload)
+		}
+	})
+
+	t.Run("paginated_server_exact_page1_digest_blocks_page1_removal_and_survives_reload", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewToolBaselineStore(dir)
+		ident := makeIdent("mcp_paged_r2", "https://pagedr2.example/mcp")
+		key := ident.ServerKey()
+		if eval := store.EvaluateToolsList(ident, p1TwoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("paginated page1 baseline failed: %+v", eval)
+		}
+		evalP2 := store.EvaluateCursorPage(ident, p2Only)
+		if evalP2.Decision != BaselineDecisionBlocked || evalP2.Pending == nil {
+			t.Fatalf("page2 drift must block: %+v", evalP2)
+		}
+		approved, err := store.Approve(key, evalP2.Pending.PendingDigest)
+		if err != nil || approved.ToolCount != 3 || !approved.Paginated || approved.Page1Digest != p1TwoCursor.Digest {
+			t.Fatalf("unexpected paginated approval: err=%v entry=%+v", err, approved)
+		}
+		if eval := store.EvaluateToolsList(ident, p1TwoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("exact page1 re-eval blocked: %+v", eval)
+		}
+		if eval := store.EvaluateCursorPage(ident, p2Only); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("page2 re-eval blocked: %+v", eval)
+		}
+		for _, tool := range []string{"p1_a", "p1_b", "p2_a"} {
+			if err := store.CheckCallAllowed(key, tool); err != nil {
+				t.Fatalf("CheckCallAllowed(%s) failed: %v", tool, err)
+			}
+		}
+		evalDrop := store.EvaluateToolsList(ident, p1ReducedC2)
+		if evalDrop.Decision != BaselineDecisionBlocked || evalDrop.Pending == nil ||
+			len(evalDrop.Pending.Diff.Removed) == 0 || evalDrop.Pending.PendingDigest == approved.ToolsListDigest {
+			t.Fatalf("paginated page1 removal must block with non-empty diff, got %+v", evalDrop)
+		}
+		if err := store.CheckCallAllowed(key, "p1_a"); !errors.Is(err, ErrToolsBaselineBlocked) {
+			t.Fatalf("CheckCallAllowed after page1 removal = %v, want ErrToolsBaselineBlocked", err)
+		}
+		reloaded := NewToolBaselineStore(dir)
+		if fc, reason := reloaded.FailClosed(); fc {
+			t.Fatalf("reloaded paginated store failed closed: %s", reason)
+		}
+		if eval := reloaded.EvaluateToolsList(ident, p1TwoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("reloaded exact page1 failed: %+v", eval)
+		}
+		if eval := reloaded.EvaluateToolsList(ident, p1ReducedC2); eval.Decision != BaselineDecisionBlocked {
+			t.Fatalf("reloaded paginated store allowed reduced page1: %+v", eval)
+		}
+		// Tampering persisted pagination metadata on disk must fail closed.
+		path := filepath.Join(dir, ToolsBaselineFileName)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tampered := strings.Replace(string(raw), `"page1_digest": "`+p1TwoCursor.Digest+`"`, `"page1_digest": "invalid"`, 1)
+		if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if fc, _ := NewToolBaselineStore(dir).FailClosed(); !fc {
+			t.Fatal("tampered page1_digest on disk did not fail closed")
+		}
+	})
+
+	t.Run("non_paginated_to_paginated_transition_records_previous_digest_as_page1", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewToolBaselineStore(dir)
+		ident := makeIdent("mcp_grow_r2", "https://grow.example/mcp")
+		key := ident.ServerKey()
+		if eval := store.EvaluateToolsList(ident, p1TwoNoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("initial baseline failed: %+v", eval)
+		}
+		if eval := store.EvaluateToolsList(ident, p1TwoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("full-match page1 adding nextCursor should pass: %+v", eval)
+		}
+		evalP2 := store.EvaluateCursorPage(ident, p2Only)
+		if evalP2.Decision != BaselineDecisionBlocked || evalP2.Pending == nil {
+			t.Fatalf("new page2 must block as drift: %+v", evalP2)
+		}
+		approved, err := store.Approve(key, evalP2.Pending.PendingDigest)
+		if err != nil || !approved.Paginated || approved.Page1Digest != p1TwoNoCursor.Digest || approved.ToolCount != 3 {
+			t.Fatalf("transition failed to pin previous digest as Page1Digest: err=%v entry=%+v", err, approved)
+		}
+		reloaded := NewToolBaselineStore(dir)
+		if eval := reloaded.EvaluateToolsList(ident, p1TwoCursor); eval.Decision != BaselineDecisionAllowed {
+			t.Fatalf("reloaded transitioned page1 failed: %+v", eval)
+		}
+		if eval := reloaded.EvaluateToolsList(ident, p1ReducedC2); eval.Decision != BaselineDecisionBlocked {
+			t.Fatalf("reloaded transitioned store allowed reduced page1: %+v", eval)
+		}
+	})
 }
