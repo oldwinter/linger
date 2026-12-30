@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1688,16 +1687,7 @@ func hasUnavailableMeasuredHeadroom(hw wire.SystemTelemetryHardware, h memoryHea
 }
 
 func isValidPort(port string) bool {
-	if len(port) == 0 || len(port) > 5 {
-		return false
-	}
-	for i := range len(port) {
-		if port[i] < '0' || port[i] > '9' {
-			return false
-		}
-	}
-	n, err := strconv.Atoi(port)
-	return err == nil && n >= 1 && n <= 65535
+	return IsValidPort(port)
 }
 
 func isValidIPv6Zone(zone string) bool {

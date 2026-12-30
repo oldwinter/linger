@@ -145,7 +145,10 @@ func (s *Service) SetMeshHTTPClient(client *http.Client) {
 	}
 	cp := *client
 	if cp.Transport == nil {
-		cp.Transport = newMeshOffloadHTTPClient().Transport
+		cp.Transport = newMeshOffloadHTTPClientWithOptions(meshOffloadDialOptions{
+			timeout:         10 * time.Second,
+			selfEndpointsFn: s.selfGatewayEndpoints,
+		}).Transport
 	}
 	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -203,15 +206,53 @@ func isMeshOffloadImmediateRejectIP(ip netip.Addr) bool {
 		ip == meshDisallowedAWSIMDSv6
 }
 
+type meshOffloadDialOptions struct {
+	timeout         time.Duration
+	lookupIP        func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	selfEndpointsFn func() []string
+	isLocalIP       func(addr netip.Addr) (bool, error)
+}
+
 func newMeshOffloadDialContext(
 	timeout time.Duration,
 	lookupIP func(ctx context.Context, network, host string) ([]netip.Addr, error),
 ) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return newMeshOffloadDialContextWithOptions(meshOffloadDialOptions{
+		timeout:  timeout,
+		lookupIP: lookupIP,
+	})
+}
+
+func newMeshOffloadDialContextWithOptions(
+	opts meshOffloadDialOptions,
+) func(ctx context.Context, network, address string) (net.Conn, error) {
+	timeout := opts.timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	lookupIP := opts.lookupIP
 	if lookupIP == nil {
 		lookupIP = net.DefaultResolver.LookupNetIP
+	}
+	isLocalIP := opts.isLocalIP
+	if isLocalIP == nil {
+		isLocalIP = computemesh.IsLocalInterfaceIP
+	}
+	snapshotSelfEndpoints := func() []string {
+		if opts.selfEndpointsFn == nil {
+			return nil
+		}
+		return opts.selfEndpointsFn()
+	}
+	checkRemotePeerIP := func(addr netip.Addr) error {
+		isLocal, err := isLocalIP(addr)
+		if err != nil || isLocal {
+			return computemesh.ErrDisallowedOffloadEndpoint
+		}
+		if !computemesh.IsAllowedOffloadPeerIP(addr) {
+			return computemesh.ErrDisallowedOffloadEndpoint
+		}
+		return nil
 	}
 	dialer := &net.Dialer{
 		Timeout:   timeout,
@@ -221,8 +262,20 @@ func newMeshOffloadDialContext(
 				return airgap.ErrBlocked
 			}
 			addrPort, err := netip.ParseAddrPort(address)
-			if err != nil || !computemesh.IsAllowedOffloadPeerIP(addrPort.Addr()) {
+			if err != nil {
 				return computemesh.ErrDisallowedOffloadEndpoint
+			}
+			if err := checkRemotePeerIP(addrPort.Addr()); err != nil {
+				return err
+			}
+			if selfEndpoints := snapshotSelfEndpoints(); len(selfEndpoints) > 0 {
+				canonHP := net.JoinHostPort(
+					addrPort.Addr().Unmap().WithZone("").String(),
+					strconv.Itoa(int(addrPort.Port())),
+				)
+				if computemesh.IsSelfEndpoint(canonHP, selfEndpoints) {
+					return computemesh.ErrDisallowedOffloadEndpoint
+				}
 			}
 			return nil
 		},
@@ -236,20 +289,31 @@ func newMeshOffloadDialContext(
 			return nil, computemesh.ErrDisallowedOffloadEndpoint
 		}
 		rawHost := strings.TrimSpace(host)
-		if rawHost == "" || strings.TrimSpace(port) == "" || strings.HasSuffix(rawHost, ".") {
+		if rawHost == "" || rawHost != host || !computemesh.IsValidPort(port) || strings.HasSuffix(rawHost, ".") {
 			return nil, computemesh.ErrDisallowedOffloadEndpoint
 		}
 		if err := netaddr.ValidateHostSyntax(rawHost); err != nil {
 			return nil, computemesh.ErrDisallowedOffloadEndpoint
 		}
 		normHost := netaddr.NormalizeHost(rawHost)
+		selfEndpoints := snapshotSelfEndpoints()
 		if ip, parseErr := netip.ParseAddr(normHost); parseErr == nil {
-			if ip.Is4In6() || !computemesh.IsAllowedOffloadPeerIP(ip) {
+			if ip.Is4In6() {
 				return nil, computemesh.ErrDisallowedOffloadEndpoint
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if err := checkRemotePeerIP(ip); err != nil {
+				return nil, err
+			}
+			canonHP := net.JoinHostPort(ip.Unmap().WithZone("").String(), port)
+			if computemesh.IsSelfEndpoint(canonHP, selfEndpoints) {
+				return nil, computemesh.ErrDisallowedOffloadEndpoint
+			}
+			return dialer.DialContext(ctx, network, canonHP)
 		}
 		if !computemesh.IsAllowedOffloadPeerHost(rawHost) {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		if computemesh.IsSelfEndpoint(net.JoinHostPort(normHost, port), selfEndpoints) {
 			return nil, computemesh.ErrDisallowedOffloadEndpoint
 		}
 		ips, err := lookupIP(ctx, "ip", normHost)
@@ -261,12 +325,22 @@ func newMeshOffloadDialContext(
 		}
 		allowed := make([]netip.Addr, 0, len(ips))
 		for _, rawIP := range ips {
-			if !rawIP.IsValid() || rawIP.Zone() != "" {
+			if !rawIP.IsValid() {
 				continue
 			}
-			unmapped := rawIP.Unmap()
+			unmapped := rawIP.Unmap().WithZone("")
 			if isMeshOffloadImmediateRejectIP(unmapped) {
 				return nil, computemesh.ErrDisallowedOffloadEndpoint
+			}
+			isLocal, localErr := isLocalIP(unmapped)
+			if localErr != nil || isLocal {
+				return nil, computemesh.ErrDisallowedOffloadEndpoint
+			}
+			if computemesh.IsSelfEndpoint(net.JoinHostPort(unmapped.String(), port), selfEndpoints) {
+				return nil, computemesh.ErrDisallowedOffloadEndpoint
+			}
+			if rawIP.Zone() != "" {
+				continue
 			}
 			if !computemesh.IsAllowedOffloadPeerIP(unmapped) {
 				continue
@@ -289,9 +363,15 @@ func newMeshOffloadDialContext(
 }
 
 func newMeshOffloadHTTPClient() *http.Client {
+	return newMeshOffloadHTTPClientWithOptions(meshOffloadDialOptions{
+		timeout: 10 * time.Second,
+	})
+}
+
+func newMeshOffloadHTTPClientWithOptions(opts meshOffloadDialOptions) *http.Client {
 	tr := airgap.CloneDefaultTransport()
 	tr.Proxy = nil
-	tr.DialContext = newMeshOffloadDialContext(10*time.Second, nil)
+	tr.DialContext = newMeshOffloadDialContextWithOptions(opts)
 	tr.Dial = nil
 	tr.DialTLS = nil
 	tr.DialTLSContext = nil
@@ -315,7 +395,10 @@ func (s *Service) effectiveMeshHTTPClient() *http.Client {
 	s.meshOffload.defaultClientMu.Lock()
 	defer s.meshOffload.defaultClientMu.Unlock()
 	if s.meshOffload.defaultClient == nil {
-		s.meshOffload.defaultClient = newMeshOffloadHTTPClient()
+		s.meshOffload.defaultClient = newMeshOffloadHTTPClientWithOptions(meshOffloadDialOptions{
+			timeout:         10 * time.Second,
+			selfEndpointsFn: s.selfGatewayEndpoints,
+		})
 	}
 	return s.meshOffload.defaultClient
 }
