@@ -3,6 +3,7 @@ package store_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,19 +197,109 @@ ANALYZE;
 			DueBefore:     dueBefore,
 		})
 	})
+	accessSQL, accessArgs := zm6SpySQL(func(q *store.Queries) {
+		_, _ = q.CheckInboxWorkItemAccess(ctx, store.CheckInboxWorkItemAccessParams{
+			WorkItemID:    "wi_1",
+			CallerActorID: "h_2",
+			TenantID:      "t_1",
+		})
+	})
 
-	runExplain := func(name, mode, sqlText string, args []any) {
+	type explainTarget struct {
+		name        string
+		stmtPrefix  string
+		paramTypes  []string
+		sqlText     string
+		args        []any
+		callerParam string
+	}
+	targets := []explainTarget{
+		{
+			name:        "ListWaitingWorkItemsForHuman",
+			stmtPrefix:  "inbox3300_list",
+			paramTypes:  []string{"boolean", "timestamptz", "int", "text", "text"},
+			sqlText:     listSQL,
+			args:        listArgs,
+			callerParam: "$4",
+		},
+		{
+			name:        "CountNeedsYouInboxForHuman",
+			stmtPrefix:  "inbox3300_count",
+			paramTypes:  []string{"text", "text", "timestamptz", "timestamptz"},
+			sqlText:     countSQL,
+			args:        countArgs,
+			callerParam: "$1",
+		},
+		{
+			name:        "CheckInboxWorkItemAccess",
+			stmtPrefix:  "inbox3300_access",
+			paramTypes:  []string{"text", "text", "text"},
+			sqlText:     accessSQL,
+			args:        accessArgs,
+			callerParam: "$2",
+		},
+	}
+
+	type planModeCase struct {
+		mode   string
+		warmup int
+	}
+	modes := []planModeCase{
+		{mode: "force_custom_plan", warmup: 0},
+		{mode: "force_generic_plan", warmup: 0},
+		{mode: "auto", warmup: 6},
+	}
+
+	runPreparedExplain := func(tc explainTarget, pm planModeCase) {
 		t.Helper()
-		if _, err := conn.Exec(ctx, "SET plan_cache_mode = "+mode); err != nil {
-			t.Fatalf("%s(%s) SET plan_cache_mode: %v", name, mode, err)
-		}
+		stmtName := fmt.Sprintf("%s_%s", tc.stmtPrefix, pm.mode)
 		var raw []byte
-		if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+sqlText, args...).Scan(&raw); err != nil {
-			t.Fatalf("%s(%s) EXPLAIN: %v", name, mode, err)
+		genPlans, custPlans, err := zm6WithPrepared(
+			ctx, conn, pm.mode, stmtName, tc.paramTypes, tc.sqlText, tc.args, pm.warmup,
+			func(execSQL string) error {
+				return conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+execSQL, pgx.QueryExecModeSimpleProtocol).Scan(&raw)
+			},
+		)
+		if err != nil {
+			t.Fatalf("%s(%s) prepared EXPLAIN: %v", tc.name, pm.mode, err)
 		}
 		var env []explain3300Envelope
 		if err := json.Unmarshal(raw, &env); err != nil || len(env) != 1 {
-			t.Fatalf("%s(%s) decode explain: err=%v raw=%s", name, mode, err, string(raw))
+			t.Fatalf("%s(%s) decode explain: err=%v raw=%s", tc.name, pm.mode, err, string(raw))
+		}
+		planJSON := string(raw)
+		switch pm.mode {
+		case "force_custom_plan":
+			if custPlans < 1 || genPlans != 0 {
+				t.Fatalf("%s(%s): expected custom plan counts (cust>=1, gen==0), got gen=%d cust=%d",
+					tc.name, pm.mode, genPlans, custPlans)
+			}
+			if !strings.Contains(planJSON, "'h_2'") {
+				t.Fatalf("%s(%s): expected custom plan to bind literal 'h_2':\n%s",
+					tc.name, pm.mode, planJSON)
+			}
+		case "force_generic_plan":
+			if genPlans < 1 || custPlans != 0 {
+				t.Fatalf("%s(%s): expected generic plan counts (gen>=1, cust==0), got gen=%d cust=%d",
+					tc.name, pm.mode, genPlans, custPlans)
+			}
+			if !strings.Contains(planJSON, "$1") || !strings.Contains(planJSON, tc.callerParam) {
+				t.Fatalf("%s(%s): generic plan missing parameterized placeholders ($1 / %s):\n%s",
+					tc.name, pm.mode, tc.callerParam, planJSON)
+			}
+			if strings.Contains(planJSON, "'h_2'") {
+				t.Fatalf("%s(%s): generic plan unexpectedly inlined literal 'h_2':\n%s",
+					tc.name, pm.mode, planJSON)
+			}
+		case "auto":
+			if custPlans+genPlans < int64(pm.warmup+1) || genPlans < 1 {
+				t.Fatalf("%s(%s): expected warmed auto to evaluate generic plan (total>=%d, gen>=1), got gen=%d cust=%d",
+					tc.name, pm.mode, pm.warmup+1, genPlans, custPlans)
+			}
+			if !strings.Contains(planJSON, "$1") || !strings.Contains(planJSON, tc.callerParam) || strings.Contains(planJSON, "'h_2'") {
+				t.Fatalf("%s(%s): warmed auto generic plan mismatch (gen=%d cust=%d):\n%s",
+					tc.name, pm.mode, genPlans, custPlans, planJSON)
+			}
 		}
 		root := env[0].Plan
 		var agentRegNodes int
@@ -226,22 +317,25 @@ ANALYZE;
 		})
 		if totalTempRead != 0 || totalTempWritten != 0 {
 			t.Fatalf("%s(%s) temp spill detected: read=%d written=%d\n%s",
-				name, mode, totalTempRead, totalTempWritten, string(raw))
+				tc.name, pm.mode, totalTempRead, totalTempWritten, planJSON)
 		}
-		if agentRegNodes == 0 || maxAgentRegLoops > 1 {
+		if agentRegNodes == 0 || maxAgentRegLoops != 1 {
 			t.Fatalf("%s(%s) agent_registrations regression: nodes=%d maxLoops=%.0f (want nodes>=1, maxLoops==1)\n%s",
-				name, mode, agentRegNodes, maxAgentRegLoops, string(raw))
+				tc.name, pm.mode, agentRegNodes, maxAgentRegLoops, planJSON)
 		}
-		t.Logf("PG17 EXPLAIN %s [%s]: exec=%.3fms shared_hit=%d shared_read=%d agent_registrations_loops=%.0f temp_spills=0",
-			name, mode, env[0].ExecutionTime, root.SharedHitBlocks, root.SharedReadBlocks, maxAgentRegLoops)
+		t.Logf("PG17 EXPLAIN %s [%s]: exec=%.3fms shared_hit=%d shared_read=%d gen_plans=%d cust_plans=%d has_dollar1=%v has_caller_param=%v has_literal_h2=%v agent_registrations_loops=%.0f temp_spills=0",
+			tc.name, pm.mode, env[0].ExecutionTime, root.SharedHitBlocks, root.SharedReadBlocks,
+			genPlans, custPlans, strings.Contains(planJSON, "$1"), strings.Contains(planJSON, tc.callerParam),
+			strings.Contains(planJSON, "'h_2'"), maxAgentRegLoops)
 	}
 
-	for _, mode := range []string{"force_custom_plan", "force_generic_plan", "auto"} {
-		runExplain("ListWaitingWorkItemsForHuman", mode, listSQL, listArgs)
-		runExplain("CountNeedsYouInboxForHuman", mode, countSQL, countArgs)
+	for _, pm := range modes {
+		for _, tc := range targets {
+			runPreparedExplain(tc, pm)
+		}
 	}
 
-	// Verify actual sqlc execution returns consistent waiting rows and counts.
+	// Verify actual sqlc execution returns consistent waiting rows, counts, and access.
 	q := store.New(pool)
 	rows, err := q.ListWaitingWorkItemsForHuman(ctx, store.ListWaitingWorkItemsForHumanParams{
 		CallerActorID:  "h_2",
@@ -261,6 +355,14 @@ ANALYZE;
 	})
 	if err != nil {
 		t.Fatalf("CountNeedsYouInboxForHuman: %v", err)
+	}
+	gotID, err := q.CheckInboxWorkItemAccess(ctx, store.CheckInboxWorkItemAccessParams{
+		WorkItemID:    "wi_1",
+		CallerActorID: "h_2",
+		TenantID:      "t_1",
+	})
+	if err != nil || gotID != "wi_1" {
+		t.Fatalf("CheckInboxWorkItemAccess(wi_1) = %q err=%v, want wi_1", gotID, err)
 	}
 	if len(rows) == 0 || counts.ActiveWorkItems == 0 {
 		t.Fatalf("expected non-empty waiting items for h_2, got rows=%d active=%d", len(rows), counts.ActiveWorkItems)
@@ -457,5 +559,63 @@ COMMIT;
 		AccountID: "acct_bob", WorkItemID: "wi_bob_am",
 	}); err != nil || subCtx.ID != "wi_bob_am" || subCtx.HumanActorID != "actor_bob" {
 		t.Fatalf("Bob GetWorkItemSubscriptionContextForHuman(wi_bob_am) = %+v err=%v", subCtx, err)
+	}
+
+	// Finding 3 (sqlc document access guards): Admin Alice cannot bind/upload to
+	// Bob's AnotherMe task; Bob cannot bind/upload to departed/deleting/orphan
+	// rooms; suspended enterprise member is rejected even for active items/docs.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO documents(id, tenant_id, title, format, owner_actor_id, owner_actor_kind, creator_actor_id, creator_actor_kind, status)
+		VALUES ('doc_bob', 't_1', 'Bob Doc', 'plain_text', 'actor_bob', 'human', 'actor_bob', 'human', 'active'),
+		       ('doc_susp', 't_1', 'Susp Doc', 'plain_text', 'actor_susp', 'human', 'actor_susp', 'human', 'active')
+	`); err != nil {
+		t.Fatalf("seed documents for binding access test: %v", err)
+	}
+	if _, err := q.LockActiveDocumentOwnerForBinding(ctx, store.LockActiveDocumentOwnerForBindingParams{
+		AccountID: "acct_susp", DocumentID: "doc_susp",
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("suspended LockActiveDocumentOwnerForBinding err=%v, want ErrNoRows", err)
+	}
+	if owner, err := q.LockActiveDocumentOwnerForBinding(ctx, store.LockActiveDocumentOwnerForBindingParams{
+		AccountID: "acct_bob", DocumentID: "doc_bob",
+	}); err != nil || owner.TenantID != "t_1" || owner.ActorID != "actor_bob" {
+		t.Fatalf("Bob LockActiveDocumentOwnerForBinding = %+v err=%v", owner, err)
+	}
+	if _, err := q.LockVisibleWorkItemForDocumentBinding(ctx, store.LockVisibleWorkItemForDocumentBindingParams{
+		WorkItemID: "wi_bob_am", TenantID: "t_1", ActorID: "actor_alice",
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("Admin Alice LockVisibleWorkItemForDocumentBinding(wi_bob_am) err=%v, want ErrNoRows", err)
+	}
+	if _, err := q.LockVisibleWorkItemForDocumentUpload(ctx, store.LockVisibleWorkItemForDocumentUploadParams{
+		AccountID: "acct_alice", WorkItemID: "wi_bob_am",
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("Admin Alice LockVisibleWorkItemForDocumentUpload(wi_bob_am) err=%v, want ErrNoRows", err)
+	}
+	if _, err := q.LockVisibleWorkItemForDocumentUpload(ctx, store.LockVisibleWorkItemForDocumentUploadParams{
+		AccountID: "acct_susp", WorkItemID: "wi_active",
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("suspended LockVisibleWorkItemForDocumentUpload(wi_active) err=%v, want ErrNoRows", err)
+	}
+	for _, deniedWI := range []string{"wi_departed", "wi_deleting", "wi_orphan_thread"} {
+		if _, err := q.LockVisibleWorkItemForDocumentBinding(ctx, store.LockVisibleWorkItemForDocumentBindingParams{
+			WorkItemID: deniedWI, TenantID: "t_1", ActorID: "actor_bob",
+		}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("Bob LockVisibleWorkItemForDocumentBinding(%s) err=%v, want ErrNoRows", deniedWI, err)
+		}
+		if _, err := q.LockVisibleWorkItemForDocumentUpload(ctx, store.LockVisibleWorkItemForDocumentUploadParams{
+			AccountID: "acct_bob", WorkItemID: deniedWI,
+		}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("Bob LockVisibleWorkItemForDocumentUpload(%s) err=%v, want ErrNoRows", deniedWI, err)
+		}
+	}
+	if gotID, err := q.LockVisibleWorkItemForDocumentBinding(ctx, store.LockVisibleWorkItemForDocumentBindingParams{
+		WorkItemID: "wi_bob_am", TenantID: "t_1", ActorID: "actor_bob",
+	}); err != nil || gotID != "wi_bob_am" {
+		t.Fatalf("Bob LockVisibleWorkItemForDocumentBinding(wi_bob_am) = %q err=%v", gotID, err)
+	}
+	if upRow, err := q.LockVisibleWorkItemForDocumentUpload(ctx, store.LockVisibleWorkItemForDocumentUploadParams{
+		AccountID: "acct_bob", WorkItemID: "wi_bob_am",
+	}); err != nil || upRow.TenantID != "t_1" || upRow.ActorID != "actor_bob" || upRow.WorkItemID != "wi_bob_am" {
+		t.Fatalf("Bob LockVisibleWorkItemForDocumentUpload(wi_bob_am) = %+v err=%v", upRow, err)
 	}
 }
