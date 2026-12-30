@@ -838,19 +838,7 @@ func (s *AppStore) PendingCacheScrubCount() int {
 // RetryPendingCacheScrubs retries any queued SQLite scrubs that previously
 // failed due to transient cache/lock errors.
 func (s *AppStore) RetryPendingCacheScrubs(ctx context.Context) error {
-	s.mu.RLock()
-	session := sessionFor(ctx, s.outboxSessionLocked())
-	cs := session.Cache
-	if cs == nil {
-		cs = s.cacheStore
-	}
-	s.mu.RUnlock()
-	if cs == nil {
-		return nil
-	}
-	s.cacheWriteMu.Lock()
-	defer s.cacheWriteMu.Unlock()
-	return s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+	return s.retryPendingCacheScrubs(ctx)
 }
 
 // recordRetractedIDLocked inserts (roomID, messageID) into the confirmed

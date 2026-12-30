@@ -26,8 +26,32 @@ func (s *Store) DeleteMessages(ctx context.Context, roomID string, messageIDs []
 // referencing any withdrawn message ID is discovered and scrubbed inside the
 // same transaction.
 func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messageIDs []string, updatedRoom *api.RoomListItem) error {
-	if s == nil || s.db == nil || len(messageIDs) == 0 {
+	scrubbedSurviving, err := s.ScrubRetractedRoomDataWithoutEmbedding(ctx, roomID, messageIDs, updatedRoom)
+	if err != nil || len(scrubbedSurviving) == 0 {
+		return err
+	}
+	recs := s.ComputeMessageEmbeddings(scrubbedSurviving)
+	if len(recs) == 0 {
 		return nil
+	}
+	byRoom := make(map[string][]EmbeddingRecord)
+	for _, rec := range recs {
+		byRoom[rec.RoomID] = append(byRoom[rec.RoomID], rec)
+	}
+	for rid, roomRecs := range byRoom {
+		_ = s.UpsertMessageEmbeddingsIfPresent(ctx, rid, roomRecs)
+	}
+	return nil
+}
+
+// ScrubRetractedRoomDataWithoutEmbedding runs the pure-SQLite atomic retraction
+// scrub transaction without calling any embedder callback (safe to invoke under
+// cacheWriteMu.Lock without blocking on slow loopback HTTP), deleting stale
+// entity_embeddings for scrubbed surviving rows and returning those rows so the
+// caller can refresh vectors outside cacheWriteMu.
+func (s *Store) ScrubRetractedRoomDataWithoutEmbedding(ctx context.Context, roomID string, messageIDs []string, updatedRoom *api.RoomListItem) ([]api.Message, error) {
+	if s == nil || s.db == nil || len(messageIDs) == 0 {
+		return nil, nil
 	}
 	cleanRoom := strings.TrimSpace(roomID)
 	withdrawn := make(map[string]bool, len(messageIDs))
@@ -41,10 +65,11 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 		uniqueIDs = append(uniqueIDs, id)
 	}
 	if len(uniqueIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	return s.runInTx(ctx, func(tx txSession) error {
+	var scrubbedSurviving []api.Message
+	err := s.runInTx(ctx, func(tx txSession) error {
 		var (
 			targetRooms []string
 			err         error
@@ -60,11 +85,12 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 
 		scrubStmts := make([]Statement, 0, len(targetRooms)*4)
 		for _, rid := range targetRooms {
-			roomStmts, err := s.collectScrubRoomStatementsTx(ctx, tx, rid, withdrawn, updatedRoom)
+			roomStmts, roomSurviving, err := s.collectScrubRoomStatementsTx(ctx, tx, rid, withdrawn, updatedRoom)
 			if err != nil {
 				return err
 			}
 			scrubStmts = append(scrubStmts, roomStmts...)
+			scrubbedSurviving = append(scrubbedSurviving, roomSurviving...)
 		}
 
 		for _, stmt := range scrubStmts {
@@ -92,6 +118,10 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return scrubbedSurviving, nil
 }
 
 type bufferedTx struct {
@@ -257,15 +287,16 @@ func (s *Store) collectScrubRoomStatementsTx(
 	roomID string,
 	withdrawn map[string]bool,
 	updatedRoom *api.RoomListItem,
-) ([]Statement, error) {
+) ([]Statement, []api.Message, error) {
 	existingMsgs, err := listRoomMessagesTx(ctx, tx, roomID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var (
-		stmts           []Statement
-		newestSurviving *api.Message
+		stmts             []Statement
+		scrubbedSurviving []api.Message
+		newestSurviving   *api.Message
 	)
 	for i := range existingMsgs {
 		m := existingMsgs[i]
@@ -303,7 +334,7 @@ func (s *Store) collectScrubRoomStatementsTx(
 		}
 		raw, mErr := json.Marshal(m)
 		if mErr != nil {
-			return nil, mErr
+			return nil, nil, mErr
 		}
 		var seq int64
 		if m.RoomSeq != nil {
@@ -320,10 +351,9 @@ func (s *Store) collectScrubRoomStatementsTx(
 			},
 			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
 			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
+			Statement{SQL: `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`, Args: []any{m.ID}},
 		)
-		if embStmt, ok := s.buildEmbeddingStatement("message", m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); ok {
-			stmts = append(stmts, embStmt)
-		}
+		scrubbedSurviving = append(scrubbedSurviving, m)
 	}
 
 	var roomToPersist *api.RoomListItem
@@ -334,7 +364,7 @@ func (s *Store) collectScrubRoomStatementsTx(
 		}
 		roomToPersist = &cp
 	} else if cachedRoom, found, rErr := getRoomByIDTx(ctx, tx, roomID); rErr != nil {
-		return nil, rErr
+		return nil, nil, rErr
 	} else if found && cachedRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(cachedRoom.LatestMessage.ID)] {
 		cachedRoom.LatestMessage = latestSummaryFromMessage(newestSurviving)
 		roomToPersist = &cachedRoom
@@ -343,7 +373,7 @@ func (s *Store) collectScrubRoomStatementsTx(
 	if roomToPersist != nil {
 		rawRoom, rErr := json.Marshal(*roomToPersist)
 		if rErr != nil {
-			return nil, rErr
+			return nil, nil, rErr
 		}
 		desc := ""
 		if roomToPersist.Description != nil {
@@ -374,7 +404,7 @@ func (s *Store) collectScrubRoomStatementsTx(
 		)
 	}
 
-	return stmts, nil
+	return stmts, scrubbedSurviving, nil
 }
 
 func listRoomMessagesTx(ctx context.Context, tx txSession, roomID string) ([]api.Message, error) {

@@ -449,14 +449,20 @@ func (s *AppStore) runRoomOrgGetWorker(
 	s.mu.Unlock()
 }
 
-// closeContext returns the store-scoped context cancelled when Close begins.
-func (s *AppStore) closeContext() context.Context {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// closeContextLocked returns the store-scoped context cancelled when Close
+// begins. Caller must hold s.mu.Lock().
+func (s *AppStore) closeContextLocked() context.Context {
 	if s.closeCtx == nil {
 		s.closeCtx, s.closeCancel = context.WithCancel(context.Background())
 	}
 	return s.closeCtx
+}
+
+// closeContext returns the store-scoped context cancelled when Close begins.
+func (s *AppStore) closeContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeContextLocked()
 }
 
 // Close disconnects the active session, stops background discovery and push bridge,
@@ -466,6 +472,8 @@ func (s *AppStore) Close() {
 	s.mu.Lock()
 	cancel := s.closeCancel
 	s.pausedTargetOutbox = nil
+	s.committedOutboxItems = nil
+	s.committedOutboxOrder = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()

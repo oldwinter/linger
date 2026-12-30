@@ -178,99 +178,111 @@ type AppStore struct {
 	platformFields
 
 	mu sync.RWMutex
+	// Strict acyclic lock hierarchy:
+	//   messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu -> edgeStreamMu
+	//   retractedEmitMu -> s.mu (leaf-only, acquired after releasing all other locks)
 	// cacheWriteMu serializes SQLite cache writes (RLock) against retraction
 	// scrubs (exclusive Lock) so concurrent UpsertRooms/UpsertMessages never
 	// block each other while stale writers can never resurrect withdrawn data.
-	// Lock ordering invariant: ALWAYS acquire cacheWriteMu BEFORE s.mu.
-	cacheWriteMu                sync.RWMutex
-	sessionTheme                *config.ThemePreference
-	sessionLang                 *config.LanguagePreference
-	connGen                     uint64
-	selection                   uint64
-	workspaceMu                 sync.Mutex
-	workspaceScope              string
-	profileAddedAt              time.Time
-	workspaceGen                uint64
-	workspaceKey                config.CredentialBinding
-	workspaceCtx                context.Context
-	workspaceCancel             context.CancelFunc
-	workspaceDrafts             map[string]map[string]string
-	workspaceDraftMeta          map[string]map[string]RoomDraftMeta
-	connectCancel               context.CancelFunc
-	connSessionCtx              context.Context
-	connSessionCancel           context.CancelFunc
-	refreshRunning              bool
-	refreshPending              bool
-	refreshSeq                  uint64
-	appliedRefreshSeq           uint64
-	pendingRoutines             routineRooms
-	routineSession              *routineSession
-	streamSeen                  bool
-	uiPending                   []func()
-	activeTab                   int
-	phase                       ConnectionPhase
-	sseState                    realtime.StreamState
-	online                      bool
-	offlineGen                  uint64
-	recheckIdentity             bool
-	rechecking                  chan struct{}
-	observedAccountID           string
-	observedIdentitySeq         uint64
-	drainActive                 int
-	drainIdleCh                 chan struct{}
-	suspended                   bool
-	suspendedAtomic             atomic.Bool
-	suspendSeq                  uint64
-	resumeEpoch                 uint64
-	resumeEpochAtomic           atomic.Uint64
-	suspendApplyMu              sync.Mutex
-	resumeCancel                context.CancelFunc
-	testBeforeResumeLANUpgrade  func(context.Context) func()
-	testBeforeLANRoutePublish   func()
-	testAfterRelayWithdraw      func()
-	testBeforeBindWorkspace     func()
-	testAfterBindWorkspace      func()
-	testBeforeSupersededErrLock func()
-	testBeforeCacheUpsert       func(roomID string)
-	testBeforeOnlineMessagePost func(roomID string)
-	testUpdateOutboxPayloadHook func(ctx context.Context, cs *cache.Store, id int64, payload any) error
-	roomCatchupRetryBaseDelay   time.Duration
-	biometricLocked             bool
-	notificationPrivacyEpoch    uint64
-	rttMs                       int
-	rttPinned                   bool
-	activeVia                   string
-	activeRouteTier             string
-	activeEndpoint              string
-	relayEncrypted              bool
-	relayPendingCode            string
-	routeDiag                   relaytransport.RouteDiagnostics
-	lastCommittedRouteSeq       uint64
-	lastWelcomeInstallSeq       uint64
-	welcomePersistMu            sync.Mutex
-	preferredRouteSaveSeqByHost map[string]uint64
-	companionCloudStatus        *companion.ReadOnlySummary
-	pushStatus                  pushbridge.Status
-	needsYouAvailable           bool
-	needsYouCounts              api.NeedsYouInboxCounts
-	blockedTerminals            []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems            []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions           []PendingDecisionItem
-	snoozedDecisions            []PendingDecisionItem
-	snoozedWorkItems            []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals            []api.NeedsYouInboxHerdrTerminalItem
-	lastHB                      time.Time
-	statusMessage               string
-	transientError              string
-	pendingPairURI              string
-	pendingDeepLink             string
-	liveHandoff                 *pushbridge.LiveHandoffState
-	pendingQuickAsks            int
-	memQuickAsks                []quickAskMemJob
-	onQuickAskFlushed           func(count int)
-	messageDrainMu              sync.Mutex
-	edgeHandoffDrainMu          sync.Mutex
-	quickAskDrainMu             sync.Mutex
+	cacheWriteMu sync.RWMutex
+	// outboxMu serializes SQLite outbox_queue reads/enqueues (RLock) against
+	// exclusive outbox scrubs, acks, and paused-marker updates (Lock), without
+	// blocking on slow cacheWriteMu embedder work or holding locks across HTTP I/O.
+	outboxMu                        sync.RWMutex
+	retractedEmitMu                 sync.Mutex
+	sessionTheme                    *config.ThemePreference
+	sessionLang                     *config.LanguagePreference
+	connGen                         uint64
+	selection                       uint64
+	workspaceMu                     sync.Mutex
+	workspaceScope                  string
+	profileAddedAt                  time.Time
+	workspaceGen                    uint64
+	workspaceKey                    config.CredentialBinding
+	workspaceCtx                    context.Context
+	workspaceCancel                 context.CancelFunc
+	workspaceDrafts                 map[string]map[string]string
+	workspaceDraftMeta              map[string]map[string]RoomDraftMeta
+	connectCancel                   context.CancelFunc
+	connSessionCtx                  context.Context
+	connSessionCancel               context.CancelFunc
+	refreshRunning                  bool
+	refreshPending                  bool
+	refreshSeq                      uint64
+	appliedRefreshSeq               uint64
+	pendingRoutines                 routineRooms
+	routineSession                  *routineSession
+	streamSeen                      bool
+	uiPending                       []func()
+	activeTab                       int
+	phase                           ConnectionPhase
+	sseState                        realtime.StreamState
+	online                          bool
+	offlineGen                      uint64
+	recheckIdentity                 bool
+	rechecking                      chan struct{}
+	observedAccountID               string
+	observedIdentitySeq             uint64
+	drainActive                     int
+	drainIdleCh                     chan struct{}
+	suspended                       bool
+	suspendedAtomic                 atomic.Bool
+	suspendSeq                      uint64
+	resumeEpoch                     uint64
+	resumeEpochAtomic               atomic.Uint64
+	suspendApplyMu                  sync.Mutex
+	resumeCancel                    context.CancelFunc
+	testBeforeResumeLANUpgrade      func(context.Context) func()
+	testBeforeLANRoutePublish       func()
+	testAfterRelayWithdraw          func()
+	testBeforeBindWorkspace         func()
+	testAfterBindWorkspace          func()
+	testBeforeSupersededErrLock     func()
+	testBeforeCacheUpsert           func(roomID string)
+	testBeforeOnlineMessagePost     func(roomID string)
+	testUpdateOutboxPayloadHook     func(ctx context.Context, cs *cache.Store, id int64, payload any) error
+	testBeforeRecordCommittedOutbox func(itemID int64)
+	testAfterRetractionPhase1       func(roomID string)
+	testBeforeDrainOutboxMuLock     func()
+	testBeforeRevalidateDrainMuLock func()
+	testBetweenScrubOutboxRows      func(roomID string, itemID int64)
+	roomCatchupRetryBaseDelay       time.Duration
+	biometricLocked                 bool
+	notificationPrivacyEpoch        uint64
+	rttMs                           int
+	rttPinned                       bool
+	activeVia                       string
+	activeRouteTier                 string
+	activeEndpoint                  string
+	relayEncrypted                  bool
+	relayPendingCode                string
+	routeDiag                       relaytransport.RouteDiagnostics
+	lastCommittedRouteSeq           uint64
+	lastWelcomeInstallSeq           uint64
+	welcomePersistMu                sync.Mutex
+	preferredRouteSaveSeqByHost     map[string]uint64
+	companionCloudStatus            *companion.ReadOnlySummary
+	pushStatus                      pushbridge.Status
+	needsYouAvailable               bool
+	needsYouCounts                  api.NeedsYouInboxCounts
+	blockedTerminals                []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems                []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions               []PendingDecisionItem
+	snoozedDecisions                []PendingDecisionItem
+	snoozedWorkItems                []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals                []api.NeedsYouInboxHerdrTerminalItem
+	lastHB                          time.Time
+	statusMessage                   string
+	transientError                  string
+	pendingPairURI                  string
+	pendingDeepLink                 string
+	liveHandoff                     *pushbridge.LiveHandoffState
+	pendingQuickAsks                int
+	memQuickAsks                    []quickAskMemJob
+	onQuickAskFlushed               func(count int)
+	messageDrainMu                  sync.Mutex
+	edgeHandoffDrainMu              sync.Mutex
+	quickAskDrainMu                 sync.Mutex
 
 	client                *api.Client
 	stream                *realtime.StreamManager
@@ -298,6 +310,8 @@ type AppStore struct {
 	computers             []api.LocalComputer
 	computersLoaded       bool
 	pausedTargetOutbox    map[int64]pausedOutboxMarker
+	committedOutboxItems  map[int64]struct{}
+	committedOutboxOrder  []int64
 	localModels           *api.LocalModelsView
 	cacheStats            cache.CacheStats
 	offlineViewingCache   bool
@@ -2344,20 +2358,13 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.phase != prevPhase ||
 		s.offlineViewingCache != prevOffline ||
 		s.transientError != prevErr
-	if st == realtime.StateConnected {
+	if st == realtime.StateConnected && needHydrate {
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
-	if st == realtime.StateConnected {
-		if needHydrate {
-			s.scheduleCoalescedRefresh(ctx, gen)
-			s.endBackgroundDrain()
-		} else {
-			s.bgWG.Go(func() {
-				defer s.endBackgroundDrain()
-				s.drainOutboxes(ctx)
-			})
-		}
+	if st == realtime.StateConnected && needHydrate {
+		s.scheduleCoalescedRefresh(ctx, gen)
+		s.endBackgroundDrain()
 	}
 	if changed {
 		s.notify()
@@ -2425,7 +2432,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
 	if len(rooms) > 0 && len(s.rooms) == 0 {
-		s.rooms = rooms
+		s.rooms = s.scrubRoomsForCacheLocked(rooms)
 	}
 	if len(wis) > 0 && len(s.workItems) == 0 {
 		s.workItems = wis

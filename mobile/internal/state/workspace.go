@@ -78,6 +78,8 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.computers = nil
 	s.computersLoaded = false
 	s.pausedTargetOutbox = nil
+	s.committedOutboxItems = nil
+	s.committedOutboxOrder = nil
 	s.localModels = nil
 	s.offlineViewingCache = false
 	s.actors = nil
@@ -442,14 +444,41 @@ func (s *AppStore) resumeWorkspace(ctx context.Context) {
 // BindWorkspace captures one immutable session for all stages of a bridge
 // action, including a fallback write after a failed request.
 type workspaceContextKey struct{}
+type workspaceParentCtxKey struct{}
+
+// workspaceSessionBoundCanceledError wraps context.Canceled so downstream
+// callers (such as net/http returning context.Cause) satisfy
+// errors.Is(err, context.Canceled) and keep the standard error text, while
+// sameOwnerCacheContext can distinguish session-lifetime cancel from caller cancel.
+type workspaceSessionBoundCanceledError struct{}
+
+func (workspaceSessionBoundCanceledError) Error() string { return context.Canceled.Error() }
+func (workspaceSessionBoundCanceledError) Unwrap() error { return context.Canceled }
+
+var errWorkspaceSessionBoundCanceled error = workspaceSessionBoundCanceledError{}
 
 func (v OutboxSession) Bind(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, workspaceContextKey{}, v))
-	if v.Lifetime == nil {
-		return ctx, cancel
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	stop := context.AfterFunc(v.Lifetime, cancel)
-	return ctx, func() { stop(); cancel() }
+	// Preserve the outermost non-Bind parent across nested Bind calls (e.g.
+	// CoreBridge Dispatch binding once and SendMessage binding again) so
+	// same-owner generation bumps never mask an uncanceled root caller.
+	if ctx.Value(workspaceParentCtxKey{}) == nil {
+		ctx = context.WithValue(ctx, workspaceParentCtxKey{}, ctx)
+	}
+	ctx = context.WithValue(ctx, workspaceContextKey{}, v)
+	boundCtx, cancel := context.WithCancelCause(ctx)
+	if v.Lifetime == nil {
+		return boundCtx, func() { cancel(nil) }
+	}
+	stop := context.AfterFunc(v.Lifetime, func() {
+		cancel(errWorkspaceSessionBoundCanceled)
+	})
+	return boundCtx, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 func (s *AppStore) SessionFor(ctx context.Context) OutboxSession {

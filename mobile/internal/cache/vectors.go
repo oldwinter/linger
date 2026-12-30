@@ -2,7 +2,9 @@ package cache
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"sort"
@@ -23,14 +25,35 @@ const (
 
 // EmbeddingRecord represents one entity vector to persist in SQLite.
 type EmbeddingRecord struct {
-	EntityType string
-	EntityID   string
-	RoomID     string
-	Title      string
-	Snippet    string
-	ModelID    string
-	Quant      string // QuantInt8 (default) or QuantFloat32
-	Vector     []float32
+	EntityType          string
+	EntityID            string
+	RoomID              string
+	Title               string
+	Snippet             string
+	ModelID             string
+	Quant               string // QuantInt8 (default) or QuantFloat32
+	Vector              []float32
+	ExpectedFingerprint string
+}
+
+func messageGuardFingerprint(m api.Message) string {
+	h := sha256.New()
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(m.Author.DisplayName)
+	writePart(m.RawMessage)
+	if m.ReplyToMessageID != nil {
+		writePart(strings.TrimSpace(*m.ReplyToMessageID))
+	} else {
+		writePart("")
+	}
+	for _, c := range m.ContextMessages {
+		writePart(strings.TrimSpace(c.MessageID))
+		writePart(c.RawMessage)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // HybridSearchResult is one fused FTS5 BM25 + semantic vector hit ranked via
@@ -103,6 +126,243 @@ func (s *Store) buildEmbeddingStatement(entityType, entityID, roomID, title, bod
 	}, true
 }
 
+func embeddingRecordToStatement(rec EmbeddingRecord) (Statement, bool) {
+	if len(rec.Vector) == 0 || rec.EntityType == "" || rec.EntityID == "" {
+		return Statement{}, false
+	}
+	quant := strings.ToLower(strings.TrimSpace(rec.Quant))
+	var blob []byte
+	var scale float32
+	if quant == QuantFloat32 {
+		blob = encodeFloat32Blob(rec.Vector)
+		scale = 1.0
+	} else {
+		quant = QuantInt8
+		blob, scale = quantizeVecInt8(rec.Vector)
+	}
+	modelID := strings.TrimSpace(rec.ModelID)
+	if modelID == "" {
+		modelID = "embed-multilingual-small:builtin"
+	}
+	return Statement{
+		SQL: `INSERT INTO entity_embeddings(entity_type, entity_id, room_id, title, snippet, model_id, dim, quant, scale, vec_blob, updated_at)
+		      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		      ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+		        room_id=excluded.room_id, title=excluded.title, snippet=excluded.snippet,
+		        model_id=excluded.model_id, dim=excluded.dim, quant=excluded.quant,
+		        scale=excluded.scale, vec_blob=excluded.vec_blob, updated_at=excluded.updated_at`,
+		Args: []any{
+			rec.EntityType,
+			rec.EntityID,
+			rec.RoomID,
+			rec.Title,
+			truncateSnippet(rec.Snippet, 220),
+			modelID,
+			len(rec.Vector),
+			quant,
+			float64(scale),
+			blob,
+			time.Now().UTC().Format(time.RFC3339Nano),
+		},
+	}, true
+}
+
+// UpsertMessagesWithoutEmbedding persists messages and search_fts entries in a
+// single pure-SQLite transaction without invoking the embedder callback or
+// writing new entity_embeddings. Whenever a message is new or its body, author,
+// or quote/reply fingerprint changed, any stale entity_embeddings row is
+// deleted atomically in the same transaction so a canceled Step-2 embedding
+// never leaves a stale vector snippet searchable.
+func (s *Store) UpsertMessagesWithoutEmbedding(ctx context.Context, msgs []api.Message) error {
+	if s == nil || s.db == nil || len(msgs) == 0 {
+		return nil
+	}
+	return s.runInTx(ctx, func(tx txSession) error {
+		seenRooms := make(map[string]bool)
+		existingByID := make(map[string]api.Message)
+		for _, m := range msgs {
+			if m.RoomID == "" || seenRooms[m.RoomID] {
+				continue
+			}
+			seenRooms[m.RoomID] = true
+			roomMsgs, err := listRoomMessagesTx(ctx, tx, m.RoomID)
+			if err != nil {
+				return err
+			}
+			for _, ex := range roomMsgs {
+				if ex.ID != "" {
+					existingByID[ex.ID] = ex
+				}
+			}
+		}
+		for _, m := range msgs {
+			raw, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			var seq int64
+			if m.RoomSeq != nil {
+				seq = *m.RoomSeq
+			}
+			if err := tx.Execute(ctx, `INSERT INTO messages(message_id, room_id, room_seq, author_name, raw_message, payload_json, created_at)
+				      VALUES (?, ?, ?, ?, ?, ?, ?)
+				      ON CONFLICT(message_id) DO UPDATE SET
+				        room_seq=excluded.room_seq, author_name=excluded.author_name,
+				        raw_message=excluded.raw_message, payload_json=excluded.payload_json`,
+				m.ID, m.RoomID, seq, m.Author.DisplayName, m.RawMessage, string(raw), m.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, m.ID); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`,
+				m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); err != nil {
+				return err
+			}
+			ex, existed := existingByID[m.ID]
+			if !existed || messageGuardFingerprint(ex) != messageGuardFingerprint(m) {
+				if err := tx.Execute(ctx, `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`, m.ID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// UpsertRoomsWithoutEmbedding persists rooms and search_fts entries in a single
+// pure-SQLite transaction without invoking the embedder callback or writing new
+// entity_embeddings. Whenever a room is new or its name or description changed,
+// any stale entity_embeddings row is deleted atomically in the same transaction
+// so a canceled Step-2 embedding never leaves a stale vector snippet searchable.
+func (s *Store) UpsertRoomsWithoutEmbedding(ctx context.Context, rooms []api.RoomListItem) error {
+	if s == nil || s.db == nil || len(rooms) == 0 {
+		return nil
+	}
+	return s.runInTx(ctx, func(tx txSession) error {
+		for _, r := range rooms {
+			raw, err := json.Marshal(r)
+			if err != nil {
+				return err
+			}
+			desc := ""
+			if r.Description != nil {
+				desc = *r.Description
+			}
+			prev, existed, err := getRoomByIDTx(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
+			prevDesc := ""
+			if existed && prev.Description != nil {
+				prevDesc = *prev.Description
+			}
+			if err := tx.Execute(ctx, `INSERT INTO rooms(room_id, tenant_id, name, kind, latest_room_seq, read_through_room_seq, unread_count, payload_json, updated_at)
+				      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				      ON CONFLICT(room_id) DO UPDATE SET
+				        name=excluded.name, kind=excluded.kind, latest_room_seq=excluded.latest_room_seq,
+				        read_through_room_seq=excluded.read_through_room_seq, unread_count=excluded.unread_count,
+				        payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
+				r.ID, r.TenantID, r.Name, r.Kind, r.LatestRoomSeq, r.ReadThroughRoomSeq, r.UnreadMessageCount, string(raw), r.UpdatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, r.ID); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`,
+				r.ID, r.ID, r.Name, desc); err != nil {
+				return err
+			}
+			if !existed || prev.Name != r.Name || prevDesc != desc {
+				if err := tx.Execute(ctx, `DELETE FROM entity_embeddings WHERE entity_type='room' AND entity_id = ?`, r.ID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// UpsertMessageEmbeddingsIfPresent writes precomputed vector rows ONLY for
+// messages that still exist in roomID with matching current SQLite body,
+// author, and quote/reply fingerprint inside a single pure-SQLite tx. It never
+// writes messages or search_fts rows.
+func (s *Store) UpsertMessageEmbeddingsIfPresent(ctx context.Context, roomID string, recs []EmbeddingRecord) error {
+	if s == nil || s.db == nil || strings.TrimSpace(roomID) == "" || len(recs) == 0 {
+		return nil
+	}
+	return s.runInTx(ctx, func(tx txSession) error {
+		existing, err := listRoomMessagesTx(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		present := make(map[string]api.Message, len(existing))
+		for _, m := range existing {
+			if m.ID != "" {
+				present[m.ID] = m
+			}
+		}
+		for _, rec := range recs {
+			if rec.EntityType != "message" {
+				continue
+			}
+			cur, ok := present[rec.EntityID]
+			if !ok || cur.RawMessage != rec.Snippet || cur.Author.DisplayName != rec.Title {
+				continue
+			}
+			if rec.ExpectedFingerprint != "" && messageGuardFingerprint(cur) != rec.ExpectedFingerprint {
+				continue
+			}
+			stmt, ok := embeddingRecordToStatement(rec)
+			if !ok {
+				continue
+			}
+			if err := tx.Execute(ctx, stmt.SQL, stmt.Args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UpsertRoomEmbeddingsIfPresent writes precomputed vector rows ONLY for rooms
+// that still exist in SQLite with matching current name and description inside
+// a single pure-SQLite tx. It never writes rooms or search_fts rows.
+func (s *Store) UpsertRoomEmbeddingsIfPresent(ctx context.Context, recs []EmbeddingRecord) error {
+	if s == nil || s.db == nil || len(recs) == 0 {
+		return nil
+	}
+	return s.runInTx(ctx, func(tx txSession) error {
+		for _, rec := range recs {
+			if rec.EntityType != "room" || rec.EntityID == "" {
+				continue
+			}
+			room, found, err := getRoomByIDTx(ctx, tx, rec.EntityID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				continue
+			}
+			desc := ""
+			if room.Description != nil {
+				desc = *room.Description
+			}
+			if room.Name != rec.Title || desc != rec.Snippet {
+				continue
+			}
+			stmt, ok := embeddingRecordToStatement(rec)
+			if !ok {
+				continue
+			}
+			if err := tx.Execute(ctx, stmt.SQL, stmt.Args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // UpsertEmbedding stores an explicit embedding vector as a compact int8 or float32 blob.
 func (s *Store) UpsertEmbedding(ctx context.Context, rec EmbeddingRecord) error {
 	if s == nil || s.db == nil || len(rec.Vector) == 0 || rec.EntityType == "" || rec.EntityID == "" {
@@ -144,43 +404,6 @@ func (s *Store) UpsertEmbedding(ctx context.Context, rec EmbeddingRecord) error 
 		time.Now().UTC().Format(time.RFC3339Nano),
 	)
 	return err
-}
-
-// ReindexEmbeddings builds or refreshes quantized vector embeddings for every
-// entity currently stored in search_fts using the attached embedder.
-func (s *Store) ReindexEmbeddings(ctx context.Context) (int, error) {
-	if s == nil || s.db == nil {
-		return 0, nil
-	}
-	s.embedMu.RLock()
-	hasEmbedder := s.embedFn != nil
-	s.embedMu.RUnlock()
-	if !hasEmbedder {
-		return 0, nil
-	}
-
-	rows, err := s.db.Query(ctx, `SELECT entity_type, entity_id, room_id, title, body FROM search_fts`)
-	if err != nil {
-		return 0, err
-	}
-	stmts := make([]Statement, 0, len(rows.Values))
-	for _, row := range rows.Values {
-		et, _ := row[0].(string)
-		eid, _ := row[1].(string)
-		rid, _ := row[2].(string)
-		title, _ := row[3].(string)
-		body, _ := row[4].(string)
-		if stmt, ok := s.buildEmbeddingStatement(et, eid, rid, title, body); ok {
-			stmts = append(stmts, stmt)
-		}
-	}
-	if len(stmts) == 0 {
-		return 0, nil
-	}
-	if err := s.db.Transaction(ctx, stmts); err != nil {
-		return 0, err
-	}
-	return len(stmts), nil
 }
 
 // VectorSearch ranks cached entities by pure-Go cosine similarity against queryVec.

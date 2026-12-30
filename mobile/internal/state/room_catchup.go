@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -98,6 +99,18 @@ func (s *AppStore) applyRoomBodyLocked(id string, page api.MessagePage, keepHist
 	b.applied[id] = page.SnapshotRoomSeq
 	// Cache writes continue to use visible items outside the lock.
 	s.roomMessages[id] = append(history, visible...)
+	for i := range s.rooms {
+		if s.rooms[i].ID != id {
+			continue
+		}
+		tombstones := s.retractedSetForRoomLocked(id)
+		if len(s.roomMessages[id]) > 0 {
+			s.rooms[i].LatestMessage = s.latestCleanRoomMessageSummaryLocked(id, tombstones)
+		} else if s.rooms[i].LatestMessage != nil && (isRetractedMessageKind(s.rooms[i].LatestMessage.MessageKind) || tombstones[strings.TrimSpace(s.rooms[i].LatestMessage.ID)]) {
+			s.rooms[i].LatestMessage = nil
+		}
+		break
+	}
 	return true, confirmedRetracted, inferredRetracted, visible
 }
 
@@ -297,7 +310,7 @@ func (s *AppStore) readRoomBodies(ctx context.Context, gen uint64) {
 			_ = s.writeRoomMessagesToCache(ctx, session, cs, id, visibleItems)
 		}
 		if len(confirmedRetracted) > 0 || len(inferredRetracted) > 0 {
-			s.applyPageRetractionsForSession(ctx, session, id, confirmedRetracted, inferredRetracted, page.SnapshotRoomSeq, true)
+			s.applyPageRetractionsForSession(s.closeContext(), session, id, confirmedRetracted, inferredRetracted, page.SnapshotRoomSeq, true)
 		}
 		s.notify()
 	}

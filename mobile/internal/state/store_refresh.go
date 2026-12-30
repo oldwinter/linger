@@ -677,24 +677,29 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.preserveUnloadedHelperSlicesLocked(tenantID, agentsLoaded, workItemsLoaded, &agents, &allAgents, &workItems)
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
-	// Clone slices so post-unlock cache upserts cannot race with store mutations.
+	// Clone slices so post-unlock cache upserts cannot race with store mutations,
+	// and scrub room LatestMessage previews against tombstones so a withdrawn
+	// RAM tail is never reused in Snapshot().Rooms or SQLite rooms.
+	type discoveredRoomRetraction struct {
+		roomID string
+		msgID  string
+	}
+	var discoveredRetractions []discoveredRoomRetraction
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	for i := range s.rooms {
 		rm := &s.rooms[i]
 		if rm.LatestMessage == nil {
 			continue
 		}
-		tombstones := s.retractedMessages[rm.ID]
-		if isRetractedMessageKind(rm.LatestMessage.MessageKind) || tombstones[rm.LatestMessage.ID] {
-			if rm.LatestMessage.ID != "" {
-				s.recordRetractedIDLocked(rm.ID, rm.LatestMessage.ID)
+		if isRetractedMessageKind(rm.LatestMessage.MessageKind) {
+			if mid := strings.TrimSpace(rm.LatestMessage.ID); mid != "" {
+				s.recordRetractedIDLocked(rm.ID, mid)
+				discoveredRetractions = append(discoveredRetractions, discoveredRoomRetraction{roomID: rm.ID, msgID: mid})
 			}
-			msgs := s.roomMessages[rm.ID]
-			if len(msgs) > 0 {
-				rm.LatestMessage = latestMessageSummaryFrom(msgs[len(msgs)-1])
-			} else {
-				rm.LatestMessage = nil
-			}
+		}
+		tombstones := s.retractedSetForRoomLocked(rm.ID)
+		if isRetractedMessageKind(rm.LatestMessage.MessageKind) || tombstones[strings.TrimSpace(rm.LatestMessage.ID)] {
+			rm.LatestMessage = s.latestCleanRoomMessageSummaryLocked(rm.ID, tombstones)
 		}
 	}
 	if roomActivityLoaded {
@@ -812,6 +817,15 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			return supSession, supErr
 		}
 		_ = s.writeRoomsToCache(ctx, session, cs, rooms)
+		if len(discoveredRetractions) > 0 {
+			scrubSess := session
+			if scrubSess.Cache == nil {
+				scrubSess.Cache = cs
+			}
+			for _, dr := range discoveredRetractions {
+				s.applyRetractionsForSession(ctx, scrubSess, dr.roomID, []string{dr.msgID}, false)
+			}
+		}
 		_ = cs.UpsertWorkItems(ctx, workItems)
 		if tenantID != "" {
 			_ = cs.UpsertPocketNotes(ctx, tenantID, notes)
