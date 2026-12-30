@@ -138,12 +138,16 @@ func (a *App) startEnterpriseSSOLogin(c *gin.Context) {
 	if !a.requireEnterpriseServiceReady(c) {
 		return
 	}
+	bodyEmpty, ok := a.requireJSONContentTypeOrEmptyBody(c)
+	if !ok {
+		return
+	}
 	providerKey := strings.TrimSpace(c.Param("providerSlug"))
 	if providerKey == "" {
 		providerKey = strings.TrimSpace(c.Param("providerId"))
 	}
 	var req httpapi.StartEnterpriseSSOLoginRequest
-	if c.Request.Body != nil {
+	if !bodyEmpty && c.Request.Body != nil {
 		if err := decodeJSON(c, &req); err != nil && !errors.Is(err, io.EOF) {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "request body must be a valid JSON object")
 			return

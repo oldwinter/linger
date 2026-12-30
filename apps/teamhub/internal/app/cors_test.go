@@ -459,7 +459,7 @@ func TestCORSOriginMatchesRequestAuthorityRequiresTrustedProxyForForwardedProto(
 		}
 	})
 
-	t.Run("configured trusted proxy honors X-Forwarded-Proto first hop", func(t *testing.T) {
+	t.Run("configured trusted proxy honors rightmost X-Forwarded-Proto hop", func(t *testing.T) {
 		a := &App{
 			cfg: config.ForTest(func(c *config.Config) {
 				c.PublicWebURL = "https://other.example.com"
@@ -476,30 +476,31 @@ func TestCORSOriginMatchesRequestAuthorityRequiresTrustedProxyForForwardedProto(
 			c.Status(http.StatusNoContent)
 		})
 
+		// Client spoofed http before a trusted TLS proxy that appended https.
 		req := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
 		req.Host = "internal.example.net"
 		req.RemoteAddr = "10.2.3.4:55123"
 		req.Header.Set("Origin", "https://internal.example.net")
-		req.Header.Set("X-Forwarded-Proto", "https, http")
+		req.Header.Set("X-Forwarded-Proto", "http, https")
 		req.AddCookie(&http.Cookie{Name: a.cfg.CookieName, Value: "session-token"})
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNoContent || !mutated {
-			t.Fatalf("trusted proxy X-Forwarded-Proto=https failed: status=%d mutated=%v, want 204/true", rec.Code, mutated)
+			t.Fatalf("trusted proxy X-Forwarded-Proto='http, https' failed: status=%d mutated=%v, want 204/true", rec.Code, mutated)
 		}
 
-		// First hop http followed by https must NOT be treated as https.
+		// Client spoofed leading https before a plain-HTTP trusted proxy that appended http.
 		mutated = false
-		httpFirstReq := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
-		httpFirstReq.Host = "internal.example.net"
-		httpFirstReq.RemoteAddr = "10.2.3.4:55123"
-		httpFirstReq.Header.Set("Origin", "https://internal.example.net")
-		httpFirstReq.Header.Set("X-Forwarded-Proto", "http, https")
-		httpFirstReq.AddCookie(&http.Cookie{Name: a.cfg.CookieName, Value: "session-token"})
-		httpFirstRec := httptest.NewRecorder()
-		engine.ServeHTTP(httpFirstRec, httpFirstReq)
-		if httpFirstRec.Code != http.StatusForbidden || mutated {
-			t.Fatalf("trusted proxy X-Forwarded-Proto='http, https' succeeded: status=%d mutated=%v, want 403/false", httpFirstRec.Code, mutated)
+		spoofedReq := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+		spoofedReq.Host = "internal.example.net"
+		spoofedReq.RemoteAddr = "10.2.3.4:55123"
+		spoofedReq.Header.Set("Origin", "https://internal.example.net")
+		spoofedReq.Header.Set("X-Forwarded-Proto", "https, http")
+		spoofedReq.AddCookie(&http.Cookie{Name: a.cfg.CookieName, Value: "session-token"})
+		spoofedRec := httptest.NewRecorder()
+		engine.ServeHTTP(spoofedRec, spoofedReq)
+		if spoofedRec.Code != http.StatusForbidden || mutated {
+			t.Fatalf("trusted proxy X-Forwarded-Proto='https, http' succeeded: status=%d mutated=%v, want 403/false", spoofedRec.Code, mutated)
 		}
 	})
 

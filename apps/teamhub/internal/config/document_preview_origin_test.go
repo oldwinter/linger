@@ -376,10 +376,117 @@ func TestCanonicalOriginAndNormalizeHostnameTrailingDots(t *testing.T) {
 		{".example.net", ""},
 		{".", ""},
 		{"127.0.0.1.", ""},
+		{"0177.0.0.1", ""},
+		{"0177.0.0.1.", ""},
+		{"127.1", ""},
+		{"0x7f000001", ""},
+		{"2130706433", ""},
+		{"0x7f.0.0.1", ""},
+		{"0177.1", ""},
+		{"127.0.0.01", ""},
+		{"[::ffff:127.0.0.1]", ""},
+		{"[::ffff:7f00:1]", ""},
+		{"preview.example.net. ", ""},
+		{" preview.example.net", ""},
 		{"", ""},
 	} {
 		if got := NormalizeHostname(tc.raw); got != tc.want {
 			t.Fatalf("NormalizeHostname(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestDocumentPreviewRejectsNonCanonicalIPv4IPv4MappedIPv6AndFragments(t *testing.T) {
+	rejectedOrigins := []string{
+		"http://0177.0.0.1:41234",
+		"http://0177.0.0.1:3000",
+		"http://127.1:41234",
+		"http://0x7f000001:41234",
+		"http://2130706433:41234",
+		"http://0x7f.0.0.1:41234",
+		"http://0x7f.1:41234",
+		"http://0177.1:41234",
+		"http://127.0.0.01:41234",
+		"http://0177.0.0.1.:41234",
+		"http://127.0.0.1.:41234",
+		"http://[::ffff:127.0.0.1]:41234",
+		"http://[::ffff:7f00:1]:41234",
+		"http://[0:0:0:0:0:ffff:127.0.0.1]:41234",
+		"https://preview.other-domain.net#",
+		"https://preview.other-domain.net#frag",
+		"https://preview.other-domain.net?",
+	}
+
+	for _, origin := range rejectedOrigins {
+		t.Run("rejected_"+origin, func(t *testing.T) {
+			if got, err := ParseOrigin(origin); err == nil {
+				t.Fatalf("ParseOrigin(%q) = %q, want error", origin, got)
+			}
+			for _, web := range []string{"http://localhost:3000", "https://app.example.com"} {
+				cfg := Config{
+					PublicWebURL:                web,
+					CORSAllowedOrigins:          []string{web},
+					DocumentPreviewPublicOrigin: origin,
+				}
+				if cfg.DocumentPreviewOriginIsIsolated() {
+					t.Fatalf("DocumentPreviewOriginIsIsolated(web=%q, preview=%q) = true, want false", web, origin)
+				}
+			}
+
+			clearTeamHubEnvironment(t)
+			t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+			t.Setenv("WEB_PUBLIC_ORIGIN", "http://localhost:3000")
+			t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", origin)
+			if cfg, err := Load(); err == nil {
+				t.Fatalf("Load() unexpectedly accepted preview origin %q -> %q", origin, cfg.DocumentPreviewPublicOrigin)
+			}
+		})
+	}
+
+	// Unspecified addresses (0.0.0.0, [::]) must never be classified as isolated.
+	for _, unspec := range []string{"http://0.0.0.0:41234", "http://[::]:41234"} {
+		cfg := Config{
+			PublicWebURL:                "https://app.example.com",
+			CORSAllowedOrigins:          []string{"https://app.example.com"},
+			DocumentPreviewPublicOrigin: unspec,
+		}
+		if cfg.DocumentPreviewOriginIsIsolated() {
+			t.Fatalf("DocumentPreviewOriginIsIsolated(preview=%q) = true, want false", unspec)
+		}
+	}
+
+	// WEB_PUBLIC_ORIGIN must also reject trailing '#' and non-canonical IPv4.
+	for _, badWeb := range []string{"https://app.example.com#", "http://0177.0.0.1:3000", "http://[::ffff:127.0.0.1]:3000"} {
+		clearTeamHubEnvironment(t)
+		t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+		t.Setenv("WEB_PUBLIC_ORIGIN", badWeb)
+		t.Setenv("LIVEKIT_API_KEY", "lk_prod_test_key")
+		t.Setenv("LIVEKIT_API_SECRET", "lk_prod_test_secret_1234567890")
+		if cfg, err := Load(); err == nil {
+			t.Fatalf("Load() unexpectedly accepted WEB_PUBLIC_ORIGIN=%q -> %q", badWeb, cfg.PublicWebURL)
+		}
+	}
+
+	// Benign valid cross-site and canonical non-loopback IPv4 preview origins remain accepted and isolated.
+	for _, validPreview := range []string{
+		"https://preview.other-domain.net",
+		"https://docs-preview-2.other-domain.net:8443",
+		"http://198.51.100.10:41234",
+	} {
+		t.Run("benign_"+validPreview, func(t *testing.T) {
+			clearTeamHubEnvironment(t)
+			t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+			t.Setenv("WEB_PUBLIC_ORIGIN", "https://app.example.com")
+			t.Setenv("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN", validPreview)
+			t.Setenv("LIVEKIT_API_KEY", "lk_prod_test_key")
+			t.Setenv("LIVEKIT_API_SECRET", "lk_prod_test_secret_1234567890")
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() rejected valid preview origin %q: %v", validPreview, err)
+			}
+			if !cfg.DocumentPreviewOriginIsIsolated() {
+				t.Fatalf("DocumentPreviewOriginIsIsolated(%q) = false, want true", validPreview)
+			}
+		})
 	}
 }

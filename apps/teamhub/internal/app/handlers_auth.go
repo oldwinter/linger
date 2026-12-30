@@ -26,6 +26,9 @@ import (
 // a hash permit and no database lock, and only then locks the Account row
 // briefly to recheck the verified hash and create the Session.
 func (a *App) login(c *gin.Context) {
+	if !a.requireJSONContentType(c) {
+		return
+	}
 	var request httpapi.LoginRequest
 	if err := decodeJSON(c, &request); err != nil || request.Password == nil || len(*request.Password) == 0 {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "email and password are required")

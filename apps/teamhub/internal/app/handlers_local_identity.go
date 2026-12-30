@@ -23,6 +23,9 @@ func (a *App) proveLocalIdentity(c *gin.Context) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "local identity is available on this computer only")
 		return
 	}
+	if !a.requireJSONContentType(c) {
+		return
+	}
 	key, err := localidentity.DecodeKey(a.cfg.LocalIdentityKey)
 	if err != nil {
 		a.internalError(c, "decode local identity key", err)
@@ -47,6 +50,9 @@ func (a *App) createLocalSession(c *gin.Context) {
 	}
 	if !localDisplay(c.Request) {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "local session is available on this computer only")
+		return
+	}
+	if !a.requireJSONContentType(c) {
 		return
 	}
 	key, err := localidentity.DecodeKey(a.cfg.LocalIdentityKey)

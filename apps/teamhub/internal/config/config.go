@@ -658,12 +658,8 @@ func validate(cfg *Config) error {
 			return errors.New("TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS must differ from TEAMHUB_HTTP_ADDRESS")
 		}
 	}
-	previewOrigin, err := url.Parse(cfg.DocumentPreviewPublicOrigin)
-	if err != nil || previewOrigin.Scheme == "" || previewOrigin.Host == "" || previewOrigin.User != nil || previewOrigin.Path != "" || previewOrigin.RawQuery != "" || previewOrigin.Fragment != "" || (previewOrigin.Scheme != "http" && previewOrigin.Scheme != "https") {
-		return errors.New("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN must be an HTTP origin without credentials, path, query, or fragment")
-	}
-	canonicalPreview, ok := canonicalOrigin(previewOrigin)
-	if !ok {
+	previewOrigin, canonicalPreview, ok := parseOriginURL(cfg.DocumentPreviewPublicOrigin)
+	if !ok || previewOrigin.Path != "" {
 		return errors.New("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN must be an HTTP origin without credentials, path, query, or fragment")
 	}
 	cfg.DocumentPreviewPublicOrigin = canonicalPreview
@@ -760,11 +756,7 @@ func validateMobileReviewInvite(review *MobileReviewInviteConfig) error {
 // validatePublicURL canonicalizes WEB_PUBLIC_ORIGIN and derives the settings
 // that follow the product's external address.
 func validatePublicURL(cfg *Config) error {
-	parsed, err := url.Parse(cfg.PublicWebURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return errors.New("WEB_PUBLIC_ORIGIN must be an absolute HTTP origin without credentials, path, query, or fragment")
-	}
-	canonical, ok := canonicalOrigin(parsed)
+	parsed, canonical, ok := parseOriginURL(cfg.PublicWebURL)
 	if !ok {
 		return errors.New("WEB_PUBLIC_ORIGIN must be an absolute HTTP origin without credentials, path, query, or fragment")
 	}
