@@ -20,7 +20,6 @@ import {
   type AutoReviewClient,
   type AutoReviewEvaluateResponse,
   type AutoReviewOverviewResponse,
-  normalizeAutoReviewOverview,
 } from "./api";
 import { formatAutoreviewCategoryLabel } from "./autoreview-category-label";
 import { autoreviewMessages as m } from "./autoreview.messages";
@@ -28,11 +27,10 @@ import { OutboundBreakerAlertBanner } from "./outbound-breaker-alert-banner";
 import {
   type AutoreviewScope,
   formatAutoReviewError,
-  getAutoreviewScopeWriteSeq,
-  getLatestAuthoritativeBreakerAlerts,
   useAutoreviewOverview,
   useAutoreviewScope,
   useResetOutboundBreaker,
+  useSaveAutoreviewConfig,
 } from "./queries";
 
 const SURFACE_OPTIONS = [
@@ -120,7 +118,7 @@ function AutoreviewConsoleSectionBody({
 }: AutoreviewConsoleSectionBodyProps) {
   const t = useT();
   const queryClient = useQueryClient();
-  const { client, queryKey, scopeKey, sourceId } = scope;
+  const { client, queryKey, sourceId } = scope;
   const { overview, query: overviewQuery } = useAutoreviewOverview(
     client,
     tenantId,
@@ -164,7 +162,6 @@ function AutoreviewConsoleSectionBody({
     };
   }, []);
 
-  const saveConfigPendingRef = useRef(false);
   const upsertRulePendingRef = useRef(false);
   const deleteRulePendingRef = useRef(false);
   const revokeAutonomyPendingRef = useRef(false);
@@ -175,6 +172,7 @@ function AutoreviewConsoleSectionBody({
   }, []);
 
   const breakerReset = useResetOutboundBreaker({
+    alerts: overview?.circuit_breaker_alerts,
     client,
     computerId,
     onResetError: clearFeedbackNotice,
@@ -183,62 +181,55 @@ function AutoreviewConsoleSectionBody({
     tenantId,
   });
 
-  const saveConfigMutation = useMutation({
-    mutationFn: async () => {
-      const startSeq = getAutoreviewScopeWriteSeq(queryClient, scopeKey);
-      const rpm = Math.max(1, Number.parseInt(rpmDraft, 10) || 15);
-      const rph = Math.max(rpm, Number.parseInt(rphDraft, 10) || 80);
-      const consec = Math.max(1, Number.parseInt(consecDraft, 10) || 3);
-      const next = normalizeAutoReviewOverview(
-        await client!.updateConfig({
-          circuit_breaker: {
-            consecutive_error_threshold: consec,
-            enabled: true,
-            max_requests_per_hour: rph,
-            max_requests_per_minute: rpm,
-          },
-          enabled: true,
-        }),
-      );
-      return { next, startSeq };
-    },
-    onError: (err) => {
-      if (!mountedRef.current) return;
-      setFeedbackNotice(null);
-      setFeedbackError(formatAutoReviewError(err, t));
-    },
-    onSettled: () => {
-      saveConfigPendingRef.current = false;
-    },
-    onSuccess: ({ next, startSeq }) => {
-      const currentSeq = getAutoreviewScopeWriteSeq(queryClient, scopeKey);
-      const authoritative =
-        currentSeq !== startSeq
-          ? getLatestAuthoritativeBreakerAlerts(queryClient, scopeKey, startSeq)
-          : undefined;
-      queryClient.setQueryData<AutoReviewOverviewResponse>(
-        queryKey,
-        (current) => {
-          if (currentSeq !== startSeq) {
-            const preservedAlerts =
-              authoritative !== undefined
-                ? [...authoritative]
-                : (current?.circuit_breaker_alerts ??
-                  next.circuit_breaker_alerts);
-            return {
-              ...next,
-              circuit_breaker_alerts: preservedAlerts,
-            };
-          }
-          return next;
-        },
-      );
-      if (!mountedRef.current) return;
-      setConfigEdits({});
-      setFeedbackError(null);
-      setFeedbackNotice(t(m.configSavedNotice));
-    },
+  const configSave = useSaveAutoreviewConfig({
+    client,
+    computerId,
+    sourceId,
+    tenantId,
   });
+
+  function handleSaveConfig() {
+    if (!client || configSave.isSaving) return;
+    const submitted: BreakerConfigEdits = {
+      consec: configEdits.consec,
+      rph: configEdits.rph,
+      rpm: configEdits.rpm,
+    };
+    const rpm = Math.max(1, Number.parseInt(rpmDraft, 10) || 15);
+    const rph = Math.max(rpm, Number.parseInt(rphDraft, 10) || 80);
+    const consec = Math.max(1, Number.parseInt(consecDraft, 10) || 3);
+
+    configSave.saveConfig({
+      onError: (message) => {
+        setFeedbackNotice(null);
+        setFeedbackError(message);
+      },
+      onSuccess: () => {
+        setConfigEdits((prev) => ({
+          ...(prev.rpm !== undefined && prev.rpm !== submitted.rpm
+            ? { rpm: prev.rpm }
+            : {}),
+          ...(prev.rph !== undefined && prev.rph !== submitted.rph
+            ? { rph: prev.rph }
+            : {}),
+          ...(prev.consec !== undefined && prev.consec !== submitted.consec
+            ? { consec: prev.consec }
+            : {}),
+        }));
+        setFeedbackError(null);
+        setFeedbackNotice(t(m.configSavedNotice));
+      },
+      patch: {
+        circuit_breaker: {
+          consecutive_error_threshold: consec,
+          enabled: true,
+          max_requests_per_hour: rph,
+          max_requests_per_minute: rpm,
+        },
+        enabled: true,
+      },
+    });
+  }
 
   const upsertRuleMutation = useMutation({
     mutationFn: () =>
@@ -346,6 +337,7 @@ function AutoreviewConsoleSectionBody({
   if (!client) return null;
 
   if (overviewQuery.isError && !overview) {
+    if (!showBreakerAlerts) return null;
     return (
       <section
         aria-label={t(m.sectionTitle)}
@@ -562,17 +554,8 @@ function AutoreviewConsoleSectionBody({
           <Button
             data-testid="autoreview-save-config-button"
             data-voice-risk="confirm"
-            disabled={saveConfigMutation.isPending}
-            onClick={() => {
-              if (
-                saveConfigPendingRef.current ||
-                saveConfigMutation.isPending
-              ) {
-                return;
-              }
-              saveConfigPendingRef.current = true;
-              saveConfigMutation.mutate();
-            }}
+            disabled={configSave.isSaving}
+            onClick={handleSaveConfig}
             size="compact"
             tone="secondary"
           >

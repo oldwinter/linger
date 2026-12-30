@@ -159,7 +159,10 @@ function makeClient(
       risk_tier: "high",
       suggest_auto_allow: false,
     }),
-    getOverview: vi.fn().mockResolvedValue(overview),
+    getOverview: vi.fn().mockImplementation(async () => ({
+      ...overview,
+      circuit_breaker_alerts: [...activeAlerts],
+    })),
     resetBreaker: vi.fn().mockImplementation(async (target?: string) => {
       const before = activeAlerts.length;
       activeAlerts = target
@@ -824,5 +827,21 @@ describe("AutoreviewConsoleSection", () => {
       "api.northstar.example",
     );
     expect(client.resetBreaker).not.toHaveBeenCalledWith("*");
+
+    // Verify invalidation GET settles with the evolved server overview (only cooldown alert remains).
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("breaker-alert-resy.com"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("breaker-alert-admin.northstar.example"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId("breaker-alert-api.northstar.example"),
+      ).toBeVisible();
+    });
+    expect(
+      screen.queryByTestId("breaker-reset-all-button"),
+    ).not.toBeInTheDocument();
   });
 });

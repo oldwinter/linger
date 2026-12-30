@@ -33,18 +33,56 @@ export interface AutoReviewClient {
   ) => Promise<AutoReviewOverviewResponse>;
   updateConfig: (
     patch: AutoReviewConfigPatchRequest,
+    options?: AutoReviewRequestOptions,
   ) => Promise<AutoReviewOverviewResponse>;
   upsertRule: (
     input: AutoReviewPersonalRuleInput,
   ) => Promise<AutoReviewRuleMutationResponse>;
   deleteRule: (ruleId: string) => Promise<AutoReviewRuleMutationResponse>;
-  resetBreaker: (target?: string) => Promise<AutoReviewBreakerResetResponse>;
+  resetBreaker: (
+    target?: string,
+    options?: AutoReviewRequestOptions,
+  ) => Promise<AutoReviewBreakerResetResponse>;
   revokeAutonomy: (
     category: string,
   ) => Promise<AutoReviewAutonomyRevokeResponse>;
   evaluateDryRun: (
     req: AutoReviewEvaluateRequest,
   ) => Promise<AutoReviewEvaluateResponse>;
+}
+
+const signalAwareClients = new WeakSet<AutoReviewClient>();
+
+/**
+ * Invokes `client.resetBreaker` forwarding `signal` when the client supports
+ * request options while preserving single-argument invocation for minimal mock
+ * clients in tests.
+ */
+export function invokeAutoReviewResetBreaker(
+  client: AutoReviewClient,
+  target: string,
+  signal: AbortSignal,
+): Promise<AutoReviewBreakerResetResponse> {
+  if (signalAwareClients.has(client) || client.resetBreaker.length >= 2) {
+    return client.resetBreaker(target, { signal });
+  }
+  return client.resetBreaker(target);
+}
+
+/**
+ * Invokes `client.updateConfig` forwarding `signal` when the client supports
+ * request options while preserving single-argument invocation for minimal mock
+ * clients in tests.
+ */
+export function invokeAutoReviewUpdateConfig(
+  client: AutoReviewClient,
+  patch: AutoReviewConfigPatchRequest,
+  signal: AbortSignal,
+): Promise<AutoReviewOverviewResponse> {
+  if (signalAwareClients.has(client) || client.updateConfig.length >= 2) {
+    return client.updateConfig(patch, { signal });
+  }
+  return client.updateConfig(patch);
 }
 
 const DEFAULT_CIRCUIT_BREAKER = {
@@ -124,20 +162,61 @@ export function isResumableBreakerAlert(
   );
 }
 
-function breakerAlertPriority(alert: AutoReviewBreakerAlert): number {
+function breakerSeverityRank(alert: AutoReviewBreakerAlert): number {
+  if (isExplicitDenialAlert(alert)) return 3;
+  if (isHaltedBreakerAlert(alert)) return 2;
+  return 1;
+}
+
+function breakerCompletenessScore(alert: AutoReviewBreakerAlert): number {
   let score = 0;
-  if (isExplicitDenialAlert(alert)) {
-    score += 40;
-  } else if (isHaltedBreakerAlert(alert)) {
-    score += 30;
-  } else {
-    score += 10;
-  }
-  if (alert.can_manual_reset === true) score += 8;
   if (alert.manual_resume_required === true) score += 4;
   if (alert.kind) score += 2;
   if (alert.state) score += 1;
+  if (alert.reason) score += 1;
+  if (alert.last_status_code !== undefined) score += 1;
   return score;
+}
+
+function canonicalBreakerTieKey(alert: AutoReviewBreakerAlert): string {
+  return JSON.stringify([
+    alert.kind ?? "",
+    alert.state ?? "",
+    alert.reason ?? "",
+    alert.retry_after_until ?? "",
+    alert.cooldown_until ?? "",
+    alert.tripped_at ?? "",
+    alert.last_status_code ?? -1,
+    alert.consecutive_errors ?? 0,
+  ]);
+}
+
+/**
+ * Deterministic, order-independent priority comparator for duplicate
+ * `(source, target)` breaker alerts. Actionable/resumable alerts strictly
+ * outrank non-resumable ones so manual recovery is never suppressed.
+ */
+function compareBreakerAlertPriority(
+  candidate: AutoReviewBreakerAlert,
+  existing: AutoReviewBreakerAlert,
+): number {
+  const resumableDiff =
+    Number(isResumableBreakerAlert(candidate)) -
+    Number(isResumableBreakerAlert(existing));
+  if (resumableDiff !== 0) return resumableDiff;
+
+  const severityDiff =
+    breakerSeverityRank(candidate) - breakerSeverityRank(existing);
+  if (severityDiff !== 0) return severityDiff;
+
+  const completenessDiff =
+    breakerCompletenessScore(candidate) - breakerCompletenessScore(existing);
+  if (completenessDiff !== 0) return completenessDiff;
+
+  const candidateKey = canonicalBreakerTieKey(candidate);
+  const existingKey = canonicalBreakerTieKey(existing);
+  if (candidateKey === existingKey) return 0;
+  return candidateKey > existingKey ? 1 : -1;
 }
 
 /**
@@ -180,10 +259,12 @@ export function sanitizeAutoReviewBreakerAlerts(
         : undefined;
 
     const rawReason = nonEmptyString(record.reason);
-    const hasValidReason = Boolean(
+    const validReason =
       rawReason &&
-      VALID_BREAKER_REASONS.has(rawReason as AutoReviewBreakerAlert["reason"]),
-    );
+      VALID_BREAKER_REASONS.has(rawReason as AutoReviewBreakerAlert["reason"])
+        ? (rawReason as AutoReviewBreakerAlert["reason"])
+        : undefined;
+    const hasValidReason = validReason !== undefined;
 
     const cooldownUntil =
       typeof record.cooldown_until === "string" ? record.cooldown_until : "";
@@ -233,7 +314,7 @@ export function sanitizeAutoReviewBreakerAlerts(
       ...(manualResumeRequired !== undefined
         ? { manual_resume_required: manualResumeRequired }
         : {}),
-      reason: (rawReason ?? "") as AutoReviewBreakerAlert["reason"],
+      reason: (validReason ?? "") as AutoReviewBreakerAlert["reason"],
       requests_last_hour: nonNegativeInt(record.requests_last_hour),
       requests_last_minute: nonNegativeInt(record.requests_last_minute),
       ...(retryAfterUntil !== undefined
@@ -254,9 +335,7 @@ export function sanitizeAutoReviewBreakerAlerts(
       continue;
     }
 
-    if (
-      breakerAlertPriority(normalized) > breakerAlertPriority(existing.alert)
-    ) {
+    if (compareBreakerAlertPriority(normalized, existing.alert) > 0) {
       alerts[existing.index] = normalized;
       byKey.set(dedupeKey, { alert: normalized, index: existing.index });
     }
@@ -341,7 +420,7 @@ export function createAutoReviewClient(
   tenantId: string,
   computerId: string,
 ): AutoReviewClient {
-  return {
+  const autoReviewClient: AutoReviewClient = {
     getOverview: async (options) =>
       normalizeAutoReviewOverview(
         await teamHubData(
@@ -354,7 +433,7 @@ export function createAutoReviewClient(
           ),
         ),
       ),
-    updateConfig: async (body) =>
+    updateConfig: async (body, options) =>
       normalizeAutoReviewOverview(
         await teamHubData(
           client.api.PATCH(
@@ -362,6 +441,7 @@ export function createAutoReviewClient(
             {
               body,
               params: { path: { computerId, tenantId } },
+              signal: options?.signal,
             },
           ),
         ),
@@ -385,7 +465,7 @@ export function createAutoReviewClient(
           },
         ),
       ),
-    resetBreaker: (target) => {
+    resetBreaker: (target, options) => {
       if (target !== undefined) {
         const normalized = normalizeBreakerTarget(target);
         if (!normalized) {
@@ -397,6 +477,7 @@ export function createAutoReviewClient(
             {
               body: { target: normalized },
               params: { path: { computerId, tenantId } },
+              signal: options?.signal,
             },
           ),
         );
@@ -407,6 +488,7 @@ export function createAutoReviewClient(
           {
             body: {},
             params: { path: { computerId, tenantId } },
+            signal: options?.signal,
           },
         ),
       );
@@ -432,4 +514,6 @@ export function createAutoReviewClient(
         ),
       ),
   };
+  signalAwareClients.add(autoReviewClient);
+  return autoReviewClient;
 }

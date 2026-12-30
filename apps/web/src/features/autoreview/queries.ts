@@ -25,14 +25,45 @@ import { useT } from "@/i18n/use-translation";
 import {
   type AutoReviewBreakerAlert,
   type AutoReviewClient,
+  type AutoReviewConfigPatchRequest,
   type AutoReviewOverviewResponse,
   createAutoReviewClient,
+  invokeAutoReviewResetBreaker,
+  invokeAutoReviewUpdateConfig,
   isResumableBreakerAlert,
   normalizeAutoReviewOverview,
   normalizeBreakerTarget,
-  sanitizeAutoReviewBreakerAlerts,
 } from "./api";
 import { autoreviewMessages as m } from "./autoreview.messages";
+import {
+  AUTOREVIEW_WRITE_TIMEOUT_MS,
+  AutoReviewWriteTimeoutError,
+  EMPTY_SCOPE_SNAPSHOT,
+  applyAuthoritativeResetAlerts,
+  autoreviewOverviewQueryKey,
+  buildAutoreviewScopeKey,
+  clearStaleAuthoritativeAndPruneTarget,
+  didResetClearTarget,
+  getAutoreviewSourceId,
+  getOrCreateScopeRuntime,
+  getScopeSnapshot,
+  getTrackedAutoreviewScopeCount,
+  isTargetStillResumableAfterUpdates,
+  pruneScopeRuntimeIfIdle,
+  publishScopeSnapshot,
+  reconcileResetErrorAgainstAlerts,
+  runBoundedWrite,
+  subscribeScopeRuntime,
+} from "./scope-store";
+
+export {
+  AUTOREVIEW_WRITE_TIMEOUT_MS,
+  AutoReviewWriteTimeoutError,
+  autoreviewOverviewQueryKey,
+  buildAutoreviewScopeKey,
+  getAutoreviewSourceId,
+  getTrackedAutoreviewScopeCount,
+};
 
 export type AutoReviewErrorContext =
   | "default"
@@ -40,183 +71,8 @@ export type AutoReviewErrorContext =
   | "overview"
   | "reset";
 
-interface BreakerSnapshot {
-  readonly batchPending: boolean;
-  readonly isResetting: boolean;
-  readonly pendingTargets: ReadonlySet<string>;
-  readonly resetError: string | null;
-}
-
-interface AuthoritativeAlertsRecord {
-  readonly alerts: readonly AutoReviewBreakerAlert[];
-  readonly seq: number;
-}
-
-interface ScopeRuntime {
-  activeWrites: number;
-  batchPending: boolean;
-  lastAuthoritativeAlerts: AuthoritativeAlertsRecord | null;
-  listeners: Set<() => void>;
-  pendingTargets: Set<string>;
-  resetError: string | null;
-  snapshot: BreakerSnapshot;
-  writeQueue: Promise<void>;
-  writeSeq: number;
-}
-
 interface HookLifecycleToken {
   active: boolean;
-}
-
-const EMPTY_TARGET_SET: ReadonlySet<string> = new Set<string>();
-const EMPTY_BREAKER_SNAPSHOT: BreakerSnapshot = Object.freeze({
-  batchPending: false,
-  isResetting: false,
-  pendingTargets: EMPTY_TARGET_SET,
-  resetError: null,
-});
-
-let nextSourceId = 1;
-const sourceIds = new WeakMap<object, number>();
-const runtimeStoresByQueryClient = new WeakMap<
-  QueryClient,
-  Map<string, ScopeRuntime>
->();
-
-/**
- * Assigns a stable monotonic ID to a data-source object (`TeamHubClient` or
- * injected `AutoReviewClient`) without strong retention so shared runtimes
- * deduplicate queries while distinct injected clients stay isolated.
- */
-export function getAutoreviewSourceId(
-  source: object | null | undefined,
-): string {
-  if (!source) return "none";
-  let id = sourceIds.get(source);
-  if (id === undefined) {
-    id = nextSourceId;
-    nextSourceId += 1;
-    sourceIds.set(source, id);
-  }
-  return `src-${id}`;
-}
-
-export function buildAutoreviewScopeKey(
-  sourceId: string,
-  tenantId: string,
-  computerId: string,
-): string {
-  return JSON.stringify([sourceId, tenantId, computerId]);
-}
-
-export function autoreviewOverviewQueryKey(
-  tenantId: string,
-  computerId: string,
-  sourceId = "default",
-) {
-  return ["autoreview", "overview", sourceId, tenantId, computerId] as const;
-}
-
-function getQueryClientStore(
-  queryClient: QueryClient,
-): Map<string, ScopeRuntime> {
-  let map = runtimeStoresByQueryClient.get(queryClient);
-  if (!map) {
-    map = new Map<string, ScopeRuntime>();
-    runtimeStoresByQueryClient.set(queryClient, map);
-  }
-  return map;
-}
-
-function getExistingScopeRuntime(
-  queryClient: QueryClient,
-  scopeKey: string,
-): ScopeRuntime | undefined {
-  return runtimeStoresByQueryClient.get(queryClient)?.get(scopeKey);
-}
-
-function getOrCreateScopeRuntime(
-  queryClient: QueryClient,
-  scopeKey: string,
-): ScopeRuntime {
-  const store = getQueryClientStore(queryClient);
-  let runtime = store.get(scopeKey);
-  if (!runtime) {
-    runtime = {
-      activeWrites: 0,
-      batchPending: false,
-      lastAuthoritativeAlerts: null,
-      listeners: new Set<() => void>(),
-      pendingTargets: new Set<string>(),
-      resetError: null,
-      snapshot: EMPTY_BREAKER_SNAPSHOT,
-      writeQueue: Promise.resolve(),
-      writeSeq: 0,
-    };
-    store.set(scopeKey, runtime);
-  }
-  return runtime;
-}
-
-function publishScopeSnapshot(runtime: ScopeRuntime): void {
-  const isResetting =
-    runtime.activeWrites > 0 ||
-    runtime.batchPending ||
-    runtime.pendingTargets.size > 0;
-  runtime.snapshot = Object.freeze({
-    batchPending: runtime.batchPending,
-    isResetting,
-    pendingTargets:
-      runtime.pendingTargets.size > 0
-        ? new Set(runtime.pendingTargets)
-        : EMPTY_TARGET_SET,
-    resetError: runtime.resetError,
-  });
-  for (const listener of runtime.listeners) {
-    listener();
-  }
-}
-
-function subscribeScopeRuntime(
-  queryClient: QueryClient,
-  scopeKey: string,
-  listener: () => void,
-): () => void {
-  const runtime = getOrCreateScopeRuntime(queryClient, scopeKey);
-  runtime.listeners.add(listener);
-  return () => {
-    runtime.listeners.delete(listener);
-  };
-}
-
-function getScopeSnapshot(
-  queryClient: QueryClient,
-  scopeKey: string,
-): BreakerSnapshot {
-  return (
-    getExistingScopeRuntime(queryClient, scopeKey)?.snapshot ??
-    EMPTY_BREAKER_SNAPSHOT
-  );
-}
-
-export function getAutoreviewScopeWriteSeq(
-  queryClient: QueryClient,
-  scopeKey: string,
-): number {
-  return getExistingScopeRuntime(queryClient, scopeKey)?.writeSeq ?? 0;
-}
-
-export function getLatestAuthoritativeBreakerAlerts(
-  queryClient: QueryClient,
-  scopeKey: string,
-  afterSeq: number,
-): readonly AutoReviewBreakerAlert[] | undefined {
-  const record = getExistingScopeRuntime(
-    queryClient,
-    scopeKey,
-  )?.lastAuthoritativeAlerts;
-  if (!record || record.seq <= afterSeq) return undefined;
-  return record.alerts;
 }
 
 export function autoreviewOverviewQueryOptions(
@@ -230,33 +86,70 @@ export function autoreviewOverviewQueryOptions(
   const scopeKey = buildAutoreviewScopeKey(sourceId, tenantId, computerId);
   return queryOptions({
     queryFn: async ({ signal }) => {
-      const startSeq = getAutoreviewScopeWriteSeq(queryClient, scopeKey);
-      const fetched = normalizeAutoReviewOverview(
-        await client.getOverview({ signal }),
-      );
-      const currentSeq = getAutoreviewScopeWriteSeq(queryClient, scopeKey);
-      if (currentSeq !== startSeq) {
-        const authoritative = getLatestAuthoritativeBreakerAlerts(
-          queryClient,
-          scopeKey,
-          startSeq,
+      const runtime = getOrCreateScopeRuntime(queryClient, scopeKey);
+      runtime.activeGets += 1;
+      const startAlertsRev = runtime.alertsCommitRev;
+      const startConfigRev = runtime.configCommitRev;
+
+      try {
+        const fetched = normalizeAutoReviewOverview(
+          await client.getOverview({ signal }),
         );
-        if (authoritative !== undefined) {
-          return {
-            ...fetched,
-            circuit_breaker_alerts: [...authoritative],
-          };
-        }
         const cached =
           queryClient.getQueryData<AutoReviewOverviewResponse>(queryKey);
-        if (cached) {
-          return {
-            ...fetched,
-            circuit_breaker_alerts: cached.circuit_breaker_alerts,
-          };
+
+        let mergedAlerts = fetched.circuit_breaker_alerts;
+        if (runtime.alertsCommitRev !== startAlertsRev) {
+          if (
+            runtime.lastAuthoritativeAlerts !== null &&
+            runtime.lastAuthoritativeAlerts.rev > startAlertsRev
+          ) {
+            mergedAlerts = [...runtime.lastAuthoritativeAlerts.alerts];
+          } else if (cached) {
+            mergedAlerts = cached.circuit_breaker_alerts;
+          }
+        } else {
+          runtime.lastAuthoritativeAlerts = null;
+          runtime.overviewAlertsCommitRev += 1;
+          if (
+            reconcileResetErrorAgainstAlerts(
+              runtime,
+              fetched.circuit_breaker_alerts,
+            )
+          ) {
+            publishScopeSnapshot(runtime);
+          }
         }
+
+        let mergedConfig = fetched.config;
+        if (runtime.configCommitRev !== startConfigRev) {
+          if (
+            runtime.lastAuthoritativeConfig !== null &&
+            runtime.lastAuthoritativeConfig.rev > startConfigRev
+          ) {
+            mergedConfig = runtime.lastAuthoritativeConfig.config;
+          } else if (cached) {
+            mergedConfig = cached.config;
+          }
+        } else {
+          runtime.lastAuthoritativeConfig = null;
+        }
+
+        if (
+          mergedAlerts === fetched.circuit_breaker_alerts &&
+          mergedConfig === fetched.config
+        ) {
+          return fetched;
+        }
+        return {
+          ...fetched,
+          circuit_breaker_alerts: mergedAlerts,
+          config: mergedConfig,
+        };
+      } finally {
+        runtime.activeGets = Math.max(0, runtime.activeGets - 1);
+        pruneScopeRuntimeIfIdle(queryClient, scopeKey);
       }
-      return fetched;
     },
     queryKey,
     refetchOnWindowFocus: false,
@@ -270,6 +163,9 @@ export function formatAutoReviewError(
   t: Translate,
   context: AutoReviewErrorContext = "default",
 ): string {
+  if (err instanceof AutoReviewWriteTimeoutError) {
+    return t(m.errorTimeout);
+  }
   if (err instanceof TeamHubTransportError) {
     return t(m.errorNetworkUnreachable);
   }
@@ -393,6 +289,7 @@ export function useAutoreviewOverview(
 }
 
 export interface UseResetOutboundBreakerOptions {
+  readonly alerts?: readonly AutoReviewBreakerAlert[];
   readonly client: AutoReviewClient | null;
   readonly tenantId: string;
   readonly computerId: string;
@@ -408,34 +305,15 @@ export interface ResetOutboundBreakerState {
   readonly resetTarget: (target: string) => void;
 }
 
-function applyResetResponse(
-  queryClient: QueryClient,
-  runtime: ScopeRuntime,
-  capturedQueryKey: ReturnType<typeof autoreviewOverviewQueryKey>,
-  circuitBreakerAlerts: unknown,
-): AutoReviewBreakerAlert[] | undefined {
-  if (!Array.isArray(circuitBreakerAlerts)) return undefined;
-  const nextAlerts = sanitizeAutoReviewBreakerAlerts(circuitBreakerAlerts);
-  runtime.lastAuthoritativeAlerts = {
-    alerts: nextAlerts,
-    seq: runtime.writeSeq,
-  };
-  queryClient.setQueryData<AutoReviewOverviewResponse>(
-    capturedQueryKey,
-    (current) =>
-      current ? { ...current, circuit_breaker_alerts: nextAlerts } : current,
-  );
-  return nextAlerts;
-}
-
 /**
  * Coordinates single and batch manual outbound breaker resets through a
  * `QueryClient`-scoped shared runtime store, synchronizing observable pending
  * and error state across dual consumers and remounts, serializing conflicting
- * per-scope writes, cancelling stale overview reads, and halting pending batch
- * steps synchronously on scope change or unmount.
+ * per-scope writes, cancelling stale overview reads, bounding hung writes, and
+ * halting queued/batch work synchronously on scope change or unmount.
  */
 export function useResetOutboundBreaker({
+  alerts,
   client,
   computerId,
   onResetError,
@@ -478,7 +356,7 @@ export function useResetOutboundBreaker({
   const snapshot = useSyncExternalStore(
     subscribe,
     getSnapshot,
-    () => EMPTY_BREAKER_SNAPSHOT,
+    () => EMPTY_SCOPE_SNAPSHOT,
   );
 
   function resetTarget(rawTarget: string) {
@@ -498,8 +376,9 @@ export function useResetOutboundBreaker({
     const runtime = getOrCreateScopeRuntime(queryClient, capturedScopeKey);
 
     if (runtime.batchPending || runtime.pendingTargets.has(target)) return;
-    const queuedBehindOtherWrite = runtime.activeWrites > 0;
 
+    const enqueuedAlertsRev = runtime.alertsCommitRev;
+    const enqueuedOverviewAlertsRev = runtime.overviewAlertsCommitRev;
     runtime.pendingTargets.add(target);
     runtime.activeWrites += 1;
     runtime.resetError = null;
@@ -507,40 +386,98 @@ export function useResetOutboundBreaker({
 
     const run = async () => {
       try {
-        if (queuedBehindOtherWrite && !capturedToken.active) return;
-        runtime.writeSeq += 1;
+        if (!capturedToken.active) return;
+        if (
+          !isTargetStillResumableAfterUpdates(
+            queryClient,
+            runtime,
+            capturedQueryKey,
+            target,
+            enqueuedAlertsRev,
+            enqueuedOverviewAlertsRev,
+          )
+        ) {
+          return;
+        }
         await queryClient.cancelQueries({
           exact: true,
           queryKey: capturedQueryKey,
         });
-        if (queuedBehindOtherWrite && !capturedToken.active) return;
+        if (!capturedToken.active) return;
+        if (
+          !isTargetStillResumableAfterUpdates(
+            queryClient,
+            runtime,
+            capturedQueryKey,
+            target,
+            enqueuedAlertsRev,
+            enqueuedOverviewAlertsRev,
+          )
+        ) {
+          return;
+        }
 
-        const res = await capturedClient.resetBreaker(target);
-        runtime.writeSeq += 1;
+        const res = await runBoundedWrite(
+          (signal) =>
+            invokeAutoReviewResetBreaker(capturedClient, target, signal),
+          AUTOREVIEW_WRITE_TIMEOUT_MS,
+          () => {
+            void queryClient.invalidateQueries({
+              exact: true,
+              queryKey: capturedQueryKey,
+            });
+          },
+        );
+        runtime.alertsCommitRev += 1;
         await queryClient.cancelQueries({
           exact: true,
           queryKey: capturedQueryKey,
         });
-        applyResetResponse(
-          queryClient,
-          runtime,
-          capturedQueryKey,
+
+        const hasAuthoritativeAlerts = Array.isArray(
           res?.circuit_breaker_alerts,
         );
+        const sanitizedAlerts = hasAuthoritativeAlerts
+          ? applyAuthoritativeResetAlerts(
+              queryClient,
+              runtime,
+              capturedQueryKey,
+              res.circuit_breaker_alerts,
+            )
+          : undefined;
+        const didClear = didResetClearTarget(res, target, sanitizedAlerts);
+        if (!hasAuthoritativeAlerts) {
+          clearStaleAuthoritativeAndPruneTarget(
+            queryClient,
+            runtime,
+            capturedQueryKey,
+            target,
+            didClear,
+          );
+        }
+
         void queryClient.invalidateQueries({
           exact: true,
           queryKey: capturedQueryKey,
         });
         runtime.resetError = null;
 
-        const didClear = typeof res?.cleared !== "number" || res.cleared > 0;
         if (didClear && capturedToken.active) {
           onSuccessNoticeRef.current?.(
             tRef.current(m.breakerResetNotice, { target }),
           );
         }
       } catch (err: unknown) {
-        runtime.resetError = formatAutoReviewError(err, tRef.current, "reset");
+        runtime.resetError = {
+          message: formatAutoReviewError(err, tRef.current, "reset"),
+          target,
+        };
+        if (err instanceof AutoReviewWriteTimeoutError) {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: capturedQueryKey,
+          });
+        }
         if (capturedToken.active) {
           onResetErrorRef.current?.();
         }
@@ -548,10 +485,11 @@ export function useResetOutboundBreaker({
         runtime.pendingTargets.delete(target);
         runtime.activeWrites = Math.max(0, runtime.activeWrites - 1);
         publishScopeSnapshot(runtime);
+        pruneScopeRuntimeIfIdle(queryClient, capturedScopeKey);
       }
     };
 
-    runtime.writeQueue = runtime.writeQueue.then(run, run);
+    runtime.breakerWriteQueue = runtime.breakerWriteQueue.then(run, run);
   }
 
   function resetAll(rawTargets: readonly string[]) {
@@ -596,6 +534,8 @@ export function useResetOutboundBreaker({
       let remainingTargets = [...initialTargets];
       const clearedTargets: string[] = [];
       let ranAny = false;
+      let timedOut = false;
+      let activeStepTarget: string | null = null;
 
       async function runNext(): Promise<void> {
         if (!capturedToken.active) return;
@@ -605,17 +545,27 @@ export function useResetOutboundBreaker({
           return runNext();
         }
         attemptedTargets.add(target);
+        activeStepTarget = target;
 
-        runtime.writeSeq += 1;
         await queryClient.cancelQueries({
           exact: true,
           queryKey: capturedQueryKey,
         });
         if (!capturedToken.active) return;
 
-        const res = await capturedClient.resetBreaker(target);
+        const res = await runBoundedWrite(
+          (signal) =>
+            invokeAutoReviewResetBreaker(capturedClient, target, signal),
+          AUTOREVIEW_WRITE_TIMEOUT_MS,
+          () => {
+            void queryClient.invalidateQueries({
+              exact: true,
+              queryKey: capturedQueryKey,
+            });
+          },
+        );
         ranAny = true;
-        runtime.writeSeq += 1;
+        runtime.alertsCommitRev += 1;
         await queryClient.cancelQueries({
           exact: true,
           queryKey: capturedQueryKey,
@@ -625,7 +575,7 @@ export function useResetOutboundBreaker({
           res?.circuit_breaker_alerts,
         );
         const sanitizedAlerts = hasAuthoritativeAlerts
-          ? applyResetResponse(
+          ? applyAuthoritativeResetAlerts(
               queryClient,
               runtime,
               capturedQueryKey,
@@ -633,7 +583,17 @@ export function useResetOutboundBreaker({
             )
           : undefined;
 
-        const didClear = typeof res?.cleared !== "number" || res.cleared > 0;
+        const didClear = didResetClearTarget(res, target, sanitizedAlerts);
+        if (!hasAuthoritativeAlerts) {
+          clearStaleAuthoritativeAndPruneTarget(
+            queryClient,
+            runtime,
+            capturedQueryKey,
+            target,
+            didClear,
+          );
+        }
+
         if (didClear) {
           clearedTargets.push(target);
         }
@@ -664,12 +624,18 @@ export function useResetOutboundBreaker({
           );
         }
       } catch (err: unknown) {
-        runtime.resetError = formatAutoReviewError(err, tRef.current, "reset");
+        if (err instanceof AutoReviewWriteTimeoutError) {
+          timedOut = true;
+        }
+        runtime.resetError = {
+          message: formatAutoReviewError(err, tRef.current, "reset"),
+          target: activeStepTarget,
+        };
         if (capturedToken.active) {
           onResetErrorRef.current?.();
         }
       } finally {
-        if (ranAny) {
+        if (ranAny || timedOut) {
           void queryClient.invalidateQueries({
             exact: true,
             queryKey: capturedQueryKey,
@@ -678,16 +644,202 @@ export function useResetOutboundBreaker({
         runtime.batchPending = false;
         runtime.activeWrites = Math.max(0, runtime.activeWrites - 1);
         publishScopeSnapshot(runtime);
+        pruneScopeRuntimeIfIdle(queryClient, capturedScopeKey);
       }
     };
 
-    runtime.writeQueue = runtime.writeQueue.then(run, run);
+    runtime.breakerWriteQueue = runtime.breakerWriteQueue.then(run, run);
   }
+
+  const visibleResetError =
+    snapshot.resetError &&
+    (snapshot.resetError.target === null ||
+      alerts === undefined ||
+      alerts.some((alert) => alert.target === snapshot.resetError?.target))
+      ? snapshot.resetError.message
+      : null;
 
   return {
     isResetting: snapshot.isResetting,
     resetAll,
-    resetError: snapshot.resetError,
+    resetError: visibleResetError,
     resetTarget,
+  };
+}
+
+export interface UseSaveAutoreviewConfigOptions {
+  readonly client: AutoReviewClient | null;
+  readonly tenantId: string;
+  readonly computerId: string;
+  readonly sourceId: string;
+}
+
+export interface SaveAutoreviewConfigRequest {
+  readonly patch: AutoReviewConfigPatchRequest;
+  readonly onError?: (message: string) => void;
+  readonly onSuccess?: () => void;
+}
+
+export interface SaveAutoreviewConfigState {
+  readonly isSaving: boolean;
+  readonly saveConfig: (request: SaveAutoreviewConfigRequest) => void;
+}
+
+/**
+ * Coordinates Auto-review config updates through the `QueryClient`-scoped
+ * runtime so dual/remounted console instances share single-flight pending
+ * state, cancel/supersede slow overview reads, bound hung PATCHes, and merge
+ * only config-owned fields without resurrecting or erasing breaker alerts.
+ */
+export function useSaveAutoreviewConfig({
+  client,
+  computerId,
+  sourceId,
+  tenantId,
+}: UseSaveAutoreviewConfigOptions): SaveAutoreviewConfigState {
+  const t = useT();
+  const queryClient = useQueryClient();
+  const scopeKey = buildAutoreviewScopeKey(sourceId, tenantId, computerId);
+
+  const lifecycleTokenRef = useRef<HookLifecycleToken>({ active: true });
+  const tRef = useRef(t);
+
+  useLayoutEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
+  useLayoutEffect(() => {
+    const token: HookLifecycleToken = { active: true };
+    lifecycleTokenRef.current = token;
+    return () => {
+      token.active = false;
+    };
+  }, [scopeKey]);
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeScopeRuntime(queryClient, scopeKey, onStoreChange),
+    [queryClient, scopeKey],
+  );
+  const getSnapshot = useCallback(
+    () => getScopeSnapshot(queryClient, scopeKey),
+    [queryClient, scopeKey],
+  );
+  const snapshot = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    () => EMPTY_SCOPE_SNAPSHOT,
+  );
+
+  function saveConfig({
+    onError,
+    onSuccess,
+    patch,
+  }: SaveAutoreviewConfigRequest) {
+    if (!client) return;
+    const capturedToken = lifecycleTokenRef.current;
+    if (!capturedToken.active) return;
+
+    const capturedClient = client;
+    const capturedScopeKey = scopeKey;
+    const capturedQueryKey = autoreviewOverviewQueryKey(
+      tenantId,
+      computerId,
+      sourceId,
+    );
+    const runtime = getOrCreateScopeRuntime(queryClient, capturedScopeKey);
+    if (runtime.configSaving) return;
+
+    const startAlertsRev = runtime.alertsCommitRev;
+    runtime.configSaving = true;
+    publishScopeSnapshot(runtime);
+
+    const run = async () => {
+      try {
+        if (!capturedToken.active) return;
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+        if (!capturedToken.active) return;
+
+        const saved = normalizeAutoReviewOverview(
+          await runBoundedWrite(
+            (signal) =>
+              invokeAutoReviewUpdateConfig(capturedClient, patch, signal),
+            AUTOREVIEW_WRITE_TIMEOUT_MS,
+            () => {
+              void queryClient.invalidateQueries({
+                exact: true,
+                queryKey: capturedQueryKey,
+              });
+            },
+          ),
+        );
+
+        runtime.configCommitRev += 1;
+        runtime.lastAuthoritativeConfig = {
+          config: saved.config,
+          rev: runtime.configCommitRev,
+        };
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: capturedQueryKey,
+        });
+
+        let shouldReconcileAlerts = false;
+        queryClient.setQueryData<AutoReviewOverviewResponse>(
+          capturedQueryKey,
+          (current) => {
+            if (current) {
+              return {
+                ...current,
+                config: saved.config,
+              };
+            }
+            if (runtime.alertsCommitRev !== startAlertsRev) {
+              shouldReconcileAlerts = true;
+              return {
+                ...saved,
+                circuit_breaker_alerts: runtime.lastAuthoritativeAlerts
+                  ? [...runtime.lastAuthoritativeAlerts.alerts]
+                  : [],
+              };
+            }
+            return saved;
+          },
+        );
+        if (shouldReconcileAlerts) {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: capturedQueryKey,
+          });
+        }
+        if (capturedToken.active) {
+          onSuccess?.();
+        }
+      } catch (err: unknown) {
+        if (err instanceof AutoReviewWriteTimeoutError) {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: capturedQueryKey,
+          });
+        }
+        if (capturedToken.active) {
+          onError?.(formatAutoReviewError(err, tRef.current));
+        }
+      } finally {
+        runtime.configSaving = false;
+        publishScopeSnapshot(runtime);
+        pruneScopeRuntimeIfIdle(queryClient, capturedScopeKey);
+      }
+    };
+
+    runtime.configWriteQueue = runtime.configWriteQueue.then(run, run);
+  }
+
+  return {
+    isSaving: snapshot.configSaving,
+    saveConfig,
   };
 }

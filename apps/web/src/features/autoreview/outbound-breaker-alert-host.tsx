@@ -65,7 +65,9 @@ function OutboundBreakerAlertHostBody({
     computerId,
     sourceId,
   );
+  const alerts = overview?.circuit_breaker_alerts ?? [];
   const breakerReset = useResetOutboundBreaker({
+    alerts: overview ? alerts : undefined,
     client,
     computerId,
     sourceId,
@@ -74,7 +76,6 @@ function OutboundBreakerAlertHostBody({
 
   if (!client) return null;
 
-  const alerts = overview?.circuit_breaker_alerts ?? [];
   const loadErrorDetail = query.isError
     ? formatAutoReviewError(query.error, t, "overview")
     : null;

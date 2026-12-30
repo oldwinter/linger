@@ -8,7 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, useEffect, useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -230,8 +230,10 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
     ).not.toBeDisabled();
   });
 
-  it("cancels step-2 batch reset synchronously via useLayoutEffect while preserving step-1 cache writeback (P2-03)", async () => {
+  it("cancels step-2 batch reset synchronously via useLayoutEffect before passive useEffect cleanup while preserving step-1 cache writeback (P2-03, R2-P3-08)", async () => {
     const resetCalls: string[] = [];
+    const phaseEvents: string[] = [];
+    let step1InFlight = false;
     let resolveStep1!: (res: AutoReviewBreakerResetResponse) => void;
     const clientA = makeMockClient({
       getOverview: vi
@@ -257,6 +259,33 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
       defaultOptions: { queries: { retry: false } },
     });
 
+    function PhaseProbe({ active }: { readonly active: "a" | "b" }) {
+      useLayoutEffect(() => {
+        return () => {
+          if (active === "a" && step1InFlight) {
+            phaseEvents.push("layout-cleanup");
+            // Resolve step 1 right inside layout cleanup BEFORE passive effects run.
+            resolveStep1({
+              circuit_breaker_alerts: [makeAlert("second.northstar.example")],
+              circuit_breaker_targets: [],
+              cleared: 1,
+              target: "first.northstar.example",
+            });
+          }
+        };
+      }, [active]);
+
+      useEffect(() => {
+        return () => {
+          if (active === "a" && step1InFlight) {
+            phaseEvents.push("passive-cleanup");
+          }
+        };
+      }, [active]);
+
+      return null;
+    }
+
     function SwitchView({ active }: { readonly active: "a" | "b" }) {
       return (
         <StrictMode>
@@ -266,6 +295,7 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
               computerId={active === "a" ? "comp-a" : "comp-b"}
               tenantId="tenant-1"
             />
+            <PhaseProbe active={active} />
           </QueryClientProvider>
         </StrictMode>
       );
@@ -278,18 +308,14 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
       expect(resetCalls).toEqual(["first.northstar.example"]);
     });
 
-    // Switch scope synchronously on commit, then resolve step 1 in the same turn.
+    step1InFlight = true;
     await act(async () => {
       view.rerender(<SwitchView active="b" />);
-      resolveStep1({
-        circuit_breaker_alerts: [makeAlert("second.northstar.example")],
-        circuit_breaker_targets: [],
-        cleared: 1,
-        target: "first.northstar.example",
-      });
     });
 
-    // Step 2 must NEVER dispatch against comp-a after commit switch.
+    // Layout cleanup resolved step 1 strictly BEFORE passive cleanup ran,
+    // and step 2 was STILL blocked because token cancellation ran in useLayoutEffect.
+    expect(phaseEvents).toEqual(["layout-cleanup", "passive-cleanup"]);
     expect(resetCalls).toEqual(["first.northstar.example"]);
 
     // Step 1 ALREADY completed on the server, so comp-a's cache reflects the cleared first target.
@@ -493,17 +519,20 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
     ).not.toBeInTheDocument();
   });
 
-  it("prevents a delayed saveConfig PATCH from resurrecting alerts cleared by a newer reset (P2-04c)", async () => {
+  it("prevents a delayed saveConfig PATCH from resurrecting alerts cleared by a newer reset (P2-04c, R2-P3-09)", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     let resolveConfigPatch!: (val: AutoReviewOverviewResponse) => void;
     let activeAlerts = [makeAlert("docs.northstar.example")];
+    let serverRpm = 15;
 
     const client = makeMockClient({
       getOverview: vi
         .fn()
-        .mockImplementation(async () => makeOverview("comp-a", activeAlerts)),
+        .mockImplementation(async () =>
+          makeOverview("comp-a", activeAlerts, serverRpm),
+        ),
       resetBreaker: vi.fn().mockImplementation(async () => {
         activeAlerts = [];
         return {
@@ -516,7 +545,10 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
       updateConfig: vi.fn().mockImplementation(
         () =>
           new Promise<AutoReviewOverviewResponse>((resolve) => {
-            resolveConfigPatch = resolve;
+            resolveConfigPatch = (val) => {
+              serverRpm = val.config.circuit_breaker.max_requests_per_minute;
+              resolve(val);
+            };
           }),
       ),
     });
@@ -560,6 +592,16 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
       );
     });
 
+    const key = autoreviewOverviewQueryKey(
+      "tenant-1",
+      "comp-a",
+      getAutoreviewSourceId(client),
+    );
+    await waitFor(() => {
+      const cached = queryClient.getQueryData<AutoReviewOverviewResponse>(key);
+      expect(cached?.config.circuit_breaker.max_requests_per_minute).toBe(30);
+      expect(cached?.circuit_breaker_alerts).toEqual([]);
+    });
     expect(screen.getByLabelText("Max requests / minute")).toHaveValue(30);
     expect(
       screen.queryByTestId("outbound-breaker-alert-banner"),
@@ -736,6 +778,9 @@ describe("OutboundBreakerAlert concurrency & cache isolation (P2-02..P2-06, P3-0
     );
     fireEvent.click(btnA);
     expect(btnA).toBeDisabled();
+    await waitFor(() => {
+      expect(clientA.resetBreaker).toHaveBeenCalledTimes(1);
+    });
 
     // Swap clientOverride for the SAME (tenantId, computerId) -> fresh cache & independent lock!
     view.rerender(

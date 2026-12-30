@@ -1,5 +1,5 @@
 import { RefreshIcon, ShieldAlertIcon } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -53,6 +53,18 @@ function remainingText(
   return formatRemaining((timestamp.getTime() - now) / 1000, locale);
 }
 
+function buildBreakerTestId(
+  prefix: "breaker-alert" | "breaker-reset",
+  sourceKey: string,
+  target: string,
+  duplicateTarget: boolean,
+): string {
+  if (!duplicateTarget && !target.includes("/")) {
+    return `${prefix}-${target}`;
+  }
+  return `${prefix}-src/${encodeURIComponent(sourceKey)}/${encodeURIComponent(target)}`;
+}
+
 export interface OutboundBreakerAlertBannerProps {
   readonly alerts: readonly AutoReviewBreakerAlert[];
   readonly isResetting: boolean;
@@ -96,15 +108,12 @@ export function OutboundBreakerAlertBanner({
   }
 
   const [now, setNow] = useState(() => Date.now());
-  const hasActiveCountdown = maxActiveCooldownMs > now;
 
-  useEffect(() => {
-    if (!hasActiveCountdown) return;
+  useLayoutEffect(() => {
+    if (maxActiveCooldownMs <= 0) return;
     const initialNow = Date.now();
-    if (initialNow >= maxActiveCooldownMs) {
-      setNow(initialNow);
-      return;
-    }
+    setNow((prev) => (prev === initialNow ? prev : initialNow));
+    if (initialNow >= maxActiveCooldownMs) return;
     const timer = window.setInterval(() => {
       const current = Date.now();
       setNow(current);
@@ -113,7 +122,7 @@ export function OutboundBreakerAlertBanner({
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [hasActiveCountdown, maxActiveCooldownMs]);
+  }, [maxActiveCooldownMs]);
 
   if (safeAlerts.length === 0) return null;
 
@@ -175,12 +184,18 @@ export function OutboundBreakerAlertBanner({
               : t(m.cooldownBody);
           const sourceKey = alert.source ?? "daemon";
           const duplicateTarget = (targetCounts.get(alert.target) ?? 0) > 1;
-          const rowTestId = duplicateTarget
-            ? `breaker-alert-${sourceKey}-${alert.target}`
-            : `breaker-alert-${alert.target}`;
-          const resetTestId = duplicateTarget
-            ? `breaker-reset-${sourceKey}-${alert.target}`
-            : `breaker-reset-${alert.target}`;
+          const rowTestId = buildBreakerTestId(
+            "breaker-alert",
+            sourceKey,
+            alert.target,
+            duplicateTarget,
+          );
+          const resetTestId = buildBreakerTestId(
+            "breaker-reset",
+            sourceKey,
+            alert.target,
+            duplicateTarget,
+          );
           const resetAriaLabel = duplicateTarget
             ? `${t(m.manualResumeAction)}: ${alert.target} (${sourceKey})`
             : `${t(m.manualResumeAction)}: ${alert.target}`;

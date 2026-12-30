@@ -22,6 +22,10 @@ import {
 import { AutoreviewConsoleSection } from "@/features/autoreview/autoreview-console-section";
 import { autoreviewMessages } from "@/features/autoreview/autoreview.messages";
 import { OutboundBreakerAlertBanner } from "@/features/autoreview/outbound-breaker-alert-banner";
+import {
+  autoreviewOverviewQueryKey,
+  getAutoreviewSourceId,
+} from "@/features/autoreview/queries";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest } from "@/i18n/language";
@@ -578,9 +582,22 @@ describe("PrivacyRouterPage hoisted OutboundBreakerAlertBanner", () => {
       );
 
       render(<harness.Wrapper />);
+      const autoreviewKey = autoreviewOverviewQueryKey(
+        "tenant-northstar",
+        "comp-a",
+        getAutoreviewSourceId(harness.runtime.client),
+      );
       await waitFor(() => {
-        expect(getCount).toBe(1);
+        const state = harness.queryClient.getQueryState(autoreviewKey);
+        expect(state?.status).toBe("success");
+        expect(state?.fetchStatus).toBe("idle");
       });
+      expect(getCount).toBe(1);
+      expect(
+        harness.queryClient.getQueryData<AutoReviewOverviewResponse>(
+          autoreviewKey,
+        )?.circuit_breaker_alerts,
+      ).toEqual([]);
       expect(await screen.findByText("Northstar")).toBeVisible();
       expect(
         screen.queryByTestId("outbound-breaker-alert-banner"),
@@ -842,11 +859,13 @@ describe("PrivacyRouterPage hoisted OutboundBreakerAlertBanner", () => {
       ).not.toBeInTheDocument();
       expect(
         screen.getByTestId(
-          "breaker-alert-local_daemon-shared.northstar.example",
+          "breaker-alert-src/local_daemon/shared.northstar.example",
         ),
       ).toBeVisible();
       expect(
-        screen.getByTestId("breaker-alert-teamhub-shared.northstar.example"),
+        screen.getByTestId(
+          "breaker-alert-src/teamhub/shared.northstar.example",
+        ),
       ).toBeVisible();
       expect(
         screen.getByRole("button", {
