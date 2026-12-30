@@ -791,6 +791,25 @@ func TestDownloadHardeningSanitizedDiagnosticsStripHTMLANSITokensAndSignedURLs(t
 			t.Fatalf("scrubHubText leaked %q in %q", forbidden, hubScrubbed)
 		}
 	}
+
+	synthSK := "sk-" + strings.Repeat("Z7", 12)
+	synthHF := "hf_" + strings.Repeat("Q", 24)
+	synthCustom := "customHubTok98765"
+	combined := scrubHubText(
+		"<div>err</div> "+synthSK+" "+synthHF+" Bearer "+synthCustom+" https://hub.example.com/file?X-Amz-Signature=sigabc123",
+		synthCustom,
+	)
+	for _, secret := range []string{"<div", synthSK, synthHF, synthCustom, "sigabc123"} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("scrubHubText leaked %q in %q", secret, combined)
+		}
+	}
+	if !strings.Contains(combined, "[REDACTED API KEY]") || !strings.Contains(combined, "Bearer [REDACTED]") {
+		t.Fatalf("scrubHubText missing expected redaction markers: %q", combined)
+	}
+	if again := scrubHubText(combined, synthCustom); again != combined {
+		t.Fatalf("scrubHubText not idempotent: first=%q second=%q", combined, again)
+	}
 }
 
 func TestDownloadHardeningDiskSpacePreflightAndUnderflowProtection(t *testing.T) {

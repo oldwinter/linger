@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -1736,7 +1737,7 @@ func endpointHost(raw string) string {
 }
 
 func scrubHubText(text string, tokens ...string) string {
-	return sanitizeDiagnosticBodySnippet(text, 0, tokens...)
+	return redact.Text(sanitizeDiagnosticBodySnippet(text, 0, tokens...))
 }
 
 func isTimeoutError(err error) bool {
