@@ -23,6 +23,12 @@ import type {
   DesktopWorktreeOpenResult,
 } from "../../shared/api.js";
 import {
+  buildHardenedGitSubprocessEnv,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
+  resolveHardenedGitPrefixArgs,
+} from "../companion/git-hardening.js";
+import {
   validateBigIntFileSize,
   validateOpenedRegularFileIdentity,
   validatePreOpenRegularFileIdentity,
@@ -65,6 +71,8 @@ import type {
   WorktreeStatusResponse,
   WorktreeTreeResponse,
 } from "./worktree-types.js";
+
+export { hardenedGitEnv, hardenedGitPrefixArgs };
 
 export type {
   HerdrCoreWorktreePort,
@@ -265,39 +273,6 @@ function isSafeHttpUrl(raw: unknown): raw is string {
   }
 }
 
-function gitDevNullPath(platform: NodeJS.Platform): string {
-  return platform === "win32" ? "NUL" : "/dev/null";
-}
-
-export function hardenedGitPrefixArgs(
-  platform: NodeJS.Platform = process.platform,
-): readonly string[] {
-  return [
-    "--no-pager",
-    "--literal-pathspecs",
-    "-c",
-    "core.quotepath=false",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    `core.hooksPath=${gitDevNullPath(platform)}`,
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "submodule.recurse=false",
-    "-c",
-    "credential.helper=",
-    "-c",
-    "status.relativePaths=true",
-    "-c",
-    "diff.external=",
-    "-c",
-    "diff.mnemonicPrefix=false",
-    "-c",
-    "diff.noprefix=false",
-  ];
-}
-
 interface PorcelainWorktree {
   readonly path: string;
   readonly headSha: string;
@@ -338,23 +313,6 @@ export interface HerdrCoreWorktreeServiceOptions {
   readonly detectPr?: (dirReal: string) => Promise<WorktreePRInfo | null>;
   readonly getAllowedOpenRoots?: () => Promise<readonly string[]>;
   readonly now?: () => Date;
-}
-
-export function hardenedGitEnv(
-  env?: Readonly<Record<string, string | undefined>>,
-): NodeJS.ProcessEnv {
-  const source = env ?? process.env;
-  const cleaned: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (key.toUpperCase().startsWith("GIT_")) {
-      continue;
-    }
-    cleaned[key] = value;
-  }
-  cleaned.GIT_TERMINAL_PROMPT = "0";
-  cleaned.GIT_LITERAL_PATHSPECS = "1";
-  cleaned.GCM_INTERACTIVE = "never";
-  return cleaned;
 }
 
 function countPorcelainV2DirtyEntries(stdout: string): number {
@@ -588,6 +546,11 @@ async function defaultDetectPr(
   env?: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform = process.platform,
 ): Promise<WorktreePRInfo | null> {
+  const hardened = await buildHardenedGitSubprocessEnv(dirReal, {
+    platform,
+    env,
+  });
+  if (!hardened.ok) return null;
   try {
     const { stdout } = await execFileAsync(
       "gh",
@@ -604,16 +567,9 @@ async function defaultDetectPr(
         encoding: "utf8",
         windowsHide: true,
         env: {
-          ...hardenedGitEnv(env),
+          ...hardened.env,
           GH_PROMPT_DISABLED: "1",
           NO_COLOR: "1",
-          GIT_CONFIG_COUNT: "3",
-          GIT_CONFIG_KEY_0: "core.fsmonitor",
-          GIT_CONFIG_VALUE_0: "false",
-          GIT_CONFIG_KEY_1: "core.hooksPath",
-          GIT_CONFIG_VALUE_1: gitDevNullPath(platform),
-          GIT_CONFIG_KEY_2: "protocol.ext.allow",
-          GIT_CONFIG_VALUE_2: "never",
         },
       },
     );
@@ -951,21 +907,28 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     args: readonly string[],
   ): Promise<
     | { readonly ok: true; readonly stdout: string }
-    | { readonly ok: false; readonly stderr: string }
+    | {
+        readonly ok: false;
+        readonly stderr: string;
+        readonly blocked?: boolean;
+      }
   > {
+    const prefix = await resolveHardenedGitPrefixArgs(cwd, {
+      platform: this.#platform,
+      env: this.#env,
+    });
+    if (!prefix.ok) {
+      return { ok: false, stderr: prefix.reason, blocked: true };
+    }
     try {
-      const { stdout } = await execFileAsync(
-        "git",
-        [...hardenedGitPrefixArgs(this.#platform), ...args],
-        {
-          cwd,
-          timeout: GIT_TIMEOUT_MS,
-          maxBuffer: GIT_MAX_BUFFER,
-          encoding: "utf8",
-          windowsHide: true,
-          env: hardenedGitEnv(this.#env),
-        },
-      );
+      const { stdout } = await execFileAsync("git", [...prefix.args, ...args], {
+        cwd,
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer: GIT_MAX_BUFFER,
+        encoding: "utf8",
+        windowsHide: true,
+        env: hardenedGitEnv(this.#env),
+      });
       return { ok: true, stdout };
     } catch (error) {
       const stderr =
@@ -1061,6 +1024,14 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       "rev-parse",
       "--show-toplevel",
     ]);
+    if (!topRes.ok && topRes.blocked) {
+      return {
+        ok: false,
+        status: 403,
+        code: "UNSAFE_GIT_CONFIG",
+        message: topRes.stderr,
+      };
+    }
     if (!topRes.ok || !topRes.stdout.trim()) {
       return {
         ok: false,

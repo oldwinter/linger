@@ -1,11 +1,9 @@
-import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
 import * as fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import {
@@ -16,6 +14,13 @@ import {
   isDisallowedWindowsWorkspaceRoot,
   normalizeWorkspacePath,
 } from "../workspace-grants.js";
+import {
+  runHardenedGit,
+  runHardenedGitBounded,
+  unsafeGitConfigError,
+  type HardenedGitBoundedResult,
+  type HardenedGitExecResult,
+} from "./git-hardening.js";
 import {
   canonicalizeSegmentForSecurityCheck,
   hasGitInternalSegment,
@@ -48,8 +53,6 @@ export {
   type ConfinedWorkspaceTarget,
   type WorkspaceInspectError,
 };
-
-const execFileAsync = promisify(execFile);
 
 export const MAX_WORKSPACES = 32;
 export const MAX_TREE_ENTRIES = 300;
@@ -239,162 +242,24 @@ function truncateUtf8(
   return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
-const STRIPPED_GIT_ENV_KEYS: ReadonlySet<string> = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_SSH_COMMAND",
-  "GIT_CONFIG",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-]);
-
-const HARDENED_GIT_PREFIX_ARGS = [
-  "--no-pager",
-  "--literal-pathspecs",
-  "-c",
-  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
-  "-c",
-  "protocol.ext.allow=never",
-  "-c",
-  "core.quotepath=false",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "status.relativePaths=true",
-  "-c",
-  "diff.external=",
-  "-c",
-  "diff.mnemonicPrefix=false",
-  "-c",
-  "diff.noprefix=false",
-] as const;
-
-function hardenedGitEnv(): NodeJS.ProcessEnv {
-  const cleaned: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (STRIPPED_GIT_ENV_KEYS.has(key.toUpperCase())) {
-      continue;
-    }
-    cleaned[key] = value;
-  }
-  cleaned.GIT_TERMINAL_PROMPT = "0";
-  cleaned.GIT_LITERAL_PATHSPECS = "1";
-  return cleaned;
-}
-
 async function runGit(
   cwd: string,
   args: readonly string[],
-): Promise<
-  { readonly ok: true; readonly stdout: string } | { readonly ok: false }
-> {
-  try {
-    const { stdout } = await execFileAsync(
-      "git",
-      [...HARDENED_GIT_PREFIX_ARGS, ...args],
-      {
-        cwd,
-        timeout: GIT_TIMEOUT_MS,
-        maxBuffer: GIT_MAX_BUFFER,
-        encoding: "utf8",
-        env: hardenedGitEnv(),
-        windowsHide: true,
-      },
-    );
-    return { ok: true, stdout };
-  } catch {
-    return { ok: false };
-  }
+): Promise<HardenedGitExecResult> {
+  return runHardenedGit(cwd, args, {
+    timeoutMs: GIT_TIMEOUT_MS,
+    maxBuffer: GIT_MAX_BUFFER,
+  });
 }
 
 async function runGitDiffBounded(
   cwd: string,
   args: readonly string[],
   maxCaptureBytes: number,
-): Promise<
-  | { readonly ok: true; readonly stdout: string; readonly capped: boolean }
-  | { readonly ok: false }
-> {
-  return new Promise((resolve) => {
-    const child = spawn("git", [...HARDENED_GIT_PREFIX_ARGS, ...args], {
-      cwd,
-      env: hardenedGitEnv(),
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const chunks: Buffer[] = [];
-    let collected = 0;
-    let capped = false;
-    let settled = false;
-    let killTimer: NodeJS.Timeout | undefined;
-
-    const finish = (
-      result:
-        | {
-            readonly ok: true;
-            readonly stdout: string;
-            readonly capped: boolean;
-          }
-        | { readonly ok: false },
-    ): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
-      resolve(result);
-    };
-
-    const terminateChild = (): void => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore already-exited child.
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore already-exited child.
-        }
-      }, 250);
-    };
-
-    const timeoutTimer = setTimeout(() => {
-      terminateChild();
-      finish({ ok: false });
-    }, GIT_TIMEOUT_MS);
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (capped || settled) return;
-      const remaining = maxCaptureBytes - collected;
-      if (chunk.byteLength <= remaining) {
-        chunks.push(chunk);
-        collected += chunk.byteLength;
-      } else {
-        if (remaining > 0) {
-          chunks.push(chunk.subarray(0, remaining));
-          collected += remaining;
-        }
-        capped = true;
-        child.stdout.destroy();
-        terminateChild();
-      }
-    });
-
-    child.on("error", () => finish({ ok: false }));
-    child.on("close", (code) => {
-      if (capped || code === 0) {
-        finish({
-          ok: true,
-          stdout: Buffer.concat(chunks, collected).toString("utf8"),
-          capped,
-        });
-      } else {
-        finish({ ok: false });
-      }
-    });
+): Promise<HardenedGitBoundedResult> {
+  return runHardenedGitBounded(cwd, args, {
+    timeoutMs: GIT_TIMEOUT_MS,
+    maxCaptureBytes,
   });
 }
 
@@ -620,6 +485,7 @@ export async function discoverWorkspaceRoots(options: {
 
 interface GitHeaderSummary {
   readonly isGit: boolean;
+  readonly blockedReason?: string;
   readonly branch: string;
   readonly headSha: string;
   readonly headSubject: string;
@@ -788,6 +654,12 @@ async function readGitHeaderSummary(
   if (!statusRes.ok) {
     return {
       isGit: false,
+      ...(statusRes.blocked
+        ? {
+            blockedReason:
+              statusRes.reason || "Repository Git configuration was blocked.",
+          }
+        : {}),
       branch: "",
       headSha: "",
       headSubject: "",
@@ -806,6 +678,19 @@ async function readGitHeaderSummary(
       "--",
       ".",
     ]);
+    if (!logRes.ok && logRes.blocked) {
+      return {
+        isGit: false,
+        blockedReason:
+          logRes.reason || "Repository Git configuration was blocked.",
+        branch: "",
+        headSha: "",
+        headSubject: "",
+        ahead: 0,
+        behind: 0,
+        files: [],
+      };
+    }
     if (logRes.ok) {
       headSubject = logRes.stdout.trim();
     }
@@ -1552,6 +1437,7 @@ export async function inspectWorkspaceGit(
   }
 
   const header = await readGitHeaderSummary(ws.rootReal);
+  if (header.blockedReason) return unsafeGitConfigError(header.blockedReason);
   if (!header.isGit) {
     return {
       ok: true,
@@ -1604,6 +1490,10 @@ export async function inspectWorkspaceGit(
       ".",
     ]),
   ]);
+
+  for (const res of [wtStat, cachedStat, logRes]) {
+    if (!res.ok && res.blocked) return unsafeGitConfigError(res.reason);
+  }
 
   const numstats = new Map<
     string,
@@ -1691,6 +1581,9 @@ export async function inspectWorkspaceGit(
       diffArgs,
       MAX_GIT_DIFF_CAPTURE_BYTES,
     );
+    if (!diffRes.ok && diffRes.blocked) {
+      return unsafeGitConfigError(diffRes.reason);
+    }
     if (diffRes.ok) {
       const extraBlocked = new Set<string>();
       for (const candidatePath of collectDiffHeaderPaths(diffRes.stdout)) {

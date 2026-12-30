@@ -25,6 +25,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import {
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
+  resolveHardenedGitPrefixArgs,
+} from "../companion/git-hardening.js";
+import {
   terminalStatusWord,
   type HerdrCorePtyUsage,
   type HerdrCoreTerminal,
@@ -2531,14 +2536,13 @@ export class HerdrCoreUxV3Service {
       .catch(() => false);
     if (!hasHead) {
       await mkdir(shadowDir, { recursive: true, mode: 0o700 });
-      await execFileAsync(
-        "git",
-        [...safeGitConfigArgs(), "init", "--bare", shadowDir],
-        {
-          env: buildReadOnlyGitEnv(),
-          windowsHide: true,
-        },
-      );
+      const env = buildReadOnlyGitEnv();
+      const prefix = await resolveSafeGitArgsForRepo(shadowDir, env);
+      await execFileAsync("git", [...prefix, "init", "--bare", shadowDir], {
+        cwd: shadowDir,
+        env,
+        windowsHide: true,
+      });
     }
     const altPath = path.join(shadowDir, "objects", "info", "alternates");
     const wantAlt = `${mainObjectsDir}\n`;
@@ -2937,63 +2941,25 @@ function parseNumstatDiff(
   };
 }
 
-function gitDevNullPath(): string {
-  return process.platform === "win32" ? "NUL" : "/dev/null";
-}
-
 export function safeGitConfigArgs(): readonly string[] {
-  return [
-    "--no-pager",
-    "--literal-pathspecs",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "diff.external=",
-    "-c",
-    "core.quotepath=false",
-    "-c",
-    `core.hooksPath=${gitDevNullPath()}`,
-    "-c",
-    "protocol.allow=never",
-    "-c",
-    "protocol.file.allow=never",
-    "-c",
-    "protocol.git.allow=never",
-    "-c",
-    "protocol.ssh.allow=never",
-    "-c",
-    "protocol.http.allow=never",
-    "-c",
-    "protocol.https.allow=never",
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "submodule.recurse=false",
-    "-c",
-    "credential.helper=",
-  ];
+  return hardenedGitPrefixArgs(process.platform);
 }
 
-function scrubAmbientGitEnv(): Record<string, string | undefined> {
-  const childEnv: Record<string, string | undefined> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.toUpperCase().startsWith("GIT_")) {
-      continue;
-    }
-    childEnv[key] = value;
-  }
-  return childEnv;
+async function resolveSafeGitArgsForRepo(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<readonly string[]> {
+  const resolved = await resolveHardenedGitPrefixArgs(cwd, { exactEnv: env });
+  if (!resolved.ok) throw new Error(resolved.reason);
+  return resolved.args;
 }
 
 export function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
   return {
-    ...scrubAmbientGitEnv(),
+    ...hardenedGitEnv(),
     GIT_ALLOW_PROTOCOL: "",
-    GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
     GIT_OPTIONAL_LOCKS: "0",
-    GIT_TERMINAL_PROMPT: "0",
-    GCM_INTERACTIVE: "never",
   };
 }
 
@@ -3002,19 +2968,16 @@ export function buildShadowGitEnv(
   absRepo: string,
 ): NodeJS.ProcessEnv {
   return {
-    ...scrubAmbientGitEnv(),
+    ...hardenedGitEnv(),
     GIT_DIR: shadowDir,
     GIT_WORK_TREE: absRepo,
     GIT_INDEX_FILE: path.join(shadowDir, "shadow.index"),
     GIT_ALLOW_PROTOCOL: "",
-    GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "Linger Shadow Checkpoint",
     GIT_AUTHOR_EMAIL: "shadow@linger.local",
     GIT_COMMITTER_NAME: "Linger Shadow Checkpoint",
     GIT_COMMITTER_EMAIL: "shadow@linger.local",
-    GIT_TERMINAL_PROMPT: "0",
-    GCM_INTERACTIVE: "never",
   };
 }
 
@@ -3023,27 +2986,27 @@ async function runShadowGitAsync(
   absRepo: string,
   args: readonly string[],
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "git",
-    [...safeGitConfigArgs(), ...args],
-    {
-      cwd: absRepo,
-      env: buildShadowGitEnv(shadowDir, absRepo),
-      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-      windowsHide: true,
-    },
-  );
+  const env = buildShadowGitEnv(shadowDir, absRepo);
+  const prefix = await resolveSafeGitArgsForRepo(absRepo, env);
+  const { stdout } = await execFileAsync("git", [...prefix, ...args], {
+    cwd: absRepo,
+    env,
+    maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+    windowsHide: true,
+  });
   return stdout;
 }
 
 async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
   try {
+    const env = buildReadOnlyGitEnv();
+    const prefix = await resolveSafeGitArgsForRepo(absRepo, env);
     const { stdout } = await execFileAsync(
       "git",
-      [...safeGitConfigArgs(), "ls-files", "-z"],
+      [...prefix, "ls-files", "-z"],
       {
         cwd: absRepo,
-        env: buildReadOnlyGitEnv(),
+        env,
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
         windowsHide: true,
       },
@@ -3419,16 +3382,14 @@ async function gitReadOnlyOutput(
   args: readonly string[],
 ): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      [...safeGitConfigArgs(), ...args],
-      {
-        cwd,
-        env: buildReadOnlyGitEnv(),
-        maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-        windowsHide: true,
-      },
-    );
+    const env = buildReadOnlyGitEnv();
+    const prefix = await resolveSafeGitArgsForRepo(cwd, env);
+    const { stdout } = await execFileAsync("git", [...prefix, ...args], {
+      cwd,
+      env,
+      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+      windowsHide: true,
+    });
     return stdout.trim();
   } catch {
     return "";
@@ -3441,16 +3402,12 @@ async function isGitAncestorAsync(
   descendant: string,
 ): Promise<boolean> {
   try {
+    const env = buildReadOnlyGitEnv();
+    const prefix = await resolveSafeGitArgsForRepo(cwd, env);
     await execFileAsync(
       "git",
-      [
-        ...safeGitConfigArgs(),
-        "merge-base",
-        "--is-ancestor",
-        ancestor,
-        descendant,
-      ],
-      { cwd, env: buildReadOnlyGitEnv(), windowsHide: true },
+      [...prefix, "merge-base", "--is-ancestor", ancestor, descendant],
+      { cwd, env, windowsHide: true },
     );
     return true;
   } catch {
@@ -3468,11 +3425,14 @@ async function evaluateSquashZeroWriteAsync(
   readonly conflictFiles?: string[];
 }> {
   let diffOut: Buffer;
+  let safePrefix: readonly string[];
+  const readOnlyEnv = buildReadOnlyGitEnv();
   try {
+    safePrefix = await resolveSafeGitArgsForRepo(repoRoot, readOnlyEnv);
     const { stdout } = await execFileAsync(
       "git",
       [
-        ...safeGitConfigArgs(),
+        ...safePrefix,
         "diff-tree",
         "--no-ext-diff",
         "--no-textconv",
@@ -3485,7 +3445,7 @@ async function evaluateSquashZeroWriteAsync(
       ],
       {
         cwd: repoRoot,
-        env: buildReadOnlyGitEnv(),
+        env: readOnlyEnv,
         encoding: "buffer",
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
         windowsHide: true,
@@ -3554,7 +3514,7 @@ async function evaluateSquashZeroWriteAsync(
       const { stdout: merged } = await execFileAsync(
         "git",
         [
-          ...safeGitConfigArgs(),
+          ...safePrefix,
           "merge-file",
           "-p",
           "--object-id",
@@ -3564,7 +3524,7 @@ async function evaluateSquashZeroWriteAsync(
         ],
         {
           cwd: repoRoot,
-          env: buildReadOnlyGitEnv(),
+          env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
           windowsHide: true,
@@ -3572,10 +3532,10 @@ async function evaluateSquashZeroWriteAsync(
       );
       const { stdout: baseContent } = await execFileAsync(
         "git",
-        [...safeGitConfigArgs(), "cat-file", "blob", baseBlob],
+        [...safePrefix, "cat-file", "blob", baseBlob],
         {
           cwd: repoRoot,
-          env: buildReadOnlyGitEnv(),
+          env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
           windowsHide: true,
