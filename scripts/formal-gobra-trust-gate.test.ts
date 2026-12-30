@@ -350,6 +350,80 @@ describe("Gobra cache offline fail-closed & formal-gate integration (P1-3 & P2-2
         verdict: "FAIL",
         exitCode: 1,
       });
+
+      // Verify --crosscheck ALSO runs gobra static check and fails closed when it fails.
+      const passReplay = path.join(dir, "pass-replay.mjs");
+      const demoManifestPath = path.join(dir, "crosscheck-manifest.json");
+      writeFileSync(
+        demoManifestPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          minTraces: 30,
+          negativeProbes: [{ id: "neg-1", steps: [{ action: "Bad" }] }],
+        }),
+      );
+      writeFileSync(
+        passReplay,
+        [
+          'console.log("Verdict: PASS");',
+          'console.log("CROSSCHECK_REPORT " + JSON.stringify({',
+          '  modelId: "demo",',
+          '  traceModule: "TraceDemo",',
+          '  tool: { name: "TLC", version: "1.7.4" },',
+          "  minTraces: 30,",
+          "  totalTraces: 32,",
+          "  agrees: 32,",
+          "  disagrees: 0,",
+          "  errors: 0,",
+          "  negativeProbes: { total: 1, rejected: 1, vacuous: 0, errors: 0 },",
+          "  negativeProbePrefixes: { total: 1, agreed: 1, disagreed: 0, errors: 0 },",
+          "  durationMs: 100,",
+          "  recorderDurationMs: 20,",
+          "  replayDurationMs: 80,",
+          '  verdict: "PASS",',
+          "  failureReasons: [],",
+          "}));",
+        ].join("\n"),
+      );
+      const crosscheckManifest = {
+        ...emptyManifest,
+        models: [
+          {
+            id: "demo",
+            skill: ".agents/skills/demo",
+            script: passReplay,
+            crosscheck: {
+              script: passReplay,
+              manifest: demoManifestPath,
+              minTraces: 30,
+            },
+            expectedChecks: ["NoDeadlock"],
+            expectedActions: ["Init"],
+          },
+        ],
+      };
+
+      const crosscheckPass = await runFormalGate({
+        manifest: crosscheckManifest,
+        crosscheck: true,
+      });
+      expect(crosscheckPass.ok).toBe(true);
+      expect(crosscheckPass.report.gobraStaticCheck).toMatchObject({
+        id: "inferencepool-quotamath-gobra",
+        mode: "static-only",
+        verdict: "PASS",
+      });
+
+      const crosscheckFail = await runFormalGate({
+        manifest: crosscheckManifest,
+        crosscheck: true,
+        gobraStaticCommand: [process.execPath, failGobraScript],
+      });
+      expect(crosscheckFail.ok).toBe(false);
+      expect(crosscheckFail.report.gobraStaticCheck).toMatchObject({
+        verdict: "FAIL",
+        exitCode: 1,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -61,6 +61,7 @@ type persistedQuotaEntry struct {
 	dayKey         string
 	monthKey       string
 	baseDailyReq   int64
+	baseMonthlyReq int64
 	baseDailyTok   int64
 	baseMonthlyTok int64
 }
@@ -97,7 +98,7 @@ func (q *persistedQuotaStore) pruneStaleLocked(dayKey, monthKey string) {
 			continue
 		}
 		if entry.dayKey != dayKey {
-			if entry.baseMonthlyTok == 0 {
+			if entry.baseMonthlyReq == 0 && entry.baseMonthlyTok == 0 {
 				delete(q.entries, id)
 				continue
 			}
@@ -178,6 +179,10 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 				updated.dayKey = dayKey
 			}
 			if needMonth && updated.monthKey != monthKey {
+				updated.baseMonthlyReq = quotamath.SaturatingSubNonNegative(
+					quotamath.ClampNonNegative(monthlyTotals.RequestCount),
+					quotamath.ClampNonNegative(snap.MonthlyRequests),
+				)
 				updated.baseMonthlyTok = quotamath.SaturatingSubNonNegative(
 					quotamath.ClampNonNegative(monthlyTotals.TotalTokens),
 					quotamath.ClampNonNegative(snap.MonthlyTokens),
@@ -197,12 +202,13 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 
 	q.mu.Lock()
 	cur := q.entries[accountID]
-	var baseReq, baseTok, baseMonTok int64
+	var baseReq, baseMonReq, baseTok, baseMonTok int64
 	if cur.dayKey == dayKey {
 		baseReq = cur.baseDailyReq
 		baseTok = cur.baseDailyTok
 	}
 	if cur.monthKey == monthKey {
+		baseMonReq = cur.baseMonthlyReq
 		baseMonTok = cur.baseMonthlyTok
 	}
 	q.mu.Unlock()
@@ -217,9 +223,10 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 			PriorityTier:        int(quota.PriorityTier),
 		},
 		quotamath.Counters{
-			DailyRequests: baseReq,
-			DailyTokens:   baseTok,
-			MonthlyTokens: baseMonTok,
+			DailyRequests:   baseReq,
+			MonthlyRequests: baseMonReq,
+			DailyTokens:     baseTok,
+			MonthlyTokens:   baseMonTok,
 		},
 	)
 	if adjResult.Exhausted {
@@ -236,7 +243,11 @@ func (q *persistedQuotaStore) CheckAndReserve(ctx context.Context, accountID str
 }
 
 func persistedQuotaExceededError(scope int) error {
-	msg, limitScope, retryAfter := "monthly request quota exceeded", "monthly_requests", 24*time.Hour
+	var (
+		msg        string
+		limitScope string
+		retryAfter time.Duration
+	)
 	switch scope {
 	case quotamath.LimitScopeDailyRequests:
 		msg, limitScope, retryAfter = "daily request quota exceeded", "daily_requests", time.Hour
@@ -244,6 +255,10 @@ func persistedQuotaExceededError(scope int) error {
 		msg, limitScope, retryAfter = "daily token quota exceeded", "daily_tokens", time.Hour
 	case quotamath.LimitScopeMonthlyTokens:
 		msg, limitScope, retryAfter = "monthly token quota exceeded", "monthly_tokens", 24*time.Hour
+	case quotamath.LimitScopeMonthlyRequests:
+		msg, limitScope, retryAfter = "monthly request quota exceeded", "monthly_requests", 24*time.Hour
+	default:
+		msg, limitScope, retryAfter = fmt.Sprintf("quota exceeded for unexpected scope %d", scope), "unknown", time.Hour
 	}
 	return &inferencepool.PoolError{
 		Code:       inferencepool.ErrCodeQuotaExceeded,

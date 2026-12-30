@@ -141,4 +141,58 @@ func TestPersistedQuotaStoreOverflowAndExhaustionGuards(t *testing.T) {
 			t.Fatalf("expected daily_requests QUOTA_EXCEEDED after 1 request, got %v", err)
 		}
 	})
+
+	t.Run("persisted_monthly_requests_equal_or_above_limit_exhausts_monthly_requests", func(t *testing.T) {
+		t.Parallel()
+		for _, persistedMonReq := range []int64{25, 40, math.MaxInt64} {
+			repo := &countingUsageRepo{
+				MemoryRepository: NewMemoryRepository(),
+				dailyTotals:      InferenceUsageTotals{RequestCount: 0, TotalTokens: 0},
+				monthTotals:      InferenceUsageTotals{RequestCount: persistedMonReq, TotalTokens: 0},
+			}
+			store := newPersistedQuotaStore(repo, "org_mon_req", nowFn)
+			quota := inferencepool.EffectiveQuota{
+				DailyRequestLimit:   100,
+				MonthlyRequestLimit: 25,
+				DailyTokenLimit:     10000,
+				MonthlyTokenLimit:   100000,
+			}
+			_, err := store.CheckAndReserve(context.Background(), "acct_mon_req", quota, 0)
+			var poolErr *inferencepool.PoolError
+			if !errors.As(err, &poolErr) || poolErr.Code != inferencepool.ErrCodeQuotaExceeded || poolErr.HTTPStatus != http.StatusTooManyRequests || poolErr.LimitScope != "monthly_requests" {
+				t.Fatalf("persistedMonReq=%d: got err=%v, want 429 monthly_requests QUOTA_EXCEEDED", persistedMonReq, err)
+			}
+		}
+	})
+
+	t.Run("persisted_monthly_requests_remaining_budget_enforced_accurately", func(t *testing.T) {
+		t.Parallel()
+		repo := &countingUsageRepo{
+			MemoryRepository: NewMemoryRepository(),
+			dailyTotals:      InferenceUsageTotals{RequestCount: 0, TotalTokens: 0},
+			monthTotals:      InferenceUsageTotals{RequestCount: 24, TotalTokens: 0},
+		}
+		store := newPersistedQuotaStore(repo, "org_mon_rem", nowFn)
+		quota := inferencepool.EffectiveQuota{
+			DailyRequestLimit:   100,
+			MonthlyRequestLimit: 25,
+		}
+		if _, err := store.CheckAndReserve(context.Background(), "acct_mon_rem", quota, 0); err != nil {
+			t.Fatalf("expected 25th monthly request to succeed: %v", err)
+		}
+		_, err := store.CheckAndReserve(context.Background(), "acct_mon_rem", quota, 0)
+		var poolErr *inferencepool.PoolError
+		if !errors.As(err, &poolErr) || poolErr.Code != inferencepool.ErrCodeQuotaExceeded || poolErr.LimitScope != "monthly_requests" {
+			t.Fatalf("expected 26th monthly request to fail with monthly_requests, got %v", err)
+		}
+	})
+
+	t.Run("unexpected_scope_fails_closed_without_conflating_monthly_requests", func(t *testing.T) {
+		t.Parallel()
+		err := persistedQuotaExceededError(999)
+		var poolErr *inferencepool.PoolError
+		if !errors.As(err, &poolErr) || poolErr.Code != inferencepool.ErrCodeQuotaExceeded || poolErr.LimitScope != "unknown" {
+			t.Fatalf("unexpected scope error=%v, want LimitScope=\"unknown\"", err)
+		}
+	})
 }
