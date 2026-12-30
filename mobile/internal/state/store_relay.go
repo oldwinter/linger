@@ -278,28 +278,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		}
 	}
 
-	s.mu.RLock()
-	stillCurrent := s.connGen == myGen && s.selectionCurrentLocked(connCtx)
-	s.mu.RUnlock()
-	if !stillCurrent {
-		err = context.Canceled
-	} else if err = s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); err == nil {
-		err = s.cfg.SetActiveHost(profile.ID)
-	}
-	if err == nil {
-		s.pairingMu.Lock()
-		s.mu.Lock()
-		if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
-			err = context.Canceled
-		} else if tr := client.RelayTransport(); tr != nil {
-			if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
-				s.lastWelcomeInstallSeq = liveSeq
-			}
-		}
-		s.mu.Unlock()
-		s.pairingMu.Unlock()
-	}
-	if err != nil {
+	if err = s.saveRelayPairingProfile(connCtx, myGen, profile, phoneKey.Private, client); err != nil {
 		_ = client.Close()
 		connCancel()
 		sessCancel()
@@ -949,8 +928,10 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		// Never let an old client verify a different computer, or a pending
 		// probe install a client for a withdrawn route.
 		s.selection++
-		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
+		cleanup := s.detachDisconnectLocked()
+		s.mu.Unlock()
 		s.pairingMu.Unlock()
+		s.finishDisconnect(cleanup, true)
 		return nil
 	}
 	prefSeqBefore := s.preferredRouteSaveSeqByHost[hostID]

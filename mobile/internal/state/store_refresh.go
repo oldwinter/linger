@@ -892,6 +892,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if localModels != nil {
 			_ = cs.SaveLocalModelsSnapshot(ctx, localModels.Computer.ComputerID, *localModels)
 		}
+		s.cacheStatsMu.Lock()
 		if st, err := cs.Stats(ctx); err == nil {
 			s.mu.Lock()
 			if s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq && s.outboxSessionLocked().Generation == session.Generation {
@@ -899,6 +900,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			}
 			s.mu.Unlock()
 		}
+		s.cacheStatsMu.Unlock()
 	}
 	// Revalidate supersession and active binding after cache persistence so an
 	// unbound reset or owner change during UpsertRooms never returns nil.

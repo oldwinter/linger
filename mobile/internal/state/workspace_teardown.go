@@ -37,12 +37,14 @@ type workspaceTeardown struct {
 }
 
 type pendingSecretOp struct {
-	hostID      string
-	addedAt     time.Time
-	connGen     uint64
-	secret      string
-	noisePriv   []byte
-	updateProof bool
+	hostID            string
+	addedAt           time.Time
+	connGen           uint64
+	secret            string
+	noisePriv         []byte
+	updateProof       bool
+	closeVerifiedHost bool
+	closePrevKey      config.CredentialBinding
 }
 
 func (t workspaceTeardown) hasWork() bool {
@@ -395,19 +397,34 @@ func (s *AppStore) deferOrFinishTeardownsLocked(teardowns []workspaceTeardown, s
 	return true
 }
 
-func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp) (needPrefsFlush bool) {
+func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp, forClose bool) (needPrefsFlush bool) {
 	if s.cfg == nil || len(ops) == 0 {
 		return false
 	}
+	var closePrevKeys map[string]config.CredentialBinding
 	for _, op := range ops {
-		saved, ok := s.cfg.Host(op.hostID)
-		if !ok || (!op.addedAt.IsZero() && !saved.AddedAt.Equal(op.addedAt)) {
-			continue
-		}
-		if s.cfg.SaveSecret(op.hostID, op.secret) != nil {
+		if s.cfg.SaveSecretIfAddedAt(op.hostID, op.addedAt, op.secret) != nil {
 			continue
 		}
 		if !op.updateProof {
+			continue
+		}
+		nextKey := config.BindCredentials(op.secret, op.noisePriv)
+		if forClose {
+			if !op.closeVerifiedHost {
+				continue
+			}
+			prevKey := op.closePrevKey
+			if updatedPrev, ok := closePrevKeys[op.hostID]; ok {
+				prevKey = updatedPrev
+			}
+			if s.cfg.RememberWorkspaceIfPreviousMatches(op.hostID, op.addedAt, prevKey, nextKey) {
+				if closePrevKeys == nil {
+					closePrevKeys = map[string]config.CredentialBinding{}
+				}
+				closePrevKeys[op.hostID] = nextKey
+				needPrefsFlush = true
+			}
 			continue
 		}
 		s.mu.Lock()
@@ -416,7 +433,7 @@ func (s *AppStore) flushPendingSecretOps(ops []pendingSecretOp) (needPrefsFlush 
 			(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
 			s.connGen == op.connGen && s.identityHostID == op.hostID &&
 			s.phase != PhaseExpired && s.outboxSessionLocked().Verified {
-			s.workspaceKey = config.BindCredentials(op.secret, op.noisePriv)
+			s.workspaceKey = nextKey
 			s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
 			needPrefsFlush = true
 		}
@@ -441,18 +458,18 @@ func (s *AppStore) flushPostDrainEffects() {
 	s.pendingPostDrainNotify = false
 	s.mu.Unlock()
 
+	// Finish closing deferred workspace caches (releasing closingWorkspaceScopes)
+	// strictly BEFORE invoking SecretsBackend.Set hooks so a hook waiting on
+	// Close() can never deadlock in waitAllClosingWorkspaceScopes.
 	for _, td := range teardowns {
 		if td.oldCache != nil {
-			cacheTD := td
-			s.bgWG.Go(func() {
-				_ = s.closeWorkspaceCacheWithPendingScrubs(cacheTD)
-			})
+			_ = s.closeWorkspaceCacheWithPendingScrubs(td)
 		}
 		if td.needsPrefsFlush {
 			needFlush = true
 		}
 	}
-	if s.flushPendingSecretOps(secrets) {
+	if len(secrets) > 0 && s.flushPendingSecretOps(secrets, false) {
 		needFlush = true
 	}
 	if needFlush && s.cfg != nil {
@@ -476,7 +493,9 @@ func (s *AppStore) flushPostDrainEffectsForClose() {
 	for _, td := range teardowns {
 		_ = s.finishWorkspaceTeardownSync(td)
 	}
-	s.flushPendingSecretOps(secrets)
+	if len(secrets) > 0 {
+		s.flushPendingSecretOps(secrets, true)
+	}
 	s.waitAllClosingWorkspaceScopes()
 }
 
@@ -504,12 +523,12 @@ func (s *AppStore) flushConfigPrefsOrDefer() {
 	}
 }
 
-func (s *AppStore) enterOutboxDrainLocked() (unlockDrain func(), relockDrain func()) {
+func (s *AppStore) enterOutboxDrainLocked() (unlockDrain func(), unlockDrainNoFlush func(), relockDrain func()) {
 	s.mu.Lock()
 	s.drainDepth++
 	s.mu.Unlock()
 	drainLocked := true
-	unlockDrain = func() {
+	unlockDrainNoFlush = func() {
 		if drainLocked {
 			s.mu.Lock()
 			if s.drainDepth > 0 {
@@ -518,6 +537,11 @@ func (s *AppStore) enterOutboxDrainLocked() (unlockDrain func(), relockDrain fun
 			s.mu.Unlock()
 			drainLocked = false
 			s.messageDrainMu.Unlock()
+		}
+	}
+	unlockDrain = func() {
+		if drainLocked {
+			unlockDrainNoFlush()
 			s.flushPostDrainEffects()
 		}
 	}
@@ -530,7 +554,7 @@ func (s *AppStore) enterOutboxDrainLocked() (unlockDrain func(), relockDrain fun
 			drainLocked = true
 		}
 	}
-	return unlockDrain, relockDrain
+	return unlockDrain, unlockDrainNoFlush, relockDrain
 }
 
 func (s *AppStore) handleRelayRevoked(hostID string, gen uint64, err error) {

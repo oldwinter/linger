@@ -182,6 +182,7 @@ type AppStore struct {
 	//   messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu -> edgeStreamMu
 	//   retractedEmitMu (pure leaf: guards retractedEmitQueue/Active only; never holds callbacks or other locks)
 	cacheWriteMu                    sync.RWMutex
+	cacheStatsMu                    sync.Mutex
 	outboxMu                        sync.RWMutex
 	outboxUnresolvedAccounting      map[outboxAccountingKey]pendingOutboxAccounting
 	pairingMu                       sync.Mutex
@@ -895,25 +896,33 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 	if cs == nil {
 		return nil
 	}
-	if session != nil {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-	}
-	if err := cs.Clear(ctx); err != nil {
-		return err
-	}
-	s.clearUnresolvedOutboxAccountingForScope(outboxSess.Scope)
-	st, _ := cs.Stats(ctx)
-	s.mu.Lock()
-	if s.cacheStore == cs && s.routineSession == session {
+	var clearErr error
+	func() {
 		if session != nil {
-			session.pages = nil
-			session.retry = nil
+			session.mu.Lock()
+			defer session.mu.Unlock()
 		}
-		s.routines = nil
-		s.cacheStats = st
+		if err := cs.Clear(ctx); err != nil {
+			clearErr = err
+			return
+		}
+		s.cacheStatsMu.Lock()
+		st, _ := cs.Stats(ctx)
+		s.mu.Lock()
+		if s.cacheStore == cs && s.routineSession == session {
+			if session != nil {
+				session.pages = nil
+				session.retry = nil
+			}
+			s.routines = nil
+			s.cacheStats = st
+		}
+		s.mu.Unlock()
+		s.cacheStatsMu.Unlock()
+	}()
+	if clearErr != nil {
+		return clearErr
 	}
-	s.mu.Unlock()
 	s.notify()
 	return nil
 }
@@ -1617,6 +1626,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if err := s.cfg.FlushPrefs(); err != nil {
 		connCancel()
 		sessCancel()
+		clearBridgeClient := false
 		s.mu.Lock()
 		if s.connGen == myGen {
 			s.connectCancel = nil
@@ -1627,10 +1637,13 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.phase = PhaseDisconnected
 			s.sseState = realtime.StateDisconnected
 			s.transientError = api.PresentError(err)
+			clearBridgeClient = true
 		}
 		s.mu.Unlock()
-		s.notifyHTTPClientReady(nil)
-		s.notify()
+		if clearBridgeClient {
+			s.notifyHTTPClientReady(nil)
+			s.notify()
+		}
 		return err
 	}
 
@@ -1692,7 +1705,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				return
 			}
 			s.mu.Unlock()
-			if s.cfg.SaveSecret(hostID, newToken) != nil {
+			if s.cfg.SaveSecretIfAddedAt(hostID, profile.AddedAt, newToken) != nil {
 				return
 			}
 			needFlush := false
@@ -2064,29 +2077,42 @@ func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, pr
 	return true
 }
 
-// disconnectLocked consumes the lock and closes detached resources outside it.
-func (s *AppStore) disconnectLocked() {
+type disconnectCleanup struct {
+	orgCancels    []context.CancelFunc
+	connectCancel context.CancelFunc
+	resumeCancel  context.CancelFunc
+	sessionCancel context.CancelFunc
+	streamCancel  context.CancelFunc
+	client        *api.Client
+	prevTD        workspaceTeardown
+}
+
+// detachDisconnectLocked resets live connection state while holding s.mu and
+// returns detached handles to close outside s.mu and pairingMu.
+func (s *AppStore) detachDisconnectLocked() disconnectCleanup {
 	s.connGen++
 	s.observedAccountID = ""
 	s.observedIdentitySeq = 0
-	orgCancels := s.resetRoomOrgSyncLocked()
+	c := disconnectCleanup{
+		orgCancels:    s.resetRoomOrgSyncLocked(),
+		connectCancel: s.connectCancel,
+		resumeCancel:  s.resumeCancel,
+		sessionCancel: s.connSessionCancel,
+		streamCancel:  s.streamCancel,
+		client:        s.client,
+		prevTD:        s.takeWorkspaceCacheTeardownLocked(),
+	}
 	s.identityHostID = ""
-	connectCancel := s.connectCancel
 	s.connectCancel = nil
-	resumeCancel := s.resumeCancel
 	s.resumeCancel = nil
 	s.resumeEpoch++
 	s.resumeEpochAtomic.Store(s.resumeEpoch)
-	sessionCancel := s.connSessionCancel
 	s.connSessionCancel = nil
 	s.connSessionCtx = nil
-	cancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
 	s.sseStreamGen++
-	client := s.client
 	s.client = nil
-	prevTD := s.takeWorkspaceCacheTeardownLocked()
 	s.resetWorkspaceLocked()
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected
@@ -2097,27 +2123,38 @@ func (s *AppStore) disconnectLocked() {
 	s.lastWelcomeInstallSeq = 0
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
-	s.mu.Unlock()
+	return c
+}
 
-	invokeCancelFuncs(orgCancels)
-	if connectCancel != nil {
-		connectCancel()
+func (s *AppStore) finishDisconnect(c disconnectCleanup, notify bool) {
+	invokeCancelFuncs(c.orgCancels)
+	if c.connectCancel != nil {
+		c.connectCancel()
 	}
-	if resumeCancel != nil {
-		resumeCancel()
+	if c.resumeCancel != nil {
+		c.resumeCancel()
 	}
-	if sessionCancel != nil {
-		sessionCancel()
+	if c.sessionCancel != nil {
+		c.sessionCancel()
 	}
-	if cancel != nil {
-		cancel()
+	if c.streamCancel != nil {
+		c.streamCancel()
 	}
-	if client != nil {
-		_ = client.Close()
+	if c.client != nil {
+		_ = c.client.Close()
 	}
-	_ = s.finishWorkspaceTeardown(prevTD)
+	_ = s.finishWorkspaceTeardown(c.prevTD)
 	s.notifyHTTPClientReady(nil)
-	s.notify()
+	if notify {
+		s.notify()
+	}
+}
+
+// disconnectLocked consumes the lock and closes detached resources outside it.
+func (s *AppStore) disconnectLocked() {
+	c := s.detachDisconnectLocked()
+	s.mu.Unlock()
+	s.finishDisconnect(c, true)
 }
 
 // DiagnosticsText builds a sanitized, shareable diagnostics summary (zero secrets).

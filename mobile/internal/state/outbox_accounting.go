@@ -109,19 +109,6 @@ func (s *AppStore) clearUnresolvedOutboxAccounting(scope string, itemID int64) {
 	s.outboxMu.Unlock()
 }
 
-func (s *AppStore) clearUnresolvedOutboxAccountingForScope(scope string) {
-	if scope == "" {
-		return
-	}
-	s.outboxMu.Lock()
-	for k := range s.outboxUnresolvedAccounting {
-		if k.scope == scope {
-			delete(s.outboxUnresolvedAccounting, k)
-		}
-	}
-	s.outboxMu.Unlock()
-}
-
 // resolvePendingOutboxAccounting completes any unresolved SQLite ACK or attempt
 // accounting barrier for (scope, item.ID) BEFORE drainMessageOutboxItems issues
 // any network preflight GET or POST. If completion fails again, it fails closed

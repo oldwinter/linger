@@ -495,6 +495,19 @@ func (s *AppStore) Close() {
 	s.pendingPostDrainNotify = false
 	stolenSecrets := s.pendingPostDrainSecrets
 	s.pendingPostDrainSecrets = nil
+	if len(stolenSecrets) > 0 && s.cfg != nil {
+		active, activeOK := s.cfg.ActiveHost()
+		verified := s.phase != PhaseExpired && s.outboxSessionLocked().Verified
+		for i := range stolenSecrets {
+			op := &stolenSecrets[i]
+			if verified && activeOK && active.ID == op.hostID &&
+				(op.addedAt.IsZero() || active.AddedAt.Equal(op.addedAt)) &&
+				s.connGen == op.connGen && s.identityHostID == op.hostID {
+				op.closeVerifiedHost = true
+				op.closePrevKey = s.workspaceKey
+			}
+		}
+	}
 	s.mu.Unlock()
 	s.retractedEmitMu.Lock()
 	s.retractedEmitQueue = nil
@@ -509,7 +522,9 @@ func (s *AppStore) Close() {
 	for _, td := range stolenTeardowns {
 		_ = s.finishWorkspaceTeardownSync(td)
 	}
-	s.flushPendingSecretOps(stolenSecrets)
+	if len(stolenSecrets) > 0 {
+		s.flushPendingSecretOps(stolenSecrets, true)
+	}
 	s.waitAllClosingWorkspaceScopes()
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()

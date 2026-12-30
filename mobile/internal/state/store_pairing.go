@@ -319,37 +319,57 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	s.mu.RLock()
 	current := s.selectionCurrentLocked(ctx)
 	s.mu.RUnlock()
-	s.pairingMu.Unlock()
 	if !current {
+		s.pairingMu.Unlock()
 		return context.Canceled
 	}
-	// Run SavePairing strictly outside pairingMu, s.mu, and config.Store.mu so
-	// host preference/secret bridges can re-enter Snapshot/ReplaySession/etc.
-	err := s.cfg.SavePairing(profile, func() error {
+	opGen := s.cfg.BeginHostOp(profile.ID)
+	s.pairingMu.Unlock()
+
+	// Run SavePairingIfOpGen strictly outside pairingMu, s.mu, and config.Store.mu
+	// so host preference/secret bridges can re-enter Snapshot/ReplaySession/etc.
+	err := s.cfg.SavePairingIfOpGen(profile, opGen, func() error {
 		if profile.HasRelayConfig() {
 			if _, err := s.cfg.LoadNoisePrivateKey(profile.ID); err != nil {
 				kp, err := relaytransport.GenerateKeyPair()
 				if err != nil {
 					return err
 				}
-				if err := s.cfg.SaveNoisePrivateKey(profile.ID, kp.Private); err != nil {
+				if err := s.cfg.SaveNoisePrivateKeyIfOpGen(profile.ID, opGen, kp.Private); err != nil {
 					return err
 				}
 			}
 		}
-		return s.cfg.SaveSecret(profile.ID, secret)
+		return s.cfg.SaveSecretIfOpGen(profile.ID, opGen, secret)
 	})
-	// Retire the old session before publishing a new pairing for its ID.
-	// SavePairing can replace the profile even if the credential write fails.
+	// Retire the old session before publishing a new pairing for its ID, only if
+	// this pairing operation is still the latest lifecycle op for profile.ID.
+	// Release pairingMu strictly before finishDisconnect/notify.
+	var (
+		needDisconnect bool
+		cleanup        disconnectCleanup
+		superseded     bool
+	)
 	s.pairingMu.Lock()
 	s.mu.Lock()
-	if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
+	if s.cfg.HostOpGen(profile.ID) != opGen {
+		superseded = true
+		s.mu.Unlock()
+	} else if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
 		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
-		s.disconnectLocked() // consumes s.mu
+		cleanup = s.detachDisconnectLocked()
+		needDisconnect = true
+		s.mu.Unlock()
 	} else {
 		s.mu.Unlock()
 	}
 	s.pairingMu.Unlock()
+	if needDisconnect {
+		s.finishDisconnect(cleanup, true)
+	}
+	if superseded {
+		return context.Canceled
+	}
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err
@@ -357,6 +377,51 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	s.ClearTransientError()
 	s.SetStatusMessage(i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name}))
 	return s.connectHost(ctx, profile.ID, paired)
+}
+
+func (s *AppStore) saveRelayPairingProfile(
+	connCtx context.Context,
+	myGen uint64,
+	profile config.HostProfile,
+	phonePrivateKey []byte,
+	client *api.Client,
+) error {
+	s.pairingMu.Lock()
+	s.mu.RLock()
+	stillCurrent := s.connGen == myGen && s.selectionCurrentLocked(connCtx)
+	s.mu.RUnlock()
+	var opGen uint64
+	if stillCurrent {
+		opGen = s.cfg.BeginHostOp(profile.ID)
+	}
+	s.pairingMu.Unlock()
+	if !stillCurrent {
+		return context.Canceled
+	}
+	if err := s.cfg.SavePairingIfOpGen(profile, opGen, func() error {
+		return s.cfg.SaveNoisePrivateKeyIfOpGen(profile.ID, opGen, phonePrivateKey)
+	}); err != nil {
+		return err
+	}
+	if s.cfg.HostOpGen(profile.ID) != opGen {
+		return context.Canceled
+	}
+	if err := s.cfg.SetActiveHost(profile.ID); err != nil {
+		return err
+	}
+	s.pairingMu.Lock()
+	s.mu.Lock()
+	var err error
+	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) || s.cfg.HostOpGen(profile.ID) != opGen {
+		err = context.Canceled
+	} else if tr := client.RelayTransport(); tr != nil {
+		if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
+			s.lastWelcomeInstallSeq = liveSeq
+		}
+	}
+	s.mu.Unlock()
+	s.pairingMu.Unlock()
+	return err
 }
 
 func (s *AppStore) bestEffortRemoteUnpairInactive(ctx context.Context, host config.HostProfile) {
@@ -629,23 +694,42 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 	s.mu.RLock()
 	valid = s.selectionCurrentLocked(ctx)
 	s.mu.RUnlock()
-	active, ok := s.cfg.ActiveHost()
-	s.pairingMu.Unlock()
 	if !valid {
+		s.pairingMu.Unlock()
 		return context.Canceled
 	}
-	err := s.cfg.RemoveHost(hostID)
+	active, ok := s.cfg.ActiveHost()
+	opGen := s.cfg.BeginHostOp(hostID)
+	s.pairingMu.Unlock()
+
+	err := s.cfg.RemoveHostIfOpGen(hostID, opGen)
+	var (
+		needDisconnect bool
+		cleanup        disconnectCleanup
+		superseded     bool
+	)
 	s.pairingMu.Lock()
 	s.mu.Lock()
-	if err == nil {
-		delete(s.hostProbes, hostID)
-	}
-	if ok && active.ID == hostID {
-		s.disconnectLocked()
+	if s.cfg.HostOpGen(hostID) != opGen {
+		superseded = true
+		s.mu.Unlock()
 	} else {
+		if err == nil {
+			delete(s.hostProbes, hostID)
+		}
+		if ok && active.ID == hostID {
+			cleanup = s.detachDisconnectLocked()
+			needDisconnect = true
+		}
 		s.mu.Unlock()
 	}
 	s.pairingMu.Unlock()
+	if needDisconnect {
+		s.finishDisconnect(cleanup, true)
+	}
+	if superseded {
+		return context.Canceled
+	}
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
 		return err

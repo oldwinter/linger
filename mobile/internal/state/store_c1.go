@@ -638,7 +638,7 @@ func (s *AppStore) drainMessageOutbox(ctx context.Context, session OutboxSession
 }
 
 func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxSession) (int, error) {
-	unlockDrain, relockDrain := s.enterOutboxDrainLocked()
+	unlockDrain, unlockDrainNoFlush, relockDrain := s.enterOutboxDrainLocked()
 	defer unlockDrain()
 
 	if session.Client == nil || session.Cache == nil || !session.Online {
@@ -777,7 +777,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 			alreadyCommitted, pfErr := s.preflightOutboxQuotes(
 				dCtx, callerCtx, session, &item, roomID, &pl,
 				&sendID, &sendCtx, &sendEntry, cleanupSend,
-				unlockDrain, relockDrain, onAck, &pendingNotify, &pendingTeardowns,
+				unlockDrainNoFlush, relockDrain, onAck, &pendingNotify, &pendingTeardowns,
 			)
 			if pfErr != nil {
 				return pfErr
@@ -863,13 +863,14 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	if sent > 0 || err != nil {
 		s.RefreshCacheStats(ctx, session)
 	}
-	// Release messageDrainMu strictly BEFORE running workspace teardowns,
-	// host preference flushes, host callbacks (s.notify / onRetracted), and
-	// Step-2/3 external embeddings so bridges and callbacks never deadlock.
-	unlockDrain()
+	// Release messageDrainMu and finish closing workspace caches strictly BEFORE
+	// flushing deferred post-drain secret/prefs hooks, host callbacks, and
+	// Step-2/3 external embeddings so bridges and Close() never deadlock.
+	unlockDrainNoFlush()
 	for _, td := range pendingTeardowns {
-		_ = s.finishWorkspaceTeardown(td)
+		_ = s.finishWorkspaceTeardownSync(td)
 	}
+	s.flushPostDrainEffects()
 	if sent > 0 || err != nil || pendingNotify {
 		s.notify()
 	}

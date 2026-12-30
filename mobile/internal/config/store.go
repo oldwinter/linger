@@ -3,10 +3,10 @@
 package config
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -469,12 +469,15 @@ type storedHostProfile struct {
 // Store manages saved HostProfiles, AppPreferences, and host secrets.
 type Store struct {
 	mu                     sync.RWMutex
+	prefsIOMu              sync.Mutex
+	secretsIOMu            sync.Mutex
 	prefs                  PreferencesBackend
 	secrets                SecretsBackend
 	hosts                  []HostProfile
 	workspaceProofs        map[string][]byte
 	workspaceProofMigrated map[string]bool
 	legacyWorkspaceProofs  map[string][]byte
+	hostOpGen              map[string]uint64
 	hostsRev               uint64
 	prefsRev               uint64
 	roomOrgsRev            uint64
@@ -711,6 +714,12 @@ func (s *Store) ActiveHost() (HostProfile, bool) {
 
 // UpsertHost inserts or updates a host profile by ID.
 func (s *Store) UpsertHost(profile HostProfile) error {
+	s.prefsIOMu.Lock()
+	defer s.prefsIOMu.Unlock()
+	return s.upsertHostUnderIOMu(profile, 0)
+}
+
+func (s *Store) upsertHostUnderIOMu(profile HostProfile, opGen uint64) error {
 	profile.ID = strings.TrimSpace(profile.ID)
 	profile.PrimaryURL = strings.TrimRight(strings.TrimSpace(profile.PrimaryURL), "/")
 	profile.TailscaleURL = strings.TrimRight(strings.TrimSpace(profile.TailscaleURL), "/")
@@ -750,6 +759,10 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	}
 
 	s.mu.Lock()
+	if !s.hostOpCurrentLocked(profile.ID, opGen) {
+		s.mu.Unlock()
+		return context.Canceled
+	}
 	snap := s.captureHostRollbackLocked()
 	hosts := slices.Clone(s.hosts)
 	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
@@ -785,7 +798,7 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	s.hostsRev++
 	snap.myRev = s.hostsRev
 	s.mu.Unlock()
-	return s.flushHostRollback(snap)
+	return s.flushHostRollbackUnderIOMu(snap)
 }
 
 // UpdateHostRTT atomically updates LastRTTMs on an existing host profile without
@@ -1303,60 +1316,7 @@ func normalizeURLSlice(in []string) []string {
 
 // RemoveHost removes a host profile, clears active host if it matched, and deletes its secret.
 func (s *Store) RemoveHost(id string) error {
-	// Delete any legacy workspace proof strictly outside s.mu BEFORE deselecting
-	// or removing the host record so a storage failure leaves the host intact
-	// for clean retry rather than stranding an orphaned legacy proof on disk.
-	if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
-		return err
-	}
-	// Persist deselection before removing the host list entry. A crash between
-	// writes can leave a saved, disconnected host, but must never select a
-	// different account.
-	s.mu.RLock()
-	wasActive := s.app.ActiveHostID == id
-	s.mu.RUnlock()
-	if wasActive {
-		if err := s.SetActiveHost(""); err != nil {
-			return err
-		}
-	}
-	s.mu.Lock()
-	snap := s.captureHostRollbackLocked()
-	filtered := make([]HostProfile, 0, len(s.hosts))
-	for _, h := range s.hosts {
-		if h.ID != id {
-			filtered = append(filtered, h)
-		}
-	}
-	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
-	delete(nextProofs, id)
-	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
-	delete(nextMigrated, id)
-	nextLegacy := cloneWorkspaceProofs(s.legacyWorkspaceProofs)
-	delete(nextLegacy, id)
-	s.hosts = filtered
-	s.workspaceProofs = nextProofs
-	s.workspaceProofMigrated = nextMigrated
-	s.legacyWorkspaceProofs = nextLegacy
-	s.hostsDirty = true
-	hostOrgPrefix := "host:" + strings.TrimSpace(id)
-	for key := range s.roomOrgs {
-		if key == hostOrgPrefix || strings.HasPrefix(key, hostOrgPrefix+":") {
-			delete(s.roomOrgs, key)
-			s.roomOrgsDirty = true
-			s.roomOrgsRev++
-		}
-	}
-	s.hostsRev++
-	snap.myRev = s.hostsRev
-	s.mu.Unlock()
-	if err := s.flushHostRollback(snap); err != nil {
-		return err
-	}
-	_ = s.secrets.Delete(secretKeyForHost(id))
-	_ = s.secrets.Delete(noiseKeyForHost(id))
-	_ = s.secrets.Delete(pushGrantKeyForHost(id))
-	return nil
+	return s.RemoveHostIfOpGen(id, 0)
 }
 
 type storedPreferences struct {
@@ -1394,17 +1354,7 @@ func (s *Store) SetPreferences(p AppPreferences) error {
 	s.prefsRev++
 	myRev := s.prefsRev
 	s.mu.Unlock()
-	if err := s.FlushPrefs(); err != nil {
-		s.mu.Lock()
-		if s.prefsRev == myRev {
-			s.app = prevApp
-			s.appDirty = prevDirty
-			s.prefsRev++
-		}
-		s.mu.Unlock()
-		return err
-	}
-	return nil
+	return s.flushAppRollback(prevApp, prevDirty, myRev)
 }
 
 // WorldRadioPreferences returns normalized World Radio preferences (with canonical defaults).
@@ -1420,7 +1370,7 @@ func (s *Store) WorldRadioPreferences() WorldRadioPreferences {
 func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) error) (WorldRadioPreferences, error) {
 	var (
 		normalized WorldRadioPreferences
-		prev       WorldRadioPreferences
+		prevApp    AppPreferences
 		prevDirty  bool
 		myRev      uint64
 		mutErr     error
@@ -1436,7 +1386,7 @@ func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) 
 			}
 		}
 		normalized = NormalizeWorldRadioPreferences(current)
-		prev = s.app.WorldRadio
+		prevApp = s.app.Clone()
 		prevDirty = s.appDirty
 		s.app.WorldRadio = normalized.Clone()
 		s.appDirty = true
@@ -1446,14 +1396,7 @@ func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) 
 	if mutErr != nil {
 		return WorldRadioPreferences{}, mutErr
 	}
-	if err := s.FlushPrefs(); err != nil {
-		s.mu.Lock()
-		if s.prefsRev == myRev {
-			s.app.WorldRadio = prev
-			s.appDirty = prevDirty
-			s.prefsRev++
-		}
-		s.mu.Unlock()
+	if err := s.flushAppRollback(prevApp, prevDirty, myRev); err != nil {
 		return WorldRadioPreferences{}, err
 	}
 	return normalized.Clone(), nil
@@ -1461,13 +1404,7 @@ func (s *Store) UpdateWorldRadioPreferences(mutate func(*WorldRadioPreferences) 
 
 // SaveSecret stores the auth secret (Companion Bearer token or Direct session cookie) for hostID.
 func (s *Store) SaveSecret(hostID, secret string) error {
-	if strings.TrimSpace(hostID) == "" {
-		return errors.New("config: host ID is required for secret")
-	}
-	if secret == "" {
-		return s.DeleteSecret(hostID)
-	}
-	return s.secrets.Set(secretKeyForHost(hostID), []byte(secret))
+	return s.SaveSecretIfOpGen(hostID, 0, secret)
 }
 
 // LoadSecret loads the stored auth secret for hostID, or ErrSecretNotFound.
@@ -1484,26 +1421,13 @@ func (s *Store) LoadSecret(hostID string) (string, error) {
 
 // DeleteSecret removes the stored auth secret for hostID.
 func (s *Store) DeleteSecret(hostID string) error {
-	if strings.TrimSpace(hostID) == "" {
-		return nil
-	}
-	return s.secrets.Delete(secretKeyForHost(hostID))
+	return s.DeleteSecretIfOpGen(hostID, 0)
 }
 
 // SaveNoisePrivateKey stores the phone's 32-byte X25519 private key for hostID
 // in the OS keychain / SecretsBackend (never in preferences JSON).
 func (s *Store) SaveNoisePrivateKey(hostID string, privateKey []byte) error {
-	if strings.TrimSpace(hostID) == "" {
-		return errors.New("config: host ID is required for noise private key")
-	}
-	if len(privateKey) == 0 {
-		return s.DeleteNoisePrivateKey(hostID)
-	}
-	if len(privateKey) != 32 {
-		return fmt.Errorf("config: noise private key has %d bytes, want 32", len(privateKey))
-	}
-	encoded := base64.RawURLEncoding.EncodeToString(privateKey)
-	return s.secrets.Set(noiseKeyForHost(hostID), []byte(encoded))
+	return s.SaveNoisePrivateKeyIfOpGen(hostID, 0, privateKey)
 }
 
 // LoadNoisePrivateKey loads the phone's 32-byte X25519 private key for hostID.
@@ -1527,6 +1451,8 @@ func (s *Store) DeleteNoisePrivateKey(hostID string) error {
 	if strings.TrimSpace(hostID) == "" {
 		return nil
 	}
+	s.secretsIOMu.Lock()
+	defer s.secretsIOMu.Unlock()
 	return s.secrets.Delete(noiseKeyForHost(hostID))
 }
 
@@ -1538,6 +1464,8 @@ func (s *Store) SavePushGrant(hostID, grant string) error {
 	if strings.TrimSpace(grant) == "" {
 		return s.DeletePushGrant(hostID)
 	}
+	s.secretsIOMu.Lock()
+	defer s.secretsIOMu.Unlock()
 	return s.secrets.Set(pushGrantKeyForHost(hostID), []byte(strings.TrimSpace(grant)))
 }
 
@@ -1558,6 +1486,8 @@ func (s *Store) DeletePushGrant(hostID string) error {
 	if strings.TrimSpace(hostID) == "" {
 		return nil
 	}
+	s.secretsIOMu.Lock()
+	defer s.secretsIOMu.Unlock()
 	return s.secrets.Delete(pushGrantKeyForHost(hostID))
 }
 
@@ -1566,6 +1496,8 @@ func (s *Store) SaveDevicePushToken(token string) error {
 	if strings.TrimSpace(token) == "" {
 		return s.DeleteDevicePushToken()
 	}
+	s.secretsIOMu.Lock()
+	defer s.secretsIOMu.Unlock()
 	return s.secrets.Set(devicePushTokenKey(), []byte(strings.TrimSpace(token)))
 }
 
@@ -1580,6 +1512,8 @@ func (s *Store) LoadDevicePushToken() (string, error) {
 
 // DeleteDevicePushToken deletes the stored device push token.
 func (s *Store) DeleteDevicePushToken() error {
+	s.secretsIOMu.Lock()
+	defer s.secretsIOMu.Unlock()
 	return s.secrets.Delete(devicePushTokenKey())
 }
 

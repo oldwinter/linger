@@ -652,6 +652,8 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	if session.Cache == nil || s.SessionFor(ctx) != session {
 		return
 	}
+	s.cacheStatsMu.Lock()
+	defer s.cacheStatsMu.Unlock()
 	stats, err := session.Cache.Stats(ctx)
 	if err != nil {
 		return

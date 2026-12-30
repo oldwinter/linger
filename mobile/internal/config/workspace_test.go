@@ -199,8 +199,25 @@ func TestV2R5F6FlushPrefsUnlimitedConvergencePreservesFreshProofAfterFourInterle
 		armed         atomic.Bool
 		hostsSetCount atomic.Int32
 		lockFreeAll   atomic.Bool
+		writersWG     sync.WaitGroup
 	)
 	lockFreeAll.Store(true)
+	waitRevAdvance := func(before uint64) {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			s.mu.RLock()
+			cur := s.hostsRev
+			s.mu.RUnlock()
+			if cur > before {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("timed out waiting for hostsRev to advance past %d", before)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 	prefs.mu.Lock()
 	prefs.onSet = func(key string) {
 		if !armed.Load() || key != prefsHostsKey {
@@ -214,13 +231,29 @@ func TestV2R5F6FlushPrefsUnlimitedConvergencePreservesFreshProofAfterFourInterle
 		n := hostsSetCount.Add(1)
 		switch n {
 		case 1, 2, 3:
-			if _, err := s.UpdateHostRTT(h.ID, int(10+n)); err != nil {
-				t.Errorf("UpdateHostRTT write %d: %v", n, err)
-			}
+			s.mu.RLock()
+			before := s.hostsRev
+			s.mu.RUnlock()
+			writersWG.Add(1)
+			go func(val int) {
+				defer writersWG.Done()
+				if _, err := s.UpdateHostRTT(h.ID, val); err != nil {
+					t.Errorf("UpdateHostRTT write %d: %v", val-10, err)
+				}
+			}(int(10 + n))
+			waitRevAdvance(before)
 		case 4:
-			if err := s.RememberWorkspace(h, freshKey); err != nil {
-				t.Errorf("RememberWorkspace(fresh) write 4: %v", err)
-			}
+			s.mu.RLock()
+			before := s.hostsRev
+			s.mu.RUnlock()
+			writersWG.Add(1)
+			go func() {
+				defer writersWG.Done()
+				if err := s.RememberWorkspace(h, freshKey); err != nil {
+					t.Errorf("RememberWorkspace(fresh) write 4: %v", err)
+				}
+			}()
+			waitRevAdvance(before)
 		}
 	}
 	prefs.mu.Unlock()
@@ -229,6 +262,7 @@ func TestV2R5F6FlushPrefsUnlimitedConvergencePreservesFreshProofAfterFourInterle
 	if err := s.ForgetWorkspaceProofIfMatches(h.ID, oldProof); err != nil {
 		t.Fatalf("ForgetWorkspaceProofIfMatches: %v", err)
 	}
+	writersWG.Wait()
 	armed.Store(false)
 
 	if !lockFreeAll.Load() {
@@ -403,27 +437,34 @@ func TestV2R6P1_3SavePairingDurabilityWhileUpdateHostRTTBlockedAndFails(t *testi
 			t.Fatal("timed out waiting for UpdateHostRTT to enter prefs.Set")
 		}
 
-		// SavePairing MUST NOT skip FlushPrefs() while UpdateHostRTT is blocked.
+		// Launch SavePairing concurrently while UpdateHostRTT is blocked in prefs.Set.
+		// prefsIOMu serializes SavePairing strictly behind UpdateHostRTT without skipping.
 		replacement := orig
 		replacement.PrimaryURL = "https://new.r6p1-3.invalid"
 		replacement.AddedAt = orig.AddedAt.Add(time.Minute)
-		credSaved := false
-		if err := s.SavePairing(replacement, func() error {
-			credSaved = true
-			return s.SaveSecret(replacement.ID, "fresh-cred")
-		}); err != nil {
-			t.Fatalf("SavePairing while UpdateHostRTT blocked: %v", err)
-		}
-		if !credSaved {
-			t.Fatal("expected SavePairing credential callback to run")
-		}
+		var credSaved atomic.Bool
+		saveDone := make(chan error, 1)
+		go func() {
+			saveDone <- s.SavePairing(replacement, func() error {
+				credSaved.Store(true)
+				return s.SaveSecret(replacement.ID, "fresh-cred")
+			})
+		}()
+		time.Sleep(15 * time.Millisecond)
 
-		// Now fail the blocked UpdateHostRTT write: must NOT roll back SavePairing.
+		// Now fail the blocked UpdateHostRTT write: SavePairing acquires prefsIOMu
+		// next and persists its replacement profile durably.
 		close(releaseRTT)
 		if gotErr := <-rttDone; !errors.Is(gotErr, rttErr) {
 			t.Fatalf("UpdateHostRTT err = %v, want %v", gotErr, rttErr)
 		}
+		if err := <-saveDone; err != nil {
+			t.Fatalf("SavePairing while UpdateHostRTT blocked: %v", err)
+		}
 		armed.Store(false)
+		if !credSaved.Load() {
+			t.Fatal("expected SavePairing credential callback to run")
+		}
 
 		live, ok := s.Host(orig.ID)
 		if !ok || live.PrimaryURL != replacement.PrimaryURL {
@@ -487,19 +528,24 @@ func TestV2R6P1_3SavePairingDurabilityWhileUpdateHostRTTBlockedAndFails(t *testi
 
 		replacement := orig
 		replacement.PrimaryURL = "https://fail.r6p1-3b.invalid"
-		credCalled := false
-		saveErr := s.SavePairing(replacement, func() error {
-			credCalled = true
-			return nil
-		})
+		var credCalled atomic.Bool
+		saveDone := make(chan error, 1)
+		go func() {
+			saveDone <- s.SavePairing(replacement, func() error {
+				credCalled.Store(true)
+				return nil
+			})
+		}()
+		time.Sleep(15 * time.Millisecond)
 		close(releaseRTT)
 		<-rttDone
+		saveErr := <-saveDone
 		armed.Store(false)
 
 		if !errors.Is(saveErr, writeErr) {
 			t.Fatalf("R6 P1 #3 regression: SavePairing err = %v, want %v", saveErr, writeErr)
 		}
-		if credCalled {
+		if credCalled.Load() {
 			t.Fatal("R6 P1 #3 regression: SavePairing invoked credential callback despite hosts write failure")
 		}
 	})
@@ -598,5 +644,262 @@ func TestV2R6P2_10UpdateWorldRadioPreferencesPanicUnlocksStoreMu(t *testing.T) {
 	})
 	if err != nil || updated.AutoRoamMinutes != 15 {
 		t.Fatalf("expected subsequent UpdateWorldRadioPreferences to succeed, got updated=%+v err=%v", updated, err)
+	}
+}
+
+func TestV2R7EUpsertHostAndUpdateHostRTTWithConcurrentSetActiveHostNeverDivergeRAMAndDisk(t *testing.T) {
+	t.Parallel()
+
+	t.Run("upsert_host_blocked_with_concurrent_set_active_host", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		orig := HostProfile{
+			ID:         "host_r7e_upsert",
+			Mode:       HostModeDirect,
+			PrimaryURL: "https://old.r7e.invalid",
+			AddedAt:    time.Unix(1700003000, 0).UTC(),
+		}
+		if err := s.UpsertHost(orig); err != nil {
+			t.Fatalf("seed UpsertHost: %v", err)
+		}
+
+		setEntered := make(chan struct{})
+		releaseSet := make(chan struct{})
+		failErr := errors.New("simulated 1-shot hosts Set failure")
+		var blockOnce atomic.Bool
+		blockOnce.Store(true)
+		var armed atomic.Bool
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if armed.Load() && key == prefsHostsKey && blockOnce.CompareAndSwap(true, false) {
+				close(setEntered)
+				<-releaseSet
+				return failErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		replacement := orig
+		replacement.PrimaryURL = "https://new.r7e.invalid"
+		armed.Store(true)
+		upsertDone := make(chan error, 1)
+		go func() {
+			upsertDone <- s.UpsertHost(replacement)
+		}()
+		select {
+		case <-setEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for UpsertHost prefs.Set")
+		}
+
+		activeDone := make(chan error, 1)
+		go func() {
+			activeDone <- s.SetActiveHost(replacement.ID)
+		}()
+		deadline := time.Now().Add(3 * time.Second)
+		for s.Preferences().ActiveHostID != replacement.ID {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for SetActiveHost to stage RAM")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		close(releaseSet)
+		if gotErr := <-upsertDone; !errors.Is(gotErr, failErr) {
+			t.Fatalf("UpsertHost err = %v, want %v", gotErr, failErr)
+		}
+		if err := <-activeDone; err != nil {
+			t.Fatalf("SetActiveHost err = %v, want nil", err)
+		}
+		if err := s.FlushPrefs(); err != nil {
+			t.Fatalf("FlushPrefs: %v", err)
+		}
+		armed.Store(false)
+
+		s.mu.RLock()
+		stillDirty := s.hostsDirty
+		s.mu.RUnlock()
+		if stillDirty {
+			t.Fatal("R7 E regression: hostsDirty remained true after SetActiveHost + FlushPrefs")
+		}
+		ramHost, ok := s.Host(replacement.ID)
+		if !ok || ramHost.PrimaryURL != replacement.PrimaryURL {
+			t.Fatalf("R7 E regression: RAM host mismatch: ok=%v host=%+v", ok, ramHost)
+		}
+		reloaded := NewStore(prefs.inner, secrets)
+		diskHost, ok := reloaded.Host(replacement.ID)
+		if !ok || diskHost.PrimaryURL != replacement.PrimaryURL {
+			t.Fatalf("R7 E regression: RAM/disk diverged: ram=%+v disk=%+v", ramHost, diskHost)
+		}
+		if reloaded.Preferences().ActiveHostID != replacement.ID {
+			t.Fatalf("R7 E regression: ActiveHostID mismatch on disk: %q", reloaded.Preferences().ActiveHostID)
+		}
+	})
+
+	t.Run("update_host_rtt_blocked_with_concurrent_set_active_host", func(t *testing.T) {
+		t.Parallel()
+
+		prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+		secrets := NewMemorySecretsBackend()
+		s := NewStore(prefs, secrets)
+
+		orig := HostProfile{
+			ID:         "host_r7e_rtt",
+			Mode:       HostModeDirect,
+			PrimaryURL: "https://rtt.r7e.invalid",
+			LastRTTMs:  10,
+			AddedAt:    time.Unix(1700003100, 0).UTC(),
+		}
+		if err := s.UpsertHost(orig); err != nil {
+			t.Fatalf("seed UpsertHost: %v", err)
+		}
+
+		setEntered := make(chan struct{})
+		releaseSet := make(chan struct{})
+		failErr := errors.New("simulated 1-shot RTT Set failure")
+		var blockOnce atomic.Bool
+		blockOnce.Store(true)
+		var armed atomic.Bool
+		prefs.mu.Lock()
+		prefs.onSet = func(key string, v any, callInner func() error) error {
+			if armed.Load() && key == prefsHostsKey && blockOnce.CompareAndSwap(true, false) {
+				close(setEntered)
+				<-releaseSet
+				return failErr
+			}
+			return callInner()
+		}
+		prefs.mu.Unlock()
+
+		armed.Store(true)
+		rttDone := make(chan error, 1)
+		go func() {
+			_, err := s.UpdateHostRTT(orig.ID, 77)
+			rttDone <- err
+		}()
+		select {
+		case <-setEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for UpdateHostRTT prefs.Set")
+		}
+
+		activeDone := make(chan error, 1)
+		go func() {
+			activeDone <- s.SetActiveHost(orig.ID)
+		}()
+		deadline := time.Now().Add(3 * time.Second)
+		for s.Preferences().ActiveHostID != orig.ID {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for SetActiveHost to stage RAM")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		close(releaseSet)
+		if gotErr := <-rttDone; !errors.Is(gotErr, failErr) {
+			t.Fatalf("UpdateHostRTT err = %v, want %v", gotErr, failErr)
+		}
+		if err := <-activeDone; err != nil {
+			t.Fatalf("SetActiveHost err = %v, want nil", err)
+		}
+		if err := s.FlushPrefs(); err != nil {
+			t.Fatalf("FlushPrefs: %v", err)
+		}
+		armed.Store(false)
+
+		s.mu.RLock()
+		stillDirty := s.hostsDirty
+		s.mu.RUnlock()
+		if stillDirty {
+			t.Fatal("R7 E regression: hostsDirty remained true after RTT + SetActiveHost")
+		}
+		ramHost, _ := s.Host(orig.ID)
+		reloaded := NewStore(prefs.inner, secrets)
+		diskHost, _ := reloaded.Host(orig.ID)
+		if ramHost.LastRTTMs != 77 || diskHost.LastRTTMs != 77 {
+			t.Fatalf("R7 E regression: RTT RAM/disk diverged: ram=%d disk=%d (want 77)", ramHost.LastRTTMs, diskHost.LastRTTMs)
+		}
+	})
+}
+
+func TestV2R7FLegacyRememberWorkspaceVsForgetWorkspaceProofNeverResurrectsOnDisk(t *testing.T) {
+	t.Parallel()
+
+	prefs := &blockingSetPrefsBackend{inner: NewMemoryPreferencesBackend()}
+	secrets := NewMemorySecretsBackend()
+	s := NewStore(prefs, secrets)
+
+	h := HostProfile{
+		ID:         "host_r7f_legacy",
+		Mode:       HostModeDirect,
+		AccountID:  "acct_r7f",
+		TenantID:   "ten_r7f",
+		PrimaryURL: "https://r7f.invalid",
+		AddedAt:    time.Unix(1700003200, 0).UTC(),
+	}
+	oldKey := BindCredentials("old-token-r7f", nil)
+	legacyKey := workspaceProofKey(h.ID)
+
+	setEntered := make(chan struct{})
+	releaseSet := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+	prefs.mu.Lock()
+	prefs.onSet = func(key string, v any, callInner func() error) error {
+		if key == legacyKey && blockOnce.CompareAndSwap(true, false) {
+			close(setEntered)
+			<-releaseSet
+		}
+		return callInner()
+	}
+	prefs.mu.Unlock()
+
+	remDone := make(chan error, 1)
+	go func() {
+		remDone <- s.RememberWorkspace(h, oldKey)
+	}()
+	select {
+	case <-setEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for legacy RememberWorkspace prefs.Set")
+	}
+
+	forgetDone := make(chan error, 1)
+	go func() {
+		forgetDone <- s.ForgetWorkspaceProof(h.ID)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for s.CanResumeWorkspace(h, oldKey) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ForgetWorkspaceProof to revoke RAM proof")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseSet)
+	if err := <-remDone; err != nil {
+		t.Fatalf("RememberWorkspace: %v", err)
+	}
+	if err := <-forgetDone; err != nil {
+		t.Fatalf("ForgetWorkspaceProof: %v", err)
+	}
+	if err := s.UpsertHost(h); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := s.FlushPrefs(); err != nil {
+		t.Fatalf("FlushPrefs: %v", err)
+	}
+
+	if s.CanResumeWorkspace(h, oldKey) {
+		t.Fatal("R7 F regression: live store allowed resume after ForgetWorkspaceProof raced with legacy RememberWorkspace")
+	}
+	reloaded := NewStore(prefs.inner, secrets)
+	if reloaded.CanResumeWorkspace(h, oldKey) {
+		t.Fatal("R7 F regression: reopened store resurrected revoked legacy proof on disk")
 	}
 }

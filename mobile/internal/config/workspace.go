@@ -261,10 +261,40 @@ func (s *Store) forgetWorkspaceProof(id string, expectedProof []byte, legacyOnly
 	if !changed {
 		return nil
 	}
-	err, hostsWriteFailed := s.flushPrefsDetailed()
+	s.prefsIOMu.Lock()
+	defer s.prefsIOMu.Unlock()
+	return s.flushForgetWorkspaceProofUnderIOMu(id, prevProof, prevMigrated, prevLegacy, prevDirty, hadEmbedded, myRev)
+}
+
+func (s *Store) forgetWorkspaceProofUnderIOMu(id string, expectedProof []byte, legacyOnly bool) error {
+	s.mu.Lock()
+	prevProof := append([]byte(nil), s.workspaceProofs[id]...)
+	prevMigrated := s.workspaceProofMigrated[id]
+	prevLegacy := append([]byte(nil), s.legacyWorkspaceProofs[id]...)
+	prevDirty := s.hostsDirty
+	hadEmbedded := len(prevProof) > 0
+	changed := s.forgetWorkspaceProofLocked(id, expectedProof, legacyOnly)
+	myRev := s.hostsRev
+	s.mu.Unlock()
+	if !changed {
+		return nil
+	}
+	return s.flushForgetWorkspaceProofUnderIOMu(id, prevProof, prevMigrated, prevLegacy, prevDirty, hadEmbedded, myRev)
+}
+
+func (s *Store) flushForgetWorkspaceProofUnderIOMu(
+	id string,
+	prevProof []byte,
+	prevMigrated bool,
+	prevLegacy []byte,
+	prevDirty bool,
+	hadEmbedded bool,
+	myRev uint64,
+) error {
+	err, hostsWriteFailed := s.flushPrefsUnderIOMu()
 	if err != nil && hostsWriteFailed && hadEmbedded {
 		s.mu.Lock()
-		if s.hostsRev == myRev {
+		if s.hostsRev == myRev && !prevDirty {
 			s.workspaceProofs[id] = prevProof
 			if prevMigrated {
 				s.workspaceProofMigrated[id] = true
@@ -276,7 +306,7 @@ func (s *Store) forgetWorkspaceProof(id string, expectedProof []byte, legacyOnly
 			} else {
 				delete(s.legacyWorkspaceProofs, id)
 			}
-			s.hostsDirty = prevDirty
+			s.hostsDirty = false
 			s.removePendingPrefDeleteLocked(workspaceProofKey(id))
 			s.hostsRev++
 		}
@@ -289,20 +319,7 @@ func (s *Store) forgetWorkspaceProof(id string, expectedProof []byte, legacyOnly
 // barrier. An interrupted replacement can never combine a new endpoint with
 // an old credential. A new successful pairing clears the barrier.
 func (s *Store) SavePairing(h HostProfile, saveCredential func() error) error {
-	key := "linger.pairing.pending." + h.ID
-	if err := s.prefs.Set(key, true); err != nil {
-		return err
-	}
-	if err := s.ForgetWorkspaceProof(h.ID); err != nil {
-		return err
-	}
-	if err := s.UpsertHost(h); err != nil {
-		return err
-	}
-	if err := saveCredential(); err != nil {
-		return err
-	}
-	return s.prefs.Delete(key)
+	return s.SavePairingIfOpGen(h, 0, saveCredential)
 }
 
 func (s *Store) PairingComplete(id string) bool {

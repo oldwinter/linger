@@ -306,7 +306,7 @@ func (s *AppStore) preflightOutboxQuotes(
 	sendCtx *context.Context,
 	sendEntry **inFlightSend,
 	cleanupSend func(),
-	unlockDrain func(),
+	unlockDrainNoFlush func(),
 	relockDrain func(),
 	onAck func(cache.OutboxItem),
 	pendingNotify *bool,
@@ -427,8 +427,7 @@ func (s *AppStore) preflightOutboxQuotes(
 			}
 			checkedOK[targetID] = true
 		}
-		isCallerCancel := firstCheckErr != nil &&
-			(errors.Is(firstCheckErr, context.Canceled) || errors.Is(firstCheckErr, context.DeadlineExceeded))
+		isCallerCancel := firstCheckErr != nil && (callerCtx.Err() != nil || dCtx.Err() != nil)
 		if len(pendingEffects) > 0 {
 			cleanupSend()
 			var (
@@ -474,7 +473,11 @@ func (s *AppStore) preflightOutboxQuotes(
 					accountedErr = outboxAttemptAccountedError{err: firstCheckErr, exhausted: exhausted}
 				}
 			}
-			unlockDrain()
+			// Release messageDrainMu and finish closing the expired workspace cache
+			// (releasing closingWorkspaceScopes) strictly BEFORE flushing deferred
+			// post-drain secret/prefs hooks so a secrets.Set hook waiting on Close()
+			// can never deadlock on waitAllClosingWorkspaceScopes.
+			unlockDrainNoFlush()
 			if teardown.hasWork() {
 				preCloseErr := s.finishWorkspaceTeardownSync(teardown)
 				for i := range pendingEffects {
@@ -487,6 +490,7 @@ func (s *AppStore) preflightOutboxQuotes(
 					}
 				}
 			}
+			s.flushPostDrainEffects()
 			for _, eff := range pendingEffects {
 				s.runRetractionPostLockEffects(eff)
 			}

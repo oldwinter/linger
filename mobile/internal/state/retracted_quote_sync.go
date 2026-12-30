@@ -720,6 +720,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 		s.cacheWriteMu.Unlock()
 
 		if !phase2Aborted {
+			s.cacheStatsMu.Lock()
 			if stats, err := cs.Stats(phase2ScrubCtx); err == nil {
 				s.mu.Lock()
 				if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
@@ -727,6 +728,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 				}
 				s.mu.Unlock()
 			}
+			s.cacheStatsMu.Unlock()
 		}
 	}
 
