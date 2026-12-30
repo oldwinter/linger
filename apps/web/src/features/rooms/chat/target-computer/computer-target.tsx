@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { normalizeComputerTargets } from "@/features/teamhub/teamhub-agent-client";
 import { useTranslation } from "@/i18n/use-translation";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import {
@@ -53,8 +54,8 @@ export function useDraftComputer(scope: RoomDraftScope) {
 
 export function useComputerTarget({
   scope,
-  id,
-  computers,
+  id: targetId,
+  computers: inventory,
   unavailable,
   hasFiles,
   directComputerId,
@@ -70,6 +71,12 @@ export function useComputerTarget({
 }) {
   const { language } = useTranslation();
   const copy = computerCopy(language);
+  const id =
+    typeof targetId === "string" && targetId.trim() ? targetId : undefined;
+  const computers = useMemo(
+    () => (inventory == null ? undefined : normalizeComputerTargets(inventory)),
+    [inventory],
+  );
   const [open, setOpen] = useState(false);
   const [review, setReview] = useState(false);
   const scopeKey = useMemo(
@@ -200,13 +207,17 @@ export function useComputerTarget({
   };
 }
 
-export function shortId(id: string, computers: readonly Computer[] = []) {
+export function shortId(id: unknown, computers: readonly Computer[] = []) {
+  if (typeof id !== "string" || !id.trim()) return "";
   let size = 8;
   while (
     size < id.length &&
+    Array.isArray(computers) &&
     computers.some(
       (item) =>
-        item.computer_id !== id && item.computer_id.endsWith(id.slice(-size)),
+        typeof item?.computer_id === "string" &&
+        item.computer_id !== id &&
+        item.computer_id.endsWith(id.slice(-size)),
     )
   )
     size++;

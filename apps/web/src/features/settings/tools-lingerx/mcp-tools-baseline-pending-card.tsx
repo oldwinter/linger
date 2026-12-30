@@ -24,6 +24,8 @@ import {
   formatChangeLabels,
   formatLocalizedDiffSummary,
   formatRiskTags,
+  normalizeDiff,
+  reviewableServers,
   toCliActionView,
   type McpToolBaselineDiffEntry,
   type McpToolBaselinePendingView,
@@ -50,8 +52,14 @@ function DiffToolGroup({
         {entries.map((entry) => {
           const riskTags = formatRiskTags(t, entry);
           const changeLabels = formatChangeLabels(t, entry);
-          const beforeText = entry.before_summary?.trim() || "";
-          const afterText = entry.after_summary?.trim() || "";
+          const beforeText =
+            typeof entry.before_summary === "string"
+              ? entry.before_summary.trim()
+              : "";
+          const afterText =
+            typeof entry.after_summary === "string"
+              ? entry.after_summary.trim()
+              : "";
           return (
             <li
               className="rounded-lg border border-border/80 bg-background px-2.5 py-2 text-xs"
@@ -280,11 +288,12 @@ export function McpToolsBaselinePendingCard({
   };
 }) {
   const t = useT();
-  if (pending.length === 0) return null;
+  const servers = reviewableServers(pending);
+  if (servers.length === 0) return null;
 
   return (
     <SettingsCard>
-      {pending.map((item) => {
+      {servers.map((item) => {
         const storedNotice =
           noticeByKey[baselineNoticeKey(displayedComputerId, item.server_key)];
         const notice =
@@ -298,7 +307,8 @@ export function McpToolsBaselinePendingCard({
           rejectingTarget?.computerId === displayedComputerId &&
           rejectingTarget?.serverKey === item.server_key;
         const busy = preparingApproval || rejecting || confirmPending;
-        const isInitial = Boolean(item.diff.initial_unverified);
+        const diff = normalizeDiff(item.diff);
+        const isInitial = diff.initial_unverified;
 
         return (
           <div
@@ -311,9 +321,7 @@ export function McpToolsBaselinePendingCard({
                 <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-(--app-status-warning-surface) text-(--app-status-warning-text)">
                   <Icon
                     icon={
-                      item.diff.exempt_claim_count > 0
-                        ? Alert02Icon
-                        : ShieldKeyIcon
+                      diff.exempt_claim_count > 0 ? Alert02Icon : ShieldKeyIcon
                     }
                     size={15}
                   />
@@ -321,7 +329,9 @@ export function McpToolsBaselinePendingCard({
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-medium text-sm text-foreground [overflow-wrap:anywhere]">
-                      {item.display_name}
+                      {typeof item.display_name === "string"
+                        ? item.display_name
+                        : item.server_id}
                     </span>
                     <SettingsStatusBadge
                       tone={item.rejected ? "danger" : "warning"}
@@ -335,7 +345,7 @@ export function McpToolsBaselinePendingCard({
                     className="text-xs text-muted-foreground [overflow-wrap:anywhere]"
                     data-testid={`mcp-baseline-summary-${item.server_id}`}
                   >
-                    {formatLocalizedDiffSummary(t, item.diff)}
+                    {formatLocalizedDiffSummary(t, diff)}
                   </p>
                 </div>
               </div>
@@ -409,17 +419,17 @@ export function McpToolsBaselinePendingCard({
 
             <div className="space-y-2.5">
               <DiffToolGroup
-                entries={item.diff.added ?? []}
+                entries={diff.added ?? []}
                 heading={t(bm.addedHeading)}
                 kind="added"
               />
               <DiffToolGroup
-                entries={item.diff.modified ?? []}
+                entries={diff.modified ?? []}
                 heading={t(bm.changedHeading)}
                 kind="modified"
               />
               <DiffToolGroup
-                entries={item.diff.removed ?? []}
+                entries={diff.removed ?? []}
                 heading={t(bm.removedHeading)}
                 kind="removed"
               />

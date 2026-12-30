@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type { CliActionConfirmationView } from "@/features/rooms/cards/cli-action-confirmation";
@@ -16,6 +17,73 @@ export type McpToolBaselinePendingView =
   components["schemas"]["McpToolBaselinePendingView"];
 export type McpToolsBaselineApprovalConfirmationView =
   components["schemas"]["McpToolsBaselineApprovalConfirmationView"];
+
+function hasText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function reviewableServers(
+  pending: readonly McpToolBaselinePendingView[] | undefined,
+) {
+  const servers: readonly McpToolBaselinePendingView[] = Array.isArray(pending)
+    ? pending
+    : [];
+  return servers.filter(
+    (item) =>
+      isRecord(item) &&
+      hasText(item.server_key) &&
+      hasText(item.server_id) &&
+      hasText(item.pending_digest),
+  );
+}
+
+function diffEntries(entries: McpToolBaselineDiffEntry[] | undefined) {
+  return Array.isArray(entries)
+    ? entries.filter((tool) => isRecord(tool) && hasText(tool.name))
+    : [];
+}
+
+export function normalizeDiff(
+  diff: McpToolBaselineDiff | null | undefined,
+): McpToolBaselineDiff {
+  return {
+    initial_unverified: diff?.initial_unverified === true,
+    added: diffEntries(diff?.added),
+    modified: diffEntries(diff?.modified),
+    removed: diffEntries(diff?.removed),
+    high_risk_count:
+      typeof diff?.high_risk_count === "number" ? diff.high_risk_count : 0,
+    exempt_claim_count:
+      typeof diff?.exempt_claim_count === "number"
+        ? diff.exempt_claim_count
+        : 0,
+    plain_summary:
+      typeof diff?.plain_summary === "string" ? diff.plain_summary : "",
+  };
+}
+
+export function normalizeBaselines(
+  data: LocalMcpToolsBaselinesView,
+): LocalMcpToolsBaselinesView {
+  return {
+    ...data,
+    approved: Array.isArray(data?.approved)
+      ? data.approved.filter(isRecord)
+      : [],
+    ...(isRecord(data) && "baselines" in data && Array.isArray(data.baselines)
+      ? { baselines: data.baselines.filter(isRecord) }
+      : {}),
+    pending: reviewableServers(data?.pending).map((item) => ({
+      ...item,
+      display_name: hasText(item.display_name)
+        ? item.display_name
+        : "server_label" in item && hasText(item.server_label)
+          ? item.server_label
+          : item.server_id,
+      diff: normalizeDiff(item.diff),
+    })),
+  };
+}
 
 export interface PendingConfirmationDialogState {
   readonly computerId: string;
@@ -149,7 +217,14 @@ export function formatRiskTags(
     seen.add(label);
     tags.push({ label, high: true });
   }
-  for (const reason of entry.risk_reasons ?? []) {
+  for (const reason of Array.isArray(entry.risk_reasons)
+    ? entry.risk_reasons
+    : []) {
+    if (
+      typeof reason !== "string" ||
+      !Object.hasOwn(RISK_REASON_MESSAGES, reason)
+    )
+      continue;
     const msg = RISK_REASON_MESSAGES[reason];
     if (!msg) continue;
     const label = t(msg);
@@ -168,7 +243,11 @@ export function formatChangeLabels(
   entry: McpToolBaselineDiffEntry,
 ): readonly string[] {
   const labels: string[] = [];
-  for (const kind of entry.change_kinds ?? []) {
+  for (const kind of Array.isArray(entry.change_kinds)
+    ? entry.change_kinds
+    : []) {
+    if (typeof kind !== "string" || !Object.hasOwn(CHANGE_KIND_MESSAGES, kind))
+      continue;
     const msg = CHANGE_KIND_MESSAGES[kind];
     if (!msg) continue;
     const label = t(msg);
@@ -184,8 +263,9 @@ export function formatChangeLabels(
  */
 export function formatLocalizedDiffSummary(
   t: Translate,
-  diff: McpToolBaselineDiff,
+  input: McpToolBaselineDiff | null | undefined,
 ): string {
+  const diff = input ?? normalizeDiff(null);
   const addedCount = diff.added?.length ?? 0;
   const modifiedCount = diff.modified?.length ?? 0;
   const removedCount = diff.removed?.length ?? 0;
@@ -229,7 +309,15 @@ export function toCliActionView(
   raw: McpToolsBaselineApprovalConfirmationView["cli_action_confirmation"],
   isInitial: boolean,
 ): CliActionConfirmationView {
-  const rawDiff = raw.frozen_diff ?? [];
+  const rawDiff = Array.isArray(raw.frozen_diff)
+    ? raw.frozen_diff.filter(
+        (item) =>
+          isRecord(item) &&
+          hasText(item.field) &&
+          (item.before == null || typeof item.before === "string") &&
+          (item.after == null || typeof item.after === "string"),
+      )
+    : [];
   const hasReviewType = rawDiff.some(
     (item) => item.field.trim().toLowerCase() === "review_type",
   );
@@ -245,14 +333,20 @@ export function toCliActionView(
   return {
     action_code: raw.action_code,
     action_digest: raw.action_digest,
-    ...(raw.agent_rationale ? { agent_rationale: raw.agent_rationale } : {}),
+    ...(hasText(raw.agent_rationale)
+      ? { agent_rationale: raw.agent_rationale }
+      : {}),
     can_remember: false,
-    ...(raw.command_preview ? { command_preview: raw.command_preview } : {}),
+    ...(hasText(raw.command_preview)
+      ? { command_preview: raw.command_preview }
+      : {}),
     domain: raw.domain,
     ...(frozenDiff.length > 0 ? { frozen_diff: frozenDiff } : {}),
-    ...(raw.risk_flags ? { risk_flags: raw.risk_flags } : {}),
-    risk_level: raw.risk_level,
-    ...(raw.target_summary ? { target_summary: raw.target_summary } : {}),
+    ...(Array.isArray(raw.risk_flags) ? { risk_flags: raw.risk_flags } : {}),
+    risk_level: raw.risk_level === "high" ? "high" : "critical",
+    ...(hasText(raw.target_summary)
+      ? { target_summary: raw.target_summary }
+      : {}),
   };
 }
 
@@ -274,7 +368,7 @@ export function pruneNoticesForComputer(
 ): Readonly<Record<string, ServerNotice>> {
   const prefix = `${computerId}:`;
   const activePendingDigestByKey = new Map(
-    (latest?.pending ?? []).map((item) => [
+    reviewableServers(latest?.pending).map((item) => [
       item.server_key,
       item.pending_digest,
     ]),

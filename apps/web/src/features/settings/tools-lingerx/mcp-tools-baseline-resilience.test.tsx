@@ -143,6 +143,8 @@ describe("MCP baseline review", () => {
       ...confirmation,
       cli_action_confirmation: {
         ...confirmation.cli_action_confirmation,
+        risk_level: null,
+        risk_flags: {},
         frozen_diff: [
           null,
           { field: 1 },
@@ -186,6 +188,35 @@ describe("MCP baseline review", () => {
     doubleClick(await screen.findByTestId("mcp-baseline-reject-library"));
     expect(await screen.findByText("Kept blocked")).toBeVisible();
     expect(api.requestsTo("POST", reject)).toHaveLength(1);
+  });
+
+  it("blocks opposing actions until a failed decision settles", async () => {
+    const api = renderReview();
+    const trust = await screen.findByTestId("mcp-baseline-approve-library");
+    const block = screen.getByTestId("mcp-baseline-reject-library");
+    act(() => {
+      trust.click();
+      block.click();
+    });
+    const confirm = await screen.findByRole("button", {
+      name: "Confirm and trust",
+    });
+    expect(api.requestsTo("POST", reject)).toHaveLength(0);
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    api.on("POST", respond, () => teamHubErrorResponse(500, "INTERNAL_ERROR"));
+    act(() => {
+      confirm.click();
+      cancel.click();
+    });
+    expect(
+      await screen.findByText(/Could not update tool trust/),
+    ).toBeVisible();
+    expect(api.requestsTo("POST", respond)).toHaveLength(1);
+    api.on("POST", respond, () => ({ card: { status: "denied" } }));
+    await waitFor(() => expect(cancel).toBeEnabled());
+    fireEvent.click(cancel);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.requestsTo("POST", respond)).toHaveLength(2);
   });
 
   it("sanitizes the inventory returned by rejection", async () => {

@@ -1,4 +1,5 @@
 import { Cancel01Icon, SparklesIcon } from "@hugeicons/core-free-icons";
+import { isRecord } from "@linger/service-kit";
 import {
   queryOptions,
   useMutation,
@@ -17,6 +18,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubDecideWikiProposalResponse,
   TeamHubWikiProposal,
+  TeamHubWikiProposalListResponse,
   TeamHubWikiProposalStatus,
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale, translate } from "@/i18n/language";
@@ -45,6 +47,28 @@ export function wikiProposalsQueryKey(
   return ["teamhub", tenantId, "personal-wiki", "proposals", status] as const;
 }
 
+function reviewableProposals(data: TeamHubWikiProposalListResponse) {
+  const raw = Array.isArray(data?.items) ? data.items : [];
+  const items = raw.filter(
+    (item) =>
+      isRecord(item) &&
+      typeof item.id === "string" &&
+      item.id.trim().length > 0 &&
+      typeof item.page_key === "string" &&
+      item.page_key.trim().length > 0,
+  );
+  const reported = data?.pending_count;
+  return {
+    items,
+    pending_count:
+      items.length === raw.length &&
+      Number.isSafeInteger(reported) &&
+      reported >= 0
+        ? reported
+        : items.length,
+  };
+}
+
 export function wikiProposalsQueryOptions(
   client: TeamHubClient,
   tenantId: string,
@@ -62,6 +86,7 @@ export function wikiProposalsQueryOptions(
         }),
       ),
     queryKey: wikiProposalsQueryKey(tenantId, status),
+    select: reviewableProposals,
     staleTime: 30_000,
   });
 }
@@ -75,11 +100,7 @@ export function usePendingWikiProposalsCount(tenantId: string): number {
   const query = useQuery(
     wikiProposalsQueryOptions(client, tenantId, "pending"),
   );
-  const items = Array.isArray(query.data?.items) ? query.data.items : [];
-  const reported = query.data?.pending_count;
-  return typeof reported === "number" && Number.isFinite(reported)
-    ? reported
-    : items.length;
+  return query.data?.pending_count ?? 0;
 }
 
 function proposalKindMessage(kind: string | undefined) {
@@ -389,16 +410,8 @@ function WikiProposalsPanelContent({
     });
   }
 
-  const rawItems = Array.isArray(proposalsQuery.data?.items)
-    ? proposalsQuery.data.items
-    : [];
-  const pendingItems = Array.isArray(pendingQuery.data?.items)
-    ? pendingQuery.data.items
-    : [];
-  const pendingCount =
-    typeof pendingQuery.data?.pending_count === "number"
-      ? pendingQuery.data.pending_count
-      : pendingItems.length;
+  const rawItems = proposalsQuery.data?.items ?? [];
+  const pendingCount = pendingQuery.data?.pending_count ?? 0;
 
   const shouldHide =
     statusFilter === "pending" &&
@@ -523,8 +536,7 @@ function WikiProposalsPanelContent({
       {visibleItems.length > 0 ? (
         <ul className="mt-3 space-y-2.5">
           {visibleItems.map((proposal) => {
-            const pageKey =
-              typeof proposal.page_key === "string" ? proposal.page_key : "";
+            const pageKey = proposal.page_key;
             const normalizedKey = normalizeWikiSearchKey(pageKey);
             const targetHref = pageHrefs?.get(normalizedKey);
             const proposerLabel = safeProposerLabel(
