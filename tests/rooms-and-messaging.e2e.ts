@@ -524,6 +524,204 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     expect(afterRetryDiag.alertTexts, retryContext).toEqual([]);
   });
 
+  test("recovers from an immediate reload after outbox persistence before POST reaches TeamHub", async ({
+    app,
+    authenticatedTeamhub,
+    browser,
+    screen,
+  }) => {
+    const messageText = "Immediate reload pre-POST outbox recovery";
+    const membersPath = new RegExp(
+      `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/members$`,
+    );
+    const messagesPath = new RegExp(
+      `^/v0/rooms/${MOCK_PRIMARY_ROOM_ID}/messages$`,
+    );
+
+    const primaryRoom = authenticatedTeamhub.rooms.find(
+      (room) => room.id === MOCK_PRIMARY_ROOM_ID,
+    );
+    if (!primaryRoom) {
+      throw new Error(`Missing mock room ${MOCK_PRIMARY_ROOM_ID}`);
+    }
+    primaryRoom.supports_membership_review = false;
+
+    let resolveInitialMembers!: () => void;
+    const initialMembersLoaded = new Promise<void>((resolve) => {
+      resolveInitialMembers = resolve;
+    });
+    let awaitingPrePostMembers = false;
+    let interceptedPrePostMembers = false;
+    let resolvePrePostMembers!: () => void;
+    const prePostMembersReached = new Promise<void>((resolve) => {
+      resolvePrePostMembers = resolve;
+    });
+    let releasePrePostMembers!: () => void;
+    const prePostMembersReleased = new Promise<void>((resolve) => {
+      releasePrePostMembers = resolve;
+    });
+
+    authenticatedTeamhub.override(
+      "GET",
+      membersPath,
+      async (_req, dispatch) => {
+        if (!awaitingPrePostMembers || interceptedPrePostMembers) {
+          const response = dispatch();
+          resolveInitialMembers();
+          return response;
+        }
+        interceptedPrePostMembers = true;
+        resolvePrePostMembers();
+        await prePostMembersReleased;
+        return { abort: true };
+      },
+    );
+
+    await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
+    await expect(
+      screen.getByText(
+        "Release checklist is ready for review before cutting the tag.",
+      ),
+    ).toBeVisible({ timeout: 10_000 });
+    await initialMembersLoaded;
+
+    const composer = browser.locator('[aria-label="Message Room"]');
+    await composer.tap();
+    await composer.pressSequentially(messageText);
+
+    awaitingPrePostMembers = true;
+    await screen.getByRole("button", "Send message").tap();
+
+    // Pause during legacy pre-POST GET /members: durable IDB outbox is already
+    // persisted while POST /messages has not yet reached MockTeamHub.
+    await withRoomDeliveryDiagnostics(
+      "pre-POST immediate reload gate wait",
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+      async () => {
+        await expect(
+          browser.locator("main article").getByText(messageText),
+        ).toBeVisible();
+        await prePostMembersReached;
+      },
+    );
+
+    const preReloadOutboxCount = await browser.evaluate(
+      () =>
+        new Promise<number>((resolve, reject) => {
+          const open = indexedDB.open("linger-room-message-outbox-v1", 2);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const tx = db.transaction("message-intents", "readonly");
+            const req = tx.objectStore("message-intents").count();
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+              const count = req.result;
+              db.close();
+              resolve(count);
+            };
+          };
+        }),
+    );
+    const preReloadPostCount = authenticatedTeamhub.requestsTo(
+      "POST",
+      messagesPath,
+    ).length;
+    expect(
+      preReloadOutboxCount,
+      `expected durable outbox row before pre-POST reload (postCount=${preReloadPostCount})`,
+    ).toBe(1);
+    expect(
+      preReloadPostCount,
+      `expected 0 POST /messages before pre-POST reload (outboxCount=${preReloadOutboxCount})`,
+    ).toBe(0);
+
+    primaryRoom.supports_membership_review = true;
+    try {
+      await browser.reload();
+    } finally {
+      releasePrePostMembers();
+    }
+
+    const alertBanner = browser.locator('main article [role="alert"]');
+    const retryButton = browser.locator(
+      'main article [role="alert"] button[aria-label="Retry"]',
+    );
+    await withRoomDeliveryDiagnostics(
+      "pre-POST post-reload unknown alert wait",
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+      async () => {
+        await expect(
+          alertBanner.getByText("It may have sent", { exact: false }),
+        ).toBeVisible();
+        await expect(retryButton).toBeVisible();
+      },
+    );
+
+    const beforeRetryDiag = await collectRoomDeliveryDiagnostics(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
+    const beforeRetryContext = `pre-POST post-reload diagnostics: ${JSON.stringify(beforeRetryDiag)}`;
+    expect(beforeRetryDiag.postCount, beforeRetryContext).toBe(0);
+    expect(beforeRetryDiag.persistedRoomMessageCount, beforeRetryContext).toBe(
+      0,
+    );
+    expect(
+      beforeRetryDiag.persistedMatchingArticleCount,
+      beforeRetryContext,
+    ).toBe(0);
+    expect(beforeRetryDiag.allMatchingArticleCount, beforeRetryContext).toBe(1);
+    expect(beforeRetryDiag.alertTexts.length, beforeRetryContext).toBe(1);
+    expect(beforeRetryDiag.alertTexts[0], beforeRetryContext).toContain(
+      "It may have sent",
+    );
+
+    await retryButton.tap();
+
+    const persistedArticle = browser
+      .locator("main article[data-message-id]")
+      .getByText(messageText);
+    await withRoomDeliveryDiagnostics(
+      "pre-POST explicit retry settlement wait",
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+      async () => {
+        await expect(browser.locator('main [role="alert"]')).toHaveCount(0);
+        await expect(
+          browser.locator("main article").getByText(messageText),
+        ).toHaveCount(1);
+        await expect(persistedArticle).toBeVisible();
+      },
+    );
+
+    const afterRetryDiag = await collectRoomDeliveryDiagnostics(
+      browser,
+      authenticatedTeamhub,
+      MOCK_PRIMARY_ROOM_ID,
+      messageText,
+    );
+    const retryContext = `pre-POST explicit retry diagnostics: ${JSON.stringify(afterRetryDiag)}`;
+    expect(afterRetryDiag.postCount, retryContext).toBe(1);
+    expect(new Set(afterRetryDiag.postIdempotencyKeys).size, retryContext).toBe(
+      1,
+    );
+    expect(afterRetryDiag.persistedRoomMessageCount, retryContext).toBe(1);
+    expect(afterRetryDiag.persistedMatchingArticleCount, retryContext).toBe(1);
+    expect(afterRetryDiag.allMatchingArticleCount, retryContext).toBe(1);
+    expect(afterRetryDiag.alertTexts, retryContext).toEqual([]);
+  });
+
   test("pins a message, jumps to it from Pinned messages, and unpins it", async ({
     app,
     browser,
