@@ -113,6 +113,9 @@ var bannedGitLongFlags = []string{
 	"--notes",
 	"--show-notes",
 	"--standard-notes",
+	"--remerge-diff",
+	"--diff-merges",
+	"--alternate-refs",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -340,6 +343,9 @@ var gitPrecheckConfig = []string{
 	"diff.submodule=short", "status.submoduleSummary=false", "diff.ignoreSubmodules=all",
 	"blame.ignoreRevsFile=", "mailmap.file=", "mailmap.blob=", "log.mailmap=false",
 	"core.notesRef=", "notes.displayRef=",
+	"log.diffMerges=none", "merge.default=", "merge.tool=",
+	"core.alternateRefsCommand=", "core.alternateRefsPrefixes=",
+	"attr.tree=", "diff.renameLimit=1000", "grep.fallbackToNoIndex=false",
 	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
 	"core.quotePath=false",
 }

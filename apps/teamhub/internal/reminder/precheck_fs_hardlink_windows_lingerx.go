@@ -87,3 +87,14 @@ func isPrecheckReparsePoint(target string, info os.FileInfo) bool {
 	}
 	return byHandle.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
+
+func precheckVerifyRegularSingleLinkControlFile(target string, info os.FileInfo) bool {
+	if info == nil || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(target, info) || !info.Mode().IsRegular() {
+		return false
+	}
+	links, err := precheckFileLinkCount(target, info)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return err == nil && links == 1
+}

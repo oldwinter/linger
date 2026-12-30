@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -205,10 +206,10 @@ func collectGitLineageRenameFlags(inv parsedReadOnlyGitInvocation) (flags []stri
 // all-parent BFS rename/copy lineage audit starting from repoRelSlash across
 // the exact commit selector. Unlike single-pathspec `git log --follow`, which
 // mutates one pathspec along whichever parent branch is visited first, this
-// visits every parent branch of merges (`--full-history -m`) and inspects each
-// candidate commit with `git diff-tree --stdin -m --diff-filter=RC` so no
-// protected historical source file can hide behind a dual-branch rename merge
-// or traversal-order flag.
+// visits every parent branch of merges (`--full-history --diff-merges=separate`)
+// and inspects each candidate commit with `git diff-tree --stdin -r -m --diff-filter=RC`
+// so no protected historical source file can hide behind a dual-branch rename
+// merge, subdirectory rename, renameLimit asymmetry, or traversal-order flag.
 func inspectConfinedGitAllParentLineage(
 	runCtx, parentCtx context.Context,
 	execPath string,
@@ -283,7 +284,7 @@ func scanConfinedGitPathAllParentCommits(
 	env []string,
 	topLevel string,
 ) (safe bool, validRecords int, candidateCommits []string, timedOut, canceled bool) {
-	probeArgs := []string{"log", "--full-history", "-m", "--format=%x1e%H", "--raw", "--no-abbrev", "-z"}
+	probeArgs := []string{"log", "--full-history", "--diff-merges=separate", "--format=%x1e%H", "--raw", "--no-abbrev", "-z"}
 	probeArgs = append(probeArgs, refFlags...)
 	probeArgs = append(probeArgs, leadRevs...)
 	probeArgs = append(probeArgs, "--", curPath)
@@ -434,6 +435,17 @@ func scanConfinedGitPathAllParentCommits(
 	}
 }
 
+type nonEmptyStderrWriter struct {
+	nonEmpty atomic.Bool
+}
+
+func (w *nonEmptyStderrWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.nonEmpty.Store(true)
+	}
+	return len(p), nil
+}
+
 func scanConfinedGitDiffTreeRenameEdges(
 	runCtx, parentCtx context.Context,
 	execPath string,
@@ -442,7 +454,11 @@ func scanConfinedGitDiffTreeRenameEdges(
 	env []string,
 	topLevel string,
 ) (safe bool, sources []string, timedOut, canceled bool) {
-	probeArgs := []string{"diff-tree", "--stdin", "-m", "--root", "--no-commit-id", "--raw", "--no-abbrev", "-z", "--diff-filter=RC"}
+	// Always pass -r so subdirectory renames/copies (sub/.env.old -> sub/clean.go)
+	// are emitted, and raise diff.renameLimit=0 (Git maximum) while failing closed
+	// on any stderr output (e.g. skipped exhaustive rename detection warnings) so
+	// N*N vs 1*N renameLimit asymmetry can never blind the lineage audit.
+	probeArgs := []string{"-c", "diff.renameLimit=0", "diff-tree", "--stdin", "-r", "-m", "--root", "--no-commit-id", "--raw", "--no-abbrev", "-z", "--diff-filter=RC"}
 	probeArgs = append(probeArgs, renameFlags...)
 
 	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
@@ -468,14 +484,9 @@ func scanConfinedGitDiffTreeRenameEdges(
 	}
 	defer closeRead()
 
+	var stderrSeen nonEmptyStderrWriter
 	cmd.Stdout = w
-	devNull, nullErr := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if nullErr == nil {
-		defer func() { _ = devNull.Close() }()
-		cmd.Stderr = devNull
-	} else {
-		cmd.Stderr = nil
-	}
+	cmd.Stderr = &stderrSeen
 
 	if err := cmd.Start(); err != nil {
 		_ = w.Close()
@@ -559,7 +570,7 @@ func scanConfinedGitDiffTreeRenameEdges(
 	select {
 	case res := <-waitDone:
 		<-scanDone
-		return res.err == nil && scanSafe, sources, false, false
+		return res.err == nil && scanSafe && !stderrSeen.nonEmpty.Load(), sources, false, false
 	case <-runCtx.Done():
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			timedOut = true

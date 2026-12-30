@@ -45,9 +45,17 @@ func verifyConfinedGitRuntimePolicy(
 	if !ok {
 		return gitRuntimePolicyOutcome{}
 	}
-	topLevel, ctrlOK := verifyConfinedGitControlFiles(inv, workDir, resolvedRoot)
+	topLevel, outsideSymlinkDirs, ctrlOK := verifyConfinedGitControlFiles(inv, workDir, resolvedRoot)
 	if !ctrlOK {
 		return gitRuntimePolicyOutcome{}
+	}
+	if len(outsideSymlinkDirs) > 0 {
+		unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
+			runCtx, parentCtx, execPath, inv, env, topLevel, outsideSymlinkDirs,
+		)
+		if !unusedOK || symTO || symCanc {
+			return gitRuntimePolicyOutcome{timedOut: symTO, canceled: symCanc}
+		}
 	}
 	switch inv.subcommand {
 	case "grep", "diff", "blame":
@@ -457,6 +465,16 @@ func verifyConfinedGitGitlinks(
 		}
 		if !verifyConfinedGitControlFilesInDir(resolvedSub) {
 			return false, false, false
+		}
+		if subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub); !subCtrlOK {
+			return false, false, false
+		} else if len(subOutsideSymlinks) > 0 {
+			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
+				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
+			)
+			if !unusedOK || symTO || symCanc {
+				return false, symTO, symCanc
+			}
 		}
 		cfgOK, cfgTO, cfgCanc := gitPrecheckSubmoduleConfigSafe(runCtx, parentCtx, execPath, resolvedSub, subGitDir, env, resolvedRoot)
 		if cfgTO || cfgCanc {
