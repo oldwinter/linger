@@ -3,16 +3,20 @@ package unifiedgateway
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
@@ -185,15 +189,112 @@ func (s *Service) SetLocalContentionCheck(fn func(ctx context.Context, modelID s
 	s.meshOffload.contentionCheck.Store(&contentionFnBox{fn: fn})
 }
 
-func newMeshOffloadHTTPClient() *http.Client {
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{}
+var (
+	meshDisallowedAWSIMDSv4     = netip.MustParseAddr("169.254.169.254")
+	meshDisallowedAlibabaIMDSv4 = netip.MustParseAddr("100.100.100.200")
+	meshDisallowedAWSIMDSv6     = netip.MustParseAddr("fd00:ec2::254")
+)
+
+func isMeshOffloadImmediateRejectIP(ip netip.Addr) bool {
+	return ip.IsLoopback() ||
+		ip.IsUnspecified() ||
+		ip == meshDisallowedAWSIMDSv4 ||
+		ip == meshDisallowedAlibabaIMDSv4 ||
+		ip == meshDisallowedAWSIMDSv6
+}
+
+func newMeshOffloadDialContext(
+	timeout time.Duration,
+	lookupIP func(ctx context.Context, network, host string) ([]netip.Addr, error),
+) func(ctx context.Context, network, address string) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
+	if lookupIP == nil {
+		lookupIP = net.DefaultResolver.LookupNetIP
+	}
+	dialer := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			if airgap.Enabled() {
+				return airgap.ErrBlocked
+			}
+			addrPort, err := netip.ParseAddrPort(address)
+			if err != nil || !computemesh.IsAllowedOffloadPeerIP(addrPort.Addr()) {
+				return computemesh.ErrDisallowedOffloadEndpoint
+			}
+			return nil
+		},
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if airgap.Enabled() {
+			return nil, airgap.ErrBlocked
+		}
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		rawHost := strings.TrimSpace(host)
+		if rawHost == "" || strings.TrimSpace(port) == "" || strings.HasSuffix(rawHost, ".") {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		if err := netaddr.ValidateHostSyntax(rawHost); err != nil {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		normHost := netaddr.NormalizeHost(rawHost)
+		if ip, parseErr := netip.ParseAddr(normHost); parseErr == nil {
+			if ip.Is4In6() || !computemesh.IsAllowedOffloadPeerIP(ip) {
+				return nil, computemesh.ErrDisallowedOffloadEndpoint
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		if !computemesh.IsAllowedOffloadPeerHost(rawHost) {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		ips, err := lookupIP(ctx, "ip", normHost)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		allowed := make([]netip.Addr, 0, len(ips))
+		for _, rawIP := range ips {
+			if !rawIP.IsValid() || rawIP.Zone() != "" {
+				continue
+			}
+			unmapped := rawIP.Unmap()
+			if isMeshOffloadImmediateRejectIP(unmapped) {
+				return nil, computemesh.ErrDisallowedOffloadEndpoint
+			}
+			if !computemesh.IsAllowedOffloadPeerIP(unmapped) {
+				continue
+			}
+			allowed = append(allowed, unmapped)
+		}
+		if len(allowed) == 0 {
+			return nil, computemesh.ErrDisallowedOffloadEndpoint
+		}
+		var lastErr error
+		for _, ip := range netaddr.PreferIPv4(allowed) {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+func newMeshOffloadHTTPClient() *http.Client {
+	tr := airgap.CloneDefaultTransport()
 	tr.Proxy = nil
-	tr.DialContext = netaddr.DialContext(netaddr.PolicyPrivateOnly, 10*time.Second)
+	tr.DialContext = newMeshOffloadDialContext(10*time.Second, nil)
+	tr.Dial = nil
+	tr.DialTLS = nil
+	tr.DialTLSContext = nil
 	tr.MaxIdleConns = 32
 	tr.MaxIdleConnsPerHost = 8
 	tr.IdleConnTimeout = 60 * time.Second
@@ -276,9 +377,9 @@ func (s *Service) selfGatewayEndpoints() []string {
 	}
 	portStr := strconv.Itoa(port)
 	out := make([]string, 0, 1+len(lanIPs))
-	out = append(out, "127.0.0.1:"+portStr)
+	out = append(out, net.JoinHostPort("127.0.0.1", portStr))
 	for _, ip := range lanIPs {
-		out = append(out, ip+":"+portStr)
+		out = append(out, net.JoinHostPort(ip, portStr))
 	}
 	return out
 }

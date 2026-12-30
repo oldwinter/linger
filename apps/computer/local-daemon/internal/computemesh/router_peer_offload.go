@@ -34,7 +34,8 @@ var (
 	// or carried a malformed hop-count header.
 	ErrOffloadHopLimitExceeded = errors.New("compute mesh offload hop limit exceeded")
 	// ErrDisallowedOffloadEndpoint indicates an endpoint URL lies outside the permitted
-	// LAN / RFC1918 / ULA / Tailscale / loopback boundary.
+	// remote LAN (RFC1918 / ULA) or Tailscale mesh boundary, or targets a loopback,
+	// unspecified, link-local, metadata, multicast, or public address.
 	ErrDisallowedOffloadEndpoint = errors.New("compute mesh offload endpoint is outside permitted LAN boundary")
 )
 
@@ -126,10 +127,53 @@ func ParseOffloadHopHeader(h http.Header) (hop int, allowed bool) {
 	return n, n < MaxMeshOffloadHops
 }
 
+// IsAllowedOffloadPeerIP reports whether addr is a permitted remote LAN or
+// mesh peer IP (RFC1918 private, IPv6 ULA, or Tailscale CGNAT 100.64.0.0/10),
+// strictly rejecting loopback (127.0.0.0/8, ::1, ::ffff:127.0.0.0/104),
+// unspecified (0.0.0.0/8, ::), link-local/IMDS, multicast, zoned, reserved,
+// and globally routable public addresses.
+func IsAllowedOffloadPeerIP(addr netip.Addr) bool {
+	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
+		return false
+	}
+	ip := addr.Unmap()
+	if ip.IsLoopback() ||
+		ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() {
+		return false
+	}
+	return netaddr.IsPrivateIP(ip)
+}
+
+// IsAllowedOffloadPeerHost reports whether rawHost is a permitted remote mesh
+// DNS hostname (single-label mDNS .local excluding localhost.local, or
+// Tailscale MagicDNS *.ts.net with at least 3 dots). IP literals, localhost
+// variants, trailing dots, non-canonical numeric hosts, metadata hostnames,
+// and public domains are rejected fail-closed.
+func IsAllowedOffloadPeerHost(rawHost string) bool {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" || strings.HasSuffix(trimmed, ".") {
+		return false
+	}
+	if err := netaddr.ValidateHostSyntax(trimmed); err != nil {
+		return false
+	}
+	normHost := netaddr.NormalizeHost(trimmed)
+	if _, ipErr := netip.ParseAddr(normHost); ipErr == nil {
+		return false
+	}
+	return isAllowedMeshDNSName(normHost)
+}
+
 // ValidateOffloadEndpointURL verifies that raw is a clean HTTP(S) base URL with no
-// userinfo, query, fragment, IPv6 zone, or path traversal, targeting strictly a
-// verified LAN (RFC1918 / ULA), Tailscale mesh (100.64.0.0/10 / .ts.net), mDNS
-// single-label .local, or loopback endpoint.
+// userinfo, query, fragment, IPv6 zone, trailing host dot, or path traversal,
+// targeting strictly a remote LAN (RFC1918 / ULA), Tailscale mesh (100.64.0.0/10
+// / .ts.net), or mDNS single-label .local peer endpoint. All loopback,
+// unspecified, link-local/IMDS, multicast, reserved, and public endpoints fail
+// closed with ErrDisallowedOffloadEndpoint.
 func ValidateOffloadEndpointURL(raw string) (canonicalURL string, hostPort string, isLoopback bool, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
@@ -168,20 +212,23 @@ func ValidateOffloadEndpointURL(raw string) (canonicalURL string, hostPort strin
 	} else {
 		port = "80"
 	}
+	if strings.HasSuffix(rawHost, ".") {
+		return "", "", false, ErrDisallowedOffloadEndpoint
+	}
 	if err := netaddr.ValidateHostSyntax(rawHost); err != nil {
 		return "", "", false, ErrDisallowedOffloadEndpoint
 	}
 	normHost := netaddr.NormalizeHost(rawHost)
 	if ip, ipErr := netip.ParseAddr(normHost); ipErr == nil {
-		if ip.Is4In6() || strings.HasSuffix(rawHost, ".") || !netaddr.IsPrivateIP(ip) {
+		if ip.Is4In6() || !IsAllowedOffloadPeerIP(ip) {
 			return "", "", false, ErrDisallowedOffloadEndpoint
 		}
-		return scheme + "://" + strings.ToLower(u.Host) + escapedPath, net.JoinHostPort(ip.String(), port), netaddr.IsLoopbackIP(ip), nil
+		return scheme + "://" + strings.ToLower(u.Host) + escapedPath, net.JoinHostPort(ip.String(), port), false, nil
 	}
 	if !isAllowedMeshDNSName(normHost) {
 		return "", "", false, ErrDisallowedOffloadEndpoint
 	}
-	return scheme + "://" + strings.ToLower(u.Host) + escapedPath, net.JoinHostPort(normHost, port), normHost == "localhost", nil
+	return scheme + "://" + strings.ToLower(u.Host) + escapedPath, net.JoinHostPort(normHost, port), false, nil
 }
 
 func hasDotPathSegment(p string) bool {
@@ -197,8 +244,8 @@ func isAllowedMeshDNSName(normHost string) bool {
 	if !isValidDNSName(normHost) || netaddr.IsMetadataHostname(normHost) || netaddr.IsNonCanonicalNumericHost(normHost) {
 		return false
 	}
-	if normHost == "localhost" {
-		return true
+	if normHost == "localhost" || strings.HasSuffix(normHost, ".localhost") || normHost == "localhost.local" {
+		return false
 	}
 	if strings.HasSuffix(normHost, ".local") {
 		return strings.Count(normHost, ".") == 1
@@ -207,61 +254,80 @@ func isAllowedMeshDNSName(normHost string) bool {
 }
 
 type selfEndpointFilter struct {
-	hostPorts     map[string]struct{}
-	loopbackPorts map[string]struct{}
+	hostPorts map[string]struct{}
+}
+
+func normalizeSelfEndpointHostPort(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	var rawHost, port string
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return "", false
+		}
+		rawHost = u.Hostname()
+		port = u.Port()
+		if port == "" {
+			switch strings.ToLower(u.Scheme) {
+			case "https":
+				port = "443"
+			case "http":
+				port = "80"
+			default:
+				return "", false
+			}
+		}
+	} else {
+		var err error
+		rawHost, port, err = net.SplitHostPort(trimmed)
+		if err != nil {
+			return "", false
+		}
+	}
+	if !isValidPort(port) {
+		return "", false
+	}
+	norm := netaddr.NormalizeHost(rawHost)
+	if norm == "" {
+		return "", false
+	}
+	if ip, ipErr := netip.ParseAddr(norm); ipErr == nil {
+		return net.JoinHostPort(ip.Unmap().String(), port), true
+	}
+	return net.JoinHostPort(norm, port), true
 }
 
 func newSelfEndpointFilter(rawList []string) selfEndpointFilter {
 	f := selfEndpointFilter{
-		hostPorts:     make(map[string]struct{}),
-		loopbackPorts: make(map[string]struct{}),
+		hostPorts: make(map[string]struct{}),
 	}
 	for _, raw := range rawList {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if strings.Contains(trimmed, "://") {
-			if _, hp, loop, err := ValidateOffloadEndpointURL(trimmed); err == nil {
-				f.add(hp, loop)
-			}
-			continue
-		}
-		h, p, err := net.SplitHostPort(trimmed)
-		if err != nil || !isValidPort(p) {
-			continue
-		}
-		norm := netaddr.NormalizeHost(h)
-		if ip, ipErr := netip.ParseAddr(norm); ipErr == nil {
-			ip = ip.Unmap()
-			f.add(net.JoinHostPort(ip.String(), p), ip.IsLoopback())
-		} else if norm != "" {
-			f.add(net.JoinHostPort(norm, p), norm == "localhost")
+		if hp, ok := normalizeSelfEndpointHostPort(raw); ok {
+			f.hostPorts[hp] = struct{}{}
 		}
 	}
 	return f
 }
 
-func (f selfEndpointFilter) add(hostPort string, isLoopback bool) {
-	f.hostPorts[hostPort] = struct{}{}
-	if isLoopback {
-		if _, p, err := net.SplitHostPort(hostPort); err == nil && p != "" {
-			f.loopbackPorts[p] = struct{}{}
-		}
-	}
+func (f selfEndpointFilter) matches(hostPort string) bool {
+	_, exact := f.hostPorts[hostPort]
+	return exact
 }
 
-func (f selfEndpointFilter) matches(hostPort string, isLoopback bool) bool {
-	if _, exact := f.hostPorts[hostPort]; exact {
-		return true
+// IsSelfEndpoint reports whether hostPort matches any endpoint in selfEndpoints
+// (accepting either host:port entries or full HTTP(S) URLs).
+func IsSelfEndpoint(hostPort string, selfEndpoints []string) bool {
+	if len(selfEndpoints) == 0 {
+		return false
 	}
-	if isLoopback {
-		if _, p, err := net.SplitHostPort(hostPort); err == nil {
-			_, loopMatch := f.loopbackPorts[p]
-			return loopMatch
-		}
+	normTarget, ok := normalizeSelfEndpointHostPort(hostPort)
+	if !ok {
+		return false
 	}
-	return false
+	return newSelfEndpointFilter(selfEndpoints).matches(normTarget)
 }
 
 // SetPeerAuthToken associates a scoped mesh bearer token with peerID without
@@ -433,7 +499,7 @@ func (r *MeshRouter) SelectOffloadPeer(ctx context.Context, req OffloadRequest) 
 		lanEndpoints := make([]trackedEndpoint, 0, len(rawEndpoints))
 		for _, ep := range rawEndpoints {
 			canonURL, hp, isLoop, valErr := ValidateOffloadEndpointURL(ep.url)
-			if valErr != nil || selfFilter.matches(hp, isLoop) {
+			if valErr != nil || isLoop || selfFilter.matches(hp) {
 				continue
 			}
 			ep.url = canonURL
