@@ -756,6 +756,14 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
         "EACCES C:\\Users\\alice\\vault.db",
         "ETIMEDOUT /home/alice/.lingerx/private",
         "credential-vault.submitSecureForm",
+        "EIO",
+        "EINVAL",
+        "open /tmp",
+        "open /home/éloïse/private",
+        "open [/srv/qa/internal]",
+        "open [C:\\Users\\user\\private]",
+        "open \\\\qa server\\share\\file",
+        "ipcRenderer.invoke",
       ] as const;
 
       for (const payload of unsafePayloads) {
@@ -793,9 +801,7 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
           );
           const declineAlert = await screen.findByRole("alert");
           expect(declineAlert.textContent).toBe(fallbackText);
-          expect(declineAlert.textContent).not.toMatch(
-            /EACCES|ETIMEDOUT|C:\\Users|\/home\/alice|\.lingerx|credential-vault\.submitSecureForm/i,
-          );
+          expect(declineAlert.textContent).not.toContain(payload);
           declineView.unmount();
 
           // 2. Post-local-fill onDecision path
@@ -827,12 +833,42 @@ describe("SecureFormDecision (Inline Zero-Plaintext Secure Form)", () => {
           );
           const fillAlert = await screen.findByRole("alert");
           expect(fillAlert.textContent).toBe(fallbackText);
-          expect(fillAlert.textContent).not.toMatch(
-            /EACCES|ETIMEDOUT|C:\\Users|\/home\/alice|\.lingerx|credential-vault\.submitSecureForm/i,
-          );
+          expect(fillAlert.textContent).not.toContain(payload);
           fillView.unmount();
         }
       }
+
+      // Legitimate localized business messages still pass through intact.
+      const businessMessage =
+        language === "zh-CN"
+          ? zhCN.secureForm.expiredReceipt
+          : "Only the decision owner can answer ERP Production requests.";
+      const businessErr = await readTeamHubError(
+        new Response(
+          JSON.stringify({
+            error: { code: "CONFLICT", message: businessMessage },
+          }),
+          { headers: { "content-type": "application/json" }, status: 409 },
+        ),
+      );
+      render(
+        <SecureFormDecision
+          bridgeOverride={makeMockBridge()}
+          card={makeSecureFormCard()}
+          currentActorId={owner.id}
+          messageId="msg_typed_business"
+          onDecision={vi.fn().mockRejectedValueOnce(businessErr)}
+        />,
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "zh-CN" ? zhCN.secureForm.declineAction : "Decline",
+        }),
+      );
+      expect((await screen.findByRole("alert")).textContent).toBe(
+        businessMessage,
+      );
     },
   );
 });

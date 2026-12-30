@@ -1972,6 +1972,7 @@ describe("Local vault search scope", () => {
         data: {
           agent_actor_id: "ag-1",
           id: "ks_1",
+          local_computer_id: "comp-1",
           local_vault_id: SAMPLE_VAULT.vault_id,
           local_vault_meta: { note_count: 2.5 },
           source_kind: "local_vault",
@@ -1998,5 +1999,187 @@ describe("Local vault search scope", () => {
     });
     expect(attached.id).toBe("ks_1");
     expect(attached.local_vault_meta?.note_count).toBe(0);
+  });
+
+  it("normalizes non-string writable_subpath so badge, draft input, and Apply access policy never render [object Object] or throw TypeError", async () => {
+    const patchMock = vi.fn().mockResolvedValue({
+      data: {
+        ...SAMPLE_VAULT,
+        access_mode: "append_inbox",
+        writable_subpath: "Inbox/LingerX",
+      },
+      response: new Response(null, { status: 200 }),
+    });
+    const fakeApi = {
+      GET: vi.fn().mockResolvedValue({
+        data: {
+          online: true,
+          supported: true,
+          items: [
+            {
+              ...SAMPLE_VAULT,
+              access_mode: "append_inbox",
+              writable_subpath: { bad: true },
+            },
+          ],
+        },
+        response: new Response(null, { status: 200 }),
+      }),
+      PATCH: patchMock,
+      POST: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    const listed = await listMountedLocalVaults({
+      client: fakeApi as never,
+      computerId: "comp-1",
+      tenantId: "ten_1",
+    });
+    expect(listed.items[0]?.writable_subpath).toBeUndefined();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider
+          runtime={
+            {
+              client: { api: fakeApi },
+              events: { subscribe: vi.fn(() => () => undefined) },
+              runStatuses: { subscribe: vi.fn(() => () => undefined) },
+            } as never
+          }
+        >
+          <LocalVaultsPanel computerId="comp-1" tenantId="ten_1" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = await screen.findByRole("article", { name: "Research Vault" });
+    expect(card.textContent).not.toContain("[object Object]");
+    expect(card.textContent).toContain("Inbox");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Configure access policy for Research Vault",
+      }),
+    );
+    const subpathInput = screen.getByLabelText<HTMLInputElement>(
+      "Allowed relative inbox subfolder",
+    );
+    expect(subpathInput.value).toBe("Inbox/LingerX");
+    expect(subpathInput.value).not.toContain("[object Object]");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Apply access policy" }),
+    );
+    await waitFor(() => expect(patchMock).toHaveBeenCalledTimes(1));
+    expect(patchMock).toHaveBeenCalledWith(
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access",
+      expect.objectContaining({
+        body: expect.objectContaining({
+          access_mode: "append_inbox",
+          writable_subpath: "Inbox/LingerX",
+        }),
+      }),
+    );
+    expect(screen.queryByText(/is not a function/i)).toBeNull();
+  });
+
+  it("rejects mismatched mutation target responses on Desktop IPC access update, remote PATCH access update, and helper attach POST", async () => {
+    // 1. Desktop IPC updateAccess returning another vault_id
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      localVaults: {
+        list: async () => [SAMPLE_VAULT],
+        updateAccess: vi.fn().mockResolvedValueOnce({
+          ...SAMPLE_VAULT,
+          vault_id: "lvlt_other_vault",
+        }),
+      },
+    };
+    await expect(
+      updateMountedLocalVaultAccess({
+        accessMode: "read_only",
+        client: {} as never,
+        tenantId: "ten_1",
+        vaultId: SAMPLE_VAULT.vault_id,
+      }),
+    ).rejects.toThrow("VAULT_INVALID_RESPONSE");
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+
+    // 2. Remote PATCH returning another vault_id
+    const mismatchedPatchApi = {
+      GET: vi.fn(),
+      PATCH: vi.fn().mockResolvedValue({
+        data: { ...SAMPLE_VAULT, vault_id: "lvlt_other_vault" },
+        response: new Response(null, { status: 200 }),
+      }),
+      POST: vi.fn(),
+      DELETE: vi.fn(),
+    };
+    await expect(
+      updateMountedLocalVaultAccess({
+        accessMode: "read_only",
+        client: mismatchedPatchApi as never,
+        computerId: "comp-1",
+        tenantId: "ten_1",
+        vaultId: SAMPLE_VAULT.vault_id,
+      }),
+    ).rejects.toThrow("VAULT_INVALID_RESPONSE");
+
+    // 3. Helper attach POST returning mismatched source_kind, agent_actor_id, local_vault_id, or local_computer_id
+    const mismatchedAttachPayloads = [
+      {
+        agent_actor_id: "ag-1",
+        id: "ks_note",
+        source_kind: "note",
+        title: "Not a vault",
+      },
+      {
+        agent_actor_id: "ag-other",
+        id: "ks_other_agent",
+        local_computer_id: "comp-1",
+        local_vault_id: SAMPLE_VAULT.vault_id,
+        source_kind: "local_vault",
+        title: "Research Vault",
+      },
+      {
+        agent_actor_id: "ag-1",
+        id: "ks_other_vault",
+        local_computer_id: "comp-1",
+        local_vault_id: "lvlt_other_vault",
+        source_kind: "local_vault",
+        title: "Research Vault",
+      },
+      {
+        agent_actor_id: "ag-1",
+        id: "ks_other_comp",
+        local_computer_id: "comp-other",
+        local_vault_id: SAMPLE_VAULT.vault_id,
+        source_kind: "local_vault",
+        title: "Research Vault",
+      },
+    ];
+    for (const payload of mismatchedAttachPayloads) {
+      const api = {
+        GET: vi.fn(),
+        PATCH: vi.fn(),
+        POST: vi.fn().mockResolvedValue({
+          data: payload,
+          response: new Response(null, { status: 200 }),
+        }),
+        DELETE: vi.fn(),
+      };
+      await expect(
+        attachLocalVaultToHelper({
+          agentId: "ag-1",
+          client: api as never,
+          computerId: "comp-1",
+          tenantId: "ten_1",
+          vault: SAMPLE_VAULT,
+        }),
+      ).rejects.toThrow("VAULT_INVALID_RESPONSE");
+    }
   });
 });

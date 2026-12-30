@@ -260,3 +260,194 @@ it("edits and saves fetched webhooks whose filters.where or filters.pick contain
     }),
   );
 });
+
+it("preserves untouched typed scalars and comma-containing in-values when renaming or editing other rules", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const endpoint: WebhookEndpoint = {
+    id: "wh_typed_preserve",
+    tenant_id: tenantId,
+    name: "Typed Rules Hook",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: true,
+    filters: {
+      pick: [null as unknown as string, "action"],
+      where: [
+        { op: "in", path: "action", values: ["a,b", "c"] },
+        { op: "eq", path: "code", value: "123" },
+        { op: "exists", path: "sender" },
+      ],
+    },
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_typed_preserve",
+  };
+
+  const patches: Record<string, unknown>[] = [];
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [endpoint],
+  }));
+  runtime.server.on(
+    "PATCH",
+    "/v0/tenants/{tenantId}/webhooks/{hookId}",
+    ({ body }) => {
+      patches.push(body as Record<string, unknown>);
+      return {
+        ...endpoint,
+        name: String((body as { name?: string }).name ?? endpoint.name),
+      };
+    },
+  );
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AutomationsWebhooksTab tenantId={tenantId} />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  // 1. Name-only rename must NOT emit filter_patch or mutate "123" / ["a,b", "c"].
+  expect(await screen.findByText("Typed Rules Hook")).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Edit Typed Rules Hook" }),
+  );
+  const editDialog1 = within(
+    await screen.findByRole("dialog", { name: "Edit webhook" }),
+  );
+  fireEvent.change(editDialog1.getByLabelText("Endpoint name"), {
+    target: { value: "Typed Rules Hook Renamed" },
+  });
+  fireEvent.click(editDialog1.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => expect(patches).toHaveLength(1));
+  expect(patches[0]).toEqual(
+    expect.objectContaining({ name: "Typed Rules Hook Renamed" }),
+  );
+  expect("filter_patch" in patches[0]!).toBe(false);
+
+  // 2. Removing the exists rule keeps untouched typed string "123" and comma value "a,b" lossless.
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Edit Typed Rules Hook Renamed",
+    }),
+  );
+  const editDialog2 = within(
+    await screen.findByRole("dialog", { name: "Edit webhook" }),
+  );
+  fireEvent.click(
+    editDialog2.getByRole("button", { name: "Remove rule sender" }),
+  );
+  fireEvent.click(editDialog2.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => expect(patches).toHaveLength(2));
+  expect(patches[1]?.filter_patch).toEqual({
+    where: [
+      { op: "in", path: "action", values: ["a,b", "c"] },
+      { op: "eq", path: "code", value: "123" },
+    ],
+  });
+});
+
+it("drops missing-operand and unknown-operator rules so Edit rename and quick-remove PATCH stay valid", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const endpoint: WebhookEndpoint = {
+    id: "wh_missing_operands",
+    tenant_id: tenantId,
+    name: "Broken Operand Hook",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: true,
+    filters: {
+      where: [
+        { op: "in", path: "bad" } as unknown as WebhookWhereRule,
+        {
+          op: "bogus",
+          path: "weird",
+          value: "x",
+        } as unknown as WebhookWhereRule,
+        { op: "eq", path: "action", value: "opened" },
+        { op: "exists", path: "sender" },
+      ],
+    },
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_missing_operands",
+  };
+
+  const patches: Record<string, unknown>[] = [];
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [endpoint],
+  }));
+  runtime.server.on(
+    "PATCH",
+    "/v0/tenants/{tenantId}/webhooks/{hookId}",
+    ({ body }) => {
+      patches.push(body as Record<string, unknown>);
+      return {
+        ...endpoint,
+        name: String((body as { name?: string }).name ?? endpoint.name),
+      };
+    },
+  );
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AutomationsWebhooksTab tenantId={tenantId} />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  // 1. Name-only Edit saves cleanly without blocking on the broken "bad" rule.
+  expect(await screen.findByText("Broken Operand Hook")).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Edit Broken Operand Hook" }),
+  );
+  const editDialog = within(
+    await screen.findByRole("dialog", { name: "Edit webhook" }),
+  );
+  fireEvent.change(editDialog.getByLabelText("Endpoint name"), {
+    target: { value: "Broken Operand Hook Renamed" },
+  });
+  fireEvent.click(editDialog.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => expect(patches).toHaveLength(1));
+  expect(patches[0]).toEqual(
+    expect.objectContaining({ name: "Broken Operand Hook Renamed" }),
+  );
+
+  // 2. Quick-remove of valid "action" chip retains only valid "sender" exists rule.
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Remove rule action" }),
+  );
+  const confirmDialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(confirmDialog.getByRole("button", { name: "Remove rule" }));
+
+  await waitFor(() => expect(patches).toHaveLength(2));
+  expect(patches[1]).toEqual({
+    filter_patch: {
+      where: [{ op: "exists", path: "sender" }],
+    },
+  });
+});

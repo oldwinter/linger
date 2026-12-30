@@ -273,7 +273,10 @@ function LocalVaultsPanelBody({
         vaultId,
         accessMode: draftAccessMode,
         writableSubpath:
-          draftAccessMode === "append_inbox" ? draftInboxSubpath.trim() : "",
+          draftAccessMode === "append_inbox" &&
+          typeof draftInboxSubpath === "string"
+            ? draftInboxSubpath.trim()
+            : "",
       });
       if (mountedRef.current) {
         setEditingVaultId(null);
@@ -536,7 +539,11 @@ function LocalVaultsPanelBody({
                         >
                           {vault.access_mode === "append_inbox"
                             ? t(m.appendInboxBadge, {
-                                subpath: vault.writable_subpath || "Inbox",
+                                subpath:
+                                  typeof vault.writable_subpath === "string" &&
+                                  vault.writable_subpath.trim().length > 0
+                                    ? vault.writable_subpath
+                                    : "Inbox",
                               })
                             : t(m.readOnlyBadge)}
                         </span>
@@ -692,7 +699,10 @@ function LocalVaultsPanelBody({
                             setEditingVaultId(vault.vault_id);
                             setDraftAccessMode(vault.access_mode);
                             setDraftInboxSubpath(
-                              vault.writable_subpath || "Inbox/LingerX",
+                              typeof vault.writable_subpath === "string" &&
+                                vault.writable_subpath.trim().length > 0
+                                ? vault.writable_subpath
+                                : "Inbox/LingerX",
                             );
                           }
                         }}

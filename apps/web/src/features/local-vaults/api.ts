@@ -43,25 +43,36 @@ function normalizeLocalVaultStatus(raw: unknown): LocalVaultStatus | null {
   ) {
     return null;
   }
-  const item = raw as unknown as LocalVaultStatus;
   return {
-    ...item,
-    vault_id: item.vault_id.trim(),
-    label: typeof item.label === "string" ? item.label : "",
-    vault_name: typeof item.vault_name === "string" ? item.vault_name : "",
-    is_obsidian_vault: item.is_obsidian_vault === true,
+    vault_id: raw.vault_id.trim(),
+    ...(typeof raw.tenant_id === "string" ? { tenant_id: raw.tenant_id } : {}),
+    ...(typeof raw.owner_actor_id === "string"
+      ? { owner_actor_id: raw.owner_actor_id }
+      : {}),
+    ...(typeof raw.root_path === "string" ? { root_path: raw.root_path } : {}),
+    label: typeof raw.label === "string" ? raw.label : "",
+    vault_name: typeof raw.vault_name === "string" ? raw.vault_name : "",
+    is_obsidian_vault: raw.is_obsidian_vault === true,
     access_mode:
-      item.access_mode === "append_inbox" ? "append_inbox" : "read_only",
-    status: typeof item.status === "string" ? item.status : "error",
-    note_count: finiteNonNegativeInt(item.note_count),
-    chunk_count: finiteNonNegativeInt(item.chunk_count),
-    link_count: finiteNonNegativeInt(item.link_count),
-    tag_count: finiteNonNegativeInt(item.tag_count),
-    index_size_bytes: finiteNonNegativeInt(item.index_size_bytes),
-    watcher_mode:
-      typeof item.watcher_mode === "string" ? item.watcher_mode : "",
-    created_at: typeof item.created_at === "string" ? item.created_at : "",
-    updated_at: typeof item.updated_at === "string" ? item.updated_at : "",
+      raw.access_mode === "append_inbox" ? "append_inbox" : "read_only",
+    ...(typeof raw.writable_subpath === "string"
+      ? { writable_subpath: raw.writable_subpath }
+      : {}),
+    status: typeof raw.status === "string" ? raw.status : "error",
+    note_count: finiteNonNegativeInt(raw.note_count),
+    chunk_count: finiteNonNegativeInt(raw.chunk_count),
+    link_count: finiteNonNegativeInt(raw.link_count),
+    tag_count: finiteNonNegativeInt(raw.tag_count),
+    index_size_bytes: finiteNonNegativeInt(raw.index_size_bytes),
+    ...(typeof raw.indexed_at === "string"
+      ? { indexed_at: raw.indexed_at }
+      : {}),
+    ...(typeof raw.last_error === "string"
+      ? { last_error: raw.last_error }
+      : {}),
+    watcher_mode: typeof raw.watcher_mode === "string" ? raw.watcher_mode : "",
+    created_at: typeof raw.created_at === "string" ? raw.created_at : "",
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
   };
 }
 
@@ -136,19 +147,45 @@ function normalizeHelperKnowledgeSourceEntry(
   const rawMeta = isNonArrayObject(raw.local_vault_meta)
     ? raw.local_vault_meta
     : undefined;
+  const localComputerId =
+    typeof raw.local_computer_id === "string" &&
+    raw.local_computer_id.trim().length > 0
+      ? raw.local_computer_id.trim()
+      : undefined;
+  const localVaultId =
+    typeof raw.local_vault_id === "string" &&
+    raw.local_vault_id.trim().length > 0
+      ? raw.local_vault_id.trim()
+      : undefined;
   return {
-    ...(raw as unknown as HelperKnowledgeSourceEntry),
     id: raw.id.trim(),
     agent_actor_id:
-      typeof raw.agent_actor_id === "string" ? raw.agent_actor_id : "",
+      typeof raw.agent_actor_id === "string" ? raw.agent_actor_id.trim() : "",
     source_kind: sourceKind,
     title: typeof raw.title === "string" ? raw.title : "",
+    ...(localComputerId ? { local_computer_id: localComputerId } : {}),
+    ...(localVaultId ? { local_vault_id: localVaultId } : {}),
     ...(rawMeta
       ? {
           local_vault_meta: {
-            ...(rawMeta as HelperKnowledgeSourceEntry["local_vault_meta"]),
+            ...(typeof rawMeta.is_obsidian_vault === "boolean"
+              ? { is_obsidian_vault: rawMeta.is_obsidian_vault }
+              : {}),
+            ...(typeof rawMeta.vault_name === "string"
+              ? { vault_name: rawMeta.vault_name }
+              : {}),
+            ...(rawMeta.access_mode === "read_only" ||
+            rawMeta.access_mode === "append_inbox"
+              ? { access_mode: rawMeta.access_mode }
+              : {}),
+            ...(typeof rawMeta.writable_subpath === "string"
+              ? { writable_subpath: rawMeta.writable_subpath }
+              : {}),
             ...(rawMeta.note_count !== undefined
               ? { note_count: finiteNonNegativeInt(rawMeta.note_count) }
+              : {}),
+            ...(typeof rawMeta.indexed_at === "string"
+              ? { indexed_at: rawMeta.indexed_at }
               : {}),
           },
         }
@@ -160,12 +197,12 @@ function filterHelperKnowledgeSources(
   items: unknown,
 ): readonly HelperKnowledgeSourceEntry[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is HelperKnowledgeSourceEntry =>
-      isNonArrayObject(item) &&
-      typeof item.id === "string" &&
-      item.id.trim().length > 0,
-  );
+  const normalized: HelperKnowledgeSourceEntry[] = [];
+  for (const item of items) {
+    const valid = normalizeHelperKnowledgeSourceEntry(item);
+    if (valid) normalized.push(valid);
+  }
+  return normalized;
 }
 
 export interface HelperKnowledgeSourceEntry {
@@ -332,6 +369,7 @@ export async function updateMountedLocalVaultAccess(params: {
   readonly writableSubpath?: string;
   readonly label?: string;
 }): Promise<LocalVaultStatus> {
+  const expectedVaultId = params.vaultId.trim();
   const desktop = desktopLocalVaults();
   if (desktop) {
     const res: unknown = await desktop.updateAccess({
@@ -343,7 +381,9 @@ export async function updateMountedLocalVaultAccess(params: {
       ...(params.label !== undefined ? { label: params.label } : {}),
     });
     const normalized = normalizeLocalVaultStatus(res);
-    if (!normalized) throw invalidLocalVaultResponseError();
+    if (!normalized || normalized.vault_id !== expectedVaultId) {
+      throw invalidLocalVaultResponseError();
+    }
     return normalized;
   }
   if (!params.computerId) {
@@ -371,7 +411,9 @@ export async function updateMountedLocalVaultAccess(params: {
     ),
   );
   const normalized = normalizeLocalVaultStatus(res);
-  if (!normalized) throw invalidLocalVaultResponseError();
+  if (!normalized || normalized.vault_id !== expectedVaultId) {
+    throw invalidLocalVaultResponseError();
+  }
   return normalized;
 }
 
@@ -432,11 +474,13 @@ export async function attachLocalVaultToHelper(params: {
             is_obsidian_vault: params.vault.is_obsidian_vault,
             vault_name: params.vault.vault_name,
             access_mode: params.vault.access_mode,
-            ...(params.vault.writable_subpath
+            ...(typeof params.vault.writable_subpath === "string" &&
+            params.vault.writable_subpath.trim().length > 0
               ? { writable_subpath: params.vault.writable_subpath }
               : {}),
             note_count: finiteNonNegativeInt(params.vault.note_count),
-            ...(params.vault.indexed_at
+            ...(typeof params.vault.indexed_at === "string" &&
+            params.vault.indexed_at.trim().length > 0
               ? { indexed_at: params.vault.indexed_at }
               : {}),
           },
@@ -445,7 +489,18 @@ export async function attachLocalVaultToHelper(params: {
     ),
   );
   const normalized = normalizeHelperKnowledgeSourceEntry(res);
-  if (!normalized) throw invalidLocalVaultResponseError();
+  const hasComputerField =
+    isNonArrayObject(res) && res.local_computer_id !== undefined;
+  if (
+    !normalized ||
+    normalized.source_kind !== "local_vault" ||
+    normalized.agent_actor_id !== params.agentId.trim() ||
+    normalized.local_vault_id !== params.vault.vault_id.trim() ||
+    (hasComputerField &&
+      normalized.local_computer_id !== params.computerId.trim())
+  ) {
+    throw invalidLocalVaultResponseError();
+  }
   return normalized;
 }
 

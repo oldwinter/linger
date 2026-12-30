@@ -206,20 +206,72 @@ export function parseFilterScalarForPath(
   return parseScalarInput(trimmed);
 }
 
-function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
-  if (!rule || typeof rule !== "object" || Array.isArray(rule)) return false;
-  const record = rule as { readonly op?: unknown; readonly path?: unknown };
+function isValidWhereScalar(
+  value: unknown,
+): value is string | number | boolean {
+  if (typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") return value.trim().length > 0;
+  return false;
+}
+
+function hasNoWhereValues(values: unknown): boolean {
   return (
-    typeof record.path === "string" &&
-    typeof record.op === "string" &&
-    record.op.trim().length > 0
+    values === undefined ||
+    values === null ||
+    (Array.isArray(values) && values.length === 0)
   );
 }
 
-/** Drops null or malformed where-filter entries from untrusted payloads. */
+function isValidWebhookWhereRule(rule: unknown): rule is WebhookWhereRule {
+  if (!rule || typeof rule !== "object" || Array.isArray(rule)) return false;
+  const record = rule as {
+    readonly op?: unknown;
+    readonly path?: unknown;
+    readonly value?: unknown;
+    readonly values?: unknown;
+  };
+  if (typeof record.path !== "string" || typeof record.op !== "string") {
+    return false;
+  }
+  if (!(WEBHOOK_WHERE_OPS as readonly string[]).includes(record.op)) {
+    return false;
+  }
+  if (record.op === "exists" || record.op === "not_exists") {
+    return (
+      (record.value === undefined || record.value === null) &&
+      hasNoWhereValues(record.values)
+    );
+  }
+  if (record.op === "in") {
+    return (
+      (record.value === undefined || record.value === null) &&
+      Array.isArray(record.values) &&
+      record.values.length > 0 &&
+      record.values.every(isValidWhereScalar)
+    );
+  }
+  return isValidWhereScalar(record.value) && hasNoWhereValues(record.values);
+}
+
+/** Drops null, unknown-operator, or missing-operand where-filter entries. */
 export function normalizeWebhookWhereRules(rules: unknown): WebhookWhereRule[] {
   if (!Array.isArray(rules)) return [];
   return rules.filter(isValidWebhookWhereRule);
+}
+
+/** Drops invalid-path entries as well and returns canonical rules for Edit/PATCH. */
+export function normalizeEditableWebhookWhereRules(
+  rules: unknown,
+): WebhookWhereRule[] {
+  if (!Array.isArray(rules)) return [];
+  const normalized: WebhookWhereRule[] = [];
+  for (const rule of rules) {
+    if (isValidWebhookWhereRule(rule) && isValidFilterPath(rule.path)) {
+      normalized.push(canonicalizeWhereRule(rule));
+    }
+  }
+  return normalized;
 }
 
 /** Drops null or non-string pick-field entries from untrusted payloads. */
@@ -271,12 +323,8 @@ export function buildWebhookFilterPatch(
     previous && typeof previous === "object" && !Array.isArray(previous)
       ? previous
       : undefined;
-  const prevWhere = normalizeWebhookWhereRules(prev?.where).map(
-    canonicalizeWhereRule,
-  );
-  const nextWhere = normalizeWebhookWhereRules(next.where).map(
-    canonicalizeWhereRule,
-  );
+  const prevWhere = normalizeEditableWebhookWhereRules(prev?.where);
+  const nextWhere = normalizeEditableWebhookWhereRules(next.where);
   const prevPick = trimmedWebhookPickFields(prev?.pick);
   const nextPick = trimmedWebhookPickFields(next.pick);
   const prevSubject =
@@ -307,7 +355,7 @@ export function buildWebhookFilterPatch(
 export function whereRulesToDrafts(
   rules: readonly WebhookWhereRule[] | undefined,
 ): WhereRuleDraft[] {
-  return normalizeWebhookWhereRules(rules).map((rule, index) => ({
+  return normalizeEditableWebhookWhereRules(rules).map((rule, index) => ({
     id: `rule-${index}-${rule.path}`,
     op: rule.op,
     path: rule.path,

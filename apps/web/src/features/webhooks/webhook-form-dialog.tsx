@@ -17,8 +17,8 @@ import {
   isValidFilterPath,
   MAX_RATE_LIMIT_PER_HOUR,
   MIN_RATE_LIMIT_PER_HOUR,
+  normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
-  normalizeWebhookWhereRules,
   parseFilterScalarForPath,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
@@ -38,6 +38,10 @@ import {
 import { webhooksMessages as m } from "./webhooks.messages";
 
 const NONE_VALUE = "__none__";
+
+interface EditableWhereRuleDraft extends WhereRuleDraft {
+  readonly preservedRule?: WebhookWhereRule;
+}
 
 export interface WebhookRoomOption {
   readonly id: string;
@@ -79,7 +83,9 @@ export function WebhookFormDialog({
 }: WebhookFormDialogProps) {
   const t = useT();
   const isEditing = Boolean(editing);
-  const initialWhereRules = normalizeWebhookWhereRules(editing?.filters?.where);
+  const initialWhereRules = normalizeEditableWebhookWhereRules(
+    editing?.filters?.where,
+  );
   const nextRuleCounter = useRef(initialWhereRules.length);
   const submittingRef = useRef(false);
 
@@ -113,8 +119,11 @@ export function WebhookFormDialog({
     String(editing?.rate_limit_per_hour ?? DEFAULT_RATE_LIMIT_PER_HOUR),
   );
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
-  const [whereRules, setWhereRules] = useState<WhereRuleDraft[]>(() =>
-    whereRulesToDrafts(initialWhereRules),
+  const [whereRules, setWhereRules] = useState<EditableWhereRuleDraft[]>(() =>
+    whereRulesToDrafts(initialWhereRules).map((draft, index) => ({
+      ...draft,
+      preservedRule: initialWhereRules[index],
+    })),
   );
   const [pickText, setPickText] = useState(() =>
     normalizeWebhookPickFields(editing?.filters?.pick).join(", "),
@@ -252,7 +261,11 @@ export function WebhookFormDialog({
   function updateWhereRule(id: string, patch: Partial<WhereRuleDraft>) {
     setValidationError(null);
     setWhereRules((current) =>
-      current.map((rule) => (rule.id === id ? { ...rule, ...patch } : rule)),
+      current.map((rule) => {
+        if (rule.id !== id) return rule;
+        const { preservedRule: _drop, ...rest } = rule;
+        return { ...rest, ...patch };
+      }),
     );
   }
 
@@ -309,6 +322,10 @@ export function WebhookFormDialog({
 
     const normalizedWhere: WebhookWhereRule[] = [];
     for (const draft of whereRules) {
+      if (draft.preservedRule) {
+        normalizedWhere.push(draft.preservedRule);
+        continue;
+      }
       const path = draft.path.trim();
       if (!isValidFilterPath(path)) {
         setValidationError(t(m.errorFilterPathInvalid));

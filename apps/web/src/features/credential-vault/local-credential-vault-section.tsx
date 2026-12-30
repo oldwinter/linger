@@ -31,7 +31,6 @@ import { CredentialVaultEntryDialog } from "./credential-vault-entry-dialog";
 import { credentialVaultMessages as m } from "./credential-vault.messages";
 import {
   desktopCredentialVault,
-  type CredentialVaultBackend,
   type CredentialVaultEntrySummary,
   type CredentialVaultKind,
   type CredentialVaultRevealedSecret,
@@ -47,6 +46,9 @@ import {
   normalizeRevealedSecret,
   normalizeVaultEntries,
   normalizeVaultStatus,
+  vaultBackendLabelMessage,
+  vaultContactFieldLabel,
+  vaultKindMessage,
 } from "./vault-normalize";
 
 const AUTO_HIDE_REVEALED_MS = 30_000;
@@ -55,19 +57,6 @@ export interface LocalCredentialVaultSectionProps {
   /** Optional injected bridge for unit tests. */
   readonly bridgeOverride?: DesktopCredentialVaultBridge | null;
   readonly highlight?: boolean;
-}
-
-function backendLabelMessage(backend: CredentialVaultBackend) {
-  switch (backend) {
-    case "safe_storage":
-      return m.backendSafeStorage;
-    case "keychain":
-      return m.backendKeychain;
-    case "privatefs":
-      return m.backendPrivateFS;
-    default:
-      return m.backendUnavailable;
-  }
 }
 
 function kindIcon(kind: string) {
@@ -81,39 +70,6 @@ function kindIcon(kind: string) {
     default:
       return LockKeyIcon;
   }
-}
-
-function kindMessage(kind: string) {
-  switch (kind) {
-    case "login":
-      return m.kindLogin;
-    case "totp":
-      return m.kindTotp;
-    case "contact":
-      return m.kindContact;
-    default:
-      return m.kindUnknown;
-  }
-}
-
-const CONTACT_FIELD_LABEL_MAP = {
-  full_name: m.contactFullName,
-  email: m.contactEmail,
-  phone: m.contactPhone,
-  address: m.contactAddress,
-  company: m.contactCompany,
-  postal_code: m.contactPostalCode,
-  city: m.contactCity,
-  country: m.contactCountry,
-} as const;
-
-function contactFieldLabel(key: string, t: ReturnType<typeof useT>): string {
-  if (Object.prototype.hasOwnProperty.call(CONTACT_FIELD_LABEL_MAP, key)) {
-    return t(
-      CONTACT_FIELD_LABEL_MAP[key as keyof typeof CONTACT_FIELD_LABEL_MAP],
-    );
-  }
-  return key;
 }
 
 export function LocalCredentialVaultSection({
@@ -180,8 +136,9 @@ function LocalCredentialVaultSectionBody({
   const loadingRef = useRef(false);
   const loadSeqRef = useRef(0);
   const dialogSessionRef = useRef(0);
+  const editIntentRef = useRef(0);
   const revealingIdsRef = useRef<Set<string>>(new Set());
-  const openingEditRef = useRef(false);
+  const openingEditRef = useRef<number | null>(null);
   const mutatingRef = useRef(false);
 
   const loadVault = useCallback(
@@ -303,6 +260,7 @@ function LocalCredentialVaultSectionBody({
       const secret = normalizeRevealedSecret(rawSecret, {
         vaultRef,
         kind: entry.kind,
+        availableFields: entry.available_fields,
       });
       if (secret) {
         const revealedAt = Date.now();
@@ -327,15 +285,18 @@ function LocalCredentialVaultSectionBody({
   }
 
   async function handleOpenEdit(entry: CredentialVaultEntrySummary) {
-    if (!bridge || openingEditRef.current) return;
-    openingEditRef.current = true;
+    if (!bridge || openingEditRef.current !== null) return;
+    const intent = editIntentRef.current + 1;
+    editIntentRef.current = intent;
+    openingEditRef.current = intent;
     setError(null);
     try {
       const rawSecret: unknown = await bridge.reveal(entry.vault_ref);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || editIntentRef.current !== intent) return;
       const secret = normalizeRevealedSecret(rawSecret, {
         vaultRef: entry.vault_ref,
         kind: entry.kind,
+        availableFields: entry.available_fields,
       });
       if (!secret) {
         setError(vaultErrorMessage(rawSecret, m.actionError));
@@ -347,11 +308,13 @@ function LocalCredentialVaultSectionBody({
       setDialogSessionId(dialogSessionRef.current);
       setDialogOpen(true);
     } catch (cause) {
-      if (mountedRef.current) {
+      if (mountedRef.current && editIntentRef.current === intent) {
         setError(vaultErrorMessage(cause));
       }
     } finally {
-      openingEditRef.current = false;
+      if (openingEditRef.current === intent) {
+        openingEditRef.current = null;
+      }
     }
   }
 
@@ -396,6 +359,7 @@ function LocalCredentialVaultSectionBody({
         setError(vaultErrorMessage(result, m.actionError));
         return;
       }
+      editIntentRef.current += 1;
       setConfirmDeleteRef(null);
       setRevealed((prev) => {
         const next = { ...prev };
@@ -427,6 +391,7 @@ function LocalCredentialVaultSectionBody({
         setError(vaultErrorMessage(result, m.actionError));
         return;
       }
+      editIntentRef.current += 1;
       setConfirmClearAll(false);
       setRevealed({});
       await loadVault({ force: true });
@@ -483,6 +448,8 @@ function LocalCredentialVaultSectionBody({
             <Button
               data-voice-risk="never"
               onClick={() => {
+                editIntentRef.current += 1;
+                openingEditRef.current = null;
                 setEditingEntry(null);
                 setEditingSecret(null);
                 dialogSessionRef.current += 1;
@@ -535,7 +502,9 @@ function LocalCredentialVaultSectionBody({
                   status.storageBackend === "unavailable" ? "danger" : "neutral"
                 }
               >
-                <span>{t(backendLabelMessage(status.storageBackend))}</span>
+                <span>
+                  {t(vaultBackendLabelMessage(status.storageBackend))}
+                </span>
               </StatusPill>
               <span className="tabular-nums">
                 {t(m.entryCount, { count: entries.length })}
@@ -719,7 +688,7 @@ function LocalCredentialVaultSectionBody({
                             {entry.vault_ref}
                           </code>
                           <StatusPill tone="neutral">
-                            <span>{t(kindMessage(entry.kind))}</span>
+                            <span>{t(vaultKindMessage(entry.kind))}</span>
                           </StatusPill>
                           {entry.kind === "contact" ? (
                             <StatusPill
@@ -941,7 +910,7 @@ function LocalCredentialVaultSectionBody({
                               ([k, v]) => (
                                 <div className="contents" key={k}>
                                   <dt className="text-muted-foreground">
-                                    {contactFieldLabel(k, t)}
+                                    {vaultContactFieldLabel(k, t)}
                                   </dt>
                                   <dd className="min-w-0 text-foreground select-all [overflow-wrap:anywhere]">
                                     {v}
@@ -975,6 +944,8 @@ function LocalCredentialVaultSectionBody({
           key={dialogSessionId}
           onClose={() => {
             if (dialogSessionRef.current !== dialogSessionId) return;
+            dialogSessionRef.current += 1;
+            editIntentRef.current += 1;
             setDialogOpen(false);
             setEditingEntry(null);
             setEditingSecret(null);

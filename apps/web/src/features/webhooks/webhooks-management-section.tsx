@@ -41,6 +41,7 @@ import {
 import {
   buildWebhookCallbackUrl,
   formatRedactedWhereRuleSummary,
+  normalizeEditableWebhookWhereRules,
   normalizeWebhookPickFields,
   normalizeWebhookWhereRules,
   WEBHOOK_ADAPTER_LABELS,
@@ -1236,8 +1237,8 @@ export function WebhooksManagementSection({
             const currentRules = normalizeWebhookWhereRules(
               removingRule.endpoint.filters?.where,
             );
-            const nextRules = currentRules.filter(
-              (_, idx) => idx !== removingRule.ruleIndex,
+            const nextRules = normalizeEditableWebhookWhereRules(
+              currentRules.filter((_, idx) => idx !== removingRule.ruleIndex),
             );
             void handleUpdateWebhook({
               body: {

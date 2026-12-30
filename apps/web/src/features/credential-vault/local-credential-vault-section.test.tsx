@@ -421,6 +421,7 @@ describe("LocalCredentialVaultSection", () => {
       vault_ref: "vault_erp_prod",
       kind: "login",
       username: "alice@acme.com",
+      password: "VaultRevealedPassword!99",
     });
 
     // 3. Password input stays uncontrolled (never written to HTML value attribute), has spellCheck=false & data-1p-ignore, and locks same-tick double-submit
@@ -998,5 +999,155 @@ describe("LocalCredentialVaultSection", () => {
     expect(bridgeB2.list).toHaveBeenCalledTimes(1);
     expect(screen.getByText("B current")).toBeVisible();
     expect(screen.queryByText("ERP Production")).toBeNull();
+  });
+
+  it("ignores a delayed Edit reveal that settles after the user opened Add entry so the newer draft is never replaced", async () => {
+    let resolveEditReveal!: (secret: CredentialVaultRevealedSecret) => void;
+    const bridge = makeBridge();
+    vi.mocked(bridge.reveal).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveEditReveal = resolve;
+        }),
+    );
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("ERP Production");
+
+    // 1. Start Edit on ERP Production and hold its reveal promise.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+
+    // 2. Open Add entry and type a new draft before the Edit reveal settles.
+    fireEvent.click(screen.getByRole("button", { name: "Add entry" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const titleInput = dialog.getByLabelText<HTMLInputElement>("Entry name");
+    const domainsInput =
+      dialog.getByLabelText<HTMLInputElement>(/^Bound site domains/);
+    const passwordInput = dialog.getByLabelText<HTMLInputElement>("Password");
+
+    fireEvent.change(titleInput, { target: { value: "Second entry" } });
+    fireEvent.change(domainsInput, { target: { value: "second.example.com" } });
+    fireEvent.change(passwordInput, { target: { value: "DraftPassword!42" } });
+
+    // 3. Resolve the stale Edit reveal with a valid login payload.
+    resolveEditReveal({
+      vault_ref: "vault_erp_prod",
+      kind: "login",
+      username: "alice@acme.com",
+      password: "VaultRevealedPassword!99",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Add dialog draft must remain completely untouched.
+    expect(titleInput.value).toBe("Second entry");
+    expect(passwordInput.value).toBe("DraftPassword!42");
+    expect(bridge.save).not.toHaveBeenCalled();
+
+    // Saving still submits the Add draft cleanly.
+    fireEvent.click(dialog.getByRole("button", { name: "Save encrypted" }));
+    await waitFor(() =>
+      expect(bridge.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Second entry",
+          domains: ["second.example.com"],
+          password: "DraftPassword!42",
+        }),
+      ),
+    );
+  });
+
+  it("rejects incomplete reveals, explicit-null fields, partial contact_fields, and missing summary kind on both Reveal and Edit", async () => {
+    const entries = [
+      ...makeEntries(),
+      {
+        vault_ref: "vault_missing_kind",
+        kind: undefined as never,
+        title: "Missing Kind Entry",
+        domains: ["missing.example.com"],
+        tags: [],
+        allow_agent_read: false,
+        available_fields: ["username", "password"],
+        created_at: "2026-12-14T00:00:00Z",
+        updated_at: "2026-12-14T00:00:00Z",
+      },
+    ];
+    const bridge = makeBridge(entries);
+    vi.mocked(bridge.reveal)
+      // 1. Empty login payload for row declaring username + password
+      .mockResolvedValueOnce({
+        vault_ref: "vault_erp_prod",
+        kind: "login",
+      })
+      // 2. Explicit notes: null on Edit
+      .mockResolvedValueOnce({
+        vault_ref: "vault_erp_prod",
+        kind: "login",
+        username: "alice@acme.com",
+        password: "VaultRevealedPassword!99",
+        notes: null as never,
+      })
+      // 3. Explicit notes: null on Reveal
+      .mockResolvedValueOnce({
+        vault_ref: "vault_erp_prod",
+        kind: "login",
+        username: "alice@acme.com",
+        password: "VaultRevealedPassword!99",
+        notes: null as never,
+      })
+      // 4. Partial contact_fields missing declared full_name and phone
+      .mockResolvedValueOnce({
+        vault_ref: "vault_contact_work",
+        kind: "contact",
+        contact_fields: { email: "contact@example.org" },
+      })
+      // 5. Same-ref TOTP reveal for entry whose summary kind is missing
+      .mockResolvedValueOnce({
+        vault_ref: "vault_missing_kind",
+        kind: "totp",
+        totp_code: "654321",
+        totp_secret: "TOTP-only",
+      });
+
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    await screen.findByText("Missing Kind Entry");
+
+    // 1. Empty login blocks Edit
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("alert")).toBeVisible();
+
+    // 2. Explicit notes: null blocks Edit
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 3. Explicit notes: null blocks Reveal (never renders password)
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText("VaultRevealedPassword!99")).toBeNull();
+
+    // 4. Partial contact_fields blocks Edit so other contact fields cannot be erased
+    fireEvent.click(screen.getByRole("button", { name: "Edit Work Contact" }));
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(4));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 5. Missing summary kind rejects same-ref TOTP reveal
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal Missing Kind Entry" }),
+    );
+    await waitFor(() => expect(bridge.reveal).toHaveBeenCalledTimes(5));
+    expect(screen.queryByText("TOTP-only")).toBeNull();
+    expect(screen.queryByText("654321")).toBeNull();
+    expect(bridge.save).not.toHaveBeenCalled();
   });
 });
