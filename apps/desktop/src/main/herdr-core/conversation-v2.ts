@@ -8,6 +8,7 @@ import type {
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { isHardlinkedRegularFile } from "../companion/workspace-path-guard.js";
 import type { DaemonControlRequester } from "../local-vaults.js";
 import { isSseStreamClosed, MAX_ACTIVE_SSE_STREAMS } from "./events-sse.js";
 
@@ -128,7 +129,11 @@ export async function readLocalImageStoreFile(
   }
   try {
     const linfo = await lstat(fullPath);
-    if (!linfo.isFile() || linfo.isSymbolicLink()) {
+    if (
+      !linfo.isFile() ||
+      linfo.isSymbolicLink() ||
+      isHardlinkedRegularFile(linfo)
+    ) {
       return {
         ok: false,
         status: 404,
@@ -155,6 +160,7 @@ export async function readLocalImageStoreFile(
       const finfo = await handle.stat();
       if (
         !finfo.isFile() ||
+        isHardlinkedRegularFile(finfo) ||
         finfo.ino !== linfo.ino ||
         finfo.dev !== linfo.dev ||
         finfo.size > MAX_IMAGE_BYTES

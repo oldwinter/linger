@@ -103,18 +103,25 @@ export function normalizeWorkspacePath(
 
 /**
  * Reports whether `candidate` names a disallowed Windows root (Win32 device
- * namespace, drive root, `C:\Users`, OS/system directories, or bare UNC share
- * root) after stripping valid `\\?\` / `\\?\UNC\` extended prefixes and
+ * namespace, UNC network path or subpath, drive root, `C:\Users`, or OS/system
+ * directories) after stripping valid `\\?\` / `\\?\UNC\` extended prefixes and
  * normalizing separators and `..` segments. Safe to call on any host platform.
  */
 export function isDisallowedWindowsWorkspaceRoot(candidate: string): boolean {
-  if (isWindowsDeviceNamespacePath(candidate)) return true;
-  const stripped = stripWindowsExtendedPrefix(candidate);
+  const trimmed = candidate.trim();
+  if (isWindowsDeviceNamespacePath(trimmed)) return true;
+  const stripped = stripWindowsExtendedPrefix(trimmed);
+  if (/^[\\/]{2}/u.test(stripped)) {
+    return true;
+  }
   if (/^[A-Za-z]:(?:[\\/]|$)/u.test(stripped)) {
     const winPosix = path.win32
       .normalize(stripped)
       .replace(/\\/gu, "/")
       .replace(/\/+$/u, "")
+      .split("/")
+      .map((seg, idx) => (idx === 0 ? seg : seg.replace(/[. ]+$/u, "")))
+      .join("/")
       .toLowerCase();
     return (
       /^[a-z]:$/u.test(winPosix) ||
@@ -123,9 +130,6 @@ export function isDisallowedWindowsWorkspaceRoot(candidate: string): boolean {
         winPosix,
       )
     );
-  }
-  if (/^\\\\[^\\/]+[\\/][^\\/]+/u.test(stripped)) {
-    return isFilesystemRoot(path.win32.normalize(stripped), "win32");
   }
   return false;
 }

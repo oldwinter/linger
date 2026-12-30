@@ -24,6 +24,7 @@ import type {
   DesktopWorktreeOpenRequest,
   DesktopWorktreeOpenResult,
 } from "../../shared/api.js";
+import { validateOpenedRegularFileStat } from "../companion/workspace-path-guard.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
@@ -1929,14 +1930,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     try {
       fd = openSync(resolved.realPath, openFlags);
       const st = fstatSync(fd);
-      if (!st.isFile()) {
-        return {
-          ok: false,
-          status: 400,
-          code: "NOT_A_FILE",
-          message: "Target path is not a regular file.",
-        };
-      }
+      const statErr = validateOpenedRegularFileStat(st);
+      if (statErr) return statErr;
       fileSize = st.size;
       if (range) {
         const result = readLineRange(

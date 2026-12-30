@@ -955,7 +955,13 @@ describe("workspace-inspector", () => {
       "\\\\.\\pipe\\docker_engine",
       "\\\\?\\C:",
       "\\\\?\\UNC\\server\\share",
+      "\\\\?\\UNC\\server\\share\\repo",
       "\\\\?\\UNC\\.\\C:\\Windows",
+      "\\\\localhost\\c$\\Windows",
+      "\\\\127.0.0.1\\c$\\Windows",
+      "\\\\server\\share",
+      "\\\\server\\share\\sub",
+      "//localhost/c$/Windows",
       "\\??\\C:\\Windows",
       "C:\\Users\\alice\\..\\..\\Windows",
     ]) {
@@ -965,7 +971,6 @@ describe("workspace-inspector", () => {
     for (const allowed of [
       "C:\\Users\\alice\\code\\linger",
       "\\\\?\\C:\\Users\\alice\\code\\linger",
-      "\\\\?\\UNC\\server\\share\\repo",
     ]) {
       expect(isDisallowedAutoWorkspaceRoot(allowed), allowed).toBe(false);
     }
