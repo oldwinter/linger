@@ -221,8 +221,8 @@ func ParseOMLXBenchEventPayload(
 		Percent      float64 `json:"percent"`
 		Run          int     `json:"run"`
 		CurrentRun   int     `json:"current_run"`
-		TotalRuns    int     `json:"total_runs"`
-		Runs         int     `json:"runs"`
+		TotalRuns    *int    `json:"total_runs"`
+		Runs         *int    `json:"runs"`
 		PrefillTokS  float64 `json:"prefill_tok_s"`
 		PrefillTPS   float64 `json:"prefill_tps"`
 		PromptTPS    float64 `json:"prompt_tps"`
@@ -240,9 +240,9 @@ func ParseOMLXBenchEventPayload(
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return OMLXBenchEvent{}, errors.New("invalid omlx bench event payload")
 	}
-	firstPositiveFloat := func(vals ...float64) float64 {
+	firstPositiveRounded2 := func(vals ...float64) float64 {
 		for _, v := range vals {
-			if clean := sanitizeFiniteNonNegative(v); clean > 0 {
+			if clean := round2(v); clean > 0 {
 				return clean
 			}
 		}
@@ -265,28 +265,39 @@ func ParseOMLXBenchEventPayload(
 	phase := normalizeOMLXBenchPhase(doc.Phase, doc.Stage, doc.Event)
 	status := normalizeOMLXBenchStatus(doc.Status, phase)
 	progress := clampRatio01(doc.Progress)
-	if progress == 0 && doc.Percent > 0 {
-		progress = clampRatio01(doc.Percent / 100.0)
+	if progress == 0 && sanitizeFiniteNonNegative(doc.Percent) > 0 {
+		progress = clampRatio01(sanitizeFiniteNonNegative(doc.Percent) / 100.0)
 	}
 	if status == "completed" && progress == 0 {
 		progress = 1
 	}
-	run := max(doc.Run, doc.CurrentRun)
-	totalRuns := max(doc.TotalRuns, doc.Runs)
-	if totalRuns == 0 {
+	run := max(0, doc.Run, doc.CurrentRun)
+	var totalRuns int
+	if doc.TotalRuns != nil || doc.Runs != nil {
+		if doc.TotalRuns != nil && *doc.TotalRuns > totalRuns {
+			totalRuns = *doc.TotalRuns
+		}
+		if doc.Runs != nil && *doc.Runs > totalRuns {
+			totalRuns = *doc.Runs
+		}
+	} else if req.Runs > 0 {
 		totalRuns = req.Runs
 	}
 	promptToks := doc.PromptTokens
 	if promptToks <= 0 {
 		promptToks = req.PromptTokens
 	}
+	promptToks = max(0, promptToks)
 	outputToks := doc.OutputTokens
 	if outputToks <= 0 {
 		outputToks = req.OutputTokens
 	}
-	ttftMs := firstPositiveFloat(doc.TTFTMs)
-	if ttftMs == 0 && doc.TTFTSeconds > 0 {
-		ttftMs = sanitizeFiniteNonNegative(doc.TTFTSeconds) * 1000.0
+	outputToks = max(0, outputToks)
+	ttftMs := firstPositiveRounded2(doc.TTFTMs)
+	if ttftMs == 0 {
+		if sec := sanitizeFiniteNonNegative(doc.TTFTSeconds); sec > 0 {
+			ttftMs = round2(sanitizeFiniteNonNegative(sec * 1000.0))
+		}
 	}
 	errorCode := sanitizeOMLXDisplayString(doc.ErrorCode, 64)
 	if errorCode == "" && status == "failed" && strings.TrimSpace(doc.Error) != "" {
@@ -302,9 +313,9 @@ func ParseOMLXBenchEventPayload(
 		Progress:     progress,
 		Run:          run,
 		TotalRuns:    totalRuns,
-		PrefillTokS:  round2(firstPositiveFloat(doc.PrefillTokS, doc.PrefillTPS, doc.PromptTPS)),
-		DecodeTokS:   round2(firstPositiveFloat(doc.DecodeTokS, doc.DecodeTPS, doc.GenTPS)),
-		TTFTMs:       round2(ttftMs),
+		PrefillTokS:  firstPositiveRounded2(doc.PrefillTokS, doc.PrefillTPS, doc.PromptTPS),
+		DecodeTokS:   firstPositiveRounded2(doc.DecodeTokS, doc.DecodeTPS, doc.GenTPS),
+		TTFTMs:       ttftMs,
 		PromptTokens: promptToks,
 		OutputTokens: outputToks,
 		Status:       status,

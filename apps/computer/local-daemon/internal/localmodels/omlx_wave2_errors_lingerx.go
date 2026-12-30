@@ -431,9 +431,19 @@ func clampRatio01(val float64) float64 {
 	return math.Round(val*10000) / 10000
 }
 
+const maxOMLXRound2Input = math.MaxFloat64 / 100
+
 func round2(val float64) float64 {
-	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 || val >= maxOMLXRound2Input {
 		return 0
 	}
-	return math.Round(val*100) / 100
+	scaled := val * 100
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) {
+		return 0
+	}
+	rounded := math.Round(scaled) / 100
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded <= 0 {
+		return 0
+	}
+	return rounded
 }
