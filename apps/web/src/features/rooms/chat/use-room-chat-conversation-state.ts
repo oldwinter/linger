@@ -177,9 +177,14 @@ export function useRoomChatConversationState({
     useDocumentCardMetadata(
       client,
       tenantId,
-      roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS,
+      room.participation !== "left"
+        ? (roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS)
+        : EMPTY_ROOM_DOCUMENTS,
       interactionMessages,
-      { documentsPending: roomDocuments.isPending },
+      {
+        documentsPending:
+          room.participation !== "left" && roomDocuments.isPending,
+      },
     );
   const { documentOptions, documentTitles, skillOptions } =
     useRoomComposerOptions(

@@ -122,6 +122,7 @@ export function useRoomChatData() {
   );
   const roomDocuments = useQuery({
     ...roomDocumentsQueryOptions(client, tenantId, roomId),
+    enabled: room.participation !== "left",
     retry: false,
   });
   const draftDocumentIds = useMemo(
@@ -144,9 +145,10 @@ export function useRoomChatData() {
     roomId,
     client,
     draftDocumentIds,
-    roomDocuments: Array.isArray(roomDocuments.data?.items)
-      ? roomDocuments.data.items
-      : EMPTY_ROOM_DOCUMENTS,
+    roomDocuments:
+      room.participation !== "left" && Array.isArray(roomDocuments.data?.items)
+        ? roomDocuments.data.items
+        : EMPTY_ROOM_DOCUMENTS,
     tenantId,
   });
   const skillManifests = useQuery({

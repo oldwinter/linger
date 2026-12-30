@@ -1,4 +1,6 @@
 import {
+  useQuery,
+  useQueryClient,
   useSuspenseInfiniteQuery,
   useSuspenseQuery,
 } from "@tanstack/react-query";
@@ -8,7 +10,10 @@ import {
   type TeamHubMessagePresentation,
   useTeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubActorRef,
+  TeamHubDocument,
+} from "@/features/teamhub/teamhub-types";
 
 import {
   isRightPanelTabAllowed,
@@ -19,9 +24,11 @@ import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { useRecordPanelDocumentOpen } from "../use-record-panel-document-open";
 import { useRoomMentionOptions } from "../chat/use-room-mention-options";
 import {
+  roomDocumentsQueryKey,
   roomDocumentsQueryOptions,
   roomMembersQueryOptions,
   roomMessagesInfiniteQueryOptions,
+  roomQueryOptions,
   teamHubIdentityQueryOptions,
   tenantActorsQueryOptions,
 } from "../room-queries";
@@ -54,6 +61,13 @@ import { usePanelTaskBindings } from "./use-panel-task-bindings";
 const EMPTY_MESSAGE_PRESENTATIONS: Readonly<
   Record<string, TeamHubMessagePresentation>
 > = {};
+const EMPTY_ROOM_DOCUMENTS_PAGE: {
+  items: TeamHubDocument[];
+  page: { has_more: boolean; next_cursor?: string };
+} = {
+  items: [],
+  page: { has_more: false },
+};
 
 interface RoomTaskSidebarImplProps {
   temporary?: PanelTabScope["temporary"];
@@ -105,6 +119,7 @@ export function RoomTaskSidebarImpl({
   tenantId,
 }: RoomTaskSidebarImplProps) {
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const layoutPolicy = resolveLayoutPolicyFromContext(useInterfaceMode());
   const recordPanelOpen = useRecordPanelDocumentOpen(tenantId);
   const openMessage = useOpenRoomMessage(tenantId);
@@ -131,9 +146,42 @@ export function RoomTaskSidebarImpl({
   const { data: actors } = useSuspenseQuery(
     tenantActorsQueryOptions(client, tenantId),
   );
-  const { data: documents } = useSuspenseQuery(
-    roomDocumentsQueryOptions(client, tenantId, roomId),
-  );
+  const { data: room } = useQuery({
+    ...roomQueryOptions(client, tenantId, roomId),
+    enabled: false,
+  });
+  const roomLeft = room?.participation === "left";
+  useEffect(() => {
+    if (roomLeft) {
+      queryClient.removeQueries({
+        exact: true,
+        queryKey: roomDocumentsQueryKey(tenantId, roomId),
+      });
+    }
+  }, [queryClient, roomId, roomLeft, tenantId]);
+  const documentsOptions = roomDocumentsQueryOptions(client, tenantId, roomId);
+  const documentsKey: readonly string[] = roomLeft
+    ? [...roomDocumentsQueryKey(tenantId, roomId), "departed"]
+    : roomDocumentsQueryKey(tenantId, roomId);
+  const { data: documents } = useSuspenseQuery({
+    queryFn: ({ client: queryClientCtx, meta, signal }) => {
+      if (roomLeft || typeof documentsOptions.queryFn !== "function") {
+        return Promise.resolve(EMPTY_ROOM_DOCUMENTS_PAGE);
+      }
+      return documentsOptions.queryFn({
+        client: queryClientCtx,
+        meta,
+        queryKey: documentsOptions.queryKey,
+        signal,
+      });
+    },
+    queryKey: documentsKey,
+    staleTime: roomLeft
+      ? Number.POSITIVE_INFINITY
+      : typeof documentsOptions.staleTime === "number"
+        ? documentsOptions.staleTime
+        : undefined,
+  });
   const currentActorId = identity.actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;

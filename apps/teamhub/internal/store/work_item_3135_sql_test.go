@@ -61,8 +61,10 @@ func TestWorkItem3135SQLInvariants(t *testing.T) {
 		} {
 			for _, want := range []string{
 				"AND kind = 'human'",
-				"room_actor_participating(task_room.id, caller.id)",
+				"room_actor_participating(task_access_room.id, caller.id)",
 				"task_room.deletion_started_at IS NULL",
+				"task_access_room.parent_room_id IS NULL",
+				"task_access_room.deletion_started_at IS NULL",
 				"COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id) = caller.id",
 			} {
 				if !strings.Contains(sqlText, want) {
