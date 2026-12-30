@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { LOCAL_MODELS_UX_IPC } from "../shared/local-models-ux-api.js";
 import type { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
+import { registerModelReuse } from "./model-reuse.js";
 
 const targetDirSchema = z
   .object({
@@ -49,6 +50,7 @@ export function registerModelStorageIpcHandlers(
   bridge: LocalModelsUxBridge | undefined,
 ): () => void {
   if (!bridge) return () => {};
+  registerModelReuse(handleMainFrame, rejectForbiddenKeys, bridge);
 
   handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxGetModelStorage, (req) => {
     emptySchema.parse(req === undefined ? undefined : rejectForbiddenKeys(req));

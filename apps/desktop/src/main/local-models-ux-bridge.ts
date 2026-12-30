@@ -48,6 +48,7 @@ import type {
   OmlxWave2Result,
 } from "../shared/local-models-ux-api.js";
 import { redactLocalModelLogLine } from "./local-models-log-privacy.js";
+import { modelReuseApi } from "./model-reuse.js";
 import { OmlxWave2Pr4Bridge } from "./local-models-ux-omlx-bench-bridge.js";
 import {
   mapOmlxCacheClearData,
@@ -519,6 +520,7 @@ function isIndeterminateTransportError(error: unknown): boolean {
 }
 
 export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
+  readonly reuseModels = modelReuseApi(this, this.#controlCall.bind(this));
   readonly #requestDaemon: DaemonControlRequester;
   readonly #daemonLogPath: string;
   readonly #pickDirectory?: () => Promise<string | undefined>;

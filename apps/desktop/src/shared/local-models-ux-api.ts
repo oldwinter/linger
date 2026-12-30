@@ -1,4 +1,6 @@
+import { folderApi, type ModelReuseApi } from "./model-reuse.js";
 export const LOCAL_MODELS_UX_IPC = {
+  reuseModels: "local-models-ux.reuse-models",
   localModelsUxGetEngineLogs: "local-models-ux.get-engine-logs",
   localModelsUxResetDefaults: "local-models-ux.reset-defaults",
   localModelsUxGetModelPreset: "local-models-ux.get-model-preset",
@@ -556,6 +558,7 @@ export type LocalModelStorageResult<T> =
   | { readonly ok: false; readonly code: string; readonly message: string };
 
 export interface DesktopLocalModelsUxApi {
+  reuseModels: ModelReuseApi;
   getEngineLogs(
     request?: LocalModelEngineLogsRequest,
   ): Promise<LocalModelEngineLogsResponse>;
@@ -643,6 +646,7 @@ export function createLocalModelsUxPreloadApi(
   ipc: LocalModelsUxPreloadBridge,
 ): DesktopLocalModelsUxApi {
   return {
+    ...folderApi(ipc, LOCAL_MODELS_UX_IPC),
     getEngineLogs: (request) =>
       ipc.invoke(
         LOCAL_MODELS_UX_IPC.localModelsUxGetEngineLogs,
@@ -764,9 +768,5 @@ export function createLocalModelsUxPreloadApi(
         LOCAL_MODELS_UX_IPC.localModelsUxTrashDeleteModel,
         request,
       ) as Promise<LocalModelStorageResult<LocalModelTrashDeleteData>>,
-    pickModelsDir: () =>
-      ipc.invoke(LOCAL_MODELS_UX_IPC.localModelsUxPickModelsDir) as Promise<{
-        readonly path: string | null;
-      }>,
   };
 }
