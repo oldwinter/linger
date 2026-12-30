@@ -453,6 +453,40 @@ func TestDeleteRoomInTxLocksAllAgentsBeforeAnyMembershipRowLock(t *testing.T) {
 	}
 }
 
+func TestDeleteRoomMemberTxLocksHumanAndAnotherMeInCanonicalOrder(t *testing.T) {
+	t.Parallel()
+	tx := &hardeningFakeTx{
+		roomTenantID: "tenant_1",
+		actors: map[string]store.Actor{
+			"human_b": {ID: "human_b", TenantID: "tenant_1", Kind: "human"},
+		},
+		anotherMeByUser: map[string]string{
+			"human_b": "agent_a",
+		},
+		deletionMembers: []store.ListRoomMembersForDeletionRow{
+			{ActorID: "human_b", ActorKind: "human"},
+			{ActorID: "agent_a", ActorKind: "agent"},
+		},
+		// Stop cleanly after locking both members so the test verifies canonical lock order.
+		pendingDecision: map[string]bool{"agent_a": true},
+	}
+	svc := &Service{queries: store.New(tx)}
+	_, err := svc.deleteRoomMemberTx(t.Context(), tx, "account_owner", "room_1", "human_b")
+	if !errors.Is(err, ErrPendingCardDecision) {
+		t.Fatalf("err=%v want ErrPendingCardDecision", err)
+	}
+	want := []string{
+		"advisory:room-membership|room_1",
+		"advisory:agent-authority|agent_a",
+		"advisory:agent-authority|human_b",
+		"lock_member:room_1:agent_a",
+		"lock_member:room_1:human_b",
+	}
+	if !slices.Equal(tx.events, want) {
+		t.Fatalf("delete member lock sequence:\ngot:  %v\nwant: %v", tx.events, want)
+	}
+}
+
 type endlessHistoryInspector struct {
 	mu    sync.Mutex
 	calls int

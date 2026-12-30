@@ -28,6 +28,7 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"public.room_membership_event_floors room_floor",
 				"capture.created_at >= membership.joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
 				"cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)",
 				"ORDER BY cap_ev.room_seq ASC",
 				"prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id",
@@ -76,6 +77,7 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"ORDER BY cap_ev.room_seq ASC",
 				"capture.created_at >= accessible.floor_joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
 			},
 		},
 		"ListRecentHumanConversationMessagesForPulse": {
@@ -142,6 +144,7 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"ORDER BY cap_ev.room_seq ASC",
 				"capture.created_at >= accessible.floor_joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
 			},
 		},
 		"ListOwnerActivityDatesSince": {
@@ -159,6 +162,7 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 				"ORDER BY cap_ev.room_seq ASC",
 				"capture.created_at >= accessible.floor_joined_at",
 				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
 			},
 		},
 	}
@@ -175,6 +179,92 @@ func TestMeetingWorkspaceDepthCreatorHiddenAndEpochGuards3328(t *testing.T) {
 			} {
 				if strings.Contains(tc.sql, forbidden) {
 					t.Errorf("%s contains forbidden pattern %q", name, forbidden)
+				}
+			}
+		})
+	}
+}
+
+func TestSecurity3428Part1CaptureAndVoiceSQLGuards(t *testing.T) {
+	t.Parallel()
+
+	queries := map[string]struct {
+		sql      string
+		required []string
+	}{
+		"SearchVoiceLiveMeetings": {
+			sql: searchVoiceLiveMeetings,
+			required: []string{
+				"access_room.parent_room_id IS NULL",
+				"access_room.deleted_at IS NULL",
+				"access_room.deletion_started_at IS NULL",
+				"public.enterprise_memberships em",
+				"em.status IN ('suspended', 'offboarded')",
+				"em.actor_id = caller.id",
+				"em.account_id = caller.account_id",
+				"public.room_membership_event_floors parent_floor",
+				"public.room_membership_event_floors room_floor",
+				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
+				"cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)",
+				"prior_departure.participation_epoch_id IS DISTINCT FROM member.membership_epoch_id",
+				"prior_removed.event_type = 'room.member.removed'",
+				"prior_left.event_type = 'room.participation.changed'",
+				"prior_added.event_type = 'room.member.added'",
+			},
+		},
+		"GetOwnedLiveKitCaptureForAccount": {
+			sql: getOwnedLiveKitCaptureForAccount,
+			required: []string{
+				"room.deletion_started_at IS NULL",
+				"access_room.parent_room_id IS NULL",
+				"access_room.deleted_at IS NULL",
+				"access_room.deletion_started_at IS NULL",
+				"capture.hidden_at IS NULL",
+				"public.enterprise_memberships em",
+				"em.status IN ('suspended', 'offboarded')",
+				"em.actor_id = caller.id",
+				"em.account_id = caller.account_id",
+				"access_room.direct_human_actor_id = caller.id",
+				"access_room.channel_human_actor_id = caller.id",
+				"access_room.side_chat_kind = 'btw'",
+				"public.room_membership_event_floors parent_floor",
+				"public.room_membership_event_floors room_floor",
+				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
+				"cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)",
+			},
+		},
+		"GetCaptureSessionForAccount": {
+			sql: getCaptureSessionForAccount,
+			required: []string{
+				"room.deletion_started_at IS NULL",
+				"access_room.parent_room_id IS NULL",
+				"access_room.deleted_at IS NULL",
+				"access_room.deletion_started_at IS NULL",
+				"session.hidden_at IS NULL",
+				"public.enterprise_memberships em",
+				"em.status IN ('suspended', 'offboarded')",
+				"em.actor_id = caller.id",
+				"em.account_id = caller.account_id",
+				"access_room.direct_human_actor_id = caller.id",
+				"access_room.channel_human_actor_id = caller.id",
+				"access_room.side_chat_kind = 'btw'",
+				"public.room_membership_event_floors parent_floor",
+				"public.room_membership_event_floors room_floor",
+				"cap_ev.event_type = 'capture.session.changed'",
+				"cap_ev.payload ->> 'status' = 'starting'",
+				"cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)",
+				"FOR KEY SHARE OF membership",
+			},
+		},
+	}
+
+	for name, tc := range queries {
+		t.Run(name, func(t *testing.T) {
+			for _, req := range tc.required {
+				if !strings.Contains(tc.sql, req) {
+					t.Errorf("%s missing required #3428 guard %q", name, req)
 				}
 			}
 		})

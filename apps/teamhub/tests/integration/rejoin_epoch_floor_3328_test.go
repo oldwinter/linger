@@ -600,7 +600,7 @@ func TestSingleEpochBackfilledFloorPreservesHistory3328(t *testing.T) {
 	fx.mustExec(t, `INSERT INTO room_events (event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload, occurred_at) VALUES
 		($1, $2, $3, 1, 'room.created', $4, $3, '{"kind":"room.created"}'::jsonb, $5),
 		($6, $2, $3, 2, 'room.participation.changed', $7, $7, '{"kind":"room.participation.changed","status":"left"}'::jsonb, $5),
-		($8, $2, $3, 3, 'capture.session.changed', $4, $9, '{"kind":"capture.session.changed","status":"finalized"}'::jsonb, $10)`,
+		($8, $2, $3, 3, 'capture.session.changed', $4, $9, '{"kind":"capture.session.changed","status":"starting"}'::jsonb, $10)`,
 		"ev_le1_"+suffix, acmeTenant, roomLeftEv, fx.aliceActorID, t0,
 		"ev_le2_"+suffix, fx.bobActorID,
 		"ev_le3_"+suffix, capGapLeftEv, tGap)
@@ -801,7 +801,7 @@ func TestConcurrentPostRejoinCapturePrefersRoomSeq3328(t *testing.T) {
 		($8, $2, $3, 3, 'room.member.removed', $4, $7, '{"kind":"room.member.removed"}'::jsonb, $5),
 		($9, $2, $3, 4, 'room.member.added', $4, $7, '{"kind":"room.member.added"}'::jsonb, $5),
 		($10, $2, $3, 5, 'room.member.removed', $4, $7, '{"kind":"room.member.removed"}'::jsonb, $5),
-		($11, $2, $3, 6, 'capture.session.changed', $4, $12, '{"kind":"capture.session.changed","status":"recording"}'::jsonb, $13),
+		($11, $2, $3, 6, 'capture.session.changed', $4, $12, '{"kind":"capture.session.changed","status":"starting"}'::jsonb, $13),
 		($14, $2, $3, 7, 'message.created', $4, $15, '{"kind":"message.created"}'::jsonb, $13)`,
 		"ev_c1_"+suffix, acmeTenant, roomConc, fx.aliceActorID, tStart,
 		"ev_c2_"+suffix, fx.bobActorID,
@@ -813,7 +813,7 @@ func TestConcurrentPostRejoinCapturePrefersRoomSeq3328(t *testing.T) {
 	fx.mustExec(t, `INSERT INTO room_events (event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload, occurred_at) VALUES
 		($1, $2, $3, 1, 'room.created', $4, $3, '{"kind":"room.created"}'::jsonb, $5),
 		($6, $2, $3, 2, 'message.created', $4, $7, '{"kind":"message.created"}'::jsonb, $5),
-		($8, $2, $3, 3, 'capture.session.changed', $4, $9, '{"kind":"capture.session.changed","status":"finalized"}'::jsonb, $10)`,
+		($8, $2, $3, 3, 'capture.session.changed', $4, $9, '{"kind":"capture.session.changed","status":"starting"}'::jsonb, $10)`,
 		"ev_cth1_"+suffix, acmeTenant, threadConc, fx.aliceActorID, tStart,
 		"ev_cth2_"+suffix, "msg_cth2_"+suffix,
 		"ev_cth3_"+suffix, capThPreSeq3, t0Concurrent)
@@ -844,13 +844,13 @@ func TestConcurrentPostRejoinCapturePrefersRoomSeq3328(t *testing.T) {
 
 	fx.mustExec(t, `INSERT INTO room_events (event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload, occurred_at) VALUES
 		($1, $2, $3, 8, 'room.member.added', $4, $5, '{"kind":"room.member.added"}'::jsonb, $6),
-		($7, $2, $3, 9, 'capture.session.changed', $4, $8, '{"kind":"capture.session.changed","status":"finalized"}'::jsonb, $6),
+		($7, $2, $3, 9, 'capture.session.changed', $4, $8, '{"kind":"capture.session.changed","status":"starting"}'::jsonb, $6),
 		($9, $2, $3, 10, 'capture.session.changed', $4, $10, '{"kind":"capture.session.changed","status":"finalized"}'::jsonb, $11)`,
 		"ev_c8_"+suffix, acmeTenant, roomConc, fx.aliceActorID, fx.bobActorID, t1Joined,
 		"ev_c9_"+suffix, capConcurrentSeq9,
 		"ev_c10_"+suffix, capPreSeq6, t2SkewedPre)
 	fx.mustExec(t, `INSERT INTO room_events (event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload, occurred_at) VALUES
-		($1, $2, $3, 4, 'capture.session.changed', $4, $5, '{"kind":"capture.session.changed","status":"finalized"}'::jsonb, $6)`,
+		($1, $2, $3, 4, 'capture.session.changed', $4, $5, '{"kind":"capture.session.changed","status":"starting"}'::jsonb, $6)`,
 		"ev_cth4_"+suffix, acmeTenant, threadConc, fx.aliceActorID, capThConcSeq4, t1Joined)
 
 	q := store.New(fx.env.pool)
