@@ -642,29 +642,25 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
     expect(httpDefault.status).toBe(200);
   });
 
-  it("enforces 64-bit BigInt dev/ino identity across inspectFile, readWorkspaceFile, and readLocalImageStoreFile", async () => {
+  it("enforces 64-bit BigInt dev/ino identity (including signed bit-63 NTFS FileIds) across all open paths", async () => {
     const HIGH_64_INO_A = (1n << 54n) + 1n;
     const HIGH_64_INO_B = (1n << 54n) + 2n;
     const HIGH_64_INO_MATCH = (1n << 54n) + 7n;
-    // Prove these 64-bit NTFS-style FileIndex values collide under IEEE-754 number truncation.
+    const NTFS_BIT63_INO_A = BigInt.asIntN(64, 0x800000000000002an);
+    const NTFS_BIT63_INO_B = BigInt.asIntN(64, 0x800000000000002bn);
     expect(Number(HIGH_64_INO_A)).toBe(Number(HIGH_64_INO_B));
+    expect(NTFS_BIT63_INO_A).toBe(-9223372036854775766n);
+    expect(NTFS_BIT63_INO_B).toBe(-9223372036854775765n);
 
-    const makeBigIntFileStat = (
-      base: BigIntStats,
-      overrides: {
-        readonly dev?: bigint;
-        readonly ino?: bigint;
-        readonly nlink?: bigint;
-      },
-    ): BigIntStats =>
+    interface IdPair {
+      readonly dev: bigint;
+      readonly ino: bigint;
+    }
+    const makeBigIntFileStat = (base: BigIntStats, id: IdPair): BigIntStats =>
       Object.assign(
         Object.create(Object.getPrototypeOf(base) as object),
         base,
-        {
-          dev: overrides.dev ?? base.dev,
-          ino: overrides.ino ?? base.ino,
-          nlink: overrides.nlink ?? 1n,
-        },
+        { dev: id.dev, ino: id.ino, nlink: 1n },
       ) as BigIntStats;
 
     const fixture = createFixture();
@@ -676,171 +672,190 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
     const benignImgPath = path.join(fixture.imagesDir, BENIGN_IMAGE_NAME);
     const realImgBig = fs.lstatSync(benignImgPath, { bigint: true });
 
-    // Direct validator contract: (0n, 0n) and negative dev/ino always fail closed; 64-bit mismatch fails closed.
-    expect(
-      isValidOpenedRegularFileIdentity(
-        makeBigIntFileStat(realReadmeBig, { dev: 0n, ino: 0n }),
-        makeBigIntFileStat(realReadmeBig, { dev: 0n, ino: 0n }),
-      ),
-    ).toBe(false);
-    expect(
-      isValidOpenedRegularFileIdentity(
-        makeBigIntFileStat(realReadmeBig, { dev: -1n, ino: 1001n }),
-        makeBigIntFileStat(realReadmeBig, { dev: -1n, ino: 1001n }),
-      ),
-    ).toBe(false);
-    expect(
-      isValidOpenedRegularFileIdentity(
-        makeBigIntFileStat(realReadmeBig, { dev: 42n, ino: HIGH_64_INO_A }),
-        makeBigIntFileStat(realReadmeBig, { dev: 42n, ino: HIGH_64_INO_B }),
-      ),
-    ).toBe(false);
-    expect(
-      isValidOpenedRegularFileIdentity(
-        makeBigIntFileStat(realReadmeBig, { dev: 42n, ino: HIGH_64_INO_MATCH }),
-        makeBigIntFileStat(realReadmeBig, { dev: 42n, ino: HIGH_64_INO_MATCH }),
-      ),
-    ).toBe(true);
+    for (const [pre, post, want] of [
+      [{ dev: 0n, ino: 0n }, { dev: 0n, ino: 0n }, false],
+      [{ dev: -1n, ino: 1001n }, { dev: -1n, ino: 1001n }, false],
+      [
+        { dev: 42n, ino: HIGH_64_INO_A },
+        { dev: 42n, ino: HIGH_64_INO_B },
+        false,
+      ],
+      [
+        { dev: 42n, ino: HIGH_64_INO_MATCH },
+        { dev: 42n, ino: HIGH_64_INO_MATCH },
+        true,
+      ],
+      [
+        { dev: 42n, ino: NTFS_BIT63_INO_A },
+        { dev: 42n, ino: NTFS_BIT63_INO_A },
+        true,
+      ],
+      [
+        { dev: 42n, ino: NTFS_BIT63_INO_A },
+        { dev: 42n, ino: NTFS_BIT63_INO_B },
+        false,
+      ],
+    ] as const) {
+      expect(
+        isValidOpenedRegularFileIdentity(
+          makeBigIntFileStat(realReadmeBig, pre),
+          makeBigIntFileStat(realReadmeBig, post),
+        ),
+      ).toBe(want);
+    }
 
     // 1. worktree-service.ts:inspectFile (full read AND streaming readLineRange)
     const origLstatSync = fs.lstatSync;
     const origFstatSync = fs.fstatSync;
     const origCloseSync = fs.closeSync;
-
-    const inspectMismatchCases = [
-      {
-        label: "different ino",
-        pre: { dev: 10n, ino: 1001n },
-        post: { dev: 10n, ino: 1002n },
-        opensFd: true,
-      },
-      {
-        label: "different dev",
-        pre: { dev: 10n, ino: 1001n },
-        post: { dev: 11n, ino: 1001n },
-        opensFd: true,
-      },
-      {
-        label: "64-bit NTFS FileIndex collision in IEEE-754",
-        pre: { dev: 10n, ino: HIGH_64_INO_A },
-        post: { dev: 10n, ino: HIGH_64_INO_B },
-        opensFd: true,
-      },
-      {
-        label: "post-open zero ino",
-        pre: { dev: 10n, ino: 1001n },
-        post: { dev: 10n, ino: 0n },
-        opensFd: true,
-      },
-      {
-        label: "pre-open and post-open (0n, 0n)",
-        pre: { dev: 0n, ino: 0n },
-        post: { dev: 0n, ino: 0n },
-        opensFd: false,
-      },
-    ] as const;
-
-    for (const tc of inspectMismatchCases) {
+    const runWithSyncStats = async <T>(
+      pre: IdPair,
+      post: IdPair,
+      fn: () => Promise<T>,
+    ): Promise<{ readonly result: T; readonly closedCount: number }> => {
       const closeSpy = vi
         .spyOn(fs, "closeSync")
         .mockImplementation((fd: number) => origCloseSync(fd));
       const lstatSpy = vi
         .spyOn(fs, "lstatSync")
-        .mockImplementation((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
-          if (opts?.bigint && path.resolve(String(p)) === readmeReal) {
-            return makeBigIntFileStat(realReadmeBig, tc.pre);
-          }
-          return origLstatSync(p, opts);
-        });
+        .mockImplementation((p: fs.PathLike, opts?: fs.StatSyncOptions) =>
+          opts?.bigint && path.resolve(String(p)) === readmeReal
+            ? makeBigIntFileStat(realReadmeBig, pre)
+            : origLstatSync(p, opts),
+        );
       const fstatSpy = vi
         .spyOn(fs, "fstatSync")
         .mockImplementation(
-          (fd: number, opts?: { readonly bigint?: boolean }) => {
-            if (opts?.bigint) {
-              return makeBigIntFileStat(realReadmeBig, tc.post);
-            }
-            return origFstatSync(fd);
-          },
+          (fd: number, opts?: { readonly bigint?: boolean }) =>
+            opts?.bigint
+              ? makeBigIntFileStat(realReadmeBig, post)
+              : origFstatSync(fd),
         );
-
       try {
-        const fullRes = fixture.service.inspectFile(
-          fixture.repoDir,
-          "README.md",
-        );
-        expect(fullRes, `inspectFile full (${tc.label})`).toMatchObject({
-          ok: false,
-          status: 403,
-          code: "FORBIDDEN_PATH",
-        });
-        expect(JSON.stringify(fullRes)).not.toContain("# Benign Workspace");
-
-        const streamRes = await fixture.service.inspectFile(
-          fixture.repoDir,
-          "README.md",
-          undefined,
-          { startLine: 1, lineCount: 3 },
-        );
-        expect(streamRes, `inspectFile stream (${tc.label})`).toMatchObject({
-          ok: false,
-          status: 403,
-          code: "FORBIDDEN_PATH",
-        });
-        expect(JSON.stringify(streamRes)).not.toContain("# Benign Workspace");
-
-        if (tc.opensFd) {
-          expect(
-            closeSpy.mock.calls.length,
-            `closeSync count (${tc.label})`,
-          ).toBe(2);
-        } else {
-          expect(
-            closeSpy.mock.calls.length,
-            `no open before pre-open reject (${tc.label})`,
-          ).toBe(0);
-        }
+        return { result: await fn(), closedCount: closeSpy.mock.calls.length };
       } finally {
         lstatSpy.mockRestore();
         fstatSpy.mockRestore();
         closeSpy.mockRestore();
       }
+    };
+
+    const rejectCases = [
+      {
+        label: "different ino",
+        pre: { dev: 10n, ino: 1001n },
+        post: { dev: 10n, ino: 1002n },
+        opens: true,
+      },
+      {
+        label: "different dev",
+        pre: { dev: 10n, ino: 1001n },
+        post: { dev: 11n, ino: 1001n },
+        opens: true,
+      },
+      {
+        label: "64-bit IEEE-754 collision",
+        pre: { dev: 10n, ino: HIGH_64_INO_A },
+        post: { dev: 10n, ino: HIGH_64_INO_B },
+        opens: true,
+      },
+      {
+        label: "bit-63 NTFS mismatch",
+        pre: { dev: 42n, ino: NTFS_BIT63_INO_A },
+        post: { dev: 42n, ino: NTFS_BIT63_INO_B },
+        opens: true,
+      },
+      {
+        label: "post-open zero ino",
+        pre: { dev: 10n, ino: 1001n },
+        post: { dev: 10n, ino: 0n },
+        opens: true,
+      },
+      {
+        label: "pre/post (0n, 0n)",
+        pre: { dev: 0n, ino: 0n },
+        post: { dev: 0n, ino: 0n },
+        opens: false,
+      },
+    ] as const;
+
+    for (const tc of rejectCases) {
+      const { result, closedCount } = await runWithSyncStats(
+        tc.pre,
+        tc.post,
+        async () => ({
+          full: fixture.service.inspectFile(fixture.repoDir, "README.md"),
+          stream: await fixture.service.inspectFile(
+            fixture.repoDir,
+            "README.md",
+            undefined,
+            { startLine: 1, lineCount: 3 },
+          ),
+        }),
+      );
+      expect(result.full, `inspectFile full (${tc.label})`).toMatchObject({
+        ok: false,
+        status: 403,
+        code: "FORBIDDEN_PATH",
+      });
+      expect(result.stream, `inspectFile stream (${tc.label})`).toMatchObject({
+        ok: false,
+        status: 403,
+        code: "FORBIDDEN_PATH",
+      });
+      expect(JSON.stringify(result)).not.toContain("# Benign Workspace");
+      expect(closedCount, `closeSync (${tc.label})`).toBe(tc.opens ? 2 : 0);
     }
 
-    // 2. readWorkspaceFile / readConfinedRegularFileAsync (workspace-path-guard.ts)
+    const bit63Id: IdPair = { dev: 42n, ino: NTFS_BIT63_INO_A };
+    const { result: syncBit63 } = await runWithSyncStats(
+      bit63Id,
+      bit63Id,
+      async () => ({
+        full: fixture.service.inspectFile(fixture.repoDir, "README.md"),
+        stream: await fixture.service.inspectFile(
+          fixture.repoDir,
+          "README.md",
+          undefined,
+          { startLine: 1, lineCount: 3 },
+        ),
+      }),
+    );
+    expect(syncBit63.full.ok).toBe(true);
+    if (syncBit63.full.ok)
+      expect(syncBit63.full.data.content).toContain("# Benign Workspace");
+    expect(syncBit63.stream.ok).toBe(true);
+    if (syncBit63.stream.ok)
+      expect(syncBit63.stream.data.content).toContain("# Benign Workspace");
+
+    // 2. readWorkspaceFile / readConfinedRegularFileAsync & 3. readLocalImageStoreFile
     const origFspLstat = fsp.lstat.bind(fsp);
     const origFspOpen = fsp.open.bind(fsp);
-
     const runWithAsyncStats = async <T>(
       targetPath: string,
       baseStat: BigIntStats,
-      pre: { readonly dev: bigint; readonly ino: bigint },
-      post: { readonly dev: bigint; readonly ino: bigint },
+      pre: IdPair,
+      post: IdPair,
       fn: () => Promise<T>,
     ): Promise<{ readonly result: T; readonly closedCount: number }> => {
       let closedCount = 0;
       const lstatSpy = vi
         .spyOn(fsp, "lstat")
         .mockImplementation(
-          (p: fs.PathLike, opts?: { readonly bigint?: boolean }) => {
-            if (opts?.bigint && path.resolve(String(p)) === targetPath) {
-              return Promise.resolve(makeBigIntFileStat(baseStat, pre));
-            }
-            return origFspLstat(p, opts as never);
-          },
+          (p: fs.PathLike, opts?: { readonly bigint?: boolean }) =>
+            opts?.bigint && path.resolve(String(p)) === targetPath
+              ? Promise.resolve(makeBigIntFileStat(baseStat, pre))
+              : origFspLstat(p, opts as never),
         );
       const openSpy = vi.spyOn(fsp, "open").mockImplementation(async (p, f) => {
         const realHandle = await origFspOpen(p, f);
-        if (path.resolve(String(p)) !== targetPath) {
-          return realHandle;
-        }
+        if (path.resolve(String(p)) !== targetPath) return realHandle;
         const origStat = realHandle.stat.bind(realHandle);
         const origClose = realHandle.close.bind(realHandle);
-        realHandle.stat = ((opts?: { readonly bigint?: boolean }) => {
-          if (opts?.bigint) {
-            return Promise.resolve(makeBigIntFileStat(baseStat, post));
-          }
-          return origStat(opts as never);
-        }) as typeof realHandle.stat;
+        realHandle.stat = ((opts?: { readonly bigint?: boolean }) =>
+          opts?.bigint
+            ? Promise.resolve(makeBigIntFileStat(baseStat, post))
+            : origStat(opts as never)) as typeof realHandle.stat;
         realHandle.close = async () => {
           closedCount += 1;
           return origClose();
@@ -848,41 +863,15 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
         return realHandle;
       });
       try {
-        const result = await fn();
-        return { result, closedCount };
+        return { result: await fn(), closedCount };
       } finally {
         lstatSpy.mockRestore();
         openSpy.mockRestore();
       }
     };
 
-    for (const tc of [
-      {
-        label: "pre/post (0n, 0n)",
-        pre: { dev: 0n, ino: 0n },
-        post: { dev: 0n, ino: 0n },
-        opensHandle: false,
-      },
-      {
-        label: "post-open ino=0n",
-        pre: { dev: 42n, ino: 1001n },
-        post: { dev: 42n, ino: 0n },
-        opensHandle: true,
-      },
-      {
-        label: "mismatched dev",
-        pre: { dev: 42n, ino: 1001n },
-        post: { dev: 43n, ino: 1001n },
-        opensHandle: true,
-      },
-      {
-        label: "64-bit BigInt ino mismatch",
-        pre: { dev: 42n, ino: HIGH_64_INO_A },
-        post: { dev: 42n, ino: HIGH_64_INO_B },
-        opensHandle: true,
-      },
-    ]) {
-      const { result: directRes, closedCount } = await runWithAsyncStats(
+    for (const tc of rejectCases) {
+      const { result: directRes, closedCount: c1 } = await runWithAsyncStats(
         readmeReal,
         realReadmeBig,
         tc.pre,
@@ -891,15 +880,9 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
       );
       expect(
         directRes,
-        `readConfinedRegularFileAsync ${tc.label}`,
-      ).toMatchObject({
-        ok: false,
-        status: 403,
-        code: "FORBIDDEN_PATH",
-      });
-      expect(closedCount, `handle closed (${tc.label})`).toBe(
-        tc.opensHandle ? 1 : 0,
-      );
+        `readConfinedRegularFileAsync (${tc.label})`,
+      ).toMatchObject({ ok: false, status: 403, code: "FORBIDDEN_PATH" });
+      expect(c1).toBe(tc.opens ? 1 : 0);
 
       const { result: wsRes } = await runWithAsyncStats(
         readmeReal,
@@ -908,78 +891,59 @@ describe("hardlink confinement, root guards, trailing-space tree filter, and git
         tc.post,
         () => readWorkspaceFile(fixture.ws, "README.md"),
       );
-      expect(wsRes, `readWorkspaceFile ${tc.label}`).toMatchObject({
+      expect(wsRes, `readWorkspaceFile (${tc.label})`).toMatchObject({
         ok: false,
         status: 403,
         code: "FORBIDDEN_PATH",
       });
-    }
 
-    const { result: wsMatchRes, closedCount: wsMatchClosed } =
-      await runWithAsyncStats(
-        readmeReal,
-        realReadmeBig,
-        { dev: 42n, ino: HIGH_64_INO_MATCH },
-        { dev: 42n, ino: HIGH_64_INO_MATCH },
-        () => readWorkspaceFile(fixture.ws, "README.md"),
-      );
-    expect(wsMatchRes.ok).toBe(true);
-    if (wsMatchRes.ok) {
-      expect(wsMatchRes.data.content).toContain("# Benign Workspace");
-    }
-    expect(wsMatchClosed).toBe(1);
-
-    // 3. readLocalImageStoreFile (conversation-v2.ts)
-    for (const tc of [
-      {
-        label: "(0n, 0n)",
-        pre: { dev: 0n, ino: 0n },
-        post: { dev: 0n, ino: 0n },
-        opensHandle: false,
-      },
-      {
-        label: "post-open ino=0n",
-        pre: { dev: 42n, ino: 2001n },
-        post: { dev: 42n, ino: 0n },
-        opensHandle: true,
-      },
-      {
-        label: "64-bit BigInt ino mismatch",
-        pre: { dev: 42n, ino: HIGH_64_INO_A },
-        post: { dev: 42n, ino: HIGH_64_INO_B },
-        opensHandle: true,
-      },
-    ]) {
-      const { result: imgRes, closedCount } = await runWithAsyncStats(
+      const { result: imgRes, closedCount: c2 } = await runWithAsyncStats(
         benignImgPath,
         realImgBig,
         tc.pre,
         tc.post,
         () => readLocalImageStoreFile(BENIGN_IMAGE_NAME, fixture.imagesDir),
       );
-      expect(imgRes, `readLocalImageStoreFile ${tc.label}`).toMatchObject({
+      expect(imgRes, `readLocalImageStoreFile (${tc.label})`).toMatchObject({
         ok: false,
         status: 404,
         code: "NOT_FOUND",
       });
-      expect(closedCount, `image handle closed (${tc.label})`).toBe(
-        tc.opensHandle ? 1 : 0,
-      );
+      expect(c2).toBe(tc.opens ? 1 : 0);
     }
 
-    const { result: imgMatchRes, closedCount: imgMatchClosed } =
-      await runWithAsyncStats(
+    for (const id of [{ dev: 42n, ino: HIGH_64_INO_MATCH }, bit63Id] as const) {
+      const { result: directOk, closedCount: cDirect } =
+        await runWithAsyncStats(readmeReal, realReadmeBig, id, id, () =>
+          readConfinedRegularFileAsync(readmeReal, 4096),
+        );
+      expect(directOk.ok).toBe(true);
+      expect(cDirect).toBe(1);
+
+      const { result: wsOk, closedCount: cWs } = await runWithAsyncStats(
+        readmeReal,
+        realReadmeBig,
+        id,
+        id,
+        () => readWorkspaceFile(fixture.ws, "README.md"),
+      );
+      expect(wsOk.ok).toBe(true);
+      if (wsOk.ok) expect(wsOk.data.content).toContain("# Benign Workspace");
+      expect(cWs).toBe(1);
+
+      const { result: imgOk, closedCount: cImg } = await runWithAsyncStats(
         benignImgPath,
         realImgBig,
-        { dev: 42n, ino: HIGH_64_INO_MATCH },
-        { dev: 42n, ino: HIGH_64_INO_MATCH },
+        id,
+        id,
         () => readLocalImageStoreFile(BENIGN_IMAGE_NAME, fixture.imagesDir),
       );
-    expect(imgMatchRes.ok).toBe(true);
-    if (imgMatchRes.ok) {
-      expect(imgMatchRes.mime).toBe("image/png");
-      expect(imgMatchRes.data.byteLength).toBe(8);
+      expect(imgOk.ok).toBe(true);
+      if (imgOk.ok) {
+        expect(imgOk.mime).toBe("image/png");
+        expect(imgOk.data.byteLength).toBe(8);
+      }
+      expect(cImg).toBe(1);
     }
-    expect(imgMatchClosed).toBe(1);
   });
 });

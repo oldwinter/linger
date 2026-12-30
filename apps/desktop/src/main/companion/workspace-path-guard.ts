@@ -80,8 +80,8 @@ export function validateOpenedRegularFileStat(
 
 /**
  * Verifies a pre-open BigInt `lstat` describes an ordinary non-symlink,
- * non-hardlinked regular file with a valid positive 64-bit inode and
- * non-negative device identifier.
+ * non-hardlinked regular file with a non-zero 64-bit unsigned inode (accepting
+ * bit-63-set NTFS FileIds decoded as signed BigInt64) and non-negative device.
  */
 export function isValidPreOpenRegularFileIdentity(
   preOpenStat: RegularFileIdentityBigIntStat,
@@ -92,14 +92,14 @@ export function isValidPreOpenRegularFileIdentity(
     preOpenStat.nlink >= 0n &&
     preOpenStat.nlink <= 1n &&
     preOpenStat.dev >= 0n &&
-    preOpenStat.ino > 0n
+    BigInt.asUintN(64, preOpenStat.ino) !== 0n
   );
 }
 
 /**
  * Verifies that an opened file descriptor's 64-bit BigInt `fstat` matches the
  * pre-open BigInt `lstat` without precision loss and never fails open on zero
- * or negative inode/device values.
+ * 64-bit inodes or negative device values.
  */
 export function isValidOpenedRegularFileIdentity(
   preOpenStat: RegularFileIdentityBigIntStat,
@@ -111,18 +111,18 @@ export function isValidOpenedRegularFileIdentity(
   if (!isValidPreOpenRegularFileIdentity(preOpenStat)) {
     return false;
   }
+  const preIno = BigInt.asUintN(64, preOpenStat.ino);
+  const openedIno = BigInt.asUintN(64, openedStat.ino);
   if (
     !openedStat.isFile() ||
     openedStat.nlink < 0n ||
     openedStat.nlink > 1n ||
     openedStat.dev < 0n ||
-    openedStat.ino <= 0n
+    openedIno === 0n
   ) {
     return false;
   }
-  return (
-    openedStat.ino === preOpenStat.ino && openedStat.dev === preOpenStat.dev
-  );
+  return openedIno === preIno && openedStat.dev === preOpenStat.dev;
 }
 
 export function validatePreOpenRegularFileIdentity(
