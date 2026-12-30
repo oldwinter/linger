@@ -94,6 +94,8 @@ CREATE INDEX IF NOT EXISTS vault_links_target_idx ON vault_links(raw_target);
 // directory. It never writes inside the user's vault directory.
 type VaultStore struct {
 	mountedRoot         string
+	mountedRootID       rootDirIdentity
+	validation          *MountValidationOptions
 	disableContentIndex bool
 	exclude             []string
 	syncMu              sync.Mutex
@@ -127,6 +129,7 @@ func isUnderSkippedDir(relPath string, skipped map[string]bool) bool {
 
 var (
 	errNoteNonRegular = errors.New("vault note is not a regular file")
+	errNoteHardlink   = errors.New("vault note is hard-linked")
 	errNoteTooLarge   = errors.New("vault note exceeds maximum size")
 	errNoteBinary     = errors.New("vault note is binary or non-UTF-8")
 )
@@ -135,6 +138,7 @@ func shouldEvictOnReadError(err error) bool {
 	return errors.Is(err, errNoteBinary) ||
 		errors.Is(err, errNoteTooLarge) ||
 		errors.Is(err, errNoteNonRegular) ||
+		errors.Is(err, errNoteHardlink) ||
 		errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, os.ErrPermission)
 }
@@ -319,8 +323,8 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 			return nil
 		}
 		name := d.Name()
-		// Never follow symlinks during indexing.
-		if d.Type()&fs.ModeSymlink != 0 {
+		// Never follow symlinks, junctions, or reparse points during indexing.
+		if isRootDirEntryReparse(root, rel, d) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -340,8 +344,11 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		}
 		normRel := rel
 		info, ierr := d.Info()
-		if ierr != nil || !info.Mode().IsRegular() || info.Size() > MaxNoteFileBytes {
+		if ierr != nil || isFileInfoLinkOrReparse(info) || !info.Mode().IsRegular() || info.Size() > MaxNoteFileBytes {
 			//nolint:nilerr // intentionally skip vanished, non-regular, or oversized entries
+			return nil
+		}
+		if !isSingleLinkCandidateInRoot(root, normRel, info) {
 			return nil
 		}
 		seen[normRel] = true
@@ -550,7 +557,10 @@ func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath strin
 		return err
 	}
 	defer root.Close()
-	info, err := root.Stat(relPath)
+	if !s.searchable(root, relPath) {
+		return errNoteNonRegular
+	}
+	info, err := root.Lstat(relPath)
 	if err != nil {
 		return err
 	}
@@ -608,6 +618,9 @@ func readRegularInsideRoot(root *os.Root, relPath string, maxBytes int64) ([]byt
 	}
 	if !info.Mode().IsRegular() {
 		return nil, errNoteNonRegular
+	}
+	if !singleLinkFile(f) {
+		return nil, errNoteHardlink
 	}
 	if info.Size() > maxBytes {
 		return nil, errNoteTooLarge
@@ -1156,6 +1169,13 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 	if s.closed {
 		return 0, "", "", errors.New("vault store is closed")
 	}
+	liveRoot, rerr := s.openLiveRoot("")
+	if rerr != nil {
+		return 0, "", "", rerr
+	}
+	if liveRoot != nil {
+		defer liveRoot.Close()
+	}
 	if strings.TrimSpace(relPath) != "" {
 		norm, verr := ValidateRelativePath(relPath)
 		if verr != nil {
@@ -1168,7 +1188,13 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, "", "", newVaultError(ErrCodeFileNotFound, fmt.Sprintf("Vault note not found: %s", norm), http.StatusNotFound)
 		}
-		return noteID, resolvedRel, title, err
+		if err != nil {
+			return 0, "", "", err
+		}
+		if verr := s.verifyLiveNoteTarget(liveRoot, resolvedRel); verr != nil {
+			return 0, "", "", verr
+		}
+		return noteID, resolvedRel, title, nil
 	}
 
 	target, _, _ := splitWikilinkInner(stripWikilinkBrackets(wikilink))
@@ -1196,7 +1222,7 @@ func (s *VaultStore) ResolveNoteTarget(ctx context.Context, relPath, wikilink st
 	for rows.Next() {
 		var id int64
 		var rel, t, aliasesRaw string
-		if rows.Scan(&id, &rel, &t, &aliasesRaw) != nil || excluded(rel, s.exclude) {
+		if rows.Scan(&id, &rel, &t, &aliasesRaw) != nil || excluded(rel, s.exclude) || (liveRoot != nil && !s.searchable(liveRoot, rel)) {
 			continue
 		}
 		lrel := strings.ToLower(rel)
@@ -1240,6 +1266,16 @@ func (s *VaultStore) Backlinks(ctx context.Context, record VaultRecord, noteID i
 	if excluded(relPath, record.Exclude) {
 		return BacklinksResponse{}, excludedPathError()
 	}
+	liveRoot, rerr := s.openLiveRoot(record.RootPath)
+	if rerr != nil {
+		return BacklinksResponse{}, rerr
+	}
+	if liveRoot != nil {
+		defer liveRoot.Close()
+		if verr := s.verifyLiveNoteTarget(liveRoot, relPath); verr != nil {
+			return BacklinksResponse{}, verr
+		}
+	}
 	resp := BacklinksResponse{
 		VaultID:         record.VaultID,
 		VaultName:       record.VaultName,
@@ -1263,7 +1299,7 @@ func (s *VaultStore) Backlinks(ctx context.Context, record VaultRecord, noteID i
 		var entry BacklinkEntry
 		var isEmbed int
 		if inRows.Scan(&entry.SourceRelPath, &entry.SourceTitle, &entry.TargetRaw, &entry.Heading, &entry.Alias, &entry.LineNo, &isEmbed, &entry.ContextLine) == nil {
-			if excluded(entry.SourceRelPath, record.Exclude) {
+			if excluded(entry.SourceRelPath, record.Exclude) || (liveRoot != nil && !s.searchable(liveRoot, entry.SourceRelPath)) {
 				continue
 			}
 			entry.IsEmbed = isEmbed == 1
@@ -1289,7 +1325,7 @@ func (s *VaultStore) Backlinks(ctx context.Context, record VaultRecord, noteID i
 			var entry BacklinkEntry
 			var isEmbed int
 			if outRows.Scan(&entry.TargetRaw, &entry.TargetRelPath, &entry.Heading, &entry.Alias, &entry.LineNo, &isEmbed, &entry.ContextLine) == nil {
-				if excluded(entry.TargetRelPath, record.Exclude) || excluded(entry.TargetRaw, record.Exclude) {
+				if excluded(entry.TargetRelPath, record.Exclude) || excluded(entry.TargetRaw, record.Exclude) || (liveRoot != nil && entry.TargetRelPath != "" && !s.searchable(liveRoot, entry.TargetRelPath)) {
 					continue
 				}
 				entry.SourceRelPath = relPath
@@ -1309,6 +1345,13 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 	defer s.mu.RUnlock()
 	if s.closed {
 		return OutlineResponse{}, errors.New("vault store is closed")
+	}
+	liveRoot, rerr := s.openLiveRoot(record.RootPath)
+	if rerr != nil {
+		return OutlineResponse{}, rerr
+	}
+	if liveRoot != nil {
+		defer liveRoot.Close()
 	}
 	maxDepth := req.MaxDepth
 	if maxDepth <= 0 {
@@ -1374,7 +1417,7 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 		if rows.Scan(&r.noteID, &r.relPath, &r.title, &r.lineCount, &r.indexedAt) != nil {
 			continue
 		}
-		if excluded(r.relPath, record.Exclude) {
+		if excluded(r.relPath, record.Exclude) || (liveRoot != nil && !s.searchable(liveRoot, r.relPath)) {
 			hiddenIDs = append(hiddenIDs, r.noteID)
 			continue
 		}
@@ -1457,7 +1500,7 @@ func (s *VaultStore) Outline(ctx context.Context, record VaultRecord, req Outlin
 func (s *VaultStore) NoteMetadata(ctx context.Context, relPath string) (title string, tags, aliases []string, fm map[string]any) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || excluded(relPath, s.exclude) {
+	if s.closed || excluded(relPath, s.exclude) || !s.liveNoteReadable(relPath) {
 		return defaultNoteTitle(relPath), nil, nil, nil
 	}
 	var noteID int64
