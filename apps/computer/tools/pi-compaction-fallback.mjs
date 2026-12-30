@@ -23,6 +23,18 @@ const QUOTA_CODES = new Set([
   "quota_exceeded",
 ]);
 
+const LOCAL_OR_BYOK_KEYS = [
+  "localOnly",
+  "local_only",
+  "offline",
+  "flightMode",
+  "flight_mode",
+  "airgap",
+  "byok",
+  "localmodelsByok",
+  "localmodels-byok",
+];
+
 function hasStrictPrivacyBoundary(value, depth = 0) {
   if (!isPlainRecord(value) || depth > 3) return false;
   if (STRICT_PRIVACY_KEYS.some((key) => value[key] === true)) return true;
@@ -44,6 +56,20 @@ function hasStrictPrivacyBoundary(value, depth = 0) {
   );
 }
 
+function hasPrivacySignal(value, depth = 0) {
+  if (!isPlainRecord(value) || depth > 3) return false;
+  if (
+    STRICT_PRIVACY_KEYS.some((key) => key in value) ||
+    LOCAL_OR_BYOK_KEYS.some((key) => key in value) ||
+    ["boundary", "mode", "level"].some((key) => key in value)
+  ) {
+    return true;
+  }
+  return [value.airlock, value.privacyAirlock, value.privacy_airlock].some(
+    (nested) => hasPrivacySignal(nested, depth + 1),
+  );
+}
+
 export function compactionPrivacyBoundary(ctx = {}) {
   const candidates = [
     ctx.compactionPrivacy,
@@ -52,9 +78,18 @@ export function compactionPrivacyBoundary(ctx = {}) {
     ctx.room?.privacy,
     ctx.roomPrivacy,
   ];
-  return {
-    strict: candidates.some(hasStrictPrivacyBoundary),
-  };
+  const supplied = candidates.find((candidate) => candidate !== undefined);
+  const strict = candidates.some(hasStrictPrivacyBoundary);
+  const signal = candidates.some(hasPrivacySignal);
+  const boundary =
+    supplied && typeof supplied.boundary === "string"
+      ? supplied.boundary.trim().toLowerCase()
+      : "";
+  const unknown =
+    !supplied ||
+    Boolean(supplied && !signal) ||
+    (signal && !boundary && !strict);
+  return { strict, unknown, supplied: supplied !== undefined };
 }
 
 function modelKey(model) {
@@ -123,7 +158,13 @@ export function selectCompactionFallbackModel({
   if (!currentModel || !Array.isArray(candidates)) return undefined;
   const currentKey = modelKey(currentModel);
   const currentLocal = isLocalManagedModel(currentModel);
-  const strictLocal = Boolean(privacy?.strict) || currentLocal;
+  const currentByok =
+    typeof currentModel.provider === "string" &&
+    currentModel.provider.trim().toLowerCase().includes("byok");
+  // Same-provider fallback preserves account-level quota isolation while
+  // avoiding a privacy-boundary jump to a different provider.
+  const strictLocal =
+    Boolean(privacy?.strict || privacy?.unknown) || currentLocal || currentByok;
   const currentProvider =
     typeof currentModel.provider === "string"
       ? currentModel.provider.trim().toLowerCase()

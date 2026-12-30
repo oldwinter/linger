@@ -303,9 +303,19 @@ function ContextCompactedDivider({
     tooltipParts.push(appNames[runtimeType]);
   }
   const triggerLabel = compactionTriggerLabel(notice.trigger, t);
-  const modelLabel = notice.model?.trim()
-    ? runtimeModelLabel({ id: notice.model, label: notice.model }, t)
+  const fallbackModelLabel = notice.fallback_model?.trim()
+    ? runtimeModelLabel(
+        { id: notice.fallback_model, label: notice.fallback_model },
+        t,
+      )
     : undefined;
+  if (fallbackModelLabel) {
+    tooltipParts.push(
+      t(compactionFallbackMessages.noticeContextCompactedModel, {
+        model: fallbackModelLabel,
+      }),
+    );
+  }
   if (triggerLabel) {
     tooltipParts.push(triggerLabel);
   }
@@ -344,12 +354,12 @@ function ContextCompactedDivider({
             </span>
           </span>
         ) : null}
-        {modelLabel ? (
+        {fallbackModelLabel ? (
           <span className="inline-flex min-w-0 items-center gap-1.5">
             <DividerDot />
-            <span className="truncate">
+            <span className="min-w-0 break-words">
               {t(compactionFallbackMessages.noticeContextCompactedModel, {
-                model: modelLabel,
+                model: fallbackModelLabel,
               })}
             </span>
           </span>
@@ -538,7 +548,11 @@ function RuntimeEndpointBadge({
 
 function DividerDot() {
   return (
-    <span aria-hidden="true" className="text-muted-foreground/50">
+    <span
+      aria-hidden="true"
+      className="text-muted-foreground/50 max-sm:hidden"
+      data-divider-dot="true"
+    >
       ·
     </span>
   );

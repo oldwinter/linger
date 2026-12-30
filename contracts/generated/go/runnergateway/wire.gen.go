@@ -6075,17 +6075,18 @@ func (OperationInputRejected) RequiredFields() []string {
 
 // RunUsageItem mirrors the RunUsageItem schema shape.
 type RunUsageItem struct {
-	Input                uint64          `json:"input"`
-	CacheRead            uint64          `json:"cache_read"`
-	CacheWrite           uint64          `json:"cache_write"`
-	Output               uint64          `json:"output"`
-	Reasoning            *uint64         `json:"reasoning,omitempty"`
-	Model                string          `json:"model"`
-	Provider             string          `json:"provider"`
-	Last                 *RunTokenCounts `json:"last,omitempty"`
-	CompactionCount      *uint64         `json:"compaction_count,omitempty"`
-	CompactionPreTokens  *uint64         `json:"compaction_pre_tokens,omitempty"`
-	CompactionPostTokens *uint64         `json:"compaction_post_tokens,omitempty"`
+	Input                   uint64          `json:"input"`
+	CacheRead               uint64          `json:"cache_read"`
+	CacheWrite              uint64          `json:"cache_write"`
+	Output                  uint64          `json:"output"`
+	Reasoning               *uint64         `json:"reasoning,omitempty"`
+	Model                   string          `json:"model"`
+	Provider                string          `json:"provider"`
+	Last                    *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount         *uint64         `json:"compaction_count,omitempty"`
+	CompactionPreTokens     *uint64         `json:"compaction_pre_tokens,omitempty"`
+	CompactionPostTokens    *uint64         `json:"compaction_post_tokens,omitempty"`
+	CompactionFallbackModel string          `json:"compaction_fallback_model,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunUsageItem.

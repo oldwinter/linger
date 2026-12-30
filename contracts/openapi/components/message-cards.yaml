@@ -984,8 +984,9 @@ components:
           type: string
           maxLength: 64
           description: >-
-            Optional structured terminal reason code when status is expired
-            (for example withdrawn_by_agent, stopped_by_user, or approved_no_op).
+            Optional structured terminal reason code. approved_no_op is a
+            successful (status=succeeded) approval with no applied change.
+            Other examples include withdrawn_by_agent and stopped_by_user.
         outcome_reason_code:
           type: string
           maxLength: 64

@@ -62,7 +62,7 @@ function renderNotice(message: TeamHubMessage) {
       <RoomNoticeRow message={message} onOpenProfile={vi.fn()} />
     </QueryClientProvider>,
   );
-  return screen.getByRole("note");
+  return screen.getAllByRole("note").at(-1)!;
 }
 
 describe("ChatTimelineDividerNotice", () => {
@@ -153,6 +153,29 @@ describe("ChatTimelineDividerNotice", () => {
     expect(degraded.textContent).not.toContain("tokens");
     expect(degraded.textContent).not.toContain("→");
     unmount();
+  });
+
+  it("only shows the busy fallback copy when fallback_model is explicit", () => {
+    const normal = renderNotice(
+      makeNoticeMessage(agentActor, {
+        model: "gpt-5.4",
+        runtime_type: "codex",
+        type: "context_compacted",
+      }),
+    );
+    expect(normal).toHaveTextContent("Context compacted");
+    expect(normal).not.toHaveTextContent("primary model is busy");
+    renderNotice(
+      makeNoticeMessage(agentActor, {
+        fallback_model: "gpt-5.4-mini",
+        model: "gpt-5.4",
+        runtime_type: "codex",
+        type: "context_compacted",
+      }),
+    );
+    const latest = screen.getAllByRole("note").at(-1)!;
+    expect(latest).toHaveTextContent("primary model is busy");
+    expect(latest).toHaveTextContent("GPT-5.4 Mini");
   });
 
   it("renders runtime switch divider with before/after icons, model labels, scope, and localization", async () => {

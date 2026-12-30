@@ -2,9 +2,9 @@ import { defineMessages } from "@/i18n/messages";
 import type { Translate } from "@/i18n/language";
 
 export const approvedNoOpMessages = defineMessages("approvedNoOp", {
-  notice: "{who} approved “{title}”, but no changes were made ({reason})",
-  receipt: "Approved, no changes made: {title}",
-  detail: "No changes were made · {reason}",
+  notice: '{who} approved "{title}", but no changes were made ({reason})',
+  receipt: "Approved - no changes made: {title}",
+  detail: "No changes were made - {reason}",
   noChangesNeeded: "no changes were needed",
   preconditionSkipped: "the precondition was already satisfied",
   dryRunOnly: "dry run only",

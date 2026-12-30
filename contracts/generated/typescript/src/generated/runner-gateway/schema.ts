@@ -12790,6 +12790,13 @@ export const runnerGatewayEnvelopeSchema = {
             description:
               "Observed context size in tokens immediately after compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.",
           },
+          compaction_fallback_model: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description:
+              "The explicitly selected same-privacy-boundary fallback model used after the primary compaction model was rate limited. Sent only with compaction_token_details.",
+          },
         },
       },
     },

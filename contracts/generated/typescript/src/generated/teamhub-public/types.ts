@@ -21146,7 +21146,7 @@ export interface components {
       status: components["schemas"]["DecisionStatus"];
       /** @description What the run returned or why it did not run, after it finished. */
       outcome?: string;
-      /** @description Optional structured terminal reason code when status is expired (for example withdrawn_by_agent, stopped_by_user, or approved_no_op). */
+      /** @description Optional structured terminal reason code. approved_no_op is a successful (status=succeeded) approval with no applied change. Other examples include withdrawn_by_agent and stopped_by_user. */
       outcome_code?: string;
       /** @description Optional structured reason for an outcome code. For approved_no_op, this is one of no_changes_needed, precondition_skipped, dry_run_only, or aborted_before_apply. */
       outcome_reason_code?: string;
@@ -21257,6 +21257,8 @@ export interface components {
       agent?: components["schemas"]["ActorRef"];
       runtime_type?: components["schemas"]["LocalRuntimeType"];
       model?: string;
+      /** @description The explicitly selected fallback model used after the primary compaction model was rate limited. */
+      fallback_model?: string;
       /**
        * Format: int64
        * @description Observed context token count immediately before compaction, when reported by the Runtime.

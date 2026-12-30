@@ -392,6 +392,11 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        fallback_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: The explicitly selected fallback model used after the primary compaction model was rate limited.
         tokens_before:
           type: integer
           format: int64

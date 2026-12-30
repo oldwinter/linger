@@ -111,4 +111,7 @@ type Event struct {
 	BackgroundTrigger string
 	// PrefillProgress carries queue or prefill progress on EventPrefillProgress.
 	PrefillProgress *PrefillProgress
+	// CompactionFallbackModel is set only when compaction used an explicit
+	// same-privacy-boundary fallback model after the primary was rate limited.
+	CompactionFallbackModel string
 }

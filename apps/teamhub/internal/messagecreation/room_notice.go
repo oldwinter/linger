@@ -56,6 +56,7 @@ type Notice struct {
 	Limit               int             `json:"limit,omitempty"`
 	RuntimeType         string          `json:"runtime_type,omitempty"`
 	Model               string          `json:"model,omitempty"`
+	FallbackModel       string          `json:"fallback_model,omitempty"`
 	TokensBefore        *int64          `json:"tokens_before,omitempty"`
 	TokensAfter         *int64          `json:"tokens_after,omitempty"`
 	Trigger             string          `json:"trigger,omitempty"`
@@ -168,11 +169,18 @@ func WebLocalSearchUpdated(enabled bool, sources, freeSources []string, limit in
 // ContextCompacted announces that an Agent's native context was compacted in
 // this conversation, with optional observed pre- and post-compaction tokens.
 func ContextCompacted(agent store.Actor, runtimeType, model string, tokensBefore, tokensAfter *int64, trigger string) Notice {
+	return ContextCompactedWithFallbackModel(agent, runtimeType, model, "", tokensBefore, tokensAfter, trigger)
+}
+
+// ContextCompactedWithFallbackModel preserves the primary model for normal
+// compactions and records a fallback model only after a rate-limit recovery.
+func ContextCompactedWithFallbackModel(agent store.Actor, runtimeType, model, fallbackModel string, tokensBefore, tokensAfter *int64, trigger string) Notice {
 	notice := Notice{
-		Type:        "context_compacted",
-		Agent:       noticeRefOf(agent),
-		RuntimeType: trimNoticeToken(runtimeType, 32),
-		Model:       trimNoticeToken(model, 128),
+		Type:          "context_compacted",
+		Agent:         noticeRefOf(agent),
+		RuntimeType:   trimNoticeToken(runtimeType, 32),
+		Model:         trimNoticeToken(model, 128),
+		FallbackModel: trimNoticeToken(fallbackModel, 128),
 	}
 	if tokensBefore != nil && *tokensBefore > 0 {
 		v := *tokensBefore
@@ -343,6 +351,9 @@ func (n Notice) Text(author store.Actor) string {
 		}
 		return fmt.Sprintf("%s updated local search (%s; %d results).", author.DisplayName, strings.Join(sources, ", "), n.Limit)
 	case "context_compacted":
+		if n.FallbackModel != "" {
+			return fmt.Sprintf("Context compacted with fallback model %s", n.FallbackModel)
+		}
 		switch {
 		case n.TokensBefore != nil && n.TokensAfter != nil:
 			return fmt.Sprintf("Context compacted · %s → %s tokens", formatCompactNoticeTokens(*n.TokensBefore), formatCompactNoticeTokens(*n.TokensAfter))

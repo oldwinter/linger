@@ -1,4 +1,4 @@
-import { ArrowUp01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
+import { ArrowUp01Icon } from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -13,22 +13,25 @@ export function ActiveRunVoiceSteer({
   onCancel,
   onChange,
   onSend,
+  disabled = false,
 }: {
   draft: ActiveRunVoiceDraft;
   onCancel: () => void;
   onChange: (body: string) => void;
   onSend: () => Promise<boolean>;
+  disabled?: boolean;
 }) {
   const t = useT();
   const [sending, setSending] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string>();
   const send = async () => {
-    if (sending || !draft.body.trim()) return;
+    if (sending || disabled || !draft.body.trim()) return;
     setSending(true);
+    setErrorMessage(undefined);
     try {
-      await onSend();
-    } catch {
-      // Keep the preview visible when room permissions or the target computer
-      // fail closed during confirmation.
+      if (!(await onSend())) setErrorMessage(t(m.sendFailed));
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : t(m.sendFailed));
     } finally {
       setSending(false);
     }
@@ -36,7 +39,7 @@ export function ActiveRunVoiceSteer({
   return (
     <section
       aria-label={t(m.label)}
-      className="mb-2 flex min-w-0 flex-col gap-2 rounded-lg border border-app-warning-border bg-app-warning/10 p-2.5"
+      className="mb-2 flex min-w-0 flex-col gap-2 rounded-lg border border-app-warning/35 bg-app-warning/10 p-2.5"
       data-testid="active-run-voice-steer"
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
@@ -46,33 +49,54 @@ export function ActiveRunVoiceSteer({
           </p>
           <p className="text-[11px] leading-4 text-app-muted">{t(m.hint)}</p>
         </div>
-        <Button
-          aria-label={t(m.cancel)}
-          data-voice-close="true"
-          onClick={onCancel}
-          size="compactIcon"
-          tone="ghost"
-        >
-          <Icon icon={Cancel01Icon} size={15} />
-        </Button>
       </div>
       <textarea
         aria-label={t(m.placeholder)}
         className="min-h-16 w-full resize-y rounded-md border border-app-border bg-app-surface px-2 py-1.5 text-sm outline-none focus:ring-1 focus:ring-app-warning"
+        disabled={disabled || sending}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            onCancel();
+          } else if (
+            event.key === "Enter" &&
+            (event.metaKey || event.ctrlKey)
+          ) {
+            event.preventDefault();
+            void send();
+          }
+        }}
         onChange={(event) => onChange(event.target.value)}
         placeholder={t(m.placeholder)}
         value={draft.body}
       />
-      <Button
-        data-voice-risk="never"
-        disabled={sending || !draft.body.trim()}
-        onClick={() => void send()}
-        size="compact"
-        tone="primary"
-      >
-        <Icon icon={ArrowUp01Icon} size={15} />
-        {t(m.send)}
-      </Button>
+      {errorMessage ? (
+        <p className="text-xs text-app-warning" role="alert">
+          {errorMessage}
+        </p>
+      ) : null}
+      <div className="flex items-center justify-end gap-2">
+        <Button
+          aria-label={t(m.cancel)}
+          data-voice-close="true"
+          onClick={onCancel}
+          size="compact"
+          tone="ghost"
+        >
+          {t(m.cancel)}
+        </Button>
+        <Button
+          data-voice-risk="never"
+          className="w-auto"
+          disabled={disabled || sending || !draft.body.trim()}
+          onClick={() => void send()}
+          size="compact"
+          tone="primary"
+        >
+          <Icon icon={ArrowUp01Icon} size={15} />
+          {t(m.send)}
+        </Button>
+      </div>
     </section>
   );
 }

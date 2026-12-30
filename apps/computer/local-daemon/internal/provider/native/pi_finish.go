@@ -670,6 +670,7 @@ func (t *piTurn) outcomeFor(began time.Time, status, failure string) Outcome {
 	compactions := t.compactions
 	preTokens := t.compactionPreTokens
 	postTokens := t.compactionPostTokens
+	fallbackModel := t.compactionFallbackModel
 	if status != statusCompleted {
 		outcome.PublicDetail = failure
 		if status == statusFailed && t.failure != "" && failure == t.failure {
@@ -694,6 +695,7 @@ func (t *piTurn) outcomeFor(began time.Time, status, failure string) Outcome {
 	if compactions > 0 {
 		outcome.CompactionPreTokens = preTokens
 		outcome.CompactionPostTokens = postTokens
+		outcome.CompactionFallbackModel = fallbackModel
 	}
 	outcome.ElapsedMs = time.Since(began).Milliseconds()
 	return outcome

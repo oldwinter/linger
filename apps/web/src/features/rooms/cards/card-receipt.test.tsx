@@ -116,7 +116,7 @@ describe("SettledCardReceipt", () => {
       />,
     );
     const receipt = screen.getByRole("button", {
-      name: /Approved, no changes made: Run full web checks/,
+      name: /Approved - no changes made: Run full web checks/,
     });
     expect(receipt.querySelector(".card-receipt-badge")).toHaveClass(
       "is-warning",

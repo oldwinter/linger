@@ -1140,7 +1140,7 @@ func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string)
 		if err != nil {
 			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
-		out, err := s.finishDecisionWithCleanup(ctx, claim, result)
+		out, err := s.finishDecisionWithCleanup(ctx, claim, NormalizeApprovedNoOp(result))
 		if err != nil {
 			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
@@ -1251,7 +1251,7 @@ type finishDecisionOutcome struct {
 // finishDecision records how a claimed run ended and triggers post-commit
 // cleanup when the decision terminates in failed status without taking effect.
 func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
-	out, err := s.finishDecisionWithCleanup(ctx, claim, result)
+	out, err := s.finishDecisionWithCleanup(ctx, claim, NormalizeApprovedNoOp(result))
 	if err != nil {
 		return err
 	}
@@ -1681,11 +1681,9 @@ type decisionStoredResult struct {
 	Data              json.RawMessage `json:"data,omitempty"`
 }
 
-// decisionNoticeText tells the requesting Agent how its decision ended; a
-// delegated Task's AlterEgo may be told differently from a Room Agent. It is
-// empty when nobody waits to hear: an AnotherMe setup card or a Room creation
-// answers with Messages, a native question whose Run ended has nobody to
-// answer, and a Document access card's Room Agents hear from the request.
+// decisionNoticeText tells the requesting Agent how its decision ended. It is
+// empty when nobody waits to hear, including setup cards, Room creation,
+// completed native questions, and Document access cards.
 func decisionNoticeText(decisionID string, decision decisionRecord) (string, error) {
 	var answer decisionAnswer
 	if len(decision.Answer) > 0 {
@@ -1697,6 +1695,8 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 	if len(decision.Result) > 0 {
 		if err := json.Unmarshal(decision.Result, &result); err != nil {
 			return "", err
+		} else if text, ok := approvedNoOpNoticeText(decisionID, result); ok {
+			return text, nil
 		}
 	}
 	switch decision.Kind {

@@ -51,6 +51,7 @@ export interface CardReceiptSummary {
   iconVariant: "brand" | "system";
   primary: string;
   secondary?: string;
+  stacked?: boolean;
 }
 
 /**
@@ -128,6 +129,7 @@ function SettledCardReceiptInner({
             onExpand={() => setExpanded(true)}
             primary={summary.primary}
             secondary={summary.secondary}
+            stacked={summary.stacked}
           />
         )}
       </AutoHeight>
@@ -215,6 +217,7 @@ function buildCardReceiptSummary(
       iconVariant,
       primary: t(approvedNoOpMessages.receipt, { title }),
       secondary: approvedNoOpReason(card.outcome_reason_code, t),
+      stacked: true,
     };
   }
 

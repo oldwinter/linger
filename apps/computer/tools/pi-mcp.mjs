@@ -76,6 +76,19 @@ delete process.env.LINGER_PI_OMLX_WARMUP;
 // extension load; cleared immediately so child processes never observe it.
 const omlxCacheOffEnabled = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_OFF;
+// Privacy boundary is a one-shot daemon capability. Consume and clear it
+// before Pi can spawn child processes, then pass only the parsed value to the
+// compaction policy.
+const compactionPrivacyEnvRaw = process.env.LINGER_PI_COMPACTION_PRIVACY;
+delete process.env.LINGER_PI_COMPACTION_PRIVACY;
+let compactionPrivacyEnv;
+if (compactionPrivacyEnvRaw) {
+  try {
+    compactionPrivacyEnv = JSON.parse(compactionPrivacyEnvRaw);
+  } catch {
+    compactionPrivacyEnv = { boundary: "unknown", parse_failed: true };
+  }
+}
 // Universal external MCP deferral: all context windows (local and cloud)
 // defer non-core external MCP servers behind tool_search by default to keep
 // token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
@@ -4998,6 +5011,9 @@ export async function runGuardedCompaction({
             fallbackModel: fallback.modelName,
           };
         }
+        if (signal?.aborted || fallback?.error?.name === "AbortError") {
+          return { status: "aborted", attempts: attempt + 2 };
+        }
         if (typeof fallback?.detail === "string" && fallback.detail.trim()) {
           lastDetail = fallback.detail.trim();
         }
@@ -5612,7 +5628,11 @@ export function registerCompactionGuard(
     const fallbackModel = selectCompactionFallbackModel({
       currentModel: ctx.model,
       candidates: availableFallbackModels,
-      privacy: compactionPrivacyBoundary({ ...ctx, ...event }),
+      privacy: compactionPrivacyBoundary({
+        ...ctx,
+        ...event,
+        compactionPrivacy: compactionPrivacyEnv ?? ctx.compactionPrivacy,
+      }),
     });
     const fallbackCompaction = fallbackModel
       ? async (prep) => {
@@ -5659,6 +5679,7 @@ export function registerCompactionGuard(
             details: {
               ...(isPlainRecord(result?.details) ? result.details : {}),
               compactionModel: compactionModelName(fallbackModel),
+              fallbackModel: compactionModelName(fallbackModel),
             },
           }
         : result;
@@ -5685,6 +5706,9 @@ export function registerCompactionGuard(
           if (fallback?.ok) {
             resetCooldown(ctx);
             return finish(decorateFallbackCompaction(fallback.compaction));
+          }
+          if (event.signal?.aborted || fallback?.error?.name === "AbortError") {
+            return { cancel: true };
           }
         }
         armCooldown(ctx);

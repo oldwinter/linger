@@ -886,6 +886,9 @@ function useMessageComposer(
   });
   const voiceTurn = useComposerVoiceTurn({
     agentWorking,
+    disabled,
+    sendBlocked,
+    submitting: draft.submitting,
     draft,
     isVoiceDraftCurrent,
     onSend,
@@ -1121,6 +1124,19 @@ function MessageComposerView({
         ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
+        ) : null}
+        {controller.activeRunVoiceDraft ? (
+          <ActiveRunVoiceSteer
+            disabled={
+              controller.disabled ||
+              controller.sendBlocked ||
+              controller.submitting
+            }
+            draft={controller.activeRunVoiceDraft}
+            onCancel={controller.cancelActiveRunVoiceDraft}
+            onChange={controller.updateActiveRunVoiceDraft}
+            onSend={controller.confirmActiveRunVoiceDraft}
+          />
         ) : null}
         {controller.unresolvedDocuments.map(({ reference, issue }) => (
           <div
@@ -1691,7 +1707,6 @@ const COMPOSER_EXPAND_WRITING_MIN_CHARS = 120;
 /** The toolbar with send, attachments, and the lazy Voice Mode controls. */
 function ComposerSendControls({
   controller: {
-    activeRunVoiceDraft,
     attachmentEnabled,
     blockQuote,
     body,
@@ -1706,8 +1721,6 @@ function ComposerSendControls({
     focusSheetState,
     handleFiles,
     onCancel,
-    cancelActiveRunVoiceDraft,
-    confirmActiveRunVoiceDraft,
     openFocusSheet,
     promptOptimize,
     queueModifierHeld,
@@ -1724,7 +1737,6 @@ function ComposerSendControls({
     voiceModeTarget,
     voicePrefix,
     voiceSessionActiveHere,
-    updateActiveRunVoiceDraft,
   },
   modelSwitch,
   toolbarAddon,
@@ -1816,17 +1828,8 @@ function ComposerSendControls({
         (!voiceOff || slimVoicePackInstallable) &&
         ((voiceModeEmpty && !draftHasMentions && !blockQuote.quote) ||
           voiceMode.entered ||
-          voiceSessionActiveHere ||
-          activeRunVoiceDraft) ? (
+          voiceSessionActiveHere) ? (
           <>
-            {activeRunVoiceDraft ? (
-              <ActiveRunVoiceSteer
-                draft={activeRunVoiceDraft}
-                onCancel={cancelActiveRunVoiceDraft}
-                onChange={updateActiveRunVoiceDraft}
-                onSend={confirmActiveRunVoiceDraft}
-              />
-            ) : null}
             <Suspense fallback={null}>
               <VoiceModeControls
                 key={voiceModeTarget.roomId}

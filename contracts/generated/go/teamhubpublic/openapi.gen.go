@@ -23185,9 +23185,12 @@ type ConnectorWriteDecisionViewKind string
 
 // ContextCompactedNotice Lightweight non-waking Room notice marking that an Agent's native context was compacted in this conversation, optionally with observed pre- and post-compaction token counts.
 type ContextCompactedNotice struct {
-	Agent       *ActorRef         `json:"agent,omitempty"`
-	Model       *string           `json:"model,omitempty"`
-	RuntimeType *LocalRuntimeType `json:"runtime_type,omitempty"`
+	Agent *ActorRef `json:"agent,omitempty"`
+
+	// FallbackModel The explicitly selected fallback model used after the primary compaction model was rate limited.
+	FallbackModel *string           `json:"fallback_model,omitempty"`
+	Model         *string           `json:"model,omitempty"`
+	RuntimeType   *LocalRuntimeType `json:"runtime_type,omitempty"`
 
 	// TokensAfter Observed context token count after compaction, when reported by the Runtime.
 	TokensAfter *int64 `json:"tokens_after,omitempty"`
@@ -24389,7 +24392,7 @@ type DecisionRequestedMessageCard struct {
 	// Outcome What the run returned or why it did not run, after it finished.
 	Outcome *string `json:"outcome,omitempty"`
 
-	// OutcomeCode Optional structured terminal reason code when status is expired (for example withdrawn_by_agent, stopped_by_user, or approved_no_op).
+	// OutcomeCode Optional structured terminal reason code. approved_no_op is a successful (status=succeeded) approval with no applied change. Other examples include withdrawn_by_agent and stopped_by_user.
 	OutcomeCode *string `json:"outcome_code,omitempty"`
 
 	// OutcomeReasonCode Optional structured reason for an outcome code. For approved_no_op, this is one of no_changes_needed, precondition_skipped, dry_run_only, or aborted_before_apply.

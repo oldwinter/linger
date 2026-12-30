@@ -337,9 +337,9 @@ func TestFilterLocalRunUsageCompactionTokenDetailsAndStatsExtraction(t *testing.
 		t.Fatalf("unexpected compaction token fields: %+v", usages[0])
 	}
 
-	compactions, model, pre, post := extractCompactionNoticeStats(usages, true)
-	if compactions != 1 || model != "gpt-5.4" || pre == nil || *pre != 195100 || post == nil || *post != 51300 {
-		t.Fatalf("stats = (%d, %q, %v, %v)", compactions, model, pre, post)
+	compactions, model, fallback, pre, post := extractCompactionNoticeStats(usages, true)
+	if compactions != 1 || model != "gpt-5.4" || fallback != "" || pre == nil || *pre != 195100 || post == nil || *post != 51300 {
+		t.Fatalf("stats = (%d, %q, %q, %v, %v)", compactions, model, fallback, pre, post)
 	}
 
 	// Zero values normalize to nil; negative values are rejected.

@@ -270,6 +270,7 @@ export function CardReceipt({
   onExpand,
   primary,
   secondary,
+  stacked = false,
 }: {
   badgeKind: ReceiptBadgeKind;
   badgeTone: ReceiptTone;
@@ -278,6 +279,7 @@ export function CardReceipt({
   onExpand: () => void;
   primary: string;
   secondary?: string;
+  stacked?: boolean;
 }) {
   const t = useT();
   const badgeToneCss =
@@ -308,10 +310,29 @@ export function CardReceipt({
           <Icon icon={receiptBadgeIcons[badgeKind]} size={8} />
         </span>
       </span>
-      <span className="card-receipt-body">
-        <span className="card-receipt-primary">{primary}</span>
+      <span
+        className={cn(
+          "card-receipt-body",
+          stacked && "flex-col items-start gap-0",
+        )}
+      >
+        <span
+          className={cn(
+            "card-receipt-primary",
+            stacked && "whitespace-normal break-words",
+          )}
+        >
+          {primary}
+        </span>
         {secondary ? (
-          <span className="card-receipt-secondary">{secondary}</span>
+          <span
+            className={cn(
+              "card-receipt-secondary",
+              stacked && "whitespace-normal break-words",
+            )}
+          >
+            {secondary}
+          </span>
         ) : null}
       </span>
       <span className="card-receipt-action">
