@@ -334,6 +334,12 @@ type crashAutoRestartManager struct {
 	// outermost fence acquisition, shared by nested acquisitions so every
 	// acquire waits for the actual workers captured at first entry.
 	fenceDrainChans []chan struct{}
+	// fenceReconcileRunning/Pending/Done coalesce post-fence-release snapshots
+	// into one bounded background worker so fence release never blocks callers
+	// on wedged transports while fast healthy refreshes still settle inline.
+	fenceReconcileRunning bool
+	fenceReconcilePending bool
+	fenceReconcileDone    chan struct{}
 }
 
 func newCrashAutoRestartManager() *crashAutoRestartManager {
@@ -1137,19 +1143,38 @@ func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error)
 	return func() {
 		once.Do(func() {
 			l.mu.Lock()
-			outermost := false
+			var doneCh chan struct{}
+			startReconcile := false
 			if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
 				l.crashRestart.fenceCount--
 				if l.crashRestart.fenceCount == 0 {
 					l.crashRestart.generation++
 					l.crashRestart.fenceDrainChans = nil
-					outermost = true
+					if l.ctx != nil && l.ctx.Err() == nil && !l.closed && !l.closing.Load() && l.stoppingCount == 0 {
+						if l.crashRestart.fenceReconcileDone == nil {
+							l.crashRestart.fenceReconcileDone = make(chan struct{})
+						}
+						doneCh = l.crashRestart.fenceReconcileDone
+						l.crashRestart.fenceReconcilePending = true
+						if !l.crashRestart.fenceReconcileRunning {
+							l.crashRestart.fenceReconcileRunning = true
+							l.wg.Add(1)
+							startReconcile = true
+						}
+					}
 				}
 			}
 			l.mu.Unlock()
-			if outermost && l.ctx != nil && l.ctx.Err() == nil && !l.isStoppingOrClosed() {
-				// Reconcile from a fresh snapshot after the held operation.
-				l.Refresh(l.ctx)
+			if startReconcile {
+				go l.runFenceReleaseReconcile()
+			}
+			if doneCh != nil {
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case <-doneCh:
+					stopAndDrainTimer(timer)
+				case <-timer.C:
+				}
 			}
 		})
 	}, nil

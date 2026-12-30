@@ -116,6 +116,11 @@ type OMLXActivitySnapshot struct {
 	generatingEntries     []omlxGeneratingEntry
 	generatingIDsComplete bool
 	prefillExtraItems     []omlxPrefillItem
+	activeCountConfirmed  bool
+}
+
+func (s OMLXActivitySnapshot) confirmedIdle() bool {
+	return s.activeCountConfirmed && s.ActiveRequests == 0
 }
 
 // FindPrefill returns the sanitized per-request prefill entry matching
@@ -1572,7 +1577,11 @@ func (c *OMLXTelemetryClient) FetchActivity(ctx context.Context) (OMLXActivitySn
 	if c == nil {
 		return OMLXActivitySnapshot{}, errors.New("omlx telemetry client is nil")
 	}
-	body, statusCode, err := c.getLoopback(ctx, c.baseURL+"/admin/api/activity")
+	return c.fetchActivityWithClient(ctx, c.client, c.timeout)
+}
+
+func (c *OMLXTelemetryClient) fetchActivityWithClient(ctx context.Context, client *http.Client, timeout time.Duration) (OMLXActivitySnapshot, error) {
+	body, statusCode, err := c.getLoopbackWithClient(ctx, client, timeout, c.baseURL+"/admin/api/activity")
 	if err != nil {
 		return OMLXActivitySnapshot{}, err
 	}
@@ -1612,49 +1621,35 @@ func IsOMLXAdminPermanentError(err error) bool {
 // (HTTP 404/501), /health 200 remains authoritative; if activity indicates a
 // stalled inference loop, AssessHealth reports Healthy=false and Stalled=true.
 func (c *OMLXTelemetryClient) AssessHealth(ctx context.Context) OMLXHealthAssessment {
+	if c == nil {
+		return OMLXHealthAssessment{Healthy: false, Reason: OMLXHealthReasonInvalidEndpoint, ObservedAt: time.Now().UTC()}
+	}
+	return c.assessHealthWithClient(ctx, c.client, c.timeout)
+}
+
+func (c *OMLXTelemetryClient) assessHealthWithClient(ctx context.Context, client *http.Client, timeout time.Duration) OMLXHealthAssessment {
 	rawNow := time.Now()
 	if c != nil && c.now != nil {
 		rawNow = c.now()
 	}
 	observedAt := rawNow.UTC()
-	if c == nil {
-		return OMLXHealthAssessment{
-			Healthy:    false,
-			Reason:     OMLXHealthReasonInvalidEndpoint,
-			ObservedAt: observedAt,
-		}
+	if c == nil || client == nil {
+		return OMLXHealthAssessment{Healthy: false, Reason: OMLXHealthReasonInvalidEndpoint, ObservedAt: observedAt}
 	}
-	_, statusCode, err := c.getLoopback(ctx, c.baseURL+"/health")
+	_, statusCode, err := c.getLoopbackWithClient(ctx, client, timeout, c.baseURL+"/health")
 	if err != nil {
 		c.detector.Reset()
-		return OMLXHealthAssessment{
-			Healthy:    false,
-			Reason:     OMLXHealthReasonUnreachable,
-			ObservedAt: observedAt,
-		}
+		return OMLXHealthAssessment{Healthy: false, Reason: OMLXHealthReasonUnreachable, ObservedAt: observedAt}
 	}
 	if statusCode != http.StatusOK {
 		c.detector.Reset()
-		return OMLXHealthAssessment{
-			Healthy:    false,
-			Reason:     OMLXHealthReasonHTTPError,
-			ObservedAt: observedAt,
-		}
+		return OMLXHealthAssessment{Healthy: false, Reason: OMLXHealthReasonHTTPError, ObservedAt: observedAt}
 	}
-
-	assessment := OMLXHealthAssessment{
-		Healthy:          true,
-		HealthEndpointOK: true,
-		Reason:           OMLXHealthReasonOK,
-		ObservedAt:       observedAt,
-	}
-
-	activity, actErr := c.FetchActivity(ctx)
-	if actErr == nil {
+	assessment := OMLXHealthAssessment{Healthy: true, HealthEndpointOK: true, Reason: OMLXHealthReasonOK, ObservedAt: observedAt}
+	if activity, actErr := c.fetchActivityWithClient(ctx, client, timeout); actErr == nil {
 		assessment.ActivityChecked = true
 		assessment.Activity = &activity
-		stalled, stallDur := c.detector.Observe(activity, rawNow)
-		if stalled {
+		if stalled, stallDur := c.detector.Observe(activity, rawNow); stalled {
 			assessment.Healthy = false
 			assessment.Stalled = true
 			assessment.StallDuration = stallDur
@@ -1681,10 +1676,14 @@ func (c *OMLXTelemetryClient) CloseIdleConnections() {
 }
 
 func (c *OMLXTelemetryClient) getLoopback(ctx context.Context, rawURL string) ([]byte, int, error) {
+	return c.getLoopbackWithClient(ctx, c.client, c.timeout, rawURL)
+}
+
+func (c *OMLXTelemetryClient) getLoopbackWithClient(ctx context.Context, client *http.Client, timeout time.Duration, rawURL string) ([]byte, int, error) {
 	if validatedLoopbackURL(rawURL) == "" {
 		return nil, 0, errors.New("refusing non-loopback omlx telemetry request")
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -1694,7 +1693,7 @@ func (c *OMLXTelemetryClient) getLoopback(ctx context.Context, rawURL string) ([
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
-	resp, err := c.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		// Never wrap raw transport error strings that might echo credentials or headers.
 		return nil, 0, errors.New("omlx telemetry endpoint unreachable")
@@ -2155,23 +2154,26 @@ func classifyOMLXFlatRequest(state, status, phase string) (omlxFlatRequestKind, 
 	return omlxFlatRequestUnknown, true
 }
 
-func decodeOMLXCountOrItems(raw json.RawMessage) (int, []omlxActivityInFlightItem, error) {
+func decodeOMLXCountOrItems(raw json.RawMessage) (int, []omlxActivityInFlightItem, bool, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, nil, nil
+		return 0, nil, false, false, nil
 	}
 	if trimmed[0] == '[' {
 		var items []omlxActivityInFlightItem
 		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return 0, nil, err
+			return 0, nil, false, false, err
 		}
-		return len(items), items, nil
+		return len(items), items, true, false, nil
 	}
 	var count int
 	if err := json.Unmarshal(trimmed, &count); err != nil {
-		return 0, nil, err
+		return 0, nil, false, false, err
 	}
-	return max(count, 0), nil, nil
+	if count < 0 {
+		return 0, nil, true, true, nil
+	}
+	return count, nil, true, false, nil
 }
 
 func sanitizeOMLXPrefillProcessedOnly(item omlxActivityInFlightItem) (string, int64, bool) {
@@ -2203,16 +2205,16 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	}
 	var raw struct {
 		Waiting                json.RawMessage `json:"waiting"`
-		WaitingRequests        int             `json:"waiting_requests"`
+		WaitingRequests        *int            `json:"waiting_requests"`
 		Queued                 json.RawMessage `json:"queued"`
-		QueuedRequests         int             `json:"queued_requests"`
+		QueuedRequests         *int            `json:"queued_requests"`
 		Prefilling             json.RawMessage `json:"prefilling"`
-		PrefillingRequests     int             `json:"prefilling_requests"`
+		PrefillingRequests     *int            `json:"prefilling_requests"`
 		Generating             json.RawMessage `json:"generating"`
-		GeneratingRequests     int             `json:"generating_requests"`
+		GeneratingRequests     *int            `json:"generating_requests"`
 		Running                json.RawMessage `json:"running"`
-		RunningRequests        int             `json:"running_requests"`
-		ActiveRequests         int             `json:"active_requests"`
+		RunningRequests        *int            `json:"running_requests"`
+		ActiveRequests         *int            `json:"active_requests"`
 		OldestActiveSeconds    *float64        `json:"oldest_active_seconds"`
 		LastActivityAgeSeconds *float64        `json:"last_activity_age_seconds"`
 		CompletedRequests      *float64        `json:"completed_requests"`
@@ -2236,9 +2238,9 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		ActiveModels *struct {
 			Models []struct {
 				ID              string                     `json:"id"`
-				ActiveRequests  int                        `json:"active_requests"`
-				WaitingRequests int                        `json:"waiting_requests"`
-				QueuedRequests  int                        `json:"queued_requests"`
+				ActiveRequests  *int                       `json:"active_requests"`
+				WaitingRequests *int                       `json:"waiting_requests"`
+				QueuedRequests  *int                       `json:"queued_requests"`
 				Waiting         []omlxActivityInFlightItem `json:"waiting"`
 				Queued          []omlxActivityInFlightItem `json:"queued"`
 				Prefilling      []omlxActivityInFlightItem `json:"prefilling"`
@@ -2247,8 +2249,8 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			} `json:"models"`
 			ModelMemoryUsed      *float64 `json:"model_memory_used"`
 			ModelMemoryMax       *float64 `json:"model_memory_max"`
-			TotalActiveRequests  int      `json:"total_active_requests"`
-			TotalWaitingRequests int      `json:"total_waiting_requests"`
+			TotalActiveRequests  *int     `json:"total_active_requests"`
+			TotalWaitingRequests *int     `json:"total_waiting_requests"`
 			MemoryPressure       *struct {
 				CurrentBytes  *float64 `json:"current_bytes"`
 				SoftBytes     *float64 `json:"soft_bytes"`
@@ -2261,36 +2263,61 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
 
-	topWaitingCount, topWaitingItems, err := decodeOMLXCountOrItems(raw.Waiting)
+	hasActivitySignal := raw.Requests != nil
+	hasNegativeCount := false
+	readCount := func(v *int) int {
+		if v == nil {
+			return 0
+		}
+		hasActivitySignal = true
+		if *v < 0 {
+			hasNegativeCount = true
+			return 0
+		}
+		return *v
+	}
+	decodeField := func(rawField json.RawMessage) (int, []omlxActivityInFlightItem, error) {
+		cnt, items, pres, neg, decErr := decodeOMLXCountOrItems(rawField)
+		hasActivitySignal = hasActivitySignal || pres
+		hasNegativeCount = hasNegativeCount || neg
+		return cnt, items, decErr
+	}
+	topWaitingCount, topWaitingItems, err := decodeField(raw.Waiting)
 	if err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
-	topQueuedCount, topQueuedItems, err := decodeOMLXCountOrItems(raw.Queued)
+	topQueuedCount, topQueuedItems, err := decodeField(raw.Queued)
 	if err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
-	topPrefillingCount, topPrefillingItems, err := decodeOMLXCountOrItems(raw.Prefilling)
+	topPrefillingCount, topPrefillingItems, err := decodeField(raw.Prefilling)
 	if err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
-	topGeneratingCount, topGeneratingItems, err := decodeOMLXCountOrItems(raw.Generating)
+	topGeneratingCount, topGeneratingItems, err := decodeField(raw.Generating)
 	if err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
-	topRunningCount, topRunningItems, err := decodeOMLXCountOrItems(raw.Running)
+	topRunningCount, topRunningItems, err := decodeField(raw.Running)
 	if err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
+	rawWaitingReq := readCount(raw.WaitingRequests)
+	rawQueuedReq := readCount(raw.QueuedRequests)
+	rawPrefillingReq := readCount(raw.PrefillingRequests)
+	rawGeneratingReq := readCount(raw.GeneratingRequests)
+	rawRunningReq := readCount(raw.RunningRequests)
+	rawActiveReq := readCount(raw.ActiveRequests)
 
-	topGenerating := max(topGeneratingCount, raw.GeneratingRequests, 0)
+	topGenerating := max(topGeneratingCount, rawGeneratingReq, 0)
 	if len(topGeneratingItems) > 0 || len(topRunningItems) > 0 {
 		topGenerating = max(topGenerating, len(topGeneratingItems)+len(topRunningItems))
 	} else if topGenerating == 0 {
-		topGenerating = max(topRunningCount, raw.RunningRequests, 0)
+		topGenerating = max(topRunningCount, rawRunningReq, 0)
 	}
 	snap := OMLXActivitySnapshot{
-		WaitingRequests:    max(topWaitingCount, raw.WaitingRequests, topQueuedCount, raw.QueuedRequests, len(topWaitingItems)+len(topQueuedItems), 0),
-		PrefillingRequests: max(topPrefillingCount, raw.PrefillingRequests, 0),
+		WaitingRequests:    max(topWaitingCount, rawWaitingReq, topQueuedCount, rawQueuedReq, len(topWaitingItems)+len(topQueuedItems), 0),
+		PrefillingRequests: max(topPrefillingCount, rawPrefillingReq, 0),
 		GeneratingRequests: topGenerating,
 		ObservedAt:         now,
 	}
@@ -2543,14 +2570,23 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	// Real oMLX v0.8.5 nested schema: {"active_models": {"models": [...], ...}} (CD-03).
 	var nestedActive int
 	if am := raw.ActiveModels; am != nil {
+		if am.Models != nil && len(am.Models) == 0 {
+			hasActivitySignal = true
+		}
 		var nestedWaiting, nestedPrefilling, nestedGenerating int
 		var nestedTokens uint64
 		for _, m := range am.Models {
-			modelWaiting := max(m.WaitingRequests, len(m.Waiting), m.QueuedRequests, len(m.Queued), len(m.Waiting)+len(m.Queued))
+			mWait := readCount(m.WaitingRequests)
+			mQueue := readCount(m.QueuedRequests)
+			mAct := readCount(m.ActiveRequests)
+			if m.Waiting != nil || m.Queued != nil || m.Prefilling != nil || m.Generating != nil || m.Running != nil {
+				hasActivitySignal = true
+			}
+			modelWaiting := max(mWait, len(m.Waiting), mQueue, len(m.Queued), len(m.Waiting)+len(m.Queued))
 			nestedWaiting += modelWaiting
 			nestedPrefilling += len(m.Prefilling)
 			nestedGenerating += len(m.Generating) + len(m.Running)
-			modelActive := max(m.ActiveRequests, modelWaiting+len(m.Prefilling)+len(m.Generating)+len(m.Running))
+			modelActive := max(mAct, modelWaiting+len(m.Prefilling)+len(m.Generating)+len(m.Running))
 			nestedActive += modelActive
 			for _, item := range m.Waiting {
 				observeItemAge(item.LastActivityAgeSeconds, item.ElapsedSeconds, item.DurationS, false)
@@ -2581,11 +2617,11 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 				recordGeneratingItem(item.RequestID, item.GeneratedTokens)
 			}
 		}
-		if am.TotalWaitingRequests > nestedWaiting {
-			nestedWaiting = am.TotalWaitingRequests
+		if amWait := readCount(am.TotalWaitingRequests); amWait > nestedWaiting {
+			nestedWaiting = amWait
 		}
-		if am.TotalActiveRequests > nestedActive {
-			nestedActive = am.TotalActiveRequests
+		if amAct := readCount(am.TotalActiveRequests); amAct > nestedActive {
+			nestedActive = amAct
 		}
 		if snap.WaitingRequests == 0 {
 			snap.WaitingRequests = nestedWaiting
@@ -2650,7 +2686,8 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	}
 
 	sumActive := snap.WaitingRequests + snap.PrefillingRequests + snap.GeneratingRequests
-	snap.ActiveRequests = max(raw.ActiveRequests, nestedActive, sumActive, len(raw.Requests), 0)
+	snap.ActiveRequests = max(rawActiveReq, nestedActive, sumActive, len(raw.Requests), 0)
+	snap.activeCountConfirmed = hasActivitySignal && !hasNegativeCount
 
 	if len(snap.generatingEntries) > 0 && !generatingUnidentified &&
 		generatingItemCount >= snap.GeneratingRequests &&

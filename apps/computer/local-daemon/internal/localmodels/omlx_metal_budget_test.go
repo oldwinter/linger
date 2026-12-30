@@ -440,3 +440,85 @@ func TestOMLXMetalResidentCollisionFitsNow(t *testing.T) {
 		}
 	})
 }
+
+func TestOMLXMetalDuplicateServedIDRowOrderInvariantFitsNow(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	idleRow := map[string]any{
+		"id":             "a",
+		"model_type":     "llm",
+		"loaded":         false,
+		"context_length": 32768,
+		"estimated_size": uint64(8) << 30,
+	}
+	loadedRow := map[string]any{
+		"id":             "a",
+		"model_type":     "llm",
+		"loaded":         true,
+		"context_length": 32768,
+		"actual_size":    uint64(8) << 30,
+		"estimated_size": uint64(8) << 30,
+	}
+	modelsDoc := []map[string]any{idleRow, loadedRow}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/v1/models/status":
+			mu.Lock()
+			rows := append([]map[string]any(nil), modelsDoc...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": rows})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL: srv.URL,
+		DetectUnifiedMemory: func() (uint64, uint64) {
+			return 24 << 30, 20 << 30
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	assertOrder := func(label string) bool {
+		t.Helper()
+		snap, _, snapErr := backend.Snapshot(context.Background(), time.Now().UTC())
+		if snapErr != nil {
+			t.Fatalf("%s Snapshot: %v", label, snapErr)
+		}
+		row := modelState(snap, normalizeOMLXWireModelID("a"))
+		if row == nil {
+			t.Fatalf("%s: missing row a", label)
+		}
+		if row.State != "loaded" {
+			t.Fatalf("%s: row state = %q, want loaded", label, row.State)
+		}
+		if row.FitsNow == nil || !*row.FitsNow {
+			t.Fatalf("%s: duplicate exact servedID row must report FitsNow=true (8 GiB resident <= 15.5 GiB), got %+v", label, row)
+		}
+		if len(snap.Pools) != 1 || snap.Pools[0].UsedBytes != uint64(8)<<30 {
+			t.Fatalf("%s: expected pool UsedBytes=8GiB, got %+v", label, snap.Pools)
+		}
+		return *row.FitsNow
+	}
+
+	idleFirstFits := assertOrder("idle_before_loaded")
+
+	mu.Lock()
+	modelsDoc = []map[string]any{loadedRow, idleRow}
+	mu.Unlock()
+
+	loadedFirstFits := assertOrder("loaded_before_idle")
+	if idleFirstFits != loadedFirstFits {
+		t.Fatalf("duplicate servedID row order flipped FitsNow: idle_first=%v loaded_first=%v", idleFirstFits, loadedFirstFits)
+	}
+}

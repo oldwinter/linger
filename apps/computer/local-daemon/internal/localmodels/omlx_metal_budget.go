@@ -115,6 +115,105 @@ func computeOMLXConfirmedResidentBytes(
 	return sum
 }
 
+func mergeUniqueOMLXStrings(dst, src []string) []string {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(src))
+	out := make([]string, 0, len(dst)+len(src))
+	for _, s := range dst {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			if _, ok := seen[trimmed]; !ok {
+				seen[trimmed] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	for _, s := range src {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			if _, ok := seen[trimmed]; !ok {
+				seen[trimmed] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// consolidateOMLXCatalogEntries merges duplicate observations sharing the exact
+// trimmed served model ID in an order-independent manner before row rendering
+// and FitsNow projection, preferring confirmed loaded residency and conservative
+// max memory footprints while keeping distinct served IDs separate even when
+// their normalized wire IDs collide.
+func consolidateOMLXCatalogEntries(entries []omlxCatalogEntry) []omlxCatalogEntry {
+	if len(entries) <= 1 {
+		return entries
+	}
+	idxByServedID := make(map[string]int, len(entries))
+	out := make([]omlxCatalogEntry, 0, len(entries))
+	for _, cur := range entries {
+		servedID := strings.TrimSpace(cur.ID)
+		if servedID == "" {
+			continue
+		}
+		idx, exists := idxByServedID[servedID]
+		if !exists {
+			idxByServedID[servedID] = len(out)
+			out = append(out, cur)
+			continue
+		}
+		dst := &out[idx]
+		prevLoaded := dst.Loaded
+		switch {
+		case cur.Loaded:
+			dst.Loaded = true
+			dst.IsLoading = false
+			dst.Failed = false
+		case cur.IsLoading && !dst.Loaded:
+			dst.IsLoading = true
+			dst.Failed = false
+		case cur.Failed && !dst.Loaded && !dst.IsLoading:
+			dst.Failed = true
+		}
+		dst.HasLoadState = dst.HasLoadState || cur.HasLoadState
+		dst.Pinned = dst.Pinned || cur.Pinned
+		dst.Vision = dst.Vision || cur.Vision
+		dst.ActualSize = max(dst.ActualSize, cur.ActualSize)
+		dst.ResidentEstimatedSize = max(dst.ResidentEstimatedSize, cur.ResidentEstimatedSize)
+		dst.MemoryBytes = max(dst.MemoryBytes, cur.MemoryBytes)
+		dst.EstimatedSize = max(dst.EstimatedSize, cur.EstimatedSize)
+		dst.DiskSize = max(dst.DiskSize, cur.DiskSize)
+		dst.ContextLength = max(dst.ContextLength, cur.ContextLength)
+		dst.MaxModelLen = max(dst.MaxModelLen, cur.MaxModelLen)
+		dst.EmbeddingDimensions = max(dst.EmbeddingDimensions, cur.EmbeddingDimensions)
+		preferCur := cur.Loaded && !prevLoaded
+		if cur.OwnedBy != "" && (dst.OwnedBy == "" || preferCur) {
+			dst.OwnedBy = cur.OwnedBy
+		}
+		if cur.ModelType != "" && (dst.ModelType == "" || preferCur) {
+			dst.ModelType = cur.ModelType
+		}
+		if cur.EngineType != "" && (dst.EngineType == "" || preferCur) {
+			dst.EngineType = cur.EngineType
+		}
+		if cur.ConfigModelType != "" && (dst.ConfigModelType == "" || preferCur) {
+			dst.ConfigModelType = cur.ConfigModelType
+		}
+		if cur.Quantization != "" && (dst.Quantization == "" || preferCur) {
+			dst.Quantization = cur.Quantization
+		}
+		if cur.Parameters != "" && (dst.Parameters == "" || preferCur) {
+			dst.Parameters = cur.Parameters
+		}
+		dst.Modalities = mergeUniqueOMLXStrings(dst.Modalities, cur.Modalities)
+		dst.SupportedModalities = mergeUniqueOMLXStrings(dst.SupportedModalities, cur.SupportedModalities)
+		dst.InputModalities = mergeUniqueOMLXStrings(dst.InputModalities, cur.InputModalities)
+		dst.Capabilities = mergeUniqueOMLXStrings(dst.Capabilities, cur.Capabilities)
+		dst.AdditionalAliases = mergeUniqueOMLXStrings(dst.AdditionalAliases, cur.AdditionalAliases)
+	}
+	return out
+}
+
 // evaluateOMLXModelFitAndConcurrency evaluates safe request concurrency,
 // FitsNow admission against remaining Metal / UMA safe budget headroom, and
 // loaded-model MemoryPressureWarning for one oMLX catalog row.

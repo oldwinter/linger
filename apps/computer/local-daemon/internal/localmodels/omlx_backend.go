@@ -813,6 +813,7 @@ func (p *omlxInflightAsyncPoll) matchesRequest(req omlxModelPollRequest) bool {
 // RoundTripper never accumulate blocked probes.
 type omlxInflightHealthProbe struct {
 	gen        uint64
+	seq        uint64
 	done       chan struct{}
 	healthy    bool
 	assessment OMLXHealthAssessment
@@ -872,7 +873,7 @@ type OMLXBackend struct {
 	// isolated probe blip. restartMu serializes managed process restart
 	// and readiness across all models (single shared barrier).
 	consecutiveUnhealthy int
-	restartMu            sync.Mutex
+	restartMu            refreshMutex
 	// processGeneration increments on every spawn and every deliberate
 	// Stop intent, so readiness waiters can atomically recheck whether
 	// the process they are waiting on is still the current deliberate one.
@@ -933,6 +934,9 @@ type OMLXBackend struct {
 	// accumulate blocked probes, while a freshly spawned generation is never
 	// blocked behind a dead generation's stuck probe.
 	inflightHealthProbes map[uint64]*omlxInflightHealthProbe
+	healthProbeSeq       uint64
+	healthProbeSlotCh    chan struct{}
+	tuningHooks          omlxTuningHookSlots
 	// lastAsyncOps retains the most recently settled async operation per
 	// role-qualified key so corrective drain can bind to the ORIGINAL load's
 	// (generation, exited) even after the tracker settles and unregisters.
@@ -969,7 +973,7 @@ type OMLXBackend struct {
 	// this shared backend (acquired strictly after any crash-restart fence and
 	// before b.mu) so concurrent ActionLoad and immediate-PUT rollbacks never
 	// race or interleave Stop/Start.
-	tuningMu sync.Mutex
+	tuningMu refreshMutex
 	// tuningEpoch advances atomically on every committed process-level tuning
 	// or guard-override change so a failed preset transaction rolls back ONLY
 	// if it still owns the backend's current tuning epoch.
@@ -1629,6 +1633,10 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 	launchCfg := b.cfg
 	if cfgOverride != nil {
 		launchCfg = *cfgOverride
+	}
+	if err := validateManagedSpawnEndpointCoherence(launchCfg); err != nil {
+		b.mu.Unlock()
+		return err
 	}
 	cmd, err := launchCfg.BuildServeCommand(context.Background(), baseEnv)
 	if err != nil {
@@ -3356,7 +3364,9 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
-	b.restartMu.Lock()
+	if err := b.restartMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer b.restartMu.Unlock()
 
 	// Re-check caller cancellation immediately after acquiring the
@@ -3420,7 +3430,7 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		b.mu.Unlock()
 		probeDeadline := time.Now().Add(b.readyTimeout())
 		probeCtx, probeCancel := context.WithDeadline(ctx, probeDeadline)
-		healthy := b.probeHealthyBounded(probeCtx, gen, probeDeadline, exitedCh, genChangedCh)
+		healthy, saturated := b.probeHealthyBounded(probeCtx, gen, probeDeadline, exitedCh, genChangedCh)
 		matched := false
 		if healthy {
 			matched = b.clearManagedFailureIfMatching(probeCtx, gen)
@@ -3428,6 +3438,9 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		probeCancel()
 		if matched {
 			return nil
+		}
+		if saturated {
+			return errOMLXHealthProbeSaturated
 		}
 		if healthy {
 			b.mu.Lock()
@@ -3453,7 +3466,10 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, errOMLXDeliberateStop) || errors.Is(err, errOMLXGenerationChanged) || errors.Is(err, errOMLXBackendClosed) {
+		if errors.Is(err, errOMLXDeliberateStop) ||
+			errors.Is(err, errOMLXGenerationChanged) ||
+			errors.Is(err, errOMLXBackendClosed) ||
+			errors.Is(err, errOMLXHealthProbeSaturated) {
 			return err
 		}
 	}
@@ -3696,51 +3712,6 @@ func (b *OMLXBackend) pollManagedReadyTimedOut(expectGen uint64) error {
 	return errors.New("omlx did not become healthy after restart")
 }
 
-// probeHealthyBounded runs a single health check via the generation's
-// single-flight probe slot so callers return promptly at deadline, ctx cancel,
-// child exit, or generation change without accumulating blocked goroutines
-// when a custom RoundTripper ignores req.Context() cancellation.
-func (b *OMLXBackend) probeHealthyBounded(ctx context.Context, gen uint64, deadline time.Time, exitedCh, genChangedCh chan struct{}) bool {
-	if ctx.Err() != nil || !time.Now().Before(deadline) {
-		return false
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return false
-	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	for {
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			return false
-		}
-		probe, usable, release := b.acquireHealthProbe(ctx, gen, deadline)
-		select {
-		case <-probe.done:
-			release(true)
-			if !usable {
-				continue
-			}
-			return probe.healthy && ctx.Err() == nil && !time.Now().After(deadline)
-		case <-exitedCh:
-			release(false)
-			return false
-		case <-genChangedCh:
-			release(false)
-			return false
-		case <-b.backendShutdownCh():
-			release(false)
-			return false
-		case <-ctx.Done():
-			release(false)
-			return false
-		case <-timer.C:
-			release(false)
-			return false
-		}
-	}
-}
-
 // pollManagedReady waits boundedly (ReadyTimeout, default 45s, or ctx) for the
 // current managed process generation to report healthy. Caller holds restartMu.
 func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
@@ -3752,11 +3723,11 @@ func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 
 // pollManagedReadyForGen waits boundedly (ReadyTimeout, default 45s, or ctx)
 // for process generation gen0 to report healthy. At most one health probe runs
-// in flight per backend via acquireHealthProbe so a custom RoundTripper that
+// in flight per generation via acquireHealthProbe so a custom RoundTripper that
 // ignores req.Context() cancellation cannot stall past ReadyTimeout or
 // accumulate blocked probe goroutines across serial waits or cancelled loads.
-// Every failure write checks b.processGeneration == gen0 under b.mu so a stale
-// probe never marks or kills a newer generation.
+// Local probe-slot saturation from prior generations never marks gen0
+// unhealthy or authorizes a recovery stop.
 func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) error {
 	b.mu.Lock()
 	readyPoll := b.readyPollInterval
@@ -3775,22 +3746,10 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 	ticker := time.NewTicker(readyPoll)
 	defer ticker.Stop()
 
-	var (
-		probe        *omlxInflightHealthProbe
-		probeUsable  bool
-		probeRelease func(completed bool)
-	)
-	releaseActiveProbe := func(completed bool) {
-		if probeRelease != nil {
-			probeRelease(completed)
-			probeRelease = nil
-		}
-		probe = nil
-		probeUsable = false
-	}
-	defer func() {
-		releaseActiveProbe(false)
-	}()
+	var slot omlxActiveProbeSlot
+	defer slot.clear(false)
+	probedGen := false
+	sawSaturation := false
 
 	checkProcessState := func() error {
 		b.mu.Lock()
@@ -3811,6 +3770,15 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 		}
 		return nil
 	}
+	timeoutErr := func() error {
+		if !probedGen && sawSaturation {
+			if err := checkProcessState(); err != nil {
+				return err
+			}
+			return errOMLXHealthProbeSaturated
+		}
+		return b.pollManagedReadyTimedOut(gen0)
+	}
 
 	for {
 		if err := checkProcessState(); err != nil {
@@ -3820,17 +3788,46 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 			return b.pollManagedReadyCallerCancelled(ctx, gen0)
 		}
 		if readyCtx.Err() != nil || !time.Now().Before(readyDeadline) {
-			return b.pollManagedReadyTimedOut(gen0)
+			return timeoutErr()
 		}
-		if probe == nil {
-			probe, probeUsable, probeRelease = b.acquireHealthProbe(ctx, gen0, readyDeadline)
+		slot.acquire(ctx, b, gen0, readyDeadline)
+		if slot.kind == omlxHealthProbeSaturated {
+			sawSaturation = true
+			waitCh := slot.slotWaitCh
+			slot.clear(false)
+			select {
+			case <-waitCh:
+				continue
+			case <-exitedCh:
+				if err := checkProcessState(); err != nil {
+					return err
+				}
+				return errOMLXGenerationChanged
+			case <-genChangedCh:
+				if err := checkProcessState(); err != nil {
+					return err
+				}
+				return errOMLXGenerationChanged
+			case <-b.backendShutdownCh():
+				return errOMLXBackendClosed
+			case <-ctx.Done():
+				return b.pollManagedReadyCallerCancelled(ctx, gen0)
+			case <-readyTimer.C:
+				if ctx.Err() != nil {
+					return b.pollManagedReadyCallerCancelled(ctx, gen0)
+				}
+				return timeoutErr()
+			}
+		}
+		if slot.kind == omlxHealthProbeReady {
+			probedGen = true
 		}
 		select {
-		case <-probe.done:
-			healthy := probe.healthy
-			usable := probeUsable
-			releaseActiveProbe(true)
-			if !usable {
+		case <-slot.probe.done:
+			healthy := slot.probe.healthy
+			kind := slot.kind
+			slot.clear(true)
+			if kind == omlxHealthProbeCancelled {
 				continue
 			}
 			if healthy && readyCtx.Err() == nil && !time.Now().After(readyDeadline) {
@@ -3856,7 +3853,7 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 			if ctx.Err() != nil {
 				return b.pollManagedReadyCallerCancelled(ctx, gen0)
 			}
-			return b.pollManagedReadyTimedOut(gen0)
+			return timeoutErr()
 		}
 
 		if err := checkProcessState(); err != nil {
@@ -3866,7 +3863,7 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 			return b.pollManagedReadyCallerCancelled(ctx, gen0)
 		}
 		if readyCtx.Err() != nil || !time.Now().Before(readyDeadline) {
-			return b.pollManagedReadyTimedOut(gen0)
+			return timeoutErr()
 		}
 		select {
 		case <-exitedCh:
@@ -3887,7 +3884,7 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 			if ctx.Err() != nil {
 				return b.pollManagedReadyCallerCancelled(ctx, gen0)
 			}
-			return b.pollManagedReadyTimedOut(gen0)
+			return timeoutErr()
 		case <-ticker.C:
 		}
 	}
@@ -6693,7 +6690,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	baseURL := b.baseURL
 	b.mu.Unlock()
 
-	health := b.AssessHealth(ctx)
+	health, probeSaturated := b.assessHealthForSnapshot(ctx, snapGen)
 	if !health.Healthy {
 		// Exclude caller-initiated context cancellations (and caller-imposed
 		// deadlines when the server was merely unreachable, as distinct from
@@ -6704,6 +6701,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 		if ctx != nil && ctx.Err() != nil && health.Reason == OMLXHealthReasonUnreachable {
 			return wire.LocalModelsSnapshot{}, nil, ctx.Err()
+		}
+		if probeSaturated {
+			return wire.LocalModelsSnapshot{}, nil, errOMLXHealthProbeSaturated
 		}
 		// A confirmed unexpected exit of the managed process (not an
 		// attached server, not a deliberate stop, not a single probe blip
@@ -6727,6 +6727,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	if err != nil {
 		return wire.LocalModelsSnapshot{}, nil, err
 	}
+	entries = consolidateOMLXCatalogEntries(entries)
 	type confirmedClearItem struct {
 		servedID string
 		role     omlxTargetRole

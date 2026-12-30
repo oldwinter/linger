@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,6 +27,27 @@ func presetUint64Ptr(v uint64) *uint64    { return &v }
 func presetFloat64Ptr(v float64) *float64 { return &v }
 func presetIntPtr(v int) *int             { return &v }
 func presetBoolPtr(v bool) *bool          { return &v }
+
+func newForwardingHTTPClientForFakeOMLX(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	target, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse httptest url %q: %v", srv.URL, err)
+	}
+	base := srv.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cloned := r.Clone(r.Context())
+			cloned.URL.Scheme = target.Scheme
+			cloned.URL.Host = target.Host
+			cloned.Host = target.Host
+			return base.RoundTrip(cloned)
+		}),
+	}
+}
 
 func TestModelPresetStoreAtomicPersistenceAndPermissions(t *testing.T) {
 	t.Parallel()
@@ -4672,6 +4694,9 @@ func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePu
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -4698,7 +4723,9 @@ func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePu
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -5255,6 +5282,9 @@ func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewer
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -5295,7 +5325,9 @@ func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewer
 		var err error
 		backend, err = NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -5645,6 +5677,9 @@ func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsA
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"}]}`))
@@ -5672,7 +5707,9 @@ func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsA
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -5916,6 +5953,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -5945,7 +5985,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -6068,6 +6110,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -6109,7 +6154,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",

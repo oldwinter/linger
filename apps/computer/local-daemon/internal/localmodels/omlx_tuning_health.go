@@ -4,153 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"net/http"
 	"net/http/httptrace"
-	"net/url"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
 
 const maxInflightHealthProbesPerBackend = 2
 
-var errOMLXIncoherentManagedEndpoint = errors.New("managed oMLX base_url does not match configured bind host/port")
+var errOMLXHealthProbeSaturated = errors.New("oMLX health probe capacity saturated by stalled prior probes")
 
-func canonicalLoopbackHost(host string) string {
-	trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
-	if trimmed == "" {
-		return ""
-	}
-	if ip := net.ParseIP(trimmed); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String()
-		}
-		return ip.String()
-	}
-	return trimmed
-}
+type omlxHealthProbeAcquireKind int
 
-func managedBindAddress(cfg OMLXConfig) string {
-	bindHost := strings.Trim(cfg.EffectiveHost(), "[]")
-	bindPort := strconv.Itoa(cfg.EffectivePort())
-	return net.JoinHostPort(bindHost, bindPort)
-}
-
-func validateManagedEndpointCoherence(cfg OMLXConfig) error {
-	if strings.TrimSpace(cfg.BinaryPath) == "" {
-		return nil
-	}
-	rawURL := strings.TrimSpace(cfg.BaseURL)
-	if rawURL == "" {
-		return nil
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return errOMLXIncoherentManagedEndpoint
-	}
-	urlHost := canonicalLoopbackHost(u.Hostname())
-	urlPort := u.Port()
-	if urlPort == "" {
-		if strings.EqualFold(u.Scheme, "https") {
-			urlPort = "443"
-		} else {
-			urlPort = "80"
-		}
-	}
-	bindHost := canonicalLoopbackHost(cfg.EffectiveHost())
-	bindPort := strconv.Itoa(cfg.EffectivePort())
-	if urlHost == "" || urlHost != bindHost {
-		return fmt.Errorf("%w: bind %s:%s vs base_url %s", errOMLXIncoherentManagedEndpoint, bindHost, bindPort, rawURL)
-	}
-	if (strings.TrimSpace(cfg.Host) != "" || cfg.Port > 0) && urlPort != bindPort {
-		return fmt.Errorf("%w: bind %s:%s vs base_url %s", errOMLXIncoherentManagedEndpoint, bindHost, bindPort, rawURL)
-	}
-	return nil
-}
-
-func checkLoopbackAddrFree(ctx context.Context, addr string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return err
-	}
-	dialTargets := []string{addr}
-	listenAddr := addr
-	if strings.EqualFold(host, "localhost") {
-		dialTargets = []string{
-			net.JoinHostPort("127.0.0.1", port),
-			net.JoinHostPort("::1", port),
-		}
-		listenAddr = net.JoinHostPort("127.0.0.1", port)
-	}
-	var lastListenErr error
-	for attempt := 0; attempt < managedPortProbeMaxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for _, target := range dialTargets {
-			dialCtx, dialCancel := context.WithTimeout(ctx, managedPortProbeDialTimeout)
-			conn, dialErr := (&net.Dialer{}).DialContext(dialCtx, "tcp", target)
-			dialCancel()
-			if dialErr == nil {
-				_ = conn.Close()
-				return fmt.Errorf("%w: %s", errOMLXPortOccupied, target)
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		ln, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", listenAddr)
-		if listenErr == nil {
-			_ = ln.Close()
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		lastListenErr = listenErr
-		if attempt+1 < managedPortProbeMaxAttempts {
-			timer := time.NewTimer(managedPortProbeRetryDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-	}
-	return fmt.Errorf("%w: %s (%w)", errOMLXPortOccupied, listenAddr, lastListenErr)
-}
-
-func checkManagedAddressAvailable(ctx context.Context, cfg OMLXConfig) error {
-	if err := checkLoopbackAddrFree(ctx, managedBindAddress(cfg)); err != nil {
-		return err
-	}
-	return validateManagedEndpointCoherence(cfg)
-}
-
-func boundedRollbackTxContext(ctx context.Context, configuredTimeout time.Duration) (context.Context, context.CancelFunc) {
-	timeout := configuredTimeout
-	if timeout <= 0 {
-		timeout = defaultOMLXRestartRollbackTimeout
-	}
-	if ctx == nil {
-		return context.WithTimeout(context.Background(), timeout)
-	}
-	if ctx.Err() != nil {
-		return context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	}
-	if configuredTimeout > 0 {
-		return context.WithTimeout(ctx, timeout)
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		return context.WithTimeout(ctx, timeout)
-	}
-	return context.WithCancel(ctx)
-}
+const (
+	omlxHealthProbeReady omlxHealthProbeAcquireKind = iota
+	omlxHealthProbeCancelled
+	omlxHealthProbeSaturated
+)
 
 func stopAndDrainTimer(t *time.Timer) {
 	if !t.Stop() {
@@ -162,16 +32,16 @@ func stopAndDrainTimer(t *time.Timer) {
 }
 
 type omlxActiveProbeSlot struct {
-	probe   *omlxInflightHealthProbe
-	usable  bool
-	release func(completed bool)
+	probe      *omlxInflightHealthProbe
+	kind       omlxHealthProbeAcquireKind
+	slotWaitCh <-chan struct{}
+	release    func(completed bool)
 }
 
-func (s *omlxActiveProbeSlot) acquire(ctx context.Context, b *OMLXBackend, gen uint64, deadline time.Time) *omlxInflightHealthProbe {
-	if s.probe == nil {
-		s.probe, s.usable, s.release = b.acquireHealthProbe(ctx, gen, deadline)
+func (s *omlxActiveProbeSlot) acquire(ctx context.Context, b *OMLXBackend, gen uint64, deadline time.Time) {
+	if s.probe == nil && s.slotWaitCh == nil {
+		s.probe, s.kind, s.slotWaitCh, s.release = b.acquireHealthProbe(ctx, gen, deadline)
 	}
-	return s.probe
 }
 
 func (s *omlxActiveProbeSlot) clear(completed bool) {
@@ -180,7 +50,22 @@ func (s *omlxActiveProbeSlot) clear(completed bool) {
 		s.release = nil
 	}
 	s.probe = nil
-	s.usable = false
+	s.kind = omlxHealthProbeReady
+	s.slotWaitCh = nil
+}
+
+func (b *OMLXBackend) probeSlotWaitChLocked() <-chan struct{} {
+	if b.healthProbeSlotCh == nil {
+		b.healthProbeSlotCh = make(chan struct{})
+	}
+	return b.healthProbeSlotCh
+}
+
+func (b *OMLXBackend) notifyProbeSlotFreedLocked() {
+	if b.healthProbeSlotCh != nil {
+		close(b.healthProbeSlotCh)
+		b.healthProbeSlotCh = nil
+	}
 }
 
 func (b *OMLXBackend) newProbeReleaseFunc(gen uint64, p *omlxInflightHealthProbe) func(completed bool) {
@@ -204,39 +89,47 @@ func (b *OMLXBackend) newProbeReleaseFunc(gen uint64, p *omlxInflightHealthProbe
 
 // acquireHealthProbe returns the single in-flight health/activity probe for
 // gen or launches one if none is currently running for gen and the backend-wide
-// cap (maxInflightHealthProbesPerBackend) has capacity. This prevents blocked
-// probes from accumulating across generations when a custom RoundTripper
-// ignores req.Context() cancellation, while still allowing a newly spawned
-// generation to probe without deadlocking behind one dead generation's probe.
-func (b *OMLXBackend) acquireHealthProbe(ctx context.Context, gen uint64, deadline time.Time) (*omlxInflightHealthProbe, bool, func(completed bool)) {
+// cap (maxInflightHealthProbesPerBackend) has capacity. When capacity is full
+// due to stalled probes from other generations, it returns
+// omlxHealthProbeSaturated with a notification channel instead of a synthetic
+// unhealthy probe so healthy generations are never penalized for local
+// backpressure.
+func (b *OMLXBackend) acquireHealthProbe(
+	ctx context.Context,
+	gen uint64,
+	deadline time.Time,
+) (*omlxInflightHealthProbe, omlxHealthProbeAcquireKind, <-chan struct{}, func(completed bool)) {
+	var telemetryClient *http.Client
+	var telemetryTimeout time.Duration
+	if b != nil && b.telemetry != nil {
+		telemetryClient = b.telemetry.client
+		telemetryTimeout = b.telemetry.timeout
+	}
+
 	b.mu.Lock()
 	if existing := b.inflightHealthProbes[gen]; existing != nil {
-		usable := !existing.cancelled
-		if usable {
-			existing.waiters++
+		if existing.cancelled {
+			b.mu.Unlock()
+			return existing, omlxHealthProbeCancelled, nil, func(bool) {}
 		}
+		existing.waiters++
 		b.mu.Unlock()
-		if !usable {
-			return existing, false, func(bool) {}
-		}
-		return existing, true, b.newProbeReleaseFunc(gen, existing)
+		return existing, omlxHealthProbeReady, nil, b.newProbeReleaseFunc(gen, existing)
 	}
 	if len(b.inflightHealthProbes) >= maxInflightHealthProbesPerBackend {
+		waitCh := b.probeSlotWaitChLocked()
 		b.mu.Unlock()
-		closedCh := make(chan struct{})
-		close(closedCh)
-		return &omlxInflightHealthProbe{
-			gen:  gen,
-			done: closedCh,
-		}, true, func(bool) {}
+		return nil, omlxHealthProbeSaturated, waitCh, func(bool) {}
 	}
 	parentCtx := b.ensureGenCtxLocked()
 	if trace := httptrace.ContextClientTrace(ctx); trace != nil {
 		parentCtx = httptrace.WithClientTrace(parentCtx, trace)
 	}
 	pCtx, pCancel := context.WithDeadline(parentCtx, deadline)
+	b.healthProbeSeq++
 	p := &omlxInflightHealthProbe{
 		gen:     gen,
+		seq:     b.healthProbeSeq,
 		done:    make(chan struct{}),
 		cancel:  pCancel,
 		waiters: 1,
@@ -251,7 +144,7 @@ func (b *OMLXBackend) acquireHealthProbe(ctx context.Context, gen uint64, deadli
 		var assessment OMLXHealthAssessment
 		var healthy bool
 		if b != nil && b.telemetry != nil && pCtx.Err() == nil {
-			assessment = b.telemetry.AssessHealth(pCtx)
+			assessment = b.telemetry.assessHealthWithClient(pCtx, telemetryClient, telemetryTimeout)
 			healthy = assessment.Healthy && pCtx.Err() == nil
 		}
 		pCancel()
@@ -260,50 +153,13 @@ func (b *OMLXBackend) acquireHealthProbe(ctx context.Context, gen uint64, deadli
 		p.healthy = healthy
 		if b.inflightHealthProbes[gen] == p {
 			delete(b.inflightHealthProbes, gen)
+			b.notifyProbeSlotFreedLocked()
 		}
 		close(p.done)
 		b.mu.Unlock()
 	}()
 
-	return p, true, b.newProbeReleaseFunc(gen, p)
-}
-
-func runHealthFnBounded(
-	ctx context.Context,
-	healthFn func(context.Context) bool,
-	shutdownCh <-chan struct{},
-) (bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if ctx.Done() == nil && shutdownCh == nil {
-		return healthFn(ctx), nil
-	}
-	done := make(chan bool, 1)
-	go func() {
-		done <- healthFn(ctx)
-	}()
-	select {
-	case ok := <-done:
-		return ok, nil
-	case <-shutdownCh:
-		select {
-		case ok := <-done:
-			return ok, nil
-		default:
-			return false, errOMLXBackendClosed
-		}
-	case <-ctx.Done():
-		select {
-		case ok := <-done:
-			return ok, nil
-		default:
-			return false, ctx.Err()
-		}
-	}
+	return p, omlxHealthProbeReady, nil, b.newProbeReleaseFunc(gen, p)
 }
 
 func (b *OMLXBackend) waitForRestartHealth(
@@ -355,12 +211,21 @@ func (b *OMLXBackend) waitForRestartHealth(
 		return errOMLXRestartHealthCheckFailed
 	}
 
+	if timeout <= 0 {
+		timeout = defaultOMLXRestartHealthTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	if !pollEnabled {
-		ok, boundErr := runHealthFnBounded(ctx, healthFn, shutdownCh)
+		ok, boundErr := runHealthFnBounded(waitCtx, &b.tuningHooks.healthSlot, healthFn, shutdownCh)
 		if err := checkState(); err != nil {
 			return err
 		}
 		if boundErr != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return boundErr
 		}
 		if err := ctx.Err(); err != nil {
@@ -372,14 +237,9 @@ func (b *OMLXBackend) waitForRestartHealth(
 		return nil
 	}
 
-	if timeout <= 0 {
-		timeout = defaultOMLXRestartHealthTimeout
-	}
 	if pollInterval <= 0 {
 		pollInterval = defaultOMLXRestartHealthPollInterval
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	deadline, hasDeadline := waitCtx.Deadline()
 	if !hasDeadline {
 		deadline = time.Now().Add(timeout)
@@ -424,6 +284,8 @@ func (b *OMLXBackend) waitForRestartHealth(
 	if useManagedProbe {
 		var slot omlxActiveProbeSlot
 		defer slot.clear(false)
+		probedGen := false
+		sawSaturation := false
 
 		for {
 			if err := checkState(); err != nil {
@@ -433,15 +295,53 @@ func (b *OMLXBackend) waitForRestartHealth(
 				return err
 			}
 			if err := waitCtx.Err(); err != nil {
+				if !probedGen && sawSaturation {
+					return errOMLXHealthProbeSaturated
+				}
 				return err
 			}
-			probe := slot.acquire(waitCtx, b, spawn.gen, deadline)
+			slot.acquire(waitCtx, b, spawn.gen, deadline)
+			if slot.kind == omlxHealthProbeSaturated {
+				sawSaturation = true
+				waitCh := slot.slotWaitCh
+				slot.clear(false)
+				select {
+				case <-waitCh:
+					continue
+				case <-shutdownCh:
+					return errOMLXBackendClosed
+				case <-spawn.genChangedCh:
+					if err := checkState(); err != nil {
+						return err
+					}
+					return errOMLXGenerationChanged
+				case <-spawn.exitedCh:
+					if err := checkState(); err != nil {
+						return err
+					}
+					return fmt.Errorf("process exited during startup: %w", errOMLXProcessExited)
+				case <-waitCtx.Done():
+					if err := checkState(); err != nil {
+						return err
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if !probedGen {
+						return errOMLXHealthProbeSaturated
+					}
+					return waitCtx.Err()
+				}
+			}
+			if slot.kind == omlxHealthProbeReady {
+				probedGen = true
+			}
 			select {
-			case <-probe.done:
-				healthy := probe.healthy
-				usable := slot.usable
+			case <-slot.probe.done:
+				healthy := slot.probe.healthy
+				kind := slot.kind
 				slot.clear(true)
-				if !usable {
+				if kind == omlxHealthProbeCancelled {
 					continue
 				}
 				if err := checkState(); err != nil {
@@ -497,7 +397,7 @@ func (b *OMLXBackend) waitForRestartHealth(
 		if err := waitCtx.Err(); err != nil {
 			return err
 		}
-		ok, boundErr := runHealthFnBounded(waitCtx, healthFn, shutdownCh)
+		ok, boundErr := runHealthFnBounded(waitCtx, &b.tuningHooks.healthSlot, healthFn, shutdownCh)
 		if err := checkState(); err != nil {
 			return err
 		}
@@ -589,6 +489,10 @@ func (b *OMLXBackend) waitForActiveRequestsDrain(
 		return nil
 	}
 
+	b.mu.Lock()
+	drainMinProbeSeq := b.healthProbeSeq
+	b.mu.Unlock()
+
 	drainCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	deadline, hasDeadline := drainCtx.Deadline()
@@ -645,13 +549,45 @@ func (b *OMLXBackend) waitForActiveRequestsDrain(
 			if drainCtx.Err() != nil {
 				return drainWaitError(ctx, drainCtx)
 			}
-			probe := slot.acquire(drainCtx, b, entryGen, deadline)
+			slot.acquire(drainCtx, b, entryGen, deadline)
+			if slot.kind == omlxHealthProbeSaturated {
+				waitCh := slot.slotWaitCh
+				slot.clear(false)
+				select {
+				case <-waitCh:
+					continue
+				case <-shutdownCh:
+					return errOMLXBackendClosed
+				case <-entryGenChangedCh:
+					if _, _, err := checkDrainState(); err != nil {
+						return err
+					}
+					return errOMLXGenerationChanged
+				case <-exitedCh:
+					stillRunning, _, err := checkDrainState()
+					if err != nil {
+						return err
+					}
+					if !stillRunning {
+						return nil
+					}
+				case <-drainCtx.Done():
+					if _, _, err := checkDrainState(); err != nil {
+						return err
+					}
+					return drainWaitError(ctx, drainCtx)
+				}
+				continue
+			}
 			select {
-			case <-probe.done:
-				assessment := probe.assessment
-				usable := slot.usable
+			case <-slot.probe.done:
+				assessment := slot.probe.assessment
+				probeSeq := slot.probe.seq
+				kind := slot.kind
 				slot.clear(true)
-				if !usable {
+				// Discard cancelled probes and any probe initiated before drain
+				// entry so pre-drain idle samples can never stop a busy child.
+				if kind == omlxHealthProbeCancelled || probeSeq <= drainMinProbeSeq {
 					continue
 				}
 				stillRunning, _, err := checkDrainState()
@@ -664,7 +600,7 @@ func (b *OMLXBackend) waitForActiveRequestsDrain(
 				if drainCtx.Err() != nil {
 					return drainWaitError(ctx, drainCtx)
 				}
-				if assessment.Activity != nil && assessment.Activity.ActiveRequests <= 0 {
+				if assessment.Activity != nil && assessment.Activity.confirmedIdle() {
 					return nil
 				}
 			case <-shutdownCh:
@@ -705,34 +641,21 @@ func (b *OMLXBackend) waitForActiveRequestsDrain(
 		if drainCtx.Err() != nil {
 			return drainWaitError(ctx, drainCtx)
 		}
-		done := make(chan drainActiveResult, 1)
-		go func() {
-			active, checkErr := activeFn(drainCtx)
-			done <- drainActiveResult{active: active, err: checkErr}
-		}()
-		select {
-		case res := <-done:
-			if _, _, err := checkDrainState(); err != nil {
-				return err
-			}
-			if drainCtx.Err() != nil {
-				return drainWaitError(ctx, drainCtx)
-			}
-			if res.err == nil && res.active <= 0 {
-				return nil
-			}
-		case <-shutdownCh:
-			return errOMLXBackendClosed
-		case <-entryGenChangedCh:
-			if _, _, err := checkDrainState(); err != nil {
-				return err
-			}
-			return errOMLXGenerationChanged
-		case <-drainCtx.Done():
-			if _, _, err := checkDrainState(); err != nil {
-				return err
+		active, checkErr, aborted := runActiveFnBounded(drainCtx, &b.tuningHooks.activeSlot, activeFn, shutdownCh, entryGenChangedCh)
+		if _, _, err := checkDrainState(); err != nil {
+			return err
+		}
+		if aborted {
+			if errors.Is(checkErr, errOMLXBackendClosed) || errors.Is(checkErr, errOMLXGenerationChanged) {
+				return checkErr
 			}
 			return drainWaitError(ctx, drainCtx)
+		}
+		if drainCtx.Err() != nil {
+			return drainWaitError(ctx, drainCtx)
+		}
+		if checkErr == nil && active == 0 {
+			return nil
 		}
 		if err := waitNextPoll(nil); err != nil {
 			return err
