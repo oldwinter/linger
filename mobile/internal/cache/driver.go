@@ -26,6 +26,18 @@ type DB interface {
 	Close() error
 }
 
+// txSession runs parameterized queries and writes inside one atomic transaction.
+type txSession interface {
+	Query(ctx context.Context, sql string, args ...any) (Rows, error)
+	Execute(ctx context.Context, sql string, args ...any) error
+}
+
+// txRunner is an optional internal capability implemented by drivers that
+// support read-and-write transactions directly on the underlying database handle.
+type txRunner interface {
+	runTx(ctx context.Context, fn func(tx txSession) error) error
+}
+
 // Opener opens or creates a cache DB at path (or ":memory:").
 type Opener func(ctx context.Context, path string, busyTimeout time.Duration) (DB, error)
 

@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -334,5 +335,600 @@ func TestDrainOutboxFilteredWithAckFiresOnlyAfterAckSucceeds(t *testing.T) {
 	}
 	if _, exists, gErr := st.GetOutboxItem(ctx, itemID); gErr != nil || exists {
 		t.Fatalf("expected SQLite row deleted after ack (exists=%v err=%v)", exists, gErr)
+	}
+}
+
+func TestDeleteMessagesEmptyOrWhitespaceRoomIDScrubsSiblingsAndLatestMessage(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		roomID string
+		memory bool
+	}{
+		{name: "SQLiteEmptyRoomID", roomID: "", memory: false},
+		{name: "SQLiteWhitespaceRoomID", roomID: "   \t ", memory: false},
+		{name: "MemoryEmptyRoomID", roomID: "", memory: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			dbPath := ":memory:"
+			if !tc.memory {
+				dbPath = filepath.Join(t.TempDir(), "empty-room-scrub.sqlite")
+			}
+
+			st, err := Open(ctx, dbPath)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			baseTime := time.Date(2026, 12, 30, 2, 0, 0, 0, time.UTC)
+			seq1 := int64(1)
+			seq2 := int64(2)
+			seq3 := int64(3)
+			replyRef := "m_secret"
+			msgs := []api.Message{
+				{
+					ID:         "m_base",
+					RoomID:     "room_alpha",
+					RoomSeq:    &seq1,
+					Author:     api.ActorRef{ID: "act_a", DisplayName: "Alice"},
+					RawMessage: "Baseline visible message",
+					CreatedAt:  baseTime,
+				},
+				{
+					ID:         "m_secret",
+					RoomID:     "room_alpha",
+					RoomSeq:    &seq2,
+					Author:     api.ActorRef{ID: "act_b", DisplayName: "Bob"},
+					RawMessage: "SUPER_SECRET_WITHDRAWN",
+					CreatedAt:  baseTime.Add(time.Minute),
+				},
+				{
+					ID:               "m_sibling",
+					RoomID:           "room_alpha",
+					RoomSeq:          &seq3,
+					Author:           api.ActorRef{ID: "act_a", DisplayName: "Alice"},
+					RawMessage:       "Reply quoting retracted text",
+					ReplyToMessageID: &replyRef,
+					ContextMessages: []api.MessageContextPreview{
+						{MessageID: "m_secret", Author: api.ActorRef{ID: "act_b", DisplayName: "Bob"}, RawMessage: "SUPER_SECRET_WITHDRAWN"},
+						{MessageID: "m_base", Author: api.ActorRef{ID: "act_a", DisplayName: "Alice"}, RawMessage: "Baseline visible message"},
+					},
+					CreatedAt: baseTime.Add(2 * time.Minute),
+				},
+			}
+			if err := st.UpsertMessages(ctx, msgs); err != nil {
+				t.Fatalf("UpsertMessages: %v", err)
+			}
+			if err := st.UpsertRooms(ctx, []api.RoomListItem{
+				{
+					ID:       "room_alpha",
+					TenantID: "ten_1",
+					Name:     "Alpha",
+					LatestMessage: &api.LatestMessageSummary{
+						ID:         "m_secret",
+						RoomSeq:    2,
+						RawMessage: "SUPER_SECRET_WITHDRAWN",
+						Author:     api.ActorRef{ID: "act_b", DisplayName: "Bob"},
+						CreatedAt:  baseTime.Add(time.Minute),
+					},
+				},
+			}); err != nil {
+				t.Fatalf("UpsertRooms: %v", err)
+			}
+
+			if err := st.DeleteMessages(ctx, tc.roomID, []string{"m_secret"}); err != nil {
+				t.Fatalf("DeleteMessages(%q): %v", tc.roomID, err)
+			}
+
+			verifyStore := st
+			if !tc.memory {
+				if err := st.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				reopened, err := Open(ctx, dbPath)
+				if err != nil {
+					t.Fatalf("Reopen: %v", err)
+				}
+				defer reopened.Close()
+				verifyStore = reopened
+			} else {
+				defer st.Close()
+			}
+
+			gotMsgs, err := verifyStore.ListMessages(ctx, "room_alpha", 50)
+			if err != nil {
+				t.Fatalf("ListMessages: %v", err)
+			}
+			if len(gotMsgs) != 2 {
+				t.Fatalf("expected 2 surviving messages, got %d (%+v)", len(gotMsgs), gotMsgs)
+			}
+			for _, m := range gotMsgs {
+				if m.ID == "m_secret" || strings.Contains(m.RawMessage, "SUPER_SECRET_WITHDRAWN") {
+					t.Fatalf("retracted message survived: %+v", m)
+				}
+				if m.ID == "m_sibling" {
+					if m.ReplyToMessageID != nil && *m.ReplyToMessageID != "" {
+						t.Fatalf("expected reply_to_message_id cleared, got %q", *m.ReplyToMessageID)
+					}
+					if len(m.ContextMessages) != 1 || m.ContextMessages[0].MessageID != "m_base" {
+						t.Fatalf("expected retracted context preview stripped, got %+v", m.ContextMessages)
+					}
+					for _, preview := range m.ContextMessages {
+						if strings.Contains(preview.RawMessage, "SUPER_SECRET_WITHDRAWN") {
+							t.Fatalf("retracted plaintext survived in context_messages: %+v", preview)
+						}
+					}
+				}
+			}
+
+			gotRooms, err := verifyStore.ListRooms(ctx, "ten_1")
+			if err != nil {
+				t.Fatalf("ListRooms: %v", err)
+			}
+			if len(gotRooms) != 1 || gotRooms[0].LatestMessage == nil {
+				t.Fatalf("expected room LatestMessage rolled back to surviving message, got %+v", gotRooms)
+			}
+			if gotRooms[0].LatestMessage.ID != "m_sibling" || strings.Contains(gotRooms[0].LatestMessage.RawMessage, "SUPER_SECRET_WITHDRAWN") {
+				t.Fatalf("room LatestMessage leaked retracted secret: %+v", gotRooms[0].LatestMessage)
+			}
+
+			hits, err := verifyStore.Search(ctx, "SUPER_SECRET_WITHDRAWN", 10)
+			if err != nil {
+				t.Fatalf("Search: %v", err)
+			}
+			if len(hits) != 0 {
+				t.Fatalf("expected 0 FTS hits for retracted plaintext, got %+v", hits)
+			}
+		})
+	}
+}
+
+func TestDeleteMessagesEmptyRoomIDMultiRoomAndChunkedAtomic(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "multi-room.sqlite")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	baseTime := time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)
+	seq1 := int64(1)
+	seq2 := int64(2)
+	refA := "m_a_secret"
+	refB := "m_b_secret"
+	refC := "m_c_keep"
+
+	if err := st.UpsertMessages(ctx, []api.Message{
+		{ID: "m_a_secret", RoomID: "room_a", RoomSeq: &seq1, Author: api.ActorRef{ID: "u1", DisplayName: "Ann"}, RawMessage: "SECRET_ROOM_A", CreatedAt: baseTime},
+		{
+			ID:               "m_a_reply",
+			RoomID:           "room_a",
+			RoomSeq:          &seq2,
+			Author:           api.ActorRef{ID: "u2", DisplayName: "Ben"},
+			RawMessage:       "Room A survivor",
+			ReplyToMessageID: &refA,
+			ContextMessages:  []api.MessageContextPreview{{MessageID: "m_a_secret", RawMessage: "SECRET_ROOM_A"}},
+			CreatedAt:        baseTime.Add(time.Minute),
+		},
+		{ID: "m_b_secret", RoomID: "room_b", RoomSeq: &seq1, Author: api.ActorRef{ID: "u1", DisplayName: "Ann"}, RawMessage: "SECRET_ROOM_B", CreatedAt: baseTime},
+		{
+			ID:               "m_b_reply",
+			RoomID:           "room_b",
+			RoomSeq:          &seq2,
+			Author:           api.ActorRef{ID: "u2", DisplayName: "Ben"},
+			RawMessage:       "Room B survivor",
+			ReplyToMessageID: &refB,
+			ContextMessages:  []api.MessageContextPreview{{MessageID: "m_b_secret", RawMessage: "SECRET_ROOM_B"}},
+			CreatedAt:        baseTime.Add(time.Minute),
+		},
+		{ID: "m_c_keep", RoomID: "room_c", RoomSeq: &seq1, Author: api.ActorRef{ID: "u3", DisplayName: "Cara"}, RawMessage: "UNTOUCHED_ROOM_C", CreatedAt: baseTime},
+		{
+			ID:               "m_c_reply",
+			RoomID:           "room_c",
+			RoomSeq:          &seq2,
+			Author:           api.ActorRef{ID: "u3", DisplayName: "Cara"},
+			RawMessage:       "Room C reply",
+			ReplyToMessageID: &refC,
+			ContextMessages:  []api.MessageContextPreview{{MessageID: "m_c_keep", RawMessage: "UNTOUCHED_ROOM_C"}},
+			CreatedAt:        baseTime.Add(time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("UpsertMessages: %v", err)
+	}
+	if err := st.UpsertRooms(ctx, []api.RoomListItem{
+		{ID: "room_a", TenantID: "ten_1", Name: "Room A", LatestMessage: &api.LatestMessageSummary{ID: "m_a_secret", RoomSeq: 1, RawMessage: "SECRET_ROOM_A"}},
+		{ID: "room_b", TenantID: "ten_1", Name: "Room B", LatestMessage: &api.LatestMessageSummary{ID: "m_b_secret", RoomSeq: 1, RawMessage: "SECRET_ROOM_B"}},
+		{ID: "room_c", TenantID: "ten_1", Name: "Room C", LatestMessage: &api.LatestMessageSummary{ID: "m_c_keep", RoomSeq: 1, RawMessage: "UNTOUCHED_ROOM_C"}},
+	}); err != nil {
+		t.Fatalf("UpsertRooms: %v", err)
+	}
+
+	// Include >500 IDs to exercise chunked SQLite IN(...) parameter binding.
+	deleteIDs := make([]string, 0, retractedIDQueryChunkSize+20)
+	deleteIDs = append(deleteIDs, "m_a_secret")
+	for i := 0; i < retractedIDQueryChunkSize+18; i++ {
+		deleteIDs = append(deleteIDs, fmt.Sprintf("m_pad_%04d", i))
+	}
+	deleteIDs = append(deleteIDs, "m_b_secret")
+
+	if err := st.DeleteMessages(ctx, "", deleteIDs); err != nil {
+		t.Fatalf("DeleteMessages multi-room: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	for _, check := range []struct {
+		roomID     string
+		survivorID string
+		secret     string
+	}{
+		{roomID: "room_a", survivorID: "m_a_reply", secret: "SECRET_ROOM_A"},
+		{roomID: "room_b", survivorID: "m_b_reply", secret: "SECRET_ROOM_B"},
+	} {
+		msgs, err := reopened.ListMessages(ctx, check.roomID, 50)
+		if err != nil || len(msgs) != 1 || msgs[0].ID != check.survivorID {
+			t.Fatalf("%s: expected only %s, got %+v err=%v", check.roomID, check.survivorID, msgs, err)
+		}
+		if msgs[0].ReplyToMessageID != nil || len(msgs[0].ContextMessages) != 0 {
+			t.Fatalf("%s: sibling quote not scrubbed: %+v", check.roomID, msgs[0])
+		}
+		hits, err := reopened.Search(ctx, check.secret, 10)
+		if err != nil || len(hits) != 0 {
+			t.Fatalf("%s: expected 0 FTS hits for %s, got %+v err=%v", check.roomID, check.secret, hits, err)
+		}
+	}
+
+	roomsByID := map[string]api.RoomListItem{}
+	rooms, err := reopened.ListRooms(ctx, "ten_1")
+	if err != nil {
+		t.Fatalf("ListRooms: %v", err)
+	}
+	for _, rm := range rooms {
+		roomsByID[rm.ID] = rm
+	}
+	if roomsByID["room_a"].LatestMessage == nil || roomsByID["room_a"].LatestMessage.ID != "m_a_reply" {
+		t.Fatalf("room_a LatestMessage not rolled back: %+v", roomsByID["room_a"].LatestMessage)
+	}
+	if roomsByID["room_b"].LatestMessage == nil || roomsByID["room_b"].LatestMessage.ID != "m_b_reply" {
+		t.Fatalf("room_b LatestMessage not rolled back: %+v", roomsByID["room_b"].LatestMessage)
+	}
+	if roomsByID["room_c"].LatestMessage == nil || roomsByID["room_c"].LatestMessage.ID != "m_c_keep" {
+		t.Fatalf("unrelated room_c mutated: %+v", roomsByID["room_c"].LatestMessage)
+	}
+	msgsC, err := reopened.ListMessages(ctx, "room_c", 50)
+	if err != nil || len(msgsC) != 2 || msgsC[1].ReplyToMessageID == nil || *msgsC[1].ReplyToMessageID != "m_c_keep" {
+		t.Fatalf("unrelated room_c messages mutated: %+v err=%v", msgsC, err)
+	}
+}
+
+func TestDeleteMessagesEmptyRoomIDOrphanReferenceDefense(t *testing.T) {
+	t.Parallel()
+
+	for _, memory := range []bool{false, true} {
+		name := "SQLite"
+		if memory {
+			name = "Memory"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			dbPath := ":memory:"
+			if !memory {
+				dbPath = filepath.Join(t.TempDir(), "orphan-ref.sqlite")
+			}
+
+			st, err := Open(ctx, dbPath)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			baseTime := time.Date(2026, 12, 30, 4, 0, 0, 0, time.UTC)
+			seq1 := int64(1)
+			ghostRef := "m_ghost"
+
+			// m_ghost, m_ghost_room_only, and m_ghost_ctx_only are absent from messages
+			// to test orphan-reference scrubbing across rooms and sibling quotes.
+			if err := st.UpsertMessages(ctx, []api.Message{
+				{
+					ID:               "m_orphan_sibling",
+					RoomID:           "room_orphan",
+					RoomSeq:          &seq1,
+					Author:           api.ActorRef{ID: "u1", DisplayName: "Alice"},
+					RawMessage:       "Follow-up referencing ghost",
+					ReplyToMessageID: &ghostRef,
+					ContextMessages: []api.MessageContextPreview{
+						{MessageID: "m_ghost", Author: api.ActorRef{ID: "u2", DisplayName: "Bob"}, RawMessage: "GHOST_SECRET_PLAINTEXT"},
+					},
+					CreatedAt: baseTime,
+				},
+				{
+					ID:         "m_ctx_only_sibling",
+					RoomID:     "room_ctx_only",
+					RoomSeq:    &seq1,
+					Author:     api.ActorRef{ID: "u1", DisplayName: "Alice"},
+					RawMessage: "Context quote without reply_to",
+					ContextMessages: []api.MessageContextPreview{
+						{MessageID: "m_ghost_ctx_only", Author: api.ActorRef{ID: "u2", DisplayName: "Bob"}, RawMessage: "GHOST_CTX_ONLY_SECRET"},
+					},
+					CreatedAt: baseTime,
+				},
+			}); err != nil {
+				t.Fatalf("UpsertMessages: %v", err)
+			}
+			if err := st.UpsertRooms(ctx, []api.RoomListItem{
+				{
+					ID:       "room_orphan",
+					TenantID: "ten_1",
+					Name:     "Orphan Room",
+					LatestMessage: &api.LatestMessageSummary{
+						ID:         "m_ghost",
+						RoomSeq:    0,
+						RawMessage: "GHOST_SECRET_PLAINTEXT",
+					},
+				},
+				{
+					ID:       "room_latest_only",
+					TenantID: "ten_1",
+					Name:     "Latest Only Room",
+					LatestMessage: &api.LatestMessageSummary{
+						ID:         "m_ghost_room_only",
+						RoomSeq:    5,
+						RawMessage: "GHOST_LATEST_ONLY_SECRET",
+					},
+				},
+			}); err != nil {
+				t.Fatalf("UpsertRooms: %v", err)
+			}
+
+			if err := st.DeleteMessages(ctx, "", []string{"m_ghost", "m_ghost_room_only", "m_ghost_ctx_only"}); err != nil {
+				t.Fatalf("DeleteMessages orphan: %v", err)
+			}
+
+			verifyStore := st
+			if !memory {
+				if err := st.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				reopened, err := Open(ctx, dbPath)
+				if err != nil {
+					t.Fatalf("Reopen: %v", err)
+				}
+				defer reopened.Close()
+				verifyStore = reopened
+			} else {
+				defer st.Close()
+			}
+
+			orphanMsgs, err := verifyStore.ListMessages(ctx, "room_orphan", 50)
+			if err != nil || len(orphanMsgs) != 1 {
+				t.Fatalf("room_orphan messages: %+v err=%v", orphanMsgs, err)
+			}
+			if orphanMsgs[0].ReplyToMessageID != nil || len(orphanMsgs[0].ContextMessages) != 0 {
+				t.Fatalf("room_orphan sibling was not scrubbed: %+v", orphanMsgs[0])
+			}
+
+			ctxOnlyMsgs, err := verifyStore.ListMessages(ctx, "room_ctx_only", 50)
+			if err != nil || len(ctxOnlyMsgs) != 1 {
+				t.Fatalf("room_ctx_only messages: %+v err=%v", ctxOnlyMsgs, err)
+			}
+			if len(ctxOnlyMsgs[0].ContextMessages) != 0 {
+				t.Fatalf("room_ctx_only context_messages not scrubbed: %+v", ctxOnlyMsgs[0])
+			}
+
+			roomsByID := map[string]api.RoomListItem{}
+			rooms, err := verifyStore.ListRooms(ctx, "ten_1")
+			if err != nil {
+				t.Fatalf("ListRooms: %v", err)
+			}
+			for _, rm := range rooms {
+				roomsByID[rm.ID] = rm
+			}
+			if roomsByID["room_orphan"].LatestMessage == nil || roomsByID["room_orphan"].LatestMessage.ID != "m_orphan_sibling" ||
+				strings.Contains(roomsByID["room_orphan"].LatestMessage.RawMessage, "GHOST_SECRET_PLAINTEXT") {
+				t.Fatalf("room_orphan LatestMessage not scrubbed: %+v", roomsByID["room_orphan"].LatestMessage)
+			}
+			if roomsByID["room_latest_only"].LatestMessage != nil {
+				t.Fatalf("room_latest_only LatestMessage expected nil, got %+v", roomsByID["room_latest_only"].LatestMessage)
+			}
+		})
+	}
+}
+
+func TestDeleteMessagesEmptyRoomIDRollsBackAtomicallyOnError(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "rollback.sqlite")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	baseTime := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
+	seq1 := int64(1)
+	seq2 := int64(2)
+	refA := "m_a"
+	refB := "m_b"
+	if err := st.UpsertMessages(ctx, []api.Message{
+		{ID: "m_a", RoomID: "room_a", RoomSeq: &seq1, Author: api.ActorRef{ID: "u1", DisplayName: "A"}, RawMessage: "ROLLBACK_SECRET_A", CreatedAt: baseTime},
+		{ID: "m_a_sib", RoomID: "room_a", RoomSeq: &seq2, Author: api.ActorRef{ID: "u2", DisplayName: "B"}, RawMessage: "Sib A", ReplyToMessageID: &refA, ContextMessages: []api.MessageContextPreview{{MessageID: "m_a", RawMessage: "ROLLBACK_SECRET_A"}}, CreatedAt: baseTime.Add(time.Minute)},
+		{ID: "m_b", RoomID: "room_b", RoomSeq: &seq1, Author: api.ActorRef{ID: "u1", DisplayName: "A"}, RawMessage: "ROLLBACK_SECRET_B", CreatedAt: baseTime},
+		{ID: "m_b_sib", RoomID: "room_b", RoomSeq: &seq2, Author: api.ActorRef{ID: "u2", DisplayName: "B"}, RawMessage: "Sib B", ReplyToMessageID: &refB, ContextMessages: []api.MessageContextPreview{{MessageID: "m_b", RawMessage: "ROLLBACK_SECRET_B"}}, CreatedAt: baseTime.Add(time.Minute)},
+	}); err != nil {
+		t.Fatalf("UpsertMessages: %v", err)
+	}
+	if err := st.UpsertRooms(ctx, []api.RoomListItem{
+		{ID: "room_a", TenantID: "ten_1", Name: "Room A", LatestMessage: &api.LatestMessageSummary{ID: "m_a", RoomSeq: 1, RawMessage: "ROLLBACK_SECRET_A"}},
+		{ID: "room_b", TenantID: "ten_1", Name: "Room B", LatestMessage: &api.LatestMessageSummary{ID: "m_b", RoomSeq: 1, RawMessage: "ROLLBACK_SECRET_B"}},
+	}); err != nil {
+		t.Fatalf("UpsertRooms: %v", err)
+	}
+
+	// Inject a mid-transaction failure while scrubbing the second room (sorted order: room_a then room_b).
+	if err := st.db.Execute(ctx, `CREATE TRIGGER fail_room_b_scrub BEFORE UPDATE ON rooms WHEN NEW.room_id = 'room_b' BEGIN SELECT RAISE(ABORT, 'injected_room_b_failure'); END`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+
+	err = st.DeleteMessages(ctx, "", []string{"m_a", "m_b"})
+	if err == nil || !strings.Contains(err.Error(), "injected_room_b_failure") {
+		t.Fatalf("expected injected trigger failure, got %v", err)
+	}
+
+	// Verify room_a was completely rolled back along with room_b and both message rows.
+	msgsA, err := st.ListMessages(ctx, "room_a", 50)
+	if err != nil || len(msgsA) != 2 {
+		t.Fatalf("expected room_a messages intact after rollback, got %+v err=%v", msgsA, err)
+	}
+	if msgsA[1].ReplyToMessageID == nil || *msgsA[1].ReplyToMessageID != "m_a" || len(msgsA[1].ContextMessages) != 1 {
+		t.Fatalf("room_a sibling was partially mutated before rollback: %+v", msgsA[1])
+	}
+	rooms, err := st.ListRooms(ctx, "ten_1")
+	if err != nil || len(rooms) != 2 {
+		t.Fatalf("ListRooms: %+v err=%v", rooms, err)
+	}
+	for _, rm := range rooms {
+		if rm.ID == "room_a" && (rm.LatestMessage == nil || rm.LatestMessage.ID != "m_a") {
+			t.Fatalf("room_a LatestMessage was partially mutated before rollback: %+v", rm.LatestMessage)
+		}
+		if rm.ID == "room_b" && (rm.LatestMessage == nil || rm.LatestMessage.ID != "m_b") {
+			t.Fatalf("room_b LatestMessage was partially mutated before rollback: %+v", rm.LatestMessage)
+		}
+	}
+}
+
+func TestMemoryDBRunTxRollsBackAtomicallyOnPanic(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	st, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	defer st.Close()
+	st.SetEmbedder("test-embed", func(string) []float32 { return []float32{0.5, 0.5, 0.5, 0.5} })
+
+	baseTime := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	seq1 := int64(1)
+	if err := st.UpsertMessages(ctx, []api.Message{
+		{
+			ID:         "m_keep",
+			RoomID:     "room_panic",
+			RoomSeq:    &seq1,
+			Author:     api.ActorRef{ID: "u1", DisplayName: "Alice"},
+			RawMessage: "PANIC_ROLLBACK_BASELINE",
+			CreatedAt:  baseTime,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertMessages: %v", err)
+	}
+	if err := st.UpsertRooms(ctx, []api.RoomListItem{
+		{
+			ID:       "room_panic",
+			TenantID: "ten_1",
+			Name:     "Original Room Name",
+			LatestMessage: &api.LatestMessageSummary{
+				ID:         "m_keep",
+				RoomSeq:    1,
+				RawMessage: "PANIC_ROLLBACK_BASELINE",
+			},
+			UpdatedAt: baseTime,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertRooms: %v", err)
+	}
+	if err := st.SaveRoomDraftMeta(ctx, "room_panic", map[string]string{"text": "unsent draft"}); err != nil {
+		t.Fatalf("SaveRoomDraftMeta: %v", err)
+	}
+
+	statsBefore, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats before: %v", err)
+	}
+
+	memDB, ok := st.db.(*memoryDB)
+	if !ok {
+		t.Fatalf("expected *memoryDB for :memory:, got %T", st.db)
+	}
+
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_ = memDB.runTx(ctx, func(tx txSession) error {
+			if err := tx.Execute(ctx, `DELETE FROM messages WHERE message_id = ?`, "m_keep"); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, "m_keep"); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`, "m_keep"); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM room_draft_meta WHERE room_id = ?`, "room_panic"); err != nil {
+				return err
+			}
+			if err := tx.Execute(
+				ctx,
+				`INSERT INTO rooms(room_id, tenant_id, name, kind, latest_room_seq, read_through_room_seq, unread_count, payload_json, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(room_id) DO UPDATE SET name=excluded.name, payload_json=excluded.payload_json`,
+				"room_panic", "ten_1", "Corrupted Name", "group", int64(1), int64(0), int64(0), `{"id":"room_panic","tenant_id":"ten_1","name":"Corrupted Name"}`, baseTime.UTC().Format(time.RFC3339Nano),
+			); err != nil {
+				return err
+			}
+			// Confirm the mutation took effect inside the transaction prior to panicking.
+			rows, err := tx.Query(ctx, `SELECT payload_json FROM messages WHERE room_id = ?`, "room_panic")
+			if err != nil {
+				return err
+			}
+			if len(rows.Values) != 0 {
+				t.Fatalf("expected in-tx message deletion before panic, got %d rows", len(rows.Values))
+			}
+			panic("boom")
+		})
+	}()
+
+	if recovered != "boom" {
+		t.Fatalf("expected panic %q to propagate, got %v", "boom", recovered)
+	}
+
+	// Verify mutex was unlocked and every mutated table rolled back cleanly.
+	msgsAfter, err := st.ListMessages(ctx, "room_panic", 50)
+	if err != nil || len(msgsAfter) != 1 || msgsAfter[0].ID != "m_keep" || msgsAfter[0].RawMessage != "PANIC_ROLLBACK_BASELINE" {
+		t.Fatalf("messages not rolled back after panic: %+v err=%v", msgsAfter, err)
+	}
+	roomsAfter, err := st.ListRooms(ctx, "ten_1")
+	if err != nil || len(roomsAfter) != 1 || roomsAfter[0].Name != "Original Room Name" ||
+		roomsAfter[0].LatestMessage == nil || roomsAfter[0].LatestMessage.ID != "m_keep" {
+		t.Fatalf("rooms not rolled back after panic: %+v err=%v", roomsAfter, err)
+	}
+	hitsAfter, err := st.Search(ctx, "PANIC_ROLLBACK_BASELINE", 10)
+	if err != nil || len(hitsAfter) != 1 || hitsAfter[0].EntityID != "m_keep" {
+		t.Fatalf("search_fts not rolled back after panic: %+v err=%v", hitsAfter, err)
+	}
+	draftsAfter, err := st.ListRoomDraftMeta(ctx)
+	if err != nil || !strings.Contains(draftsAfter["room_panic"], "unsent draft") {
+		t.Fatalf("room_draft_meta not rolled back after panic: %+v err=%v", draftsAfter, err)
+	}
+	statsAfter, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats after: %v", err)
+	}
+	if statsAfter != statsBefore {
+		t.Fatalf("CacheStats diverged after panic rollback: got %+v, want %+v", statsAfter, statsBefore)
 	}
 }

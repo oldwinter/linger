@@ -3,11 +3,14 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
+
+const retractedIDQueryChunkSize = 500
 
 // DeleteMessages atomically removes withdrawn or hidden messages and scrubs
 // surviving context previews and room latest-message previews in SQLite.
@@ -17,9 +20,11 @@ func (s *Store) DeleteMessages(ctx context.Context, roomID string, messageIDs []
 
 // ScrubRetractedRoomData atomically deletes withdrawn messages (plus their FTS5
 // and embedding rows), strips references to withdrawn messages from surviving
-// cached messages (reply_to_message_id and context_messages) in roomID, and
-// rolls back rooms.payload_json latest_message so retracted plaintext never
-// survives a cache close and reopen.
+// cached messages (reply_to_message_id and context_messages), and rolls back
+// rooms.payload_json latest_message so retracted plaintext never survives a
+// cache close and reopen. When roomID is empty, every room owning or still
+// referencing any withdrawn message ID is discovered and scrubbed inside the
+// same transaction.
 func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messageIDs []string, updatedRoom *api.RoomListItem) error {
 	if s == nil || s.db == nil || len(messageIDs) == 0 {
 		return nil
@@ -39,140 +44,357 @@ func (s *Store) ScrubRetractedRoomData(ctx context.Context, roomID string, messa
 		return nil
 	}
 
-	stmts := make([]Statement, 0, len(uniqueIDs)*3+8)
-	for _, id := range uniqueIDs {
-		if cleanRoom != "" {
-			stmts = append(stmts, Statement{
-				SQL:  `DELETE FROM messages WHERE message_id = ? AND room_id = ?`,
-				Args: []any{id, cleanRoom},
-			})
-		} else {
-			stmts = append(stmts, Statement{
-				SQL:  `DELETE FROM messages WHERE message_id = ?`,
-				Args: []any{id},
-			})
-		}
-		stmts = append(stmts,
-			Statement{
-				SQL:  `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`,
-				Args: []any{id},
-			},
-			Statement{
-				SQL:  `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`,
-				Args: []any{id},
-			},
+	return s.runInTx(ctx, func(tx txSession) error {
+		var (
+			targetRooms []string
+			err         error
 		)
+		if cleanRoom != "" {
+			targetRooms = []string{cleanRoom}
+		} else {
+			targetRooms, err = collectAffectedRoomsForRetractionTx(ctx, tx, uniqueIDs, withdrawn, updatedRoom)
+			if err != nil {
+				return err
+			}
+		}
+
+		scrubStmts := make([]Statement, 0, len(targetRooms)*4)
+		for _, rid := range targetRooms {
+			roomStmts, err := s.collectScrubRoomStatementsTx(ctx, tx, rid, withdrawn, updatedRoom)
+			if err != nil {
+				return err
+			}
+			scrubStmts = append(scrubStmts, roomStmts...)
+		}
+
+		for _, stmt := range scrubStmts {
+			if err := tx.Execute(ctx, stmt.SQL, stmt.Args...); err != nil {
+				return err
+			}
+		}
+
+		for _, id := range uniqueIDs {
+			if cleanRoom != "" {
+				if err := tx.Execute(ctx, `DELETE FROM messages WHERE message_id = ? AND room_id = ?`, id, cleanRoom); err != nil {
+					return err
+				}
+			} else {
+				if err := tx.Execute(ctx, `DELETE FROM messages WHERE message_id = ?`, id); err != nil {
+					return err
+				}
+			}
+			if err := tx.Execute(ctx, `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, id); err != nil {
+				return err
+			}
+			if err := tx.Execute(ctx, `DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type bufferedTx struct {
+	db    DB
+	stmts []Statement
+}
+
+func (b *bufferedTx) Query(ctx context.Context, sql string, args ...any) (Rows, error) {
+	return b.db.Query(ctx, sql, args...)
+}
+
+func (b *bufferedTx) Execute(ctx context.Context, sql string, args ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.stmts = append(b.stmts, Statement{SQL: sql, Args: args})
+	return nil
+}
+
+func runBufferedTx(ctx context.Context, db DB, fn func(tx txSession) error) error {
+	b := &bufferedTx{db: db}
+	if err := fn(b); err != nil {
+		return err
+	}
+	if len(b.stmts) == 0 {
+		return nil
+	}
+	return db.Transaction(ctx, b.stmts)
+}
+
+func (s *Store) runInTx(ctx context.Context, fn func(tx txSession) error) error {
+	if runner, ok := s.db.(txRunner); ok {
+		return runner.runTx(ctx, fn)
+	}
+	return runBufferedTx(ctx, s.db, fn)
+}
+
+func collectAffectedRoomsForRetractionTx(
+	ctx context.Context,
+	tx txSession,
+	uniqueIDs []string,
+	withdrawn map[string]bool,
+	updatedRoom *api.RoomListItem,
+) ([]string, error) {
+	roomSet := make(map[string]struct{})
+	addRoom := func(raw string) {
+		if strings.TrimSpace(raw) == "" {
+			return
+		}
+		roomSet[raw] = struct{}{}
+	}
+	if updatedRoom != nil {
+		addRoom(strings.TrimSpace(updatedRoom.ID))
 	}
 
-	var newestSurviving *api.Message
-	if cleanRoom != "" {
-		existingMsgs, err := s.ListMessages(ctx, cleanRoom, 10000)
-		if err != nil {
-			return err
+	// Collect rooms owning the messages being deleted before DELETE runs.
+	for start := 0; start < len(uniqueIDs); start += retractedIDQueryChunkSize {
+		end := min(start+retractedIDQueryChunkSize, len(uniqueIDs))
+		chunk := uniqueIDs[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
 		}
-		for i := range existingMsgs {
-			m := existingMsgs[i]
-			if withdrawn[m.ID] {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT room_id FROM messages WHERE message_id IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows.Values {
+			if len(row) == 0 {
 				continue
 			}
-			changed := false
-			if m.ReplyToMessageID != nil && withdrawn[strings.TrimSpace(*m.ReplyToMessageID)] {
-				m.ReplyToMessageID = nil
-				changed = true
+			if rid, ok := row[0].(string); ok {
+				addRoom(rid)
 			}
-			if len(m.ContextMessages) > 0 {
-				kept := make([]api.MessageContextPreview, 0, len(m.ContextMessages))
-				for _, preview := range m.ContextMessages {
-					if withdrawn[strings.TrimSpace(preview.MessageID)] {
-						changed = true
-						continue
-					}
-					kept = append(kept, preview)
+		}
+	}
+
+	// Orphan-reference defense: discover rooms whose cached latest_message still
+	// points at any withdrawn ID even if that message row is absent from messages.
+	roomRows, err := tx.Query(ctx, `SELECT room_id, payload_json FROM rooms`)
+	if err != nil {
+		return nil, err
+	}
+	type roomLatestRef struct {
+		ID            string `json:"id"`
+		LatestMessage *struct {
+			ID string `json:"id"`
+		} `json:"latest_message"`
+	}
+	for _, row := range roomRows.Values {
+		if len(row) < 2 {
+			continue
+		}
+		rid, _ := row[0].(string)
+		raw, ok := row[1].(string)
+		if !ok || raw == "" {
+			continue
+		}
+		var ref roomLatestRef
+		if json.Unmarshal([]byte(raw), &ref) != nil {
+			continue
+		}
+		if ref.LatestMessage != nil && withdrawn[strings.TrimSpace(ref.LatestMessage.ID)] {
+			if strings.TrimSpace(rid) == "" {
+				rid = ref.ID
+			}
+			addRoom(rid)
+		}
+	}
+
+	// Orphan-reference defense: discover rooms with surviving sibling messages
+	// quoting or replying to any withdrawn ID even when the target row is absent.
+	msgRefRows, err := tx.Query(ctx, `SELECT room_id, payload_json FROM messages WHERE payload_json LIKE '%"reply_to_message_id"%' OR payload_json LIKE '%"context_messages"%'`)
+	if err != nil {
+		return nil, err
+	}
+	type siblingRef struct {
+		ReplyToMessageID *string `json:"reply_to_message_id"`
+		ContextMessages  []struct {
+			MessageID string `json:"message_id"`
+		} `json:"context_messages"`
+	}
+	for _, row := range msgRefRows.Values {
+		if len(row) < 2 {
+			continue
+		}
+		rid, _ := row[0].(string)
+		raw, ok := row[1].(string)
+		if !ok || raw == "" {
+			continue
+		}
+		var ref siblingRef
+		if json.Unmarshal([]byte(raw), &ref) != nil {
+			continue
+		}
+		matched := ref.ReplyToMessageID != nil && withdrawn[strings.TrimSpace(*ref.ReplyToMessageID)]
+		if !matched {
+			for _, preview := range ref.ContextMessages {
+				if withdrawn[strings.TrimSpace(preview.MessageID)] {
+					matched = true
+					break
 				}
-				if changed {
+			}
+		}
+		if matched {
+			addRoom(rid)
+		}
+	}
+
+	rooms := make([]string, 0, len(roomSet))
+	for rid := range roomSet {
+		rooms = append(rooms, rid)
+	}
+	slices.Sort(rooms)
+	return rooms, nil
+}
+
+func (s *Store) collectScrubRoomStatementsTx(
+	ctx context.Context,
+	tx txSession,
+	roomID string,
+	withdrawn map[string]bool,
+	updatedRoom *api.RoomListItem,
+) ([]Statement, error) {
+	existingMsgs, err := listRoomMessagesTx(ctx, tx, roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		stmts           []Statement
+		newestSurviving *api.Message
+	)
+	for i := range existingMsgs {
+		m := existingMsgs[i]
+		if withdrawn[strings.TrimSpace(m.ID)] {
+			continue
+		}
+		changed := false
+		if m.ReplyToMessageID != nil && withdrawn[strings.TrimSpace(*m.ReplyToMessageID)] {
+			m.ReplyToMessageID = nil
+			changed = true
+		}
+		if len(m.ContextMessages) > 0 {
+			kept := make([]api.MessageContextPreview, 0, len(m.ContextMessages))
+			contextChanged := false
+			for _, preview := range m.ContextMessages {
+				if withdrawn[strings.TrimSpace(preview.MessageID)] {
+					contextChanged = true
+					continue
+				}
+				kept = append(kept, preview)
+			}
+			if contextChanged {
+				changed = true
+				if len(kept) == 0 {
+					m.ContextMessages = nil
+				} else {
 					m.ContextMessages = kept
 				}
 			}
-			copyMsg := m
-			newestSurviving = &copyMsg
-			if !changed {
-				continue
-			}
-			raw, mErr := json.Marshal(m)
-			if mErr != nil {
-				return mErr
-			}
-			var seq int64
-			if m.RoomSeq != nil {
-				seq = *m.RoomSeq
-			}
-			stmts = append(stmts,
-				Statement{
-					SQL: `INSERT INTO messages(message_id, room_id, room_seq, author_name, raw_message, payload_json, created_at)
-					      VALUES (?, ?, ?, ?, ?, ?, ?)
-					      ON CONFLICT(message_id) DO UPDATE SET
-					        room_seq=excluded.room_seq, author_name=excluded.author_name,
-					        raw_message=excluded.raw_message, payload_json=excluded.payload_json`,
-					Args: []any{m.ID, m.RoomID, seq, m.Author.DisplayName, m.RawMessage, string(raw), m.CreatedAt.UTC().Format(time.RFC3339Nano)},
-				},
-				Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
-				Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
-			)
-			if embStmt, ok := s.buildEmbeddingStatement("message", m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); ok {
-				stmts = append(stmts, embStmt)
-			}
 		}
-
-		var roomToPersist *api.RoomListItem
-		if updatedRoom != nil && updatedRoom.ID == cleanRoom {
-			cp := *updatedRoom
-			if cp.LatestMessage != nil && withdrawn[strings.TrimSpace(cp.LatestMessage.ID)] {
-				cp.LatestMessage = latestSummaryFromMessage(newestSurviving)
-			}
-			roomToPersist = &cp
-		} else if cachedRoom, found, rErr := s.getRoomByID(ctx, cleanRoom); rErr != nil {
-			return rErr
-		} else if found && cachedRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(cachedRoom.LatestMessage.ID)] {
-			cachedRoom.LatestMessage = latestSummaryFromMessage(newestSurviving)
-			roomToPersist = &cachedRoom
+		copyMsg := m
+		newestSurviving = &copyMsg
+		if !changed {
+			continue
 		}
-
-		if roomToPersist != nil {
-			rawRoom, rErr := json.Marshal(*roomToPersist)
-			if rErr != nil {
-				return rErr
-			}
-			desc := ""
-			if roomToPersist.Description != nil {
-				desc = *roomToPersist.Description
-			}
-			stmts = append(stmts,
-				Statement{
-					SQL: `INSERT INTO rooms(room_id, tenant_id, name, kind, latest_room_seq, read_through_room_seq, unread_count, payload_json, updated_at)
-					      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-					      ON CONFLICT(room_id) DO UPDATE SET
-					        name=excluded.name, kind=excluded.kind, latest_room_seq=excluded.latest_room_seq,
-					        read_through_room_seq=excluded.read_through_room_seq, unread_count=excluded.unread_count,
-					        payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
-					Args: []any{
-						roomToPersist.ID,
-						roomToPersist.TenantID,
-						roomToPersist.Name,
-						roomToPersist.Kind,
-						roomToPersist.LatestRoomSeq,
-						roomToPersist.ReadThroughRoomSeq,
-						roomToPersist.UnreadMessageCount,
-						string(rawRoom),
-						roomToPersist.UpdatedAt.UTC().Format(time.RFC3339Nano),
-					},
-				},
-				Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{roomToPersist.ID}},
-				Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{roomToPersist.ID, roomToPersist.ID, roomToPersist.Name, desc}},
-			)
+		raw, mErr := json.Marshal(m)
+		if mErr != nil {
+			return nil, mErr
+		}
+		var seq int64
+		if m.RoomSeq != nil {
+			seq = *m.RoomSeq
+		}
+		stmts = append(stmts,
+			Statement{
+				SQL: `INSERT INTO messages(message_id, room_id, room_seq, author_name, raw_message, payload_json, created_at)
+				      VALUES (?, ?, ?, ?, ?, ?, ?)
+				      ON CONFLICT(message_id) DO UPDATE SET
+				        room_seq=excluded.room_seq, author_name=excluded.author_name,
+				        raw_message=excluded.raw_message, payload_json=excluded.payload_json`,
+				Args: []any{m.ID, m.RoomID, seq, m.Author.DisplayName, m.RawMessage, string(raw), m.CreatedAt.UTC().Format(time.RFC3339Nano)},
+			},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
+		)
+		if embStmt, ok := s.buildEmbeddingStatement("message", m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); ok {
+			stmts = append(stmts, embStmt)
 		}
 	}
 
-	return s.db.Transaction(ctx, stmts)
+	var roomToPersist *api.RoomListItem
+	if updatedRoom != nil && strings.TrimSpace(updatedRoom.ID) == roomID {
+		cp := *updatedRoom
+		if cp.LatestMessage != nil && withdrawn[strings.TrimSpace(cp.LatestMessage.ID)] {
+			cp.LatestMessage = latestSummaryFromMessage(newestSurviving)
+		}
+		roomToPersist = &cp
+	} else if cachedRoom, found, rErr := getRoomByIDTx(ctx, tx, roomID); rErr != nil {
+		return nil, rErr
+	} else if found && cachedRoom.LatestMessage != nil && withdrawn[strings.TrimSpace(cachedRoom.LatestMessage.ID)] {
+		cachedRoom.LatestMessage = latestSummaryFromMessage(newestSurviving)
+		roomToPersist = &cachedRoom
+	}
+
+	if roomToPersist != nil {
+		rawRoom, rErr := json.Marshal(*roomToPersist)
+		if rErr != nil {
+			return nil, rErr
+		}
+		desc := ""
+		if roomToPersist.Description != nil {
+			desc = *roomToPersist.Description
+		}
+		stmts = append(stmts,
+			Statement{
+				SQL: `INSERT INTO rooms(room_id, tenant_id, name, kind, latest_room_seq, read_through_room_seq, unread_count, payload_json, updated_at)
+				      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				      ON CONFLICT(room_id) DO UPDATE SET
+				        name=excluded.name, kind=excluded.kind, latest_room_seq=excluded.latest_room_seq,
+				        read_through_room_seq=excluded.read_through_room_seq, unread_count=excluded.unread_count,
+				        payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
+				Args: []any{
+					roomToPersist.ID,
+					roomToPersist.TenantID,
+					roomToPersist.Name,
+					roomToPersist.Kind,
+					roomToPersist.LatestRoomSeq,
+					roomToPersist.ReadThroughRoomSeq,
+					roomToPersist.UnreadMessageCount,
+					string(rawRoom),
+					roomToPersist.UpdatedAt.UTC().Format(time.RFC3339Nano),
+				},
+			},
+			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{roomToPersist.ID}},
+			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{roomToPersist.ID, roomToPersist.ID, roomToPersist.Name, desc}},
+		)
+	}
+
+	return stmts, nil
+}
+
+func listRoomMessagesTx(ctx context.Context, tx txSession, roomID string) ([]api.Message, error) {
+	rows, err := tx.Query(ctx, `SELECT payload_json FROM messages WHERE room_id = ? ORDER BY room_seq ASC, created_at ASC`, roomID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.Message, 0, len(rows.Values))
+	for _, row := range rows.Values {
+		if len(row) == 0 {
+			continue
+		}
+		if raw, ok := row[0].(string); ok {
+			var item api.Message
+			if json.Unmarshal([]byte(raw), &item) == nil {
+				out = append(out, item)
+			}
+		}
+	}
+	return out, nil
 }
 
 func latestSummaryFromMessage(m *api.Message) *api.LatestMessageSummary {
@@ -193,8 +415,8 @@ func latestSummaryFromMessage(m *api.Message) *api.LatestMessageSummary {
 	}
 }
 
-func (s *Store) getRoomByID(ctx context.Context, roomID string) (api.RoomListItem, bool, error) {
-	rows, err := s.db.Query(ctx, `SELECT payload_json FROM rooms WHERE room_id = ?`, roomID)
+func getRoomByIDTx(ctx context.Context, tx txSession, roomID string) (api.RoomListItem, bool, error) {
+	rows, err := tx.Query(ctx, `SELECT payload_json FROM rooms WHERE room_id = ?`, roomID)
 	if err != nil {
 		return api.RoomListItem{}, false, err
 	}

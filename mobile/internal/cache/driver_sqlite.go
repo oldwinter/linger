@@ -131,6 +131,40 @@ func (db sqliteDB) Query(ctx context.Context, query string, args ...any) (Rows, 
 		return Rows{}, err
 	}
 	defer rows.Close()
+	return scanSQLRows(rows)
+}
+
+type sqliteTx struct {
+	tx *sql.Tx
+}
+
+func (t sqliteTx) Query(ctx context.Context, query string, args ...any) (Rows, error) {
+	rows, err := t.tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return Rows{}, err
+	}
+	defer rows.Close()
+	return scanSQLRows(rows)
+}
+
+func (t sqliteTx) Execute(ctx context.Context, query string, args ...any) error {
+	_, err := t.tx.ExecContext(ctx, query, args...)
+	return err
+}
+
+func (db sqliteDB) runTx(ctx context.Context, fn func(tx txSession) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(sqliteTx{tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func scanSQLRows(rows *sql.Rows) (Rows, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return Rows{}, err

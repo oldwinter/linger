@@ -244,16 +244,65 @@ func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
 		return errors.New("cache: database is closed")
 	}
 	snap := m.snapshotLocked()
+	committed := false
+	defer func() {
+		if !committed {
+			m.restoreLocked(snap)
+		}
+	}()
 	for _, st := range stmts {
 		if err := ctx.Err(); err != nil {
-			m.restoreLocked(snap)
 			return err
 		}
 		if err := m.execLocked(st.SQL, st.Args); err != nil {
-			m.restoreLocked(snap)
 			return err
 		}
 	}
+	committed = true
+	return nil
+}
+
+type memoryTx struct {
+	m *memoryDB
+}
+
+func (t *memoryTx) Query(ctx context.Context, rawSQL string, args ...any) (Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return Rows{}, err
+	}
+	return t.m.queryLocked(rawSQL, args)
+}
+
+func (t *memoryTx) Execute(ctx context.Context, rawSQL string, args ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return t.m.execLocked(rawSQL, args)
+}
+
+func (m *memoryDB) runTx(ctx context.Context, fn func(tx txSession) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("cache: database is closed")
+	}
+	snap := m.snapshotLocked()
+	committed := false
+	defer func() {
+		if !committed {
+			m.restoreLocked(snap)
+		}
+	}()
+	if err := fn(&memoryTx{m: m}); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
@@ -266,6 +315,10 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 	if m.closed {
 		return Rows{}, errors.New("cache: database is closed")
 	}
+	return m.queryLocked(rawSQL, args)
+}
+
+func (m *memoryDB) queryLocked(rawSQL string, args []any) (Rows, error) {
 	norm := normalizeSQL(rawSQL)
 
 	switch {
@@ -285,8 +338,41 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 		}
 		return Rows{}, nil
 
+	case norm == "SELECT room_id, payload_json FROM rooms":
+		vals := make([][]any, 0, len(m.rooms))
+		for rid, row := range m.rooms {
+			vals = append(vals, []any{rid, row.payload})
+		}
+		return Rows{Values: vals}, nil
+
 	case strings.HasPrefix(norm, "SELECT payload_json FROM rooms"):
 		return queryPayloadTable(m.rooms, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT DISTINCT room_id FROM messages WHERE message_id IN ("):
+		seen := make(map[string]struct{}, len(args))
+		vals := make([][]any, 0, len(args))
+		for _, raw := range args {
+			id, ok := raw.(string)
+			if !ok {
+				continue
+			}
+			if row, exists := m.messages[id]; exists {
+				if _, dup := seen[row.roomID]; !dup {
+					seen[row.roomID] = struct{}{}
+					vals = append(vals, []any{row.roomID})
+				}
+			}
+		}
+		return Rows{Values: vals}, nil
+
+	case norm == `SELECT room_id, payload_json FROM messages WHERE payload_json LIKE '%"reply_to_message_id"%' OR payload_json LIKE '%"context_messages"%'`:
+		vals := make([][]any, 0)
+		for _, r := range m.messages {
+			if strings.Contains(r.payload, `"reply_to_message_id"`) || strings.Contains(r.payload, `"context_messages"`) {
+				vals = append(vals, []any{r.roomID, r.payload})
+			}
+		}
+		return Rows{Values: vals}, nil
 
 	case strings.HasPrefix(norm, "SELECT payload_json FROM messages WHERE room_id = ?"):
 		roomID := asString(args, 0)
