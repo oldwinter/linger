@@ -113,6 +113,10 @@ func verifyConfinedGitRuntimePolicy(
 			)
 			return gitRuntimePolicyOutcome{allowed: followAllowed, timedOut: followTO, canceled: followCanc}
 		}
+		if len(inv.lineRangeSpecs) == 0 {
+			allowed, _, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir, topLevel, resolvedRoot)
+			return gitRuntimePolicyOutcome{allowed: allowed, timedOut: timedOut, canceled: canceled}
+		}
 	}
 	return gitRuntimePolicyOutcome{allowed: true}
 }
@@ -778,9 +782,12 @@ func verifyConfinedGitObjectOperands(
 		}
 		return true, allConfirmedBlobs, false, false
 
-	case "grep":
-		grepOperands, hasPathspecSep := gitGrepPrePathspecOperands(inv.subArgs)
-		for _, arg := range grepOperands {
+	case "grep", "log":
+		operands, hasPathspecSep := inv.preDoubleDashArgs, inv.hasDoubleDash
+		if inv.subcommand == "grep" {
+			operands, hasPathspecSep = gitGrepPrePathspecOperands(inv.subArgs)
+		}
+		for _, arg := range operands {
 			if left, right, isRange := splitGitDotRange(arg); isRange {
 				if rangeOK, to, canc := verifyDotRangeOperand(arg, left, right, !hasPathspecSep); !rangeOK || to || canc {
 					return false, false, to, canc

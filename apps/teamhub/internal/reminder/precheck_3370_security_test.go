@@ -804,6 +804,10 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 			"git grep get v1..v2.md",
 			"git grep get ./v1..v2.md",
 			"git grep -- get ./v1..v2.md",
+			"git log",
+			"git log -n 5",
+			"git log HEAD",
+			"git log HEAD~0..HEAD",
 			"git log v1..v2.md",
 			"git log ./v1..v2.md",
 			"git diff sub/v1..v2.md",
@@ -812,9 +816,11 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 			"git -C sub diff ./v1..v2.md",
 			"git -C sub show ./v1..v2.md",
 			"git -C sub grep get ./v1..v2.md",
+			"git -C sub log ./v1..v2.md",
 			"git diff a..b",
 			"git show a..b",
 			"git grep get a..b",
+			"git log a..b",
 			"git diff HEAD v1..v2.md",
 			"git diff -- ./v1..v2.md",
 		})
@@ -839,6 +845,11 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 			"git diff HEAD..nonexistent",
 			"git show HEAD..nonexistent",
 			"git grep get HEAD..nonexistent",
+			"git log deadbeef..cafebabe",
+			"git log HEAD..nonexistent",
+			"git log nonexistent..HEAD",
+			"git log HEAD...nonexistent",
+			"git log ...",
 			"git diff ../outside..file",
 			"git diff sub/../v1..v2.md",
 			"git diff ...",
@@ -848,6 +859,7 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 			"git diff v1..v2.md -- README.md",
 			"git show v1..v2.md -- README.md",
 			"git grep get v1..v2.md -- README.md",
+			"git log v1..v2.md -- README.md",
 			"git cat-file -p v1..v2.md:README.md",
 		}, envCanary)
 	})
@@ -884,15 +896,22 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 			"git diff blobtag..HEAD",
 			"git show blobtag..HEAD",
 			"git grep get blobtag..HEAD",
+			"git log blobtag..HEAD",
 			"git diff HEAD..blobtag",
+			"git log HEAD..blobtag",
 			"git show " + envBlob + "..HEAD",
+			"git log " + envBlob + "..HEAD",
 			"git diff rel..missing",
+			"git log rel..missing",
 			"git diff '^HEAD..HEAD'",
+			"git log '^HEAD..HEAD'",
 		}, envCanary)
 		assertPrecheck3240AllPass(t, runners, "rem_3370_r3_tag_side_ok", []string{
 			"git diff v1..v2.md",
 			"git show ./v1..v2.md",
 			"git grep get v1..v2.md",
+			"git log v1..v2.md",
+			"git log ./v1..v2.md",
 		})
 	})
 
@@ -926,14 +945,18 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 			"git show ./v1..v2.md",
 			"git grep get v1..v2.md",
 			"git grep get ./v1..v2.md",
+			"git log v1..v2.md",
+			"git log ./v1..v2.md",
 			"git diff sym..v2.md",
 			"git diff ./sym..v2.md",
+			"git log sym..v2.md",
 			"git diff hl..v2.md",
 			"git diff ./hl..v2.md",
+			"git log hl..v2.md",
 		}
 		if mkfifoBin, err := exec.LookPath("mkfifo"); err == nil {
 			mustMkfifo3307(t, mkfifoBin, filepath.Join(repo, "fifo..v2.md"))
-			vectors = append(vectors, "git diff fifo..v2.md")
+			vectors = append(vectors, "git diff fifo..v2.md", "git log fifo..v2.md")
 		}
 		assertPrecheck3240AllRejected(t, newPrecheck3213Runners(repo), "rem_3370_r3_sym_rej", vectors, outsideCanary)
 
@@ -942,6 +965,7 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 		}
 		assertPrecheck3240AllRejected(t, newPrecheck3213Runners(repo), "rem_3370_r3_symdir_rej", []string{
 			"git diff link_dir/v1..v2.md",
+			"git log link_dir/v1..v2.md",
 		}, outsideCanary)
 
 		histRepo := filepath.Join(outer, "r3_hist_sym_repo")
@@ -962,6 +986,7 @@ func TestPrecheck3370R3DottedPathspecCompatAndSecurity(t *testing.T) {
 		assertPrecheck3240AllRejected(t, newPrecheck3213Runners(histRepo), "rem_3370_r3_hist_decoy", []string{
 			"git diff " + c1 + "..HEAD",
 			"git show " + c1 + "..HEAD",
+			"git log " + c1 + "..HEAD",
 		}, outsideCanary)
 	})
 }
